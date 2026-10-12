@@ -468,6 +468,25 @@ impl LogSegment {
             .filter(|hint| hint.applies_to(&self.listed.checkpoint_parts))
     }
 
+    /// The checkpoint action embedded in this segment's AMT `_last_checkpoint` hint, when the
+    /// segment was listed from that hint but ends before the hint's manifest commit, so the action
+    /// is in no listed commit. For example, a hint at version 5 written by manifest commit 8
+    /// applies to a snapshot at 5 through 7, but not at 8 or later, where commit 8 itself is
+    /// listed. Content roots never decrease across manifest commits, so this is then the
+    /// segment's latest checkpoint action.
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    pub(crate) fn unlisted_amt_checkpoint_action(&self) -> Option<&CheckpointAction> {
+        if self.checkpoint_version.is_some() {
+            return None;
+        }
+        let hint = self.last_checkpoint_metadata.as_ref()?;
+        let manifest_commit_version = hint.amt_manifest_commit_version()?;
+        if hint.version > self.end_version || manifest_commit_version <= self.end_version {
+            return None;
+        }
+        hint.amt_checkpoint.as_ref()?.checkpoint.as_ref()
+    }
+
     /// Returns the matching hint's schema when available, or `None` for classic-named checkpoints
     /// so callers read the selected file's Parquet footer.
     ///
