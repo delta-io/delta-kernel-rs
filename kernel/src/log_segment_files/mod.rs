@@ -720,7 +720,8 @@ impl LogSegmentFiles {
     ) -> KernelResult<LastCheckpointHintListing> {
         let start = checkpoint_metadata.version;
         // Recovery may need catalog commits on either side of the hint.
-        let listed_files = Self::list_with_checkpoint_handling(
+        #[allow(unused_mut)]
+        let mut listed_files = Self::list_with_checkpoint_handling(
             storage,
             log_root,
             log_tail.clone(),
@@ -737,6 +738,23 @@ impl LogSegmentFiles {
                     manifest_version,
                     end_version,
                 )?;
+                // The checkpoint action holds the table state through the hinted version, so only
+                // later commits need replay. The hinted commit stays when it is the manifest
+                // commit, whose checkpoint action replay reads, or when no later commit is listed.
+                let hinted_version = checkpoint_metadata.version;
+                if manifest_version > hinted_version
+                    && listed_files
+                        .ascending_commit_files
+                        .last()
+                        .is_some_and(|commit| commit.version > hinted_version)
+                {
+                    listed_files
+                        .ascending_commit_files
+                        .retain(|commit| commit.version > hinted_version);
+                    listed_files
+                        .ascending_compaction_files
+                        .retain(|compaction| compaction.version > hinted_version);
+                }
             }
             return LastCheckpointHintListing::listed(
                 listed_files,
