@@ -129,6 +129,10 @@ pub(crate) const TIGHT_BOUNDS: &str = "tightBounds";
 /// identifier.
 #[internal_api]
 pub(crate) const COLLATION_STATS: &str = "statsWithCollation";
+/// Whether the min/max/nullCount stats are tight or wide, like [`TIGHT_BOUNDS`] but also covering
+/// timestamp bounds, which are then written at full precision. Used by adaptiveMetadata tables.
+#[internal_api]
+pub(crate) const TIGHT_STATS: &str = "tightStats";
 
 /// Struct-encoded per-file statistics column (checkpoints with `writeStatsAsStruct=true`).
 #[internal_api]
