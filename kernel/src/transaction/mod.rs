@@ -99,8 +99,7 @@ use root_manifest_file::RootManifestFile;
 pub use write_state::{BoundWriteContextBuilder, RowTrackingMetadataColumns, WriteState};
 
 /// Type alias for an iterator of [`EngineData`] results.
-pub(crate) type EngineDataResultIterator<'a> =
-    Box<dyn KernelResultIterator<Box<dyn EngineData>> + 'a>;
+pub(crate) type EngineDataResultIterator = Box<dyn KernelResultIterator<Box<dyn EngineData>>>;
 
 /// The static instance referenced by [`add_files_schema`] that doesn't contain the dataChange
 /// column.
@@ -2760,12 +2759,11 @@ mod tests {
     fn test_update_deletion_vectors_iter_error_does_not_mutate_transaction() -> Result<()> {
         let (engine, snapshot) = setup_dv_enabled_table();
         let mut txn = create_dv_transaction(snapshot.clone(), &engine)?;
-        txn.staged_data_changes.dv_matched_files.push(
+        txn.staged_data_changes.dv_matched_files.push(Arc::new(
             FilteredEngineData::with_all_rows_selected(string_array_to_engine_data(
                 StringArray::from(vec!["sentinel"]),
-            ))
-            .into(),
-        );
+            )),
+        ));
         let staged_len_before = txn.staged_data_changes.dv_matched_files.len();
         let scan = snapshot.scan_builder().build()?;
         let scan_metadata = scan.scan_metadata(&engine)?.collect::<Result<Vec<_>>>()?;
@@ -2858,7 +2856,7 @@ mod tests {
     // ============================================================================
     // validate_blind_append tests
     // ============================================================================
-    fn add_dummy_file<STATE>(txn: &mut Transaction<STATE>) {
+    fn add_dummy_file<STATE: 'static>(txn: &mut Transaction<STATE>) {
         let batch = create_valid_add_file_batch(false /* all_nullable */);
         txn.add_files(Box::new(ArrowEngineData::new(batch)));
     }

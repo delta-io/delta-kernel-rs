@@ -1651,10 +1651,8 @@ mod tests {
                 match action {
                     StagedFileAction::Remove => transaction.remove_files(data),
                     StagedFileAction::DeletionVectorUpdate => {
-                        transaction
-                            .staged_data_changes
-                            .dv_matched_files
-                            .push(data.into());
+                        let data = data.into();
+                        transaction.staged_data_changes.dv_matched_files.push(data);
                         transaction.staged_data_changes.num_dv_updates = selection_vector
                             .iter()
                             .filter(|&&selected| selected)
