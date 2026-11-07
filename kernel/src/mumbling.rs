@@ -16,11 +16,10 @@
 //! A bitmap position splits into a container index (`pos >> 8`) and an 8-bit in-container value
 //! (`pos & 0xFF`). The container count limit bounds positions to 21 bits.
 //!
-//! [`MumblingBitmap`] is the owned, read-only decoded form: it answers membership queries and
-//! iterates set positions. Encoding and mutation are out of scope.
+//! [`MumblingBitmap`] is the owned, read-only decoded form; it answers membership queries.
+//! Encoding and mutation are out of scope.
 
 use bytes::{Buf, Bytes};
-use itertools::Either;
 
 use crate::{KernelError, KernelResult};
 
@@ -61,13 +60,9 @@ enum Container {
 /// An owned, decoded Mumbling bitmap (version 1).
 ///
 /// Holds the containers as zero-copy views into the source buffer, so decoding does not copy
-/// container payloads. Supports membership queries ([`contains`](Self::contains)) and iteration
-/// over set positions ([`iter_from`](Self::iter_from)) without materializing a selection vector.
+/// container payloads. Supports membership queries ([`contains`](Self::contains)).
 #[derive(Debug)]
 pub(crate) struct MumblingBitmap {
-    /// Total number of set bits (from the header, validated against the containers).
-    #[cfg_attr(not(feature = "adaptive-metadata-in-dev"), allow(dead_code))]
-    cardinality: usize,
     /// One entry per container, indexed by container key; empty containers included.
     containers: Vec<Container>,
 }
@@ -114,10 +109,7 @@ impl MumblingBitmap {
                 bytes.remaining()
             )));
         }
-        Ok(Self {
-            cardinality,
-            containers,
-        })
+        Ok(Self { containers })
     }
 
     /// Whether position `pos` is set. Positions beyond the bitmap's containers are unset.
@@ -128,29 +120,6 @@ impl MumblingBitmap {
             .get(container)
             .is_some_and(|c| c.contains(value))
     }
-
-    /// Whether the bitmap has no set bits.
-    #[cfg_attr(not(feature = "adaptive-metadata-in-dev"), allow(dead_code))]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.cardinality == 0
-    }
-
-    /// The set positions at or above `start`, in ascending order.
-    ///
-    /// Containers before the one holding `start` cover only lower positions, so they are skipped
-    /// without being scanned; only the set positions below `start` in that first container are
-    /// visited and dropped. This keeps repeated calls with increasing `start` (one per leaf batch)
-    /// from rescanning the bitmap from position 0.
-    #[cfg_attr(not(feature = "adaptive-metadata-in-dev"), allow(dead_code))]
-    pub(crate) fn iter_from(&self, start: u32) -> impl Iterator<Item = u32> + '_ {
-        let (first_container, _) = split_position(start);
-        self.containers
-            .iter()
-            .enumerate()
-            .skip(first_container)
-            .flat_map(|(container, c)| c.iter().map(move |v| join_position(container, v)))
-            .skip_while(move |&pos| pos < start)
-    }
 }
 
 // === Helpers ===
@@ -159,13 +128,6 @@ impl MumblingBitmap {
 /// in-container value (the low 8 bits).
 fn split_position(pos: u32) -> (usize, u8) {
     ((pos >> 8) as usize, pos as u8)
-}
-
-/// Joins a container index and an in-container value back into a bitmap position; the inverse of
-/// [`split_position`].
-#[cfg_attr(not(feature = "adaptive-metadata-in-dev"), allow(dead_code))]
-fn join_position(container: usize, value: u8) -> u32 {
-    (container as u32) << 8 | value as u32
 }
 
 impl Container {
@@ -181,9 +143,8 @@ impl Container {
         }
         let length = (descriptor & DESCRIPTOR_LEN_BITS) as usize;
         let values = take(bytes, length)?;
-        // Sparse values must be strictly ascending. This guarantees uniqueness -- so `count` cannot
-        // over-count and let a malformed body slip past the cardinality check -- and upholds the
-        // ascending-order contract of `MumblingBitmap::iter_from`.
+        // Sparse values must be strictly ascending so `count` cannot over-count and let a
+        // malformed body slip past the cardinality check.
         if values.array_windows().any(|[a, b]| a >= b) {
             return Err(KernelError::generic(
                 "Mumbling sparse container values are not strictly ascending",
@@ -206,17 +167,6 @@ impl Container {
         match self {
             Container::Sparse(values) => values.contains(&value),
             Container::Dense(block) => dense_bit_set(block, value),
-        }
-    }
-
-    /// The set in-container values, ascending.
-    #[cfg_attr(not(feature = "adaptive-metadata-in-dev"), allow(dead_code))]
-    fn iter(&self) -> impl Iterator<Item = u8> + '_ {
-        match self {
-            Container::Sparse(values) => Either::Left(values.iter().copied()),
-            Container::Dense(block) => {
-                Either::Right((0..=u8::MAX).filter(move |&v| dense_bit_set(block, v)))
-            }
         }
     }
 }
@@ -322,18 +272,53 @@ fn take(bytes: &mut Bytes, n: usize) -> KernelResult<Bytes> {
 pub(crate) mod tests {
     use std::collections::BTreeMap;
 
+    use itertools::Either;
+
     use super::*;
 
     impl MumblingBitmap {
         /// The number of set bits.
         fn cardinality(&self) -> usize {
-            self.cardinality
+            self.iter().count()
+        }
+
+        /// Whether the bitmap has no set bits.
+        fn is_empty(&self) -> bool {
+            self.iter().next().is_none()
         }
 
         /// The set positions, in ascending order.
-        pub(crate) fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        fn iter(&self) -> impl Iterator<Item = u32> + '_ {
             self.iter_from(0)
         }
+
+        /// The set positions at or above `start`, in ascending order.
+        fn iter_from(&self, start: u32) -> impl Iterator<Item = u32> + '_ {
+            let (first_container, _) = split_position(start);
+            self.containers
+                .iter()
+                .enumerate()
+                .skip(first_container)
+                .flat_map(|(container, c)| c.iter().map(move |v| join_position(container, v)))
+                .skip_while(move |&pos| pos < start)
+        }
+    }
+
+    impl Container {
+        /// The set in-container values, ascending.
+        fn iter(&self) -> impl Iterator<Item = u8> + '_ {
+            match self {
+                Container::Sparse(values) => Either::Left(values.iter().copied()),
+                Container::Dense(block) => {
+                    Either::Right((0..=u8::MAX).filter(move |&v| dense_bit_set(block, v)))
+                }
+            }
+        }
+    }
+
+    /// Joins a container index and an in-container value back into a bitmap position.
+    fn join_position(container: usize, value: u8) -> u32 {
+        (container as u32) << 8 | value as u32
     }
 
     /// Encodes `positions` as a Mumbling bitmap, writing every non-empty container dense, so
