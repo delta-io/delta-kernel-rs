@@ -34,7 +34,7 @@ async fn test_write_txn_actions(
             snapshot.clone().update_table(UpdateTableOperation::Write, "test-engine", true)
                 .with_transaction_id("app_id1".to_string(), 0)
                 .with_transaction_id("app_id1".to_string(), 1)
-                .build(&engine, Box::new(FileSystemCommitter::new())),
+                .build(&engine),
             Err(delta_kernel::Error::Kernel(KernelError::InvalidTransactionState(msg))) if msg.contains("app_id app_id1")
         ));
 
@@ -43,26 +43,30 @@ async fn test_write_txn_actions(
                 .clone()
                 .update_table(UpdateTableOperation::Write, "test-engine", true)
                 .with_transaction_id("app_id1".to_string(), 0)
-                .build(&engine, Box::new(FileSystemCommitter::new()))?
+                .build(&engine)?
                 .with_transaction_id("app_id1".to_string(), 1);
-            assert_result_error_with_message(txn.commit(&engine), "app_id app_id1");
+            assert_result_error_with_message(
+                txn.commit(&engine, &FileSystemCommitter),
+                "app_id app_id1",
+            );
         }
 
         let builder = snapshot.update_table(UpdateTableOperation::Write, "default engine", true);
         let txn = if after_build {
             builder
-                .build(&engine, Box::new(FileSystemCommitter::new()))?
+                .build(&engine)?
                 .with_transaction_id("app_id1".to_string(), 1)
                 .with_transaction_id("app_id2".to_string(), 2)
         } else {
             builder
                 .with_transaction_id("app_id1".to_string(), 1)
                 .with_transaction_id("app_id2".to_string(), 2)
-                .build(&engine, Box::new(FileSystemCommitter::new()))?
+                .build(&engine)?
         };
 
         // commit!
-        txn.commit(&engine)?.unwrap_committed();
+        txn.commit(&engine, &FileSystemCommitter)?
+            .unwrap_committed();
 
         let snapshot = Snapshot::builder_for(table_url.clone())
             .at_version(1)

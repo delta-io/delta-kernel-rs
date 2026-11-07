@@ -71,8 +71,8 @@ async fn test_get_file_stats_no_crc() -> delta_kernel::Result<()> {
     };
 
     let _ = create_table(&table_path, schema, "Test/1.0", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?;
 
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
@@ -109,7 +109,7 @@ async fn test_get_file_stats_stale_crc_advances_via_safe_commit_serves_stats()
         true,
         |builder| builder,
     )?
-    .commit(engine.as_ref())?
+    .commit(engine.as_ref(), &FileSystemCommitter)?
     .unwrap_committed();
 
     // ===== THEN =====
@@ -161,8 +161,8 @@ async fn test_get_all_files_no_crc() -> delta_kernel::Result<()> {
     };
 
     let _ = create_table(&table_path, schema, "Test/1.0", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?;
 
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
@@ -202,7 +202,7 @@ async fn test_get_all_files_none_when_crc_advanced_via_safe_commit() -> delta_ke
         true,
         |builder| builder,
     )?
-    .commit(engine.as_ref())?
+    .commit(engine.as_ref(), &FileSystemCommitter)?
     .unwrap_committed();
 
     // ===== THEN =====
@@ -360,8 +360,8 @@ async fn test_snapshot_loads_when_crc_at_version_is_corrupt() -> delta_kernel::R
 
     let schema = schema_ref! { nullable "id": INTEGER };
     let _ = create_table(&table_path, schema, "Test/1.0", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?;
 
     // Plant a garbage CRC file at the table version.
     let crc_path = _temp_dir.path().join("_delta_log/00000000000000000000.crc");
@@ -421,8 +421,8 @@ async fn test_crc_returns_none_when_no_crc() -> delta_kernel::Result<()> {
     let schema = schema_ref! { nullable "id": INTEGER };
 
     let _ = create_table(&table_path, schema, "Test/1.0", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?;
 
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
@@ -445,9 +445,9 @@ fn create_table_and_commit(
     let txn = create_table(table_path, schema, "test_engine", true)
         .with_data_layout(DataLayout::clustered(["id"]))
         .with_domain_metadata("zip", "zap0")
-        .build(engine, Box::new(FileSystemCommitter::new()))?;
+        .build(engine)?;
 
-    Ok(txn.commit(engine)?.unwrap_committed())
+    Ok(txn.commit(engine, &FileSystemCommitter)?.unwrap_committed())
 }
 
 #[tokio::test]
@@ -502,7 +502,7 @@ async fn test_post_commit_crc_chains_only_if_read_snapshot_has_crc(
         true,
         |builder| builder.with_domain_metadata("zip", "zap1"),
     )?
-    .commit(engine.as_ref())?
+    .commit(engine.as_ref(), &FileSystemCommitter)?
     .unwrap_committed();
 
     // The new post-commit snapshot should only have a CRC if the read snapshot had one.
@@ -589,7 +589,9 @@ async fn test_post_commit_crc_tracks_file_stats_across_inserts() -> delta_kernel
     for sm in scan.scan_metadata(engine.as_ref())? {
         txn.remove_files(sm?.scan_files);
     }
-    let committed = txn.commit(engine.as_ref())?.unwrap_committed();
+    let committed = txn
+        .commit(engine.as_ref(), &FileSystemCommitter)?
+        .unwrap_committed();
 
     // ===== THEN: should have CRC at v3 with right file stats =====
     assert_eq!(committed.commit_version(), 3);
@@ -628,7 +630,9 @@ async fn test_post_commit_crc_tracks_domain_metadata_changes() -> delta_kernel::
                 .with_domain_metadata("foo", "bar") // <-- add foo
         },
     )?;
-    let committed = txn.commit(engine.as_ref())?.unwrap_committed();
+    let committed = txn
+        .commit(engine.as_ref(), &FileSystemCommitter)?
+        .unwrap_committed();
 
     // ===== THEN: should have CRC at v1 with zip -> zap1, foo -> bar =====
     let snapshot_v1 = committed.post_commit_snapshot().unwrap();
@@ -642,8 +646,10 @@ async fn test_post_commit_crc_tracks_domain_metadata_changes() -> delta_kernel::
         .clone()
         .update_table(UpdateTableOperation::Write, "test-engine", true)
         .with_domain_metadata_removed("zip")
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
-    let committed = txn.commit(engine.as_ref())?.unwrap_committed();
+        .build(engine.as_ref())?;
+    let committed = txn
+        .commit(engine.as_ref(), &FileSystemCommitter)?
+        .unwrap_committed();
 
     // ===== THEN: should have CRC at v2 with zip gone, foo still there =====
     let snapshot_v2 = committed.post_commit_snapshot().unwrap();
@@ -679,7 +685,7 @@ async fn test_post_commit_crc_metadata_only_custom_op_makes_file_stats_indetermi
         true,
         |builder| builder,
     )?
-    .commit(engine.as_ref())?
+    .commit(engine.as_ref(), &FileSystemCommitter)?
     .unwrap_committed();
 
     // ===== THEN: CRC at v2 has indeterminate file stats =====
@@ -783,8 +789,8 @@ async fn test_write_checksum_preserves_stats_across_metadata_only_commits(
         builder = builder.with_table_properties([("delta.checkpointPolicy", "v2")]);
     }
     let snap = builder
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_post_commit_snapshot();
     let mut snap = insert_data(snap, &engine, vec![Arc::new(Int32Array::from(vec![1]))])
         .await?
@@ -904,8 +910,8 @@ async fn test_write_checksum_resolves_correct_crc_from_each_root(
         builder = builder.with_table_properties([("delta.enableInCommitTimestamps", "true")]);
     }
     let mut snap = builder
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_post_commit_snapshot();
 
     const CHECKPOINT_OR_CRC_VERSION: i64 = 4;
@@ -939,13 +945,15 @@ async fn test_write_checksum_resolves_correct_crc_from_each_root(
         if v == 3 {
             txn = txn.with_domain_metadata_removed(removed_domain.to_string());
         }
-        let mut txn = txn.build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        let mut txn = txn.build(engine.as_ref())?;
         let write_context = txn.write_state()?.write_context_builder().build()?;
         let adds = engine
             .write_parquet(&ArrowEngineData::new(batch), &write_context)
             .await?;
         txn.add_files(adds);
-        snap = txn.commit(engine.as_ref())?.unwrap_post_commit_snapshot();
+        snap = txn
+            .commit(engine.as_ref(), &FileSystemCommitter)?
+            .unwrap_post_commit_snapshot();
 
         if checkpoint_or_crc_version == Some(v) {
             match root {
@@ -1045,7 +1053,7 @@ async fn test_disabled_load_retains_stale_crc_as_base() -> delta_kernel::Result<
         true,
         |builder| builder,
     )?
-    .commit(engine.as_ref())?
+    .commit(engine.as_ref(), &FileSystemCommitter)?
     .unwrap_committed();
 
     // Default Disabled load at v1: the stale CRC@0 is not advanced, but it is retained as a base.
@@ -1091,7 +1099,7 @@ async fn test_write_checksum_after_checkpoint_with_stale_base_resolves_from_chec
         true,
         |builder| builder,
     )?
-    .commit(engine.as_ref())?
+    .commit(engine.as_ref(), &FileSystemCommitter)?
     .unwrap_committed();
 
     // Disabled load retains stale CRC@0 as base; checkpoint at v1 carries state forward and drops
@@ -1124,8 +1132,8 @@ async fn setup_incremental_below_checkpoint_base<E: TaskExecutor>(
 ) -> delta_kernel::Result<SnapshotRef> {
     let schema = schema_ref! { nullable "id": INTEGER };
     let mut snap = create_table(table_path, schema, "test_engine", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_post_commit_snapshot();
     for v in 1..=3i32 {
         let arrow_schema =
@@ -1137,13 +1145,15 @@ async fn setup_incremental_below_checkpoint_base<E: TaskExecutor>(
         .map_err(|e| delta_kernel::KernelError::generic(e.to_string()))?;
         let mut txn = snap
             .update_table(UpdateTableOperation::Write, "test-engine", true)
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(engine.as_ref())?;
         let write_context = txn.write_state()?.write_context_builder().build()?;
         let adds = engine
             .write_parquet(&ArrowEngineData::new(batch), &write_context)
             .await?;
         txn.add_files(adds);
-        snap = txn.commit(engine.as_ref())?.unwrap_post_commit_snapshot();
+        snap = txn
+            .commit(engine.as_ref(), &FileSystemCommitter)?
+            .unwrap_post_commit_snapshot();
         if v == 1 {
             snap.write_checksum(engine.as_ref())?;
         }
@@ -1226,8 +1236,8 @@ async fn test_write_checksum_from_checkpoint_ict_enabled_but_commit_unreadable_p
             ("delta.feature.inCommitTimestamp", "supported"),
             ("delta.enableInCommitTimestamps", "true"),
         ])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_post_commit_snapshot();
     let snap = insert_data(
         snap,
@@ -1630,8 +1640,8 @@ async fn test_write_checksum_with_no_dms_writes_empty_list(
         builder = builder.with_table_properties(properties);
     }
     let committed = builder
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     let snapshot = committed.post_commit_snapshot().unwrap();
@@ -1676,7 +1686,7 @@ async fn test_get_domain_metadata_with_crc_skips_log_replay() -> delta_kernel::R
                 .with_domain_metadata("foo", "bar")
         },
     )?
-    .commit(engine.as_ref())?
+    .commit(engine.as_ref(), &FileSystemCommitter)?
     .unwrap_committed();
 
     // Asserts domain metadata on any snapshot, regardless of how it was loaded.
@@ -1792,7 +1802,7 @@ async fn test_partial_dm_serves_hits_and_falls_through_for_misses() -> delta_ker
         true,
         |builder| builder.with_domain_metadata("foo", "bar"),
     )?
-    .commit(engine.as_ref())?
+    .commit(engine.as_ref(), &FileSystemCommitter)?
     .unwrap_committed();
     let snapshot_v1 = committed.post_commit_snapshot().unwrap();
 
@@ -1894,8 +1904,8 @@ async fn test_set_transaction_crc_tracking_and_fast_path() -> delta_kernel::Resu
         .clone()
         .update_table(UpdateTableOperation::Write, "test-engine", true)
         .with_transaction_id("my-app", 1)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
     let snapshot_v1 = committed.post_commit_snapshot().unwrap();
 
@@ -1944,8 +1954,8 @@ async fn test_set_transaction_crc_tracking_and_fast_path() -> delta_kernel::Resu
         .update_table(UpdateTableOperation::Write, "test-engine", true)
         .with_transaction_id("my-app", 2)
         .with_transaction_id("other-app", 1)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
     let snapshot_v2 = committed.post_commit_snapshot().unwrap();
 
@@ -2002,8 +2012,8 @@ async fn test_partial_set_txn_serves_hits_and_falls_through_for_misses() -> delt
         .clone()
         .update_table(UpdateTableOperation::Write, "test-engine", true)
         .with_transaction_id("v1-app", 1)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
     let snapshot_v1 = committed.post_commit_snapshot().unwrap();
     snapshot_v1.write_checksum(engine.as_ref())?;
@@ -2025,8 +2035,8 @@ async fn test_partial_set_txn_serves_hits_and_falls_through_for_misses() -> delt
         .clone()
         .update_table(UpdateTableOperation::Write, "test-engine", true)
         .with_transaction_id("my-app", 1)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
     let snapshot_v2 = committed.post_commit_snapshot().unwrap();
 
@@ -2104,8 +2114,8 @@ async fn test_set_txn_expiration_via_crc_fast_path(
         builder = builder.with_table_properties([("delta.setTransactionRetentionDuration", r)]);
     }
     let committed = builder
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     // v1: commit a set transaction for "my-app" (lastUpdated = now)
@@ -2113,8 +2123,8 @@ async fn test_set_txn_expiration_via_crc_fast_path(
     let committed = snapshot_v0
         .update_table(UpdateTableOperation::Write, "test-engine", true)
         .with_transaction_id("my-app", 1)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     // Write CRC at v1 so the fast path is used on reload
@@ -2153,8 +2163,8 @@ async fn test_partial_set_txn_expired_hit_returns_none_via_fast_path() -> delta_
             "delta.setTransactionRetentionDuration",
             "interval 0 seconds",
         )])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     // v1: commit my-app=1, write CRC at v1.
@@ -2162,8 +2172,8 @@ async fn test_partial_set_txn_expired_hit_returns_none_via_fast_path() -> delta_
     let committed = snapshot_v0
         .update_table(UpdateTableOperation::Write, "test-engine", true)
         .with_transaction_id("my-app", 1)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
     committed
         .post_commit_snapshot()
@@ -2178,8 +2188,8 @@ async fn test_partial_set_txn_expired_hit_returns_none_via_fast_path() -> delta_
     let committed = snapshot_v1_reloaded
         .update_table(UpdateTableOperation::Write, "test-engine", true)
         .with_transaction_id("my-app", 2)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
     let snapshot_v2 = committed.post_commit_snapshot().unwrap();
 
@@ -2214,8 +2224,8 @@ async fn test_set_txn_null_last_updated_never_expires_via_log_replay() -> delta_
             "delta.setTransactionRetentionDuration",
             "interval 0 seconds",
         )])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     // v1: raw commit with txn action that omits lastUpdated
@@ -2255,8 +2265,8 @@ async fn test_set_txn_expired_newest_returns_none_not_older_via_log_replay()
     let schema = schema_ref! { nullable "id": INTEGER };
     create_table(&table_path, schema, "test_engine", true)
         .with_table_properties([("delta.setTransactionRetentionDuration", "interval 365 days")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
 
     let store = Arc::new(LocalFileSystem::new());
@@ -2381,8 +2391,8 @@ async fn test_file_histogram_tracks_adds_and_removes_across_bins() -> delta_kern
 
     // ===== v0: empty table =====
     let committed = create_table(&table_path, schema, "test_engine", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
     let snapshot = committed.post_commit_snapshot().unwrap();
     let crc_v0 = write_and_verify_crc(snapshot, &table_path, engine.as_ref());
@@ -2464,7 +2474,9 @@ async fn test_file_histogram_tracks_adds_and_removes_across_bins() -> delta_kern
     for sm in scan.scan_metadata(engine.as_ref())? {
         txn.remove_files(sm?.scan_files);
     }
-    let committed = txn.commit(engine.as_ref())?.unwrap_committed();
+    let committed = txn
+        .commit(engine.as_ref(), &FileSystemCommitter)?
+        .unwrap_committed();
     let snapshot = committed.post_commit_snapshot().unwrap();
 
     // Delete physical parquet files so disk ground truth reflects the empty table
@@ -2609,7 +2621,7 @@ async fn test_file_histogram_with_bin_type_and_operation_type(
             true,
             |builder| builder,
         )?
-        .commit(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
         assert_eq!(committed.commit_version(), 2);
         committed.post_commit_snapshot().unwrap().clone()
@@ -2687,14 +2699,15 @@ async fn commit_data<E: TaskExecutor>(
     )
     .map_err(|e| delta_kernel::KernelError::generic(e.to_string()))?;
     let builder = snapshot.update_table(UpdateTableOperation::Write, "test-engine", true);
-    let mut txn =
-        customize(builder).build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+    let mut txn = customize(builder).build(engine.as_ref())?;
     let write_context = txn.write_state()?.write_context_builder().build()?;
     let adds = engine
         .write_parquet(&ArrowEngineData::new(batch), &write_context)
         .await?;
     txn.add_files(adds);
-    Ok(txn.commit(engine.as_ref())?.unwrap_post_commit_snapshot())
+    Ok(txn
+        .commit(engine.as_ref(), &FileSystemCommitter)?
+        .unwrap_post_commit_snapshot())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2733,8 +2746,8 @@ async fn test_stale_crc_fresh_build_advance_matrix(
             ("delta.enableInCommitTimestamps", "true"),
         ])
         .with_domain_metadata("domain_at_create".to_string(), "value_0".to_string())
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_post_commit_snapshot();
 
     // === Step 2: Commits up to CHECKPOINT_VERSION, followed by a checkpoint. ===
@@ -2966,8 +2979,8 @@ async fn setup_stale_crc_dm_table<E: TaskExecutor>(
     let schema = schema_ref! { nullable "id": INTEGER };
     let mut snap = create_table(table_path, schema, "test_engine", true)
         .with_table_properties([("delta.feature.domainMetadata", "supported")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_post_commit_snapshot();
 
     for v in 1..=20i64 {
@@ -3130,8 +3143,8 @@ async fn setup_stale_crc_txn_table<E: TaskExecutor>(
 ) -> delta_kernel::Result<()> {
     let schema = schema_ref! { nullable "id": INTEGER };
     let mut snap = create_table(table_path, schema, "test_engine", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_post_commit_snapshot();
 
     for v in 1..=20i64 {

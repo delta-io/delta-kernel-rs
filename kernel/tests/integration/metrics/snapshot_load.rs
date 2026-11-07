@@ -450,8 +450,8 @@ async fn crc_at_prior_version_roots_replay_at_crc_for_both_modes(
 
     // commit 0: create table, then write its CRC (write_checksum needs the post-commit CRC).
     let create_committed = create_table(&table_path, simple_schema(), "Test/1.0", true)
-        .build(setup_engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(setup_engine.as_ref())?
+        .build(setup_engine.as_ref())?
+        .commit(setup_engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
     create_committed
         .post_commit_snapshot()
@@ -585,22 +585,21 @@ async fn setup_table_with_dms_and_set_txns(
 ) -> delta_kernel::Result<(Url, tempfile::TempDir)> {
     let (temp_dir, table_path, engine) = test_table_setup()?;
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
-    let committer = || Box::new(FileSystemCommitter::new());
 
     let properties = HashMap::from([("delta.enableRowTracking".to_string(), "true".to_string())]);
     let snap_v0 = create_table(&table_path, simple_schema(), "Test/1.0", true)
         .with_table_properties(properties)
         .with_data_layout(DataLayout::clustered(["id"]))
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_post_commit_snapshot();
 
     let snap_v1 = snap_v0
         .update_table(UpdateTableOperation::Write, "test-engine", true)
         .with_domain_metadata("myapp.config".to_string(), "v1".to_string())
         .with_transaction_id("my-app", 1)
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_post_commit_snapshot();
 
     if write_crc {

@@ -50,11 +50,13 @@ fn checkpoint_table(
             .update_table(UpdateTableOperation::Delete, "checkpoint-plan-test", true)
             .with_transaction_id("app", 1)
             .with_domain_metadata("test", r#"{"version":1}"#)
-            .build(&engine, Box::new(FileSystemCommitter::new()))?;
+            .build(&engine)?;
         for metadata in scan.scan_metadata(&engine)? {
             transaction.remove_files(metadata?.scan_files);
         }
-        snapshot = transaction.commit(&engine)?.unwrap_post_commit_snapshot();
+        snapshot = transaction
+            .commit(&engine, &FileSystemCommitter)?
+            .unwrap_post_commit_snapshot();
     }
     Ok((table, snapshot, engine))
 }
