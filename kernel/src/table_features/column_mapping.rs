@@ -709,9 +709,9 @@ fn assign_nested_cm_ids(schema: &StructType, max_id: &mut i64) -> KernelResult<S
             DataType::Struct(inner) => Ok(DataType::from(assign_nested_cm_ids(inner, max_id)?)),
             DataType::Array(array_type) => {
                 let element_path = format!("{path}.element");
-                *max_id += 1;
-                nested_ids.insert(element_path.clone(), serde_json::Value::from(*max_id));
-                let slot_id = *max_id;
+                let id = next_column_mapping_id(max_id)?;
+                nested_ids.insert(element_path.clone(), serde_json::Value::from(id));
+                let slot_id = id;
                 reserve_file_subfield_ids(array_type.element_type(), slot_id, max_id)?;
                 let new_element =
                     walk(array_type.element_type(), max_id, &element_path, nested_ids)?;
@@ -723,14 +723,14 @@ fn assign_nested_cm_ids(schema: &StructType, max_id: &mut i64) -> KernelResult<S
             DataType::Map(map_type) => {
                 let key_path = format!("{path}.key");
                 let value_path = format!("{path}.value");
-                *max_id += 1;
-                nested_ids.insert(key_path.clone(), serde_json::Value::from(*max_id));
-                let slot_id = *max_id;
+                let id = next_column_mapping_id(max_id)?;
+                nested_ids.insert(key_path.clone(), serde_json::Value::from(id));
+                let slot_id = id;
                 reserve_file_subfield_ids(map_type.key_type(), slot_id, max_id)?;
                 let new_key = walk(map_type.key_type(), max_id, &key_path, nested_ids)?;
-                *max_id += 1;
-                nested_ids.insert(value_path.clone(), serde_json::Value::from(*max_id));
-                let slot_id = *max_id;
+                let id = next_column_mapping_id(max_id)?;
+                nested_ids.insert(value_path.clone(), serde_json::Value::from(id));
+                let slot_id = id;
                 reserve_file_subfield_ids(map_type.value_type(), slot_id, max_id)?;
                 let new_value = walk(map_type.value_type(), max_id, &value_path, nested_ids)?;
                 Ok(DataType::from(MapType::new(
@@ -2111,9 +2111,125 @@ mod tests {
         }
     }
 
+    #[rstest::rstest]
+    #[case::array(
+        DataType::from(ArrayType::new(DataType::STRING, true)),
+        1,
+        vec![("element", MAX_COLUMN_MAPPING_ID)]
+    )]
+    #[case::map(
+        DataType::from(MapType::new(DataType::STRING, DataType::STRING, true)),
+        2,
+        vec![
+            ("key", MAX_COLUMN_MAPPING_ID - 1),
+            ("value", MAX_COLUMN_MAPPING_ID),
+        ]
+    )]
+    #[case::map_array(
+        DataType::from(MapType::new(
+            DataType::STRING,
+            ArrayType::new(DataType::STRING, true),
+            true,
+        )),
+        3,
+        vec![
+            ("key", MAX_COLUMN_MAPPING_ID - 2),
+            ("value", MAX_COLUMN_MAPPING_ID - 1),
+            ("value.element", MAX_COLUMN_MAPPING_ID),
+        ]
+    )]
+    #[case::array_file(
+        DataType::from(ArrayType::new(DataType::file_type(), true)),
+        7,
+        vec![("element", MAX_COLUMN_MAPPING_ID - 6)]
+    )]
+    fn test_nested_column_mapping_ids_at_protocol_max(
+        #[case] data_type: DataType,
+        #[case] required_ids: i64,
+        #[case] expected_ids: Vec<(&str, i64)>,
+    ) {
+        let schema = StructType::new_unchecked([make_cm_field("test", 1, data_type)]);
+        let mut max_id = MAX_COLUMN_MAPPING_ID - required_ids;
+
+        let result = assign_nested_cm_ids(&schema, &mut max_id).unwrap();
+
+        assert_eq!(max_id, MAX_COLUMN_MAPPING_ID);
+        assert_eq!(
+            find_max_column_id_in_schema(&result),
+            Some(MAX_COLUMN_MAPPING_ID)
+        );
+
+        let field = result.field("test").unwrap();
+
+        let Some(MetadataValue::Other(serde_json::Value::Object(ids))) =
+            field.get_config_value(&ColumnMetadataKey::ColumnMappingNestedIds)
+        else {
+            panic!("expected nested column mapping ids");
+        };
+
+        assert_eq!(ids.len(), expected_ids.len());
+
+        for (suffix, expected) in expected_ids {
+            assert_eq!(ids[&format!("col-test.{suffix}")].as_i64(), Some(expected));
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::array_element(
+        DataType::from(ArrayType::new(DataType::STRING, true)),
+        MAX_COLUMN_MAPPING_ID,
+        "exceeds the Delta protocol"
+    )]
+    #[case::map_key(
+        DataType::from(MapType::new(DataType::STRING, DataType::STRING, true)),
+        MAX_COLUMN_MAPPING_ID,
+        "exceeds the Delta protocol"
+    )]
+    #[case::map_value(
+        DataType::from(MapType::new(DataType::STRING, DataType::STRING, true)),
+        MAX_COLUMN_MAPPING_ID - 1,
+        "exceeds the Delta protocol"
+    )]
+    #[case::recursive_array(
+        DataType::from(ArrayType::new(
+            ArrayType::new(DataType::STRING, true),
+            true,
+        )),
+        MAX_COLUMN_MAPPING_ID - 1,
+        "exceeds the Delta protocol"
+    )]
+    #[case::file_reservation(
+        DataType::from(ArrayType::new(DataType::file_type(), true)),
+        MAX_COLUMN_MAPPING_ID - 6,
+        "Cannot reserve the sub-field ids"
+    )]
+    #[case::integer_overflow(
+        DataType::from(ArrayType::new(DataType::STRING, true)),
+        i64::MAX,
+        "overflows `i64`"
+    )]
+    fn test_nested_column_mapping_id_allocator_bounds(
+        #[case] data_type: DataType,
+        #[case] seed: i64,
+        #[case] expected_error: &str,
+    ) {
+        let schema = StructType::new_unchecked([make_cm_field("test", 1, data_type)]);
+        let mut max_id = seed;
+
+        let error = assign_nested_cm_ids(&schema, &mut max_id)
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            error.contains(expected_error),
+            "expected {expected_error:?}, got {error}"
+        );
+    }
+
     /// Allocating a sibling next to a preserved id at the protocol cap must error with the
     /// allocator-flavored bound message (distinct from the `i64::MAX` overflow message; the
     /// `checked_add` succeeds, then the bound check trips).
+
     #[test]
     fn test_assign_column_mapping_metadata_errors_when_allocation_would_exceed_protocol_max() {
         // Field 1 preserves id = i32::MAX; field 2 has only physicalName so allocation fires.
