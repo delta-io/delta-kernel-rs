@@ -8,6 +8,7 @@ mod action_projector;
 mod builder;
 mod checkpoint_action_stream;
 mod checkpoint_sidecar;
+mod conditions;
 mod dv_conversion;
 mod reader;
 pub(crate) mod stats;
