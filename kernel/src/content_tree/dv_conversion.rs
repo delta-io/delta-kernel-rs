@@ -1,23 +1,25 @@
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use crate::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
 use crate::amt_path_util::{
-    parse_absolute_amt_location, raw_amt_location_from_uri, reject_dot_segments,
+    parse_absolute_amt_location, raw_amt_location_from_uri, validate_amt_location,
     validate_table_relative,
 };
+use crate::content_tree::conditions::{Check, diagnostic};
 use crate::content_tree::{
-    DV_INFO, DV_INFO_CARDINALITY, DV_INFO_COLUMNS, DV_INFO_OFFSET, DV_INFO_SIZE_IN_BYTES,
-    DeletionVectorInfo, KEY_METADATA, LOCATION,
+    DV_INFO, DV_INFO_CARDINALITY, DV_INFO_OFFSET, DV_INFO_SIZE_IN_BYTES, DeletionVectorInfo,
+    KEY_METADATA, LOCATION,
 };
 use crate::engine_data::{GetData, RowVisitor, TypedGetData as _};
 use crate::expressions::{
     ArrayData, Expression, Predicate, Scalar, UnaryExpressionOp, col, lit, null_lit,
 };
 use crate::schema::{
-    ArrayType, ColumnName, DataType, SchemaRef, ToSchema as _, column_name, lazy_schema_ref,
+    ArrayType, ColumnName, ColumnNamesAndTypes, DataType, SchemaRef, StructField, StructType,
+    ToSchema as _, column_name, lazy_schema_ref,
 };
 use crate::uri_reference::has_uri_safe_prefix;
-use crate::{EngineData, KernelError, KernelResult};
+use crate::{EngineData, EvaluationHandler, ExpressionEvaluator, KernelError, KernelResult};
 
 /// Extracts deletion vector content from a DeletionVectorDescriptor.
 ///
@@ -76,13 +78,12 @@ pub(crate) fn extract_deletion_vector_content(
 /// Builds `Add.deletionVector` (schema [`DeletionVectorDescriptor::to_schema`]) from a content
 /// entry's `deletion_vector` column: the inverse of [`extract_deletion_vector_content`].
 ///
-/// The descriptor is null where the entry has no deletion vector, and is otherwise built from the
-/// entry validated by [`check_deletion_vector`]. Entries that did not pass
-/// [`check_deletion_vector`] must be filtered out before evaluation: their offsets, sizes, and
-/// locations are not validated. Evaluation fails if an entry with a deletion vector has an offset
-/// or Delta size that does not fit the descriptor's i32 fields. A relative location becomes a
-/// `PersistedUnencodedRelative` (`'r'`) descriptor; an absolute one becomes `PersistedAbsolute`
-/// (`'p'`) with its path percent-encoded.
+/// The descriptor is null where the entry has no deletion vector, and is otherwise built from an
+/// entry that passed the [`deletion_vector_checks`] and a [`DeletionVectorLocationCheck`].
+/// Evaluation fails if an entry with a deletion vector has an offset or Delta size that does not
+/// fit the descriptor's i32 fields. A relative location becomes a `PersistedUnencodedRelative`
+/// (`'r'`) descriptor; an absolute one becomes `PersistedAbsolute` (`'p'`) with its path
+/// percent-encoded.
 pub(crate) fn add_deletion_vector_expression() -> Expression {
     let dv_field = |field: &str| Expression::column([DV_INFO, field]);
     let is_absolute = || Predicate::has_uri_scheme(dv_field(LOCATION));
@@ -113,92 +114,164 @@ pub(crate) fn add_deletion_vector_expression() -> Expression {
         ),
         dv_field(DV_INFO_CARDINALITY),
     ]);
-    // Engines need not null out the leaves of a null `deletion_vector` struct, and CASE evaluates a
-    // branch only on the rows it selects, so the strict casts see only real deletion vectors.
+    // CASE evaluates a branch only on the rows it selects, so the strict casts never see the leaves
+    // of a null struct, and row visitors read null leaves for an entry without a deletion vector.
     Expression::case_when(
-        [(Predicate::is_not_null(col!(DV_INFO)), descriptor)],
+        [(dv_present(), descriptor)],
         null_lit(DeletionVectorDescriptor::to_schema()),
     )
 }
 
-/// Validates an entry's AMT `deletion_vector` struct, read from `getters` in [`DV_INFO_COLUMNS`]
-/// order, so [`add_deletion_vector_expression`] can build its descriptor.
-pub(crate) fn check_deletion_vector<'a>(
-    row: usize,
-    getters: &[&'a dyn GetData<'a>],
-) -> KernelResult<()> {
-    let expected = DV_INFO_COLUMNS.as_ref().0.len();
-    if getters.len() != expected {
-        return Err(KernelError::internal_error(format!(
-            "Expected {expected} AMT deletion vector getters, got {}",
-            getters.len()
-        )));
-    }
-    // A null `location` with a null `offset` means the entry has no deletion vector; with an
-    // `offset` it is a malformed deletion vector the expression would still build.
-    let Some(location) = getters[0].get_opt(row, LOCATION)? else {
-        let offset: Option<i64> = getters[1].get_opt(row, DV_INFO_OFFSET)?;
-        if let Some(offset) = offset {
-            return Err(KernelError::DeletionVector(format!(
-                "AMT deletion vector at row {row} has offset {offset} but no location"
-            )));
-        }
-        return Ok(());
-    };
-    let key_metadata: Option<&[u8]> = getters[4].get_opt(row, KEY_METADATA)?;
-    check_deletion_vector_parts(
-        location,
-        getters[1].get(row, DV_INFO_OFFSET)?,
-        getters[2].get(row, DV_INFO_SIZE_IN_BYTES)?,
-        getters[3].get(row, DV_INFO_CARDINALITY)?,
-        key_metadata.is_some(),
-    )
+/// What an entry's AMT `deletion_vector` must satisfy for [`add_deletion_vector_expression`] to
+/// build its descriptor: no encryption, a non-negative offset, a `size_in_bytes` that holds the
+/// 8-byte framing, and a non-negative cardinality. An entry without one passes.
+///
+/// Its location must also pass a [`DeletionVectorLocationCheck`].
+pub(crate) fn deletion_vector_checks() -> Vec<Check> {
+    let field = |name: &str| ColumnName::new([DV_INFO, name]);
+    let value = |name: &str| Expression::column([DV_INFO, name]);
+    let absent_or = |predicate: Predicate| Predicate::or(Predicate::not(dv_present()), predicate);
+    vec![
+        Check::new(
+            "EncryptedDeletionVector",
+            absent_or(Predicate::is_null(value(KEY_METADATA))),
+            vec![field(LOCATION)],
+            |values| {
+                KernelError::unsupported(format!(
+                    "Encrypted deletion vectors are not supported (deletion vector '{}' has \
+                     {KEY_METADATA})",
+                    diagnostic(values, 0)
+                ))
+            },
+        ),
+        // The descriptor's strict casts reject an offset or Delta size too large for its i32
+        // fields, but not a negative one.
+        Check::new(
+            "NegativeDeletionVectorOffset",
+            absent_or(value(DV_INFO_OFFSET).ge(lit(0i64))),
+            vec![field(LOCATION), field(DV_INFO_OFFSET)],
+            |values| invalid_deletion_vector(values, "offset", "is negative"),
+        ),
+        // The descriptor stores the Delta size, `size_in_bytes - 8`.
+        Check::new(
+            "DeletionVectorSizeBelowFraming",
+            absent_or(value(DV_INFO_SIZE_IN_BYTES).ge(lit(8i64))),
+            vec![field(LOCATION), field(DV_INFO_SIZE_IN_BYTES)],
+            |values| {
+                invalid_deletion_vector(
+                    values,
+                    DV_INFO_SIZE_IN_BYTES,
+                    "is not a valid Iceberg blob size",
+                )
+            },
+        ),
+        Check::new(
+            "NegativeDeletionVectorCardinality",
+            absent_or(value(DV_INFO_CARDINALITY).ge(lit(0i64))),
+            vec![field(LOCATION), field(DV_INFO_CARDINALITY)],
+            |values| invalid_deletion_vector(values, "cardinality", "is negative"),
+        ),
+    ]
 }
 
-/// [`check_deletion_vector`] over a deletion vector's [`DeletionVectorInfo`] fields.
-fn check_deletion_vector_parts(
-    location: &str,
-    offset: i64,
-    size_in_bytes: i64,
-    cardinality: i64,
-    has_key_metadata: bool,
-) -> KernelResult<()> {
-    if has_key_metadata {
-        return Err(KernelError::unsupported(format!(
-            "Encrypted deletion vectors are not supported (deletion vector '{location}' has \
-             {KEY_METADATA})"
-        )));
+/// Checks the deletion vector locations of entry batches: each must be absolute or table-relative
+/// with no `.` or `..` segment (see [`validate_amt_location`]), and an absolute one must parse and
+/// have a `scheme:[//authority]` prefix, which the descriptor keeps as written, that is already
+/// valid URI syntax. `Url` would otherwise re-encode or strip characters there, or end the
+/// authority early at a `?` or `#`. An expression selects the present locations and Rust checks
+/// them.
+pub(crate) struct DeletionVectorLocationCheck {
+    /// Yields, per entry, whether it has a deletion vector and, if so, its location.
+    locations: Arc<dyn ExpressionEvaluator>,
+}
+
+impl DeletionVectorLocationCheck {
+    /// Builds the check for entry batches with `input_schema`.
+    pub(crate) fn try_new(
+        handler: &dyn EvaluationHandler,
+        input_schema: SchemaRef,
+    ) -> KernelResult<Self> {
+        let location = Expression::case_when(
+            [(dv_present(), Expression::column([DV_INFO, LOCATION]))],
+            null_lit(DataType::STRING),
+        );
+        let locations = handler.new_expression_evaluator(
+            input_schema,
+            Arc::new(Expression::struct_from([
+                Expression::from(dv_present()),
+                location,
+            ])),
+            DV_LOCATION_SCHEMA.clone().into(),
+        )?;
+        Ok(Self { locations })
     }
-    let invalid = |message: String| {
-        KernelError::DeletionVector(format!("Deletion vector '{location}' {message}"))
-    };
-    // The descriptor's strict casts reject values too large for its i32 fields, but not negative
-    // ones.
-    if offset < 0 {
-        return Err(invalid(format!("offset {offset} is negative")));
+
+    /// Errors for the first entry of `entries` whose deletion vector location fails.
+    pub(crate) fn check(&self, entries: &dyn EngineData) -> KernelResult<()> {
+        let locations = self.locations.evaluate(entries)?;
+        DeletionVectorLocationVisitor.visit_rows_of(locations.as_ref())
     }
-    if size_in_bytes < 8 {
-        return Err(invalid(format!(
-            "{DV_INFO_SIZE_IN_BYTES} {size_in_bytes} is not a valid Iceberg blob size"
-        )));
+}
+
+/// Name of the [`DeletionVectorLocationCheck`] projection's deletion-vector-present column.
+const DV_PRESENT: &str = "present";
+
+/// Schema of the [`DeletionVectorLocationCheck`] projection.
+static DV_LOCATION_SCHEMA: LazyLock<StructType> = LazyLock::new(|| {
+    StructType::new_unchecked([
+        StructField::not_null(DV_PRESENT, DataType::BOOLEAN),
+        StructField::nullable(LOCATION, DataType::STRING),
+    ])
+});
+
+/// Visitor behind [`DeletionVectorLocationCheck::check`].
+struct DeletionVectorLocationVisitor;
+
+impl RowVisitor for DeletionVectorLocationVisitor {
+    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+        static NAMES_AND_TYPES: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
+            (
+                vec![column_name!(DV_PRESENT), column_name!(LOCATION)],
+                vec![DataType::BOOLEAN, DataType::STRING],
+            )
+                .into()
+        });
+        NAMES_AND_TYPES.as_ref()
     }
-    if cardinality < 0 {
-        return Err(invalid(format!("cardinality {cardinality} is negative")));
-    }
-    match parse_absolute_amt_location(location)? {
-        // Parsing rejects dot segments and checks that the `'p'` path the expression emits
-        // resolves. The expression keeps the `scheme:[//authority]` prefix as written, so it may
-        // only use characters a URI allows there: a `?` or `#` would end the authority early, and
-        // `Url` would re-encode or strip the others.
-        Some(_) if !has_uri_safe_prefix(location) => Err(invalid(
-            "has a URI scheme or authority with characters a URI does not allow there".to_string(),
-        )),
-        Some(_) => Ok(()),
-        None => {
-            validate_table_relative(location)?;
-            reject_dot_segments(location)
+
+    fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
+        for row in 0..row_count {
+            if getters[0].get(row, DV_PRESENT)? {
+                let location: &str = getters[1].get(row, LOCATION)?;
+                validate_amt_location(location)?;
+                if parse_absolute_amt_location(location)?.is_some()
+                    && !has_uri_safe_prefix(location)
+                {
+                    return Err(KernelError::DeletionVector(format!(
+                        "Deletion vector '{location}' has a URI scheme or authority with \
+                         characters a URI does not allow there"
+                    )));
+                }
+            }
         }
+        Ok(())
     }
+}
+
+/// Whether the entry has a deletion vector. Engines need not null out the leaves of a null struct,
+/// so logic over the deletion vector's fields tests the struct itself.
+fn dv_present() -> Predicate {
+    Predicate::is_not_null(col!(DV_INFO))
+}
+
+/// The `DeletionVector` error for a deletion vector whose `field` fails `rule`; `values` holds its
+/// location, then the `field` value.
+fn invalid_deletion_vector(values: &[Option<&str>], field: &str, rule: &str) -> KernelError {
+    KernelError::DeletionVector(format!(
+        "Deletion vector '{}' {field} {} {rule}",
+        diagnostic(values, 0),
+        diagnostic(values, 1)
+    ))
 }
 
 /// Intermediate flat decoded-DV columns: path resolved (base85-decoded for relative DVs, verbatim
@@ -381,8 +454,8 @@ mod tests {
     use super::*;
     use crate::Engine;
     use crate::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
-    use crate::arrow::array::{ArrayRef, AsArray as _, RecordBatch, StringArray, StructArray};
-    use crate::arrow::datatypes::Fields;
+    use crate::arrow::array::{AsArray as _, RecordBatch, StructArray};
+    use crate::content_tree::conditions::ConditionChecker;
     use crate::content_tree::test_utils::test_dv_info;
     use crate::engine::arrow_data::ArrowEngineData;
     use crate::engine::sync::SyncEngine;
@@ -817,19 +890,23 @@ mod tests {
     /// trailing row with a null `deletion_vector` over populated leaves checks that its
     /// `storageType` reads null.
     fn descriptor_from_info(info: &DeletionVectorInfo) -> KernelResult<DeletionVectorDescriptor> {
-        check_deletion_vector_parts(
-            &info.location,
-            info.offset,
-            info.size_in_bytes,
-            info.cardinality,
-            info.key_metadata.is_some(),
-        )?;
+        descriptor_from_info_with(info, info)
+    }
+
+    /// [`descriptor_from_info`], with `null_row_leaves` as the leaves of the trailing row's null
+    /// struct, since engines need not null out the children of a null struct.
+    fn descriptor_from_info_with(
+        info: &DeletionVectorInfo,
+        null_row_leaves: &DeletionVectorInfo,
+    ) -> KernelResult<DeletionVectorDescriptor> {
         let entry_schema = schema_ref! { nullable DV_INFO: (DeletionVectorInfo::to_schema()) };
         let engine = SyncEngine::new();
         let handler = engine.evaluation_handler();
-        // Engines need not null out the children of a null struct, so the second row keeps the
-        // first's leaves under a null `deletion_vector`; the outer CASE gives it a null descriptor.
-        let both = handler.create_many(entry_schema.clone(), vec![vec![info.clone().into()]; 2])?;
+        let rows = vec![
+            vec![info.clone().into()],
+            vec![null_row_leaves.clone().into()],
+        ];
+        let both = handler.create_many(entry_schema.clone(), rows)?;
         let both = RecordBatch::from(ArrowEngineData::try_from_engine_data(both)?);
         let (fields, children, _) = both.column(0).as_struct().clone().into_parts();
         let null_second = StructArray::try_new(fields, children, Some(vec![true, false].into()))?;
@@ -837,6 +914,14 @@ mod tests {
             both.schema(),
             vec![Arc::new(null_second)],
         )?);
+        ConditionChecker::try_new(
+            handler.as_ref(),
+            entry_schema.clone(),
+            deletion_vector_checks(),
+        )?
+        .check(&entries)?;
+        DeletionVectorLocationCheck::try_new(handler.as_ref(), entry_schema.clone())?
+            .check(&entries)?;
         // Wrapped in a `dv` field, since a top-level struct cannot be null.
         let output_type = schema! { nullable "dv": (DeletionVectorDescriptor::to_schema()) };
         let output = handler
@@ -1030,6 +1115,10 @@ mod tests {
         DeletionVectorInfo { location: "/dv.bin".to_string(), ..test_dv_info() },
         "must not begin with a leading '/'"
     )]
+    #[case::relative_empty(
+        DeletionVectorInfo { location: String::new(), ..test_dv_info() },
+        "table-relative path must not be empty"
+    )]
     fn test_add_deletion_vector_error(
         #[case] info: DeletionVectorInfo,
         #[case] expected_error: &str,
@@ -1037,52 +1126,60 @@ mod tests {
         assert_result_error_with_message(descriptor_from_info(&info), expected_error);
     }
 
-    /// Calls [`check_deletion_vector`] on every row.
-    struct CheckVisitor;
-
-    impl RowVisitor for CheckVisitor {
-        fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
-            DV_INFO_COLUMNS.as_ref()
-        }
-
-        fn visit<'a>(
-            &mut self,
-            row_count: usize,
-            getters: &[&'a dyn GetData<'a>],
-        ) -> KernelResult<()> {
-            for row in 0..row_count {
-                check_deletion_vector(row, getters)?;
-            }
-            Ok(())
-        }
+    #[rstest]
+    #[case::key_metadata(DeletionVectorInfo { key_metadata: Some(bytes::Bytes::from_static(b"k")), ..test_dv_info() }, "Unsupported")]
+    #[case::offset(DeletionVectorInfo { offset: -1, ..test_dv_info() }, "DeletionVector")]
+    #[case::size(DeletionVectorInfo { size_in_bytes: 7, ..test_dv_info() }, "DeletionVector")]
+    #[case::cardinality(DeletionVectorInfo { cardinality: -1, ..test_dv_info() }, "DeletionVector")]
+    #[case::unsafe_prefix(DeletionVectorInfo { location: "s3://bu#ck/dv.bin".to_string(), ..test_dv_info() }, "DeletionVector")]
+    #[case::dot_segment(DeletionVectorInfo { location: "a/../dv.bin".to_string(), ..test_dv_info() }, "Generic")]
+    #[case::leading_slash(DeletionVectorInfo { location: "/dv.bin".to_string(), ..test_dv_info() }, "Generic")]
+    fn test_add_deletion_vector_error_kind(#[case] info: DeletionVectorInfo, #[case] kind: &str) {
+        let err = descriptor_from_info(&info).err().unwrap();
+        let actual = match err {
+            KernelError::Unsupported(_) => "Unsupported",
+            KernelError::DeletionVector(_) => "DeletionVector",
+            KernelError::Generic(_) => "Generic",
+            _ => "other",
+        };
+        assert_eq!(actual, kind, "{err}");
     }
 
-    #[test]
-    fn test_check_deletion_vector_rejects_deletion_vector_without_location() -> KernelResult<()> {
-        let entry_schema = schema_ref! { nullable DV_INFO: (DeletionVectorInfo::to_schema()) };
-        let engine = SyncEngine::new();
-        let entries = engine
-            .evaluation_handler()
-            .create_many(entry_schema, vec![vec![test_dv_info().into()]])?;
-        let entries = RecordBatch::from(ArrowEngineData::try_from_engine_data(entries)?);
-        // Kernel does not rely on engines to enforce that `location` is required.
-        let (fields, mut children, nulls) = entries.column(0).as_struct().clone().into_parts();
-        let fields: Fields = fields
-            .iter()
-            .enumerate()
-            .map(|(i, field)| match i {
-                0 => Arc::new(field.as_ref().clone().with_nullable(true)),
-                _ => field.clone(),
-            })
-            .collect();
-        children[0] = Arc::new(StringArray::new_null(1));
-        let dv = StructArray::try_new(fields, children, nulls)?;
-        let entries = RecordBatch::try_from_iter([(DV_INFO, Arc::new(dv) as ArrayRef)])?;
-        assert_result_error_with_message(
-            CheckVisitor.visit_rows_of(&ArrowEngineData::new(entries)),
-            "has offset 1 but no location",
+    // The leaves under a null `deletion_vector` struct are never checked or cast.
+    #[rstest]
+    #[case::key_metadata(DeletionVectorInfo { key_metadata: Some(bytes::Bytes::from_static(b"k")), ..test_dv_info() })]
+    #[case::offset_overflow(DeletionVectorInfo { offset: i64::from(i32::MAX) + 1, ..test_dv_info() })]
+    #[case::size_overflow(DeletionVectorInfo { size_in_bytes: i64::from(i32::MAX) + 9, ..test_dv_info() })]
+    #[case::size_underflow(DeletionVectorInfo { size_in_bytes: i64::MIN, ..test_dv_info() })]
+    #[case::negative_cardinality(DeletionVectorInfo { cardinality: -1, ..test_dv_info() })]
+    #[case::empty_location(DeletionVectorInfo { location: String::new(), ..test_dv_info() })]
+    #[case::dot_segment(DeletionVectorInfo { location: "a/../dv.bin".to_string(), ..test_dv_info() })]
+    #[case::unsafe_prefix(DeletionVectorInfo { location: "s3://bu#ck/dv.bin".to_string(), ..test_dv_info() })]
+    fn test_add_deletion_vector_ignores_leaves_of_null_struct(
+        #[case] null_row_leaves: DeletionVectorInfo,
+    ) {
+        descriptor_from_info_with(&test_dv_info(), &null_row_leaves).unwrap();
+    }
+
+    #[rstest]
+    #[case::offset_zero(DeletionVectorInfo { offset: 0, ..test_dv_info() })]
+    #[case::offset_max(DeletionVectorInfo { offset: i32::MAX.into(), ..test_dv_info() })]
+    #[case::size_min(DeletionVectorInfo { size_in_bytes: 8, ..test_dv_info() })]
+    #[case::size_max(DeletionVectorInfo { size_in_bytes: i64::from(i32::MAX) + 8, ..test_dv_info() })]
+    #[case::cardinality_zero(DeletionVectorInfo { cardinality: 0, ..test_dv_info() })]
+    fn test_add_deletion_vector_accepts_range_bounds(#[case] info: DeletionVectorInfo) {
+        let descriptor = descriptor_from_info(&info).unwrap();
+        let expected = (
+            i32::try_from(info.offset).ok(),
+            i32::try_from(info.size_in_bytes - 8).unwrap(),
+            info.cardinality,
         );
-        Ok(())
+        let actual = (
+            descriptor.offset,
+            descriptor.size_in_bytes,
+            descriptor.cardinality,
+        );
+        assert_eq!(actual, expected);
     }
 
     /// Reads `dv.*` descriptor rows back, `None` for a null struct.

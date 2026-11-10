@@ -25,14 +25,16 @@ use crate::actions::{ADD_NAME, ADD_SCHEMA, CheckpointAction, STATS_PARSED};
 use crate::amt_path_util::{amt_location_to_add_path, amt_manifest_filemeta};
 use crate::cancellation::CancellationTokenRef;
 use crate::content_tree::conditions::{Check, ConditionChecker, diagnostic, diagnostic_i32};
-use crate::content_tree::dv_conversion::{add_deletion_vector_expression, check_deletion_vector};
+use crate::content_tree::dv_conversion::{
+    DeletionVectorLocationCheck, add_deletion_vector_expression, deletion_vector_checks,
+};
 use crate::content_tree::file_metadata::{CLUSTERING_PROVIDER_TYPE, FileMetadataFieldIds};
 use crate::content_tree::stats::{
     file_metadata_stats_field, parsed_stats_expression, projected_stats_schema,
 };
 use crate::content_tree::{
     AMT_FORMAT_VERSION, COLUMN_FILES, CONTENT_STATS_FIELD_NAME, CONTENT_TYPE, ColumnFile,
-    ContentTreeNodeEntry, DV_INFO, DV_INFO_COLUMNS, DataContentType, DataFileFormat, FILE_FORMAT,
+    ContentTreeNodeEntry, DV_INFO, DataContentType, DataFileFormat, FILE_FORMAT,
     FILE_SIZE_IN_BYTES, FIRST_ROW_ID, FORMAT_VERSION, LOCATION, LOWER_BOUND, MANIFEST_DV,
     MANIFEST_INFO, MODIFIED_SNAPSHOT_ID, PARTITION_SPEC_ID, RECORD_COUNT, SEQUENCE_NUMBER, TAGS,
     TRACKING, TRACKING_COLUMNS, TRACKING_STATUS, TrackingInfo, TrackingStatus,
@@ -671,6 +673,8 @@ struct EntryTransform {
     selection_filter: Arc<dyn PredicateEvaluator>,
     /// Checks the kind's [`ManifestKind::selected_checks`] on the kept rows.
     selected_checker: ConditionChecker,
+    /// Checks the deletion vector locations of the kept rows.
+    dv_locations: DeletionVectorLocationCheck,
     /// The kind's [`ManifestKind::helpers`].
     helpers: SchemaRef,
     /// Evaluates a selected entry batch with the [`Self::helpers`] columns.
@@ -700,6 +704,8 @@ impl EntryTransform {
             augmented_schema.clone(),
             kind.selected_checks,
         )?;
+        let dv_locations =
+            DeletionVectorLocationCheck::try_new(handler.as_ref(), augmented_schema.clone())?;
         let evaluator = handler.new_expression_evaluator(
             schema_with(&augmented_schema, &ADD_HELPER_SCHEMA),
             Arc::new(build_entry_to_add_expression(ctx, &kind.base_row_id)?),
@@ -711,6 +717,7 @@ impl EntryTransform {
             checker,
             selection_filter,
             selected_checker,
+            dv_locations,
             helpers: kind.helpers,
             evaluator,
         })
@@ -782,7 +789,7 @@ impl ManifestConverter {
         transform
             .selected_checker
             .check(selected_entries.as_ref())?;
-        DeletionVectorCheckVisitor.visit_rows_of(selected_entries.as_ref())?;
+        transform.dv_locations.check(selected_entries.as_ref())?;
         let mut paths = EncodedPathVisitor::default();
         paths.visit_rows_of(selected_entries.as_ref())?;
         let with_paths = selected_entries.append_columns(
@@ -1136,23 +1143,26 @@ fn unsupported_entry_checks() -> Vec<Check> {
 /// Conditions a kept entry must satisfy to become an `Add` (see [`selected_predicate`]).
 fn selected_entry_checks() -> Vec<Check> {
     let spec_id = || col!(PARTITION_SPEC_ID);
-    vec![
-        Check::new(
-            "NonZeroPartitionSpec",
-            Predicate::or(
-                Predicate::is_null(spec_id()),
-                Predicate::eq(spec_id(), lit(0)),
-            ),
-            vec![column_name!(LOCATION), column_name!(PARTITION_SPEC_ID)],
-            |values| {
-                KernelError::unsupported(format!(
-                    "AMT read path does not yet support partition specs; entry '{}' has \
-                     {PARTITION_SPEC_ID} {}",
-                    diagnostic(values, 0),
-                    diagnostic(values, 1)
-                ))
-            },
+    vec![Check::new(
+        "NonZeroPartitionSpec",
+        Predicate::or(
+            Predicate::is_null(spec_id()),
+            Predicate::eq(spec_id(), lit(0)),
         ),
+        vec![column_name!(LOCATION), column_name!(PARTITION_SPEC_ID)],
+        |values| {
+            KernelError::unsupported(format!(
+                "AMT read path does not yet support partition specs; entry '{}' has \
+                     {PARTITION_SPEC_ID} {}",
+                diagnostic(values, 0),
+                diagnostic(values, 1)
+            ))
+        },
+    )]
+    .into_iter()
+    // In the order a reader would hit them: the file, its deletion vector, its modifications.
+    .chain(deletion_vector_checks())
+    .chain([
         // A modification is the only reason to set `modified_snapshot_id`, and a deletion vector
         // is the only one this path recognizes, so a DV-less entry carrying one has an
         // unrecognized modification.
@@ -1167,7 +1177,8 @@ fn selected_entry_checks() -> Vec<Check> {
                 unsupported_modification(diagnostic(values, 0), "non-null", MODIFIED_SNAPSHOT_ID)
             },
         ),
-    ]
+    ])
+    .collect()
 }
 
 /// The error for the entry at `location` whose `field` is `state` (e.g. `non-null`), marking a
@@ -1330,24 +1341,6 @@ fn partition_values_map_type() -> KernelResult<MapType> {
         other => Err(KernelError::generic(format!(
             "Add schema `{PARTITION_VALUES_NAME}` field is not a map: {other:?}"
         ))),
-    }
-}
-
-/// Validates the deletion vectors of selected entries: each must have a
-/// [`DeletionVectorDescriptor`](crate::actions::deletion_vector::DeletionVectorDescriptor)
-/// equivalent (see [`check_deletion_vector`]).
-struct DeletionVectorCheckVisitor;
-
-impl RowVisitor for DeletionVectorCheckVisitor {
-    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
-        DV_INFO_COLUMNS.as_ref()
-    }
-
-    fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
-        for row in 0..row_count {
-            check_deletion_vector(row, getters)?;
-        }
-        Ok(())
     }
 }
 
@@ -3276,6 +3269,7 @@ mod tests {
         entry.tracking.status = status;
         entry.spec_id = Some(7);
         entry.deletion_vector = Some(DeletionVectorInfo {
+            location: "s3://bu#ck/dv.bin".to_string(),
             size_in_bytes: 7,
             ..test_dv_info()
         });
@@ -3392,15 +3386,28 @@ mod tests {
         assert_unsupported(convert(&[entry]), message);
     }
 
-    // The conversion's error cases are covered in `dv_conversion`; this checks one propagates.
-    #[test]
-    fn live_entry_with_unrepresentable_deletion_vector_errors() {
+    // The conversion's error cases are covered in `dv_conversion`; this checks each kind of check
+    // runs on the read path.
+    #[rstest]
+    #[case::condition(
+        DeletionVectorInfo { size_in_bytes: 7, ..test_dv_info() },
+        "not a valid Iceberg blob size"
+    )]
+    #[case::absolute_location(
+        DeletionVectorInfo { location: "s3://bu#ck/dv.bin".to_string(), ..test_dv_info() },
+        "characters a URI does not allow"
+    )]
+    fn live_entry_with_unrepresentable_deletion_vector_errors(
+        #[case] dv: DeletionVectorInfo,
+        #[case] message: &str,
+    ) {
         let mut entry = added_data_entry("f.parquet", 10, 5, 0, 1);
-        entry.deletion_vector = Some(DeletionVectorInfo {
-            size_in_bytes: 7,
-            ..test_dv_info()
-        });
-        assert_result_error_with_message(convert(&[entry]), "not a valid Iceberg blob size");
+        entry.deletion_vector = Some(dv);
+        let err = convert(&[entry]).err().unwrap();
+        assert!(
+            matches!(&err, KernelError::DeletionVector(m) if m.contains(message)),
+            "{err}"
+        );
     }
 
     #[rstest]
