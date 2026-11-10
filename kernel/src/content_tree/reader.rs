@@ -117,7 +117,8 @@ pub(crate) fn read_add_actions_from_amt(
             None => vec![true; batch.len()],
         };
         leaves.visit_batch(batch.as_ref(), keep)?;
-        root_actions.push(converter.convert(batch.as_ref(), |_| Ok(vec![]))?);
+        let annotated = converter.annotate(batch.as_ref())?;
+        root_actions.push(converter.convert(annotated.as_ref(), vec![])?);
     }
     let leaf_actions = LeafToAddActions::try_new(engine, leaves.leaves, ctx, cancellation_token)?;
     Ok(Box::new(
@@ -359,8 +360,6 @@ struct LeafRef {
     /// The root entry's `manifest_info.format_version`: the format version the leaf was written
     /// with.
     format_version: i32,
-    /// Whether the root entry carries a non-empty `column_files` list: column updates to the leaf.
-    has_column_files: bool,
     /// Whether the root entry's stats rule out every row of the leaf, so it is not read.
     skipped: bool,
 }
@@ -374,14 +373,12 @@ static LEAF_REF_COLUMNS: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
         ColumnName::new([FILE_SIZE_IN_BYTES]),
         ColumnName::new([MANIFEST_INFO, MANIFEST_DV]),
         ColumnName::new([MANIFEST_INFO, FORMAT_VERSION]),
-        ColumnName::new([COLUMN_FILES]),
     ];
     let types = [
         DataType::STRING,
         DataType::LONG,
         DataType::BINARY,
         DataType::INTEGER,
-        ArrayType::new(ColumnFile::to_schema(), false).into(),
     ];
     let names = names.into_iter().chain(tracking_names.iter().cloned());
     let types = types.into_iter().chain(tracking_types.iter().cloned());
@@ -422,13 +419,11 @@ impl LeafRef {
             parent_info: TrackingInfo::try_from_getters(row, tracking)?,
             removed,
             format_version: fields[3].get(row, FORMAT_VERSION)?,
-            has_column_files: has_column_files(fields[4].get_struct_list(row, COLUMN_FILES)?)?,
             skipped: false,
         })
     }
 
-    /// Rejects a leaf the read path cannot yet read: one written before Iceberg v4, or one whose
-    /// parent has column files, which the read path cannot yet apply to the leaf's entries.
+    /// Rejects a leaf the read path cannot yet read: one written before Iceberg v4.
     fn check_readable(&self) -> KernelResult<()> {
         let location = &self.file_meta.location;
         if self.format_version != AMT_FORMAT_VERSION {
@@ -436,12 +431,6 @@ impl LeafRef {
                 "AMT read path only supports format version {AMT_FORMAT_VERSION} leaf \
                  manifests; DataManifest entry '{location}' has {MANIFEST_INFO}.{FORMAT_VERSION} {}",
                 self.format_version
-            )));
-        }
-        if self.has_column_files {
-            return Err(KernelError::unsupported(format!(
-                "AMT read path does not yet support column files on a leaf manifest; \
-                 DataManifest entry '{location}' has {COLUMN_FILES} set"
             )));
         }
         Ok(())
@@ -599,7 +588,7 @@ struct EntryTransform {
     /// [`Self::read_schema`] followed by the [`ParentColumns`].
     marked_schema: SchemaRef,
     /// Appends [`SELECTED_COLUMN`] to a batch with the [`ParentColumns`].
-    selector: Arc<dyn ExpressionEvaluator>,
+    annotator: Arc<dyn ExpressionEvaluator>,
     /// Keeps the rows of a batch whose [`SELECTED_COLUMN`] is true.
     selection_filter: Arc<dyn PredicateEvaluator>,
     /// The kind's [`ManifestKind::helpers`] followed by [`ADD_HELPER_SCHEMA`].
@@ -613,19 +602,19 @@ impl EntryTransform {
     fn try_new(engine: &dyn Engine, ctx: &ReadContext, kind: ManifestKind) -> KernelResult<Self> {
         let handler = engine.evaluation_handler();
         let marked_schema = ParentColumns::schema(&kind.read_schema);
-        let (selected_schema, select) = ProjectionStructPatchBuilder::new(&marked_schema)
+        let (annotated_schema, annotate) = ProjectionStructPatchBuilder::new(&marked_schema)
             .append(
                 StructField::nullable(SELECTED_COLUMN, DataType::BOOLEAN),
                 Expression::from(selected_predicate()),
             )
             .build()?;
-        let selector = handler.new_expression_evaluator(
+        let annotator = handler.new_expression_evaluator(
             marked_schema.clone(),
-            select,
-            selected_schema.as_ref().clone().into(),
+            annotate,
+            annotated_schema.as_ref().clone().into(),
         )?;
         let helpers = schema_with(&kind.helpers, &ADD_HELPER_SCHEMA);
-        let augmented_schema = schema_with(&selected_schema, &helpers);
+        let augmented_schema = schema_with(&annotated_schema, &helpers);
         let selection_filter = handler.new_predicate_evaluator(
             augmented_schema.clone(),
             Arc::new(Predicate::from_expr(col!(SELECTED_COLUMN))),
@@ -638,7 +627,7 @@ impl EntryTransform {
         Ok(Self {
             read_schema: kind.read_schema,
             marked_schema,
-            selector,
+            annotator,
             selection_filter,
             helpers,
             evaluator,
@@ -671,10 +660,16 @@ impl ManifestConverter {
         Ok(Self { transform, marker })
     }
 
-    /// Translates a content-tree entry batch, read with [`EntryTransform::read_schema`], into an
-    /// `Add`-action batch holding only the entries that read as live data files. `helper_columns`
-    /// computes the kind's [`ManifestKind::helpers`] from the batch with the [`ParentColumns`] and
-    /// [`SELECTED_COLUMN`] appended.
+    /// Appends the manifest's [`ParentColumns`] and [`SELECTED_COLUMN`] to an entry batch read
+    /// with [`EntryTransform::read_schema`], producing the input of [`Self::convert`].
+    fn annotate(&self, entries: &dyn EngineData) -> KernelResult<Box<dyn EngineData>> {
+        let marked = self.marker.evaluate(entries)?;
+        self.transform.annotator.evaluate(marked.as_ref())
+    }
+
+    /// Translates a [`Self::annotate`]d entry batch into an `Add`-action batch holding only the
+    /// entries that read as live data files. `helper_columns` are the kind's
+    /// [`ManifestKind::helpers`], one value per entry.
     ///
     /// An entry becomes an `Add` when its `content_type` is [`DataContentType::Data`], its
     /// tracking status is [live](TrackingStatus::is_live), and it is not removed; every other entry
@@ -691,20 +686,18 @@ impl ManifestConverter {
     /// or size does not fit in an i32, or if an evaluator fails to evaluate.
     fn convert(
         &self,
-        entries: &dyn EngineData,
-        helper_columns: impl FnOnce(&dyn EngineData) -> KernelResult<Vec<ArrayData>>,
+        annotated: &dyn EngineData,
+        helper_columns: Vec<ArrayData>,
     ) -> KernelResult<Box<dyn EngineData>> {
         let transform = &self.transform;
-        let marked = self.marker.evaluate(entries)?;
-        let with_selected = transform.selector.evaluate(marked.as_ref())?;
-        let mut columns = helper_columns(with_selected.as_ref())?;
         let mut visitor = AddSelectionVisitor::default();
-        visitor.visit_rows_of(with_selected.as_ref())?;
+        visitor.visit_rows_of(annotated)?;
+        let mut columns = helper_columns;
         columns.push(ArrayData::try_new(
             ArrayType::new(DataType::STRING, true),
             visitor.encoded_paths,
         )?);
-        let augmented = with_selected.append_columns(transform.helpers.clone(), columns)?;
+        let augmented = annotated.append_columns(transform.helpers.clone(), columns)?;
         let selected_entries = filter_by_predicate(transform.selection_filter.as_ref(), augmented)?;
         transform
             .evaluator
@@ -781,17 +774,13 @@ impl LeafReadContext {
         &mut self,
         entries: &dyn EngineData,
     ) -> KernelResult<Box<dyn EngineData>> {
+        let annotated = self.converter.annotate(entries)?;
+        let (first_row_ids, next_first_row_id) =
+            validate_and_assign_first_row_ids(annotated.as_ref(), self.next_first_row_id)?;
+        let adds = self
+            .converter
+            .convert(annotated.as_ref(), vec![first_row_ids])?;
         // Only update `self` once the whole batch succeeds.
-        let mut next_first_row_id = self.next_first_row_id;
-        let adds = self.converter.convert(entries, |with_selected| {
-            let (first_row_ids, next) =
-                validate_and_assign_first_row_ids(with_selected, self.next_first_row_id)?;
-            next_first_row_id = next;
-            Ok(vec![ArrayData::try_new(
-                ArrayType::new(DataType::LONG, true),
-                first_row_ids,
-            )?])
-        })?;
         self.next_first_row_id = next_first_row_id;
         Ok(adds)
     }
@@ -998,10 +987,12 @@ fn selected_predicate() -> Predicate {
 fn validate_and_assign_first_row_ids(
     entries: &dyn EngineData,
     seed: i64,
-) -> KernelResult<(Vec<Scalar>, i64)> {
+) -> KernelResult<(ArrayData, i64)> {
     let mut visitor = LeafEntryVisitor::new(seed);
     visitor.visit_rows_of(entries)?;
-    Ok((visitor.first_row_ids, visitor.next_first_row_id))
+    let first_row_ids =
+        ArrayData::try_new(ArrayType::new(DataType::LONG, true), visitor.first_row_ids)?;
+    Ok((first_row_ids, visitor.next_first_row_id))
 }
 
 /// Builds the transform mapping a [`ContentTreeNodeEntry`] row to a `{ add: Add }` struct matching
@@ -1071,12 +1062,14 @@ fn partition_values_map_type() -> KernelResult<MapType> {
     }
 }
 
-/// Validates the entries of a batch with [`SELECTED_COLUMN`] appended.
+/// Validates the entries of a [`ManifestConverter::annotate`]d batch.
 ///
 /// Fails closed on the entries the read path cannot yet represent as an `Add`, rather than silently
 /// dropping or mis-translating them:
 /// - an entry with an unknown content-type or tracking-status value;
 /// - a live delete manifest entry, since dropping it would read the rows it deletes back as live;
+/// - a live data manifest entry with column files, which the read path cannot yet apply to the
+///   leaf's entries;
 /// - a selected entry that is not Parquet or has a non-zero partition spec id;
 /// - a selected entry that carries column files, whose updated values a plain `Add` would drop;
 /// - a selected entry whose deletion vector has no
@@ -1135,6 +1128,15 @@ impl RowVisitor for AddSelectionVisitor {
             if content_type == DataContentType::DeleteManifest && status.is_live() {
                 return Err(KernelError::unsupported(format!(
                     "AMT read path does not yet support live {content_type:?} entry '{location}'"
+                )));
+            }
+            if content_type == DataContentType::DataManifest
+                && status.is_live()
+                && has_column_files(getters[6].get_struct_list(row, COLUMN_FILES)?)?
+            {
+                return Err(KernelError::unsupported(format!(
+                    "AMT read path does not yet support column files on a leaf manifest; \
+                     DataManifest entry '{location}' has {COLUMN_FILES} set"
                 )));
             }
             let encoded_path = if getters[7].get(row, SELECTED_COLUMN)? {
@@ -1535,7 +1537,16 @@ mod tests {
         entries: &dyn EngineData,
         ctx: &ReadContext,
     ) -> KernelResult<Box<dyn EngineData>> {
-        root_converter(engine, ctx).convert(entries, |_| Ok(vec![]))
+        convert_with(&root_converter(engine, ctx), entries)
+    }
+
+    /// Converts a root `entries` batch with `converter`.
+    fn convert_with(
+        converter: &ManifestConverter,
+        entries: &dyn EngineData,
+    ) -> KernelResult<Box<dyn EngineData>> {
+        let annotated = converter.annotate(entries)?;
+        converter.convert(annotated.as_ref(), vec![])
     }
 
     /// The converter for a root manifest read with `ctx`.
@@ -1579,6 +1590,13 @@ mod tests {
             file_size_in_bytes: 1,
             key_metadata: None,
         }
+    }
+
+    /// A leaf entry rejected for its column files after its row IDs are assigned.
+    fn leaf_entry_with_column_files() -> ContentTreeNodeEntry {
+        let mut entry = leaf_entry("a.parquet", 1, 10, None, None, None);
+        entry.column_files = Some(vec![test_column_file()]);
+        entry
     }
 
     /// The expected `add` struct for one surviving entry, mirroring
@@ -2569,15 +2587,19 @@ mod tests {
     #[rstest]
     #[case::pre_v4_leaf(
         |leaf: &mut ContentTreeNodeEntry| leaf.manifest_info.as_mut().unwrap().format_version = 0,
-        "has manifest_info.format_version 0"
+        "has manifest_info.format_version 0",
+        "'memory:///table/metadata/leaf.parquet'"
     )]
+    // Checked on the root entry, so the error names the stored location.
     #[case::column_files(
         |leaf: &mut ContentTreeNodeEntry| leaf.column_files = Some(vec![test_column_file()]),
-        "has column_files set"
+        "has column_files set",
+        "'metadata/leaf.parquet'"
     )]
     fn read_add_actions_from_amt_rejects_unreadable_leaf(
         #[case] edit_parent: fn(&mut ContentTreeNodeEntry),
         #[case] message: &str,
+        #[case] location: &str,
     ) {
         let engine = SyncEngine::in_memory();
         let mut leaf = write_leaf(&engine, "metadata/leaf.parquet", &[], 5, 100);
@@ -2585,10 +2607,7 @@ mod tests {
         let checkpoint = write_root(&engine, &[leaf]);
         let err = read_tree(&engine, &checkpoint).unwrap_err().to_string();
         assert!(err.contains(message), "{err}");
-        assert!(
-            err.contains("'memory:///table/metadata/leaf.parquet'"),
-            "{err}"
-        );
+        assert!(err.contains(location), "{err}");
     }
 
     /// Sets `positions` as `leaf`'s manifest deletion vector.
@@ -2948,9 +2967,7 @@ mod tests {
         ];
 
         for (entries, row) in batches.iter().zip(expected) {
-            let adds = converter
-                .convert(entry_batch(&engine, entries).as_ref(), |_| Ok(vec![]))
-                .unwrap();
+            let adds = convert_with(&converter, entry_batch(&engine, entries).as_ref()).unwrap();
             assert_eq!(
                 adds.try_into_record_batch().unwrap(),
                 expected_batch(&engine, &[row])
@@ -3546,16 +3563,23 @@ mod tests {
         assert_result_error_with_message(result, &format!("content type {content_type:?}"));
     }
 
-    #[test]
-    fn leaf_empty_batch_yields_empty_and_preserves_next_row_id() {
+    #[rstest]
+    #[case::empty(vec![], None)]
+    #[case::rejected(vec![leaf_entry_with_column_files()], Some("has non-null 'column_files'"))]
+    fn leaf_batch_without_adds_preserves_next_row_id(
+        #[case] entries: Vec<ContentTreeNodeEntry>,
+        #[case] error: Option<&str>,
+    ) {
         let engine = SyncEngine::new();
         let mut ctx = leaf_ctx(&engine, Predicate::FALSE);
-        let empty = ctx
-            .convert_leaf_entries_to_add_actions(leaf_batch(&engine, &[], 0).as_ref())
-            .unwrap();
-        assert_eq!(empty.len(), 0);
+        let result =
+            ctx.convert_leaf_entries_to_add_actions(leaf_batch(&engine, &entries, 0).as_ref());
+        match error {
+            Some(message) => assert_result_error_with_message(result, message),
+            None => assert_eq!(result.unwrap().len(), 0),
+        }
 
-        // The empty batch consumes no row IDs, so the next entry still starts at 100.
+        // The first batch consumed no row IDs, so the next entry starts at row ID 100.
         let out = ctx
             .convert_leaf_entries_to_add_actions(
                 leaf_batch(
