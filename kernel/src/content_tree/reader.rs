@@ -24,9 +24,7 @@ use url::Url;
 use crate::actions::{ADD_NAME, ADD_SCHEMA, CheckpointAction, STATS_PARSED};
 use crate::amt_path_util::{amt_location_to_add_path, amt_manifest_filemeta};
 use crate::cancellation::CancellationTokenRef;
-use crate::content_tree::dv_conversion::{
-    ADD_DV_HELPER_SCHEMA, AddDeletionVectorColumns, add_deletion_vector_expression,
-};
+use crate::content_tree::dv_conversion::{add_deletion_vector_expression, check_deletion_vector};
 use crate::content_tree::file_metadata::{CLUSTERING_PROVIDER_TYPE, FileMetadataFieldIds};
 use crate::content_tree::stats::{
     file_metadata_stats_field, parsed_stats_expression, projected_stats_schema,
@@ -500,7 +498,7 @@ impl ManifestKind {
             ),
         ];
         Self {
-            read_schema: schema_with(&entries, [&StructType::new_unchecked(metadata)]),
+            read_schema: schema_with(&entries, &StructType::new_unchecked(metadata)),
             base_row_id: col!(FIRST_ROW_ID_HELPER),
             helpers: FIRST_ROW_ID_HELPER_SCHEMA.clone(),
         }
@@ -520,17 +518,10 @@ static FIRST_ROW_ID_HELPER_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 /// RFC 2396 form `Add.path` uses, or null when encoding leaves it unchanged.
 const ENCODED_PATH_HELPER: &str = "_encodedPath";
 
-/// Helper columns [`ManifestConverter::convert`] appends to every entry batch after the caller's:
-/// the [`ADD_DV_HELPER_SCHEMA`] columns followed by [`ENCODED_PATH_HELPER`].
-static ADD_HELPER_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
-    schema_with(
-        &ADD_DV_HELPER_SCHEMA,
-        [&StructType::new_unchecked([StructField::nullable(
-            ENCODED_PATH_HELPER,
-            DataType::STRING,
-        )])],
-    )
-});
+/// Helper column [`ManifestConverter::convert`] appends to every entry batch after the caller's.
+static ADD_HELPER_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    nullable ENCODED_PATH_HELPER: STRING,
+};
 
 /// Column holding whether the manifest deletion vector of the entry's leaf removes the entry.
 const REMOVED_COLUMN: &str = "_removed";
@@ -571,7 +562,7 @@ impl ParentColumns {
 
     /// The schema of a batch read with `read_schema` once the parent columns are appended.
     fn schema(read_schema: &StructType) -> SchemaRef {
-        schema_with(read_schema, [PARENT_COLUMNS_SCHEMA.as_ref()])
+        schema_with(read_schema, &PARENT_COLUMNS_SCHEMA)
     }
 
     /// The expression appending these values to a batch read with `read_schema`, producing
@@ -611,10 +602,9 @@ struct EntryTransform {
     selector: Arc<dyn ExpressionEvaluator>,
     /// Keeps the rows of a batch whose [`SELECTED_COLUMN`] is true.
     selection_filter: Arc<dyn PredicateEvaluator>,
-    /// The kind's [`ManifestKind::helpers`] followed by the [`ADD_HELPER_SCHEMA`] columns.
-    helper_schema: SchemaRef,
-    /// Evaluates a selected entry batch with the [`Self::helper_schema`] columns (see
-    /// [`build_entry_to_add_expression`]).
+    /// The kind's [`ManifestKind::helpers`] followed by [`ADD_HELPER_SCHEMA`].
+    helpers: SchemaRef,
+    /// Evaluates a selected entry batch with the [`Self::helpers`] columns.
     evaluator: Arc<dyn ExpressionEvaluator>,
 }
 
@@ -634,8 +624,8 @@ impl EntryTransform {
             select,
             selected_schema.as_ref().clone().into(),
         )?;
-        let helper_schema = schema_with(&kind.helpers, [ADD_HELPER_SCHEMA.as_ref()]);
-        let augmented_schema = schema_with(&selected_schema, [helper_schema.as_ref()]);
+        let helpers = schema_with(&kind.helpers, &ADD_HELPER_SCHEMA);
+        let augmented_schema = schema_with(&selected_schema, &helpers);
         let selection_filter = handler.new_predicate_evaluator(
             augmented_schema.clone(),
             Arc::new(Predicate::from_expr(col!(SELECTED_COLUMN))),
@@ -650,7 +640,7 @@ impl EntryTransform {
             marked_schema,
             selector,
             selection_filter,
-            helper_schema,
+            helpers,
             evaluator,
         })
     }
@@ -710,12 +700,11 @@ impl ManifestConverter {
         let mut columns = helper_columns(with_selected.as_ref())?;
         let mut visitor = AddSelectionVisitor::default();
         visitor.visit_rows_of(with_selected.as_ref())?;
-        columns.extend(visitor.deletion_vectors.into_columns()?);
         columns.push(ArrayData::try_new(
             ArrayType::new(DataType::STRING, true),
             visitor.encoded_paths,
         )?);
-        let augmented = with_selected.append_columns(transform.helper_schema.clone(), columns)?;
+        let augmented = with_selected.append_columns(transform.helpers.clone(), columns)?;
         let selected_entries = filter_by_predicate(transform.selection_filter.as_ref(), augmented)?;
         transform
             .evaluator
@@ -816,14 +805,10 @@ fn manifest_dv_removed(manifest_dv: impl Into<Bytes>) -> KernelResult<Predicate>
     Predicate::try_mumbling_bitmap_contains(manifest_dv, col!(LEAF_ROW_INDEX_COLUMN))
 }
 
-/// `schema` followed by the fields of each of `extra`.
-fn schema_with<'a>(
-    schema: &'a StructType,
-    extra: impl IntoIterator<Item = &'a StructType>,
-) -> SchemaRef {
-    let extra_fields = extra.into_iter().flat_map(StructType::fields);
+/// `schema` followed by the fields of `extra`.
+fn schema_with(schema: &StructType, extra: &StructType) -> SchemaRef {
     Arc::new(StructType::new_unchecked(
-        schema.fields().chain(extra_fields).cloned(),
+        schema.fields().chain(extra.fields()).cloned(),
     ))
 }
 
@@ -1086,8 +1071,7 @@ fn partition_values_map_type() -> KernelResult<MapType> {
     }
 }
 
-/// Validates the entries of a batch with [`SELECTED_COLUMN`] appended, and builds the
-/// `Add.deletionVector` helper columns of the selected entries.
+/// Validates the entries of a batch with [`SELECTED_COLUMN`] appended.
 ///
 /// Fails closed on the entries the read path cannot yet represent as an `Add`, rather than silently
 /// dropping or mis-translating them:
@@ -1103,9 +1087,7 @@ fn partition_values_map_type() -> KernelResult<MapType> {
 /// into [`ENCODED_PATH_HELPER`] values: the encoded path when encoding changes it, else null.
 #[derive(Default)]
 struct AddSelectionVisitor {
-    /// The helper columns `Add.deletionVector` is built from, with a row for every entry: only a
-    /// selected entry's deletion vector is kept.
-    deletion_vectors: AddDeletionVectorColumns,
+    /// The [`ENCODED_PATH_HELPER`] values, with a row for every entry.
     encoded_paths: Vec<Scalar>,
 }
 
@@ -1156,13 +1138,12 @@ impl RowVisitor for AddSelectionVisitor {
                 )));
             }
             let encoded_path = if getters[7].get(row, SELECTED_COLUMN)? {
-                check_selected_entry(row, location, getters, &mut self.deletion_vectors)?;
+                check_selected_entry(row, location, getters)?;
                 match amt_location_to_add_path(location)? {
                     Cow::Owned(path) => Some(path),
                     Cow::Borrowed(_) => None,
                 }
             } else {
-                self.deletion_vectors.push_null();
                 None
             };
             self.encoded_paths.push(encoded_path.into());
@@ -1245,13 +1226,11 @@ impl RowVisitor for LeafRefVisitor<'_> {
 }
 
 /// Rejects a selected (live `Data`) entry carrying a field the read path cannot yet translate into
-/// its `Add`, and appends its deletion vector to `deletion_vectors`. `getters` is
-/// [`AddSelectionVisitor`]'s column order.
+/// its `Add`. `getters` is [`AddSelectionVisitor`]'s column order.
 fn check_selected_entry<'a>(
     row: usize,
     location: &str,
     getters: &[&'a dyn GetData<'a>],
-    deletion_vectors: &mut AddDeletionVectorColumns,
 ) -> KernelResult<()> {
     let file_format: &str = getters[3].get(row, FILE_FORMAT)?;
     let parquet = DataFileFormat::Parquet.name();
@@ -1268,7 +1247,7 @@ fn check_selected_entry<'a>(
              '{location}' has {PARTITION_SPEC_ID} {spec_id}"
         )));
     }
-    let has_deletion_vector = deletion_vectors.try_push(row, &getters[ADD_SELECTION_DV_START..])?;
+    let has_deletion_vector = check_deletion_vector(row, &getters[ADD_SELECTION_DV_START..])?;
     let unsupported_modification = |field: &str| {
         KernelError::unsupported(format!(
             "AMT read path does not yet support a live entry with column files or an \
@@ -1485,7 +1464,7 @@ mod tests {
     fn leaf_schema() -> SchemaRef {
         schema_with(
             &ContentTreeNodeEntry::to_schema(),
-            [&schema! { not_null LEAF_ROW_INDEX_COLUMN: LONG }],
+            &schema! { not_null LEAF_ROW_INDEX_COLUMN: LONG },
         )
     }
 
