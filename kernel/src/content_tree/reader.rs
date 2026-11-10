@@ -15,8 +15,8 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::slice;
 use std::sync::{Arc, LazyLock};
-use std::{iter, slice};
 
 use bytes::Bytes;
 use url::Url;
@@ -100,8 +100,10 @@ pub(crate) fn read_add_actions_from_amt(
     let transform = Arc::new(EntryTransform::try_new(engine, ctx, kind)?);
     let converter =
         ManifestConverter::try_new(engine, Arc::clone(&transform), ParentColumns::none())?;
+    let leaf_refs =
+        LeafRefProjection::try_new(engine, &transform.read_schema, table_root, leaf_filter)?;
     let mut root_actions = Vec::new();
-    let mut leaves = LeafRefVisitor::new(table_root);
+    let mut leaves = Vec::new();
     let batches = engine
         .parquet_handler()
         .read_parquet_files_with_cancellation(
@@ -112,15 +114,11 @@ pub(crate) fn read_add_actions_from_amt(
         )?;
     for batch in batches {
         let batch = batch?;
-        let keep = match &leaf_filter {
-            Some(filter) => filter.apply(batch.as_ref())?,
-            None => vec![true; batch.len()],
-        };
-        leaves.visit_batch(batch.as_ref(), keep)?;
         let annotated = converter.annotate(batch.as_ref())?;
         root_actions.push(converter.convert(annotated.as_ref(), vec![])?);
+        leaves.extend(leaf_refs.leaf_refs(batch)?);
     }
-    let leaf_actions = LeafToAddActions::try_new(engine, leaves.leaves, ctx, cancellation_token)?;
+    let leaf_actions = LeafToAddActions::try_new(engine, leaves, ctx, cancellation_token)?;
     Ok(Box::new(
         root_actions
             .into_iter()
@@ -364,8 +362,8 @@ struct LeafRef {
     skipped: bool,
 }
 
-/// The columns [`LeafRef::try_from_getters`] reads, in getter order: the root entry's own fields
-/// followed by [`TRACKING_COLUMNS`].
+/// The columns [`LeafRef::try_from_getters`] reads from a [`LeafRefProjection`] batch, in getter
+/// order: the root entry's own fields followed by [`TRACKING_COLUMNS`].
 static LEAF_REF_COLUMNS: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
     let (tracking_names, tracking_types) = TRACKING_COLUMNS.as_ref();
     let names = [
@@ -434,6 +432,67 @@ impl LeafRef {
             )));
         }
         Ok(())
+    }
+}
+
+/// Turns the live `DataManifest` entries of root entry batches into [`LeafRef`]s. Unknown
+/// content types and statuses match no leaf reference, so batches must also go through
+/// [`ManifestConverter::convert`], whose checks reject them.
+struct LeafRefProjection {
+    /// Keeps the leaf references of a batch.
+    filter: Arc<dyn PredicateEvaluator>,
+    /// The table root relative leaf locations resolve against.
+    table_root: Url,
+    /// Decides which leaf references are [skipped](LeafRef::skipped), or `None` to read every
+    /// leaf (see [`StatsRead::leaf_filter`]).
+    leaf_filter: Option<DataSkippingFilter>,
+}
+
+impl LeafRefProjection {
+    /// Builds the filter for root entry batches read with `read_schema`, resolving relative
+    /// locations against `table_root` and skipping the leaves `leaf_filter` rules out.
+    fn try_new(
+        engine: &dyn Engine,
+        read_schema: &SchemaRef,
+        table_root: &Url,
+        leaf_filter: Option<DataSkippingFilter>,
+    ) -> KernelResult<Self> {
+        let handler = engine.evaluation_handler();
+        let filter = handler.new_predicate_evaluator(
+            read_schema.clone(),
+            Arc::new(live_entries_predicate(DataContentType::DataManifest)),
+        )?;
+        Ok(Self {
+            filter,
+            table_root: table_root.clone(),
+            leaf_filter,
+        })
+    }
+
+    /// The [`LeafRef`]s of `entries`, in row order.
+    fn leaf_refs(&self, entries: Box<dyn EngineData>) -> KernelResult<Vec<LeafRef>> {
+        let live_data_manifests = filter_by_predicate(self.filter.as_ref(), entries)?;
+        let mut visitor = LeafRefVisitor {
+            table_root: &self.table_root,
+            leaves: Vec::new(),
+        };
+        visitor.visit_rows_of(live_data_manifests.as_ref())?;
+        let mut leaves = visitor.leaves;
+        if let Some(leaf_filter) = &self.leaf_filter {
+            let keep = leaf_filter.apply(live_data_manifests.as_ref())?;
+            require!(
+                keep.len() == leaves.len(),
+                KernelError::internal_error(format!(
+                    "leaf filter selected {} rows of {} leaf references",
+                    keep.len(),
+                    leaves.len()
+                ))
+            );
+            for (leaf, keep) in leaves.iter_mut().zip(keep) {
+                leaf.skipped = !keep;
+            }
+        }
+        Ok(leaves)
     }
 }
 
@@ -585,8 +644,6 @@ static PARENT_COLUMNS_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 struct EntryTransform {
     /// The schema entry batches are read with.
     read_schema: SchemaRef,
-    /// [`Self::read_schema`] followed by the [`ParentColumns`].
-    marked_schema: SchemaRef,
     /// Appends [`SELECTED_COLUMN`] to a batch with the [`ParentColumns`].
     annotator: Arc<dyn ExpressionEvaluator>,
     /// Keeps the rows of a batch whose [`SELECTED_COLUMN`] is true.
@@ -602,19 +659,15 @@ impl EntryTransform {
     fn try_new(engine: &dyn Engine, ctx: &ReadContext, kind: ManifestKind) -> KernelResult<Self> {
         let handler = engine.evaluation_handler();
         let marked_schema = ParentColumns::schema(&kind.read_schema);
-        let (annotated_schema, annotate) = ProjectionStructPatchBuilder::new(&marked_schema)
+        let annotate = ProjectionStructPatchBuilder::new(&marked_schema)
             .append(
                 StructField::nullable(SELECTED_COLUMN, DataType::BOOLEAN),
                 Expression::from(selected_predicate()),
             )
             .build()?;
-        let annotator = handler.new_expression_evaluator(
-            marked_schema.clone(),
-            annotate,
-            annotated_schema.as_ref().clone().into(),
-        )?;
+        let annotator = patch_evaluator(engine, &marked_schema, &annotate)?;
         let helpers = schema_with(&kind.helpers, &ADD_HELPER_SCHEMA);
-        let augmented_schema = schema_with(&annotated_schema, &helpers);
+        let augmented_schema = schema_with(&annotate.0, &helpers);
         let selection_filter = handler.new_predicate_evaluator(
             augmented_schema.clone(),
             Arc::new(Predicate::from_expr(col!(SELECTED_COLUMN))),
@@ -626,7 +679,6 @@ impl EntryTransform {
         )?;
         Ok(Self {
             read_schema: kind.read_schema,
-            marked_schema,
             annotator,
             selection_filter,
             helpers,
@@ -652,11 +704,11 @@ impl ManifestConverter {
         transform: Arc<EntryTransform>,
         parent: ParentColumns,
     ) -> KernelResult<Self> {
-        let marker = engine.evaluation_handler().new_expression_evaluator(
-            transform.read_schema.clone(),
+        let mark = (
+            ParentColumns::schema(&transform.read_schema),
             parent.expression(&transform.read_schema)?,
-            transform.marked_schema.as_ref().clone().into(),
-        )?;
+        );
+        let marker = patch_evaluator(engine, &transform.read_schema, &mark)?;
         Ok(Self { transform, marker })
     }
 
@@ -792,6 +844,20 @@ impl LeafReadContext {
 /// past the leaf's last entry matches no entry.
 fn manifest_dv_removed(manifest_dv: impl Into<Bytes>) -> KernelResult<Predicate> {
     Predicate::try_mumbling_bitmap_contains(manifest_dv, col!(LEAF_ROW_INDEX_COLUMN))
+}
+
+/// An evaluator applying `patch`, a struct patch of batches with `input_schema` and the schema it
+/// produces.
+fn patch_evaluator(
+    engine: &dyn Engine,
+    input_schema: &SchemaRef,
+    (output_schema, patch): &(SchemaRef, ExpressionRef),
+) -> KernelResult<Arc<dyn ExpressionEvaluator>> {
+    engine.evaluation_handler().new_expression_evaluator(
+        input_schema.clone(),
+        patch.clone(),
+        output_schema.as_ref().clone().into(),
+    )
 }
 
 /// `schema` followed by the fields of `extra`.
@@ -962,13 +1028,24 @@ impl RowVisitor for FilePathVisitor {
 
 /// The entries that become `Add` actions: live, not removed `Data` entries.
 fn selected_predicate() -> Predicate {
-    let status = || col!(TRACKING, TRACKING_STATUS);
-    let live = TrackingStatus::LIVE.map(|live| Predicate::eq(status(), lit(live)));
-    Predicate::and_from([
-        Predicate::eq(col!(CONTENT_TYPE), lit(DataContentType::Data)),
-        Predicate::or_from(live),
+    Predicate::and(
+        live_entries_predicate(DataContentType::Data),
         Predicate::not(Predicate::from_expr(col!(REMOVED_COLUMN))),
-    ])
+    )
+}
+
+/// The [live](TrackingStatus::is_live) entries of `content_type`.
+fn live_entries_predicate(content_type: DataContentType) -> Predicate {
+    Predicate::and(
+        Predicate::eq(Expression::column([CONTENT_TYPE]), lit(content_type)),
+        live_status_predicate(),
+    )
+}
+
+/// The entries whose tracking status is [live](TrackingStatus::is_live).
+fn live_status_predicate() -> Predicate {
+    let status = || col!(TRACKING, TRACKING_STATUS);
+    Predicate::or_from(TrackingStatus::LIVE.map(|live| Predicate::eq(status(), lit(live))))
 }
 
 /// Validates each leaf entry and resolves its `first_row_id`, starting from `seed`. Returns the
@@ -1154,73 +1231,21 @@ impl RowVisitor for AddSelectionVisitor {
     }
 }
 
-/// Collects a [`LeafRef`] for every live `DataManifest` entry of the root-manifest entry batches
-/// it visits, in row order across batches. Non-live `DataManifest` entries and all other entries
-/// are skipped.
+/// Collects a [`LeafRef`] for every row of a [`LeafRefProjection`] batch, in row order.
 struct LeafRefVisitor<'u> {
-    /// The table root URL relative leaf locations resolve against.
+    /// The table root relative leaf locations resolve against.
     table_root: &'u Url,
     leaves: Vec<LeafRef>,
-    /// The leaf filter output of the batch [`Self::visit_batch`] is visiting, empty otherwise: row
-    /// `i`'s leaf is [skipped](LeafRef::skipped) when `keep[i]` is false.
-    keep: Vec<bool>,
-}
-
-impl<'u> LeafRefVisitor<'u> {
-    fn new(table_root: &'u Url) -> Self {
-        Self {
-            table_root,
-            leaves: Vec::new(),
-            keep: Vec::new(),
-        }
-    }
-
-    /// Collects the leaves of one root batch, skipping those whose row `keep` deselects.
-    fn visit_batch(&mut self, batch: &dyn EngineData, keep: Vec<bool>) -> KernelResult<()> {
-        require!(
-            keep.len() == batch.len(),
-            KernelError::internal_error(format!(
-                "leaf filter selected {} rows of a root batch of {}",
-                keep.len(),
-                batch.len()
-            ))
-        );
-        self.keep = keep;
-        let result = self.visit_rows_of(batch);
-        self.keep.clear();
-        result
-    }
 }
 
 impl RowVisitor for LeafRefVisitor<'_> {
     fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
-        static NAMES_AND_TYPES: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
-            let (names, types) = LEAF_REF_COLUMNS.as_ref();
-            let names = iter::once(ColumnName::new([CONTENT_TYPE])).chain(names.iter().cloned());
-            let types = iter::once(DataType::INTEGER).chain(types.iter().cloned());
-            (names.collect(), types.collect()).into()
-        });
-        NAMES_AND_TYPES.as_ref()
+        LEAF_REF_COLUMNS.as_ref()
     }
 
     fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
-        // `tracking.status` is the first tracking column; check it before parsing the rest of the
-        // row.
-        let status_index = tracking_start(getters);
         for row in 0..row_count {
-            let content_type = DataContentType::try_from_repr(getters[0].get(row, CONTENT_TYPE)?)?;
-            if content_type != DataContentType::DataManifest {
-                continue;
-            }
-            let status = getters[status_index].get(row, TRACKING_STATUS)?;
-            if !TrackingStatus::try_from_repr(status)?.is_live() {
-                continue;
-            }
-            let mut leaf = LeafRef::try_from_getters(row, &getters[1..], self.table_root)?;
-            let keep = self.keep.get(row).copied().ok_or_else(|| {
-                KernelError::internal_error("LeafRefVisitor visited a row outside `visit_batch`")
-            })?;
-            leaf.skipped = !keep;
+            let leaf = LeafRef::try_from_getters(row, getters, self.table_root)?;
             self.leaves.push(leaf);
         }
         Ok(())
@@ -1656,27 +1681,38 @@ mod tests {
             .unwrap()
     }
 
-    /// Collects the leaf references of `batches`, visiting each as its own root entry batch.
-    fn collect_leaf_refs(batches: &[&[ContentTreeNodeEntry]]) -> KernelResult<Vec<LeafRef>> {
-        let engine = SyncEngine::new();
-        let table_root = Url::parse("memory:///table/").unwrap();
-        let mut visitor = LeafRefVisitor::new(&table_root);
-        for entries in batches {
-            let batch = entry_batch(&engine, entries);
-            visitor.visit_batch(batch.as_ref(), vec![true; batch.len()])?;
+    /// Collects the leaf references of root entry `batches`.
+    fn collect_leaf_refs(
+        engine: &dyn Engine,
+        batches: impl IntoIterator<Item = Box<dyn EngineData>>,
+    ) -> KernelResult<Vec<LeafRef>> {
+        let schema = ManifestKind::root(None).read_schema;
+        let projection = LeafRefProjection::try_new(engine, &schema, &table_root(), None)?;
+        let mut leaves = Vec::new();
+        for batch in batches {
+            leaves.extend(projection.leaf_refs(batch)?);
         }
-        Ok(visitor.leaves)
+        Ok(leaves)
+    }
+
+    /// [`collect_leaf_refs`] over one root entry batch per slice of `batches`.
+    fn collect_entry_leaf_refs(batches: &[&[ContentTreeNodeEntry]]) -> KernelResult<Vec<LeafRef>> {
+        let engine = SyncEngine::new();
+        collect_leaf_refs(
+            &engine,
+            batches.iter().map(|entries| entry_batch(&engine, entries)),
+        )
     }
 
     #[rstest]
-    #[case::relative("metadata/leaf.parquet", "memory:///table/metadata/leaf.parquet")]
-    #[case::absolute("s3://bucket/leaf.parquet", "s3://bucket/leaf.parquet")]
+    #[case::relative("metadata/leaf 1.parquet", "memory:///table/metadata/leaf%201.parquet")]
+    #[case::absolute("s3://bucket/leaf 1.parquet", "s3://bucket/leaf%201.parquet")]
     fn leaf_ref_resolves_location_against_table_root(
         #[case] location: &str,
         #[case] expected: &str,
     ) {
         let entry = data_manifest_entry(location, 42, TrackingStatus::Existing);
-        let leaves = collect_leaf_refs(&[&[entry]]).unwrap();
+        let leaves = collect_entry_leaf_refs(&[&[entry]]).unwrap();
         assert_eq!(leaves[0].file_meta.location.as_str(), expected);
         assert_eq!(leaves[0].file_meta.size, 42);
     }
@@ -1697,7 +1733,7 @@ mod tests {
             dv,
             ..Default::default()
         });
-        let leaf = collect_leaf_refs(&[&[entry.clone()]])
+        let leaf = collect_entry_leaf_refs(&[&[entry.clone()]])
             .unwrap()
             .pop()
             .unwrap();
@@ -1708,9 +1744,8 @@ mod tests {
 
     #[test]
     fn leaf_ref_rejects_wrong_getter_count() {
-        let table_root = Url::parse("memory:///table/").unwrap();
         assert_result_error_with_message(
-            LeafRef::try_from_getters(0, &[], &table_root),
+            LeafRef::try_from_getters(0, &[], &table_root()),
             "AMT leaf reference getters, got 0",
         );
     }
@@ -1735,7 +1770,7 @@ mod tests {
             })
             .collect();
 
-        let leaves: Vec<_> = collect_leaf_refs(&[&first, &[], &second])
+        let leaves: Vec<_> = collect_entry_leaf_refs(&[&first, &[], &second])
             .unwrap()
             .into_iter()
             .map(|l| {
@@ -1750,8 +1785,11 @@ mod tests {
     }
 
     #[rstest]
-    #[case::unknown_content_type(&[CONTENT_TYPE], Scalar::Integer(9), "content type value: 9")]
-    #[case::unknown_status(&[TRACKING, TRACKING_STATUS], Scalar::Integer(9), "status value: 9")]
+    #[case::unparseable_location(
+        &[LOCATION],
+        Scalar::from("s3://bucket:port/leaf.parquet"),
+        "Failed to parse absolute AMT location \"s3://bucket:port/leaf.parquet\""
+    )]
     #[case::unresolvable_location(
         &[LOCATION],
         Scalar::from("s3://bucket/a/../leaf.parquet"),
@@ -1768,28 +1806,28 @@ mod tests {
         #[case] message: &str,
     ) {
         let engine = SyncEngine::new();
-        let table_root = Url::parse("memory:///table/").unwrap();
         let entry = data_manifest_entry("leaf.parquet", 1, TrackingStatus::Existing);
         let batch = struct_batch(&engine, &[with_field(&entry.into(), path, value)]);
-        let mut visitor = LeafRefVisitor::new(&table_root);
-        assert_result_error_with_message(
-            visitor.visit_batch(batch.as_ref(), vec![true; batch.len()]),
-            message,
-        );
+        assert_result_error_with_message(collect_leaf_refs(&engine, [batch]), message);
     }
 
-    #[test]
-    fn leaf_ref_visitor_does_not_reuse_selection_outside_visit_batch() {
+    #[rstest]
+    fn collect_leaf_refs_ignores_malformed_non_leaf_entry(
+        #[values(
+            data_manifest_entry("leaf.parquet", 1, TrackingStatus::Deleted),
+            added_data_entry("a.parquet", 1, 1, 0, 0)
+        )]
+        entry: ContentTreeNodeEntry,
+        #[values(
+            (&[LOCATION][..], Scalar::from("s3://bucket/a/../leaf.parquet")),
+            (&[FILE_SIZE_IN_BYTES][..], Scalar::Long(-1))
+        )]
+        malformed: (&[&str], Scalar),
+    ) {
         let engine = SyncEngine::new();
-        let table_root = Url::parse("memory:///table/").unwrap();
-        let entry = data_manifest_entry("leaf.parquet", 1, TrackingStatus::Existing);
-        let batch = entry_batch(&engine, &[entry]);
-        let mut visitor = LeafRefVisitor::new(&table_root);
-        visitor.visit_batch(batch.as_ref(), vec![false]).unwrap();
-        assert_result_error_with_message(
-            visitor.visit_rows_of(batch.as_ref()),
-            "visited a row outside `visit_batch`",
-        );
+        let (path, value) = malformed;
+        let batch = struct_batch(&engine, &[with_field(&entry.into(), path, value)]);
+        assert!(collect_leaf_refs(&engine, [batch]).unwrap().is_empty());
     }
 
     // === Manifest read schemas ===
@@ -2834,7 +2872,7 @@ mod tests {
     ) {
         let engine = SyncEngine::in_memory();
         let leaf = write_leaf(&engine, "metadata/leaf.parquet", &[], 5, 100);
-        let mut leaves = collect_leaf_refs(&[&[leaf.clone(), leaf]]).unwrap();
+        let mut leaves = collect_entry_leaf_refs(&[&[leaf.clone(), leaf]]).unwrap();
         leaves[0].skipped = first_skipped;
         leaves[1].skipped = second_skipped;
         let result = LeafToAddActions::try_new(&engine, leaves, &read_ctx(), None);
@@ -3075,8 +3113,16 @@ mod tests {
     #[rstest]
     #[case::content_type(&[CONTENT_TYPE], "Invalid AMT content type value: 5")]
     #[case::tracking_status(&[TRACKING, TRACKING_STATUS], "Invalid AMT tracking status value: 5")]
-    fn unknown_enum_value_errors(#[case] path: &[&str], #[case] message: &str) {
-        let entry: StructData = added_data_entry("f.parquet", 1, 1, 0, 0).into();
+    fn unknown_enum_value_errors(
+        #[case] path: &[&str],
+        #[case] message: &str,
+        #[values(
+            added_data_entry("f.parquet", 1, 1, 0, 0),
+            data_manifest_entry("leaf.parquet", 1, TrackingStatus::Existing)
+        )]
+        entry: ContentTreeNodeEntry,
+    ) {
+        let entry: StructData = entry.into();
         let result = convert_struct(with_field(&entry, path, Scalar::Integer(5)));
         assert_result_error_with_message(result, message);
     }
@@ -3914,12 +3960,14 @@ mod tests {
 
     /// Writes a root of two `DataManifest` entries whose `phys_id` stats are `[1, 9]` and
     /// `[200, 300]`. The first references `low`, which the test never writes; the second
-    /// references a leaf holding `high.parquet` (10 rows, `first_row_id` 1000). With `clustering`
-    /// set, the root also stores it as each entry's `clusteringProvider` value.
+    /// references a leaf holding `high.parquet` (10 rows, `first_row_id` 1000). With
+    /// `root_data_first`, the root starts with a `Data` entry for `root.parquet` (`first_row_id`
+    /// 0). When `clustering` is set, each root entry stores it as its `clusteringProvider`.
     fn write_root_of_ranged_leaves(
         engine: &dyn Engine,
         low: ContentTreeNodeEntry,
         clustering: Option<&str>,
+        root_data_first: bool,
     ) -> CheckpointAction {
         let high = write_leaf(
             engine,
@@ -3928,22 +3976,27 @@ mod tests {
             5,
             1000,
         );
+        let mut entries = vec![low, high];
+        let mut stats = vec![
+            x_stats(&x_full_stats(), &[1, 9, 10, 0]),
+            x_stats(&x_full_stats(), &[200, 300, 10, 0]),
+        ];
+        if root_data_first {
+            entries.insert(0, added_data_entry("root.parquet", 100, 10, 0, 1));
+            stats.insert(0, x_stats(&x_full_stats(), &[500, 600, 10, 0]));
+        }
         let (stats_type, stats) = match clustering {
             Some(value) => (
                 content_stats_with_clustering(),
-                [[1, 9, 10, 0], [200, 300, 10, 0]]
-                    .map(|x| with_clustering_stats(x_stats(&x_full_stats(), &x), value.into()))
-                    .into(),
+                stats
+                    .into_iter()
+                    .map(|s| with_clustering_stats(s, value.into()))
+                    .collect(),
             ),
-            None => (
-                x_full_stats(),
-                [[1, 9, 10, 0], [200, 300, 10, 0]]
-                    .map(|x| x_stats(&x_full_stats(), &x))
-                    .into(),
-            ),
+            None => (x_full_stats(), stats),
         };
         let location = table_root().join(ROOT_PATH).unwrap();
-        let root = write_manifest_with_stats(engine, location, &[low, high], &stats_type, stats);
+        let root = write_manifest_with_stats(engine, location, &entries, &stats_type, stats);
         checkpoint_action_with_root(ROOT_PATH, root.size as i64, 1).unwrap()
     }
 
@@ -3994,17 +4047,19 @@ mod tests {
     }
 
     /// A leaf whose root entry's stats rule out the predicate is never read: here it does not
-    /// exist, so reading it fails. The leaf that is read keeps its row IDs. A mapped file metadata
-    /// field does not change which leaves are skipped. If all leaves are skipped, none are read.
+    /// exist, so reading it fails. A root data entry or mapped file metadata must not affect leaf
+    /// skipping. If all leaves are skipped, none are read.
     #[rstest]
     #[case::unmapped(no_file_metadata, None)]
     #[case::mapped(clustering_mapping, Some(LIQUID))]
     fn read_add_actions_from_amt_never_reads_skipped_leaves(
         #[case] file_metadata: fn() -> FileMetadataRead,
         #[case] clustering: Option<&str>,
+        #[values(false, true)] root_data_first: bool,
     ) {
         let engine = shaped_engine(ReadShape::AsIs);
-        let checkpoint = write_root_of_ranged_leaves(&engine, missing_leaf(), clustering);
+        let checkpoint =
+            write_root_of_ranged_leaves(&engine, missing_leaf(), clustering, root_data_first);
 
         let skipped = read_tree_skipping_with(
             &engine,
@@ -4012,7 +4067,11 @@ mod tests {
             Pred::gt(col!("phys_id"), lit(100i64)),
             file_metadata(),
         );
-        assert_eq!(skipped.unwrap(), vec![("high.parquet".to_string(), 1000)]);
+        let mut expected = vec![("high.parquet".to_string(), 1000)];
+        if root_data_first {
+            expected.insert(0, ("root.parquet".to_string(), 0));
+        }
+        assert_eq!(skipped.unwrap(), expected);
 
         let all_skipped = read_tree_skipping_with(
             &engine,
@@ -4020,7 +4079,11 @@ mod tests {
             Pred::gt(col!("phys_id"), lit(1000i64)),
             file_metadata(),
         );
-        assert_eq!(all_skipped.unwrap(), vec![]);
+        let root_only: Vec<_> = expected
+            .into_iter()
+            .filter(|(path, _)| path == "root.parquet")
+            .collect();
+        assert_eq!(all_skipped.unwrap(), root_only);
 
         let read = read_tree_skipping_with(
             &engine,
@@ -4036,7 +4099,7 @@ mod tests {
         let engine = SyncEngine::in_memory();
         let mut unreadable = missing_leaf();
         unreadable.manifest_info.as_mut().unwrap().format_version = 0;
-        let checkpoint = write_root_of_ranged_leaves(&engine, unreadable, None);
+        let checkpoint = write_root_of_ranged_leaves(&engine, unreadable, None, false);
 
         let skipped =
             read_tree_skipping(&engine, &checkpoint, Pred::gt(col!("phys_id"), lit(100i64)));
