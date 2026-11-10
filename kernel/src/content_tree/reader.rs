@@ -527,8 +527,8 @@ struct ManifestKind {
 
 impl ManifestKind {
     /// A root manifest, read as [`ContentTreeNodeEntry::to_schema_with_content_stats`] with
-    /// `content_stats`. `Add.baseRowId` is the entry's `tracking.first_row_id`, which a root entry
-    /// must carry.
+    /// `content_stats`. `Add.baseRowId` is the entry's `tracking.first_row_id`, which
+    /// [`root_tracking_checks`] require to be non-null.
     fn root(content_stats: Option<StructType>) -> Self {
         Self {
             read_schema: Arc::new(ContentTreeNodeEntry::to_schema_with_content_stats(
@@ -540,7 +540,10 @@ impl ManifestKind {
                 .into_iter()
                 .chain(unsupported_entry_checks())
                 .collect(),
-            selected_checks: selected_entry_checks(),
+            selected_checks: selected_entry_checks()
+                .into_iter()
+                .chain(root_tracking_checks())
+                .collect(),
         }
     }
 
@@ -1203,6 +1206,34 @@ fn unknown_enum_error<T>(
         )),
         Err(e) => e,
     }
+}
+
+/// A root entry that becomes an `Add` must carry its own `first_row_id` and `sequence_number`: a
+/// root has no parent to inherit them from, and they become the `Add`'s row-tracking fields.
+fn root_tracking_checks() -> Vec<Check> {
+    let required = |field: &str| Predicate::is_not_null(Expression::column([TRACKING, field]));
+    vec![
+        Check::new(
+            "RootMissingFirstRowId",
+            required(FIRST_ROW_ID),
+            vec![column_name!(LOCATION)],
+            |values| missing_root_tracking_field(FIRST_ROW_ID, values),
+        ),
+        Check::new(
+            "RootMissingSequenceNumber",
+            required(SEQUENCE_NUMBER),
+            vec![column_name!(LOCATION)],
+            |values| missing_root_tracking_field(SEQUENCE_NUMBER, values),
+        ),
+    ]
+}
+
+/// The error for a root entry, whose location is the first of `values`, without tracking `field`.
+fn missing_root_tracking_field(field: &str, values: &[Option<&str>]) -> KernelError {
+    KernelError::missing_data(format!(
+        "AMT root manifest entry '{}' is missing required tracking field '{field}'",
+        diagnostic(values, 0)
+    ))
 }
 
 /// What every leaf entry must satisfy: it is a `Data` entry, and a live entry that is not `Added`
@@ -3252,8 +3283,8 @@ mod tests {
         );
     }
 
-    /// A dropped entry is not validated: an unsupported file format, partition spec, or deletion
-    /// vector on it must not fail the read.
+    /// A dropped entry is not validated: an unsupported file format, partition spec, deletion
+    /// vector, or null tracking values on it must not fail the read.
     #[rstest]
     fn dropped_entry_with_unsupported_fields_is_not_rejected(
         #[values(
@@ -3274,9 +3305,64 @@ mod tests {
             ..test_dv_info()
         });
         entry.tracking.modified_snapshot_id = Some(1);
+        entry.tracking.first_row_id = None;
+        entry.tracking.sequence_number = None;
         entry.column_files = Some(vec![test_column_file()]);
         let entry = with_field(&entry.into(), &[FILE_FORMAT], Scalar::from("orc"));
         assert_eq!(convert_struct(entry).unwrap().len(), 0);
+    }
+
+    #[rstest]
+    #[case::null_first_row_id(None, Some(1), FIRST_ROW_ID)]
+    #[case::null_sequence(Some(0), None, SEQUENCE_NUMBER)]
+    #[case::both_null(None, None, FIRST_ROW_ID)]
+    fn live_root_entry_with_null_tracking_field_errors(
+        #[case] first_row_id: Option<i64>,
+        #[case] sequence_number: Option<i64>,
+        #[case] field: &str,
+        #[values(
+            TrackingStatus::Existing,
+            TrackingStatus::Added,
+            TrackingStatus::Modified
+        )]
+        status: TrackingStatus,
+    ) {
+        let mut entry = added_data_entry("f.parquet", 10, 5, 0, 1);
+        entry.tracking.status = status;
+        entry.tracking.first_row_id = first_row_id;
+        entry.tracking.sequence_number = sequence_number;
+        assert_missing_data(
+            convert(&[entry]),
+            &format!(
+                "AMT root manifest entry 'f.parquet' is missing required tracking field '{field}'"
+            ),
+        );
+    }
+
+    // A live root DataManifest's tracking is required when its leaf is read, not by the root
+    // `Add` checks.
+    #[rstest]
+    fn live_root_data_manifest_with_null_tracking_is_not_an_add(
+        #[values(
+            TrackingStatus::Existing,
+            TrackingStatus::Added,
+            TrackingStatus::Modified
+        )]
+        status: TrackingStatus,
+    ) {
+        let mut entry = data_manifest_entry("leaf.parquet", 1, status);
+        entry.tracking.first_row_id = None;
+        entry.tracking.sequence_number = None;
+        assert_eq!(add_count(&[entry]), 0);
+    }
+
+    /// Asserts `result` is a `MissingData` error whose message contains `message`.
+    fn assert_missing_data(result: KernelResult<Box<dyn EngineData>>, message: &str) {
+        let err = result.err().unwrap();
+        assert!(
+            matches!(&err, KernelError::MissingData(m) if m.contains(message)),
+            "{err}"
+        );
     }
 
     #[rstest]
