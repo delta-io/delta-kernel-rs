@@ -32,7 +32,7 @@ use crate::content_tree::stats::{
 };
 use crate::content_tree::{
     AMT_FORMAT_VERSION, COLUMN_FILES, CONTENT_STATS_FIELD_NAME, CONTENT_TYPE, ColumnFile,
-    ContentTreeNodeEntry, DV_INFO_COLUMNS, DataContentType, DataFileFormat, FILE_FORMAT,
+    ContentTreeNodeEntry, DV_INFO, DV_INFO_COLUMNS, DataContentType, DataFileFormat, FILE_FORMAT,
     FILE_SIZE_IN_BYTES, FIRST_ROW_ID, FORMAT_VERSION, LOCATION, LOWER_BOUND, MANIFEST_DV,
     MANIFEST_INFO, MODIFIED_SNAPSHOT_ID, PARTITION_SPEC_ID, RECORD_COUNT, SEQUENCE_NUMBER, TAGS,
     TRACKING, TRACKING_COLUMNS, TRACKING_STATUS, TrackingInfo, TrackingStatus,
@@ -43,7 +43,7 @@ use crate::engine_data::{
 };
 use crate::expressions::{
     ArrayData, ColumnName, Expression, ExpressionRef, MapData, Predicate, PredicateRef, Scalar,
-    col, expr, lit, null_lit,
+    col, column_name, expr, lit, null_lit,
 };
 use crate::scan::data_skipping::DataSkippingFilter;
 use crate::scan::log_replay::{
@@ -438,7 +438,7 @@ impl LeafRef {
 
 /// Turns the live `DataManifest` entries of root entry batches into [`LeafRef`]s. Unknown
 /// content types and statuses match no leaf reference, so batches must also go through
-/// [`ManifestConverter::convert`], whose checks reject them.
+/// [`ManifestConverter::annotate`], whose [`known_value_checks`] reject them.
 struct LeafRefProjection {
     /// Keeps the leaf references of a batch.
     filter: Arc<dyn PredicateEvaluator>,
@@ -515,8 +515,12 @@ struct ManifestKind {
     base_row_id: Expression,
     /// Columns the caller of [`ManifestConverter::convert`] supplies for `base_row_id`.
     helpers: SchemaRef,
-    /// Conditions every entry of this kind must satisfy.
+    /// Conditions every entry of this kind must satisfy, checked by
+    /// [`ManifestConverter::annotate`].
     checks: Vec<Check>,
+    /// Conditions every entry of this kind that becomes an `Add` must satisfy, checked by
+    /// [`ManifestConverter::convert`].
+    selected_checks: Vec<Check>,
 }
 
 impl ManifestKind {
@@ -530,7 +534,11 @@ impl ManifestKind {
             )),
             base_row_id: col!(TRACKING, FIRST_ROW_ID),
             helpers: schema_ref! {},
-            checks: vec![],
+            checks: known_value_checks()
+                .into_iter()
+                .chain(unsupported_entry_checks())
+                .collect(),
+            selected_checks: selected_entry_checks(),
         }
     }
 
@@ -553,7 +561,13 @@ impl ManifestKind {
             read_schema: schema_with(&entries, &StructType::new_unchecked(metadata)),
             base_row_id: col!(FIRST_ROW_ID_HELPER),
             helpers: FIRST_ROW_ID_HELPER_SCHEMA.clone(),
-            checks: leaf_entry_checks(),
+            // A leaf holds only `Data` entries, which the leaf checks reject other content types
+            // for, so the unsupported-entry checks cannot fail there.
+            checks: known_value_checks()
+                .into_iter()
+                .chain(leaf_entry_checks())
+                .collect(),
+            selected_checks: selected_entry_checks(),
         }
     }
 }
@@ -567,11 +581,11 @@ static FIRST_ROW_ID_HELPER_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     nullable FIRST_ROW_ID_HELPER: LONG,
 };
 
-/// Column appended to an entry batch holding each selected entry's `location` encoded into the
+/// Column appended to the kept entries of a batch holding each entry's `location` encoded into the
 /// RFC 2396 form `Add.path` uses, or null when encoding leaves it unchanged.
 const ENCODED_PATH_HELPER: &str = "_encodedPath";
 
-/// Helper column [`ManifestConverter::convert`] appends to every entry batch after the caller's.
+/// Column [`ManifestConverter::convert`] appends to the kept entries before the `Add` transform.
 static ADD_HELPER_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     nullable ENCODED_PATH_HELPER: STRING,
 };
@@ -655,7 +669,9 @@ struct EntryTransform {
     checker: ConditionChecker,
     /// Keeps the rows of a batch whose [`SELECTED_COLUMN`] is true.
     selection_filter: Arc<dyn PredicateEvaluator>,
-    /// The kind's [`ManifestKind::helpers`] followed by [`ADD_HELPER_SCHEMA`].
+    /// Checks the kind's [`ManifestKind::selected_checks`] on the kept rows.
+    selected_checker: ConditionChecker,
+    /// The kind's [`ManifestKind::helpers`].
     helpers: SchemaRef,
     /// Evaluates a selected entry batch with the [`Self::helpers`] columns.
     evaluator: Arc<dyn ExpressionEvaluator>,
@@ -674,14 +690,18 @@ impl EntryTransform {
             .build()?;
         let annotator = patch_evaluator(engine, &marked_schema, &annotate)?;
         let checker = ConditionChecker::try_new(handler.as_ref(), annotate.0.clone(), kind.checks)?;
-        let helpers = schema_with(&kind.helpers, &ADD_HELPER_SCHEMA);
-        let augmented_schema = schema_with(&annotate.0, &helpers);
+        let augmented_schema = schema_with(&annotate.0, &kind.helpers);
         let selection_filter = handler.new_predicate_evaluator(
             augmented_schema.clone(),
             Arc::new(Predicate::from_expr(col!(SELECTED_COLUMN))),
         )?;
+        let selected_checker = ConditionChecker::try_new(
+            handler.as_ref(),
+            augmented_schema.clone(),
+            kind.selected_checks,
+        )?;
         let evaluator = handler.new_expression_evaluator(
-            augmented_schema,
+            schema_with(&augmented_schema, &ADD_HELPER_SCHEMA),
             Arc::new(build_entry_to_add_expression(ctx, &kind.base_row_id)?),
             DataType::from(ctx.add_schema().as_ref().clone()),
         )?;
@@ -690,7 +710,8 @@ impl EntryTransform {
             annotator,
             checker,
             selection_filter,
-            helpers,
+            selected_checker,
+            helpers: kind.helpers,
             evaluator,
         })
     }
@@ -725,11 +746,13 @@ impl ManifestConverter {
     /// with [`EntryTransform::read_schema`], producing the input of [`Self::convert`].
     ///
     /// # Errors
-    /// Returns the error of the first entry that fails one of the kind's [`ManifestKind::checks`].
+    /// Returns the error of the first entry that fails one of the kind's [`ManifestKind::checks`]
+    /// or the [`UnsupportedEntryVisitor`] checks.
     fn annotate(&self, entries: &dyn EngineData) -> KernelResult<Box<dyn EngineData>> {
         let marked = self.marker.evaluate(entries)?;
         let annotated = self.transform.annotator.evaluate(marked.as_ref())?;
         self.transform.checker.check(annotated.as_ref())?;
+        UnsupportedEntryVisitor.visit_rows_of(annotated.as_ref())?;
         Ok(annotated)
     }
 
@@ -737,37 +760,41 @@ impl ManifestConverter {
     /// entries that read as live data files. `helper_columns` are the kind's
     /// [`ManifestKind::helpers`], one value per entry.
     ///
-    /// An entry becomes an `Add` when its `content_type` is [`DataContentType::Data`], its
-    /// tracking status is [live](TrackingStatus::is_live), and it is not removed; every other entry
-    /// is dropped. [`DataContentType::DataManifest`] entries are dropped too: expanding a leaf
-    /// manifest into its data files is the caller's responsibility. Dropped entries skip the
-    /// `Add`-specific checks. The result has schema [`ReadContext::add_schema`].
+    /// An entry becomes an `Add` when its `content_type` is [`DataContentType::Data`], its tracking
+    /// status is [live](TrackingStatus::is_live), and it is not removed; every other entry is
+    /// dropped. [`DataContentType::DataManifest`] entries are dropped too: expanding a leaf
+    /// manifest into its data files is the caller's responsibility. Only the kept entries go
+    /// through the `Add`-specific checks. The result has schema [`ReadContext::add_schema`].
     ///
     /// # Errors
-    /// Returns an error if an entry carries an unknown content-type or tracking-status value, if a
-    /// delete manifest entry is live, if a selected (live `Data`) entry is not Parquet, has a
-    /// non-zero partition spec id, carries column files, a `modified_snapshot_id`, or a deletion
-    /// vector with no `Add` equivalent, if a selected entry's `location` cannot be encoded as an
-    /// `Add.path` (see [`amt_location_to_add_path`]), if a selected entry's deletion vector offset
-    /// or size does not fit in an i32, or if an evaluator fails to evaluate.
+    /// Returns an error if a kept entry fails one of the kind's [`ManifestKind::selected_checks`],
+    /// has a deletion vector with no `Add` equivalent, has a `location` that cannot be encoded as
+    /// an `Add.path` (see [`amt_location_to_add_path`]), has a deletion vector offset or size that
+    /// does not fit in an i32, or if an evaluator fails to evaluate.
     fn convert(
         &self,
         annotated: &dyn EngineData,
         helper_columns: Vec<ArrayData>,
     ) -> KernelResult<Box<dyn EngineData>> {
         let transform = &self.transform;
-        let mut visitor = AddSelectionVisitor::default();
-        visitor.visit_rows_of(annotated)?;
-        let mut columns = helper_columns;
-        columns.push(ArrayData::try_new(
-            ArrayType::new(DataType::STRING, true),
-            visitor.encoded_paths,
-        )?);
-        let augmented = annotated.append_columns(transform.helpers.clone(), columns)?;
+        let augmented = annotated.append_columns(transform.helpers.clone(), helper_columns)?;
         let selected_entries = filter_by_predicate(transform.selection_filter.as_ref(), augmented)?;
         transform
+            .selected_checker
+            .check(selected_entries.as_ref())?;
+        DeletionVectorCheckVisitor.visit_rows_of(selected_entries.as_ref())?;
+        let mut paths = EncodedPathVisitor::default();
+        paths.visit_rows_of(selected_entries.as_ref())?;
+        let with_paths = selected_entries.append_columns(
+            ADD_HELPER_SCHEMA.clone(),
+            vec![ArrayData::try_new(
+                ArrayType::new(DataType::STRING, true),
+                paths.encoded_paths,
+            )?],
+        )?;
+        transform
             .evaluator
-            .evaluate(selected_entries.as_ref())
+            .evaluate(with_paths.as_ref())
             .map_err(|e| {
                 KernelError::generic(format!(
                     "Failed to convert AMT entries to Add actions (deletion vector offset and \
@@ -1058,8 +1085,113 @@ fn live_entries_predicate(content_type: DataContentType) -> Predicate {
 
 /// The entries whose tracking status is [live](TrackingStatus::is_live).
 fn live_status_predicate() -> Predicate {
-    let status = || col!(TRACKING, TRACKING_STATUS);
-    Predicate::or_from(TrackingStatus::LIVE.map(|live| Predicate::eq(status(), lit(live))))
+    column_in(&[TRACKING, TRACKING_STATUS], TrackingStatus::LIVE)
+}
+
+/// The entries whose `column` equals one of `values`.
+fn column_in<T: Into<Scalar>>(column: &[&str], values: impl IntoIterator<Item = T>) -> Predicate {
+    let column = || Expression::column(column.iter().copied());
+    Predicate::or_from(
+        values
+            .into_iter()
+            .map(|value| Predicate::eq(column(), lit(value))),
+    )
+}
+
+/// Rejects entries with an unknown content-type or tracking-status value.
+fn known_value_checks() -> Vec<Check> {
+    vec![
+        Check::new(
+            "UnknownContentType",
+            column_in(&[CONTENT_TYPE], DataContentType::ALL),
+            vec![column_name!(CONTENT_TYPE)],
+            |values| unknown_enum_error(values, CONTENT_TYPE, DataContentType::try_from_repr),
+        ),
+        Check::new(
+            "UnknownTrackingStatus",
+            column_in(&[TRACKING, TRACKING_STATUS], TrackingStatus::ALL),
+            vec![ColumnName::new([TRACKING, TRACKING_STATUS])],
+            |values| unknown_enum_error(values, TRACKING_STATUS, TrackingStatus::try_from_repr),
+        ),
+    ]
+}
+
+/// Rejects a live delete manifest root entry rather than silently dropping it, since dropping it
+/// would read the rows it deletes back as live.
+fn unsupported_entry_checks() -> Vec<Check> {
+    vec![Check::new(
+        "LiveDeleteManifest",
+        Predicate::not(live_entries_predicate(DataContentType::DeleteManifest)),
+        vec![column_name!(LOCATION)],
+        |values| {
+            KernelError::unsupported(format!(
+                "AMT read path does not yet support live {:?} entry '{}'",
+                DataContentType::DeleteManifest,
+                diagnostic(values, 0)
+            ))
+        },
+    )]
+}
+
+/// Conditions a kept entry must satisfy to become an `Add` (see [`selected_predicate`]).
+fn selected_entry_checks() -> Vec<Check> {
+    let spec_id = || col!(PARTITION_SPEC_ID);
+    vec![
+        Check::new(
+            "NonZeroPartitionSpec",
+            Predicate::or(
+                Predicate::is_null(spec_id()),
+                Predicate::eq(spec_id(), lit(0)),
+            ),
+            vec![column_name!(LOCATION), column_name!(PARTITION_SPEC_ID)],
+            |values| {
+                KernelError::unsupported(format!(
+                    "AMT read path does not yet support partition specs; entry '{}' has \
+                     {PARTITION_SPEC_ID} {}",
+                    diagnostic(values, 0),
+                    diagnostic(values, 1)
+                ))
+            },
+        ),
+        // A modification is the only reason to set `modified_snapshot_id`, and a deletion vector
+        // is the only one this path recognizes, so a DV-less entry carrying one has an
+        // unrecognized modification.
+        Check::new(
+            "UnrecognizedModification",
+            Predicate::or(
+                Predicate::is_null(Expression::column([TRACKING, MODIFIED_SNAPSHOT_ID])),
+                Predicate::is_not_null(Expression::column([DV_INFO])),
+            ),
+            vec![column_name!(LOCATION)],
+            |values| {
+                unsupported_modification(diagnostic(values, 0), "non-null", MODIFIED_SNAPSHOT_ID)
+            },
+        ),
+    ]
+}
+
+/// The error for the entry at `location` whose `field` is `state` (e.g. `non-null`), marking a
+/// modification a plain `Add` would drop.
+fn unsupported_modification(location: &str, state: &str, field: &str) -> KernelError {
+    KernelError::unsupported(format!(
+        "AMT read path does not yet support a live entry with column files or an unrecognized \
+         modification (entry '{location}' has {state} '{field}')"
+    ))
+}
+
+/// The error for an entry whose `column` holds the unknown enum value in the first of `values`.
+fn unknown_enum_error<T>(
+    values: &[Option<&str>],
+    column: &str,
+    try_from_repr: fn(i32) -> KernelResult<T>,
+) -> KernelError {
+    match diagnostic_i32(values, 0, column).and_then(try_from_repr) {
+        Ok(_) => KernelError::internal_error(format!(
+            "AMT {column} value '{}' failed its check but is known",
+            diagnostic(values, 0)
+        )),
+        Err(e) => e,
+    }
 }
 
 /// What every leaf entry must satisfy: it is a `Data` entry, and a live entry that is not `Added`
@@ -1201,159 +1333,95 @@ fn partition_values_map_type() -> KernelResult<MapType> {
     }
 }
 
-/// Validates the entries of a [`ManifestConverter::annotate`]d batch.
-///
-/// Fails closed on the entries the read path cannot yet represent as an `Add`, rather than silently
-/// dropping or mis-translating them:
-/// - an entry with an unknown content-type or tracking-status value;
-/// - a live delete manifest entry, since dropping it would read the rows it deletes back as live;
-/// - a live data manifest entry with column files, which the read path cannot yet apply to the
-///   leaf's entries;
-/// - a selected entry that is not Parquet or has a non-zero partition spec id;
-/// - a selected entry that carries column files, whose updated values a plain `Add` would drop;
-/// - a selected entry whose deletion vector has no
-///   [`DeletionVectorDescriptor`](crate::actions::deletion_vector::DeletionVectorDescriptor)
-///   equivalent.
-///
-/// Alongside, it encodes each selected entry's raw `location` (see [`amt_location_to_add_path`])
-/// into [`ENCODED_PATH_HELPER`] values: the encoded path when encoding changes it, else null.
-#[derive(Default)]
-struct AddSelectionVisitor {
-    /// The [`ENCODED_PATH_HELPER`] values, with a row for every entry.
-    encoded_paths: Vec<Scalar>,
+/// Validates the deletion vectors of selected entries: each must have a
+/// [`DeletionVectorDescriptor`](crate::actions::deletion_vector::DeletionVectorDescriptor)
+/// equivalent (see [`check_deletion_vector`]).
+struct DeletionVectorCheckVisitor;
+
+impl RowVisitor for DeletionVectorCheckVisitor {
+    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+        DV_INFO_COLUMNS.as_ref()
+    }
+
+    fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
+        for row in 0..row_count {
+            check_deletion_vector(row, getters)?;
+        }
+        Ok(())
+    }
 }
 
-/// Index of the first [`DV_INFO_COLUMNS`] getter in [`AddSelectionVisitor`]'s getters, which end
-/// with them.
-const ADD_SELECTION_DV_START: usize = 8;
+/// Rejects the entries of an [`ManifestConverter::annotate`]d batch that the read path cannot yet
+/// represent, using checks no condition expresses:
+/// - a live data manifest entry with column files, which the read path cannot yet apply to the
+///   leaf's entries;
+/// - a selected entry that is not Parquet (compared case-insensitively);
+/// - a selected entry with column files, whose updated values a plain `Add` would drop.
+struct UnsupportedEntryVisitor;
 
-impl RowVisitor for AddSelectionVisitor {
+impl RowVisitor for UnsupportedEntryVisitor {
     fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
         static NAMES_AND_TYPES: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
-            let names: [ColumnName; ADD_SELECTION_DV_START] = [
-                ColumnName::new([CONTENT_TYPE]),
-                ColumnName::new([TRACKING, TRACKING_STATUS]),
-                ColumnName::new([LOCATION]),
-                ColumnName::new([FILE_FORMAT]),
-                ColumnName::new([PARTITION_SPEC_ID]),
-                ColumnName::new([TRACKING, MODIFIED_SNAPSHOT_ID]),
-                ColumnName::new([COLUMN_FILES]),
-                ColumnName::new([SELECTED_COLUMN]),
-            ];
-            let types: [DataType; ADD_SELECTION_DV_START] = [
-                DataType::INTEGER,
-                DataType::INTEGER,
-                DataType::STRING,
-                DataType::STRING,
-                DataType::INTEGER,
-                DataType::LONG,
-                ArrayType::new(ColumnFile::to_schema(), false).into(),
-                DataType::BOOLEAN,
-            ];
-            let (dv_names, dv_types) = DV_INFO_COLUMNS.as_ref();
-            let names = names.into_iter().chain(dv_names.iter().cloned());
-            let types = types.into_iter().chain(dv_types.iter().cloned());
-            (names.collect(), types.collect()).into()
+            (
+                vec![
+                    ColumnName::new([CONTENT_TYPE]),
+                    ColumnName::new([TRACKING, TRACKING_STATUS]),
+                    ColumnName::new([SELECTED_COLUMN]),
+                    ColumnName::new([LOCATION]),
+                    ColumnName::new([FILE_FORMAT]),
+                    ColumnName::new([COLUMN_FILES]),
+                ],
+                vec![
+                    DataType::INTEGER,
+                    DataType::INTEGER,
+                    DataType::BOOLEAN,
+                    DataType::STRING,
+                    DataType::STRING,
+                    ArrayType::new(ColumnFile::to_schema(), false).into(),
+                ],
+            )
+                .into()
         });
         NAMES_AND_TYPES.as_ref()
     }
 
     fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
-        self.encoded_paths.reserve(row_count);
         for row in 0..row_count {
+            let location: &str = getters[3].get(row, LOCATION)?;
+            let has_column_files =
+                || has_column_files(getters[5].get_struct_list(row, COLUMN_FILES)?);
+            if getters[2].get(row, SELECTED_COLUMN)? {
+                let file_format: &str = getters[4].get(row, FILE_FORMAT)?;
+                let parquet = DataFileFormat::Parquet.name();
+                if !file_format.eq_ignore_ascii_case(parquet) {
+                    return Err(KernelError::unsupported(format!(
+                        "AMT read path only supports {parquet} data files; entry '{location}' \
+                         has file format '{file_format}'"
+                    )));
+                }
+                if has_column_files()? {
+                    return Err(unsupported_modification(
+                        location,
+                        "non-empty",
+                        COLUMN_FILES,
+                    ));
+                }
+                continue;
+            }
             let content_type = DataContentType::try_from_repr(getters[0].get(row, CONTENT_TYPE)?)?;
             let status = TrackingStatus::try_from_repr(getters[1].get(row, TRACKING_STATUS)?)?;
-            let location: &str = getters[2].get(row, LOCATION)?;
-            if content_type == DataContentType::DeleteManifest && status.is_live() {
-                return Err(KernelError::unsupported(format!(
-                    "AMT read path does not yet support live {content_type:?} entry '{location}'"
-                )));
-            }
             if content_type == DataContentType::DataManifest
                 && status.is_live()
-                && has_column_files(getters[6].get_struct_list(row, COLUMN_FILES)?)?
+                && has_column_files()?
             {
                 return Err(KernelError::unsupported(format!(
                     "AMT read path does not yet support column files on a leaf manifest; \
                      DataManifest entry '{location}' has {COLUMN_FILES} set"
                 )));
             }
-            let encoded_path = if getters[7].get(row, SELECTED_COLUMN)? {
-                check_selected_entry(row, location, getters)?;
-                match amt_location_to_add_path(location)? {
-                    Cow::Owned(path) => Some(path),
-                    Cow::Borrowed(_) => None,
-                }
-            } else {
-                None
-            };
-            self.encoded_paths.push(encoded_path.into());
         }
         Ok(())
     }
-}
-
-/// Collects a [`LeafRef`] for every row of a [`LeafRefProjection`] batch, in row order.
-struct LeafRefVisitor<'u> {
-    /// The table root relative leaf locations resolve against.
-    table_root: &'u Url,
-    leaves: Vec<LeafRef>,
-}
-
-impl RowVisitor for LeafRefVisitor<'_> {
-    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
-        LEAF_REF_COLUMNS.as_ref()
-    }
-
-    fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
-        for row in 0..row_count {
-            let leaf = LeafRef::try_from_getters(row, getters, self.table_root)?;
-            self.leaves.push(leaf);
-        }
-        Ok(())
-    }
-}
-
-/// Rejects a selected (live `Data`) entry carrying a field the read path cannot yet translate into
-/// its `Add`. `getters` is [`AddSelectionVisitor`]'s column order.
-fn check_selected_entry<'a>(
-    row: usize,
-    location: &str,
-    getters: &[&'a dyn GetData<'a>],
-) -> KernelResult<()> {
-    let file_format: &str = getters[3].get(row, FILE_FORMAT)?;
-    let parquet = DataFileFormat::Parquet.name();
-    if !file_format.eq_ignore_ascii_case(parquet) {
-        return Err(KernelError::unsupported(format!(
-            "AMT read path only supports {parquet} data files; entry '{location}' \
-             has file format '{file_format}'"
-        )));
-    }
-    let spec_id: Option<i32> = getters[4].get_opt(row, PARTITION_SPEC_ID)?;
-    if let Some(spec_id) = spec_id.filter(|&id| id != 0) {
-        return Err(KernelError::unsupported(format!(
-            "AMT read path does not yet support partition specs; entry \
-             '{location}' has {PARTITION_SPEC_ID} {spec_id}"
-        )));
-    }
-    let has_deletion_vector = check_deletion_vector(row, &getters[ADD_SELECTION_DV_START..])?;
-    let unsupported_modification = |field: &str| {
-        KernelError::unsupported(format!(
-            "AMT read path does not yet support a live entry with column files or an \
-             unrecognized modification (entry '{location}' has non-null '{field}')"
-        ))
-    };
-    if has_column_files(getters[6].get_struct_list(row, COLUMN_FILES)?)? {
-        return Err(unsupported_modification(COLUMN_FILES));
-    }
-    // A modification is the only reason to set `modified_snapshot_id`, and a deletion vector is the
-    // only one this path recognizes, so a DV-less entry carrying one has an unrecognized
-    // modification.
-    let modified_snapshot_id: Option<i64> = getters[5].get_opt(row, MODIFIED_SNAPSHOT_ID)?;
-    if modified_snapshot_id.is_some() && !has_deletion_vector {
-        return Err(unsupported_modification(MODIFIED_SNAPSHOT_ID));
-    }
-    Ok(())
 }
 
 /// Whether `column_files` holds at least one column file: an empty list carries no column updates.
@@ -1385,9 +1453,57 @@ impl RowVisitor for ColumnFileCounter {
     }
 }
 
+/// Encodes each visited entry's raw `location` (see [`amt_location_to_add_path`]) into
+/// [`ENCODED_PATH_HELPER`] values: the encoded path when encoding changes it, else null.
+#[derive(Default)]
+struct EncodedPathVisitor {
+    encoded_paths: Vec<Scalar>,
+}
+
+impl RowVisitor for EncodedPathVisitor {
+    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+        static NAMES_AND_TYPES: LazyLock<ColumnNamesAndTypes> =
+            LazyLock::new(|| (vec![ColumnName::new([LOCATION])], vec![DataType::STRING]).into());
+        NAMES_AND_TYPES.as_ref()
+    }
+
+    fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
+        self.encoded_paths.reserve(row_count);
+        for row in 0..row_count {
+            let encoded_path = match amt_location_to_add_path(getters[0].get(row, LOCATION)?)? {
+                Cow::Owned(path) => Some(path),
+                Cow::Borrowed(_) => None,
+            };
+            self.encoded_paths.push(encoded_path.into());
+        }
+        Ok(())
+    }
+}
+
+/// Collects a [`LeafRef`] for every row of a [`LeafRefProjection`] batch, in row order.
+struct LeafRefVisitor<'u> {
+    /// The table root relative leaf locations resolve against.
+    table_root: &'u Url,
+    leaves: Vec<LeafRef>,
+}
+
+impl RowVisitor for LeafRefVisitor<'_> {
+    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+        LEAF_REF_COLUMNS.as_ref()
+    }
+
+    fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
+        for row in 0..row_count {
+            let leaf = LeafRef::try_from_getters(row, getters, self.table_root)?;
+            self.leaves.push(leaf);
+        }
+        Ok(())
+    }
+}
+
 /// Visitor behind [`assign_first_row_ids`].
 ///
-/// Errors if an entry's status is unknown, if it is live with a null `first_row_id` and a negative
+/// Errors if an entry's status is unknown, if an entry needing a `first_row_id` has a negative
 /// `record_count`, or if assignment overflows `i64`.
 struct LeafEntryVisitor {
     /// Next unassigned `first_row_id`.
@@ -3118,13 +3234,29 @@ mod tests {
 
     #[rstest]
     fn live_delete_manifest_entry_errors(
-        #[values(TrackingStatus::Existing, TrackingStatus::Added)] status: TrackingStatus,
+        #[values(
+            TrackingStatus::Existing,
+            TrackingStatus::Added,
+            TrackingStatus::Modified
+        )]
+        status: TrackingStatus,
     ) {
         let mut entry = added_data_entry("deletes.parquet", 1, 1, 0, 0);
         entry.content_type = DataContentType::DeleteManifest;
         entry.tracking.status = status;
-        let result = convert(&[entry]);
-        assert_result_error_with_message(result, "live DeleteManifest entry");
+        assert_unsupported(
+            convert(&[entry]),
+            "live DeleteManifest entry 'deletes.parquet'",
+        );
+    }
+
+    /// Asserts `result` is an `Unsupported` error whose message contains `message`.
+    fn assert_unsupported(result: KernelResult<Box<dyn EngineData>>, message: &str) {
+        let err = result.err().unwrap();
+        assert!(
+            matches!(&err, KernelError::Unsupported(m) if m.contains(message)),
+            "{err}"
+        );
     }
 
     /// A dropped entry is not validated: an unsupported file format, partition spec, or deletion
@@ -3143,7 +3275,10 @@ mod tests {
         entry.content_type = content_type;
         entry.tracking.status = status;
         entry.spec_id = Some(7);
-        entry.deletion_vector = Some(test_dv_info());
+        entry.deletion_vector = Some(DeletionVectorInfo {
+            size_in_bytes: 7,
+            ..test_dv_info()
+        });
         entry.tracking.modified_snapshot_id = Some(1);
         entry.column_files = Some(vec![test_column_file()]);
         let entry = with_field(&entry.into(), &[FILE_FORMAT], Scalar::from("orc"));
@@ -3191,7 +3326,27 @@ mod tests {
         let mut entry = added_data_entry("f.parquet", 1, 1, 0, 0);
         entry.spec_id = spec_id;
         let entry = with_field(&entry.into(), &[FILE_FORMAT], Scalar::from(file_format));
-        assert_result_error_with_message(convert_struct(entry), message);
+        assert_unsupported(convert_struct(entry), message);
+    }
+
+    #[rstest]
+    #[case::file_format(&[FILE_FORMAT], Scalar::from("orc"), "entry 'kept.parquet' has file format")]
+    #[case::spec_id(&[PARTITION_SPEC_ID], Scalar::Integer(2), "entry 'kept.parquet' has spec_id 2")]
+    fn selected_entry_error_names_kept_entry_after_dropped_one(
+        #[case] path: &[&str],
+        #[case] value: Scalar,
+        #[case] message: &str,
+    ) {
+        let dropped = with_status(
+            added_data_entry("dropped.parquet", 1, 1, 0, 0),
+            TrackingStatus::Deleted,
+        );
+        let kept = added_data_entry("kept.parquet", 1, 1, 1, 0);
+        let rows = [dropped, kept].map(|entry| with_field(&entry.into(), path, value.clone()));
+        let engine = SyncEngine::new();
+        let batch = struct_batch(&engine, &rows);
+        let result = convert_root_entries_to_add_actions(&engine, batch.as_ref(), &read_ctx());
+        assert_unsupported(result, message);
     }
 
     #[rstest]
@@ -3200,16 +3355,28 @@ mod tests {
         false,
         false,
         true,
-        MODIFIED_SNAPSHOT_ID
+        "has non-null 'modified_snapshot_id'"
     )]
-    #[case::modified_column_files(TrackingStatus::Modified, false, true, true, COLUMN_FILES)]
-    #[case::modified_dv_and_column_files(TrackingStatus::Modified, true, true, true, COLUMN_FILES)]
+    #[case::modified_column_files(
+        TrackingStatus::Modified,
+        false,
+        true,
+        true,
+        "has non-empty 'column_files'"
+    )]
+    #[case::modified_dv_and_column_files(
+        TrackingStatus::Modified,
+        true,
+        true,
+        true,
+        "has non-empty 'column_files'"
+    )]
     fn live_entry_with_modification_errors(
         #[case] status: TrackingStatus,
         #[case] set_deletion_vector: bool,
         #[case] set_column_files: bool,
         #[case] set_modified_snapshot_id: bool,
-        #[case] field: &str,
+        #[case] message: &str,
     ) {
         let mut entry = added_data_entry("f.parquet", 10, 5, 0, 1);
         entry.tracking.status = status;
@@ -3222,8 +3389,7 @@ mod tests {
         if set_modified_snapshot_id {
             entry.tracking.modified_snapshot_id = Some(1);
         }
-        let result = convert(&[entry]);
-        assert_result_error_with_message(result, &format!("has non-null '{field}'"));
+        assert_unsupported(convert(&[entry]), message);
     }
 
     // The conversion's error cases are covered in `dv_conversion`; this checks one propagates.
@@ -3667,6 +3833,8 @@ mod tests {
             TrackingStatus::Deleted
         )]
         status: TrackingStatus,
+        #[values(Predicate::FALSE, manifest_dv_removed(mumbling_bitmap(&[0])).unwrap())]
+        removed: Predicate,
     ) {
         let engine = SyncEngine::new();
         let entry = with_status(
@@ -3675,7 +3843,7 @@ mod tests {
         );
         let entry = with_field(&entry.into(), path, value);
         let batch = with_row_indexes(struct_batch(&engine, &[entry]), [Scalar::Long(0)]);
-        let mut ctx = leaf_ctx(&engine, Predicate::FALSE);
+        let mut ctx = leaf_ctx(&engine, removed);
         let err = ctx
             .convert_leaf_entries_to_add_actions(batch.as_ref())
             .err()
@@ -3688,7 +3856,7 @@ mod tests {
 
     #[rstest]
     #[case::empty(vec![], None)]
-    #[case::rejected(vec![leaf_entry_with_column_files()], Some("has non-null 'column_files'"))]
+    #[case::rejected(vec![leaf_entry_with_column_files()], Some("has non-empty 'column_files'"))]
     fn leaf_batch_without_adds_preserves_next_row_id(
         #[case] entries: Vec<ContentTreeNodeEntry>,
         #[case] error: Option<&str>,
