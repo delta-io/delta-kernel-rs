@@ -24,6 +24,7 @@ use url::Url;
 use crate::actions::{ADD_NAME, ADD_SCHEMA, CheckpointAction, STATS_PARSED};
 use crate::amt_path_util::{amt_location_to_add_path, amt_manifest_filemeta};
 use crate::cancellation::CancellationTokenRef;
+use crate::content_tree::conditions::{Check, ConditionChecker, diagnostic, diagnostic_i32};
 use crate::content_tree::dv_conversion::{add_deletion_vector_expression, check_deletion_vector};
 use crate::content_tree::file_metadata::{CLUSTERING_PROVIDER_TYPE, FileMetadataFieldIds};
 use crate::content_tree::stats::{
@@ -514,6 +515,8 @@ struct ManifestKind {
     base_row_id: Expression,
     /// Columns the caller of [`ManifestConverter::convert`] supplies for `base_row_id`.
     helpers: SchemaRef,
+    /// Conditions every entry of this kind must satisfy.
+    checks: Vec<Check>,
 }
 
 impl ManifestKind {
@@ -527,6 +530,7 @@ impl ManifestKind {
             )),
             base_row_id: col!(TRACKING, FIRST_ROW_ID),
             helpers: schema_ref! {},
+            checks: vec![],
         }
     }
 
@@ -549,6 +553,7 @@ impl ManifestKind {
             read_schema: schema_with(&entries, &StructType::new_unchecked(metadata)),
             base_row_id: col!(FIRST_ROW_ID_HELPER),
             helpers: FIRST_ROW_ID_HELPER_SCHEMA.clone(),
+            checks: leaf_entry_checks(),
         }
     }
 }
@@ -646,6 +651,8 @@ struct EntryTransform {
     read_schema: SchemaRef,
     /// Appends [`SELECTED_COLUMN`] to a batch with the [`ParentColumns`].
     annotator: Arc<dyn ExpressionEvaluator>,
+    /// Checks the kind's [`ManifestKind::checks`] on annotated batches.
+    checker: ConditionChecker,
     /// Keeps the rows of a batch whose [`SELECTED_COLUMN`] is true.
     selection_filter: Arc<dyn PredicateEvaluator>,
     /// The kind's [`ManifestKind::helpers`] followed by [`ADD_HELPER_SCHEMA`].
@@ -666,6 +673,7 @@ impl EntryTransform {
             )
             .build()?;
         let annotator = patch_evaluator(engine, &marked_schema, &annotate)?;
+        let checker = ConditionChecker::try_new(handler.as_ref(), annotate.0.clone(), kind.checks)?;
         let helpers = schema_with(&kind.helpers, &ADD_HELPER_SCHEMA);
         let augmented_schema = schema_with(&annotate.0, &helpers);
         let selection_filter = handler.new_predicate_evaluator(
@@ -680,6 +688,7 @@ impl EntryTransform {
         Ok(Self {
             read_schema: kind.read_schema,
             annotator,
+            checker,
             selection_filter,
             helpers,
             evaluator,
@@ -714,9 +723,14 @@ impl ManifestConverter {
 
     /// Appends the manifest's [`ParentColumns`] and [`SELECTED_COLUMN`] to an entry batch read
     /// with [`EntryTransform::read_schema`], producing the input of [`Self::convert`].
+    ///
+    /// # Errors
+    /// Returns the error of the first entry that fails one of the kind's [`ManifestKind::checks`].
     fn annotate(&self, entries: &dyn EngineData) -> KernelResult<Box<dyn EngineData>> {
         let marked = self.marker.evaluate(entries)?;
-        self.transform.annotator.evaluate(marked.as_ref())
+        let annotated = self.transform.annotator.evaluate(marked.as_ref())?;
+        self.transform.checker.check(annotated.as_ref())?;
+        Ok(annotated)
     }
 
     /// Translates a [`Self::annotate`]d entry batch into an `Add`-action batch holding only the
@@ -820,15 +834,15 @@ impl LeafReadContext {
     /// `Add`-specific checks are skipped.
     ///
     /// # Errors
-    /// Returns an error if an entry is malformed for a leaf (see [`LeafEntryVisitor`]), or any
-    /// error from [`ManifestConverter::convert`].
+    /// Returns an error if an entry fails the [`leaf_entry_checks`], if its `first_row_id` cannot
+    /// be assigned (see [`LeafEntryVisitor`]), or any error from [`ManifestConverter::convert`].
     fn convert_leaf_entries_to_add_actions(
         &mut self,
         entries: &dyn EngineData,
     ) -> KernelResult<Box<dyn EngineData>> {
         let annotated = self.converter.annotate(entries)?;
         let (first_row_ids, next_first_row_id) =
-            validate_and_assign_first_row_ids(annotated.as_ref(), self.next_first_row_id)?;
+            assign_first_row_ids(annotated.as_ref(), self.next_first_row_id)?;
         let adds = self
             .converter
             .convert(annotated.as_ref(), vec![first_row_ids])?;
@@ -1048,8 +1062,59 @@ fn live_status_predicate() -> Predicate {
     Predicate::or_from(TrackingStatus::LIVE.map(|live| Predicate::eq(status(), lit(live))))
 }
 
-/// Validates each leaf entry and resolves its `first_row_id`, starting from `seed`. Returns the
-/// per-row values and the next unassigned row ID.
+/// What every leaf entry must satisfy: it is a `Data` entry, and a live entry that is not `Added`
+/// has a `sequence_number`.
+fn leaf_entry_checks() -> Vec<Check> {
+    let added = || {
+        Predicate::eq(
+            Expression::column([TRACKING, TRACKING_STATUS]),
+            lit(TrackingStatus::Added),
+        )
+    };
+    let location = || ColumnName::new([LOCATION]);
+    vec![
+        Check::new(
+            "LeafNonDataEntry",
+            Predicate::eq(
+                Expression::column([CONTENT_TYPE]),
+                lit(DataContentType::Data),
+            ),
+            vec![location(), ColumnName::new([CONTENT_TYPE])],
+            |values| match diagnostic_i32(values, 1, CONTENT_TYPE)
+                .and_then(DataContentType::try_from_repr)
+            {
+                Ok(content_type) => KernelError::generic(format!(
+                    "AMT leaf manifest entry '{}' has content type {content_type:?}; leaf \
+                         manifests may only contain Data entries",
+                    diagnostic(values, 0)
+                )),
+                Err(e) => e,
+            },
+        ),
+        Check::new(
+            "LeafLiveNonAddedMissingSequenceNumber",
+            Predicate::or_from([
+                added(),
+                Predicate::not(live_status_predicate()),
+                Predicate::is_not_null(Expression::column([TRACKING, SEQUENCE_NUMBER])),
+            ]),
+            vec![location()],
+            |values| missing_tracking_field(SEQUENCE_NUMBER, values),
+        ),
+    ]
+}
+
+/// The error for a live non-`Added` leaf entry, whose location is the first of `values`, that has
+/// a null tracking `field`.
+fn missing_tracking_field(field: &str, values: &[Option<&str>]) -> KernelError {
+    KernelError::missing_data(format!(
+        "AMT content-tree live non-Added leaf entry has a null '{field}' (entry '{}')",
+        diagnostic(values, 0)
+    ))
+}
+
+/// Resolves each leaf entry's `first_row_id`, starting from `seed`. Returns the per-row values and
+/// the next unassigned row ID.
 ///
 /// An entry with a `first_row_id` keeps it. A live entry without one, including one the manifest
 /// deletion vector removes, gets the next unassigned ID, which then advances by the entry's
@@ -1061,10 +1126,7 @@ fn live_status_predicate() -> Predicate {
 /// See [`LeafEntryVisitor`].
 ///
 /// [first row ID inheritance]: https://iceberg.apache.org/spec/#first-row-id-inheritance
-fn validate_and_assign_first_row_ids(
-    entries: &dyn EngineData,
-    seed: i64,
-) -> KernelResult<(ArrayData, i64)> {
+fn assign_first_row_ids(entries: &dyn EngineData, seed: i64) -> KernelResult<(ArrayData, i64)> {
     let mut visitor = LeafEntryVisitor::new(seed);
     visitor.visit_rows_of(entries)?;
     let first_row_ids =
@@ -1323,11 +1385,10 @@ impl RowVisitor for ColumnFileCounter {
     }
 }
 
-/// Visitor behind [`validate_and_assign_first_row_ids`].
+/// Visitor behind [`assign_first_row_ids`].
 ///
-/// Errors if a leaf entry is not `Data`, has an unknown status, is live and non-`Added` with a null
-/// `sequence_number`, or is live with a null `first_row_id` and a negative `record_count`, or if
-/// assignment overflows `i64`.
+/// Errors if an entry's status is unknown, if it is live with a null `first_row_id` and a negative
+/// `record_count`, or if assignment overflows `i64`.
 struct LeafEntryVisitor {
     /// Next unassigned `first_row_id`.
     next_first_row_id: i64,
@@ -1352,18 +1413,8 @@ impl RowVisitor for LeafEntryVisitor {
                     ColumnName::new([RECORD_COUNT]),
                     ColumnName::new([TRACKING, FIRST_ROW_ID]),
                     ColumnName::new([TRACKING, TRACKING_STATUS]),
-                    ColumnName::new([TRACKING, SEQUENCE_NUMBER]),
-                    ColumnName::new([CONTENT_TYPE]),
-                    ColumnName::new([LOCATION]),
                 ],
-                vec![
-                    DataType::LONG,
-                    DataType::LONG,
-                    DataType::INTEGER,
-                    DataType::LONG,
-                    DataType::INTEGER,
-                    DataType::STRING,
-                ],
+                vec![DataType::LONG, DataType::LONG, DataType::INTEGER],
             )
                 .into()
         });
@@ -1373,28 +1424,11 @@ impl RowVisitor for LeafEntryVisitor {
     fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
         self.first_row_ids.reserve(row_count);
         for row in 0..row_count {
-            // A leaf manifest holds only data file entries.
-            let content_type = DataContentType::try_from_repr(getters[4].get(row, CONTENT_TYPE)?)?;
-            if content_type != DataContentType::Data {
-                let location: &str = getters[5].get(row, LOCATION)?;
-                return Err(KernelError::generic(format!(
-                    "AMT leaf manifest entry '{location}' has content type {content_type:?}; \
-                     leaf manifests may only contain Data entries"
-                )));
-            }
             let status = TrackingStatus::try_from_repr(getters[2].get(row, TRACKING_STATUS)?)?;
-            // Only `Added` entries inherit `sequence_number`, so a live non-`Added` entry without
-            // one is malformed even if the manifest deletion vector removes it.
-            let sequence_number: Option<i64> = getters[3].get_opt(row, SEQUENCE_NUMBER)?;
-            if status.is_live() && status != TrackingStatus::Added && sequence_number.is_none() {
-                return Err(KernelError::missing_data(format!(
-                    "AMT content-tree live non-Added leaf entry has a null '{SEQUENCE_NUMBER}'"
-                )));
-            }
             // Unlike `sequence_number`, a null `first_row_id` is inherited by every live entry, so
-            // an `Existing` file of an upgraded table is assigned row IDs. Assignment runs before
-            // the manifest deletion vector is applied, so removing an entry never shifts the IDs
-            // of later entries.
+            // an `Existing` file of an upgraded table is assigned row IDs. Assignment
+            // runs before the manifest deletion vector is applied, so removing an entry
+            // never shifts the IDs of later entries.
             let assigned = match getters[1].get_opt(row, FIRST_ROW_ID)? {
                 // An already-materialized `first_row_id` is kept and does not consume row IDs.
                 Some(existing) => Scalar::Long(existing),
@@ -1532,12 +1566,18 @@ mod tests {
         first_row_index: i64,
     ) -> Box<dyn EngineData> {
         let row_indexes = (first_row_index..).take(entries.len()).map(Scalar::Long);
+        with_row_indexes(entry_batch(engine, entries), row_indexes)
+    }
+
+    /// `batch` plus a [`LEAF_ROW_INDEX_COLUMN`] holding `row_indexes`.
+    fn with_row_indexes(
+        batch: Box<dyn EngineData>,
+        row_indexes: impl IntoIterator<Item = Scalar>,
+    ) -> Box<dyn EngineData> {
         let column =
             ArrayData::try_new(ArrayType::new(DataType::LONG, false), row_indexes).unwrap();
         let schema = schema_ref! { not_null LEAF_ROW_INDEX_COLUMN: LONG };
-        entry_batch(engine, entries)
-            .append_columns(schema, vec![column])
-            .unwrap()
+        batch.append_columns(schema, vec![column]).unwrap()
     }
 
     fn leaf_file_batch(engine: &dyn Engine, file: Scalar) -> Box<dyn EngineData> {
@@ -3597,16 +3637,53 @@ mod tests {
     }
 
     #[rstest]
-    #[case::data_manifest(DataContentType::DataManifest)]
-    #[case::delete_manifest(DataContentType::DeleteManifest)]
-    fn leaf_non_data_entry_errors(#[case] content_type: DataContentType) {
+    #[case::data_manifest(
+        &[CONTENT_TYPE],
+        DataContentType::DataManifest.into(),
+        "has content type DataManifest"
+    )]
+    #[case::delete_manifest(
+        &[CONTENT_TYPE],
+        DataContentType::DeleteManifest.into(),
+        "has content type DeleteManifest"
+    )]
+    #[case::unknown_content_type(
+        &[CONTENT_TYPE],
+        Scalar::Integer(9),
+        "Invalid AMT content type value: 9"
+    )]
+    #[case::unknown_status(
+        &[TRACKING, TRACKING_STATUS],
+        Scalar::Integer(9),
+        "Invalid AMT tracking status value: 9"
+    )]
+    fn leaf_entry_with_bad_enum_value_errors(
+        #[case] path: &[&str],
+        #[case] value: Scalar,
+        #[case] message: &str,
+        #[values(
+            TrackingStatus::Added,
+            TrackingStatus::Existing,
+            TrackingStatus::Deleted
+        )]
+        status: TrackingStatus,
+    ) {
         let engine = SyncEngine::new();
-        let mut entry = leaf_entry("f.parquet", 10, 5, None, None, None);
-        entry.content_type = content_type;
+        let entry = with_status(
+            leaf_entry("f.parquet", 10, 5, None, Some(1), Some(1)),
+            status,
+        );
+        let entry = with_field(&entry.into(), path, value);
+        let batch = with_row_indexes(struct_batch(&engine, &[entry]), [Scalar::Long(0)]);
         let mut ctx = leaf_ctx(&engine, Predicate::FALSE);
-        let result =
-            ctx.convert_leaf_entries_to_add_actions(leaf_batch(&engine, &[entry], 0).as_ref());
-        assert_result_error_with_message(result, &format!("content type {content_type:?}"));
+        let err = ctx
+            .convert_leaf_entries_to_add_actions(batch.as_ref())
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&err, KernelError::Generic(m) if m.contains(message)),
+            "{err}"
+        );
     }
 
     #[rstest]
