@@ -26,7 +26,7 @@ use crate::committer::{CommitMetadata, CommitResponse};
 use crate::crc::FileStatsDelta;
 use crate::engine_data::FilteredEngineData;
 use crate::error::KernelError;
-use crate::expressions::{ArrayData, ColumnName, column_name};
+use crate::expressions::{ArrayData, ColumnName, UnaryExpressionOp, column_name};
 use crate::log_replay::HasSelectionVector;
 use crate::metrics::events::TRANSACTION_COMMIT_SPAN;
 use crate::row_tracking::{RowTrackingDomainMetadata, RowTrackingVisitor};
@@ -465,6 +465,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
                 add_files_metadata.into_iter().map(Ok),
                 false, // no row tracking
                 self.data_change,
+                self.effective_table_config.stats_json_op(),
             )?;
             Ok((Box::new(add_actions), None))
         }
@@ -513,6 +514,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
             extended_add_files,
             true, // row tracking
             self.data_change,
+            self.effective_table_config.stats_json_op(),
         )?;
 
         // Do a dry run to eagerly compute the new high water mark so we can store it. The row
@@ -574,11 +576,13 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
             scan_row_schema()
         };
         let adaptive_metadata_enabled = self.is_adaptive_metadata_enabled();
+        let stats_json_op = self.effective_table_config.stats_json_op();
         let make_eval = |has_parsed_stats| {
             let remove = build_remove_action_projection(
                 self.commit_timestamp,
                 self.data_change,
                 has_parsed_stats,
+                stats_json_op,
                 adaptive_metadata_enabled,
             );
             evaluation_handler.new_expression_evaluator(
@@ -619,6 +623,7 @@ fn build_add_actions<I, T>(
     add_files_metadata: I,
     row_tracking: bool,
     data_change: bool,
+    stats_json_op: UnaryExpressionOp,
 ) -> KernelResult<impl KernelResultIterator<Box<dyn EngineData>> + use<I, T>>
 where
     I: KernelResultIterator<T> + 'static,
@@ -643,7 +648,8 @@ where
         } else {
             input_schema.clone()
         };
-        let (output_schema, adds_expr) = build_add_action_projection(&input_schema, data_change)?;
+        let (output_schema, adds_expr) =
+            build_add_action_projection(&input_schema, data_change, stats_json_op)?;
         let adds_evaluator = evaluation_handler.new_expression_evaluator(
             input_schema,
             Arc::new(Expression::struct_from([adds_expr])),
@@ -716,7 +722,11 @@ mod tests {
         } else {
             add_files_schema.clone()
         };
-        let (schema, _) = build_add_action_projection(&input_schema, true)?;
+        let (schema, _) = build_add_action_projection(
+            &input_schema,
+            true,
+            UnaryExpressionOp::TO_JSON,
+        )?;
         let field_names: Vec<_> = schema.fields().map(|f| f.name().as_str()).collect();
         let mut expected_field_names = vec![
             "path",
@@ -823,7 +833,13 @@ mod tests {
                 Ok(Box::new(ArrowEngineData::new(batch)) as Box<dyn EngineData>)
             })
             .collect::<KernelResult<Vec<_>>>()?;
-        let actions = build_add_actions(&engine, batches.into_iter().map(Ok), row_tracking, true)?;
+        let actions = build_add_actions(
+            &engine,
+            batches.into_iter().map(Ok),
+            row_tracking,
+            true,
+            UnaryExpressionOp::TO_JSON,
+        )?;
         assert_eq!(handler.evaluators_created.get(), 0);
         let actions = actions.collect::<KernelResult<Vec<_>>>()?;
         assert_eq!(actions.len(), optional_columns.len());
@@ -859,8 +875,9 @@ mod tests {
         let commit_timestamp = 123;
         let remove = build_remove_action_projection(
             commit_timestamp,
-            true,  /* data_change */
+            true, /* data_change */
             false, /* has_parsed_stats */
+            UnaryExpressionOp::TO_JSON,
             adaptive_metadata_enabled,
         );
         let Expression::Struct(fields, _) = remove else {
