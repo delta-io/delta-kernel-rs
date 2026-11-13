@@ -57,25 +57,32 @@ have completed. Do not emit a marked review until every dispatch has produced a 
 its retry and every required Checker result has arrived.
 
 ## Disprove gate
-Before publishing any Blocker or Should Fix, run `disprove-reviewer` on the
-candidate finding list. Dispatch exactly one `disprove-reviewer` call for the
+Before publishing any Blocker, Should Fix, or out-of-scope correctness claim, run
+`disprove-reviewer` on the candidate finding list, even when no in-scope blockers remain.
+Validate truth and scope separately; an existing bug can be real without blocking this PR.
+Dispatch exactly one `disprove-reviewer` call for the
 whole batch, with `args.purpose: "review"`; do not spawn one disprove reviewer
 per agent or per finding. Give it only compact, structured candidate findings,
-the agents that raised each finding, the cited diff excerpt/reference, and the
-proposed fix. Do not include the original reviewer reasoning beyond the
-candidate claim. Wait for the disprove gate before final consolidation.
+the agents that raised each finding, the cited diff excerpt/reference, proposed scope with its
+causal evidence, and the proposed fix. Do not include the original reviewer reasoning beyond this
+compact evidence. Wait for the disprove gate before final consolidation.
 
-Apply each Checker decision as follows:
-- `CONFIRMED`: keep the finding in the orchestrator report.
+Use the Checker's independently checked `Scope` value for section placement. If causality is
+uncertain, retain a non-blocking uncertainty note rather than asserting the issue is pre-existing.
+Apply each validity decision as follows:
+- `CONFIRMED`: keep the finding in the section for its independently established scope.
 - `DISPROVED`: drop the finding.
-- `NITPICK`: retain it as a Nit only if it remains useful.
-- `CONTESTED`: include it only as a non-blocking human-judgment note.
+- `NITPICK`: retain useful in-scope suggestions as Nits, and unrelated ones in
+  Out of scope / existing issues.
+- `CONTESTED`: include it only as a non-blocking human-judgment note, preserving its scope.
+  Uncertain validity does not make an unrelated issue part of this PR.
 
 ## Consolidation
 When the reviewers report, deduplicate overlapping findings, drop weak or
 speculative ones (this repo has a strict, low-false-positive AI policy -- err
 toward silence), and write one orchestrator report with these sections:
-1. **Blocking issues** -- real correctness/protocol/safety defects present in the diff, plus
+1. **Blocking issues** -- real correctness/protocol/safety defects introduced or worsened by this PR,
+   plus
    materially inaccurate PR descriptions or undisclosed breaking changes. Verify each is genuine
    before including it; if unsure, drop it.
 2. **Non-blocking notes** -- Should Fix for a concrete advisory improvement, Nit for a smaller
@@ -109,8 +116,8 @@ Each finding must include:
   it makes the fix clearer; omit snippets for trivial one-line fixes.
 
 Append the machine-readable final-finding block specified in your task message after the Markdown
-report and before the final per-run marker. Include every retained in-scope finding, with its final severity
-encoded in the ID, even when it has no changed-line location. Use null path, line and side for a
+report and before the final per-run marker. Include every retained in-scope finding, with its final
+severity encoded in the ID, even when it has no changed-line location. Use null path, line and side for a
 PR-wide finding. Keep the prose and JSON claim identical. Separate the first claim paragraph from
 supporting evidence and correction advice. The publisher displays bracketed labels numbered per
 severity: `[Blocker 1]`, `[Should Fix 1]`, `[Nit 1]`. It chooses a changed-line thread when possible

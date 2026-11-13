@@ -560,6 +560,10 @@ Reviews keep existing defects and unrelated suggestions in an "Out of scope / ex
 section. These findings retain their evidence, severity and attribution but do not count as required
 PR fixes. They appear in the main review body and Checks, with separate IDs and counts, and are
 excluded from individual finding comments.
+Adding a caller does not by itself make an existing helper bug a required fix. Reviewers must
+identify misuse or a concrete regression in the changed integration; a helper fix may land
+separately as a prerequisite. The Checker validates each correctness claim and its scope separately,
+including when the report contains only out-of-scope findings.
 
 ## Finding feedback
 
