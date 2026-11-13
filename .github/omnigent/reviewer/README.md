@@ -450,7 +450,7 @@ and a `REVIEW.md` names it with a placeholder line. The line `${review_rules}` s
 | Block | Contents | Included by |
 |---|---|---|
 | `${project_guidance}` | Where project rules live, which sources are untrusted, and the limits on convention-only findings | Every subagent |
-| `${review_rules}` | Known issue handling and previous AI review handling | Orchestrator, Reviewer subagents and Checker subagent |
+| `${review_rules}` | Finding scope, known issues and previous AI review handling | Orchestrator, Reviewer subagents and Checker subagent |
 | `${pr_description}` | PR description accuracy | The orchestrator and `docs-reviewer` |
 | `${maintainer}` | The maintainer role and review criteria | Both maintainer reviewers |
 | `${ci_environment}` | CI restrictions | Every subagent except `disprove-reviewer` |
@@ -553,6 +553,13 @@ under `append_child_task_body`.
 
 The unit tests and the workflow's runtime probes check that instructions expand and load, tasks
 are assembled in order, and sources are readable. They do not measure review quality.
+
+## Finding scope
+
+Reviews keep existing defects and unrelated suggestions in an "Out of scope / existing issues"
+section. These findings retain their evidence, severity and attribution but do not count as required
+PR fixes. They appear in the main review body and Checks, with separate IDs and counts, and are
+excluded from individual finding comments.
 
 ## Finding feedback
 

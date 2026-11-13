@@ -285,7 +285,7 @@ class InlineReviewTest(unittest.TestCase):
         self.assertTrue(children)
 
         review_rules = (SHARED_DIR / "review_rules.md").read_text().strip()
-        for heading in ("## Known issue handling", "## Previous AI review handling"):
+        for heading in ("## Finding scope and known issues", "## Previous AI review handling"):
             self.assertIn(heading, review_rules)
         project_guidance = (SHARED_DIR / "project_guidance.md").read_text().strip()
         self.assertEqual(orchestrator.count(review_rules), 1)

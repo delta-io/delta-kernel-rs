@@ -29,6 +29,11 @@ _FINDING_LIKE_HEADING = re.compile(
 )
 _FINDING_MARKER = re.compile(r"<!-- ai-review-finding (\{[^\n]*\}) -->")
 _MAIN_MARKER = re.compile(r"<!-- ai-review-main (\{[^\n]*\}) -->")
+_OUT_OF_SCOPE_HEADING = re.compile(
+    r"^(?:#{1,2}\s+|\d+\.\s+\*\*)Out of scope / existing issues(?:\*\*)?\s*:?\s*$",
+    re.I,
+)
+_OUT_OF_SCOPE_ID = re.compile(r"OutOfScope\s*[1-9][0-9]*", re.I)
 
 
 class PublicationError(RuntimeError):
@@ -82,8 +87,14 @@ def collect_findings(review: str, structured: Any) -> tuple[list[dict[str, Any]]
     errors: list[str] = []
     entries: dict[str, dict[str, Any]] = {}
     boundaries = _review_sections(review)
+    out_of_scope_sections = _out_of_scope_sections(review)
+    out_of_scope_ids: set[str] = set()
     for index, (offset, line) in enumerate(boundaries):
         match = _HEADING.match(line)
+        if any(start <= offset < end for start, end in out_of_scope_sections):
+            if match:
+                out_of_scope_ids.add(_identity(match[1])[0])
+            continue
         if match is None:
             if _FINDING_LIKE_HEADING.match(line):
                 errors.append(f"Invalid final finding heading: {line.strip()}.")
@@ -105,7 +116,11 @@ def collect_findings(review: str, structured: Any) -> tuple[list[dict[str, Any]]
         try:
             if not isinstance(entry, dict):
                 raise ValueError("entry must be an object")
+            if isinstance(entry.get("id"), str) and _OUT_OF_SCOPE_ID.fullmatch(entry["id"].strip()):
+                continue
             finding_id, severity = _identity(entry.get("id"))
+            if finding_id in out_of_scope_ids:
+                continue
             if finding_id in seen:
                 raise ValueError(f"duplicate ID {finding_id}")
             seen.add(finding_id)
@@ -161,7 +176,8 @@ def review_overview(review: str) -> str:
             end = boundaries[index + 1][0] if index + 1 < len(boundaries) else len(review)
             return review[offset + len(line):end].strip()
     end = next((offset for offset, line in boundaries if _HEADING.match(line)
-                or re.search(r"Blocking issues|Non-blocking notes", line)), len(review))
+                or re.search(r"Blocking issues|Non-blocking notes", line)
+                or _OUT_OF_SCOPE_HEADING.match(line)), len(review))
     return re.sub(r"(?im)^#{1,4}\s+(?:AI Review|Summary)\s*$", "", review[:end]).strip()
 
 
@@ -172,6 +188,7 @@ def complete_review(review: str, findings: list[dict[str, Any]]) -> str:
     parts.extend(
         f"### {finding_label(finding['id'])[1:-1]}\n\n{finding['body']}" for finding in findings
     )
+    parts.extend(review[start:end].strip() for start, end in _out_of_scope_sections(review))
     return "\n\n".join(parts).strip()
 
 
@@ -180,10 +197,27 @@ def _review_sections(review: str) -> list[tuple[int, str]]:
         (offset, line) for offset, line, fence in markdown_lines(review)
         if fence is None and re.match(
             r"^(?:#{1,4}\s+|\d+\.\s+\*\*(?:Blocking issues|Non-blocking notes|"
+            r"Out of scope / existing issues|"
             r"Overall assessment|(?:(?:PR|Assessment) )?Summary))",
             line,
         )
     ]
+
+
+def _out_of_scope_sections(review: str) -> list[tuple[int, int]]:
+    """Locate out-of-scope sections without treating fenced examples as headings."""
+    sections = []
+    start: int | None = None
+    for offset, line in _review_sections(review):
+        if re.match(r"^(?:#{1,2}\s+|\d+\.\s+\*\*)", line):
+            if start is not None:
+                sections.append((start, offset))
+                start = None
+            if _OUT_OF_SCOPE_HEADING.match(line):
+                start = offset
+    if start is not None:
+        sections.append((start, len(review)))
+    return sections
 
 
 def publish_findings(
@@ -329,6 +363,9 @@ def publish_findings(
         overview=review_overview(review), head_sha=head_sha, findings=findings,
         run_url=run_url, errors=errors, counts_available=not errors,
         checks_url=f"https://github.com/{repository}/pull/{pr_number}/checks",
+        out_of_scope="\n\n".join(
+            review[start:end].strip() for start, end in _out_of_scope_sections(review)
+        ),
     )
     final_body = summary.replace(BOT_MARKER, f"{BOT_MARKER}\n{main_marker}", 1)
     try:

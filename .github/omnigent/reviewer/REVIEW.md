@@ -80,7 +80,10 @@ toward silence), and write one orchestrator report with these sections:
    before including it; if unsure, drop it.
 2. **Non-blocking notes** -- Should Fix for a concrete advisory improvement, Nit for a smaller
    useful correction. Preserve the final severity after checking; both are nonblocking.
-3. **Summary** -- one paragraph.
+3. **Out of scope / existing issues** -- useful existing defects and unrelated suggestions,
+   each with a scope rationale and an existing issue link when available. These are follow-ups,
+   not required changes for this PR. Preserve validity, severity, and reviewer attribution.
+4. **Summary** -- one paragraph. Report in-scope and out-of-scope counts separately.
 Omit any empty section. Do NOT comment on style/formatting a linter catches,
 and do NOT restate the diff. "No blocking issues" is a fine review.
 
@@ -96,6 +99,8 @@ guidance in the Summary.
 Each finding must include:
 - a stable ID (`Blocker1`, `ShouldFix1`, `Nit1`, ...), with numbering starting at 1 per severity;
   use spaced Markdown headings such as `### Blocker 1`, `### Should Fix 1` and `### Nit 1`;
+- use separate `OutOfScope1`, `OutOfScope2`, ... IDs under `### OutOfScope 1` headings for
+  out-of-scope items, recording their severity in the finding text;
 - the file/line, diff hunk, or PR title/description section reference;
 - a first paragraph stating the concrete failure or maintenance cost;
 - `Explanation:` with the evidence and reasoning supporting that claim;
@@ -104,7 +109,7 @@ Each finding must include:
   it makes the fix clearer; omit snippets for trivial one-line fixes.
 
 Append the machine-readable final-finding block specified in your task message after the Markdown
-report and before the final per-run marker. Include every retained finding, with its final severity
+report and before the final per-run marker. Include every retained in-scope finding, with its final severity
 encoded in the ID, even when it has no changed-line location. Use null path, line and side for a
 PR-wide finding. Keep the prose and JSON claim identical. Separate the first claim paragraph from
 supporting evidence and correction advice. The publisher displays bracketed labels numbered per
@@ -113,6 +118,8 @@ and a separate Conversation comment otherwise. There is no limit on the number o
 Keep the separate limit on convention-only findings. Repeated findings that still apply belong in
 this output. The publication code reuses their existing bot comments instead of posting another
 copy.
+Out-of-scope findings stay in their separate report section. Exclude them from the JSON block
+and individual finding comments.
 
 ## Final writing pass
 Before returning the orchestrator report, polish its wording. This pass may rewrite wording only;
