@@ -2060,7 +2060,14 @@ pub(crate) fn column_lookup_error(
             break;
         }
         let (DataType::Struct(inner) | DataType::File(inner)) = field.data_type() else {
-            return Error::Kernel(error);
+            let prefix = ColumnName::new(column.path()[..=index].iter().cloned());
+            return Error::Delta(DeltaError::column_path_not_nested(
+                &prefix.to_string(),
+                field.data_type(),
+                &column.to_string(),
+                schema,
+                Some(Box::new(error)),
+            ));
         };
         current = inner;
     }
