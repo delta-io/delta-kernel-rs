@@ -1355,7 +1355,7 @@ async fn scan_compaction_selection_uses_snapshot_table_feature(
         );
         let mut parallel = scan.parallel_scan_metadata(engine.clone())?;
         assert_eq!(
-            parallel.by_ref().collect::<KernelResult<Vec<_>>>().is_err(),
+            parallel.by_ref().collect::<Result<Vec<_>>>().is_err(),
             !adaptive_metadata
         );
     }
