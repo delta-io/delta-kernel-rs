@@ -702,12 +702,14 @@ impl EntryTransform {
         self.selected_checker.check(selected_entries.as_ref())?;
         self.dv_locations.check(selected_entries.as_ref())?;
         DataFileLocationVisitor.visit_rows_of(selected_entries.as_ref())?;
-        self.evaluator.evaluate(selected_entries.as_ref()).map_err(|e| {
-            KernelError::generic(format!(
-                "Failed to convert AMT entries to Add actions (deletion vector offset and size \
-                 must fit in an i32): {e}"
-            ))
-        })
+        self.evaluator
+            .evaluate(selected_entries.as_ref())
+            .map_err(|e| {
+                KernelError::generic(format!(
+                    "Failed to convert AMT entries to Add actions (deletion vector offset and \
+                     size must fit in an i32): {e}"
+                ))
+            })
     }
 }
 
