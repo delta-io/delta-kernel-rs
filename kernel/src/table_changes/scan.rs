@@ -235,7 +235,6 @@ impl TableChangesScan {
         let result = scan_files
             .map(move |scan_file| {
                 resolve_scan_file_dv(dv_engine_ref.as_ref(), &table_root, scan_file?)
-                    .map_err(Error::from)
             }) // Iterator-Result-Iterator
             .flatten_ok() // Iterator-Result
             .map(move |resolved_scan_file| -> Result<_> {
