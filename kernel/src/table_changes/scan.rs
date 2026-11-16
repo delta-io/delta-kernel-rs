@@ -11,6 +11,7 @@ use super::resolve_dvs::{ResolvedCdfScanFile, resolve_scan_file_dv};
 use super::scan_file::scan_metadata_to_scan_file;
 use super::{CdfMode, TableChanges};
 use crate::actions::deletion_vector::split_vector;
+use crate::error::partition_value_error;
 use crate::scan::field_classifiers::CdfTransformFieldClassifier;
 use crate::scan::state_info::StateInfo;
 use crate::scan::{PartitionValuesOptions, PhysicalPredicate, StatsOptions};
@@ -247,7 +248,6 @@ impl TableChangesScan {
                     state_info.as_ref(),
                     physical_predicate.clone(),
                 )
-                .map_err(Error::from)
             }) // Iterator-Result-Iterator-Result
             .flatten_ok() // Iterator-Result-Result
             .map(|x| x?.map_err(Error::from)); // Iterator-Result
@@ -264,7 +264,7 @@ fn read_scan_file(
     table_root: &Url,
     state_info: &StateInfo,
     _physical_predicate: Option<PredicateRef>,
-) -> KernelResult<impl KernelResultIterator<Box<dyn EngineData>> + use<>> {
+) -> Result<impl KernelResultIterator<Box<dyn EngineData>> + use<>> {
     let ResolvedCdfScanFile {
         scan_file,
         mut selection_vector,
@@ -272,7 +272,8 @@ fn read_scan_file(
 
     let physical_schema =
         scan_file_physical_schema(&scan_file, state_info.physical_schema.as_ref());
-    let transform_expr = get_cdf_transform_expr(&scan_file, state_info, physical_schema.as_ref())?;
+    let transform_expr = get_cdf_transform_expr(&scan_file, state_info, physical_schema.as_ref())
+        .map_err(partition_value_error)?;
 
     // Only create an evaluator if transformation is needed
     let phys_to_logical_eval = transform_expr
@@ -287,7 +288,9 @@ fn read_scan_file(
     // Determine if the scan file was derived from a deletion vector pair
     let is_dv_resolved_pair = scan_file.remove_dv.is_some();
 
-    let location = table_root.join(&scan_file.path)?;
+    let location = table_root
+        .join(&scan_file.path)
+        .map_err(KernelError::from)?;
     let file = FileMeta {
         last_modified: 0,
         size: match scan_file.size {

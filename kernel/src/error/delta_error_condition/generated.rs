@@ -26,6 +26,8 @@ pub enum DeltaErrorCondition {
     DeltaDuplicateColumnsFoundExistingSchema,
     /// `DELTA_DUPLICATE_COLUMNS_FOUND.PARTITION_COLUMNS` (SQLSTATE `42711`).
     DeltaDuplicateColumnsFoundPartitionColumns,
+    /// `DELTA_FAILED_CAST_PARTITION_VALUE` (SQLSTATE `22018`).
+    DeltaFailedCastPartitionValue,
     /// `DELTA_INVALID_CDC_RANGE` (SQLSTATE `22003`).
     DeltaInvalidCdcRange,
     /// `DELTA_LOG_FILE_NOT_FOUND` (SQLSTATE `42K03`).
@@ -88,6 +90,12 @@ impl DeltaErrorCondition {
                 sql_state: Some("42711"),
                 parameter_names: &["duplicateCols"],
                 message_template: "Found duplicate column(s): <duplicateCols>. The duplicate was found in the partition columns.",
+            },
+            Self::DeltaFailedCastPartitionValue => ConditionMetadata {
+                name: "DELTA_FAILED_CAST_PARTITION_VALUE",
+                sql_state: Some("22018"),
+                parameter_names: &["value", "dataType"],
+                message_template: "Failed to cast partition value `<value>` to <dataType>",
             },
             Self::DeltaInvalidCdcRange => ConditionMetadata {
                 name: "DELTA_INVALID_CDC_RANGE",

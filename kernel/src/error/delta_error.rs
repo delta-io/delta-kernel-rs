@@ -5,7 +5,7 @@ use std::error::Error as StdError;
 use std::fmt;
 
 use super::{BoxedError, DeltaErrorCondition, KernelError};
-use crate::schema::StructType;
+use crate::schema::{DataType, StructType};
 use crate::table_properties::LOG_RETENTION_DURATION;
 use crate::{KernelResult, Version};
 
@@ -102,6 +102,22 @@ impl DeltaError {
     /// environment setting. Capture also requires platform support.
     pub fn backtrace(&self) -> &Backtrace {
         &self.backtrace
+    }
+
+    /// Reports an active file's partition value that cannot be read as the expected type.
+    pub fn failed_cast_partition_value(
+        value: &str,
+        data_type: &DataType,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaFailedCastPartitionValue,
+            vec![
+                DeltaErrorParameter::new("value", value),
+                DeltaErrorParameter::new("dataType", data_type),
+            ],
+            source,
+        )
     }
 
     /// Reports a replay commit that disables row tracking after a known enabled state.
@@ -513,7 +529,7 @@ mod tests {
     use rstest::rstest;
 
     use super::{DeltaError, DeltaErrorParameter, render_template};
-    use crate::schema::StructType;
+    use crate::schema::{DataType, StructType};
     use crate::table_features::ColumnMappingMode;
     use crate::{BoxedError, DeltaErrorCondition, Error, KernelError, Result};
 

@@ -755,3 +755,16 @@ impl From<Infallible> for KernelError {
         match value {}
     }
 }
+
+/// Classifies a partition parse failure after obsolete file actions have been removed.
+pub(crate) fn partition_value_error(error: KernelError) -> Error {
+    if let KernelError::ParseError(value, data_type) = error.without_backtrace() {
+        Error::Delta(DeltaError::failed_cast_partition_value(
+            &value.clone(),
+            &data_type.clone(),
+            Some(Box::new(error)),
+        ))
+    } else {
+        Error::Kernel(error)
+    }
+}
