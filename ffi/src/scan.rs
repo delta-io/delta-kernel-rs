@@ -1840,7 +1840,7 @@ mod scan_builder_tests {
     enum ColumnStatsExpected {
         Fields(&'static [&'static str]),
         SetterError(FFIKernelError),
-        BuildError(FFIKernelError),
+        BuildError(&'static str),
     }
 
     #[rstest::rstest]
@@ -1849,7 +1849,7 @@ mod scan_builder_tests {
     #[case::requested_missing(
         false,
         ColumnStatsInput::Missing,
-        ColumnStatsExpected::BuildError(FFIKernelError::GenericError)
+        ColumnStatsExpected::BuildError("DELTA_COLUMN_NOT_FOUND_IN_SCHEMA")
     )]
     #[case::extra_missing(true, ColumnStatsInput::Missing,
         ColumnStatsExpected::Fields(&["id", "val"]))]
@@ -1889,6 +1889,7 @@ mod scan_builder_tests {
         #[case] input: ColumnStatsInput,
         #[case] expected: ColumnStatsExpected,
     ) {
+        // GIVEN: requested or extra statistics columns encoded as valid or malformed FFI arrays.
         let (engine, snapshot) = setup_snapshot(test_utils::METADATA.to_string())
             .await
             .unwrap();
@@ -1921,7 +1922,10 @@ mod scan_builder_tests {
         };
         let builder = unsafe { scan_builder(snapshot.shallow_copy()) };
         let options = column_stats_options(extra_indexed, columns);
+        // WHEN: the scan builder receives those statistics options through FFI.
         let result = unsafe { scan_builder_with_stats(builder, engine.shallow_copy(), &options) };
+        // THEN: malformed arrays fail at the setter. Valid input yields fields or a Delta build
+        // error.
         match expected {
             ColumnStatsExpected::SetterError(expected) => {
                 let ExternResult::Err(error) = result else {
@@ -1957,7 +1961,10 @@ mod scan_builder_tests {
                         else {
                             panic!("expected build error")
                         };
-                        assert_eq!(unsafe { recover_error(error) }.etype, expected);
+                        assert_eq!(
+                            unsafe { recover_error(error) }.condition.as_deref(),
+                            Some(expected)
+                        );
                     }
                     ColumnStatsExpected::SetterError(_) => unreachable!(),
                 }

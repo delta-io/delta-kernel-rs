@@ -169,6 +169,22 @@ impl DeltaError {
         )
     }
 
+    /// Reports a requested logical column absent from the table schema.
+    pub fn column_not_found_in_schema(
+        column: &str,
+        schema: &StructType,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaColumnNotFoundInSchema,
+            vec![
+                DeltaErrorParameter::new("columnName", column),
+                DeltaErrorParameter::new("tableSchema", schema),
+            ],
+            source,
+        )
+    }
+
     /// Extracts the first underlying [`KernelError`] through Delta errors and diagnostic contexts.
     ///
     /// Success preserves the Kernel error's payload and backtrace, discarding the outer Delta
