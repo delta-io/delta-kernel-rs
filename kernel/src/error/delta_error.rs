@@ -104,6 +104,15 @@ impl DeltaError {
         &self.backtrace
     }
 
+    /// Reports a stored deletion-vector size that differs from its descriptor.
+    pub fn deletion_vector_size_mismatch(source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaDeletionVectorSizeMismatch,
+            vec![],
+            source,
+        )
+    }
+
     /// Extracts the first underlying [`KernelError`] through Delta errors and diagnostic contexts.
     ///
     /// Success preserves the Kernel error's payload and backtrace, discarding the outer Delta
