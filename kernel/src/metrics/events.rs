@@ -162,7 +162,6 @@ pub enum MetricEvent {
     StorageReadCompleted(StorageReadCompleted),
     StorageCopyCompleted(StorageCopyCompleted),
     /// The CRC computed by log replay disagrees with the in-memory CRC at the same version.
-    /// Only `numFiles` and `tableSizeBytes` are compared.
     CrcValidationFailure {
         /// Context of the CRC validation.
         ctx: MetricContext,

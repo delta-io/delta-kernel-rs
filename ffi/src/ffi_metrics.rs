@@ -801,7 +801,6 @@ pub enum MetricEvent {
     /// Scan-plan report with callback-scoped borrowed fields.
     ScanPlanGenerationCompleted(ScanPlanReport),
     /// The CRC computed by log replay disagrees with the in-memory CRC at the same version.
-    /// Only `numFiles` and `tableSizeBytes` are compared.
     // TODO(#3672): Validate the remaining CRC fields.
     CrcValidationFailure(MetricContext),
 }
