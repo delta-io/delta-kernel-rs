@@ -800,6 +800,10 @@ pub enum MetricEvent {
     LastCheckpointReadCompleted(LastCheckpointReadCompleted),
     /// Scan-plan report with callback-scoped borrowed fields.
     ScanPlanGenerationCompleted(ScanPlanReport),
+    /// The CRC computed by log replay disagrees with the in-memory CRC at the same version.
+    /// Only `numFiles` and `tableSizeBytes` are compared.
+    // TODO(#3672): Validate the remaining CRC fields.
+    CrcValidationFailure(MetricContext),
 }
 
 fn duration_ns(duration: std::time::Duration) -> u64 {
@@ -1022,6 +1026,7 @@ impl MetricEvent {
                 resolution_mode: (*resolution_mode).into(),
                 duration_ns: duration_ns(*duration),
             }),
+            K::CrcValidationFailure { ctx } => Self::CrcValidationFailure(ctx.into()),
             K::JsonReadCompleted(kernel::JsonReadCompleted {
                 ctx,
                 num_files,
