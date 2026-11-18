@@ -441,6 +441,7 @@ impl From<&UnaryExpression> for proto_expr::UnaryExpression {
                     full_precision_timestamps,
                 } => full_precision_timestamps,
                 UnaryExpressionOp::UriEncodeFileLocation => false,
+                UnaryExpressionOp::MapLen => false,
             },
         }
     }
@@ -572,6 +573,7 @@ impl From<UnaryExpressionOp> for proto_expr::UnaryExpressionOp {
             UnaryExpressionOp::UriEncodeFileLocation => {
                 proto_expr::UnaryExpressionOp::UriEncodeFileLocation
             }
+            UnaryExpressionOp::MapLen => proto_expr::UnaryExpressionOp::MapLen,
         }
     }
 }
@@ -613,6 +615,7 @@ impl From<BinaryPredicateOp> for proto_expr::BinaryPredicateOp {
             BinaryPredicateOp::Equal => proto_expr::BinaryPredicateOp::Equal,
             BinaryPredicateOp::Distinct => proto_expr::BinaryPredicateOp::Distinct,
             BinaryPredicateOp::In => proto_expr::BinaryPredicateOp::In,
+            BinaryPredicateOp::MapHasKey => proto_expr::BinaryPredicateOp::MapHasKey,
         }
     }
 }
@@ -2123,6 +2126,7 @@ mod tests {
         UnaryExpressionOp::UriEncodeFileLocation,
         proto_expr::UnaryExpressionOp::UriEncodeFileLocation
     )]
+    #[case(UnaryExpressionOp::MapLen, proto_expr::UnaryExpressionOp::MapLen)]
     fn from_unary_expression_op(
         #[case] op: UnaryExpressionOp,
         #[case] expected: proto_expr::UnaryExpressionOp,
@@ -2189,6 +2193,7 @@ mod tests {
     #[case(BinaryPredicateOp::Equal, proto_expr::BinaryPredicateOp::Equal)]
     #[case(BinaryPredicateOp::Distinct, proto_expr::BinaryPredicateOp::Distinct)]
     #[case(BinaryPredicateOp::In, proto_expr::BinaryPredicateOp::In)]
+    #[case(BinaryPredicateOp::MapHasKey, proto_expr::BinaryPredicateOp::MapHasKey)]
     fn from_binary_predicate_op(
         #[case] op: BinaryPredicateOp,
         #[case] expected: proto_expr::BinaryPredicateOp,
