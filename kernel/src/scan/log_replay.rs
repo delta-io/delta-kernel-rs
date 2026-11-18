@@ -160,7 +160,7 @@ impl ScanLogReplayProcessor {
             synthesize_json,
         } = stats_options;
         let timestamp_timezone_name = partition_values_options.timestamp_timezone.as_deref();
-        let json_synthesis_op = synthesize_json.then(|| state_info.stats_json_op());
+        let json_synthesis_op = synthesize_json.then(|| state_info.stats_json_op);
 
         // Create metrics first so we can pass them to DataSkippingFilter
         let metrics = Arc::new(ScanMetrics::default());
@@ -981,11 +981,13 @@ mod tests {
     use std::time::Duration;
 
     use rstest::rstest;
+    use serde_json::json;
 
     use super::{
-        ScanLogReplayProcessor, ScanPartitionValuesOptions, ScanStatsOptions,
+        SCAN_ROW_SCHEMA, ScanLogReplayProcessor, ScanPartitionValuesOptions, ScanStatsOptions,
         get_add_transform_expr, scan_action_iter,
     };
+    use crate::actions::{ADD_NAME, LOG_ADD_SCHEMA, MIN_VALUES};
     use crate::arrow::array::StringArray;
     use crate::engine::sync::SyncEngine;
     use crate::expressions::{
@@ -1006,9 +1008,15 @@ mod tests {
         add_batch_with_remove, add_batch_with_remove_and_partition, run_with_validate_callback,
     };
     use crate::scan::{COMMIT_READ_SCHEMA, PhysicalPredicate};
-    use crate::schema::{DataType, MetadataColumnSpec, SchemaRef, schema_ref};
+    use crate::schema::{
+        DataType, MetadataColumnSpec, SchemaRef, SchemaStructPatchBuilder, StructField, schema,
+        schema_ref,
+    };
     use crate::table_features::ColumnMappingMode;
-    use crate::unit_test_utils::{assert_result_error_with_message, string_array_to_engine_data};
+    use crate::unit_test_utils::{
+        MICROSECOND_TIMESTAMP, assert_min_ts_in_stats_json, assert_result_error_with_message,
+        evaluate_on_json_rows, string_array_to_engine_data,
+    };
     use crate::{
         DeltaErrorCondition, Engine, EngineData, Error, Expression as Expr, ExpressionEvaluator,
         ExpressionRef, KernelError, KernelResult, Result,
@@ -1213,6 +1221,7 @@ mod tests {
             eligible_physical_stats_columns: HashSet::new(),
             skip_row_transforms: false,
             dv_normalization_root: None,
+            stats_json_op: UnaryExpressionOp::TO_JSON,
         });
         let (iter, _metrics) = scan_action_iter(
             &SyncEngine::new(),
@@ -1549,6 +1558,54 @@ mod tests {
             "Expected c000 add to survive, got: {}",
             add_paths[0]
         );
+    }
+
+    #[rstest]
+    #[case::millisecond(UnaryExpressionOp::TO_JSON, "2026-07-02T15:55:55.298Z")]
+    #[case::full_precision(
+        UnaryExpressionOp::ToJson { full_precision_timestamps: true },
+        MICROSECOND_TIMESTAMP
+    )]
+    fn add_transform_synthesizes_stats_json_with_stats_json_op(
+        #[case] stats_json_op: UnaryExpressionOp,
+        #[case] expected_bound: &str,
+    ) -> KernelResult<()> {
+        let stats_parsed = StructField::nullable(
+            "stats_parsed",
+            schema! { nullable MIN_VALUES: { nullable "ts": TIMESTAMP } },
+        );
+        let checkpoint_schema = Arc::new(
+            SchemaStructPatchBuilder::new()
+                .append_at([ADD_NAME], stats_parsed)
+                .build(&LOG_ADD_SCHEMA)?,
+        );
+        let transform = get_add_transform_expr(
+            None,  // physical_stats_read_schema
+            true,  // has_stats_parsed
+            false, // skip_stats
+            Some(stats_json_op),
+            None,  // partition_schema
+            false, // has_partition_values_parsed
+            None,  // timestamp_timezone
+        );
+
+        let rows = evaluate_on_json_rows(
+            &SyncEngine::new(),
+            checkpoint_schema,
+            transform,
+            SCAN_ROW_SCHEMA.clone(),
+            &[json!({ ADD_NAME: {
+                "path": "a",
+                "partitionValues": {},
+                "size": 1,
+                "modificationTime": 0,
+                "dataChange": true,
+                "stats": null,
+                "stats_parsed": { MIN_VALUES: { "ts": MICROSECOND_TIMESTAMP } },
+            } })],
+        )?;
+        assert_min_ts_in_stats_json(&rows[0]["stats"], expected_bound);
+        Ok(())
     }
 
     /// Walk `expr` and count `Unary { op: ToJson, .. }` occurrences anywhere in the tree.
