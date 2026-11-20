@@ -114,7 +114,7 @@ pub(crate) fn add_deletion_vector_expression() -> Expression {
         ],
         // Keyed off the storage type helper, not `deletionVector`: row visitors read leaves
         // without the parent's null mask, so the descriptor must be null exactly where its
-        // `storageType` leaf is, including for entries the caller drops.
+        // `storageType` leaf is.
         Expression::from(Expression::column([DV_STORAGE_TYPE_HELPER]).is_not_null()),
     );
     // Engines need not null out the leaves of a null `deletionVector` struct, and CASE evaluates a
