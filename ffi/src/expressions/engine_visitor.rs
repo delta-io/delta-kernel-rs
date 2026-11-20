@@ -693,6 +693,14 @@ fn visit_expression_impl(
             visit_expression_struct_patch(visitor, patch, sibling_list_id)
         }
         Expression::Predicate(pred) => visit_predicate_impl(visitor, pred, sibling_list_id),
+        Expression::Unary(UnaryExpression {
+            op: UnaryExpressionOp::ResolveFilePath,
+            ..
+        }) => visit_unknown(visitor, sibling_list_id, "resolve_file_path"),
+        Expression::Unary(UnaryExpression {
+            op: UnaryExpressionOp::DeletionVectorPath,
+            ..
+        }) => visit_unknown(visitor, sibling_list_id, "deletion_vector_path"),
         Expression::Unary(UnaryExpression { op, expr }) => {
             let child_list_id = call!(visitor, make_field_list, 1);
             visit_expression_impl(visitor, expr, child_list_id);
@@ -713,6 +721,12 @@ fn visit_expression_impl(
                 ),
                 UnaryExpressionOp::MapLen => {
                     (visitor.visit_map_len)(visitor.data, sibling_list_id, child_list_id)
+                }
+                UnaryExpressionOp::ResolveFilePath => {
+                    visit_unknown(visitor, sibling_list_id, "resolve_file_path")
+                }
+                UnaryExpressionOp::DeletionVectorPath => {
+                    visit_unknown(visitor, sibling_list_id, "deletion_vector_path")
                 }
             }
         }

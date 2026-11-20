@@ -210,6 +210,19 @@ pub enum UnaryExpressionOp {
     /// `MAP_LEN(map)`: the number of entries in a map, as an INTEGER. A NULL map yields NULL. An
     /// empty map yields `0`. A non-map input is an error.
     MapLen,
+    /// Resolve a file path against its table root.
+    ///
+    /// The input is a struct containing `table_root: STRING` and `path: STRING`. The result is a
+    /// struct with `location: STRING` (the absolute URL) and `relative_path: STRING`, nullable when
+    /// the absolute path is outside `table_root`. Relative Delta action paths are resolved against
+    /// the root; absolute URLs are preserved.
+    ResolveFilePath,
+    /// Resolve a deletion-vector descriptor against its table root.
+    ///
+    /// The input is a struct containing `table_root: STRING` and
+    /// `deletionVector: DeletionVectorDescriptor`. The result is the same path-info struct as
+    /// [`Self::ResolveFilePath`]. Inline or null descriptors produce null path fields.
+    DeletionVectorPath,
 }
 
 impl UnaryExpressionOp {
@@ -1549,6 +1562,8 @@ impl Display for UnaryExpressionOp {
             ToJson { .. } => write!(f, "TO_JSON"),
             UriEncodeFileLocation => write!(f, "URI_ENCODE_FILE_LOCATION"),
             MapLen => write!(f, "MAP_LEN"),
+            ResolveFilePath => write!(f, "RESOLVE_FILE_PATH"),
+            DeletionVectorPath => write!(f, "DELETION_VECTOR_PATH"),
         }
     }
 }

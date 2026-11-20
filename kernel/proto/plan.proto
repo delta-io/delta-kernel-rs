@@ -51,6 +51,13 @@ message ScanJsonNode {
   delta.kernel.schema.StructType schema = 3;
 }
 
+// Recursively lists files under `base_url`. The engine returns absolute locations and URI-encoded
+// paths relative to `base_url`, matching Delta action path encoding.
+message ListFilesNode {
+  string base_url = 1;
+  delta.kernel.schema.StructType schema = 2;
+}
+
 message ValuesRow {
   repeated delta.kernel.expressions.Scalar values = 1;
 }
@@ -266,6 +273,8 @@ message Operator {
     SemiJoinNode semi_join = 9;
     InnerJoinNode inner_join = 14;
     PrefixSumNode prefix_sum = 12;
+    // Recursive directory listing source.
+    ListFilesNode list_files = 15;
     // Sinks (write nodes)
     WriteJsonNode write_json = 11;
     WriteParquetNode write_parquet = 13;
