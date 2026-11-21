@@ -513,6 +513,7 @@ impl Snapshot {
                 schema,
                 CheckpointReadOptions::default(),
                 None,
+                None,
             )?;
             return Ok(result.actions);
         }

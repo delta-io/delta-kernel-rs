@@ -28,6 +28,8 @@ use crate::checkpoint::collation_stats::{
 use crate::checkpoint::metrics::{CheckpointMetrics, CheckpointPhase};
 use crate::committer::CatalogCommit;
 #[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::content_tree::file_metadata::FileMetadataFieldIds;
+#[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::content_tree::{AmtStatsRequest, read_checkpoint_action};
 use crate::expressions::ColumnName;
 use crate::last_checkpoint_hint::{HintAction, LastCheckpointHint};
@@ -1105,6 +1107,9 @@ impl LogSegment {
     /// content tree's `content_stats` as `add.stats_parsed` (see
     /// [`AmtStatsRequest::for_checkpoint`]); without it, the tree's adds carry no stats.
     /// `options.meta_predicate` and `options.partition_schema` are not used.
+    ///
+    /// `file_metadata_ids` is the mapping to read file metadata fields with, or `None` to read the
+    /// mapping from the checkpoint action.
     #[cfg(feature = "adaptive-metadata-in-dev")]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn read_actions_with_checkpoint_action(
@@ -1116,6 +1121,7 @@ impl LogSegment {
         checkpoint_read_schema: SchemaRef,
         options: CheckpointReadOptions<'_>,
         amt_stats_request: Option<AmtStatsRequest<'_>>,
+        file_metadata_ids: Option<FileMetadataFieldIds>,
     ) -> KernelResult<ActionsWithCheckpointInfo<Box<dyn KernelResultIterator<ActionsBatch>>>> {
         // The content tree reader takes no skipping predicate and does not produce
         // `partitionValues_parsed` (TODO(#3320)).
@@ -1182,6 +1188,7 @@ impl LogSegment {
             &LogRoot::new(table_root.clone())?,
             checkpoint_read_schema.clone(),
             amt_stats_request.as_ref(),
+            file_metadata_ids,
         )
         .map_err(KernelError::generic_err)?;
         Ok(ActionsWithCheckpointInfo {
