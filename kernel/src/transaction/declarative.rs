@@ -13,7 +13,7 @@ use precommit::{
 use super::{CommitResult, Declarative, Transaction, UpdateTable, add_files_schema_with};
 #[cfg(doc)]
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
-use crate::plans::{Operation, RelationRef, ScopedPlanExecutor};
+use crate::plans::{PlanExecutorExt as _, RelationRef, ScopedPlanExecutor};
 use crate::scan::log_replay::{
     CLUSTERING_PROVIDER_NAME, PARTITION_VALUES_PARSED_NAME, STATS_NAME, STATS_PARSED_NAME,
     TAGS_NAME, scan_row_schema_with_parsed_columns,
@@ -87,10 +87,7 @@ impl<S> Transaction<S, Declarative> {
             &checks,
             self.stats_schema()?.as_ref(),
         )?;
-        let result = executor
-            .execute_op(Operation::QueryPlan(plan))?
-            .into_data()?;
-        precommit::validate_result(result, &checks)
+        precommit::validate_result(executor.execute_plan_into(plan)?, &checks)
     }
 
     /// Selects which pre-commit check should be run (based on the effective table configuration
