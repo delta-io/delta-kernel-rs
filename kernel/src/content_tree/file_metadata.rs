@@ -4,7 +4,7 @@
 //! `delta.adaptiveMetadata` domain. The AMT file metadata RFC,
 //! [delta-io/delta#7900](https://github.com/delta-io/delta/pull/7900), defines this layout.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::actions::{CheckpointAction, DomainMetadata};
 use crate::schema::DataType;
@@ -19,7 +19,7 @@ pub(crate) const CLUSTERING_PROVIDER_TYPE: DataType = DataType::STRING;
 
 /// The field IDs of the file metadata fields a table maps. The default maps none. Keys it does
 /// not recognize are ignored.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FileMetadataFieldIds {
     /// The field ID of `add.clusteringProvider`, or `None` when the table does not map it.
