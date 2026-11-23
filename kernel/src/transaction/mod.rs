@@ -1686,6 +1686,7 @@ mod tests {
     };
     use crate::arrow::record_batch::RecordBatch;
     use crate::committer::{CommitResponse, FileSystemCommitter, PublishMetadata};
+    use crate::engine::CountingEngine;
     use crate::engine::arrow_conversion::{TryFromArrow, TryIntoArrow};
     use crate::engine::arrow_data::ArrowEngineData;
     use crate::engine::arrow_expression::ArrowEvaluationHandler;
@@ -1903,6 +1904,43 @@ mod tests {
         assert!(!transaction.data_change);
         assert!(transaction.skip_dedup_validation);
         Ok(())
+    }
+
+    /// A mock committer that always returns a non-retryable (non-IO) error, used to test the
+    /// terminal error path.
+    struct GenericErrorCommitter;
+
+    impl Committer for GenericErrorCommitter {
+        fn commit(
+            &self,
+            _engine: &dyn Engine,
+            _actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
+            _commit_metadata: CommitMetadata,
+        ) -> KernelResult<CommitResponse> {
+            Err(KernelError::generic("simulated commit error"))
+        }
+        fn is_catalog_committer(&self) -> bool {
+            false
+        }
+        fn publish(
+            &self,
+            _engine: &dyn Engine,
+            _publish_metadata: PublishMetadata,
+        ) -> KernelResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn committer_without_history_support_returns_unsupported() {
+        let table_root = Url::parse("memory:///table/").unwrap();
+        let engine = CountingEngine::new_no_io(Arc::new(SyncEngine::in_memory()));
+        let result = GenericErrorCommitter.get_winning_commits(&engine, &table_root, 1);
+        assert!(matches!(
+            result,
+            Err(Error::Kernel(error))
+                if matches!(error.without_backtrace(), KernelError::Unsupported(_))
+        ));
     }
 
     /// A mock catalog committer, used to test catalog committer validation.
