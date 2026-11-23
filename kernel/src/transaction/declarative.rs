@@ -75,20 +75,26 @@ impl<S> Transaction<S, Declarative> {
             Box::new(RemoveFileFieldsCheck),
         ];
 
-        if self.data_change
+        if self.state.data_change
             && self
+                .state
                 .effective_table_config
                 .is_feature_enabled(&TableFeature::AppendOnly)
         {
             checks.push(Box::new(AppendOnlyCheck));
         }
 
-        if self.effective_table_config.requires_stats_num_records() {
+        if self
+            .state
+            .effective_table_config
+            .requires_stats_num_records()
+        {
             checks.push(Box::new(NumRecordsCheck));
         }
 
-        let physical_schema = self.effective_table_config.physical_schema();
+        let physical_schema = self.state.effective_table_config.physical_schema();
         let columns = self
+            .state
             .physical_clustering_columns
             .iter()
             .flatten()
