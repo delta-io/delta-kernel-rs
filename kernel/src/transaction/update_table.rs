@@ -157,7 +157,7 @@ impl<MODE: ExecutionMode> Transaction<UpdateTable, MODE> {
                 let state = ManifestCommitState::try_new(
                     engine,
                     read_snapshot,
-                    self.get_commit_version(),
+                    self.state.get_commit_version(),
                     &self.state.effective_table_config,
                 )?;
                 self.manifest_write = Some(ManifestWrite::Commit(state));

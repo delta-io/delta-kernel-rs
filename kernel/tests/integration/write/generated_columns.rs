@@ -3,10 +3,16 @@
 
 use std::sync::Arc;
 
+#[cfg(feature = "declarative-plans")]
+use delta_kernel::committer::FileSystemCommitter;
+#[cfg(feature = "declarative-plans")]
+use delta_kernel::engine::sync::plan::SyncPlanExecutor;
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::schema::{
     ColumnMetadataKey, DataType, GeneratedColumn, MetadataValue, SchemaRef, StructField, StructType,
 };
+#[cfg(feature = "declarative-plans")]
+use delta_kernel::transaction::Declarative;
 use delta_kernel::transaction::{Transaction, UpdateTableOperation};
 use delta_kernel::{KernelError, KernelResult, Snapshot};
 use rstest::rstest;
@@ -111,6 +117,35 @@ fn generated_column_pairs(generated_columns: &[GeneratedColumn]) -> Vec<(&str, &
         .iter()
         .map(|column| (column.logical_name(), column.raw_sql()))
         .collect()
+}
+
+#[cfg(feature = "declarative-plans")]
+#[rstest]
+#[tokio::test]
+async fn declarative_preparation_requires_generated_columns_acknowledgment(
+    #[values(false, true)] acknowledge: bool,
+) -> delta_kernel::Result<()> {
+    let (_tmp, table_path, engine) = test_table_setup()?;
+    let table_url = write_table(&table_path, GENERATED_COLUMNS_FEATURE, EVENT_YEAR).await?;
+    let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
+    let executor = SyncPlanExecutor::new(None).get_scoped();
+    let mut txn = snapshot
+        .update_table(UpdateTableOperation::Write, "test", false)
+        .with_execution_mode::<Declarative>()
+        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+    if acknowledge {
+        txn.ack_generated_columns();
+    }
+    let prepared = txn.prepare_declarative(&executor);
+    if acknowledge {
+        let committed = prepared?
+            .commit(engine.as_ref(), &executor)?
+            .unwrap_committed();
+        assert_eq!(committed.commit_version(), 1);
+    } else {
+        assert_gate_error(prepared);
+    }
+    Ok(())
 }
 
 #[rstest]

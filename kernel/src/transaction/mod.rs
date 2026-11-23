@@ -10,7 +10,9 @@ use crate::actions::{
     CommitInfo, DomainMetadata, MAX_VALUES, MIN_VALUES, Metadata, NULL_COUNT, NUM_RECORDS,
     Protocol, SetTransaction, TIGHT_BOUNDS,
 };
-use crate::committer::{CommitMetadata, CommitProtocolMetadata, CommitType, Committer};
+use crate::committer::{
+    CommitMetadata, CommitProtocolMetadata, CommitType, Committer, WinningCommits,
+};
 use crate::crc::{CrcDelta, FileStatsDelta};
 use crate::error::KernelError;
 use crate::expressions::ColumnName;
@@ -57,6 +59,10 @@ mod bound_write_context;
 mod commit_info;
 #[cfg(feature = "declarative-plans")]
 mod declarative;
+#[cfg(feature = "declarative-plans")]
+mod prepared;
+#[cfg(feature = "declarative-plans")]
+pub use prepared::{CommitAttempt, PreparedTransaction, PreparedTransactionCommitResult};
 mod domain_metadata;
 mod exec_mode;
 mod imperative;
@@ -73,6 +79,7 @@ pub(crate) mod schema_evolution;
 #[internal_api]
 #[cfg_attr(not(feature = "internal-api"), allow(unused_imports))]
 pub(crate) use schema_evolution::SchemaOperation;
+mod state;
 #[cfg(feature = "internal-api")]
 pub mod stats_verifier;
 #[cfg(not(feature = "internal-api"))]
@@ -280,8 +287,14 @@ pub struct CreateTable;
 /// ```
 pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     state: TransactionState,
+    // Whether the connector acknowledged responsibility for enforcing this table's CHECK
+    // constraints.
+    #[cfg(feature = "check-constraints-in-dev")]
+    check_constraints_acknowledged: bool,
+    // Whether the connector acknowledged responsibility for enforcing this table's generated
+    // columns.
+    generated_columns_acknowledged: bool,
     engine_commit_info: Option<(Box<dyn EngineData>, SchemaRef)>,
-    staged_data_changes: MODE,
     // User-provided domain metadata additions (via with_domain_metadata API).
     user_domain_metadata_additions: Vec<DomainMetadata>,
     // System-generated domain metadata produced by create-table transforms, e.g. clustering.
@@ -295,13 +308,6 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     // handling. Whether the connector acknowledged responsibility for applying column
     // defaults.
     column_defaults_acknowledged: bool,
-    // Whether the connector acknowledged responsibility for enforcing this table's CHECK
-    // constraints.
-    #[cfg(feature = "check-constraints-in-dev")]
-    check_constraints_acknowledged: bool,
-    // Whether the connector acknowledged responsibility for enforcing this table's generated
-    // columns.
-    generated_columns_acknowledged: bool,
     // Whether the connector acknowledged responsibility for preserving Row IDs and Row Commit
     // Versions.
     row_tracking_preservation_acknowledged: bool,
@@ -313,12 +319,12 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     // enabled. Used for determining which columns require statistics collection. Expected to be
     // physical column names.
     physical_clustering_columns: Option<Vec<ColumnName>>,
-    // PhantomType marker for transaction state (UpdateTable or CreateTable).
-    // Zero-sized; only affects the type system.
+    staged_data_changes: MODE,
     _state: PhantomType<STATE>,
 }
 
-/// Transaction context independent of collected write inputs.
+/// Owned context moved from input collection into a prepared commit.
+/// Staged inputs and prepared action relations live on their respective lifecycle objects.
 struct TransactionState {
     span: tracing::Span,
     // Correlates all metric events emitted by this transaction.
@@ -680,7 +686,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// column defaults, CHECK constraints, or generated columns that the connector has not
     /// acknowledged.
     pub fn write_state(&self) -> KernelResult<Arc<WriteState>> {
-        self.ensure_schema_non_empty_for_write_state()?;
+        self.state.ensure_schema_non_empty_for_write_state()?;
         self.ensure_column_defaults_acknowledged()?;
         #[cfg(feature = "check-constraints-in-dev")]
         self.ensure_check_constraints_acknowledged()?;
@@ -717,8 +723,7 @@ struct PostCommitInputs {
 }
 
 impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
-    /// Initializes transaction context and collected inputs from builder intent.
-    /// Builders fill table-specific fields before returning the transaction.
+    /// Initializes shared transaction state from builder intent.
     fn new(
         common_state: TransactionBuilderState,
         effective_table_config: TableConfiguration,
@@ -754,728 +759,26 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
                 is_blind_append: false,
             },
             engine_commit_info: common_state.engine_commit_info,
-            staged_data_changes: MODE::default(),
+            generated_columns_acknowledged: false,
+            #[cfg(feature = "check-constraints-in-dev")]
+            check_constraints_acknowledged: false,
             user_domain_metadata_additions: common_state.domain_metadata_additions,
             system_domain_metadata_additions: vec![],
             provided_row_tracking_high_water_mark: None,
             user_domain_removals: vec![],
             column_defaults_acknowledged: false,
-            #[cfg(feature = "check-constraints-in-dev")]
-            check_constraints_acknowledged: false,
-            generated_columns_acknowledged: false,
             row_tracking_preservation_acknowledged: false,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             manifest_write: None,
             physical_clustering_columns: None,
+            staged_data_changes: MODE::default(),
             _state: PhantomType::default(),
-        }
-    }
-
-    /// Determines the commit type based on whether this is a create-table operation and whether
-    /// the table is catalog-managed.
-    fn determine_commit_type(
-        is_create: bool,
-        table_config: &crate::table_configuration::TableConfiguration,
-    ) -> CommitType {
-        let is_catalog_managed = table_config.is_catalog_managed();
-
-        // TODO: Handle UpgradeToCatalogManaged and DowngradeToPathBased when ALTER TABLE
-        // SET TBLPROPERTIES is supported.
-        match (is_create, is_catalog_managed) {
-            (true, true) => CommitType::CatalogManagedCreate,
-            (true, false) => CommitType::PathBasedCreate,
-            (false, true) => CommitType::CatalogManagedWrite,
-            // TODO(#3852): Publish retained catalog commits before executing a path-based write.
-            (false, false) => CommitType::PathBasedWrite,
-        }
-    }
-
-    /// Validates that the committer type matches the commit type. A catalog committer must be
-    /// used for catalog-managed operations, and a non-catalog committer for path-based operations.
-    fn validate_commit_type(
-        is_catalog_committer: bool,
-        commit_type: &CommitType,
-    ) -> KernelResult<()> {
-        match (
-            is_catalog_committer,
-            commit_type.requires_catalog_committer(),
-        ) {
-            (true, true) | (false, false) => Ok(()),
-            (false, true) => Err(KernelError::generic(
-                "This table is catalog-managed and requires a catalog committer. \
-                 Please provide a catalog committer via UpdateTableTransactionBuilder::build().",
-            )),
-            (true, false) => Err(KernelError::generic(
-                "This table is path-based and cannot be committed to with a catalog committer.",
-            )),
-        }
-    }
-
-    /// Builds the [`CommitMetadata`] for this transaction. Determines the commit type,
-    /// validates the committer, and assembles the protocol/metadata state.
-    fn create_commit_metadata(
-        &self,
-        commit_version: Version,
-        in_commit_timestamp: Option<i64>,
-        new_protocol: Option<Protocol>,
-        new_metadata: Option<Metadata>,
-        domain_metadata_changes: Vec<crate::actions::DomainMetadata>,
-    ) -> KernelResult<CommitMetadata> {
-        let log_root = LogRoot::new(self.state.effective_table_config.table_root().clone())?;
-        let is_create = self.is_create_table();
-        let commit_type =
-            Self::determine_commit_type(is_create, &self.state.effective_table_config);
-        Self::validate_commit_type(self.state.committer.is_catalog_committer(), &commit_type)?;
-        // For create-table: previous P&M is None (no prior table), new P&M is set.
-        // For existing table with metadata change: previous P&M is from snapshot, new P&M
-        // is from effective config.
-        // For existing table without metadata change: previous P&M is from snapshot, new is None.
-        let (read_protocol, read_metadata, max_published_version) = if is_create {
-            (None, None, None)
-        } else {
-            let snap = self.read_snapshot()?;
-            let read_config = snap.table_configuration();
-            (
-                Some(read_config.protocol().clone()),
-                Some(read_config.metadata().clone()),
-                snap.log_segment().listed.max_published_version,
-            )
-        };
-        let protocol_metadata = CommitProtocolMetadata::try_new(
-            read_protocol,
-            read_metadata,
-            new_protocol,
-            new_metadata,
-        )?;
-        Ok(CommitMetadata::new(
-            log_root,
-            commit_version,
-            commit_type,
-            in_commit_timestamp.unwrap_or(self.state.commit_timestamp),
-            max_published_version,
-            protocol_metadata,
-            domain_metadata_changes,
-        ))
-    }
-
-    /// Validate that the transaction is eligible to be marked as a blind append.
-    ///
-    /// Note: Domain metadata additions/removals are allowed; blind append only constrains
-    /// data-file operations and read predicates. Conflict resolution determines whether
-    /// metadata changes are problematic.
-    fn validate_blind_append_semantics(&self) -> KernelResult<()> {
-        if !self.state.is_blind_append {
-            return Ok(());
-        }
-        require!(
-            !self.is_create_table(),
-            KernelError::invalid_transaction_state(
-                "Blind append is not supported for create-table transactions",
-            )
-        );
-        require!(
-            self.staged_data_changes.has_adds(),
-            KernelError::invalid_transaction_state(
-                "Blind append requires at least one added data file"
-            )
-        );
-        require!(
-            self.state.data_change,
-            KernelError::invalid_transaction_state("Blind append requires data_change to be true")
-        );
-        require!(
-            !self.staged_data_changes.has_removes(),
-            KernelError::invalid_transaction_state("Blind append cannot remove files")
-        );
-        require!(
-            !self.staged_data_changes.has_dv_inputs(),
-            KernelError::invalid_transaction_state("Blind append cannot update deletion vectors")
-        );
-
-        Ok(())
-    }
-
-    /// Validate the staged manifest write, if any. A root-manifest-file commit must carry no data
-    /// file actions; a manifest (content-tree) commit cannot be committed yet (its write path is
-    /// not built). The `adaptiveMetadata-preview` feature and root/commit mutual exclusion are
-    /// enforced when staging, so they need no check here.
-    #[cfg(feature = "adaptive-metadata-in-dev")]
-    fn validate_manifest_write_semantics(&self) -> KernelResult<()> {
-        match &self.manifest_write {
-            Some(ManifestWrite::RootFile(_)) => {
-                require!(
-                    !self.has_data_file_actions(),
-                    KernelError::generic("root manifest file commit cannot include file actions")
-                );
-            }
-            Some(ManifestWrite::Commit(_)) => {
-                return Err(KernelError::unsupported(
-                    "committing a manifest commit is not yet supported",
-                ));
-            }
-            None => {}
-        }
-        Ok(())
-    }
-
-    /// Reject file actions on a commit to an `icebergNativeV4-preview` table.
-    #[cfg(feature = "adaptive-metadata-in-dev")]
-    fn validate_iceberg_native_v4_semantics(&self) -> KernelResult<()> {
-        if !self
-            .state
-            .effective_table_config
-            .is_feature_enabled(&TableFeature::IcebergNativeV4Preview)
-        {
-            return Ok(());
-        }
-        require!(
-            !self.has_data_file_actions(),
-            KernelError::invalid_transaction_state(
-                "commits to icebergNativeV4-preview tables cannot include file actions"
-            )
-        );
-        Ok(())
-    }
-
-    /// Builds the `checkpoint` action committing the configured root manifest file, or `None` if
-    /// this transaction has none.
-    #[cfg(feature = "adaptive-metadata-in-dev")]
-    fn generate_checkpoint_action(
-        &self,
-        engine: &dyn Engine,
-        commit_version: Version,
-        dm_changes: &[DomainMetadata],
-    ) -> KernelResult<Option<CheckpointAction>> {
-        let Some(ManifestWrite::RootFile(root_manifest_file)) = &self.manifest_write else {
-            return Ok(None);
-        };
-        let action = root_manifest_file.compute_checkpoint_action(
-            engine,
-            commit_version,
-            &self.state.effective_table_config,
-            dm_changes,
-            &self.state.set_transactions,
-        )?;
-        Ok(Some(action))
-    }
-
-    fn is_adaptive_metadata_enabled(&self) -> bool {
-        self.state
-            .effective_table_config
-            .is_feature_enabled(&TableFeature::AdaptiveMetadataPreview)
-    }
-
-    /// Sets the adaptiveMetadata `dataChange` and `lastManifestCommit` fields on `commit_info` when
-    /// the feature is enabled.
-    #[cfg(feature = "adaptive-metadata-in-dev")]
-    fn set_adaptive_metadata_commit_info(
-        &self,
-        engine: &dyn Engine,
-        commit_info: &mut CommitInfo,
-    ) -> KernelResult<()> {
-        if self.is_adaptive_metadata_enabled() {
-            commit_info.set_data_change(self.state.data_change);
-            commit_info.set_last_manifest_commit(self.last_manifest_commit(engine)?);
-        }
-        Ok(())
-    }
-
-    /// The `lastManifestCommit` this commit records: its own when it writes a root manifest file
-    /// (whose content root is at the commit version), otherwise the read snapshot's carried
-    /// forward. `None` before the table's first manifest commit.
-    #[cfg(feature = "adaptive-metadata-in-dev")]
-    fn last_manifest_commit(
-        &self,
-        engine: &dyn Engine,
-    ) -> KernelResult<Option<LastManifestCommit>> {
-        match &self.manifest_write {
-            Some(ManifestWrite::RootFile(_)) => {
-                let version = version_as_i64(self.get_commit_version())?;
-                LastManifestCommit::new(version, version).map(Some)
-            }
-            // TODO(#3352): a manifest commit must record (its commit version, the contentRoot
-            // version of its emitted checkpoint action).
-            Some(ManifestWrite::Commit(_)) => Err(KernelError::unsupported(
-                "lastManifestCommit for a manifest commit is not yet supported",
-            )),
-            None => match &self.state.read_snapshot_opt {
-                Some(snapshot) => snapshot.last_manifest_commit(engine),
-                None => Ok(None),
-            },
-        }
-    }
-
-    /// Reject data file writes (add/remove/DV) against an empty-schema table.
-    /// CREATE TABLE and metadata-only commits are exempt.
-    fn ensure_schema_non_empty_for_data_writes(&self) -> KernelResult<()> {
-        if self.is_create_table() {
-            return Ok(());
-        }
-        if self.has_data_file_actions() {
-            self.ensure_schema_non_empty_for_write_state()?;
-        }
-        Ok(())
-    }
-
-    /// Reject write-state creation on empty-schema tables, so engines fail before staging any
-    /// parquet. CREATE TABLE is exempt.
-    fn ensure_schema_non_empty_for_write_state(&self) -> KernelResult<()> {
-        if self.is_create_table() {
-            return Ok(());
-        }
-        if self
-            .state
-            .effective_table_config
-            .logical_schema()
-            .num_fields()
-            == 0
-        {
-            return Err(KernelError::generic(
-                "Cannot write data files to a Delta table with empty schema; \
-                 use `snapshot.update_table(UpdateTableOperation::AlterTable, engine_info, false)` and \
-                 `add_column(...)` to add at least one column before writing data",
-            ));
-        }
-        Ok(())
-    }
-
-    /// Rejects write-state creation when a table declares column defaults and the connector has
-    /// not acknowledged handling them.
-    fn ensure_column_defaults_acknowledged(&self) -> KernelResult<()> {
-        require!(
-            self.column_defaults_acknowledged
-                || !self
-                    .state
-                    .effective_table_config
-                    .is_feature_enabled(&TableFeature::AllowColumnDefaults)
-                || !self.state.effective_table_config.has_column_with_default(),
-            KernelError::invalid_transaction_state(
-                "Writing data to a table with column defaults requires calling \
-                 Transaction::ack_column_defaults() first",
-            )
-        );
-        Ok(())
-    }
-
-    /// Rejects writing or committing when this transaction has effective CHECK constraints that
-    /// the connector has not acknowledged.
-    #[cfg(feature = "check-constraints-in-dev")]
-    fn ensure_check_constraints_acknowledged(&self) -> KernelResult<()> {
-        require!(
-            !self.state.effective_table_config.has_check_constraints()
-                || self.check_constraints_acknowledged,
-            KernelError::invalid_transaction_state(
-                "Writing to a table with CHECK constraints requires calling \
-                 Transaction::ack_check_constraints() first",
-            )
-        );
-        Ok(())
-    }
-
-    /// Fails `write_state` and `commit` when this transaction has effective generated columns that
-    /// the connector hasn't acknowledged.
-    fn ensure_generated_columns_acknowledged(&self) -> KernelResult<()> {
-        require!(
-            self.generated_columns_acknowledged
-                || self
-                    .state
-                    .effective_table_config
-                    .generated_columns()?
-                    .is_empty(),
-            KernelError::invalid_transaction_state(
-                "Writing to a table with generated columns requires calling \
-                 Transaction::ack_generated_columns() first",
-            )
-        );
-        Ok(())
-    }
-
-    fn ensure_row_tracking_preservation_acknowledged(&self) -> KernelResult<()> {
-        if !self
-            .state
-            .effective_table_config
-            .is_feature_enabled(&TableFeature::RowTracking)
-        {
-            return Ok(());
-        }
-        require!(
-            self.row_tracking_preservation_acknowledged,
-            KernelError::invalid_transaction_state(
-                "Data manipulation on a table with Row Tracking enabled requires preserving stable \
-                 Row IDs for copied or updated rows and stable Row Commit Versions for copied \
-                 rows. See Transaction::ack_row_tracking_preservation() for more details",
-            )
-        );
-        Ok(())
-    }
-
-    /// Returns true if this is a create-table transaction.
-    /// A create-table transaction has no read snapshot (no pre-existing table).
-    fn is_create_table(&self) -> bool {
-        self.state.read_snapshot_opt.is_none()
-    }
-
-    fn validate_operation_compatibility(&self) -> KernelResult<()> {
-        self.state
-            .operation
-            .validate()
-            .map_err(KernelError::invalid_transaction_state)?;
-        match (self.is_create_table(), &self.state.operation) {
-            (true, CommitOperation::CreateTable) => Ok(()),
-            (false, CommitOperation::UpdateTable(UpdateTableOperation::AlterTable))
-                if !self.state.should_emit_metadata =>
-            {
-                Err(KernelError::invalid_transaction_state(
-                    "ALTER TABLE requires at least one schema change",
-                ))
-            }
-            (false, CommitOperation::UpdateTable(UpdateTableOperation::AlterTable))
-                if self.state.data_change =>
-            {
-                Err(KernelError::invalid_transaction_state(
-                    "ALTER TABLE requires data_change to be false",
-                ))
-            }
-            (false, CommitOperation::UpdateTable(UpdateTableOperation::AlterTable))
-                if self.has_data_file_actions() =>
-            {
-                Err(KernelError::invalid_transaction_state(
-                    "ALTER TABLE cannot include data-file actions",
-                ))
-            }
-            #[cfg(feature = "adaptive-metadata-in-dev")]
-            (false, CommitOperation::UpdateTable(UpdateTableOperation::AlterTable))
-                if self.manifest_write.is_some() =>
-            {
-                Err(KernelError::invalid_transaction_state(
-                    "ALTER TABLE cannot include manifest writes",
-                ))
-            }
-            (false, CommitOperation::UpdateTable(_)) => Ok(()),
-            (true, _) => Err(KernelError::invalid_transaction_state(
-                "create-table transactions must use the CREATE TABLE operation",
-            )),
-            (false, CommitOperation::CreateTable) => Err(KernelError::invalid_transaction_state(
-                "CREATE TABLE cannot use an update-table transaction",
-            )),
-        }
-    }
-
-    /// True iff this transaction stages any data-file batch (add, remove, or DV update).
-    fn has_data_file_actions(&self) -> bool {
-        self.staged_data_changes.has_adds()
-            || self.staged_data_changes.has_removes()
-            || self.staged_data_changes.has_dv_inputs()
-    }
-
-    // Returns the read snapshot. Returns an error if this is a create-table transaction.
-    // To get the `Option<SnapshotRef>` directly, use the `read_snapshot_opt` field.
-    fn read_snapshot(&self) -> KernelResult<&Snapshot> {
-        self.state.read_snapshot_opt.as_deref().ok_or_else(|| {
-            KernelError::internal_error("read_snapshot() called on create-table transaction")
-        })
-    }
-
-    /// Computes the in-commit timestamp for this transaction if ICT is enabled.
-    /// Returns `None` if ICT is not enabled on the table. A feature being in the protocol
-    /// (`is_feature_supported`) is not sufficient -- the `delta.enableInCommitTimestamps`
-    /// property must also be `true` (`is_feature_enabled`).
-    fn get_in_commit_timestamp(&self, engine: &dyn Engine) -> KernelResult<Option<i64>> {
-        let has_ict = self
-            .state
-            .effective_table_config
-            .is_feature_enabled(&TableFeature::InCommitTimestamp);
-
-        if !has_ict {
-            return Ok(None);
-        }
-
-        if self.is_create_table() {
-            // For CREATE TABLE there are no prior commits -- use the wall-clock time directly.
-            return Ok(Some(self.state.commit_timestamp));
-        }
-
-        // Existing table: enforce monotonicity per the Delta protocol. The timestamp
-        // must be the larger of:
-        // - The time at which the writer attempted the commit
-        // - One millisecond later than the previous commit's inCommitTimestamp
-        Ok(self
-            .read_snapshot()?
-            .reader()
-            .get_in_commit_timestamp(engine)?
-            .map(|prev_ict| self.state.commit_timestamp.max(prev_ict + 1)))
-    }
-
-    /// Returns the commit version for this transaction.
-    /// For existing table transactions, this is snapshot.version() + 1.
-    /// For create-table transactions, this is 0.
-    fn get_commit_version(&self) -> Version {
-        match &self.state.read_snapshot_opt {
-            Some(snap) => snap.version() + 1,
-            None => 0,
         }
     }
 
     #[cfg(test)]
     fn replace_effective_table_config(&mut self, table_config: TableConfiguration) {
         self.state.effective_table_config = table_config;
-    }
-
-    /// Performs all pre-commit validations based on configured transaction settings.
-    /// This method does not introspect into staged file-actions (see validate_file_actions
-    /// instead).
-    fn validate_commit(&self) -> KernelResult<()> {
-        // Kernel cannot distinguish Remove actions and DV updates that only delete rows from those
-        // that accompany copied or updated rows, so both require the preservation acknowledgment.
-        if self.staged_data_changes.has_removes() || self.staged_data_changes.has_dv_updates() {
-            self.state
-                .effective_table_config
-                .validate_feature_support_for_remove()?;
-            self.ensure_row_tracking_preservation_acknowledged()?;
-        }
-
-        #[cfg(feature = "check-constraints-in-dev")]
-        self.ensure_check_constraints_acknowledged()?;
-        self.ensure_generated_columns_acknowledged()?;
-
-        // TODO(zach): we currently do this in two passes - can we do it in one and still keep refs
-        // in the HashSet?
-        let mut app_ids = HashSet::with_capacity(self.state.set_transactions.len());
-        if let Some(dup) = self
-            .state
-            .set_transactions
-            .iter()
-            .find(|t| !app_ids.insert(&t.app_id))
-        {
-            return Err(KernelError::generic(format!(
-                "app_id {} already exists in transaction",
-                dup.app_id
-            )));
-        }
-
-        self.validate_blind_append_semantics()?;
-        self.ensure_schema_non_empty_for_data_writes()?;
-        #[cfg(feature = "adaptive-metadata-in-dev")]
-        self.validate_manifest_write_semantics()?;
-        #[cfg(feature = "adaptive-metadata-in-dev")]
-        self.validate_iceberg_native_v4_semantics()?;
-
-        // Validate that the schema supports data writes when files are being added. Reads and
-        // metadata-only commits are always allowed.
-        if self.staged_data_changes.has_adds() {
-            validate_schema_for_write(&self.state.effective_table_config.logical_schema())?;
-        }
-
-        // If a data-changing transaction has add files together with remove files or DV updates,
-        // block it when CDF is enabled. Kernel cannot discern DML operations. DML operations that
-        // update rows require a `cdc` file, but Kernel does not currently support writing CDC
-        // files.
-        if !self.is_create_table()
-            && self.staged_data_changes.has_adds()
-            && (self.staged_data_changes.has_removes() || self.staged_data_changes.has_dv_updates())
-            && self.state.data_change
-        {
-            let cdf_enabled = self
-                .state
-                .effective_table_config
-                .is_feature_enabled(&TableFeature::ChangeDataFeed);
-            require!(
-                !cdf_enabled,
-                KernelError::generic(
-                    "Cannot add and remove data in the same transaction when Change Data Feed is enabled (delta.enableChangeDataFeed = true). \
-                     This would require writing CDC files for DML operations, which is not yet supported. \
-                     Consider using separate transactions: one to add files, another to remove files or update deletion vectors."
-                )
-            );
-        }
-
-        self.validate_domain_metadata_operations()?;
-        Ok(())
-    }
-
-    /// Generate non-file commit actions as in-memory structs, that can then be encoded into the
-    /// committable format (e.g EngineData)
-    fn prepare_nonfile_actions(&self, engine: &dyn Engine) -> KernelResult<NonfileCommitActions> {
-        let set_transactions = self.state.set_transactions.clone();
-        let in_commit_timestamp = self.get_in_commit_timestamp(engine)?;
-        let mut kernel_commit_info = CommitInfo::new(
-            self.state.commit_timestamp,
-            in_commit_timestamp,
-            Some(self.state.operation.to_string()),
-            Some(self.state.engine_info.clone()),
-            self.state.is_blind_append,
-        );
-        if let Some(operation_parameters) = self.state.operation_parameters.clone() {
-            kernel_commit_info.set_operation_parameters(operation_parameters);
-        }
-        if let Some(operation_metrics) = self.state.operation_metrics.clone() {
-            kernel_commit_info.set_operation_metrics(operation_metrics);
-        }
-
-        // Kernel requires every commit on an existing Row Tracking-enabled table to preserve
-        // Stable Row IDs and Stable Row Commit Versions, so it always emits true. CREATE TABLE has
-        // no existing Row Tracking state to preserve and therefore omits the flag.
-        if !self.is_create_table()
-            && self
-                .state
-                .effective_table_config
-                .is_feature_enabled(&TableFeature::RowTracking)
-        {
-            kernel_commit_info.set_row_tracking_preserved();
-        }
-
-        #[cfg(feature = "adaptive-metadata-in-dev")]
-        self.set_adaptive_metadata_commit_info(engine, &mut kernel_commit_info)?;
-        Ok(NonfileCommitActions {
-            commit_version: self.get_commit_version(),
-            kernel_commit_info,
-            protocol: self
-                .state
-                .should_emit_protocol
-                .then(|| self.state.effective_table_config.protocol().clone()),
-            metadata: self
-                .state
-                .should_emit_metadata
-                .then(|| self.state.effective_table_config.metadata().clone()),
-            set_transactions,
-        })
-    }
-
-    fn record_commit_success_metrics(
-        &self,
-        file_stats: &FileStatsDelta,
-        num_dv_updates: u64,
-        prepare_duration: Duration,
-        committer_duration: Duration,
-    ) {
-        let span = tracing::Span::current();
-        span.record("num_add_files", file_stats.gross_add_files);
-        span.record("num_remove_files", file_stats.gross_remove_files);
-        span.record("num_dv_updates", num_dv_updates);
-        span.record("add_files_bytes", file_stats.gross_add_bytes);
-        span.record("remove_files_bytes", file_stats.gross_remove_bytes);
-        span.record("is_blind_append", self.state.is_blind_append);
-        span.record("data_change", self.state.data_change);
-        span.record("operation", self.state.operation.as_str());
-        span.record("prepare_duration_ns", prepare_duration.as_nanos() as u64);
-        span.record(
-            "committer_duration_ns",
-            committer_duration.as_nanos() as u64,
-        );
-    }
-
-    fn into_committed(
-        self,
-        file_meta: FileMeta,
-        crc_delta: CrcDelta,
-        #[cfg(feature = "adaptive-metadata-in-dev")] checkpoint_action: Option<CheckpointAction>,
-    ) -> KernelResult<CommittedTransaction> {
-        let parsed_commit = ParsedLogPath::parse_commit(file_meta)?;
-
-        let commit_version = parsed_commit.version;
-
-        let (post_commit_stats, post_commit_snapshot) = match &self.state.read_snapshot_opt {
-            Some(snap) => {
-                // Existing table path: use the read snapshot to compute post-commit state.
-                let stats = PostCommitStats {
-                    commits_since_checkpoint: snap.log_segment().commits_since_checkpoint() + 1,
-                    commits_since_log_compaction: snap
-                        .log_segment()
-                        .commits_since_log_compaction_or_checkpoint()
-                        + 1,
-                };
-                let snapshot = snap.new_post_commit(
-                    parsed_commit,
-                    crc_delta,
-                    #[cfg(feature = "adaptive-metadata-in-dev")]
-                    checkpoint_action,
-                )?;
-                (stats, Arc::new(snapshot))
-            }
-            None => {
-                // CREATE TABLE path: build a fresh Snapshot at version 0.
-                let log_root = self
-                    .state
-                    .effective_table_config
-                    .table_root()
-                    .join("_delta_log/")?;
-                let log_segment = LogSegment::new_for_version_zero(log_root, parsed_commit)?;
-                let crc = crc_delta.into_complete_crc(0).ok_or_else(|| {
-                    KernelError::internal_error(
-                        "CREATE TABLE CRC delta is missing protocol or metadata",
-                    )
-                })?;
-                let stats = PostCommitStats {
-                    commits_since_checkpoint: 1,
-                    commits_since_log_compaction: 1,
-                };
-                let snapshot = Snapshot::new_with_crc(
-                    log_segment,
-                    self.state.effective_table_config,
-                    Some(Arc::new(crc)),
-                    true,  /* built_as_latest */
-                    false, /* skipped_new_checkpoints */
-                )?;
-                (stats, Arc::new(snapshot))
-            }
-        };
-
-        Ok(CommittedTransaction {
-            commit_version,
-            post_commit_stats,
-            post_commit_snapshot: Some(post_commit_snapshot),
-        })
-    }
-
-    /// Build a [`CrcDelta`] from the transaction's commit state, the commitInfo it wrote, and a
-    /// precomputed [`FileStatsDelta`].
-    fn build_crc_delta(
-        &self,
-        file_stats: FileStatsDelta,
-        commit_info: CommitInfo,
-        dm_changes: Vec<DomainMetadata>,
-    ) -> KernelResult<CrcDelta> {
-        // TODO: drop these conversions by migrating the upstream chain
-        //       (`CommitMetadata.domain_metadata_changes`, `Transaction.set_transactions`)
-        //       to `HashMap<String, _>`, lifting protocol-mandated uniqueness from runtime
-        //       checks into the type system.
-        let domain_metadata = dm_changes
-            .into_iter()
-            .map(|dm| (dm.domain().to_string(), dm))
-            .collect();
-        let set_transactions = self
-            .state
-            .set_transactions
-            .iter()
-            .map(|txn| (txn.app_id.clone(), txn.clone()))
-            .collect();
-        // Although `remove.size` is optional per the Delta protocol, the kernel write path
-        // enforces presence: `try_compute_for_txn` above errors with `MissingData` if any
-        // add or remove row lacks `size` (see `FileStatsVisitor::visit` in
-        // `kernel/src/crc/file_stats.rs`). So at this point every size is known to be
-        // present, and only operation classification can flip `is_incremental_safe`.
-        // TODO(#3714): Preserve incremental file stats for commits without add/remove actions,
-        // matching replay's safety rule.
-        let is_incremental_safe = self.state.operation.is_incremental_safe();
-        Ok(CrcDelta {
-            file_stats,
-            protocol: self
-                .state
-                .should_emit_protocol
-                .then(|| self.state.effective_table_config.protocol().clone()),
-            metadata: self
-                .state
-                .should_emit_metadata
-                .then(|| self.state.effective_table_config.metadata().clone()),
-            domain_metadata,
-            set_transactions,
-            in_commit_timestamp: commit_info.in_commit_timestamp,
-            #[cfg(feature = "adaptive-metadata-in-dev")]
-            last_manifest_commit: commit_info.last_manifest_commit,
-            is_incremental_safe,
-            unsupported_operation: (!is_incremental_safe)
-                .then(|| self.state.operation.as_str().to_string()),
-        })
     }
 
     fn into_conflicted(self, conflict_version: Version) -> ConflictedTransaction<STATE, MODE> {
@@ -1516,8 +819,8 @@ pub struct PostCommitStats {
 /// - [`CommitResult::Conflicted`]: the transaction conflicted with an existing version. This
 ///   transcation must be rebased before retrying. (currently no rebase APIs exist, caller must
 ///   create new txn)
-/// - [`CommitResult::Retryable`]: an IO (retryable) error occurred during the commit. This
-///   transaction can be retried without rebasing.
+/// - [`CommitResult::Retryable`]: a temporary rejection or IO error occurred during the commit.
+///   This transaction can be retried without rebasing.
 #[derive(Debug)]
 #[must_use]
 pub enum CommitResult<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
@@ -1530,7 +833,7 @@ pub enum CommitResult<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     // TODO(zach): in order to make the returning of a transaction useful, we need to add APIs to
     // update the transaction to a new version etc.
     Conflicted(ConflictedTransaction<STATE, MODE>),
-    /// An IO (retryable) error occurred during the commit.
+    /// A temporary rejection or IO error occurred during the commit.
     Retryable(RetryableTransaction<STATE, MODE>),
 }
 
@@ -1608,8 +911,6 @@ impl CommittedTransaction {
 /// [conflict version]: Self::conflict_version
 #[derive(Debug)]
 pub struct ConflictedTransaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
-    // TODO: remove after rebase APIs
-    #[allow(dead_code)]
     transaction: Transaction<STATE, MODE>,
     conflict_version: Version,
 }
@@ -1618,6 +919,17 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
     /// The version attempted commit that yielded a conflict
     pub fn conflict_version(&self) -> Version {
         self.conflict_version
+    }
+
+    /// Fetches winning commits starting at the rejected version in one discovery attempt.
+    ///
+    /// Each call returns owned validated history or an error without saving either on this result.
+    /// A failed read preserves the transaction; another explicit call retries discovery without
+    /// resubmitting the commit.
+    pub fn get_winning_commits(&self, engine: &dyn Engine) -> KernelResult<WinningCommits> {
+        self.transaction
+            .state
+            .get_winning_commits(engine, self.conflict_version)
     }
 }
 
@@ -1736,6 +1048,18 @@ mod tests {
                     is_blind_append,
                 },
             engine_commit_info,
+            generated_columns_acknowledged,
+            #[cfg(feature = "check-constraints-in-dev")]
+            check_constraints_acknowledged,
+            user_domain_metadata_additions,
+            system_domain_metadata_additions,
+            provided_row_tracking_high_water_mark,
+            user_domain_removals,
+            column_defaults_acknowledged,
+            row_tracking_preservation_acknowledged,
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            manifest_write,
+            physical_clustering_columns,
             staged_data_changes:
                 Imperative {
                     add_files_metadata,
@@ -1743,18 +1067,6 @@ mod tests {
                     dv_matched_files,
                     num_dv_updates,
                 },
-            user_domain_metadata_additions,
-            system_domain_metadata_additions,
-            provided_row_tracking_high_water_mark,
-            user_domain_removals,
-            column_defaults_acknowledged,
-            #[cfg(feature = "check-constraints-in-dev")]
-            check_constraints_acknowledged,
-            generated_columns_acknowledged,
-            row_tracking_preservation_acknowledged,
-            #[cfg(feature = "adaptive-metadata-in-dev")]
-            manifest_write,
-            physical_clustering_columns,
             _state: _,
         } = transaction;
 
@@ -1881,8 +1193,9 @@ mod tests {
         Ok(())
     }
 
-    /// A mock committer that always returns an IOError, used to test the retryable error path.
-    struct IoErrorCommitter;
+    struct IoErrorCommitter {
+        confirmed_rejection: bool,
+    }
 
     impl Committer for IoErrorCommitter {
         fn commit(
@@ -1891,9 +1204,12 @@ mod tests {
             _actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
             _commit_metadata: CommitMetadata,
         ) -> KernelResult<CommitResponse> {
-            Err(KernelError::IOError(std::io::Error::other(
-                "simulated IO error",
-            )))
+            let error = KernelError::IOError(std::io::Error::other("simulated IO error"));
+            if self.confirmed_rejection {
+                Ok(CommitResponse::Retryable { error })
+            } else {
+                Err(error)
+            }
         }
         fn is_catalog_committer(&self) -> bool {
             false
@@ -2881,7 +2197,7 @@ mod tests {
 
         // Since we staged a DV update (with no files matched), the transaction bypasses
         // row-tracking + CDF checks and does not require explicit row tracking acknowledgement.
-        assert!(txn.has_data_file_actions());
+        assert!(txn.staged_data_changes.has_data_file_actions());
         assert!(!txn.staged_data_changes.has_dv_updates());
         txn.state.effective_table_config = MockTableConfigurationBuilder::new()
             .with_protocol(
@@ -3180,12 +2496,21 @@ mod tests {
     // kernel/tests/features/dv.rs and kernel/tests/write/remove_dv.rs, which exercise
     // the full deletion vector write workflow including the DvMatchVisitor logic.
 
-    #[test]
-    fn test_commit_io_error_returns_retryable_transaction() -> Result<()> {
+    #[rstest]
+    #[case::io_error(false)]
+    #[case::confirmed_rejection(true)]
+    fn test_commit_error_returns_retryable_transaction(
+        #[case] confirmed_rejection: bool,
+    ) -> Result<()> {
         let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
         let mut txn = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
-            .build(engine.as_ref(), Box::new(IoErrorCommitter))?;
+            .build(
+                engine.as_ref(),
+                Box::new(IoErrorCommitter {
+                    confirmed_rejection,
+                }),
+            )?;
         add_dummy_file(&mut txn);
         let result = txn.commit(engine.as_ref())?;
         assert!(
@@ -3513,6 +2838,56 @@ mod tests {
         ));
     }
 
+    #[rstest]
+    fn conflicted_transaction_fetches_history_on_each_call(
+        #[values(false, true)] fail_first_read: bool,
+    ) -> KernelResult<()> {
+        let storage = Arc::new(InMemory::new());
+        let engine = SyncEngine::new_with_store(storage);
+        let table_root = "memory:///lazy-conflict/";
+        let snapshot = create_table(
+            table_root,
+            schema_ref! { nullable "id": INTEGER },
+            "test-engine",
+            true,
+        )
+        .build(&engine, Box::new(FileSystemCommitter::new()))?
+        .commit(&engine)?
+        .unwrap_post_commit_snapshot();
+        let transaction = snapshot
+            .clone()
+            .update_table(UpdateTableOperation::Write, "pending", true)
+            .build(&engine, Box::new(FileSystemCommitter::new()))?;
+        let winner = snapshot
+            .update_table(UpdateTableOperation::Write, "winner", true)
+            .build(&engine, Box::new(FileSystemCommitter::new()))?
+            .commit(&engine)?
+            .unwrap_post_commit_snapshot();
+        let CommitResult::Conflicted(conflicted) = transaction.commit(&engine)? else {
+            panic!("Expected a confirmed version conflict");
+        };
+        assert_eq!(conflicted.conflict_version(), 1);
+        if fail_first_read {
+            let unavailable = SyncEngine::new_with_store(Arc::new(InMemory::new()));
+            assert!(conflicted.get_winning_commits(&unavailable).is_err());
+            assert_eq!(conflicted.transaction.state.read_snapshot()?.version(), 0);
+        }
+        let commits = conflicted.get_winning_commits(&engine)?;
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].version, 1);
+        winner
+            .update_table(UpdateTableOperation::Write, "later-winner", true)
+            .build(&engine, Box::new(FileSystemCommitter::new()))?
+            .commit(&engine)?
+            .unwrap_committed();
+        let refreshed = conflicted.get_winning_commits(&engine)?;
+        assert_eq!(refreshed.len(), 2);
+        assert_eq!(commits.len(), 1);
+        assert_eq!(conflicted.conflict_version(), 1);
+        assert_eq!(conflicted.transaction.state.read_snapshot()?.version(), 0);
+        Ok(())
+    }
+
     struct CapturingCommitter {
         captured: Arc<Mutex<Option<i64>>>,
     }
@@ -3651,7 +3026,12 @@ mod tests {
         let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let mut txn = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
-            .build(engine.as_ref(), Box::new(IoErrorCommitter))?;
+            .build(
+                engine.as_ref(),
+                Box::new(IoErrorCommitter {
+                    confirmed_rejection: false,
+                }),
+            )?;
         add_dummy_file(&mut txn);
         let result = txn.commit(engine.as_ref())?;
         assert!(matches!(result, CommitResult::Retryable(_)));
