@@ -31,6 +31,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         }
 
         if !self
+            .state
             .effective_table_config
             .is_feature_supported(&TableFeature::DomainMetadata)
         {
@@ -127,7 +128,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// transforms or dedicated system-domain operations. Each known system domain must have its
     /// corresponding feature enabled in the protocol.
     fn validate_system_domain_feature(&self, domain: &str) -> KernelResult<()> {
-        let table_config = &self.effective_table_config;
+        let table_config = &self.state.effective_table_config;
 
         // Map domain to its required feature
         let required_feature = match domain {

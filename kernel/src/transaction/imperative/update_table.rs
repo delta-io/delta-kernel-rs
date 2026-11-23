@@ -249,6 +249,7 @@ impl Transaction<UpdateTable, Imperative> {
     /// writer features AND the `delta.enableDeletionVectors` table property set to `true`).
     fn ensure_deletion_vectors_enabled(&self) -> KernelResult<()> {
         if !self
+            .state
             .effective_table_config
             .is_feature_enabled(&TableFeature::DeletionVectors)
         {
@@ -424,7 +425,7 @@ impl<STATE> Transaction<STATE, Imperative> {
         )?;
         #[cfg_attr(not(feature = "adaptive-metadata-in-dev"), allow(unused_mut))]
         let mut add_patch = ExpressionStructPatchBuilder::new_nested(["add"])
-            .insert_after("modificationTime", lit(self.data_change));
+            .insert_after("modificationTime", lit(self.state.data_change));
         // Kernel does not populate adaptive-metadata-tree back references on writes, so emit a null
         // to keep the produced struct aligned with the `backReference` field of LOG_ADD_SCHEMA.
         #[cfg(feature = "adaptive-metadata-in-dev")]

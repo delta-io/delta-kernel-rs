@@ -77,14 +77,14 @@ impl<STATE> Transaction<STATE, Imperative> {
     /// `ALTER TABLE` returns a validation error if any data-file batches or manifest writes are
     /// staged. Empty or fully unselected data-file batches are also rejected.
     #[instrument(
-        parent = &self.span,
+        parent = &self.state.span,
         name = TRANSACTION_COMMIT_SPAN,
         skip_all,
         fields(
             report,
-            operation_id = %self.operation_id,
-            is_catalog_managed = self.effective_table_config.is_catalog_managed(),
-            correlation_id = self.correlation_id.as_deref().unwrap_or(""),
+            operation_id = %self.state.operation_id,
+            is_catalog_managed = self.state.effective_table_config.is_catalog_managed(),
+            correlation_id = self.state.correlation_id.as_deref().unwrap_or(""),
             commit_version = self.get_commit_version(),
             num_add_files,
             num_remove_files,
@@ -211,7 +211,10 @@ impl<STATE> Transaction<STATE, Imperative> {
         commit_metadata: CommitMetadata,
     ) -> (KernelResult<CommitResponse>, Duration) {
         let committer_start = Instant::now();
-        let commit_response = self.committer.commit(engine, actions, commit_metadata);
+        let commit_response = self
+            .state
+            .committer
+            .commit(engine, actions, commit_metadata);
         (commit_response, committer_start.elapsed())
     }
 
@@ -235,6 +238,7 @@ impl<STATE> Transaction<STATE, Imperative> {
                 // TODO(#2717): the commit already succeeded atomically; the post-commit `?`
                 //              below must not fail the txn (and must not mislabel the metric).
                 let bin_boundaries = self
+                    .state
                     .read_snapshot_opt
                     .as_ref()
                     .and_then(|snap| snap.get_file_stats_if_present())
@@ -277,8 +281,9 @@ impl<STATE> Transaction<STATE, Imperative> {
 
     // Reject data-file removals / DV updates on appendOnly tables when `data_change` is true.
     fn validate_append_only_semantics(&self) -> KernelResult<()> {
-        if !self.data_change
+        if !self.state.data_change
             || !self
+                .state
                 .effective_table_config
                 .is_feature_enabled(&TableFeature::AppendOnly)
         {
@@ -312,15 +317,18 @@ impl<STATE> Transaction<STATE, Imperative> {
 
         // Share the uniqueness validator across validations to detect cross-source conflicts.
         // TODO(#3545): Pre-size the uniqueness validator's maps.
-        let mut uniqueness_validator = (!self.skip_dedup_validation)
+        let mut uniqueness_validator = (!self.state.skip_dedup_validation)
             .then(write_validation::FileActionUniquenessValidator::default);
         write_validation::validate_add_files(
             &self.staged_data_changes.add_files_metadata,
-            self.effective_table_config.physical_partition_columns(),
+            self.state
+                .effective_table_config
+                .physical_partition_columns(),
             uniqueness_validator.as_mut(),
         )?;
 
         if !self
+            .state
             .effective_table_config
             .is_feature_supported(&TableFeature::ClusteredTable)
         {
@@ -330,6 +338,7 @@ impl<STATE> Transaction<STATE, Imperative> {
         }
 
         let row_tracking_enablement = if self
+            .state
             .effective_table_config
             .is_feature_enabled(&TableFeature::RowTracking)
         {
@@ -339,7 +348,9 @@ impl<STATE> Transaction<STATE, Imperative> {
         };
         write_validation::validate_dv_matched_files(
             &self.staged_data_changes.dv_matched_files,
-            self.effective_table_config.physical_partition_columns(),
+            self.state
+                .effective_table_config
+                .physical_partition_columns(),
             row_tracking_enablement,
             uniqueness_validator.as_mut(),
         )?;
@@ -449,7 +460,11 @@ impl<STATE> Transaction<STATE, Imperative> {
         if add_files.is_empty() {
             return Ok(());
         }
-        if self.effective_table_config.requires_stats_num_records() {
+        if self
+            .state
+            .effective_table_config
+            .requires_stats_num_records()
+        {
             // TODO: Likely it's better to merge this with the clustering column validation below,
             // benchmark it and see if it's faster. If so, refactor this to do both validations in
             // one pass.
@@ -458,7 +473,7 @@ impl<STATE> Transaction<STATE, Imperative> {
         if let Some(ref clustering_cols) = self.physical_clustering_columns
             && !clustering_cols.is_empty()
         {
-            let physical_schema = self.effective_table_config.physical_schema();
+            let physical_schema = self.state.effective_table_config.physical_schema();
             let columns_with_types: Vec<(ColumnName, DataType)> = clustering_cols
                 .iter()
                 .map(|col| {
@@ -493,6 +508,7 @@ impl<STATE> Transaction<STATE, Imperative> {
         // Note: this does not require delta.enableRowTracking=true. "supported" is sufficient
         // for writers to assign row IDs.
         let assign_fresh_row_tracking_metadata = self
+            .state
             .effective_table_config
             .should_assign_fresh_row_tracking_metadata();
 
@@ -518,7 +534,7 @@ impl<STATE> Transaction<STATE, Imperative> {
                     .iter()
                     .map(|a| Ok(a.deref())),
                 false, // no row tracking
-                self.data_change,
+                self.state.data_change,
             )?;
             Ok((Box::new(add_actions), None))
         }
@@ -573,7 +589,7 @@ impl<STATE> Transaction<STATE, Imperative> {
             engine,
             extended_add_files,
             true, // row tracking
-            self.data_change,
+            self.state.data_change,
         )?;
 
         // Do a dry run to eagerly compute the new high water mark so we can store it. The row
@@ -647,8 +663,8 @@ impl<STATE> Transaction<STATE, Imperative> {
         let make_eval = |coalesce_stats_with_parsed: bool| {
             let columns_to_drop: Vec<_> = columns_to_drop.iter().map(String::as_str).collect();
             let patch = build_remove_struct_patch(
-                self.commit_timestamp,
-                self.data_change,
+                self.state.commit_timestamp,
+                self.state.data_change,
                 &columns_to_drop,
                 coalesce_stats_with_parsed,
                 adaptive_metadata_enabled,
@@ -1099,15 +1115,16 @@ mod tests {
 
     fn set_append_only(txn: &mut Transaction, enabled: bool) -> KernelResult<()> {
         let metadata = txn
+            .state
             .effective_table_config
             .metadata()
             .clone()
             .with_configuration_entry(APPEND_ONLY, enabled.to_string());
         let table_config = TableConfiguration::try_new_from(
-            &txn.effective_table_config,
+            &txn.state.effective_table_config,
             Some(metadata),
             None,
-            txn.effective_table_config.version(),
+            txn.state.effective_table_config.version(),
         )?;
         txn.replace_effective_table_config(table_config);
         Ok(())

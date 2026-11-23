@@ -279,6 +279,47 @@ pub struct CreateTable;
 /// }
 /// ```
 pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
+    state: TransactionState,
+    engine_commit_info: Option<(Box<dyn EngineData>, SchemaRef)>,
+    staged_data_changes: MODE,
+    // User-provided domain metadata additions (via with_domain_metadata API).
+    user_domain_metadata_additions: Vec<DomainMetadata>,
+    // System-generated domain metadata produced by create-table transforms, e.g. clustering.
+    system_domain_metadata_additions: Vec<DomainMetadata>,
+    // Row-tracking high-water mark explicitly provided by the caller.
+    provided_row_tracking_high_water_mark: Option<i64>,
+    // Domain names to remove in this transaction. The configuration values are fetched during
+    // commit from the log to preserve the pre-image in tombstones.
+    user_domain_removals: Vec<String>,
+    // TODO(#2499): Replace this state when Conntector responsibilities encode column-default
+    // handling. Whether the connector acknowledged responsibility for applying column
+    // defaults.
+    column_defaults_acknowledged: bool,
+    // Whether the connector acknowledged responsibility for enforcing this table's CHECK
+    // constraints.
+    #[cfg(feature = "check-constraints-in-dev")]
+    check_constraints_acknowledged: bool,
+    // Whether the connector acknowledged responsibility for enforcing this table's generated
+    // columns.
+    generated_columns_acknowledged: bool,
+    // Whether the connector acknowledged responsibility for preserving Row IDs and Row Commit
+    // Versions.
+    row_tracking_preservation_acknowledged: bool,
+    // The manifest this transaction will write, if any. The two ways of writing it are mutually
+    // exclusive, so a single field makes staging both unrepresentable.
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    manifest_write: Option<ManifestWrite>,
+    // Clustering columns from domain metadata. Only populated if the ClusteredTable feature is
+    // enabled. Used for determining which columns require statistics collection. Expected to be
+    // physical column names.
+    physical_clustering_columns: Option<Vec<ColumnName>>,
+    // PhantomType marker for transaction state (UpdateTable or CreateTable).
+    // Zero-sized; only affects the type system.
+    _state: PhantomType<STATE>,
+}
+
+/// Transaction context independent of collected write inputs.
+struct TransactionState {
     span: tracing::Span,
     // Correlates all metric events emitted by this transaction.
     operation_id: MetricId,
@@ -302,8 +343,6 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     operation_parameters: Option<HashMap<String, Option<String>>>,
     operation_metrics: Option<HashMap<String, Option<String>>>,
     engine_info: String,
-    engine_commit_info: Option<(Box<dyn EngineData>, SchemaRef)>,
-    staged_data_changes: MODE,
     skip_dedup_validation: bool,
     // NB: hashmap would require either duplicating the appid or splitting SetTransaction
     // key/payload. HashSet requires Borrow<&str> with matching Eq, Ord, and Hash. Plus,
@@ -314,44 +353,10 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     // commit-wide timestamp (in milliseconds since epoch) - used in ICT, `txn` action, etc. to
     // keep all timestamps within the same commit consistent.
     commit_timestamp: i64,
-    // User-provided domain metadata additions (via with_domain_metadata API).
-    user_domain_metadata_additions: Vec<DomainMetadata>,
-    // System-generated domain metadata produced by create-table transforms, e.g. clustering.
-    system_domain_metadata_additions: Vec<DomainMetadata>,
-    // Row-tracking high-water mark explicitly provided by the caller.
-    provided_row_tracking_high_water_mark: Option<i64>,
-    // Domain names to remove in this transaction. The configuration values are fetched during
-    // commit from the log to preserve the pre-image in tombstones.
-    user_domain_removals: Vec<String>,
     // Data-change value used by commit validation, file actions, and transaction metrics.
     data_change: bool,
-    // TODO(#2499): Replace this state when Conntector responsibilities encode column-default
-    // handling. Whether the connector acknowledged responsibility for applying column
-    // defaults.
-    column_defaults_acknowledged: bool,
-    // Whether the connector acknowledged responsibility for enforcing this table's CHECK
-    // constraints.
-    #[cfg(feature = "check-constraints-in-dev")]
-    check_constraints_acknowledged: bool,
-    // Whether the connector acknowledged responsibility for enforcing this table's generated
-    // columns.
-    generated_columns_acknowledged: bool,
-    // Whether the connector acknowledged responsibility for preserving Row IDs and Row Commit
-    // Versions.
-    row_tracking_preservation_acknowledged: bool,
     // Whether this transaction should be marked as a blind append.
     is_blind_append: bool,
-    // The manifest this transaction will write, if any. The two ways of writing it are mutually
-    // exclusive, so a single field makes staging both unrepresentable.
-    #[cfg(feature = "adaptive-metadata-in-dev")]
-    manifest_write: Option<ManifestWrite>,
-    // Clustering columns from domain metadata. Only populated if the ClusteredTable feature is
-    // enabled. Used for determining which columns require statistics collection. Expected to be
-    // physical column names.
-    physical_clustering_columns: Option<Vec<ColumnName>>,
-    // PhantomType marker for transaction state (UpdateTable or CreateTable).
-    // Zero-sized; only affects the type system.
-    _state: PhantomType<STATE>,
 }
 
 /// The manifest a transaction will write. Root-file and content-tree commits are mutually
@@ -369,13 +374,13 @@ enum ManifestWrite {
 
 impl<STATE, MODE: ExecutionMode> std::fmt::Debug for Transaction<STATE, MODE> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let version_info = match &self.read_snapshot_opt {
+        let version_info = match &self.state.read_snapshot_opt {
             Some(snap) => format!("{}", snap.version()),
             None => "create_table".to_string(),
         };
         f.write_str(&format!(
             "Transaction {{ read_snapshot version: {}, engine_info: {:?} }}",
-            version_info, self.engine_info
+            version_info, self.state.engine_info
         ))
     }
 }
@@ -393,6 +398,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     #[cfg(feature = "check-constraints-in-dev")]
     pub fn check_constraints(&self) -> &[CheckConstraint] {
         &self
+            .state
             .effective_table_config
             .table_properties()
             .check_constraints
@@ -429,7 +435,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// Returns a schema error if a generated column's `delta.generationExpression` metadata is not
     /// a string.
     pub fn generated_columns(&self) -> KernelResult<Vec<GeneratedColumn>> {
-        self.effective_table_config.generated_columns()
+        self.state.effective_table_config.generated_columns()
     }
 
     /// Acknowledges that the connector enforces this table's generated columns.
@@ -464,7 +470,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         K: Into<String>,
         V: Into<String>,
     {
-        self.operation_metrics = Some(collect_operation_metadata(metrics));
+        self.state.operation_metrics = Some(collect_operation_metadata(metrics));
         self
     }
 
@@ -475,8 +481,9 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// occur only once per transaction, including ids added through the builder. Duplicates are not
     /// checked here; [`Self::commit`] rejects them.
     pub fn with_transaction_id(mut self, app_id: String, version: i64) -> Self {
-        let set_transaction = SetTransaction::new(app_id, version, Some(self.commit_timestamp));
-        self.set_transactions.push(set_transaction);
+        let set_transaction =
+            SetTransaction::new(app_id, version, Some(self.state.commit_timestamp));
+        self.state.set_transactions.push(set_transaction);
         self
     }
 
@@ -563,7 +570,8 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// settings.
     #[allow(unused)]
     pub fn stats_schema(&self) -> KernelResult<SchemaRef> {
-        self.effective_table_config
+        self.state
+            .effective_table_config
             .stats_schema_builder()
             .with_required_physical_columns(self.physical_clustering_columns.as_deref())
             .build()
@@ -582,13 +590,16 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// regardless of `dataSkippingStatsColumns` or `dataSkippingNumIndexedCols` settings.
     #[allow(unused)]
     pub fn stats_columns(&self) -> Vec<ColumnName> {
-        self.effective_table_config
+        self.state
+            .effective_table_config
             .physical_stats_column_names(self.physical_clustering_columns.as_deref())
     }
 
     /// Returns the logical partition column names for this table.
     pub fn logical_partition_columns(&self) -> &[String] {
-        self.effective_table_config.logical_partition_columns()
+        self.state
+            .effective_table_config
+            .logical_partition_columns()
     }
 
     // TODO(#2630): Expose nested column defaults through the transaction API.
@@ -616,6 +627,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// Propagates any error from [`StructField::column_default`].
     pub fn top_level_column_defaults(&self) -> KernelResult<HashMap<String, ColumnDefault<'_>>> {
         if !self
+            .state
             .effective_table_config
             .is_feature_enabled(&TableFeature::AllowColumnDefaults)
         {
@@ -625,7 +637,12 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             return Ok(HashMap::new());
         }
         let mut defaults = HashMap::new();
-        for field in self.effective_table_config.logical_schema_ref().fields() {
+        for field in self
+            .state
+            .effective_table_config
+            .logical_schema_ref()
+            .fields()
+        {
             if let Some(column_default) = field.column_default()? {
                 defaults.insert(field.name().clone(), column_default);
             }
@@ -643,7 +660,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// callers that directly use [`add_files`](Transaction::add_files) without going through
     /// [`write_state`](Self::write_state)
     fn validate_for_data_write(&self) -> KernelResult<()> {
-        validate_schema_for_write(&self.effective_table_config.logical_schema())
+        validate_schema_for_write(&self.state.effective_table_config.logical_schema())
     }
 
     /// Creates the table-wide state needed to write data files.
@@ -673,7 +690,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         // state must be derived on demand rather than cached on the transaction. TODO(#3149):
         // revisit caching if transaction construction becomes immutable.
         Ok(Arc::new(WriteState::new(
-            &self.effective_table_config,
+            &self.state.effective_table_config,
             self.stats_columns(),
         )))
     }
@@ -700,9 +717,8 @@ struct PostCommitInputs {
 }
 
 impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
-    /// Initializes shared transaction fields from builder intent and the supplied table
-    /// configuration, committer, operation, span, and timestamp. Builders fill table-specific
-    /// fields via struct update before returning the transaction.
+    /// Initializes transaction context and collected inputs from builder intent.
+    /// Builders fill table-specific fields before returning the transaction.
     fn new(
         common_state: TransactionBuilderState,
         effective_table_config: TableConfiguration,
@@ -718,34 +734,36 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             .collect();
 
         Self {
-            span,
-            operation_id: MetricId::new(),
-            correlation_id: common_state.correlation_id,
-            read_snapshot_opt: None,
-            effective_table_config,
-            should_emit_protocol: false,
-            should_emit_metadata: false,
-            committer,
-            operation,
-            operation_parameters: common_state.operation_parameters,
-            operation_metrics: common_state.operation_metrics,
-            engine_info: common_state.engine_info,
+            state: TransactionState {
+                span,
+                operation_id: MetricId::new(),
+                correlation_id: common_state.correlation_id,
+                read_snapshot_opt: None,
+                effective_table_config,
+                should_emit_protocol: false,
+                should_emit_metadata: false,
+                committer,
+                operation,
+                operation_parameters: common_state.operation_parameters,
+                operation_metrics: common_state.operation_metrics,
+                engine_info: common_state.engine_info,
+                skip_dedup_validation: common_state.skip_dedup_validation,
+                set_transactions,
+                commit_timestamp,
+                data_change: common_state.data_change,
+                is_blind_append: false,
+            },
             engine_commit_info: common_state.engine_commit_info,
             staged_data_changes: MODE::default(),
-            skip_dedup_validation: common_state.skip_dedup_validation,
-            set_transactions,
-            commit_timestamp,
             user_domain_metadata_additions: common_state.domain_metadata_additions,
             system_domain_metadata_additions: vec![],
             provided_row_tracking_high_water_mark: None,
             user_domain_removals: vec![],
-            data_change: common_state.data_change,
             column_defaults_acknowledged: false,
             #[cfg(feature = "check-constraints-in-dev")]
             check_constraints_acknowledged: false,
             generated_columns_acknowledged: false,
             row_tracking_preservation_acknowledged: false,
-            is_blind_append: false,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             manifest_write: None,
             physical_clustering_columns: None,
@@ -803,10 +821,11 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         new_metadata: Option<Metadata>,
         domain_metadata_changes: Vec<crate::actions::DomainMetadata>,
     ) -> KernelResult<CommitMetadata> {
-        let log_root = LogRoot::new(self.effective_table_config.table_root().clone())?;
+        let log_root = LogRoot::new(self.state.effective_table_config.table_root().clone())?;
         let is_create = self.is_create_table();
-        let commit_type = Self::determine_commit_type(is_create, &self.effective_table_config);
-        Self::validate_commit_type(self.committer.is_catalog_committer(), &commit_type)?;
+        let commit_type =
+            Self::determine_commit_type(is_create, &self.state.effective_table_config);
+        Self::validate_commit_type(self.state.committer.is_catalog_committer(), &commit_type)?;
         // For create-table: previous P&M is None (no prior table), new P&M is set.
         // For existing table with metadata change: previous P&M is from snapshot, new P&M
         // is from effective config.
@@ -832,7 +851,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             log_root,
             commit_version,
             commit_type,
-            in_commit_timestamp.unwrap_or(self.commit_timestamp),
+            in_commit_timestamp.unwrap_or(self.state.commit_timestamp),
             max_published_version,
             protocol_metadata,
             domain_metadata_changes,
@@ -845,7 +864,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// data-file operations and read predicates. Conflict resolution determines whether
     /// metadata changes are problematic.
     fn validate_blind_append_semantics(&self) -> KernelResult<()> {
-        if !self.is_blind_append {
+        if !self.state.is_blind_append {
             return Ok(());
         }
         require!(
@@ -861,7 +880,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             )
         );
         require!(
-            self.data_change,
+            self.state.data_change,
             KernelError::invalid_transaction_state("Blind append requires data_change to be true")
         );
         require!(
@@ -903,6 +922,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     #[cfg(feature = "adaptive-metadata-in-dev")]
     fn validate_iceberg_native_v4_semantics(&self) -> KernelResult<()> {
         if !self
+            .state
             .effective_table_config
             .is_feature_enabled(&TableFeature::IcebergNativeV4Preview)
         {
@@ -932,15 +952,16 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         let action = root_manifest_file.compute_checkpoint_action(
             engine,
             commit_version,
-            &self.effective_table_config,
+            &self.state.effective_table_config,
             dm_changes,
-            &self.set_transactions,
+            &self.state.set_transactions,
         )?;
         Ok(Some(action))
     }
 
     fn is_adaptive_metadata_enabled(&self) -> bool {
-        self.effective_table_config
+        self.state
+            .effective_table_config
             .is_feature_enabled(&TableFeature::AdaptiveMetadataPreview)
     }
 
@@ -953,7 +974,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         commit_info: &mut CommitInfo,
     ) -> KernelResult<()> {
         if self.is_adaptive_metadata_enabled() {
-            commit_info.set_data_change(self.data_change);
+            commit_info.set_data_change(self.state.data_change);
             commit_info.set_last_manifest_commit(self.last_manifest_commit(engine)?);
         }
         Ok(())
@@ -977,7 +998,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             Some(ManifestWrite::Commit(_)) => Err(KernelError::unsupported(
                 "lastManifestCommit for a manifest commit is not yet supported",
             )),
-            None => match &self.read_snapshot_opt {
+            None => match &self.state.read_snapshot_opt {
                 Some(snapshot) => snapshot.last_manifest_commit(engine),
                 None => Ok(None),
             },
@@ -1002,7 +1023,13 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         if self.is_create_table() {
             return Ok(());
         }
-        if self.effective_table_config.logical_schema().num_fields() == 0 {
+        if self
+            .state
+            .effective_table_config
+            .logical_schema()
+            .num_fields()
+            == 0
+        {
             return Err(KernelError::generic(
                 "Cannot write data files to a Delta table with empty schema; \
                  use `snapshot.update_table(UpdateTableOperation::AlterTable, engine_info, false)` and \
@@ -1018,9 +1045,10 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         require!(
             self.column_defaults_acknowledged
                 || !self
+                    .state
                     .effective_table_config
                     .is_feature_enabled(&TableFeature::AllowColumnDefaults)
-                || !self.effective_table_config.has_column_with_default(),
+                || !self.state.effective_table_config.has_column_with_default(),
             KernelError::invalid_transaction_state(
                 "Writing data to a table with column defaults requires calling \
                  Transaction::ack_column_defaults() first",
@@ -1034,7 +1062,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     #[cfg(feature = "check-constraints-in-dev")]
     fn ensure_check_constraints_acknowledged(&self) -> KernelResult<()> {
         require!(
-            !self.effective_table_config.has_check_constraints()
+            !self.state.effective_table_config.has_check_constraints()
                 || self.check_constraints_acknowledged,
             KernelError::invalid_transaction_state(
                 "Writing to a table with CHECK constraints requires calling \
@@ -1049,7 +1077,11 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     fn ensure_generated_columns_acknowledged(&self) -> KernelResult<()> {
         require!(
             self.generated_columns_acknowledged
-                || self.effective_table_config.generated_columns()?.is_empty(),
+                || self
+                    .state
+                    .effective_table_config
+                    .generated_columns()?
+                    .is_empty(),
             KernelError::invalid_transaction_state(
                 "Writing to a table with generated columns requires calling \
                  Transaction::ack_generated_columns() first",
@@ -1060,6 +1092,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
 
     fn ensure_row_tracking_preservation_acknowledged(&self) -> KernelResult<()> {
         if !self
+            .state
             .effective_table_config
             .is_feature_enabled(&TableFeature::RowTracking)
         {
@@ -1079,24 +1112,25 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// Returns true if this is a create-table transaction.
     /// A create-table transaction has no read snapshot (no pre-existing table).
     fn is_create_table(&self) -> bool {
-        self.read_snapshot_opt.is_none()
+        self.state.read_snapshot_opt.is_none()
     }
 
     fn validate_operation_compatibility(&self) -> KernelResult<()> {
-        self.operation
+        self.state
+            .operation
             .validate()
             .map_err(KernelError::invalid_transaction_state)?;
-        match (self.is_create_table(), &self.operation) {
+        match (self.is_create_table(), &self.state.operation) {
             (true, CommitOperation::CreateTable) => Ok(()),
             (false, CommitOperation::UpdateTable(UpdateTableOperation::AlterTable))
-                if !self.should_emit_metadata =>
+                if !self.state.should_emit_metadata =>
             {
                 Err(KernelError::invalid_transaction_state(
                     "ALTER TABLE requires at least one schema change",
                 ))
             }
             (false, CommitOperation::UpdateTable(UpdateTableOperation::AlterTable))
-                if self.data_change =>
+                if self.state.data_change =>
             {
                 Err(KernelError::invalid_transaction_state(
                     "ALTER TABLE requires data_change to be false",
@@ -1137,7 +1171,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     // Returns the read snapshot. Returns an error if this is a create-table transaction.
     // To get the `Option<SnapshotRef>` directly, use the `read_snapshot_opt` field.
     fn read_snapshot(&self) -> KernelResult<&Snapshot> {
-        self.read_snapshot_opt.as_deref().ok_or_else(|| {
+        self.state.read_snapshot_opt.as_deref().ok_or_else(|| {
             KernelError::internal_error("read_snapshot() called on create-table transaction")
         })
     }
@@ -1148,6 +1182,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// property must also be `true` (`is_feature_enabled`).
     fn get_in_commit_timestamp(&self, engine: &dyn Engine) -> KernelResult<Option<i64>> {
         let has_ict = self
+            .state
             .effective_table_config
             .is_feature_enabled(&TableFeature::InCommitTimestamp);
 
@@ -1157,7 +1192,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
 
         if self.is_create_table() {
             // For CREATE TABLE there are no prior commits -- use the wall-clock time directly.
-            return Ok(Some(self.commit_timestamp));
+            return Ok(Some(self.state.commit_timestamp));
         }
 
         // Existing table: enforce monotonicity per the Delta protocol. The timestamp
@@ -1168,14 +1203,14 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             .read_snapshot()?
             .reader()
             .get_in_commit_timestamp(engine)?
-            .map(|prev_ict| self.commit_timestamp.max(prev_ict + 1)))
+            .map(|prev_ict| self.state.commit_timestamp.max(prev_ict + 1)))
     }
 
     /// Returns the commit version for this transaction.
     /// For existing table transactions, this is snapshot.version() + 1.
     /// For create-table transactions, this is 0.
     fn get_commit_version(&self) -> Version {
-        match &self.read_snapshot_opt {
+        match &self.state.read_snapshot_opt {
             Some(snap) => snap.version() + 1,
             None => 0,
         }
@@ -1183,7 +1218,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
 
     #[cfg(test)]
     fn replace_effective_table_config(&mut self, table_config: TableConfiguration) {
-        self.effective_table_config = table_config;
+        self.state.effective_table_config = table_config;
     }
 
     /// Performs all pre-commit validations based on configured transaction settings.
@@ -1193,7 +1228,8 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         // Kernel cannot distinguish Remove actions and DV updates that only delete rows from those
         // that accompany copied or updated rows, so both require the preservation acknowledgment.
         if self.staged_data_changes.has_removes() || self.staged_data_changes.has_dv_updates() {
-            self.effective_table_config
+            self.state
+                .effective_table_config
                 .validate_feature_support_for_remove()?;
             self.ensure_row_tracking_preservation_acknowledged()?;
         }
@@ -1204,8 +1240,9 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
 
         // TODO(zach): we currently do this in two passes - can we do it in one and still keep refs
         // in the HashSet?
-        let mut app_ids = HashSet::with_capacity(self.set_transactions.len());
+        let mut app_ids = HashSet::with_capacity(self.state.set_transactions.len());
         if let Some(dup) = self
+            .state
             .set_transactions
             .iter()
             .find(|t| !app_ids.insert(&t.app_id))
@@ -1226,7 +1263,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         // Validate that the schema supports data writes when files are being added. Reads and
         // metadata-only commits are always allowed.
         if self.staged_data_changes.has_adds() {
-            validate_schema_for_write(&self.effective_table_config.logical_schema())?;
+            validate_schema_for_write(&self.state.effective_table_config.logical_schema())?;
         }
 
         // If a data-changing transaction has add files together with remove files or DV updates,
@@ -1236,9 +1273,10 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         if !self.is_create_table()
             && self.staged_data_changes.has_adds()
             && (self.staged_data_changes.has_removes() || self.staged_data_changes.has_dv_updates())
-            && self.data_change
+            && self.state.data_change
         {
             let cdf_enabled = self
+                .state
                 .effective_table_config
                 .is_feature_enabled(&TableFeature::ChangeDataFeed);
             require!(
@@ -1258,19 +1296,19 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// Generate non-file commit actions as in-memory structs, that can then be encoded into the
     /// committable format (e.g EngineData)
     fn prepare_nonfile_actions(&self, engine: &dyn Engine) -> KernelResult<NonfileCommitActions> {
-        let set_transactions = self.set_transactions.clone();
+        let set_transactions = self.state.set_transactions.clone();
         let in_commit_timestamp = self.get_in_commit_timestamp(engine)?;
         let mut kernel_commit_info = CommitInfo::new(
-            self.commit_timestamp,
+            self.state.commit_timestamp,
             in_commit_timestamp,
-            Some(self.operation.to_string()),
-            Some(self.engine_info.clone()),
-            self.is_blind_append,
+            Some(self.state.operation.to_string()),
+            Some(self.state.engine_info.clone()),
+            self.state.is_blind_append,
         );
-        if let Some(operation_parameters) = self.operation_parameters.clone() {
+        if let Some(operation_parameters) = self.state.operation_parameters.clone() {
             kernel_commit_info.set_operation_parameters(operation_parameters);
         }
-        if let Some(operation_metrics) = self.operation_metrics.clone() {
+        if let Some(operation_metrics) = self.state.operation_metrics.clone() {
             kernel_commit_info.set_operation_metrics(operation_metrics);
         }
 
@@ -1279,6 +1317,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         // no existing Row Tracking state to preserve and therefore omits the flag.
         if !self.is_create_table()
             && self
+                .state
                 .effective_table_config
                 .is_feature_enabled(&TableFeature::RowTracking)
         {
@@ -1291,11 +1330,13 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             commit_version: self.get_commit_version(),
             kernel_commit_info,
             protocol: self
+                .state
                 .should_emit_protocol
-                .then(|| self.effective_table_config.protocol().clone()),
+                .then(|| self.state.effective_table_config.protocol().clone()),
             metadata: self
+                .state
                 .should_emit_metadata
-                .then(|| self.effective_table_config.metadata().clone()),
+                .then(|| self.state.effective_table_config.metadata().clone()),
             set_transactions,
         })
     }
@@ -1313,9 +1354,9 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         span.record("num_dv_updates", num_dv_updates);
         span.record("add_files_bytes", file_stats.gross_add_bytes);
         span.record("remove_files_bytes", file_stats.gross_remove_bytes);
-        span.record("is_blind_append", self.is_blind_append);
-        span.record("data_change", self.data_change);
-        span.record("operation", self.operation.as_str());
+        span.record("is_blind_append", self.state.is_blind_append);
+        span.record("data_change", self.state.data_change);
+        span.record("operation", self.state.operation.as_str());
         span.record("prepare_duration_ns", prepare_duration.as_nanos() as u64);
         span.record(
             "committer_duration_ns",
@@ -1333,7 +1374,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
 
         let commit_version = parsed_commit.version;
 
-        let (post_commit_stats, post_commit_snapshot) = match &self.read_snapshot_opt {
+        let (post_commit_stats, post_commit_snapshot) = match &self.state.read_snapshot_opt {
             Some(snap) => {
                 // Existing table path: use the read snapshot to compute post-commit state.
                 let stats = PostCommitStats {
@@ -1354,6 +1395,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             None => {
                 // CREATE TABLE path: build a fresh Snapshot at version 0.
                 let log_root = self
+                    .state
                     .effective_table_config
                     .table_root()
                     .join("_delta_log/")?;
@@ -1369,7 +1411,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
                 };
                 let snapshot = Snapshot::new_with_crc(
                     log_segment,
-                    self.effective_table_config,
+                    self.state.effective_table_config,
                     Some(Arc::new(crc)),
                     true,  /* built_as_latest */
                     false, /* skipped_new_checkpoints */
@@ -1402,6 +1444,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             .map(|dm| (dm.domain().to_string(), dm))
             .collect();
         let set_transactions = self
+            .state
             .set_transactions
             .iter()
             .map(|txn| (txn.app_id.clone(), txn.clone()))
@@ -1413,15 +1456,17 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         // present, and only operation classification can flip `is_incremental_safe`.
         // TODO(#3714): Preserve incremental file stats for commits without add/remove actions,
         // matching replay's safety rule.
-        let is_incremental_safe = self.operation.is_incremental_safe();
+        let is_incremental_safe = self.state.operation.is_incremental_safe();
         Ok(CrcDelta {
             file_stats,
             protocol: self
+                .state
                 .should_emit_protocol
-                .then(|| self.effective_table_config.protocol().clone()),
+                .then(|| self.state.effective_table_config.protocol().clone()),
             metadata: self
+                .state
                 .should_emit_metadata
-                .then(|| self.effective_table_config.metadata().clone()),
+                .then(|| self.state.effective_table_config.metadata().clone()),
             domain_metadata,
             set_transactions,
             in_commit_timestamp: commit_info.in_commit_timestamp,
@@ -1429,7 +1474,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             last_manifest_commit: commit_info.last_manifest_commit,
             is_incremental_safe,
             unsupported_operation: (!is_incremental_safe)
-                .then(|| self.operation.as_str().to_string()),
+                .then(|| self.state.operation.as_str().to_string()),
         })
     }
 
@@ -1670,18 +1715,26 @@ mod tests {
             expected_commit_timestamp,
         );
         let Transaction {
-            span,
-            operation_id,
-            correlation_id,
-            read_snapshot_opt,
-            effective_table_config,
-            should_emit_protocol,
-            should_emit_metadata,
-            committer,
-            operation,
-            operation_parameters,
-            operation_metrics,
-            engine_info,
+            state:
+                TransactionState {
+                    span,
+                    operation_id,
+                    correlation_id,
+                    read_snapshot_opt,
+                    effective_table_config,
+                    should_emit_protocol,
+                    should_emit_metadata,
+                    committer,
+                    operation,
+                    operation_parameters,
+                    operation_metrics,
+                    engine_info,
+                    skip_dedup_validation,
+                    set_transactions,
+                    commit_timestamp,
+                    data_change,
+                    is_blind_append,
+                },
             engine_commit_info,
             staged_data_changes:
                 Imperative {
@@ -1690,20 +1743,15 @@ mod tests {
                     dv_matched_files,
                     num_dv_updates,
                 },
-            skip_dedup_validation,
-            set_transactions,
-            commit_timestamp,
             user_domain_metadata_additions,
             system_domain_metadata_additions,
             provided_row_tracking_high_water_mark,
             user_domain_removals,
-            data_change,
             column_defaults_acknowledged,
             #[cfg(feature = "check-constraints-in-dev")]
             check_constraints_acknowledged,
             generated_columns_acknowledged,
             row_tracking_preservation_acknowledged,
-            is_blind_append,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             manifest_write,
             physical_clustering_columns,
@@ -1767,7 +1815,7 @@ mod tests {
             1234,
         );
 
-        assert_ne!(first.operation_id, second.operation_id);
+        assert_ne!(first.state.operation_id, second.state.operation_id);
         Ok(())
     }
 
@@ -1801,19 +1849,25 @@ mod tests {
             expected_commit_timestamp,
         );
 
-        assert_eq!(transaction.operation, CommitOperation::CreateTable);
-        assert_eq!(transaction.engine_info, "connector/1.0");
+        assert_eq!(transaction.state.operation, CommitOperation::CreateTable);
+        assert_eq!(transaction.state.engine_info, "connector/1.0");
         assert_eq!(
-            transaction.correlation_id.as_deref(),
+            transaction.state.correlation_id.as_deref(),
             Some("correlation-id")
         );
-        assert_eq!(transaction.operation_parameters, Some(expected_parameters));
-        assert_eq!(transaction.operation_metrics, Some(expected_metrics));
-        assert_eq!(transaction.user_domain_metadata_additions, expected_domains);
-        assert!(transaction.committer.is_catalog_committer());
-        assert_eq!(transaction.commit_timestamp, expected_commit_timestamp);
         assert_eq!(
-            transaction.set_transactions,
+            transaction.state.operation_parameters,
+            Some(expected_parameters)
+        );
+        assert_eq!(transaction.state.operation_metrics, Some(expected_metrics));
+        assert_eq!(transaction.user_domain_metadata_additions, expected_domains);
+        assert!(transaction.state.committer.is_catalog_committer());
+        assert_eq!(
+            transaction.state.commit_timestamp,
+            expected_commit_timestamp
+        );
+        assert_eq!(
+            transaction.state.set_transactions,
             vec![
                 SetTransaction::new("app-one".into(), 7, Some(expected_commit_timestamp)),
                 SetTransaction::new("app-two".into(), 8, Some(expected_commit_timestamp)),
@@ -1822,8 +1876,8 @@ mod tests {
         let (commit_info, commit_info_schema) = transaction.engine_commit_info.unwrap();
         assert!(std::ptr::eq(expected_commit_info, commit_info.as_ref()));
         assert_eq!(commit_info_schema, expected_commit_info_schema);
-        assert!(!transaction.data_change);
-        assert!(transaction.skip_dedup_validation);
+        assert!(!transaction.state.data_change);
+        assert!(transaction.state.skip_dedup_validation);
         Ok(())
     }
 
@@ -2248,6 +2302,7 @@ mod tests {
             writer_features: impl IntoIterator<Item = TableFeature>,
         ) -> KernelResult<TableConfiguration> {
             let metadata = base
+                .state
                 .effective_table_config
                 .metadata()
                 .clone()
@@ -2255,9 +2310,9 @@ mod tests {
                 .unwrap();
             let protocol =
                 Protocol::try_new_modern(TableFeature::EMPTY_LIST, writer_features).unwrap();
-            let version = base.effective_table_config.version();
+            let version = base.state.effective_table_config.version();
             TableConfiguration::try_new_from(
-                &base.effective_table_config,
+                &base.state.effective_table_config,
                 Some(metadata),
                 Some(protocol),
                 version,
@@ -2828,7 +2883,7 @@ mod tests {
         // row-tracking + CDF checks and does not require explicit row tracking acknowledgement.
         assert!(txn.has_data_file_actions());
         assert!(!txn.staged_data_changes.has_dv_updates());
-        txn.effective_table_config = MockTableConfigurationBuilder::new()
+        txn.state.effective_table_config = MockTableConfigurationBuilder::new()
             .with_protocol(
                 MockProtocolBuilder::new()
                     .with_features([TableFeature::RowTracking, TableFeature::ChangeDataFeed])
@@ -2841,7 +2896,7 @@ mod tests {
 
         // Blind append validations only consider staged DV updates (not whether any selection
         // vector actually matched), so a blind append is still disallowed.
-        txn.is_blind_append = true;
+        txn.state.is_blind_append = true;
         assert_result_error_with_message(
             txn.validate_commit(),
             "Blind append cannot update deletion vectors",
@@ -2967,11 +3022,11 @@ mod tests {
                 true,
             )
             .build(&engine, Box::new(FileSystemCommitter::new()))?;
-            txn.operation = operation;
+            txn.state.operation = operation;
             txn.validate_operation_compatibility()
         } else {
             let (_engine, mut txn, _tempdir) = create_existing_table_txn()?;
-            txn.operation = operation;
+            txn.state.operation = operation;
             txn.validate_operation_compatibility()
         };
 
@@ -3007,7 +3062,7 @@ mod tests {
         let (_engine, mut txn, _tempdir) =
             create_existing_table_txn_with(true, UpdateTableTransactionBuilder::with_blind_append)?;
         // Exercise defensive commit validation of an invalid internal state.
-        txn.data_change = false;
+        txn.state.data_change = false;
         add_dummy_file(&mut txn);
         let result = txn.validate_blind_append_semantics();
         assert!(matches!(
@@ -3065,7 +3120,7 @@ mod tests {
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
         // Create-table builders do not expose with_blind_append(). Set the field directly to
         // exercise the defensive runtime check.
-        txn.is_blind_append = true;
+        txn.state.is_blind_append = true;
         add_dummy_file(&mut txn);
         let result = txn.validate_blind_append_semantics();
         assert!(matches!(
@@ -3319,13 +3374,13 @@ mod tests {
             ("delta.feature.rowTracking", "supported"),
         ])
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
-        let mut metadata = txn.effective_table_config.metadata().clone();
+        let mut metadata = txn.state.effective_table_config.metadata().clone();
         for (key, value) in row_tracking_state.properties() {
             metadata = metadata.with_configuration_entry(key, value);
         }
-        let logical_schema = txn.effective_table_config.logical_schema();
+        let logical_schema = txn.state.effective_table_config.logical_schema();
         let table_config = TableConfiguration::try_new_with_schema(
-            &txn.effective_table_config,
+            &txn.state.effective_table_config,
             metadata,
             logical_schema,
         )?;

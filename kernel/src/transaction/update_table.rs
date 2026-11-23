@@ -104,13 +104,14 @@ impl<MODE: ExecutionMode> Transaction<UpdateTable, MODE> {
             )
         );
         require!(
-            self.effective_table_config
+            self.state
+                .effective_table_config
                 .is_feature_supported(&TableFeature::AdaptiveMetadataPreview),
             KernelError::unsupported(
                 "root manifest file commit requires the adaptiveMetadata-preview feature"
             )
         );
-        let read_snapshot = self.read_snapshot_opt.clone().ok_or_else(|| {
+        let read_snapshot = self.state.read_snapshot_opt.clone().ok_or_else(|| {
             KernelError::internal_error("existing-table transaction unexpectedly has no snapshot")
         })?;
         self.manifest_write = Some(ManifestWrite::RootFile(RootManifestFile::new(
@@ -148,7 +149,7 @@ impl<MODE: ExecutionMode> Transaction<UpdateTable, MODE> {
             // Repeated calls reuse the state from the first call.
             Some(ManifestWrite::Commit(_)) => {}
             None => {
-                let read_snapshot = self.read_snapshot_opt.clone().ok_or_else(|| {
+                let read_snapshot = self.state.read_snapshot_opt.clone().ok_or_else(|| {
                     KernelError::internal_error(
                         "existing-table transaction unexpectedly has no snapshot",
                     )
@@ -157,7 +158,7 @@ impl<MODE: ExecutionMode> Transaction<UpdateTable, MODE> {
                     engine,
                     read_snapshot,
                     self.get_commit_version(),
-                    &self.effective_table_config,
+                    &self.state.effective_table_config,
                 )?;
                 self.manifest_write = Some(ManifestWrite::Commit(state));
             }
