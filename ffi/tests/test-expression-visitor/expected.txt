@@ -105,6 +105,8 @@ StructExpression
     Column(location)
   Unknown(cast_to_integer)
   Unknown(strict_cast_to_integer)
+  MapLen
+    Column(m)
   MapToStruct
     Column(pv)
   MapToStruct(timestamp_timezone=America/Los_Angeles)
@@ -166,6 +168,9 @@ And
       Column(col)
   HasUriScheme
     Column(location)
+  MapHasKey
+    Column(m)
+    String(k)
   OpaquePredicate(bar)
     Integer(42)
     Double(1.111000)
