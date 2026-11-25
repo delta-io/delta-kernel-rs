@@ -28,11 +28,11 @@ use std::sync::{Arc, LazyLock};
 
 pub(super) use checks::{
     AddFileFieldsCheck, AppendOnlyCheck, ClusteringStatsCheck, NumRecordsCheck,
-    RemoveFileFieldsCheck,
+    PartitionValuesCheck, RemoveFileFieldsCheck,
 };
 use checks::{
     AddFileFieldsError, AppendOnlyError, ClusteringStatsError, NumRecordsError,
-    RemoveFileFieldsError,
+    PartitionValuesError, RemoveFileFieldsError,
 };
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
@@ -51,6 +51,7 @@ pub(super) type CheckList = Vec<Box<dyn DynStagedDataCheck>>;
 pub(super) struct CheckResults {
     add_fields: Option<AddFileFieldsError>,
     remove_fields: Option<RemoveFileFieldsError>,
+    partition_values: Option<PartitionValuesError>,
     append_only: Option<AppendOnlyError>,
     num_records: Option<NumRecordsError>,
     clustering_stats: Option<ClusteringStatsError>,
@@ -72,7 +73,7 @@ pub(super) trait StagedDataCheck {
     /// Returns a null error struct for a passing row or a present error struct for a failing row.
     fn project_error(&self) -> Expression;
     /// Constructs an error from this check's typed failure payload.
-    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError>;
+    fn build_error(&self, sample: &Self::ErrorInfo) -> KernelResult<KernelError>;
     /// Selects this check's typed failure payload.
     fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo>;
 }
@@ -98,7 +99,7 @@ impl<C: StagedDataCheck> DynStagedDataCheck for C {
     }
 
     fn error(&self, results: &CheckResults) -> KernelResult<Option<KernelError>> {
-        C::slot(results).map(C::build_error).transpose()
+        C::slot(results).map(|sample| self.build_error(sample)).transpose()
     }
 }
 
@@ -172,6 +173,7 @@ fn build_input(
     let add_row = Expression::struct_from([
         Expression::struct_from([
             col!("path"),
+            col!("partitionValues"),
             col!("size"),
             col!("modificationTime"),
             col!("stats"),
@@ -225,6 +227,7 @@ fn invalid_summary(message: impl AsRef<str>) -> KernelError {
 static INPUT_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     nullable "add": {
         nullable "path": STRING,
+        nullable "partitionValues": { STRING => nullable STRING },
         nullable "size": LONG,
         nullable "modificationTime": LONG,
         nullable "stats": { nullable "numRecords": LONG },

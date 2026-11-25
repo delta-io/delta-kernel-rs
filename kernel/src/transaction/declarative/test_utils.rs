@@ -8,10 +8,10 @@ use crate::arrow::compute::concat_batches;
 use crate::engine::arrow_conversion::TryIntoArrow;
 use crate::engine::arrow_data::{EngineDataArrowExt, fix_nested_null_masks};
 use crate::engine::sync::plan::ScopedSyncPlanExecutor;
-use crate::expressions::{Expression, Scalar, col};
+use crate::expressions::{Expression, MapData, Scalar, col};
 use crate::plans::{Operation, PlanBuilder, PlanExecutor, RelationRef, ScopedPlanExecutor};
 use crate::scan::log_replay::TAGS_NAME;
-use crate::schema::{DataType, SchemaRef, StructField, lazy_schema_ref, schema_ref};
+use crate::schema::{DataType, MapType, SchemaRef, StructField, lazy_schema_ref, schema_ref};
 
 /// Table-specific statistics schema used by the staged-action fixtures.
 pub(super) static STATS_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
@@ -21,6 +21,9 @@ pub(super) static STATS_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     nullable "maxValues": { nullable "physical.id": LONG },
     nullable "tightBounds": BOOLEAN,
 };
+
+/// Partition values of an add, where `None` is a null map.
+pub(super) type PartitionValues = Option<&'static [(&'static str, Option<&'static str>)]>;
 
 /// Metadata actions accepted by the shared staged-relation fixtures.
 #[derive(Debug, Clone)]
@@ -33,6 +36,7 @@ pub(super) enum StagedAction {
         tags: Option<Value>,
         stats_schema: Option<SchemaRef>,
     },
+    AddWithPartitionValues(&'static str, PartitionValues),
     Remove {
         path: Option<&'static str>,
         size: Option<i64>,
@@ -84,6 +88,7 @@ impl StagedAction {
                     schema
                 }
             }
+            Self::AddWithPartitionValues(..) => add_schema(),
             Self::Remove { .. } => schema_ref! { nullable "path": STRING, nullable "size": LONG },
         }
     }
@@ -147,6 +152,10 @@ pub(super) fn make_ref(
     executor: &ScopedSyncPlanExecutor,
     actions: &[StagedAction],
 ) -> KernelResult<RelationRef> {
+    if let [StagedAction::AddWithPartitionValues(path, partition_values)] = actions {
+        let input = add_input(Some(path), Some(1), Some(1), *partition_values)?;
+        return executor.execute_and_retain("adds", input.build()?);
+    }
     let first = actions
         .first()
         .expect("A staged relation needs at least one action");
@@ -177,6 +186,7 @@ pub(super) fn make_ref(
             })),
             "statsValid": stats.as_ref().is_some_and(|stats| !stats.null_parent),
         }),
+        StagedAction::AddWithPartitionValues(..) => panic!("Expected one partition values add"),
         StagedAction::Remove { path, size } => json!({"path": path, "size": size}),
     });
     let mask_stats = actions
@@ -219,7 +229,7 @@ pub(super) fn make_ref(
     // Arrow leaf visitors require parent validity to be propagated to child buffers.
     let batch = RecordBatch::from(fix_nested_null_masks(batch.into()));
     let name = match first {
-        StagedAction::Add { .. } => "adds",
+        StagedAction::Add { .. } | StagedAction::AddWithPartitionValues(..) => "adds",
         StagedAction::Remove { .. } => "removes",
     };
     executor.create_ref(name, schema, batch)
@@ -231,18 +241,44 @@ pub(super) fn fields_input(
     size: Option<i64>,
     modified: Option<i64>,
 ) -> KernelResult<PlanBuilder> {
+    add_input(path, size, modified, Some(&[]))
+}
+
+fn add_input(
+    path: Option<&str>,
+    size: Option<i64>,
+    modified: Option<i64>,
+    partition_values: PartitionValues,
+) -> KernelResult<PlanBuilder> {
     PlanBuilder::values(
-        schema_ref! {
-            nullable "path": STRING, nullable "size": LONG, nullable "modificationTime": LONG,
-            nullable "stats": (STATS_SCHEMA.clone()),
-        },
+        add_schema(),
         vec![vec![
             string(path),
+            partition_values_scalar(partition_values)?,
             long(size),
             long(modified),
             Scalar::Null(DataType::from(STATS_SCHEMA.clone())),
         ]],
     )
+}
+
+fn add_schema() -> SchemaRef {
+    schema_ref! {
+        nullable "path": STRING,
+        nullable "partitionValues": { STRING => nullable STRING },
+        nullable "size": LONG,
+        nullable "modificationTime": LONG,
+        nullable "stats": (STATS_SCHEMA.clone()),
+    }
+}
+
+fn partition_values_scalar(partition_values: PartitionValues) -> KernelResult<Scalar> {
+    let map_type = MapType::new(DataType::STRING, DataType::STRING, true);
+    let Some(entries) = partition_values else {
+        return Ok(Scalar::Null(map_type.into()));
+    };
+    let pairs = entries.iter().map(|(key, value)| (*key, string(*value)));
+    Ok(Scalar::Map(MapData::try_new(map_type, pairs)?))
 }
 
 /// Parses JSON rows into a retained relation with the supplied action schema.
