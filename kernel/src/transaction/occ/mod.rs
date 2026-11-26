@@ -35,6 +35,7 @@ use winner_check_plan::{
 };
 
 use crate::action_reconciliation::plan::VERSION;
+use crate::committer::WinningCommit;
 use crate::engine_data::RowVisitor;
 use crate::expressions::MapToStructOptions;
 use crate::plans::ir::nodes::ScanFile;
@@ -42,7 +43,7 @@ use crate::plans::{Operation, PlanBuilder, PlanResult, RelationRef, ScopedPlanEx
 use crate::row_tracking::ROW_TRACKING_DOMAIN_NAME;
 use crate::schema::SchemaRef;
 use crate::table_properties::IsolationLevel;
-use crate::{FileMeta, KernelError, KernelResult, PredicateRef, Version, version_as_i64};
+use crate::{KernelError, KernelResult, PredicateRef, Version, version_as_i64};
 
 /// Checks T against `winners`, and returns the conflict that Kernel reports or the winner
 /// summaries.
@@ -104,13 +105,6 @@ pub(crate) struct Conflict {
 pub(crate) enum ConflictKind {
     Winner(WinnerRule),
     Occ(OccCheck),
-}
-
-/// A commit that took a version after [`LoserFacts::checked_version`].
-#[derive(Debug, Clone)]
-pub(crate) struct WinningCommit {
-    pub(crate) version: Version,
-    pub(crate) file: FileMeta,
 }
 
 /// The facts about T that conflict detection needs.
@@ -249,7 +243,7 @@ fn scan_winners<'a>(
         .into_iter()
         .map(|winner| {
             Ok(ScanFile {
-                meta: winner.file.clone(),
+                meta: winner.log_path.file_meta().clone(),
                 file_constants: vec![version_as_i64(winner.version)?.into()],
             })
         })

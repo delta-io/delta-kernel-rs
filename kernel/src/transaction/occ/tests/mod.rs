@@ -21,7 +21,9 @@ use crate::commit_range::CommitRange;
 use crate::engine::sync::SyncEngine;
 use crate::engine::sync::plan::{ScopedSyncPlanExecutor, SyncPlanExecutor};
 use crate::expressions::{Expression, Scalar, StructData, lit};
+use crate::log_path::LogPath;
 use crate::object_store::local::LocalFileSystem;
+use crate::path::ParsedLogPath;
 use crate::plans::{PlanBuilder, PlanExecutor as _};
 use crate::row_tracking::RowTrackingDomainMetadata;
 use crate::schema::{PrimitiveType, schema, schema_ref};
@@ -145,7 +147,7 @@ fn winners_after(root: &str, read_version: Version) -> Vec<WinningCommit> {
         let commit = result.unwrap();
         WinningCommit {
             version: commit.version,
-            file: commit.location,
+            log_path: LogPath::try_new(commit.location).unwrap(),
         }
     });
     Vec::from_iter(commits)
@@ -153,9 +155,10 @@ fn winners_after(root: &str, read_version: Version) -> Vec<WinningCommit> {
 
 /// A winner for checks that don't read its commit file.
 fn fake_winner(version: Version) -> WinningCommit {
-    let location = Url::parse("memory:///_delta_log/commit.json").unwrap();
-    let file = FileMeta::new(location, 0, 0);
-    WinningCommit { version, file }
+    let root = Url::parse("memory:///").unwrap();
+    let commit = ParsedLogPath::create_parsed_published_commit(&root, version);
+    let log_path = LogPath::try_new(commit.location).unwrap();
+    WinningCommit { version, log_path }
 }
 
 fn fake_summary(version: Version, operation: &str, is_blind_append: bool) -> WinnerSummary {
