@@ -11,13 +11,13 @@ use precommit::{
 
 use super::imperative::write_validation;
 use super::{CommitResult, Declarative, Transaction, UpdateTable, mandatory_add_file_schema};
-#[cfg(doc)]
-use crate::actions::deletion_vector::DeletionVectorDescriptor;
-use crate::expressions::{Expression, null_lit};
+use crate::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
+use crate::engine_data::{GetData, RowVisitor};
+use crate::expressions::{ColumnName, Expression, Predicate, col, null_lit};
 use crate::plans::{Operation, Plan, PlanBuilder, RelationRef, ScopedPlanExecutor};
 #[cfg(doc)]
 use crate::scan::scan_row_schema;
-use crate::schema::{SchemaRef, StructType, lazy_schema_ref};
+use crate::schema::{ColumnNamesAndTypes, DataType, SchemaRef, StructType, lazy_schema_ref};
 use crate::table_features::TableFeature;
 use crate::{EngineData, KernelError, KernelResult, PredicateRef};
 
@@ -99,7 +99,33 @@ impl<S> Transaction<S, Declarative> {
             .execute_op(Operation::QueryPlan(plan))?
             .into_data()?;
         precommit::validate_result(result, &checks)?;
-        self.validate_partition_keys(executor)
+        self.validate_partition_keys(executor)?;
+        self.validate_dv_descriptors(executor)
+    }
+
+    /// Checks each new deletion vector descriptor with `DeletionVectorDescriptor::try_new`.
+    ///
+    /// The plan IR cannot read string contents, so the driver checks every descriptor field. The
+    /// driver visits one batch at a time and keeps no batch.
+    fn validate_dv_descriptors(&self, executor: &dyn ScopedPlanExecutor) -> KernelResult<()> {
+        for (new_dvs, _) in &self.staged_data_changes.dv_updates {
+            let row = Expression::struct_from([
+                col!("path"),
+                Expression::from(Predicate::is_not_null(col!("deletionVector"))),
+                col!("deletionVector.storageType"),
+                col!("deletionVector.pathOrInlineDv"),
+                Expression::cast(col!("deletionVector.offset"), DataType::LONG),
+                Expression::cast(col!("deletionVector.sizeInBytes"), DataType::LONG),
+                col!("deletionVector.cardinality"),
+            ]);
+            let plan = PlanBuilder::relation_source(new_dvs.clone())
+                .project(row, DV_DESCRIPTOR_SCHEMA.clone())?
+                .build()?;
+            visit_plan_batches(executor, plan, |batch| {
+                RowVisitor::visit_rows_of(&mut DvDescriptorVisitor, batch)
+            })?;
+        }
+        Ok(())
     }
 
     /// Checks the partition keys of the staged adds with the imperative partition-key rule. An add
@@ -244,6 +270,87 @@ impl Transaction<UpdateTable, Declarative> {
     }
 }
 
+/// The fields of a new deletion vector descriptor that the driver reads. The offset and size are
+/// widened to `LONG` so that the visitor reads them as `i64`.
+static DV_DESCRIPTOR_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    nullable "path": STRING,
+    nullable "has_dv": BOOLEAN,
+    nullable "storageType": STRING,
+    nullable "pathOrInlineDv": STRING,
+    nullable "offset": LONG,
+    nullable "sizeInBytes": LONG,
+    nullable "cardinality": LONG,
+};
+
+static DV_DESCRIPTOR_COLUMNS: LazyLock<ColumnNamesAndTypes> =
+    LazyLock::new(|| DV_DESCRIPTOR_SCHEMA.leaves(None));
+
+/// Checks each row's descriptor fields and runs `DeletionVectorDescriptor::try_new` on them. A row
+/// without a descriptor is skipped, because `StagedFileFieldsCheck` rejects it.
+struct DvDescriptorVisitor;
+
+impl RowVisitor for DvDescriptorVisitor {
+    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+        DV_DESCRIPTOR_COLUMNS.as_ref()
+    }
+
+    fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
+        for row in 0..row_count {
+            if getters[1].get_bool(row, "has_dv")? != Some(true) {
+                continue;
+            }
+            let path = getters[0].get_str(row, "path")?.unwrap_or_default();
+            let missing = |field: &str| {
+                KernelError::invalid_transaction_state(format!(
+                    "update_deletion_vectors_ref stages a deletion vector for '{path}' with a \
+                     null '{field}'"
+                ))
+            };
+            let storage_type = getters[2]
+                .get_str(row, "storageType")?
+                .ok_or_else(|| missing("storageType"))?;
+            let payload = getters[3]
+                .get_str(row, "pathOrInlineDv")?
+                .ok_or_else(|| missing("pathOrInlineDv"))?;
+            let size = getters[5]
+                .get_long(row, "sizeInBytes")?
+                .ok_or_else(|| missing("sizeInBytes"))?;
+            let cardinality = getters[6]
+                .get_long(row, "cardinality")?
+                .ok_or_else(|| missing("cardinality"))?;
+            let offset = getters[4]
+                .get_long(row, "offset")?
+                .map(i32::try_from)
+                .transpose()
+                .map_err(|_| {
+                    KernelError::deletion_vector(format!(
+                        "deletion vector for '{path}' has an offset that does not fit in an int"
+                    ))
+                })?;
+            let size = i32::try_from(size).map_err(|_| {
+                KernelError::deletion_vector(format!(
+                    "deletion vector for '{path}' has a sizeInBytes that does not fit in an int"
+                ))
+            })?;
+            // A `DeletionVector` error's text already names its kind, so only its message is kept.
+            let invalid = |error: KernelError| {
+                let reason = match error.without_backtrace() {
+                    KernelError::DeletionVector(reason) => reason.clone(),
+                    other => other.to_string(),
+                };
+                KernelError::deletion_vector(format!(
+                    "update_deletion_vectors_ref stages an invalid deletion vector for '{path}': \
+                     {reason}"
+                ))
+            };
+            let storage_type: DeletionVectorStorageType = storage_type.parse().map_err(invalid)?;
+            DeletionVectorDescriptor::try_new(storage_type, payload, offset, size, cardinality)
+                .map_err(invalid)?;
+        }
+        Ok(())
+    }
+}
+
 /// The column that names a staged file.
 const FILE_ID_NAME: &str = "file_id";
 
@@ -318,7 +425,7 @@ mod tests {
     use crate::committer::FileSystemCommitter;
     use crate::engine::sync::SyncEngine;
     use crate::engine::sync::plan::SyncPlanExecutor;
-    use crate::expressions::{MapData, Scalar};
+    use crate::expressions::{MapData, Scalar, StructData};
     use crate::plans::PlanBuilder;
     use crate::scan::scan_row_schema;
     use crate::schema::{DataType, MapType, ToSchema, schema_ref};
@@ -652,6 +759,227 @@ mod tests {
                 );
                 assert_result_error_with_message(result, message);
             }
+        }
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::persisted_path(Some("u"), Some("ab^-aqEH.-t@S}K{vb[*k^"), Some(1), 10, 1, None)]
+    #[case::inline_payload(Some("i"), Some("abc"), None, 10, 1, None)]
+    #[case::absolute_url(Some("p"), Some("file:///tmp/deletion_vector.bin"), None, 10, 1, None)]
+    #[case::bad_z85_suffix(
+        Some("u"),
+        Some("ab^-aqEH.-t@S}K{vb[*k "),
+        Some(1),
+        10,
+        1,
+        Some("must end with a z85-encoded UUID")
+    )]
+    #[case::short_relative_path(
+        Some("u"),
+        Some("short"),
+        Some(1),
+        10,
+        1,
+        Some("must be at least 20 bytes")
+    )]
+    #[case::bad_absolute_url(
+        Some("p"),
+        Some("not a url"),
+        None,
+        10,
+        1,
+        Some("must parse as a URL")
+    )]
+    #[case::unknown_storage_type(
+        Some("z"),
+        Some("ab^-aqEH.-t@S}K{vb[*k^"),
+        Some(1),
+        10,
+        1,
+        Some("Unsupported deletion vector format option: z")
+    )]
+    #[case::missing_storage_type(
+        None,
+        Some("ab^-aqEH.-t@S}K{vb[*k^"),
+        Some(1),
+        10,
+        1,
+        Some("with a null 'storageType'")
+    )]
+    #[case::inline_with_offset(
+        Some("i"),
+        Some("abc"),
+        Some(1),
+        10,
+        1,
+        Some("inline deletion vectors must not carry an offset")
+    )]
+    #[case::missing_payload(Some("u"), None, Some(1), 10, 1, Some("with a null 'pathOrInlineDv'"))]
+    #[case::negative_offset(
+        Some("u"),
+        Some("ab^-aqEH.-t@S}K{vb[*k^"),
+        Some(-1),
+        10,
+        1,
+        Some("offset must be non-negative")
+    )]
+    #[case::negative_size(
+        Some("u"),
+        Some("ab^-aqEH.-t@S}K{vb[*k^"),
+        Some(1),
+        -1,
+        1,
+        Some("size_in_bytes must be non-negative")
+    )]
+    #[case::negative_cardinality(
+        Some("u"),
+        Some("ab^-aqEH.-t@S}K{vb[*k^"),
+        Some(1),
+        10,
+        -1,
+        Some("cardinality must be non-negative")
+    )]
+    fn dv_descriptor_fields_are_validated(
+        #[case] storage_type: Option<&str>,
+        #[case] payload: Option<&str>,
+        #[case] offset: Option<i32>,
+        #[case] size_in_bytes: i32,
+        #[case] cardinality: i64,
+        #[case] message: Option<&str>,
+    ) -> Result<()> {
+        let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
+        let mut txn = snapshot
+            .update_table(UpdateTableOperation::Write, "test-engine", true)
+            .with_execution_mode::<Declarative>()
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        let dv_schema = schema_ref! {
+            nullable "storageType": STRING,
+            nullable "pathOrInlineDv": STRING,
+            nullable "offset": (DataType::INTEGER),
+            nullable "sizeInBytes": (DataType::INTEGER),
+            nullable "cardinality": LONG,
+        };
+        let descriptor = Scalar::Struct(StructData::try_new(
+            dv_schema.clone(),
+            vec![
+                storage_type.map_or(Scalar::Null(DataType::STRING), Scalar::from),
+                payload.map_or(Scalar::Null(DataType::STRING), Scalar::from),
+                offset.map_or(Scalar::Null(DataType::INTEGER), Scalar::from),
+                size_in_bytes.into(),
+                cardinality.into(),
+            ],
+        )?);
+        let relation_schema = schema_ref! {
+            nullable "path": STRING,
+            nullable "deletionVector": (dv_schema.clone()),
+        };
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let new_dvs = executor.execute_and_retain(
+            "dvs",
+            PlanBuilder::values(
+                relation_schema.clone(),
+                vec![vec!["part".into(), descriptor]],
+            )?
+            .build()?,
+        )?;
+        let files = executor.execute_and_retain(
+            "files",
+            PlanBuilder::values(
+                relation_schema,
+                vec![vec!["part".into(), Scalar::Null(DataType::from(dv_schema))]],
+            )?
+            .build()?,
+        )?;
+        txn.update_deletion_vectors_ref(new_dvs, files);
+
+        let result = txn.validate_file_actions(&executor);
+        match message {
+            None => result?,
+            Some(message) => {
+                // A null field fails the staging rules. A bad value fails the descriptor rules.
+                if storage_type.is_some() && payload.is_some() {
+                    assert!(
+                        matches!(result, Err(KernelError::DeletionVector(_))),
+                        "{result:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(result, Err(KernelError::InvalidTransactionState(_))),
+                        "{result:?}"
+                    );
+                }
+                assert_result_error_with_message(result, message);
+            }
+        }
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::all_valid(10, None)]
+    #[case::invalid_size_in_second_batch(
+        -1,
+        Some("stages an invalid deletion vector for 'd'")
+    )]
+    fn dv_descriptors_are_checked_in_every_batch(
+        #[case] bad_size: i32,
+        #[case] message: Option<&str>,
+    ) -> Result<()> {
+        let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
+        let mut txn = snapshot
+            .update_table(UpdateTableOperation::Write, "test-engine", true)
+            .with_execution_mode::<Declarative>()
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        let dv_schema = schema_ref! {
+            nullable "storageType": STRING,
+            nullable "pathOrInlineDv": STRING,
+            nullable "offset": (DataType::INTEGER),
+            nullable "sizeInBytes": (DataType::INTEGER),
+            nullable "cardinality": LONG,
+        };
+        let relation_schema = schema_ref! {
+            nullable "path": STRING,
+            nullable "deletionVector": (dv_schema.clone()),
+        };
+        let dv_row = |path: &str, size: i32| -> KernelResult<Vec<Scalar>> {
+            let descriptor = Scalar::Struct(StructData::try_new(
+                dv_schema.clone(),
+                vec![
+                    "u".into(),
+                    "ab^-aqEH.-t@S}K{vb[*k^".into(),
+                    1i32.into(),
+                    size.into(),
+                    1i64.into(),
+                ],
+            )?);
+            Ok(vec![path.into(), descriptor])
+        };
+        let file_row = |path: &str| -> Vec<Scalar> {
+            vec![path.into(), Scalar::Null(DataType::from(dv_schema.clone()))]
+        };
+        let new_dvs = PlanBuilder::union_all([
+            PlanBuilder::values(
+                relation_schema.clone(),
+                vec![dv_row("a", 10)?, dv_row("b", 10)?],
+            )?,
+            PlanBuilder::values(
+                relation_schema.clone(),
+                vec![dv_row("c", 10)?, dv_row("d", bad_size)?],
+            )?,
+        ])?;
+        let files = PlanBuilder::union_all([
+            PlanBuilder::values(relation_schema.clone(), vec![file_row("a"), file_row("b")])?,
+            PlanBuilder::values(relation_schema, vec![file_row("c"), file_row("d")])?,
+        ])?;
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let new_dvs = executor.execute_and_retain("dvs", new_dvs.build()?)?;
+        let files = executor.execute_and_retain("files", files.build()?)?;
+        txn.update_deletion_vectors_ref(new_dvs, files);
+
+        let result = txn.validate_file_actions(&executor);
+        match message {
+            None => result?,
+            Some(message) => assert_result_error_with_message(result, message),
         }
         Ok(())
     }
