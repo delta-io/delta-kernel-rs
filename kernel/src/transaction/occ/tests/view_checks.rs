@@ -49,10 +49,7 @@ fn write_serializable_passes_blind_append_in_read_partition() {
         (7, vec![blind_append, add("f7", DELETED_DATE)]),
         (8, vec![commit_info("WRITE"), add("f8", OTHER_DATE)]),
     ];
-    assert_eq!(
-        delete_conflict(|_| {}, &commits),
-        conflict(8, Some("WRITE"), Occ(OccCheck::ReadAppend))
-    );
+    assert_eq!(delete_conflict(|_| {}, &commits), None);
 }
 
 #[test]
@@ -294,17 +291,9 @@ fn null_date() -> Value {
     add("f7", DELETED_DATE),
     write_at_7(OccCheck::ReadAppend)
 )]
-#[case::predicate_skips_other_partition(
-    deleted_date(),
-    add("f7", OTHER_DATE),
-    write_at_7(OccCheck::ReadAppend)
-)]
+#[case::predicate_skips_other_partition(deleted_date(), add("f7", OTHER_DATE), None)]
 #[case::none_matches_every_partition(None, add("f7", OTHER_DATE), write_at_7(OccCheck::ReadAppend))]
-#[case::equality_predicate_skips_null_value(
-    deleted_date(),
-    null_date(),
-    write_at_7(OccCheck::ReadAppend)
-)]
+#[case::equality_predicate_skips_null_value(deleted_date(), null_date(), None)]
 fn partition_predicate_selects_adds(
     #[case] predicate: Option<PredicateRef>,
     #[case] winner_add: Value,
@@ -316,8 +305,8 @@ fn partition_predicate_selects_adds(
 
 #[rstest]
 #[case::both_values_match(DELETED_DATE, "us", write_at_7(OccCheck::ReadAppend))]
-#[case::other_region_passes(DELETED_DATE, "eu", write_at_7(OccCheck::ReadAppend))]
-#[case::other_date_passes(OTHER_DATE, "us", write_at_7(OccCheck::ReadAppend))]
+#[case::other_region_passes(DELETED_DATE, "eu", None)]
+#[case::other_date_passes(OTHER_DATE, "us", None)]
 fn two_partition_columns_must_both_match(
     #[case] winner_date: &str,
     #[case] winner_region: &str,

@@ -53,6 +53,26 @@ fn kernel_table() -> (String, TempDir) {
     (url, dir)
 }
 
+/// Creates a table partitioned by the TIMESTAMP column `ts`. Its create commit is version 0.
+fn timestamp_partitioned_table() -> (String, TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let url = Url::from_directory_path(dir.path()).unwrap().to_string();
+    let engine = SyncEngine::new();
+    create_table(
+        &url,
+        schema_ref! { nullable "id": INTEGER, nullable "ts": TIMESTAMP },
+        "Test/1.0",
+        true,
+    )
+    .with_data_layout(DataLayout::partitioned(["ts"]))
+    .build(&engine, Box::new(FileSystemCommitter::new()))
+    .unwrap()
+    .commit(&engine)
+    .unwrap()
+    .unwrap_committed();
+    (url, dir)
+}
+
 /// Commits a Kernel WRITE that adds `files` to the latest version of the table at `url`.
 ///
 /// Each file is a `(path, value)` pair, and `value` is its value of partition column `key`.
@@ -180,10 +200,7 @@ fn kernel_row_tracking_winners_report_their_marks_and_timestamps() {
         MapToStructOptions::default(),
     )
     .unwrap();
-    assert_eq!(
-        detected,
-        conflict(2, Some("WRITE"), Occ(OccCheck::ReadAppend))
-    );
+    assert_eq!(detected, None);
     let winners = try_winner_facts(&winners_after(&url, 1)).unwrap();
     let engine = SyncEngine::new();
     assert_eq!(Vec::from_iter(winners.iter().map(|w| w.version)), [2, 3]);
@@ -205,17 +222,17 @@ fn kernel_row_tracking_winners_report_their_marks_and_timestamps() {
 }
 
 #[rstest]
-#[case::predicate_on_physical_name_matches(
+#[case::predicate_on_logical_name_matches(
     "x",
     conflict(1, Some("WRITE"), Occ(OccCheck::ReadAppend))
 )]
-#[case::other_partition_value_passes("y", conflict(1, Some("WRITE"), Occ(OccCheck::ReadAppend)))]
-fn kernel_append_matches_physical_partition_column(
+#[case::other_partition_value_passes("y", None)]
+fn kernel_append_matches_logical_partition_column(
     #[case] predicate_value: &str,
     #[case] expected: Option<Conflict>,
 ) {
     // `partition_cm/name` uses name-mode column mapping, so the partition column has a physical
-    // name. The winner adds a file under that name, and T's predicate must use it too.
+    // name. The winner adds a file under that name, and T's predicate uses the logical name.
     let (url, _dir) = copy_test_table("partition_cm/name").unwrap();
     let url = url.as_str();
     let snapshot = snapshot_at(url, 0);
@@ -231,9 +248,59 @@ fn kernel_append_matches_physical_partition_column(
         0,
         UpdateTableOperation::Delete,
         true,
-        Some(equals(&physical, predicate_value)),
+        Some(equals("category", predicate_value)),
         &[],
         MapToStructOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(detected, expected);
+}
+
+#[rstest]
+#[case::zone_match_conflicts(
+    Some("America/Los_Angeles"),
+    "2024-01-01T16:00:00Z",
+    conflict(1, Some("WRITE"), Occ(OccCheck::ReadAppend))
+)]
+#[case::utc_match_passes_in_a_non_utc_zone(
+    Some("America/Los_Angeles"),
+    "2024-01-01T08:00:00Z",
+    None
+)]
+#[case::utc_match_conflicts_by_default(
+    None,
+    "2024-01-01T08:00:00Z",
+    conflict(1, Some("WRITE"), Occ(OccCheck::ReadAppend))
+)]
+#[case::zone_match_passes_by_default(None, "2024-01-01T16:00:00Z", None)]
+fn offset_less_timestamp_partition_matches_in_the_read_zone(
+    #[case] zone: Option<&str>,
+    #[case] predicate_instant: &str,
+    #[case] expected: Option<Conflict>,
+) {
+    // The winner's partition value has no offset. It is 08:00 UTC, or 16:00 UTC in
+    // America/Los_Angeles, so only the zone of T's read decides whether the predicate matches.
+    let (url, _dir) = timestamp_partitioned_table();
+    let url = url.as_str();
+    commit_adds(url, "ts", &[("winner.parquet", "2024-01-01 08:00:00")]);
+    let partition_value_options = match zone {
+        Some(zone) => MapToStructOptions::default().with_timestamp_timezone(zone),
+        None => MapToStructOptions::default(),
+    };
+    let predicate = equals(
+        "ts",
+        PrimitiveType::Timestamp
+            .parse_scalar(predicate_instant)
+            .unwrap(),
+    );
+    let detected = detect_in_table(
+        url,
+        0,
+        UpdateTableOperation::Delete,
+        true,
+        Some(predicate),
+        &[],
+        partition_value_options,
     )
     .unwrap();
     assert_eq!(detected, expected);

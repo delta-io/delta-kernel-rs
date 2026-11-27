@@ -2,6 +2,7 @@
 //! the partition `DELETED_DATE` that reads and removes `DELETED_FILE`.
 
 mod detect_conflicts;
+mod read_predicate;
 mod real_table;
 mod view_checks;
 mod winner_facts;
@@ -25,7 +26,6 @@ use crate::expressions::{Expression, Scalar, StructData, lit};
 use crate::log_path::LogPath;
 use crate::object_store::local::LocalFileSystem;
 use crate::path::ParsedLogPath;
-use crate::PredicateRef;
 use crate::plans::{PlanBuilder, RelationRef};
 use crate::row_tracking::RowTrackingDomainMetadata;
 use crate::schema::{DataType, PrimitiveType, StructField, StructType, schema, schema_ref};

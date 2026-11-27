@@ -56,8 +56,10 @@ pub static FILE_ID_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 /// [`with_blind_append`]: crate::transaction::TransactionBuilder::with_blind_append
 #[derive(Debug, Clone, Default)]
 pub struct Reads {
-    /// The read predicate, over logical columns. `None` does not mean that the transaction read
-    /// the whole table. Set `whole_table` or `files` for that.
+    /// The read predicate, over logical columns. It must be the OR of the predicates of every
+    /// scan that the transaction ran. Kernel doesn't check it. `None` means that one of its scans
+    /// had no predicate, or that it ran no scan. It does not mean that the transaction read the
+    /// whole table. Set `whole_table` or `files` for that.
     pub predicate: Option<PredicateRef>,
     /// The files that the transaction's scans returned, as rows of [`FILE_ID_SCHEMA`]. `None`
     /// means that the transaction staged no file list. A whole-table read also has `None`. A

@@ -2,8 +2,8 @@
 //! file relations. It returns the `{version, file_id}` rows of the winner files that conflict
 //! with T.
 //!
-//! The SemiJoin with the read files runs only for `ReadScope::Files`. No check filters on
-//! `dataChange`.
+//! The partition filter runs only for `ReadScope::Files` with a partition predicate, and the
+//! SemiJoin with the read files runs only for `ReadScope::Files`. No check filters on `dataChange`.
 //!
 //! For `ReadScope::Nothing`, `read_append` selects no version and `read_delete` has no read files.
 //! `delete_delete` still runs, as a backstop for inconsistent facts.
@@ -55,7 +55,8 @@ pub enum OccCheck {
 }
 
 /// Returns the winner adds, and the winner deletion-vector updates, at the versions that
-/// `select_read_append_versions` keeps.
+/// `select_read_append_versions` keeps. On a partitioned table, only the rows that T's partition
+/// predicate matches.
 pub(crate) fn read_append(
     view: &dyn ConflictView,
     ex: &dyn ScopedPlanExecutor,
@@ -74,6 +75,13 @@ pub(crate) fn read_append(
             at_versions(&versions)?,
         ))?
     };
+    let adds = match &facts.read_scope {
+        ReadScope::Files {
+            partition_predicate: Some(predicate),
+            ..
+        } => adds.filter(predicate.clone())?,
+        _ => adds,
+    };
     file_rows(adds)
 }
 
@@ -86,7 +94,7 @@ pub(crate) fn read_delete(
     let removes = winner_removes(view, ex)?;
     let rows = match &facts.read_scope {
         ReadScope::WholeTable => removes,
-        ReadScope::Files => {
+        ReadScope::Files { .. } => {
             let read_files = view.txn_read_files(ex)?;
             removes.semi_join(
                 PlanBuilder::relation_source(read_files),

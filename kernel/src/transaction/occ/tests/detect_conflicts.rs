@@ -135,10 +135,7 @@ fn no_conflict_for_winners_that_pass_every_check() {
         &[DELETED_FILE],
     )
     .unwrap();
-    assert_eq!(
-        view.detect().unwrap(),
-        conflict(7, Some("WRITE"), Occ(OccCheck::ReadAppend))
-    );
+    assert_eq!(view.detect().unwrap(), None);
 }
 
 #[test]
