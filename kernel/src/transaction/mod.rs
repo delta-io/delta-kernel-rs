@@ -55,6 +55,7 @@ mod commit_info;
 mod declarative;
 mod domain_metadata;
 mod exec_mode;
+mod file_actions;
 mod imperative;
 #[cfg(feature = "declarative-plans")]
 // Remove when a caller outside tests uses conflict detection.

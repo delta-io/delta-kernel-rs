@@ -39,7 +39,7 @@ pub(crate) fn validate_add_files(
 
 /// Runs only the partition-key rule on one batch of staged adds.
 #[cfg(feature = "declarative-plans")]
-pub(super) fn validate_partition_keys_batch(
+pub(in crate::transaction) fn validate_partition_keys_batch(
     batch: &dyn EngineData,
     physical_partition_columns: impl IntoIterator<Item = String>,
 ) -> KernelResult<()> {

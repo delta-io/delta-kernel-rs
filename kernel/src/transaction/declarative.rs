@@ -11,7 +11,7 @@ use precommit::{
     NumRecordsCheck, StagedFileFieldsCheck, StagedFileOnceCheck, StagedInputs, UnclusteredAddCheck,
 };
 
-use super::imperative::write_validation;
+use super::file_actions::validate_add_file_partition_keys;
 use super::{
     CommitResult, CreateTable, Declarative, Transaction, UpdateTable, mandatory_add_file_schema,
 };
@@ -213,10 +213,7 @@ impl<S> Transaction<S, Declarative> {
                 .project(row, schema.clone())?
                 .build()?;
             visit_plan_batches(executor, plan, |batch| {
-                write_validation::validate_add_file_partition_keys(
-                    batch,
-                    config.physical_partition_columns(),
-                )
+                validate_add_file_partition_keys(batch, config.physical_partition_columns())
             })?;
         }
         Ok(())

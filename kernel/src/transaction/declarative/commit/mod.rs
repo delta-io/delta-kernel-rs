@@ -21,7 +21,7 @@ use crate::plans::{PlanBuilder, PlanExecutorExt, RelationRef, ScopedPlanExecutor
 use crate::row_tracking::RowTrackingDomainMetadata;
 use crate::scan::log_replay::{CLUSTERING_PROVIDER_NAME, STATS_NAME, TAGS_NAME};
 use crate::schema::{DataType, SchemaRef, StructField, StructType, lazy_schema_ref};
-use crate::transaction::imperative::build_add_action_projection;
+use crate::transaction::file_actions::build_add_action_projection;
 use crate::transaction::{
     ADD_FILE_CLUSTERING_PROVIDER_FIELD, ADD_FILE_TAGS_FIELD, NonfileCommitActions,
     RetryableTransaction, mandatory_add_file_schema,

@@ -10,6 +10,8 @@ mod utils;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
+#[cfg(feature = "declarative-plans")]
+pub(in crate::transaction) use addfile::validate_partition_keys_batch;
 pub(super) use addfile::{validate_add_files, validate_no_clustering_providers_set};
 use derive_more::Constructor;
 pub(super) use dv::validate_dv_matched_files;
@@ -22,15 +24,6 @@ use crate::expressions::ColumnName;
 use crate::schema::{ColumnNamesAndTypes, DataType};
 use crate::utils::require;
 use crate::{EngineData, KernelError, KernelResult};
-
-/// Checks the partition keys of one batch of staged adds. The other add-file rules are not run.
-#[cfg(feature = "declarative-plans")]
-pub(in crate::transaction) fn validate_add_file_partition_keys(
-    batch: &dyn EngineData,
-    physical_partition_columns: impl IntoIterator<Item = String>,
-) -> KernelResult<()> {
-    addfile::validate_partition_keys_batch(batch, physical_partition_columns)
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RowTrackingEnablement {
