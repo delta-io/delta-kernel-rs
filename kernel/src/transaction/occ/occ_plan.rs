@@ -18,9 +18,9 @@ use std::sync::LazyLock;
 
 use strum::{EnumString, IntoStaticStr};
 
-use super::winner_check_plan::is_row_tracking_backfill_or_unbackfill;
+use super::winner_rules::is_row_tracking_backfill_or_unbackfill;
 use super::{
-    Conflict, ConflictKind, LoserFacts, ReadScope, WinnerSummary, WinningCommit, conflict_at,
+    Conflict, ConflictKind, LoserFacts, ReadScope, WinnerFacts, WinningCommit, conflict_at,
     scan_winners, to_version, visit_batches,
 };
 use crate::action_reconciliation::file_metadata::PARTITION_VALUES_FIELD;
@@ -105,39 +105,39 @@ pub(super) fn occ_plan(
 /// backfill or unbackfill never counts.
 pub(super) fn select_read_append_versions(
     facts: &LoserFacts,
-    summaries: &[WinnerSummary],
+    winners: &[WinnerFacts],
 ) -> Vec<Version> {
     let isolation_level = effective_isolation_level(facts);
     if facts.read_scope.is_nothing() || isolation_level == IsolationLevel::SnapshotIsolation {
         return Vec::new();
     }
     Vec::from_iter(
-        summaries
+        winners
             .iter()
-            .filter(|summary| {
-                let is_backfill = summary
+            .filter(|winner| {
+                let is_backfill = winner
                     .operation
                     .as_deref()
                     .is_some_and(is_row_tracking_backfill_or_unbackfill);
                 let skipped_as_blind_append = isolation_level == IsolationLevel::WriteSerializable
                     && !facts.changes_metadata
-                    && summary.is_blind_append;
+                    && winner.is_blind_append.unwrap_or(false);
                 !is_backfill && !skipped_as_blind_append
             })
-            .map(|summary| summary.version),
+            .map(|winner| winner.version),
     )
 }
 
 /// Returns the earliest violation of the OCC plan, in (version, [`OccCheck`]) order.
 pub(super) fn first_occ_conflict(
     result: PlanResult,
-    summaries: &[WinnerSummary],
+    winners: &[WinnerFacts],
 ) -> KernelResult<Option<Conflict>> {
     let first = visit_batches::<OccViolationVisitor>(result)?
         .0
         .into_iter()
         .min();
-    Ok(first.map(|(version, check)| conflict_at(summaries, version, ConflictKind::Occ(check))))
+    Ok(first.map(|(version, check)| conflict_at(winners, version, ConflictKind::Occ(check))))
 }
 
 /// Winner adds that T should have read.

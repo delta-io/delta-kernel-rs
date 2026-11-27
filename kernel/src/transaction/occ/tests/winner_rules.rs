@@ -2,33 +2,33 @@ use rstest::rstest;
 
 use super::*;
 use crate::transaction::occ::ConflictKind::Winner;
-use crate::transaction::occ::winner_check_plan::{
-    COMMIT_INFO_ACTIONS, ROW_TRACKING_BACKFILL_OPERATION, ROW_TRACKING_UNBACKFILL_OPERATION,
-    WINNER_CHECK_OUTPUT_SCHEMA, ensure_no_manifest_commit, ensure_row_tracking_marks,
-    first_winner_conflict,
+use crate::transaction::occ::winner_facts::ensure_winner_versions;
+use crate::transaction::occ::winner_rules::{
+    ROW_TRACKING_BACKFILL_OPERATION, ROW_TRACKING_UNBACKFILL_OPERATION, ensure_no_manifest_commit,
+    ensure_row_tracking_marks, first_winner_conflict,
 };
 use crate::unit_test_utils::assert_result_error_with_message;
 
-/// The winner check summaries of `commits` for the default T after `adjust`.
-fn summaries_with(
+/// The facts of `commits` for the default T after `adjust`, with the facts of T.
+fn facts_with(
     adjust: impl FnOnce(&mut LoserFacts),
     commits: &[(Version, Vec<Value>)],
-) -> Vec<WinnerSummary> {
+) -> (LoserFacts, Vec<WinnerFacts>) {
     let (_table, winners) = table_winners(READ_VERSION, commits);
     let mut facts = deleted_date_facts(&no_read_files());
     adjust(&mut facts);
-    winner_summaries(&facts, &winners)
+    (facts, try_winner_facts(&winners).unwrap())
 }
 
-fn summaries(commits: &[(Version, Vec<Value>)]) -> Vec<WinnerSummary> {
-    summaries_with(|_| {}, commits)
+fn winner_facts(commits: &[(Version, Vec<Value>)]) -> Vec<WinnerFacts> {
+    facts_with(|_| {}, commits).1
 }
 
 fn rule_at_7(operation: &str, rule: WinnerRule) -> Option<Conflict> {
     conflict(7, Some(operation), Winner(rule))
 }
 
-// === Winner summaries ===
+// === Winner facts ===
 
 #[rstest]
 #[case::commit_info_fields(
@@ -37,152 +37,51 @@ fn rule_at_7(operation: &str, rule: WinnerRule) -> Option<Conflict> {
         in_commit_timestamp: Some(1_700_000_000_000),
         ..base_commit_info("WRITE")
     }))],
-    (Some("WRITE"), true, Some(1_700_000_000_000)),
+    (Some("WRITE"), Some(true), Some(1_700_000_000_000)),
 )]
 #[case::commit_info_without_blind_append(
     vec![line(Action::CommitInfo(CommitInfo {
         is_blind_append: None,
         ..base_commit_info("WRITE")
     }))],
-    (Some("WRITE"), false, None),
+    (Some("WRITE"), None, None),
 )]
-#[case::missing_commit_info(vec![remove("a.parquet", true)], (None, false, None))]
-fn winner_summary_reads_commit_info(
+#[case::missing_commit_info(vec![remove("a.parquet", true)], (None, None, None))]
+fn winner_facts_read_commit_info(
     #[case] actions: Vec<Value>,
-    #[case] expected: (Option<&str>, bool, Option<i64>),
+    #[case] expected: (Option<&str>, Option<bool>, Option<i64>),
 ) {
-    let summaries = summaries(&[(7, actions)]);
-    let summary = only_summary(&summaries);
+    let winners = winner_facts(&[(7, actions)]);
+    let winner = &winners[0];
     let commit_info = (
-        summary.operation.as_deref(),
-        summary.is_blind_append,
-        summary.in_commit_timestamp,
+        winner.operation.as_deref(),
+        winner.is_blind_append,
+        winner.in_commit_timestamp,
     );
-    assert_eq!((summary.version, commit_info), (7, expected));
+    assert_eq!((winner.version, commit_info), (7, expected));
 }
 
 #[test]
-fn winner_summaries_match_winners_with_several_actions() {
-    let summaries = summaries(&[
+fn winner_facts_match_winners_with_several_actions() {
+    let winners = winner_facts(&[
         (7, vec![commit_info("WRITE"), remove("a.parquet", true)]),
         (8, vec![remove("b.parquet", true), commit_info("DELETE")]),
     ]);
-    let expected = [
-        fake_summary(7, "WRITE", false),
-        fake_summary(8, "DELETE", false),
-    ];
-    assert_eq!(summaries, expected);
+    let operations = Vec::from_iter(winners.iter().map(|w| (w.version, w.operation.as_deref())));
+    assert_eq!(operations, [(7, Some("WRITE")), (8, Some("DELETE"))]);
 }
 
 #[test]
-fn winners_without_txn_id_or_commit_info_pass_the_winner_scan() -> KernelResult<()> {
-    let (_table, winners) = table_winners(
-        READ_VERSION,
-        &[
-            (7, vec![commit_info("WRITE")]),
-            (8, vec![remove("a.parquet", true)]),
-        ],
-    );
-    let summaries = try_winner_summaries(&deleted_date_facts(&no_read_files()), &winners)?;
-    assert_eq!(summaries.len(), 2);
-    Ok(())
-}
-
-#[rstest]
-#[case::number(json!(5), "5")]
-#[case::boolean(json!(true), "true")]
-fn number_or_boolean_txn_id_reads_as_its_json_text(
-    #[case] txn_id: Value,
-    #[case] expected: &str,
-) -> KernelResult<()> {
-    let (_table, winners) = table_winners(
-        READ_VERSION,
-        &[(
-            7,
-            vec![json!({"commitInfo": {"operation": "WRITE", "txnId": txn_id}})],
-        )],
-    );
-    let executor = SyncPlanExecutor::default().get_scoped();
-    let commit_infos = read_winner_txn_id(&executor, &winners[0])?;
-    assert_eq!(commit_infos.landed_version(expected)?, Some(7));
-    Ok(())
-}
-
-#[rstest]
-#[case::object(json!({"id": "a"}))]
-#[case::array(json!(["a"]))]
-fn object_or_array_txn_id_fails_the_winner_scan(#[case] txn_id: Value) {
-    let (_table, winners) = table_winners(
-        READ_VERSION,
-        &[(
-            7,
-            vec![json!({"commitInfo": {"operation": "WRITE", "txnId": txn_id}})],
-        )],
-    );
-    let executor = SyncPlanExecutor::default().get_scoped();
+fn winner_versions_must_match_the_winners_that_were_read() {
     assert_result_error_with_message(
-        read_winner_txn_id(&executor, &winners[0]),
-        "expected string",
+        ensure_winner_versions(&[7, 8], &[fake_winner(7)]),
+        "Internal error The facts plan returned rows for versions [7, 8], but the winning commits \
+         are at versions [7]",
     );
 }
 
 #[test]
-fn landed_winner_with_two_commit_infos_fails() -> KernelResult<()> {
-    let (_table, winners) = table_winners(
-        READ_VERSION,
-        &[(
-            7,
-            vec![
-                json!({"commitInfo": {"operation": "WRITE", "txnId": "t"}}),
-                commit_info("WRITE"),
-            ],
-        )],
-    );
-    let executor = SyncPlanExecutor::default().get_scoped();
-    let commit_infos = read_winner_txn_id(&executor, &winners[0])?;
-    assert_result_error_with_message(
-        commit_infos.landed_version("t"),
-        "more than one `commitInfo` action",
-    );
-    Ok(())
-}
-
-/// Reads a winner check output with one row at each of `versions` as the summaries of `winners`.
-/// Each row counts one `commitInfo` action and has NULL or false in the other columns.
-fn read_output(versions: &[i64], winners: &[WinningCommit]) -> KernelResult<Vec<WinnerSummary>> {
-    let row = |version: i64| {
-        let fields = WINNER_CHECK_OUTPUT_SCHEMA.fields();
-        Vec::from_iter(fields.map(|field| match field.name().as_str() {
-            VERSION => Scalar::from(version),
-            COMMIT_INFO_ACTIONS => Scalar::from(1i64),
-            _ if field.is_nullable() => Scalar::Null(field.data_type().clone()),
-            _ => Scalar::from(false),
-        }))
-    };
-    let rows = Vec::from_iter(versions.iter().copied().map(row));
-    let plan = PlanBuilder::values(WINNER_CHECK_OUTPUT_SCHEMA.clone(), rows).unwrap();
-    let result =
-        SyncPlanExecutor::default().execute_op(Operation::QueryPlan(plan.build().unwrap()));
-    read_winner_summaries(result.unwrap(), winners)
-}
-
-#[test]
-fn read_winner_summaries_sorts_by_version() {
-    let summaries = read_output(&[8, 7], &[fake_winner(7), fake_winner(8)]).unwrap();
-    assert_eq!(Vec::from_iter(summaries.iter().map(|s| s.version)), [7, 8]);
-}
-
-#[test]
-fn extra_winner_summary_fails() {
-    assert_result_error_with_message(
-        read_output(&[7, 8], &[fake_winner(7)]),
-        "Internal error The winner check returned summaries for versions [7, 8], but the winning \
-         commits are at versions [7]",
-    );
-}
-
-#[test]
-fn empty_winner_commit_fails_winner_summary_check() {
+fn empty_winner_commit_fails_winner_facts_check() {
     let (_table, winners) = table_winners(
         READ_VERSION,
         &[
@@ -192,14 +91,14 @@ fn empty_winner_commit_fails_winner_summary_check() {
         ],
     );
     assert_result_error_with_message(
-        try_winner_summaries(&deleted_date_facts(&no_read_files()), &winners),
+        try_winner_facts(&winners),
         "Generic delta kernel error: Conflict detection read no action from the commit file of \
          version 8",
     );
 }
 
 #[test]
-fn winner_with_several_commit_infos_fails_winner_summary_check() {
+fn winner_with_several_commit_infos_fails_winner_facts_check() {
     let (_table, winners) = table_winners(
         READ_VERSION,
         &[
@@ -217,7 +116,7 @@ fn winner_with_several_commit_infos_fails_winner_summary_check() {
         ],
     );
     assert_result_error_with_message(
-        try_winner_summaries(&deleted_date_facts(&no_read_files()), &winners),
+        try_winner_facts(&winners),
         "Generic delta kernel error: Conflict detection can't check the winning commits at \
          versions [8], because each has more than one `commitInfo` action",
     );
@@ -266,8 +165,19 @@ fn winner_rule(
         facts.written_domains = Vec::from_iter(written_domains.iter().map(|d| d.to_string()));
         facts.read_app_ids = Vec::from_iter(read_app_ids.iter().map(|a| a.to_string()));
     };
-    let summaries = summaries_with(set_facts, &[(7, winner_actions)]);
-    assert_eq!(first_winner_conflict(&summaries), expected);
+    let (facts, winners) = facts_with(set_facts, &[(7, winner_actions)]);
+    assert_eq!(first_winner_conflict(&winners, &facts), expected);
+}
+
+#[test]
+fn domain_written_by_both_fails() {
+    let set_facts = |facts: &mut LoserFacts| facts.written_domains = vec!["app.x".to_string()];
+    let commits = [(7, vec![commit_info("WRITE"), domain("app.x", "{}")])];
+    let (facts, winners) = facts_with(set_facts, &commits);
+    assert_eq!(
+        first_winner_conflict(&winners, &facts),
+        rule_at_7("WRITE", WinnerRule::DomainConflict)
+    );
 }
 
 #[rstest]
@@ -294,7 +204,8 @@ fn first_winner_rule(
     #[case] commits: Vec<(Version, Vec<Value>)>,
     #[case] expected: Option<Conflict>,
 ) {
-    assert_eq!(first_winner_conflict(&summaries(&commits)), expected);
+    let (facts, winners) = facts_with(|_| {}, &commits);
+    assert_eq!(first_winner_conflict(&winners, &facts), expected);
 }
 
 #[rstest]
@@ -313,9 +224,9 @@ fn identity_only_metadata_winner(
     };
     let actions = vec![line(Action::CommitInfo(info)), metadata()];
     let set_facts = |facts: &mut LoserFacts| facts.changes_metadata = changes_metadata;
-    let summaries = summaries_with(set_facts, &[(7, actions)]);
+    let (facts, winners) = facts_with(set_facts, &[(7, actions)]);
     let expected = rule_at_7("UPDATE SCHEMA", WinnerRule::MetadataChanged).filter(|_| fails);
-    assert_eq!(first_winner_conflict(&summaries), expected);
+    assert_eq!(first_winner_conflict(&winners, &facts), expected);
 }
 
 // === Row tracking and manifest commits ===
@@ -326,9 +237,9 @@ fn identity_only_metadata_winner(
 #[case::unbackfill_fails_a_rewrite(ROW_TRACKING_UNBACKFILL_OPERATION, true)]
 fn row_tracking_backfill_winner(#[case] operation: &str, #[case] rewrites_files: bool) {
     let set_facts = |facts: &mut LoserFacts| facts.rewrites_files = rewrites_files;
-    let summaries = summaries_with(set_facts, &[(7, vec![commit_info(operation)])]);
+    let (facts, winners) = facts_with(set_facts, &[(7, vec![commit_info(operation)])]);
     let expected = rule_at_7(operation, WinnerRule::BackfillConflict).filter(|_| rewrites_files);
-    assert_eq!(first_winner_conflict(&summaries), expected);
+    assert_eq!(first_winner_conflict(&winners, &facts), expected);
 }
 
 #[test]
@@ -338,23 +249,45 @@ fn row_tracking_mark_comes_only_from_live_row_tracking_domain() {
         domain("app.x", "{not json"),
         row_tracking(1099),
     ];
-    let summaries = summaries(&[(7, actions)]);
-    assert_eq!(only_summary(&summaries).row_id_high_water_mark, Some(1099));
-    ensure_no_manifest_commit(&summaries).unwrap();
-    ensure_row_tracking_marks(&summaries).unwrap();
+    let winners = winner_facts(&[(7, actions)]);
+    assert_eq!(winners[0].row_id_high_water_mark().unwrap(), Some(1099));
+    ensure_no_manifest_commit(&winners).unwrap();
+    ensure_row_tracking_marks(&winners).unwrap();
+}
+
+#[test]
+fn malformed_row_tracking_configuration_fails_row_tracking_check() {
+    let (_table, winners) = table_winners(
+        READ_VERSION,
+        &[
+            (7, vec![commit_info("WRITE"), row_tracking(1099)]),
+            (
+                8,
+                vec![
+                    commit_info("WRITE"),
+                    domain(ROW_TRACKING_DOMAIN_NAME, "{not json"),
+                ],
+            ),
+        ],
+    );
+    let winners = try_winner_facts(&winners).unwrap();
+    assert_result_error_with_message(
+        ensure_row_tracking_marks(&winners),
+        "The `delta.rowTracking` configuration of the winning commit at version 8 is malformed",
+    );
 }
 
 #[test]
 fn removed_other_domain_passes_row_tracking_check() {
-    let summaries = summaries(&[(7, vec![commit_info("WRITE"), removed_domain("app.x")])]);
-    ensure_row_tracking_marks(&summaries).unwrap();
+    let winners = winner_facts(&[(7, vec![commit_info("WRITE"), removed_domain("app.x")])]);
+    ensure_row_tracking_marks(&winners).unwrap();
 }
 
 #[rstest]
 #[case::row_tracking_configurations_without_mark_in_two_winners(
     vec![
         (7, vec![commit_info("WRITE"), domain(ROW_TRACKING_DOMAIN_NAME, "{}")]),
-        (8, vec![commit_info("WRITE"), domain(ROW_TRACKING_DOMAIN_NAME, "{not json")]),
+        (8, vec![commit_info("WRITE"), domain(ROW_TRACKING_DOMAIN_NAME, "{}")]),
     ],
     "Generic delta kernel error: Conflict detection could not read the rowIdHighWaterMark of the \
      `delta.rowTracking` domain in the winning commits at versions [7, 8]",
@@ -378,8 +311,8 @@ fn row_tracking_and_manifest_checks(
     #[case] commits: Vec<(Version, Vec<Value>)>,
     #[case] message: &str,
 ) {
-    let summaries = summaries(&commits);
+    let winners = winner_facts(&commits);
     let result =
-        ensure_no_manifest_commit(&summaries).and_then(|()| ensure_row_tracking_marks(&summaries));
+        ensure_no_manifest_commit(&winners).and_then(|()| ensure_row_tracking_marks(&winners));
     assert_result_error_with_message(result, message);
 }

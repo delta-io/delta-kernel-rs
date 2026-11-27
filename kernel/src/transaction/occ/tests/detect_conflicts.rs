@@ -13,7 +13,7 @@ fn detect_delete_with(
     let mut facts = deleted_date_facts(&relations.read_files);
     adjust(&mut facts);
     let (_table, winners) = table_winners(facts.checked_version, commits);
-    relations.detect(&facts, &winners).map(outcome)
+    relations.detect(&facts, &winners)
 }
 
 #[rstest]
@@ -114,20 +114,18 @@ fn loser_that_read_nothing(
         txn("app-a"),
     ];
     let (_table, winners) = table_winners(READ_VERSION, &[(7, winner_actions)]);
-    let detection = relations.detect(&facts, &winners).unwrap();
-    assert_eq!(outcome(detection), expected);
+    assert_eq!(relations.detect(&facts, &winners).unwrap(), expected);
 }
 
 #[test]
 fn detect_conflicts_without_winners_has_no_conflict() {
     let relations = LoserRelations::new(&[DELETED_FILE], &[DELETED_FILE]);
     let facts = deleted_date_facts(&relations.read_files);
-    let detection = relations.detect(&facts, &[]).unwrap();
-    assert!(matches!(detection, ConflictDetection::NoConflict(summaries) if summaries.is_empty()));
+    assert_eq!(relations.detect(&facts, &[]).unwrap(), None);
 }
 
 #[test]
-fn no_conflict_returns_winner_summaries() {
+fn no_conflict_for_winners_that_pass_every_check() {
     let relations = LoserRelations::new(&[DELETED_FILE], &[DELETED_FILE]);
     let facts = deleted_date_facts(&relations.read_files);
     let commits = [
@@ -141,15 +139,17 @@ fn no_conflict_returns_winner_summaries() {
         ),
     ];
     let (_table, winners) = table_winners(READ_VERSION, &commits);
-    let detection = relations.detect(&facts, &winners).unwrap();
-    let ConflictDetection::NoConflict(summaries) = detection else {
-        panic!("expected no conflict, got {detection:?}");
-    };
-    let expected = [
-        fake_summary(7, "WRITE", false),
-        fake_summary(8, "DELETE", false),
-    ];
-    assert_eq!(summaries, expected);
+    assert_eq!(relations.detect(&facts, &winners).unwrap(), None);
+    let operations = Vec::from_iter(
+        try_winner_facts(&winners)
+            .unwrap()
+            .iter()
+            .map(|winner| (winner.version, winner.operation.clone())),
+    );
+    assert_eq!(
+        operations,
+        [(7, Some("WRITE".into())), (8, Some("DELETE".into()))]
+    );
 }
 
 #[rstest]

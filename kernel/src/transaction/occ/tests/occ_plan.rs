@@ -6,7 +6,7 @@ use crate::transaction::occ::ConflictKind::Occ;
 use crate::transaction::occ::occ_plan::{
     first_occ_conflict, occ_plan, select_read_append_versions,
 };
-use crate::transaction::occ::winner_check_plan::{
+use crate::transaction::occ::winner_rules::{
     ROW_TRACKING_BACKFILL_OPERATION, ROW_TRACKING_UNBACKFILL_OPERATION,
 };
 
@@ -22,11 +22,11 @@ fn occ_conflict(
     let mut facts = deleted_date_facts(&relations.read_files);
     adjust(&mut facts);
     let (_table, winners) = table_winners(facts.checked_version, commits);
-    let summaries = winner_summaries(&facts, &winners);
-    let versions = select_read_append_versions(&facts, &summaries);
+    let winner_facts = try_winner_facts(&winners).unwrap();
+    let versions = select_read_append_versions(&facts, &winner_facts);
     let plan = occ_plan(&facts, &winners, &versions, &relations.file_actions).unwrap();
     let result = relations.executor.execute_op(Operation::QueryPlan(plan));
-    first_occ_conflict(result.unwrap(), &summaries).unwrap()
+    first_occ_conflict(result.unwrap(), &winner_facts).unwrap()
 }
 
 /// The first OCC violation of the default T, which reads and removes `DELETED_FILE`.
@@ -245,14 +245,14 @@ fn read_append_versions(#[case] adjust: fn(&mut LoserFacts), #[case] expected: V
     adjust(&mut facts);
     // No case expects version 10 or 11: `read_append` never checks a row-tracking backfill or
     // unbackfill.
-    let summaries = [
-        fake_summary(7, "WRITE", false),
-        fake_summary(8, "WRITE", true),
-        fake_summary(9, "MERGE", false),
-        fake_summary(10, ROW_TRACKING_BACKFILL_OPERATION, false),
-        fake_summary(11, ROW_TRACKING_UNBACKFILL_OPERATION, false),
+    let winners = [
+        fake_winner_facts(7, "WRITE", false),
+        fake_winner_facts(8, "WRITE", true),
+        fake_winner_facts(9, "MERGE", false),
+        fake_winner_facts(10, ROW_TRACKING_BACKFILL_OPERATION, false),
+        fake_winner_facts(11, ROW_TRACKING_UNBACKFILL_OPERATION, false),
     ];
-    assert_eq!(select_read_append_versions(&facts, &summaries), expected);
+    assert_eq!(select_read_append_versions(&facts, &winners), expected);
 }
 
 // === Partition values ===

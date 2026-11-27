@@ -127,21 +127,14 @@ fn delete_selecting(
 
 fn detect_in_table(relations: &LoserRelations, facts: &LoserFacts, url: &str) -> Option<Conflict> {
     let winners = winners_after(url, facts.checked_version);
-    outcome(relations.detect(facts, &winners).unwrap())
-}
-
-fn no_conflict_summaries(detection: ConflictDetection) -> Vec<WinnerSummary> {
-    let ConflictDetection::NoConflict(summaries) = detection else {
-        panic!("expected no conflict, got {detection:?}");
-    };
-    summaries
+    relations.detect(facts, &winners).unwrap()
 }
 
 // === Kernel-written winners ===
 
 #[test]
 fn kernel_row_tracking_winners_report_their_marks_and_timestamps() {
-    // Both winners append to partition `b`, so T passes. Each summary carries the winner's row ID
+    // Both winners append to partition `b`, so T passes. Each winner's facts carry its row ID
     // high-water mark, and the in-commit timestamp that the snapshot at that version reports.
     let (url, _dir) = kernel_table();
     assert_eq!(
@@ -158,22 +151,23 @@ fn kernel_row_tracking_winners_report_their_marks_and_timestamps() {
         schema_ref! { nullable "part": STRING },
         Some(equals("part", "a")),
     );
-    let detection = relations.detect(&facts, &winners_after(&url, 1)).unwrap();
-    let summaries = no_conflict_summaries(detection);
+    let winners = winners_after(&url, 1);
+    assert_eq!(relations.detect(&facts, &winners).unwrap(), None);
+    let facts = try_winner_facts(&winners).unwrap();
     let engine = SyncEngine::new();
-    assert_eq!(Vec::from_iter(summaries.iter().map(|s| s.version)), [2, 3]);
+    assert_eq!(Vec::from_iter(facts.iter().map(|w| w.version)), [2, 3]);
     // Version 1 ends at mark 1. Each winner adds one row, so the marks rise to 2 and 3.
     assert_eq!(
-        Vec::from_iter(summaries.iter().map(|s| s.row_id_high_water_mark)),
+        Vec::from_iter(facts.iter().map(|w| w.row_id_high_water_mark().unwrap())),
         [Some(2), Some(3)]
     );
-    for summary in &summaries {
-        let snapshot = snapshot_at(&url, summary.version);
-        assert_eq!(summary.operation.as_deref(), Some("WRITE"));
+    for winner in &facts {
+        let snapshot = snapshot_at(&url, winner.version);
+        assert_eq!(winner.operation.as_deref(), Some("WRITE"));
         // `commit_adds` doesn't call `with_blind_append`.
-        assert!(!summary.is_blind_append);
+        assert_ne!(winner.is_blind_append, Some(true));
         assert_eq!(
-            summary.in_commit_timestamp,
+            winner.in_commit_timestamp,
             Some(snapshot.reader().get_timestamp(&engine).unwrap())
         );
     }
@@ -260,11 +254,10 @@ fn cdc_only_winners_pass_and_keep_their_operations() {
     // add or a remove.
     let (url, _tmp) = copy_test_table("cdf-table-update-ops").unwrap();
     let (relations, facts) = delete_selecting(&snapshot_at(url.as_str(), 0), schema_ref! {}, None);
-    let detection = relations
-        .detect(&facts, &winners_after(url.as_str(), 0))
-        .unwrap();
-    let summaries = no_conflict_summaries(detection);
-    let operations = Vec::from_iter(summaries.iter().map(|s| s.operation.as_deref()));
+    let winners = winners_after(url.as_str(), 0);
+    assert_eq!(relations.detect(&facts, &winners).unwrap(), None);
+    let winners = try_winner_facts(&winners).unwrap();
+    let operations = Vec::from_iter(winners.iter().map(|w| w.operation.as_deref()));
     assert_eq!(operations, [Some("Manual Update"), Some("Manual Update")]);
-    assert!(summaries.iter().all(|s| !s.is_blind_append));
+    assert!(winners.iter().all(|w| w.is_blind_append != Some(true)));
 }

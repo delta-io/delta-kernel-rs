@@ -4,7 +4,8 @@
 mod detect_conflicts;
 mod occ_plan;
 mod real_table;
-mod winner_check_plan;
+mod winner_facts;
+mod winner_rules;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -27,7 +28,6 @@ use crate::path::ParsedLogPath;
 use crate::plans::{PlanBuilder, PlanExecutor as _};
 use crate::row_tracking::RowTrackingDomainMetadata;
 use crate::schema::{PrimitiveType, schema, schema_ref};
-use crate::transaction::occ::winner_check_plan::{read_winner_summaries, winner_check_plan};
 use crate::unit_test_utils::{Action, metadata_action};
 
 const READ_VERSION: Version = 6;
@@ -161,17 +161,20 @@ fn fake_winner(version: Version) -> WinningCommit {
     WinningCommit { version, log_path }
 }
 
-fn fake_summary(version: Version, operation: &str, is_blind_append: bool) -> WinnerSummary {
-    WinnerSummary {
+/// The facts of a winner that has only a `commitInfo`.
+fn fake_winner_facts(version: Version, operation: &str, is_blind_append: bool) -> WinnerFacts {
+    WinnerFacts {
         version,
+        txn_id: None,
         operation: Some(operation.to_string()),
-        is_blind_append,
+        is_blind_append: Some(is_blind_append),
         in_commit_timestamp: None,
+        tags: None,
+        has_protocol: false,
+        has_metadata: false,
         is_manifest_commit: false,
-        row_id_high_water_mark: None,
-        writes_row_tracking: false,
-        removes_row_tracking: false,
-        first_violation: None,
+        domains: Vec::new(),
+        app_ids: Vec::new(),
     }
 }
 
@@ -230,17 +233,10 @@ fn date(value: &str) -> Scalar {
     PrimitiveType::Date.parse_scalar(value).unwrap()
 }
 
-fn winner_summaries(facts: &LoserFacts, winners: &[WinningCommit]) -> Vec<WinnerSummary> {
-    try_winner_summaries(facts, winners).unwrap()
-}
-
-fn try_winner_summaries(
-    facts: &LoserFacts,
-    winners: &[WinningCommit],
-) -> KernelResult<Vec<WinnerSummary>> {
-    let plan = winner_check_plan(facts, winners).unwrap();
-    let result = SyncPlanExecutor::default().execute_op(Operation::QueryPlan(plan));
-    read_winner_summaries(result.unwrap(), winners)
+/// The facts of `winners`, read from their commit files.
+fn try_winner_facts(winners: &[WinningCommit]) -> KernelResult<Vec<WinnerFacts>> {
+    let executor = SyncPlanExecutor::default().get_scoped();
+    read_winner_facts(&executor, winners)
 }
 
 /// T's file actions and read files, retained in a fresh scoped executor.
@@ -277,7 +273,7 @@ impl LoserRelations {
         &self,
         facts: &LoserFacts,
         winners: &[WinningCommit],
-    ) -> KernelResult<ConflictDetection> {
+    ) -> KernelResult<Option<Conflict>> {
         detect_conflicts(&self.executor, facts, winners, &self.file_actions)
     }
 }
@@ -293,20 +289,6 @@ fn retain(
 }
 
 // === Expected results ===
-
-fn outcome(detection: ConflictDetection) -> Option<Conflict> {
-    match detection {
-        ConflictDetection::NoConflict(_) => None,
-        ConflictDetection::Conflict(conflict) => Some(conflict),
-    }
-}
-
-fn only_summary(summaries: &[WinnerSummary]) -> &WinnerSummary {
-    let [summary] = summaries else {
-        panic!("expected one winner summary, got {summaries:?}");
-    };
-    summary
-}
 
 fn conflict(version: Version, operation: Option<&str>, kind: ConflictKind) -> Option<Conflict> {
     Some(Conflict {

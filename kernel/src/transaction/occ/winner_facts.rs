@@ -20,11 +20,7 @@ use std::sync::LazyLock;
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 use serde::Deserialize;
 
-use super::winner_check_plan::{
-    IDENTITY_ONLY_METADATA_UPDATE_TAG, IDENTITY_ONLY_METADATA_UPDATE_TAG_VALUE,
-    ensure_single_commit_info, ensure_winner_versions, marker,
-};
-use super::{scan_winners, to_version, visit_batches};
+use super::{scan_winners, to_version, visit_batches, winner_versions};
 use crate::action_reconciliation::plan::VERSION;
 use crate::actions::{
     CHECKPOINT_ACTION_NAME, CHECKPOINT_METADATA_NAME, COMMIT_INFO_NAME, DOMAIN_METADATA_NAME,
@@ -32,7 +28,7 @@ use crate::actions::{
 };
 use crate::committer::WinningCommit;
 use crate::engine_data::{GetData, MapItem, RowVisitor, TypedGetData as _};
-use crate::expressions::{ColumnName, Expression, Predicate, col, column_name};
+use crate::expressions::{ColumnName, Expression, Predicate, col, column_name, lit, null_lit};
 use crate::plans::{Plan, PlanExecutorExt, PlanResult, ScopedPlanExecutor};
 use crate::row_tracking::ROW_TRACKING_DOMAIN_NAME;
 use crate::schema::{ColumnNamesAndTypes, DataType, SchemaRef, ToSchema, lazy_schema_ref};
@@ -52,7 +48,8 @@ pub(crate) struct WinnerDomain {
 pub(crate) struct WinnerFacts {
     pub(crate) version: Version,
     /// The `commitInfo.txnId`, which names the transaction that wrote the commit. `None` when the
-    /// commit has no `commitInfo` or the `commitInfo` has no `txnId`.
+    /// commit has no `commitInfo` or the `commitInfo` has no `txnId`. A number or boolean `txnId`
+    /// reads as its JSON text, and an object or array `txnId` fails the scan.
     pub(crate) txn_id: Option<String>,
     /// The `commitInfo.operation`. `None` when the commit has no `commitInfo` or the `commitInfo`
     /// has no `operation`.
@@ -74,7 +71,24 @@ pub(crate) struct WinnerFacts {
     pub(crate) app_ids: Vec<String>,
 }
 
+const IDENTITY_ONLY_METADATA_UPDATE_TAG: &str = "delta.identity.schemaUpdate";
+const IDENTITY_ONLY_METADATA_UPDATE_TAG_VALUE: &str = "true";
+
 impl WinnerFacts {
+    /// Whether the winner writes a live `delta.rowTracking` domain.
+    pub(crate) fn writes_row_tracking(&self) -> bool {
+        self.domains
+            .iter()
+            .any(|domain| domain.domain == ROW_TRACKING_DOMAIN_NAME && !domain.removed)
+    }
+
+    /// Whether the winner removes the `delta.rowTracking` domain.
+    pub(crate) fn removes_row_tracking(&self) -> bool {
+        self.domains
+            .iter()
+            .any(|domain| domain.domain == ROW_TRACKING_DOMAIN_NAME && domain.removed)
+    }
+
     /// Returns the `rowIdHighWaterMark` of the live `delta.rowTracking` action. It is `None` when
     /// the commit writes no live `delta.rowTracking` action, or when that action's configuration
     /// has no mark.
@@ -425,6 +439,45 @@ fn winner_domain_plan(winners: &[WinningCommit]) -> KernelResult<Plan> {
         .build()
 }
 
+/// Returns an error unless `returned` lists exactly the versions of `winners`, in ascending order.
+/// A winner with no action gives no group, so it is missing from `returned`.
+pub(super) fn ensure_winner_versions(
+    returned: &[Version],
+    winners: &[WinningCommit],
+) -> KernelResult<()> {
+    let expected = winner_versions(winners);
+    if returned == expected {
+        return Ok(());
+    }
+    if let Some(missing) = expected.iter().find(|version| !returned.contains(version)) {
+        return Err(KernelError::generic(format!(
+            "Conflict detection read no action from the commit file of version {missing}"
+        )));
+    }
+    Err(KernelError::internal_error(format!(
+        "The facts plan returned rows for versions {returned:?}, but the winning commits are at \
+         versions {expected:?}"
+    )))
+}
+
+/// Returns an error when a winner has more than one `commitInfo` action. `versions` lists those
+/// winners, in any order.
+fn ensure_single_commit_info(mut versions: Vec<Version>) -> KernelResult<()> {
+    if versions.is_empty() {
+        return Ok(());
+    }
+    versions.sort_unstable();
+    Err(KernelError::generic(format!(
+        "Conflict detection can't check the winning commits at versions {versions:?}, because \
+         each has more than one `commitInfo` action"
+    )))
+}
+
+/// 1 when `predicate` holds, NULL otherwise, so `count` over a marker column gives the matches.
+fn marker(predicate: Predicate) -> Expression {
+    Expression::case_when([(predicate, lit(1i64))], null_lit(DataType::LONG))
+}
+
 /// Turns the rows of both plans into one fact set per winner. A winner without a row fails the
 /// read, and so does a winner with more than one `commitInfo`.
 fn group_by_winner(
@@ -498,4 +551,58 @@ fn group_by_winner(
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::log_path::LogPath;
+    use crate::path::ParsedLogPath;
+
+    fn winner(version: Version) -> WinningCommit {
+        let root = url::Url::parse("memory:///").unwrap();
+        let commit = ParsedLogPath::create_parsed_published_commit(&root, version);
+        WinningCommit {
+            version,
+            log_path: LogPath::try_new(commit.location).unwrap(),
+        }
+    }
+
+    fn action_row(version: i64) -> WinnerActionRow {
+        WinnerActionRow {
+            version,
+            commit_info_count: Some(1),
+            txn_id: None,
+            operation: Some("WRITE".into()),
+            is_blind_append: None,
+            in_commit_timestamp: None,
+            tags: None,
+            protocol_count: None,
+            metadata_count: None,
+            checkpoint_count: None,
+        }
+    }
+
+    fn domain_row(version: i64, domain: &str) -> WinnerDomainRow {
+        WinnerDomainRow {
+            version,
+            domain: Some(domain.into()),
+            configuration: None,
+            removed: Some(false),
+            app_id: None,
+        }
+    }
+
+    #[test]
+    fn group_by_winner_matches_rows_given_in_any_order() {
+        let winners = [winner(7), winner(8)];
+        let actions = vec![action_row(8), action_row(7)];
+        let domain_rows = vec![domain_row(8, "app.b"), domain_row(7, "app.a")];
+        let facts = group_by_winner(actions, domain_rows, &winners).unwrap();
+        let domains = Vec::from_iter(facts.iter().map(|winner| {
+            let names = Vec::from_iter(winner.domains.iter().map(|d| d.domain.as_str()));
+            (winner.version, names)
+        }));
+        assert_eq!(domains, [(7, vec!["app.a"]), (8, vec!["app.b"])]);
+    }
 }

@@ -15,26 +15,24 @@
 //! - Detection returns an error, not a conflict, for a T or a winner that Kernel can't check.
 //!
 //! `detect_conflicts` runs the checks in this order: the input checks on T and on the winner list,
-//! the winner summaries, the winner rules, the manifest-commit check, the OCC plan, and the
+//! the winner facts, the winner rules, the manifest-commit check, the OCC plan, and the
 //! row-tracking check. The first check that fails decides the result. So a winner-rule conflict at
 //! a later version is reported before an OCC conflict at an earlier one, and a manifest-commit
 //! winner fails detection even when an OCC check would fail T.
 
 mod occ_plan;
-mod winner_check_plan;
 mod winner_facts;
+mod winner_rules;
 
 #[cfg(test)]
 mod tests;
 
 pub(crate) use occ_plan::OccCheck;
 use occ_plan::{first_occ_conflict, occ_plan, select_read_append_versions};
-pub(crate) use winner_check_plan::{WinnerRule, WinnerSummary};
-use winner_check_plan::{
-    ensure_no_manifest_commit, ensure_row_tracking_marks, first_winner_conflict,
-    read_winner_summaries, winner_check_plan,
-};
 pub(crate) use winner_facts::{WinnerDomain, WinnerFacts, read_winner_facts, read_winner_txn_id};
+pub(crate) use winner_rules::{
+    WinnerRule, ensure_no_manifest_commit, ensure_row_tracking_marks, first_winner_conflict,
+};
 
 use crate::action_reconciliation::plan::VERSION;
 use crate::committer::WinningCommit;
@@ -47,8 +45,7 @@ use crate::schema::SchemaRef;
 use crate::table_properties::IsolationLevel;
 use crate::{KernelError, KernelResult, PredicateRef, Version, version_as_i64};
 
-/// Checks T against `winners`, and returns the conflict that Kernel reports or the winner
-/// summaries.
+/// Checks T against `winners`, and returns the first conflict, or `None` when T can commit.
 ///
 /// An error means that Kernel couldn't check T against the winners, and the caller must fail T.
 ///
@@ -61,38 +58,25 @@ pub(crate) fn detect_conflicts(
     facts: &LoserFacts,
     winners: &[WinningCommit],
     file_actions: &RelationRef,
-) -> KernelResult<ConflictDetection> {
+) -> KernelResult<Option<Conflict>> {
     ensure_supported_loser(facts)?;
     ensure_winners_follow_checked_version(facts.checked_version, winners)?;
     if winners.is_empty() {
-        return Ok(ConflictDetection::NoConflict(Vec::new()));
+        return Ok(None);
     }
-    let plan = winner_check_plan(facts, winners)?;
-    let result = executor.execute_op(Operation::QueryPlan(plan))?;
-    let summaries = read_winner_summaries(result, winners)?;
-    if let Some(conflict) = first_winner_conflict(&summaries) {
-        return Ok(ConflictDetection::Conflict(conflict));
+    let winner_facts = read_winner_facts(executor, winners)?;
+    if let Some(conflict) = first_winner_conflict(&winner_facts, facts) {
+        return Ok(Some(conflict));
     }
-    ensure_no_manifest_commit(&summaries)?;
-    let read_append_versions = select_read_append_versions(facts, &summaries);
+    ensure_no_manifest_commit(&winner_facts)?;
+    let read_append_versions = select_read_append_versions(facts, &winner_facts);
     let plan = occ_plan(facts, winners, &read_append_versions, file_actions)?;
     let violations = executor.execute_op(Operation::QueryPlan(plan))?;
-    if let Some(conflict) = first_occ_conflict(violations, &summaries)? {
-        return Ok(ConflictDetection::Conflict(conflict));
+    if let Some(conflict) = first_occ_conflict(violations, &winner_facts)? {
+        return Ok(Some(conflict));
     }
-    ensure_row_tracking_marks(&summaries)?;
-    Ok(ConflictDetection::NoConflict(summaries))
-}
-
-#[derive(Debug)]
-pub(crate) enum ConflictDetection {
-    /// No winner conflicts with T.
-    ///
-    /// Only a winner that writes the `delta.rowTracking` domain has a high-water mark in its
-    /// summary. Before T commits, the caller must move T's row IDs past the winners' marks and T's
-    /// in-commit timestamp past the winners' timestamps.
-    NoConflict(Vec<WinnerSummary>),
-    Conflict(Conflict),
+    ensure_row_tracking_marks(&winner_facts)?;
+    Ok(None)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -285,11 +269,11 @@ fn winner_versions(winners: &[WinningCommit]) -> Vec<Version> {
     Vec::from_iter(winners.iter().map(|winner| winner.version))
 }
 
-fn conflict_at(summaries: &[WinnerSummary], version: Version, kind: ConflictKind) -> Conflict {
-    let operation = summaries
+fn conflict_at(winners: &[WinnerFacts], version: Version, kind: ConflictKind) -> Conflict {
+    let operation = winners
         .iter()
-        .find(|summary| summary.version == version)
-        .and_then(|summary| summary.operation.clone());
+        .find(|winner| winner.version == version)
+        .and_then(|winner| winner.operation.clone());
     Conflict {
         version,
         operation,
