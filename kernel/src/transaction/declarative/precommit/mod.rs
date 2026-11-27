@@ -59,6 +59,12 @@ use crate::{EngineData, KernelError, KernelResult, KernelResultIterator};
 /// Checks selected from the transaction's effective configuration, in validation order.
 pub(super) type CheckList = Vec<Box<dyn DynStagedDataCheck>>;
 
+/// The staged relations that the pre-commit plan validates.
+pub(super) struct StagedInputs<'a> {
+    pub(super) adds: &'a [RelationRef],
+    pub(super) removes: &'a [RelationRef],
+}
+
 /// Defines a row-level pre-commit rule over the shared input schema.
 ///
 /// Each check projects a null error struct if the check passed, or a present error struct if the
@@ -114,8 +120,7 @@ impl<C: StagedDataCheck> DynStagedDataCheck for C {
 /// given `checks`. See the module documentation for more details on the plan shape.
 /// `stats_schema` comes from the transaction's table configuration, independently of the checks.
 pub(super) fn build_plan(
-    adds: &[RelationRef],
-    removes: &[RelationRef],
+    inputs: &StagedInputs<'_>,
     checks: &[Box<dyn DynStagedDataCheck>],
     stats_schema: &StructType,
 ) -> KernelResult<Plan> {
@@ -124,7 +129,7 @@ pub(super) fn build_plan(
             "Pre-commit validation requires checks",
         ));
     }
-    let input = build_input(adds, removes, stats_schema)?;
+    let input = build_input(inputs, stats_schema)?;
 
     // Project the input with each of the check's error expressions.
     // The resulting schema is a struct with one field per check, each field named as
@@ -244,11 +249,7 @@ fn input_column_type<'a>(
     }
 }
 
-fn build_input(
-    adds: &[RelationRef],
-    removes: &[RelationRef],
-    stats_schema: &StructType,
-) -> KernelResult<PlanBuilder> {
+fn build_input(inputs: &StagedInputs<'_>, stats_schema: &StructType) -> KernelResult<PlanBuilder> {
     let schema = Arc::new(
         StructPatchBuilder::<StructField>::new()
             .replace_at(
@@ -270,7 +271,7 @@ fn build_input(
     let add_columns = add_files_schema_with(true, true);
     let mut rows = Vec::new();
     let mut counts = Vec::new();
-    for relation in adds {
+    for relation in inputs.adds {
         ensure_input_columns(relation, add_type)?;
         // The add action has only the columns of the add files schema. Any other column fails, so
         // that no staged value is lost.
@@ -309,7 +310,7 @@ fn build_input(
             STAGED_FILE_IDS_SCHEMA.clone(),
         )?);
     }
-    for relation in removes {
+    for relation in inputs.removes {
         ensure_input_columns(relation, &FILE_ID_SCHEMA)?;
         let source = PlanBuilder::relation_source(relation.clone());
         rows.push(input_row(

@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 use precommit::{
     AddFileFieldsCheck, AppendOnlyCheck, CheckList, ClusteringStatsCheck, NumRecordsCheck,
-    StagedFileFieldsCheck, StagedFileOnceCheck, UnclusteredAddCheck,
+    StagedFileFieldsCheck, StagedFileOnceCheck, StagedInputs, UnclusteredAddCheck,
 };
 
 use super::imperative::write_validation;
@@ -63,6 +63,7 @@ impl<S> Transaction<S, Declarative> {
     /// plan-based check logic.
     #[allow(dead_code)]
     fn validate_file_actions(&self, executor: &dyn ScopedPlanExecutor) -> KernelResult<()> {
+        let staged = &self.staged_data_changes;
         // TODO: DV updates is not yet supported
         if !self.staged_data_changes.dv_updates.is_empty() {
             return Err(KernelError::unsupported(
@@ -70,12 +71,11 @@ impl<S> Transaction<S, Declarative> {
             ));
         }
         let checks = self.file_action_checks()?;
-        let plan = precommit::build_plan(
-            &self.staged_data_changes.add_files,
-            &self.staged_data_changes.remove_files,
-            &checks,
-            self.stats_schema()?.as_ref(),
-        )?;
+        let inputs = StagedInputs {
+            adds: &staged.add_files,
+            removes: &staged.remove_files,
+        };
+        let plan = precommit::build_plan(&inputs, &checks, self.stats_schema()?.as_ref())?;
         let result = executor
             .execute_op(Operation::QueryPlan(plan))?
             .into_data()?;
@@ -385,12 +385,11 @@ mod tests {
             nullable "stats": (txn.stats_schema()?),
         };
         txn.add_files_ref(RelationRef::new("adds", source_schema));
-        precommit::build_plan(
-            &txn.staged_data_changes.add_files,
-            &txn.staged_data_changes.remove_files,
-            &checks,
-            txn.stats_schema()?.as_ref(),
-        )?;
+        let inputs = StagedInputs {
+            adds: &txn.staged_data_changes.add_files,
+            removes: &[],
+        };
+        precommit::build_plan(&inputs, &checks, txn.stats_schema()?.as_ref())?;
         Ok(())
     }
 

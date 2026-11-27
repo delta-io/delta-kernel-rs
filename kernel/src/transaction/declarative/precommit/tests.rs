@@ -9,21 +9,13 @@ use crate::expressions::{col, lit};
 use crate::plans::{Operation, PlanExecutor, ScopedPlanExecutor};
 use crate::schema::{SchemaStructPatchBuilder, schema_ref};
 use crate::transaction::declarative::test_utils::{
-    STATS_SCHEMA, StagedAction, Stats, fields_input, make_ref,
+    STATS_SCHEMA, StagedAction, StagedRelations, Stats, fields_input,
 };
 
 fn run_checks(checks: CheckList, actions: &[StagedAction]) -> KernelResult<()> {
     let executor = SyncPlanExecutor::default().get_scoped();
-    let mut adds = Vec::new();
-    let mut removes = Vec::new();
-    for action in actions {
-        let relation = make_ref(&executor, action)?;
-        match action {
-            Add(..) | AddWithStats(..) => adds.push(relation),
-            Remove(..) => removes.push(relation),
-        }
-    }
-    let plan = build_plan(&adds, &removes, &checks, &STATS_SCHEMA)?;
+    let staged = StagedRelations::stage(&executor, actions)?;
+    let plan = build_plan(&staged.inputs(), &checks, &STATS_SCHEMA)?;
     let results = executor
         .execute_op(Operation::QueryPlan(plan))?
         .into_data()?;
@@ -278,7 +270,11 @@ fn clustering_statistics_identify_failing_physical_column(
             ),
         ])?),
     ];
-    let plan = build_plan(&[source], &[], &checks, &stats_schema)?;
+    let staged = StagedRelations {
+        adds: vec![source],
+        ..Default::default()
+    };
+    let plan = build_plan(&staged.inputs(), &checks, &stats_schema)?;
     assert_eq!(plan.schema, *RESULT_SCHEMA);
     let results = executor
         .execute_op(Operation::QueryPlan(plan))?
@@ -286,6 +282,10 @@ fn clustering_statistics_identify_failing_physical_column(
     let result = validate_result(results, &checks);
     if let Some(column) = expected_column {
         let error = result.unwrap_err();
+        assert!(
+            matches!(error, KernelError::InvalidTransactionState(_)),
+            "{error}"
+        );
         assert!(error.to_string().contains("AddFile for 'part'"), "{error}");
         assert!(error.to_string().contains(column), "{error}");
         assert!(error.to_string().contains("[minValues]"), "{error}");
@@ -301,7 +301,8 @@ fn common_input_schema_keeps_table_statistics_independently_of_checks() -> Kerne
         nullable "numRecords": LONG,
         nullable "minValues": { nullable "unused_by_checks": DOUBLE },
     };
-    let input = build_input(&[], &[], &stats_schema)?.build()?;
+    let staged = StagedRelations::default();
+    let input = build_input(&staged.inputs(), &stats_schema)?.build()?;
     assert_eq!(
         input
             .schema
@@ -313,7 +314,7 @@ fn common_input_schema_keeps_table_statistics_independently_of_checks() -> Kerne
         Box::new(AddFileFieldsCheck) as Box<dyn DynStagedDataCheck>,
         Box::new(AppendOnlyCheck),
     ] {
-        let plan = build_plan(&[], &[], &[check], &stats_schema)?;
+        let plan = build_plan(&staged.inputs(), &[check], &stats_schema)?;
         assert_eq!(plan.schema, *RESULT_SCHEMA);
     }
     Ok(())
@@ -360,8 +361,12 @@ fn rejects_missing_or_mistyped_input_columns(
     } else {
         (vec![], vec![source])
     };
-    let error = build_plan(&adds, &removes, &checks, &STATS_SCHEMA).unwrap_err();
-    assert!(error.to_string().contains(expected_error), "{error}");
+    let staged = StagedRelations { adds, removes };
+    let error = build_plan(&staged.inputs(), &checks, &STATS_SCHEMA).unwrap_err();
+    assert!(
+        matches!(&error, KernelError::Schema(message) if message.contains(expected_error)),
+        "{error:?}"
+    );
     Ok(())
 }
 
@@ -371,9 +376,12 @@ fn add_relation_fails_on_its_first_unknown_column() -> KernelResult<()> {
     let patched = SchemaStructPatchBuilder::new()
         .append(StructField::nullable("deletionVector", DataType::STRING))
         .build(&schema)?;
-    let adds = vec![RelationRef::new("unknown_columns", Arc::new(patched))];
+    let staged = StagedRelations {
+        adds: vec![RelationRef::new("unknown_columns", Arc::new(patched))],
+        ..Default::default()
+    };
     let checks: CheckList = vec![Box::new(AddFileFieldsCheck)];
-    let error = build_plan(&adds, &[], &checks, &STATS_SCHEMA).unwrap_err();
+    let error = build_plan(&staged.inputs(), &checks, &STATS_SCHEMA).unwrap_err();
     assert!(matches!(error, KernelError::Schema(_)), "{error}");
     assert!(error.to_string().contains("has column 'deletionVector'"), "{error}");
     Ok(())
@@ -385,14 +393,20 @@ fn empty_inputs(#[values(false, true)] with_source: bool) -> KernelResult<()> {
     let checks: CheckList = vec![
         Box::new(AddFileFieldsCheck),
         Box::new(StagedFileFieldsCheck),
+        Box::new(StagedFileOnceCheck),
     ];
-    let sources = if with_source {
+    let mut staged = StagedRelations::default();
+    if with_source {
         let schema = fields_input(None, None, None)?.build()?.schema;
-        vec![executor.execute_and_retain("empty", PlanBuilder::values(schema, vec![])?.build()?)?]
-    } else {
-        vec![]
-    };
-    let plan = build_plan(&sources, &[], &checks, &STATS_SCHEMA)?;
+        let empty = |schema| -> KernelResult<RelationRef> {
+            executor.execute_and_retain("empty", PlanBuilder::values(schema, vec![])?.build()?)
+        };
+        staged.adds.push(empty(schema)?);
+        staged
+            .removes
+            .push(empty(schema_ref! { nullable "file_id": STRING })?);
+    }
+    let plan = build_plan(&staged.inputs(), &checks, &STATS_SCHEMA)?;
     let results = executor
         .execute_op(Operation::QueryPlan(plan))?
         .into_data()?;
@@ -431,7 +445,11 @@ fn summary_stream_exhaustion(
         )?
         .build()?,
     )?;
-    let plan = build_plan(&[source], &[], &checks, &STATS_SCHEMA)?;
+    let staged = StagedRelations {
+        adds: vec![source],
+        ..Default::default()
+    };
+    let plan = build_plan(&staged.inputs(), &checks, &STATS_SCHEMA)?;
     let template = executor
         .execute_op(Operation::QueryPlan(plan))?
         .into_data()?
@@ -449,12 +467,20 @@ fn summary_stream_exhaustion(
         stream.push(Err(KernelError::generic("late stream error")));
     }
     let result = validate_result(stream.into_iter(), &checks);
-    let expected_error = expected_error.or(invalid_size.then_some("negative size -1"));
-    if let Some(message) = expected_error {
-        let error = result.unwrap_err();
-        assert!(error.to_string().contains(message), "{error}");
-    } else {
-        result?;
+    match expected_error {
+        // The injected stream error is generic. Every other expected error is a bad summary.
+        Some(message) => {
+            let error = result.unwrap_err();
+            let error = error.without_backtrace();
+            if late_error {
+                assert!(matches!(error, KernelError::Generic(_)), "{error}");
+            } else {
+                assert!(matches!(error, KernelError::InternalError(_)), "{error}");
+            }
+            assert!(error.to_string().contains(message), "{error}");
+        }
+        None if invalid_size => assert_result(result, Some("negative size -1"))?,
+        None => result?,
     }
     Ok(())
 }

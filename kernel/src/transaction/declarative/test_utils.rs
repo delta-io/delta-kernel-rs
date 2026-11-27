@@ -1,11 +1,12 @@
 use std::sync::LazyLock;
 
+use super::precommit::StagedInputs;
 use crate::KernelResult;
 use crate::arrow::array::RecordBatch;
 use crate::engine::arrow_data::{EngineDataArrowExt, fix_nested_null_masks};
 use crate::engine::sync::plan::ScopedSyncPlanExecutor;
 use crate::expressions::{Expression, Scalar, StructData, col, lit};
-use crate::plans::{Operation, PlanBuilder, PlanExecutor, RelationRef};
+use crate::plans::{Operation, PlanBuilder, PlanExecutor, RelationRef, ScopedPlanExecutor};
 use crate::schema::{DataType, SchemaRef, lazy_schema_ref, schema_ref};
 
 /// Table-specific statistics schema used by the staged-action fixtures.
@@ -25,6 +26,52 @@ pub(super) enum StagedAction {
     AddWithStats(&'static str, Stats),
 }
 
+/// The relations of staged actions, grouped as the pre-commit plan reads them.
+#[derive(Default)]
+pub(super) struct StagedRelations {
+    pub adds: Vec<RelationRef>,
+    pub removes: Vec<RelationRef>,
+}
+
+impl StagedRelations {
+    /// Materializes each of `actions` in `executor`, and groups the retained relations.
+    pub(super) fn stage(
+        executor: &ScopedSyncPlanExecutor,
+        actions: &[StagedAction],
+    ) -> KernelResult<Self> {
+        let mut staged = Self::default();
+        for action in actions {
+            match action {
+                StagedAction::Add(..) | StagedAction::AddWithStats(..) => {
+                    staged.adds.push(make_ref(executor, action)?)
+                }
+                StagedAction::Remove(file_id) => staged.removes.push(retain(
+                    executor,
+                    schema_ref! { nullable "file_id": STRING },
+                    vec![vec![string(*file_id)]],
+                )?),
+            }
+        }
+        Ok(staged)
+    }
+
+    pub(super) fn inputs(&self) -> StagedInputs<'_> {
+        StagedInputs {
+            adds: &self.adds,
+            removes: &self.removes,
+        }
+    }
+}
+
+/// Retains a relation with `rows` in `executor`.
+fn retain(
+    executor: &ScopedSyncPlanExecutor,
+    schema: SchemaRef,
+    rows: Vec<Vec<Scalar>>,
+) -> KernelResult<RelationRef> {
+    executor.execute_and_retain("staged", PlanBuilder::values(schema, rows)?.build()?)
+}
+
 /// Statistics for the physical column named `physical.id`; `null_parent` masks the stats struct.
 #[derive(Debug, Default)]
 pub(super) struct Stats {
@@ -42,13 +89,6 @@ pub(super) fn make_ref(
 ) -> KernelResult<RelationRef> {
     let (name, input) = match action {
         StagedAction::Add(path, size, modified) => ("adds", fields_input(*path, *size, *modified)?),
-        StagedAction::Remove(file_id) => (
-            "removes",
-            PlanBuilder::values(
-                schema_ref! { nullable "file_id": STRING },
-                vec![vec![string(*file_id)]],
-            )?,
-        ),
         StagedAction::AddWithStats(path, stats) => {
             let stats_schema = STATS_SCHEMA.clone();
             let leaf = |v| -> KernelResult<Scalar> {
@@ -95,6 +135,11 @@ pub(super) fn make_ref(
                 )?;
             }
             ("adds", input)
+        }
+        _ => {
+            return Err(crate::KernelError::internal_error(format!(
+                "make_ref stages adds only, not {action:?}"
+            )));
         }
     };
     let plan = input.build()?;
