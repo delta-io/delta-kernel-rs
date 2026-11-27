@@ -202,33 +202,50 @@ pub(super) fn read_winner_summaries(
 ) -> KernelResult<Vec<WinnerSummary>> {
     let WinnerSummaryVisitor {
         mut summaries,
-        mut multi_commit_info_versions,
+        multi_commit_info_versions,
     } = visit_batches(result)?;
     // The engine can return the aggregate groups in any order.
     summaries.sort_by_key(|summary| summary.version);
     let returned = Vec::from_iter(summaries.iter().map(|summary| summary.version));
-    let expected = winner_versions(winners);
-    if returned != expected {
-        if let Some(missing) = expected.iter().find(|version| !returned.contains(version)) {
-            return Err(KernelError::generic(format!(
-                "Conflict detection read no action from the commit file of version {missing}"
-            )));
-        }
-        return Err(KernelError::internal_error(format!(
-            "The winner check returned summaries for versions {returned:?}, but the winning \
-             commits are at versions {expected:?}"
-        )));
-    }
+    ensure_winner_versions(&returned, winners)?;
     // Each `first_non_null` aggregate picks its field on its own, so several `commitInfo` actions
     // could give a mixed summary.
-    if !multi_commit_info_versions.is_empty() {
-        multi_commit_info_versions.sort_unstable();
+    ensure_single_commit_info(multi_commit_info_versions)?;
+    Ok(summaries)
+}
+
+/// Returns an error unless `returned` lists exactly the versions of `winners`, in ascending order.
+/// A winner with no action gives no group, so it is missing from `returned`.
+pub(super) fn ensure_winner_versions(
+    returned: &[Version],
+    winners: &[WinningCommit],
+) -> KernelResult<()> {
+    let expected = winner_versions(winners);
+    if returned == expected {
+        return Ok(());
+    }
+    if let Some(missing) = expected.iter().find(|version| !returned.contains(version)) {
         return Err(KernelError::generic(format!(
-            "Conflict detection can't check the winning commits at versions \
-             {multi_commit_info_versions:?}, because each has more than one `commitInfo` action"
+            "Conflict detection read no action from the commit file of version {missing}"
         )));
     }
-    Ok(summaries)
+    Err(KernelError::internal_error(format!(
+        "The winner check returned summaries for versions {returned:?}, but the winning \
+         commits are at versions {expected:?}"
+    )))
+}
+
+/// Returns an error when a winner has more than one `commitInfo` action. `versions` lists those
+/// winners, in any order.
+pub(super) fn ensure_single_commit_info(mut versions: Vec<Version>) -> KernelResult<()> {
+    if versions.is_empty() {
+        return Ok(());
+    }
+    versions.sort_unstable();
+    Err(KernelError::generic(format!(
+        "Conflict detection can't check the winning commits at versions {versions:?}, because \
+         each has more than one `commitInfo` action"
+    )))
 }
 
 /// Returns the earliest winner that breaks a winner rule. `summaries` must be in version order.
