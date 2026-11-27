@@ -1,20 +1,98 @@
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
 use rstest::rstest;
 use serde_json::Value;
 use url::Url;
 
 use super::*;
+use crate::committer::{
+    CommitMetadata, CommitResponse, Committer, FileSystemCommitter, PublishMetadata,
+};
+use crate::crc::FileStats;
 use crate::engine::sync::SyncEngine;
 use crate::engine::sync::plan::SyncPlanExecutor;
-use crate::expressions::{MapData, lit};
+use crate::expressions::{MapData, StructData, UnaryExpressionOp, lit};
 use crate::plans::Operation;
-use crate::schema::{DataType, MapType};
+use crate::schema::{DataType, MapType, ToSchema, schema_ref};
+use crate::transaction::CommittedTransaction;
 use crate::transaction::declarative::test_utils::{
     assert_no_version_written, commit_actions, create_test_table, declarative_append,
-    imperative_append, stage_add,
+    declarative_append_with, imperative_append, stage_add,
 };
-use crate::{EngineData, Result};
+use crate::{EngineData, FilteredEngineData, KernelResultIterator, Result};
 
 // === Fixtures ===
+
+/// The `txnId` of a commit's commitInfo row.
+#[derive(ToSchema, TryFromStructData)]
+struct TxnIdRow {
+    txn_id: Option<String>,
+}
+
+/// Records the `txnId` of each declarative commit attempt, and fails the first attempt with an
+/// IO error.
+struct FailFirstAttempt {
+    inner: FileSystemCommitter,
+    txn_ids: Arc<Mutex<Vec<String>>>,
+}
+
+impl Committer for FailFirstAttempt {
+    fn commit(
+        &self,
+        engine: &dyn Engine,
+        actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
+        commit_metadata: CommitMetadata,
+    ) -> KernelResult<CommitResponse> {
+        self.inner.commit(engine, actions, commit_metadata)
+    }
+
+    fn commit_declarative(
+        &self,
+        executor: &dyn ScopedPlanExecutor,
+        actions: Box<dyn Iterator<Item = RelationRef> + '_>,
+        commit_metadata: CommitMetadata,
+    ) -> KernelResult<CommitResponse> {
+        let relations: Vec<RelationRef> = actions.collect();
+        let commit_info = relations
+            .first()
+            .ok_or_else(|| KernelError::generic("Commit has no action relations"))?;
+        let plan = PlanBuilder::relation_source(commit_info.clone())
+            .project(
+                Expression::struct_from([col!("commitInfo.txnId")]),
+                TxnIdRow::schema_ref().clone(),
+            )?
+            .build()?;
+        let row: TxnIdRow = executor.execute_plan_into(plan)?;
+        let attempt = {
+            let mut txn_ids = self
+                .txn_ids
+                .lock()
+                .map_err(|_| KernelError::generic("txn id record is poisoned"))?;
+            txn_ids.push(row.txn_id.unwrap_or_default());
+            txn_ids.len()
+        };
+        if attempt == 1 {
+            return Err(KernelError::IOError(std::io::Error::other(
+                "simulated IO error",
+            )));
+        }
+        self.inner
+            .commit_declarative(executor, Box::new(relations.into_iter()), commit_metadata)
+    }
+
+    fn is_catalog_committer(&self) -> bool {
+        false
+    }
+
+    fn publish(
+        &self,
+        _engine: &dyn Engine,
+        _publish_metadata: PublishMetadata,
+    ) -> KernelResult<()> {
+        Ok(())
+    }
+}
 
 /// The commitInfo of version 1 without the fields that differ between commits.
 fn commit_info_without_per_commit_fields(url: &Url) -> KernelResult<Vec<Value>> {
@@ -122,6 +200,349 @@ fn blind_append_writes_the_actions_of_the_imperative_append(
     Ok(())
 }
 
+/// Stages an add of `path` whose `stats` struct has the fields of `stats_schema`, with `values`.
+fn stage_add_with_stats(
+    executor: &dyn ScopedPlanExecutor,
+    path: &str,
+    stats_schema: SchemaRef,
+    values: Vec<Scalar>,
+) -> KernelResult<RelationRef> {
+    let stats = Scalar::Struct(StructData::try_new(stats_schema.clone(), values)?);
+    let schema = schema_ref! {
+        not_null "path": STRING,
+        not_null "partitionValues": { STRING => nullable STRING },
+        not_null "size": LONG,
+        not_null "modificationTime": LONG,
+        nullable "stats": (stats_schema),
+    };
+    let partition_values = Scalar::Map(MapData::try_new(
+        MapType::new(DataType::STRING, DataType::STRING, true),
+        Vec::<(&str, &str)>::new(),
+    )?);
+    let row = vec![
+        path.into(),
+        partition_values,
+        10i64.into(),
+        1i64.into(),
+        stats,
+    ];
+    let plan = PlanBuilder::values(schema, vec![row])?.build()?;
+    executor.execute_and_retain("adds", plan)
+}
+
+/// The values of a `stats` struct of `schema` for a file with `num_records` rows. Every field
+/// other than `numRecords` is null.
+fn stats_values(schema: &StructType, num_records: i64) -> Vec<Scalar> {
+    schema
+        .fields()
+        .map(|field| {
+            if field.name() == "numRecords" {
+                Scalar::Long(num_records)
+            } else {
+                Scalar::Null(field.data_type().clone())
+            }
+        })
+        .collect()
+}
+
+/// The `stats` of each add action, keyed by path.
+fn stats_by_path(actions: Vec<Value>) -> BTreeMap<String, Value> {
+    actions
+        .into_iter()
+        .map(|add| {
+            (
+                add["path"].as_str().unwrap_or_default().to_string(),
+                add["stats"].clone(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn staged_stats_are_written_as_given_like_the_imperative_append() -> Result<()> {
+    let (declarative_url, _declarative_dir) = create_test_table(&[])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+
+    // Relation B adds a field, `extra`, that the table's stats schema does not name.
+    let table_stats = declarative_append(&declarative_url, &engine)?.stats_schema()?;
+    let extended = Arc::new(StructType::try_new(
+        table_stats
+            .fields()
+            .cloned()
+            .chain([StructField::nullable("extra", DataType::STRING)]),
+    )?);
+    let mut extended_values = stats_values(&table_stats, 2);
+    extended_values.push(Scalar::String("x".into()));
+    let add_a = stage_add_with_stats(
+        &executor,
+        "a.parquet",
+        table_stats.clone(),
+        stats_values(&table_stats, 1),
+    )?;
+    let add_b = stage_add_with_stats(&executor, "b.parquet", extended, extended_values)?;
+
+    let mut declarative = declarative_append(&declarative_url, &engine)?;
+    declarative.add_files_ref(add_a.clone());
+    declarative.add_files_ref(add_b.clone());
+    declarative
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    // The imperative path accepts the same batches, so its commit is the reference.
+    let (imperative_url, _imperative_dir) = create_test_table(&[])?;
+    let mut imperative = imperative_append(&imperative_url, &engine)?;
+    for relation in [&add_a, &add_b] {
+        for batch in relation_batches(&executor, relation)? {
+            imperative.add_files(batch);
+        }
+    }
+    imperative.commit(&engine)?.unwrap_committed();
+
+    let expected = stats_by_path(commit_actions(&imperative_url, 1, "add")?);
+    let declarative_stats = stats_by_path(commit_actions(&declarative_url, 1, "add")?);
+    assert!(
+        declarative_stats["b.parquet"]
+            .as_str()
+            .is_some_and(|stats| stats.contains("extra")),
+        "Expected the stats outside the table's schema, got {:?}",
+        declarative_stats["b.parquet"]
+    );
+    assert_eq!(declarative_stats, expected);
+    Ok(())
+}
+
+/// A row of a relation's path and its `stats` as JSON.
+#[derive(ToSchema, TryFromStructData)]
+struct PathStats {
+    path: String,
+    stats: Option<String>,
+}
+
+/// The `stats` of the one add in `relation`, as the imperative add projection writes them:
+/// `TO_JSON(stats)` on the batch's own struct.
+fn imperative_stats_of(
+    executor: &dyn ScopedPlanExecutor,
+    relation: &RelationRef,
+) -> KernelResult<BTreeMap<String, Value>> {
+    let plan = PlanBuilder::relation_source(relation.clone())
+        .project(
+            Expression::struct_from([
+                col!("path"),
+                Expression::unary(UnaryExpressionOp::TO_JSON, col!("stats")),
+            ]),
+            schema_ref! {
+                not_null "path": STRING,
+                nullable "stats": STRING,
+            },
+        )?
+        .build()?;
+    let row: PathStats = executor.execute_plan_into(plan)?;
+    let stats = row.stats.map_or(Value::Null, Value::String);
+    Ok(BTreeMap::from([(row.path, stats)]))
+}
+
+#[test]
+fn append_post_commit_stats_match_the_imperative_append() -> Result<()> {
+    let (declarative_url, _declarative_dir) = create_test_table(&[])?;
+    let (imperative_url, _imperative_dir) = create_test_table(&[])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+
+    let mut declarative = declarative_append(&declarative_url, &engine)?;
+    let stats_schema = declarative.stats_schema()?;
+    declarative.add_files_ref(stage_add(
+        &executor,
+        &stats_schema,
+        "a.parquet",
+        10,
+        Some(1),
+    )?);
+    declarative.add_files_ref(stage_add(
+        &executor,
+        &stats_schema,
+        "b.parquet",
+        25,
+        Some(2),
+    )?);
+    let declarative_committed = declarative
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    let mut imperative = imperative_append(&imperative_url, &engine)?;
+    let add_a = stage_add(&executor, &stats_schema, "a.parquet", 10, Some(1))?;
+    let add_b = stage_add(&executor, &stats_schema, "b.parquet", 25, Some(2))?;
+    for batch in relation_batches(&executor, &add_a)? {
+        imperative.add_files(batch);
+    }
+    for batch in relation_batches(&executor, &add_b)? {
+        imperative.add_files(batch);
+    }
+    let imperative_committed = imperative.commit(&engine)?.unwrap_committed();
+
+    let declarative_stats = checksum_file_stats(&declarative_committed, &engine)?;
+    let imperative_stats = checksum_file_stats(&imperative_committed, &engine)?;
+    assert_eq!(declarative_stats.num_files, 2);
+    assert_eq!(declarative_stats.table_size_bytes, 35);
+    assert_eq!(declarative_stats.num_files, imperative_stats.num_files);
+    assert_eq!(
+        declarative_stats.table_size_bytes,
+        imperative_stats.table_size_bytes
+    );
+    Ok(())
+}
+
+/// The file count and total size of the post-commit snapshot, read from its checksum.
+fn checksum_file_stats(committed: &CommittedTransaction, engine: &dyn Engine) -> Result<FileStats> {
+    let snapshot = committed
+        .post_commit_snapshot()
+        .ok_or_else(|| KernelError::generic("Commit has no post-commit snapshot"))?;
+    let (_, snapshot) = snapshot.write_checksum(engine)?;
+    snapshot
+        .get_file_stats_if_present()
+        .ok_or_else(|| KernelError::generic("Snapshot has no file stats").into())
+}
+
+/// The `timestamp` of the commitInfo of version 1 at `url`.
+fn commit_info_timestamp(url: &Url) -> Result<i64> {
+    let commit_info = commit_actions(url, 1, "commitInfo")?;
+    commit_info[0]["timestamp"]
+        .as_i64()
+        .ok_or_else(|| KernelError::generic("commitInfo has no timestamp").into())
+}
+
+/// The modification time that [`FixedModificationTime`] reports.
+const CUSTOM_MODIFICATION_TIME: i64 = 1_000;
+
+/// Delegates to `FileSystemCommitter`, and reports [`CUSTOM_MODIFICATION_TIME`] as the
+/// modification time of each declarative commit.
+struct FixedModificationTime {
+    inner: FileSystemCommitter,
+}
+
+impl Committer for FixedModificationTime {
+    fn commit(
+        &self,
+        engine: &dyn Engine,
+        actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
+        commit_metadata: CommitMetadata,
+    ) -> KernelResult<CommitResponse> {
+        self.inner.commit(engine, actions, commit_metadata)
+    }
+
+    fn commit_declarative(
+        &self,
+        executor: &dyn ScopedPlanExecutor,
+        actions: Box<dyn Iterator<Item = RelationRef> + '_>,
+        commit_metadata: CommitMetadata,
+    ) -> KernelResult<CommitResponse> {
+        match self
+            .inner
+            .commit_declarative(executor, actions, commit_metadata)?
+        {
+            CommitResponse::Committed { mut file_meta } => {
+                file_meta.last_modified = CUSTOM_MODIFICATION_TIME;
+                Ok(CommitResponse::Committed { file_meta })
+            }
+            response => Ok(response),
+        }
+    }
+
+    fn is_catalog_committer(&self) -> bool {
+        false
+    }
+
+    fn publish(
+        &self,
+        _engine: &dyn Engine,
+        _publish_metadata: PublishMetadata,
+    ) -> KernelResult<()> {
+        Ok(())
+    }
+}
+
+/// `expected_time` is the modification time that `committer` reports. With `None`, the committer
+/// reports the commit timestamp.
+#[rstest]
+#[case::filesystem_committer(Box::new(FileSystemCommitter::new()), None)]
+#[case::fixed_modification_time(
+    Box::new(FixedModificationTime { inner: FileSystemCommitter::new() }),
+    Some(CUSTOM_MODIFICATION_TIME)
+)]
+fn committed_file_keeps_the_modification_time_of_its_committer(
+    #[case] committer: Box<dyn Committer>,
+    #[case] expected_time: Option<i64>,
+) -> Result<()> {
+    let (url, _dir) = create_test_table(&[])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut txn = declarative_append_with(&url, &engine, committer)?;
+    let stats_schema = txn.stats_schema()?;
+    txn.add_files_ref(stage_add(
+        &executor,
+        &stats_schema,
+        "a.parquet",
+        10,
+        Some(1),
+    )?);
+    let snapshot = txn
+        .commit_declarative(&engine, &executor)?
+        .unwrap_post_commit_snapshot();
+
+    let expected_time = match expected_time {
+        Some(time) => time,
+        None => commit_info_timestamp(&url)?,
+    };
+    let latest = snapshot
+        .log_segment()
+        .listed
+        .latest_commit_file
+        .as_ref()
+        .ok_or_else(|| KernelError::generic("Snapshot has no latest commit file"))?;
+    assert_eq!(latest.location.last_modified, expected_time);
+    Ok(())
+}
+
+#[test]
+fn retry_after_io_error_writes_the_same_txn_id() -> Result<()> {
+    let (url, _dir) = create_test_table(&[])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let txn_ids = Arc::new(Mutex::new(Vec::new()));
+    let committer = FailFirstAttempt {
+        inner: FileSystemCommitter::new(),
+        txn_ids: Arc::clone(&txn_ids),
+    };
+    let mut txn = declarative_append_with(&url, &engine, Box::new(committer))?;
+    let stats_schema = txn.stats_schema()?;
+    txn.add_files_ref(stage_add(
+        &executor,
+        &stats_schema,
+        "a.parquet",
+        10,
+        Some(1),
+    )?);
+
+    let CommitResult::Retryable(retryable) = txn.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a retryable commit").into());
+    };
+    retryable
+        .transaction
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    let attempts = txn_ids
+        .lock()
+        .map_err(|_| KernelError::generic("txn id record is poisoned"))?
+        .clone();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0], attempts[1]);
+    assert!(!attempts[0].is_empty());
+    let written = commit_actions(&url, 1, "commitInfo")?;
+    assert_eq!(written[0]["txnId"], attempts[1]);
+    Ok(())
+}
+
 #[test]
 fn row_tracked_table_commit_is_unsupported_before_any_write() -> Result<()> {
     let (url, _dir) = create_test_table(&[("delta.enableRowTracking", "true")])?;
@@ -147,4 +568,23 @@ fn row_tracked_table_commit_is_unsupported_before_any_write() -> Result<()> {
         "Expected Unsupported naming row ID assignment, got {result:?}"
     );
     assert_no_version_written(&url, 1)
+}
+
+#[test]
+fn stats_without_null_count_commit_to_an_unclustered_table() -> Result<()> {
+    let (url, _dir) = create_test_table(&[])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    // No clustering check reads `nullCount`, so its absence does not fail the commit.
+    let stats_schema = schema_ref! { nullable "numRecords": LONG };
+    let add = stage_add_with_stats(&executor, "a.parquet", stats_schema, vec![Scalar::Long(1)])?;
+    let mut txn = declarative_append(&url, &engine)?;
+    txn.add_files_ref(add.clone());
+    txn.commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    let mut expected = BTreeMap::new();
+    expected.extend(imperative_stats_of(&executor, &add)?);
+    assert_eq!(stats_by_path(commit_actions(&url, 1, "add")?), expected);
+    Ok(())
 }
