@@ -52,6 +52,7 @@ use crate::expressions::{
 };
 use crate::plans::ir::nodes::{Agg, Aggregate};
 use crate::plans::{Plan, PlanBuilder, RelationRef};
+use crate::scan::log_replay::STATS_NAME;
 use crate::schema::{DataType, SchemaRef, StructField, StructType, ToSchema};
 use crate::struct_patch::StructPatchBuilder;
 use crate::transaction::add_files_schema_with;
@@ -86,6 +87,11 @@ pub(super) trait StagedDataCheck {
     fn project_error(&self) -> Expression;
     /// Constructs an error from the typed details of a failing row.
     fn build_error(&self, sample: Self::ErrorInfo) -> KernelResult<KernelError>;
+    /// The leaves of each add's `stats` that this check reads, as paths under `stats`. The
+    /// pre-commit input carries only these leaves, because a commit writes the stats as given.
+    fn stats_leaves(&self) -> Vec<ColumnName> {
+        Vec::new()
+    }
 }
 
 /// Wrapper around [`StagedDataCheck`] which provides a dyn compatible interface.
@@ -97,6 +103,8 @@ pub(super) trait DynStagedDataCheck {
     fn output_schema(&self) -> SchemaRef;
     /// Returns the check's error projection.
     fn project_error(&self) -> Expression;
+    /// Returns the leaves of each add's `stats` that this check reads.
+    fn stats_leaves(&self) -> Vec<ColumnName>;
     /// Converts the projected fields into the check's typed payload and constructs its error.
     fn decode_error(&self, sample: StructData) -> KernelResult<KernelError>;
 }
@@ -112,6 +120,10 @@ impl<C: StagedDataCheck> DynStagedDataCheck for C {
 
     fn project_error(&self) -> Expression {
         StagedDataCheck::project_error(self)
+    }
+
+    fn stats_leaves(&self) -> Vec<ColumnName> {
+        StagedDataCheck::stats_leaves(self)
     }
 
     fn decode_error(&self, sample: StructData) -> KernelResult<KernelError> {
@@ -132,7 +144,11 @@ pub(super) fn build_plan(
             "Pre-commit validation requires checks",
         ));
     }
-    let input = build_input(inputs, stats_schema)?;
+    let stats_read: Vec<ColumnName> = checks
+        .iter()
+        .flat_map(|check| check.stats_leaves())
+        .collect();
+    let input = build_input(inputs, stats_schema, &stats_read)?;
 
     // Project the input with each of the check's error expressions.
     // The resulting schema is a struct with one field per check, each field named as
@@ -252,7 +268,84 @@ fn input_column_type<'a>(
     }
 }
 
-fn build_input(inputs: &StagedInputs<'_>, stats_schema: &StructType) -> KernelResult<PlanBuilder> {
+/// Builds the `stats` of one add, shaped as `table`. A leaf in `read` takes its value from the
+/// add's own stats at the same path, and every other leaf is null. `path` holds the names of
+/// the fields above `table`, relative to the add's stats.
+fn read_stats(
+    stats: &StructType,
+    table: &StructType,
+    read: &[ColumnName],
+    path: &mut Vec<String>,
+) -> KernelResult<Expression> {
+    let mut children = Vec::new();
+    for field in table.fields() {
+        path.push(field.name().to_string());
+        let child = if read.iter().any(|leaf| leaf_path_is(leaf, path)) {
+            read_leaf(stats, field, path)?
+        } else if let DataType::Struct(inner) = field.data_type()
+            && read.iter().any(|leaf| leaf_is_below(leaf, path))
+        {
+            read_stats(stats, inner, read, path)?
+        } else {
+            null_lit(field.data_type().clone())
+        };
+        path.pop();
+        children.push(child);
+    }
+    Ok(Expression::struct_from(children))
+}
+
+/// Reads one leaf of an add's stats. A leaf that the add lacks is null, so the check reports it.
+/// A leaf with another type fails, and the error names the column.
+fn read_leaf(stats: &StructType, field: &StructField, path: &[String]) -> KernelResult<Expression> {
+    let expected = field.data_type();
+    match stats_type_at(stats, path) {
+        None => Ok(null_lit(expected.clone())),
+        Some(actual) if actual == expected => {
+            let column = std::iter::once(STATS_NAME.to_string()).chain(path.iter().cloned());
+            Ok(Expression::column(ColumnName::new(column)))
+        }
+        Some(actual) => Err(KernelError::schema(format!(
+            "Unexpected input type at stats.{}; expected {expected}, got {actual}",
+            path.join(".")
+        ))),
+    }
+}
+
+/// Returns the type of the leaf or struct at `path` in `stats`, if the add has one.
+fn stats_type_at<'a>(stats: &'a StructType, path: &[String]) -> Option<&'a DataType> {
+    let (first, rest) = path.split_first()?;
+    let field = stats.field(first)?;
+    if rest.is_empty() {
+        return Some(field.data_type());
+    }
+    match field.data_type() {
+        DataType::Struct(inner) => stats_type_at(inner, rest),
+        _ => None,
+    }
+}
+
+/// Whether the read leaf `leaf` is the field at `path`.
+fn leaf_path_is(leaf: &ColumnName, path: &[String]) -> bool {
+    leaf.len() == path.len() && leaf.iter().zip(path).all(|(name, part)| name == part)
+}
+
+/// Whether the read leaf `leaf` lies below the struct at `path`.
+fn leaf_is_below(leaf: &ColumnName, path: &[String]) -> bool {
+    leaf.len() > path.len() && leaf.iter().zip(path).all(|(name, part)| name == part)
+}
+
+/// Builds the single input stream of the pre-commit plan.
+///
+/// A commit writes each add's `stats` as the connector gives them, so the input does not cast
+/// `stats` to the table's stats schema. Each add contributes only the `stats` leaves in
+/// `stats_read`, which the checks read. A missing leaf is null, so the check reports it with its
+/// own message. A leaf with another type fails before any write.
+fn build_input(
+    inputs: &StagedInputs<'_>,
+    stats_schema: &StructType,
+    stats_read: &[ColumnName],
+) -> KernelResult<PlanBuilder> {
     let schema = Arc::new(
         StructPatchBuilder::<StructField>::new()
             .replace_at(
@@ -265,16 +358,17 @@ fn build_input(inputs: &StagedInputs<'_>, stats_schema: &StructType) -> KernelRe
     let DataType::Struct(add_type) = schema.field_at(&ColumnName::new(["add"]))?.data_type() else {
         return Err(KernelError::internal_error("Expected an action struct"));
     };
-    let add_value = Expression::struct_from([
-        col!("path"),
-        col!("size"),
-        col!("modificationTime"),
-        col!("stats"),
-    ]);
+    // The stats are read leaf by leaf, so the required-column check leaves them out.
+    let add_without_stats = StructType::try_new(
+        add_type
+            .fields()
+            .filter(|field| field.name() != STATS_NAME)
+            .cloned(),
+    )?;
     let add_columns = add_files_schema_with(true, true);
     let mut rows = Vec::new();
     for relation in inputs.adds {
-        ensure_input_columns(relation, add_type)?;
+        ensure_input_columns(relation, &add_without_stats)?;
         // The add action has only the columns of the add files schema. Any other column fails, so
         // that no staged value is lost.
         if let Some(field) = relation
@@ -287,8 +381,19 @@ fn build_input(inputs: &StagedInputs<'_>, stats_schema: &StructType) -> KernelRe
                 field.name()
             )));
         }
+        let relation_schema = relation.schema();
+        let DataType::Struct(relation_stats) = relation_schema
+            .field(STATS_NAME)
+            .ok_or_else(|| KernelError::schema("Staged add relation has no stats column"))?
+            .data_type()
+        else {
+            return Err(KernelError::schema("Staged add stats must be a struct"));
+        };
+        let stats = read_stats(relation_stats, stats_schema, stats_read, &mut Vec::new())?;
+        let add_value =
+            Expression::struct_from([col!("path"), col!("size"), col!("modificationTime"), stats]);
         let add = PlanBuilder::relation_source(relation.clone());
-        rows.push(input_row(&schema, add.clone(), "add", add_value.clone())?);
+        rows.push(input_row(&schema, add.clone(), "add", add_value)?);
 
         // An add without a clustering provider column has no provider.
         let provider = if relation.schema().contains("clusteringProvider") {

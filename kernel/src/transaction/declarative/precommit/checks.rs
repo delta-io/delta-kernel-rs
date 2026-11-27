@@ -1,7 +1,7 @@
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
 use super::{StagedDataCheck, invalid_summary};
-use crate::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT};
+use crate::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT, NUM_RECORDS};
 use crate::expressions::{ColumnName, Expression, Predicate, col, lit};
 use crate::schema::DataType;
 use crate::transaction::declarative::{
@@ -359,6 +359,10 @@ impl StagedDataCheck for NumRecordsCheck {
 
     const NAME: &'static str = "add_num_records_present";
 
+    fn stats_leaves(&self) -> Vec<ColumnName> {
+        vec![ColumnName::new([NUM_RECORDS])]
+    }
+
     fn project_error(&self) -> Expression {
         let is_failed = Predicate::and(
             Predicate::is_not_null(col!("add")),
@@ -469,6 +473,17 @@ impl StagedDataCheck for ClusteringStatsCheck {
     type ErrorInfo = ClusteringStatsError;
 
     const NAME: &'static str = "add_clustering_stats";
+
+    fn stats_leaves(&self) -> Vec<ColumnName> {
+        let per_column = self.columns.iter().flat_map(|column| {
+            [NULL_COUNT, MIN_VALUES, MAX_VALUES].map(|category| {
+                ColumnName::new(std::iter::once(category.to_string()).chain(column.iter().cloned()))
+            })
+        });
+        std::iter::once(ColumnName::new([NUM_RECORDS]))
+            .chain(per_column)
+            .collect()
+    }
 
     fn project_error(&self) -> Expression {
         // All columns share one fixed error shape, with the failing column carried as data.

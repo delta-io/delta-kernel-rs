@@ -8,6 +8,7 @@ use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::expressions::{col, lit};
 use crate::plans::{Operation, PlanExecutor, ScopedPlanExecutor};
+use crate::scan::scan_row_schema;
 use crate::schema::{SchemaStructPatchBuilder, schema_ref};
 use crate::transaction::declarative::test_utils::{
     STATS_SCHEMA, StagedAction, StagedRelations, Stats, fields_input,
@@ -353,7 +354,7 @@ fn common_input_schema_keeps_table_statistics_independently_of_checks() -> Kerne
         nullable "minValues": { nullable "unused_by_checks": DOUBLE },
     };
     let staged = StagedRelations::default();
-    let input = build_input(&staged.inputs(), &stats_schema)?.build()?;
+    let input = build_input(&staged.inputs(), &stats_schema, &[])?.build()?;
     assert_eq!(
         input
             .schema
@@ -393,10 +394,6 @@ fn input_column_through_a_non_struct_field_fails_with_the_path_error() {
 #[case::add_missing_time("add", SchemaStructPatchBuilder::new().drop("modificationTime"),
     "modificationTime")]
 #[case::add_missing_stats("add", SchemaStructPatchBuilder::new().drop("stats"), "stats")]
-#[case::add_missing_record_count("add",
-    SchemaStructPatchBuilder::new().drop_at(["stats"], "numRecords"), "numRecords")]
-#[case::add_missing_bound("add",
-    SchemaStructPatchBuilder::new().drop_at(["stats", "minValues"], "physical.id"), "physical.id")]
 #[case::add_wrong_size_type("add", SchemaStructPatchBuilder::new()
     .replace("size", StructField::nullable("size", DataType::STRING)), "Unexpected input type at size")]
 #[case::add_wrong_stat_type("add", SchemaStructPatchBuilder::new()
@@ -438,9 +435,11 @@ fn rejects_missing_or_mistyped_input_columns(
         "new_dv" => staged.dv_updates.push((invalid, valid_dvs)),
         _ => staged.dv_updates.push((valid_dvs, invalid)),
     }
+    // The stats leaves are read only by the checks that need them, so NumRecordsCheck runs here.
     let checks: CheckList = vec![
         Box::new(AddFileFieldsCheck),
         Box::new(StagedFileFieldsCheck),
+        Box::new(NumRecordsCheck),
     ];
     let error = build_plan(&staged.inputs(), &checks, &STATS_SCHEMA).unwrap_err();
     assert!(
@@ -451,19 +450,18 @@ fn rejects_missing_or_mistyped_input_columns(
 }
 
 #[test]
-fn add_relation_fails_on_its_first_unknown_column() -> KernelResult<()> {
-    let schema = fields_input(Some("part"), Some(1), Some(1))?.build()?.schema;
-    let patched = SchemaStructPatchBuilder::new()
-        .append(StructField::nullable("deletionVector", DataType::STRING))
-        .build(&schema)?;
+fn scan_row_relation_staged_as_add_fails_on_its_first_unknown_column() -> KernelResult<()> {
     let staged = StagedRelations {
-        adds: vec![RelationRef::new("unknown_columns", Arc::new(patched))],
+        adds: vec![RelationRef::new("scan_rows", scan_row_schema())],
         ..Default::default()
     };
     let checks: CheckList = vec![Box::new(AddFileFieldsCheck)];
     let error = build_plan(&staged.inputs(), &checks, &STATS_SCHEMA).unwrap_err();
     assert!(matches!(error, KernelError::Schema(_)), "{error}");
-    assert!(error.to_string().contains("has column 'deletionVector'"), "{error}");
+    assert!(
+        error.to_string().contains("has column 'deletionVector'"),
+        "{error}"
+    );
     Ok(())
 }
 

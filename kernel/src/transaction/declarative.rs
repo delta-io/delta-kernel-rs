@@ -70,8 +70,7 @@ impl<S> Transaction<S, Declarative> {
     /// to add multiple relations.
     ///
     /// The expected schema for `add_metadata` is given by [`Transaction::add_files_schema`].
-    /// The relation can also have the optional `tags` and `clusteringProvider` columns. Before a
-    /// commit, the pre-commit check rejects a relation with any other column.
+    /// The relation can also have the optional `tags` and `clusteringProvider` columns.
     /// The relation must remain available in the executor passed to
     /// [`commit_declarative`](Self::commit_declarative) until commit completes. Staging does not
     /// execute the relation or validate its rows.
