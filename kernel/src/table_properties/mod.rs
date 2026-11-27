@@ -355,20 +355,21 @@ impl TryFrom<&str> for DataSkippingNumIndexedCols {
 
 /// The isolation level applied during transaction
 #[derive(Debug, EnumString, Default, Copy, Clone, PartialEq, Eq)]
-#[strum(serialize_all = "camelCase")]
+#[strum(serialize_all = "camelCase", ascii_case_insensitive)]
 pub enum IsolationLevel {
     /// The strongest isolation level. It ensures that committed write operations
     /// and all reads are Serializable. Operations are allowed as long as there
     /// exists a serial sequence of executing them one-at-a-time that generates
     /// the same outcome as that seen in the table. For the write operations,
     /// the serial sequence is exactly the same as that seen in the table’s history.
+    /// This is the default. An unset `delta.isolationLevel` also means Serializable.
     #[default]
     Serializable,
 
     /// A weaker isolation level than Serializable. It ensures only that the write
     /// operations (that is, not reads) are serializable. However, this is still stronger
-    /// than Snapshot isolation. WriteSerializable is the default isolation level because
-    /// it provides great balance of data consistency and availability for most common operations.
+    /// than Snapshot isolation. It gives a good balance of data consistency and availability
+    /// for most common operations.
     WriteSerializable,
 
     /// SnapshotIsolation is a guarantee that all reads made in a transaction will see a consistent
@@ -733,6 +734,27 @@ mod tests {
             unknown_properties: HashMap::new(),
         };
         assert_eq!(actual, expected);
+    }
+
+    #[rstest]
+    // Delta Spark writes `WriteSerializable`, so the parse ignores case.
+    #[case::delta_spark_spelling("WriteSerializable", Some(IsolationLevel::WriteSerializable))]
+    #[case::camel_case("writeSerializable", Some(IsolationLevel::WriteSerializable))]
+    #[case::upper_case("SERIALIZABLE", Some(IsolationLevel::Serializable))]
+    #[case::snapshot_isolation("snapshotIsolation", Some(IsolationLevel::SnapshotIsolation))]
+    #[case::unknown_value("ReadCommitted", None)]
+    fn isolation_level_parses_case_insensitively(
+        #[case] value: &str,
+        #[case] expected: Option<IsolationLevel>,
+    ) {
+        let props = TableProperties::from([(ISOLATION_LEVEL, value)]);
+        assert_eq!(props.isolation_level, expected);
+    }
+
+    #[test]
+    fn isolation_level_is_unset_without_the_property() {
+        let props = TableProperties::from(std::iter::empty::<(&str, &str)>());
+        assert_eq!(props.isolation_level, None);
     }
 
     #[test]
