@@ -1,217 +1,191 @@
+//! The winner rules, over hand-built winner facts and T's facts.
+
 use rstest::rstest;
 
 use super::*;
+use crate::transaction::conflict_view::DomainChange;
 use crate::transaction::occ::ConflictKind::Winner;
-use crate::transaction::occ::winner_facts::ensure_winner_versions;
 use crate::transaction::occ::winner_rules::{
     ROW_TRACKING_BACKFILL_OPERATION, ROW_TRACKING_UNBACKFILL_OPERATION, ensure_no_manifest_commit,
-    ensure_row_tracking_marks, first_winner_conflict,
+    ensure_row_tracking_marks,
 };
 use crate::unit_test_utils::assert_result_error_with_message;
-
-/// The facts of the default T, as the winner rules read them.
-fn deleted_date_facts() -> LoserFacts {
-    let txn = deleted_date_txn(READ_VERSION);
-    LoserFacts::new(&txn, read_scope(&txn))
-}
-
-/// The facts of `commits` for the default T after `adjust`, with the facts of T.
-fn facts_with(
-    adjust: impl FnOnce(&mut LoserFacts),
-    commits: &[(Version, Vec<Value>)],
-) -> (LoserFacts, Vec<WinnerFacts>) {
-    let (_table, winners) = table_winners(READ_VERSION, commits);
-    let mut facts = deleted_date_facts();
-    adjust(&mut facts);
-    (facts, try_winner_facts(&winners).unwrap())
-}
-
-fn winner_facts(commits: &[(Version, Vec<Value>)]) -> Vec<WinnerFacts> {
-    facts_with(|_| {}, commits).1
-}
 
 fn rule_at_7(operation: &str, rule: WinnerRule) -> Option<Conflict> {
     conflict(7, Some(operation), Winner(rule))
 }
 
-// === Winner facts ===
+/// T's domain changes, each with a configuration.
+fn txn_domains(names: &[&str]) -> Vec<DomainChange> {
+    Vec::from_iter(names.iter().map(|name| DomainChange {
+        domain: name.to_string(),
+        configuration: Some("{}".into()),
+    }))
+}
+
+/// A live domain action of each name, as a winner writes it.
+fn live_domains(names: &[&str]) -> Vec<WinnerDomain> {
+    Vec::from_iter(names.iter().map(|name| WinnerDomain {
+        domain: name.to_string(),
+        configuration: Some("{}".into()),
+        removed: false,
+    }))
+}
+
+/// A `delta.rowTracking` winner at `version` that writes a live domain with no high-water mark.
+fn live_row_tracking(version: Version) -> WinnerFacts {
+    let mut winner = fake_winner_facts(version, "WRITE", false);
+    winner.domains = live_domains(&[ROW_TRACKING_DOMAIN_NAME]);
+    winner
+}
+
+/// A winner at `version` that removes the `delta.rowTracking` domain.
+fn removed_row_tracking(version: Version) -> WinnerFacts {
+    let mut winner = fake_winner_facts(version, "WRITE", false);
+    winner.domains = vec![WinnerDomain {
+        domain: ROW_TRACKING_DOMAIN_NAME.into(),
+        configuration: None,
+        removed: true,
+    }];
+    winner
+}
 
 #[rstest]
-#[case::commit_info_fields(
-    vec![line(Action::CommitInfo(CommitInfo {
-        is_blind_append: Some(true),
-        in_commit_timestamp: Some(1_700_000_000_000),
-        ..base_commit_info("WRITE")
-    }))],
-    (Some("WRITE"), Some(true), Some(1_700_000_000_000)),
+#[case::protocol_fails(
+    |w: &mut WinnerFacts| w.has_protocol = true,
+    &[],
+    &[],
+    rule_at_7("WRITE", WinnerRule::ProtocolChanged),
 )]
-#[case::commit_info_without_blind_append(
-    vec![line(Action::CommitInfo(CommitInfo {
-        is_blind_append: None,
-        ..base_commit_info("WRITE")
-    }))],
-    (Some("WRITE"), None, None),
+#[case::metadata_fails(
+    |w: &mut WinnerFacts| w.has_metadata = true,
+    &[],
+    &[],
+    rule_at_7("WRITE", WinnerRule::MetadataChanged),
 )]
-#[case::missing_commit_info(vec![remove("a.parquet", true)], (None, None, None))]
-fn winner_facts_read_commit_info(
-    #[case] actions: Vec<Value>,
-    #[case] expected: (Option<&str>, Option<bool>, Option<i64>),
-) {
-    let winners = winner_facts(&[(7, actions)]);
-    let winner = &winners[0];
-    let commit_info = (
-        winner.operation.as_deref(),
-        winner.is_blind_append,
-        winner.in_commit_timestamp,
-    );
-    assert_eq!((winner.version, commit_info), (7, expected));
-}
-
-#[test]
-fn winner_facts_match_winners_with_several_actions() {
-    let winners = winner_facts(&[
-        (7, vec![commit_info("WRITE"), remove("a.parquet", true)]),
-        (8, vec![remove("b.parquet", true), commit_info("DELETE")]),
-    ]);
-    let operations = Vec::from_iter(winners.iter().map(|w| (w.version, w.operation.as_deref())));
-    assert_eq!(operations, [(7, Some("WRITE")), (8, Some("DELETE"))]);
-}
-
-#[test]
-fn winner_versions_must_match_the_winners_that_were_read() {
-    assert_result_error_with_message(
-        ensure_winner_versions(&[7, 8], &[fake_winner(7)]),
-        "Internal error The facts plan returned rows for versions [7, 8], but the winning commits \
-         are at versions [7]",
-    );
-}
-
-#[test]
-fn empty_winner_commit_fails_winner_facts_check() {
-    let (_table, winners) = table_winners(
-        READ_VERSION,
-        &[
-            (7, vec![commit_info("WRITE")]),
-            (8, vec![]),
-            (9, vec![commit_info("WRITE")]),
-        ],
-    );
-    assert_result_error_with_message(
-        try_winner_facts(&winners),
-        "Generic delta kernel error: Conflict detection read no action from the commit file of \
-         version 8",
-    );
-}
-
-#[test]
-fn winner_with_several_commit_infos_fails_winner_facts_check() {
-    let (_table, winners) = table_winners(
-        READ_VERSION,
-        &[
-            (7, vec![commit_info("WRITE")]),
-            (
-                8,
-                vec![
-                    commit_info("DELETE"),
-                    line(Action::CommitInfo(CommitInfo {
-                        timestamp: Some(0),
-                        ..Default::default()
-                    })),
-                ],
-            ),
-        ],
-    );
-    assert_result_error_with_message(
-        try_winner_facts(&winners),
-        "Generic delta kernel error: Conflict detection can't check the winning commits at \
-         versions [8], because each has more than one `commitInfo` action",
-    );
-}
-
-// === Winner rules ===
-
-#[rstest]
-#[case::protocol_fails(vec![protocol()], &[], &[], rule_at_7("WRITE", WinnerRule::ProtocolChanged))]
-#[case::metadata_fails(vec![metadata()], &[], &[], rule_at_7("WRITE", WinnerRule::MetadataChanged))]
 #[case::domain_written_by_both_fails(
-    vec![domain("app.x", "{}")],
+    |w: &mut WinnerFacts| w.domains = live_domains(&["app.x"]),
     &["app.y", ROW_TRACKING_DOMAIN_NAME, "app.x"],
     &[],
     rule_at_7("WRITE", WinnerRule::DomainConflict),
 )]
 #[case::domain_tombstone_written_by_both_fails(
-    vec![removed_domain("app.x")], &["app.x"], &[], rule_at_7("WRITE", WinnerRule::DomainConflict),
+    |w: &mut WinnerFacts| {
+        w.domains = vec![WinnerDomain {
+            domain: "app.x".into(),
+            configuration: None,
+            removed: true,
+        }];
+    },
+    &["app.x"],
+    &[],
+    rule_at_7("WRITE", WinnerRule::DomainConflict),
 )]
-#[case::domain_written_by_winner_only_passes(vec![domain("app.x", "{}")], &["app.y"], &[], None)]
+#[case::domain_written_by_winner_only_passes(
+    |w: &mut WinnerFacts| w.domains = live_domains(&["app.x"]),
+    &["app.y"],
+    &[],
+    None,
+)]
 #[case::row_tracking_domain_on_both_sides_passes(
-    vec![row_tracking(1099)], &[ROW_TRACKING_DOMAIN_NAME], &[], None,
+    |w: &mut WinnerFacts| w.domains = live_domains(&[ROW_TRACKING_DOMAIN_NAME]),
+    &[ROW_TRACKING_DOMAIN_NAME],
+    &[],
+    None,
 )]
 #[case::txn_for_read_app_id_fails(
-    vec![txn("app-b")], &[], &["app-a", "app-b"], rule_at_7("WRITE", WinnerRule::TxnConflict),
+    |w: &mut WinnerFacts| w.app_ids = vec!["app-b".into()],
+    &[],
+    &["app-a", "app-b"],
+    rule_at_7("WRITE", WinnerRule::TxnConflict),
 )]
-#[case::txn_for_other_app_id_passes(vec![txn("app-a")], &[], &["app-b"], None)]
+#[case::txn_for_other_app_id_passes(
+    |w: &mut WinnerFacts| w.app_ids = vec!["app-a".into()],
+    &[],
+    &["app-b"],
+    None,
+)]
 #[case::protocol_reported_before_metadata(
-    vec![protocol(), metadata()], &[], &[], rule_at_7("WRITE", WinnerRule::ProtocolChanged),
+    |w: &mut WinnerFacts| {
+        w.has_protocol = true;
+        w.has_metadata = true;
+    },
+    &[],
+    &[],
+    rule_at_7("WRITE", WinnerRule::ProtocolChanged),
 )]
 #[case::domain_reported_before_txn(
-    vec![domain("app.x", "{}"), txn("app-a")],
+    |w: &mut WinnerFacts| {
+        w.domains = live_domains(&["app.x"]);
+        w.app_ids = vec!["app-a".into()];
+    },
     &["app.x"],
     &["app-a"],
     rule_at_7("WRITE", WinnerRule::DomainConflict),
 )]
 fn winner_rule(
-    #[case] actions: Vec<Value>,
+    #[case] adjust: fn(&mut WinnerFacts),
     #[case] written_domains: &[&str],
     #[case] read_app_ids: &[&str],
     #[case] expected: Option<Conflict>,
 ) {
-    let mut winner_actions = vec![commit_info("WRITE")];
-    winner_actions.extend(actions);
-    let set_facts = |facts: &mut LoserFacts| {
-        facts.written_domains = Vec::from_iter(written_domains.iter().map(|d| d.to_string()));
-        facts.read_app_ids = Vec::from_iter(read_app_ids.iter().map(|a| a.to_string()));
-    };
-    let (facts, winners) = facts_with(set_facts, &[(7, winner_actions)]);
-    assert_eq!(first_winner_conflict(&winners, &facts), expected);
+    let mut winner = fake_winner_facts(7, "WRITE", false);
+    adjust(&mut winner);
+    let mut txn = deleted_date_txn(READ_VERSION);
+    txn.domain_changes = txn_domains(written_domains);
+    txn.app_ids = Vec::from_iter(read_app_ids.iter().map(|app_id| app_id.to_string()));
+    assert_eq!(first_winner_conflict(&[winner], &txn), expected);
 }
 
 #[test]
 fn domain_written_by_both_fails() {
-    let set_facts = |facts: &mut LoserFacts| facts.written_domains = vec!["app.x".to_string()];
-    let commits = [(7, vec![commit_info("WRITE"), domain("app.x", "{}")])];
-    let (facts, winners) = facts_with(set_facts, &commits);
+    let mut winner = fake_winner_facts(7, "WRITE", false);
+    winner.domains = live_domains(&["app.x"]);
+    let mut txn = deleted_date_txn(READ_VERSION);
+    txn.domain_changes = txn_domains(&["app.x"]);
     assert_eq!(
-        first_winner_conflict(&winners, &facts),
+        first_winner_conflict(&[winner], &txn),
         rule_at_7("WRITE", WinnerRule::DomainConflict)
     );
 }
 
+/// A winner at `version` with `operation`, after `adjust`.
+fn winner_with(
+    version: Version,
+    operation: &str,
+    adjust: impl FnOnce(&mut WinnerFacts),
+) -> WinnerFacts {
+    let mut winner = fake_winner_facts(version, operation, false);
+    adjust(&mut winner);
+    winner
+}
+
 #[rstest]
-// `Metadata` can't leave out its required fields, so the case writes the JSON.
-#[case::metadata_without_commit_info_or_required_fields_fails(
-    vec![(7, vec![json!({"metaData": {"id": "test-table"}})])],
-    conflict(7, None, Winner(WinnerRule::MetadataChanged)),
-)]
 #[case::earliest_winner_rule_is_reported(
     vec![
-        (7, vec![commit_info("WRITE"), metadata()]),
-        (8, vec![commit_info("DELETE"), protocol()]),
+        winner_with(7, "WRITE", |w| w.has_metadata = true),
+        winner_with(8, "DELETE", |w| w.has_protocol = true),
     ],
     rule_at_7("WRITE", WinnerRule::MetadataChanged),
 )]
 #[case::rule_after_clean_winner_is_reported(
     vec![
-        (7, vec![commit_info("WRITE")]),
-        (8, vec![commit_info("DELETE"), protocol()]),
+        winner_with(7, "WRITE", |_| {}),
+        winner_with(8, "DELETE", |w| w.has_protocol = true),
     ],
     conflict(8, Some("DELETE"), Winner(WinnerRule::ProtocolChanged)),
 )]
-fn first_winner_rule(
-    #[case] commits: Vec<(Version, Vec<Value>)>,
-    #[case] expected: Option<Conflict>,
-) {
-    let (facts, winners) = facts_with(|_| {}, &commits);
-    assert_eq!(first_winner_conflict(&winners, &facts), expected);
+// A winner with no `commitInfo` has no operation, and its metadata still breaks the rule.
+#[case::metadata_winner_without_commit_info_has_no_operation(
+    vec![winner_with(7, "WRITE", |w| {
+        w.operation = None;
+        w.has_metadata = true;
+    })],
+    conflict(7, None, Winner(WinnerRule::MetadataChanged)),
+)]
+fn first_winner_rule(#[case] winners: Vec<WinnerFacts>, #[case] expected: Option<Conflict>) {
+    let txn = deleted_date_txn(READ_VERSION);
+    assert_eq!(first_winner_conflict(&winners, &txn), expected);
 }
 
 #[rstest]
@@ -223,102 +197,72 @@ fn identity_only_metadata_winner(
     #[case] changes_metadata: bool,
     #[case] fails: bool,
 ) {
-    let tags = HashMap::from([("delta.identity.schemaUpdate".into(), Some(tag.into()))]);
-    let info = CommitInfo {
-        tags: Some(tags),
-        ..base_commit_info("UPDATE SCHEMA")
-    };
-    let actions = vec![line(Action::CommitInfo(info)), metadata()];
-    let set_facts = |facts: &mut LoserFacts| facts.changes_metadata = changes_metadata;
-    let (facts, winners) = facts_with(set_facts, &[(7, actions)]);
+    let mut winner = fake_winner_facts(7, "UPDATE SCHEMA", false);
+    winner.has_metadata = true;
+    winner.tags = Some(HashMap::from([(
+        "delta.identity.schemaUpdate".into(),
+        Some(tag.into()),
+    )]));
+    let mut txn = deleted_date_txn(READ_VERSION);
+    txn.changes_metadata = changes_metadata;
     let expected = rule_at_7("UPDATE SCHEMA", WinnerRule::MetadataChanged).filter(|_| fails);
-    assert_eq!(first_winner_conflict(&winners, &facts), expected);
+    assert_eq!(first_winner_conflict(&[winner], &txn), expected);
 }
-
-// === Row tracking and manifest commits ===
 
 #[rstest]
 #[case::backfill_fails_a_rewrite(ROW_TRACKING_BACKFILL_OPERATION, true)]
 #[case::backfill_passes_without_a_rewrite(ROW_TRACKING_BACKFILL_OPERATION, false)]
 #[case::unbackfill_fails_a_rewrite(ROW_TRACKING_UNBACKFILL_OPERATION, true)]
 fn row_tracking_backfill_winner(#[case] operation: &str, #[case] rewrites_files: bool) {
-    let set_facts = |facts: &mut LoserFacts| facts.rewrites_files = rewrites_files;
-    let (facts, winners) = facts_with(set_facts, &[(7, vec![commit_info(operation)])]);
+    let winner = fake_winner_facts(7, operation, false);
+    let mut txn = deleted_date_txn(READ_VERSION);
+    txn.rewrites_files = rewrites_files;
     let expected = rule_at_7(operation, WinnerRule::BackfillConflict).filter(|_| rewrites_files);
-    assert_eq!(first_winner_conflict(&winners, &facts), expected);
-}
-
-#[test]
-fn row_tracking_mark_comes_only_from_live_row_tracking_domain() {
-    let actions = vec![
-        commit_info("WRITE"),
-        domain("app.x", "{not json"),
-        row_tracking(1099),
-    ];
-    let winners = winner_facts(&[(7, actions)]);
-    assert_eq!(winners[0].row_id_high_water_mark().unwrap(), Some(1099));
-    ensure_no_manifest_commit(&winners).unwrap();
-    ensure_row_tracking_marks(&winners).unwrap();
-}
-
-#[test]
-fn malformed_row_tracking_configuration_fails_row_tracking_check() {
-    let (_table, winners) = table_winners(
-        READ_VERSION,
-        &[
-            (7, vec![commit_info("WRITE"), row_tracking(1099)]),
-            (
-                8,
-                vec![
-                    commit_info("WRITE"),
-                    domain(ROW_TRACKING_DOMAIN_NAME, "{not json"),
-                ],
-            ),
-        ],
-    );
-    let winners = try_winner_facts(&winners).unwrap();
-    assert_result_error_with_message(
-        ensure_row_tracking_marks(&winners),
-        "The `delta.rowTracking` configuration of the winning commit at version 8 is malformed",
-    );
-}
-
-#[test]
-fn removed_other_domain_passes_row_tracking_check() {
-    let winners = winner_facts(&[(7, vec![commit_info("WRITE"), removed_domain("app.x")])]);
-    ensure_row_tracking_marks(&winners).unwrap();
+    assert_eq!(first_winner_conflict(&[winner], &txn), expected);
 }
 
 #[rstest]
 #[case::row_tracking_configurations_without_mark_in_two_winners(
-    vec![
-        (7, vec![commit_info("WRITE"), domain(ROW_TRACKING_DOMAIN_NAME, "{}")]),
-        (8, vec![commit_info("WRITE"), domain(ROW_TRACKING_DOMAIN_NAME, "{}")]),
-    ],
+    vec![live_row_tracking(7), live_row_tracking(8)],
     "Generic delta kernel error: Conflict detection could not read the rowIdHighWaterMark of the \
      `delta.rowTracking` domain in the winning commits at versions [7, 8]",
 )]
 #[case::row_tracking_tombstone(
-    vec![(7, vec![commit_info("WRITE"), removed_domain(ROW_TRACKING_DOMAIN_NAME)])],
+    vec![removed_row_tracking(7)],
     "Unsupported: The winning commit at version 7 removes the `delta.rowTracking` domain",
 )]
 #[case::row_tracking_tombstone_reported_before_earlier_unreadable_mark(
-    vec![
-        (7, vec![commit_info("WRITE"), domain(ROW_TRACKING_DOMAIN_NAME, "{}")]),
-        (8, vec![commit_info("WRITE"), removed_domain(ROW_TRACKING_DOMAIN_NAME)]),
-    ],
+    vec![live_row_tracking(7), removed_row_tracking(8)],
     "Unsupported: The winning commit at version 8 removes the `delta.rowTracking` domain",
 )]
-#[case::manifest_commit(
-    vec![(7, vec![commit_info("WRITE"), manifest_checkpoint(7)])],
-    "Unsupported: Conflict detection does not support the manifest commit at version 7",
-)]
-fn row_tracking_and_manifest_checks(
-    #[case] commits: Vec<(Version, Vec<Value>)>,
-    #[case] message: &str,
-) {
-    let winners = winner_facts(&commits);
-    let result =
-        ensure_no_manifest_commit(&winners).and_then(|()| ensure_row_tracking_marks(&winners));
-    assert_result_error_with_message(result, message);
+fn row_tracking_mark_check(#[case] winners: Vec<WinnerFacts>, #[case] message: &str) {
+    assert_result_error_with_message(ensure_row_tracking_marks(&winners), message);
+}
+
+#[test]
+fn live_row_tracking_with_mark_passes() {
+    let mut winner = live_row_tracking(7);
+    winner.domains[0].configuration = Some(r#"{"rowIdHighWaterMark":1099}"#.into());
+    ensure_row_tracking_marks(&[winner]).unwrap();
+}
+
+#[test]
+fn removed_other_domain_passes_row_tracking_check() {
+    let mut winner = fake_winner_facts(7, "WRITE", false);
+    winner.domains = vec![WinnerDomain {
+        domain: "app.x".into(),
+        configuration: None,
+        removed: true,
+    }];
+    ensure_row_tracking_marks(&[winner]).unwrap();
+}
+
+#[test]
+fn manifest_commit_winner_fails_the_check() {
+    let mut winner = fake_winner_facts(7, "WRITE", false);
+    winner.is_manifest_commit = true;
+    assert_result_error_with_message(
+        ensure_no_manifest_commit(&[winner]),
+        "Unsupported: Conflict detection does not support the manifest commit at version 7",
+    );
 }

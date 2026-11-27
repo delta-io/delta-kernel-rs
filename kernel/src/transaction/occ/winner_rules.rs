@@ -6,9 +6,10 @@
 
 use strum::{EnumIter, IntoEnumIterator};
 
+use super::Conflict;
 use super::winner_facts::WinnerFacts;
-use super::{Conflict, LoserFacts};
 use crate::row_tracking::ROW_TRACKING_DOMAIN_NAME;
+use crate::transaction::conflict_view::TxnFacts;
 use crate::{KernelError, KernelResult};
 
 pub(super) const ROW_TRACKING_BACKFILL_OPERATION: &str = "ROW TRACKING BACKFILL";
@@ -34,7 +35,8 @@ pub enum WinnerRule {
     ///
     /// Delta Spark exempts `delta.rowTracking`, because a retry assigns T's row IDs again.
     DomainConflict,
-    /// The winner writes a `txn` for an app ID that T read.
+    /// The winner writes a `txn` for an app ID that T writes. A writer reads the version of each
+    /// app ID that it writes, so these are the app IDs that T reads.
     TxnConflict,
     /// The winner is a row-tracking backfill or unbackfill, and T rewrites files.
     BackfillConflict,
@@ -42,35 +44,33 @@ pub enum WinnerRule {
 
 /// Returns the earliest winner that breaks a winner rule, and the first rule that it breaks.
 /// `winners` must be in ascending version order.
-pub(crate) fn first_winner_conflict(
-    winners: &[WinnerFacts],
-    facts: &LoserFacts,
-) -> Option<Conflict> {
+pub(crate) fn first_winner_conflict(winners: &[WinnerFacts], txn: &TxnFacts) -> Option<Conflict> {
     winners.iter().find_map(|winner| {
-        let rule = WinnerRule::iter().find(|rule| breaks(*rule, winner, facts))?;
+        let rule = WinnerRule::iter().find(|rule| breaks(*rule, winner, txn))?;
         Some(Conflict::from_winner_rule(winner, rule))
     })
 }
 
-fn breaks(rule: WinnerRule, winner: &WinnerFacts, facts: &LoserFacts) -> bool {
+fn breaks(rule: WinnerRule, winner: &WinnerFacts, txn: &TxnFacts) -> bool {
     match rule {
         WinnerRule::ProtocolChanged => winner.has_protocol,
         WinnerRule::MetadataChanged => {
             let identity_only = winner.identity_only_metadata_update() == Some(true);
-            winner.has_metadata && (facts.changes_metadata || !identity_only)
+            winner.has_metadata && (txn.changes_metadata() || !identity_only)
         }
         WinnerRule::DomainConflict => winner.domains.iter().any(|domain| {
             domain.domain != ROW_TRACKING_DOMAIN_NAME
-                && facts
-                    .written_domains_except_row_tracking()
-                    .any(|written| written == domain.domain)
+                && txn
+                    .domain_changes()
+                    .iter()
+                    .any(|change| change.domain() == domain.domain)
         }),
         WinnerRule::TxnConflict => winner
             .app_ids
             .iter()
-            .any(|app_id| facts.read_app_ids.contains(app_id)),
+            .any(|app_id| txn.app_ids().contains(app_id)),
         WinnerRule::BackfillConflict => {
-            facts.rewrites_files
+            txn.rewrites_files()
                 && winner
                     .operation
                     .as_deref()
