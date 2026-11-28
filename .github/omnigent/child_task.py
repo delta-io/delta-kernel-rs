@@ -18,10 +18,25 @@ text belongs.
 from __future__ import annotations
 
 import copy
+import re
 from pathlib import Path
 from typing import Any, Callable
 
 _CONFIG_OWNED_ARGS = ("model", "reasoning_effort")
+_STACK_HEADING = re.compile(
+    r"(?:#{1,6}\s+)?(?:\*\*)?(?:[^\w\s]+\s+)?Stacked PRs?(?:\*\*)?\s*#*",
+    re.IGNORECASE,
+)
+_PR_LINK = r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+"
+_INCREMENTAL_LINK = re.compile(
+    rf"Use this \[link\]\({_PR_LINK}/files(?:/[0-9a-f.]+)?\) "
+    r"to review incremental changes\."
+)
+_STACK_ITEM = re.compile(
+    rf"[ \t]*[-*] \[[^\]\n]+\]\({_PR_LINK}\)"
+    rf"(?: \[\[Files changed\]\({_PR_LINK}/files(?:/[0-9a-f.]+)?\)\])?"
+    r"(?: \[(?:MERGED|CLOSED)\])?(?: (?:<-|←) _this PR_| \(this PR\))?"
+)
 
 
 def read_root_guidance(guidance_root: Path) -> str:
@@ -40,6 +55,38 @@ def build_root_guidance(*, guidance_root: Path, revision: str) -> str:
     """Return the task section that carries root `AGENTS.md` from the trusted workflow revision."""
     guidance = read_root_guidance(guidance_root)
     return f"## Root AGENTS.md (trusted workflow revision {revision})\n\n{guidance.rstrip()}\n"
+
+
+def strip_stack_navigation(body: str) -> str:
+    """Remove a complete generated leading GitStack block before taking a description excerpt.
+
+    Preserve the original description if the block contains unrecognized text or has no divider.
+    Commit-range selection uses the original description separately.
+    """
+    lines = body.splitlines(keepends=True)
+    first = 0
+    while first < len(lines) and not lines[first].strip():
+        first += 1
+    if first == len(lines) or not _STACK_HEADING.fullmatch(lines[first].strip()):
+        return body
+    has_item = False
+    has_generated_link = False
+    for index in range(first + 1, len(lines)):
+        line = lines[index].rstrip("\r\n")
+        if not line.strip():
+            continue
+        if re.fullmatch(r"\s*-{3,}\s*", line):
+            if has_item and has_generated_link:
+                return "".join(lines[index + 1:]).lstrip("\r\n")
+            return body
+        if _INCREMENTAL_LINK.fullmatch(line):
+            has_generated_link = True
+        elif _STACK_ITEM.fullmatch(line):
+            has_item = True
+            has_generated_link |= "[[Files changed]" in line
+        elif not re.fullmatch(r"[ \t]*[-*] stack/[^\s]+", line):
+            return body
+    return body
 
 
 def format_pr_metadata_and_description(

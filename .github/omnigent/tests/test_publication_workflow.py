@@ -5,11 +5,51 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 import yaml
+
+
+def _install_fake_github(root: Path) -> Path:
+    """Capture comment and Check Run writes, rejecting inline comments with HTTP 422."""
+    state = root / "state.json"
+    state.write_text("[]")
+    gh = root / "gh"
+    gh.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, pathlib, sys\n"
+        "state = pathlib.Path(os.environ['FAKE_STATE'])\n"
+        "rows = json.loads(state.read_text())\n"
+        "i = sys.argv.index('--method')\n"
+        "method, path = sys.argv[i + 1:i + 3]\n"
+        "if method == 'GET':\n"
+        "    if '/issues/comments/' in path:\n"
+        "        result = next(r for r in rows if str(r['id']) == path.rsplit('/', 1)[1])\n"
+        "    else:\n"
+        "        result = rows if '/issues/' in path else []\n"
+        "elif '/pulls/' in path:\n"
+        "    print('HTTP 422', file=sys.stderr)\n"
+        "    sys.exit(1)\n"
+        "else:\n"
+        "    source = sys.argv[sys.argv.index('--input') + 1]\n"
+        "    payload = (json.load(sys.stdin) if source == '-' else\n"
+        "               json.loads(pathlib.Path(source).read_text()))\n"
+        "    if method == 'PATCH':\n"
+        "        result = next(r for r in rows if str(r['id']) == path.rsplit('/', 1)[1])\n"
+        "        result.update(payload)\n"
+        "    else:\n"
+        "        n = len(rows) + 1\n"
+        "        result = dict(payload, id=n, user={'login':'github-actions[bot]', 'type':'Bot'},\n"
+        "            html_url=f'https://github.com/example/project/pull/1#issuecomment-{n}')\n"
+        "        rows.append(result)\n"
+        "    state.write_text(json.dumps(rows))\n"
+        "print(json.dumps(result))\n"
+    )
+    gh.chmod(0o755)
+    return state
 
 
 class PublicationWorkflowTest(unittest.TestCase):
@@ -22,38 +62,7 @@ class PublicationWorkflowTest(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            state = root / "state.json"
-            state.write_text("[]")
-            gh = root / "gh"
-            gh.write_text(
-                "#!/usr/bin/env python3\n"
-                "import json, os, pathlib, sys\n"
-                "state = pathlib.Path(os.environ['FAKE_STATE'])\n"
-                "rows = json.loads(state.read_text())\n"
-                "i = sys.argv.index('--method')\n"
-                "method, path = sys.argv[i + 1:i + 3]\n"
-                "if method == 'GET':\n"
-                "    if '/issues/comments/' in path:\n"
-                "        result = next(r for r in rows if str(r['id']) == path.rsplit('/', 1)[1])\n"
-                "    else:\n"
-                "        result = rows if '/issues/' in path else []\n"
-                "elif '/pulls/' in path:\n"
-                "    print('HTTP 422', file=sys.stderr)\n"
-                "    sys.exit(1)\n"
-                "else:\n"
-                "    payload = json.load(sys.stdin)\n"
-                "    if method == 'PATCH':\n"
-                "        result = next(r for r in rows if str(r['id']) == path.rsplit('/', 1)[1])\n"
-                "        result.update(payload)\n"
-                "    else:\n"
-                "        n = len(rows) + 1\n"
-                "        result = dict(payload, id=n, user={'login':'github-actions[bot]', 'type':'Bot'},\n"
-                "            html_url=f'https://github.com/example/project/pull/1#issuecomment-{n}')\n"
-                "        rows.append(result)\n"
-                "    state.write_text(json.dumps(rows))\n"
-                "print(json.dumps(result))\n"
-            )
-            gh.chmod(0o755)
+            state = _install_fake_github(root)
             (root / "review_output.txt").write_text("## PR Summary\nChanges a call.\n")
             (root / "inline_findings.json").write_text(json.dumps([{
                 "id": "ShouldFix1", "path": "file.rs", "line": 1, "side": "RIGHT",
@@ -74,6 +83,10 @@ class PublicationWorkflowTest(unittest.TestCase):
                     "FAKE_STATE": str(state), "HEAD_SHA": "a" * 40,
                     "PR_NUMBER": "1", "REPO": "example/project", "OUTPUT_MODE": "inline",
                     "FINDING_PLACEMENT": step["env"]["FINDING_PLACEMENT"],
+                    "INPUT_TRUNCATION_NOTICE": (
+                        "Only 80,000 of 200,000 patch bytes were included initially. "
+                        "PR description was shortened to 4,096 of 5,000 characters."
+                    ),
                     "RUN_URL": "https://github.com/example/project/actions/runs/1",
                 },
             )
@@ -84,6 +97,79 @@ class PublicationWorkflowTest(unittest.TestCase):
             self.assertEqual(len(json.loads(state.read_text())), 2)
             self.assertIn("Derive the mode once", (root / "review_output_complete.txt").read_text())
             self.assertIn("Derive the mode once", (root / "check-summary.txt").read_text())
+            main = json.loads(state.read_text())[0]["body"]
+            self.assertIn(
+                "⚠️ **Incomplete review input:** Only 80,000 of 200,000 patch bytes "
+                "were included initially. "
+                "PR description was shortened to 4,096 of 5,000 characters. "
+                "[Workflow log](https://github.com/example/project/actions/runs/1)", main,
+            )
+            self.assertLess(main.index("Incomplete review input"), main.index("<details>"))
+
+    def test_oversized_message_reason_reaches_the_pr_comment_and_check(self):
+        repository = Path(__file__).resolve().parents[3]
+        workflow = yaml.safe_load((repository / ".github/workflows/ai-review.yml").read_text())
+        steps = [step for job in workflow["jobs"].values() for step in job.get("steps", [])]
+        context = next(step for step in steps if step.get("id") == "context")
+        prepare = context["run"].split("python3 -u <<'PYEOF'\n", 1)[1].split("\nPYEOF", 1)[0]
+        check = next(step for step in steps if step.get("name") == "Publish non-blocking PR check")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = _install_fake_github(root)
+            (root / "AGENTS.md").write_text("Test guidance.")
+            (root / "pr_meta.json").write_text(json.dumps({
+                "title": "A change", "body": "漢" * 4096,
+                "head": {"ref": "feature", "sha": "a" * 40},
+                "base": {"ref": "main", "sha": "b" * 40},
+            }))
+            history = {"data": {"repository": {"pullRequest": {"comments": {"nodes": [
+                {"author": {"__typename": "Bot", "login": "github-actions"},
+                 "body": "<!-- ai-review-bot -->\n## PR Summary\n" + "漢" * 5000,
+                 "createdAt": f"2026-01-0{index}T00:00:00Z"}
+                for index in (1, 2)
+            ]}}}}}
+            (root / "pr_history.json").write_text(json.dumps(history))
+            (root / "pr_review_comments.json").write_text("[]")
+            (root / "pr_diff.txt").write_bytes(b"x" * 80_000)
+            env = {
+                **os.environ, "PATH": f"{root}:{os.environ['PATH']}", "FAKE_STATE": str(state),
+                "HEAD_SHA": "a" * 40, "PR_NUMBER": "1", "REPO": "example/project",
+                "REVIEW_MARKER": "x" * 32, "REVIEW_BASE_SHA": "b" * 40,
+                "GUIDANCE_SOURCE_ROOT": str(root), "GITHUB_SHA": "b" * 40,
+                "GITHUB_OUTPUT": str(root / "github-output"),
+                "RUN_URL": "https://github.com/example/project/actions/runs/1",
+                "BOT_TOKEN": "", "GH_TOKEN": "test-token", "REVIEW_READY": "false",
+            }
+            result = subprocess.run(
+                [sys.executable, "-c", prepare.replace("/tmp/", f"{root}/")],
+                cwd=repository, capture_output=True, text=True, env=env,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            reason = (root / "check-summary.txt").read_text().strip()
+            self.assertIn("120,000-byte limit", reason)
+            self.assertIn("No AI review was performed.", reason)
+            size = reason.split("message was ", 1)[1].split(" bytes", 1)[0]
+            self.assertGreater(int(size.replace(",", "")), 120_000)
+            self.assertFalse((root / "orchestrator_task.md").exists())
+
+            for mode in ("inline", "artifact"):
+                with self.subTest(mode=mode):
+                    state.write_text("[]")
+                    result = subprocess.run(
+                        ["bash", "-c", check["run"].replace("/tmp/", f"{root}/")],
+                        cwd=repository, capture_output=True, text=True,
+                        env={**env, "OUTPUT_MODE": mode},
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    rows = json.loads(state.read_text())
+                    report = next(row for row in rows if row.get("name") == "AI Review Summary")
+                    self.assertEqual(report["conclusion"], "neutral")
+                    self.assertIn(reason, report["output"]["summary"])
+                    comments = [row for row in rows if "body" in row]
+                    self.assertEqual(len(comments), 1 if mode == "inline" else 0)
+                    if comments:
+                        self.assertIn(reason, comments[0]["body"])
+                        self.assertIn(env["RUN_URL"], comments[0]["body"])
 
 
 if __name__ == "__main__":

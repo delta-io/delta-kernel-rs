@@ -361,16 +361,25 @@ class ReviewScopeTest(unittest.TestCase):
         # Execute the actual workflow from scope resolution through prompt generation.
         script = "read -r base_sha" + context_step["run"].split("read -r base_sha", 1)[1]
         cases = (
-            ("", GITHUB_BASE),
-            (_stack_body(f"[parent]({PR_URL}/1)", PARENT), PARENT),
+            ("", GITHUB_BASE, 0),
+            ("", GITHUB_BASE, 80_000),
+            ("", GITHUB_BASE, 80_001),
+            ("A" * 4096, GITHUB_BASE, 0),
+            ("A" * 4097, GITHUB_BASE, 0),
+            (
+                _stack_body(f"[parent]({PR_URL}/1)", PARENT) + "\n---------\n" + "A" * 5000,
+                PARENT, 0,
+            ),
+            (_stack_body(f"[parent]({PR_URL}/1)", PARENT), PARENT, 0),
             (
                 _stack_body(f"[parent]({PR_URL}/1)", PARENT).replace(f"..{HEAD}", f"..{FORK}"),
-                PARENT,
+                PARENT, 0,
             ),
-            (_stack_body("unlinked parent", PARENT), None),
+            (_stack_body("unlinked parent", PARENT), None, 0),
         )
-        for body, review_base in cases:
-            with self.subTest(review_base=review_base), tempfile.TemporaryDirectory() as directory:
+        for body, review_base, patch_bytes in cases:
+            with self.subTest(review_base=review_base, patch_bytes=patch_bytes), \
+                    tempfile.TemporaryDirectory() as directory:
                 temp = Path(directory)
                 guidance = temp / "guidance"
                 guidance.mkdir()
@@ -396,6 +405,9 @@ class ReviewScopeTest(unittest.TestCase):
                     "            '@@ -0,0 +1 @@\\n+child_change();')\n"
                     f"    if '/compare/{GITHUB_BASE}...' in sys.argv[2]:\n"
                     "        diff += '\\n+ancestor_change();'\n"
+                    "    size = int(os.environ['TEST_PATCH_BYTES'])\n"
+                    "    if size:\n"
+                    "        diff += 'x' * (size - len(diff.encode()) - 1)\n"
                     "    print(diff)\n"
                     "else:\n"
                     f"    print(json.dumps(json.loads({responses!r})[sys.argv[2]]))\n"
@@ -408,6 +420,7 @@ class ReviewScopeTest(unittest.TestCase):
                         **os.environ,
                         "PATH": f"{temp}:{os.environ['PATH']}",
                         "TEST_ROOT": str(temp),
+                        "TEST_PATCH_BYTES": str(patch_bytes),
                         "GITHUB_OUTPUT": str(temp / "github-output"),
                         "OUTPUT_MODE": "inline",
                         "GUIDANCE_SOURCE_ROOT": str(guidance),
@@ -448,6 +461,7 @@ class ReviewScopeTest(unittest.TestCase):
                             "REVIEW_READY": "false",
                             "HEAD_SHA": HEAD,
                             "PR_NUMBER": "2",
+                            "OUTPUT_MODE": "inline",
                             "REPO": REPOSITORY,
                             "RUN_URL": f"https://github.com/{REPOSITORY}/actions/runs/1",
                         },
@@ -473,8 +487,23 @@ class ReviewScopeTest(unittest.TestCase):
                 output = (temp / "github-output").read_text()
                 self.assertIn(f"base_sha={GITHUB_BASE}\n", output)
                 self.assertIn(f"review_base_sha={review_base}\n", output)
+                notice = (
+                    "Only 80,000 of 80,001 patch bytes were included initially."
+                    if patch_bytes > 80_000 else ""
+                )
+                description = body.split("\n---------\n", 1)[-1]
+                if len(description) > 4096:
+                    notice = (notice + " " if notice else "") + (
+                        f"PR description was shortened to 4,096 of {len(description):,} characters."
+                    )
+                self.assertIn(f"input_truncation_notice={notice}\n", output)
                 for name in ("orchestrator_task.md", "child_task_pr_data.md"):
                     prompt = (temp / name).read_text()
+                    self.assertIn("## PR Description\n" + description[:4096], prompt)
+                    self.assertEqual("[PR description truncated" in prompt, len(description) > 4096)
+                    if "\n---------\n" in body:
+                        self.assertNotIn("## Stacked PR", prompt)
+                    self.assertEqual("[Diff truncated" in prompt, patch_bytes > 80_000)
                     self.assertIn(f"**Review base SHA:** {review_base}", prompt)
                     self.assertIn(f"**GitHub base SHA:** {GITHUB_BASE}", prompt)
                     self.assertNotIn("**Stats:**", prompt)

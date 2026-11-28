@@ -37,6 +37,27 @@ def _dispatch(assignment, agent: str = "architecture-reviewer") -> dict:
 
 
 class ReviewTaskTest(unittest.TestCase):
+    def test_description_cleanup_removes_complete_generated_navigation(self) -> None:
+        link = "https://github.com/example/project/pull/1"
+        header = (
+            "## 🥞 Stacked PR\n"
+            f"Use this [link]({link}/files) to review incremental changes.\n"
+            f"- [**stack/change**]({link}) ← _this PR_\n"
+            "  - stack/unpublished\n"
+        )
+        description = "## What changes?\n\nThe author explains the change.\n"
+        cleanup = self.child_task.strip_stack_navigation
+        self.assertEqual(cleanup(header + "\n---------\n" + description), description)
+        for body in (
+            description,
+            header + description,
+            header + "Author explanation inside the block.\n---------\n" + description,
+            "An introduction.\n" + header + "---------\n" + description,
+            "```markdown\n" + header + "---------\n```\n" + description,
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(cleanup(body), body)
+
     def setUp(self) -> None:
         self.child_task = _load_child_task()
         temporary = tempfile.TemporaryDirectory()

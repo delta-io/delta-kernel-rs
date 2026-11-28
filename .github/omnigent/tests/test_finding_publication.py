@@ -116,6 +116,7 @@ class FindingPublicationTest(unittest.TestCase):
         self.assertEqual(main.count("Reviewed `"), 1)
         self.assertTrue(main.endswith(f"[Workflow run]({RUN_URL})</sub>"))
         self.assertNotIn("Coverage", main)
+        self.assertNotIn("Incomplete review input", main)
         self.assertNotIn("VERDICT", main)
         self.assertEqual(main.count("[Should Fix 1]"), 1)
         self.assertNotIn("[Nit 1]", main)
