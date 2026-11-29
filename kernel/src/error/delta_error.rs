@@ -5,11 +5,9 @@ use std::error::Error as StdError;
 use std::fmt;
 
 use super::{BoxedError, DeltaErrorCondition, KernelError};
-#[cfg(any(test, feature = "test-utils"))]
-use crate::KernelResult;
-use crate::Version;
 use crate::schema::StructType;
 use crate::table_properties::LOG_RETENTION_DURATION;
+use crate::{KernelResult, Version};
 
 /// A catalog-defined Delta failure that terminates the current operation.
 ///
@@ -105,11 +103,6 @@ impl DeltaError {
         &self.backtrace
     }
 
-    /// Consumes this error and returns its immediate cause, if present.
-    pub fn into_source(self) -> Option<BoxedError> {
-        self.source
-    }
-
     /// Extracts the first underlying [`KernelError`] through Delta errors and diagnostic contexts.
     ///
     /// Success preserves the Kernel error's payload and backtrace, discarding the outer Delta
@@ -127,7 +120,7 @@ impl DeltaError {
     /// let original = error.try_into_kernel_error().unwrap_err();
     /// assert_eq!(original.parameters()[0].value(), "table");
     /// ```
-    pub fn try_into_kernel_error(mut self) -> std::result::Result<KernelError, Self> {
+    pub fn try_into_kernel_error(mut self) -> KernelResult<KernelError, Self> {
         match take_kernel_error(&mut self.source) {
             Some(error) => Ok(error),
             None => Err(self),
@@ -345,21 +338,11 @@ impl DeltaError {
 }
 
 /// Operation context retained in the diagnostic source chain, outside the catalog message.
-///
-/// Kernel attaches these frames to [`DeltaError`] sources. Downcast an owned source to this type
-/// and use [`Self::into_source`] to remove a frame while retaining ownership of its cause.
 #[derive(Debug, thiserror::Error)]
 #[error("{context}")]
-pub struct DeltaErrorContext {
+struct DeltaErrorContext {
     context: String,
     source: Option<BoxedError>,
-}
-
-impl DeltaErrorContext {
-    /// Consumes this diagnostic frame and returns its immediate cause, if present.
-    pub fn into_source(self) -> Option<BoxedError> {
-        self.source
-    }
 }
 
 /// Renders the catalog message, inserting parameter values verbatim.
@@ -467,7 +450,7 @@ mod tests {
 
     use rstest::rstest;
 
-    use super::{DeltaError, DeltaErrorContext, DeltaErrorParameter, render_template};
+    use super::{DeltaError, DeltaErrorParameter, render_template};
     use crate::schema::StructType;
     use crate::table_features::ColumnMappingMode;
     use crate::{BoxedError, DeltaErrorCondition, Error, KernelError, Result};
@@ -538,34 +521,6 @@ mod tests {
         assert_eq!(format!("{original:?}"), debug);
         match (source_address, original.source()) {
             (Some(address), Some(source)) => assert!(std::ptr::eq(source, address)),
-            (None, None) => {}
-            _ => panic!("source changed"),
-        }
-    }
-
-    #[rstest]
-    fn into_source_moves_immediate_cause(
-        #[values(false, true)] diagnostic_context: bool,
-        #[values(false, true)] has_source: bool,
-    ) {
-        let source = has_source.then(|| Box::new(KernelError::Generic("cause".into())));
-        let original_address = source.as_deref().map(std::ptr::from_ref);
-        let source = source.map(|source| source as BoxedError);
-        let source = if diagnostic_context {
-            DeltaErrorContext {
-                context: "operation".into(),
-                source,
-            }
-            .into_source()
-        } else {
-            DeltaError::path_does_not_exist("table", source).into_source()
-        };
-
-        match (original_address, source) {
-            (Some(address), Some(source)) => {
-                let kernel = source.downcast::<KernelError>().unwrap();
-                assert!(std::ptr::eq(kernel.as_ref(), address));
-            }
             (None, None) => {}
             _ => panic!("source changed"),
         }
