@@ -6,10 +6,13 @@
 //! for it winner by winner, with a scan of only `commitInfo.txnId`. Otherwise the result holds T
 //! and the winners.
 
+use std::cell::OnceCell;
+
 use super::commit::CommitOutcome;
 use crate::committer::{WinningCommit, WinningCommits};
 use crate::metrics::CommitFailureReason;
-use crate::plans::ScopedPlanExecutor;
+use crate::plans::{RelationRef, ScopedPlanExecutor};
+use crate::transaction::conflict_view::TxnFacts;
 use crate::transaction::occ::{read_winner_commit_infos, read_winner_txn_id};
 use crate::transaction::{
     CommitResult, ConflictedTransaction, Declarative, Transaction, UpdateTable,
@@ -21,6 +24,10 @@ use crate::{Engine, KernelError, KernelResult, Result, Version};
 pub(crate) struct DeclarativeConflict {
     /// The winners, from the conflict version to the latest version that the committer reported.
     pub(crate) winners: WinningCommits,
+    /// The facts of T, read from its state when the commit conflicts.
+    pub(crate) txn_facts: TxnFacts,
+    /// The relation of T's read files, retained by the first `txn_read_files` call.
+    pub(crate) txn_read_files: OnceCell<RelationRef>,
 }
 
 impl Transaction<UpdateTable, Declarative> {
@@ -78,12 +85,32 @@ impl Transaction<UpdateTable, Declarative> {
         }
         commit_infos.ensure_checkable(&winners)?;
 
+        let txn_facts = TxnFacts::new(
+            &self.state,
+            &self.staged_data_changes,
+            outcome.commit_info.tags.clone(),
+        )?;
         record_failure_reason(CommitFailureReason::Conflict);
-        Ok(CommitResult::Conflicted(ConflictedTransaction {
+        Ok(CommitResult::Conflicted(self.into_declarative_conflicted(
+            conflict_version,
+            DeclarativeConflict {
+                winners,
+                txn_facts,
+                txn_read_files: OnceCell::new(),
+            },
+        )))
+    }
+
+    fn into_declarative_conflicted(
+        self,
+        conflict_version: Version,
+        conflict: DeclarativeConflict,
+    ) -> ConflictedTransaction<UpdateTable, Declarative> {
+        ConflictedTransaction {
             transaction: self,
             conflict_version,
-            conflict: DeclarativeConflict { winners },
-        }))
+            conflict,
+        }
     }
 
     /// Returns `Committed` at `landed_version`, the version that an earlier attempt of this

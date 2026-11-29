@@ -54,6 +54,8 @@ use commit_info::collect_operation_metadata;
 mod bound_write_context;
 mod commit_info;
 #[cfg(feature = "declarative-plans")]
+pub mod conflict_view;
+#[cfg(feature = "declarative-plans")]
 mod declarative;
 mod domain_metadata;
 mod exec_mode;
@@ -85,6 +87,8 @@ mod update_table;
 mod write_state;
 
 pub use bound_write_context::BoundWriteContext;
+#[cfg(feature = "declarative-plans")]
+pub use conflict_view::{ConflictView, DomainChange, TXN_READ_FILES_SCHEMA, TxnFacts};
 #[cfg(feature = "declarative-plans")]
 pub use declarative::{FILE_ID_SCHEMA, Reads};
 #[cfg(feature = "declarative-plans")]

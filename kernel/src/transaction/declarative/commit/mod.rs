@@ -594,6 +594,7 @@ impl Transaction<UpdateTable, Declarative> {
                     None,
                 )?))
             }
+            // `resolve_conflict` records the failure reason of the outcome it returns.
             Ok(CommitResponse::Conflict { version }) => {
                 self.resolve_conflict(engine, executor, version, &outcome)
             }
@@ -623,7 +624,7 @@ struct CommitRelations {
 
 /// The state that the post-commit CRC and the commit metrics are built from.
 pub(super) struct CommitOutcome {
-    commit_info: CommitInfo,
+    pub(super) commit_info: CommitInfo,
     dm_changes: Vec<DomainMetadata>,
     // A landed earlier attempt records the metrics of this attempt's staging.
     pub(super) file_stats: FileStatsDelta,

@@ -261,7 +261,9 @@ fn long(value: Option<i64>) -> Scalar {
 }
 
 /// Creates a table with one nullable `id` column in a temporary directory.
-pub(super) fn create_test_table(properties: &[(&str, &str)]) -> Result<(Url, TempDir)> {
+pub(in crate::transaction) fn create_test_table(
+    properties: &[(&str, &str)],
+) -> Result<(Url, TempDir)> {
     create_test_table_with(
         schema_ref! { nullable "id": LONG },
         DataLayout::None,
@@ -307,7 +309,7 @@ pub(super) fn declarative_append_with(
 }
 
 /// Starts a declarative append on the table at `url`, with the filesystem committer.
-pub(super) fn declarative_append(
+pub(in crate::transaction) fn declarative_append(
     url: &Url,
     engine: &dyn Engine,
 ) -> Result<Transaction<UpdateTable, Declarative>> {
@@ -327,7 +329,7 @@ pub(super) fn imperative_append(
 
 /// Stages one add of `path` in `executor` and returns its relation. `stats` has `numRecords`
 /// set to `num_records` and every other field null.
-pub(super) fn stage_add(
+pub(in crate::transaction) fn stage_add(
     executor: &dyn ScopedPlanExecutor,
     stats_schema: &SchemaRef,
     path: &str,
@@ -431,7 +433,7 @@ pub(super) fn scan_files(snapshot: &SnapshotRef, engine: &dyn Engine) -> Result<
 
 /// The actions of type `action_type` in commit `version` of the table at `url`. The helper
 /// crate links its own copy of this crate, so its error type differs from [`KernelError`].
-pub(super) fn commit_actions(
+pub(in crate::transaction) fn commit_actions(
     url: &Url,
     version: u64,
     action_type: &str,
