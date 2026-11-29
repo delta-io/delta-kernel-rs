@@ -5,8 +5,8 @@ use std::sync::LazyLock;
 use super::StagedDataCheck;
 use super::checks::{
     AddFileFieldsCheck, AddFileFieldsError, AppendOnlyCheck, AppendOnlyError, ClusteringStatsCheck,
-    ClusteringStatsError, NumRecordsCheck, NumRecordsError, RemoveFileFieldsCheck,
-    RemoveFileFieldsError,
+    ClusteringStatsError, NumRecordsCheck, NumRecordsError, StagedFileFieldsCheck,
+    StagedFileFieldsError, StagedFileOnceCheck, StagedFileOnceError,
 };
 use crate::schema::{
     ColumnNamesAndTypes, DataType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref,
@@ -21,15 +21,21 @@ type CheckSchema = (&'static str, fn() -> StructType);
 const CHECK_SCHEMAS: &[CheckSchema] = &[
     (AddFileFieldsCheck::NAME, AddFileFieldsError::to_schema),
     (
-        RemoveFileFieldsCheck::NAME,
-        RemoveFileFieldsError::to_schema,
+        StagedFileFieldsCheck::NAME,
+        StagedFileFieldsError::to_schema,
     ),
+    (StagedFileOnceCheck::NAME, StagedFileOnceError::to_schema),
     (AppendOnlyCheck::NAME, AppendOnlyError::to_schema),
     (NumRecordsCheck::NAME, NumRecordsError::to_schema),
     (ClusteringStatsCheck::NAME, ClusteringStatsError::to_schema),
 ];
 
-/// Common action fields. Plan construction replaces `add.stats` with the table's statistics schema.
+/// Common input fields. Each input row sets one top-level struct. Plan construction replaces
+/// `add.stats` with the table's statistics schema.
+///
+/// - `add`: one staged add.
+/// - `remove`: one staged remove, with its `file_id`.
+/// - `staged_file_count`: one distinct staged `file_id`, with its row count of adds and removes.
 pub(super) static INPUT_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     nullable "add": {
         nullable "path": STRING,
@@ -38,9 +44,20 @@ pub(super) static INPUT_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
         nullable "stats": { nullable "numRecords": LONG },
     },
     nullable "remove": {
-        nullable "path": STRING,
-        nullable "size": LONG,
+        nullable "file_id": STRING,
     },
+    nullable "staged_file_count": {
+        nullable "file_id": STRING,
+        nullable "adds": LONG,
+        nullable "removes": LONG,
+    },
+};
+
+/// One staged add or remove, with its `file_id` in the column of its change kind.
+pub(super) static STAGED_FILE_IDS_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    nullable "file_id": STRING,
+    nullable "adds": STRING,
+    nullable "removes": STRING,
 };
 
 /// One error field per check, including checks that are disabled for this transaction.

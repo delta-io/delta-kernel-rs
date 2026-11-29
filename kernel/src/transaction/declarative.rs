@@ -2,19 +2,32 @@ mod precommit;
 #[cfg(test)]
 mod test_utils;
 
+use std::sync::LazyLock;
+
 use precommit::{
     AddFileFieldsCheck, AppendOnlyCheck, CheckList, ClusteringStatsCheck, NumRecordsCheck,
-    RemoveFileFieldsCheck,
+    StagedFileFieldsCheck, StagedFileOnceCheck,
 };
 
 use super::{CommitResult, Declarative, Transaction, UpdateTable};
 #[cfg(doc)]
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
+use crate::expressions::{Expression, null_lit};
 use crate::plans::{Operation, RelationRef, ScopedPlanExecutor};
 #[cfg(doc)]
 use crate::scan::scan_row_schema;
+use crate::schema::{SchemaRef, StructType, lazy_schema_ref};
 use crate::table_features::TableFeature;
 use crate::{KernelError, KernelResult};
+
+/// Rows that name a file by its `file_id`, the schema of [`Transaction::remove_files_ref`].
+///
+/// A `file_id` is the `path` value of the file's scan row (see [`scan_row_schema`]). Treat it as
+/// an opaque string, and copy it unchanged from Kernel's scan rows. Kernel matches it by string
+/// equality.
+pub static FILE_ID_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    not_null "file_id": STRING,
+};
 
 impl<S> Transaction<S, Declarative> {
     /// Consume the transaction and commit it to the table.
@@ -44,7 +57,7 @@ impl<S> Transaction<S, Declarative> {
 
     /// Performs validation against this transaction's staged file actions by executing a
     /// declarative plan (containing the needed set of validations). See `precommit` module for
-    /// pla-based check logic.
+    /// plan-based check logic.
     #[allow(dead_code)]
     fn validate_file_actions(&self, executor: &dyn ScopedPlanExecutor) -> KernelResult<()> {
         // TODO: DV updates is not yet supported
@@ -53,7 +66,6 @@ impl<S> Transaction<S, Declarative> {
                 "Declarative validation of staged DV updates",
             ));
         }
-
         let checks = self.file_action_checks()?;
         let plan = precommit::build_plan(
             &self.staged_data_changes.add_files,
@@ -72,7 +84,8 @@ impl<S> Transaction<S, Declarative> {
     fn file_action_checks(&self) -> KernelResult<CheckList> {
         let mut checks: CheckList = vec![
             Box::new(AddFileFieldsCheck),
-            Box::new(RemoveFileFieldsCheck),
+            Box::new(StagedFileFieldsCheck),
+            Box::new(StagedFileOnceCheck),
         ];
 
         if self.state.data_change
@@ -117,12 +130,18 @@ impl Transaction<UpdateTable, Declarative> {
     /// delete data (at file-level granularity) from the table. Note that this API can be called
     /// multiple times to remove multiple relations.
     ///
-    /// The expected schema for `remove_metadata` is given by
-    /// [`scan_row_schema`]. The relation must contain only the rows selected for removal and remain
-    /// available in the executor passed to [`commit_declarative`](Self::commit_declarative) until
-    /// commit completes. Staging does not execute the relation or validate its rows.
-    pub fn remove_files_ref(&mut self, remove_metadata: RelationRef) {
-        self.staged_data_changes.remove_files.push(remove_metadata);
+    /// The expected schema for `files` is [`FILE_ID_SCHEMA`]: one row per file to remove. The
+    /// relation must remain available in the executor passed to
+    /// [`commit_declarative`](Self::commit_declarative) until commit completes. Staging does not
+    /// execute the relation or validate its rows. Kernel reads only `file_id` and ignores other
+    /// columns.
+    ///
+    /// If another writer changes a removed file after the read, the commit conflicts with that
+    /// writer. A winner's change to a removed file conflicts with T. A conflict check over
+    /// `ConflictView` must fail T or merge it. A transaction that is built again on a newer
+    /// snapshot removes the newer version, with no check.
+    pub fn remove_files_ref(&mut self, files: RelationRef) {
+        self.staged_data_changes.remove_files.push(files);
     }
 
     /// Update deletion vectors for files in the table.
@@ -150,6 +169,33 @@ impl Transaction<UpdateTable, Declarative> {
             .dv_updates
             .push((new_dv_descriptors, existing_data_files));
     }
+}
+
+/// The `change` of a staged add from [`Transaction::add_files_ref`].
+const ADD_CHANGE: &str = "add";
+/// The `change` of a staged row from [`Transaction::remove_files_ref`].
+const REMOVE_CHANGE: &str = "remove";
+
+/// Returns the name of the staging call that stages rows of `change`, for error messages.
+fn staging_call(change: Option<&str>) -> KernelResult<&'static str> {
+    match change {
+        Some(ADD_CHANGE) => Ok("add_files_ref"),
+        Some(REMOVE_CHANGE) => Ok("remove_files_ref"),
+        other => Err(KernelError::internal_error(format!(
+            "Unknown staged file change {other:?}"
+        ))),
+    }
+}
+
+/// Builds a struct over `schema` that has each field named in `values` and null for the others.
+fn null_except(schema: &StructType, values: &[(&str, Expression)]) -> Expression {
+    Expression::struct_from(schema.fields().map(|field| {
+        values
+            .iter()
+            .find(|(name, _)| *name == field.name())
+            .map(|(_, value)| value.clone())
+            .unwrap_or_else(|| null_lit(field.data_type().clone()))
+    }))
 }
 
 #[cfg(test)]
@@ -203,7 +249,7 @@ mod tests {
         .with_execution_mode::<Declarative>()
         .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))?;
         let checks = txn.file_action_checks()?;
-        let mut expected = vec!["add_fields", "remove_fields"];
+        let mut expected = vec!["add_fields", "staged_file_fields", "staged_file_once"];
         if append_only && data_change {
             expected.push("append_only_no_removes");
         }
@@ -243,7 +289,7 @@ mod tests {
         .with_data_layout(layout)
         .with_execution_mode::<Declarative>()
         .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))?;
-        let mut expected = vec!["add_fields", "remove_fields"];
+        let mut expected = vec!["add_fields", "staged_file_fields", "staged_file_once"];
         if !columns.is_empty() {
             expected.push("add_clustering_stats");
         }
@@ -281,7 +327,7 @@ mod tests {
             txn.add_files_ref(RelationRef::new("adds", txn.add_files_schema().clone()));
         }
         if remove_files {
-            txn.remove_files_ref(RelationRef::new("removes", scan_row_schema()));
+            txn.remove_files_ref(RelationRef::new("removes", FILE_ID_SCHEMA.clone()));
         }
         if update_dvs {
             txn.update_deletion_vectors_ref(

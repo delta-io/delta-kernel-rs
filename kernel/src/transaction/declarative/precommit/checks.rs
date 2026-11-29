@@ -4,6 +4,7 @@ use super::{StagedDataCheck, invalid_summary};
 use crate::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT};
 use crate::expressions::{ColumnName, Expression, Predicate, col, lit};
 use crate::schema::DataType;
+use crate::transaction::declarative::{REMOVE_CHANGE, staging_call};
 use crate::transaction::stats_verifier::{self, column_types_for};
 use crate::{KernelError, KernelResult};
 
@@ -80,73 +81,127 @@ impl StagedDataCheck for AddFileFieldsCheck {
     }
 }
 
-/// Requires every staged remove to have a nonempty path and a non-negative size.
-/// The materialized error contains `path` and `size` from a failing row, including nulls for
-/// missing fields.
-pub(in crate::transaction::declarative) struct RemoveFileFieldsCheck;
+/// Requires every row of a remove relation to name a file with a nonempty `file_id`. The
+/// materialized error contains the `file_id` of a failing row, which may be null.
+pub(in crate::transaction::declarative) struct StagedFileFieldsCheck;
 
-/// The file fields retained when a remove fails validation.
+/// The `file_id` retained when a staged remove fails validation.
 #[derive(ToSchema, TryFromStructData)]
-pub(in crate::transaction::declarative) struct RemoveFileFieldsError {
-    path: Option<String>,
-    size: Option<i64>,
+pub(in crate::transaction::declarative) struct StagedFileFieldsError {
+    file_id: Option<String>,
 }
 
-impl StagedDataCheck for RemoveFileFieldsCheck {
-    type ErrorInfo = RemoveFileFieldsError;
+impl StagedDataCheck for StagedFileFieldsCheck {
+    type ErrorInfo = StagedFileFieldsError;
 
-    const NAME: &'static str = "remove_fields";
+    const NAME: &'static str = "staged_file_fields";
 
     fn project_error(&self) -> Expression {
         let is_failed = Predicate::and(
             Predicate::is_not_null(col!("remove")),
-            Predicate::or_from([
-                Predicate::is_null(col!("remove.path")),
-                Predicate::eq(col!("remove.path"), lit("")),
-                Predicate::is_null(col!("remove.size")),
-                Predicate::lt(col!("remove.size"), lit(0i64)),
-            ]),
+            Predicate::or(
+                Predicate::is_null(col!("remove.file_id")),
+                Predicate::eq(col!("remove.file_id"), lit("")),
+            ),
         );
         Expression::struct_with_nullability_from(
-            [col!("remove.path"), col!("remove.size")],
+            [col!("remove.file_id")],
             Expression::from(is_failed),
         )
     }
 
-    fn build_error(&self, sample: RemoveFileFieldsError) -> KernelResult<KernelError> {
-        let context = file_context(sample.path.as_deref());
-        let Some(path) = sample.path.as_deref() else {
+    fn build_error(&self, sample: StagedFileFieldsError) -> KernelResult<KernelError> {
+        let call = staging_call(Some(REMOVE_CHANGE))?;
+        let Some(file_id) = sample.file_id.as_deref() else {
             return Ok(KernelError::invalid_transaction_state(format!(
-                "RemoveFile {context} is missing required field 'path'"
+                "A row of {call} is missing required field 'file_id'"
             )));
         };
-        if path.is_empty() {
+        if file_id.is_empty() {
             return Ok(KernelError::invalid_transaction_state(format!(
-                "RemoveFile {context} has an empty path"
+                "A row of {call} has an empty 'file_id'"
             )));
         }
-        let Some(size) = sample.size else {
+        Err(invalid_summary("Staged file sample satisfies its check"))
+    }
+}
+
+/// Requires each path to occur in at most one add row, and each file to occur in at most one
+/// remove row. Also requires no add to share its path with a remove row. The materialized error
+/// contains the `file_id` and its row count in each relation kind.
+pub(in crate::transaction::declarative) struct StagedFileOnceCheck;
+
+/// The row counts of a file that is staged more than once.
+#[derive(ToSchema, TryFromStructData)]
+pub(in crate::transaction::declarative) struct StagedFileOnceError {
+    file_id: Option<String>,
+    adds: Option<i64>,
+    removes: Option<i64>,
+}
+
+impl StagedDataCheck for StagedFileOnceCheck {
+    type ErrorInfo = StagedFileOnceError;
+
+    const NAME: &'static str = "staged_file_once";
+
+    fn project_error(&self) -> Expression {
+        let adds = col!("staged_file_count.adds");
+        let removes = col!("staged_file_count.removes");
+        let is_failed = Predicate::and(
+            Predicate::is_not_null(col!("staged_file_count")),
+            Predicate::or_from([
+                Predicate::gt(adds.clone(), lit(1i64)),
+                Predicate::gt(removes.clone(), lit(1i64)),
+                Predicate::and(
+                    Predicate::gt(adds.clone(), lit(0i64)),
+                    Predicate::gt(removes.clone(), lit(0i64)),
+                ),
+            ]),
+        );
+        Expression::struct_with_nullability_from(
+            [
+                col!("staged_file_count.file_id"),
+                col!("staged_file_count.adds"),
+                col!("staged_file_count.removes"),
+            ],
+            Expression::from(is_failed),
+        )
+    }
+
+    fn build_error(&self, sample: StagedFileOnceError) -> KernelResult<KernelError> {
+        let context = file_context(sample.file_id.as_deref());
+        if sample.adds.unwrap_or(0) > 1 {
             return Ok(KernelError::invalid_transaction_state(format!(
-                "RemoveFile {context} is missing required field 'size'"
-            )));
-        };
-        if size < 0 {
-            return Ok(KernelError::invalid_transaction_state(format!(
-                "RemoveFile {context} has negative size {size}; size must be non-negative"
+                "Transaction contains multiple AddFile actions for path '{}'",
+                sample.file_id.as_deref().unwrap_or_default()
             )));
         }
-        Err(invalid_summary("Field sample satisfies its check"))
+        if sample.removes.unwrap_or(0) > 1 {
+            return Ok(KernelError::invalid_transaction_state(format!(
+                "{} stages the file {context} more than once",
+                staging_call(Some(REMOVE_CHANGE))?
+            )));
+        }
+        if sample.adds.unwrap_or(0) > 0 && sample.removes.unwrap_or(0) > 0 {
+            return Ok(KernelError::invalid_transaction_state(format!(
+                "Transaction contains AddFile and a staged change for path '{}': the file \
+                 {context} is also staged by {}",
+                sample.file_id.as_deref().unwrap_or_default(),
+                staging_call(Some(REMOVE_CHANGE))?
+            )));
+        }
+        Err(invalid_summary("Staged file count satisfies its check"))
     }
 }
 
 /// Rejects every staged remove when selected for an append-only, data-changing transaction.
-/// The materialized error contains the remove `path`, which may be null.
+/// The materialized error contains the remove `file_id`, which may be null.
 pub(in crate::transaction::declarative) struct AppendOnlyCheck;
 
 /// The removed file rejected by an append-only check.
 #[derive(ToSchema, TryFromStructData)]
 pub(in crate::transaction::declarative) struct AppendOnlyError {
-    path: Option<String>,
+    file_id: Option<String>,
 }
 
 impl StagedDataCheck for AppendOnlyCheck {
@@ -156,7 +211,7 @@ impl StagedDataCheck for AppendOnlyCheck {
 
     fn project_error(&self) -> Expression {
         Expression::struct_with_nullability_from(
-            [col!("remove.path")],
+            [col!("remove.file_id")],
             Expression::from(Predicate::is_not_null(col!("remove"))),
         )
     }
@@ -164,7 +219,7 @@ impl StagedDataCheck for AppendOnlyCheck {
     fn build_error(&self, sample: AppendOnlyError) -> KernelResult<KernelError> {
         Ok(KernelError::invalid_transaction_state(format!(
             "Append-only table cannot remove file {} when data_change is true",
-            file_context(sample.path.as_deref())
+            file_context(sample.file_id.as_deref())
         )))
     }
 }

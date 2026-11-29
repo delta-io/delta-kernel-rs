@@ -54,8 +54,8 @@ fn assert_result(result: KernelResult<()>, expected_error: Option<&str>) -> Kern
 #[case::negative_size(&[Add(Some("part"), Some(-1), Some(1))], Some("negative size -1"))]
 #[case::missing_modified(&[Add(Some("part"), Some(1), None)],
     Some("missing required field 'modificationTime'"))]
-#[case::ignores_removes(&[Remove(None, None)], None)]
-#[case::mixed(&[Remove(Some("removed"), Some(1)), Add(Some("part"), None, Some(1))],
+#[case::ignores_removes(&[Remove(None)], None)]
+#[case::mixed(&[Remove(Some("removed")), Add(Some("part"), None, Some(1))],
     Some("missing required field 'size'"))]
 #[case::first_failure(&[
     Add(Some("good"), Some(1), Some(1)), Add(Some("missing-size"), None, Some(1)),
@@ -77,21 +77,39 @@ fn add_file_fields(
 
 #[rstest]
 #[case::empty(&[], None)]
-#[case::valid(&[Remove(Some("part"), Some(0))], None)]
-#[case::missing_path(&[Remove(None, Some(1))], Some("missing required field 'path'"))]
-#[case::all_null(&[Remove(None, None)], Some("missing required field 'path'"))]
-#[case::empty_path(&[Remove(Some(""), Some(1))], Some("empty path"))]
-#[case::missing_size(&[Remove(Some("part"), None)], Some("missing required field 'size'"))]
-#[case::negative_size(&[Remove(Some("part"), Some(-1))], Some("negative size -1"))]
+#[case::valid(&[Remove(Some("part"))], None)]
+#[case::missing_id(&[Remove(None)],
+    Some("A row of remove_files_ref is missing required field 'file_id'"))]
+#[case::empty_id(&[Remove(Some(""))], Some("A row of remove_files_ref has an empty 'file_id'"))]
 #[case::ignores_adds(&[Add(None, None, None)], None)]
-#[case::mixed(&[Add(Some("added"), Some(1), Some(1)), Remove(Some("part"), None)],
-    Some("missing required field 'size'"))]
-fn remove_file_fields(
+#[case::mixed(&[Add(Some("added"), Some(1), Some(1)), Remove(None)],
+    Some("missing required field 'file_id'"))]
+fn staged_file_fields(
     #[case] actions: &[StagedAction],
     #[case] error: Option<&str>,
 ) -> KernelResult<()> {
     assert_result(
-        run_checks(vec![Box::new(RemoveFileFieldsCheck)], actions),
+        run_checks(vec![Box::new(StagedFileFieldsCheck)], actions),
+        error,
+    )
+}
+
+#[rstest]
+#[case::empty(&[], None)]
+#[case::distinct_files(&[Remove(Some("a")), Remove(Some("b"))], None)]
+#[case::distinct_adds(&[Add(Some("f"), Some(1), Some(1)), Add(Some("g"), Some(1), Some(1))], None)]
+#[case::removes_twice(&[Remove(Some("f")), Remove(Some("f"))],
+    Some("remove_files_ref stages the file for 'f' more than once"))]
+#[case::adds_twice(&[Add(Some("f"), Some(1), Some(1)), Add(Some("f"), Some(1), Some(1))],
+    Some("Transaction contains multiple AddFile actions for path 'f'"))]
+#[case::add_and_remove(&[Add(Some("f"), Some(1), Some(1)), Remove(Some("f"))],
+    Some("Transaction contains AddFile and a staged change for path 'f'"))]
+fn staged_file_once(
+    #[case] actions: &[StagedAction],
+    #[case] error: Option<&str>,
+) -> KernelResult<()> {
+    assert_result(
+        run_checks(vec![Box::new(StagedFileOnceCheck)], actions),
         error,
     )
 }
@@ -100,9 +118,9 @@ fn remove_file_fields(
 #[case::empty(&[], None)]
 #[case::adds(&[Add(Some("part"), Some(1), Some(1))], None)]
 #[case::ignores_invalid_adds(&[Add(None, None, None)], None)]
-#[case::removes(&[Remove(Some("part"), Some(0))], Some("cannot remove file for 'part'"))]
-#[case::missing_path(&[Remove(None, None)], Some("cannot remove file with missing path"))]
-#[case::mixed(&[Add(Some("added"), Some(1), Some(1)), Remove(Some("part"), Some(1))],
+#[case::removes(&[Remove(Some("part"))], Some("cannot remove file for 'part'"))]
+#[case::missing_id(&[Remove(None)], Some("cannot remove file with missing path"))]
+#[case::mixed(&[Add(Some("added"), Some(1), Some(1)), Remove(Some("part"))],
     Some("cannot remove file for 'part'"))]
 fn append_only(#[case] actions: &[StagedAction], #[case] error: Option<&str>) -> KernelResult<()> {
     assert_result(run_checks(vec![Box::new(AppendOnlyCheck)], actions), error)
@@ -128,8 +146,8 @@ const fn stats(nr: Option<i64>, nc: Option<i64>, min: Option<i64>, max: Option<i
 #[case::null_parent(&[AddWithStats("part", Stats {
     null_parent: true, ..stats(Some(1), Some(0), Some(1), Some(2))
 })], Some("numRecords"))]
-#[case::ignores_removes(&[Remove(Some("part"), Some(1))], None)]
-#[case::mixed(&[Remove(Some("removed"), Some(1)),
+#[case::ignores_removes(&[Remove(Some("part"))], None)]
+#[case::mixed(&[Remove(Some("removed")),
     AddWithStats("part", stats(None, None, None, None))], Some("numRecords"))]
 fn record_count_is_present_and_non_negative(
     #[case] actions: &[StagedAction],
@@ -155,8 +173,8 @@ fn record_count_is_present_and_non_negative(
 #[case::null_parent(&[AddWithStats("part", Stats {
     null_parent: true, ..stats(Some(1), Some(0), Some(1), Some(2))
 })], Some("[nullCount, minValues, maxValues]"))]
-#[case::ignores_removes(&[Remove(Some("part"), Some(1))], None)]
-#[case::mixed(&[Remove(Some("removed"), Some(1)),
+#[case::ignores_removes(&[Remove(Some("part"))], None)]
+#[case::mixed(&[Remove(Some("removed")),
     AddWithStats("part", stats(Some(3), Some(1), None, Some(4)))], Some("[minValues]"))]
 fn clustering_statistics(
     #[case] actions: &[StagedAction],
@@ -316,10 +334,10 @@ fn common_input_schema_keeps_table_statistics_independently_of_checks() -> Kerne
 #[case::add_wrong_stat_type(true, SchemaStructPatchBuilder::new()
     .replace_at(["stats"], "numRecords", StructField::nullable("numRecords", DataType::STRING)),
     "Unexpected input type at stats.numRecords")]
-#[case::remove_missing_path(false, SchemaStructPatchBuilder::new().drop("path"), "path")]
-#[case::remove_missing_size(false, SchemaStructPatchBuilder::new().drop("size"), "size")]
-#[case::remove_wrong_size_type(false, SchemaStructPatchBuilder::new()
-    .replace("size", StructField::nullable("size", DataType::STRING)), "Unexpected input type at size")]
+#[case::remove_missing_id(false, SchemaStructPatchBuilder::new().drop("file_id"), "file_id")]
+#[case::remove_wrong_id_type(false, SchemaStructPatchBuilder::new()
+    .replace("file_id", StructField::nullable("file_id", DataType::LONG)),
+    "Unexpected input type at file_id")]
 fn rejects_missing_or_mistyped_input_columns(
     #[case] is_add: bool,
     #[case] patch: SchemaStructPatchBuilder,
@@ -330,12 +348,12 @@ fn rejects_missing_or_mistyped_input_columns(
             .build()?
             .schema
     } else {
-        schema_ref! { nullable "path": STRING, nullable "size": LONG }
+        schema_ref! { nullable "file_id": STRING }
     };
     let source = RelationRef::new("invalid", Arc::new(patch.build(&schema)?));
     let checks: CheckList = vec![
         Box::new(AddFileFieldsCheck),
-        Box::new(RemoveFileFieldsCheck),
+        Box::new(StagedFileFieldsCheck),
     ];
     let (adds, removes) = if is_add {
         (vec![source], vec![])
@@ -352,7 +370,7 @@ fn empty_inputs(#[values(false, true)] with_source: bool) -> KernelResult<()> {
     let executor = SyncPlanExecutor::default().get_scoped();
     let checks: CheckList = vec![
         Box::new(AddFileFieldsCheck),
-        Box::new(RemoveFileFieldsCheck),
+        Box::new(StagedFileFieldsCheck),
     ];
     let sources = if with_source {
         let schema = fields_input(None, None, None)?.build()?.schema;

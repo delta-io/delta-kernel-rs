@@ -14,7 +14,8 @@
 //! The overall pre-commit validation plan has the following shape:
 //!
 //! 1. Validate staged schemas and select common input fields plus the table's statistics subtree,
-//!    then UNION staged adds and removes into a single input stream.
+//!    then UNION into a single input stream: staged adds, staged removes, and the row counts of
+//!    each staged file (an AGGREGATE by `file_id`).
 //! 2. PROJECT the input stream into rows containing a single column for each check (dictated by the
 //!    check's `project_error` expression).
 //! 3. AGGREGATE into a single row containing a single column for each check (taking the
@@ -31,18 +32,23 @@
 mod checks;
 mod schemas;
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 pub(super) use checks::{
     AddFileFieldsCheck, AppendOnlyCheck, ClusteringStatsCheck, NumRecordsCheck,
-    RemoveFileFieldsCheck,
+    StagedFileFieldsCheck, StagedFileOnceCheck,
 };
 use schemas::{
     ERROR_SCHEMA, ERROR_SUFFIX, INPUT_SCHEMA, IS_VALID_SUFFIX, RESULT_COLUMNS, RESULT_SCHEMA,
+    STAGED_FILE_IDS_SCHEMA,
 };
 
+use super::{FILE_ID_SCHEMA, null_except};
 use crate::engine_data::{GetData, RowVisitor};
-use crate::expressions::{ColumnName, Expression, Predicate, Scalar, StructData, col, null_lit};
+use crate::expressions::{
+    ColumnName, Expression, Predicate, Scalar, StructData, col, column_name, null_lit,
+};
 use crate::plans::ir::nodes::{Agg, Aggregate};
 use crate::plans::{Plan, PlanBuilder, RelationRef};
 use crate::schema::{DataType, SchemaRef, StructField, StructType, ToSchema};
@@ -187,6 +193,56 @@ pub(super) fn validate_result(
     CheckResultVisitor { checks }.visit_rows_of(batch.as_ref())
 }
 
+/// Fails with a schema error unless `relation` has every leaf column of `required`, with the same
+/// type. A path through a field that is not a struct fails with the error of the path walk.
+pub(super) fn ensure_input_columns(
+    relation: &RelationRef,
+    required: &StructType,
+) -> KernelResult<()> {
+    let required = required.leaves(None);
+    let (columns, types) = required.as_ref();
+    for (column, expected) in columns.iter().zip(types) {
+        let actual = input_column_type(relation, column)?;
+        if actual != expected {
+            return Err(KernelError::schema(format!(
+                "Unexpected input type at {column}; expected {expected}, got {actual}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Returns the type of `column` in `relation`. A missing field on the path fails with a schema
+/// error that names the column and the relation. Any other error of the path walk is returned as
+/// is.
+fn input_column_type<'a>(
+    relation: &'a RelationRef,
+    column: &ColumnName,
+) -> KernelResult<&'a DataType> {
+    let missing = Cell::new(false);
+    let mut leaf = None;
+    let walk = relation.schema().visit_fields_of_path_by(
+        column,
+        |schema, name| {
+            let field = schema.field(name);
+            missing.set(field.is_none());
+            field
+        },
+        |field| leaf = Some(field),
+    );
+    match (walk, leaf) {
+        (Ok(()), Some(field)) => Ok(field.data_type()),
+        (Ok(()), None) => Err(KernelError::internal_error(format!(
+            "The path of input column {column} is empty"
+        ))),
+        (Err(_), _) if missing.get() => Err(KernelError::schema(format!(
+            "Input relation '{}' has no column {column}",
+            relation.id()
+        ))),
+        (Err(error), _) => Err(error),
+    }
+}
+
 fn build_input(
     adds: &[RelationRef],
     removes: &[RelationRef],
@@ -201,51 +257,70 @@ fn build_input(
             )
             .build(&INPUT_SCHEMA)?,
     );
-    let add_type = schema.field_at(&ColumnName::new(["add"]))?.data_type();
-    let remove_type = schema.field_at(&ColumnName::new(["remove"]))?.data_type();
-    let add_row = Expression::struct_from([
-        Expression::struct_from([
-            col!("path"),
-            col!("size"),
-            col!("modificationTime"),
-            col!("stats"),
-        ]),
-        null_lit(remove_type.clone()),
+    let DataType::Struct(add_type) = schema.field_at(&ColumnName::new(["add"]))?.data_type() else {
+        return Err(KernelError::internal_error("Expected an action struct"));
+    };
+    let add_value = Expression::struct_from([
+        col!("path"),
+        col!("size"),
+        col!("modificationTime"),
+        col!("stats"),
     ]);
-    let remove_row = Expression::struct_from([
-        null_lit(add_type.clone()),
-        Expression::struct_from([col!("path"), col!("size")]),
-    ]);
-    let mut inputs = Vec::new();
-    for (relations, row, data_type) in [
-        (adds, add_row, add_type),
-        (removes, remove_row, remove_type),
-    ] {
-        let DataType::Struct(required) = data_type else {
-            return Err(KernelError::internal_error("Expected an action struct"));
-        };
-        let required = required.leaves(None);
-        let (columns, types) = required.as_ref();
-        for relation in relations {
-            for (column, expected) in columns.iter().zip(types) {
-                let actual = relation.schema().field_at(column)?.data_type();
-                if actual != expected {
-                    return Err(KernelError::schema(format!(
-                        "Unexpected input type at {column}; expected {expected}, got {actual}"
-                    )));
-                }
-            }
-            inputs.push(
-                PlanBuilder::relation_source(relation.clone())
-                    .project(row.clone(), schema.clone())?,
-            );
-        }
+    let mut rows = Vec::new();
+    let mut counts = Vec::new();
+    for relation in adds {
+        ensure_input_columns(relation, add_type)?;
+        let source = PlanBuilder::relation_source(relation.clone());
+        rows.push(input_row(
+            &schema,
+            source.clone(),
+            "add",
+            add_value.clone(),
+        )?);
+        counts.push(source.project(
+            Expression::struct_from([col!("path"), col!("path"), null_lit(DataType::STRING)]),
+            STAGED_FILE_IDS_SCHEMA.clone(),
+        )?);
     }
-    if inputs.is_empty() {
+    for relation in removes {
+        ensure_input_columns(relation, &FILE_ID_SCHEMA)?;
+        let source = PlanBuilder::relation_source(relation.clone());
+        rows.push(input_row(
+            &schema,
+            source.clone(),
+            "remove",
+            Expression::struct_from([col!("file_id")]),
+        )?);
+        counts.push(source.project(
+            Expression::struct_from([col!("file_id"), null_lit(DataType::STRING), col!("file_id")]),
+            STAGED_FILE_IDS_SCHEMA.clone(),
+        )?);
+    }
+    if !counts.is_empty() {
+        let counts =
+            PlanBuilder::union_all(counts)?.aggregate_by([column_name!("file_id")], |aggs| {
+                aggs.count(column_name!("adds"))
+                    .count(column_name!("removes"))
+            })?;
+        let count = Expression::struct_from([col!("file_id"), col!("adds"), col!("removes")]);
+        rows.push(input_row(&schema, counts, "staged_file_count", count)?);
+    }
+
+    if rows.is_empty() {
         PlanBuilder::values(schema, vec![])
     } else {
-        PlanBuilder::union_all(inputs)
+        PlanBuilder::union_all(rows)
     }
+}
+
+/// Projects `plan` to an input row whose `slot` field is `value`. All other fields are null.
+fn input_row(
+    schema: &SchemaRef,
+    plan: PlanBuilder,
+    slot: &str,
+    value: Expression,
+) -> KernelResult<PlanBuilder> {
+    plan.project(null_except(schema, &[(slot, value)]), schema.clone())
 }
 
 fn invalid_summary(message: impl AsRef<str>) -> KernelError {

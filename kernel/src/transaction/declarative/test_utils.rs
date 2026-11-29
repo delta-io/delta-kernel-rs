@@ -20,7 +20,8 @@ pub(super) static STATS_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 #[derive(Debug)]
 pub(super) enum StagedAction {
     Add(Option<&'static str>, Option<i64>, Option<i64>),
-    Remove(Option<&'static str>, Option<i64>),
+    /// A `remove_files_ref` row with this `file_id`.
+    Remove(Option<&'static str>),
     AddWithStats(&'static str, Stats),
 }
 
@@ -41,11 +42,11 @@ pub(super) fn make_ref(
 ) -> KernelResult<RelationRef> {
     let (name, input) = match action {
         StagedAction::Add(path, size, modified) => ("adds", fields_input(*path, *size, *modified)?),
-        StagedAction::Remove(path, size) => (
+        StagedAction::Remove(file_id) => (
             "removes",
             PlanBuilder::values(
-                schema_ref! { nullable "path": STRING, nullable "size": LONG },
-                vec![vec![string(*path), long(*size)]],
+                schema_ref! { nullable "file_id": STRING },
+                vec![vec![string(*file_id)]],
             )?,
         ),
         StagedAction::AddWithStats(path, stats) => {
