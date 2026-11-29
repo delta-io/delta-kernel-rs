@@ -37,7 +37,7 @@ use std::sync::Arc;
 
 pub(super) use checks::{
     AddFileFieldsCheck, AppendOnlyCheck, ClusteringStatsCheck, NumRecordsCheck,
-    StagedFileFieldsCheck, StagedFileOnceCheck,
+    StagedFileFieldsCheck, StagedFileOnceCheck, UnclusteredAddCheck,
 };
 use schemas::{
     ERROR_SCHEMA, ERROR_SUFFIX, INPUT_SCHEMA, IS_VALID_SUFFIX, RESULT_COLUMNS, RESULT_SCHEMA,
@@ -53,6 +53,7 @@ use crate::plans::ir::nodes::{Agg, Aggregate};
 use crate::plans::{Plan, PlanBuilder, RelationRef};
 use crate::schema::{DataType, SchemaRef, StructField, StructType, ToSchema};
 use crate::struct_patch::StructPatchBuilder;
+use crate::transaction::add_files_schema_with;
 use crate::{EngineData, KernelError, KernelResult, KernelResultIterator};
 
 /// Checks selected from the transaction's effective configuration, in validation order.
@@ -266,16 +267,42 @@ fn build_input(
         col!("modificationTime"),
         col!("stats"),
     ]);
+    let add_columns = add_files_schema_with(true, true);
     let mut rows = Vec::new();
     let mut counts = Vec::new();
     for relation in adds {
         ensure_input_columns(relation, add_type)?;
+        // The add action has only the columns of the add files schema. Any other column fails, so
+        // that no staged value is lost.
+        if let Some(field) = relation
+            .schema()
+            .fields()
+            .find(|field| !add_columns.contains(field.name()))
+        {
+            return Err(KernelError::schema(format!(
+                "Staged add relation has column '{}', which is not in the add files schema",
+                field.name()
+            )));
+        }
         let source = PlanBuilder::relation_source(relation.clone());
         rows.push(input_row(
             &schema,
             source.clone(),
             "add",
             add_value.clone(),
+        )?);
+
+        // An add without a clustering provider column has no provider.
+        let provider = if relation.schema().contains("clusteringProvider") {
+            col!("clusteringProvider")
+        } else {
+            null_lit(DataType::STRING)
+        };
+        rows.push(input_row(
+            &schema,
+            source.clone(),
+            "add_clustering",
+            Expression::struct_from([col!("path"), provider]),
         )?);
         counts.push(source.project(
             Expression::struct_from([col!("path"), col!("path"), null_lit(DataType::STRING)]),

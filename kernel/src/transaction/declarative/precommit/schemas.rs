@@ -6,7 +6,8 @@ use super::StagedDataCheck;
 use super::checks::{
     AddFileFieldsCheck, AddFileFieldsError, AppendOnlyCheck, AppendOnlyError, ClusteringStatsCheck,
     ClusteringStatsError, NumRecordsCheck, NumRecordsError, StagedFileFieldsCheck,
-    StagedFileFieldsError, StagedFileOnceCheck, StagedFileOnceError,
+    StagedFileFieldsError, StagedFileOnceCheck, StagedFileOnceError, UnclusteredAddCheck,
+    UnclusteredAddError,
 };
 use crate::schema::{
     ColumnNamesAndTypes, DataType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref,
@@ -25,6 +26,7 @@ const CHECK_SCHEMAS: &[CheckSchema] = &[
         StagedFileFieldsError::to_schema,
     ),
     (StagedFileOnceCheck::NAME, StagedFileOnceError::to_schema),
+    (UnclusteredAddCheck::NAME, UnclusteredAddError::to_schema),
     (AppendOnlyCheck::NAME, AppendOnlyError::to_schema),
     (NumRecordsCheck::NAME, NumRecordsError::to_schema),
     (ClusteringStatsCheck::NAME, ClusteringStatsError::to_schema),
@@ -34,7 +36,9 @@ const CHECK_SCHEMAS: &[CheckSchema] = &[
 /// `add.stats` with the table's statistics schema.
 ///
 /// - `add`: one staged add.
-/// - `remove`: one staged remove, with its `file_id`.
+/// - `remove`: one staged remove.
+/// - `add_clustering`: one staged add, with its `clusteringProvider`. Null when the relation has
+///   no such column.
 /// - `staged_file_count`: one distinct staged `file_id`, with its row count of adds and removes.
 pub(super) static INPUT_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     nullable "add": {
@@ -45,6 +49,10 @@ pub(super) static INPUT_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     },
     nullable "remove": {
         nullable "file_id": STRING,
+    },
+    nullable "add_clustering": {
+        nullable "path": STRING,
+        nullable "clusteringProvider": STRING,
     },
     nullable "staged_file_count": {
         nullable "file_id": STRING,

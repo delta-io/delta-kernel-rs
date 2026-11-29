@@ -37,6 +37,19 @@ pub(crate) fn validate_add_files(
         .validate_batches(adds)
 }
 
+/// Runs only the partition-key rule on one batch of staged adds.
+#[cfg(feature = "declarative-plans")]
+pub(super) fn validate_partition_keys_batch(
+    batch: &dyn EngineData,
+    physical_partition_columns: impl IntoIterator<Item = String>,
+) -> KernelResult<()> {
+    let validations: Vec<Box<dyn Validation>> = vec![Box::new(PartitionKeysValidation {
+        physical_partition_columns: physical_partition_columns.into_iter().collect(),
+    })];
+    let mut validator = StagedDataValidator::new(&ADD_FILE_COLUMNS_FOR_VALIDATION, validations);
+    RowVisitor::visit_rows_of(&mut validator, batch)
+}
+
 // TODO(#3757): Merge this validation into StagedDataValidator::for_add_files.
 /// Rejects batches with non-null clustering providers.
 pub(crate) fn validate_no_clustering_providers_set(
@@ -125,6 +138,31 @@ impl Validation for MandatoryAddFileValidation {
             "modificationTime",
         )?;
         Ok(())
+    }
+}
+
+/// The partition-key rule of [`MandatoryAddFileValidation`], run on its own.
+#[cfg(feature = "declarative-plans")]
+struct PartitionKeysValidation {
+    physical_partition_columns: HashSet<String>,
+}
+
+#[cfg(feature = "declarative-plans")]
+impl Validation for PartitionKeysValidation {
+    fn validate_row<'a>(
+        &mut self,
+        row: usize,
+        getters: &[&'a dyn GetData<'a>],
+    ) -> KernelResult<()> {
+        let path: &str = getters[PATH]
+            .get_opt(row, "path")?
+            .ok_or_else(|| KernelError::missing_data("AddFile is missing required field 'path'"))?;
+        let partition_values = validate_required_field_exist(
+            getters[PARTITION_VALUES].get_map(row, "partitionValues")?,
+            path,
+            "partitionValues",
+        )?;
+        validate_partition_keys(path, partition_values, &self.physical_partition_columns)
     }
 }
 

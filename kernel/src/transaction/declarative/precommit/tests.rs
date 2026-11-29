@@ -259,8 +259,8 @@ fn clustering_statistics_identify_failing_physical_column(
                     col!("path"),
                 )
                 .prepend(
-                    StructField::nullable("unused", DataType::STRING),
-                    lit("ignored"),
+                    StructField::nullable("clusteringProvider", DataType::STRING),
+                    lit("liquid"),
                 )
         })?
     } else {
@@ -362,6 +362,20 @@ fn rejects_missing_or_mistyped_input_columns(
     };
     let error = build_plan(&adds, &removes, &checks, &STATS_SCHEMA).unwrap_err();
     assert!(error.to_string().contains(expected_error), "{error}");
+    Ok(())
+}
+
+#[test]
+fn add_relation_fails_on_its_first_unknown_column() -> KernelResult<()> {
+    let schema = fields_input(Some("part"), Some(1), Some(1))?.build()?.schema;
+    let patched = SchemaStructPatchBuilder::new()
+        .append(StructField::nullable("deletionVector", DataType::STRING))
+        .build(&schema)?;
+    let adds = vec![RelationRef::new("unknown_columns", Arc::new(patched))];
+    let checks: CheckList = vec![Box::new(AddFileFieldsCheck)];
+    let error = build_plan(&adds, &[], &checks, &STATS_SCHEMA).unwrap_err();
+    assert!(matches!(error, KernelError::Schema(_)), "{error}");
+    assert!(error.to_string().contains("has column 'deletionVector'"), "{error}");
     Ok(())
 }
 

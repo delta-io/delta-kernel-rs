@@ -194,6 +194,40 @@ impl StagedDataCheck for StagedFileOnceCheck {
     }
 }
 
+/// Requires no clustering provider on an add when the table does not support clustering. The
+/// materialized error contains the `path` of a failing add, which may be null.
+pub(in crate::transaction::declarative) struct UnclusteredAddCheck;
+
+/// The add rejected because it sets a clustering provider.
+#[derive(ToSchema, TryFromStructData)]
+pub(in crate::transaction::declarative) struct UnclusteredAddError {
+    path: Option<String>,
+}
+
+impl StagedDataCheck for UnclusteredAddCheck {
+    type ErrorInfo = UnclusteredAddError;
+
+    const NAME: &'static str = "clustering_provider";
+
+    fn project_error(&self) -> Expression {
+        let is_failed = Predicate::and(
+            Predicate::is_not_null(col!("add_clustering")),
+            Predicate::is_not_null(col!("add_clustering.clusteringProvider")),
+        );
+        Expression::struct_with_nullability_from(
+            [col!("add_clustering.path")],
+            Expression::from(is_failed),
+        )
+    }
+
+    fn build_error(&self, sample: UnclusteredAddError) -> KernelResult<KernelError> {
+        Ok(KernelError::invalid_transaction_state(format!(
+            "AddFile {} sets clusteringProvider, which requires the 'clustering' writer feature",
+            file_context(sample.path.as_deref())
+        )))
+    }
+}
+
 /// Rejects every staged remove when selected for an append-only, data-changing transaction.
 /// The materialized error contains the remove `file_id`, which may be null.
 pub(in crate::transaction::declarative) struct AppendOnlyCheck;

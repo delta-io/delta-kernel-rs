@@ -23,6 +23,15 @@ use crate::schema::{ColumnNamesAndTypes, DataType};
 use crate::utils::require;
 use crate::{EngineData, KernelError, KernelResult};
 
+/// Checks the partition keys of one batch of staged adds. The other add-file rules are not run.
+#[cfg(feature = "declarative-plans")]
+pub(in crate::transaction) fn validate_add_file_partition_keys(
+    batch: &dyn EngineData,
+    physical_partition_columns: impl IntoIterator<Item = String>,
+) -> KernelResult<()> {
+    addfile::validate_partition_keys_batch(batch, physical_partition_columns)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RowTrackingEnablement {
     Enabled,

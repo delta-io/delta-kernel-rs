@@ -52,7 +52,7 @@ use crate::{
 };
 
 mod update_table;
-mod write_validation;
+pub(in crate::transaction) mod write_validation;
 
 /// The encoded commit actions, plus the state the post-commit CRC and snapshot are built from.
 struct CommitBatches<'a> {
