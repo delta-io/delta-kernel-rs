@@ -522,12 +522,16 @@ impl DeletionVectorDescriptor {
         }
     }
 
-    /// Read a dv in stored form into a [`RoaringTreemap`]
-    // A few notes:
-    //  - dvs write integers in BOTH big and little endian format. The magic and dv itself are
-    //  little, while the version, size, and checksum are big
-    //  - dvs can potentially indicate the size in the delta log, and _also_ in the file. If both
-    //  are present, we assert they are the same
+    /// Reads a DV in stored form into a [`RoaringTreemap`].
+    ///
+    /// The reader applies these rules:
+    /// - DVs write integers in both byte orders. The magic and the bitmap are little-endian. The
+    ///   version, size and checksum are big-endian.
+    /// - The size can appear in the delta log and in the file. If both are present, they must
+    ///   match.
+    /// - An absent `offset` on a file DV is read as 1, the first blob after the version byte.
+    ///   `PROTOCOL.md` says to read it as 0. A Puffin-framed file needs an explicit `offset` of at
+    ///   least 4, and the read fails without one.
     pub fn read(
         &self,
         storage: Arc<dyn StorageHandler>,
@@ -537,28 +541,8 @@ impl DeletionVectorDescriptor {
             None => {
                 let byte_slice = z85::decode(&self.path_or_inline_dv)
                     .map_err(|_| KernelError::deletion_vector("Failed to decode DV"))?;
-                require!(
-                    byte_slice.len() >= INLINE_DELETION_VECTOR_MAGIC_SIZE,
-                    KernelError::deletion_vector(
-                        "Inline deletion vector payload must contain at least 4 bytes"
-                    )
-                );
-                let magic = slice_to_u32(
-                    &byte_slice[..INLINE_DELETION_VECTOR_MAGIC_SIZE],
-                    Endian::Little,
-                )?;
-                match magic {
-                    ROARING_BITMAP_PORTABLE_MAGIC => {
-                        RoaringTreemap::deserialize_from(&byte_slice[4..])
-                            .map_err(|err| KernelError::DeletionVector(err.to_string()))
-                    }
-                    ROARING_BITMAP_NATIVE_MAGIC => Err(KernelError::deletion_vector(
-                        "Native serialization in inline bitmaps is not yet supported",
-                    )),
-                    _ => Err(KernelError::DeletionVector(format!(
-                        "Invalid magic {magic}"
-                    ))),
-                }
+                // Kernel reads the bitmap and ignores the bytes after it, as for file DVs.
+                parse_bitmap_prefix(&byte_slice).map(|(bitmap, _)| bitmap)
             }
             Some(path) => {
                 let size_in_bytes: u32 =
@@ -567,6 +551,12 @@ impl DeletionVectorDescriptor {
                         .or(Err(KernelError::DeletionVector(format!(
                             "size_in_bytes doesn't fit in usize for {path}"
                         ))))?;
+                require!(
+                    size_in_bytes >= 4,
+                    KernelError::DeletionVector(format!(
+                        "DV size_in_bytes {size_in_bytes} is below the 4-byte magic for {path}"
+                    ))
+                );
 
                 let dv_data = storage
                     .read_files(vec![(path.clone(), None)])?
@@ -585,7 +575,7 @@ impl DeletionVectorDescriptor {
                 // | 4 bytes       |  dv_size        |
                 // +---------------+-----------------+
                 // | 4 bytes       |  magic value    |
-                // +---------------+-----------------+ <- bitmap_start
+                // +---------------+-----------------+ <- start of bitmap
                 // | dv_size - 4   |  bitmap         |
                 // +---------------+-----------------+ <- crc_start
                 // | 4 bytes       |  CRC            |
@@ -600,8 +590,6 @@ impl DeletionVectorDescriptor {
                             self.offset
                         ))))?;
                 let magic_start = this_dv_start + 4;
-                // bitmap_start = this_dv_start + 4 (dv_size field) + 4 (magic field)
-                let bitmap_start = this_dv_start + 8;
                 // crc_start = this_dv_start + 4 (dv_size field) + dv_size (magic field + bitmap)
                 // Safety: size_in_bytes is checked to fit in u32 which for all known platforms
                 // should fix in usize range.
@@ -614,17 +602,12 @@ impl DeletionVectorDescriptor {
                 );
 
                 cursor.set_position(this_dv_start as u64);
-                let dv_size = read_u32(&mut cursor, Endian::Big)?;
+                let dv_size = read_u32(&mut cursor)?;
                 require!(
                     dv_size == size_in_bytes,
                     KernelError::DeletionVector(format!(
                         "DV size mismatch for {path}. Log indicates {size_in_bytes}, file says: {dv_size}"
                     ))
-                );
-                let magic = read_u32(&mut cursor, Endian::Little)?;
-                require!(
-                    magic == ROARING_BITMAP_PORTABLE_MAGIC,
-                    KernelError::DeletionVector(format!("Invalid magic {magic} for {path}"))
                 );
 
                 let bytes = cursor.into_inner();
@@ -641,7 +624,7 @@ impl DeletionVectorDescriptor {
 
                 let mut crc_cursor: Cursor<Bytes> =
                     Cursor::new(bytes.slice(crc_start..crc_start + 4));
-                let crc = read_u32(&mut crc_cursor, Endian::Big)?;
+                let crc = read_u32(&mut crc_cursor)?;
                 let crc32 = create_dv_crc32();
                 // CRC is calculated from magic field through end of bitmap
                 // Safety: verified bytes is larger than crc_start + 4, above.
@@ -652,14 +635,15 @@ impl DeletionVectorDescriptor {
                         "CRC32 checksum mismatch for {path}. Got: {crc}, expected: {expected_crc}"
                     ))
                 );
-                // Safety: verified bytes is larger than crc_start + 4, above.
-                let dv_bytes = bytes.slice(bitmap_start..crc_start);
-                let cursor = Cursor::new(dv_bytes);
-                RoaringTreemap::deserialize_from(cursor).map_err(|err| {
-                    KernelError::DeletionVector(format!(
-                        "Failed to deserialize deletion vector for {path}: {err}"
-                    ))
-                })
+                // Safety: verified bytes is larger than crc_start + 4, above. The magic and bitmap
+                // span magic_start..crc_start.
+                let (bitmap, _) = parse_bitmap_prefix(&bytes.slice(magic_start..crc_start))
+                    .map_err(|err| {
+                        KernelError::DeletionVector(format!(
+                            "Failed to read deletion vector for {path}: {err}"
+                        ))
+                    })?;
+                Ok(bitmap)
             }
         }
     }
@@ -711,38 +695,45 @@ impl DeletionVectorDescriptor {
     }
 }
 
-enum Endian {
-    Big,
-    Little,
-}
-
 /// Factory function to create a CRC-32 instance using the ISO HDLC algorithm.
 /// This ensures consistent CRC algorithm usage for deletion vectors.
 pub(crate) fn create_dv_crc32() -> Crc<u32> {
     Crc::<u32>::new(&CRC_32_ISO_HDLC)
 }
 
-/// small helper to read a big or little endian u32 from a cursor
-fn read_u32(cursor: &mut Cursor<Bytes>, endian: Endian) -> KernelResult<u32> {
+/// Parses the little-endian portable magic and the portable 64-bit Roaring bitmap at the start of
+/// `bytes`. Returns the bitmap and the bytes after it. Rejects the native magic.
+fn parse_bitmap_prefix(bytes: &[u8]) -> KernelResult<(RoaringTreemap, &[u8])> {
+    let Some((magic_bytes, mut bitmap_bytes)) =
+        bytes.split_first_chunk::<INLINE_DELETION_VECTOR_MAGIC_SIZE>()
+    else {
+        return Err(KernelError::deletion_vector(
+            "Deletion vector bitmap data must contain at least 4 bytes",
+        ));
+    };
+    let magic = u32::from_le_bytes(*magic_bytes);
+    match magic {
+        ROARING_BITMAP_PORTABLE_MAGIC => {
+            let bitmap = RoaringTreemap::deserialize_from(&mut bitmap_bytes)
+                .map_err(|err| KernelError::DeletionVector(err.to_string()))?;
+            Ok((bitmap, bitmap_bytes))
+        }
+        ROARING_BITMAP_NATIVE_MAGIC => Err(KernelError::deletion_vector(
+            "Native serialization in deletion vector bitmap data is not supported",
+        )),
+        _ => Err(KernelError::DeletionVector(format!(
+            "Invalid magic {magic} in deletion vector bitmap data"
+        ))),
+    }
+}
+
+/// Reads a big-endian u32 from a cursor.
+fn read_u32(cursor: &mut Cursor<Bytes>) -> KernelResult<u32> {
     let mut buf = [0; 4];
     cursor
         .read(&mut buf)
         .map_err(|err| KernelError::DeletionVector(err.to_string()))?;
-    match endian {
-        Endian::Big => Ok(u32::from_be_bytes(buf)),
-        Endian::Little => Ok(u32::from_le_bytes(buf)),
-    }
-}
-
-/// decode a slice into a u32
-fn slice_to_u32(buf: &[u8], endian: Endian) -> KernelResult<u32> {
-    let array = buf
-        .try_into()
-        .map_err(|_| KernelError::generic("Must have a 4 byte slice to decode to u32"))?;
-    match endian {
-        Endian::Big => Ok(u32::from_be_bytes(array)),
-        Endian::Little => Ok(u32::from_le_bytes(array)),
-    }
+    Ok(u32::from_be_bytes(buf))
 }
 
 /// helper function to convert a treemap into a boolean vector where, for index i, if the bit is
@@ -1258,7 +1249,9 @@ mod tests {
 
         let err = inline.read(storage, &parent).unwrap_err();
         let msg = err.to_string();
-        assert!(msg.contains("Native serialization in inline bitmaps is not yet supported"));
+        assert!(
+            msg.contains("Native serialization in deletion vector bitmap data is not supported")
+        );
     }
 
     #[test]
@@ -1337,6 +1330,47 @@ mod tests {
             dv_example().read(SyncEngine::new().storage_handler(), &parent),
             "Invalid version 2",
         );
+    }
+
+    #[test]
+    fn test_deletion_vector_read_absent_offset_reads_at_one() {
+        let path = std::fs::canonicalize("tests/data/table-with-dv-small").unwrap();
+        let parent = Url::from_directory_path(path).unwrap();
+        let dv = DeletionVectorDescriptor {
+            offset: None,
+            ..dv_example()
+        };
+        let tree_map = dv
+            .read(SyncEngine::new().storage_handler(), &parent)
+            .unwrap();
+        assert_eq!(tree_map.iter().collect::<Vec<_>>(), vec![0, 9]);
+    }
+
+    // A file DV holds at least the 4-byte magic. The file's own size field matches the descriptor,
+    // so only the `sizeInBytes` check rejects it.
+    #[rstest::rstest]
+    fn test_deletion_vector_read_rejects_size_below_magic(#[values(0, 3)] size_in_bytes: i32) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = vec![1u8];
+        file.extend_from_slice(&(size_in_bytes as u32).to_be_bytes());
+        file.extend_from_slice(&[0u8; 16]);
+        std::fs::write(
+            dir.path()
+                .join("deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin"),
+            file,
+        )
+        .unwrap();
+        let parent = Url::from_directory_path(dir.path()).unwrap();
+        let dv = DeletionVectorDescriptor {
+            size_in_bytes,
+            ..dv_example()
+        };
+        let result = dv.read(SyncEngine::new().storage_handler(), &parent);
+        assert!(
+            matches!(result, Err(KernelError::DeletionVector(_))),
+            "expected a DeletionVector error, got {result:?}"
+        );
+        assert_result_error_with_message(result, "below the 4-byte magic");
     }
 
     #[rstest::rstest]
