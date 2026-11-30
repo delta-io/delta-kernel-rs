@@ -41,7 +41,7 @@ use crate::object_store::DynObjectStore;
 use crate::parquet::arrow::arrow_writer::ArrowWriterOptions;
 use crate::parquet::basic::Compression;
 use crate::parquet::file::properties::{WriterProperties, WriterVersion};
-use crate::path_encoding::{uri_decode_path, uri_encode_path_for_dbr};
+use crate::path_encoding::{uri_decode_path, uri_encode_path};
 use crate::plans::ir::nodes::{
     DynamicScan, FILE_META_SCHEMA, FileType, LIST_FILES_SCHEMA, ListFiles, Operator,
     ParquetDataPageFormat, Project, RelationId, RelationRef, ScanFile, ScanJson, ScanParquet,
@@ -479,7 +479,7 @@ impl SyncPlanExecutor {
                     )));
                 }
                 // Match Delta action-path encoding so listing and log paths join consistently.
-                let relative_path = uri_encode_path_for_dbr(&raw_relative_path).into_owned();
+                let relative_path = uri_encode_path(&raw_relative_path).into_owned();
                 let absolute_path = list_files
                     .base_url
                     .join(&relative_path)
@@ -940,7 +940,7 @@ mod tests {
     }
 
     #[test]
-    fn list_files_recursively_emits_dbr_compatible_paths() -> KernelResult<()> {
+    fn list_files_recursively_emits_encoded_relative_paths() -> KernelResult<()> {
         let executor = SyncPlanExecutor::new(Some(Arc::new(InMemory::new())));
         let root = Url::parse("memory:///table/")?;
         let file = Url::parse("memory:///table/part=one/a%20b%25.parquet")?;
@@ -1006,7 +1006,7 @@ mod tests {
         assert_eq!(
             actual,
             [
-                "München/file.parquet",
+                "M%C3%BCnchen/file.parquet",
                 "_delta_log/00000000000000000000.json",
                 "part=one/a%20b%25.parquet",
             ]

@@ -182,8 +182,8 @@ impl Snapshot {
 
     /// Builds this snapshot's reachable-file paths as a composable plan relation.
     ///
-    /// The plan emits `absolute_path` and nullable `relative_path` columns. Relative paths use the
-    /// same reserved-ASCII escaping and raw non-ASCII form as DBR path strings. This helper accepts
+    /// The plan emits `absolute_path` and nullable `relative_path` columns. Relative paths use
+    /// Kernel URI encoding, including percent-encoded non-ASCII bytes. This helper accepts
     /// one snapshot at a time and has no shallow-clone semantics; connectors can combine
     /// its result with other protected-path sets.
     #[internal_api]
