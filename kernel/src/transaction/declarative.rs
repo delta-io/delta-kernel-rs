@@ -23,7 +23,7 @@ use super::{
 use crate::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
 use crate::actions::{DomainMetadata, SetTransaction};
 use crate::engine_data::{GetData, RowVisitor};
-use crate::expressions::{ColumnName, Expression, Predicate, col, null_lit};
+use crate::expressions::{ColumnName, Expression, MapToStructOptions, Predicate, col, null_lit};
 use crate::plans::{Operation, Plan, PlanBuilder, RelationRef, ScopedPlanExecutor};
 #[cfg(doc)]
 use crate::scan::scan_row_schema;
@@ -67,6 +67,13 @@ pub struct Reads {
     pub files: Option<RelationRef>,
     /// Whether the transaction read the whole table.
     pub whole_table: bool,
+    /// The options that parse the raw partition values of the winning files, such as the time zone
+    /// of an offset-less `TIMESTAMP` value. The default reads those values in UTC. To use the time
+    /// zone of T's scan, read it with `PartitionValuesOptions::timestamp_timezone()` from
+    /// `crate::scan`. If it returns `Some(zone)`, pass `zone` to
+    /// [`MapToStructOptions::with_timestamp_timezone`]. Kernel does not check that the options
+    /// match T's scan.
+    pub partition_value_options: MapToStructOptions,
 }
 
 /// What a retry of a `Retryable` declarative commit must stage again. The earlier attempt may have
@@ -108,6 +115,7 @@ impl<S> Transaction<S, Declarative> {
                     predicate: reads.predicate.clone(),
                     files: reads.files.as_ref().map(relation_id),
                     whole_table: reads.whole_table,
+                    partition_value_options: reads.partition_value_options.clone(),
                 })
                 .unwrap_or_default(),
             operation_metrics: state.operation_metrics.clone(),
@@ -511,6 +519,7 @@ struct ReadsFingerprint {
     predicate: Option<PredicateRef>,
     files: Option<String>,
     whole_table: bool,
+    partition_value_options: MapToStructOptions,
 }
 
 /// The relation ID of `relation`, as a [`Fingerprint`] stores it.

@@ -16,7 +16,7 @@ use crate::committer::{
 use crate::crc::FileStats;
 use crate::engine::sync::SyncEngine;
 use crate::engine::sync::plan::{ScopedSyncPlanExecutor, SyncPlanExecutor};
-use crate::expressions::{MapData, Predicate, UnaryExpressionOp};
+use crate::expressions::{MapData, MapToStructOptions, Predicate, UnaryExpressionOp};
 use crate::metrics::{CommitFailureReason, MetricEvent};
 use crate::object_store::local::LocalFileSystem;
 use crate::plans::ir::nodes::Operator;
@@ -568,6 +568,8 @@ enum RetryChange {
     TransactionVersion,
     /// A provided row-tracking high-water mark.
     RowTrackingHighWaterMark,
+    /// The partition-value options of the reads.
+    PartitionValueOptions,
 }
 
 impl RetryChange {
@@ -635,6 +637,11 @@ fn apply_retry_change(
         RetryChange::RowTrackingHighWaterMark => {
             txn = txn.with_row_tracking_high_water_mark(200)?
         }
+        RetryChange::PartitionValueOptions => txn.reads(Reads {
+            partition_value_options: MapToStructOptions::default()
+                .with_timestamp_timezone("America/Los_Angeles"),
+            ..Default::default()
+        }),
     }
     Ok(txn)
 }
@@ -701,7 +708,8 @@ fn retry_with_changed_staging_fails_before_any_write(
         RetryChange::SystemDomainMetadata,
         RetryChange::DomainRemoval,
         RetryChange::TransactionVersion,
-        RetryChange::RowTrackingHighWaterMark
+        RetryChange::RowTrackingHighWaterMark,
+        RetryChange::PartitionValueOptions
     )]
     change: RetryChange,
 ) -> Result<()> {
