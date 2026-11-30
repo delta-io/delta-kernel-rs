@@ -167,7 +167,6 @@ pub struct ModeSelectionRequiresDeclarativePlans;
 ///     engine: &dyn Engine,
 ///     executor: &dyn ScopedPlanExecutor,
 ///     adds: RelationRef,
-///     removes: RelationRef,
 /// ) -> Result<CommitResult<UpdateTable, Declarative>> {
 ///     let mut txn = snapshot
 ///         .update_table(UpdateTableOperation::Write, "connector/1.0", true)
@@ -175,8 +174,7 @@ pub struct ModeSelectionRequiresDeclarativePlans;
 ///         .with_transaction_id("app", 1)
 ///         .build(engine, Box::new(FileSystemCommitter::new()))?;
 ///     txn.add_files_ref(adds);
-///     txn.remove_files_ref(removes);
-///     Ok(txn.commit_declarative(executor)?)
+///     Ok(txn.commit_declarative(engine, executor)?)
 /// }
 /// ```
 #[cfg(feature = "declarative-plans")]
@@ -203,7 +201,7 @@ pub struct DeclarativeCommit;
 ///         .with_table_properties([("app.version", "1")])
 ///         .build(engine, Box::new(FileSystemCommitter::new()))?;
 ///     txn.add_files_ref(adds);
-///     Ok(txn.commit_declarative(executor)?)
+///     Ok(txn.commit_declarative(engine, executor)?)
 /// }
 /// ```
 #[cfg(feature = "declarative-plans")]

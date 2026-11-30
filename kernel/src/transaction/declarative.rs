@@ -1,3 +1,4 @@
+mod commit;
 mod precommit;
 #[cfg(test)]
 mod test_utils;
@@ -10,7 +11,9 @@ use precommit::{
 };
 
 use super::imperative::write_validation;
-use super::{CommitResult, Declarative, Transaction, UpdateTable, mandatory_add_file_schema};
+use super::{
+    CommitResult, CreateTable, Declarative, Transaction, UpdateTable, mandatory_add_file_schema,
+};
 use crate::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
 use crate::engine_data::{GetData, RowVisitor};
 use crate::expressions::{ColumnName, Expression, Predicate, col, null_lit};
@@ -19,7 +22,7 @@ use crate::plans::{Operation, Plan, PlanBuilder, RelationRef, ScopedPlanExecutor
 use crate::scan::scan_row_schema;
 use crate::schema::{ColumnNamesAndTypes, DataType, SchemaRef, StructType, lazy_schema_ref};
 use crate::table_features::TableFeature;
-use crate::{EngineData, KernelError, KernelResult, PredicateRef};
+use crate::{Engine, EngineData, KernelError, KernelResult, PredicateRef, Result};
 
 /// Rows that name a file by its `file_id`. This is the schema of [`Transaction::remove_files_ref`]
 /// and of [`Reads::files`].
@@ -36,41 +39,51 @@ pub static FILE_ID_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 /// `Reads::default()` means that the transaction read nothing. A scan with no predicate reads
 /// every file. Such a scan sets `whole_table`, or passes the files that it returned in `files`.
 ///
+/// A blind append ([`with_blind_append`]) must read nothing. If a blind append's reads set a
+/// predicate, files or `whole_table`, its commit returns
+/// [`KernelError::InvalidTransactionState`] and writes nothing.
+///
 /// Kernel stores the reads and does not use them to detect conflicts. Before a commit, the
 /// pre-commit check validates the schema of [`Reads::files`].
+///
+/// [`with_blind_append`]: crate::transaction::TransactionBuilder::with_blind_append
 #[derive(Debug, Clone, Default)]
 pub struct Reads {
     /// The read predicate, over logical columns. `None` does not mean that the transaction read
     /// the whole table. Set `whole_table` or `files` for that.
     pub predicate: Option<PredicateRef>,
     /// The files that the transaction's scans returned, as rows of [`FILE_ID_SCHEMA`]. `None`
-    /// means that the transaction ran no scan. Kernel reads only `file_id` and ignores other
-    /// columns.
+    /// means that the transaction ran no scan. A predicate needs the files of its scan, so a
+    /// commit with a predicate and no files returns [`KernelError::InvalidTransactionState`]. A
+    /// scan that returned no file gives an empty relation. Kernel reads only `file_id` and
+    /// ignores other columns.
     pub files: Option<RelationRef>,
     /// Whether the transaction read the whole table.
     pub whole_table: bool,
 }
 
-impl<S> Transaction<S, Declarative> {
+impl Transaction<CreateTable, Declarative> {
     /// Consume the transaction and commit it to the table.
     ///
-    /// See [`Transaction::commit`] for result semantics and validation requirements.
-    /// The executor runs plans against staged relations, which must remain available in its scope.
+    /// Declarative create-table commits are not implemented and always return
+    /// [`KernelError::Unsupported`].
     pub fn commit_declarative(
         self,
+        _engine: &dyn Engine,
         _executor: &dyn ScopedPlanExecutor,
-    ) -> KernelResult<CommitResult<S, Declarative>> {
-        Err(KernelError::unsupported(
-            "Declarative transaction commits are not implemented",
-        ))
+    ) -> Result<CommitResult<CreateTable, Declarative>> {
+        Err(KernelError::unsupported("Declarative create-table commits are not implemented").into())
     }
+}
 
+impl<S> Transaction<S, Declarative> {
     /// Add files to include in this transaction. This API generally enables the engine to
     /// add/append/insert data (files) to the table. Note that this API can be called multiple times
     /// to add multiple relations.
     ///
     /// The expected schema for `add_metadata` is given by [`Transaction::add_files_schema`].
-    /// The relation can also have the optional `tags` and `clusteringProvider` columns.
+    /// The relation can also have the optional `tags` and `clusteringProvider` columns. Before a
+    /// commit, the pre-commit check rejects a relation with any other column.
     /// The relation must remain available in the executor passed to
     /// [`commit_declarative`](Self::commit_declarative) until commit completes. Staging does not
     /// execute the relation or validate its rows.
@@ -81,7 +94,6 @@ impl<S> Transaction<S, Declarative> {
     /// Performs validation against this transaction's staged file actions by executing a
     /// declarative plan (containing the needed set of validations). See `precommit` module for
     /// plan-based check logic.
-    #[allow(dead_code)]
     fn validate_file_actions(&self, executor: &dyn ScopedPlanExecutor) -> KernelResult<()> {
         let staged = &self.staged_data_changes;
         if let Some(files) = staged.reads.as_ref().and_then(|reads| reads.files.as_ref()) {
@@ -231,7 +243,9 @@ impl Transaction<UpdateTable, Declarative> {
         self.staged_data_changes.remove_files.push(files);
     }
 
-    /// Records what this transaction read. A later call replaces the reads of an earlier call.
+    /// Records what this transaction read. A later call replaces the reads of an earlier call. If
+    /// a blind append's reads set a predicate, files or `whole_table`, its commit returns
+    /// [`KernelError::InvalidTransactionState`], as [`Reads`] says.
     ///
     /// [`Reads::files`] must remain available in the executor passed to
     /// [`commit_declarative`](Self::commit_declarative) until commit completes. Staging does not
@@ -984,15 +998,23 @@ mod tests {
     }
 
     #[test]
-    fn commit_returns_unsupported_error() -> Result<()> {
-        let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
-        let txn = snapshot
-            .update_table(UpdateTableOperation::Write, "test-engine", true)
-            .with_execution_mode::<Declarative>()
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+    fn create_table_commit_returns_unsupported_error() -> Result<()> {
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+        let engine = SyncEngine::new();
+        let txn = create_table(
+            tempdir.path().to_string_lossy(),
+            schema_ref! { nullable "id": LONG },
+            "test-engine",
+            true,
+        )
+        .with_execution_mode::<Declarative>()
+        .build(&engine, Box::new(FileSystemCommitter::new()))?;
         let executor = SyncPlanExecutor::default().get_scoped();
-        let error = txn.commit_declarative(&executor).unwrap_err();
-        assert!(matches!(&error, KernelError::Unsupported(_)));
+        let error = txn.commit_declarative(&engine, &executor).unwrap_err();
+        assert!(matches!(
+            &error,
+            crate::Error::Kernel(KernelError::Unsupported(_))
+        ));
         assert!(error.to_string().contains("not implemented"));
         Ok(())
     }

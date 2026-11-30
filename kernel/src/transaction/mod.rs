@@ -360,6 +360,10 @@ struct TransactionState {
     // enabled. Used for determining which columns require statistics collection. Expected to be
     // physical column names.
     physical_clustering_columns: Option<Vec<ColumnName>>,
+    // Kept across commit attempts so that a winner with this id is recognised as an earlier
+    // attempt of this transaction.
+    #[cfg(feature = "declarative-plans")]
+    txn_id: String,
 }
 
 /// The manifest a transaction will write. Root-file and content-tree commits are mutually
@@ -1237,6 +1241,8 @@ mod tests {
                     #[cfg(feature = "adaptive-metadata-in-dev")]
                     manifest_write,
                     physical_clustering_columns,
+                    #[cfg(feature = "declarative-plans")]
+                    txn_id,
                 },
             staged_data_changes:
                 Imperative {
@@ -1266,6 +1272,8 @@ mod tests {
         assert!(!skip_dedup_validation);
         assert!(set_transactions.is_empty());
         assert_eq!(commit_timestamp, expected_commit_timestamp);
+        #[cfg(feature = "declarative-plans")]
+        assert!(!txn_id.is_empty());
         assert!(user_domain_metadata_additions.is_empty());
         assert!(system_domain_metadata_additions.is_empty());
         assert!(provided_row_tracking_high_water_mark.is_none());

@@ -86,6 +86,8 @@ pub trait Committer: Send {
     /// Each relation must have the same schema and remain valid within the provided `executor`
     /// until this method returns.
     /// Implementations must also provide the same atomicity and conflict behavior as `commit`.
+    /// [`CommitResponse::Committed`] holds the [`FileMeta`](crate::FileMeta) of the committed
+    /// file, and Kernel reports its `last_modified` as it is.
     #[cfg(feature = "declarative-plans")]
     fn commit_declarative(
         &self,

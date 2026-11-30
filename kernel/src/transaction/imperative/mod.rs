@@ -713,7 +713,7 @@ static DATA_CHANGE_COLUMN: LazyLock<StructField> =
     LazyLock::new(|| StructField::not_null("dataChange", DataType::BOOLEAN));
 
 /// Builds the projection for converting add file metadata into commit-ready Add actions.
-fn build_add_action_projection(
+pub(in crate::transaction) fn build_add_action_projection(
     input_schema: &StructType,
     data_change: bool,
 ) -> KernelResult<(SchemaRef, Expression)> {

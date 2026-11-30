@@ -1,14 +1,23 @@
 use std::sync::{Arc, LazyLock};
 
+use serde_json::Value;
+use tempfile::TempDir;
+use url::Url;
+
 use super::precommit::StagedInputs;
-use crate::KernelResult;
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::arrow::array::RecordBatch;
+use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_data::{EngineDataArrowExt, fix_nested_null_masks};
+use crate::engine::sync::SyncEngine;
 use crate::engine::sync::plan::ScopedSyncPlanExecutor;
 use crate::expressions::{Expression, Scalar, StructData, col, lit};
 use crate::plans::{Operation, PlanBuilder, PlanExecutor, RelationRef, ScopedPlanExecutor};
 use crate::schema::{DataType, SchemaRef, ToSchema, lazy_schema_ref, schema_ref};
+use crate::snapshot::{Snapshot, SnapshotRef};
+use crate::transaction::create_table::create_table;
+use crate::transaction::{Declarative, Imperative, Transaction, UpdateTable, UpdateTableOperation};
+use crate::{Engine, KernelError, KernelResult, Result};
 
 /// Table-specific statistics schema used by the staged-action fixtures.
 pub(super) static STATS_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
@@ -225,4 +234,118 @@ fn long(value: Option<i64>) -> Scalar {
     value
         .map(Scalar::Long)
         .unwrap_or(Scalar::Null(DataType::LONG))
+}
+
+/// Creates a table with one nullable `id` column in a temporary directory.
+pub(super) fn create_test_table(properties: &[(&str, &str)]) -> Result<(Url, TempDir)> {
+    let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+    let engine = SyncEngine::new();
+    create_table(
+        tempdir.path().to_string_lossy(),
+        schema_ref! { nullable "id": LONG },
+        "test-engine",
+        true,
+    )
+    .with_table_properties(properties.iter().copied())
+    .build(&engine, Box::new(FileSystemCommitter::new()))?
+    .commit(&engine)?
+    .unwrap_committed();
+    let url = Url::from_directory_path(tempdir.path())
+        .map_err(|_| KernelError::generic("Temporary directory is not a file URL"))?;
+    Ok((url, tempdir))
+}
+
+/// Starts a declarative append on the table at `url`, with `committer`.
+pub(super) fn declarative_append_with(
+    url: &Url,
+    engine: &dyn Engine,
+    committer: Box<dyn crate::committer::Committer>,
+) -> Result<Transaction<UpdateTable, Declarative>> {
+    let snapshot: SnapshotRef = Snapshot::builder_for(url.clone()).build(engine)?;
+    snapshot
+        .update_table(UpdateTableOperation::Write, "test-engine", true)
+        .with_execution_mode::<Declarative>()
+        .build(engine, committer)
+}
+
+/// Starts a declarative append on the table at `url`, with the filesystem committer.
+pub(super) fn declarative_append(
+    url: &Url,
+    engine: &dyn Engine,
+) -> Result<Transaction<UpdateTable, Declarative>> {
+    declarative_append_with(url, engine, Box::new(FileSystemCommitter::new()))
+}
+
+/// Starts an imperative append on the table at `url`.
+pub(super) fn imperative_append(
+    url: &Url,
+    engine: &dyn Engine,
+) -> Result<Transaction<UpdateTable, Imperative>> {
+    let snapshot: SnapshotRef = Snapshot::builder_for(url.clone()).build(engine)?;
+    snapshot
+        .update_table(UpdateTableOperation::Write, "test-engine", true)
+        .build(engine, Box::new(FileSystemCommitter::new()))
+}
+
+/// Stages one add of `path` in `executor` and returns its relation. `stats` has `numRecords`
+/// set to `num_records` and every other field null.
+pub(super) fn stage_add(
+    executor: &dyn ScopedPlanExecutor,
+    stats_schema: &SchemaRef,
+    path: &str,
+    size: i64,
+    num_records: Option<i64>,
+) -> KernelResult<RelationRef> {
+    let stats_fields = stats_schema.fields().map(|field| {
+        if field.name() == "numRecords" {
+            num_records.map_or(Scalar::Null(DataType::LONG), Scalar::Long)
+        } else {
+            Scalar::Null(field.data_type().clone())
+        }
+    });
+    let stats = Scalar::Struct(StructData::try_new(
+        stats_schema.clone(),
+        stats_fields.collect(),
+    )?);
+    let schema = schema_ref! {
+        not_null "path": STRING,
+        not_null "partitionValues": { STRING => nullable STRING },
+        not_null "size": LONG,
+        not_null "modificationTime": LONG,
+        nullable "stats": (stats_schema.clone()),
+    };
+    let partition_values = Scalar::Map(crate::expressions::MapData::try_new(
+        crate::schema::MapType::new(DataType::STRING, DataType::STRING, true),
+        Vec::<(&str, &str)>::new(),
+    )?);
+    let row = vec![
+        path.into(),
+        partition_values,
+        size.into(),
+        1i64.into(),
+        stats,
+    ];
+    let plan = PlanBuilder::values(schema, vec![row])?.build()?;
+    executor.execute_and_retain("adds", plan)
+}
+
+/// The actions of type `action_type` in commit `version` of the table at `url`. The helper
+/// crate links its own copy of this crate, so its error type differs from [`KernelError`].
+pub(super) fn commit_actions(
+    url: &Url,
+    version: u64,
+    action_type: &str,
+) -> KernelResult<Vec<Value>> {
+    ::test_utils::read_actions_from_commit(url, version, action_type)
+        .map_err(|e| KernelError::generic(e.to_string()))
+}
+
+/// Asserts that the table at `url` has no commit file at `version`.
+pub(super) fn assert_no_version_written(url: &Url, version: u64) -> Result<()> {
+    let table_path = url
+        .to_file_path()
+        .map_err(|_| KernelError::generic("Table URL is not a file URL"))?;
+    let commit = table_path.join(format!("_delta_log/{version:020}.json"));
+    assert!(!commit.exists(), "Unexpected commit {commit:?}");
+    Ok(())
 }

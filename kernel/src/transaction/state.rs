@@ -73,6 +73,8 @@ impl TransactionState {
             #[cfg(feature = "adaptive-metadata-in-dev")]
             manifest_write: None,
             physical_clustering_columns: None,
+            #[cfg(feature = "declarative-plans")]
+            txn_id: uuid::Uuid::new_v4().to_string(),
         }
     }
 
