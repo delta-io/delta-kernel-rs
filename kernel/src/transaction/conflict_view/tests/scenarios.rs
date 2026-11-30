@@ -6,6 +6,9 @@
 
 use super::*;
 use crate::actions::deletion_vector::DeletionVectorStorageType;
+use crate::snapshot::SnapshotRef;
+
+mod connector_loop;
 
 /// The version of the first winner's conflict in the base table. T reads version 2.
 const CONFLICT_VERSION: Version = 3;
@@ -44,9 +47,21 @@ fn stage_t(
     let read_snapshot = Snapshot::builder_for(url.clone()).build(engine)?;
     let mut txn = declarative_append(url, engine)?;
     txn.ack_row_tracking_preservation();
+    stage_t_changes(&mut txn, engine, executor, &read_snapshot)?;
+    Ok(txn)
+}
+
+/// Stages T's changes on `txn`, as [`stage_t`] does. `read_snapshot` is the snapshot that T
+/// reads. A connector loop stages T again on its rebased transaction with the same snapshot.
+fn stage_t_changes(
+    txn: &mut Transaction<UpdateTable, Declarative>,
+    engine: &SyncEngine,
+    executor: &ScopedSyncPlanExecutor,
+    read_snapshot: &SnapshotRef,
+) -> Result<()> {
     txn.update_deletion_vectors_ref(
         stage_new_dv(executor, "f", &inline_dv(&[2, 5, 7])?)?,
-        stage_scan_rows(executor, engine, &read_snapshot)?,
+        stage_scan_rows(executor, engine, read_snapshot)?,
     );
     let read_files =
         PlanBuilder::values(FILE_ID_SCHEMA.clone(), vec![vec!["f".into()]])?.build()?;
@@ -59,7 +74,7 @@ fn stage_t(
         files: Some(executor.execute_and_retain("read_files", read_files)?),
         ..Default::default()
     });
-    Ok(txn)
+    Ok(())
 }
 
 /// The actions of a winner that removes `g` and adds it with a deletion vector. The vector

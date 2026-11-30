@@ -20,7 +20,7 @@ use url::Url;
 use super::test_utils::{
     ConflictCommitter, assert_no_version_written, assert_nothing_staged, commit_actions,
     create_test_table, create_test_table_with, declarative_append, declarative_append_with,
-    imperative_append, inline_dv, removes_ref, scan_files, stage_add, stage_new_dv,
+    deleted_rows, imperative_append, inline_dv, removes_ref, stage_add, stage_new_dv,
     stage_scan_rows,
 };
 use crate::committer::{
@@ -91,16 +91,6 @@ impl ChangeToF {
             } => txn.update_deletion_vectors_ref(new_dvs.clone(), existing_files.clone()),
         }
     }
-}
-
-/// The rows that the scan of the latest snapshot of the table at `url` deletes from `path`.
-fn deleted_rows(url: &Url, engine: &SyncEngine, path: &str) -> Result<Vec<u64>> {
-    let snapshot = Snapshot::builder_for(url.clone()).build(engine)?;
-    let file = scan_files(&snapshot, engine)?
-        .into_iter()
-        .find(|file| file.path == path)
-        .ok_or_else(|| KernelError::generic(format!("The snapshot has no file {path}")))?;
-    Ok(file.dv_info.get_row_indexes(engine, url)?.unwrap_or_default())
 }
 
 /// Commits a deletion vector of `f` that deletes `rows`, on the latest snapshot of the table at

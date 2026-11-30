@@ -671,3 +671,13 @@ pub(in crate::transaction) fn assert_nothing_staged(txn: &Transaction<UpdateTabl
     assert!(staged.retry_fingerprint.is_none());
 }
 
+/// The rows that the scan of the latest snapshot of the table at `url` deletes from `path`.
+pub(in crate::transaction) fn deleted_rows(url: &Url, engine: &SyncEngine, path: &str) -> Result<Vec<u64>> {
+    let snapshot = Snapshot::builder_for(url.clone()).build(engine)?;
+    let file = scan_files(&snapshot, engine)?
+        .into_iter()
+        .find(|file| file.path == path)
+        .ok_or_else(|| KernelError::generic(format!("The snapshot has no file {path}")))?;
+    Ok(file.dv_info.get_row_indexes(engine, url)?.unwrap_or_default())
+}
+
