@@ -2,9 +2,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use futures::executor::block_on;
 use rstest::rstest;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
+use test_utils::add_commit;
 use url::Url;
 
 use super::*;
@@ -16,6 +18,7 @@ use crate::engine::sync::SyncEngine;
 use crate::engine::sync::plan::{ScopedSyncPlanExecutor, SyncPlanExecutor};
 use crate::expressions::{MapData, Predicate, UnaryExpressionOp};
 use crate::metrics::{CommitFailureReason, MetricEvent};
+use crate::object_store::local::LocalFileSystem;
 use crate::plans::ir::nodes::Operator;
 use crate::plans::{Operation, Plan, PlanExecutor, PlanResult};
 use crate::scan::scan_row_schema;
@@ -1120,6 +1123,40 @@ fn conflicted_commit_records_the_conflict_failure_reason() -> Result<()> {
     assert_eq!(
         commit_failure_reasons(&reporter),
         vec![CommitFailureReason::Conflict]
+    );
+    Ok(())
+}
+
+#[test]
+fn conflict_with_unreadable_facts_records_the_error_failure_reason() -> Result<()> {
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
+    let (url, _dir) = create_test_table(&[])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut txn = declarative_append(&url, &engine)?;
+    let stats_schema = txn.stats_schema()?;
+    txn.add_files_ref(stage_add(
+        &executor,
+        &stats_schema,
+        "a.parquet",
+        10,
+        Some(1),
+    )?);
+    // A winner tag that is not `true` or `false` makes the conflict facts unreadable.
+    let winner = json!({"commitInfo": {"operation": "WRITE", "tags": {"noRowsCopied": "yes"}}});
+    block_on(add_commit(
+        url.as_str(),
+        &LocalFileSystem::new(),
+        1,
+        winner.to_string(),
+    ))
+    .unwrap();
+
+    assert!(txn.commit_declarative(&engine, &executor).is_err());
+    assert_eq!(
+        commit_failure_reasons(&reporter),
+        vec![CommitFailureReason::Error]
     );
     Ok(())
 }

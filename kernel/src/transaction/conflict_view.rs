@@ -9,13 +9,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 use crate::actions::DomainMetadata;
-use crate::expressions::{Expression, Scalar, col};
+use crate::expressions::{ArrayData, Expression, MapData, Scalar, StructData, col};
 use crate::plans::{PlanBuilder, RelationRef, ScopedPlanExecutor};
-use crate::schema::{DataType, SchemaRef, StructType, lazy_schema_ref};
+use crate::schema::{ArrayType, DataType, MapType, SchemaRef, StructType, lazy_schema_ref};
 use crate::table_configuration::TableConfiguration;
 use crate::table_properties::{ISOLATION_LEVEL, IsolationLevel};
 use crate::transaction::exec_mode::StagedDataChanges;
-use crate::transaction::occ::WinnerFacts;
+use crate::transaction::occ::{WinnerDomain, WinnerFacts};
 use crate::transaction::{ConflictedTransaction, Declarative, UpdateTable};
 use crate::{KernelError, KernelResult, PredicateRef, Version, version_as_i64};
 
@@ -259,17 +259,32 @@ impl DomainChange {
 /// - `version`: the winner's version.
 /// - `operation`, `txn_id`, `is_blind_append`, `in_commit_timestamp`: the fields of the winner's
 ///   `commitInfo`. NULL when the field is absent, or when the winner has no `commitInfo`.
+/// - `tags`: the `commitInfo.tags`. NULL when the winner has no `commitInfo` or no tags. A tag
+///   with a NULL value is a NULL map value.
+/// - `no_rows_copied`: the `noRowsCopied` tag. NULL means the tag is absent or has a NULL value.
+///   `true` and `false` are read in any case. Any other value fails the conflict with an error.
+/// - `identity_only_metadata_update`: true when the `delta.identity.schemaUpdate` tag is exactly
+///   `true`, and false for any other value. NULL means the tag is absent or has a NULL value.
 /// - `has_protocol`, `has_metadata`: the winner writes a `protocol` or `metaData` action.
 /// - `is_manifest_commit`: the winner writes a top-level `checkpoint` action.
+/// - `domains`: the `domainMetadata` actions, sorted by domain. A removal has `removed` true.
+/// - `app_ids`: the `txn` app IDs, sorted.
+/// - `row_id_high_water_mark`: the `rowIdHighWaterMark` of the live `delta.rowTracking` domain.
 pub static WINNER_COMMITS_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null "version": LONG,
     nullable "operation": STRING,
     nullable "txn_id": STRING,
     nullable "is_blind_append": BOOLEAN,
     nullable "in_commit_timestamp": LONG,
+    nullable "tags": { STRING => nullable STRING },
+    nullable "no_rows_copied": BOOLEAN,
+    nullable "identity_only_metadata_update": BOOLEAN,
     not_null "has_protocol": BOOLEAN,
     not_null "has_metadata": BOOLEAN,
     not_null "is_manifest_commit": BOOLEAN,
+    not_null "domains": (ArrayType::new(WINNER_DOMAIN_SCHEMA.as_ref().clone(), false)),
+    not_null "app_ids": (ArrayType::new(DataType::STRING, false)),
+    nullable "row_id_high_water_mark": LONG,
 };
 
 /// The rows of [`ConflictView::txn_read_files`]: one row for each file that T read.
@@ -280,9 +295,19 @@ pub static TXN_READ_FILES_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null "file_id": STRING,
 };
 
+/// The schema of one element of the `domains` array of [`WINNER_COMMITS_SCHEMA`].
+static WINNER_DOMAIN_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    not_null "domain": STRING,
+    nullable "configuration": STRING,
+    not_null "removed": BOOLEAN,
+};
+
+/// The `commitInfo.tags` key of the flag that marks a commit that copies no rows.
+const NO_ROWS_COPIED_TAG: &str = "noRowsCopied";
+
 /// Builds the `Values` relation of [`WINNER_COMMITS_SCHEMA`], with one row for each winner.
 ///
-/// Returns an error when a row doesn't match the schema.
+/// Returns an error when a winner's tag is malformed, or when a row doesn't match the schema.
 pub(super) fn winner_commits_plan(winners: &[WinnerFacts]) -> KernelResult<PlanBuilder> {
     let rows = winners
         .iter()
@@ -292,22 +317,58 @@ pub(super) fn winner_commits_plan(winners: &[WinnerFacts]) -> KernelResult<PlanB
 }
 
 /// Returns the values of one winner's row, in the order of [`WINNER_COMMITS_SCHEMA`].
+///
+/// The typed tags are read here, after the landed-attempt check, so a malformed tag of a winner
+/// fails only a conflict that Kernel reports.
 fn winner_commit_row(facts: &WinnerFacts) -> KernelResult<Vec<Scalar>> {
+    let tags = facts.tags.as_ref();
     Ok(vec![
         Scalar::Long(version_as_i64(facts.version)?),
         optional(facts.operation.as_deref(), DataType::STRING),
         optional(facts.txn_id.as_deref(), DataType::STRING),
         optional(facts.is_blind_append, DataType::BOOLEAN),
         optional(facts.in_commit_timestamp, DataType::LONG),
+        tags_scalar(tags)?,
+        optional(
+            typed_tag(tags, NO_ROWS_COPIED_TAG, facts.version)?,
+            DataType::BOOLEAN,
+        ),
+        optional(facts.identity_only_metadata_update(), DataType::BOOLEAN),
         Scalar::Boolean(facts.has_protocol),
         Scalar::Boolean(facts.has_metadata),
         Scalar::Boolean(facts.is_manifest_commit),
+        domains_scalar(&facts.domains)?,
+        app_ids_scalar(&facts.app_ids)?,
+        optional(facts.row_id_high_water_mark()?, DataType::LONG),
     ])
 }
 
 /// Returns `value` as a scalar, or a null of `data_type` when it is absent.
 fn optional<T: Into<Scalar>>(value: Option<T>, data_type: DataType) -> Scalar {
     value.map_or(Scalar::Null(data_type), Into::into)
+}
+
+/// Reads a `true` or `false` tag, in any case. Returns `None` when the tag is absent or has a NULL
+/// value, and an error for any other value, which Kernel can't read.
+fn typed_tag(
+    tags: Option<&HashMap<String, Option<String>>>,
+    name: &str,
+    version: Version,
+) -> KernelResult<Option<bool>> {
+    let Some(value) = tags
+        .and_then(|tags| tags.get(name))
+        .and_then(|value| value.as_deref())
+    else {
+        return Ok(None);
+    };
+    match value.to_ascii_lowercase().as_str() {
+        "true" => Ok(Some(true)),
+        "false" => Ok(Some(false)),
+        _ => Err(KernelError::generic(format!(
+            "Conflict detection can't read the tag `{name}` of the winning commit at version \
+             {version}, because its value {value:?} is not `true` or `false`"
+        ))),
+    }
 }
 
 /// Returns the relation in `cell`. Otherwise it builds the relation and stores it there.
@@ -320,6 +381,51 @@ fn cached(
     }
     let relation = build()?;
     Ok(cell.get_or_init(|| relation).clone())
+}
+
+/// Returns the `commitInfo.tags` as a map scalar, sorted by key. Absent tags are a null map.
+fn tags_scalar(tags: Option<&HashMap<String, Option<String>>>) -> KernelResult<Scalar> {
+    let map_type = MapType::new(DataType::STRING, DataType::STRING, true);
+    let Some(tags) = tags else {
+        return Ok(Scalar::Null(map_type.into()));
+    };
+    let mut entries: Vec<(&String, &Option<String>)> = tags.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    Ok(Scalar::Map(MapData::try_new(
+        map_type,
+        entries
+            .into_iter()
+            .map(|(key, value)| (key.as_str(), optional(value.as_deref(), DataType::STRING))),
+    )?))
+}
+
+/// Returns the winner's domain actions as an array scalar.
+fn domains_scalar(domains: &[WinnerDomain]) -> KernelResult<Scalar> {
+    let elements = domains
+        .iter()
+        .map(|domain| {
+            Ok(Scalar::Struct(StructData::try_new(
+                WINNER_DOMAIN_SCHEMA.clone(),
+                vec![
+                    domain.domain.as_str().into(),
+                    optional(domain.configuration.as_deref(), DataType::STRING),
+                    Scalar::Boolean(domain.removed),
+                ],
+            )?))
+        })
+        .collect::<KernelResult<Vec<_>>>()?;
+    Ok(Scalar::Array(ArrayData::try_new(
+        ArrayType::new(WINNER_DOMAIN_SCHEMA.as_ref().clone(), false),
+        elements,
+    )?))
+}
+
+/// Returns the winner's app IDs as an array scalar.
+fn app_ids_scalar(app_ids: &[String]) -> KernelResult<Scalar> {
+    Ok(Scalar::Array(ArrayData::try_new(
+        ArrayType::new(DataType::STRING, false),
+        app_ids.iter().map(String::as_str),
+    )?))
 }
 
 /// Returns the domain changes of T: the user and system additions with their configuration, then
@@ -384,7 +490,7 @@ mod tests {
     use url::Url;
 
     use super::*;
-    use crate::arrow::array::{AsArray, RecordBatch};
+    use crate::arrow::array::{Array, AsArray, RecordBatch};
     use crate::arrow::compute::concat_batches;
     use crate::arrow::datatypes::Int64Type;
     use crate::committer::FileSystemCommitter;
@@ -562,6 +668,60 @@ mod tests {
             .collect()
     }
 
+    /// The `tags` map of `row`, or `None` when the map is null. A NULL value is `None`.
+    fn tags(batch: &RecordBatch, row: usize) -> Option<Vec<(String, Option<String>)>> {
+        let map = batch.column_by_name("tags").unwrap().as_map();
+        if map.is_null(row) {
+            return None;
+        }
+        let entries = map.value(row);
+        let keys = entries.column(0).as_string::<i32>();
+        let values = entries.column(1).as_string::<i32>();
+        Some(
+            keys.iter()
+                .zip(values.iter())
+                .map(|(key, value)| (key.unwrap().to_string(), value.map(str::to_string)))
+                .collect(),
+        )
+    }
+
+    /// The `domains` of `row`, as `(domain, configuration, removed)`.
+    fn domains(batch: &RecordBatch, row: usize) -> Vec<(String, Option<String>, bool)> {
+        let list = batch.column_by_name("domains").unwrap().as_list::<i32>();
+        let elements = list.value(row);
+        let elements = elements.as_struct();
+        let domain = elements
+            .column_by_name("domain")
+            .unwrap()
+            .as_string::<i32>();
+        let configuration = elements
+            .column_by_name("configuration")
+            .unwrap()
+            .as_string::<i32>();
+        let removed = elements.column_by_name("removed").unwrap().as_boolean();
+        (0..elements.len())
+            .map(|i| {
+                (
+                    domain.value(i).to_string(),
+                    configuration
+                        .is_valid(i)
+                        .then(|| configuration.value(i).to_string()),
+                    removed.value(i),
+                )
+            })
+            .collect()
+    }
+
+    /// The `app_ids` of `row`.
+    fn app_ids(batch: &RecordBatch, row: usize) -> Vec<String> {
+        let list = batch.column_by_name("app_ids").unwrap().as_list::<i32>();
+        list.value(row)
+            .as_string::<i32>()
+            .iter()
+            .map(|id| id.unwrap().to_string())
+            .collect()
+    }
+
     #[test]
     fn winner_commits_rows_hold_the_winner_facts() -> Result<()> {
         let (url, _dir) = create_test_table(&[])?;
@@ -582,11 +742,52 @@ mod tests {
             vec![Some("winner-txn".to_string()), None]
         );
         assert_eq!(bools(&batch, "is_blind_append"), vec![Some(true), None]);
+        // Row 2 has no `commitInfo`, so its tags are absent.
+        assert_eq!(bools(&batch, "no_rows_copied"), vec![Some(false), None]);
+        assert_eq!(
+            bools(&batch, "identity_only_metadata_update"),
+            vec![Some(true), None]
+        );
+        assert_eq!(
+            tags(&batch, 0),
+            Some(vec![
+                (
+                    "delta.identity.schemaUpdate".to_string(),
+                    Some("true".to_string())
+                ),
+                ("noRowsCopied".to_string(), Some("false".to_string())),
+                ("restoresDeletedRows".to_string(), Some("true".to_string())),
+            ])
+        );
+        assert_eq!(tags(&batch, 1), None);
         assert_eq!(bools(&batch, "has_protocol"), vec![Some(false), Some(true)]);
         assert_eq!(bools(&batch, "has_metadata"), vec![Some(false), Some(true)]);
         assert_eq!(
             bools(&batch, "is_manifest_commit"),
             vec![Some(false), Some(false)]
+        );
+        assert_eq!(
+            domains(&batch, 0),
+            vec![
+                (
+                    "delta.rowTracking".to_string(),
+                    Some("{\"rowIdHighWaterMark\":42}".to_string()),
+                    false,
+                ),
+                (
+                    "my.domain".to_string(),
+                    Some("{\"k\":\"v\"}".to_string()),
+                    false
+                ),
+                ("removed.domain".to_string(), Some("{}".to_string()), true),
+            ]
+        );
+        assert!(domains(&batch, 1).is_empty());
+        assert_eq!(app_ids(&batch, 0), vec!["app-a", "app-b"]);
+        assert!(app_ids(&batch, 1).is_empty());
+        assert_eq!(
+            longs(&batch, "row_id_high_water_mark"),
+            vec![Some(42), None]
         );
         Ok(())
     }
@@ -626,6 +827,179 @@ mod tests {
             result,
             Err(Error::Kernel(KernelError::Unsupported(msg)))
                 if msg.contains("snapshotIsolationPlus")
+        ));
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::lower_case("true", true)]
+    #[case::mixed_case("True", true)]
+    #[case::upper_case_false("FALSE", false)]
+    fn winner_boolean_tag_is_read_in_any_case(
+        #[case] value: &str,
+        #[case] expected: bool,
+    ) -> Result<()> {
+        let (url, _dir) = create_test_table(&[])?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let txn = declarative_append(&url, &engine)?;
+        let winners = [(
+            1,
+            vec![json!({"commitInfo": {"operation": "WRITE", "tags": {"noRowsCopied": value}}})],
+        )];
+        let conflicted = conflict_after_winners(&url, &engine, &executor, txn, &winners)?;
+
+        let batch = execute_one_batch(&executor, conflicted.winner_commits().build()?)?;
+
+        assert_eq!(bools(&batch, "no_rows_copied"), vec![Some(expected)]);
+        Ok(())
+    }
+
+    #[test]
+    fn winner_tag_that_is_not_a_boolean_fails_the_conflict() -> Result<()> {
+        let (url, _dir) = create_test_table(&[])?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let txn = declarative_append(&url, &engine)?;
+        let winners = [(
+            1,
+            vec![json!({"commitInfo": {"operation": "WRITE", "tags": {"noRowsCopied": "yes"}}})],
+        )];
+
+        let result = commit_after_winners(&url, &engine, &executor, txn, &winners);
+
+        assert!(matches!(
+            result,
+            Err(Error::Kernel(KernelError::Generic(msg))) if msg.contains("noRowsCopied")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn winner_tag_with_a_null_value_is_a_null_map_value() -> Result<()> {
+        let (url, _dir) = create_test_table(&[])?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let txn = declarative_append(&url, &engine)?;
+        let winners = [(
+            1,
+            vec![json!({"commitInfo": {
+                "operation": "WRITE",
+                "tags": {"noRowsCopied": "true", "custom": null},
+            }})],
+        )];
+        let conflicted = conflict_after_winners(&url, &engine, &executor, txn, &winners)?;
+
+        let batch = execute_one_batch(&executor, conflicted.winner_commits().build()?)?;
+
+        assert_eq!(
+            tags(&batch, 0),
+            Some(vec![
+                ("custom".to_string(), None),
+                ("noRowsCopied".to_string(), Some("true".to_string())),
+            ])
+        );
+        assert_eq!(bools(&batch, "no_rows_copied"), vec![Some(true)]);
+        Ok(())
+    }
+
+    #[test]
+    fn winner_with_a_null_tag_value_still_reports_a_landed_attempt() -> Result<()> {
+        let (url, _dir) = create_test_table(&[])?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let txn = declarative_append(&url, &engine)?;
+        let txn_id = txn.state.txn_id.clone();
+        let winners = [(
+            1,
+            vec![json!({"commitInfo": {
+                "operation": "WRITE",
+                "txnId": txn_id,
+                "tags": {"custom": null},
+            }})],
+        )];
+
+        let result = commit_after_winners(&url, &engine, &executor, txn, &winners)?;
+
+        result.unwrap_committed();
+        Ok(())
+    }
+
+    /// A landed attempt is found before a later winner's malformed configuration is read.
+    #[test]
+    fn landed_attempt_wins_over_a_malformed_row_tracking_configuration_in_a_later_winner()
+    -> Result<()> {
+        let (url, _dir) = create_test_table(&[])?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let txn = declarative_append(&url, &engine)?;
+        let txn_id = txn.state.txn_id.clone();
+        let winners = [
+            (
+                1,
+                vec![json!({"commitInfo": {"operation": "WRITE", "txnId": txn_id}})],
+            ),
+            (
+                2,
+                vec![
+                    json!({"commitInfo": {"operation": "WRITE"}}),
+                    json!({"domainMetadata": {
+                        "domain": "delta.rowTracking",
+                        "configuration": "{\"rowIdHighWaterMark\":",
+                        "removed": false,
+                    }}),
+                ],
+            ),
+        ];
+
+        let result = commit_after_winners(&url, &engine, &executor, txn, &winners)?;
+
+        result.unwrap_committed();
+        Ok(())
+    }
+
+    /// A malformed live row-tracking configuration fails the conflict and names its winner. The
+    /// winner at version 1 keeps a valid mark, and that mark is not returned.
+    #[rstest]
+    #[case::invalid_json("{\"rowIdHighWaterMark\":")]
+    #[case::mark_not_a_long("{\"rowIdHighWaterMark\":\"42\"}")]
+    fn malformed_row_tracking_configuration_fails_the_conflict_naming_its_winner(
+        #[case] configuration: &str,
+    ) -> Result<()> {
+        let (url, _dir) = create_test_table(&[])?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let txn = declarative_append(&url, &engine)?;
+        let winners = [
+            (
+                1,
+                vec![
+                    json!({"commitInfo": {"operation": "WRITE"}}),
+                    json!({"domainMetadata": {
+                        "domain": "delta.rowTracking",
+                        "configuration": "{\"rowIdHighWaterMark\":42}",
+                        "removed": false,
+                    }}),
+                ],
+            ),
+            (
+                2,
+                vec![
+                    json!({"commitInfo": {"operation": "WRITE"}}),
+                    json!({"domainMetadata": {
+                        "domain": "delta.rowTracking",
+                        "configuration": configuration,
+                        "removed": false,
+                    }}),
+                ],
+            ),
+        ];
+
+        let result = commit_after_winners(&url, &engine, &executor, txn, &winners);
+
+        assert!(matches!(
+            result,
+            Err(Error::Kernel(KernelError::Generic(msg))) if msg.contains("version 2")
         ));
         Ok(())
     }

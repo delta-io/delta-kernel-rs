@@ -33,8 +33,8 @@ const ROW_TRACKING_BACKFILL_OPERATIONS: [&str; 2] = [
     ROW_TRACKING_BACKFILL_OPERATION,
     ROW_TRACKING_UNBACKFILL_OPERATION,
 ];
-const IDENTITY_ONLY_METADATA_UPDATE_TAG: &str = "delta.identity.schemaUpdate";
-const IDENTITY_ONLY_METADATA_UPDATE_TAG_VALUE: &str = "true";
+pub(super) const IDENTITY_ONLY_METADATA_UPDATE_TAG: &str = "delta.identity.schemaUpdate";
+pub(super) const IDENTITY_ONLY_METADATA_UPDATE_TAG_VALUE: &str = "true";
 
 const OPERATION: &str = "operation";
 const IS_BLIND_APPEND: &str = "is_blind_append";
