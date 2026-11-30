@@ -10,7 +10,7 @@ use super::state::TransactionBuilderState;
 use crate::committer::Committer;
 use crate::expressions::ColumnName;
 use crate::schema::StructField;
-use crate::snapshot::SnapshotRef;
+use crate::snapshot::{Snapshot, SnapshotRef};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
     IcebergCompatValidationContext, Operation, TableFeature, V2_VALIDATOR, V3_VALIDATOR,
@@ -392,6 +392,34 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     }
 }
 
+/// Returns the table configuration that a write starts from on `snapshot`, after the IcebergCompat
+/// checks.
+///
+/// Each caller first runs `ensure_operation_supported(Operation::Write)` on `snapshot`.
+pub(crate) fn update_table_base(snapshot: &Snapshot) -> KernelResult<TableConfiguration> {
+    let table_configuration = snapshot.table_configuration().clone();
+    validate_iceberg_compat_if_needed(
+        &table_configuration,
+        &V2_VALIDATOR,
+        IcebergCompatValidationContext::Write,
+    )?;
+    validate_iceberg_compat_if_needed(
+        &table_configuration,
+        &V3_VALIDATOR,
+        IcebergCompatValidationContext::Write,
+    )?;
+    Ok(table_configuration)
+}
+
+/// The span of a transaction that reads `snapshot`.
+pub(crate) fn update_table_span(snapshot: &Snapshot) -> tracing::Span {
+    tracing::info_span!(
+        "txn",
+        path = %snapshot.table_root(),
+        read_version = snapshot.version(),
+    )
+}
+
 fn try_new_update_table<MODE: ExecutionMode>(
     builder: UpdateTableTransactionBuilder<MODE>,
     committer: Box<dyn Committer>,
@@ -429,28 +457,11 @@ fn try_new_update_table<MODE: ExecutionMode>(
     let clustering_columns = read_snapshot
         .reader()
         .get_physical_clustering_columns(engine)?;
+    let effective_table_config = update_table_base(&read_snapshot)?;
 
     let commit_timestamp = current_time_ms()?;
 
-    let span = tracing::info_span!(
-        "txn",
-        path = %read_snapshot.table_root(),
-        read_version = read_snapshot.version(),
-    );
-
-    let effective_table_config = read_snapshot.table_configuration().clone();
-
-    validate_iceberg_compat_if_needed(
-        &effective_table_config,
-        &V2_VALIDATOR,
-        IcebergCompatValidationContext::Write,
-    )?;
-
-    validate_iceberg_compat_if_needed(
-        &effective_table_config,
-        &V3_VALIDATOR,
-        IcebergCompatValidationContext::Write,
-    )?;
+    let span = update_table_span(&read_snapshot);
 
     let is_alter = operation == UpdateTableOperation::AlterTable;
     let has_schema_changes = schema_changes.is_some();
