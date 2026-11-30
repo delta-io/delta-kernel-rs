@@ -1,10 +1,9 @@
 <!--
 Use the shortest description that lets reviewers understand and assess the change. A simple PR
 may need only a few sentences. Omit `## Why` when `## What changes` makes the reason clear.
-Authoring guide and links to examples: AGENTS/pr_description.md.
 `## What changes` and `## How do you know it works?` are required. Add headings from the comments
 only when needed; include the public API section whenever public APIs change.
-Delete unused comments.
+Use ASCII and delete unused comments.
 -->
 
 <!--
@@ -49,9 +48,9 @@ sentence in `## What changes` when that suffices. Do not invent alternatives to 
 
 ## How do you know it works?
 <!--
-Usually one short paragraph or a few bullets: what main behavior and relevant edge cases did you
-check, and what do the results establish? Distinguish coverage added from validation run; mention
-material failures, gaps, or assumptions reviewers should scrutinize. Name test types or link tests
-only when they explain confidence. Include reproduction steps for unusual validation when useful.
-Omit test totals, routine check inventories, and "all tests pass".
+Usually one short paragraph or a few bullets: describe the main behavior and relevant edge cases
+you verified, what the results establish, and material failures, gaps, or assumptions reviewers
+should scrutinize. Distinguish coverage added from validation actually run. Name test types or
+link tests when they explain confidence. Include reproduction steps for unusual validation when
+useful. Omit test totals, routine check inventories, and "all tests pass".
 -->

@@ -16,7 +16,7 @@ automatically.
 |---|---|
 | Any change under `ffi/` | `ffi/AGENTS.md` |
 | Any change under `.github/` | `.github/CLAUDE.md` |
-| Writing or updating a PR description | `AGENTS/pr_description.md` |
+| Writing or updating a PR description | `.github/PULL_REQUEST_TEMPLATE.md` |
 | Any user-guide edit | `docs/user-guide/CLAUDE.md` |
 | Writing or changing a test, test helper, or test table | `AGENTS/testing.md` |
 | Adding test data under `kernel/tests/data/` | `kernel/tests/README.md` |
@@ -322,10 +322,7 @@ Examples: `feat: add checkpoint stream support`, `fix: handle empty log segment`
 Breaking change examples: `feat!: make_physical takes column mapping and sets parquet field ids`,
 `chore!: remove the arrow-55 feature`
 
-**Description:** err on the side of simplicity. Use the shortest description that lets reviewers
-understand and assess the change. Follow the applicable headings in
-`.github/PULL_REQUEST_TEMPLATE.md` and read `AGENTS/pr_description.md` for the section rules,
-drafting workflow, and worked examples.
+**Description:** follow `.github/PULL_REQUEST_TEMPLATE.md`.
 
 ## Deep Context
 
