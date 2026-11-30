@@ -2141,21 +2141,34 @@ impl LoggingTest {
     }
 }
 
+/// Reads a local commit in its physical action order, including commit provenance.
+///
+/// This preserves ordering for protocol checks such as the first-action requirement for
+/// in-commit timestamps. Use [`read_actions_from_commit`] when only one action type is needed.
+pub fn read_all_actions_from_commit(
+    table_url: &Url,
+    version: u64,
+) -> KernelResult<Vec<serde_json::Value>> {
+    let table_path = table_url
+        .to_file_path()
+        .map_err(|()| KernelError::generic("commit reader requires a local file URL"))?;
+    let commit_path = table_path.join(format!("_delta_log/{version:020}.json"));
+    let content = std::fs::read_to_string(commit_path)?;
+    Deserializer::from_str(&content)
+        .into_iter()
+        .try_collect()
+        .map_err(Into::into)
+}
+
 /// Reads a commit log file and returns all actions of the given type (e.g. "add" or "remove").
 pub fn read_actions_from_commit(
     table_url: &Url,
     version: u64,
     action_type: &str,
 ) -> KernelResult<Vec<serde_json::Value>> {
-    let table_path = table_url.to_file_path().expect("should be a file URL");
-    let commit_path = table_path.join(format!("_delta_log/{version:020}.json"));
-    let content = std::fs::read_to_string(commit_path)?;
-    let parsed: Vec<serde_json::Value> = Deserializer::from_str(&content)
-        .into_iter::<serde_json::Value>()
-        .try_collect()?;
-    Ok(parsed
+    Ok(read_all_actions_from_commit(table_url, version)?
         .into_iter()
-        .filter_map(|v| v.get(action_type).cloned())
+        .filter_map(|value| value.get(action_type).cloned())
         .collect())
 }
 

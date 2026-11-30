@@ -1,0 +1,120 @@
+{
+  "commits": [
+    [
+      {
+        "protocol": {
+          "minReaderVersion": 3,
+          "minWriterVersion": 7,
+          "readerFeatures": [
+            "deletionVectors"
+          ],
+          "writerFeatures": [
+            "deletionVectors",
+            "domainMetadata"
+          ]
+        }
+      },
+      {
+        "metaData": {
+          "id": "00000000-0000-0000-0000-000000000001",
+          "name": null,
+          "description": null,
+          "format": {
+            "provider": "parquet",
+            "options": {}
+          },
+          "schemaString": "{\"type\": \"struct\", \"fields\": [{\"name\": \"id\", \"type\": \"long\", \"nullable\": true, \"metadata\": {}}]}",
+          "partitionColumns": [],
+          "configuration": {},
+          "createdTime": 0
+        }
+      }
+    ],
+    [
+      {
+        "add": {
+          "path": "first.parquet",
+          "size": 100,
+          "modificationTime": 1000,
+          "partitionValues": {},
+          "dataChange": true,
+          "stats": "{\"numRecords\": 10}"
+        }
+      },
+      {
+        "add": {
+          "path": "second.parquet",
+          "size": 101,
+          "modificationTime": 1001,
+          "partitionValues": {},
+          "dataChange": true,
+          "stats": "{\"numRecords\": 10}"
+        }
+      }
+    ],
+    [
+      {
+        "remove": {
+          "path": "first.parquet",
+          "deletionTimestamp": 4102444800000,
+          "dataChange": false
+        }
+      },
+      {
+        "remove": {
+          "path": "second.parquet",
+          "deletionTimestamp": 4102444800000,
+          "dataChange": false
+        }
+      },
+      {
+        "add": {
+          "path": "combined.parquet",
+          "size": 102,
+          "modificationTime": 1002,
+          "partitionValues": {},
+          "dataChange": false,
+          "stats": "{\"numRecords\": 20}"
+        }
+      },
+      {
+        "commitInfo": {
+          "operation": "OPTIMIZE"
+        }
+      }
+    ],
+    []
+  ],
+  "compactedCommits": [
+    {
+      "startVersion": 1,
+      "endVersion": 2,
+      "actions": [
+        {
+          "remove": {
+            "path": "first.parquet",
+            "deletionTimestamp": 4102444800000,
+            "dataChange": false
+          }
+        },
+        {
+          "remove": {
+            "path": "second.parquet",
+            "deletionTimestamp": 4102444800000,
+            "dataChange": false
+          }
+        },
+        {
+          "add": {
+            "path": "combined.parquet",
+            "size": 102,
+            "modificationTime": 1002,
+            "partitionValues": {},
+            "dataChange": false,
+            "stats": "{\"numRecords\": 20}"
+          }
+        }
+      ]
+    }
+  ]
+}

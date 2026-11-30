@@ -1,0 +1,53 @@
+{
+  "commits": [
+    [
+      {
+        "protocol": {
+          "minReaderVersion": 3,
+          "minWriterVersion": 7,
+          "readerFeatures": [
+            "deletionVectors"
+          ],
+          "writerFeatures": [
+            "deletionVectors",
+            "domainMetadata"
+          ]
+        }
+      },
+      {
+        "metaData": {
+          "id": "formal-harness-table",
+          "name": null,
+          "description": null,
+          "format": {
+            "provider": "parquet",
+            "options": {}
+          },
+          "schemaString": "{\"type\": \"struct\", \"fields\": [{\"name\": \"id\", \"type\": \"long\", \"nullable\": true, \"metadata\": {}}]}",
+          "partitionColumns": [],
+          "configuration": {},
+          "createdTime": 0
+        }
+      }
+    ]
+  ],
+  "layout": "json",
+  "timeline": [
+    {
+      "publishedThrough": 0,
+      "storage": {
+        "commitVersions": [
+          0
+        ],
+        "checkpoints": [],
+        "checksums": []
+      },
+      "loads": [
+        {
+          "id": "maximum",
+          "targetVersion": 18446744073709551615
+        }
+      ]
+    }
+  ]
+}

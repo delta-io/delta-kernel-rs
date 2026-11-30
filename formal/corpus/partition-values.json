@@ -1,0 +1,74 @@
+{
+  "commits": [
+    [
+      {
+        "protocol": {
+          "minReaderVersion": 3,
+          "minWriterVersion": 7,
+          "readerFeatures": [
+            "deletionVectors"
+          ],
+          "writerFeatures": [
+            "deletionVectors",
+            "domainMetadata"
+          ]
+        }
+      },
+      {
+        "metaData": {
+          "id": "00000000-0000-0000-0000-000000000001",
+          "name": null,
+          "description": null,
+          "format": {
+            "provider": "parquet",
+            "options": {}
+          },
+          "schemaString": "{\"type\": \"struct\", \"fields\": [{\"name\": \"id\", \"type\": \"long\", \"nullable\": true, \"metadata\": {}}, {\"name\": \"p\", \"type\": \"string\", \"nullable\": true, \"metadata\": {}}]}",
+          "partitionColumns": [
+            "p"
+          ],
+          "configuration": {},
+          "createdTime": 0
+        }
+      }
+    ],
+    [
+      {
+        "add": {
+          "path": "null.parquet",
+          "size": 100,
+          "modificationTime": 1000,
+          "partitionValues": {
+            "p": null
+          },
+          "dataChange": true,
+          "stats": "{\"numRecords\": 10}"
+        }
+      },
+      {
+        "add": {
+          "path": "empty.parquet",
+          "size": 100,
+          "modificationTime": 1000,
+          "partitionValues": {
+            "p": ""
+          },
+          "dataChange": true,
+          "stats": "{\"numRecords\": 10}"
+        }
+      },
+      {
+        "add": {
+          "path": "north.parquet",
+          "size": 100,
+          "modificationTime": 1000,
+          "partitionValues": {
+            "p": "north"
+          },
+          "dataChange": true,
+          "stats": "{\"numRecords\": 10}"
+        }
+      }
+    ]
+  ]
+}

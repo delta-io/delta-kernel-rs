@@ -1,0 +1,3 @@
+.lake/
+.harness-failures/
+__pycache__/

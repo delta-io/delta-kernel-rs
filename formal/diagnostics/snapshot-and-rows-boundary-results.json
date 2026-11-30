@@ -1,0 +1,58 @@
+{
+  "contracts": [
+    "SnapshotOutput.Correct",
+    "TableState.CorrectRead"
+  ],
+  "kernelRevision": "074aebc7599eb98bd326c2c265e48984912701ad",
+  "protocol": {
+    "repository": "https://github.com/delta-io/delta",
+    "commit": "283a5c547ad1b8f34edb077bf1df5a4fea9ab945",
+    "path": "PROTOCOL.md",
+    "sha256": "5027f2051eae8e88bc0feb7b39078a129a0dc11cfce0132faeea6bd846a844f9",
+    "license": "Apache-2.0"
+  },
+  "bounds": {
+    "profiles": [
+      "boundary"
+    ],
+    "masks": [
+      5
+    ],
+    "forms": [
+      "v1"
+    ],
+    "mappings": [
+      "none"
+    ],
+    "batchSizes": [
+      1024
+    ],
+    "encodings": [
+      "array/bitset",
+      "run"
+    ],
+    "locations": [
+      "inline",
+      "relative-uuid"
+    ],
+    "includeKnownCleanup": false,
+    "scenarioLimit": 1,
+    "quickLoads": true
+  },
+  "counts": {
+    "scenarios": 1,
+    "runs": 1,
+    "certifiedSnapshots": 5,
+    "loadQueries": 5,
+    "availableLoads": 5,
+    "optionalLoads": 0,
+    "unavailableLoads": 0,
+    "checksumLoads": 3,
+    "advancedChecksums": 2,
+    "rowComparisons": 5,
+    "certifiedReads": 5,
+    "checkpointLoads": 5
+  },
+  "differences": 0,
+  "failures": []
+}

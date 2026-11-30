@@ -143,6 +143,10 @@ tables. They live in the [`kernel/examples`](kernel/examples) directory.
 delta-kernel-rs is still under heavy development but follows conventions adopted by most Rust
 projects.
 
+The [Lean protocol model](formal/README.md) specifies Delta action reconciliation, reconstruction,
+and transaction/crash contracts, with machine-checked proofs and a Rust conformance harness.
+The Lean package builds independently of the Rust workspace.
+
 ### Concepts
 
 There are a few key concepts that will help in understanding kernel:

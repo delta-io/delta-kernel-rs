@@ -1,0 +1,103 @@
+{
+  "commits": [
+    [
+      {
+        "protocol": {
+          "minReaderVersion": 3,
+          "minWriterVersion": 7,
+          "readerFeatures": [
+            "deletionVectors"
+          ],
+          "writerFeatures": [
+            "deletionVectors",
+            "domainMetadata"
+          ]
+        }
+      },
+      {
+        "metaData": {
+          "id": "00000000-0000-0000-0000-000000000001",
+          "name": null,
+          "description": null,
+          "format": {
+            "provider": "parquet",
+            "options": {}
+          },
+          "schemaString": "{\"type\": \"struct\", \"fields\": [{\"name\": \"id\", \"type\": \"long\", \"nullable\": true, \"metadata\": {}}, {\"name\": \"p\", \"type\": \"string\", \"nullable\": true, \"metadata\": {}}]}",
+          "partitionColumns": [
+            "p"
+          ],
+          "configuration": {
+            "delta.enableDeletionVectors": "true"
+          },
+          "createdTime": 0
+        }
+      },
+      {
+        "domainMetadata": {
+          "domain": "example.removed",
+          "configuration": "old",
+          "removed": false
+        }
+      }
+    ],
+    [
+      {
+        "domainMetadata": {
+          "domain": "example.removed",
+          "configuration": "old",
+          "removed": true
+        }
+      }
+    ],
+    [
+      {
+        "add": {
+          "path": "p=wrong/b.parquet",
+          "size": 102,
+          "modificationTime": 1002,
+          "partitionValues": {
+            "p": "south"
+          },
+          "dataChange": true,
+          "stats": "{\"numRecords\": 10}"
+        }
+      }
+    ]
+  ],
+  "layout": "json",
+  "readerOnly": true,
+  "writeCompactions": [
+    {
+      "startVersion": 1,
+      "endVersion": 2
+    }
+  ],
+  "storage": {
+    "commitVersions": [
+      0,
+      1,
+      2
+    ],
+    "checkpoints": []
+  },
+  "loads": [
+    {
+      "targetVersion": 2
+    },
+    {
+      "targetVersion": 2,
+      "baseVersion": 0
+    }
+  ],
+  "partitionScans": [
+    {
+      "op": "eq",
+      "value": "north"
+    },
+    {
+      "op": "eq",
+      "value": "south"
+    }
+  ]
+}

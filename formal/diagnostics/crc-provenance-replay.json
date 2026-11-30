@@ -1,0 +1,178 @@
+{
+  "commits": [
+    [
+      {
+        "protocol": {
+          "minReaderVersion": 3,
+          "minWriterVersion": 7,
+          "readerFeatures": [
+            "deletionVectors"
+          ],
+          "writerFeatures": [
+            "deletionVectors",
+            "domainMetadata"
+          ]
+        }
+      },
+      {
+        "metaData": {
+          "id": "00000000-0000-0000-0000-000000000001",
+          "name": null,
+          "description": null,
+          "format": {
+            "provider": "parquet",
+            "options": {}
+          },
+          "schemaString": "{\"type\": \"struct\", \"fields\": [{\"name\": \"id\", \"type\": \"long\", \"nullable\": true, \"metadata\": {}}]}",
+          "partitionColumns": [],
+          "configuration": {
+            "delta.enableDeletionVectors": "true"
+          },
+          "createdTime": 0
+        }
+      }
+    ],
+    [
+      {
+        "commitInfo": {
+          "operation": {
+            "name": "custom"
+          }
+        }
+      }
+    ]
+  ],
+  "layout": "json",
+  "timeline": [
+    {
+      "publishedThrough": 0,
+      "storage": {
+        "commitVersions": [
+          0
+        ],
+        "checkpoints": [],
+        "checksums": [
+          {
+            "version": 0,
+            "contents": {
+              "numFiles": 0,
+              "tableSizeBytes": 0,
+              "numMetadata": 1,
+              "numProtocol": 1,
+              "metadata": {
+                "id": "00000000-0000-0000-0000-000000000001",
+                "name": null,
+                "description": null,
+                "format": {
+                  "provider": "parquet",
+                  "options": {}
+                },
+                "schemaString": "{\"type\": \"struct\", \"fields\": [{\"name\": \"id\", \"type\": \"long\", \"nullable\": true, \"metadata\": {}}]}",
+                "partitionColumns": [],
+                "configuration": {
+                  "delta.enableDeletionVectors": "true"
+                },
+                "createdTime": 0
+              },
+              "protocol": {
+                "minReaderVersion": 3,
+                "minWriterVersion": 7,
+                "readerFeatures": [
+                  "deletionVectors"
+                ],
+                "writerFeatures": [
+                  "deletionVectors",
+                  "domainMetadata"
+                ]
+              },
+              "allFiles": [],
+              "setTransactions": [],
+              "domainMetadata": []
+            }
+          }
+        ]
+      },
+      "loads": [
+        {
+          "id": "base",
+          "targetVersion": 0,
+          "crcReplay": false
+        }
+      ]
+    },
+    {
+      "publishedThrough": 1,
+      "storage": {
+        "commitVersions": [
+          0,
+          1
+        ],
+        "checkpoints": [],
+        "checksums": [
+          {
+            "version": 0,
+            "contents": {
+              "numFiles": 0,
+              "tableSizeBytes": 0,
+              "numMetadata": 1,
+              "numProtocol": 1,
+              "metadata": {
+                "id": "00000000-0000-0000-0000-000000000001",
+                "name": null,
+                "description": null,
+                "format": {
+                  "provider": "parquet",
+                  "options": {}
+                },
+                "schemaString": "{\"type\": \"struct\", \"fields\": [{\"name\": \"id\", \"type\": \"long\", \"nullable\": true, \"metadata\": {}}]}",
+                "partitionColumns": [],
+                "configuration": {
+                  "delta.enableDeletionVectors": "true"
+                },
+                "createdTime": 0
+              },
+              "protocol": {
+                "minReaderVersion": 3,
+                "minWriterVersion": 7,
+                "readerFeatures": [
+                  "deletionVectors"
+                ],
+                "writerFeatures": [
+                  "deletionVectors",
+                  "domainMetadata"
+                ]
+              },
+              "allFiles": [],
+              "setTransactions": [],
+              "domainMetadata": []
+            }
+          }
+        ]
+      },
+      "loads": [
+        {
+          "id": "cold-control",
+          "targetVersion": 1,
+          "crcReplay": false
+        },
+        {
+          "id": "cold-crc",
+          "targetVersion": 1,
+          "crcReplay": true
+        },
+        {
+          "id": "update-control",
+          "baseId": "base",
+          "targetVersion": 1,
+          "crcReplay": false
+        },
+        {
+          "id": "update-crc",
+          "baseId": "base",
+          "targetVersion": 1,
+          "crcReplay": true
+        }
+      ]
+    }
+  ]
+}

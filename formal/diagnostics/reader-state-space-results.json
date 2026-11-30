@@ -1,0 +1,182 @@
+{
+  "date": "2026-11-11",
+  "kernelRevision": "074aebc7599eb98bd326c2c265e48984912701ad",
+  "protocolRevision": "283a5c547ad1b8f34edb077bf1df5a4fea9ab945",
+  "campaigns": {
+    "readerRaw": {
+      "bounds": {
+        "families": [
+          "reader"
+        ],
+        "depth": 3,
+        "shortForms": [
+          "json",
+          "json-crc-partial",
+          "json-crc-complete",
+          "v1-crc",
+          "v2-crc"
+        ],
+        "catalogVersions": 5,
+        "batchSizes": [
+          1,
+          1024
+        ],
+        "scheduleLimit": null,
+        "readerProfiles": [
+          "string",
+          "empty",
+          "integer",
+          "long",
+          "boolean",
+          "double",
+          "multi"
+        ],
+        "readerForms": [
+          "json",
+          "v1",
+          "v2",
+          "crc-partial",
+          "crc-full"
+        ]
+      },
+      "counts": {
+        "schedules": 210,
+        "readerSchedules": 210,
+        "runs": 420,
+        "queries": 4200,
+        "match": 3600,
+        "partitionChecks": 13200,
+        "checksumLoads": 720,
+        "advancedChecksums": 720,
+        "checkpointLoads": 1440,
+        "mismatch": 600
+      }
+    },
+    "readerParsed": {
+      "bounds": {
+        "families": [
+          "reader"
+        ],
+        "depth": 3,
+        "shortForms": [
+          "json",
+          "json-crc-partial",
+          "json-crc-complete",
+          "v1-crc",
+          "v2-crc"
+        ],
+        "catalogVersions": 5,
+        "batchSizes": [
+          1,
+          1024
+        ],
+        "readerProfiles": [
+          "string",
+          "empty",
+          "integer",
+          "long",
+          "boolean",
+          "double",
+          "multi"
+        ],
+        "readerForms": [
+          "v1-parsed",
+          "v2-parsed"
+        ],
+        "scheduleLimit": null
+      },
+      "counts": {
+        "schedules": 84,
+        "readerSchedules": 84,
+        "runs": 168,
+        "queries": 1680,
+        "match": 1440,
+        "partitionChecks": 5280,
+        "checksumLoads": 0,
+        "advancedChecksums": 0,
+        "checkpointLoads": 1440,
+        "mismatch": 240
+      }
+    },
+    "permutations": {
+      "bounds": {
+        "families": [
+          "permutation"
+        ],
+        "depth": 3,
+        "shortForms": [
+          "json",
+          "json-crc-partial",
+          "json-crc-complete",
+          "v1-crc",
+          "v2-crc"
+        ],
+        "catalogVersions": 5,
+        "batchSizes": [
+          1,
+          1024
+        ],
+        "scheduleLimit": null
+      },
+      "counts": {
+        "schedules": 144,
+        "permutationSchedules": 144,
+        "runs": 288,
+        "queries": 2304,
+        "match": 2304,
+        "checksumLoads": 1152,
+        "advancedChecksums": 1152,
+        "checkpointLoads": 1536
+      }
+    },
+    "dvOffsets": {
+      "bounds": {
+        "families": [
+          "dv-offset"
+        ],
+        "depth": 3,
+        "shortForms": [
+          "json",
+          "json-crc-partial",
+          "json-crc-complete",
+          "v1-crc",
+          "v2-crc"
+        ],
+        "catalogVersions": 5,
+        "batchSizes": [
+          1,
+          1024
+        ],
+        "readerProfiles": [
+          "string",
+          "empty",
+          "integer",
+          "long",
+          "boolean",
+          "double",
+          "multi"
+        ],
+        "readerForms": [
+          "json",
+          "v1",
+          "v2",
+          "crc-partial",
+          "crc-full",
+          "v1-parsed",
+          "v2-parsed"
+        ],
+        "scheduleLimit": null
+      },
+      "counts": {
+        "schedules": 108,
+        "dv-offsetSchedules": 108,
+        "runs": 216,
+        "queries": 2160,
+        "match": 2160,
+        "checksumLoads": 720,
+        "advancedChecksums": 720,
+        "checkpointLoads": 1440
+      }
+    }
+  }
+}

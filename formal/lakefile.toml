@@ -1,0 +1,23 @@
+name = "delta_protocol"
+version = "0.1.0"
+defaultTargets = ["DeltaProtocolAudit", "delta-state"]
+
+[leanOptions]
+autoImplicit = false
+warningAsError = true
+
+[[lean_lib]]
+name = "DeltaProtocol"
+
+[[lean_lib]]
+name = "Conformance"
+
+[[lean_lib]]
+name = "DeltaProtocolTests"
+
+[[lean_lib]]
+name = "DeltaProtocolAudit"
+
+[[lean_exe]]
+name = "delta-state"
+root = "Main"
