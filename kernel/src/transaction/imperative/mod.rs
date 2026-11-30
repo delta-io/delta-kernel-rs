@@ -530,13 +530,7 @@ impl<STATE> Transaction<STATE, Imperative> {
         EngineDataResultIterator<'a>,
         Option<RowTrackingDomainMetadata>,
     )> {
-        let row_id_high_water_mark = if self.is_create_table() {
-            None
-        } else {
-            self.read_snapshot()?
-                .reader()
-                .get_row_tracking_high_water_mark(engine)?
-        };
+        let row_id_high_water_mark = self.read_row_tracking_high_water_mark(engine)?;
 
         // Assign base row IDs starting from the current high water mark.
         let mut row_tracking_visitor = RowTrackingVisitor::new(row_id_high_water_mark);

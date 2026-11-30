@@ -10,6 +10,19 @@ use crate::table_features::TableFeature;
 use crate::{Engine, KernelResult};
 
 impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
+    /// Reads the row-tracking high-water mark at the transaction's read snapshot.
+    ///
+    /// Returns `None` for a create-table transaction or if the row-tracking domain is absent.
+    pub(super) fn read_row_tracking_high_water_mark(
+        &self,
+        engine: &dyn Engine,
+    ) -> KernelResult<Option<i64>> {
+        match &self.read_snapshot_opt {
+            Some(snapshot) => snapshot.reader().get_row_tracking_high_water_mark(engine),
+            None => Ok(None),
+        }
+    }
+
     /// Validate domain metadata operations for both create-table and existing-table transactions.
     ///
     /// Enforces the following rules:
