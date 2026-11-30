@@ -66,6 +66,16 @@ pub trait ConflictView: sealed::Sealed {
     /// the relation in `ex`, and later calls return that relation.
     fn txn_read_files(&self, ex: &dyn ScopedPlanExecutor) -> KernelResult<RelationRef>;
 
+    /// One row for each winner and file that both T and that winner changed, with the schema of
+    /// [`FILE_CONFLICTS_SCHEMA`].
+    ///
+    /// The plan has one branch for each winner, so its size grows with the number of winners. A
+    /// winner `add` never produces a row, because T changes only files that already exist. A
+    /// winner's remove and add of one path form one `dv_update`.
+    ///
+    /// Each call retains a new relation in `ex`.
+    fn file_conflicts(&self, ex: &dyn ScopedPlanExecutor) -> KernelResult<RelationRef>;
+
     /// The facts of T.
     fn txn(&self) -> &TxnFacts;
 }
@@ -85,6 +95,20 @@ impl ConflictView for ConflictedTransaction<UpdateTable, Declarative> {
             let plan = self.winner_file_changes_plan()?.build()?;
             ex.execute_and_retain("winner_file_changes", plan)
         })
+    }
+
+    fn file_conflicts(&self, ex: &dyn ScopedPlanExecutor) -> KernelResult<RelationRef> {
+        let txn_changes = self.txn_file_changes(ex)?;
+        let winner_changes = self.winner_file_changes(ex)?;
+        let versions: Vec<Version> = self
+            .conflict
+            .winners
+            .commits()
+            .iter()
+            .map(|winner| winner.version)
+            .collect();
+        let plan = file_conflicts_plan(&txn_changes, &winner_changes, &versions)?;
+        ex.execute_and_retain("file_conflicts", plan.build()?)
     }
 
     fn txn_file_changes(&self, ex: &dyn ScopedPlanExecutor) -> KernelResult<RelationRef> {
@@ -383,6 +407,32 @@ pub(crate) const CHANGE_KIND_REMOVE: &str = "remove";
 /// The `change_kind` of a deletion-vector update, in [`WINNER_FILE_CHANGES_SCHEMA`] and in
 /// [`TXN_FILE_CHANGES_SCHEMA`].
 pub(crate) const CHANGE_KIND_DV_UPDATE: &str = "dv_update";
+
+/// Returns the predicate of the winner file changes that remove a file: a remove, or a
+/// deletion-vector update.
+pub(crate) fn removes_file_predicate() -> Predicate {
+    Predicate::or(
+        Predicate::eq(col!("change_kind"), lit(CHANGE_KIND_REMOVE)),
+        Predicate::eq(col!("change_kind"), lit(CHANGE_KIND_DV_UPDATE)),
+    )
+}
+
+/// The rows of [`ConflictView::file_conflicts`]: one row for each winner and file that both T and
+/// that winner changed.
+///
+/// - `file_id`: the file.
+/// - `version`: the winner's version.
+/// - `winner_change`: the winner's change to the file, `remove` or `dv_update`.
+/// - `txn_change`: T's change to the file, `remove` or `dv_update`.
+///
+/// Callers read the columns by name. Kernel may add columns and values of `winner_change` and
+/// `txn_change`.
+pub static FILE_CONFLICTS_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    not_null "file_id": STRING,
+    not_null "version": LONG,
+    not_null "winner_change": STRING,
+    not_null "txn_change": STRING,
+};
 
 /// The schema of one element of the `domains` array of [`WINNER_COMMITS_SCHEMA`].
 static WINNER_DOMAIN_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
@@ -840,6 +890,107 @@ fn txn_file_changes_plan(lookup: &RelationRef) -> KernelResult<PlanBuilder> {
         ]),
         TXN_FILE_CHANGES_SCHEMA.clone(),
     )
+}
+
+/// The rows of one file pair before the aggregate of [`file_conflicts_plan`]. A side sets its own
+/// columns, and the other side's columns are NULL. The aggregate keeps the first non-null value of
+/// each column, so a file that both sides changed has the values of both.
+static FILE_PAIR_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    not_null (FILE_ID_NAME): STRING,
+    nullable (TXN_PRESENT): BOOLEAN,
+    nullable (TXN_CHANGE): STRING,
+    nullable (WINNER_PRESENT): BOOLEAN,
+    nullable (WINNER_CHANGE): STRING,
+};
+
+/// The columns of [`FILE_PAIR_SCHEMA`] that the aggregate keeps.
+const FILE_PAIR_VALUE_COLUMNS: [&str; 4] = [
+    TXN_PRESENT,
+    TXN_CHANGE,
+    WINNER_PRESENT,
+    WINNER_CHANGE,
+];
+
+/// The presence markers and the change columns of a T side or a winner side in
+/// [`FILE_PAIR_SCHEMA`].
+const TXN_PRESENT: &str = "txn_present";
+const TXN_CHANGE: &str = "txn_change";
+const WINNER_PRESENT: &str = "winner_present";
+const WINNER_CHANGE: &str = "winner_change";
+
+/// Builds the rows of [`FILE_CONFLICTS_SCHEMA`] for the winners at `versions`.
+///
+/// The IR has no inner join, so each winner has one branch. A branch pairs the rows of
+/// `txn_changes` with the `remove` and `dv_update` rows of that winner in `winner_changes`, by
+/// `file_id`. It keeps the files that both sides hold. The plan size grows with the number of
+/// winners.
+fn file_conflicts_plan(
+    txn_changes: &RelationRef,
+    winner_changes: &RelationRef,
+    versions: &[Version],
+) -> KernelResult<PlanBuilder> {
+    if versions.is_empty() {
+        return empty_relation(FILE_CONFLICTS_SCHEMA.clone());
+    }
+    let branches = versions
+        .iter()
+        .map(|&version| file_conflicts_at(txn_changes, winner_changes, version))
+        .collect::<KernelResult<Vec<_>>>()?;
+    PlanBuilder::union_all(branches)
+}
+
+/// Builds the branch of [`file_conflicts_plan`] for the winner at `version`.
+fn file_conflicts_at(
+    txn_changes: &RelationRef,
+    winner_changes: &RelationRef,
+    version: Version,
+) -> KernelResult<PlanBuilder> {
+    let version = version_as_i64(version)?;
+    let txn_side = PlanBuilder::relation_source(txn_changes.clone()).project(
+        Expression::struct_from([
+            col!(FILE_ID_NAME),
+            lit(true),
+            col!("change_kind"),
+            null_lit(DataType::BOOLEAN),
+            null_lit(DataType::STRING),
+        ]),
+        FILE_PAIR_SCHEMA.clone(),
+    )?;
+    let winner_side = PlanBuilder::relation_source(winner_changes.clone())
+        .filter(Predicate::and(
+            Predicate::eq(col!(VERSION), lit(version)),
+            removes_file_predicate(),
+        ))?
+        .project(
+            Expression::struct_from([
+                col!(FILE_ID_NAME),
+                null_lit(DataType::BOOLEAN),
+                null_lit(DataType::STRING),
+                lit(true),
+                col!("change_kind"),
+            ]),
+            FILE_PAIR_SCHEMA.clone(),
+        )?;
+
+    PlanBuilder::union_all([txn_side, winner_side])?
+        .aggregate_by([column_name!(FILE_ID_NAME)], |aggs| {
+            FILE_PAIR_VALUE_COLUMNS.iter().fold(aggs, |aggs, name| {
+                aggs.first_non_null(ColumnName::new([*name]))
+            })
+        })?
+        .filter(Predicate::and(
+            col!(TXN_PRESENT).is_not_null(),
+            col!(WINNER_PRESENT).is_not_null(),
+        ))?
+        .project(
+            Expression::struct_from([
+                col!(FILE_ID_NAME),
+                lit(version),
+                col!(WINNER_CHANGE),
+                col!(TXN_CHANGE),
+            ]),
+            FILE_CONFLICTS_SCHEMA.clone(),
+        )
 }
 
 #[cfg(test)]
@@ -1624,6 +1775,221 @@ mod tests {
                 ],
             ),
         ])
+    }
+
+    /// One row of [`ConflictView::file_conflicts`].
+    #[derive(Debug, PartialEq)]
+    struct FileConflictRow {
+        file_id: String,
+        version: i64,
+        winner_change: String,
+        txn_change: String,
+    }
+
+    /// A row of [`TXN_FILE_CHANGES_SCHEMA`] for T's `change_kind` of `file_id`.
+    fn txn_row(file_id: &str, change_kind: &str) -> Vec<Scalar> {
+        vec![file_id.into(), change_kind.into()]
+    }
+
+    /// A row of [`WINNER_FILE_CHANGES_SCHEMA`] for the winner at `version`. The helper always
+    /// sets `data_change` to true.
+    fn winner_row(
+        version: i64,
+        file_id: &str,
+        change_kind: &str,
+        no_rows_copied: Option<bool>,
+    ) -> Vec<Scalar> {
+        vec![
+            version.into(),
+            file_id.into(),
+            change_kind.into(),
+            true.into(),
+            optional(no_rows_copied, DataType::BOOLEAN),
+        ]
+    }
+
+    /// Reads the rows of the `file_conflicts` `plan`, sorted by `file_id` and version.
+    fn read_file_conflicts(
+        executor: &dyn ScopedPlanExecutor,
+        plan: Plan,
+    ) -> Result<Vec<FileConflictRow>> {
+        let mut rows = Vec::new();
+        for batch in execute_batches(executor, plan)? {
+            let file_ids = strings(&batch, "file_id");
+            let versions = longs(&batch, "version");
+            let winner_kinds = strings(&batch, "winner_change");
+            let txn_kinds = strings(&batch, "txn_change");
+            for row in 0..batch.num_rows() {
+                rows.push(FileConflictRow {
+                    file_id: file_ids[row].clone().unwrap(),
+                    version: versions[row].unwrap(),
+                    winner_change: winner_kinds[row].clone().unwrap(),
+                    txn_change: txn_kinds[row].clone().unwrap(),
+                });
+            }
+        }
+        rows.sort_by_key(|row| (row.file_id.clone(), row.version));
+        Ok(rows)
+    }
+
+    /// Retains `txn_rows` and `winner_rows` in `executor`, and reads the `file_conflicts` rows of
+    /// the winners at `versions`.
+    fn file_conflict_rows(
+        executor: &dyn ScopedPlanExecutor,
+        txn_rows: Vec<Vec<Scalar>>,
+        winner_rows: Vec<Vec<Scalar>>,
+        versions: &[Version],
+    ) -> Result<Vec<FileConflictRow>> {
+        let txn_changes = executor.execute_and_retain(
+            "txn_changes",
+            PlanBuilder::values(TXN_FILE_CHANGES_SCHEMA.clone(), txn_rows)?.build()?,
+        )?;
+        let winner_changes = executor.execute_and_retain(
+            "winner_changes",
+            PlanBuilder::values(WINNER_FILE_CHANGES_SCHEMA.clone(), winner_rows)?.build()?,
+        )?;
+        let plan = file_conflicts_plan(&txn_changes, &winner_changes, versions)?.build()?;
+        read_file_conflicts(executor, plan)
+    }
+
+    #[test]
+    fn each_winner_that_changes_a_file_gives_one_row() -> Result<()> {
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let rows = file_conflict_rows(
+            &executor,
+            vec![txn_row("f.parquet", "dv_update")],
+            vec![
+                winner_row(1, "f.parquet", "dv_update", Some(true)),
+                winner_row(2, "f.parquet", "dv_update", Some(false)),
+            ],
+            &[1, 2],
+        )?;
+
+        assert_eq!(
+            rows,
+            vec![
+                FileConflictRow {
+                    file_id: "f.parquet".to_string(),
+                    version: 1,
+                    winner_change: "dv_update".to_string(),
+                    txn_change: "dv_update".to_string(),
+                },
+                FileConflictRow {
+                    file_id: "f.parquet".to_string(),
+                    version: 2,
+                    winner_change: "dv_update".to_string(),
+                    txn_change: "dv_update".to_string(),
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_one_side_or_a_winner_add_gives_no_row() -> Result<()> {
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let rows = file_conflict_rows(
+            &executor,
+            vec![
+                txn_row("t.parquet", "dv_update"),
+                txn_row("added.parquet", "remove"),
+            ],
+            vec![
+                winner_row(1, "w.parquet", "remove", None),
+                winner_row(1, "added.parquet", "add", None),
+            ],
+            &[1],
+        )?;
+
+        assert!(rows.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn no_winner_versions_give_no_rows() -> Result<()> {
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let rows = file_conflict_rows(
+            &executor,
+            vec![txn_row("f.parquet", "dv_update")],
+            vec![winner_row(1, "f.parquet", "dv_update", Some(true))],
+            &[],
+        )?;
+
+        assert!(rows.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn file_conflicts_pairs_the_changes_of_a_real_conflict() -> Result<()> {
+        let (url, _dir) = create_test_table(&[("delta.enableDeletionVectors", "true")])?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        // Version 1 adds `a.parquet` and `b.parquet`, and T reads version 1.
+        let mut setup = declarative_append(&url, &engine)?;
+        let stats_schema = setup.stats_schema()?;
+        setup.add_files_ref(stage_add(
+            &executor,
+            &stats_schema,
+            "a.parquet",
+            10,
+            Some(10),
+        )?);
+        setup.add_files_ref(stage_add(
+            &executor,
+            &stats_schema,
+            "b.parquet",
+            10,
+            Some(10),
+        )?);
+        setup
+            .commit_declarative(&engine, &executor)?
+            .unwrap_committed();
+
+        let read_snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
+        let mut txn = declarative_append(&url, &engine)?;
+        stage_removes(&mut txn, &executor, &["a.parquet"])?;
+        txn.update_deletion_vectors_ref(
+            stage_new_dv(&executor, "b.parquet", &inline_dv(&[1, 4])?)?,
+            stage_scan_rows(&executor, &engine, &read_snapshot)?,
+        );
+        // Winner 2 removes `a.parquet`. Winner 3 gives `b.parquet` a new deletion vector.
+        let winners = [
+            (
+                2,
+                vec![commit_info(None), remove_json("a.parquet", None, true)],
+            ),
+            (
+                3,
+                vec![
+                    commit_info(Some(json!({"noRowsCopied": "true"}))),
+                    remove_json("b.parquet", None, true),
+                    add_json("b.parquet", Some(&inline_dv(&[1, 4, 6])?), true),
+                ],
+            ),
+        ];
+        let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
+
+        let relation = conflicted.file_conflicts(&executor)?;
+        let rows = read_file_conflicts(&executor, PlanBuilder::relation_source(relation).build()?)?;
+
+        assert_eq!(
+            rows,
+            vec![
+                FileConflictRow {
+                    file_id: "a.parquet".to_string(),
+                    version: 2,
+                    winner_change: "remove".to_string(),
+                    txn_change: "remove".to_string(),
+                },
+                FileConflictRow {
+                    file_id: "b.parquet".to_string(),
+                    version: 3,
+                    winner_change: "dv_update".to_string(),
+                    txn_change: "dv_update".to_string(),
+                },
+            ]
+        );
+        Ok(())
     }
 
     /// One row of [`ConflictView::winner_file_changes`].
