@@ -8,6 +8,7 @@ use crate::actions::{
 };
 use crate::checkpoint::{CheckpointWriter, LastCheckpointHintStats};
 use crate::expressions::{Expression as Expr, col, column_name, lit, null_lit};
+use crate::last_checkpoint_hint::LastCheckpointV2;
 use crate::plans::ir::nodes::{Agg, StatsAgg, WriteParquet};
 use crate::plans::{Plan, PlanBuilder, PlanResult};
 use crate::schema::ToSchema;
@@ -167,7 +168,18 @@ impl CheckpointWriter {
             .into());
         }
         let (root, schema) = rows.root.into_parts()?;
-        let bytes = self.serialize_checkpoint_hint(&statistics, &root, schema)?;
+        let bytes = self.serialize_checkpoint_hint(
+            &statistics,
+            &root,
+            schema,
+            LastCheckpointV2 {
+                path: String::new(),
+                size_in_bytes: None,
+                modification_time: None,
+                sidecar_files: None,
+                non_file_actions: None,
+            },
+        )?;
         Ok((root, statistics, bytes))
     }
 }

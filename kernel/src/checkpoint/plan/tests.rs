@@ -412,8 +412,7 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
         return Ok(());
     }
     let actions = writer
-        .metadata_planner(ActionSet::ALL)?
-        .with_checkpoint_info(writer.snapshot.checkpoint_info(&engine)?)
+        .metadata_planner(&engine, ActionSet::ALL)?
         .replay()?
         .filter(Predicate::and(
             file_retention_predicate(100),
@@ -480,8 +479,7 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
     assert_eq!(reloaded.log_segment().checkpoint_version, Some(3));
     let reloaded_writer = reloaded.create_checkpoint_writer(&engine)?;
     let replay = reloaded_writer
-        .metadata_planner(ActionSet::ALL)?
-        .with_checkpoint_info(reloaded_writer.snapshot.checkpoint_info(&engine)?)
+        .metadata_planner(&engine, ActionSet::ALL)?
         .replay()?
         .filter(Predicate::and(
             file_retention_predicate(100),
