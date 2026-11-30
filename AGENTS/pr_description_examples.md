@@ -1,10 +1,48 @@
 # PR description examples
 
-Annotated examples for the [PR description guide](pr_description.md), organized by template section.
-The guide contains the authoring rules; these examples illustrate them.
+Annotated examples for the [PR description guide](pr_description.md). Start with the complete
+short descriptions; consult the section examples for additional context only when needed.
 
-Examples come from merged PRs in this repository or paraphrase patterns in them. They are inlined
-so readers do not need to fetch the source PRs.
+The complete short descriptions are illustrative. Section examples come from merged PRs in this
+repository or paraphrase patterns in them. They are inlined so readers do not need to fetch the
+source PRs. The guide contains the authoring rules.
+
+## Complete short descriptions
+
+**Good, a small documentation fix:**
+
+```markdown
+## What changes
+
+Correct the broken link to the checkpoint guide.
+
+## How do you know it works?
+
+Opened the replacement link and confirmed it reaches the checkpoint guide.
+```
+
+The change explains its purpose. A separate Why would repeat it; call-path and design sections
+would add nothing.
+
+**Good, a small internal test-helper fix:**
+
+```markdown
+## What changes
+
+The test helper now returns an empty list for empty input; previously it panicked.
+
+## How do you know it works?
+
+The empty-input regression test fails before the fix and passes after it. Nonempty cases still pass.
+```
+
+The description distinguishes the failure before the fix from the result after it. Testing covers
+the regression and the ordinary case without listing tests or counts. This wording reports executed
+validation; if the tests had only been added, it would need to say so instead. No public API
+changes, separate motivation, call path, or design notes need explaining here.
+
+These examples show the appropriate amount of detail for their changes. Do not add sections to
+make them look more substantial.
 
 ## Why
 
@@ -42,18 +80,19 @@ complexity.
 ```
 The stale behavior and the complexity it leaves at every call site. (refactor, chore)
 
+```text
+Add debug logging for snapshot construction so failures are easier to diagnose.
+```
+For a small logging-only PR, this may be enough motivation. Add the specific diagnostic gap only
+when it helps explain the logging change; do not invent a cost or affected caller to fill Why.
+
 **Medium:**
 
 ```text
 Snapshot hints now accept compacted log paths.
 ```
-The before-state is implied. What went wrong with a compacted path before, and for which caller,
-is not said.
-
-```text
-Add debug logging for snapshot construction so failures are easier to diagnose.
-```
-A goal, not a gap. What is undiagnosable today, and what that costs, is missing.
+The new behavior is clear, but the reason is not. Explain the old behavior and its consequence if
+What changes does not already do so. Otherwise omit Why rather than repeating that explanation.
 
 **Bad:**
 
@@ -79,9 +118,11 @@ A field inventory. No mismatch, wrong result, or failing caller is named.
 ```text
 `LogSegment::try_new` now drops log compactions that start at or before the checkpoint, matching
 its handling of commits. With a checkpoint at version 10, commits 11 and 12, and a compaction
-covering versions 3 through 8, the commit cover was `[12, 11, 3.8]`. It should be `[12, 11]`.
+covering versions 3 through 8, the commit cover was `[12, 11, 3.8]`. It is now `[12, 11]`, because
+the checkpoint already covers versions 3 through 8.
 ```
-The new behavior, shown on concrete data a reviewer can check.
+The old and new commit covers make the difference explicit on concrete data. For a small PR, this
+can supply both the change and its reason; a separate Why or call-path section may be unnecessary.
 
 ```text
 | Expression                           | Before     | After      |
@@ -110,6 +151,13 @@ before, is missing.
 **Bad:**
 
 ```text
+ParseJson(NULL) returns a NULL struct.
+```
+Without context, a reviewer cannot tell whether this is the old behavior, the new behavior, or a
+problem the PR fixes. State the before/after difference, as in the table above. No fixed sentence
+formula is needed.
+
+```text
 1. snapshot/builder.rs - add freshness flag
 2. snapshot/incremental.rs - recompute built_as_latest
 3. snapshot/mod.rs - expose is_built_as_latest
@@ -130,36 +178,34 @@ Labeled bullets that restate each other. One sentence carries the same informati
 
 ## Call path and data flow
 
-**Good, data flow (a fix to JSON parsing of NULL inputs):**
+**Good, a real log-replay data flow:**
+
+Adapted from [PR #3981](https://github.com/delta-io/delta-kernel-rs/pull/3981). Direct segment
+construction retained log compactions starting at or before the checkpoint. Scans could then replay
+those compactions before the checkpoint and reintroduce superseded state. The PR filters them out
+during construction. Storage listing, snapshot hints, and incremental construction already applied
+this bound; the change protects direct construction.
+
+The flow below shows a scan without adaptive metadata:
 
 ```text
-Input: a column of JSON strings (SQL NULL and '{}') and the target schema STRUCT<a: BIGINT>
-evaluate_expression
-  ParseJson arm                          * changed
-    parse_json_to_struct
-      parse_json_impl                    * a NULL input row now yields a NULL struct
-Output: one StructArray row per input row
+Input: checkpoint 10; commits 11, 12; log compaction 3-8
+Construction: LogSegment::try_new -> try_new_impl       * changed retention bound
+  -> retained LogSegment files exclude compaction 3-8
+Later scan: Scan::scan_metadata -> replay_for_scan_metadata
+  -> read_scan_commit_actions -> find_commit_cover
+  -> selected commit/compaction actions, then checkpoint actions
+Consumer: scan_metadata_inner builds scan metadata from those actions
+Before: commit cover [12, 11, 3.8], then checkpoint 10
+After:  commit cover [12, 11], then checkpoint 10
 ```
-The example identifies the input, the changed conversion, and the output.
 
-The same in three sentences: The `ParseJson` arm of `evaluate_expression` hands the JSON string
-column to `parse_json_to_struct`, which calls `parse_json_impl`. Before this PR a SQL NULL input
-produced the struct `{a: NULL}`; after it the same input produces a NULL struct, so
-`COALESCE(ParseJson(NULL), {a: 42})` returns `{a: 42}`. Stats parsing consumes this output.
+This source-derived flow abbreviates intermediate calls; construction and scanning are separate
+phases, not one call stack. It connects the changed retention rule to the unchanged consumer and
+shows the effect on concrete data. It is not an executed trace.
 
-**Good, placement (a fix in snapshot reuse):**
-
-```text
-Phase: snapshot load, reusing an existing snapshot
-Snapshot::builder_from(existing)
-  SnapshotBuilder::at_version(v)
-  SnapshotBuilder::with_max_catalog_version(max)
-  SnapshotBuilder::build
-    Snapshot::try_new_from               * same-version branch recomputes built_as_latest
-      Snapshot::reuse_with_build_metadata
-Consumer: the connector reads Snapshot::is_built_as_latest() on the returned snapshot
-```
-Entry point, the one changed frame, and who reads the result.
+Include this level of detail only when that relationship matters to the review. If the shorter
+[What changes example](#what-changes) is enough, omit the call-path section.
 
 **Bad:**
 
@@ -294,7 +340,8 @@ single line naming no behavior, and 26 more listed commands or counts.
 - Reader tests: a ruled-out leaf points at a file that does not exist, so the read fails if it
   is opened.
 ```
-Each test name is followed by the concrete case it pins, and a wrong skip decision would fail it.
+The coverage identifies the relevant comparisons and a failure that would expose an incorrect
+skip. This excerpt describes coverage; an actual description must also make clear whether it ran.
 
 ```text
 - Domain metadata adds, updates, removes, and remove then re-add end up in the new checkpoint
@@ -302,11 +349,12 @@ Each test name is followed by the concrete case it pins, and a wrong skip decisi
 - A classic checkpoint before the checkpoint action works, and a standalone checkpoint after it
   is rejected.
 ```
-One state transition per bullet, ending with an accept/reject pair.
+The coverage describes the state transitions and an accept/reject pair. It does not by itself
+claim those tests were run.
 
 ```text
-Temporarily removing the new checkpoint filter made the four affected regression cases fail; all
-seven cases passed after restoring it.
+Temporarily removing the new checkpoint filter made the regression cases fail; they passed after
+restoring it.
 ```
 A result that could have failed: the change is shown to be what makes the tests pass.
 
@@ -321,7 +369,8 @@ An honest gap: the unchecked claim, and why it cannot be checked in this PR.
 All 94 relevant tests pass. Cases covered: concurrent callers waiting on one load, cache reuse
 without discovery reads, retry after an error, invalid sidecar sizes.
 ```
-The cases are specific, but the section leads with a count and never says what was left unrun.
+The behaviors are useful evidence, but the count adds nothing. Lead with those behaviors and what
+the results establish; mention unrun scenarios only when the gap matters to this change.
 
 ```text
 - `tests/nested_nulls.rs`: reordered sub-fields, null file rows, sliced lists.
@@ -334,7 +383,7 @@ Behaviors are there, but each bullet leads with a file name instead of the behav
 ```text
 All new and existing tests pass.
 ```
-Names no test, behavior, or edge case; nothing here could have failed.
+Names no behavior or edge case, so reviewers cannot assess what the passing result establishes.
 
 ```text
 13,103 tests passed.
@@ -346,4 +395,4 @@ A count and a command block in place of the behaviors the tests protect.
 ```text
 Many existing unit tests cover this code.
 ```
-An appeal to existing tests that names none of them.
+Names no relevant behavior or result, so it gives reviewers no evidence to assess.

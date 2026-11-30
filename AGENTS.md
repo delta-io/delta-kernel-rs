@@ -322,9 +322,10 @@ Examples: `feat: add checkpoint stream support`, `fix: handle empty log segment`
 Breaking change examples: `feat!: make_physical takes column mapping and sets parquet field ids`,
 `chore!: remove the arrow-55 feature`
 
-**Description:** follow the headings in `.github/PULL_REQUEST_TEMPLATE.md`. Read
-`AGENTS/pr_description.md` for the section rules and drafting workflow. It links to worked examples
-for each section.
+**Description:** err on the side of simplicity. Use the shortest description that lets reviewers
+understand and assess the change. Follow the applicable headings in
+`.github/PULL_REQUEST_TEMPLATE.md` and read `AGENTS/pr_description.md` for the section rules,
+drafting workflow, and worked examples.
 
 ## Deep Context
 

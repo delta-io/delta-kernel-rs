@@ -1,52 +1,55 @@
 <!--
-Prepare human and AI reviewers: explain why the change exists, what behavior changes, how data
-moves through the affected components, the relevant design decisions, and what was verified.
+Use the shortest description that lets reviewers understand and assess the change. A simple PR
+may need only a few sentences. Explain the reason once; omit Why if What changes makes it clear.
 Authoring guide and links to examples: AGENTS/pr_description.md.
-Sections marked optional can be deleted; the others are required.
+What changes and How do you know it works? are required. Add headings from the comments only when
+needed; include the public API section whenever public APIs change. Delete unused comments.
 -->
 
-## Why
 <!--
-What happens today, or what can callers not do? What does that cost or get wrong, and who is
-affected? One to three sentences. Link the issue or the protocol section. The form depends on the
-kind of change (fix, feat, refactor, docs, ci, perf); see the guide. Not: a restatement of the
-title or a pointer to another PR.
+## Why
+
+Optional. Add only the motivation that What changes does not already explain. One sentence may
+be enough. Link the issue or protocol section when relevant.
 -->
 
 ## What changes
 <!--
-What does X do after this PR, and what is the benefit? Describe the behavior and data flow a caller
-or reader would notice, leading with the user-visible or API-visible change.
-Not: a file list or a walk through the diff.
+Make clear what happened before, what this PR changes, and why the difference matters. Often one
+sentence explains both the change and the reason. For a refactor, explain what is reorganized and
+what behavior stays the same. Avoid a file list or a walk through the diff.
 -->
 
+<!--
 ### Call path and data flow
-<!--
-Optional. Include when a reviewer would otherwise need to reconstruct how the change fits the
-existing flow. Show the entry point, what data enters and leaves the changed step (before and
-after), who owns it, and who consumes the result. Use prose, a worked example, or a short diagram;
-include unchanged components when they explain the change. Avoid function bodies and file lists.
+
+Usually omit. Add only for an important interaction that the summary and diff leave unclear.
+Show the relevant entry point, changed step, input/output, and consumer. Prefer a sentence in
+What changes when that suffices; use a short example or diagram when it explains more clearly.
 -->
 
+<!--
 ### This PR affects the following public APIs
-<!--
-Optional. Delete if none. For each change: the exact type, method, or C symbol; what callers do
-instead; why it is worth it. If old code still compiles but stops matching, say so. For an
-additive API, say why it is not breaking. Breaking changes need `!` in the title; CI adds the
-`breaking-change` label. Not: type names without the migration step.
+
+Required when public APIs change, including behavior changes. Keep this heading exactly. Name the
+type, method, or C symbol and its change. For a break, explain the impact, migration, and reason;
+say if old code compiles but stops matching. For an additive API, briefly say why it is not
+breaking.
+Breaking changes need `!` in the title; CI adds the `breaking-change` label.
 -->
 
-### Design notes
 <!--
-Optional. Explain material design decisions, constraints, invariants, or scope choices that help a
-reviewer evaluate the approach. Say why this approach fits the problem and why relevant alternatives
-were rejected. Delete if there is no material rationale to add.
+### Design notes
+
+Usually omit. Add only material rationale that the summary and diff leave unclear. Prefer one
+sentence in What changes when that suffices. Do not invent alternatives to fill this section.
 -->
 
 ## How do you know it works?
 <!--
-Which behaviors and edge cases did you verify, and what do the results establish? Distinguish
-coverage added from validation run, and mention material failures or gaps. Include test names or
-reproduction steps when they help explain unusual validation or reproduce a relevant result.
-Not: routine check inventories, passing-test totals, or "all tests pass".
+Usually one short paragraph or a few bullets: what main behavior and relevant edge cases did you
+check, and what do the results establish? Distinguish coverage added from validation run; mention
+material failures, gaps, or assumptions reviewers should scrutinize. Name test types or link tests
+only when they explain confidence. Include reproduction steps for unusual validation when useful.
+Omit test totals, routine check inventories, and "all tests pass".
 -->
