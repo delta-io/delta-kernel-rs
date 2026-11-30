@@ -578,7 +578,7 @@ impl Snapshot {
         // Step 1: read the latest on-disk CRC and, if usable, advance it to the end version
         //         (or use it as-is when already there) per `incremental_replay`.
         let base_crc = log_segment
-            .pick_latest_base_crc(engine, None, metric_context)
+            .read_latest_crc(engine, metric_context)
             .inspect_err(|_| {
                 emit_protocol_metadata_load_failure(metric_context, pm_start.elapsed())
             })?;

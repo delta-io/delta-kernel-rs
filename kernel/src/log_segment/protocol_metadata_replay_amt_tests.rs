@@ -29,6 +29,8 @@ use crate::engine::sync::SyncEngine;
 use crate::engine::sync::plan::SyncPlanExecutor;
 #[cfg(feature = "declarative-plans")]
 use crate::expressions::Scalar;
+#[cfg(feature = "declarative-plans")]
+use crate::metrics::SnapshotLoadMetricContext;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 #[cfg(feature = "declarative-plans")]
@@ -819,7 +821,9 @@ async fn plan_replay_bounded_by_crc_or_checkpoint_runs_one_plan(
     } else {
         latest_log_segment(&table_root, &engine)
     };
-    let crc = log_segment.read_latest_crc(&engine).unwrap();
+    let crc = log_segment
+        .read_latest_crc(&engine, &SnapshotLoadMetricContext::for_test())
+        .unwrap();
 
     let resolution = log_segment
         .read_protocol_metadata_opt(&engine, crc.as_ref())
