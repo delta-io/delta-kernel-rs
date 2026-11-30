@@ -218,6 +218,7 @@ impl Transaction<UpdateTable, Declarative> {
             },
             engine,
             executor,
+            lookup.as_ref(),
         )
     }
 }
@@ -567,6 +568,7 @@ impl Transaction<UpdateTable, Declarative> {
         outcome: CommitOutcome,
         engine: &dyn Engine,
         executor: &dyn ScopedPlanExecutor,
+        lookup: Option<&RelationRef>,
     ) -> Result<CommitResult<UpdateTable, Declarative>> {
         match commit_response {
             Ok(CommitResponse::Committed { file_meta }) => {
@@ -596,7 +598,7 @@ impl Transaction<UpdateTable, Declarative> {
             }
             // `resolve_conflict` records the failure reason of the outcome it returns.
             Ok(CommitResponse::Conflict { version }) => {
-                self.resolve_conflict(engine, executor, version, &outcome)
+                self.resolve_conflict(engine, executor, version, &outcome, lookup)
             }
             Err(e) if is_io_error(&e) => Ok(retryable_after_io(self, e)),
             Err(e) => Err(e.into()),

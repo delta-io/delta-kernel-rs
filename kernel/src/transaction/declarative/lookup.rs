@@ -59,7 +59,7 @@ const LOOKUP_RELATION_NAME: &str = "staged_file_lookup";
 ///   deletion vector.
 /// - `live_adds`: the number of live adds of the file. A value above one means the table is
 ///   corrupt.
-pub(super) static STAGED_FILE_LOOKUP_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+pub(crate) static STAGED_FILE_LOOKUP_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null "file_id": STRING,
     not_null "change": STRING,
     nullable "num_records": LONG,

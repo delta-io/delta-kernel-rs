@@ -9,11 +9,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 use crate::actions::DomainMetadata;
-use crate::expressions::{ArrayData, Expression, MapData, Scalar, StructData, col};
+use crate::expressions::{ArrayData, Expression, MapData, Predicate, Scalar, StructData, col, lit};
 use crate::plans::{PlanBuilder, RelationRef, ScopedPlanExecutor};
 use crate::schema::{ArrayType, DataType, MapType, SchemaRef, StructType, lazy_schema_ref};
 use crate::table_configuration::TableConfiguration;
 use crate::table_properties::{ISOLATION_LEVEL, IsolationLevel};
+use crate::transaction::declarative::{DV_UPDATE_CHANGE, FILE_ID_NAME};
 use crate::transaction::exec_mode::StagedDataChanges;
 use crate::transaction::occ::{WinnerDomain, WinnerFacts};
 use crate::transaction::{ConflictedTransaction, Declarative, UpdateTable};
@@ -36,6 +37,13 @@ pub trait ConflictView: sealed::Sealed {
     /// `commit_declarative` built when the commit conflicted, so a clone of it reads the same rows.
     fn winner_commits(&self) -> PlanBuilder;
 
+    /// One row for each file that T removes or changes with a deletion vector, with the schema of
+    /// [`TXN_FILE_CHANGES_SCHEMA`].
+    ///
+    /// The relation is empty when T staged no file change. Each call retains a new relation in
+    /// `ex`.
+    fn txn_file_changes(&self, ex: &dyn ScopedPlanExecutor) -> KernelResult<RelationRef>;
+
     /// One row for each file that T read, with the schema of [`TXN_READ_FILES_SCHEMA`].
     ///
     /// The relation is empty when T ran no scan. Use [`TxnFacts::reads_whole_table`] and
@@ -57,6 +65,14 @@ impl ConflictView for ConflictedTransaction<UpdateTable, Declarative> {
         self.conflict.winner_commits.clone()
     }
 
+    fn txn_file_changes(&self, ex: &dyn ScopedPlanExecutor) -> KernelResult<RelationRef> {
+        let plan = match &self.conflict.lookup {
+            Some(lookup) => txn_file_changes_plan(lookup)?,
+            None => empty_relation(TXN_FILE_CHANGES_SCHEMA.clone())?,
+        };
+        ex.execute_and_retain("txn_file_changes", plan.build()?)
+    }
+
     fn txn_read_files(&self, ex: &dyn ScopedPlanExecutor) -> KernelResult<RelationRef> {
         cached(&self.conflict.txn_read_files, || {
             let files = self
@@ -70,7 +86,7 @@ impl ConflictView for ConflictedTransaction<UpdateTable, Declarative> {
                     Expression::struct_from([col!("file_id")]),
                     TXN_READ_FILES_SCHEMA.clone(),
                 )?,
-                None => PlanBuilder::values(TXN_READ_FILES_SCHEMA.clone(), Vec::new())?,
+                None => empty_relation(TXN_READ_FILES_SCHEMA.clone())?,
             };
             ex.execute_and_retain("txn_read_files", plan.build()?)
         })
@@ -295,6 +311,23 @@ pub static TXN_READ_FILES_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null "file_id": STRING,
 };
 
+/// The rows of [`ConflictView::txn_file_changes`]: one row for each file that T removes or
+/// changes with a deletion vector.
+///
+/// - `file_id`: the file.
+/// - `change_kind`: `remove` or `dv_update`.
+///
+/// Callers read the columns by name. Kernel may add columns and `change_kind` values.
+pub static TXN_FILE_CHANGES_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    not_null "file_id": STRING,
+    not_null "change_kind": STRING,
+};
+
+/// The `change_kind` of a remove in [`TXN_FILE_CHANGES_SCHEMA`].
+pub(crate) const CHANGE_KIND_REMOVE: &str = "remove";
+/// The `change_kind` of a deletion-vector update in [`TXN_FILE_CHANGES_SCHEMA`].
+pub(crate) const CHANGE_KIND_DV_UPDATE: &str = "dv_update";
+
 /// The schema of one element of the `domains` array of [`WINNER_COMMITS_SCHEMA`].
 static WINNER_DOMAIN_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null "domain": STRING,
@@ -369,6 +402,11 @@ fn typed_tag(
              {version}, because its value {value:?} is not `true` or `false`"
         ))),
     }
+}
+
+/// Returns a relation with no rows and the columns of `schema`.
+fn empty_relation(schema: SchemaRef) -> KernelResult<PlanBuilder> {
+    PlanBuilder::values(schema, Vec::new())
 }
 
 /// Returns the relation in `cell`. Otherwise it builds the relation and stores it there.
@@ -481,6 +519,26 @@ fn logical_partition_schema(config: &TableConfiguration) -> KernelResult<SchemaR
     Ok(Arc::new(StructType::try_new(fields)?))
 }
 
+/// The column of the lookup that `txn_file_changes` reads.
+const CHANGE: &str = "change";
+
+/// Builds the rows of [`TXN_FILE_CHANGES_SCHEMA`] from the lookup of T's staged file changes.
+/// The lookup holds only removes and deletion-vector updates, so every row that is not a
+/// `dv_update` is a remove.
+fn txn_file_changes_plan(lookup: &RelationRef) -> KernelResult<PlanBuilder> {
+    let is_dv_update = Predicate::eq(col!(CHANGE), lit(DV_UPDATE_CHANGE));
+    PlanBuilder::relation_source(lookup.clone()).project(
+        Expression::struct_from([
+            col!(FILE_ID_NAME),
+            Expression::case_when(
+                [(is_dv_update, lit(CHANGE_KIND_DV_UPDATE))],
+                lit(CHANGE_KIND_REMOVE),
+            ),
+        ]),
+        TXN_FILE_CHANGES_SCHEMA.clone(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use ::test_utils::add_commit;
@@ -500,8 +558,10 @@ mod tests {
     use crate::object_store::local::LocalFileSystem;
     use crate::plans::{Operation, Plan};
     use crate::snapshot::Snapshot;
+    use crate::transaction::declarative::lookup::STAGED_FILE_LOOKUP_SCHEMA;
     use crate::transaction::declarative::test_utils::{
-        commit_actions, create_test_table, declarative_append, stage_add,
+        commit_actions, create_test_table, declarative_append, inline_dv, stage_add, stage_new_dv,
+        stage_removes, stage_scan_rows,
     };
     use crate::transaction::{
         CommitResult, FILE_ID_SCHEMA, Reads, Transaction, UpdateTableOperation,
@@ -607,6 +667,16 @@ mod tests {
         txn.commit_declarative(engine, executor)
     }
 
+    /// Returns the conflicted transaction, or an error when `result` is not a conflict.
+    fn into_conflicted(
+        result: CommitResult<UpdateTable, Declarative>,
+    ) -> Result<ConflictedTransaction<UpdateTable, Declarative>> {
+        let CommitResult::Conflicted(conflicted) = result else {
+            return Err(KernelError::generic("Expected a conflicted commit").into());
+        };
+        Ok(conflicted)
+    }
+
     /// Like [`commit_after_winners`], and returns the conflicted transaction.
     fn conflict_after_winners(
         url: &Url,
@@ -615,12 +685,7 @@ mod tests {
         txn: Transaction<UpdateTable, Declarative>,
         winners: &[(Version, Vec<Value>)],
     ) -> Result<ConflictedTransaction<UpdateTable, Declarative>> {
-        let CommitResult::Conflicted(conflicted) =
-            commit_after_winners(url, engine, executor, txn, winners)?
-        else {
-            return Err(KernelError::generic("Expected a conflicted commit").into());
-        };
-        Ok(conflicted)
+        into_conflicted(commit_after_winners(url, engine, executor, txn, winners)?)
     }
 
     /// Returns the record batches that `plan` produces.
@@ -1136,6 +1201,186 @@ mod tests {
             result,
             Err(KernelError::Generic(msg)) if msg.contains("unknown relation id")
         ));
+        Ok(())
+    }
+
+    /// Writes `winners`, then commits `txn` as staged, which conflicts with them.
+    fn conflict_with_winners(
+        url: &Url,
+        engine: &SyncEngine,
+        executor: &ScopedSyncPlanExecutor,
+        txn: Transaction<UpdateTable, Declarative>,
+        winners: &[(Version, Vec<Value>)],
+    ) -> Result<ConflictedTransaction<UpdateTable, Declarative>> {
+        write_winners(url, winners);
+        into_conflicted(txn.commit_declarative(engine, executor)?)
+    }
+
+    /// A winner `commitInfo` with the given `tags`, if any.
+    fn commit_info(tags: Option<Value>) -> Value {
+        let mut info = json!({"operation": "WRITE"});
+        if let Some(tags) = tags {
+            info["tags"] = tags;
+        }
+        json!({"commitInfo": info})
+    }
+
+    /// One row of [`ConflictView::txn_file_changes`].
+    #[derive(Debug, PartialEq)]
+    struct TxnFileChangeRow {
+        file_id: String,
+        change_kind: String,
+    }
+
+    /// Reads the rows of `plan`, sorted by `file_id`.
+    fn txn_file_change_rows(
+        executor: &dyn ScopedPlanExecutor,
+        plan: Plan,
+    ) -> Result<Vec<TxnFileChangeRow>> {
+        let mut rows = Vec::new();
+        for batch in execute_batches(executor, plan)? {
+            let file_ids = strings(&batch, "file_id");
+            let kinds = strings(&batch, "change_kind");
+            for row in 0..batch.num_rows() {
+                rows.push(TxnFileChangeRow {
+                    file_id: file_ids[row].clone().unwrap(),
+                    change_kind: kinds[row].clone().unwrap(),
+                });
+            }
+        }
+        rows.sort_by_key(|row| row.file_id.clone());
+        Ok(rows)
+    }
+
+    #[test]
+    fn txn_file_changes_lists_the_removes_and_dv_updates_of_a_conflict() -> Result<()> {
+        let (url, _dir) = create_test_table(&[("delta.enableDeletionVectors", "true")])?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        // Version 1 adds `a.parquet` and `b.parquet`, and T reads version 1.
+        let mut setup = declarative_append(&url, &engine)?;
+        let stats_schema = setup.stats_schema()?;
+        setup.add_files_ref(stage_add(
+            &executor,
+            &stats_schema,
+            "a.parquet",
+            10,
+            Some(10),
+        )?);
+        setup.add_files_ref(stage_add(
+            &executor,
+            &stats_schema,
+            "b.parquet",
+            10,
+            Some(10),
+        )?);
+        setup
+            .commit_declarative(&engine, &executor)?
+            .unwrap_committed();
+
+        let read_snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
+        let mut txn = declarative_append(&url, &engine)?;
+        stage_removes(&mut txn, &executor, &["a.parquet"])?;
+        txn.update_deletion_vectors_ref(
+            stage_new_dv(&executor, "b.parquet", &inline_dv(&[1, 4])?)?,
+            stage_scan_rows(&executor, &engine, &read_snapshot)?,
+        );
+        let winners = [(2, vec![commit_info(None)])];
+        let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
+
+        let relation = conflicted.txn_file_changes(&executor)?;
+        let rows =
+            txn_file_change_rows(&executor, PlanBuilder::relation_source(relation).build()?)?;
+
+        assert_eq!(
+            rows,
+            vec![
+                TxnFileChangeRow {
+                    file_id: "a.parquet".to_string(),
+                    change_kind: "remove".to_string(),
+                },
+                TxnFileChangeRow {
+                    file_id: "b.parquet".to_string(),
+                    change_kind: "dv_update".to_string(),
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn txn_file_changes_is_empty_when_t_stages_no_file_change() -> Result<()> {
+        let (url, _dir) = create_test_table(&[])?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let txn = declarative_append(&url, &engine)?;
+        let winners = [(1, vec![commit_info(None)])];
+        let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
+
+        let relation = conflicted.txn_file_changes(&executor)?;
+
+        assert!(
+            txn_file_change_rows(&executor, PlanBuilder::relation_source(relation).build()?)?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    /// A row of [`STAGED_FILE_LOOKUP_SCHEMA`] with one live add. `live_adds` is always 1, even
+    /// when `overrides` names it. The other columns are NULL, except the `overrides`.
+    fn lookup_row(overrides: Vec<(&str, Scalar)>) -> Vec<Scalar> {
+        STAGED_FILE_LOOKUP_SCHEMA
+            .fields()
+            .map(|field| {
+                let name = field.name().as_str();
+                if name == "live_adds" {
+                    return Scalar::Long(1);
+                }
+                overrides
+                    .iter()
+                    .find(|(column, _)| *column == name)
+                    .map_or_else(
+                        || Scalar::Null(field.data_type().clone()),
+                        |(_, value)| value.clone(),
+                    )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn txn_file_changes_plan_maps_each_lookup_change_to_a_change_kind() -> Result<()> {
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let rows = vec![
+            lookup_row(vec![
+                ("file_id", "r.parquet".into()),
+                ("change", "remove".into()),
+            ]),
+            lookup_row(vec![
+                ("file_id", "u.parquet".into()),
+                ("change", "dv_update".into()),
+            ]),
+        ];
+        let lookup = executor.execute_and_retain(
+            "lookup",
+            PlanBuilder::values(STAGED_FILE_LOOKUP_SCHEMA.clone(), rows)?.build()?,
+        )?;
+
+        let plan = txn_file_changes_plan(&lookup)?.build()?;
+        let rows = txn_file_change_rows(&executor, plan)?;
+
+        assert_eq!(
+            rows,
+            vec![
+                TxnFileChangeRow {
+                    file_id: "r.parquet".to_string(),
+                    change_kind: "remove".to_string(),
+                },
+                TxnFileChangeRow {
+                    file_id: "u.parquet".to_string(),
+                    change_kind: "dv_update".to_string(),
+                },
+            ]
+        );
         Ok(())
     }
 }

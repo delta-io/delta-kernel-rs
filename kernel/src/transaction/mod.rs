@@ -89,7 +89,8 @@ mod write_state;
 pub use bound_write_context::BoundWriteContext;
 #[cfg(feature = "declarative-plans")]
 pub use conflict_view::{
-    ConflictView, DomainChange, TXN_READ_FILES_SCHEMA, TxnFacts, WINNER_COMMITS_SCHEMA,
+    ConflictView, DomainChange, TXN_FILE_CHANGES_SCHEMA, TXN_READ_FILES_SCHEMA, TxnFacts,
+    WINNER_COMMITS_SCHEMA,
 };
 #[cfg(feature = "declarative-plans")]
 pub use declarative::{FILE_ID_SCHEMA, Reads};

@@ -30,6 +30,8 @@ pub(crate) struct DeclarativeConflict {
     pub(crate) winner_commits: PlanBuilder,
     /// The facts of T, read from its state when the commit conflicts.
     pub(crate) txn_facts: TxnFacts,
+    /// The file lookup of the failed attempt, which `txn_file_changes` reads.
+    pub(crate) lookup: Option<RelationRef>,
     /// The relation of T's read files, retained by the first `txn_read_files` call.
     pub(crate) txn_read_files: OnceCell<RelationRef>,
 }
@@ -54,6 +56,7 @@ impl Transaction<UpdateTable, Declarative> {
         executor: &dyn ScopedPlanExecutor,
         conflict_version: Version,
         outcome: &CommitOutcome,
+        lookup: Option<&RelationRef>,
     ) -> Result<CommitResult<UpdateTable, Declarative>> {
         let attempted_version = self.state.get_commit_version();
         if conflict_version != attempted_version {
@@ -113,6 +116,7 @@ impl Transaction<UpdateTable, Declarative> {
                 winners,
                 winner_commits,
                 txn_facts,
+                lookup: lookup.cloned(),
                 txn_read_files: OnceCell::new(),
             },
         )))

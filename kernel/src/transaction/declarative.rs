@@ -1,6 +1,6 @@
 mod commit;
 mod conflict;
-mod lookup;
+pub(crate) mod lookup;
 mod precommit;
 #[cfg(test)]
 mod scenario_tests;
@@ -442,14 +442,14 @@ impl RowVisitor for DvDescriptorVisitor {
 }
 
 /// The column that names a staged file.
-const FILE_ID_NAME: &str = "file_id";
+pub(crate) const FILE_ID_NAME: &str = "file_id";
 
 /// The `change` that names the adds of [`Transaction::add_files_ref`] in the pre-commit checks.
 const ADD_CHANGE: &str = "add";
 /// The `change` of a staged row from [`Transaction::remove_files_ref`].
 const REMOVE_CHANGE: &str = "remove";
 /// The `change` of a staged row from [`Transaction::update_deletion_vectors_ref`].
-const DV_UPDATE_CHANGE: &str = "dv_update";
+pub(crate) const DV_UPDATE_CHANGE: &str = "dv_update";
 
 /// Returns the name of the staging call that stages rows of `change`, for error messages.
 fn staging_call(change: Option<&str>) -> KernelResult<&'static str> {

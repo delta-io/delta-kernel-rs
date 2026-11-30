@@ -454,7 +454,7 @@ pub(super) fn removes_ref(
 
 /// Stages one `remove_files_ref` relation of `file_ids` on `txn`, with one row per entry of
 /// `file_ids`.
-pub(super) fn stage_removes(
+pub(in crate::transaction) fn stage_removes(
     txn: &mut Transaction<UpdateTable, Declarative>,
     executor: &dyn ScopedPlanExecutor,
     file_ids: &[&str],
@@ -478,7 +478,7 @@ pub(super) fn dv_descriptor(
 }
 
 /// Retains a one-row `new_dvs` relation that gives `file` the deletion vector `dv`.
-pub(super) fn stage_new_dv(
+pub(in crate::transaction) fn stage_new_dv(
     executor: &ScopedSyncPlanExecutor,
     file: &str,
     dv: &DeletionVectorDescriptor,
@@ -525,7 +525,7 @@ fn new_dv_row(file: &str, dv: &DeletionVectorDescriptor) -> KernelResult<Vec<Sca
 
 /// Retains the scan rows of `snapshot`, as the existing files of a deletion vector update. Each
 /// scan-metadata batch keeps its selected rows, and the batches form one relation.
-pub(super) fn stage_scan_rows(
+pub(in crate::transaction) fn stage_scan_rows(
     executor: &ScopedSyncPlanExecutor,
     engine: &dyn Engine,
     snapshot: &SnapshotRef,
@@ -553,7 +553,7 @@ const ROARING_BITMAP_ARRAY_MAGIC: u32 = 1681511377;
 /// An inline deletion vector that deletes `rows`, serialised by Kernel's deletion vector writer.
 /// z85 encodes groups of four bytes, so the payload is padded with zeros. `sizeInBytes` is the
 /// size before the padding, and Kernel ignores the bytes after it.
-pub(super) fn inline_dv(rows: &[u64]) -> KernelResult<DeletionVectorDescriptor> {
+pub(in crate::transaction) fn inline_dv(rows: &[u64]) -> KernelResult<DeletionVectorDescriptor> {
     let mut dv = KernelDeletionVector::new();
     dv.add_deleted_row_indexes(rows);
     let cardinality = dv.cardinality();
