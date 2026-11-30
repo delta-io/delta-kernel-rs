@@ -42,8 +42,8 @@ message ScanJsonNode {
   delta.kernel.schema.StructType schema = 3;
 }
 
-// Recursively lists files under `base_url`. Relative paths escape reserved ASCII bytes but preserve
-// non-ASCII characters, matching DBR path strings.
+// Recursively lists files under `base_url`. Relative paths use Kernel URI encoding, including
+// percent-encoded non-ASCII UTF-8 bytes.
 message ListFilesNode {
   string base_url = 1;
   delta.kernel.schema.StructType schema = 2;
