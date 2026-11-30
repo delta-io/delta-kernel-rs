@@ -20,10 +20,21 @@ use crate::engine::arrow_conversion::TryIntoArrow as _;
 use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::sync::SyncEngine;
 use crate::expressions::{Predicate as Pred, column_name, expr};
+use crate::metrics::{CheckpointSource, ReplayBase, ScanPlanOutcome};
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::object_store::ObjectStoreExt as _;
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::object_store::memory::InMemory;
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::object_store::path::Path;
 use crate::plans::Operation as PlanOperation;
 use crate::plans::ir::nodes::Operator;
 use crate::scan::{PartitionValuesOptions, Scan, StatsOptions, StructStats};
-use crate::unit_test_utils::load_test_table;
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::unit_test_utils::adaptive_metadata_fixtures::{
+    commit_files, create_adaptive_metadata_table,
+};
+use crate::unit_test_utils::{assert_scan_plan_metrics, load_test_table};
 use crate::{Engine, Error, KernelResult, PredicateRef, Result, Snapshot, Version};
 
 // Normalizes metadata for comparison: the imperative path splits fields between the data batch
@@ -732,7 +743,10 @@ fn declarative_json_only_disables_metadata_pruning(
     let predicate = Some(Arc::new(pruning.0));
     let pruned = metadata(StatsOptions::all_struct(), predicate.clone())?;
     assert_eq!(metadata_row_count(&pruned), pruning.1);
-    let actual = metadata(StatsOptions::json_only(), predicate)?;
+    let actual = assert_scan_plan_metrics(
+        || metadata(StatsOptions::json_only(), predicate),
+        |event| assert!(!event.metadata_planning.has_filter),
+    )?;
     assert_metadata_eq(
         &actual,
         &baseline,
@@ -746,25 +760,29 @@ fn declarative_json_only_disables_metadata_pruning(
     LogState::with_latest_version(2),
     FeatureSet::new(),
     checkpoint_json_stats(),
-    StatsOptions::all()
+    StatsOptions::all(),
+    (None, &[(0, 0), (1, 1), (2, 2)][..], (0, 0, 0))
 )]
 #[case::v1_checkpoint_json(
     LogState::with_latest_version(2).with_checkpoint_at([2]),
     FeatureSet::new(),
     checkpoint_json_stats(),
-    StatsOptions::all()
+    StatsOptions::all(),
+    (Some(2), &[][..], (1, 0, 1))
 )]
 #[case::v1_checkpoint_struct(
     LogState::with_latest_version(2).with_checkpoint_at([2]),
     FeatureSet::new(),
     checkpoint_struct_stats(),
-    StatsOptions::all_struct()
+    StatsOptions::all_struct(),
+    (Some(2), &[][..], (1, 0, 1))
 )]
 #[case::v1_mixed_struct_only(
     LogState::with_latest_version(2).with_checkpoint_at([1]),
     FeatureSet::new(),
     checkpoint_struct_stats(),
-    StatsOptions::all()
+    StatsOptions::all(),
+    (Some(1), &[(2, 2)][..], (1, 0, 1))
 )]
 #[case::v2_checkpoint_json(
     LogState::with_latest_version(2)
@@ -772,7 +790,8 @@ fn declarative_json_only_disables_metadata_pruning(
         .with_sidecars_if_enabled(None),
     FeatureSet::new().v2_checkpoint(),
     checkpoint_json_stats(),
-    StatsOptions::all()
+    StatsOptions::all(),
+    (Some(2), &[][..], (1, 1, 1))
 )]
 #[case::v2_mixed_struct(
     LogState::with_latest_version(2)
@@ -780,7 +799,8 @@ fn declarative_json_only_disables_metadata_pruning(
         .with_sidecars_if_enabled(None),
     FeatureSet::new().v2_checkpoint(),
     checkpoint_struct_stats(),
-    StatsOptions::all_struct()
+    StatsOptions::all_struct(),
+    (Some(1), &[(2, 2)][..], (1, 1, 1))
 )]
 #[case::v2_mixed_struct_only(
     LogState::with_latest_version(2)
@@ -788,7 +808,8 @@ fn declarative_json_only_disables_metadata_pruning(
         .with_sidecars_if_enabled(None),
     FeatureSet::new().v2_checkpoint(),
     checkpoint_struct_stats(),
-    StatsOptions::all()
+    StatsOptions::all(),
+    (Some(1), &[(2, 2)][..], (1, 1, 1))
 )]
 #[case::v2_checkpoint_without_stats(
     LogState::with_latest_version(2)
@@ -796,36 +817,63 @@ fn declarative_json_only_disables_metadata_pruning(
         .with_sidecars_if_enabled(None),
     FeatureSet::new().v2_checkpoint(),
     no_checkpoint_stats(),
-    StatsOptions::all_struct()
+    StatsOptions::all_struct(),
+    (Some(2), &[][..], (1, 1, 1))
+)]
+#[case::compaction(
+    LogState::with_latest_version(3).with_compaction_ranges([(0, 2)]),
+    FeatureSet::new(),
+    checkpoint_json_stats(),
+    StatsOptions::all(),
+    (None, &[(0, 2), (3, 3)][..], (0, 0, 0))
+)]
+#[case::compaction_after_sidecars(
+    LogState::with_latest_version(4).with_checkpoint_at([2])
+        .with_sidecars_if_enabled(Some(1)).with_compaction_ranges([(3, 4)]),
+    FeatureSet::new().v2_checkpoint().column_mapping("name"),
+    checkpoint_struct_stats(),
+    StatsOptions::all_struct(),
+    (Some(2), &[(3, 4)][..], (1, 1, 1))
 )]
 fn declarative_metadata_output_options_across_log_shapes(
     #[case] log_state: LogState,
     #[case] features: FeatureSet,
     #[case] table_config: TableConfig,
     #[case] stats: StatsOptions,
+    #[case] metrics: ExpectedScanPlanMetrics<'_>,
     #[values(
         PartitionValuesOptions::default(),
         PartitionValuesOptions::with_struct()
     )]
     partitions: PartitionValuesOptions,
 ) -> Result<()> {
-    assert_metadata_output_options(log_state, features, table_config, stats, partitions)
+    assert_metadata_output_options(
+        log_state,
+        features,
+        table_config,
+        stats,
+        partitions,
+        metrics,
+    )
 }
 
 #[rstest]
 #[case::v1(
     LogState::with_latest_version(2).with_checkpoint_at([2]),
-    FeatureSet::new()
+    FeatureSet::new(),
+    (1, 0, 1)
 )]
 #[case::v2(
     LogState::with_latest_version(2)
         .with_checkpoint_at([2])
         .with_sidecars_if_enabled(None),
-    FeatureSet::new().v2_checkpoint()
+    FeatureSet::new().v2_checkpoint(),
+    (1, 1, 1)
 )]
 fn declarative_metadata_synthesizes_json_for_struct_only_checkpoints(
     #[case] log_state: LogState,
     #[case] features: FeatureSet,
+    #[case] checkpoint_io: (u64, u64, u64),
     #[values(StatsOptions::json_only(), StatsOptions::all())] stats: StatsOptions,
 ) {
     assert_metadata_output_options(
@@ -834,6 +882,7 @@ fn declarative_metadata_synthesizes_json_for_struct_only_checkpoints(
         checkpoint_struct_stats(),
         stats,
         PartitionValuesOptions::with_struct(),
+        (Some(2), &[], checkpoint_io),
     )
     .unwrap();
 }
@@ -885,12 +934,15 @@ fn declarative_metadata_crc_plan_is_sparse_and_prunes(
     Ok(())
 }
 
+type ExpectedScanPlanMetrics<'a> = (Option<Version>, &'a [(Version, Version)], (u64, u64, u64));
+
 fn assert_metadata_output_options(
     log_state: LogState,
     features: FeatureSet,
     table_config: TableConfig,
     stats: StatsOptions,
     partitions: PartitionValuesOptions,
+    (checkpoint_version, files, checkpoint_io): ExpectedScanPlanMetrics<'_>,
 ) -> Result<()> {
     let json_requested = stats.synthesize_json;
     let parsed_partitions_requested = partitions.parsed_struct;
@@ -916,8 +968,65 @@ fn assert_metadata_output_options(
         .scan_builder()
         .with_stats(stats)
         .with_partition_values(partitions)
+        .with_correlation_id("scan-plan-test")
         .build()?;
-    let actual = declarative_metadata(&scan, &engine)?;
+    let actual = assert_scan_plan_metrics(
+        || declarative_metadata(&scan, &engine),
+        |event| {
+            assert_eq!(event.outcome, ScanPlanOutcome::Plan);
+            assert_eq!(
+                event.table_id,
+                scan.snapshot.table_configuration().metadata().id()
+            );
+            assert_eq!(event.table_path, scan.snapshot.table_root().as_str());
+            let report = &event.metadata_planning;
+            assert_eq!(report.stats, scan.stats);
+            assert_eq!(report.partition_values, scan.partition_values_options);
+            assert_eq!(event.correlation_id.as_deref(), Some("scan-plan-test"));
+            let replay_base =
+                checkpoint_version.map_or(ReplayBase::Empty, |_| ReplayBase::Checkpoint);
+            assert_eq!(report.replay_base, Some(replay_base));
+            assert_eq!(report.base_version, checkpoint_version);
+            assert!(!report.read_collations);
+            assert!(!report.has_filter);
+            let checkpoint = event.checkpoint.as_ref();
+            assert_eq!(
+                checkpoint.map(|checkpoint| (
+                    checkpoint.version,
+                    checkpoint.source,
+                    (
+                        checkpoint.root_footer_calls,
+                        checkpoint.sidecar_footer_calls,
+                        checkpoint.metadata_query_calls,
+                    ),
+                )),
+                checkpoint_version.map(|version| (
+                    version,
+                    Some(CheckpointSource::Resolved),
+                    checkpoint_io
+                ))
+            );
+            if let Some(checkpoint) = checkpoint {
+                let cached = scan.snapshot.cached_checkpoint_info().unwrap();
+                assert_eq!(checkpoint.info.as_deref(), cached.as_deref());
+            }
+            assert_eq!(
+                report.commit_start_version,
+                files.first().map(|(lo, _)| *lo)
+            );
+            assert_eq!(report.commit_end_version, files.last().map(|(_, hi)| *hi));
+            assert_eq!(report.commit_total_size_bytes == 0, files.is_empty());
+            assert_eq!(report.total_json_bytes, report.commit_total_size_bytes);
+            assert_eq!(
+                report.total_parquet_bytes == 0,
+                checkpoint_version.is_none()
+            );
+            assert_eq!(
+                report.compaction_file_count,
+                files.iter().filter(|(lo, hi)| lo != hi).count() as u64
+            );
+        },
+    )?;
 
     for batches in [&actual, &expected] {
         assert!(
@@ -995,7 +1104,10 @@ fn declarative_metadata_data_skipping(
         .with_stats(StatsOptions::all())
         .with_partition_values(PartitionValuesOptions::with_struct())
         .build()?;
-    let actual = declarative_metadata(&scan, engine.as_ref())?;
+    let actual = assert_scan_plan_metrics(
+        || declarative_metadata(&scan, engine.as_ref()),
+        |event| assert!(event.metadata_planning.has_filter),
+    )?;
 
     assert_metadata_eq(
         &without_columns(&actual, &[STATS])?,
@@ -1167,10 +1279,98 @@ fn expected_stats_row(id: i64, partition: i32) -> String {
     )
 }
 
-#[test]
-fn declarative_metadata_reconciles_checkpoint_with_later_commits() -> Result<()> {
+#[cfg(feature = "adaptive-metadata-in-dev")]
+#[rstest]
+#[tokio::test]
+async fn scan_compaction_selection_uses_snapshot_table_feature(
+    #[values(false, true)] adaptive_metadata: bool,
+    #[values(false, true)] use_plan: bool,
+) -> Result<()> {
+    let table = (!adaptive_metadata).then(|| {
+        TestTableBuilder::new()
+            .with_log_state(LogState::with_latest_version(2))
+            .build()
+            .unwrap()
+    });
+    let store = table
+        .as_ref()
+        .map(|table| table.store().clone())
+        .unwrap_or_else(|| Arc::new(InMemory::new()));
+    let table_root = table
+        .as_ref()
+        .map(|table| table.table_root())
+        .unwrap_or("memory:///");
+    let engine = Arc::new(SyncEngine::new_with_store(store.clone()));
+    if adaptive_metadata {
+        let root = url::Url::parse(table_root).unwrap();
+        create_adaptive_metadata_table(engine.as_ref(), &root, &[]);
+        commit_files(engine.as_ref(), &root, &["a.parquet"], &[]);
+        commit_files(engine.as_ref(), &root, &["b.parquet"], &[]);
+    }
+    // A corrupt compaction makes accidental reads observable in every execution path.
+    let path = Path::from_url_path(
+        url::Url::parse(table_root)
+            .unwrap()
+            .join("_delta_log/00000000000000000001.00000000000000000002.compacted.json")
+            .unwrap()
+            .path(),
+    )
+    .unwrap();
+    store.put(&path, "{".into()).await.unwrap();
+    let loader = DelegatingEngine::new(engine.clone());
+    let loader = if use_plan {
+        loader
+    } else {
+        loader.without_plan_executor()
+    };
+    let snapshot = Snapshot::builder_for(table_root).build(&loader)?;
+    assert_eq!(snapshot.has_adaptive_metadata(), adaptive_metadata);
+    let hinted = Snapshot::builder_for(table_root)
+        .with_snapshot_hint(snapshot.to_snapshot_hint()?)
+        .build(&loader)?;
+    for snapshot in [snapshot, hinted] {
+        let scan = snapshot.clone().scan_builder().build()?;
+        assert_eq!(
+            imperative_metadata(snapshot.scan_builder().build()?, engine.as_ref()).is_err(),
+            !adaptive_metadata
+        );
+        let plan = scan
+            .declarative_metadata_scan_plan(engine.as_ref())?
+            .unwrap();
+        assert_eq!(
+            plan.nodes.iter().any(|node| match &node.op {
+                Operator::ScanJson(scan) => scan.files.iter().any(|file| file
+                    .meta
+                    .location
+                    .path()
+                    .ends_with(".compacted.json")),
+                _ => false,
+            }),
+            !adaptive_metadata
+        );
+        assert_eq!(
+            declarative_metadata(&scan, engine.as_ref()).is_err(),
+            !adaptive_metadata
+        );
+        let mut parallel = scan.parallel_scan_metadata(engine.clone())?;
+        assert_eq!(
+            parallel.by_ref().collect::<KernelResult<Vec<_>>>().is_err(),
+            !adaptive_metadata
+        );
+    }
+    Ok(())
+}
+
+#[rstest]
+fn declarative_metadata_reconciles_checkpoint_with_later_commits(
+    #[values(false, true)] compact: bool,
+) -> Result<()> {
+    let mut state = LogState::with_latest_version(4).with_checkpoint_at([2]);
+    if compact {
+        state = state.with_compaction_ranges([(3, 4)]);
+    }
     let table = TestTableBuilder::new()
-        .with_log_state(LogState::with_latest_version(4).with_checkpoint_at([2]))
+        .with_log_state(state)
         .build()
         .expect("build checkpoint-plus-commits table");
     let engine = SyncEngine::new_with_store(table.store().clone());
@@ -1192,6 +1392,17 @@ fn declarative_metadata_reconciles_checkpoint_with_later_commits() -> Result<()>
         .with_stats(StatsOptions::all())
         .with_partition_values(PartitionValuesOptions::with_struct())
         .build()?;
+    let plan = scan.declarative_metadata_scan_plan(&engine)?.unwrap();
+    assert_eq!(
+        plan.nodes.iter().any(|node| match &node.op {
+            Operator::ScanJson(scan) =>
+                scan.files
+                    .iter()
+                    .any(|f| f.meta.location.path().ends_with(".compacted.json")),
+            _ => false,
+        }),
+        compact
+    );
     let actual = declarative_metadata(&scan, &engine)?;
 
     assert_metadata_eq(&actual, &expected, "checkpoint with later commits")?;
@@ -1318,12 +1529,35 @@ fn test_declarative_metadata_scan_plan_no_executor_returns_unsupported() -> Resu
         .expect("build checkpoint-plus-commits table");
     let sync_engine = Arc::new(SyncEngine::new_with_store(table.store().clone()));
     let snapshot = Snapshot::builder_for(table.table_root()).build(sync_engine.as_ref())?;
-    let scan = snapshot.clone().scan_builder().build()?;
+    let scan = snapshot
+        .clone()
+        .scan_builder()
+        .with_partition_values(PartitionValuesOptions::default().with_timestamp_timezone("UTC"))
+        .build()?;
 
     let no_plan_engine = DelegatingEngine::new(sync_engine).without_plan_executor();
-    let err = scan
-        .declarative_metadata_scan_plan(&no_plan_engine)
-        .unwrap_err();
+    let err = assert_scan_plan_metrics(
+        || scan.declarative_metadata_scan_plan(&no_plan_engine),
+        |event| {
+            assert_eq!(event.outcome, ScanPlanOutcome::Error);
+            assert_eq!(
+                event.table_id,
+                scan.snapshot.table_configuration().metadata().id()
+            );
+            assert_eq!(event.table_path, scan.snapshot.table_root().as_str());
+            let report = &event.metadata_planning;
+            assert_eq!(report.stats, scan.stats);
+            assert_eq!(report.partition_values, scan.partition_values_options);
+            assert_eq!(report.partition_values.timestamp_timezone(), Some("UTC"));
+            assert_eq!(report.replay_base, Some(ReplayBase::Checkpoint));
+            assert_eq!(report.base_version, Some(2));
+            assert!(!report.has_filter);
+            let checkpoint = event.checkpoint.as_ref().unwrap();
+            assert!(checkpoint.info.is_none());
+            assert_eq!(checkpoint.source, None);
+        },
+    )
+    .unwrap_err();
 
     assert!(matches!(err, KernelError::Unsupported(_)));
 
@@ -1332,8 +1566,20 @@ fn test_declarative_metadata_scan_plan_no_executor_returns_unsupported() -> Resu
         .with_predicate(Arc::new(Pred::FALSE))
         .build()?;
     assert!(
-        scan.declarative_metadata_scan_plan(&no_plan_engine)?
-            .is_none()
+        assert_scan_plan_metrics(
+            || scan.declarative_metadata_scan_plan(&no_plan_engine),
+            |event| {
+                assert_eq!(event.outcome, ScanPlanOutcome::Empty);
+                assert_eq!(
+                    event.table_id,
+                    scan.snapshot.table_configuration().metadata().id()
+                );
+                assert_eq!(event.table_path, scan.snapshot.table_root().as_str());
+                assert!(event.metadata_planning.replay_base.is_none());
+                assert!(event.checkpoint.is_none());
+            },
+        )?
+        .is_none()
     );
     assert!(scan.snapshot.cached_checkpoint_info().is_none());
     Ok(())

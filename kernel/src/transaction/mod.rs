@@ -297,7 +297,7 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     // Whether to emit a Protocol action. True for CREATE TABLE, false otherwise.
     should_emit_protocol: bool,
     // Whether to emit a Metadata action. True for CREATE TABLE and transactions with staged
-    // schema changes, false otherwise.
+    // schema or property changes, false otherwise.
     should_emit_metadata: bool,
     committer: Box<dyn Committer>,
     operation: CommitOperation,
@@ -1094,7 +1094,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
                 if !self.should_emit_metadata =>
             {
                 Err(KernelError::invalid_transaction_state(
-                    "ALTER TABLE requires at least one schema change",
+                    "ALTER TABLE requires at least one table change",
                 ))
             }
             (false, CommitOperation::UpdateTable(UpdateTableOperation::AlterTable))
@@ -1599,6 +1599,7 @@ mod tests {
     #[cfg(feature = "adaptive-metadata-in-dev")]
     mod manifest_commit_tests;
 
+    use std::backtrace::Backtrace;
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::Mutex;
@@ -1833,7 +1834,9 @@ mod tests {
     }
 
     /// A mock committer that always returns an IOError, used to test the retryable error path.
-    struct IoErrorCommitter;
+    struct IoErrorCommitter {
+        with_backtrace: bool,
+    }
 
     impl Committer for IoErrorCommitter {
         fn commit(
@@ -1842,9 +1845,15 @@ mod tests {
             _actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
             _commit_metadata: CommitMetadata,
         ) -> KernelResult<CommitResponse> {
-            Err(KernelError::IOError(std::io::Error::other(
-                "simulated IO error",
-            )))
+            let error = KernelError::IOError(std::io::Error::other("simulated IO error"));
+            Err(if self.with_backtrace {
+                KernelError::Backtraced {
+                    source: Box::new(error),
+                    backtrace: Box::new(Backtrace::force_capture()),
+                }
+            } else {
+                error
+            })
         }
         fn is_catalog_committer(&self) -> bool {
             false
@@ -1994,7 +2003,7 @@ mod tests {
     fn test_add_files_schema(
         #[values(DataLayout::None, DataLayout::clustered(["id"]))] layout: DataLayout,
     ) -> Result<()> {
-        let engine = SyncEngine::new_with_store(Arc::new(InMemory::new()));
+        let engine = SyncEngine::in_memory();
         let txn = create_table(
             "memory:///t",
             schema_ref! { nullable "id": INTEGER },
@@ -2132,8 +2141,7 @@ mod tests {
 
     #[test]
     fn schema_set_nullable_is_persisted_on_commit() -> Result<()> {
-        let engine: Arc<dyn Engine> =
-            Arc::new(SyncEngine::new_with_store(Arc::new(InMemory::new())));
+        let engine: Arc<dyn Engine> = Arc::new(SyncEngine::in_memory());
         let schema = Arc::new(StructType::try_new([
             StructField::not_null("id", DataType::INTEGER),
             StructField::nullable("name", DataType::STRING),
@@ -2488,8 +2496,7 @@ mod tests {
             ColumnMappingMode::Name => "name",
             ColumnMappingMode::Id => "id",
         };
-        let engine: Arc<dyn Engine> =
-            Arc::new(SyncEngine::new_with_store(Arc::new(InMemory::new())));
+        let engine: Arc<dyn Engine> = Arc::new(SyncEngine::in_memory());
         // Logical order: [p1, p2, d1, v(void), p3, p4, d2]; partition cols = p1, p2, p3, p4.
         let schema = schema_ref! {
             nullable "p1": STRING,
@@ -2935,7 +2942,7 @@ mod tests {
     #[case::alter_without_schema_changes(
         false,
         CommitOperation::UpdateTable(UpdateTableOperation::AlterTable),
-        "ALTER TABLE requires at least one schema change"
+        "ALTER TABLE requires at least one table change"
     )]
     #[case::empty_custom_operation(
         false,
@@ -3126,12 +3133,17 @@ mod tests {
     // kernel/tests/features/dv.rs and kernel/tests/write/remove_dv.rs, which exercise
     // the full deletion vector write workflow including the DvMatchVisitor logic.
 
-    #[test]
-    fn test_commit_io_error_returns_retryable_transaction() -> Result<()> {
+    #[rstest]
+    fn test_commit_io_error_returns_retryable_transaction(
+        #[values(false, true)] with_backtrace: bool,
+    ) -> Result<()> {
         let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
         let mut txn = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
-            .build(engine.as_ref(), Box::new(IoErrorCommitter))?;
+            .build(
+                engine.as_ref(),
+                Box::new(IoErrorCommitter { with_backtrace }),
+            )?;
         add_dummy_file(&mut txn);
         let result = txn.commit(engine.as_ref())?;
         assert!(
@@ -3139,11 +3151,17 @@ mod tests {
             "Expected Retryable, got: {result:?}"
         );
         if let CommitResult::Retryable(retryable) = result {
+            assert_eq!(
+                matches!(retryable.error, KernelError::Backtraced { .. }),
+                with_backtrace
+            );
             assert!(
                 retryable.error.to_string().contains("simulated IO error"),
                 "Unexpected error: {}",
                 retryable.error
             );
+            let result = retryable.transaction.commit(engine.as_ref())?;
+            assert!(matches!(result, CommitResult::Retryable(_)));
         }
         Ok(())
     }
@@ -3200,14 +3218,14 @@ mod tests {
         let schema = test_schema_nested();
         let tag_type = MapType::new(DataType::STRING, DataType::STRING, true);
         let score_type = ArrayType::new(DataType::INTEGER, true);
-        let info_fields = vec![
-            StructField::nullable("name", DataType::STRING),
-            StructField::nullable("age", DataType::INTEGER),
-            StructField::nullable("tags", tag_type.clone()),
-            StructField::nullable("scores", score_type.clone()),
-        ];
+        let info_schema = schema_ref! {
+            nullable "name": STRING,
+            nullable "age": INTEGER,
+            nullable "tags": (tag_type.clone()),
+            nullable "scores": (score_type.clone()),
+        };
         let info1 = Scalar::Struct(StructData::try_new(
-            info_fields.clone(),
+            Arc::clone(&info_schema),
             vec![
                 "alice".into(),
                 30i32.into(),
@@ -3216,7 +3234,7 @@ mod tests {
             ],
         )?);
         let info2 = Scalar::Struct(StructData::try_new(
-            info_fields,
+            info_schema,
             vec![
                 "bob".into(),
                 25i32.into(),
@@ -3310,8 +3328,7 @@ mod tests {
             ColumnMappingMode::Name => "name",
             ColumnMappingMode::Id => "id",
         };
-        let engine: Arc<dyn Engine> =
-            Arc::new(SyncEngine::new_with_store(Arc::new(InMemory::new())));
+        let engine: Arc<dyn Engine> = Arc::new(SyncEngine::in_memory());
         let mut txn = create_table(
             "memory:///row_tracking_logical_to_physical",
             schema_ref! { nullable "value": INTEGER },
@@ -3593,14 +3610,19 @@ mod tests {
         })
     }
 
-    #[test]
-    fn test_commit_io_error_emits_retryable_io_failure_metric() -> Result<()> {
+    #[rstest]
+    fn test_commit_io_error_emits_retryable_io_failure_metric(
+        #[values(false, true)] with_backtrace: bool,
+    ) -> Result<()> {
         let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
         let reporter = Arc::new(CapturingReporter::default());
         let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let mut txn = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
-            .build(engine.as_ref(), Box::new(IoErrorCommitter))?;
+            .build(
+                engine.as_ref(),
+                Box::new(IoErrorCommitter { with_backtrace }),
+            )?;
         add_dummy_file(&mut txn);
         let result = txn.commit(engine.as_ref())?;
         assert!(matches!(result, CommitResult::Retryable(_)));

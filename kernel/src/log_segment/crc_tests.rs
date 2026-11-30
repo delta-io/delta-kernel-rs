@@ -868,8 +868,8 @@ async fn test_lagging_checkpoint_action_defers_to_crc_pm() {
 }
 
 // A CRC-seeded pruned replay captures the latest checkpoint action only when it reads the pointed
-// manifest commit: that commit must be after the CRC, and only the non-plan replay reads checkpoint
-// actions once a CRC bounds the replay. Otherwise the snapshot follows the newest commit's pointer.
+// manifest commit, which must be after the CRC. Otherwise the snapshot follows the newest commit's
+// pointer.
 #[cfg(feature = "adaptive-metadata-in-dev")]
 #[rstest]
 #[case::pointed_commit_after_crc(pm_commit_actions(), self_pointing_manifest_commit(1), 1)]
@@ -897,13 +897,12 @@ async fn test_crc_seeded_replay_follows_pointer_to_checkpoint_action(
         .build()
         .await;
     test.assert_p_m(None, config.protocol(), config.metadata());
-    let captured = test
-        .captured_checkpoint_action()
-        .map(|action| action.version);
-    let replay_reads_pointed_action = pointed_version == 1 && !cfg!(feature = "declarative-plans");
+    // Replay projects checkpoint actions only from the commits after the CRC.
+    let expected_captured_version = (pointed_version > 0).then_some(pointed_version);
     assert_eq!(
-        captured,
-        replay_reads_pointed_action.then_some(pointed_version)
+        test.captured_checkpoint_action()
+            .map(|action| action.version),
+        expected_captured_version,
     );
     let (snapshot, _) = test.snapshot_at(None);
     let action = snapshot.latest_checkpoint_action(&test.engine).unwrap();

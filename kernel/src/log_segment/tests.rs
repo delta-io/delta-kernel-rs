@@ -238,6 +238,7 @@ fn collect_projected_adds(
             None,
             None,
             None,
+            true,
         )?
         .actions;
     collect_materialized_adds(actions)
@@ -419,7 +420,7 @@ fn log_segment_stats_counts_only_replay_commits(
     &[(2, 2), (0, 1)],
     None,
 )]
-fn log_segment_stats_uses_selected_compactions(
+fn log_segment_stats_ignores_compactions(
     #[case] commit_sizes: &[u64],
     #[case] compactions: &[(Version, Version, u64)],
     #[case] expected_cover: &[(Version, Version)],
@@ -472,21 +473,13 @@ fn log_segment_stats_uses_selected_compactions(
         .iter()
         .try_fold(0u64, |total, file| total.checked_add(file.size));
     assert_eq!(cover_bytes, expected_bytes);
-    match expected_bytes {
-        Some(total_commit_file_bytes) => {
-            let stats = segment.stats().unwrap();
-            assert_eq!(
-                stats,
-                LogSegmentStats {
-                    num_commit_files: expected_cover.len() as u64,
-                    total_commit_file_bytes,
-                }
-            );
-            assert_eq!(stats.num_commit_files, cover.len() as u64);
-            assert_eq!(Some(stats.total_commit_file_bytes), cover_bytes);
+    assert_eq!(
+        segment.stats().unwrap(),
+        LogSegmentStats {
+            num_commit_files: commit_sizes.len() as u64,
+            total_commit_file_bytes: commit_sizes.iter().sum(),
         }
-        None => assert_result_error_with_message(segment.stats(), "commit file size overflow"),
-    }
+    );
 }
 
 /// Gets the file size from the store for use in FileMeta
@@ -2089,11 +2082,29 @@ async fn test_list_log_files_with_version() -> KernelResult<()> {
     Ok(())
 }
 
+#[rstest]
+#[case::simple(&[0, 1, 2], &[(1, 2)], None, None, &[0, 1, 2], &[(1, 2)])]
+#[case::in_version_range(&[0, 1, 2, 3], &[(1, 2)], None, Some(2), &[0, 1, 2], &[(1, 2)])]
+#[case::out_of_version_range(&[0, 1, 2, 3, 4], &[(1, 3)], None, Some(2), &[0, 1, 2], &[])]
+#[case::multiple_compactions(
+    &[0, 1, 2, 3, 4, 5], &[(1, 2), (3, 5)], None, None,
+    &[0, 1, 2, 3, 4, 5], &[(1, 2), (3, 5)],
+)]
+#[case::one_compaction_out_of_range(
+    &[0, 1, 2, 3, 4, 5], &[(1, 2), (3, 5)], None, Some(4),
+    &[0, 1, 2, 3, 4], &[(1, 2)],
+)]
+#[case::with_checkpoint(&[0, 1, 2, 4, 5], &[(1, 2), (4, 5)], Some(3), None, &[4, 5], &[(4, 5)])]
+#[case::before_checkpoint(&[0, 1, 2, 4, 5], &[(1, 2)], Some(3), None, &[4, 5], &[])]
+#[case::starting_at_checkpoint(&[0, 1, 2, 4, 5], &[(3, 5)], Some(3), None, &[4, 5], &[])]
+#[tokio::test]
 async fn test_compaction_listing(
-    commit_versions: &[u64],
-    compaction_versions: &[(u64, u64)],
-    checkpoint_version: Option<u64>,
-    version_to_load: Option<u64>,
+    #[case] commit_versions: &[Version],
+    #[case] compaction_versions: &[(Version, Version)],
+    #[case] checkpoint_version: Option<Version>,
+    #[case] version_to_load: Option<Version>,
+    #[case] expected_commits: &[Version],
+    #[case] expected_compactions: &[(Version, Version)],
 ) {
     let log_segment = create_segment_for(LogSegmentConfig {
         published_commit_versions: commit_versions,
@@ -2103,149 +2114,57 @@ async fn test_compaction_listing(
         ..Default::default()
     })
     .await;
-    let version_to_load = version_to_load.unwrap_or(u64::MAX);
-    let checkpoint_cuttoff = checkpoint_version.map(|v| v as i64).unwrap_or(-1);
-    let expected_commit_versions: Vec<&u64> = commit_versions
-        .iter()
-        .filter(|v| **v as i64 > checkpoint_cuttoff && **v <= version_to_load)
-        .collect();
-    let expected_compaction_versions: Vec<&(u64, u64)> = compaction_versions
-        .iter()
-        .filter(|(start, end)| *start as i64 > checkpoint_cuttoff && *end <= version_to_load)
-        .collect();
 
-    assert_eq!(
-        log_segment.listed.ascending_commit_files.len(),
-        expected_commit_versions.len()
+    assert!(
+        log_segment
+            .listed
+            .ascending_commit_files
+            .iter()
+            .all(|file| file.is_commit())
     );
+    assert_eq!(extract_commit_versions(&log_segment), expected_commits);
     assert_eq!(
-        log_segment.listed.ascending_compaction_files.len(),
-        expected_compaction_versions.len()
+        extract_compaction_ranges(&log_segment),
+        expected_compactions
     );
-
-    for (commit_file, expected_version) in log_segment
-        .listed
-        .ascending_commit_files
-        .iter()
-        .zip(expected_commit_versions.iter())
-    {
-        assert!(commit_file.is_commit());
-        assert_eq!(commit_file.version, **expected_version);
-    }
-
-    for (compaction_file, (expected_start, expected_end)) in log_segment
-        .listed
-        .ascending_compaction_files
-        .iter()
-        .zip(expected_compaction_versions.iter())
-    {
-        assert!(matches!(
-            compaction_file.file_type,
-            LogPathFileType::CompactedCommit { .. }
-        ));
-        assert_eq!(compaction_file.version, *expected_start);
-        if let LogPathFileType::CompactedCommit { hi } = compaction_file.file_type {
-            assert_eq!(hi, *expected_end);
-        } else {
-            panic!("File was compaction but type was not CompactedCommit");
-        }
-    }
 }
 
-#[tokio::test]
-#[ignore = "log compaction disabled (#2337)"]
-async fn test_compaction_simple() {
-    test_compaction_listing(
-        &[0, 1, 2],
-        &[(1, 2)],
-        None, // checkpoint version
-        None, // version to load
+#[rstest]
+#[case::before_checkpoint(Some(10), 3, 8, false)]
+#[case::ending_at_checkpoint(Some(10), 3, 10, false)]
+#[case::starting_at_checkpoint(Some(10), 10, 12, false)]
+#[case::spanning_checkpoint(Some(10), 5, 12, false)]
+#[case::after_checkpoint(Some(10), 11, 12, true)]
+#[case::after_checkpoint_past_end_version(Some(10), 11, 13, false)]
+#[case::no_checkpoint(None, 0, 8, true)]
+fn try_new_keeps_compactions_after_checkpoint_through_end_version(
+    #[case] checkpoint: Option<Version>,
+    #[case] lo: Version,
+    #[case] hi: Version,
+    #[case] expect_kept: bool,
+) {
+    let table_root = Url::parse("file:///test_table/").unwrap();
+    let log_root = table_root.join("_delta_log/").unwrap();
+    let first_commit = checkpoint.map_or(0, |cp| cp + 1);
+    let commit_files = commits(&table_root, first_commit..=12);
+    let log_segment = LogSegment::try_new(
+        LogSegmentFiles {
+            checkpoint_parts: checkpoint
+                .map(|cp| classic_checkpoint(&table_root, cp))
+                .into_iter()
+                .collect(),
+            latest_commit_file: commit_files.last().cloned(),
+            ascending_commit_files: commit_files,
+            ascending_compaction_files: vec![compaction(&table_root, lo, hi)],
+            ..Default::default()
+        },
+        log_root,
+        Some(12),
+        None,
     )
-    .await;
-}
-
-#[tokio::test]
-#[ignore = "log compaction disabled (#2337)"]
-async fn test_compaction_in_version_range() {
-    test_compaction_listing(
-        &[0, 1, 2, 3],
-        &[(1, 2)],
-        None,    // checkpoint version
-        Some(2), // version to load
-    )
-    .await;
-}
-
-#[tokio::test]
-#[ignore = "log compaction disabled (#2337)"]
-async fn test_compaction_out_of_version_range() {
-    test_compaction_listing(
-        &[0, 1, 2, 3, 4],
-        &[(1, 3)],
-        None,    // checkpoint version
-        Some(2), // version to load
-    )
-    .await;
-}
-
-#[tokio::test]
-#[ignore = "log compaction disabled (#2337)"]
-async fn test_multi_compaction() {
-    test_compaction_listing(
-        &[0, 1, 2, 3, 4, 5],
-        &[(1, 2), (3, 5)],
-        None, // checkpoint version
-        None, //version to load
-    )
-    .await;
-}
-
-#[tokio::test]
-#[ignore = "log compaction disabled (#2337)"]
-async fn test_multi_compaction_one_out_of_range() {
-    test_compaction_listing(
-        &[0, 1, 2, 3, 4, 5],
-        &[(1, 2), (3, 5)],
-        None,    // checkpoint version
-        Some(4), // version to load
-    )
-    .await;
-}
-
-#[tokio::test]
-#[ignore = "log compaction disabled (#2337)"]
-async fn test_compaction_with_checkpoint() {
-    test_compaction_listing(
-        &[0, 1, 2, 4, 5],
-        &[(1, 2), (4, 5)],
-        Some(3), // checkpoint version
-        None,    // version to load
-    )
-    .await;
-}
-
-#[tokio::test]
-#[ignore = "log compaction disabled (#2337)"]
-async fn test_compaction_to_early_with_checkpoint() {
-    test_compaction_listing(
-        &[0, 1, 2, 4, 5],
-        &[(1, 2)],
-        Some(3), // checkpoint version
-        None,    // version to load
-    )
-    .await;
-}
-
-#[tokio::test]
-#[ignore = "log compaction disabled (#2337)"]
-async fn test_compaction_starts_at_checkpoint() {
-    test_compaction_listing(
-        &[0, 1, 2, 4, 5],
-        &[(3, 5)],
-        Some(3), // checkpoint version
-        None,    // version to load
-    )
-    .await;
+    .unwrap();
+    let expected = if expect_kept { vec![(lo, hi)] } else { vec![] };
+    assert_eq!(extract_compaction_ranges(&log_segment), expected);
 }
 
 enum ExpectedFile {
@@ -2348,7 +2267,6 @@ fn commit_cover_after_excludes_compaction_starting_at_or_before_bound(
     );
 }
 
-// Compaction listing is disabled, so the compactions are added to the listed segment by hand.
 #[rstest]
 #[case::replaces_spanning_compaction_with_commits(
     (None, 4),
@@ -2450,7 +2368,6 @@ async fn commit_cover_in_range_reads_required_commits_as_their_own_files(
 }
 
 #[tokio::test]
-#[ignore = "log compaction disabled (#2337)"]
 async fn test_commit_cover_one_compaction() {
     test_commit_cover(
         &[0, 1, 2],
@@ -2463,7 +2380,6 @@ async fn test_commit_cover_one_compaction() {
 }
 
 #[tokio::test]
-#[ignore = "log compaction disabled (#2337)"]
 async fn test_commit_cover_in_version_range() {
     test_commit_cover(
         &[0, 1, 2, 3],
@@ -2492,7 +2408,6 @@ async fn test_commit_cover_out_of_version_range() {
 }
 
 #[tokio::test]
-#[ignore = "log compaction disabled (#2337)"]
 async fn test_commit_cover_multi_compaction() {
     test_commit_cover(
         &[0, 1, 2, 3, 4, 5],
@@ -2509,7 +2424,6 @@ async fn test_commit_cover_multi_compaction() {
 }
 
 #[tokio::test]
-#[ignore = "log compaction disabled (#2337)"]
 async fn test_commit_cover_multi_compaction_one_out_of_range() {
     test_commit_cover(
         &[0, 1, 2, 3, 4, 5],
@@ -2527,7 +2441,6 @@ async fn test_commit_cover_multi_compaction_one_out_of_range() {
 }
 
 #[tokio::test]
-#[ignore = "log compaction disabled (#2337)"]
 async fn test_commit_cover_compaction_with_checkpoint() {
     test_commit_cover(
         &[0, 1, 2, 4, 5],
@@ -2540,7 +2453,6 @@ async fn test_commit_cover_compaction_with_checkpoint() {
 }
 
 #[tokio::test]
-#[ignore = "log compaction disabled (#2337)"]
 async fn test_commit_cover_too_early_with_checkpoint() {
     test_commit_cover(
         &[0, 1, 2, 4, 5],
@@ -2553,7 +2465,6 @@ async fn test_commit_cover_too_early_with_checkpoint() {
 }
 
 #[tokio::test]
-#[ignore = "log compaction disabled (#2337)"]
 async fn test_commit_cover_starts_at_checkpoint() {
     test_commit_cover(
         &[0, 1, 2, 4, 5],
@@ -2566,7 +2477,6 @@ async fn test_commit_cover_starts_at_checkpoint() {
 }
 
 #[tokio::test]
-#[ignore = "log compaction disabled (#2337)"]
 async fn test_commit_cover_wider_range() {
     test_commit_cover(
         &Vec::from_iter(0..20),
@@ -2601,7 +2511,6 @@ async fn test_commit_cover_no_compactions() {
 }
 
 #[tokio::test]
-#[ignore = "log compaction disabled (#2337)"]
 async fn test_commit_cover_minimal_overlap() {
     test_commit_cover(
         &Vec::from_iter(0..6),
@@ -2668,21 +2577,17 @@ async fn test_commit_cover_zero_byte_compaction_uses_commits() {
 }
 
 #[test]
-#[ignore = "log compaction disabled (#2337)"]
 fn test_validate_listed_log_file_in_order_compaction_files() {
-    let log_root = Url::parse("file:///_delta_log/").unwrap();
-    assert!(LogSegment::try_new(
+    let table_root = Url::parse("file:///test_table/").unwrap();
+    let log_root = table_root.join("_delta_log/").unwrap();
+    let commit_files = commits(&table_root, 0..=4);
+    LogSegment::try_new(
         LogSegmentFiles {
-            ascending_commit_files: vec![create_log_path(
-                "file:///_delta_log/00000000000000000001.json",
-            )],
+            latest_commit_file: commit_files.last().cloned(),
+            ascending_commit_files: commit_files,
             ascending_compaction_files: vec![
-                create_log_path(
-                    "file:///_delta_log/00000000000000000000.00000000000000000004.compacted.json",
-                ),
-                create_log_path(
-                    "file:///_delta_log/00000000000000000001.00000000000000000002.compacted.json",
-                ),
+                compaction(&table_root, 0, 4),
+                compaction(&table_root, 1, 2),
             ],
             ..Default::default()
         },
@@ -2690,25 +2595,19 @@ fn test_validate_listed_log_file_in_order_compaction_files() {
         None,
         None,
     )
-    .is_ok());
+    .unwrap();
 }
 
 #[test]
-#[ignore = "log compaction disabled (#2337)"]
 fn test_validate_listed_log_file_out_of_order_compaction_files() {
-    let log_root = Url::parse("file:///_delta_log/").unwrap();
+    let table_root = Url::parse("file:///test_table/").unwrap();
+    let log_root = table_root.join("_delta_log/").unwrap();
     let result = LogSegment::try_new(
         LogSegmentFiles {
-            ascending_commit_files: vec![create_log_path(
-                "file:///_delta_log/00000000000000000001.json",
-            )],
+            ascending_commit_files: commits(&table_root, [1]),
             ascending_compaction_files: vec![
-                create_log_path(
-                    "file:///_delta_log/00000000000000000000.00000000000000000004.compacted.json",
-                ),
-                create_log_path(
-                    "file:///_delta_log/00000000000000000000.00000000000000000003.compacted.json",
-                ),
+                compaction(&table_root, 0, 4),
+                compaction(&table_root, 0, 3),
             ],
             ..Default::default()
         },
@@ -2750,13 +2649,11 @@ fn test_validate_listed_log_file_invalid_commit_sequence(
     #[case] versions: &[Version],
     #[case] end_version: Option<Version>,
 ) {
-    let log_root = Url::parse("file:///_delta_log/").unwrap();
+    let table_root = Url::parse("file:///test_table/").unwrap();
+    let log_root = table_root.join("_delta_log/").unwrap();
     let result = LogSegment::try_new(
         LogSegmentFiles {
-            ascending_commit_files: versions
-                .iter()
-                .map(|version| create_log_path(&format!("file:///_delta_log/{version:020}.json")))
-                .collect(),
+            ascending_commit_files: commits(&table_root, versions.iter().copied()),
             ..Default::default()
         },
         log_root,
@@ -2834,16 +2731,12 @@ fn test_validate_checkpoint_commit_gap_reports_lowest_missing_version(
     #[case] commit_versions: &[Version],
     #[case] expected: Version,
 ) {
-    let log_root = Url::parse("file:///_delta_log/").unwrap();
+    let table_root = Url::parse("file:///test_table/").unwrap();
+    let log_root = table_root.join("_delta_log/").unwrap();
     let result = LogSegment::try_new(
         LogSegmentFiles {
-            checkpoint_parts: vec![create_log_path(&format!(
-                "file:///_delta_log/{checkpoint_version:020}.checkpoint.parquet"
-            ))],
-            ascending_commit_files: commit_versions
-                .iter()
-                .map(|version| create_log_path(&format!("file:///_delta_log/{version:020}.json")))
-                .collect(),
+            checkpoint_parts: vec![classic_checkpoint(&table_root, checkpoint_version)],
+            ascending_commit_files: commits(&table_root, commit_versions.iter().copied()),
             ..Default::default()
         },
         log_root,
@@ -3111,7 +3004,6 @@ fn test_validate_listed_log_file_commit_files_contains_non_commit() {
 }
 
 #[test]
-#[ignore = "log compaction disabled (#2337)"]
 fn test_validate_listed_log_file_compaction_files_contains_non_compaction() {
     let log_root = Url::parse("file:///_delta_log/").unwrap();
     let result = LogSegment::try_new(
@@ -3135,7 +3027,6 @@ fn test_validate_listed_log_file_compaction_files_contains_non_compaction() {
 }
 
 #[test]
-#[ignore = "log compaction disabled (#2337)"]
 fn test_validate_listed_log_file_compaction_start_exceeds_end() {
     // A compaction file where the start version is greater than the end version
     let log_root = Url::parse("file:///_delta_log/").unwrap();
@@ -3167,10 +3058,6 @@ async fn commits_since() {
     assert_eq!(log_segment.commits_since_checkpoint(), 4);
     assert_eq!(log_segment.commits_since_log_compaction_or_checkpoint(), 4);
 
-    // TODO(#2337): restore original expected values when log compaction is re-enabled.
-    // Compaction files are currently skipped during listing, so
-    // commits_since_log_compaction_or_checkpoint() equals commits_since_checkpoint().
-
     // with compaction, no checkpoint
     let log_segment = create_segment_for(LogSegmentConfig {
         published_commit_versions: &Vec::from_iter(0..=4),
@@ -3179,7 +3066,7 @@ async fn commits_since() {
     })
     .await;
     assert_eq!(log_segment.commits_since_checkpoint(), 4);
-    assert_eq!(log_segment.commits_since_log_compaction_or_checkpoint(), 4);
+    assert_eq!(log_segment.commits_since_log_compaction_or_checkpoint(), 2);
 
     // checkpoint, no compaction
     let log_segment = create_segment_for(LogSegmentConfig {
@@ -3211,7 +3098,7 @@ async fn commits_since() {
     })
     .await;
     assert_eq!(log_segment.commits_since_checkpoint(), 4);
-    assert_eq!(log_segment.commits_since_log_compaction_or_checkpoint(), 4);
+    assert_eq!(log_segment.commits_since_log_compaction_or_checkpoint(), 2);
 
     // multiple compactions
     let log_segment = create_segment_for(LogSegmentConfig {
@@ -3221,7 +3108,7 @@ async fn commits_since() {
     })
     .await;
     assert_eq!(log_segment.commits_since_checkpoint(), 6);
-    assert_eq!(log_segment.commits_since_log_compaction_or_checkpoint(), 6);
+    assert_eq!(log_segment.commits_since_log_compaction_or_checkpoint(), 2);
 
     // multiple compactions, out of order
     let log_segment = create_segment_for(LogSegmentConfig {
@@ -3231,7 +3118,7 @@ async fn commits_since() {
     })
     .await;
     assert_eq!(log_segment.commits_since_checkpoint(), 10);
-    assert_eq!(log_segment.commits_since_log_compaction_or_checkpoint(), 10);
+    assert_eq!(log_segment.commits_since_log_compaction_or_checkpoint(), 1);
 }
 
 /// A log built from `published` commit versions, `checkpoints`, and catalog-supplied `staged`
@@ -5265,8 +5152,7 @@ async fn test_try_new_with_checkpoint(
             Some(create_log_path(&format!("file:///_delta_log/{v:020}.crc")));
     }
     assert!(!log_segment.listed.ascending_commit_files.is_empty());
-    // TODO(#2337): restore to assert !is_empty() when log compaction is re-enabled
-    assert!(log_segment.listed.ascending_compaction_files.is_empty());
+    assert!(!log_segment.listed.ascending_compaction_files.is_empty());
 
     let result = log_segment
         .try_new_with_checkpoint(create_log_path(&ckpt_url))
@@ -5750,7 +5636,7 @@ struct CrcPruningCase {
     checkpoint: None,
     crc_version: 4,
     after_commits: &[5, 6, 7, 8, 9],
-    after_compactions: &[], // TODO(#2337): restore to &[(5, 7)] when re-enabled
+    after_compactions: &[(5, 7)],
 })]
 //                      0  1  2  3  4  5  6  7  8  9
 // commits:             x  x  x  x  x  x  x  x  x  x
@@ -6449,4 +6335,28 @@ async fn snapshot_commit_gap_reports_full_replay_sequence(
         std::error::Error::source(&error).and_then(|source| source.downcast_ref::<KernelError>()),
         Some(KernelError::MissingVersion(version)) if *version == missing,
     ));
+}
+
+/// Builds commit paths in the supplied order, preserving duplicates and gaps.
+fn commits(table_root: &Url, versions: impl IntoIterator<Item = Version>) -> Vec<ParsedLogPath> {
+    versions
+        .into_iter()
+        .map(|version| ParsedLogPath::create_parsed_published_commit(table_root, version))
+        .collect()
+}
+
+/// Builds a classic checkpoint path with synthetic file metadata.
+fn classic_checkpoint(table_root: &Url, version: Version) -> ParsedLogPath {
+    let path = ParsedLogPath::new_classic_parquet_checkpoint(table_root, version)
+        .unwrap_or_else(|error| panic!("checkpoint {version} under {table_root}: {error}"));
+    ParsedLogPath::new(FileMeta::new(path.location, 0, 100))
+        .unwrap_or_else(|| panic!("invalid checkpoint {version} under {table_root}"))
+}
+
+/// Builds a compaction path with synthetic file metadata.
+fn compaction(table_root: &Url, lo: Version, hi: Version) -> ParsedLogPath {
+    let path = ParsedLogPath::new_log_compaction(table_root, lo, hi)
+        .unwrap_or_else(|error| panic!("compaction {lo}-{hi} under {table_root}: {error}"));
+    ParsedLogPath::new(FileMeta::new(path.location, 0, 100))
+        .unwrap_or_else(|| panic!("invalid compaction {lo}-{hi} under {table_root}"))
 }

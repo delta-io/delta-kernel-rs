@@ -4,13 +4,15 @@ use delta_kernel::snapshot::{SnapshotHint, SnapshotHintError, SnapshotHintFreshn
 use delta_kernel::{KernelError, KernelResult, Version};
 
 use super::builder::{ExclusiveSnapshotBuilder, FfiSnapshotBuilder, FfiSnapshotBuilderSource};
+use crate::checkpoint::FfiSelectedCheckpointType;
 use crate::delta_types::{
     FfiCrc, FfiLastCheckpoint, FfiMetadata, FfiProtocol, FfiPublicationWatermark,
 };
 use crate::error::{ExternResult, IntoExternResult};
 use crate::handle::Handle;
 use crate::log_path::LogPathArray;
-use crate::{NullableCvoid, SharedExternEngine, SharedSnapshot};
+use crate::panic::catch_panic;
+use crate::{NullableCvoid, OptionalValue, SharedExternEngine, SharedSnapshot};
 
 mod export;
 
@@ -23,7 +25,6 @@ mod export;
 ///
 /// # Errors
 ///
-/// Returns `InvalidSnapshotHint` if the retained segment contains unsupported compaction files.
 /// Returns an error if checkpoint schema serialization fails. Returns `UnsupportedError` if the
 /// CRC contains experimental adaptive-metadata `lastManifestCommit` or Add `backReference` state
 /// when built with `adaptive-metadata-in-dev`, which the typed representation cannot preserve.
@@ -40,13 +41,14 @@ pub unsafe extern "C" fn snapshot_to_snapshot_hint(
     context: NullableCvoid,
     visitor: SnapshotHintVisitor,
 ) -> ExternResult<bool> {
-    let snapshot = unsafe { snapshot.as_ref() };
-    let engine = unsafe { engine.as_ref() };
-    let result = snapshot
-        .to_snapshot_hint()
-        .and_then(|hint| export::visit(&hint, context, visitor))
-        .map(|()| true);
-    unsafe { result.into_extern_result(&engine) }
+    let result = catch_panic(|| {
+        let snapshot = unsafe { snapshot.as_ref() };
+        snapshot
+            .to_snapshot_hint()
+            .and_then(|hint| export::visit(&hint, context, visitor))
+            .map(|()| true)
+    });
+    unsafe { result.into_extern_result(&engine.as_ref()) }
 }
 
 /// Receives one complete borrowed hint. All nested storage expires when the callback returns.
@@ -92,6 +94,13 @@ pub struct FfiSnapshotHint {
     ///
     /// Export always uses an explicit variant, never `InferFromLogPaths`.
     pub publication_watermark: FfiPublicationWatermark,
+    /// The spec of the checkpoint selected from `log_paths`, if known. `None` means unknown, not
+    /// that no checkpoint was selected. Kernel uses it only when the checkpoint's naming and the
+    /// table protocol do not decide the type, and the checkpoint's contents replace it once read.
+    ///
+    /// C callers must set the tag explicitly, using `NoneFfiSelectedCheckpointType` when absent:
+    /// a zero-initialized field is an invalid `Some` payload.
+    pub checkpoint_type: OptionalValue<FfiSelectedCheckpointType>,
 }
 
 fn invalid_with_source(message: impl Into<String>, source: KernelError) -> KernelError {
@@ -158,6 +167,9 @@ unsafe fn snapshot_builder_with_snapshot_hint_impl(
         last_checkpoint_hint,
         crc,
         freshness,
+        Option::<&FfiSelectedCheckpointType>::from(&value.checkpoint_type)
+            .copied()
+            .map(Into::into),
     )?;
     builder.snapshot_hint = Some(Box::new(snapshot_hint));
     Ok(())
@@ -185,7 +197,7 @@ unsafe fn snapshot_builder_with_snapshot_hint_impl(
 /// Returns `UnsupportedError` when the builder was created by
 /// [`get_snapshot_builder_from`](crate::get_snapshot_builder_from). Returns
 /// `InvalidSnapshotHint` when a supplied field cannot be decoded or a log path is outside the
-/// table log root. Compacted paths are ignored; the individual commits must also be supplied.
+/// table log root. Compacted paths are retained; the individual commits must also be supplied.
 /// Structural log-segment and table-configuration errors are returned when the builder is built.
 /// A failed call drops the builder.
 ///
@@ -201,8 +213,10 @@ pub unsafe extern "C" fn snapshot_builder_with_snapshot_hint(
 ) -> ExternResult<Handle<ExclusiveSnapshotBuilder>> {
     let mut builder = unsafe { builder.into_inner() };
     let engine = builder.engine.clone();
-    let result = unsafe { snapshot_builder_with_snapshot_hint_impl(&mut builder, value) }
-        .map(|_| builder.into());
+    let result = catch_panic(|| {
+        unsafe { snapshot_builder_with_snapshot_hint_impl(&mut builder, value) }
+            .map(|_| builder.into())
+    });
     unsafe { result.into_extern_result(&engine.as_ref()) }
 }
 
