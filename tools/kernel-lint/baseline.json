@@ -882,6 +882,12 @@
       "fingerprint": "38a1059dae27b9ffad8d48e45f13f92651a7d03ddc02480b93988c6070fc5e90",
       "ruleId": "kernel-policy-no-local-imports",
       "file": "ffi/src/ffi_metrics.rs",
+      "count": 2
+    },
+    {
+      "fingerprint": "38c55634c8f63999b810b6e9f59e7e9a2c4d4581adf121304d2fe043cf2e2f41",
+      "ruleId": "kernel-policy-no-control-flow-arguments",
+      "file": "ffi/src/ffi_metrics.rs",
       "count": 1
     },
     {
@@ -1698,6 +1704,12 @@
       "fingerprint": "6a60f9cbb0299591e8043aaca74ec5e45083c040cd9a62cfbc9a0fee47d7f28c",
       "ruleId": "kernel-policy-no-local-imports",
       "file": "kernel/src/scan/scan_plan.rs",
+      "count": 1
+    },
+    {
+      "fingerprint": "6b5612d1a64a4d9aa43d30be57ef213505aba43344ca9b888c78f95205616475",
+      "ruleId": "kernel-policy-no-control-flow-arguments",
+      "file": "kernel/src/engine/arrow_data.rs",
       "count": 1
     },
     {
@@ -3726,6 +3738,12 @@
       "fingerprint": "faf4def2d21c4cd8ac1f16abff34eb1585f1b29bda34c4eec2014273a9019f3d",
       "ruleId": "kernel-ffi-no-reference-parameters",
       "file": "ffi/src/expressions/kernel_visitor.rs",
+      "count": 1
+    },
+    {
+      "fingerprint": "fb0c8a2b46e59b616c1c13e2f44fae523eb9f76f2ea66974865479d69f0807a7",
+      "ruleId": "kernel-expression-column-name-macro",
+      "file": "kernel/src/engine/arrow_data.rs",
       "count": 1
     },
     {

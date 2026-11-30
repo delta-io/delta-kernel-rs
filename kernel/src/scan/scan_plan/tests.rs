@@ -1209,8 +1209,7 @@ async fn scan_compaction_selection_uses_snapshot_table_feature(
         .unwrap_or_else(|| Arc::new(InMemory::new()));
     let table_root = table
         .as_ref()
-        .map(|table| table.table_root())
-        .unwrap_or("memory:///");
+        .map_or("memory:///", |table| table.table_root());
     let engine = Arc::new(SyncEngine::new_with_store(store.clone()));
     if adaptive_metadata {
         let root = url::Url::parse(table_root).unwrap();

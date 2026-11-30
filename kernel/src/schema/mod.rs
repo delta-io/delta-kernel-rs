@@ -3558,9 +3558,8 @@ mod tests {
         let mut json = serde_json::to_value(&expected).unwrap();
         let field = json
             .pointer_mut(field_path)
-            .unwrap()
-            .as_object_mut()
-            .unwrap();
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("nested field must be a JSON object");
         field.remove("metadata");
         if nullable.is_none() {
             field.remove("nullable");

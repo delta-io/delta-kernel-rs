@@ -331,6 +331,5 @@ impl StagedDataCheck for ClusteringStatsCheck {
 }
 
 fn file_context(path: Option<&str>) -> String {
-    path.map(|p| format!("for '{p}'"))
-        .unwrap_or_else(|| "with missing path".to_owned())
+    path.map_or_else(|| "with missing path".to_owned(), |p| format!("for '{p}'"))
 }

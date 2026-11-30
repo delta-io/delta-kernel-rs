@@ -124,11 +124,7 @@ impl ColumnName {
     /// assert_eq!(path.parent(), None);
     /// ```
     pub fn parent(&self) -> Option<ColumnName> {
-        if self.path.len() > 1 {
-            Some(ColumnName::new(&self.path[..self.path.len() - 1]))
-        } else {
-            None
-        }
+        (self.path.len() > 1).then(|| ColumnName::new(&self.path[..self.path.len() - 1]))
     }
 }
 

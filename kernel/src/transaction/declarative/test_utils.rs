@@ -129,13 +129,9 @@ pub(super) fn fields_input(
 }
 
 fn string(value: Option<&str>) -> Scalar {
-    value
-        .map(|v| Scalar::String(v.into()))
-        .unwrap_or(Scalar::Null(DataType::STRING))
+    value.map_or(Scalar::Null(DataType::STRING), |v| Scalar::String(v.into()))
 }
 
 fn long(value: Option<i64>) -> Scalar {
-    value
-        .map(Scalar::Long)
-        .unwrap_or(Scalar::Null(DataType::LONG))
+    value.map_or(Scalar::Null(DataType::LONG), Scalar::Long)
 }

@@ -1208,12 +1208,7 @@ mod tests {
 
         // Crucially, there should be NO update reported for the "user" field itself
         // even though its DataType::Struct contains different nested fields
-        let top_level_updates: Vec<_> = diff
-            .updated_fields
-            .iter()
-            .filter(|u| u.path.path().len() == 1)
-            .collect();
-        assert_eq!(top_level_updates.len(), 0);
+        assert!(!diff.updated_fields.iter().any(|u| u.path.path().len() == 1));
 
         // Not a breaking change since it's just a rename and an added nullable field
         assert!(!diff.has_breaking_changes());
@@ -1304,12 +1299,11 @@ mod tests {
         );
 
         // No change should be reported for the "items" array itself
-        let array_updates: Vec<_> = diff
-            .updated_fields
-            .iter()
-            .filter(|u| u.path == column_name!("items"))
-            .collect();
-        assert_eq!(array_updates.len(), 0);
+        assert!(
+            diff.updated_fields
+                .iter()
+                .all(|u| u.path.path() != ["items"])
+        );
         assert!(!diff.has_breaking_changes());
     }
 

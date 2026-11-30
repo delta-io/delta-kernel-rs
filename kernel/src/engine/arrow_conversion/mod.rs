@@ -629,27 +629,11 @@ impl TryFromArrow<&ArrowDataType> for DataType {
                 fields.iter().map(|field| field.as_ref().try_into_kernel()),
             )
             .map_err(|e| ArrowError::from_external_error(e.into())),
-            ArrowDataType::List(field) => Ok(ArrayType::new(
-                DataType::try_from_arrow((*field).data_type())?,
-                (*field).is_nullable(),
-            )
-            .into()),
-            ArrowDataType::ListView(field) => Ok(ArrayType::new(
-                DataType::try_from_arrow((*field).data_type())?,
-                (*field).is_nullable(),
-            )
-            .into()),
-            ArrowDataType::LargeList(field) => Ok(ArrayType::new(
-                DataType::try_from_arrow((*field).data_type())?,
-                (*field).is_nullable(),
-            )
-            .into()),
-            ArrowDataType::LargeListView(field) => Ok(ArrayType::new(
-                DataType::try_from_arrow((*field).data_type())?,
-                (*field).is_nullable(),
-            )
-            .into()),
-            ArrowDataType::FixedSizeList(field, _) => Ok(ArrayType::new(
+            ArrowDataType::List(field)
+            | ArrowDataType::ListView(field)
+            | ArrowDataType::LargeList(field)
+            | ArrowDataType::LargeListView(field)
+            | ArrowDataType::FixedSizeList(field, _) => Ok(ArrayType::new(
                 DataType::try_from_arrow((*field).data_type())?,
                 (*field).is_nullable(),
             )
