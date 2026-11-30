@@ -42,8 +42,9 @@ pub(super) fn build_latest_table(
 ///   row-tracking preservation acknowledgement.
 ///
 /// The provided row-tracking high-water mark does not carry over. The column-default,
-/// CHECK-constraint and generated-column acknowledgements do not carry over. The connector must
-/// acknowledge them again. The non-file changes of `old` are not carried.
+/// CHECK-constraint and generated-column acknowledgements carry over only when `latest` has the
+/// same metadata and protocol as the read snapshot of `old`. A winner may have changed those
+/// rules. The non-file changes of `old` are not carried.
 ///
 /// The staging is returned with a retry fingerprint of `None`. The rebased transaction is a new
 /// attempt. No attempt of `old` landed up to `latest`, so an attempt of the rebased transaction
@@ -73,6 +74,10 @@ pub(crate) fn rebase_settings(
         .ensure_operation_supported(Operation::Write)?;
     let table_configuration = update_table_base(&snapshot)?;
     let span = update_table_span(&snapshot);
+    let same_metadata_and_protocol = old.read_snapshot_opt.as_ref().is_some_and(|read| {
+        let (read, latest) = (read.table_configuration(), snapshot.table_configuration());
+        read.metadata() == latest.metadata() && read.protocol() == latest.protocol()
+    });
 
     staged.retry_fingerprint = None;
     let state = TransactionState {
@@ -99,10 +104,13 @@ pub(crate) fn rebase_settings(
         provided_row_tracking_high_water_mark: None,
         user_domain_removals: Vec::new(),
         data_change: old.data_change,
-        column_defaults_acknowledged: false,
+        column_defaults_acknowledged: same_metadata_and_protocol
+            && old.column_defaults_acknowledged,
         #[cfg(feature = "check-constraints-in-dev")]
-        check_constraints_acknowledged: false,
-        generated_columns_acknowledged: false,
+        check_constraints_acknowledged: same_metadata_and_protocol
+            && old.check_constraints_acknowledged,
+        generated_columns_acknowledged: same_metadata_and_protocol
+            && old.generated_columns_acknowledged,
         row_tracking_preservation_acknowledged: old.row_tracking_preservation_acknowledged,
         is_blind_append: old.is_blind_append,
         // `commit_declarative` rejects a manifest write, so T has none.

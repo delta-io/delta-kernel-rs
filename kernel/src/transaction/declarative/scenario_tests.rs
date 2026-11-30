@@ -921,72 +921,286 @@ fn rebase_reads_the_clustering_columns_of_the_latest_snapshot() -> Result<()> {
     Ok(())
 }
 
-/// Writes version 1 of the table at `url`. It enables the `generatedColumns` writer feature, and
-/// sets a generation expression on the column `id`.
-fn write_generated_column_setup(url: &Url) -> Result<()> {
-    let mut protocol = commit_actions(url, 0, "protocol")?
-        .into_iter()
-        .next()
-        .ok_or_else(|| KernelError::generic("Version 0 has no protocol"))?;
-    protocol["minWriterVersion"] = json!(7);
-    protocol["writerFeatures"] = json!(["generatedColumns"]);
-    let mut metadata = commit_actions(url, 0, "metaData")?
-        .into_iter()
-        .next()
-        .ok_or_else(|| KernelError::generic("Version 0 has no metaData action"))?;
+/// A rule whose acknowledgement T gives before it writes. The acknowledgement carries over a
+/// rebase only when the latest snapshot has the metadata and the protocol of T's read snapshot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Rule {
+    #[cfg(feature = "check-constraints-in-dev")]
+    CheckConstraint,
+    ColumnDefault,
+    GeneratedColumn,
+}
+
+/// The winner that commits after T reads the table.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RuleWinner {
+    /// The winner adds a file.
+    Data,
+    /// The winner changes a table property.
+    Metadata,
+    /// The winner enables the writer feature of the rule, and changes nothing else. For a CHECK
+    /// constraint, the feature is on at T's read, so the winner enables `appendOnly` instead.
+    Protocol,
+}
+
+impl Rule {
+    /// The writer feature that enforces the rule.
+    fn feature(self) -> &'static str {
+        match self {
+            #[cfg(feature = "check-constraints-in-dev")]
+            Rule::CheckConstraint => "checkConstraints",
+            Rule::ColumnDefault => "allowColumnDefaults",
+            Rule::GeneratedColumn => "generatedColumns",
+        }
+    }
+
+    /// Whether the table's metadata for this rule is invalid without the writer feature.
+    fn needs_feature_in_metadata(self) -> bool {
+        match self {
+            #[cfg(feature = "check-constraints-in-dev")]
+            Rule::CheckConstraint => true,
+            Rule::ColumnDefault | Rule::GeneratedColumn => false,
+        }
+    }
+
+    /// The acknowledgement method. A write without it fails with an error that names it.
+    fn ack_method(self) -> &'static str {
+        match self {
+            #[cfg(feature = "check-constraints-in-dev")]
+            Rule::CheckConstraint => "ack_check_constraints",
+            Rule::ColumnDefault => "ack_column_defaults",
+            Rule::GeneratedColumn => "ack_generated_columns",
+        }
+    }
+
+    fn acknowledge(self, txn: &mut Transaction<UpdateTable, Declarative>) {
+        match self {
+            #[cfg(feature = "check-constraints-in-dev")]
+            Rule::CheckConstraint => txn.ack_check_constraints(),
+            Rule::ColumnDefault => txn.ack_column_defaults(),
+            Rule::GeneratedColumn => txn.ack_generated_columns(),
+        }
+    }
+
+    /// Changes `metadata` so that the rule applies to its table.
+    fn add_to_metadata(self, metadata: &mut Value) -> Result<()> {
+        match self {
+            #[cfg(feature = "check-constraints-in-dev")]
+            Rule::CheckConstraint => {
+                metadata["configuration"]["delta.constraints.positive"] = json!("id > 0");
+                Ok(())
+            }
+            Rule::ColumnDefault => set_id_field_metadata(metadata, "CURRENT_DEFAULT", json!("1")),
+            Rule::GeneratedColumn => {
+                set_id_field_metadata(metadata, "delta.generationExpression", json!("id + 1"))
+            }
+        }
+    }
+}
+
+/// Sets `key` to `value` in the metadata of the field `id` of the schema of `metadata`.
+fn set_id_field_metadata(metadata: &mut Value, key: &str, value: Value) -> Result<()> {
     let schema_text = metadata["schemaString"]
         .as_str()
         .ok_or_else(|| KernelError::generic("The metaData action has no schemaString"))?;
     let mut schema: Value =
         serde_json::from_str(schema_text).map_err(|e| KernelError::generic(e.to_string()))?;
-    schema["fields"][0]["metadata"]["delta.generationExpression"] = json!("id + 1");
+    let field = schema["fields"]
+        .as_array_mut()
+        .and_then(|fields| fields.iter_mut().find(|field| field["name"] == "id"))
+        .ok_or_else(|| KernelError::generic("The schema has no field id"))?;
+    field["metadata"][key] = value;
     metadata["schemaString"] = json!(schema.to_string());
-    let body = format!(
-        "{}\n{}",
-        json!({ "protocol": protocol }),
-        json!({ "metaData": metadata })
-    );
-    block_on(add_commit(url.as_str(), &LocalFileSystem::new(), 1, body))
-        .map_err(|e| KernelError::generic(e.to_string()))?;
     Ok(())
 }
 
-/// A rebase does not carry the generated-column acknowledgement. A commit without a new one fails
-/// with `InvalidTransactionState` and writes nothing.
-#[test]
-fn rebased_commit_needs_the_generated_column_acknowledgement_again() -> Result<()> {
+/// Writes the actions of commit `version` of the table at `url`, one JSON line each.
+fn write_actions(url: &Url, version: Version, actions: &[Value]) -> Result<()> {
+    let body = actions
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    block_on(add_commit(
+        url.as_str(),
+        &LocalFileSystem::new(),
+        version,
+        body,
+    ))
+    .map_err(|e| KernelError::generic(e.to_string()))?;
+    Ok(())
+}
+
+/// A `metaData` action that copies the one of version `from`, changed by `change`.
+fn metadata_action(
+    url: &Url,
+    from: Version,
+    change: impl FnOnce(&mut Value) -> Result<()>,
+) -> Result<Value> {
+    let mut metadata = commit_actions(url, from, "metaData")?
+        .into_iter()
+        .next()
+        .ok_or_else(|| KernelError::generic(format!("Version {from} has no metaData action")))?;
+    change(&mut metadata)?;
+    Ok(json!({"metaData": metadata}))
+}
+
+/// A `protocol` action that copies the one of version `from`. When `feature` is set, the action
+/// also adds it to the writer features.
+fn protocol_action(url: &Url, from: Version, feature: Option<&str>) -> Result<Value> {
+    let mut protocol = commit_actions(url, from, "protocol")?
+        .into_iter()
+        .next()
+        .ok_or_else(|| KernelError::generic(format!("Version {from} has no protocol action")))?;
+    if let Some(feature) = feature {
+        protocol["minWriterVersion"] = json!(7);
+        let mut writer_features = protocol["writerFeatures"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        writer_features.push(json!(feature));
+        protocol["writerFeatures"] = json!(writer_features);
+    }
+    Ok(json!({"protocol": protocol}))
+}
+
+/// Writes version 1 with the metadata of `rule`. The writer feature of `rule` is enabled only
+/// when `feature_on` is set.
+fn write_rule_setup(url: &Url, rule: Rule, feature_on: bool) -> Result<()> {
+    let feature = feature_on.then_some(rule.feature());
+    let actions = [
+        protocol_action(url, 0, feature)?,
+        metadata_action(url, 0, |m| rule.add_to_metadata(m))?,
+    ];
+    write_actions(url, 1, &actions)
+}
+
+/// The rebased transaction carries a CHECK constraint acknowledgement only when the winner
+/// leaves the metadata and the protocol of the table unchanged.
+#[cfg(feature = "check-constraints-in-dev")]
+#[rstest]
+#[case::data_winner(RuleWinner::Data, false)]
+#[case::metadata_change(RuleWinner::Metadata, false)]
+#[case::metadata_change_with_new_acknowledgement(RuleWinner::Metadata, true)]
+#[case::protocol_only_upgrade(RuleWinner::Protocol, false)]
+#[case::protocol_only_upgrade_with_new_acknowledgement(RuleWinner::Protocol, true)]
+fn check_constraint_acknowledgement_carries_only_when_metadata_and_protocol_match(
+    #[case] winner: RuleWinner,
+    #[case] acknowledge_again: bool,
+) -> Result<()> {
+    assert_rebase_carries_a_rule_acknowledgement(Rule::CheckConstraint, winner, acknowledge_again)
+}
+
+/// The column-default and generated-column acknowledgements follow the same rule as the CHECK
+/// constraint acknowledgement.
+#[rstest]
+#[case::column_default_data_winner(Rule::ColumnDefault, RuleWinner::Data, false)]
+#[case::column_default_metadata_change(Rule::ColumnDefault, RuleWinner::Metadata, false)]
+#[case::column_default_metadata_change_with_new_acknowledgement(
+    Rule::ColumnDefault,
+    RuleWinner::Metadata,
+    true
+)]
+#[case::column_default_protocol_only_upgrade(Rule::ColumnDefault, RuleWinner::Protocol, false)]
+#[case::column_default_protocol_only_upgrade_with_new_acknowledgement(
+    Rule::ColumnDefault,
+    RuleWinner::Protocol,
+    true
+)]
+#[case::generated_column_data_winner(Rule::GeneratedColumn, RuleWinner::Data, false)]
+#[case::generated_column_metadata_change(Rule::GeneratedColumn, RuleWinner::Metadata, false)]
+#[case::generated_column_metadata_change_with_new_acknowledgement(
+    Rule::GeneratedColumn,
+    RuleWinner::Metadata,
+    true
+)]
+#[case::generated_column_protocol_only_upgrade(Rule::GeneratedColumn, RuleWinner::Protocol, false)]
+#[case::generated_column_protocol_only_upgrade_with_new_acknowledgement(
+    Rule::GeneratedColumn,
+    RuleWinner::Protocol,
+    true
+)]
+fn rebase_carries_a_rule_acknowledgement_only_when_metadata_and_protocol_match(
+    #[case] rule: Rule,
+    #[case] winner: RuleWinner,
+    #[case] acknowledge_again: bool,
+) -> Result<()> {
+    assert_rebase_carries_a_rule_acknowledgement(rule, winner, acknowledge_again)
+}
+
+/// Rebases T over `winner`, and checks the acknowledgement of `rule` on the rebased transaction.
+fn assert_rebase_carries_a_rule_acknowledgement(
+    rule: Rule,
+    winner: RuleWinner,
+    acknowledge_again: bool,
+) -> Result<()> {
+    let (url, _dir) = create_test_table(&[])?;
     let engine = SyncEngine::new();
     let executor = SyncPlanExecutor::default().get_scoped();
-    let (url, _dir) = create_test_table(&[])?;
-    write_generated_column_setup(&url)?;
+    // A protocol-only winner enables the writer feature of the rule after T reads the table. The
+    // metadata of a CHECK constraint needs that feature already, so its winner adds another one.
+    let feature_at_read = winner != RuleWinner::Protocol || rule.needs_feature_in_metadata();
+    write_rule_setup(&url, rule, feature_at_read)?;
     let mut stale = declarative_append(&url, &engine)?;
-    stale.ack_generated_columns();
+    rule.acknowledge(&mut stale);
     let stats_schema = stale.stats_schema()?;
     stale.add_files_ref(stage_add(&executor, &stats_schema, "a", 10, Some(10))?);
-    let mut winner = declarative_append(&url, &engine)?;
-    winner.ack_generated_columns();
-    let winner_stats = winner.stats_schema()?;
-    winner.add_files_ref(stage_add(&executor, &winner_stats, "w", 10, Some(10))?);
-    winner
-        .commit_declarative(&engine, &executor)?
-        .unwrap_committed();
+    match winner {
+        RuleWinner::Data => {
+            let mut winning = declarative_append(&url, &engine)?;
+            rule.acknowledge(&mut winning);
+            let winner_stats = winning.stats_schema()?;
+            winning.add_files_ref(stage_add(&executor, &winner_stats, "w", 10, Some(10))?);
+            winning
+                .commit_declarative(&engine, &executor)?
+                .unwrap_committed();
+        }
+        RuleWinner::Metadata => write_actions(
+            &url,
+            2,
+            &[metadata_action(&url, 1, |m| {
+                m["configuration"]["test.changed"] = json!("true");
+                Ok(())
+            })?],
+        )?,
+        RuleWinner::Protocol => {
+            let feature = if feature_at_read {
+                "appendOnly"
+            } else {
+                rule.feature()
+            };
+            write_actions(&url, 2, &[protocol_action(&url, 1, Some(feature))?])?
+        }
+    }
     let CommitResult::Conflicted(conflicted) = stale.commit_declarative(&engine, &executor)? else {
         return Err(KernelError::generic("Expected a conflicted commit").into());
     };
 
     let mut rebased = conflicted.get_rebaseable()?;
+    if acknowledge_again {
+        rule.acknowledge(&mut rebased);
+    }
     rebased.add_files_ref(stage_add(&executor, &stats_schema, "a", 10, Some(10))?);
-    let result = rebased.commit_declarative(&engine, &executor);
-
-    assert!(
-        matches!(
-            &result,
-            Err(Error::Kernel(KernelError::InvalidTransactionState(message)))
-                if message.contains("ack_generated_columns")
-        ),
-        "Expected InvalidTransactionState, got {result:?}"
-    );
-    assert_no_version_written(&url, 3)
+    // Kernel checks column defaults when it builds the write state. It checks the other rules
+    // when it commits.
+    let result = match rebased.write_state() {
+        Ok(_) => rebased.commit_declarative(&engine, &executor),
+        Err(error) => Err(error.into()),
+    };
+    if acknowledge_again || winner == RuleWinner::Data {
+        assert_eq!(result?.unwrap_committed().commit_version(), 3);
+    } else {
+        assert!(
+            matches!(
+                &result,
+                Err(crate::Error::Kernel(KernelError::InvalidTransactionState(message)))
+                    if message.contains(rule.ack_method())
+            ),
+            "Expected InvalidTransactionState, got {result:?}"
+        );
+        assert_no_version_written(&url, 3)?;
+    }
+    Ok(())
 }
 
 #[test]
