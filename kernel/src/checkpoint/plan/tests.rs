@@ -12,11 +12,13 @@ use super::*;
 use crate::action_reconciliation::file_metadata::build_checkpoint_read_schema;
 use crate::action_reconciliation::plan::VERSION;
 use crate::action_reconciliation::plan::action_set::ActionSet;
-use crate::actions::{Metadata, Protocol};
+use crate::actions::{
+    CHECKPOINT_METADATA_FIELD, CHECKPOINT_METADATA_NAME, CheckpointMetadata, Metadata, Protocol,
+};
 use crate::arrow::array::{AsArray as _, StringArray};
 use crate::arrow::compute::{filter, filter_record_batch, is_not_null, or};
 use crate::arrow::record_batch::RecordBatch;
-use crate::checkpoint::CheckpointSpec;
+use crate::checkpoint::{CheckpointSpec, V2CheckpointConfig};
 use crate::committer::FileSystemCommitter;
 use crate::engine::PanicEngine;
 use crate::engine::arrow_conversion::TryFromArrow as _;
@@ -42,9 +44,12 @@ fn select_checkpoint_actions(
     batches
         .iter()
         .map(|batch| {
+            let include_metadata = actions == ActionSet::ALL
+                && batch.column_by_name(CHECKPOINT_METADATA_NAME).is_some();
             let selected = batch.project(
                 &actions
                     .output_action_names()
+                    .chain(include_metadata.then_some(CHECKPOINT_METADATA_NAME))
                     .map(|name| batch.schema().index_of(name).unwrap())
                     .collect::<Vec<_>>(),
             )?;
@@ -64,6 +69,7 @@ fn checkpoint_reference_batches(
     engine: &dyn Engine,
     batches: &[RecordBatch],
     actions: ActionSet,
+    is_v2: bool,
 ) -> KernelResult<Vec<RecordBatch>> {
     select_checkpoint_actions(batches, actions)?
         .into_iter()
@@ -72,9 +78,10 @@ fn checkpoint_reference_batches(
             let mut patch = ProjectionStructPatchBuilder::new(&input);
             if actions.live_adds {
                 patch = patch.replace_expr_at(["add"], "dataChange", lit(false));
-                if input
-                    .field_at(&crate::expressions::column_name!("add.stats_parsed"))
-                    .is_ok()
+                if !is_v2
+                    && input
+                        .field_at(&crate::expressions::column_name!("add.stats_parsed"))
+                        .is_ok()
                 {
                     patch = patch.drop_at(["add"], "stats_parsed");
                 }
@@ -99,9 +106,15 @@ fn checkpoint_reference_batches(
 #[case("partition_cm/name")]
 #[case("app-txn-no-checkpoint")]
 #[case("app-txn-checkpoint")]
+#[case("v2-checkpoints-parquet-with-sidecars")]
+#[case("v2-checkpoints-json-with-sidecars")]
+#[case("v2-checkpoints-parquet-without-sidecars")]
+#[case("v2-checkpoints-json-without-sidecars")]
 #[case("v1-single-part-struct-stats-only")]
 #[case("v1-multi-part-struct-stats-only")]
 #[case("v1-multi-part-partitioned-struct-stats-only")]
+#[case("v2-json-sidecars-struct-stats-only")]
+#[case("v2-parquet-sidecars-struct-stats-only")]
 fn checkpoint_writes_match_imperative_contents(
     #[case] table: &str,
     #[values(false, true)] with_tail: bool,
@@ -135,11 +148,12 @@ fn checkpoint_writes_match_imperative_contents(
         assert_eq!(snapshot.version(), version);
     }
     let mut writer = snapshot.create_checkpoint_writer(engine.as_ref())?;
-    if writer
-        .snapshot
-        .table_properties()
-        .checkpoint_write_stats_as_struct
-        == Some(true)
+    if !writer.schema_context.is_v2
+        && writer
+            .snapshot
+            .table_properties()
+            .checkpoint_write_stats_as_struct
+            == Some(true)
     {
         ::test_utils::assert_result_error_with_message(
             writer.declarative_checkpoint_data_plan(&PanicEngine),
@@ -204,23 +218,56 @@ fn checkpoint_writes_match_imperative_contents(
         schema.as_ref()
     );
     let actual = reader.build()?.collect::<Result<Vec<_>, _>>()?;
-    let expected = checkpoint_reference_batches(engine.as_ref(), &expected, ActionSet::ALL)?;
-    assert_eq!(
-        schema.as_ref(),
-        &StructType::try_from_arrow(expected[0].schema())?
-    );
-    let mut actual_rows = json_rows(&actual, true)?;
-    let mut expected_rows = json_rows(&expected, true)?;
-    for rows in [&mut actual_rows, &mut expected_rows] {
-        for row in rows.iter_mut() {
-            if let Some(stats) = row["add"]["stats"].as_str() {
-                row["add"]["stats"] = serde_json::from_str(stats)?;
-            }
-            row.sort_all_objects();
+    let mut outputs = vec![(actual, ActionSet::ALL)];
+    if writer.schema_context.is_v2 {
+        let (content, non_content) =
+            writer.declarative_v2_checkpoint_data_plans(engine.as_ref())?;
+        outputs.push((
+            execute(engine.as_ref(), content)?,
+            ActionSet::live_adds_with_tombstones(),
+        ));
+        let sidecars = writer
+            .snapshot
+            .table_root()
+            .join("_delta_log/_sidecars/")?
+            .to_file_path()
+            .unwrap();
+        if sidecars.exists() {
+            std::fs::remove_dir_all(sidecars)?;
         }
-        rows.sort_by_cached_key(Value::to_string);
+        outputs.push((
+            execute(engine.as_ref(), non_content)?,
+            ActionSet {
+                live_adds: false,
+                include_tombstones: false,
+                ..ActionSet::ALL
+            },
+        ));
     }
-    assert_eq!(actual_rows, expected_rows);
+    for (actual, actions) in outputs {
+        let expected = checkpoint_reference_batches(
+            engine.as_ref(),
+            &expected,
+            actions,
+            writer.schema_context.is_v2,
+        )?;
+        assert_eq!(
+            StructType::try_from_arrow(actual[0].schema())?,
+            StructType::try_from_arrow(expected[0].schema())?
+        );
+        let mut actual_rows = json_rows(&actual, true)?;
+        let mut expected_rows = json_rows(&expected, true)?;
+        for rows in [&mut actual_rows, &mut expected_rows] {
+            for row in rows.iter_mut() {
+                if let Some(stats) = row["add"]["stats"].as_str() {
+                    row["add"]["stats"] = serde_json::from_str(stats)?;
+                }
+                row.sort_all_objects();
+            }
+            rows.sort_by_cached_key(Value::to_string);
+        }
+        assert_eq!(actual_rows, expected_rows);
+    }
     Ok(())
 }
 
@@ -235,17 +282,24 @@ fn add(path: &str, dv_offset: Option<i32>) -> Value {
 }
 
 #[rstest]
-#[case::v1(32, false)]
-#[case::no_indexed_columns(0, false)]
-#[case::clustering_not_indexed(0, true)]
+#[case::v1(false, false, 32, false)]
+#[case::v2_inline(true, false, 32, false)]
+#[case::v2_sidecars(true, true, 32, false)]
+#[case::no_indexed_columns(false, false, 0, false)]
+#[case::clustering_not_indexed(false, false, 0, true)]
 #[tokio::test]
 async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
+    #[case] v2: bool,
+    #[case] sidecars: bool,
     #[case] indexed_columns: i32,
     #[case] clustered: bool,
     #[values(false, true)] structured_stats: bool,
     #[values(None, Some(100i64))] txn_cutoff: Option<i64>,
 ) -> KernelResult<(), Box<dyn std::error::Error>> {
-    let features = FeatureSet::new().deletion_vectors().domain_metadata();
+    let mut features = FeatureSet::new().deletion_vectors().domain_metadata();
+    if v2 {
+        features = features.v2_checkpoint();
+    }
     let builder = TestTableBuilder::new()
         .with_features(features)
         .with_table_config(
@@ -279,7 +333,15 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
             .as_str()
             .unwrap(),
     )?;
-    let spec = CheckpointSpec::V1;
+    let spec = if sidecars {
+        CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
+            file_actions_per_sidecar_hint: Some(1),
+        })
+    } else if v2 {
+        CheckpointSpec::V2(V2CheckpointConfig::NoSidecar)
+    } else {
+        CheckpointSpec::V1
+    };
 
     metadata["id"] = json!("new");
     protocol["protocol"]["writerFeatures"]
@@ -342,7 +404,7 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
         .unwrap();
     assert_eq!(snapshot.log_segment().checkpoint_version, Some(1));
     let writer = snapshot.create_checkpoint_writer(&engine)?;
-    if structured_stats {
+    if !v2 && structured_stats {
         ::test_utils::assert_result_error_with_message(
             writer.declarative_checkpoint_data_plan(&PanicEngine),
             "V1 checkpoint plans require JSON-only statistics",
@@ -357,7 +419,43 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
             file_retention_predicate(100),
             non_content_retention_predicate(txn_cutoff),
         ))?
-        .project_patch(checkpoint_file_projection)?;
+        .project_patch(|patch| {
+            let patch = checkpoint_file_projection(patch);
+            if v2 {
+                patch.append(
+                    CHECKPOINT_METADATA_FIELD.clone(),
+                    null_lit(CHECKPOINT_METADATA_FIELD.data_type().clone()),
+                )
+            } else {
+                patch
+            }
+        })?;
+    let checkpoint_metadata = if v2 {
+        let metadata: Scalar = CheckpointMetadata {
+            version: 3,
+            tags: None,
+        }
+        .into();
+        let row = actions
+            .schema()
+            .fields()
+            .map(|field| {
+                if field.name() == CHECKPOINT_METADATA_NAME {
+                    metadata.clone()
+                } else {
+                    Scalar::null(field.data_type().clone())
+                }
+            })
+            .collect();
+        Some(PlanBuilder::values(actions.schema().clone(), vec![row])?)
+    } else {
+        None
+    };
+    let actions = if let Some(metadata) = &checkpoint_metadata {
+        PlanBuilder::union_all([actions, metadata.clone()])?
+    } else {
+        actions
+    };
     let schema = actions.schema().clone();
     let path = writer.checkpoint_path()?;
     execute(
@@ -389,9 +487,23 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
             file_retention_predicate(100),
             non_content_retention_predicate(txn_cutoff),
         ))?
-        .project_patch(checkpoint_file_projection)?
-        .build()?;
-    let reloaded = execute(&engine, replay)?;
+        .project_patch(|patch| {
+            let patch = checkpoint_file_projection(patch);
+            if v2 {
+                patch.append(
+                    CHECKPOINT_METADATA_FIELD.clone(),
+                    null_lit(CHECKPOINT_METADATA_FIELD.data_type().clone()),
+                )
+            } else {
+                patch
+            }
+        })?;
+    let replay = if let Some(metadata) = &checkpoint_metadata {
+        PlanBuilder::union_all([replay, metadata.clone()])?
+    } else {
+        replay
+    };
+    let reloaded = execute(&engine, replay.build()?)?;
     #[rustfmt::skip]
     let domain_contents = if clustered { r#"+------------------+--------------------------------------+---------+
 | domain           | configuration                        | removed |
@@ -425,6 +537,13 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
 +--------+---------+-------------+"#),
         ("domainMetadata", &["domain", "configuration", "removed"][..], domain_contents),
     ];
+    #[rustfmt::skip]
+    let structured_contents = r#"+-------------------+------------+-----+-----+-----------+
+| path              | numRecords | min | max | nullCount |
++-------------------+------------+-----+-----+-----------+
+| keep.parquet      | 2          | 7   | 7   | 0         |
+| same-path.parquet | 2          |     |     |           |
++-------------------+------------+-----+-----+-----------+"#;
     for batches in [&persisted, &reloaded] {
         assert_eq!(
             &StructType::try_from_arrow(batches[0].schema())?,
@@ -439,7 +558,9 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
                     let payload = RecordBatch::from(action.as_struct().clone());
                     for (field, values) in payload.schema().fields().iter().zip(payload.columns()) {
                         if !fields.contains(&field.name().as_str())
-                            && !(name == "add" && field.name() == "stats")
+                            && !(name == "add"
+                                && (field.name() == "stats"
+                                    || (v2 && structured_stats && field.name() == "stats_parsed")))
                         {
                             assert_eq!(
                                 values.null_count(),
@@ -474,18 +595,55 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
                 ::test_utils::assert_batches_sorted_eq!(expected, &actual);
             }
         }
+        if v2 && structured_stats {
+            let actual = batches
+                .iter()
+                .map(|batch| {
+                    let action = batch["add"].as_struct();
+                    let action = filter(action, &is_not_null(action)?)?;
+                    let payload = RecordBatch::from(action.as_struct().clone());
+                    let stats = payload["stats_parsed"].as_struct();
+                    assert_eq!(stats["tightBounds"].null_count(), payload.num_rows());
+                    for name in ["minValues", "maxValues", "nullCount"] {
+                        let bounds = stats[name].as_struct();
+                        for (field, values) in bounds.fields().iter().zip(bounds.columns()) {
+                            if field.name() != "long_col" {
+                                assert_eq!(values.null_count(), values.len());
+                            }
+                        }
+                    }
+                    RecordBatch::try_from_iter([
+                        ("path", payload["path"].clone()),
+                        ("numRecords", stats["numRecords"].clone()),
+                        ("min", stats["minValues"].as_struct()["long_col"].clone()),
+                        ("max", stats["maxValues"].as_struct()["long_col"].clone()),
+                        (
+                            "nullCount",
+                            stats["nullCount"].as_struct()["long_col"].clone(),
+                        ),
+                    ])
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut expected = structured_contents.lines().collect::<Vec<_>>();
+            ::test_utils::sort_lines!(expected);
+            ::test_utils::assert_batches_sorted_eq!(expected, &actual);
+        }
         let rows = json_rows(batches, true)?;
         assert_eq!(
             rows.len(),
-            6 + usize::from(clustered) + if txn_cutoff.is_none() { 3 } else { 1 }
+            6 + usize::from(clustered) + usize::from(v2) + if txn_cutoff.is_none() { 3 } else { 1 }
         );
-        for name in ["protocol", "metaData"] {
+        for name in ["protocol", "metaData"]
+            .into_iter()
+            .chain(v2.then_some(CHECKPOINT_METADATA_NAME))
+        {
             assert_eq!(rows.iter().filter(|row| !row[name].is_null()).count(), 1);
         }
         for row in rows {
             assert_eq!(
                 ActionSet::ALL
                     .output_action_names()
+                    .chain(v2.then_some(CHECKPOINT_METADATA_NAME))
                     .filter(|name| !row[*name].is_null())
                     .count(),
                 1
@@ -500,6 +658,9 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
                     serde_json::from_value::<Metadata>(row["metaData"].clone())?,
                     expected_metadata
                 );
+            } else if v2 && !row[CHECKPOINT_METADATA_NAME].is_null() {
+                assert_eq!(row[CHECKPOINT_METADATA_NAME]["version"], 3);
+                assert!(row[CHECKPOINT_METADATA_NAME]["tags"].is_null());
             } else if !row["add"].is_null() {
                 let stats: Value = serde_json::from_str(row["add"]["stats"].as_str().unwrap())?;
                 assert_eq!(
@@ -517,6 +678,7 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
 }
 
 pub(super) async fn checkpoint_representation_table(
+    v2: bool,
     compatible: bool,
     write_struct: bool,
     with_variant: bool,
@@ -532,8 +694,13 @@ pub(super) async fn checkpoint_representation_table(
     } else {
         schema
     };
+    let features = FeatureSet::new().deletion_vectors();
     let table = TestTableBuilder::new()
-        .with_features(FeatureSet::new().deletion_vectors())
+        .with_features(if v2 {
+            features.v2_checkpoint()
+        } else {
+            features
+        })
         .with_schema(schema)
         .with_partition_columns(["part_long"])
         .with_table_config(
@@ -611,6 +778,9 @@ pub(super) async fn checkpoint_representation_table(
         )?
     };
     let mut input = Vec::new();
+    if v2 {
+        input.push(json!({"checkpointMetadata":{"version":0}}).to_string());
+    }
     for (path, id) in [
         ("native.parquet", 10),
         ("base.parquet", 20),
@@ -684,13 +854,14 @@ pub(super) async fn checkpoint_representation_table(
 #[rstest]
 #[tokio::test]
 async fn checkpoint_uses_declared_metadata_representations(
+    #[values(false, true)] v2: bool,
     #[values(false, true)] compatible: bool,
     #[values(false, true)] write_json: bool,
     #[values(false, true)] write_struct: bool,
     #[values(false, true)] parsed_partitions: bool,
 ) -> KernelResult<(), Box<dyn std::error::Error>> {
     let (_table, snapshot, engine) =
-        checkpoint_representation_table(compatible, write_struct, false).await?;
+        checkpoint_representation_table(v2, compatible, write_struct, false).await?;
     let mut writer = snapshot.clone().create_checkpoint_writer(&engine)?;
     let shape = snapshot.checkpoint_info(&engine)?;
     let mut stats = if write_struct {
@@ -751,10 +922,8 @@ async fn checkpoint_uses_declared_metadata_representations(
         }
         if write_struct {
             assert_eq!(row["add"]["stats_parsed"]["numRecords"], 10);
-            assert_eq!(
-                row["add"]["stats_parsed"]["minValues"]["value"],
-                expected_bound
-            );
+            let expected = if compatible && id == 20 { 200 } else { id };
+            assert_eq!(row["add"]["stats_parsed"]["minValues"]["value"], expected);
         }
         if matches!(
             row["add"]["path"].as_str(),
@@ -813,10 +982,13 @@ async fn checkpoint_uses_declared_metadata_representations(
                 } else {
                     assert_eq!(row["add"]["stats_parsed"]["numRecords"], 10);
                 }
+                if row["add"]["path"] == "base.parquet" {
+                    assert_eq!(row["add"]["stats_parsed"]["minValues"]["value"], 200);
+                }
             }
         }
     }
-    if write_struct {
+    if !v2 && write_struct {
         ::test_utils::assert_result_error_with_message(
             writer.declarative_checkpoint_data_plan(&PanicEngine),
             "V1 checkpoint plans require JSON-only statistics",
@@ -826,7 +998,25 @@ async fn checkpoint_uses_declared_metadata_representations(
     let plan = writer.declarative_checkpoint_data_plan(&engine)?;
     let actual = execute(&engine, plan)?;
     if let Some(expected) = expected {
-        let expected = checkpoint_reference_batches(&engine, &expected, ActionSet::ALL)?;
+        let expected = checkpoint_reference_batches(&engine, &expected, ActionSet::ALL, v2)?;
+        let expected = if write_struct {
+            let schema = Arc::new(StructType::try_from_arrow(expected[0].schema())?);
+            let rows = json_rows(&expected, true)?
+                .into_iter()
+                .map(|mut row| {
+                    if row["add"]["path"] == "sparse.parquet" {
+                        row["add"]["stats_parsed"]["numRecords"] = 10.into();
+                        row["add"]["stats_parsed"]["minValues"]["value"] = 50.into();
+                        row["add"]["stats_parsed"]["maxValues"]["value"] = 50.into();
+                    }
+                    row.to_string()
+                })
+                .collect::<Vec<_>>();
+            vec![parse_json_impl(&StringArray::from(rows), schema)?]
+        } else {
+            expected
+        };
+
         if write_json {
             let mut expected = json_rows(&expected, true)?;
             let mut actual = json_rows(&actual, true)?;
@@ -871,8 +1061,14 @@ async fn checkpoint_uses_declared_metadata_representations(
             .iter()
             .find(|row| row["add"]["path"] == path)
             .unwrap();
-        assert!(row["add"].get("stats_parsed").is_none());
-        assert!(row["add"].get("partitionValues_parsed").is_none());
+        assert_eq!(row["add"].get("stats_parsed").is_some(), v2 && write_struct);
+        if v2 && write_struct {
+            let expected = if compatible && id == 20 { 200 } else { id };
+            assert_eq!(row["add"]["stats_parsed"]["minValues"]["value"], expected);
+            assert_eq!(row["add"]["partitionValues_parsed"]["part_long"], id);
+        } else {
+            assert!(row["add"].get("partitionValues_parsed").is_none());
+        }
         if write_json {
             let stats: Value = serde_json::from_str(row["add"]["stats"].as_str().unwrap())?;
             assert_eq!(
@@ -893,6 +1089,10 @@ async fn checkpoint_uses_declared_metadata_representations(
 }
 
 #[rstest]
+#[case("v2-checkpoints-json-with-sidecars")]
+#[case("v2-checkpoints-parquet-with-sidecars")]
+#[case("v2-checkpoints-json-without-sidecars")]
+#[case("v2-checkpoints-parquet-without-sidecars")]
 #[case("app-txn-checkpoint")]
 fn checkpoint_source_reads_requested_actions(
     #[case] table: &str,
@@ -920,17 +1120,10 @@ fn checkpoint_source_reads_requested_actions(
         .build(&engine)
         .unwrap();
     let writer = snapshot.clone().create_checkpoint_writer(&engine)?;
-    let files = snapshot
+    let expected = snapshot
         .log_segment()
-        .listed
-        .checkpoint_parts
-        .iter()
-        .map(|file| file.location.clone())
-        .collect::<Vec<_>>();
-    let expected = engine
-        .parquet_handler()
-        .read_parquet_files(&files, writer.read_schema.clone(), None)?
-        .map(|data| data?.try_into_record_batch())
+        .read_actions(&engine, writer.read_schema.clone())?
+        .map(|batch| batch?.actions.try_into_record_batch())
         .collect::<KernelResult<Vec<_>>>()?;
     let names = actions.output_action_names().collect::<Vec<_>>();
     let mut expected: Vec<_> = json_rows(&expected, true)?

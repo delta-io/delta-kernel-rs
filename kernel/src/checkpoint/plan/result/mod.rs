@@ -3,8 +3,13 @@
 use std::sync::LazyLock;
 
 use super::super::LastCheckpointHintStats;
-use crate::actions::visitors::{visit_metadata_at, visit_protocol_at};
-use crate::actions::{Metadata, Protocol};
+use crate::actions::visitors::{
+    DomainMetadataVisitor, SetTransactionVisitor, visit_metadata_at, visit_protocol_at,
+};
+use crate::actions::{
+    CheckpointMetadata, DomainMetadata, Metadata, Protocol, SetTransaction, Sidecar,
+};
+use crate::engine_data::TypedGetData as _;
 use crate::expressions::struct_rows::engine_rows::read_scalar;
 use crate::expressions::{ColumnName, StructData, column_name};
 use crate::schema::{ColumnNamesAndTypes, DataType, SchemaRef, ToSchema, lazy_schema_ref};
@@ -26,6 +31,10 @@ pub(super) struct CheckpointResult {
     pub(super) root: CheckpointRoot,
     pub(super) protocol: Protocol,
     pub(super) meta_data: Metadata,
+    pub(super) checkpoint_metadata: Option<CheckpointMetadata>,
+    pub(super) txn: Vec<SetTransaction>,
+    pub(super) domain_metadata: Vec<DomainMetadata>,
+    pub(super) sidecar: Vec<Sidecar>,
 }
 
 pub(super) static ROOT_SCHEMA: LazyLock<SchemaRef> =
@@ -35,6 +44,10 @@ pub(super) static RESULT_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     nullable "root": (ROOT_SCHEMA.clone()),
     nullable "protocol": (Protocol::schema_ref().clone()),
     nullable "metaData": (Metadata::schema_ref().clone()),
+    nullable "checkpointMetadata": (CheckpointMetadata::schema_ref().clone()),
+    nullable "txn": (SetTransaction::schema_ref().clone()),
+    nullable "domainMetadata": (DomainMetadata::schema_ref().clone()),
+    nullable "sidecar": (Sidecar::schema_ref().clone()),
 };
 
 #[derive(Default)]
@@ -43,6 +56,10 @@ struct CheckpointResultVisitor {
     root: Option<CheckpointRoot>,
     protocol: Option<Protocol>,
     meta_data: Option<Metadata>,
+    checkpoint_metadata: Option<CheckpointMetadata>,
+    txn: Vec<SetTransaction>,
+    domain_metadata: Vec<DomainMetadata>,
+    sidecar: Vec<Sidecar>,
     parent_nulls: Vec<Vec<bool>>,
     format_nulls: Vec<bool>,
 }
@@ -74,6 +91,10 @@ impl CheckpointResult {
             meta_data: visitor.meta_data.ok_or_else(|| {
                 KernelError::scalar_conversion("metaData: exactly one row", "0 rows")
             })?,
+            checkpoint_metadata: visitor.checkpoint_metadata,
+            txn: visitor.txn,
+            domain_metadata: visitor.domain_metadata,
+            sidecar: visitor.sidecar,
         })
     }
 }
@@ -129,6 +150,10 @@ impl RowVisitor for CheckpointResultVisitor {
                 1 => self.visit_root(row, payload)?,
                 2 => self.visit_protocol(row, payload)?,
                 3 => self.visit_metadata(row, payload)?,
+                4 => self.visit_checkpoint_metadata(row, payload)?,
+                5 => self.visit_txn(row, payload)?,
+                6 => self.visit_domain_metadata(row, payload)?,
+                7 => self.visit_sidecar(row, payload)?,
                 _ => {
                     return Err(KernelError::internal_error(
                         "Unknown checkpoint result payload",
@@ -259,6 +284,93 @@ impl CheckpointResultVisitor {
                 "at least 2 rows",
             ));
         }
+        Ok(())
+    }
+
+    fn visit_checkpoint_metadata<'a>(
+        &mut self,
+        row: usize,
+        payload: &[&'a dyn GetData<'a>],
+    ) -> KernelResult<()> {
+        let required =
+            |name: &str| KernelError::invalid_struct_data(format!("field {name:?} cannot be null"));
+        let value = CheckpointMetadata {
+            version: payload[0]
+                .get_opt(row, "checkpointMetadata.version")?
+                .ok_or_else(|| required("checkpointMetadata.version"))?,
+            tags: payload[1].get_opt(row, "checkpointMetadata.tags")?,
+        };
+        if self.checkpoint_metadata.replace(value).is_some() {
+            return Err(KernelError::scalar_conversion(
+                "checkpointMetadata: at most one row",
+                "at least 2 rows",
+            ));
+        }
+        Ok(())
+    }
+
+    fn visit_txn<'a>(&mut self, row: usize, payload: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
+        let required =
+            |name: &str| KernelError::invalid_struct_data(format!("field {name:?} cannot be null"));
+        let app_id = payload[0]
+            .get_opt(row, "txn.appId")?
+            .ok_or_else(|| required("txn.appId"))?;
+        if payload[1].get_long(row, "txn.version")?.is_none() {
+            return Err(required("txn.version"));
+        }
+        self.txn
+            .push(SetTransactionVisitor::visit_txn(row, app_id, payload)?);
+        Ok(())
+    }
+
+    fn visit_domain_metadata<'a>(
+        &mut self,
+        row: usize,
+        payload: &[&'a dyn GetData<'a>],
+    ) -> KernelResult<()> {
+        let required =
+            |name: &str| KernelError::invalid_struct_data(format!("field {name:?} cannot be null"));
+        let domain = payload[0]
+            .get_opt(row, "domainMetadata.domain")?
+            .ok_or_else(|| required("domainMetadata.domain"))?;
+        if payload[1]
+            .get_str(row, "domainMetadata.configuration")?
+            .is_none()
+        {
+            return Err(required("domainMetadata.configuration"));
+        }
+        if payload[2]
+            .get_bool(row, "domainMetadata.removed")?
+            .is_none()
+        {
+            return Err(required("domainMetadata.removed"));
+        }
+        self.domain_metadata
+            .push(DomainMetadataVisitor::visit_domain_metadata(
+                row, domain, payload,
+            )?);
+        Ok(())
+    }
+
+    fn visit_sidecar<'a>(
+        &mut self,
+        row: usize,
+        payload: &[&'a dyn GetData<'a>],
+    ) -> KernelResult<()> {
+        let required =
+            |name: &str| KernelError::invalid_struct_data(format!("field {name:?} cannot be null"));
+        self.sidecar.push(Sidecar {
+            path: payload[0]
+                .get_opt(row, "sidecar.path")?
+                .ok_or_else(|| required("sidecar.path"))?,
+            size_in_bytes: payload[1]
+                .get_opt(row, "sidecar.sizeInBytes")?
+                .ok_or_else(|| required("sidecar.sizeInBytes"))?,
+            modification_time: payload[2]
+                .get_opt(row, "sidecar.modificationTime")?
+                .ok_or_else(|| required("sidecar.modificationTime"))?,
+            tags: payload[3].get_opt(row, "sidecar.tags")?,
+        });
         Ok(())
     }
 }
