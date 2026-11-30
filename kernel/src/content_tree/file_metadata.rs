@@ -4,7 +4,9 @@
 //! `delta.adaptiveMetadata` domain. The AMT file metadata RFC,
 //! [delta-io/delta#7900](https://github.com/delta-io/delta/pull/7900), defines this layout.
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::actions::{CheckpointAction, DomainMetadata};
 use crate::schema::DataType;
@@ -16,6 +18,9 @@ pub(crate) const ADAPTIVE_METADATA_DOMAIN_NAME: &str = "delta.adaptiveMetadata";
 /// The type of `add.clusteringProvider`. The RFC stores this field in a `lower_bound` of the same
 /// type.
 pub(crate) const CLUSTERING_PROVIDER_TYPE: DataType = DataType::STRING;
+
+/// The key of the field ID mapping in the `delta.adaptiveMetadata` configuration.
+pub(crate) const FILE_METADATA_FIELD_IDS: &str = "fileMetadataFieldIds";
 
 /// The field IDs of the file metadata fields a table maps. The default maps none. Keys it does
 /// not recognize are ignored.
@@ -30,13 +35,7 @@ impl FileMetadataFieldIds {
     /// Parses the configuration string of the `delta.adaptiveMetadata` domain.
     /// The error is a message so callers can choose the error kind.
     pub(crate) fn try_from_configuration(configuration: &str) -> KernelResult<Self, String> {
-        let config: AdaptiveMetadataConfiguration =
-            serde_json::from_str(configuration).map_err(|err| {
-                format!(
-                    "{ADAPTIVE_METADATA_DOMAIN_NAME} configuration is not valid: {err}, \
-                     found {configuration}"
-                )
-            })?;
+        let config: AdaptiveMetadataConfiguration = parse_configuration(configuration)?;
         Ok(config.file_metadata_field_ids)
     }
 
@@ -64,6 +63,22 @@ impl FileMetadataFieldIds {
             ))),
         }
     }
+}
+
+/// Parses the `delta.adaptiveMetadata` configuration as a raw JSON object. Keys Kernel does not
+/// recognize are kept, so a writer that copies or rewrites the configuration preserves them.
+pub(crate) fn configuration_object(configuration: &str) -> Result<Map<String, Value>, String> {
+    parse_configuration(configuration)
+}
+
+/// Parses the configuration string of the `delta.adaptiveMetadata` domain.
+fn parse_configuration<T: DeserializeOwned>(configuration: &str) -> Result<T, String> {
+    serde_json::from_str(configuration).map_err(|err| {
+        format!(
+            "{ADAPTIVE_METADATA_DOMAIN_NAME} configuration is not valid: {err}, \
+             found {configuration}"
+        )
+    })
 }
 
 /// The `delta.adaptiveMetadata` configuration. Unknown fields are ignored for forward
@@ -121,6 +136,16 @@ mod tests {
         let err = FileMetadataFieldIds::try_from_configuration(configuration).unwrap_err();
         assert!(err.starts_with(ADAPTIVE_METADATA_DOMAIN_NAME), "{err}");
         assert!(err.contains(configuration), "{err}");
+    }
+
+    #[test]
+    fn configuration_object_keeps_unrecognized_keys() {
+        let object = configuration_object(
+            r#"{"fileMetadataFieldIds":{"clusteringProvider":100,"other":5},"version":2}"#,
+        )
+        .unwrap();
+        assert_eq!(object["fileMetadataFieldIds"]["other"], 5);
+        assert_eq!(object["version"], 2);
     }
 
     #[rstest]
