@@ -33,6 +33,8 @@ use crate::log_replay::HasSelectionVector;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 use crate::object_store::path::Path;
+#[cfg(feature = "declarative-plans")]
+use crate::plans::{IoOperation, Operation};
 use crate::schema::{DataType as KernelDataType, StructField, ToSchema as _, schema_ref};
 use crate::table_features::TableFeature;
 use crate::transaction::UpdateTableOperation;
@@ -43,7 +45,7 @@ use crate::unit_test_utils::{
     adaptive_metadata_table_configuration, test_schema_flat_with_column_mapping,
 };
 pub(super) use crate::unit_test_utils::{create_add_action, create_remove_action};
-use crate::{Error, FileMeta, KernelError, KernelResult, LogPath, Result, Snapshot};
+use crate::{Engine, Error, FileMeta, KernelError, KernelResult, LogPath, Result, Snapshot};
 
 fn checkpoint_engine(engine: SyncEngine, declarative: bool) -> DelegatingEngine {
     let engine = DelegatingEngine::new(Arc::new(engine));
@@ -72,6 +74,38 @@ fn checkpoint_batches(
         .checkpoint_data(engine)?
         .map(|batch| batch?.apply_selection_vector()?.try_into_record_batch())
         .collect()
+}
+
+fn write_v1_checkpoint(
+    snapshot: &Arc<Snapshot>,
+    engine: &dyn Engine,
+    declarative: bool,
+) -> Result<()> {
+    #[cfg(feature = "declarative-plans")]
+    if declarative {
+        let writer = snapshot.clone().create_checkpoint_writer(engine)?;
+        let executor = engine.require_plan_executor()?;
+        let result = executor.execute_op(Operation::QueryPlan(
+            writer.declarative_checkpoint_plan(engine)?,
+        ))?;
+        let bytes = writer.last_checkpoint_bytes_from_result(result)?;
+        executor
+            .execute_op(Operation::IoOperation(IoOperation::write_bytes(
+                snapshot
+                    .log_segment()
+                    .log_root
+                    .join("_last_checkpoint")
+                    .map_err(KernelError::from)?,
+                bytes.into(),
+                true,
+            )))?
+            .into_unit()?;
+        return Ok(());
+    }
+    #[cfg(not(feature = "declarative-plans"))]
+    let _ = declarative;
+    snapshot.checkpoint(engine, None)?;
+    Ok(())
 }
 
 #[rstest::rstest]
@@ -804,10 +838,13 @@ fn create_add_action_with_stats(path: &str, num_records: i64) -> Action {
     })
 }
 
+#[rstest::rstest]
+#[case::imperative(false)]
+#[cfg_attr(feature = "declarative-plans", case::declarative(true))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_snapshot_checkpoint() -> Result<()> {
+async fn test_snapshot_checkpoint(#[case] declarative: bool) -> Result<()> {
     let (store, _) = new_in_memory_store();
-    let engine = checkpoint_engine(SyncEngine::new_with_store(store.clone()), false);
+    let engine = checkpoint_engine(SyncEngine::new_with_store(store.clone()), declarative);
 
     // Version 0: metadata & protocol
     write_commit_to_store(
@@ -867,7 +904,7 @@ async fn test_snapshot_checkpoint() -> Result<()> {
     let table_root = Url::parse("memory:///").map_err(KernelError::from)?;
     let snapshot = Snapshot::builder_for(table_root.clone()).build(&engine)?;
 
-    snapshot.checkpoint(&engine, None)?;
+    write_v1_checkpoint(&snapshot, &engine, declarative)?;
 
     // First checkpoint: 1 metadata + 1 protocol + 5 add + 3 remove = 10, numOfAddFiles = 5
     let checkpoint_path = Path::from("_delta_log/00000000000000000004.checkpoint.parquet");
@@ -895,7 +932,7 @@ async fn test_snapshot_checkpoint() -> Result<()> {
 
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
 
-    snapshot.checkpoint(&engine, None)?;
+    write_v1_checkpoint(&snapshot, &engine, declarative)?;
 
     // Second checkpoint: 1 metadata + 1 protocol + 7 add + 4 remove = 13, numOfAddFiles = 7
     let checkpoint_path = Path::from("_delta_log/00000000000000000006.checkpoint.parquet");

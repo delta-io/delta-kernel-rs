@@ -3,18 +3,18 @@ use bytes::Bytes;
 use rstest::rstest;
 use url::Url;
 
+use crate::actions::{METADATA_FIELD, PROTOCOL_FIELD};
 use crate::committer::FileSystemCommitter;
 use crate::engine::PanicEngine;
 use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::sync::SyncEngine;
 use crate::path::ParsedLogPath;
-use crate::plans::ir::nodes::FILE_META_SCHEMA;
-use crate::schema::{DataType, schema_ref};
+use crate::schema::{DataType, schema, schema_ref};
 use crate::transaction::UpdateTableOperation;
 use crate::unit_test_utils::plans::{execute_plan as execute, json_rows};
 use crate::{Engine, FileMeta, KernelResult, Snapshot, SnapshotRef};
 
-fn checkpoint_table(
+pub(super) fn checkpoint_table(
     state: &str,
     structured_stats: Option<bool>,
 ) -> Result<(TestTable, SnapshotRef, SyncEngine), Box<dyn std::error::Error>> {
@@ -125,23 +125,49 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     assert_eq!(
         plan.schema,
         schema_ref! {
-            ..(FILE_META_SCHEMA.fields()),
-            not_null "numActions": LONG,
-            not_null "numOfAddFiles": LONG,
+            nullable "statistics": (schema! {
+                not_null "numActions": LONG,
+                not_null "sizeInBytes": LONG,
+                not_null "numOfAddFiles": LONG,
+            }),
+            nullable "root": (schema! {
+                not_null "location": STRING,
+                not_null "size": LONG,
+                not_null "lastModified": LONG,
+                not_null "checkpointSchema": STRING,
+            }),
+            (&PROTOCOL_FIELD),
+            (&METADATA_FIELD),
         },
     );
     let batches = execute(&engine, plan)?;
     let rows = json_rows(&batches, false)?;
-    assert_eq!(rows.len(), 1);
-    let root = &rows[0];
+    assert_eq!(rows.len(), 4);
+    let root = rows.iter().find_map(|row| row.get("root")).unwrap();
+    let statistics = rows.iter().find_map(|row| row.get("statistics")).unwrap();
     let descriptor = FileMeta::new(
         Url::parse(root["location"].as_str().unwrap())?,
-        root["last_modified"].as_i64().unwrap(),
+        root["lastModified"].as_i64().unwrap(),
         root["size"].as_u64().unwrap(),
     );
     assert_eq!(descriptor.location, writer.checkpoint_path()?);
-    assert_eq!(root["numActions"].as_u64(), Some(expected.len() as u64));
-    assert_eq!(root["numOfAddFiles"].as_u64(), Some(expected_adds as u64));
+    assert_eq!(
+        statistics["numActions"].as_u64(),
+        Some(expected.len() as u64)
+    );
+    assert_eq!(
+        statistics["numOfAddFiles"].as_u64(),
+        Some(expected_adds as u64)
+    );
+    assert_eq!(statistics["sizeInBytes"].as_u64(), Some(descriptor.size));
+    assert_eq!(
+        expected_adds,
+        match state {
+            "empty" => 0,
+            "deletion_vector" => 2,
+            _ => 1,
+        }
+    );
     let stored = storage
         .list_from(&log, None)?
         .find(|file| {
@@ -182,6 +208,16 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
         .collect::<KernelResult<Vec<_>>>()?;
     let actual = json_rows(&persisted, false)?;
     assert_eq!(actual, expected);
+    if state == "deletion_vector" {
+        let file = actual
+            .iter()
+            .find(|row| row["add"]["path"] == "dv.parquet")
+            .unwrap();
+        assert_eq!(file["add"]["deletionVector"]["cardinality"], 1);
+        let stats: serde_json::Value =
+            serde_json::from_str(file["add"]["stats"].as_str().unwrap())?;
+        assert_eq!(stats["numRecords"], 2);
+    }
     for row in &actual {
         if structured_stats == Some(true)
             && let Some(add) = row.get("add")
