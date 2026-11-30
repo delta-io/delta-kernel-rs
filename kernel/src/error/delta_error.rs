@@ -404,24 +404,19 @@ impl DeltaErrorParameter {
 /// the caller to return the original Delta error on failure.
 fn take_kernel_error(mut source: &mut Option<BoxedError>) -> Option<KernelError> {
     loop {
-        let error = source.as_ref()?;
-        if error.is::<KernelError>() {
-            // Leave every frame intact until the owned Kernel error can be removed.
-            return match source.take()?.downcast::<KernelError>() {
-                Ok(error) => Some(*error),
-                Err(error) => {
-                    *source = Some(error);
-                    None
-                }
-            };
+        if let Some(error) = source.take_if(|error| error.is::<KernelError>()) {
+            return error.downcast::<KernelError>().ok().map(|error| *error);
         }
+        let error = source.as_mut()?;
         source = if error.is::<DeltaError>() {
-            &mut source.as_mut()?.downcast_mut::<DeltaError>()?.source
-        } else if error.is::<DeltaErrorContext>() {
-            &mut source.as_mut()?.downcast_mut::<DeltaErrorContext>()?.source
+            error
+                .downcast_mut::<DeltaError>()
+                .map(|error| &mut error.source)
         } else {
-            return None;
-        };
+            error
+                .downcast_mut::<DeltaErrorContext>()
+                .map(|context| &mut context.source)
+        }?;
     }
 }
 
