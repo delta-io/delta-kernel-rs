@@ -15,7 +15,7 @@ use crate::committer::{WinningCommit, WinningCommits};
 use crate::metrics::CommitFailureReason;
 use crate::plans::{PlanBuilder, RelationRef, ScopedPlanExecutor};
 use crate::transaction::conflict_view::{TxnFacts, winner_commits_plan, winner_no_rows_copied};
-use crate::transaction::occ::{read_winner_facts, read_winner_txn_id};
+use crate::transaction::occ::{WinnerFacts, read_winner_facts, read_winner_txn_id};
 use crate::transaction::{
     CommitResult, ConflictedTransaction, Declarative, Transaction, UpdateTable,
 };
@@ -26,6 +26,8 @@ use crate::{Engine, KernelError, KernelResult, Result, Version};
 pub(crate) struct DeclarativeConflict {
     /// The winners, from the conflict version to the latest version that the committer reported.
     pub(crate) winners: WinningCommits,
+    /// The facts of each winner, in version order.
+    pub(crate) winner_facts: Vec<WinnerFacts>,
     /// The facts of the winners, as a `Values` relation. Building it here makes a malformed winner
     /// fail the commit, not a later read.
     pub(crate) winner_commits: PlanBuilder,
@@ -120,6 +122,7 @@ impl Transaction<UpdateTable, Declarative> {
             conflict_version,
             DeclarativeConflict {
                 winners,
+                winner_facts,
                 winner_commits,
                 txn_facts,
                 lookup: lookup.cloned(),

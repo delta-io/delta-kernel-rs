@@ -17,17 +17,23 @@ use tempfile::TempDir;
 use url::Url;
 
 use super::*;
+use crate::PredicateRef;
 use crate::actions::{Add, CommitInfo, DomainMetadata, Protocol, Remove, SetTransaction};
 use crate::commit_range::CommitRange;
 use crate::engine::sync::SyncEngine;
 use crate::engine::sync::plan::{ScopedSyncPlanExecutor, SyncPlanExecutor};
-use crate::expressions::{Expression, Scalar, StructData, lit};
+use crate::expressions::{Expression, Scalar, lit};
 use crate::log_path::LogPath;
 use crate::object_store::local::LocalFileSystem;
 use crate::path::ParsedLogPath;
-use crate::plans::{PlanBuilder, PlanExecutor as _};
+use crate::plans::{PlanBuilder, PlanExecutor as _, RelationRef, ScopedPlanExecutor};
 use crate::row_tracking::RowTrackingDomainMetadata;
 use crate::schema::{PrimitiveType, schema, schema_ref};
+use crate::transaction::conflict_view::sealed::Sealed;
+use crate::transaction::conflict_view::{
+    CHANGE_KIND_REMOVE, ConflictView, FILE_CONFLICTS_SCHEMA, TXN_FILE_CHANGES_SCHEMA,
+    TXN_READ_FILES_SCHEMA, WINNER_COMMITS_SCHEMA, winner_file_changes_schema,
+};
 use crate::unit_test_utils::{Action, metadata_action};
 
 const READ_VERSION: Version = 6;
@@ -178,51 +184,178 @@ fn fake_winner_facts(version: Version, operation: &str, is_blind_append: bool) -
     }
 }
 
-/// A read relation that no executor retains, for plans that don't read it.
-fn no_read_files() -> RelationRef {
-    RelationRef::new("read_files", schema_ref! { not_null "path": STRING })
-}
-
 /// Makes `facts` an OPTIMIZE, which drops to SnapshotIsolation under WriteSerializable.
 fn make_optimize(facts: &mut LoserFacts) {
     facts.has_data_change = false;
     facts.operation_changes_data = false;
 }
 
-/// A DELETE under WriteSerializable that read the files in `read_files` and rewrites files.
-fn partitioned_delete_facts(
+/// The facts of the default T, as the winner rules and the OCC plan read them. Unlike the view
+/// path, these keep T's read predicate as the partition predicate.
+fn deleted_date_facts() -> LoserFacts {
+    let txn = deleted_date_txn(READ_VERSION);
+    let mut facts = LoserFacts::new(&txn, read_scope(&txn));
+    facts.read_scope = ReadScope::Files {
+        partition_schema: txn.logical_partition_schema().clone(),
+        partition_predicate: txn.read_predicate().cloned(),
+        map_to_struct_options: MapToStructOptions::default(),
+    };
+    facts
+}
+
+/// The facts of T for a DELETE of `DELETED_FILE` that reads `partition_schema` through
+/// `predicate`, under WriteSerializable.
+fn delete_txn(
     read_version: Version,
-    read_files: &RelationRef,
     partition_schema: SchemaRef,
-    partition_predicate: Option<PredicateRef>,
-) -> LoserFacts {
-    LoserFacts {
-        checked_version: read_version,
+    predicate: Option<PredicateRef>,
+) -> TxnFacts {
+    TxnFacts {
+        snapshot_version: read_version,
         isolation_level: IsolationLevel::WriteSerializable,
-        is_manifest_commit: false,
-        has_data_change: true,
-        operation_changes_data: true,
+        operation: "DELETE".into(),
+        txn_id: "txn-t".into(),
+        commit_tags: HashMap::new(),
+        read_predicate: predicate,
+        reads_whole_table: false,
+        has_read_files: true,
+        domain_changes: Vec::new(),
+        app_ids: Vec::new(),
         changes_metadata: false,
-        has_other_actions: false,
+        changes_protocol: false,
+        data_change: true,
         rewrites_files: true,
-        written_domains: vec![],
-        read_app_ids: vec![],
-        read_scope: ReadScope::Files {
-            read_files: read_files.clone(),
-            partition_schema,
-            partition_predicate,
-            map_to_struct_options: MapToStructOptions::default(),
-        },
+        stages_adds: false,
+        logical_partition_schema: partition_schema,
     }
 }
 
-fn deleted_date_facts(read_files: &RelationRef) -> LoserFacts {
-    partitioned_delete_facts(
-        READ_VERSION,
-        read_files,
+/// The default T, which reads `date = DELETED_DATE` on a table partitioned by `date`.
+fn deleted_date_txn(read_version: Version) -> TxnFacts {
+    delete_txn(
+        read_version,
         schema_ref! { nullable "date": DATE },
         Some(equals("date", date(DELETED_DATE))),
     )
+}
+
+/// Runs conflict detection for the default T after `adjust`, against the winners in `commits`.
+/// T removes the files in `removed` and reads the files in `read`.
+fn detect_with(
+    adjust: impl FnOnce(&mut TxnFacts),
+    commits: &[(Version, Vec<Value>)],
+    removed: &[&str],
+    read: &[&str],
+) -> KernelResult<Option<Conflict>> {
+    let mut facts = deleted_date_txn(READ_VERSION);
+    adjust(&mut facts);
+    FakeView::new(commits, facts, removed, read)?.detect()
+}
+
+/// A conflict view whose relations are built from rows, not from a commit conflict.
+///
+/// A real conflict needs a table at T's read version with the winners after it. This view takes
+/// the facts of T and the rows of each relation from the test. Its winner file changes come from
+/// the commit actions of the winners, as `winner_file_change_rows` reads them.
+struct FakeView {
+    /// Keeps the commit files of `winning_commits` alive, because the base checks scan them.
+    _table: TempDir,
+    winners: Vec<WinnerFacts>,
+    winning_commits: Vec<WinningCommit>,
+    txn: TxnFacts,
+    txn_file_changes: Vec<Vec<Scalar>>,
+    txn_read_files: Vec<Vec<Scalar>>,
+}
+
+impl FakeView {
+    /// A view of `txn`, whose winners are `commits`. T removes the files in `removed` and reads the
+    /// files in `read`.
+    fn new(
+        commits: &[(Version, Vec<Value>)],
+        txn: TxnFacts,
+        removed: &[&str],
+        read: &[&str],
+    ) -> KernelResult<Self> {
+        let (table, winning_commits) = table_winners(txn.snapshot_version, commits);
+        let winners = if winning_commits.is_empty() {
+            Vec::new()
+        } else {
+            try_winner_facts(&winning_commits)?
+        };
+        let txn_file_changes = Vec::from_iter(removed.iter().map(|&path| removed_file_row(path)));
+        let txn_read_files = Vec::from_iter(read.iter().map(|&path| vec![path.into()]));
+        Ok(Self {
+            _table: table,
+            winners,
+            winning_commits,
+            txn,
+            txn_file_changes,
+            txn_read_files,
+        })
+    }
+
+    /// The first conflict of T in this view, from [`detect_conflicts`].
+    fn detect(&self) -> KernelResult<Option<Conflict>> {
+        let executor = SyncPlanExecutor::default().get_scoped();
+        detect_conflicts(self, &self.winning_commits, &executor)
+    }
+}
+
+impl Sealed for FakeView {
+    fn winner_facts(&self) -> &[WinnerFacts] {
+        &self.winners
+    }
+}
+
+impl ConflictView for FakeView {
+    fn winner_commits(&self) -> PlanBuilder {
+        PlanBuilder::values(WINNER_COMMITS_SCHEMA.clone(), Vec::new()).unwrap()
+    }
+
+    fn winner_file_changes(&self, ex: &dyn ScopedPlanExecutor) -> KernelResult<RelationRef> {
+        let schema = winner_file_changes_schema(&self.txn.logical_partition_schema)?;
+        retain_rows(ex, "winner_file_changes", schema, Vec::new())
+    }
+
+    fn txn_file_changes(&self, ex: &dyn ScopedPlanExecutor) -> KernelResult<RelationRef> {
+        retain_rows(
+            ex,
+            "txn_file_changes",
+            TXN_FILE_CHANGES_SCHEMA.clone(),
+            self.txn_file_changes.clone(),
+        )
+    }
+
+    fn txn_read_files(&self, ex: &dyn ScopedPlanExecutor) -> KernelResult<RelationRef> {
+        retain_rows(
+            ex,
+            "txn_read_files",
+            TXN_READ_FILES_SCHEMA.clone(),
+            self.txn_read_files.clone(),
+        )
+    }
+
+    fn file_conflicts(&self, ex: &dyn ScopedPlanExecutor) -> KernelResult<RelationRef> {
+        retain_rows(
+            ex,
+            "file_conflicts",
+            FILE_CONFLICTS_SCHEMA.clone(),
+            Vec::new(),
+        )
+    }
+
+    fn txn(&self) -> &TxnFacts {
+        &self.txn
+    }
+}
+
+fn retain_rows(
+    ex: &dyn ScopedPlanExecutor,
+    name: &str,
+    schema: SchemaRef,
+    rows: Vec<Vec<Scalar>>,
+) -> KernelResult<RelationRef> {
+    ex.execute_and_retain(name, PlanBuilder::values(schema, rows)?.build()?)
 }
 
 fn equals(column: &str, value: impl Into<Scalar>) -> PredicateRef {
@@ -239,7 +372,7 @@ fn try_winner_facts(winners: &[WinningCommit]) -> KernelResult<Vec<WinnerFacts>>
     read_winner_facts(&executor, winners)
 }
 
-/// T's file actions and read files, retained in a fresh scoped executor.
+/// T's file changes and read files, retained in a fresh scoped executor.
 struct LoserRelations {
     executor: ScopedSyncPlanExecutor,
     file_actions: RelationRef,
@@ -247,35 +380,34 @@ struct LoserRelations {
 }
 
 impl LoserRelations {
-    /// T removes the files in `removed` and reads the files in `read`. The OCC plan reads only the
-    /// removes of T's file actions.
+    /// T removes the files in `removed` and reads the files in `read`.
     fn new(removed: &[&str], read: &[&str]) -> Self {
         let executor = SyncPlanExecutor::default().get_scoped();
-        let path_schema = schema_ref! { not_null "path": STRING };
-        let remove = |&path: &&str| {
-            vec![Scalar::Struct(
-                StructData::try_new(path_schema.clone(), vec![path.into()]).unwrap(),
-            )]
-        };
-        let file_actions = schema_ref! { nullable "remove": { not_null "path": STRING } };
-        let removes = Vec::from_iter(removed.iter().map(remove));
-        let file_actions = retain(&executor, "file_actions", file_actions, removes);
-        let reads = Vec::from_iter(read.iter().map(|&path| vec![Scalar::from(path)]));
-        let read_files = retain(&executor, "read_files", path_schema, reads);
+        let removes = Vec::from_iter(removed.iter().map(|&path| removed_file_row(path)));
+        let file_actions = retain(
+            &executor,
+            "file_actions",
+            TXN_FILE_CHANGES_SCHEMA.clone(),
+            removes,
+        );
+        let reads = Vec::from_iter(read.iter().map(|&path| vec![path.into()]));
+        let read_files = retain(
+            &executor,
+            "read_files",
+            TXN_READ_FILES_SCHEMA.clone(),
+            reads,
+        );
         Self {
             executor,
             file_actions,
             read_files,
         }
     }
+}
 
-    fn detect(
-        &self,
-        facts: &LoserFacts,
-        winners: &[WinningCommit],
-    ) -> KernelResult<Option<Conflict>> {
-        detect_conflicts(&self.executor, facts, winners, &self.file_actions)
-    }
+/// The row of `txn_file_changes` for T's remove of `path`.
+fn removed_file_row(path: &str) -> Vec<Scalar> {
+    vec![path.into(), CHANGE_KIND_REMOVE.into()]
 }
 
 fn retain(

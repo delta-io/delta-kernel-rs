@@ -80,9 +80,19 @@ pub trait ConflictView: sealed::Sealed {
     fn txn(&self) -> &TxnFacts;
 }
 
-mod sealed {
-    pub trait Sealed {}
-    impl Sealed for super::ConflictedTransaction<super::UpdateTable, super::Declarative> {}
+pub(crate) mod sealed {
+    use crate::transaction::occ::WinnerFacts;
+
+    pub trait Sealed {
+        /// The facts of the winners, in ascending version order.
+        fn winner_facts(&self) -> &[WinnerFacts];
+    }
+
+    impl Sealed for super::ConflictedTransaction<super::UpdateTable, super::Declarative> {
+        fn winner_facts(&self) -> &[WinnerFacts] {
+            &self.conflict.winner_facts
+        }
+    }
 }
 
 impl ConflictView for ConflictedTransaction<UpdateTable, Declarative> {
@@ -149,21 +159,23 @@ impl ConflictView for ConflictedTransaction<UpdateTable, Declarative> {
 /// facts that T would commit with.
 #[derive(Debug)]
 pub struct TxnFacts {
-    snapshot_version: Version,
-    isolation_level: IsolationLevel,
-    operation: String,
-    txn_id: String,
-    commit_tags: HashMap<String, Option<String>>,
-    read_predicate: Option<PredicateRef>,
-    reads_whole_table: bool,
-    has_read_files: bool,
-    domain_changes: Vec<DomainChange>,
-    app_ids: Vec<String>,
-    changes_metadata: bool,
-    changes_protocol: bool,
-    data_change: bool,
-    rewrites_files: bool,
-    logical_partition_schema: SchemaRef,
+    pub(crate) snapshot_version: Version,
+    pub(crate) isolation_level: IsolationLevel,
+    pub(crate) operation: String,
+    pub(crate) txn_id: String,
+    pub(crate) commit_tags: HashMap<String, Option<String>>,
+    pub(crate) read_predicate: Option<PredicateRef>,
+    pub(crate) reads_whole_table: bool,
+    pub(crate) has_read_files: bool,
+    pub(crate) domain_changes: Vec<DomainChange>,
+    pub(crate) app_ids: Vec<String>,
+    pub(crate) changes_metadata: bool,
+    pub(crate) changes_protocol: bool,
+    pub(crate) data_change: bool,
+    pub(crate) rewrites_files: bool,
+    /// Whether T stages an added file.
+    pub(crate) stages_adds: bool,
+    pub(crate) logical_partition_schema: SchemaRef,
 }
 
 impl TxnFacts {
@@ -252,6 +264,11 @@ impl TxnFacts {
         self.rewrites_files
     }
 
+    /// Whether T stages an added file.
+    pub(crate) fn stages_adds(&self) -> bool {
+        self.stages_adds
+    }
+
     /// Whether T writes a top-level `checkpoint` action. T can't write a manifest commit, so this
     /// is always `false`.
     pub fn is_manifest_commit(&self) -> bool {
@@ -292,6 +309,7 @@ impl TxnFacts {
             changes_protocol: state.should_emit_protocol,
             data_change: state.data_change,
             rewrites_files: staged.has_removes() || staged.has_dv_inputs(),
+            stages_adds: staged.has_adds(),
             logical_partition_schema: logical_partition_schema(config)?,
         })
     }
@@ -300,8 +318,8 @@ impl TxnFacts {
 /// A domain metadata change of T. `configuration` is `None` for a removal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DomainChange {
-    domain: String,
-    configuration: Option<String>,
+    pub(crate) domain: String,
+    pub(crate) configuration: Option<String>,
 }
 
 impl DomainChange {
@@ -1012,9 +1030,11 @@ mod tests {
     use crate::engine::sync::plan::{ScopedSyncPlanExecutor, SyncPlanExecutor};
     use crate::object_store::local::LocalFileSystem;
     use crate::plans::{Operation, Plan};
-    use crate::schema::StructField;
+    use crate::schema::{StructField, schema_ref};
     use crate::snapshot::Snapshot;
     use crate::table_features::ColumnMappingMode;
+    use crate::transaction::occ::{Conflict, ConflictKind, OccCheck, WinnerRule, detect_conflicts};
+    use crate::unit_test_utils::metadata_action;
     use crate::transaction::create_table::create_table;
     use crate::transaction::data_layout::DataLayout;
     use crate::transaction::declarative::lookup::STAGED_FILE_LOOKUP_SCHEMA;
@@ -1087,9 +1107,9 @@ mod tests {
         }
     }
 
-    /// Writes version 1 of the table at `url`: version 0's metadata, with `delta.isolationLevel`
-    /// set to `value`, or removed when `value` is `None`.
-    fn write_isolation_level(url: &Url, value: Option<&str>) -> Result<()> {
+    /// Writes the metadata commit at `version` of the table at `url`: version 0's metadata, with
+    /// `delta.isolationLevel` set to `value`, or removed when `value` is `None`.
+    fn write_isolation_level(url: &Url, version: Version, value: Option<&str>) -> Result<()> {
         let mut metadata = commit_actions(url, 0, "metaData")?
             .into_iter()
             .next()
@@ -1103,7 +1123,7 @@ mod tests {
                 }
             }
         }
-        write_winners(url, &[(1, vec![json!({"metaData": metadata})])]);
+        write_winners(url, &[(version, vec![json!({"metaData": metadata})])]);
         Ok(())
     }
 
@@ -1325,7 +1345,7 @@ mod tests {
         #[case] expected: IsolationLevel,
     ) -> Result<()> {
         let (url, _dir) = create_test_table(&[])?;
-        write_isolation_level(&url, configured)?;
+        write_isolation_level(&url, 1, configured)?;
         let engine = SyncEngine::new();
         let executor = SyncPlanExecutor::default().get_scoped();
         let txn = declarative_append(&url, &engine)?;
@@ -1340,7 +1360,7 @@ mod tests {
     #[test]
     fn unknown_isolation_level_fails_the_conflict() -> Result<()> {
         let (url, _dir) = create_test_table(&[])?;
-        write_isolation_level(&url, Some("snapshotIsolationPlus"))?;
+        write_isolation_level(&url, 1, Some("snapshotIsolationPlus"))?;
         let engine = SyncEngine::new();
         let executor = SyncPlanExecutor::default().get_scoped();
         let txn = declarative_append(&url, &engine)?;
@@ -1775,6 +1795,131 @@ mod tests {
                 ],
             ),
         ])
+    }
+
+    /// The version, operation and kind of a conflict, for comparison.
+    type ConflictSummary = (Version, Option<String>, ConflictKind);
+
+    fn conflict_summary(conflict: Option<Conflict>) -> Option<ConflictSummary> {
+        conflict.map(|conflict| {
+            (
+                conflict.version(),
+                conflict.operation().map(str::to_string),
+                conflict.kind(),
+            )
+        })
+    }
+
+    /// A winner that deletes rows of `path`: its deletion vector goes from `before` to `after`.
+    fn delete_winner(path: &str, before: Option<&[u64]>, after: &[u64]) -> Result<Vec<Value>> {
+        let before = before.map(inline_dv).transpose()?;
+        Ok(vec![
+            json!({"commitInfo": {"operation": "DELETE", "tags": {"noRowsCopied": "true"}}}),
+            remove_json(path, before.as_ref(), true),
+            add_json(path, Some(&inline_dv(after)?), true),
+        ])
+    }
+
+    /// A winner that re-adds `a.parquet` with a deletion vector that T's deletion-vector update
+    /// read. The winner's add is a read-append conflict for T.
+    #[test]
+    fn dv_update_winner_reports_a_read_append_conflict() -> Result<()> {
+        let (url, _dir) = create_test_table(&[("delta.enableDeletionVectors", "true")])?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        // Version 1 adds `a.parquet`, and T reads version 1.
+        let mut setup = declarative_append(&url, &engine)?;
+        let stats_schema = setup.stats_schema()?;
+        setup.add_files_ref(stage_add(
+            &executor,
+            &stats_schema,
+            "a.parquet",
+            10,
+            Some(10),
+        )?);
+        setup
+            .commit_declarative(&engine, &executor)?
+            .unwrap_committed();
+
+        let read_snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
+        let mut txn = declarative_append(&url, &engine)?;
+        let read_files = executor.execute_and_retain(
+            "read_files",
+            PlanBuilder::values(FILE_ID_SCHEMA.clone(), vec![vec!["a.parquet".into()]])?.build()?,
+        )?;
+        txn.reads(Reads {
+            files: Some(read_files),
+            ..Default::default()
+        });
+        txn.update_deletion_vectors_ref(
+            stage_new_dv(&executor, "a.parquet", &inline_dv(&[5, 7])?)?,
+            stage_scan_rows(&executor, &engine, &read_snapshot)?,
+        );
+        let winners = [(2, delete_winner("a.parquet", None, &[2, 3, 8])?)];
+        let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
+
+        let detected = conflict_summary(detect_conflicts(
+            &conflicted,
+            conflicted.conflict.winners.commits(),
+            &executor,
+        )?);
+        let expected = (
+            2,
+            Some("DELETE".to_string()),
+            ConflictKind::Occ(OccCheck::ReadAppend),
+        );
+        assert_eq!(detected, Some(expected));
+        Ok(())
+    }
+
+    /// A winner that changes the table metadata breaks the metadata rule.
+    #[test]
+    fn metadata_winner_reports_a_metadata_conflict() -> Result<()> {
+        let (url, _dir) = create_test_table(&[])?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let txn = declarative_append(&url, &engine)?;
+        let metadata = metadata_action("test-table", &schema_ref! { nullable "id": LONG }, 0);
+        let winners = [(
+            1,
+            vec![commit_info(None), serde_json::to_value(metadata).unwrap()],
+        )];
+        let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
+
+        let detected = conflict_summary(detect_conflicts(
+            &conflicted,
+            conflicted.conflict.winners.commits(),
+            &executor,
+        )?);
+        let expected = (
+            1,
+            Some("WRITE".to_string()),
+            ConflictKind::Winner(WinnerRule::MetadataChanged),
+        );
+        assert_eq!(detected, Some(expected));
+        Ok(())
+    }
+
+    /// Under WriteSerializable, a blind-append winner gives no conflict when T changes no metadata.
+    #[test]
+    fn blind_append_winner_under_write_serializable_gives_no_conflict() -> Result<()> {
+        let (url, _dir) = create_test_table(&[])?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        // Version 1 sets the isolation level, and T reads version 1.
+        write_isolation_level(&url, 1, Some("WriteSerializable"))?;
+        let txn = declarative_append(&url, &engine)?;
+        let blind_append = json!({"commitInfo": {"operation": "WRITE", "isBlindAppend": true}});
+        let winners = [(2, vec![blind_append, add_json("h", None, true)])];
+        let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
+
+        let detected = conflict_summary(detect_conflicts(
+            &conflicted,
+            conflicted.conflict.winners.commits(),
+            &executor,
+        )?);
+        assert_eq!(detected, None);
+        Ok(())
     }
 
     /// One row of [`ConflictView::file_conflicts`].

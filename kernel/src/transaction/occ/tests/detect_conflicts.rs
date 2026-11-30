@@ -4,18 +4,6 @@ use super::*;
 use crate::transaction::occ::ConflictKind::{Occ, Winner};
 use crate::unit_test_utils::assert_result_error_with_message;
 
-/// Runs conflict detection for the default T after `adjust`, against the winners in `commits`.
-fn detect_delete_with(
-    adjust: impl FnOnce(&mut LoserFacts),
-    commits: &[(Version, Vec<Value>)],
-) -> KernelResult<Option<Conflict>> {
-    let relations = LoserRelations::new(&[DELETED_FILE], &[DELETED_FILE]);
-    let mut facts = deleted_date_facts(&relations.read_files);
-    adjust(&mut facts);
-    let (_table, winners) = table_winners(facts.checked_version, commits);
-    relations.detect(&facts, &winners)
-}
-
 #[rstest]
 #[case::winner_rule_before_earlier_occ_violation(
     vec![
@@ -76,7 +64,7 @@ fn check_order(
     #[case] commits: Vec<(Version, Vec<Value>)>,
     #[case] expected: Result<Option<Conflict>, &str>,
 ) {
-    let result = detect_delete_with(|_| {}, &commits);
+    let result = detect_with(|_| {}, &commits, &[DELETED_FILE], &[DELETED_FILE]);
     match expected {
         Ok(expected) => assert_eq!(result.unwrap(), expected),
         Err(message) => assert_result_error_with_message(result, message),
@@ -90,8 +78,7 @@ fn check_order(
     &["app-a"],
     conflict(7, Some("DELETE"), Winner(WinnerRule::TxnConflict)),
 )]
-// T removes a file but passes `ReadScope::Nothing` and `rewrites_files = false`, which
-// `detect_conflicts` accepts.
+// T removes a file but reads nothing and doesn't rewrite files, which `detect_conflicts` accepts.
 #[case::inconsistent_facts_still_run_delete_delete(
     &[DELETED_FILE],
     &[],
@@ -102,32 +89,35 @@ fn loser_that_read_nothing(
     #[case] read_app_ids: &[&str],
     #[case] expected: Option<Conflict>,
 ) {
-    let relations = LoserRelations::new(removed, &[]);
-    let mut facts = deleted_date_facts(&relations.read_files);
-    facts.read_scope = ReadScope::Nothing;
+    let mut facts = deleted_date_txn(READ_VERSION);
+    facts.has_read_files = false;
+    facts.read_predicate = None;
     facts.rewrites_files = false;
-    facts.read_app_ids = Vec::from_iter(read_app_ids.iter().map(|a| a.to_string()));
+    facts.app_ids = Vec::from_iter(read_app_ids.iter().map(|a| a.to_string()));
     let winner_actions = vec![
         commit_info("DELETE"),
         add("f7", DELETED_DATE),
         remove(DELETED_FILE, true),
         txn("app-a"),
     ];
-    let (_table, winners) = table_winners(READ_VERSION, &[(7, winner_actions)]);
-    assert_eq!(relations.detect(&facts, &winners).unwrap(), expected);
+    let view = FakeView::new(&[(7, winner_actions)], facts, removed, &[]).unwrap();
+    assert_eq!(view.detect().unwrap(), expected);
 }
 
 #[test]
 fn detect_conflicts_without_winners_has_no_conflict() {
-    let relations = LoserRelations::new(&[DELETED_FILE], &[DELETED_FILE]);
-    let facts = deleted_date_facts(&relations.read_files);
-    assert_eq!(relations.detect(&facts, &[]).unwrap(), None);
+    let view = FakeView::new(
+        &[],
+        deleted_date_txn(READ_VERSION),
+        &[DELETED_FILE],
+        &[DELETED_FILE],
+    )
+    .unwrap();
+    assert_eq!(view.detect().unwrap(), None);
 }
 
 #[test]
 fn no_conflict_for_winners_that_pass_every_check() {
-    let relations = LoserRelations::new(&[DELETED_FILE], &[DELETED_FILE]);
-    let facts = deleted_date_facts(&relations.read_files);
     let commits = [
         (7, vec![commit_info("WRITE"), add("f7", OTHER_DATE)]),
         (
@@ -138,18 +128,61 @@ fn no_conflict_for_winners_that_pass_every_check() {
             ],
         ),
     ];
-    let (_table, winners) = table_winners(READ_VERSION, &commits);
-    assert_eq!(relations.detect(&facts, &winners).unwrap(), None);
-    let operations = Vec::from_iter(
-        try_winner_facts(&winners)
-            .unwrap()
-            .iter()
-            .map(|winner| (winner.version, winner.operation.clone())),
-    );
+    let view = FakeView::new(
+        &commits,
+        deleted_date_txn(READ_VERSION),
+        &[DELETED_FILE],
+        &[DELETED_FILE],
+    )
+    .unwrap();
     assert_eq!(
-        operations,
-        [(7, Some("WRITE".into())), (8, Some("DELETE".into()))]
+        view.detect().unwrap(),
+        conflict(7, Some("WRITE"), Occ(OccCheck::ReadAppend))
     );
+}
+
+#[test]
+fn serializable_predicate_without_read_files_conflicts_with_matching_add() {
+    // T reads through its predicate but stages no read file. Its add-only changes keep
+    // Serializable, so read-append checks the winner add that matches the predicate.
+    let mut facts = deleted_date_txn(READ_VERSION);
+    facts.isolation_level = IsolationLevel::Serializable;
+    facts.has_read_files = false;
+    facts.rewrites_files = false;
+    facts.stages_adds = true;
+    let commits = [(7, vec![commit_info("WRITE"), add("f7", DELETED_DATE)])];
+    let view = FakeView::new(&commits, facts, &[], &[]).unwrap();
+    assert_eq!(
+        view.detect().unwrap(),
+        conflict(7, Some("WRITE"), Occ(OccCheck::ReadAppend))
+    );
+}
+
+#[rstest]
+#[case::no_other_actions_downgrades_to_snapshot_isolation(|_: &mut TxnFacts| {}, None)]
+#[case::changes_protocol_keeps_serializable(
+    |facts: &mut TxnFacts| facts.changes_protocol = true,
+    conflict(7, Some("WRITE"), Occ(OccCheck::ReadAppend)),
+)]
+#[case::txn_app_id_keeps_serializable(
+    |facts: &mut TxnFacts| facts.app_ids = vec!["app-a".into()],
+    conflict(7, Some("WRITE"), Occ(OccCheck::ReadAppend)),
+)]
+fn other_actions_keep_serializable_isolation(
+    #[case] adjust: fn(&mut TxnFacts),
+    #[case] expected: Option<Conflict>,
+) {
+    // A T that changes no data drops to SnapshotIsolation, unless it writes other actions.
+    let mut facts = deleted_date_txn(READ_VERSION);
+    facts.isolation_level = IsolationLevel::Serializable;
+    facts.has_read_files = false;
+    facts.read_predicate = Some(equals("date", date(DELETED_DATE)));
+    facts.rewrites_files = false;
+    facts.data_change = false;
+    adjust(&mut facts);
+    let commits = [(7, vec![commit_info("WRITE"), add("f7", DELETED_DATE)])];
+    let view = FakeView::new(&commits, facts, &[], &[]).unwrap();
+    assert_eq!(view.detect().unwrap(), expected);
 }
 
 #[rstest]
@@ -157,11 +190,22 @@ fn no_conflict_for_winners_that_pass_every_check() {
 #[case::first_winner_after_checked_version_plus_one(&[8, 9])]
 #[case::first_winner_at_checked_version(&[6, 7])]
 fn winner_versions_must_follow_checked_version(#[case] versions: &[Version]) {
-    let relations = LoserRelations::new(&[DELETED_FILE], &[DELETED_FILE]);
-    let facts = deleted_date_facts(&relations.read_files);
-    let winners = Vec::from_iter(versions.iter().map(|&version| fake_winner(version)));
+    let winners = Vec::from_iter(
+        versions
+            .iter()
+            .map(|&version| fake_winner_facts(version, "WRITE", false)),
+    );
+    // The check fails before it reads a commit file, so the winners have no commit files.
+    let view = FakeView {
+        _table: tempfile::tempdir().unwrap(),
+        winners,
+        winning_commits: Vec::from_iter(versions.iter().map(|&version| fake_winner(version))),
+        txn: deleted_date_txn(READ_VERSION),
+        txn_file_changes: vec![removed_file_row(DELETED_FILE)],
+        txn_read_files: vec![vec![DELETED_FILE.into()]],
+    };
     assert_result_error_with_message(
-        relations.detect(&facts, &winners),
+        view.detect(),
         &format!(
             "Internal error Winning commits {versions:?} must start at checked version 6 + 1 with \
              no version gap"
@@ -171,29 +215,36 @@ fn winner_versions_must_follow_checked_version(#[case] versions: &[Version]) {
 
 #[rstest]
 #[case::table_snapshot_isolation(
-    |facts: &mut LoserFacts| facts.isolation_level = IsolationLevel::SnapshotIsolation,
+    |facts: &mut TxnFacts| facts.isolation_level = IsolationLevel::SnapshotIsolation,
     vec![(7, vec![commit_info("WRITE"), add("f7", DELETED_DATE)])],
     "Unsupported: Conflict detection does not support the table isolation level SnapshotIsolation",
 )]
-#[case::manifest_commit_loser(
-    |facts: &mut LoserFacts| facts.is_manifest_commit = true,
-    vec![(7, vec![commit_info("WRITE"), add("f7", DELETED_DATE)])],
-    "Unsupported: Conflict detection does not support a transaction that writes a manifest commit",
-)]
 #[case::read_nothing_with_rewrites(
-    |facts: &mut LoserFacts| facts.read_scope = ReadScope::Nothing,
+    |facts: &mut TxnFacts| {
+        facts.has_read_files = false;
+        facts.read_predicate = None;
+    },
     vec![(7, vec![commit_info("WRITE"), add("f7", DELETED_DATE)])],
-    "Internal error A transaction that removes or re-adds files must pass the files that it read",
-)]
-#[case::manifest_commit_loser_without_winners(
-    |facts: &mut LoserFacts| facts.is_manifest_commit = true,
-    vec![],
-    "Unsupported: Conflict detection does not support a transaction that writes a manifest commit",
+    "Invalid transaction state: A transaction that removes or re-adds files must pass the files \
+     that it read",
 )]
 fn invalid_loser_fails_detection(
-    #[case] adjust: fn(&mut LoserFacts),
+    #[case] adjust: fn(&mut TxnFacts),
     #[case] commits: Vec<(Version, Vec<Value>)>,
     #[case] message: &str,
 ) {
-    assert_result_error_with_message(detect_delete_with(adjust, &commits), message);
+    let result = detect_with(adjust, &commits, &[DELETED_FILE], &[DELETED_FILE]);
+    assert_result_error_with_message(result, message);
+}
+
+#[test]
+fn manifest_commit_loser_fails_ensure_supported_loser() {
+    // `TxnFacts` can't express a manifest commit, so the check runs on `LoserFacts` directly.
+    let mut facts = LoserFacts::new(&deleted_date_txn(READ_VERSION), ReadScope::WholeTable);
+    facts.is_manifest_commit = true;
+    assert_result_error_with_message(
+        ensure_supported_loser(&facts),
+        "Unsupported: Conflict detection does not support a transaction that writes a manifest \
+         commit",
+    );
 }

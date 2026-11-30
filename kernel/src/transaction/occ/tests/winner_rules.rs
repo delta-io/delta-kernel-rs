@@ -15,7 +15,7 @@ fn facts_with(
     commits: &[(Version, Vec<Value>)],
 ) -> (LoserFacts, Vec<WinnerFacts>) {
     let (_table, winners) = table_winners(READ_VERSION, commits);
-    let mut facts = deleted_date_facts(&no_read_files());
+    let mut facts = deleted_date_facts();
     adjust(&mut facts);
     (facts, try_winner_facts(&winners).unwrap())
 }

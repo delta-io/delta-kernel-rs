@@ -19,12 +19,19 @@ fn occ_conflict(
     commits: &[(Version, Vec<Value>)],
 ) -> Option<Conflict> {
     let relations = LoserRelations::new(removed, read);
-    let mut facts = deleted_date_facts(&relations.read_files);
+    let mut facts = deleted_date_facts();
     adjust(&mut facts);
     let (_table, winners) = table_winners(facts.checked_version, commits);
     let winner_facts = try_winner_facts(&winners).unwrap();
     let versions = select_read_append_versions(&facts, &winner_facts);
-    let plan = occ_plan(&facts, &winners, &versions, &relations.file_actions).unwrap();
+    let plan = occ_plan(
+        &facts,
+        &winners,
+        &versions,
+        &relations.read_files,
+        &relations.file_actions,
+    )
+    .unwrap();
     let result = relations.executor.execute_op(Operation::QueryPlan(plan));
     first_occ_conflict(result.unwrap(), &winner_facts).unwrap()
 }
@@ -241,7 +248,7 @@ fn whole_table_or_nothing_read_scope(
     vec![],
 )]
 fn read_append_versions(#[case] adjust: fn(&mut LoserFacts), #[case] expected: Vec<Version>) {
-    let mut facts = deleted_date_facts(&no_read_files());
+    let mut facts = deleted_date_facts();
     adjust(&mut facts);
     // No case expects version 10 or 11: `read_append` never checks a row-tracking backfill or
     // unbackfill.

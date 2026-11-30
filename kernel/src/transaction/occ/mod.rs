@@ -38,45 +38,51 @@ pub(crate) use winner_rules::{
 use crate::action_reconciliation::plan::VERSION;
 use crate::committer::WinningCommit;
 use crate::engine_data::RowVisitor;
-use crate::expressions::{MapToStructOptions, Scalar};
+use crate::expressions::{MapToStructOptions, PredicateRef, Scalar};
 use crate::plans::ir::nodes::ScanFile;
-use crate::plans::{Operation, PlanBuilder, PlanResult, RelationRef, ScopedPlanExecutor};
+use crate::plans::{Operation, PlanBuilder, PlanResult, ScopedPlanExecutor};
 use crate::row_tracking::ROW_TRACKING_DOMAIN_NAME;
 use crate::schema::SchemaRef;
 use crate::table_properties::IsolationLevel;
-use crate::{KernelError, KernelResult, PredicateRef, Version, version_as_i64};
+use crate::transaction::conflict_view::{ConflictView, TxnFacts};
+use crate::{KernelError, KernelResult, Version, version_as_i64};
 
-/// Checks T against `winners`, and returns the first conflict, or `None` when T can commit.
+/// Checks T against its winners, and returns the first conflict, or `None` when T can commit.
 ///
 /// An error means that Kernel couldn't check T against the winners, and the caller must fail T.
-///
-/// `winners` must hold every commit from `facts.checked_version + 1`, in ascending version order.
-/// `file_actions` and any `ReadScope::Files` `read_files` must be retained in `executor`'s scope.
-/// `file_actions` must have a `remove.path` column. The paths in both must match the `path`
-/// values written in the log.
+/// `ex` must be the scope of `view`, so that the relations that `view` returns are readable.
+/// `winning_commits` are the commits of `view`'s winners, in ascending version order.
 pub(crate) fn detect_conflicts(
-    executor: &dyn ScopedPlanExecutor,
-    facts: &LoserFacts,
-    winners: &[WinningCommit],
-    file_actions: &RelationRef,
+    view: &dyn ConflictView,
+    winning_commits: &[WinningCommit],
+    ex: &dyn ScopedPlanExecutor,
 ) -> KernelResult<Option<Conflict>> {
-    ensure_supported_loser(facts)?;
+    let winners = view.winner_facts();
+    let facts = LoserFacts::from_view(view);
+    ensure_supported_loser(&facts)?;
     ensure_winners_follow_checked_version(facts.checked_version, winners)?;
     if winners.is_empty() {
         return Ok(None);
     }
-    let winner_facts = read_winner_facts(executor, winners)?;
-    if let Some(conflict) = first_winner_conflict(&winner_facts, facts) {
+    if let Some(conflict) = first_winner_conflict(winners, &facts) {
         return Ok(Some(conflict));
     }
-    ensure_no_manifest_commit(&winner_facts)?;
-    let read_append_versions = select_read_append_versions(facts, &winner_facts);
-    let plan = occ_plan(facts, winners, &read_append_versions, file_actions)?;
-    let violations = executor.execute_op(Operation::QueryPlan(plan))?;
-    if let Some(conflict) = first_occ_conflict(violations, &winner_facts)? {
+    ensure_no_manifest_commit(winners)?;
+    let read_append_versions = select_read_append_versions(&facts, winners);
+    let read_files = view.txn_read_files(ex)?;
+    let file_actions = view.txn_file_changes(ex)?;
+    let plan = occ_plan(
+        &facts,
+        winning_commits,
+        &read_append_versions,
+        &read_files,
+        &file_actions,
+    )?;
+    let violations = ex.execute_op(Operation::QueryPlan(plan))?;
+    if let Some(conflict) = first_occ_conflict(violations, winners)? {
         return Ok(Some(conflict));
     }
-    ensure_row_tracking_marks(&winner_facts)?;
+    ensure_row_tracking_marks(winners)?;
     Ok(None)
 }
 
@@ -190,6 +196,32 @@ pub(crate) struct LoserFacts {
 }
 
 impl LoserFacts {
+    /// Derives the facts that the checks read from the facts of T and its read scope.
+    fn new(txn: &TxnFacts, read_scope: ReadScope) -> Self {
+        Self {
+            checked_version: txn.snapshot_version(),
+            isolation_level: txn.isolation_level(),
+            is_manifest_commit: txn.is_manifest_commit(),
+            has_data_change: txn.data_change() && (txn.stages_adds() || txn.rewrites_files()),
+            operation_changes_data: txn.operation_changes_data(),
+            changes_metadata: txn.changes_metadata(),
+            has_other_actions: txn.changes_protocol() || !txn.app_ids().is_empty(),
+            rewrites_files: txn.rewrites_files(),
+            written_domains: Vec::from_iter(
+                txn.domain_changes()
+                    .iter()
+                    .map(|change| change.domain().to_string()),
+            ),
+            read_app_ids: txn.app_ids().to_vec(),
+            read_scope,
+        }
+    }
+
+    /// Derives the facts of T from `view`.
+    fn from_view(view: &dyn ConflictView) -> Self {
+        Self::new(view.txn(), read_scope(view.txn()))
+    }
+
     fn written_domains_except_row_tracking(&self) -> impl Iterator<Item = &str> {
         self.written_domains
             .iter()
@@ -203,30 +235,16 @@ impl LoserFacts {
 pub(crate) enum ReadScope {
     /// Any winner add or remove can conflict with T.
     WholeTable,
+    /// T read files or a read predicate.
     Files {
-        /// The files that T's scans returned, with a `path` column.
-        ///
-        /// Include every file that T adds again, so that a winner's remove of it fails T.
-        read_files: RelationRef,
-        /// T's read-time partition schema, keyed by physical names.
+        /// The logical partition schema of T.
         partition_schema: SchemaRef,
-        /// The conjuncts of T's read predicate that reference only partition columns, by
-        /// physical name.
-        ///
-        /// - If any of T's scans has no partition filter, pass `None`, which matches every add.
-        /// - If T ran several filtered scans, pass the OR of each scan's partition predicate.
-        /// - On an unpartitioned table, Kernel ignores it, and every checked add conflicts.
+        /// Always `None` on this path, which matches every winner add.
         partition_predicate: Option<PredicateRef>,
-        /// The options that T's scans used to read offset-less TIMESTAMP partition values.
-        ///
-        /// Build them from the scans' time zone with `scan::map_to_struct_options`, as
-        /// `incremental_scan` does. All of T's scans must use the same options. Kernel can't check
-        /// this.
+        /// The default options, because TxnFacts holds no scan time zone.
         map_to_struct_options: MapToStructOptions,
     },
-    /// T ran no scan, for example a blind append. `read_app_ids` still applies. If T ran a scan,
-    /// pass `Files`, even if the scan returned no file. If T removes or re-adds a file, pass
-    /// `Files` or `WholeTable`.
+    /// T ran no scan, for example a blind append. `read_app_ids` still applies.
     Nothing,
 }
 
@@ -269,6 +287,25 @@ pub(crate) fn scan_winners_with_constants<'a>(
     PlanBuilder::scan_json(files, &names, schema)
 }
 
+/// Returns the part of the table that T read, from the facts of T.
+///
+/// A read predicate counts as a read, with or without read files.
+///
+/// The partition predicate is `None`, so the view path checks every winner add.
+fn read_scope(txn: &TxnFacts) -> ReadScope {
+    if txn.reads_whole_table() {
+        return ReadScope::WholeTable;
+    }
+    if !txn.has_read_files() && txn.read_predicate().is_none() {
+        return ReadScope::Nothing;
+    }
+    ReadScope::Files {
+        partition_schema: txn.logical_partition_schema().clone(),
+        partition_predicate: None,
+        map_to_struct_options: MapToStructOptions::default(),
+    }
+}
+
 /// Rejects a T that Kernel can't check, or that read nothing but rewrites files.
 ///
 /// Delta Spark doesn't let a writer set SnapshotIsolation as the table level. Kernel can't check T
@@ -286,7 +323,7 @@ fn ensure_supported_loser(facts: &LoserFacts) -> KernelResult<()> {
         ));
     }
     if facts.read_scope.is_nothing() && facts.rewrites_files {
-        return Err(KernelError::internal_error(
+        return Err(KernelError::invalid_transaction_state(
             "A transaction that removes or re-adds files must pass the files that it read",
         ));
     }
@@ -295,17 +332,17 @@ fn ensure_supported_loser(facts: &LoserFacts) -> KernelResult<()> {
 
 fn ensure_winners_follow_checked_version(
     checked_version: Version,
-    winners: &[WinningCommit],
+    winners: &[WinnerFacts],
 ) -> KernelResult<()> {
     let follows_checked_version = winners
         .iter()
         .zip(1..)
         .all(|(winner, offset)| checked_version.checked_add(offset) == Some(winner.version));
     if !follows_checked_version {
+        let versions = Vec::from_iter(winners.iter().map(|winner| winner.version));
         return Err(KernelError::internal_error(format!(
-            "Winning commits {:?} must start at checked version {checked_version} + 1 with no \
-             version gap",
-            winner_versions(winners),
+            "Winning commits {versions:?} must start at checked version {checked_version} + 1 with \
+             no version gap",
         )));
     }
     Ok(())

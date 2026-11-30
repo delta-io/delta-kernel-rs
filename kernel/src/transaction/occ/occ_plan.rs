@@ -34,6 +34,7 @@ use crate::schema::{
     ColumnNamesAndTypes, DataType, SchemaRef, StructField, StructType, lazy_schema_ref, try_schema,
 };
 use crate::table_properties::IsolationLevel;
+use crate::transaction::declarative::FILE_ID_NAME;
 use crate::transforms::ExpressionTransform as _;
 use crate::{KernelError, KernelResult, Version};
 
@@ -76,17 +77,19 @@ pub enum OccCheck {
 
 /// Builds the OCC plan over `winners`.
 ///
-/// `read_append` scans only the winners at `read_append_versions`. `file_actions` must have a
-/// `remove.path` column.
+/// `read_append` scans only the winners at `read_append_versions`. `read_files` has a `file_id`
+/// column, with the files that T read. `file_actions` has a `file_id` column, with the files that
+/// T changes.
 pub(super) fn occ_plan(
     facts: &LoserFacts,
     winners: &[WinningCommit],
     read_append_versions: &[Version],
+    read_files: &RelationRef,
     file_actions: &RelationRef,
 ) -> KernelResult<Plan> {
     let read_append = read_append_branch(&facts.read_scope, winners, read_append_versions)?;
     let removes = winner_removes(winners)?;
-    let read_delete = read_delete_branch(&facts.read_scope, removes.clone())?;
+    let read_delete = read_delete_branch(&facts.read_scope, read_files, removes.clone())?;
     let delete_delete = delete_delete_branch(removes, file_actions)?;
     PlanBuilder::union_all([
         violations(read_append, OccCheck::ReadAppend)?,
@@ -187,29 +190,31 @@ fn read_append_branch(
 }
 
 /// Winner removes of files that T read.
-fn read_delete_branch(read_scope: &ReadScope, removes: PlanBuilder) -> KernelResult<PlanBuilder> {
+fn read_delete_branch(
+    read_scope: &ReadScope,
+    read_files: &RelationRef,
+    removes: PlanBuilder,
+) -> KernelResult<PlanBuilder> {
     match read_scope {
         ReadScope::WholeTable => Ok(removes),
-        ReadScope::Files { read_files, .. } => removes.semi_join(
+        ReadScope::Files { .. } => removes.semi_join(
             PlanBuilder::relation_source(read_files.clone()),
             [column_name!(REMOVE_NAME, PATH)],
-            [column_name!(PATH)],
+            [column_name!(FILE_ID_NAME)],
         ),
         ReadScope::Nothing => PlanBuilder::values(WINNER_REMOVES_SCHEMA.clone(), vec![]),
     }
 }
 
-/// Winner removes of paths that T also removes.
+/// Winner removes of files that T also changes.
 fn delete_delete_branch(
     removes: PlanBuilder,
     file_actions: &RelationRef,
 ) -> KernelResult<PlanBuilder> {
-    let loser_removes = PlanBuilder::relation_source(file_actions.clone())
-        .filter(col!(REMOVE_NAME).is_not_null())?;
     removes.semi_join(
-        loser_removes,
+        PlanBuilder::relation_source(file_actions.clone()),
         [column_name!(REMOVE_NAME, PATH)],
-        [column_name!(REMOVE_NAME, PATH)],
+        [column_name!(FILE_ID_NAME)],
     )
 }
 

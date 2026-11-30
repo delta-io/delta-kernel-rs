@@ -45,7 +45,7 @@ pub(crate) struct WinnerDomain {
 
 /// The facts of one winning commit that a declarative conflict reads.
 #[derive(Debug)]
-pub(crate) struct WinnerFacts {
+pub struct WinnerFacts {
     pub(crate) version: Version,
     /// The `commitInfo.txnId`, which names the transaction that wrote the commit. `None` when the
     /// commit has no `commitInfo` or the `commitInfo` has no `txnId`. A number or boolean `txnId`

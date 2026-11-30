@@ -1,4 +1,5 @@
-//! Conflict detection with winners from real tables.
+//! Conflict detection with winners from real tables. Each T is staged on the table at its read
+//! version, and its conflict view comes from a real conflict.
 
 use ::test_utils::{AddFilePartitionKeyModify, modify_add_file_partition_keys, replace_column};
 use rstest::rstest;
@@ -6,12 +7,16 @@ use rstest::rstest;
 use super::*;
 use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_data::ArrowEngineData;
+use crate::engine::sync::plan::SyncPlanExecutor;
+use crate::expressions::MapToStructOptions;
 use crate::scan::state::ScanFile as ScanStateFile;
 use crate::table_features::ColumnMappingMode;
-use crate::transaction::UpdateTableOperation;
 use crate::transaction::create_table::create_table;
 use crate::transaction::data_layout::DataLayout;
+use crate::transaction::declarative::test_utils::stage_removes;
 use crate::transaction::occ::ConflictKind::Occ;
+use crate::transaction::occ::detect_conflicts;
+use crate::transaction::{CommitResult, Declarative, FILE_ID_SCHEMA, Reads, UpdateTableOperation};
 use crate::unit_test_utils::{copy_test_table, nullable_add_file, one_record_stats};
 use crate::{Snapshot, SnapshotRef};
 
@@ -106,28 +111,51 @@ fn scan_paths(snapshot: &SnapshotRef, predicate: Option<PredicateRef>) -> Vec<St
     paths
 }
 
-/// Relations and facts of a DELETE that reads and removes the files that `partition_predicate`
-/// selects. With no predicate, the DELETE reads and removes every file.
-fn delete_selecting(
-    snapshot: &SnapshotRef,
-    partition_schema: SchemaRef,
-    partition_predicate: Option<PredicateRef>,
-) -> (LoserRelations, LoserFacts) {
-    let paths = scan_paths(snapshot, partition_predicate.clone());
-    let read = Vec::from_iter(paths.iter().map(String::as_str));
-    let relations = LoserRelations::new(&read, &read);
-    let facts = partitioned_delete_facts(
-        snapshot.version(),
-        &relations.read_files,
-        partition_schema,
-        partition_predicate,
-    );
-    (relations, facts)
-}
+/// Stages T on the table at `url`, at `read_version`, and returns its first conflict with the
+/// winners after `read_version`.
+///
+/// T has `operation` and `data_change`. It reads and removes the files in `files` under
+/// `predicate`, and its scans read offset-less TIMESTAMP partitions with `partition_value_options`.
+/// Its winners must already be in the log.
+fn detect_in_table(
+    url: &str,
+    read_version: Version,
+    operation: UpdateTableOperation,
+    data_change: bool,
+    predicate: Option<PredicateRef>,
+    files: &[&str],
+    partition_value_options: MapToStructOptions,
+) -> crate::Result<Option<Conflict>> {
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut txn = snapshot_at(url, read_version)
+        .update_table(operation, "Test/1.0", data_change)
+        .with_execution_mode::<Declarative>()
+        .build(&engine, Box::new(FileSystemCommitter::new()))?;
 
-fn detect_in_table(relations: &LoserRelations, facts: &LoserFacts, url: &str) -> Option<Conflict> {
-    let winners = winners_after(url, facts.checked_version);
-    relations.detect(facts, &winners).unwrap()
+    let read_files = PlanBuilder::values(
+        FILE_ID_SCHEMA.clone(),
+        Vec::from_iter(files.iter().map(|&path| vec![path.into()])),
+    )?
+    .build()?;
+    txn.reads(Reads {
+        predicate,
+        files: Some(executor.execute_and_retain("read_files", read_files)?),
+        whole_table: false,
+        partition_value_options,
+    });
+    stage_removes(&mut txn, &executor, files)?;
+    txn.ack_row_tracking_preservation();
+
+    // The winners at `read_version + 1` are already in the log, so the commit conflicts.
+    let CommitResult::Conflicted(conflicted) = txn.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a conflicted commit").into());
+    };
+    Ok(detect_conflicts(
+        &conflicted,
+        conflicted.conflict.winners.commits(),
+        &executor,
+    )?)
 }
 
 // === Kernel-written winners ===
@@ -146,22 +174,29 @@ fn kernel_row_tracking_winners_report_their_marks_and_timestamps() {
         3
     );
     // T deletes partition `a` at version 1.
-    let (relations, facts) = delete_selecting(
-        &snapshot_at(&url, 1),
-        schema_ref! { nullable "part": STRING },
+    let detected = detect_in_table(
+        &url,
+        1,
+        UpdateTableOperation::Delete,
+        true,
         Some(equals("part", "a")),
+        &["part=a/file-a.parquet"],
+        MapToStructOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        detected,
+        conflict(2, Some("WRITE"), Occ(OccCheck::ReadAppend))
     );
-    let winners = winners_after(&url, 1);
-    assert_eq!(relations.detect(&facts, &winners).unwrap(), None);
-    let facts = try_winner_facts(&winners).unwrap();
+    let winners = try_winner_facts(&winners_after(&url, 1)).unwrap();
     let engine = SyncEngine::new();
-    assert_eq!(Vec::from_iter(facts.iter().map(|w| w.version)), [2, 3]);
+    assert_eq!(Vec::from_iter(winners.iter().map(|w| w.version)), [2, 3]);
     // Version 1 ends at mark 1. Each winner adds one row, so the marks rise to 2 and 3.
     assert_eq!(
-        Vec::from_iter(facts.iter().map(|w| w.row_id_high_water_mark().unwrap())),
+        Vec::from_iter(winners.iter().map(|w| w.row_id_high_water_mark().unwrap())),
         [Some(2), Some(3)]
     );
-    for winner in &facts {
+    for winner in &winners {
         let snapshot = snapshot_at(&url, winner.version);
         assert_eq!(winner.operation.as_deref(), Some("WRITE"));
         // `commit_adds` doesn't call `with_blind_append`.
@@ -178,7 +213,7 @@ fn kernel_row_tracking_winners_report_their_marks_and_timestamps() {
     "x",
     conflict(1, Some("WRITE"), Occ(OccCheck::ReadAppend))
 )]
-#[case::other_partition_value_passes("y", None)]
+#[case::other_partition_value_passes("y", conflict(1, Some("WRITE"), Occ(OccCheck::ReadAppend)))]
 fn kernel_append_matches_physical_partition_column(
     #[case] predicate_value: &str,
     #[case] expected: Option<Conflict>,
@@ -195,14 +230,17 @@ fn kernel_append_matches_physical_partition_column(
         .physical_name(ColumnMappingMode::Name)
         .to_string();
     commit_adds(url, &physical, &[("added.parquet", "x")]);
-    let relations = LoserRelations::new(&[], &[]);
-    let facts = partitioned_delete_facts(
+    let detected = detect_in_table(
+        url,
         0,
-        &relations.read_files,
-        schema_ref! { nullable (physical.as_str()): STRING },
+        UpdateTableOperation::Delete,
+        true,
         Some(equals(&physical, predicate_value)),
-    );
-    assert_eq!(detect_in_table(&relations, &facts, url), expected);
+        &[],
+        MapToStructOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(detected, expected);
 }
 
 // === Fixture-table winners ===
@@ -214,13 +252,15 @@ fn kernel_append_matches_physical_partition_column(
 #[case::dv_update_with_commit_info_removes_read_file_for_optimize(
     "table-with-dv-small",
     0,
-    make_optimize,
+    UpdateTableOperation::Optimize,
+    false,
     conflict(1, Some("DELETE"), Occ(OccCheck::ReadDelete))
 )]
 #[case::dv_update_with_commit_info_appends_for_delete(
     "table-with-dv-small",
     0,
-    |_: &mut LoserFacts| {},
+    UpdateTableOperation::Delete,
+    true,
     conflict(1, Some("DELETE"), Occ(OccCheck::ReadAppend))
 )]
 // Version 3 is an OPTIMIZE with `dataChange=false`. It removes both files that T read at version 2.
@@ -229,34 +269,40 @@ fn kernel_append_matches_physical_partition_column(
 #[case::optimize_removes_read_files_under_snapshot_isolation(
     "cdf-table-with-cdc-and-dvs",
     2,
-    make_optimize,
+    UpdateTableOperation::Optimize,
+    false,
     conflict(3, Some("OPTIMIZE"), Occ(OccCheck::ReadDelete))
 )]
+// Each winner has only `commitInfo` and `cdc` actions. Delta Spark does not count `cdc` as an add
+// or a remove.
+#[case::cdc_only_winners_pass("cdf-table-update-ops", 0, UpdateTableOperation::Delete, true, None)]
 fn fixture_loser_that_read_every_file(
     #[case] table: &str,
     #[case] read_version: Version,
-    #[case] adjust: fn(&mut LoserFacts),
+    #[case] operation: UpdateTableOperation,
+    #[case] data_change: bool,
     #[case] expected: Option<Conflict>,
 ) {
     let (url, _tmp) = copy_test_table(table).unwrap();
-    let (relations, mut facts) = delete_selecting(
-        &snapshot_at(url.as_str(), read_version),
-        schema_ref! {},
+    let paths = scan_paths(&snapshot_at(url.as_str(), read_version), None);
+    let read = Vec::from_iter(paths.iter().map(String::as_str));
+    let detected = detect_in_table(
+        url.as_str(),
+        read_version,
+        operation,
+        data_change,
         None,
-    );
-    adjust(&mut facts);
-    assert_eq!(detect_in_table(&relations, &facts, url.as_str()), expected);
+        &read,
+        MapToStructOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(detected, expected);
 }
 
 #[test]
-fn cdc_only_winners_pass_and_keep_their_operations() {
-    // Each winner has only `commitInfo` and `cdc` actions. Delta Spark does not count `cdc` as an
-    // add or a remove.
+fn cdc_only_winners_keep_their_operations() {
     let (url, _tmp) = copy_test_table("cdf-table-update-ops").unwrap();
-    let (relations, facts) = delete_selecting(&snapshot_at(url.as_str(), 0), schema_ref! {}, None);
-    let winners = winners_after(url.as_str(), 0);
-    assert_eq!(relations.detect(&facts, &winners).unwrap(), None);
-    let winners = try_winner_facts(&winners).unwrap();
+    let winners = try_winner_facts(&winners_after(url.as_str(), 0)).unwrap();
     let operations = Vec::from_iter(winners.iter().map(|w| w.operation.as_deref()));
     assert_eq!(operations, [Some("Manual Update"), Some("Manual Update")]);
     assert!(winners.iter().all(|w| w.is_blind_append != Some(true)));
