@@ -8,6 +8,7 @@ use url::Url;
 use super::lookup::STAGED_FILE_LOOKUP_SCHEMA;
 use super::precommit::StagedInputs;
 use crate::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
+use crate::actions::deletion_vector_writer::{DeletionVector, KernelDeletionVector};
 use crate::arrow::array::RecordBatch;
 use crate::arrow::compute::concat_batches;
 use crate::committer::{
@@ -261,32 +262,32 @@ fn long(value: Option<i64>) -> Scalar {
 
 /// Creates a table with one nullable `id` column in a temporary directory.
 pub(super) fn create_test_table(properties: &[(&str, &str)]) -> Result<(Url, TempDir)> {
-    create_test_table_with(schema_ref! { nullable "id": LONG }, &[], properties)
+    create_test_table_with(
+        schema_ref! { nullable "id": LONG },
+        DataLayout::None,
+        properties,
+    )
 }
 
-/// Creates a table with `schema` and `properties`. The table is partitioned by
-/// `partition_columns`, unless that is empty.
+/// Creates a table with `schema` and `properties`, laid out as `layout`, in a temporary directory.
 pub(super) fn create_test_table_with(
     schema: SchemaRef,
-    partition_columns: &[&str],
+    layout: DataLayout,
     properties: &[(&str, &str)],
 ) -> Result<(Url, TempDir)> {
     let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
     let engine = SyncEngine::new();
-    let mut builder = create_table(
+    create_table(
         tempdir.path().to_string_lossy(),
         schema,
         "test-engine",
         true,
-    );
-    if !partition_columns.is_empty() {
-        builder = builder.with_data_layout(DataLayout::partitioned(partition_columns));
-    }
-    builder
-        .with_table_properties(properties.iter().copied())
-        .build(&engine, Box::new(FileSystemCommitter::new()))?
-        .commit(&engine)?
-        .unwrap_committed();
+    )
+    .with_table_properties(properties.iter().copied())
+    .with_data_layout(layout)
+    .build(&engine, Box::new(FileSystemCommitter::new()))?
+    .commit(&engine)?
+    .unwrap_committed();
     let url = Url::from_directory_path(tempdir.path())
         .map_err(|_| KernelError::generic("Temporary directory is not a file URL"))?;
     Ok((url, tempdir))
@@ -439,6 +440,16 @@ pub(super) fn commit_actions(
         .map_err(|e| KernelError::generic(e.to_string()))
 }
 
+/// Retains a `remove_files_ref` relation of `file_ids`, with one row per entry of `file_ids`.
+pub(super) fn removes_ref(
+    executor: &dyn ScopedPlanExecutor,
+    file_ids: &[&str],
+) -> KernelResult<RelationRef> {
+    let rows = file_ids.iter().map(|id| vec![(*id).into()]).collect();
+    let plan = PlanBuilder::values(FILE_ID_SCHEMA.clone(), rows)?.build()?;
+    executor.execute_and_retain("removes", plan)
+}
+
 /// Stages one `remove_files_ref` relation of `file_ids` on `txn`, with one row per entry of
 /// `file_ids`.
 pub(super) fn stage_removes(
@@ -446,9 +457,7 @@ pub(super) fn stage_removes(
     executor: &dyn ScopedPlanExecutor,
     file_ids: &[&str],
 ) -> Result<()> {
-    let rows = file_ids.iter().map(|id| vec![(*id).into()]).collect();
-    let plan = PlanBuilder::values(FILE_ID_SCHEMA.clone(), rows)?.build()?;
-    txn.remove_files_ref(executor.execute_and_retain("removes", plan)?);
+    txn.remove_files_ref(removes_ref(executor, file_ids)?);
     Ok(())
 }
 
@@ -533,6 +542,33 @@ pub(super) fn stage_scan_rows(
     };
     let batch = concat_batches(&first.schema(), &batches).map_err(KernelError::from)?;
     Ok(executor.create_ref("files", scan_row_schema(), batch)?)
+}
+
+/// The first four bytes of an inline deletion vector: the magic of the RoaringBitmapArray format,
+/// little-endian.
+const ROARING_BITMAP_ARRAY_MAGIC: u32 = 1681511377;
+
+/// An inline deletion vector that deletes `rows`, serialised by Kernel's deletion vector writer.
+/// z85 encodes groups of four bytes, so the payload is padded with zeros. `sizeInBytes` is the
+/// size before the padding, and Kernel ignores the bytes after it.
+pub(super) fn inline_dv(rows: &[u64]) -> KernelResult<DeletionVectorDescriptor> {
+    let mut dv = KernelDeletionVector::new();
+    dv.add_deleted_row_indexes(rows);
+    let cardinality = dv.cardinality();
+    let bitmap = dv.serialize()?;
+    let mut payload = ROARING_BITMAP_ARRAY_MAGIC.to_le_bytes().to_vec();
+    payload.extend_from_slice(&bitmap);
+    let size_in_bytes = payload.len();
+    payload.resize(size_in_bytes.next_multiple_of(4), 0);
+    DeletionVectorDescriptor::try_new(
+        DeletionVectorStorageType::Inline,
+        z85::encode(&payload),
+        None,
+        i32::try_from(size_in_bytes)
+            .map_err(|_| KernelError::generic("Deletion vector payload is too large"))?,
+        i64::try_from(cardinality)
+            .map_err(|_| KernelError::generic("Deletion vector cardinality is too large"))?,
+    )
 }
 
 /// Asserts that the table at `url` has no commit file at `version`.

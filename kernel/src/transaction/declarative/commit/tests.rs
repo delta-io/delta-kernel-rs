@@ -21,7 +21,6 @@ use crate::plans::{Operation, Plan, PlanExecutor, PlanResult};
 use crate::scan::scan_row_schema;
 use crate::schema::{DataType, MapType, ToSchema, schema_ref};
 use crate::snapshot::{Snapshot, SnapshotRef};
-use crate::transaction::create_table::create_table;
 use crate::transaction::data_layout::DataLayout;
 use crate::transaction::declarative::test_utils::{
     ConflictCommitter, assert_no_version_written, commit_actions, create_test_table,
@@ -1429,7 +1428,7 @@ fn create_partitioned_table(properties: &[(&str, &str)]) -> Result<(Url, TempDir
     .collect();
     create_test_table_with(
         schema_ref! { nullable "id": LONG, nullable "letter": STRING },
-        &["letter"],
+        DataLayout::partitioned(["letter"]),
         &properties,
     )
 }
@@ -2194,30 +2193,18 @@ fn remove_of_a_file_without_row_ids_in_a_later_relation_fails_before_any_write()
 /// A table partitioned by `ts`, a TIMESTAMP column, with column mapping in name mode and row
 /// tracking. `properties` are added to the table.
 fn create_timestamp_partitioned_table(properties: &[(&str, &str)]) -> Result<(Url, TempDir)> {
-    let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
-    let engine = SyncEngine::new();
-    let schema = schema_ref! { nullable "id": LONG, nullable "ts": TIMESTAMP };
-    create_table(
-        tempdir.path().to_string_lossy(),
-        schema,
-        "test-engine",
-        true,
+    let properties: Vec<(&str, &str)> = [
+        ("delta.columnMapping.mode", "name"),
+        ("delta.enableRowTracking", "true"),
+    ]
+    .into_iter()
+    .chain(properties.iter().copied())
+    .collect();
+    create_test_table_with(
+        schema_ref! { nullable "id": LONG, nullable "ts": TIMESTAMP },
+        DataLayout::partitioned(["ts"]),
+        &properties,
     )
-    .with_data_layout(DataLayout::partitioned(["ts"]))
-    .with_table_properties(
-        [
-            ("delta.columnMapping.mode", "name"),
-            ("delta.enableRowTracking", "true"),
-        ]
-        .into_iter()
-        .chain(properties.iter().copied()),
-    )
-    .build(&engine, Box::new(FileSystemCommitter::new()))?
-    .commit(&engine)?
-    .unwrap_committed();
-    let url = Url::from_directory_path(tempdir.path())
-        .map_err(|_| KernelError::generic("Temporary directory is not a file URL"))?;
-    Ok((url, tempdir))
 }
 
 // === Deletion vector updates ===

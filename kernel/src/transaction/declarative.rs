@@ -3,6 +3,8 @@ mod conflict;
 mod lookup;
 mod precommit;
 #[cfg(test)]
+mod scenario_tests;
+#[cfg(test)]
 mod test_utils;
 
 use std::collections::HashMap;
