@@ -25,6 +25,7 @@ use tracing::span::Attributes;
 use tracing::warn;
 use uuid::Uuid;
 
+use super::ScanPlanReport;
 use crate::log_segment::LogSegment;
 
 // ====================================================================
@@ -105,7 +106,7 @@ pub enum MetricEvent {
     SetTransactionLoadSuccess(SetTransactionLoadSuccess),
     SetTransactionLoadFailure,
     CrcReadSuccess(CrcReadSuccess),
-    CrcReadFailure,
+    CrcReadFailure(CrcReadFailure),
     LastCheckpointReadCompleted(LastCheckpointReadCompleted),
     CheckpointWriteSuccess(CheckpointWriteSuccess),
     CheckpointWriteFailure(CheckpointWriteFailure),
@@ -114,6 +115,7 @@ pub enum MetricEvent {
     JsonReadCompleted(JsonReadCompleted),
     ParquetReadCompleted(ParquetReadCompleted),
     ScanMetadataCompleted(ScanMetadataCompleted),
+    ScanPlanGenerationCompleted(ScanPlanReport),
     StorageListCompleted(StorageListCompleted),
     StorageReadCompleted(StorageReadCompleted),
     StorageCopyCompleted(StorageCopyCompleted),
@@ -136,13 +138,14 @@ impl MetricEvent {
             Self::ChecksumWriteSuccess(e) => e.duration = d,
             Self::ChecksumWriteFailure(e) => e.duration = d,
 
-            // Emit-based events set their duration as a creation attribute, so the
-            // span-close hook must not overwrite it.
+            // Emit-based events already carry their duration, so the span-close hook must not
+            // overwrite it.
             Self::LogSegmentLoadSuccess(_)
             | Self::LogSegmentLoadFailure(_)
             | Self::ProtocolMetadataLoadSuccess(_)
             | Self::ProtocolMetadataLoadFailure(_)
             | Self::ScanMetadataCompleted(_)
+            | Self::ScanPlanGenerationCompleted(_)
             | Self::StorageListCompleted(_)
             | Self::StorageReadCompleted(_)
             | Self::StorageCopyCompleted(_) => {}
@@ -151,7 +154,7 @@ impl MetricEvent {
             Self::TransactionCommitFailure(_)
             | Self::DomainMetadataLoadFailure
             | Self::SetTransactionLoadFailure
-            | Self::CrcReadFailure => {}
+            | Self::CrcReadFailure(_) => {}
 
             // Read events have no duration field.
             Self::JsonReadCompleted(_) | Self::ParquetReadCompleted(_) => {}
@@ -172,6 +175,7 @@ impl MetricEvent {
             Self::ProtocolMetadataLoadSuccess(_) => Err(ProtocolMetadataLoadSuccess::SPAN_NAME),
             Self::SetTransactionLoadSuccess(_) => Err(SetTransactionLoadSuccess::SPAN_NAME),
             Self::LastCheckpointReadCompleted(_) => Err(LastCheckpointReadCompleted::SPAN_NAME),
+            Self::ScanPlanGenerationCompleted(_) => Err(ScanPlanReport::SPAN_NAME),
             Self::ScanMetadataCompleted(_) => Err(ScanMetadataCompleted::SPAN_NAME),
             Self::JsonReadCompleted(_) => Err(JsonReadCompleted::SPAN_NAME),
             Self::ParquetReadCompleted(_) => Err(ParquetReadCompleted::SPAN_NAME),
@@ -186,7 +190,7 @@ impl MetricEvent {
             Self::TransactionCommitFailure(_) => Err(TransactionCommitSuccess::SPAN_NAME),
             Self::DomainMetadataLoadFailure => Err(DomainMetadataLoadSuccess::SPAN_NAME),
             Self::SetTransactionLoadFailure => Err(SetTransactionLoadSuccess::SPAN_NAME),
-            Self::CrcReadFailure => Err(CrcReadSuccess::SPAN_NAME),
+            Self::CrcReadFailure(_) => Err(CrcReadSuccess::SPAN_NAME),
             Self::CheckpointWriteFailure(_) => Err(CheckpointWriteSuccess::SPAN_NAME),
             Self::ChecksumWriteFailure(_) => Err(ChecksumWriteSuccess::SPAN_NAME),
         }
@@ -207,6 +211,7 @@ impl MetricEvent {
             Self::LastCheckpointReadCompleted(_) => Err(LastCheckpointReadCompleted::SPAN_NAME),
             Self::CheckpointWriteSuccess(_) => Err(CheckpointWriteSuccess::SPAN_NAME),
             Self::ChecksumWriteSuccess(_) => Err(ChecksumWriteSuccess::SPAN_NAME),
+            Self::ScanPlanGenerationCompleted(_) => Err(ScanPlanReport::SPAN_NAME),
             Self::ScanMetadataCompleted(_) => Err(ScanMetadataCompleted::SPAN_NAME),
             Self::JsonReadCompleted(_) => Err(JsonReadCompleted::SPAN_NAME),
             Self::ParquetReadCompleted(_) => Err(ParquetReadCompleted::SPAN_NAME),
@@ -221,7 +226,7 @@ impl MetricEvent {
             Self::TransactionCommitFailure(_) => Err(TransactionCommitSuccess::SPAN_NAME),
             Self::DomainMetadataLoadFailure => Err(DomainMetadataLoadSuccess::SPAN_NAME),
             Self::SetTransactionLoadFailure => Err(SetTransactionLoadSuccess::SPAN_NAME),
-            Self::CrcReadFailure => Err(CrcReadSuccess::SPAN_NAME),
+            Self::CrcReadFailure(_) => Err(CrcReadSuccess::SPAN_NAME),
             Self::CheckpointWriteFailure(_) => Err(CheckpointWriteSuccess::SPAN_NAME),
             Self::ChecksumWriteFailure(_) => Err(ChecksumWriteSuccess::SPAN_NAME),
         }
@@ -232,6 +237,13 @@ impl MetricEvent {
             return e.record_str(name, value);
         }
         if name == "failure_reason" {
+            if matches!(self, Self::CrcReadSuccess(_) | Self::CrcReadFailure(_)) {
+                let reason = value.parse::<CrcReadFailureReason>();
+                *self = Self::CrcReadFailure(CrcReadFailure {
+                    reason: reason.unwrap_or(CrcReadFailureReason::Error),
+                });
+                return reason.map(|_| ()).map_err(|_| CrcReadSuccess::SPAN_NAME);
+            }
             if let Self::TransactionCommitSuccess(e) = self {
                 let operation_id = e.operation_id;
                 let table_type = e.table_type;
@@ -292,7 +304,9 @@ impl MetricEvent {
             }
             Self::DomainMetadataLoadSuccess(_) => Self::DomainMetadataLoadFailure,
             Self::SetTransactionLoadSuccess(_) => Self::SetTransactionLoadFailure,
-            Self::CrcReadSuccess(_) => Self::CrcReadFailure,
+            Self::CrcReadSuccess(_) => Self::CrcReadFailure(CrcReadFailure {
+                reason: CrcReadFailureReason::Error,
+            }),
             Self::LastCheckpointReadCompleted(mut e) => {
                 if e.outcome == LastCheckpointReadOutcome::Unknown {
                     e.outcome = LastCheckpointReadOutcome::Error;
@@ -322,12 +336,13 @@ impl MetricEvent {
             | Self::TransactionCommitFailure(_)
             | Self::DomainMetadataLoadFailure
             | Self::SetTransactionLoadFailure
-            | Self::CrcReadFailure
+            | Self::CrcReadFailure(_)
             | Self::CheckpointWriteFailure(_)
             | Self::ChecksumWriteFailure(_)
             | Self::JsonReadCompleted(_)
             | Self::ParquetReadCompleted(_)
             | Self::ScanMetadataCompleted(_)
+            | Self::ScanPlanGenerationCompleted(_)
             | Self::StorageListCompleted(_)
             | Self::StorageReadCompleted(_)
             | Self::StorageCopyCompleted(_)) => e,
@@ -351,7 +366,7 @@ impl fmt::Display for MetricEvent {
             Self::SetTransactionLoadSuccess(e) => e.fmt(f),
             Self::SetTransactionLoadFailure => f.write_str("SetTransactionLoadFailure"),
             Self::CrcReadSuccess(e) => e.fmt(f),
-            Self::CrcReadFailure => f.write_str("CrcReadFailure"),
+            Self::CrcReadFailure(e) => e.fmt(f),
             Self::LastCheckpointReadCompleted(e) => e.fmt(f),
             Self::CheckpointWriteSuccess(e) => e.fmt(f),
             Self::CheckpointWriteFailure(e) => e.fmt(f),
@@ -360,6 +375,7 @@ impl fmt::Display for MetricEvent {
             Self::JsonReadCompleted(e) => e.fmt(f),
             Self::ParquetReadCompleted(e) => e.fmt(f),
             Self::ScanMetadataCompleted(e) => e.fmt(f),
+            Self::ScanPlanGenerationCompleted(e) => write!(f, "ScanPlanGenerationCompleted({e})"),
             Self::StorageListCompleted(e) => e.fmt(f),
             Self::StorageReadCompleted(e) => e.fmt(f),
             Self::StorageCopyCompleted(e) => e.fmt(f),
@@ -1493,6 +1509,38 @@ impl fmt::Display for CrcReadSuccess {
             f,
             "CrcReadSuccess(duration={duration:?}, bytes={bytes_read})"
         )
+    }
+}
+
+/// Why an attempted CRC read could not provide a usable checksum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumString, StrumDisplay, AsRefStr, IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+#[non_exhaustive]
+pub enum CrcReadFailureReason {
+    /// Storage reported that the requested CRC file was absent.
+    NotFound,
+    /// Storage returned no data or a zero-byte file.
+    Empty,
+    /// The file could not be decoded or failed CRC validation.
+    Parsing,
+    /// The read failed for another reason.
+    Error,
+    /// The read was cancelled; cancellation propagates instead of falling back.
+    Cancelled,
+}
+
+/// An attempted CRC read failed. Non-cancellation failures allow the caller to replay the log.
+///
+/// An absent CRC in a log listing does not cause a read attempt or emit this event.
+#[derive(Debug, Clone)]
+pub struct CrcReadFailure {
+    /// The reason the CRC could not be used.
+    pub reason: CrcReadFailureReason,
+}
+
+impl fmt::Display for CrcReadFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CrcReadFailure(reason={})", self.reason)
     }
 }
 
