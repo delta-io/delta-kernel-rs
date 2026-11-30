@@ -1147,6 +1147,8 @@ mod tests {
     use crate::{Error, Result};
     use tempfile::TempDir;
 
+    mod scenarios;
+
     /// The winning commits of the first test table. Version 1 has `commitInfo`, domain and `txn`
     /// actions. Version 2 has `protocol` and `metaData` actions and no `commitInfo`.
     fn winner_actions() -> Vec<(Version, Vec<Value>)> {
@@ -2070,128 +2072,6 @@ mod tests {
         ];
         let files = read_files_after_winners(&[], &[(2, winner)])?;
         assert!(files.is_empty());
-        Ok(())
-    }
-
-    /// The version, operation and kind of a conflict, for comparison.
-    type ConflictSummary = (Version, Option<String>, ConflictKind);
-
-    fn conflict_summary(conflict: Option<Conflict>) -> Option<ConflictSummary> {
-        conflict.map(|conflict| {
-            (
-                conflict.version(),
-                conflict.operation().map(str::to_string),
-                conflict.kind(),
-            )
-        })
-    }
-
-    /// A winner that deletes rows of `path`: its deletion vector goes from `before` to `after`.
-    fn delete_winner(path: &str, before: Option<&[u64]>, after: &[u64]) -> Result<Vec<Value>> {
-        let before = before.map(inline_dv).transpose()?;
-        Ok(vec![
-            json!({"commitInfo": {"operation": "DELETE", "tags": {"noRowsCopied": "true"}}}),
-            remove_json(path, before.as_ref(), true),
-            add_json(path, Some(&inline_dv(after)?), true),
-        ])
-    }
-
-    /// A winner that re-adds `a.parquet` with a deletion vector that T's deletion-vector update
-    /// read. The winner's add is a read-append conflict for T.
-    #[test]
-    fn dv_update_winner_reports_a_read_append_conflict() -> Result<()> {
-        let (url, _dir) = create_test_table(&[("delta.enableDeletionVectors", "true")])?;
-        let engine = SyncEngine::new();
-        let executor = SyncPlanExecutor::default().get_scoped();
-        // Version 1 adds `a.parquet`, and T reads version 1.
-        let mut setup = declarative_append(&url, &engine)?;
-        let stats_schema = setup.stats_schema()?;
-        setup.add_files_ref(stage_add(
-            &executor,
-            &stats_schema,
-            "a.parquet",
-            10,
-            Some(10),
-        )?);
-        setup
-            .commit_declarative(&engine, &executor)?
-            .unwrap_committed();
-
-        let read_snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
-        let mut txn = declarative_append(&url, &engine)?;
-        let read_files = executor.execute_and_retain(
-            "read_files",
-            PlanBuilder::values(FILE_ID_SCHEMA.clone(), vec![vec!["a.parquet".into()]])?.build()?,
-        )?;
-        txn.reads(Reads {
-            files: Some(read_files),
-            ..Default::default()
-        });
-        txn.update_deletion_vectors_ref(
-            stage_new_dv(&executor, "a.parquet", &inline_dv(&[5, 7])?)?,
-            stage_scan_rows(&executor, &engine, &read_snapshot)?,
-        );
-        let winners = [(2, delete_winner("a.parquet", None, &[2, 3, 8])?)];
-        let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
-
-        let detected = conflict_summary(detect_conflicts(
-            &conflicted,
-            &executor,
-        )?);
-        let expected = (
-            2,
-            Some("DELETE".to_string()),
-            ConflictKind::Occ(OccCheck::ReadAppend),
-        );
-        assert_eq!(detected, Some(expected));
-        Ok(())
-    }
-
-    /// A winner that changes the table metadata breaks the metadata rule.
-    #[test]
-    fn metadata_winner_reports_a_metadata_conflict() -> Result<()> {
-        let (url, _dir) = create_test_table(&[])?;
-        let engine = SyncEngine::new();
-        let executor = SyncPlanExecutor::default().get_scoped();
-        let txn = declarative_append(&url, &engine)?;
-        let metadata = metadata_action("test-table", &schema_ref! { nullable "id": LONG }, 0);
-        let winners = [(
-            1,
-            vec![commit_info(None), serde_json::to_value(metadata).unwrap()],
-        )];
-        let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
-
-        let detected = conflict_summary(detect_conflicts(
-            &conflicted,
-            &executor,
-        )?);
-        let expected = (
-            1,
-            Some("WRITE".to_string()),
-            ConflictKind::Winner(WinnerRule::MetadataChanged),
-        );
-        assert_eq!(detected, Some(expected));
-        Ok(())
-    }
-
-    /// Under WriteSerializable, a blind-append winner gives no conflict when T changes no metadata.
-    #[test]
-    fn blind_append_winner_under_write_serializable_gives_no_conflict() -> Result<()> {
-        let (url, _dir) = create_test_table(&[])?;
-        let engine = SyncEngine::new();
-        let executor = SyncPlanExecutor::default().get_scoped();
-        // Version 1 sets the isolation level, and T reads version 1.
-        write_isolation_level(&url, 1, Some("WriteSerializable"))?;
-        let txn = declarative_append(&url, &engine)?;
-        let blind_append = json!({"commitInfo": {"operation": "WRITE", "isBlindAppend": true}});
-        let winners = [(2, vec![blind_append, add_json("h", None, true)])];
-        let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
-
-        let detected = conflict_summary(detect_conflicts(
-            &conflicted,
-            &executor,
-        )?);
-        assert_eq!(detected, None);
         Ok(())
     }
 
