@@ -192,6 +192,11 @@ pub struct EngineExpressionVisitor {
     /// `child_list_id`. See [`UnaryExpressionOp::UriEncodeFileLocation`] for the encoding the
     /// implementation must produce.
     pub visit_uri_encode_file_location: VisitUnaryFn,
+    /// Visits the `SetTightBoundsFalse` unary operator belonging to the list identified by
+    /// `sibling_list_id`. The sub-expression will be in a _one_ item list identified by
+    /// `child_list_id`. See [`UnaryExpressionOp::SetTightBoundsFalse`] for the rewrite the
+    /// implementation must produce.
+    pub visit_set_tight_bounds_false: VisitUnaryFn,
     /// Visits the `ParseJson` expression belonging to the list identified by `sibling_list_id`.
     /// The sub-expression (JSON string) will be in a _one_ item list identified by
     /// `child_list_id`. The `output_schema` handle specifies the schema to parse the JSON
@@ -700,6 +705,11 @@ fn visit_expression_impl(
                     sibling_list_id,
                     child_list_id,
                 ),
+                UnaryExpressionOp::SetTightBoundsFalse => (visitor.visit_set_tight_bounds_false)(
+                    visitor.data,
+                    sibling_list_id,
+                    child_list_id,
+                ),
             }
         }
         Expression::Binary(BinaryExpression { op, left, right }) => {
@@ -1027,6 +1037,7 @@ mod tests {
             visit_has_uri_scheme: ignore_child_list,
             visit_to_json: ignore_to_json,
             visit_uri_encode_file_location: ignore_child_list,
+            visit_set_tight_bounds_false: ignore_child_list,
             visit_parse_json: ignore_parse_json,
             visit_map_to_struct,
             visit_lt: ignore_child_list,

@@ -440,7 +440,8 @@ impl From<&UnaryExpression> for proto_expr::UnaryExpression {
                 UnaryExpressionOp::ToJson {
                     full_precision_timestamps,
                 } => full_precision_timestamps,
-                UnaryExpressionOp::UriEncodeFileLocation => false,
+                UnaryExpressionOp::UriEncodeFileLocation
+                | UnaryExpressionOp::SetTightBoundsFalse => false,
             },
         }
     }
@@ -571,6 +572,9 @@ impl From<UnaryExpressionOp> for proto_expr::UnaryExpressionOp {
             UnaryExpressionOp::ToJson { .. } => proto_expr::UnaryExpressionOp::ToJson,
             UnaryExpressionOp::UriEncodeFileLocation => {
                 proto_expr::UnaryExpressionOp::UriEncodeFileLocation
+            }
+            UnaryExpressionOp::SetTightBoundsFalse => {
+                proto_expr::UnaryExpressionOp::SetTightBoundsFalse
             }
         }
     }
@@ -2105,6 +2109,10 @@ mod tests {
     #[case(
         UnaryExpressionOp::UriEncodeFileLocation,
         proto_expr::UnaryExpressionOp::UriEncodeFileLocation
+    )]
+    #[case(
+        UnaryExpressionOp::SetTightBoundsFalse,
+        proto_expr::UnaryExpressionOp::SetTightBoundsFalse
     )]
     fn from_unary_expression_op(
         #[case] op: UnaryExpressionOp,

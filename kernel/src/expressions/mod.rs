@@ -196,6 +196,21 @@ pub enum UnaryExpressionOp {
     // TODO(#2423): decide whether this keeps percent-encoding non-ASCII if `add.path` stops doing
     // so.
     UriEncodeFileLocation,
+    /// Sets `tightBounds` to `false` in a stats JSON object, given as a STRING. Every top-level
+    /// member is kept in its order, duplicate keys included. Each value keeps its text, with the
+    /// whitespace inside it. Each `tightBounds` member is set to `false`, and one is appended when
+    /// there is none. Whitespace outside the values is dropped. Each key is written again in
+    /// `serde_json`'s escaping, so `"a\/b"` becomes `"a/b"`.
+    ///
+    /// If the object has a `tightBounds` member and each one is already `false`, the output is the
+    /// input unchanged. A NULL input yields NULL. Other input types are an error. So is a STRING
+    /// that is not a JSON object.
+    ///
+    /// ```text
+    /// SET_TIGHT_BOUNDS_FALSE('{"numRecords":2,"tightBounds":true}')
+    ///   -- '{"numRecords":2,"tightBounds":false}'
+    /// ```
+    SetTightBoundsFalse,
 }
 
 impl UnaryExpressionOp {
@@ -1313,6 +1328,7 @@ impl Display for UnaryExpressionOp {
         match self {
             ToJson { .. } => write!(f, "TO_JSON"),
             UriEncodeFileLocation => write!(f, "URI_ENCODE_FILE_LOCATION"),
+            SetTightBoundsFalse => write!(f, "SET_TIGHT_BOUNDS_FALSE"),
         }
     }
 }
@@ -1591,6 +1607,10 @@ mod tests {
                 "URI_ENCODE_FILE_LOCATION(Column(x))",
             ),
             (
+                Expr::unary(UnaryExpressionOp::SetTightBoundsFalse, col!("x")),
+                "SET_TIGHT_BOUNDS_FALSE(Column(x))",
+            ),
+            (
                 Expr::case_when([(col!("x").is_null(), lit(0))], col!("x")),
                 "CASE WHEN Column(x) IS NULL THEN 0 ELSE Column(x) END",
             ),
@@ -1804,7 +1824,8 @@ mod tests {
             #[values(
                 UnaryExpressionOp::TO_JSON,
                 UnaryExpressionOp::ToJson { full_precision_timestamps: true },
-                UnaryExpressionOp::UriEncodeFileLocation
+                UnaryExpressionOp::UriEncodeFileLocation,
+                UnaryExpressionOp::SetTightBoundsFalse
             )]
             op: UnaryExpressionOp,
         ) {

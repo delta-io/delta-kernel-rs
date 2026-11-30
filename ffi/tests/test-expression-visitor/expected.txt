@@ -103,6 +103,8 @@ StructExpression
   Unknown(mystery)
   UriEncodeFileLocation
     Column(location)
+  SetTightBoundsFalse
+    Column(stats)
   MapToStruct
     Column(pv)
   MapToStruct(timestamp_timezone=America/Los_Angeles)

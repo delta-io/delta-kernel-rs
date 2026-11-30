@@ -9,6 +9,8 @@ use delta_kernel_derive::{IntoStructData, ToSchema, TryFromStructData, internal_
 use derive_more::Constructor;
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
+#[cfg(all(feature = "arrow-expression", feature = "default-engine-base"))]
+use serde_json::value::RawValue;
 use tracing::warn;
 use url::Url;
 use visitors::{MetadataVisitor, ProtocolVisitor};
@@ -126,6 +128,48 @@ pub(crate) const MAX_VALUES: &str = "maxValues";
 /// Whether the min/max/nullCount stats are tight or wide. Defaults to `true` when absent.
 #[internal_api]
 pub(crate) const TIGHT_BOUNDS: &str = "tightBounds";
+
+/// Sets `tightBounds` to `false` in a stats JSON object and returns the new text. Returns `None`
+/// when the object has a `tightBounds` member and each one is already `false`, so the caller
+/// keeps its input.
+///
+/// Every top-level member is kept in its order, duplicate keys included. Each value keeps its
+/// text, with the whitespace inside it. Each `tightBounds` member is set to `false`, and one is
+/// appended when there is none, so a reader that takes the last duplicate also reads `false`.
+/// Whitespace outside the values is dropped. Each key is written again in `serde_json`'s
+/// escaping, so `"a\/b"` becomes `"a/b"`.
+#[cfg(all(feature = "arrow-expression", feature = "default-engine-base"))]
+#[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+pub(crate) fn set_tight_bounds_false(stats: &str) -> serde_json::Result<Option<String>> {
+    let fields = serde_json::from_str::<OrderedFields>(stats)?.0;
+    let mut tight_bounds = fields
+        .iter()
+        .filter(|(key, _)| key == TIGHT_BOUNDS)
+        .peekable();
+    let has_tight_bounds = tight_bounds.peek().is_some();
+    if has_tight_bounds && tight_bounds.all(|(_, value)| value.get() == "false") {
+        return Ok(None);
+    }
+    let mut out = String::with_capacity(stats.len() + TIGHT_BOUNDS.len() + 9);
+    out.push('{');
+    let mut separator = "";
+    for (key, value) in &fields {
+        out.push_str(separator);
+        separator = ",";
+        let value = if key == TIGHT_BOUNDS {
+            "false"
+        } else {
+            value.get()
+        };
+        push_field(&mut out, key, value)?;
+    }
+    if !has_tight_bounds {
+        out.push_str(separator);
+        push_field(&mut out, TIGHT_BOUNDS, "false")?;
+    }
+    out.push('}');
+    Ok(Some(out))
+}
 
 /// Struct-encoded per-file statistics column (checkpoints with `writeStatsAsStruct=true`).
 #[internal_api]
@@ -2180,6 +2224,48 @@ fn schema_decode_error(error: serde_json::Error) -> Error {
     }
 }
 
+/// Appends `"key":value` to `out`. The key is written in `serde_json`'s escaping.
+#[cfg(all(feature = "arrow-expression", feature = "default-engine-base"))]
+fn push_field(out: &mut String, key: &str, value: &str) -> serde_json::Result<()> {
+    out.push_str(&serde_json::to_string(key)?);
+    out.push(':');
+    out.push_str(value);
+    Ok(())
+}
+
+/// The top-level members of a JSON object, in document order, with each value's raw text.
+/// Duplicate keys are kept.
+#[cfg(all(feature = "arrow-expression", feature = "default-engine-base"))]
+struct OrderedFields(Vec<(String, Box<RawValue>)>);
+
+#[cfg(all(feature = "arrow-expression", feature = "default-engine-base"))]
+impl<'de> Deserialize<'de> for OrderedFields {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> KernelResult<Self, D::Error> {
+        struct FieldsVisitor;
+
+        impl<'de> Visitor<'de> for FieldsVisitor {
+            type Value = OrderedFields;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> KernelResult<Self::Value, A::Error> {
+                let mut fields = Vec::with_capacity(map.size_hint().unwrap_or(0));
+                while let Some(field) = map.next_entry::<String, Box<RawValue>>()? {
+                    fields.push(field);
+                }
+                Ok(OrderedFields(fields))
+            }
+        }
+
+        deserializer.deserialize_map(FieldsVisitor)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -2240,6 +2326,88 @@ mod tests {
             txn.non_expired_version(expiration_timestamp),
             (!expired).then_some(7)
         );
+    }
+
+    #[cfg(all(feature = "arrow-expression", feature = "default-engine-base"))]
+    #[rstest]
+    #[case::decimal_bounds_keep_every_digit(
+        r#"{"numRecords":2,"minValues":{"dec":-12345678901234567890.123456789},"maxValues":{"dec":99999999999999999999.99},"tightBounds":true}"#,
+        r#"{"numRecords":2,"minValues":{"dec":-12345678901234567890.123456789},"maxValues":{"dec":99999999999999999999.99},"tightBounds":false}"#
+    )]
+    #[case::exponent_is_kept(
+        r#"{"numRecords":1,"maxValues":{"big":1.0E+30},"tightBounds":true}"#,
+        r#"{"numRecords":1,"maxValues":{"big":1.0E+30},"tightBounds":false}"#
+    )]
+    #[case::integer_above_u64_max_is_kept(
+        r#"{"numRecords":1,"maxValues":{"n":18446744073709551616},"tightBounds":true}"#,
+        r#"{"numRecords":1,"maxValues":{"n":18446744073709551616},"tightBounds":false}"#
+    )]
+    #[case::key_order_is_kept(
+        r#"{"tightBounds":true,"numRecords":3,"minValues":{"i":1}}"#,
+        r#"{"tightBounds":false,"numRecords":3,"minValues":{"i":1}}"#
+    )]
+    #[case::absent_tight_bounds_is_appended(
+        r#"{"numRecords":2,"minValues":{"i":1},"maxValues":{"i":2},"nullCount":{"i":0}}"#,
+        r#"{"numRecords":2,"minValues":{"i":1},"maxValues":{"i":2},"nullCount":{"i":0},"tightBounds":false}"#
+    )]
+    #[case::empty_object_gets_tight_bounds("{}", r#"{"tightBounds":false}"#)]
+    #[case::nested_tight_bounds_is_not_changed(
+        r#"{"numRecords":1,"minValues":{"tightBounds":true},"tightBounds":true}"#,
+        r#"{"numRecords":1,"minValues":{"tightBounds":true},"tightBounds":false}"#
+    )]
+    #[case::nested_object_is_kept(
+        r#"{"numRecords":3,"minValues":{"s":{"a":1,"b":"x"}},"tightBounds":true,"nullCount":{"s":{"a":0,"b":1}}}"#,
+        r#"{"numRecords":3,"minValues":{"s":{"a":1,"b":"x"}},"tightBounds":false,"nullCount":{"s":{"a":0,"b":1}}}"#
+    )]
+    #[case::whitespace_between_tokens_is_dropped(
+        "{ \"numRecords\" : 2 ,\n \"tightBounds\": true }",
+        r#"{"numRecords":2,"tightBounds":false}"#
+    )]
+    #[case::whitespace_inside_a_value_is_kept(
+        r#"{"numRecords":2,"minValues": {"i": 1},"tightBounds":true}"#,
+        r#"{"numRecords":2,"minValues":{"i": 1},"tightBounds":false}"#
+    )]
+    #[case::escaped_tight_bounds_key_is_found(
+        r#"{"numRecords":1,"\u0074ightBounds":true}"#,
+        r#"{"numRecords":1,"tightBounds":false}"#
+    )]
+    #[case::escaped_key_is_written_again(
+        r#"{"a\/b":1,"tightBounds":true}"#,
+        r#"{"a/b":1,"tightBounds":false}"#
+    )]
+    #[case::non_boolean_tight_bounds_is_replaced(
+        r#"{"numRecords":1,"tightBounds":null}"#,
+        r#"{"numRecords":1,"tightBounds":false}"#
+    )]
+    #[case::duplicate_keys_are_kept(
+        r#"{"numRecords":1,"numRecords":2}"#,
+        r#"{"numRecords":1,"numRecords":2,"tightBounds":false}"#
+    )]
+    #[case::each_duplicate_tight_bounds_is_set_false(
+        r#"{"tightBounds":true,"numRecords":1,"tightBounds":false}"#,
+        r#"{"tightBounds":false,"numRecords":1,"tightBounds":false}"#
+    )]
+    fn set_tight_bounds_false_writes_golden_text(#[case] stats: &str, #[case] expected: &str) {
+        assert_eq!(
+            set_tight_bounds_false(stats).unwrap().as_deref(),
+            Some(expected)
+        );
+    }
+
+    #[cfg(all(feature = "arrow-expression", feature = "default-engine-base"))]
+    #[rstest]
+    #[case::one_member(r#"{"numRecords": 2, "tightBounds" : false }"#)]
+    #[case::every_duplicate_is_false(r#"{"tightBounds":false,"numRecords":2,"tightBounds":false}"#)]
+    fn set_tight_bounds_false_returns_none_when_already_false(#[case] stats: &str) {
+        assert_eq!(set_tight_bounds_false(stats).unwrap(), None);
+    }
+
+    #[cfg(all(feature = "arrow-expression", feature = "default-engine-base"))]
+    #[rstest]
+    #[case::json_array("[1]")]
+    #[case::json_number("5")]
+    fn set_tight_bounds_false_rejects_non_objects(#[case] stats: &str) {
+        assert!(set_tight_bounds_false(stats).is_err());
     }
 
     #[cfg(feature = "adaptive-metadata-in-dev")]

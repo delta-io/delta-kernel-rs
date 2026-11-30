@@ -9,6 +9,7 @@ use itertools::Itertools;
 use tracing::warn;
 
 use super::timestamp_timezone::TimestampTimezone;
+use crate::actions::set_tight_bounds_false;
 use crate::arrow::array::types::*;
 use crate::arrow::array::{
     self as arrow_array, Array, ArrayBuilder, ArrayData, ArrayRef, AsArray, BooleanArray, Datum,
@@ -320,7 +321,7 @@ pub fn evaluate_expression(
         ))),
         (Unary(UnaryExpression { op, expr }), result_type) => {
             let output_type = match op {
-                ToJson { .. } | UriEncodeFileLocation => DataType::STRING,
+                ToJson { .. } | UriEncodeFileLocation | SetTightBoundsFalse => DataType::STRING,
             };
             if let Some(expected) = result_type
                 && *expected != output_type
@@ -341,7 +342,17 @@ pub fn evaluate_expression(
                     };
                     Ok(to_json_with_timestamp_formats(&input, formats)?)
                 }
-                UriEncodeFileLocation => map_changed_strings(&input, op, uri_encode_location),
+                UriEncodeFileLocation => {
+                    map_changed_strings(&input, op, |location| Ok(uri_encode_location(location)))
+                }
+                SetTightBoundsFalse => map_changed_strings(&input, op, |stats| {
+                    let rewritten = set_tight_bounds_false(stats).map_err(|e| {
+                        KernelError::invalid_expression(format!(
+                            "SET_TIGHT_BOUNDS_FALSE: stats is not a JSON object: {e}"
+                        ))
+                    })?;
+                    Ok(rewritten.map_or(Cow::Borrowed(stats), Cow::Owned))
+                }),
             }
         }
         (Binary(BinaryExpression { op, left, right }), _) => {
@@ -896,12 +907,12 @@ pub fn evaluate_predicate(
 }
 
 /// Applies `f` to every non-NULL row of a string array, keeping NULLs and the input's string
-/// representation. Returns `input` itself when `f` borrows every row unchanged. Other array types
-/// are an error naming `op`.
+/// representation. Returns `input` itself when `f` borrows every row unchanged. An error from `f`
+/// fails the whole array. Other array types are an error naming `op`.
 fn map_changed_strings(
     input: &ArrayRef,
     op: impl Display,
-    f: impl for<'r> Fn(&'r str) -> Cow<'r, str>,
+    f: impl for<'r> Fn(&'r str) -> KernelResult<Cow<'r, str>>,
 ) -> KernelResult<ArrayRef> {
     let mapped = match input.data_type() {
         ArrowDataType::Utf8 => {
@@ -909,18 +920,18 @@ fn map_changed_strings(
             let builder = || LargeStringBuilder::with_capacity(rows.len(), rows.values().len());
             // Large offsets keep the build from overflowing; the cast back to Utf8 then returns an
             // error where building a Utf8 array directly would panic.
-            replay_changed_rows(rows, builder, f)
+            replay_changed_rows(rows, builder, f)?
                 .map(|mapped| cast(&mapped, &ArrowDataType::Utf8))
                 .transpose()?
         }
         ArrowDataType::LargeUtf8 => {
             let rows = input.as_string::<i64>();
             let builder = || LargeStringBuilder::with_capacity(rows.len(), rows.values().len());
-            replay_changed_rows(rows, builder, f)
+            replay_changed_rows(rows, builder, f)?
         }
         ArrowDataType::Utf8View => {
             let rows = input.as_string_view();
-            replay_changed_rows(rows, || StringViewBuilder::with_capacity(rows.len()), f)
+            replay_changed_rows(rows, || StringViewBuilder::with_capacity(rows.len()), f)?
         }
         other => {
             return Err(KernelError::invalid_expression(format!(
@@ -933,26 +944,39 @@ fn map_changed_strings(
 
 /// `rows` with `f` applied, built with a builder from `make_builder`, or `None` when `f` borrows
 /// every row unchanged. Finding the first changed row costs one call of `f` per earlier row and
-/// allocates nothing; the rows before it are then copied as they are.
+/// allocates nothing. The rows before it are copied as they are, and each later row is passed to
+/// `f` once, so an error from `f` drops the partial builder.
 fn replay_changed_rows<'a, B>(
     rows: impl StringArrayType<'a>,
     make_builder: impl FnOnce() -> B,
-    f: impl Fn(&'a str) -> Cow<'a, str>,
-) -> Option<ArrayRef>
+    f: impl Fn(&'a str) -> KernelResult<Cow<'a, str>>,
+) -> KernelResult<Option<ArrayRef>>
 where
     B: ArrayBuilder + Extend<Option<Cow<'a, str>>>,
 {
-    let first_changed = rows
-        .iter()
-        .position(|row| row.is_some_and(|row| matches!(f(row), Cow::Owned(_))))?;
+    let mut first_changed = None;
+    for (index, row) in rows.iter().enumerate() {
+        if let Some(row) = row
+            && let changed @ Cow::Owned(_) = f(row)?
+        {
+            first_changed = Some((index, changed));
+            break;
+        }
+    }
+    let Some((first_index, first_changed)) = first_changed else {
+        return Ok(None);
+    };
     let mut builder = make_builder();
     builder.extend(
         rows.iter()
-            .take(first_changed)
+            .take(first_index)
             .map(|row| row.map(Cow::Borrowed)),
     );
-    builder.extend(rows.iter().skip(first_changed).map(|row| row.map(&f)));
-    Some(builder.finish())
+    builder.extend([Some(first_changed)]);
+    for row in rows.iter().skip(first_index + 1) {
+        builder.extend([row.map(&f).transpose()?]);
+    }
+    Ok(Some(builder.finish()))
 }
 
 /// Evaluates [`UnaryPredicateOp::HasUriScheme`] over any string representation.
@@ -2526,7 +2550,11 @@ mod tests {
 
     #[rstest]
     fn test_unary_expression_rejects_non_string_output(
-        #[values(UnaryExpressionOp::TO_JSON, UnaryExpressionOp::UriEncodeFileLocation)]
+        #[values(
+            UnaryExpressionOp::TO_JSON,
+            UnaryExpressionOp::UriEncodeFileLocation,
+            UnaryExpressionOp::SetTightBoundsFalse
+        )]
         op: UnaryExpressionOp,
     ) {
         let batch =
@@ -2538,6 +2566,98 @@ mod tests {
             matches!(err, KernelError::InvalidExpressionEvaluation(_)),
             "{err}"
         );
+    }
+
+    /// Evaluates `SET_TIGHT_BOUNDS_FALSE` over a one-column batch that holds `input`.
+    fn evaluate_set_tight_bounds_false(input: ArrayRef) -> KernelResult<ArrayRef> {
+        let batch = RecordBatch::try_from_iter([("s", input)]).unwrap();
+        let expr = Expr::unary(UnaryExpressionOp::SetTightBoundsFalse, col!("s"));
+        evaluate_expression(&expr, &batch, Some(&DataType::STRING))
+    }
+
+    #[rstest]
+    #[case::decimals_keep_every_digit(
+        r#"{"numRecords":2,"minValues":{"dec":-12345678901234567890.123456789,"tiny":0.000000000000000001,"big":1.0E+30},"maxValues":{"dec":99999999999999999999.99,"tiny":0.5,"big":1.5E+30},"nullCount":{"dec":0,"tiny":0,"big":0},"tightBounds":true}"#,
+        r#"{"numRecords":2,"minValues":{"dec":-12345678901234567890.123456789,"tiny":0.000000000000000001,"big":1.0E+30},"maxValues":{"dec":99999999999999999999.99,"tiny":0.5,"big":1.5E+30},"nullCount":{"dec":0,"tiny":0,"big":0},"tightBounds":false}"#
+    )]
+    #[case::nested_struct_stats_are_kept(
+        r#"{"numRecords":3,"minValues":{"s":{"a":1,"b":"x"}},"maxValues":{"s":{"a":4,"b":"y"}},"nullCount":{"s":{"a":0,"b":1}},"tightBounds":true}"#,
+        r#"{"numRecords":3,"minValues":{"s":{"a":1,"b":"x"}},"maxValues":{"s":{"a":4,"b":"y"}},"nullCount":{"s":{"a":0,"b":1}},"tightBounds":false}"#
+    )]
+    #[case::tight_bounds_absent_is_appended(
+        r#"{"numRecords":2,"minValues":{"i":1},"maxValues":{"i":2},"nullCount":{"i":0}}"#,
+        r#"{"numRecords":2,"minValues":{"i":1},"maxValues":{"i":2},"nullCount":{"i":0},"tightBounds":false}"#
+    )]
+    #[case::duplicate_keys_are_kept(
+        r#"{"tightBounds":true,"numRecords":1,"numRecords":2,"tightBounds":false}"#,
+        r#"{"tightBounds":false,"numRecords":1,"numRecords":2,"tightBounds":false}"#
+    )]
+    fn set_tight_bounds_false_writes_golden_stats(
+        #[case] stats: &'static str,
+        #[case] expected: &'static str,
+        #[values(0, 1, 2)] representation: usize,
+    ) {
+        let input = STRING_ARRAYS[representation](vec![Some(stats)]);
+        let result = evaluate_set_tight_bounds_false(input).unwrap();
+        let result = cast(&result, &ArrowDataType::Utf8).unwrap();
+        assert_eq!(result.as_string::<i32>().value(0), expected);
+    }
+
+    #[rstest]
+    fn set_tight_bounds_false_returns_already_false_stats_unchanged(
+        #[values(0, 1, 2)] representation: usize,
+    ) {
+        let input = STRING_ARRAYS[representation](vec![Some(
+            r#"{"numRecords":2,"minValues":{"i":1},"tightBounds":false}"#,
+        )]);
+        let result = evaluate_set_tight_bounds_false(input.clone()).unwrap();
+        assert!(Arc::ptr_eq(&result, &input));
+    }
+
+    #[rstest]
+    fn set_tight_bounds_false_keeps_null_rows(#[values(0, 1, 2)] representation: usize) {
+        let input = STRING_ARRAYS[representation](vec![
+            None,
+            Some(r#"{"numRecords":1,"tightBounds":true}"#),
+            None,
+        ]);
+        let result = evaluate_set_tight_bounds_false(input).unwrap();
+        let result = cast(&result, &ArrowDataType::Utf8).unwrap();
+        let result = result.as_string::<i32>();
+        assert!(result.is_null(0));
+        assert_eq!(result.value(1), r#"{"numRecords":1,"tightBounds":false}"#);
+        assert!(result.is_null(2));
+    }
+
+    #[test]
+    fn set_tight_bounds_false_rejects_non_string_input() {
+        let input = Arc::new(Int32Array::from(vec![1])) as ArrayRef;
+        let err = evaluate_set_tight_bounds_false(input).unwrap_err();
+        assert!(
+            matches!(err, KernelError::InvalidExpressionEvaluation(_)),
+            "{err}"
+        );
+    }
+
+    #[rstest]
+    #[case::json_array(r#"[{"tightBounds":true}]"#, "expected a JSON object")]
+    #[case::json_number("5", "expected a JSON object")]
+    #[case::invalid_json("{not json", "key must be a string")]
+    fn set_tight_bounds_false_rejects_stats_that_are_not_objects(
+        #[case] stats: &str,
+        #[case] detail: &str,
+    ) {
+        let input = Arc::new(StringArray::from(vec![Some(stats)])) as ArrayRef;
+        let err = evaluate_set_tight_bounds_false(input).unwrap_err();
+        assert!(
+            matches!(err, KernelError::InvalidExpressionEvaluation(_)),
+            "{err}"
+        );
+        assert!(
+            err.to_string().contains("stats is not a JSON object"),
+            "{err}"
+        );
+        assert!(err.to_string().contains(detail), "{err}");
     }
 
     /// Each reference paired with whether it has a URI scheme.

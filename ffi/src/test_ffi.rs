@@ -161,6 +161,7 @@ pub unsafe extern "C" fn get_testing_kernel_expression() -> Handle<SharedExpress
         Expr::opaque(OpaqueTestOp("foo".to_string()), vec![lit(42), lit(1.111)]),
         Expr::unknown("mystery"),
         Expr::unary(UnaryExpressionOp::UriEncodeFileLocation, col!("location")),
+        Expr::unary(UnaryExpressionOp::SetTightBoundsFalse, col!("stats")),
         Expr::map_to_struct(col!("pv"), MapToStructOptions::default()),
         Expr::map_to_struct(
             col!("pv"),
