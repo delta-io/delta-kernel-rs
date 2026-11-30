@@ -1,3 +1,5 @@
+#[cfg(feature = "declarative-plans")]
+use super::Reads;
 #[cfg(doc)]
 use super::Transaction;
 use crate::EngineData;
@@ -24,7 +26,11 @@ pub(crate) trait StagedDataChanges {
     /// Whether any DV-update inputs are staged, including batches with no matched rows.
     fn has_dv_inputs(&self) -> bool;
     /// Whether any DV updates may affect files and require validation.
-    fn has_dv_updates(&self) -> bool;
+    fn has_dv_updates(&self) -> bool {
+        // Declarative relation match counts are unknown until execution, so every DV-update input
+        // may update a DV.
+        self.has_dv_inputs()
+    }
 }
 
 /// Transaction mode that stages [`EngineData`] and commits through the imperative engine APIs.
@@ -45,9 +51,11 @@ pub struct Imperative {
 #[derive(Debug, Default)]
 pub struct Declarative {
     pub(super) add_files: Vec<RelationRef>,
+    // Rows: `{file_id}`.
     pub(super) remove_files: Vec<RelationRef>,
     // Each pair holds the new DV descriptors and the existing scan files to match against.
     pub(super) dv_updates: Vec<(RelationRef, RelationRef)>,
+    pub(super) reads: Option<Reads>,
 }
 
 impl ExecutionMode for Imperative {}
@@ -84,11 +92,6 @@ impl StagedDataChanges for Declarative {
 
     fn has_dv_inputs(&self) -> bool {
         !self.dv_updates.is_empty()
-    }
-
-    fn has_dv_updates(&self) -> bool {
-        // Relation match counts are unknown until execution.
-        self.has_dv_inputs()
     }
 }
 

@@ -4,7 +4,9 @@ use super::{StagedDataCheck, invalid_summary};
 use crate::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT};
 use crate::expressions::{ColumnName, Expression, Predicate, col, lit};
 use crate::schema::DataType;
-use crate::transaction::declarative::{REMOVE_CHANGE, staging_call};
+use crate::transaction::declarative::{
+    ADD_CHANGE, DV_UPDATE_CHANGE, FILE_ID_NAME, REMOVE_CHANGE, staging_call,
+};
 use crate::transaction::stats_verifier::{self, column_types_for};
 use crate::{KernelError, KernelResult};
 
@@ -81,14 +83,17 @@ impl StagedDataCheck for AddFileFieldsCheck {
     }
 }
 
-/// Requires every row of a remove relation to name a file with a nonempty `file_id`. The
-/// materialized error contains the `file_id` of a failing row, which may be null.
+/// Requires every row of a remove or DV-update relation to name a file with a nonempty `file_id`
+/// (`path` for DV updates). A DV update also needs its `deletionVector`. The materialized error
+/// contains the row's `file_id`, `change` and `has_value`.
 pub(in crate::transaction::declarative) struct StagedFileFieldsCheck;
 
-/// The `file_id` retained when a staged remove fails validation.
+/// The staged row retained when a file change fails validation.
 #[derive(ToSchema, TryFromStructData)]
 pub(in crate::transaction::declarative) struct StagedFileFieldsError {
     file_id: Option<String>,
+    change: Option<String>,
+    has_value: Option<bool>,
 }
 
 impl StagedDataCheck for StagedFileFieldsCheck {
@@ -98,37 +103,54 @@ impl StagedDataCheck for StagedFileFieldsCheck {
 
     fn project_error(&self) -> Expression {
         let is_failed = Predicate::and(
-            Predicate::is_not_null(col!("remove")),
-            Predicate::or(
-                Predicate::is_null(col!("remove.file_id")),
-                Predicate::eq(col!("remove.file_id"), lit("")),
-            ),
+            Predicate::is_not_null(col!("staged_file")),
+            Predicate::or_from([
+                Predicate::is_null(col!("staged_file.file_id")),
+                Predicate::eq(col!("staged_file.file_id"), lit("")),
+                Predicate::eq(col!("staged_file.has_value"), lit(false)),
+            ]),
         );
         Expression::struct_with_nullability_from(
-            [col!("remove.file_id")],
+            [
+                col!("staged_file.file_id"),
+                col!("staged_file.change"),
+                col!("staged_file.has_value"),
+            ],
             Expression::from(is_failed),
         )
     }
 
     fn build_error(&self, sample: StagedFileFieldsError) -> KernelResult<KernelError> {
-        let call = staging_call(Some(REMOVE_CHANGE))?;
+        let change = sample.change.as_deref();
+        let call = staging_call(change)?;
+        let id_field = if change == Some(DV_UPDATE_CHANGE) {
+            "path"
+        } else {
+            FILE_ID_NAME
+        };
         let Some(file_id) = sample.file_id.as_deref() else {
             return Ok(KernelError::invalid_transaction_state(format!(
-                "A row of {call} is missing required field 'file_id'"
+                "A row of {call} is missing required field '{id_field}'"
             )));
         };
         if file_id.is_empty() {
             return Ok(KernelError::invalid_transaction_state(format!(
-                "A row of {call} has an empty 'file_id'"
+                "A row of {call} has an empty '{id_field}'"
+            )));
+        }
+        if sample.has_value == Some(false) {
+            return Ok(KernelError::invalid_transaction_state(format!(
+                "The row of {call} {} has a null 'deletionVector'",
+                file_context(Some(file_id))
             )));
         }
         Err(invalid_summary("Staged file sample satisfies its check"))
     }
 }
 
-/// Requires each path to occur in at most one add row, and each file to occur in at most one
-/// remove row. Also requires no add to share its path with a remove row. The materialized error
-/// contains the `file_id` and its row count in each relation kind.
+/// Requires each file to have at most one row in each relation kind: adds, removes and DV updates.
+/// Two change kinds for one file fail, so a file has at most one change kind. The materialized
+/// error contains the `file_id` and its row count in each relation kind.
 pub(in crate::transaction::declarative) struct StagedFileOnceCheck;
 
 /// The row counts of a file that is staged more than once.
@@ -137,6 +159,7 @@ pub(in crate::transaction::declarative) struct StagedFileOnceError {
     file_id: Option<String>,
     adds: Option<i64>,
     removes: Option<i64>,
+    dv_updates: Option<i64>,
 }
 
 impl StagedDataCheck for StagedFileOnceCheck {
@@ -145,24 +168,29 @@ impl StagedDataCheck for StagedFileOnceCheck {
     const NAME: &'static str = "staged_file_once";
 
     fn project_error(&self) -> Expression {
-        let adds = col!("staged_file_count.adds");
-        let removes = col!("staged_file_count.removes");
+        let counts = [
+            col!("staged_file_count.adds"),
+            col!("staged_file_count.removes"),
+            col!("staged_file_count.dv_updates"),
+        ];
+        let repeated = counts
+            .iter()
+            .map(|count| Predicate::gt(count.clone(), lit(1i64)));
+        let present = |i: usize| Predicate::gt(counts[i].clone(), lit(0i64));
+        // Every pair of kinds fails, so an add with any other staged change also fails.
+        let in_two_kinds = (0..counts.len())
+            .flat_map(|a| ((a + 1)..counts.len()).map(move |b| (a, b)))
+            .map(|(a, b)| Predicate::and(present(a), present(b)));
         let is_failed = Predicate::and(
             Predicate::is_not_null(col!("staged_file_count")),
-            Predicate::or_from([
-                Predicate::gt(adds.clone(), lit(1i64)),
-                Predicate::gt(removes.clone(), lit(1i64)),
-                Predicate::and(
-                    Predicate::gt(adds.clone(), lit(0i64)),
-                    Predicate::gt(removes.clone(), lit(0i64)),
-                ),
-            ]),
+            Predicate::or_from(repeated.chain(in_two_kinds)),
         );
         Expression::struct_with_nullability_from(
             [
                 col!("staged_file_count.file_id"),
                 col!("staged_file_count.adds"),
                 col!("staged_file_count.removes"),
+                col!("staged_file_count.dv_updates"),
             ],
             Expression::from(is_failed),
         )
@@ -170,27 +198,77 @@ impl StagedDataCheck for StagedFileOnceCheck {
 
     fn build_error(&self, sample: StagedFileOnceError) -> KernelResult<KernelError> {
         let context = file_context(sample.file_id.as_deref());
-        if sample.adds.unwrap_or(0) > 1 {
+        let counts = [
+            (ADD_CHANGE, sample.adds),
+            (REMOVE_CHANGE, sample.removes),
+            (DV_UPDATE_CHANGE, sample.dv_updates),
+        ];
+        if let Some((change, _)) = counts.iter().find(|(_, count)| count.unwrap_or(0) > 1) {
+            if *change == ADD_CHANGE {
+                return Ok(KernelError::invalid_transaction_state(format!(
+                    "Transaction contains multiple AddFile actions for path '{}'",
+                    sample.file_id.as_deref().unwrap_or_default()
+                )));
+            }
             return Ok(KernelError::invalid_transaction_state(format!(
-                "Transaction contains multiple AddFile actions for path '{}'",
+                "{} stages the file {context} more than once",
+                staging_call(Some(change))?
+            )));
+        }
+        if sample.adds.unwrap_or(0) > 0 {
+            return Ok(KernelError::invalid_transaction_state(format!(
+                "Transaction contains AddFile and a staged change for path '{}': the file \
+                 {context} is also staged by remove_files_ref or update_deletion_vectors_ref",
                 sample.file_id.as_deref().unwrap_or_default()
             )));
         }
-        if sample.removes.unwrap_or(0) > 1 {
+        Ok(KernelError::invalid_transaction_state(format!(
+            "The file {context} is staged by more than one of remove_files_ref and \
+             update_deletion_vectors_ref"
+        )))
+    }
+}
+
+/// Requires each new deletion vector of an `update_deletion_vectors_ref` call to have exactly one
+/// row for its file in the existing data files of the same call. The materialized error contains
+/// the `file_id` and its row count.
+pub(in crate::transaction::declarative) struct DvUpdateFileCheck;
+
+/// The new deletion vector whose file has no row, or more than one row, in its call's existing
+/// data files.
+#[derive(ToSchema, TryFromStructData)]
+pub(in crate::transaction::declarative) struct DvUpdateFileError {
+    file_id: Option<String>,
+    existing_rows: Option<i64>,
+}
+
+impl StagedDataCheck for DvUpdateFileCheck {
+    type ErrorInfo = DvUpdateFileError;
+
+    const NAME: &'static str = "dv_update_file";
+
+    fn project_error(&self) -> Expression {
+        Expression::struct_with_nullability_from(
+            [
+                col!("dv_update_file.file_id"),
+                col!("dv_update_file.existing_rows"),
+            ],
+            Expression::from(Predicate::is_not_null(col!("dv_update_file"))),
+        )
+    }
+
+    fn build_error(&self, sample: DvUpdateFileError) -> KernelResult<KernelError> {
+        let context = file_context(sample.file_id.as_deref());
+        let rows = sample.existing_rows.unwrap_or(0);
+        if rows > 1 {
             return Ok(KernelError::invalid_transaction_state(format!(
-                "{} stages the file {context} more than once",
-                staging_call(Some(REMOVE_CHANGE))?
+                "update_deletion_vectors_ref has {rows} existing data file rows {context}, but one \
+                 row is required"
             )));
         }
-        if sample.adds.unwrap_or(0) > 0 && sample.removes.unwrap_or(0) > 0 {
-            return Ok(KernelError::invalid_transaction_state(format!(
-                "Transaction contains AddFile and a staged change for path '{}': the file \
-                 {context} is also staged by {}",
-                sample.file_id.as_deref().unwrap_or_default(),
-                staging_call(Some(REMOVE_CHANGE))?
-            )));
-        }
-        Err(invalid_summary("Staged file count satisfies its check"))
+        Ok(KernelError::invalid_transaction_state(format!(
+            "update_deletion_vectors_ref has no existing data file row {context}"
+        )))
     }
 }
 
@@ -228,14 +306,16 @@ impl StagedDataCheck for UnclusteredAddCheck {
     }
 }
 
-/// Rejects every staged remove when selected for an append-only, data-changing transaction.
-/// The materialized error contains the remove `file_id`, which may be null.
+/// Rejects every staged remove and DV update when selected for an append-only, data-changing
+/// transaction. The materialized error contains the row's `file_id`, which may be null, and its
+/// `change`.
 pub(in crate::transaction::declarative) struct AppendOnlyCheck;
 
-/// The removed file rejected by an append-only check.
+/// The staged file change rejected by an append-only check.
 #[derive(ToSchema, TryFromStructData)]
 pub(in crate::transaction::declarative) struct AppendOnlyError {
     file_id: Option<String>,
+    change: Option<String>,
 }
 
 impl StagedDataCheck for AppendOnlyCheck {
@@ -245,14 +325,19 @@ impl StagedDataCheck for AppendOnlyCheck {
 
     fn project_error(&self) -> Expression {
         Expression::struct_with_nullability_from(
-            [col!("remove.file_id")],
-            Expression::from(Predicate::is_not_null(col!("remove"))),
+            [col!("staged_file.file_id"), col!("staged_file.change")],
+            Expression::from(Predicate::is_not_null(col!("staged_file"))),
         )
     }
 
     fn build_error(&self, sample: AppendOnlyError) -> KernelResult<KernelError> {
+        let action = if sample.change.as_deref() == Some(REMOVE_CHANGE) {
+            "remove file"
+        } else {
+            "change the deletion vector of file"
+        };
         Ok(KernelError::invalid_transaction_state(format!(
-            "Append-only table cannot remove file {} when data_change is true",
+            "Append-only table cannot {action} {} when data_change is true",
             file_context(sample.file_id.as_deref())
         )))
     }

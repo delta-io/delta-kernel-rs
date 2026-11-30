@@ -1,13 +1,14 @@
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use super::precommit::StagedInputs;
 use crate::KernelResult;
+use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::arrow::array::RecordBatch;
 use crate::engine::arrow_data::{EngineDataArrowExt, fix_nested_null_masks};
 use crate::engine::sync::plan::ScopedSyncPlanExecutor;
 use crate::expressions::{Expression, Scalar, StructData, col, lit};
 use crate::plans::{Operation, PlanBuilder, PlanExecutor, RelationRef, ScopedPlanExecutor};
-use crate::schema::{DataType, SchemaRef, lazy_schema_ref, schema_ref};
+use crate::schema::{DataType, SchemaRef, ToSchema, lazy_schema_ref, schema_ref};
 
 /// Table-specific statistics schema used by the staged-action fixtures.
 pub(super) static STATS_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
@@ -21,9 +22,17 @@ pub(super) static STATS_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 #[derive(Debug)]
 pub(super) enum StagedAction {
     Add(Option<&'static str>, Option<i64>, Option<i64>),
+    AddWithStats(&'static str, Stats),
     /// A `remove_files_ref` row with this `file_id`.
     Remove(Option<&'static str>),
-    AddWithStats(&'static str, Stats),
+    /// An `update_deletion_vectors_ref` call with one new deletion vector for `path`.
+    DvUpdate {
+        path: Option<&'static str>,
+        /// Whether the new deletion vector is present, not null.
+        has_dv: bool,
+        /// The number of rows of `path` in the call's existing data files.
+        existing_rows: usize,
+    },
 }
 
 /// The relations of staged actions, grouped as the pre-commit plan reads them.
@@ -31,6 +40,7 @@ pub(super) enum StagedAction {
 pub(super) struct StagedRelations {
     pub adds: Vec<RelationRef>,
     pub removes: Vec<RelationRef>,
+    pub dv_updates: Vec<(RelationRef, RelationRef)>,
 }
 
 impl StagedRelations {
@@ -50,6 +60,36 @@ impl StagedRelations {
                     schema_ref! { nullable "file_id": STRING },
                     vec![vec![string(*file_id)]],
                 )?),
+                StagedAction::DvUpdate {
+                    path,
+                    has_dv,
+                    existing_rows,
+                } => {
+                    let dv_type = DataType::from(DeletionVectorDescriptor::to_schema());
+                    let dv = if *has_dv {
+                        Scalar::Struct(StructData::try_new(
+                            Arc::new(DeletionVectorDescriptor::to_schema()),
+                            vec![
+                                "u".into(),
+                                "ab^-aqEH.-t@S}K{vb[*k^".into(),
+                                1i32.into(),
+                                10i32.into(),
+                                1i64.into(),
+                            ],
+                        )?)
+                    } else {
+                        Scalar::Null(dv_type.clone())
+                    };
+                    let schema = schema_ref! {
+                        nullable "path": STRING,
+                        nullable "deletionVector": (dv_type.clone()),
+                    };
+                    let new_dvs = retain(executor, schema.clone(), vec![vec![string(*path), dv]])?;
+                    let file_rows =
+                        vec![vec![string(*path), Scalar::Null(dv_type)]; *existing_rows];
+                    let files = retain(executor, schema, file_rows)?;
+                    staged.dv_updates.push((new_dvs, files));
+                }
             }
         }
         Ok(staged)
@@ -59,6 +99,7 @@ impl StagedRelations {
         StagedInputs {
             adds: &self.adds,
             removes: &self.removes,
+            dv_updates: &self.dv_updates,
         }
     }
 }

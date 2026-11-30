@@ -5,8 +5,8 @@ mod test_utils;
 use std::sync::LazyLock;
 
 use precommit::{
-    AddFileFieldsCheck, AppendOnlyCheck, CheckList, ClusteringStatsCheck, NumRecordsCheck,
-    StagedFileFieldsCheck, StagedFileOnceCheck, StagedInputs, UnclusteredAddCheck,
+    AddFileFieldsCheck, AppendOnlyCheck, CheckList, ClusteringStatsCheck, DvUpdateFileCheck,
+    NumRecordsCheck, StagedFileFieldsCheck, StagedFileOnceCheck, StagedInputs, UnclusteredAddCheck,
 };
 
 use super::imperative::write_validation;
@@ -19,9 +19,10 @@ use crate::plans::{Operation, Plan, PlanBuilder, RelationRef, ScopedPlanExecutor
 use crate::scan::scan_row_schema;
 use crate::schema::{SchemaRef, StructType, lazy_schema_ref};
 use crate::table_features::TableFeature;
-use crate::{EngineData, KernelError, KernelResult};
+use crate::{EngineData, KernelError, KernelResult, PredicateRef};
 
-/// Rows that name a file by its `file_id`, the schema of [`Transaction::remove_files_ref`].
+/// Rows that name a file by its `file_id`. This is the schema of [`Transaction::remove_files_ref`]
+/// and of [`Reads::files`].
 ///
 /// A `file_id` is the `path` value of the file's scan row (see [`scan_row_schema`]). Treat it as
 /// an opaque string, and copy it unchanged from Kernel's scan rows. Kernel matches it by string
@@ -29,6 +30,26 @@ use crate::{EngineData, KernelError, KernelResult};
 pub static FILE_ID_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null "file_id": STRING,
 };
+
+/// What a transaction read, as staged by [`Transaction::reads`].
+///
+/// `Reads::default()` means that the transaction read nothing. A scan with no predicate reads
+/// every file. Such a scan sets `whole_table`, or passes the files that it returned in `files`.
+///
+/// Kernel stores the reads and does not use them to detect conflicts. Before a commit, the
+/// pre-commit check validates the schema of [`Reads::files`].
+#[derive(Debug, Clone, Default)]
+pub struct Reads {
+    /// The read predicate, over logical columns. `None` does not mean that the transaction read
+    /// the whole table. Set `whole_table` or `files` for that.
+    pub predicate: Option<PredicateRef>,
+    /// The files that the transaction's scans returned, as rows of [`FILE_ID_SCHEMA`]. `None`
+    /// means that the transaction ran no scan. Kernel reads only `file_id` and ignores other
+    /// columns.
+    pub files: Option<RelationRef>,
+    /// Whether the transaction read the whole table.
+    pub whole_table: bool,
+}
 
 impl<S> Transaction<S, Declarative> {
     /// Consume the transaction and commit it to the table.
@@ -64,16 +85,14 @@ impl<S> Transaction<S, Declarative> {
     #[allow(dead_code)]
     fn validate_file_actions(&self, executor: &dyn ScopedPlanExecutor) -> KernelResult<()> {
         let staged = &self.staged_data_changes;
-        // TODO: DV updates is not yet supported
-        if !self.staged_data_changes.dv_updates.is_empty() {
-            return Err(KernelError::unsupported(
-                "Declarative validation of staged DV updates",
-            ));
+        if let Some(files) = staged.reads.as_ref().and_then(|reads| reads.files.as_ref()) {
+            precommit::ensure_input_columns(files, &FILE_ID_SCHEMA)?;
         }
         let checks = self.file_action_checks()?;
         let inputs = StagedInputs {
             adds: &staged.add_files,
             removes: &staged.remove_files,
+            dv_updates: &staged.dv_updates,
         };
         let plan = precommit::build_plan(&inputs, &checks, self.stats_schema()?.as_ref())?;
         let result = executor
@@ -120,6 +139,7 @@ impl<S> Transaction<S, Declarative> {
             Box::new(AddFileFieldsCheck),
             Box::new(StagedFileFieldsCheck),
             Box::new(StagedFileOnceCheck),
+            Box::new(DvUpdateFileCheck),
         ];
 
         if !self
@@ -186,6 +206,15 @@ impl Transaction<UpdateTable, Declarative> {
         self.staged_data_changes.remove_files.push(files);
     }
 
+    /// Records what this transaction read. A later call replaces the reads of an earlier call.
+    ///
+    /// [`Reads::files`] must remain available in the executor passed to
+    /// [`commit_declarative`](Self::commit_declarative) until commit completes. Staging does not
+    /// execute the relation or validate its rows.
+    pub fn reads(&mut self, reads: Reads) {
+        self.staged_data_changes.reads = Some(reads);
+    }
+
     /// Update deletion vectors for files in the table.
     ///
     /// This method can be called multiple times to update deletion vectors for different sets of
@@ -198,7 +227,9 @@ impl Transaction<UpdateTable, Declarative> {
     ///   column containing the new [`DeletionVectorDescriptor`] for each file.
     /// * `existing_data_files` - Scan file metadata using [`scan_row_schema`], covering every path
     ///   in `new_dv_descriptors`. Every row in `existing_data_files` must have an accurate
-    ///   `stats.numRecords` value.
+    ///   `stats.numRecords` value. The relation holds the selected scan rows of the read
+    ///   snapshot only. A row that the scan's selection vector drops fails with the
+    ///   "existing data file rows" error.
     ///
     /// Both relations must remain available in the executor passed to
     /// [`commit_declarative`](Self::commit_declarative) until commit completes.
@@ -213,16 +244,22 @@ impl Transaction<UpdateTable, Declarative> {
     }
 }
 
-/// The `change` of a staged add from [`Transaction::add_files_ref`].
+/// The column that names a staged file.
+const FILE_ID_NAME: &str = "file_id";
+
+/// The `change` that names the adds of [`Transaction::add_files_ref`] in the pre-commit checks.
 const ADD_CHANGE: &str = "add";
 /// The `change` of a staged row from [`Transaction::remove_files_ref`].
 const REMOVE_CHANGE: &str = "remove";
+/// The `change` of a staged row from [`Transaction::update_deletion_vectors_ref`].
+const DV_UPDATE_CHANGE: &str = "dv_update";
 
 /// Returns the name of the staging call that stages rows of `change`, for error messages.
 fn staging_call(change: Option<&str>) -> KernelResult<&'static str> {
     match change {
         Some(ADD_CHANGE) => Ok("add_files_ref"),
         Some(REMOVE_CHANGE) => Ok("remove_files_ref"),
+        Some(DV_UPDATE_CHANGE) => Ok("update_deletion_vectors_ref"),
         other => Err(KernelError::internal_error(format!(
             "Unknown staged file change {other:?}"
         ))),
@@ -328,6 +365,7 @@ mod tests {
             "add_fields",
             "staged_file_fields",
             "staged_file_once",
+            "dv_update_file",
             "clustering_provider",
         ];
         if append_only && data_change {
@@ -369,7 +407,12 @@ mod tests {
         .with_data_layout(layout)
         .with_execution_mode::<Declarative>()
         .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))?;
-        let mut expected = vec!["add_fields", "staged_file_fields", "staged_file_once"];
+        let mut expected = vec![
+            "add_fields",
+            "staged_file_fields",
+            "staged_file_once",
+            "dv_update_file",
+        ];
         if columns.is_empty() {
             expected.push("clustering_provider");
         } else {
@@ -388,6 +431,7 @@ mod tests {
         let inputs = StagedInputs {
             adds: &txn.staged_data_changes.add_files,
             removes: &[],
+            dv_updates: &[],
         };
         precommit::build_plan(&inputs, &checks, txn.stats_schema()?.as_ref())?;
         Ok(())
@@ -398,6 +442,7 @@ mod tests {
         #[values(false, true)] add_files: bool,
         #[values(false, true)] remove_files: bool,
         #[values(false, true)] update_dvs: bool,
+        #[values(false, true)] reads: bool,
     ) -> Result<()> {
         let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
         let mut txn = snapshot
@@ -409,6 +454,12 @@ mod tests {
         }
         if remove_files {
             txn.remove_files_ref(RelationRef::new("removes", FILE_ID_SCHEMA.clone()));
+        }
+        if reads {
+            txn.reads(Reads {
+                whole_table: true,
+                ..Default::default()
+            });
         }
         if update_dvs {
             txn.update_deletion_vectors_ref(
@@ -423,10 +474,15 @@ mod tests {
             );
         }
 
-        assert_eq!(txn.staged_data_changes.has_adds(), add_files);
-        assert_eq!(txn.staged_data_changes.has_removes(), remove_files);
-        assert_eq!(txn.staged_data_changes.has_dv_inputs(), update_dvs);
-        assert_eq!(txn.staged_data_changes.has_dv_updates(), update_dvs);
+        let staged = &txn.staged_data_changes;
+        assert_eq!(staged.has_adds(), add_files);
+        assert_eq!(staged.has_removes(), remove_files);
+        assert_eq!(staged.has_dv_inputs(), update_dvs);
+        assert_eq!(staged.has_dv_updates(), update_dvs);
+        assert_eq!(
+            staged.reads.as_ref().map(|reads| reads.whole_table),
+            reads.then_some(true)
+        );
         Ok(())
     }
 

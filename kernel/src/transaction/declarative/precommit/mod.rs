@@ -14,8 +14,9 @@
 //! The overall pre-commit validation plan has the following shape:
 //!
 //! 1. Validate staged schemas and select common input fields plus the table's statistics subtree,
-//!    then UNION into a single input stream: staged adds, staged removes, and the row counts of
-//!    each staged file (an AGGREGATE by `file_id`).
+//!    then UNION into a single input stream: staged adds, staged file changes (removes and DV
+//!    updates), the row counts of each staged file (an AGGREGATE by `file_id`), and the new
+//!    deletion vectors without an existing data file row (an ANTI JOIN).
 //! 2. PROJECT the input stream into rows containing a single column for each check (dictated by the
 //!    check's `project_error` expression).
 //! 3. AGGREGATE into a single row containing a single column for each check (taking the
@@ -36,18 +37,18 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 pub(super) use checks::{
-    AddFileFieldsCheck, AppendOnlyCheck, ClusteringStatsCheck, NumRecordsCheck,
+    AddFileFieldsCheck, AppendOnlyCheck, ClusteringStatsCheck, DvUpdateFileCheck, NumRecordsCheck,
     StagedFileFieldsCheck, StagedFileOnceCheck, UnclusteredAddCheck,
 };
 use schemas::{
-    ERROR_SCHEMA, ERROR_SUFFIX, INPUT_SCHEMA, IS_VALID_SUFFIX, RESULT_COLUMNS, RESULT_SCHEMA,
-    STAGED_FILE_IDS_SCHEMA,
+    DV_UPDATE_INPUT_SCHEMA, ERROR_SCHEMA, ERROR_SUFFIX, INPUT_SCHEMA, IS_VALID_SUFFIX,
+    RESULT_COLUMNS, RESULT_SCHEMA, STAGED_FILE_IDS_SCHEMA,
 };
 
-use super::{FILE_ID_SCHEMA, null_except};
+use super::{DV_UPDATE_CHANGE, FILE_ID_SCHEMA, REMOVE_CHANGE, null_except};
 use crate::engine_data::{GetData, RowVisitor};
 use crate::expressions::{
-    ColumnName, Expression, Predicate, Scalar, StructData, col, column_name, null_lit,
+    ColumnName, Expression, Predicate, Scalar, StructData, col, column_name, lit, null_lit,
 };
 use crate::plans::ir::nodes::{Agg, Aggregate};
 use crate::plans::{Plan, PlanBuilder, RelationRef};
@@ -63,6 +64,8 @@ pub(super) type CheckList = Vec<Box<dyn DynStagedDataCheck>>;
 pub(super) struct StagedInputs<'a> {
     pub(super) adds: &'a [RelationRef],
     pub(super) removes: &'a [RelationRef],
+    /// Pairs of new deletion vectors and existing data files.
+    pub(super) dv_updates: &'a [(RelationRef, RelationRef)],
 }
 
 /// Defines a row-level pre-commit rule over the shared input schema.
@@ -270,7 +273,6 @@ fn build_input(inputs: &StagedInputs<'_>, stats_schema: &StructType) -> KernelRe
     ]);
     let add_columns = add_files_schema_with(true, true);
     let mut rows = Vec::new();
-    let mut counts = Vec::new();
     for relation in inputs.adds {
         ensure_input_columns(relation, add_type)?;
         // The add action has only the columns of the add files schema. Any other column fails, so
@@ -285,13 +287,8 @@ fn build_input(inputs: &StagedInputs<'_>, stats_schema: &StructType) -> KernelRe
                 field.name()
             )));
         }
-        let source = PlanBuilder::relation_source(relation.clone());
-        rows.push(input_row(
-            &schema,
-            source.clone(),
-            "add",
-            add_value.clone(),
-        )?);
+        let add = PlanBuilder::relation_source(relation.clone());
+        rows.push(input_row(&schema, add.clone(), "add", add_value.clone())?);
 
         // An add without a clustering provider column has no provider.
         let provider = if relation.schema().contains("clusteringProvider") {
@@ -301,36 +298,111 @@ fn build_input(inputs: &StagedInputs<'_>, stats_schema: &StructType) -> KernelRe
         };
         rows.push(input_row(
             &schema,
-            source.clone(),
+            add,
             "add_clustering",
             Expression::struct_from([col!("path"), provider]),
         )?);
-        counts.push(source.project(
-            Expression::struct_from([col!("path"), col!("path"), null_lit(DataType::STRING)]),
+    }
+
+    // Each staged file change as (relation, `change`, file ID column, value column).
+    let mut file_changes = Vec::new();
+    for relation in inputs.removes {
+        ensure_input_columns(relation, &FILE_ID_SCHEMA)?;
+        file_changes.push((relation, REMOVE_CHANGE, "file_id", None));
+    }
+    for (new_dvs, files) in inputs.dv_updates {
+        ensure_input_columns(new_dvs, &DV_UPDATE_INPUT_SCHEMA)?;
+        ensure_input_columns(files, &DV_UPDATE_INPUT_SCHEMA)?;
+        file_changes.push((new_dvs, DV_UPDATE_CHANGE, "path", Some("deletionVector")));
+        let unmatched = PlanBuilder::relation_source(new_dvs.clone()).anti_join(
+            PlanBuilder::relation_source(files.clone()),
+            [column_name!("path")],
+            [column_name!("path")],
+        )?;
+        rows.push(input_row(
+            &schema,
+            unmatched,
+            "dv_update_file",
+            Expression::struct_from([col!("path"), lit(0i64)]),
+        )?);
+
+        // Every row of a file that the call has in `files` counts, so that a file with two rows
+        // fails. Each row sets both fields, so the aggregate reads one file ID with its count.
+        let existing_rows = PlanBuilder::relation_source(files.clone())
+            .semi_join(
+                PlanBuilder::relation_source(new_dvs.clone()),
+                [column_name!("path")],
+                [column_name!("path")],
+            )?
+            .aggregate_by([column_name!("path")], |aggs| {
+                aggs.aggregate_as(Agg::count_star(), "existing_rows")
+            })?
+            .filter(Predicate::gt(col!("existing_rows"), lit(1i64)))?;
+        rows.push(input_row(
+            &schema,
+            existing_rows,
+            "dv_update_file",
+            Expression::struct_from([col!("path"), col!("existing_rows")]),
+        )?);
+    }
+
+    let mut counts = Vec::new();
+    for relation in inputs.adds {
+        counts.push(PlanBuilder::relation_source(relation.clone()).project(
+            Expression::struct_from([
+                col!("path"),
+                col!("path"),
+                null_lit(DataType::STRING),
+                null_lit(DataType::STRING),
+            ]),
             STAGED_FILE_IDS_SCHEMA.clone(),
         )?);
     }
-    for relation in inputs.removes {
-        ensure_input_columns(relation, &FILE_ID_SCHEMA)?;
+    for (relation, change, id, value) in file_changes {
+        let file_id = Expression::column([id]);
+        let has_value = value.map_or(lit(true), |value| {
+            Expression::from(Predicate::is_not_null(Expression::column([value])))
+        });
+        let staged_file = Expression::struct_from([file_id.clone(), lit(change), has_value]);
         let source = PlanBuilder::relation_source(relation.clone());
         rows.push(input_row(
             &schema,
             source.clone(),
-            "remove",
-            Expression::struct_from([col!("file_id")]),
+            "staged_file",
+            staged_file,
         )?);
-        counts.push(source.project(
-            Expression::struct_from([col!("file_id"), null_lit(DataType::STRING), col!("file_id")]),
-            STAGED_FILE_IDS_SCHEMA.clone(),
-        )?);
+        // The row counts the file ID in the column of its own change kind only.
+        let count_columns = [REMOVE_CHANGE, DV_UPDATE_CHANGE].map(|kind| {
+            if kind == change {
+                file_id.clone()
+            } else {
+                null_lit(DataType::STRING)
+            }
+        });
+        counts.push(
+            source.project(
+                Expression::struct_from(
+                    [file_id, null_lit(DataType::STRING)]
+                        .into_iter()
+                        .chain(count_columns),
+                ),
+                STAGED_FILE_IDS_SCHEMA.clone(),
+            )?,
+        );
     }
     if !counts.is_empty() {
         let counts =
             PlanBuilder::union_all(counts)?.aggregate_by([column_name!("file_id")], |aggs| {
                 aggs.count(column_name!("adds"))
                     .count(column_name!("removes"))
+                    .count(column_name!("dv_updates"))
             })?;
-        let count = Expression::struct_from([col!("file_id"), col!("adds"), col!("removes")]);
+        let count = Expression::struct_from([
+            col!("file_id"),
+            col!("adds"),
+            col!("removes"),
+            col!("dv_updates"),
+        ]);
         rows.push(input_row(&schema, counts, "staged_file_count", count)?);
     }
 

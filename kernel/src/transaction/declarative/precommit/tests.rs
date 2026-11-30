@@ -1,7 +1,8 @@
-use StagedAction::{Add, AddWithStats, Remove};
+use StagedAction::{Add, AddWithStats, DvUpdate, Remove};
 use rstest::rstest;
 
 use super::*;
+use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::arrow::compute::concat_batches;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::sync::plan::SyncPlanExecutor;
@@ -67,15 +68,39 @@ fn add_file_fields(
     )
 }
 
+const fn dv_update(path: Option<&'static str>, has_dv: bool, with_file: bool) -> StagedAction {
+    dv_update_with_rows(path, has_dv, if with_file { 1 } else { 0 })
+}
+
+const fn dv_update_with_rows(
+    path: Option<&'static str>,
+    has_dv: bool,
+    existing_rows: usize,
+) -> StagedAction {
+    DvUpdate {
+        path,
+        has_dv,
+        existing_rows,
+    }
+}
+
 #[rstest]
 #[case::empty(&[], None)]
-#[case::valid(&[Remove(Some("part"))], None)]
-#[case::missing_id(&[Remove(None)],
+#[case::remove(&[Remove(Some("part"))], None)]
+#[case::remove_missing_id(&[Remove(None)],
     Some("A row of remove_files_ref is missing required field 'file_id'"))]
-#[case::empty_id(&[Remove(Some(""))], Some("A row of remove_files_ref has an empty 'file_id'"))]
+#[case::remove_empty_id(&[Remove(Some(""))],
+    Some("A row of remove_files_ref has an empty 'file_id'"))]
+#[case::dv_update(&[dv_update(Some("part"), true, true)], None)]
+#[case::dv_update_missing_path(&[dv_update(None, true, true)],
+    Some("A row of update_deletion_vectors_ref is missing required field 'path'"))]
+#[case::dv_update_empty_path(&[dv_update(Some(""), true, true)],
+    Some("A row of update_deletion_vectors_ref has an empty 'path'"))]
+#[case::dv_update_missing_dv(&[dv_update(Some("part"), false, true)],
+    Some("The row of update_deletion_vectors_ref for 'part' has a null 'deletionVector'"))]
 #[case::ignores_adds(&[Add(None, None, None)], None)]
-#[case::mixed(&[Add(Some("added"), Some(1), Some(1)), Remove(None)],
-    Some("missing required field 'file_id'"))]
+#[case::mixed(&[Add(Some("added"), Some(1), Some(1)), Remove(Some("removed")),
+    dv_update(Some("updated"), false, true)], Some("has a null 'deletionVector'"))]
 fn staged_file_fields(
     #[case] actions: &[StagedAction],
     #[case] error: Option<&str>,
@@ -88,13 +113,19 @@ fn staged_file_fields(
 
 #[rstest]
 #[case::empty(&[], None)]
-#[case::distinct_files(&[Remove(Some("a")), Remove(Some("b"))], None)]
-#[case::distinct_adds(&[Add(Some("f"), Some(1), Some(1)), Add(Some("g"), Some(1), Some(1))], None)]
+#[case::distinct_files(&[Remove(Some("a")), dv_update(Some("c"), true, true)], None)]
 #[case::removes_twice(&[Remove(Some("f")), Remove(Some("f"))],
     Some("remove_files_ref stages the file for 'f' more than once"))]
+#[case::dv_updates_twice(&[dv_update(Some("f"), true, true), dv_update(Some("f"), true, true)],
+    Some("update_deletion_vectors_ref stages the file for 'f' more than once"))]
+#[case::remove_and_dv_update(&[Remove(Some("f")), dv_update(Some("f"), true, true)],
+    Some("The file for 'f' is staged by more than one of"))]
+#[case::distinct_adds(&[Add(Some("f"), Some(1), Some(1)), Add(Some("g"), Some(1), Some(1))], None)]
 #[case::adds_twice(&[Add(Some("f"), Some(1), Some(1)), Add(Some("f"), Some(1), Some(1))],
     Some("Transaction contains multiple AddFile actions for path 'f'"))]
 #[case::add_and_remove(&[Add(Some("f"), Some(1), Some(1)), Remove(Some("f"))],
+    Some("Transaction contains AddFile and a staged change for path 'f'"))]
+#[case::add_and_dv_update(&[Add(Some("f"), Some(1), Some(1)), dv_update(Some("f"), true, true)],
     Some("Transaction contains AddFile and a staged change for path 'f'"))]
 fn staged_file_once(
     #[case] actions: &[StagedAction],
@@ -108,10 +139,30 @@ fn staged_file_once(
 
 #[rstest]
 #[case::empty(&[], None)]
+#[case::matched(&[dv_update(Some("part"), true, true)], None)]
+#[case::unmatched(&[dv_update(Some("part"), true, false)],
+    Some("update_deletion_vectors_ref has no existing data file row for 'part'"))]
+#[case::two_rows_for_one_file(&[dv_update_with_rows(Some("part"), true, 2)],
+    Some("update_deletion_vectors_ref has 2 existing data file rows for 'part'"))]
+#[case::ignores_other_changes(&[Remove(Some("part")), dv_update(Some("other"), true, true)], None)]
+fn dv_update_file(
+    #[case] actions: &[StagedAction],
+    #[case] error: Option<&str>,
+) -> KernelResult<()> {
+    assert_result(
+        run_checks(vec![Box::new(DvUpdateFileCheck)], actions),
+        error,
+    )
+}
+
+#[rstest]
+#[case::empty(&[], None)]
 #[case::adds(&[Add(Some("part"), Some(1), Some(1))], None)]
 #[case::ignores_invalid_adds(&[Add(None, None, None)], None)]
 #[case::removes(&[Remove(Some("part"))], Some("cannot remove file for 'part'"))]
 #[case::missing_id(&[Remove(None)], Some("cannot remove file with missing path"))]
+#[case::dv_updates(&[dv_update(Some("part"), true, true)],
+    Some("cannot change the deletion vector of file for 'part'"))]
 #[case::mixed(&[Add(Some("added"), Some(1), Some(1)), Remove(Some("part"))],
     Some("cannot remove file for 'part'"))]
 fn append_only(#[case] actions: &[StagedAction], #[case] error: Option<&str>) -> KernelResult<()> {
@@ -320,48 +371,77 @@ fn common_input_schema_keeps_table_statistics_independently_of_checks() -> Kerne
     Ok(())
 }
 
+#[test]
+fn input_column_through_a_non_struct_field_fails_with_the_path_error() {
+    let new_dvs = RelationRef::new(
+        "new_dvs",
+        schema_ref! { nullable "path": STRING, nullable "deletionVector": STRING },
+    );
+    let result = ensure_input_columns(&new_dvs, &DV_UPDATE_INPUT_SCHEMA);
+    assert!(
+        matches!(
+            &result,
+            Err(KernelError::Generic(message)) if message.contains("is not a struct")
+        ),
+        "{result:?}"
+    );
+}
+
 #[rstest]
-#[case::add_missing_path(true, SchemaStructPatchBuilder::new().drop("path"), "path")]
-#[case::add_missing_size(true, SchemaStructPatchBuilder::new().drop("size"), "size")]
-#[case::add_missing_time(true, SchemaStructPatchBuilder::new().drop("modificationTime"),
+#[case::add_missing_path("add", SchemaStructPatchBuilder::new().drop("path"), "path")]
+#[case::add_missing_size("add", SchemaStructPatchBuilder::new().drop("size"), "size")]
+#[case::add_missing_time("add", SchemaStructPatchBuilder::new().drop("modificationTime"),
     "modificationTime")]
-#[case::add_missing_stats(true, SchemaStructPatchBuilder::new().drop("stats"), "stats")]
-#[case::add_missing_record_count(true,
+#[case::add_missing_stats("add", SchemaStructPatchBuilder::new().drop("stats"), "stats")]
+#[case::add_missing_record_count("add",
     SchemaStructPatchBuilder::new().drop_at(["stats"], "numRecords"), "numRecords")]
-#[case::add_missing_bound(true,
+#[case::add_missing_bound("add",
     SchemaStructPatchBuilder::new().drop_at(["stats", "minValues"], "physical.id"), "physical.id")]
-#[case::add_wrong_size_type(true, SchemaStructPatchBuilder::new()
+#[case::add_wrong_size_type("add", SchemaStructPatchBuilder::new()
     .replace("size", StructField::nullable("size", DataType::STRING)), "Unexpected input type at size")]
-#[case::add_wrong_stat_type(true, SchemaStructPatchBuilder::new()
+#[case::add_wrong_stat_type("add", SchemaStructPatchBuilder::new()
     .replace_at(["stats"], "numRecords", StructField::nullable("numRecords", DataType::STRING)),
     "Unexpected input type at stats.numRecords")]
-#[case::remove_missing_id(false, SchemaStructPatchBuilder::new().drop("file_id"), "file_id")]
-#[case::remove_wrong_id_type(false, SchemaStructPatchBuilder::new()
+#[case::remove_missing_id("remove", SchemaStructPatchBuilder::new().drop("file_id"), "file_id")]
+#[case::remove_wrong_id_type("remove", SchemaStructPatchBuilder::new()
     .replace("file_id", StructField::nullable("file_id", DataType::LONG)),
     "Unexpected input type at file_id")]
+#[case::new_dv_missing_dv("new_dv", SchemaStructPatchBuilder::new().drop("deletionVector"),
+    "deletionVector")]
+#[case::new_dv_wrong_path_type("new_dv", SchemaStructPatchBuilder::new()
+    .replace("path", StructField::nullable("path", DataType::LONG)), "Unexpected input type at path")]
+#[case::dv_file_missing_path("dv_file", SchemaStructPatchBuilder::new().drop("path"), "path")]
 fn rejects_missing_or_mistyped_input_columns(
-    #[case] is_add: bool,
+    #[case] input: &str,
     #[case] patch: SchemaStructPatchBuilder,
     #[case] expected_error: &str,
 ) -> KernelResult<()> {
-    let schema = if is_add {
-        fields_input(Some("part"), Some(1), Some(1))?
-            .build()?
-            .schema
-    } else {
-        schema_ref! { nullable "file_id": STRING }
+    let dv_schema = schema_ref! {
+        nullable "path": STRING,
+        nullable "deletionVector": (DeletionVectorDescriptor::to_schema()),
     };
-    let source = RelationRef::new("invalid", Arc::new(patch.build(&schema)?));
+    let schema = match input {
+        "add" => {
+            fields_input(Some("part"), Some(1), Some(1))?
+                .build()?
+                .schema
+        }
+        "remove" => schema_ref! { nullable "file_id": STRING },
+        _ => dv_schema.clone(),
+    };
+    let invalid = RelationRef::new("invalid", Arc::new(patch.build(&schema)?));
+    let valid_dvs = RelationRef::new("valid", dv_schema);
+    let mut staged = StagedRelations::default();
+    match input {
+        "add" => staged.adds.push(invalid),
+        "remove" => staged.removes.push(invalid),
+        "new_dv" => staged.dv_updates.push((invalid, valid_dvs)),
+        _ => staged.dv_updates.push((valid_dvs, invalid)),
+    }
     let checks: CheckList = vec![
         Box::new(AddFileFieldsCheck),
         Box::new(StagedFileFieldsCheck),
     ];
-    let (adds, removes) = if is_add {
-        (vec![source], vec![])
-    } else {
-        (vec![], vec![source])
-    };
-    let staged = StagedRelations { adds, removes };
     let error = build_plan(&staged.inputs(), &checks, &STATS_SCHEMA).unwrap_err();
     assert!(
         matches!(&error, KernelError::Schema(message) if message.contains(expected_error)),

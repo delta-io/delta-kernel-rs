@@ -83,7 +83,7 @@ mod write_state;
 
 pub use bound_write_context::BoundWriteContext;
 #[cfg(feature = "declarative-plans")]
-pub use declarative::FILE_ID_SCHEMA;
+pub use declarative::{FILE_ID_SCHEMA, Reads};
 #[cfg(feature = "declarative-plans")]
 pub use exec_mode::Declarative;
 pub use exec_mode::{ExecutionMode, Imperative};
