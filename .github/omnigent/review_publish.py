@@ -10,6 +10,9 @@ from markdown_utils import markdown_lines
 
 
 BOT_MARKER = "<!-- ai-review-bot -->"
+REVISION_MARKER = re.compile(
+    r"<!-- ai-review-revision base=([0-9a-f]{40}) head=([0-9a-f]{40}) -->"
+)
 AI_REVIEW_TITLE = "🤖 AI Review 🧐"
 FINDING_FEEDBACK_PROMPT = (
     "Feedback: react 👍 if helpful, 👎 if unhelpful or incorrect, "
@@ -71,7 +74,7 @@ def extract_marked_review(raw: str, marker: str) -> str:
 
 def strip_review_body(body: str) -> str:
     """Extract assessment text from main comments or wrapped review bodies."""
-    body = body.strip()
+    body = REVISION_MARKER.sub("", body).strip()
     if body.startswith(BOT_MARKER):
         body = body[len(BOT_MARKER) :].lstrip()
     body = re.sub(r"^<!-- ai-review-main \{[^\n]*\} -->\s*", "", body)
