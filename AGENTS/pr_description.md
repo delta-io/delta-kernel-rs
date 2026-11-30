@@ -18,7 +18,7 @@ start, what was verified, what is out of scope.
 
 - The human reviewers. Two approvals are required, and reviewers cross-check the description
   against the code.
-- The [CI AI reviewer](../.github/omnigent/reviewer/README.md#pr-description-input).
+- The [CI AI reviewer](../.github/omnigent/reviewer/README.md).
   It checks claims in the title and description against the diff and flags a description that
   misstates the change.
 - `git log`. Merges are squash-only and the PR body becomes the commit message. Anything in the
@@ -46,8 +46,8 @@ relationships a reviewer needs to understand; avoid a file inventory or a line-b
 
 - Put the motivation and key behavior first. Keep the description concise, with enough context for
   reviewers to assess the change.
-- Omit `Why` when `What changes` already makes the reason clear. Usually omit call-path and design
-  sections; a sentence in `What changes` is often enough.
+- Omit `## Why` when `## What changes` already makes the reason clear. Usually omit call-path and
+  design sections; a sentence in `## What changes` is often enough.
 - ASCII only; the [body validator](../.github/workflows/pr-body-validator.yml) rejects other
   characters.
 - One line per paragraph and per list item. GitHub renders a single newline as a line break.
@@ -58,9 +58,9 @@ relationships a reviewer needs to understand; avoid a file inventory or a line-b
 ### Stacked PRs
 
 Each PR in a stack gets a description that stands alone: its reason, the changes relative to the
-parent, and material work left to later PRs. A separate `Why` is needed only when `What changes`
-does not explain the reason. Keep the stack banner that the stacking tool writes at the top, and do
-not duplicate it. Say "Stacked on #N" in the first line of the body.
+parent, and material work left to later PRs. A separate `## Why` is needed only when
+`## What changes` does not explain the reason. Keep the stack banner that the stacking tool writes
+at the top, and do not duplicate it. Say "Stacked on #N" in the first line of the body.
 
 ### Recipe for agents
 
@@ -91,7 +91,8 @@ Pre-submit checklist:
 Check each section against [the section guidance](#template-sections).
 
 - Required headings present: `## What changes` and `## How do you know it works?`.
-- `Why` adds motivation missing from `What changes`; other optional sections add necessary context.
+- `## Why` adds motivation missing from `## What changes`; other optional sections add necessary
+  context.
 - Public API section present for public API changes, including behavior changes.
 - Breaking changes called out clearly, with impact explained and `!` in the title.
 - Every test name in the testing section exists in the diff or the repository.
@@ -104,7 +105,7 @@ Check each section against [the section guidance](#template-sections).
 
 ### Section `## Why`
 
-Optional. Omit this section when `What changes` already makes the reason clear. Otherwise explain
+Optional. Omit this section when `## What changes` already makes the reason clear. Otherwise explain
 the missing motivation, often in one sentence. Link the issue or protocol section when relevant.
 These are examples of useful context, not requirements to supply a cost and affected party for
 every PR:
@@ -128,7 +129,7 @@ the mechanism.
 ### Section `## What changes`
 
 Describe what the PR changes, making the behavior before and after clear where the distinction
-matters. Explain why the difference matters here if it is not already explained under `Why`.
+matters. If the reason is apparent from the change or explained in `## Why`, do not repeat it here.
 Lead with the user-visible or API-visible change when there is one. For a refactor, explain what is
 reorganized and what behavior stays the same. Mention every material change; omit routine details.
 For several independent problems, a short block per problem can help.
@@ -141,7 +142,7 @@ that.
 ### Section `### Call path and data flow`
 
 Usually omit this section. Add it only for an important interaction that the summary and diff leave
-unclear. Prefer a sentence in `What changes` when that suffices. Show the relevant entry point,
+unclear. Prefer a sentence in `## What changes` when that suffices. Show the relevant entry point,
 changed step, input/output, and consumer; include unchanged components only when they explain the
 interaction. Distinguish separate phases from a single call stack.
 
@@ -169,7 +170,7 @@ from `cargo semver-checks`.
 
 Usually omit this section. Add it only for material rationale that the summary and diff leave
 unclear: a consequential design decision, constraint, invariant, or scope choice. Prefer a sentence
-in `What changes` when that suffices. Explain relevant alternatives only if they were considered;
+in `## What changes` when that suffices. Explain relevant alternatives only if they were considered;
 do not invent them or turn routine implementation choices into design notes.
 
 Forms that work:

@@ -21,7 +21,7 @@ Correct the broken link to the checkpoint guide.
 Opened the replacement link and confirmed it reaches the checkpoint guide.
 ```
 
-The change explains its purpose. A separate Why would repeat it; call-path and design sections
+The change explains its purpose. A separate `## Why` would repeat it; call-path and design sections
 would add nothing.
 
 **Good, a small internal test-helper fix:**
@@ -84,7 +84,7 @@ The stale behavior and the complexity it leaves at every call site. (refactor, c
 Add debug logging for snapshot construction so failures are easier to diagnose.
 ```
 For a small logging-only PR, this may be enough motivation. Add the specific diagnostic gap only
-when it helps explain the logging change; do not invent a cost or affected caller to fill Why.
+when it helps explain the logging change; do not invent a cost or affected caller to fill `## Why`.
 
 **Medium:**
 
@@ -92,7 +92,8 @@ when it helps explain the logging change; do not invent a cost or affected calle
 Snapshot hints now accept compacted log paths.
 ```
 The new behavior is clear, but the reason is not. Explain the old behavior and its consequence if
-What changes does not already do so. Otherwise omit Why rather than repeating that explanation.
+`## What changes` does not already do so. Otherwise omit `## Why` rather than repeating that
+explanation.
 
 **Bad:**
 
@@ -122,7 +123,7 @@ covering versions 3 through 8, the commit cover was `[12, 11, 3.8]`. It is now `
 the checkpoint already covers versions 3 through 8.
 ```
 The old and new commit covers make the difference explicit on concrete data. For a small PR, this
-can supply both the change and its reason; a separate Why or call-path section may be unnecessary.
+can supply the change and its reason; a separate `## Why` or call-path section may be unnecessary.
 
 ```text
 | Expression                           | Before     | After      |
