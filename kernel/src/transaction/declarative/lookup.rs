@@ -52,6 +52,8 @@ const LOOKUP_RELATION_NAME: &str = "staged_file_lookup";
 /// - `num_records`: the `numRecords` of the live add's JSON stats, or null when the stats have
 ///   none.
 /// - `new_deletion_vector`: the new deletion vector of a `dv_update` change.
+/// - `read_deletion_vector` and `read_size`: the deletion vector and the size of the file in its
+///   `existing_data_files` row, for a `dv_update` change.
 /// - The scan-row columns, from the live add of the file on the read snapshot. They are null when
 ///   the file has no live add. `path` is the live add's path, and `deletionVector` is its current
 ///   deletion vector.
@@ -62,6 +64,8 @@ pub(super) static STAGED_FILE_LOOKUP_SCHEMA: LazyLock<SchemaRef> = lazy_schema_r
     not_null "change": STRING,
     nullable "num_records": LONG,
     nullable "new_deletion_vector": (DeletionVectorDescriptor::to_schema()),
+    nullable "read_deletion_vector": (DeletionVectorDescriptor::to_schema()),
+    nullable "read_size": LONG,
     ..(SCAN_ROW_SCHEMA.fields().cloned()),
     not_null "live_adds": LONG,
 };
@@ -116,11 +120,16 @@ pub(super) fn retain_lookup(
     Ok(executor.execute_and_retain(LOOKUP_RELATION_NAME, lookup)?)
 }
 
-/// Checks the lookup for a corrupt table or a staged file that the read snapshot lacks.
+/// Checks the lookup for a corrupt table, a staged file that the read snapshot lacks, and a
+/// deletion vector update whose file changed after the read.
 ///
 /// Returns an error when a staged file has more than one live add, because the table is corrupt.
-/// Returns [`CommitFailure::FileGone`] when a staged file has no live add. Both report the least
-/// `file_id`, so the result does not depend on the row order of the executor.
+/// Returns [`CommitFailure::FileGone`] when a staged file has no live add. Returns
+/// [`CommitFailure::CannotRebase`] when the deletion vector identity (`storageType`,
+/// `pathOrInlineDv` and `offset`) or the size of a file with a deletion vector update differs from
+/// its `existing_data_files` row. `FileGone` takes
+/// precedence over `CannotRebase`. Each failure reports the least `file_id`, so the result does
+/// not depend on the row order of the executor.
 pub(super) fn check_lookup(
     executor: &dyn ScopedPlanExecutor,
     lookup: &RelationRef,
@@ -141,9 +150,11 @@ pub(super) fn check_lookup(
             "Table has more than one live add for staged file {file_id}"
         )));
     }
-    Ok(least
-        .no_live_add
-        .map(|file_id| CommitFailure::FileGone { file_id }))
+    if let Some(file_id) = least.no_live_add {
+        return Ok(Some(CommitFailure::FileGone { file_id }));
+    }
+    Ok(least_changed_dv_update(executor, lookup)?
+        .map(|file_id| CommitFailure::CannotRebase { file_id }))
 }
 
 /// Checks each deletion vector update of the lookup before the commit writes anything.
@@ -184,6 +195,77 @@ pub(super) fn check_dv_update_rows(
     visit_plan_batches(executor, plan, |batch| {
         RowVisitor::visit_rows_of(&mut check, batch)
     })
+}
+
+/// The columns of the rebase check rows: the `file_id` and whether the file changed.
+static REBASE_CHECK_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    nullable "file_id": STRING,
+    nullable "changed": BOOLEAN,
+};
+
+static REBASE_CHECK_COLUMNS: LazyLock<ColumnNamesAndTypes> =
+    LazyLock::new(|| REBASE_CHECK_SCHEMA.leaves(None));
+
+/// Returns the least `file_id` of a deletion vector update whose file changed after the read, or
+/// `None`. The file changed when its current deletion vector identity (`storageType`,
+/// `pathOrInlineDv` and `offset`) or its size differs from its `existing_data_files` row. The
+/// modification time is not compared, because a table with
+/// adaptive metadata sets it to 0. The rows are checked one batch at a time.
+fn least_changed_dv_update(
+    executor: &dyn ScopedPlanExecutor,
+    lookup: &RelationRef,
+) -> KernelResult<Option<String>> {
+    let differs = |field: &str| {
+        Predicate::distinct(
+            Expression::column(["deletionVector", field]),
+            Expression::column(["read_deletion_vector", field]),
+        )
+    };
+    let mut changed: Vec<Predicate> = ["storageType", "pathOrInlineDv", "offset"]
+        .map(differs)
+        .into_iter()
+        .collect();
+    changed.push(Predicate::distinct(col!("size"), col!("read_size")));
+    let plan = PlanBuilder::relation_source(lookup.clone())
+        .filter(Predicate::eq(col!("change"), lit(DV_UPDATE_CHANGE)))?
+        .project(
+            Expression::struct_from([
+                col!(FILE_ID_NAME),
+                Expression::from(Predicate::or_from(changed)),
+            ]),
+            REBASE_CHECK_SCHEMA.clone(),
+        )?
+        .build()?;
+    let mut least = LeastChangedFile::default();
+    visit_plan_batches(executor, plan, |batch| {
+        RowVisitor::visit_rows_of(&mut least, batch)
+    })?;
+    Ok(least.file_id)
+}
+
+/// Keeps the least `file_id` of the rows whose `changed` column is true.
+#[derive(Default)]
+struct LeastChangedFile {
+    file_id: Option<String>,
+}
+
+impl RowVisitor for LeastChangedFile {
+    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+        REBASE_CHECK_COLUMNS.as_ref()
+    }
+
+    fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
+        for row in 0..row_count {
+            if getters[1].get_bool(row, "changed")? != Some(true) {
+                continue;
+            }
+            let file_id = getters[0].get_str(row, FILE_ID_NAME)?.unwrap_or_default();
+            if self.file_id.as_deref().is_none_or(|least| file_id < least) {
+                self.file_id = Some(file_id.to_string());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A staged file whose live-add count is not one, with that count.
@@ -334,7 +416,7 @@ fn staged_rows(staged: &Declarative, schema: &SchemaRef) -> KernelResult<Vec<Pla
         );
         rows.push(PlanBuilder::relation_source(files.clone()).project(row, schema.clone())?);
     }
-    for (new_dvs, _) in &staged.dv_updates {
+    for (new_dvs, files) in &staged.dv_updates {
         let row = lookup_row(
             schema,
             col!("path"),
@@ -344,6 +426,23 @@ fn staged_rows(staged: &Declarative, schema: &SchemaRef) -> KernelResult<Vec<Pla
             ],
         );
         rows.push(PlanBuilder::relation_source(new_dvs.clone()).project(row, schema.clone())?);
+
+        // The pre-commit check requires exactly one row in `files` for each new deletion vector,
+        // so this yields one row per path. `first_non_null` of the read columns relies on that.
+        let read_files = PlanBuilder::relation_source(files.clone()).semi_join(
+            PlanBuilder::relation_source(new_dvs.clone()),
+            [column_name!("path")],
+            [column_name!("path")],
+        )?;
+        let row = lookup_row(
+            schema,
+            col!("path"),
+            vec![
+                ("read_deletion_vector", col!("deletionVector")),
+                ("read_size", col!("size")),
+            ],
+        );
+        rows.push(read_files.project(row, schema.clone())?);
     }
     Ok(rows)
 }

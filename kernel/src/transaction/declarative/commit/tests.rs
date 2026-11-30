@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
 use rstest::rstest;
@@ -12,7 +12,7 @@ use crate::committer::{
 };
 use crate::crc::FileStats;
 use crate::engine::sync::SyncEngine;
-use crate::engine::sync::plan::SyncPlanExecutor;
+use crate::engine::sync::plan::{ScopedSyncPlanExecutor, SyncPlanExecutor};
 use crate::expressions::{MapData, Predicate, UnaryExpressionOp};
 use crate::metrics::{CommitFailureReason, MetricEvent};
 use crate::plans::Operation;
@@ -1856,6 +1856,238 @@ fn dv_update_of_a_file_removed_by_a_later_commit_fails_before_any_write() -> Res
         failure,
         CommitFailure::FileGone {
             file_id: "a.parquet".to_string()
+        }
+    );
+    assert_no_version_written(&url, 3)
+}
+
+/// Builds a table with `a.parquet` of size 10 at version 1, and retains its scan rows as read at
+/// version 1. Version 2 removes `a.parquet`, and version 3 adds it again with size 20, so the read
+/// file has changed. The table is at version 3 when this returns.
+fn table_with_a_file_resized_after_the_read(
+    executor: &ScopedSyncPlanExecutor,
+) -> Result<(Url, TempDir, RelationRef)> {
+    let (url, dir) = create_test_table(&[("delta.enableDeletionVectors", "true")])?;
+    let engine = SyncEngine::new();
+    let add = r#"{"add":{"path":"a.parquet","partitionValues":{},"size":10,"modificationTime":1,"dataChange":true,"stats":"{\"numRecords\":10}"}}"#;
+    write_commit(&url, 1, &[add])?;
+    let read_snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
+    let read_files = stage_scan_rows(executor, &engine, &read_snapshot)?;
+    let remove = r#"{"remove":{"path":"a.parquet","deletionTimestamp":2,"dataChange":true}}"#;
+    write_commit(&url, 2, &[remove])?;
+    let resized = r#"{"add":{"path":"a.parquet","partitionValues":{},"size":20,"modificationTime":3,"dataChange":true,"stats":"{\"numRecords\":10}"}}"#;
+    write_commit(&url, 3, &[resized])?;
+    Ok((url, dir, read_files))
+}
+
+#[test]
+fn dv_update_of_a_file_with_a_changed_deletion_vector_returns_cannot_rebase() -> Result<()> {
+    let (url, _dir) = dv_table_with_a_file(Some(10))?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+
+    // T's scan reads version 1, where `a.parquet` has no deletion vector.
+    let read_snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
+    let read_files = stage_scan_rows(&executor, &engine, &read_snapshot)?;
+
+    // A winner gives `a.parquet` a deletion vector at version 2.
+    let winner_dv = dv_descriptor("ab^-aqEH.-t@S}K{vb[*k^", 1)?;
+    let mut winner = imperative_append(&url, &engine)?;
+    let existing_files = read_snapshot
+        .scan_builder()
+        .build()?
+        .scan_metadata(&engine)?
+        .map(|metadata| metadata.map(|metadata| metadata.scan_files));
+    winner.update_deletion_vectors(
+        HashMap::from([("a.parquet".to_string(), winner_dv)]),
+        existing_files,
+    )?;
+    winner.commit(&engine)?.unwrap_committed();
+
+    // T is built on version 2, but its scan read version 1.
+    let mut txn = declarative_append(&url, &engine)?;
+    let dv = dv_descriptor("AAAAAAAA", 0)?;
+    txn.update_deletion_vectors_ref(stage_new_dv(&executor, "a.parquet", &dv)?, read_files);
+    let CommitResult::Failed(failure) = txn.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a failed commit").into());
+    };
+    assert_eq!(
+        failure,
+        CommitFailure::CannotRebase {
+            file_id: "a.parquet".to_string()
+        }
+    );
+    assert_no_version_written(&url, 3)
+}
+
+#[test]
+fn dv_update_of_a_file_resized_after_the_read_returns_cannot_rebase() -> Result<()> {
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir, read_files) = table_with_a_file_resized_after_the_read(&executor)?;
+    let engine = SyncEngine::new();
+
+    let mut txn = declarative_append(&url, &engine)?;
+    let dv = dv_descriptor("ab^-aqEH.-t@S}K{vb[*k^", 1)?;
+    txn.update_deletion_vectors_ref(stage_new_dv(&executor, "a.parquet", &dv)?, read_files);
+    let CommitResult::Failed(failure) = txn.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a failed commit").into());
+    };
+    assert_eq!(
+        failure,
+        CommitFailure::CannotRebase {
+            file_id: "a.parquet".to_string()
+        }
+    );
+    assert_no_version_written(&url, 4)
+}
+
+#[rstest]
+#[case::a_first(["a.parquet", "b.parquet"])]
+#[case::b_first(["b.parquet", "a.parquet"])]
+fn dv_updates_of_two_changed_files_in_one_batch_return_cannot_rebase_for_the_least(
+    #[case] staged_order: [&str; 2],
+) -> Result<()> {
+    let (url, _dir) = create_test_table(&[("delta.enableDeletionVectors", "true")])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let add_a = add_action_json("a.parquet", r#"{"numRecords":10}"#)?;
+    let add_b = add_action_json("b.parquet", r#"{"numRecords":10}"#)?;
+    write_commit(&url, 1, &[add_a.as_str(), add_b.as_str()])?;
+
+    // T's scan reads version 1, where neither file has a deletion vector.
+    let read_snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
+    let read_files = stage_scan_rows(&executor, &engine, &read_snapshot)?;
+
+    // A winner gives both files a deletion vector at version 2.
+    let winner_dv = dv_descriptor("ab^-aqEH.-t@S}K{vb[*k^", 1)?;
+    let mut winner = imperative_append(&url, &engine)?;
+    let existing_files = read_snapshot
+        .scan_builder()
+        .build()?
+        .scan_metadata(&engine)?
+        .map(|metadata| metadata.map(|metadata| metadata.scan_files));
+    winner.update_deletion_vectors(
+        HashMap::from([
+            ("a.parquet".to_string(), winner_dv.clone()),
+            ("b.parquet".to_string(), winner_dv),
+        ]),
+        existing_files,
+    )?;
+    winner.commit(&engine)?.unwrap_committed();
+
+    // T stages both deletion vector updates in one batch of one relation.
+    let mut txn = declarative_append(&url, &engine)?;
+    let dv = dv_descriptor("AAAAAAAA", 0)?;
+    let rows = Vec::from_iter(staged_order.map(|path| (path, &dv)));
+    txn.update_deletion_vectors_ref(stage_new_dv_batches(&executor, &[rows])?, read_files);
+    let CommitResult::Failed(failure) = txn.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a failed commit").into());
+    };
+    assert_eq!(
+        failure,
+        CommitFailure::CannotRebase {
+            file_id: "a.parquet".to_string()
+        }
+    );
+    assert_no_version_written(&url, 3)
+}
+
+#[rstest]
+#[case::a_first(vec![vec![("a.parquet", 20), ("b.parquet", 20)]], Some("a.parquet"))]
+#[case::b_first(vec![vec![("b.parquet", 20), ("a.parquet", 20)]], Some("a.parquet"))]
+#[case::changed_file_in_second_batch(
+    vec![vec![("a.parquet", 10), ("b.parquet", 10)], vec![("c.parquet", 20)]],
+    Some("c.parquet")
+)]
+#[case::no_changed_file(vec![vec![("a.parquet", 10)], vec![("b.parquet", 10)]], None)]
+fn cannot_rebase_names_the_least_changed_file_in_any_row_order_or_batch(
+    #[case] batches: Vec<Vec<(&str, i64)>>,
+    #[case] least_changed: Option<&str>,
+) -> Result<()> {
+    let executor = SyncPlanExecutor::default().get_scoped();
+    // Each file was read with size 10, so a file with another current size has changed.
+    let dv_update = |&(file_id, size): &(&str, i64)| {
+        lookup_row_values(&[
+            ("file_id", file_id.into()),
+            ("change", DV_UPDATE_CHANGE.into()),
+            ("path", file_id.into()),
+            ("size", size.into()),
+            ("read_size", 10i64.into()),
+            ("live_adds", 1i64.into()),
+        ])
+    };
+    let rows = batches
+        .iter()
+        .map(|batch| {
+            batch
+                .iter()
+                .map(dv_update)
+                .collect::<KernelResult<Vec<_>>>()
+        })
+        .collect::<KernelResult<Vec<_>>>()?;
+    let lookup = retain_lookup_relation(&executor, rows)?;
+    assert_eq!(relation_batches(&executor, &lookup)?.len(), batches.len());
+
+    assert_eq!(
+        check_lookup(&executor, &lookup)?,
+        least_changed.map(|file_id| CommitFailure::CannotRebase {
+            file_id: file_id.to_string()
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn cannot_rebase_commit_records_the_cannot_rebase_failure_reason() -> Result<()> {
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir, read_files) = table_with_a_file_resized_after_the_read(&executor)?;
+    let engine = SyncEngine::new();
+
+    let mut txn = declarative_append(&url, &engine)?;
+    let dv = dv_descriptor("ab^-aqEH.-t@S}K{vb[*k^", 1)?;
+    txn.update_deletion_vectors_ref(stage_new_dv(&executor, "a.parquet", &dv)?, read_files);
+    assert!(matches!(
+        txn.commit_declarative(&engine, &executor)?,
+        CommitResult::Failed(CommitFailure::CannotRebase { .. })
+    ));
+    assert_eq!(
+        commit_failure_reasons(&reporter),
+        vec![CommitFailureReason::CannotRebase]
+    );
+    Ok(())
+}
+
+#[test]
+fn file_gone_takes_precedence_over_cannot_rebase_in_one_commit() -> Result<()> {
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let (url, _dir) = create_test_table(&[("delta.enableDeletionVectors", "true")])?;
+    let engine = SyncEngine::new();
+    // Version 1 has `a.parquet` and `b.parquet`, each with 10 records.
+    let add_a = r#"{"add":{"path":"a.parquet","partitionValues":{},"size":10,"modificationTime":1,"dataChange":true,"stats":"{\"numRecords\":10}"}}"#;
+    let add_b = r#"{"add":{"path":"b.parquet","partitionValues":{},"size":10,"modificationTime":1,"dataChange":true,"stats":"{\"numRecords\":10}"}}"#;
+    write_commit(&url, 1, &[add_a, add_b])?;
+    let read_snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
+    let read_files = stage_scan_rows(&executor, &engine, &read_snapshot)?;
+    // Version 2 gives `a.parquet` a deletion vector and removes `b.parquet`.
+    let remove_a = r#"{"remove":{"path":"a.parquet","deletionTimestamp":2,"dataChange":true}}"#;
+    let add_a_with_dv = r#"{"add":{"path":"a.parquet","partitionValues":{},"size":10,"modificationTime":2,"dataChange":true,"stats":"{\"numRecords\":10}","deletionVector":{"storageType":"i","pathOrInlineDv":"ab^-aqEH.-t@S}K{vb[*k^","sizeInBytes":10,"cardinality":1}}}"#;
+    let remove_b = r#"{"remove":{"path":"b.parquet","deletionTimestamp":2,"dataChange":true}}"#;
+    write_commit(&url, 2, &[remove_a, add_a_with_dv, remove_b])?;
+
+    // T is built on version 2, and reads version 1.
+    let mut txn = declarative_append(&url, &engine)?;
+    let dv = dv_descriptor("AAAAAAAA", 0)?;
+    txn.update_deletion_vectors_ref(stage_new_dv(&executor, "a.parquet", &dv)?, read_files);
+    stage_removes(&mut txn, &executor, &["b.parquet"])?;
+    let CommitResult::Failed(failure) = txn.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a failed commit").into());
+    };
+    assert_eq!(
+        failure,
+        CommitFailure::FileGone {
+            file_id: "b.parquet".to_string()
         }
     );
     assert_no_version_written(&url, 3)

@@ -511,6 +511,7 @@ void print_metric(MetricEvent event) {
     case CommitFailureReasonRetryableIo: printf(" Retryable IO,\n"); break;
     case CommitFailureReasonError: printf(" Error,\n"); break;
     case CommitFailureReasonFileGone: printf(" File gone,\n"); break;
+    case CommitFailureReasonCannotRebase: printf(" Cannot rebase,\n"); break;
     }
     PM_END;
     return;

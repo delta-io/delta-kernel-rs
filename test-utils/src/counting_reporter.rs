@@ -420,9 +420,9 @@ impl MetricsReporter for CountingReporter {
             MetricEvent::TransactionCommitFailure(e) => match e.reason {
                 CommitFailureReason::Conflict => self.commit_conflicts.inc(),
                 CommitFailureReason::RetryableIo => self.commit_retryable_failures.inc(),
-                CommitFailureReason::Error | CommitFailureReason::FileGone => {
-                    self.commit_errors.inc()
-                }
+                CommitFailureReason::Error
+                | CommitFailureReason::FileGone
+                | CommitFailureReason::CannotRebase => self.commit_errors.inc(),
             },
             // Intentionally not tracked. Add counters if needed.
             MetricEvent::ProtocolMetadataLoadSuccess(_)

@@ -41,8 +41,8 @@ pub(super) use checks::{
     StagedFileFieldsCheck, StagedFileOnceCheck, UnclusteredAddCheck,
 };
 use schemas::{
-    DV_UPDATE_INPUT_SCHEMA, ERROR_SCHEMA, ERROR_SUFFIX, INPUT_SCHEMA, IS_VALID_SUFFIX,
-    RESULT_COLUMNS, RESULT_SCHEMA, STAGED_FILE_IDS_SCHEMA,
+    DV_UPDATE_FILES_INPUT_SCHEMA, DV_UPDATE_INPUT_SCHEMA, ERROR_SCHEMA, ERROR_SUFFIX, INPUT_SCHEMA,
+    IS_VALID_SUFFIX, RESULT_COLUMNS, RESULT_SCHEMA, STAGED_FILE_IDS_SCHEMA,
 };
 
 use super::{DV_UPDATE_CHANGE, FILE_ID_SCHEMA, REMOVE_CHANGE, null_except};
@@ -417,7 +417,7 @@ fn build_input(
     }
     for (new_dvs, files) in inputs.dv_updates {
         ensure_input_columns(new_dvs, &DV_UPDATE_INPUT_SCHEMA)?;
-        ensure_input_columns(files, &DV_UPDATE_INPUT_SCHEMA)?;
+        ensure_input_columns(files, &DV_UPDATE_FILES_INPUT_SCHEMA)?;
         file_changes.push((new_dvs, DV_UPDATE_CHANGE, "path", Some("deletionVector")));
         let unmatched = PlanBuilder::relation_source(new_dvs.clone()).anti_join(
             PlanBuilder::relation_source(files.clone()),

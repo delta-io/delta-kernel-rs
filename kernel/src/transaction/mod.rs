@@ -1042,12 +1042,17 @@ pub enum CommitFailure {
     /// the read snapshot of the transaction. For example, the transaction was built after another
     /// writer removed the file.
     FileGone { file_id: String },
+    /// A file that `update_deletion_vectors_ref` stages changed after the transaction read it. Its
+    /// deletion vector identity (`storageType`, `pathOrInlineDv` and `offset`) or its size differs
+    /// from the one in its `existing_data_files` row.
+    CannotRebase { file_id: String },
 }
 
 impl From<&CommitFailure> for CommitFailureReason {
     fn from(failure: &CommitFailure) -> Self {
         match failure {
             CommitFailure::FileGone { .. } => CommitFailureReason::FileGone,
+            CommitFailure::CannotRebase { .. } => CommitFailureReason::CannotRebase,
         }
     }
 }

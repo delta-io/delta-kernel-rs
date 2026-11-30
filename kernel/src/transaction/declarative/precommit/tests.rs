@@ -408,6 +408,7 @@ fn input_column_through_a_non_struct_field_fails_with_the_path_error() {
 #[case::new_dv_wrong_path_type("new_dv", SchemaStructPatchBuilder::new()
     .replace("path", StructField::nullable("path", DataType::LONG)), "Unexpected input type at path")]
 #[case::dv_file_missing_path("dv_file", SchemaStructPatchBuilder::new().drop("path"), "path")]
+#[case::dv_file_missing_size("dv_file", SchemaStructPatchBuilder::new().drop("size"), "size")]
 fn rejects_missing_or_mistyped_input_columns(
     #[case] input: &str,
     #[case] patch: SchemaStructPatchBuilder,
@@ -417,6 +418,11 @@ fn rejects_missing_or_mistyped_input_columns(
         nullable "path": STRING,
         nullable "deletionVector": (DeletionVectorDescriptor::to_schema()),
     };
+    let files_schema = schema_ref! {
+        nullable "path": STRING,
+        nullable "size": LONG,
+        nullable "deletionVector": (DeletionVectorDescriptor::to_schema()),
+    };
     let schema = match input {
         "add" => {
             fields_input(Some("part"), Some(1), Some(1))?
@@ -424,15 +430,17 @@ fn rejects_missing_or_mistyped_input_columns(
                 .schema
         }
         "remove" => schema_ref! { nullable "file_id": STRING },
-        _ => dv_schema.clone(),
+        "new_dv" => dv_schema.clone(),
+        _ => files_schema.clone(),
     };
     let invalid = RelationRef::new("invalid", Arc::new(patch.build(&schema)?));
-    let valid_dvs = RelationRef::new("valid", dv_schema);
+    let valid_dvs = RelationRef::new("valid_dvs", dv_schema);
+    let valid_files = RelationRef::new("valid_files", files_schema);
     let mut staged = StagedRelations::default();
     match input {
         "add" => staged.adds.push(invalid),
         "remove" => staged.removes.push(invalid),
-        "new_dv" => staged.dv_updates.push((invalid, valid_dvs)),
+        "new_dv" => staged.dv_updates.push((invalid, valid_files)),
         _ => staged.dv_updates.push((valid_dvs, invalid)),
     }
     // The stats leaves are read only by the checks that need them, so NumRecordsCheck runs here.

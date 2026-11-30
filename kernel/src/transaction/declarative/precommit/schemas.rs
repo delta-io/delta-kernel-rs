@@ -73,9 +73,18 @@ pub(super) static INPUT_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     },
 };
 
-/// The columns that the plan reads from both relations of an `update_deletion_vectors_ref` call.
+/// The columns that the commit reads from the `new_dv_descriptors` relation of an
+/// `update_deletion_vectors_ref` call.
 pub(super) static DV_UPDATE_INPUT_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     nullable "path": STRING,
+    nullable "deletionVector": (DeletionVectorDescriptor::to_schema()),
+};
+
+/// The columns that the commit reads from the `existing_data_files` relation of an
+/// `update_deletion_vectors_ref` call. The staged-file lookup reads `size`.
+pub(super) static DV_UPDATE_FILES_INPUT_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    nullable "path": STRING,
+    nullable "size": LONG,
     nullable "deletionVector": (DeletionVectorDescriptor::to_schema()),
 };
 

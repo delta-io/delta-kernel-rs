@@ -100,10 +100,21 @@ impl StagedRelations {
                         nullable "path": STRING,
                         nullable "deletionVector": (dv_type.clone()),
                     };
-                    let new_dvs = retain(executor, schema.clone(), vec![vec![string(*path), dv]])?;
-                    let file_rows =
-                        vec![vec![string(*path), Scalar::Null(dv_type)]; *existing_rows];
-                    let files = retain(executor, schema, file_rows)?;
+                    let new_dvs = retain(executor, schema, vec![vec![string(*path), dv]])?;
+                    let files_schema = schema_ref! {
+                        nullable "path": STRING,
+                        nullable "size": LONG,
+                        nullable "deletionVector": (dv_type.clone()),
+                    };
+                    let file_rows = vec![
+                        vec![
+                            string(*path),
+                            Scalar::Null(DataType::LONG),
+                            Scalar::Null(dv_type)
+                        ];
+                        *existing_rows
+                    ];
+                    let files = retain(executor, files_schema, file_rows)?;
                     staged.dv_updates.push((new_dvs, files));
                 }
             }

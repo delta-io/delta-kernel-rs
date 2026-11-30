@@ -325,15 +325,23 @@ impl Transaction<UpdateTable, Declarative> {
     /// # Arguments
     ///
     /// * `new_dv_descriptors` - A relation with a string `path` column and a `deletionVector`
-    ///   column containing the new [`DeletionVectorDescriptor`] for each file.
+    ///   column containing the new [`DeletionVectorDescriptor`] for each file. Kernel reads only
+    ///   `path` and `deletionVector` and ignores other columns.
     /// * `existing_data_files` - Scan file metadata using [`scan_row_schema`], covering every path
     ///   in `new_dv_descriptors`. The commit reads `stats.numRecords` from the current version of
-    ///   each file, so the `stats` of these rows need no accurate `numRecords`. The relation holds
-    ///   the selected scan rows of the read snapshot only. A row that the scan's selection vector
-    ///   drops fails with the "existing data file rows" error.
+    ///   each file, so the `stats` of these rows need no accurate `numRecords`. Kernel reads only
+    ///   `path`, `size` and `deletionVector` and ignores other columns. The relation holds the
+    ///   selected scan rows of the read snapshot only. A row that the scan's selection vector drops
+    ///   fails with the "existing data file rows" error.
     ///
     /// Both relations must remain available in the executor passed to
     /// [`commit_declarative`](Self::commit_declarative) until commit completes.
+    ///
+    /// At commit, a staged file whose current deletion vector identity (`storageType`,
+    /// `pathOrInlineDv` and `offset`) or size differs from its row of `existing_data_files` returns
+    /// [`CommitResult::Failed`] with
+    /// [`CommitFailure::CannotRebase`](crate::transaction::CommitFailure::CannotRebase), and
+    /// nothing is written.
     pub fn update_deletion_vectors_ref(
         &mut self,
         new_dv_descriptors: RelationRef,
@@ -971,11 +979,20 @@ mod tests {
             )?
             .build()?,
         )?;
+        let files_schema = schema_ref! {
+            nullable "path": STRING,
+            nullable "size": LONG,
+            nullable "deletionVector": (dv_schema.clone()),
+        };
         let files = executor.execute_and_retain(
             "files",
             PlanBuilder::values(
-                relation_schema,
-                vec![vec!["part".into(), Scalar::Null(DataType::from(dv_schema))]],
+                files_schema,
+                vec![vec![
+                    "part".into(),
+                    Scalar::Null(DataType::LONG),
+                    Scalar::Null(DataType::from(dv_schema)),
+                ]],
             )?
             .build()?,
         )?;
@@ -1042,8 +1059,17 @@ mod tests {
             )?);
             Ok(vec![path.into(), descriptor])
         };
+        let files_schema = schema_ref! {
+            nullable "path": STRING,
+            nullable "size": LONG,
+            nullable "deletionVector": (dv_schema.clone()),
+        };
         let file_row = |path: &str| -> Vec<Scalar> {
-            vec![path.into(), Scalar::Null(DataType::from(dv_schema.clone()))]
+            vec![
+                path.into(),
+                Scalar::Null(DataType::LONG),
+                Scalar::Null(DataType::from(dv_schema.clone())),
+            ]
         };
         let new_dvs = PlanBuilder::union_all([
             PlanBuilder::values(
@@ -1056,8 +1082,8 @@ mod tests {
             )?,
         ])?;
         let files = PlanBuilder::union_all([
-            PlanBuilder::values(relation_schema.clone(), vec![file_row("a"), file_row("b")])?,
-            PlanBuilder::values(relation_schema, vec![file_row("c"), file_row("d")])?,
+            PlanBuilder::values(files_schema.clone(), vec![file_row("a"), file_row("b")])?,
+            PlanBuilder::values(files_schema, vec![file_row("c"), file_row("d")])?,
         ])?;
         let executor = SyncPlanExecutor::default().get_scoped();
         let new_dvs = executor.execute_and_retain("dvs", new_dvs.build()?)?;

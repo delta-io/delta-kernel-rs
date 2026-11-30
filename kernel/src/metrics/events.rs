@@ -1293,10 +1293,12 @@ pub enum CommitFailureReason {
     Error,
     /// A staged file has no live add in the read snapshot, so the commit wrote nothing.
     FileGone,
+    /// A staged deletion vector update's file changed after the transaction read it, so the
+    /// commit wrote nothing.
+    CannotRebase,
 }
 
-/// A transaction commit did not succeed; `reason` distinguishes conflict, retryable IO, and
-/// terminal errors.
+/// A transaction commit did not succeed. `reason` names the cause, as a [`CommitFailureReason`].
 #[derive(Debug, Clone)]
 pub struct TransactionCommitFailure {
     pub operation_id: MetricId,
@@ -2534,6 +2536,7 @@ mod tests {
     #[case::retryable_io("retryable_io", CommitFailureReason::RetryableIo)]
     #[case::error("error", CommitFailureReason::Error)]
     #[case::file_gone("file_gone", CommitFailureReason::FileGone)]
+    #[case::cannot_rebase("cannot_rebase", CommitFailureReason::CannotRebase)]
     #[case::unknown_defaults_to_error("totally_unknown", CommitFailureReason::Error)]
     fn record_str_failure_reason_flips_to_expected_reason(
         #[case] value: &str,
@@ -2610,6 +2613,7 @@ mod tests {
     #[case::retryable_io(CommitFailureReason::RetryableIo, "retryable_io")]
     #[case::error(CommitFailureReason::Error, "error")]
     #[case::file_gone(CommitFailureReason::FileGone, "file_gone")]
+    #[case::cannot_rebase(CommitFailureReason::CannotRebase, "cannot_rebase")]
     fn commit_failure_reason_serializes_to_wire_name_and_parses_back(
         #[case] reason: CommitFailureReason,
         #[case] wire: &str,

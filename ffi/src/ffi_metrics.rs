@@ -63,6 +63,7 @@ pub enum CommitFailureReason {
     RetryableIo,
     Error,
     FileGone,
+    CannotRebase,
 }
 
 impl From<kernel::CommitFailureReason> for CommitFailureReason {
@@ -72,6 +73,7 @@ impl From<kernel::CommitFailureReason> for CommitFailureReason {
             kernel::CommitFailureReason::RetryableIo => Self::RetryableIo,
             kernel::CommitFailureReason::Error => Self::Error,
             kernel::CommitFailureReason::FileGone => Self::FileGone,
+            kernel::CommitFailureReason::CannotRebase => Self::CannotRebase,
         }
     }
 }
@@ -365,8 +367,7 @@ pub struct TransactionCommitSuccess {
     pub total_duration_ns: u64,
 }
 
-/// A transaction commit did not succeed. `reason` names the cause: a conflict, a retryable IO
-/// error, a terminal error, or a file that is gone.
+/// A transaction commit did not succeed. `reason` names the cause, as a [`CommitFailureReason`].
 #[repr(C)]
 pub struct TransactionCommitFailure {
     pub operation_id: MetricId,
