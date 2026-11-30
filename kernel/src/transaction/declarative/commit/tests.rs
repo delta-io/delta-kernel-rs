@@ -25,7 +25,7 @@ use crate::transaction::declarative::test_utils::{
     assert_no_version_written, commit_actions, create_test_table, create_test_table_with,
     declarative_append, declarative_append_with, dv_descriptor, imperative_append,
     lookup_row_values, retain_lookup_relation, stage_add, stage_add_row, stage_new_dv,
-    stage_removes, stage_scan_rows,
+    stage_new_dv_batches, stage_removes, stage_scan_rows,
 };
 use crate::transaction::{
     CommitFailure, CommittedTransaction, ExecutionMode, FILE_ID_SCHEMA, Reads, UpdateTableOperation,
@@ -1663,6 +1663,14 @@ fn dv_table_with_a_file(num_records: Option<i64>) -> Result<(Url, TempDir)> {
     Ok((url, dir))
 }
 
+/// The JSON of an add action of `path`, with the stats text `stats`.
+fn add_action_json(path: &str, stats: &str) -> Result<String> {
+    let stats = serde_json::to_string(stats).map_err(|e| KernelError::generic(e.to_string()))?;
+    Ok(format!(
+        r#"{{"add":{{"path":"{path}","partitionValues":{{}},"size":10,"modificationTime":1,"dataChange":true,"stats":{stats}}}}}"#
+    ))
+}
+
 #[rstest]
 #[case::every_row_valid(r#"{"numRecords":10}"#, None)]
 #[case::missing_num_records_in_second_batch("{}", Some("c.parquet"))]
@@ -1740,6 +1748,63 @@ fn dv_update_on_a_table_without_deletion_vectors_fails_before_any_write() -> Res
     assert_no_version_written(&url, 2)
 }
 
+#[rstest]
+#[case::without_num_records(false, "{}", "numRecords")]
+#[case::negative_num_records(false, r#"{"numRecords":-1}"#, "numRecords")]
+#[case::stats_json_array(false, "[10]", "numRecords")]
+#[case::stats_not_json(false, "not json", "numRecords")]
+#[case::fractional_num_records(false, r#"{"numRecords":5.7}"#, "no non-negative stats.numRecords")]
+#[case::integral_float_num_records(
+    false,
+    r#"{"numRecords":10.0}"#,
+    "no non-negative stats.numRecords"
+)]
+#[case::string_num_records(false, r#"{"numRecords":"10"}"#, "no non-negative stats.numRecords")]
+#[case::without_row_ids(
+    true,
+    r#"{"numRecords":10}"#,
+    "missing required row-tracking field 'baseRowId'"
+)]
+fn dv_update_of_an_invalid_live_add_fails_before_any_write(
+    #[case] row_tracking: bool,
+    #[case] stats: &str,
+    #[case] message: &str,
+) -> Result<()> {
+    let mut properties = vec![("delta.enableDeletionVectors", "true")];
+    if row_tracking {
+        properties.push(("delta.enableRowTracking", "true"));
+    }
+    let (url, _dir) = create_test_table(&properties)?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    // The live add has no `baseRowId` or `defaultRowCommitVersion`, which only row tracking needs.
+    let add = add_action_json("a.parquet", stats)?;
+    write_commit(&url, 1, &[add.as_str()])?;
+    let snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
+    let files = stage_scan_rows(&executor, &engine, &snapshot)?;
+
+    let mut txn = declarative_append(&url, &engine)?;
+    txn.ack_row_tracking_preservation();
+    let dv = dv_descriptor("ab^-aqEH.-t@S}K{vb[*k^", 1)?;
+    txn.update_deletion_vectors_ref(stage_new_dv(&executor, "a.parquet", &dv)?, files);
+    let Err(error) = txn.commit_declarative(&engine, &executor) else {
+        return Err(KernelError::generic("Expected the commit to fail").into());
+    };
+    // A missing row ID is `MissingData`. The `numRecords` cases are `InvalidTransactionState`.
+    let is_expected_variant = match &error {
+        crate::Error::Kernel(KernelError::MissingData(_)) => row_tracking,
+        crate::Error::Kernel(KernelError::InvalidTransactionState(_)) => !row_tracking,
+        _ => false,
+    };
+    assert!(is_expected_variant, "Unexpected error variant: {error}");
+    let error = error.to_string();
+    assert!(
+        error.contains("a.parquet") && error.contains(message),
+        "Unexpected error: {error}"
+    );
+    assert_no_version_written(&url, 2)
+}
+
 #[test]
 fn dv_update_with_the_current_deletion_vector_fails_before_any_write() -> Result<()> {
     let (url, _dir) = create_test_table(&[("delta.enableDeletionVectors", "true")])?;
@@ -1772,6 +1837,31 @@ fn dv_update_with_the_current_deletion_vector_fails_before_any_write() -> Result
 }
 
 #[test]
+fn dv_update_of_a_file_removed_by_a_later_commit_fails_before_any_write() -> Result<()> {
+    let (url, _dir) = dv_table_with_a_file(Some(10))?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let read_snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
+    let read_files = stage_scan_rows(&executor, &engine, &read_snapshot)?;
+    remove_all_imperatively(&url, &engine)?;
+
+    // The transaction is built on version 2, where `a.parquet` is gone.
+    let mut txn = declarative_append(&url, &engine)?;
+    let dv = dv_descriptor("ab^-aqEH.-t@S}K{vb[*k^", 1)?;
+    txn.update_deletion_vectors_ref(stage_new_dv(&executor, "a.parquet", &dv)?, read_files);
+    let CommitResult::Failed(failure) = txn.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a failed commit").into());
+    };
+    assert_eq!(
+        failure,
+        CommitFailure::FileGone {
+            file_id: "a.parquet".to_string()
+        }
+    );
+    assert_no_version_written(&url, 3)
+}
+
+#[test]
 fn dv_update_of_a_present_file_returns_unsupported_and_writes_nothing() -> Result<()> {
     let (url, _dir) = dv_table_with_a_file(Some(10))?;
     let engine = SyncEngine::new();
@@ -1791,5 +1881,59 @@ fn dv_update_of_a_present_file_returns_unsupported_and_writes_nothing() -> Resul
         ),
         "Expected Unsupported, got {result:?}"
     );
+    assert_no_version_written(&url, 2)
+}
+
+/// Each deletion vector update is checked in every row of every batch. The commit reaches the
+/// rebase gate only when all rows pass.
+#[rstest]
+#[case::every_row_valid(None)]
+#[case::missing_num_records_in_first_batch(Some("a.parquet"))]
+#[case::missing_num_records_in_second_batch(Some("c.parquet"))]
+fn dv_update_rows_are_checked_in_every_batch(
+    #[case] missing_num_records: Option<&str>,
+) -> Result<()> {
+    let (url, _dir) = create_test_table(&[("delta.enableDeletionVectors", "true")])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut adds = Vec::new();
+    for path in ["a.parquet", "b.parquet", "c.parquet"] {
+        let stats = if missing_num_records == Some(path) {
+            "{}"
+        } else {
+            r#"{"numRecords":10}"#
+        };
+        adds.push(add_action_json(path, stats)?);
+    }
+    let add_refs: Vec<&str> = adds.iter().map(String::as_str).collect();
+    write_commit(&url, 1, &add_refs)?;
+    let snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
+    let files = stage_scan_rows(&executor, &engine, &snapshot)?;
+
+    let dv = dv_descriptor("ab^-aqEH.-t@S}K{vb[*k^", 1)?;
+    let new_dvs = stage_new_dv_batches(
+        &executor,
+        &[
+            vec![("a.parquet", &dv), ("b.parquet", &dv)],
+            vec![("c.parquet", &dv)],
+        ],
+    )?;
+    let mut txn = declarative_append(&url, &engine)?;
+    txn.update_deletion_vectors_ref(new_dvs, files);
+    let result = txn.commit_declarative(&engine, &executor);
+    match missing_num_records {
+        None => assert!(
+            matches!(
+                &result,
+                Err(crate::Error::Kernel(KernelError::Unsupported(msg)))
+                    if msg.contains("rebase check")
+            ),
+            "Expected the rebase gate, got {result:?}"
+        ),
+        Some(path) => assert_result_error_with_message(
+            result,
+            &format!("no non-negative stats.numRecords for file {path}"),
+        ),
+    }
     assert_no_version_written(&url, 2)
 }
