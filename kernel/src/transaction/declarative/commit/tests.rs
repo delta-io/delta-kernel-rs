@@ -14,10 +14,13 @@ use crate::crc::FileStats;
 use crate::engine::sync::SyncEngine;
 use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::expressions::{MapData, Predicate, UnaryExpressionOp};
+use crate::metrics::{CommitFailureReason, MetricEvent};
 use crate::plans::Operation;
 use crate::scan::scan_row_schema;
 use crate::schema::{DataType, MapType, ToSchema, schema_ref};
 use crate::snapshot::{Snapshot, SnapshotRef};
+use crate::transaction::create_table::create_table;
+use crate::transaction::data_layout::DataLayout;
 use crate::transaction::declarative::test_utils::{
     assert_no_version_written, commit_actions, create_test_table, create_test_table_with,
     declarative_append, declarative_append_with, imperative_append, lookup_row_values,
@@ -26,7 +29,9 @@ use crate::transaction::declarative::test_utils::{
 use crate::transaction::{
     CommitFailure, CommittedTransaction, ExecutionMode, FILE_ID_SCHEMA, Reads, UpdateTableOperation,
 };
-use crate::unit_test_utils::assert_result_error_with_message;
+use crate::unit_test_utils::{
+    CapturingReporter, assert_result_error_with_message, install_thread_local_metrics_reporter,
+};
 use crate::{EngineData, FilteredEngineData, KernelResultIterator, Result, create_row};
 
 // === Fixtures ===
@@ -1161,6 +1166,35 @@ fn removes_write_the_actions_of_the_imperative_removes() -> Result<()> {
 }
 
 #[test]
+fn partitioned_row_tracked_removes_write_the_actions_of_the_imperative_removes() -> Result<()> {
+    let (declarative_url, _declarative_dir) = create_partitioned_table()?;
+    let (imperative_url, _imperative_dir) = create_partitioned_table()?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    for url in [&declarative_url, &imperative_url] {
+        let mut txn = declarative_append(url, &engine)?;
+        let add = stage_partitioned_add(&txn, &executor, "letter=a/part-0.parquet", "a")?;
+        txn.add_files_ref(add);
+        txn.commit_declarative(&engine, &executor)?
+            .unwrap_committed();
+    }
+
+    let mut declarative = declarative_append(&declarative_url, &engine)?;
+    declarative.ack_row_tracking_preservation();
+    stage_removes(&mut declarative, &executor, &["letter=a/part-0.parquet"])?;
+    declarative
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+    remove_all_imperatively(&imperative_url, &engine)?;
+
+    assert_eq!(
+        without_partition_keys(remove_actions_without_timestamp(&declarative_url, 2)?),
+        without_partition_keys(remove_actions_without_timestamp(&imperative_url, 2)?)
+    );
+    Ok(())
+}
+
+#[test]
 fn remove_of_a_file_removed_before_the_read_snapshot_fails_before_any_write() -> Result<()> {
     let (url, _dir) = create_test_table(&[])?;
     let engine = SyncEngine::new();
@@ -1255,4 +1289,353 @@ fn two_live_adds_of_one_path_fail_before_any_write() -> Result<()> {
         "more than one live add",
     );
     assert_no_version_written(&url, 2)
+}
+
+#[test]
+fn remove_on_append_only_table_fails_before_any_write() -> Result<()> {
+    let (url, _dir) = create_test_table(&[("delta.appendOnly", "true")])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut remove = declarative_append(&url, &engine)?;
+    stage_removes(&mut remove, &executor, &["a.parquet"])?;
+
+    let result = remove.commit_declarative(&engine, &executor);
+    assert!(
+        matches!(
+            &result,
+            Err(crate::Error::Kernel(KernelError::InvalidTransactionState(
+                _
+            )))
+        ),
+        "Expected InvalidTransactionState, got {result:?}"
+    );
+    assert_no_version_written(&url, 1)
+}
+
+/// Writes commit `version` with one JSON action per entry of `actions`.
+fn write_commit(url: &Url, version: u64, actions: &[&str]) -> Result<()> {
+    let table_path = url
+        .to_file_path()
+        .map_err(|_| KernelError::generic("Table URL is not a file URL"))?;
+    let commit = table_path.join(format!("_delta_log/{version:020}.json"));
+    std::fs::write(commit, actions.join("\n")).map_err(KernelError::from)?;
+    Ok(())
+}
+
+#[test]
+fn remove_of_a_file_without_row_ids_fails_before_any_write() -> Result<()> {
+    let (url, _dir) = create_test_table(&[("delta.enableRowTracking", "true")])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    // The live add has no `baseRowId` or `defaultRowCommitVersion`.
+    let add = r#"{"add":{"path":"a.parquet","partitionValues":{},"size":10,"modificationTime":1,"dataChange":true,"stats":"{\"numRecords\":1}"}}"#;
+    write_commit(&url, 1, &[add])?;
+
+    let mut remove = declarative_append(&url, &engine)?;
+    remove.ack_row_tracking_preservation();
+    stage_removes(&mut remove, &executor, &["a.parquet"])?;
+    assert_result_error_with_message(
+        remove.commit_declarative(&engine, &executor),
+        "missing required row-tracking field 'baseRowId'",
+    );
+    assert_no_version_written(&url, 2)
+}
+
+#[test]
+fn remove_copies_the_row_tracking_fields_of_the_live_add() -> Result<()> {
+    let (url, _dir) = create_test_table(&[("delta.enableRowTracking", "true")])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut add = declarative_append(&url, &engine)?;
+    let stats_schema = add.stats_schema()?;
+    add.add_files_ref(stage_add(
+        &executor,
+        &stats_schema,
+        "a.parquet",
+        10,
+        Some(2),
+    )?);
+    add.commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    let mut remove = declarative_append(&url, &engine)?;
+    remove.ack_row_tracking_preservation();
+    stage_removes(&mut remove, &executor, &["a.parquet"])?;
+    remove
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    let added = commit_actions(&url, 1, "add")?;
+    let removed = commit_actions(&url, 2, "remove")?;
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0]["baseRowId"], added[0]["baseRowId"]);
+    assert_eq!(
+        removed[0]["defaultRowCommitVersion"],
+        added[0]["defaultRowCommitVersion"]
+    );
+    Ok(())
+}
+
+#[test]
+fn remove_takes_the_newest_add_of_a_re_added_path() -> Result<()> {
+    let (url, _dir) = create_test_table(&[])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut add = declarative_append(&url, &engine)?;
+    let stats_schema = add.stats_schema()?;
+    add.add_files_ref(stage_add(
+        &executor,
+        &stats_schema,
+        "a.parquet",
+        10,
+        Some(1),
+    )?);
+    add.commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    // Version 2 removes the first add of `a.parquet`.
+    let mut removal = declarative_append(&url, &engine)?;
+    stage_removes(&mut removal, &executor, &["a.parquet"])?;
+    removal
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    // Version 3 adds the path again with a new size.
+    let mut readd = declarative_append(&url, &engine)?;
+    readd.add_files_ref(stage_add(
+        &executor,
+        &stats_schema,
+        "a.parquet",
+        20,
+        Some(1),
+    )?);
+    readd
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    // Version 4 removes the live add, so its remove carries the new size.
+    let mut remove = declarative_append(&url, &engine)?;
+    stage_removes(&mut remove, &executor, &["a.parquet"])?;
+    remove
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    let removed = commit_actions(&url, 4, "remove")?;
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0]["size"], 20);
+    Ok(())
+}
+
+/// The failure reasons that the failed commit spans of `reporter` recorded.
+fn commit_failure_reasons(reporter: &CapturingReporter) -> Vec<CommitFailureReason> {
+    reporter
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            MetricEvent::TransactionCommitFailure(failure) => Some(failure.reason),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn file_gone_commit_records_the_file_gone_failure_reason() -> Result<()> {
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
+    let (url, _dir) = create_test_table(&[])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut remove = declarative_append(&url, &engine)?;
+    stage_removes(&mut remove, &executor, &["a.parquet"])?;
+
+    assert!(matches!(
+        remove.commit_declarative(&engine, &executor)?,
+        CommitResult::Failed(CommitFailure::FileGone { .. })
+    ));
+    assert_eq!(
+        commit_failure_reasons(&reporter),
+        vec![CommitFailureReason::FileGone]
+    );
+    Ok(())
+}
+
+/// Stages one remove relation for each entry of `relations`. Each relation has its own ID, so the
+/// executor keeps every relation.
+fn stage_remove_relations(
+    txn: &mut Transaction<UpdateTable, Declarative>,
+    executor: &dyn ScopedPlanExecutor,
+    relations: &[Vec<&str>],
+) -> Result<()> {
+    for (index, file_ids) in relations.iter().enumerate() {
+        let rows = file_ids.iter().map(|id| vec![(*id).into()]).collect();
+        let plan = PlanBuilder::values(FILE_ID_SCHEMA.clone(), rows)?.build()?;
+        txn.remove_files_ref(executor.execute_and_retain(&format!("removes_{index}"), plan)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn removes_only_commit_writes_the_checksum_and_the_commit_metrics() -> Result<()> {
+    let (url, _dir) = create_test_table(&[])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut add = declarative_append(&url, &engine)?;
+    let stats_schema = add.stats_schema()?;
+    add.add_files_ref(stage_add(
+        &executor,
+        &stats_schema,
+        "a.parquet",
+        10,
+        Some(1),
+    )?);
+    add.add_files_ref(stage_add(
+        &executor,
+        &stats_schema,
+        "b.parquet",
+        25,
+        Some(2),
+    )?);
+    add.commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
+    let mut remove = declarative_append(&url, &engine)?;
+    stage_removes(&mut remove, &executor, &["a.parquet"])?;
+    let committed = remove
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    let stats = checksum_file_stats(&committed, &engine)?;
+    assert_eq!(stats.num_files, 1);
+    assert_eq!(stats.table_size_bytes, 25);
+
+    let successes: Vec<_> = reporter
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            MetricEvent::TransactionCommitSuccess(success) => Some(success),
+            _ => None,
+        })
+        .collect();
+    let [success] = successes.as_slice() else {
+        return Err(KernelError::generic("Expected one commit success event").into());
+    };
+    assert_eq!(success.commit_version, 2);
+    assert_eq!(success.num_add_files, 0);
+    assert_eq!(success.num_remove_files, 1);
+    assert_eq!(success.remove_files_bytes, 10);
+
+    let commit_timestamp = commit_actions(&url, 2, "commitInfo")?[0]["timestamp"].clone();
+    let removes = commit_actions(&url, 2, "remove")?;
+    assert_eq!(removes.len(), 1);
+    assert_eq!(removes[0]["deletionTimestamp"], commit_timestamp);
+    Ok(())
+}
+
+#[test]
+fn file_gone_reports_the_least_missing_file_across_relations() -> Result<()> {
+    let (url, _dir) = create_test_table(&[])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut remove = declarative_append(&url, &engine)?;
+    stage_remove_relations(
+        &mut remove,
+        &executor,
+        &[vec!["c.parquet", "b.parquet"], vec!["a.parquet"]],
+    )?;
+
+    let CommitResult::Failed(failure) = remove.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a failed commit").into());
+    };
+    assert_eq!(
+        failure,
+        CommitFailure::FileGone {
+            file_id: "a.parquet".to_string()
+        }
+    );
+    assert_no_version_written(&url, 1)
+}
+
+#[test]
+fn remove_of_a_file_without_row_ids_in_a_later_relation_fails_before_any_write() -> Result<()> {
+    let (url, _dir) = create_test_table(&[("delta.enableRowTracking", "true")])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let with_row_ids = r#"{"add":{"path":"good.parquet","partitionValues":{},"size":10,"modificationTime":1,"dataChange":true,"stats":"{\"numRecords\":1}","baseRowId":0,"defaultRowCommitVersion":1}}"#;
+    // The live add of `bad.parquet` has no `baseRowId` or `defaultRowCommitVersion`.
+    let without_row_ids = r#"{"add":{"path":"bad.parquet","partitionValues":{},"size":10,"modificationTime":1,"dataChange":true,"stats":"{\"numRecords\":1}"}}"#;
+    write_commit(&url, 1, &[with_row_ids, without_row_ids])?;
+
+    let mut remove = declarative_append(&url, &engine)?;
+    remove.ack_row_tracking_preservation();
+    stage_remove_relations(
+        &mut remove,
+        &executor,
+        &[vec!["good.parquet"], vec!["bad.parquet"]],
+    )?;
+    assert_result_error_with_message(
+        remove.commit_declarative(&engine, &executor),
+        "missing required row-tracking field 'baseRowId'",
+    );
+    assert_no_version_written(&url, 2)
+}
+
+/// A table partitioned by `ts`, a TIMESTAMP column, with column mapping in name mode and row
+/// tracking.
+fn create_timestamp_partitioned_table() -> Result<(Url, TempDir)> {
+    let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+    let engine = SyncEngine::new();
+    let schema = schema_ref! { nullable "id": LONG, nullable "ts": TIMESTAMP };
+    create_table(
+        tempdir.path().to_string_lossy(),
+        schema,
+        "test-engine",
+        true,
+    )
+    .with_data_layout(DataLayout::partitioned(["ts"]))
+    .with_table_properties([
+        ("delta.columnMapping.mode", "name"),
+        ("delta.enableRowTracking", "true"),
+    ])
+    .build(&engine, Box::new(FileSystemCommitter::new()))?
+    .commit(&engine)?
+    .unwrap_committed();
+    let url = Url::from_directory_path(tempdir.path())
+        .map_err(|_| KernelError::generic("Temporary directory is not a file URL"))?;
+    Ok((url, tempdir))
+}
+
+#[test]
+fn removes_on_a_timestamp_partitioned_table_write_the_imperative_remove_actions() -> Result<()> {
+    let (declarative_url, _declarative_dir) = create_timestamp_partitioned_table()?;
+    let (imperative_url, _imperative_dir) = create_timestamp_partitioned_table()?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    for url in [&declarative_url, &imperative_url] {
+        let mut txn = declarative_append(url, &engine)?;
+        let add = stage_partitioned_add(
+            &txn,
+            &executor,
+            "ts=20240101/part-0.parquet",
+            "2024-01-01 00:00:00",
+        )?;
+        txn.add_files_ref(add);
+        txn.commit_declarative(&engine, &executor)?
+            .unwrap_committed();
+    }
+
+    let mut declarative = declarative_append(&declarative_url, &engine)?;
+    declarative.ack_row_tracking_preservation();
+    stage_removes(&mut declarative, &executor, &["ts=20240101/part-0.parquet"])?;
+    declarative
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+    remove_all_imperatively(&imperative_url, &engine)?;
+
+    assert_eq!(
+        without_partition_keys(remove_actions_without_timestamp(&declarative_url, 2)?),
+        without_partition_keys(remove_actions_without_timestamp(&imperative_url, 2)?)
+    );
+    Ok(())
 }
