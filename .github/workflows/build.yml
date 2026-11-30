@@ -167,6 +167,10 @@ jobs:
         run: cargo +nightly-2026-07-20 install cargo-dylint dylint-link --version 6.4.0 --locked
       - name: Test type-aware lint diagnostics
         run: python3 tools/kernel-dylint/test.py
+      - name: Test borrowed iterator collection diagnostics
+        run: python3 tools/kernel-dylint/tests/manual_collect/check.py
+      - name: Test borrowed iterator collection semantics
+        run: cargo +nightly-2026-07-20 test --manifest-path tools/kernel-dylint/tests/manual_collect/Cargo.toml --locked
       - name: Check Kernel constructor lints
         env:
           DYLINT_RUSTFLAGS: >-
@@ -174,7 +178,7 @@ jobs:
             -Dkernel_null_literal -Dkernel_predicate_constant
             -Akernel_vec_parameter_into_iterator -Akernel_data_type_parameter_into
             -Akernel_prefer_guard_clause -Akernel_multiline_nested_calls
-            -Akernel_unused_task_handle -Akernel_engine_data_opacity
+            -Akernel_unused_task_handle -Akernel_engine_data_opacity -Akernel_manual_by_ref_collect
         run: >-
           cargo dylint --path tools/kernel-dylint --fail-on-no-libraries
           -p delta_kernel -- --lib --all-features --locked

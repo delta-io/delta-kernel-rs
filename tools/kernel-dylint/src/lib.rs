@@ -10,6 +10,7 @@ extern crate rustc_session;
 extern crate rustc_span;
 
 mod guard_clauses;
+mod manual_collect;
 mod nested_calls;
 mod parameters;
 mod policies;
@@ -72,6 +73,7 @@ pub fn register_lints(_sess: &rustc_session::Session, store: &mut rustc_lint::Li
     store.register_late_lint_pass(Box::new(|_| Box::new(KernelConstructors)));
     parameters::register(store);
     guard_clauses::register(store);
+    manual_collect::register(store);
     nested_calls::register(store);
     policies::register(store);
 }

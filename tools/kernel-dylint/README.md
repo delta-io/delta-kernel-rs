@@ -15,6 +15,7 @@ Kernel APIs and ignore unrelated APIs with the same names. The ast-grep rules in
 | `kernel_prefer_guard_clause` | Review a loop-tail `if let` with short skip work for a guard and flatter success path |
 | `kernel_multiline_nested_calls` | Review nested call arguments when rustfmt wraps the combined invocation |
 | `kernel_unused_task_handle` | Review a genuinely unused underscore-named Tokio task handle |
+| `kernel_manual_by_ref_collect` | Review a fresh vector filled by a simple `Iterator::by_ref` loop before its final move |
 | `kernel_engine_data_opacity` | Use visitors instead of Arrow conversions in engine-independent Kernel code |
 
 The lints emit warnings with help text. They do not apply edits or add imports. Runtime boolean
@@ -119,6 +120,34 @@ test code can intentionally use them. These optional audit warnings do not intro
 runtime, blocking, concrete-type, or wildcard-match bans. The custom opacity check adds a scoped,
 type-aware boundary that a global forbidden-method list cannot express.
 
+## Borrowed-iterator collection rule scope
+
+`kernel_manual_by_ref_collect` is advisory. It requires a standard `Vec::new` or `Default::default`
+binding immediately followed by an unlabelled `for` loop over resolved `Iterator::by_ref` on a
+local binding or `self`. The loop's only operation must be a resolved `Vec::push` of the item,
+a primitive scalar expression using the item and literals, or a direct `Result` item with `?`.
+The vector must then move directly into the block's return value or a returned struct field,
+optionally wrapped in `Result::Ok`. Intervening statements must never reference the vector,
+including through closure captures. This includes collection followed by computing an iterator's
+summary before returning both the vector and summary.
+
+The rule suggests `collect`, `map(...).collect`, or `itertools::Itertools::try_collect` as appropriate.
+It omits arbitrary `IntoIterator` loops, ranges and iterator factories, preallocated/nonempty/reused
+vectors, nonstandard allocators, extra loop work, helper calls in the mapping, reference arithmetic,
+`Option` propagation, labels, closures, and macros. Constant pushes are left to Clippy. The rule
+does not prove equivalence: review borrowing, allocation behavior, evaluation and drop order, and
+error propagation before rewriting. It emits no edits. Use a narrow allow when a test deliberately
+exercises this loop form.
+
+The separate fixture package uses real Kernel errors and itertools. Its diagnostic harness checks
+positive and negative cases; its runtime tests check values, the first propagated error, and the
+unconsumed items left in a borrowed iterator:
+
+```sh
+python3 tools/kernel-dylint/tests/manual_collect/check.py
+cargo test --manifest-path tools/kernel-dylint/tests/manual_collect/Cargo.toml --locked
+```
+
 ## Prefer Clippy when it covers the pattern
 
 Before adding a custom rule, check Clippy's lint catalog and compile a representative example
@@ -129,6 +158,7 @@ with the relevant stock lints enabled. These advisory rules cover narrower gaps:
 | Owned iterator parameter | `ptr_arg` concerns borrowed containers; `needless_pass_by_value` concerns unconsumed values. This rule generalizes consumed vector parameters. `iter_count`, `suspicious_map`, and `double_ended_iterator_last` cases are excluded. |
 | `Into<DataType>` parameter | The value is consumed by a verified conversion-bound constructor; Clippy's borrowing suggestions do not propagate that bound to the wrapper's signature. |
 | Loop skip-work guard | `manual_let_else` covers initializer extraction. `needless_return`, `needless_continue`, `redundant_else`, `never_loop`, and `while_let_loop` own the explicit-exit cases; only loop-tail skip work remains custom. |
+| Borrowed-iterator collection | Stock Clippy all/pedantic/nursery leaves the tested by_ref collection loops; same_item_push owns constant pushes. |
 | Formatter-wrapped nested calls | `excessive_nesting` measures nested blocks and item scopes. It does not check formatter-wrapped call arguments or propose named intermediate statements for this layout. |
 
 ## Run
@@ -174,7 +204,7 @@ CI rejects constructor warnings in the Kernel library and explicitly allows the 
 rules in its production check so existing review candidates do not fill every PR's CI log:
 
 ```sh
-DYLINT_RUSTFLAGS='-Dkernel_named_nullability -Dkernel_expression_literal -Dkernel_null_literal -Dkernel_predicate_constant -Akernel_vec_parameter_into_iterator -Akernel_data_type_parameter_into -Akernel_prefer_guard_clause -Akernel_multiline_nested_calls -Akernel_unused_task_handle -Akernel_engine_data_opacity' \
+DYLINT_RUSTFLAGS='-Dkernel_named_nullability -Dkernel_expression_literal -Dkernel_null_literal -Dkernel_predicate_constant -Akernel_vec_parameter_into_iterator -Akernel_data_type_parameter_into -Akernel_prefer_guard_clause -Akernel_multiline_nested_calls -Akernel_unused_task_handle -Akernel_engine_data_opacity -Akernel_manual_by_ref_collect' \
   cargo dylint --path tools/kernel-dylint --fail-on-no-libraries \
   -p delta_kernel -- --lib --all-features --locked
 ```
