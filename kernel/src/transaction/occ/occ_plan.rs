@@ -20,8 +20,8 @@ use strum::{EnumString, IntoStaticStr};
 
 use super::winner_rules::is_row_tracking_backfill_or_unbackfill;
 use super::{
-    Conflict, ConflictKind, LoserFacts, ReadScope, WinnerFacts, WinningCommit, conflict_at,
-    scan_winners, to_version, visit_batches,
+    Conflict, LoserFacts, ReadScope, WinnerFacts, WinningCommit, scan_winners, to_version,
+    visit_batches,
 };
 use crate::action_reconciliation::file_metadata::PARTITION_VALUES_FIELD;
 use crate::action_reconciliation::plan::VERSION;
@@ -62,11 +62,13 @@ static VIOLATION_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 
 /// A file-level check. The variant order is the order in which Kernel reports one version's checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, EnumString, IntoStaticStr)]
+#[non_exhaustive]
 #[strum(serialize_all = "snake_case")]
-pub(crate) enum OccCheck {
-    /// The winner adds a file that T should have read.
+pub enum OccCheck {
+    /// The winner adds a file that T should have read. A deletion-vector update counts as an add
+    /// of its file.
     ReadAppend,
-    /// The winner removes a file that T read.
+    /// The winner removes a file that T read. A deletion-vector update counts as a removal.
     ReadDelete,
     /// The winner removes a file that T also removes.
     DeleteDelete,
@@ -137,7 +139,7 @@ pub(super) fn first_occ_conflict(
         .0
         .into_iter()
         .min();
-    Ok(first.map(|(version, check)| conflict_at(winners, version, ConflictKind::Occ(check))))
+    Ok(first.map(|(version, check)| Conflict::from_occ_check(winners, version, check)))
 }
 
 /// Winner adds that T should have read.

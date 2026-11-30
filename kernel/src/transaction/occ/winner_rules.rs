@@ -7,7 +7,7 @@
 use strum::{EnumIter, IntoEnumIterator};
 
 use super::winner_facts::WinnerFacts;
-use super::{Conflict, ConflictKind, LoserFacts};
+use super::{Conflict, LoserFacts};
 use crate::row_tracking::ROW_TRACKING_DOMAIN_NAME;
 use crate::{KernelError, KernelResult};
 
@@ -18,9 +18,11 @@ const ROW_TRACKING_BACKFILL_OPERATIONS: [&str; 2] = [
     ROW_TRACKING_UNBACKFILL_OPERATION,
 ];
 
-/// A rule that fails T. The variant order is the order in which Kernel checks one winner's rules.
+/// A rule that a winner commit breaks, so that Kernel fails T. The variant order is the order in
+/// which Kernel checks one winner's rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter)]
-pub(crate) enum WinnerRule {
+#[non_exhaustive]
+pub enum WinnerRule {
     /// The winner writes `protocol`.
     ProtocolChanged,
     /// The winner writes `metaData`.
@@ -46,11 +48,7 @@ pub(crate) fn first_winner_conflict(
 ) -> Option<Conflict> {
     winners.iter().find_map(|winner| {
         let rule = WinnerRule::iter().find(|rule| breaks(*rule, winner, facts))?;
-        Some(Conflict {
-            version: winner.version,
-            operation: winner.operation.clone(),
-            kind: ConflictKind::Winner(rule),
-        })
+        Some(Conflict::from_winner_rule(winner, rule))
     })
 }
 

@@ -1,7 +1,7 @@
 //! Conflict detection for a transaction T that lost a commit race.
 //!
 //! A winner is a commit after T's checked version. The checked version is T's read version on the
-//! first check, then the last winner version of the previous check. [`detect_conflicts`] checks
+//! first check, then the last winner version of the previous check. `detect_conflicts` checks
 //! every winner against the winner rules before it checks the winners' file actions against T's
 //! reads and removes. So the reported winner can differ from Delta Spark's.
 //!
@@ -27,11 +27,12 @@ mod winner_rules;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use occ_plan::OccCheck;
+pub use occ_plan::OccCheck;
 use occ_plan::{first_occ_conflict, occ_plan, select_read_append_versions};
 pub(crate) use winner_facts::{WinnerDomain, WinnerFacts, read_winner_facts, read_winner_txn_id};
+pub use winner_rules::WinnerRule;
 pub(crate) use winner_rules::{
-    WinnerRule, ensure_no_manifest_commit, ensure_row_tracking_marks, first_winner_conflict,
+    ensure_no_manifest_commit, ensure_row_tracking_marks, first_winner_conflict,
 };
 
 use crate::action_reconciliation::plan::VERSION;
@@ -79,17 +80,74 @@ pub(crate) fn detect_conflicts(
     Ok(None)
 }
 
+/// A conflict between T and a winning commit, found by the base OCC checks.
+///
+/// Read the fields with [`version`](Self::version), [`operation`](Self::operation) and
+/// [`kind`](Self::kind).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Conflict {
-    pub(crate) version: Version,
-    /// The winner's `commitInfo.operation`, for the caller's error message.
-    pub(crate) operation: Option<String>,
-    pub(crate) kind: ConflictKind,
+#[non_exhaustive]
+pub struct Conflict {
+    version: Version,
+    operation: Option<String>,
+    kind: ConflictKind,
 }
 
+impl Conflict {
+    /// The version of the winning commit that conflicts with T.
+    pub fn version(&self) -> Version {
+        self.version
+    }
+
+    /// The `commitInfo.operation` of the winning commit. `None` when the commit has no `commitInfo`
+    /// or the `commitInfo` has no `operation`.
+    pub fn operation(&self) -> Option<&str> {
+        self.operation.as_deref()
+    }
+
+    /// The winner rule or file-level check that the winning commit breaks.
+    pub fn kind(&self) -> ConflictKind {
+        self.kind
+    }
+
+    /// The conflict of the file-level check `check` at the winner at `version`. The operation is
+    /// that winner's `commitInfo.operation`.
+    ///
+    /// `version` must be the version of one of `winners`. A caller that gets versions from an
+    /// engine checks them against `winners` first.
+    pub(crate) fn from_occ_check(
+        winners: &[WinnerFacts],
+        version: Version,
+        check: OccCheck,
+    ) -> Self {
+        let operation = winners
+            .iter()
+            .find(|winner| winner.version == version)
+            .and_then(|winner| winner.operation.clone());
+        Self {
+            version,
+            operation,
+            kind: ConflictKind::Occ(check),
+        }
+    }
+
+    /// The conflict of `winner`, which breaks `rule`.
+    pub(crate) fn from_winner_rule(winner: &WinnerFacts, rule: WinnerRule) -> Self {
+        Self {
+            version: winner.version,
+            operation: winner.operation.clone(),
+            kind: ConflictKind::Winner(rule),
+        }
+    }
+}
+
+/// The rule or check that a [`Conflict`] reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ConflictKind {
+#[non_exhaustive]
+pub enum ConflictKind {
+    /// The winner breaks a winner rule. Kernel checks the winner rules before the file-level
+    /// checks.
     Winner(WinnerRule),
+    /// The winner's file changes break a file-level check.
     Occ(OccCheck),
 }
 
@@ -267,18 +325,6 @@ fn scan_winners<'a>(
 
 fn winner_versions(winners: &[WinningCommit]) -> Vec<Version> {
     Vec::from_iter(winners.iter().map(|winner| winner.version))
-}
-
-fn conflict_at(winners: &[WinnerFacts], version: Version, kind: ConflictKind) -> Conflict {
-    let operation = winners
-        .iter()
-        .find(|winner| winner.version == version)
-        .and_then(|winner| winner.operation.clone());
-    Conflict {
-        version,
-        operation,
-        kind,
-    }
 }
 
 fn visit_batches<V: RowVisitor + Default>(result: PlanResult) -> KernelResult<V> {
