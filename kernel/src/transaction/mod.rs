@@ -91,6 +91,8 @@ pub use conflict_view::{
     TXN_READ_FILES_SCHEMA, TxnFacts, WINNER_COMMITS_SCHEMA, WINNER_FILE_CHANGES_SCHEMA,
 };
 #[cfg(feature = "declarative-plans")]
+use declarative::rebase_state::rebase_settings;
+#[cfg(feature = "declarative-plans")]
 pub use declarative::{FILE_ID_SCHEMA, Reads};
 #[cfg(feature = "declarative-plans")]
 pub use exec_mode::Declarative;
@@ -1006,8 +1008,8 @@ pub struct PostCommitStats {
 /// - [`CommitResult::Committed`]: the transaction was successfully committed. [PostCommitStats] and
 ///   in the future a post-commit snapshot can be obtained from the committed transaction.
 /// - [`CommitResult::Conflicted`]: the transaction conflicted with an existing version. This
-///   transcation must be rebased before retrying. (currently no rebase APIs exist, caller must
-///   create new txn)
+///   transcation must be rebased before retrying. Call [`ConflictedTransaction::get_rebaseable`]
+///   on a declarative conflict. Other conflicts have no rebase API.
 /// - [`CommitResult::Retryable`]: an IO (retryable) error occurred during the commit. This
 ///   transaction can be retried without rebasing. A declarative retry must stage the same changes,
 ///   because an earlier attempt may have landed. See [`Transaction::commit_declarative`].
@@ -1128,7 +1130,8 @@ impl CommittedTransaction {
 }
 
 /// This is the result of a conflicted [Transaction]. One can retrieve the [conflict version] from
-/// this struct. In the future a rebase API will be provided (issue #1389).
+/// this struct. A declarative conflict can be rebased with `get_rebaseable()`. Other conflicts have
+/// no rebase API (issue #1389).
 ///
 /// A declarative transaction also keeps the winning commits after its read version. With the
 /// `declarative-plans` feature, `winning_commits()` returns them.
@@ -1136,8 +1139,9 @@ impl CommittedTransaction {
 /// [conflict version]: Self::conflict_version
 #[derive(Debug)]
 pub struct ConflictedTransaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
-    // TODO: remove after rebase APIs
-    #[allow(dead_code)]
+    // Imperative transactions have no rebase API (issue #1389), so only `get_rebaseable`
+    // reads this field, and it needs the `declarative-plans` feature.
+    #[cfg_attr(not(feature = "declarative-plans"), allow(dead_code))]
     transaction: Transaction<STATE, MODE>,
     conflict_version: Version,
     // The field exists with the `declarative-plans` feature. Imperative transactions store `()`.
@@ -1158,6 +1162,79 @@ impl ConflictedTransaction<UpdateTable, Declarative> {
     /// that the committer reported. The list is never empty.
     pub fn winning_commits(&self) -> &WinningCommits {
         &self.conflict.winners
+    }
+
+    /// Returns a transaction on the latest snapshot, with the settings of this transaction and
+    /// nothing staged.
+    ///
+    /// The latest snapshot is the table after the last winner. Kernel reads it when the commit
+    /// conflicts. This call consumes the conflict, so run
+    /// [`base_occ`](crate::transaction::occ::base_occ) or the connector's own checks over it first.
+    ///
+    /// These settings carry over:
+    /// - The operation and its parameters, which the commit info records.
+    /// - The engine info, which the commit info records as `engineInfo`.
+    /// - `data_change`. When `false`, every action of the commit has `dataChange` false.
+    /// - The blind-append flag, which the commit info records as `isBlindAppend`.
+    /// - The `txnId`. A retry of the new transaction finds its own landed attempt by this ID.
+    /// - The commit timestamp. The in-commit timestamp is the larger of this value and one
+    ///   millisecond after the previous in-commit timestamp.
+    /// - The committer, which writes the new commits.
+    /// - The correlation and operation IDs and the `without_dedup_validation` setting.
+    /// - The row-tracking preservation acknowledgement. It always carries over, whatever the
+    ///   winners changed.
+    ///
+    /// These do not carry over. The connector stages them again:
+    /// - Added files, removed files and deletion vector updates.
+    /// - The column-default, CHECK-constraint and generated-column acknowledgements. The connector
+    ///   acknowledges them again. `write_state` checks the column-default acknowledgement, and
+    ///   `commit_declarative` checks the CHECK-constraint and generated-column acknowledgements.
+    /// - Reads: the predicate, the read files and the whole-table read.
+    /// - Domain metadata changes and `txn` app versions.
+    /// - Operation metrics. They describe the staged work.
+    /// - The provided row-tracking high-water mark.
+    ///
+    /// A deletion vector update stages the whole new deletion vector of each file. At commit,
+    /// Kernel checks only that the current deletion vector identity (`storageType`,
+    /// `pathOrInlineDv` and `offset`) and size of each file match its staged scan row. Kernel
+    /// does not load a deletion vector, so it cannot check which rows the new one deletes. The
+    /// new deletion vector must therefore start from the deletion vector of the staged scan rows.
+    ///
+    /// To reuse the deletion vector of the first attempt, stage the scan rows that this
+    /// transaction read. A winner's change to the file then fails the commit with `CannotRebase`.
+    /// To stage the scan rows of the latest snapshot, build the deletion vector again from those
+    /// rows. If the connector builds the deletion vector from its first read, the rows that a
+    /// winner deleted come back.
+    ///
+    /// A connector that restages reads on the rebased transaction takes the read files from
+    /// [`ConflictView::txn_read_files`], before it calls `get_rebaseable`.
+    ///
+    /// Table properties, including `delta.isolationLevel`, come from the latest snapshot.
+    ///
+    /// Call this only after [`CommitResult::Conflicted`]. `Conflicted` shows that no attempt of
+    /// this transaction landed up to the latest snapshot. A `Retryable` result does not show
+    /// that, so do not rebase it.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` when this transaction changes the schema, the table properties or the
+    /// protocol. Kernel cannot apply these builder-time changes to another snapshot.
+    ///
+    /// The error from building the latest snapshot or reading its clustering columns, when that
+    /// failed. Also the write and IcebergCompat checks on the latest snapshot.
+    pub fn get_rebaseable(self) -> crate::Result<Transaction<UpdateTable, Declarative>> {
+        let ConflictedTransaction {
+            transaction,
+            conflict,
+            ..
+        } = self;
+        let (state, staged_data_changes) =
+            rebase_settings(transaction.state, Declarative::default(), conflict.latest?)?;
+        Ok(Transaction {
+            state,
+            staged_data_changes,
+            _state: PhantomType::default(),
+        })
     }
 }
 

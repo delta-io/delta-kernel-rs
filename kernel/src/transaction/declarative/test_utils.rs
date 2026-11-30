@@ -660,3 +660,14 @@ impl Committer for ConflictCommitter {
         Ok(())
     }
 }
+
+/// Asserts that `txn` stages no change and no reads, and has no retry fingerprint.
+pub(in crate::transaction) fn assert_nothing_staged(txn: &Transaction<UpdateTable, Declarative>) {
+    let staged = &txn.staged_data_changes;
+    assert!(staged.add_files.is_empty());
+    assert!(staged.remove_files.is_empty());
+    assert!(staged.dv_updates.is_empty());
+    assert!(staged.reads.is_none());
+    assert!(staged.retry_fingerprint.is_none());
+}
+

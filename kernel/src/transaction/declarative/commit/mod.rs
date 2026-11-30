@@ -76,10 +76,10 @@ impl Transaction<UpdateTable, Declarative> {
     /// [`KernelError::Unsupported`].
     ///
     /// A [`CommitResult::Retryable`] result means that the attempt may have landed: an IO error
-    /// can occur after the commit file is written, or while Kernel lists the winners or reads
-    /// their facts. Retry the transaction that the result holds, because it keeps its `txnId`.
-    /// The retry must stage the same relations and reads, and keep each value that a setter adds
-    /// to the commit, for example domain metadata. Otherwise it returns
+    /// can occur after the commit file is written, or while Kernel lists the winners, reads their
+    /// facts or builds the table after them. Retry the transaction that the result holds, because
+    /// it keeps its `txnId`. The retry must stage the same relations and reads, and keep each value
+    /// that a setter adds to the commit, for example domain metadata. Otherwise it returns
     /// [`KernelError::InvalidTransactionState`] before any write. After an IO error in the
     /// discovery, the retry conflicts at the same version and runs the discovery again.
     ///
@@ -89,8 +89,9 @@ impl Transaction<UpdateTable, Declarative> {
     /// `commitInfo` actions returns `Err`. The next sentences apply to that `Err`. An `Err` from a
     /// retry after an earlier `Retryable` result may mean that the earlier attempt landed. A new
     /// transaction has a new `txnId`, so Kernel does not treat it as a retry of the earlier
-    /// attempt. So before the caller builds a new transaction, it must check whether the change
-    /// landed.
+    /// attempt. The transaction that [`get_rebaseable`] returns keeps the `txnId` of the conflicted
+    /// transaction, so Kernel finds a landed attempt of it. So before the caller builds a new
+    /// transaction, it must check whether the change landed.
     ///
     /// Kernel needs both arguments. It reads the log through `engine` to compute the in-commit
     /// timestamp, the row ID high-water mark and the domain metadata. It builds the commit actions
@@ -119,6 +120,8 @@ impl Transaction<UpdateTable, Declarative> {
     /// A blind append returns [`KernelError::InvalidTransactionState`], before it writes, if its
     /// staged reads set a predicate, files or `whole_table`, as
     /// [`Reads`](crate::transaction::Reads) says.
+    ///
+    /// [`get_rebaseable`]: crate::transaction::ConflictedTransaction::get_rebaseable
     #[instrument(
         parent = &self.state.span,
         name = TRANSACTION_COMMIT_SPAN,

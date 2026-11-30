@@ -2,6 +2,7 @@ mod commit;
 mod conflict;
 pub(crate) mod lookup;
 mod precommit;
+pub(super) mod rebase_state;
 #[cfg(test)]
 mod scenario_tests;
 #[cfg(test)]
@@ -348,7 +349,7 @@ impl Transaction<UpdateTable, Declarative> {
     ///   in `new_dv_descriptors`. The commit reads `stats.numRecords` from the current version of
     ///   each file, so the `stats` of these rows need no accurate `numRecords`. Kernel reads only
     ///   `path`, `size` and `deletionVector` and ignores other columns. The relation holds the
-    ///   selected scan rows of the read snapshot only. A row that the scan's selection vector drops
+    ///   selected scan rows only. A row that the scan's selection vector drops
     ///   fails with the "existing data file rows" error.
     ///
     /// Both relations must remain available in the executor passed to

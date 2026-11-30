@@ -11,21 +11,27 @@ use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
 use super::commit::CommitOutcome;
+use super::rebase_state::build_latest_table;
 use crate::committer::{WinningCommit, WinningCommits};
+use crate::expressions::ColumnName;
 use crate::metrics::CommitFailureReason;
 use crate::plans::{PlanBuilder, RelationRef, ScopedPlanExecutor};
+use crate::snapshot::SnapshotRef;
 use crate::transaction::conflict_view::{TxnFacts, winner_commits_plan, winner_no_rows_copied};
 use crate::transaction::occ::{WinnerFacts, read_winner_facts, read_winner_txn_id};
 use crate::transaction::{
     CommitResult, ConflictedTransaction, Declarative, Transaction, UpdateTable,
 };
-use crate::{Engine, KernelError, KernelResult, Result, Version};
+use crate::{Engine, Error, KernelError, KernelResult, Result, Version};
 
 /// The conflict state of a declarative transaction. It is kept in a [`ConflictedTransaction`].
 #[derive(Debug)]
 pub(crate) struct DeclarativeConflict {
     /// The winners, from the conflict version to the latest version that the committer reported.
     pub(crate) winners: WinningCommits,
+    /// The table after the last winner, with its physical clustering columns. A rebase starts T on
+    /// it. A failure that is not IO is kept here, so the conflict still reports the winners.
+    pub(crate) latest: Result<(SnapshotRef, Option<Vec<ColumnName>>)>,
     /// The facts of each winner, in version order.
     pub(crate) winner_facts: Vec<WinnerFacts>,
     /// The facts of the winners, as a `Values` relation. Building it here makes a malformed winner
@@ -53,10 +59,11 @@ impl Transaction<UpdateTable, Declarative> {
     /// at that winner's version, with no post-commit snapshot. Otherwise the result is
     /// `Conflicted`, and it holds T and the winners.
     ///
-    /// An IO error while listing the winners or reading their facts returns `Retryable`. The retry
-    /// must stage the same file changes and reads, or the commit fails. The next attempt conflicts
-    /// at the same version and runs the discovery again. Any other error is returned, and earlier
-    /// attempts of T may have landed.
+    /// An IO error while listing the winners, reading their facts or building the table after them
+    /// returns `Retryable`. The retry must stage the same file changes and reads, or the commit
+    /// fails. The next attempt conflicts at the same version and runs the discovery again. Any
+    /// other error from the winners is returned, and earlier attempts of T may have landed. A
+    /// non-IO failure to build the table after the winners is kept in the conflict.
     pub(super) fn resolve_conflict(
         self,
         engine: &dyn Engine,
@@ -110,6 +117,16 @@ impl Transaction<UpdateTable, Declarative> {
             return Ok(self.landed_attempt(landed.version, outcome)?);
         }
 
+        let read_snapshot = self.state.read_snapshot_opt.clone().ok_or_else(|| {
+            KernelError::internal_error("A declarative update has no read snapshot")
+        })?;
+        let latest = match build_latest_table(engine, &read_snapshot, &winners) {
+            Err(Error::Kernel(error)) if is_io_error(&error) => {
+                return Ok(retryable_after_io(self, error));
+            }
+            latest => latest,
+        };
+
         let winner_commits = winner_commits_plan(&winner_facts)?;
         let no_rows_copied = winner_no_rows_copied(&winner_facts)?;
         let txn_facts = TxnFacts::new(
@@ -122,6 +139,7 @@ impl Transaction<UpdateTable, Declarative> {
             conflict_version,
             DeclarativeConflict {
                 winners,
+                latest,
                 winner_facts,
                 winner_commits,
                 txn_facts,
