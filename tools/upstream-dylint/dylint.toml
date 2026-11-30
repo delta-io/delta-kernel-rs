@@ -1,0 +1,5 @@
+[redundant_reference]
+lifetime_check = true
+
+[non_local_effect_before_unhandled_error]
+work_limit = 10000

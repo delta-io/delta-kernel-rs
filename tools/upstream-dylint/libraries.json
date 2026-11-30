@@ -1,0 +1,11 @@
+{
+  "git": "https://github.com/trailofbits/dylint",
+  "rev": "703f588db3e50ca3519bc9abea2eac2a9308a70d",
+  "cli_version": "6.4.0",
+  "toolchain": "nightly-2026-08-20",
+  "advisory": {
+    "unnecessary_conversion_for_trait": "examples/supplementary/unnecessary_conversion_for_trait",
+    "collapsible_unwrap": "examples/restriction/collapsible_unwrap"
+  },
+  "effects": {}
+}
