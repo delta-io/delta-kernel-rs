@@ -826,15 +826,20 @@ fn null_num_records_on_row_tracking_table_fails_before_any_write() -> Result<()>
     assert_no_version_written(&url, 1)
 }
 
-/// A table partitioned by `letter`, with column mapping in name mode and row tracking.
-fn create_partitioned_table() -> Result<(Url, TempDir)> {
+/// A table partitioned by `letter`, with column mapping in name mode and row tracking. `properties`
+/// are added to the table.
+fn create_partitioned_table(properties: &[(&str, &str)]) -> Result<(Url, TempDir)> {
+    let properties: Vec<(&str, &str)> = [
+        ("delta.columnMapping.mode", "name"),
+        ("delta.enableRowTracking", "true"),
+    ]
+    .into_iter()
+    .chain(properties.iter().copied())
+    .collect();
     create_test_table_with(
         schema_ref! { nullable "id": LONG, nullable "letter": STRING },
         &["letter"],
-        &[
-            ("delta.columnMapping.mode", "name"),
-            ("delta.enableRowTracking", "true"),
-        ],
+        &properties,
     )
 }
 
@@ -880,8 +885,8 @@ fn stage_partitioned_add<M: ExecutionMode>(
 
 #[test]
 fn partitioned_row_tracked_append_writes_the_actions_of_the_imperative_append() -> Result<()> {
-    let (declarative_url, _declarative_dir) = create_partitioned_table()?;
-    let (imperative_url, _imperative_dir) = create_partitioned_table()?;
+    let (declarative_url, _declarative_dir) = create_partitioned_table(&[])?;
+    let (imperative_url, _imperative_dir) = create_partitioned_table(&[])?;
     let engine = SyncEngine::new();
     let executor = SyncPlanExecutor::default().get_scoped();
 
@@ -1166,15 +1171,28 @@ fn removes_write_the_actions_of_the_imperative_removes() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn partitioned_row_tracked_removes_write_the_actions_of_the_imperative_removes() -> Result<()> {
-    let (declarative_url, _declarative_dir) = create_partitioned_table()?;
-    let (imperative_url, _imperative_dir) = create_partitioned_table()?;
+/// Creates a test table with the given extra table properties.
+type CreateTestTable = fn(&[(&str, &str)]) -> Result<(Url, TempDir)>;
+
+#[rstest]
+#[case::string_partition(create_partitioned_table, "letter=a/part-0.parquet", "a")]
+#[case::timestamp_partition(
+    create_timestamp_partitioned_table,
+    "ts=20240101/part-0.parquet",
+    "2024-01-01 00:00:00"
+)]
+fn partitioned_row_tracked_removes_write_the_actions_of_the_imperative_removes(
+    #[case] create_partitioned: CreateTestTable,
+    #[case] path: &str,
+    #[case] partition_value: &str,
+) -> Result<()> {
+    let (declarative_url, _declarative_dir) = create_partitioned(&[])?;
+    let (imperative_url, _imperative_dir) = create_partitioned(&[])?;
     let engine = SyncEngine::new();
     let executor = SyncPlanExecutor::default().get_scoped();
     for url in [&declarative_url, &imperative_url] {
         let mut txn = declarative_append(url, &engine)?;
-        let add = stage_partitioned_add(&txn, &executor, "letter=a/part-0.parquet", "a")?;
+        let add = stage_partitioned_add(&txn, &executor, path, partition_value)?;
         txn.add_files_ref(add);
         txn.commit_declarative(&engine, &executor)?
             .unwrap_committed();
@@ -1182,7 +1200,7 @@ fn partitioned_row_tracked_removes_write_the_actions_of_the_imperative_removes()
 
     let mut declarative = declarative_append(&declarative_url, &engine)?;
     declarative.ack_row_tracking_preservation();
-    stage_removes(&mut declarative, &executor, &["letter=a/part-0.parquet"])?;
+    stage_removes(&mut declarative, &executor, &[path])?;
     declarative
         .commit_declarative(&engine, &executor)?
         .unwrap_committed();
@@ -1583,8 +1601,8 @@ fn remove_of_a_file_without_row_ids_in_a_later_relation_fails_before_any_write()
 }
 
 /// A table partitioned by `ts`, a TIMESTAMP column, with column mapping in name mode and row
-/// tracking.
-fn create_timestamp_partitioned_table() -> Result<(Url, TempDir)> {
+/// tracking. `properties` are added to the table.
+fn create_timestamp_partitioned_table(properties: &[(&str, &str)]) -> Result<(Url, TempDir)> {
     let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
     let engine = SyncEngine::new();
     let schema = schema_ref! { nullable "id": LONG, nullable "ts": TIMESTAMP };
@@ -1595,50 +1613,20 @@ fn create_timestamp_partitioned_table() -> Result<(Url, TempDir)> {
         true,
     )
     .with_data_layout(DataLayout::partitioned(["ts"]))
-    .with_table_properties([
-        ("delta.columnMapping.mode", "name"),
-        ("delta.enableRowTracking", "true"),
-    ])
+    .with_table_properties(
+        [
+            ("delta.columnMapping.mode", "name"),
+            ("delta.enableRowTracking", "true"),
+        ]
+        .into_iter()
+        .chain(properties.iter().copied()),
+    )
     .build(&engine, Box::new(FileSystemCommitter::new()))?
     .commit(&engine)?
     .unwrap_committed();
     let url = Url::from_directory_path(tempdir.path())
         .map_err(|_| KernelError::generic("Temporary directory is not a file URL"))?;
     Ok((url, tempdir))
-}
-
-#[test]
-fn removes_on_a_timestamp_partitioned_table_write_the_imperative_remove_actions() -> Result<()> {
-    let (declarative_url, _declarative_dir) = create_timestamp_partitioned_table()?;
-    let (imperative_url, _imperative_dir) = create_timestamp_partitioned_table()?;
-    let engine = SyncEngine::new();
-    let executor = SyncPlanExecutor::default().get_scoped();
-    for url in [&declarative_url, &imperative_url] {
-        let mut txn = declarative_append(url, &engine)?;
-        let add = stage_partitioned_add(
-            &txn,
-            &executor,
-            "ts=20240101/part-0.parquet",
-            "2024-01-01 00:00:00",
-        )?;
-        txn.add_files_ref(add);
-        txn.commit_declarative(&engine, &executor)?
-            .unwrap_committed();
-    }
-
-    let mut declarative = declarative_append(&declarative_url, &engine)?;
-    declarative.ack_row_tracking_preservation();
-    stage_removes(&mut declarative, &executor, &["ts=20240101/part-0.parquet"])?;
-    declarative
-        .commit_declarative(&engine, &executor)?
-        .unwrap_committed();
-    remove_all_imperatively(&imperative_url, &engine)?;
-
-    assert_eq!(
-        without_partition_keys(remove_actions_without_timestamp(&declarative_url, 2)?),
-        without_partition_keys(remove_actions_without_timestamp(&imperative_url, 2)?)
-    );
-    Ok(())
 }
 
 // === Deletion vector updates ===
@@ -1669,6 +1657,56 @@ fn add_action_json(path: &str, stats: &str) -> Result<String> {
     Ok(format!(
         r#"{{"add":{{"path":"{path}","partitionValues":{{}},"size":10,"modificationTime":1,"dataChange":true,"stats":{stats}}}}}"#
     ))
+}
+
+#[rstest]
+#[case::least_file_malformed("a.parquet")]
+#[case::greatest_file_malformed("b.parquet")]
+fn dv_update_of_a_file_with_malformed_stats_fails_and_names_that_file(
+    #[case] malformed: &str,
+) -> Result<()> {
+    let (url, _dir) = create_test_table(&[("delta.enableDeletionVectors", "true")])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut adds = Vec::new();
+    for path in ["a.parquet", "b.parquet"] {
+        let stats = if path == malformed {
+            r#"{"numRecords":10"#
+        } else {
+            r#"{"numRecords":10}"#
+        };
+        adds.push(add_action_json(path, stats)?);
+    }
+    let add_refs: Vec<&str> = adds.iter().map(String::as_str).collect();
+    write_commit(&url, 1, &add_refs)?;
+    let snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
+    let files = stage_scan_rows(&executor, &engine, &snapshot)?;
+
+    // The lookup holds both files in one batch, so their stats are parsed together.
+    let mut txn = declarative_append(&url, &engine)?;
+    let dv = dv_descriptor("ab^-aqEH.-t@S}K{vb[*k^", 1)?;
+    for path in ["a.parquet", "b.parquet"] {
+        txn.update_deletion_vectors_ref(stage_new_dv(&executor, path, &dv)?, files.clone());
+    }
+    assert_result_error_with_message(
+        txn.commit_declarative(&engine, &executor),
+        &format!("no non-negative stats.numRecords for file {malformed}"),
+    );
+    assert_no_version_written(&url, 2)?;
+
+    // The file with valid stats commits alone.
+    let valid = if malformed == "a.parquet" {
+        "b.parquet"
+    } else {
+        "a.parquet"
+    };
+    let mut txn = declarative_append(&url, &engine)?;
+    txn.update_deletion_vectors_ref(stage_new_dv(&executor, valid, &dv)?, files);
+    let committed = txn
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+    assert_eq!(committed.commit_version(), 2);
+    Ok(())
 }
 
 #[rstest]
@@ -1859,6 +1897,38 @@ fn dv_update_of_a_file_removed_by_a_later_commit_fails_before_any_write() -> Res
         }
     );
     assert_no_version_written(&url, 3)
+}
+
+/// The actions of type `action_type` in commit `version`, sorted by path, without
+/// `deletionTimestamp`. Each `stats` stays text, so a comparison checks its exact bytes.
+fn normalised_actions(url: &Url, version: u64, action_type: &str) -> Result<Vec<Value>> {
+    let mut actions = commit_actions(url, version, action_type)?;
+    for action in &mut actions {
+        if let Value::Object(fields) = action {
+            fields.remove("deletionTimestamp");
+        }
+    }
+    actions.sort_by_key(|action| action["path"].as_str().map(str::to_owned));
+    Ok(actions)
+}
+
+/// The gross add file count, remove file count, DV update count, and gross add and remove bytes of
+/// each successful commit that `reporter` recorded.
+fn commit_success_file_totals(reporter: &CapturingReporter) -> Vec<(u64, u64, u64, u64, u64)> {
+    reporter
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            MetricEvent::TransactionCommitSuccess(metrics) => Some((
+                metrics.num_add_files,
+                metrics.num_remove_files,
+                metrics.num_dv_updates,
+                metrics.add_files_bytes,
+                metrics.remove_files_bytes,
+            )),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Builds a table with `a.parquet` of size 10 at version 1, and retains its scan rows as read at
@@ -2094,30 +2164,311 @@ fn file_gone_takes_precedence_over_cannot_rebase_in_one_commit() -> Result<()> {
 }
 
 #[test]
-fn dv_update_of_a_present_file_returns_unsupported_and_writes_nothing() -> Result<()> {
+fn dv_update_of_a_file_read_with_its_current_deletion_vector_commits() -> Result<()> {
     let (url, _dir) = dv_table_with_a_file(Some(10))?;
     let engine = SyncEngine::new();
     let executor = SyncPlanExecutor::default().get_scoped();
+
+    // A commit gives `a.parquet` a deletion vector at version 2.
+    let first_dv = dv_descriptor("ab^-aqEH.-t@S}K{vb[*k^", 1)?;
+    let snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
+    let mut first = imperative_append(&url, &engine)?;
+    let existing_files = snapshot
+        .scan_builder()
+        .build()?
+        .scan_metadata(&engine)?
+        .map(|metadata| metadata.map(|metadata| metadata.scan_files));
+    first.update_deletion_vectors(
+        HashMap::from([("a.parquet".to_string(), first_dv.clone())]),
+        existing_files,
+    )?;
+    first.commit(&engine)?.unwrap_committed();
+
+    // T reads version 2, so the deletion vector that T saw is the current one.
+    let read_snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
+    let read_files = stage_scan_rows(&executor, &engine, &read_snapshot)?;
+    let mut txn = declarative_append(&url, &engine)?;
+    let dv = dv_descriptor("AAAAAAAA", 0)?;
+    txn.update_deletion_vectors_ref(stage_new_dv(&executor, "a.parquet", &dv)?, read_files);
+    txn.commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    let removes = commit_actions(&url, 3, "remove")?;
+    assert_eq!(removes.len(), 1);
+    assert_eq!(
+        removes[0]["deletionVector"]["pathOrInlineDv"],
+        first_dv.path_or_inline_dv.as_str()
+    );
+    let adds = commit_actions(&url, 3, "add")?;
+    assert_eq!(adds.len(), 1);
+    assert_eq!(
+        adds[0]["deletionVector"]["pathOrInlineDv"],
+        dv.path_or_inline_dv.as_str()
+    );
+    Ok(())
+}
+
+#[test]
+fn dv_update_of_stats_with_duplicate_keys_commits_with_every_tight_bounds_false() -> Result<()> {
+    let (url, _dir) = create_test_table(&[("delta.enableDeletionVectors", "true")])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let add = add_action_json(
+        "a.parquet",
+        r#"{"numRecords":10,"tightBounds":true,"numRecords":10,"tightBounds":true}"#,
+    )?;
+    write_commit(&url, 1, &[add.as_str()])?;
     let snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
     let files = stage_scan_rows(&executor, &engine, &snapshot)?;
 
     let mut txn = declarative_append(&url, &engine)?;
     let dv = dv_descriptor("ab^-aqEH.-t@S}K{vb[*k^", 1)?;
     txn.update_deletion_vectors_ref(stage_new_dv(&executor, "a.parquet", &dv)?, files);
-    let result = txn.commit_declarative(&engine, &executor);
-    assert!(
-        matches!(
-            &result,
-            Err(crate::Error::Kernel(KernelError::Unsupported(msg)))
-                if msg.contains("rebase check")
-        ),
-        "Expected Unsupported, got {result:?}"
+    txn.commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    let adds = commit_actions(&url, 2, "add")?;
+    assert_eq!(adds.len(), 1);
+    assert_eq!(
+        adds[0]["stats"].as_str(),
+        Some(r#"{"numRecords":10,"tightBounds":false,"numRecords":10,"tightBounds":false}"#)
     );
-    assert_no_version_written(&url, 2)
+    Ok(())
 }
 
-/// Each deletion vector update is checked in every row of every batch. The commit reaches the
-/// rebase gate only when all rows pass.
+#[test]
+fn dv_update_writes_the_actions_of_the_imperative_dv_update() -> Result<()> {
+    let properties = [("delta.enableDeletionVectors", "true")];
+    let (declarative_url, _declarative_dir) = create_test_table(&properties)?;
+    let (imperative_url, _imperative_dir) = create_test_table(&properties)?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+
+    let mut declarative = declarative_append(&declarative_url, &engine)?;
+    let mut imperative = imperative_append(&imperative_url, &engine)?;
+    let stats_schema = declarative.stats_schema()?;
+    let add = stage_add(&executor, &stats_schema, "a.parquet", 10, Some(10))?;
+    declarative.add_files_ref(add.clone());
+    for batch in relation_batches(&executor, &add)? {
+        imperative.add_files(batch);
+    }
+    declarative
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+    imperative.commit(&engine)?.unwrap_committed();
+
+    let dv = dv_descriptor("ab^-aqEH.-t@S}K{vb[*k^", 1)?;
+    let declarative_snapshot = Snapshot::builder_for(declarative_url.clone()).build(&engine)?;
+    let mut update = declarative_append(&declarative_url, &engine)?;
+    update.update_deletion_vectors_ref(
+        stage_new_dv(&executor, "a.parquet", &dv)?,
+        stage_scan_rows(&executor, &engine, &declarative_snapshot)?,
+    );
+    update
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    let imperative_snapshot = Snapshot::builder_for(imperative_url.clone()).build(&engine)?;
+    let mut update = imperative_append(&imperative_url, &engine)?;
+    let existing_files = imperative_snapshot
+        .scan_builder()
+        .build()?
+        .scan_metadata(&engine)?
+        .map(|metadata| metadata.map(|metadata| metadata.scan_files));
+    update.update_deletion_vectors(
+        HashMap::from([("a.parquet".to_string(), dv)]),
+        existing_files,
+    )?;
+    update.commit(&engine)?.unwrap_committed();
+
+    let adds = normalised_actions(&declarative_url, 2, "add")?;
+    assert_eq!(adds.len(), 1);
+    assert_eq!(adds, normalised_actions(&imperative_url, 2, "add")?);
+    assert_eq!(
+        normalised_actions(&declarative_url, 2, "remove")?,
+        normalised_actions(&imperative_url, 2, "remove")?
+    );
+    Ok(())
+}
+
+#[test]
+fn partitioned_row_tracked_dv_update_writes_the_actions_of_the_imperative_dv_update() -> Result<()>
+{
+    let properties = [("delta.enableDeletionVectors", "true")];
+    let (declarative_url, _declarative_dir) = create_partitioned_table(&properties)?;
+    let (imperative_url, _imperative_dir) = create_partitioned_table(&properties)?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+
+    let mut declarative = declarative_append(&declarative_url, &engine)?;
+    let add = stage_partitioned_add(&declarative, &executor, "letter=a/part-0.parquet", "a")?;
+    declarative.add_files_ref(add);
+    declarative
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+    let mut imperative = imperative_append(&imperative_url, &engine)?;
+    let imperative_add =
+        stage_partitioned_add(&imperative, &executor, "letter=a/part-0.parquet", "a")?;
+    for batch in relation_batches(&executor, &imperative_add)? {
+        imperative.add_files(batch);
+    }
+    imperative.commit(&engine)?.unwrap_committed();
+
+    let dv = dv_descriptor("ab^-aqEH.-t@S}K{vb[*k^", 1)?;
+    let declarative_snapshot = Snapshot::builder_for(declarative_url.clone()).build(&engine)?;
+    let mut update = declarative_append(&declarative_url, &engine)?;
+    update.ack_row_tracking_preservation();
+    update.update_deletion_vectors_ref(
+        stage_new_dv(&executor, "letter=a/part-0.parquet", &dv)?,
+        stage_scan_rows(&executor, &engine, &declarative_snapshot)?,
+    );
+    update
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    let imperative_snapshot = Snapshot::builder_for(imperative_url.clone()).build(&engine)?;
+    let mut update = imperative_append(&imperative_url, &engine)?;
+    update.ack_row_tracking_preservation();
+    let existing_files = imperative_snapshot
+        .scan_builder()
+        .build()?
+        .scan_metadata(&engine)?
+        .map(|metadata| metadata.map(|metadata| metadata.scan_files));
+    update.update_deletion_vectors(
+        HashMap::from([("letter=a/part-0.parquet".to_string(), dv)]),
+        existing_files,
+    )?;
+    update.commit(&engine)?.unwrap_committed();
+
+    let adds = without_partition_keys(normalised_actions(&declarative_url, 2, "add")?);
+    assert_eq!(adds.len(), 1);
+    assert_eq!(
+        adds,
+        without_partition_keys(normalised_actions(&imperative_url, 2, "add")?)
+    );
+    // The new add keeps the row IDs of the file that it replaces.
+    let original = commit_actions(&declarative_url, 1, "add")?;
+    assert!(adds[0]["baseRowId"].is_i64());
+    assert_eq!(adds[0]["baseRowId"], original[0]["baseRowId"]);
+    assert_eq!(
+        adds[0]["defaultRowCommitVersion"],
+        original[0]["defaultRowCommitVersion"]
+    );
+    assert_eq!(
+        without_partition_keys(normalised_actions(&declarative_url, 2, "remove")?),
+        without_partition_keys(normalised_actions(&imperative_url, 2, "remove")?)
+    );
+    Ok(())
+}
+
+#[test]
+fn dv_update_post_commit_stats_match_the_imperative_dv_update() -> Result<()> {
+    let (declarative_url, _declarative_dir) = dv_table_with_a_file(Some(10))?;
+    let (imperative_url, _imperative_dir) = dv_table_with_a_file(Some(10))?;
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let dv = dv_descriptor("ab^-aqEH.-t@S}K{vb[*k^", 1)?;
+
+    let declarative_snapshot = Snapshot::builder_for(declarative_url.clone()).build(&engine)?;
+    let mut update = declarative_append(&declarative_url, &engine)?;
+    update.update_deletion_vectors_ref(
+        stage_new_dv(&executor, "a.parquet", &dv)?,
+        stage_scan_rows(&executor, &engine, &declarative_snapshot)?,
+    );
+    let declarative_committed = update
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    let imperative_snapshot = Snapshot::builder_for(imperative_url.clone()).build(&engine)?;
+    let mut update = imperative_append(&imperative_url, &engine)?;
+    let existing_files = imperative_snapshot
+        .scan_builder()
+        .build()?
+        .scan_metadata(&engine)?
+        .map(|metadata| metadata.map(|metadata| metadata.scan_files));
+    update.update_deletion_vectors(
+        HashMap::from([("a.parquet".to_string(), dv)]),
+        existing_files,
+    )?;
+    let imperative_committed = update.commit(&engine)?.unwrap_committed();
+
+    let declarative_stats = checksum_file_stats(&declarative_committed, &engine)?;
+    let imperative_stats = checksum_file_stats(&imperative_committed, &engine)?;
+    assert_eq!(declarative_stats.num_files, 1);
+    assert_eq!(declarative_stats.num_files, imperative_stats.num_files);
+    assert_eq!(
+        declarative_stats.table_size_bytes,
+        imperative_stats.table_size_bytes
+    );
+    // As the imperative path does, a DV update counts as one DV update and no gross add or remove.
+    assert_eq!(
+        commit_success_file_totals(&reporter),
+        vec![(0, 0, 1, 0, 0), (0, 0, 1, 0, 0)]
+    );
+    Ok(())
+}
+
+#[test]
+fn timestamp_partitioned_dv_update_writes_the_actions_of_the_imperative_dv_update() -> Result<()> {
+    let properties = [("delta.enableDeletionVectors", "true")];
+    let (declarative_url, _declarative_dir) = create_timestamp_partitioned_table(&properties)?;
+    let (imperative_url, _imperative_dir) = create_timestamp_partitioned_table(&properties)?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    const PATH: &str = "ts=20240101/part-0.parquet";
+
+    let mut declarative = declarative_append(&declarative_url, &engine)?;
+    let add = stage_partitioned_add(&declarative, &executor, PATH, "2024-01-01 00:00:00")?;
+    declarative.add_files_ref(add);
+    declarative
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+    let mut imperative = imperative_append(&imperative_url, &engine)?;
+    let imperative_add =
+        stage_partitioned_add(&imperative, &executor, PATH, "2024-01-01 00:00:00")?;
+    for batch in relation_batches(&executor, &imperative_add)? {
+        imperative.add_files(batch);
+    }
+    imperative.commit(&engine)?.unwrap_committed();
+
+    let dv = dv_descriptor("ab^-aqEH.-t@S}K{vb[*k^", 1)?;
+    let declarative_snapshot = Snapshot::builder_for(declarative_url.clone()).build(&engine)?;
+    let mut update = declarative_append(&declarative_url, &engine)?;
+    update.ack_row_tracking_preservation();
+    update.update_deletion_vectors_ref(
+        stage_new_dv(&executor, PATH, &dv)?,
+        stage_scan_rows(&executor, &engine, &declarative_snapshot)?,
+    );
+    update
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    let imperative_snapshot = Snapshot::builder_for(imperative_url.clone()).build(&engine)?;
+    let mut update = imperative_append(&imperative_url, &engine)?;
+    update.ack_row_tracking_preservation();
+    let existing_files = imperative_snapshot
+        .scan_builder()
+        .build()?
+        .scan_metadata(&engine)?
+        .map(|metadata| metadata.map(|metadata| metadata.scan_files));
+    update.update_deletion_vectors(HashMap::from([(PATH.to_string(), dv)]), existing_files)?;
+    update.commit(&engine)?.unwrap_committed();
+
+    let adds = without_partition_keys(normalised_actions(&declarative_url, 2, "add")?);
+    assert_eq!(adds.len(), 1);
+    assert_eq!(
+        adds,
+        without_partition_keys(normalised_actions(&imperative_url, 2, "add")?)
+    );
+    assert_eq!(
+        without_partition_keys(normalised_actions(&declarative_url, 2, "remove")?),
+        without_partition_keys(normalised_actions(&imperative_url, 2, "remove")?)
+    );
+    Ok(())
+}
+
 #[rstest]
 #[case::every_row_valid(None)]
 #[case::missing_num_records_in_first_batch(Some("a.parquet"))]
@@ -2154,18 +2505,14 @@ fn dv_update_rows_are_checked_in_every_batch(
     txn.update_deletion_vectors_ref(new_dvs, files);
     let result = txn.commit_declarative(&engine, &executor);
     match missing_num_records {
-        None => assert!(
-            matches!(
-                &result,
-                Err(crate::Error::Kernel(KernelError::Unsupported(msg)))
-                    if msg.contains("rebase check")
-            ),
-            "Expected the rebase gate, got {result:?}"
-        ),
-        Some(path) => assert_result_error_with_message(
-            result,
-            &format!("no non-negative stats.numRecords for file {path}"),
-        ),
+        None => assert!(result?.is_committed()),
+        Some(path) => {
+            assert_result_error_with_message(
+                result,
+                &format!("no non-negative stats.numRecords for file {path}"),
+            );
+            assert_no_version_written(&url, 2)?;
+        }
     }
-    assert_no_version_written(&url, 2)
+    Ok(())
 }

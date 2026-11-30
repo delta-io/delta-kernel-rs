@@ -96,10 +96,14 @@ impl Transaction<UpdateTable, Declarative> {
     /// rejects the version.
     ///
     /// The commit returns [`KernelError::Unsupported`], before it writes, if the transaction stages
-    /// connector commit info or a manifest write. It also returns that error for a deletion vector
-    /// update that passes the rebase check. Before it returns, the commit checks each deletion
+    /// connector commit info or a manifest write, or a deletion vector update on a table that
+    /// doesn't allow deletion vector writes. Before it writes, the commit checks each deletion
     /// vector update: the file needs a non-negative `numRecords` and a new deletion vector that
     /// differs from the current one, and with row tracking it needs valid row IDs.
+    ///
+    /// A blind append returns [`KernelError::InvalidTransactionState`], before it writes, if its
+    /// staged reads set a predicate, files or `whole_table`, as
+    /// [`Reads`](crate::transaction::Reads) says.
     #[instrument(
         parent = &self.state.span,
         name = TRANSACTION_COMMIT_SPAN,
@@ -177,15 +181,6 @@ impl Transaction<UpdateTable, Declarative> {
             metadata,
             dm_changes.clone(),
         )?;
-        // Gate: commit_declarative does not write a deletion vector update that passes the rebase
-        // check.
-        if !self.staged_data_changes.dv_updates.is_empty() {
-            return Err(KernelError::unsupported(
-                "commit_declarative does not write a deletion vector update that passes the \
-                 rebase check",
-            )
-            .into());
-        }
         let prepare_duration = commit_start.elapsed();
         let committer_start = Instant::now();
         let commit_response = self.state.committer.commit_declarative(

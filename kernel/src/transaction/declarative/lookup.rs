@@ -384,8 +384,8 @@ impl RowVisitor for DvUpdateRowCheck {
     }
 }
 
-/// Returns whether `stats` is a JSON object with a non-negative `numRecords` that fits in an
-/// `i64`.
+/// Returns whether `stats` is a JSON object whose `numRecords` is an integer in `0..=i64::MAX`,
+/// the range of a Delta `long`. A `numRecords` such as `5.7`, `10.0` or `"10"` fails.
 fn has_non_negative_num_records(stats: Option<&str>) -> bool {
     stats
         .and_then(|stats| serde_json::from_str::<serde_json::Value>(stats).ok())
