@@ -331,6 +331,34 @@ class ComparisonTests(unittest.TestCase):
                 kernel.response = {"error": {**actual, field: value}}
                 self.assertEqual(harness.compare_request({}, lean, kernel).kind, "mismatch")
 
+    def test_catalog_gap_error_matches_its_protocol_rejection_with_valid_diagnostics(self):
+        expected = {"kind": "protocol", "code": "nonContiguousVersions", "sqlState": None,
+                    "parameters": {"missingVersion": 1}}
+        actual = {"kind": "delta", "code": "DELTA_VERSIONS_NOT_CONTIGUOUS", "sqlState": "KD00C",
+                  "parameters": {"versionList": "0,2", "startVersion": "0",
+                                 "endVersion": "2", "versionToLoad": "2"}}
+        lean = Reply({"error": expected})
+        for versions in ("0,2", "0, 2"):
+            reported = {**actual, "parameters": {**actual["parameters"], "versionList": versions}}
+            with self.subTest(versions=versions):
+                self.assertEqual(harness.compare_request(
+                    {}, lean, Reply({"error": reported})).kind, "match")
+        changes = [
+            {"code": "OTHER"}, {"sqlState": None}, {"parameters": {}},
+            {"parameters": {"versionList": "0,1,3", "startVersion": "0",
+                            "endVersion": "3", "versionToLoad": "3"}},
+        ]
+        for field, value in (
+                ("versionList", "0,1,2"), ("versionList", "0,2,2"),
+                ("versionList", "2,0"), ("versionList", ""), ("versionList", "invalid"),
+                ("versionList", 2), ("startVersion", "1"), ("endVersion", "3"),
+                ("versionToLoad", "1")):
+            changes.append({"parameters": {**actual["parameters"], field: value}})
+        for change in changes:
+            with self.subTest(change=change):
+                self.assertEqual(harness.compare_request(
+                    {}, lean, Reply({"error": {**actual, **change}})).kind, "mismatch")
+
     def test_success_when_failure_expected_and_failure_when_success_expected_are_mismatches(self):
         failure = {"error": {"kind": "kernel", "code": "MissingProtocol",
                              "sqlState": None, "parameters": {}}}

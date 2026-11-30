@@ -141,14 +141,36 @@ class Comparison:
     detail: dict
 
 
-def canonical_error(error):
-    """Compare typed identities and parameters; messages and backtraces are diagnostics."""
+def canonical_error(error, *, protocol=False):
+    """Normalize typed identities, optionally projecting a catalog-backed protocol rejection."""
     if not isinstance(error, dict) or error.get("kind") not in ("delta", "kernel", "protocol"):
         raise WorkerError("worker returned an unclassified error instead of a typed failure")
     required = ("kind", "code", "sqlState", "parameters")
     if any(field not in error for field in required) or not isinstance(error["parameters"], dict):
         raise WorkerError("typed errors require code, sqlState, and named parameters")
-    return {field: error[field] for field in required}
+    result = {field: error[field] for field in required}
+    if not protocol or (result["kind"], result["code"], result["sqlState"]) != (
+            "delta", "DELTA_VERSIONS_NOT_CONTIGUOUS", "KD00C"):
+        return result
+    parameters = result["parameters"]
+    if set(parameters) != {"versionList", "startVersion", "endVersion", "versionToLoad"} or any(
+            not isinstance(value, str) for value in parameters.values()):
+        return result
+    try:
+        versions = [int(value) for value in parameters["versionList"].split(",")]
+        start, end, target = (int(parameters[field]) for field in (
+            "startVersion", "endVersion", "versionToLoad"))
+    except ValueError:
+        return result
+    if (versions != sorted(set(versions)) or versions[0] != start or versions[-1] != end
+            or not 0 <= start <= end <= target):
+        return result
+    missing = next((left + 1 for left, right in zip(versions, versions[1:])
+                    if left + 1 < right), None)
+    if missing is None:
+        return result
+    return {"kind": "protocol", "code": "nonContiguousVersions", "sqlState": None,
+            "parameters": {"missingVersion": missing}}
 
 
 def certify_snapshots(request, observations, lean):
@@ -193,7 +215,8 @@ def compare_request(request, lean, kernel):
         expected_error = canonical_error(error)
         actual = kernel.request(request)
         path = f"error.{expected_error['kind']}.{expected_error['code']}"
-        if "error" not in actual or canonical_error(actual["error"]) != expected_error:
+        if "error" not in actual or canonical_error(
+                actual["error"], protocol=expected_error["kind"] == "protocol") != expected_error:
             return Comparison("mismatch", {"path": path, "expected": expected_error,
                                            "actual": actual})
         return Comparison("match", {})

@@ -697,10 +697,11 @@ and the exact named parameter shape, with a machine-checked catalog corresponden
 The catalog is not generated from, or read from, Kernel's error catalog.
 
 Negative snapshot fixtures compare protocol rejection reasons for missing metadata, missing
-protocol, both missing, and a version gap. Only the Rust adapter translates legacy typed errors
-to these semantic reasons; `reportedError` preserves the actual implementation variant. This is
-rejection equivalence, **not** proof that Kernel emits the public Delta catalog condition. When
-comparing catalog-backed outcomes, the driver compares code, SQLSTATE, and named parameters
+protocol, both missing, and a version gap. The Rust adapter translates legacy typed errors
+to these semantic reasons; `reportedError` preserves the actual implementation variant. The
+driver also recognizes the selected public gap condition through its SQLSTATE and coherent
+version diagnostics. These fixtures check semantic rejection reasons for the supplied inputs.
+For catalog-backed expectations, the driver compares code, SQLSTATE, and named parameters
 exactly and ignores rendered message text. Failure selection for additional catalog conditions
 remains to be specified from public sources.
 
