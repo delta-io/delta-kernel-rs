@@ -14,6 +14,7 @@ use crate::engine::sync::SyncEngine;
 use crate::engine::sync::plan::ScopedSyncPlanExecutor;
 use crate::expressions::{Expression, Scalar, StructData, col, lit};
 use crate::plans::{Operation, PlanBuilder, PlanExecutor, RelationRef, ScopedPlanExecutor};
+use crate::scan::state::ScanFile;
 use crate::schema::{DataType, SchemaRef, ToSchema, lazy_schema_ref, schema_ref};
 use crate::snapshot::{Snapshot, SnapshotRef};
 use crate::transaction::create_table::create_table;
@@ -396,6 +397,17 @@ pub(super) fn retain_lookup_relation(
         .map(|rows| PlanBuilder::values(STAGED_FILE_LOOKUP_SCHEMA.clone(), rows))
         .collect::<KernelResult<Vec<_>>>()?;
     executor.execute_and_retain("lookup", PlanBuilder::union_all(inputs)?.build()?)
+}
+
+/// The scan files of `snapshot`, from a scan with no predicate.
+pub(super) fn scan_files(snapshot: &SnapshotRef, engine: &dyn Engine) -> Result<Vec<ScanFile>> {
+    let mut files = Vec::new();
+    for metadata in Arc::clone(snapshot).scan_builder().build()?.scan_metadata(engine)? {
+        files = metadata?.visit_scan_files(files, |files: &mut Vec<ScanFile>, file: ScanFile| {
+            files.push(file)
+        })?;
+    }
+    Ok(files)
 }
 
 /// The actions of type `action_type` in commit `version` of the table at `url`. The helper

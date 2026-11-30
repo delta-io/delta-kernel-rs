@@ -277,3 +277,209 @@ fn lookup_row(
             .unwrap_or_else(|| null_lit(field.data_type().clone()))
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use ::test_utils::table_builder::{LogState, TestTableBuilder, checkpoint_struct_stats};
+    use rstest::rstest;
+
+    use super::*;
+    use crate::engine::sync::SyncEngine;
+    use crate::engine::sync::plan::SyncPlanExecutor;
+    use crate::snapshot::Snapshot;
+    use crate::transaction::declarative::test_utils::{
+        lookup_row_values, retain_lookup_relation, scan_files,
+    };
+
+    /// One lookup row, projected to the columns that the tests check.
+    #[derive(ToSchema, TryFromStructData)]
+    struct LookupRow {
+        file_id: String,
+        path: Option<String>,
+        stats: Option<String>,
+        num_records: Option<i64>,
+        live_adds: i64,
+    }
+
+    /// The `path` of every live add of `snapshot`.
+    fn live_paths(engine: &SyncEngine, snapshot: &SnapshotRef) -> Vec<String> {
+        scan_files(snapshot, engine)
+            .unwrap()
+            .into_iter()
+            .map(|file| file.path)
+            .collect()
+    }
+
+    /// Retains the lookup of `file_ids` staged as removes on `snapshot`.
+    fn retain_removes_lookup(
+        executor: &dyn ScopedPlanExecutor,
+        engine: &SyncEngine,
+        snapshot: &SnapshotRef,
+        file_ids: &[&str],
+    ) -> Result<RelationRef> {
+        let rows = file_ids.iter().map(|id| vec![(*id).into()]).collect();
+        let plan = PlanBuilder::values(FILE_ID_SCHEMA.clone(), rows)?.build()?;
+        let removes = executor.execute_and_retain("removes", plan)?;
+        let staged = Declarative {
+            remove_files: vec![removes],
+            ..Default::default()
+        };
+        retain_lookup(engine, snapshot, &staged, executor)
+    }
+
+    /// Reads the lookup rows of `lookup`.
+    fn read_lookup(
+        executor: &dyn ScopedPlanExecutor,
+        lookup: &RelationRef,
+    ) -> KernelResult<Vec<LookupRow>> {
+        let plan = PlanBuilder::relation_source(lookup.clone())
+            .project(
+                Expression::struct_from([
+                    col!(FILE_ID_NAME),
+                    col!("path"),
+                    col!("stats"),
+                    col!("num_records"),
+                    col!(LIVE_ADDS_NAME),
+                ]),
+                LookupRow::schema_ref().clone(),
+            )?
+            .build()?;
+        executor.execute_plan_into::<Vec<LookupRow>>(plan)
+    }
+
+    #[rstest]
+    #[case::json_only(LogState::with_latest_version(2))]
+    #[case::checkpoint(LogState::with_latest_version(2).with_checkpoint_at([1]))]
+    #[case::crc(LogState::with_latest_version(2).with_crc_at([2]))]
+    fn lookup_gives_the_live_add_of_each_staged_file(#[case] log_state: LogState) {
+        let table = TestTableBuilder::new()
+            .with_log_state(log_state)
+            .build()
+            .unwrap();
+        let engine = SyncEngine::new_with_store(table.store().clone());
+        let snapshot = Snapshot::builder_for(table.table_root())
+            .build(&engine)
+            .unwrap();
+        let paths = live_paths(&engine, &snapshot);
+        assert!(!paths.is_empty());
+
+        let executor = SyncPlanExecutor::new(Some(table.store().clone())).get_scoped();
+        let ids: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let lookup = retain_removes_lookup(&executor, &engine, &snapshot, &ids).unwrap();
+        let mut rows = read_lookup(&executor, &lookup).unwrap();
+        rows.sort_by(|a, b| a.file_id.cmp(&b.file_id));
+
+        assert_eq!(rows.len(), paths.len());
+        for row in rows {
+            assert_eq!(row.path.as_deref(), Some(row.file_id.as_str()));
+            assert_eq!(row.num_records, Some(10));
+            assert_eq!(row.live_adds, 1);
+        }
+    }
+
+    #[test]
+    fn staged_file_without_a_live_add_has_null_scan_columns() {
+        let table = TestTableBuilder::new().build().unwrap();
+        let engine = SyncEngine::new_with_store(table.store().clone());
+        let snapshot = Snapshot::builder_for(table.table_root())
+            .build(&engine)
+            .unwrap();
+        let executor = SyncPlanExecutor::new(Some(table.store().clone())).get_scoped();
+
+        let lookup =
+            retain_removes_lookup(&executor, &engine, &snapshot, &["missing.parquet"]).unwrap();
+        let rows = read_lookup(&executor, &lookup).unwrap();
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].file_id, "missing.parquet");
+        assert_eq!(rows[0].path, None);
+        assert_eq!(rows[0].num_records, None);
+        assert_eq!(rows[0].live_adds, 0);
+        assert_eq!(
+            check_lookup(&executor, &lookup).unwrap(),
+            Some(CommitFailure::FileGone {
+                file_id: "missing.parquet".to_string()
+            })
+        );
+    }
+
+    #[rstest]
+    #[case::a_first(&["a.parquet", "b.parquet"])]
+    #[case::b_first(&["b.parquet", "a.parquet"])]
+    fn check_lookup_fails_on_the_least_missing_file_in_either_row_order(#[case] file_ids: &[&str]) {
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let rows = file_ids
+            .iter()
+            .map(|file_id| {
+                lookup_row_values(&[
+                    (FILE_ID_NAME, (*file_id).into()),
+                    ("change", REMOVE_CHANGE.into()),
+                    (LIVE_ADDS_NAME, 0i64.into()),
+                ])
+            })
+            .collect::<KernelResult<Vec<_>>>()
+            .unwrap();
+        let lookup = retain_lookup_relation(&executor, vec![rows]).unwrap();
+
+        assert_eq!(
+            check_lookup(&executor, &lookup).unwrap(),
+            Some(CommitFailure::FileGone {
+                file_id: "a.parquet".to_string()
+            })
+        );
+    }
+
+    /// A checkpoint with only `stats_parsed` gives every live add JSON stats in the lookup, as the
+    /// scan rows have them.
+    #[test]
+    fn lookup_keeps_the_stats_of_a_checkpoint_with_only_stats_parsed() {
+        let table = TestTableBuilder::new()
+            .with_log_state(LogState::with_latest_version(1).with_checkpoint_at([1]))
+            .with_table_config(checkpoint_struct_stats())
+            .build()
+            .unwrap();
+        let engine = SyncEngine::new_with_store(table.store().clone());
+        let snapshot = Snapshot::builder_for(table.table_root())
+            .build(&engine)
+            .unwrap();
+        let paths = live_paths(&engine, &snapshot);
+        assert!(!paths.is_empty());
+        let executor = SyncPlanExecutor::new(Some(table.store().clone())).get_scoped();
+        let ids: Vec<&str> = paths.iter().map(String::as_str).collect();
+
+        let lookup = retain_removes_lookup(&executor, &engine, &snapshot, &ids).unwrap();
+        let rows = read_lookup(&executor, &lookup).unwrap();
+
+        assert_eq!(rows.len(), paths.len());
+        for row in rows {
+            assert!(row.stats.is_some(), "stats of {} are null", row.file_id);
+            assert_eq!(row.num_records, Some(10));
+        }
+    }
+
+    #[test]
+    fn check_lookup_passes_when_every_staged_file_has_a_live_add() {
+        let table = TestTableBuilder::new().build().unwrap();
+        let engine = SyncEngine::new_with_store(table.store().clone());
+        let snapshot = Snapshot::builder_for(table.table_root())
+            .build(&engine)
+            .unwrap();
+        let paths = live_paths(&engine, &snapshot);
+        let executor = SyncPlanExecutor::new(Some(table.store().clone())).get_scoped();
+        let ids: Vec<&str> = paths.iter().map(String::as_str).collect();
+
+        let lookup = retain_removes_lookup(&executor, &engine, &snapshot, &ids).unwrap();
+
+        assert_eq!(check_lookup(&executor, &lookup).unwrap(), None);
+    }
+
+    #[test]
+    fn lookup_schema_names_the_columns_in_order() {
+        let names: Vec<&str> = STAGED_FILE_LOOKUP_SCHEMA
+            .fields()
+            .map(|field| field.name().as_str())
+            .collect();
+        assert_eq!(names[..3], ["file_id", "change", "num_records"]);
+        assert_eq!(names.last(), Some(&LIVE_ADDS_NAME));
+    }
+}
