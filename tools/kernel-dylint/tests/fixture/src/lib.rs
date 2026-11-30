@@ -1,5 +1,9 @@
 #![allow(dead_code)]
 
+#[path = "backend.rs"]
+mod engine;
+mod policies;
+
 use delta_kernel::expressions::{Expression, Predicate, Scalar, lit, null_lit};
 use delta_kernel::schema::{DataType, StructField};
 

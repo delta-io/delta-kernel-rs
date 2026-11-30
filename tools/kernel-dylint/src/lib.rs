@@ -12,6 +12,7 @@ extern crate rustc_span;
 mod guard_clauses;
 mod nested_calls;
 mod parameters;
+mod policies;
 
 use rustc_ast::LitKind;
 use rustc_errors::DiagDecorator;
@@ -72,6 +73,7 @@ pub fn register_lints(_sess: &rustc_session::Session, store: &mut rustc_lint::Li
     parameters::register(store);
     guard_clauses::register(store);
     nested_calls::register(store);
+    policies::register(store);
 }
 
 impl<'tcx> LateLintPass<'tcx> for KernelConstructors {

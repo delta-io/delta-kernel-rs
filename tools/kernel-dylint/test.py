@@ -47,16 +47,17 @@ def check_unformatted(command: list[str], env: dict[str, str]) -> bool:
 def main() -> int:
     lint_dir = Path(__file__).resolve().parent
     fixture = lint_dir / "tests" / "fixture"
-    source = fixture / "src" / "lib.rs"
+    sources = {path.resolve() for path in (fixture / "src").rglob("*.rs")}
     locks = {path: path.read_bytes() for path in (lint_dir / "Cargo.lock", fixture / "Cargo.lock")}
     expected = collections.Counter()
-    for line_number, line in enumerate(source.read_text().splitlines(), 1):
-        if "// expect-next: " in line:
-            expected[(line.split("// expect-next: ", 1)[1].strip(), line_number + 1)] += 1
-        elif "// expect: " in line:
-            # Rustfmt moves a block's trailing annotation into its first body line.
-            target_line = line_number - 1 if line.lstrip().startswith("//") else line_number
-            expected[(line.split("// expect: ", 1)[1].strip(), target_line)] += 1
+    for source in sorted(sources):
+        for line_number, line in enumerate(source.read_text().splitlines(), 1):
+            if "// expect-next: " in line:
+                expected[(line.split("// expect-next: ", 1)[1].strip(), source, line_number + 1)] += 1
+            elif "// expect: " in line:
+                # Rustfmt moves a block's trailing annotation into its first body line.
+                target_line = line_number - 1 if line.lstrip().startswith("//") else line_number
+                expected[(line.split("// expect: ", 1)[1].strip(), source, target_line)] += 1
     if not expected:
         print("The fixture must contain expected lint diagnostics", file=sys.stderr)
         return 1
@@ -71,6 +72,7 @@ def main() -> int:
         "--fail-on-no-libraries",
         "--",
         "--locked",
+        "--tests",
         "--message-format=json",
     ]
     env = dict(os.environ)
@@ -94,12 +96,17 @@ def main() -> int:
         code = (message.get("code") or {}).get("code", "")
         if not code.startswith("kernel_"):
             continue
-        if Path(record["target"]["src_path"]).resolve() != source:
+        target_source = Path(record["target"]["src_path"]).resolve()
+        def span_path(span: dict) -> Path:
+            path = Path(span["file_name"])
+            return (path if path.is_absolute() else fixture / path).resolve()
+        primary_paths = {span_path(span) for span in message["spans"] if span["is_primary"]}
+        if target_source not in sources or not primary_paths <= sources:
             print(f"Unexpected diagnostic outside the fixture: {message}", file=sys.stderr)
             return 1
         for span in message["spans"]:
             if span["is_primary"]:
-                actual[(code, span["line_start"])] += 1
+                actual[(code, span_path(span), span["line_start"])] += 1
     if result.returncode or actual != expected:
         print(result.stderr, file=sys.stderr)
         print("\n".join(rendered), file=sys.stderr)

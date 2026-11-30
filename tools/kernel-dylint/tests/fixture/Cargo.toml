@@ -4,8 +4,13 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
+[lib]
+# Exercise the core-only opacity policy while using the real dependency's types.
+name = "delta_kernel"
+
 [dependencies]
-delta_kernel = { path = "../../../../kernel", default-features = false }
+delta_kernel = { path = "../../../../kernel", default-features = false, features = ["arrow-60", "default-engine-base"] }
 itertools = "0.14"
+tokio = { version = "1.47", features = ["rt"] }
 
 [workspace]

@@ -1,3 +1,4 @@
 matches-for-let-else = "AllTypes"
 avoid-breaking-exported-api = true
 absolute-paths-max-segments = 1
+await-holding-invalid-types = ["tracing::span::Entered", "tracing::span::EnteredSpan"]

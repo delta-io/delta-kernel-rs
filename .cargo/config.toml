@@ -1,4 +1,28 @@
 [alias]
+clippy-safety-audit = [
+  "clippy",
+  "--locked",
+  "--workspace",
+  "--tests",
+  "--all-features",
+  "--",
+  "-W",
+  "clippy::let_underscore_must_use",
+  "-W",
+  "clippy::let_underscore_future",
+  "-W",
+  "clippy::wildcard_enum_match_arm",
+  "-W",
+  "clippy::match_wildcard_for_single_variants",
+  "-W",
+  "clippy::await_holding_invalid_type",
+  "-W",
+  "clippy::todo",
+  "-W",
+  "clippy::unimplemented",
+  "-W",
+  "clippy::unreachable",
+]
 clippy-nesting-audit = [
   "clippy",
   "--locked",

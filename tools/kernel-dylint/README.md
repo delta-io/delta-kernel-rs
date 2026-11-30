@@ -14,6 +14,8 @@ Kernel APIs and ignore unrelated APIs with the same names. The ast-grep rules in
 | `kernel_data_type_parameter_into` | Consider `impl Into<DataType>` for a value only forwarded to a conversion constructor |
 | `kernel_prefer_guard_clause` | Review a loop-tail `if let` with short skip work for a guard and flatter success path |
 | `kernel_multiline_nested_calls` | Review nested call arguments when rustfmt wraps the combined invocation |
+| `kernel_unused_task_handle` | Review a genuinely unused underscore-named Tokio task handle |
+| `kernel_engine_data_opacity` | Use visitors instead of Arrow conversions in engine-independent Kernel code |
 
 The lints emit warnings with help text. They do not apply edits or add imports. Runtime boolean
 values and macro expansions are excluded. Helper implementations that delegate to the longer
@@ -85,6 +87,38 @@ particular argument will make the parent fit on one line. Named statements need 
 argument evaluation order, `?` propagation timing, conditional execution, and temporary, drop,
 and borrow lifetimes. The rule proposes no automatic rewrite or general statement-length limit.
 
+## Task and engine boundary rules
+
+Both rules are advisory and provide no edits. `kernel_unused_task_handle` resolves Tokio's
+`JoinHandle<T>` for every output type, including unit, through type aliases and wrapper return
+types. It considers simple underscore-named local bindings with no actual references in their
+owning body, including nested closure and async captures. Awaiting, returning, storing, passing,
+renaming, or explicitly dropping the handle counts as use. An underscore prefix alone is not an
+error. Review intentional detachment rather than mechanically awaiting a background task.
+
+Clippy's `let_underscore_future` covers wildcard-bound handles. Rustc checks discarded values
+whose types are marked must-use; bare Tokio task handles do not necessarily warn. Bare calls stay
+permitted for intentional fire-and-forget executors. This rule reviews unused named bindings
+and does not track handles inside containers,
+parameters, destructuring patterns, or unused ordinary names already covered by the compiler.
+
+`kernel_engine_data_opacity` applies only while compiling the `delta_kernel` crate. It resolves
+`ArrowEngineData::try_from_engine_data`, `EngineDataArrowExt` conversions, the internal record-batch
+extractor, and standard `Any` downcasts whose result contains `ArrowEngineData`. Aliases qualify;
+unrelated APIs with the same names do not. The `engine` module is the backend boundary. Test
+functions (including nested closures), scopes gated by `cfg(test)`, and the canonical `test_utils`
+and `unit_test_utils` helper modules are excluded. Connector crates and FFI adapters remain outside
+this core-only policy. Indirect calls through function values and conversions hidden inside
+unrelated wrappers are outside its scope.
+
+Run `cargo clippy-safety-audit` for the existing stock ignored-result, exhaustive-enum-match, and
+holding-invalid-type-across-await checks. The repository config identifies tracing's `Entered` and
+`EnteredSpan` guards for that last check. The audit also enables `todo`, `unimplemented`, and
+`unreachable` to review stub and panic paths under Kernel's production error-handling policy;
+test code can intentionally use them. These optional audit warnings do not introduce blanket
+runtime, blocking, concrete-type, or wildcard-match bans. The custom opacity check adds a scoped,
+type-aware boundary that a global forbidden-method list cannot express.
+
 ## Prefer Clippy when it covers the pattern
 
 Before adding a custom rule, check Clippy's lint catalog and compile a representative example
@@ -136,11 +170,11 @@ formatting. The harness generates a separate unformatted crate to check suppress
 the formatter probe leaves the source unchanged.
 
 The repository check above is a manual audit: advisory findings remain visible at warning level.
-CI rejects constructor warnings in the Kernel library and explicitly allows the four advisory
+CI rejects constructor warnings in the Kernel library and explicitly allows the advisory
 rules in its production check so existing review candidates do not fill every PR's CI log:
 
 ```sh
-DYLINT_RUSTFLAGS='-Dkernel_named_nullability -Dkernel_expression_literal -Dkernel_null_literal -Dkernel_predicate_constant -Akernel_vec_parameter_into_iterator -Akernel_data_type_parameter_into -Akernel_prefer_guard_clause -Akernel_multiline_nested_calls' \
+DYLINT_RUSTFLAGS='-Dkernel_named_nullability -Dkernel_expression_literal -Dkernel_null_literal -Dkernel_predicate_constant -Akernel_vec_parameter_into_iterator -Akernel_data_type_parameter_into -Akernel_prefer_guard_clause -Akernel_multiline_nested_calls -Akernel_unused_task_handle -Akernel_engine_data_opacity' \
   cargo dylint --path tools/kernel-dylint --fail-on-no-libraries \
   -p delta_kernel -- --lib --all-features --locked
 ```
@@ -150,3 +184,14 @@ negative examples. The production step enforces the constructor lints and suppre
 rules; unrelated nightly warnings are unaffected. Run the manual audit above
 without `DYLINT_RUSTFLAGS` to inspect advisory findings. The structural lint ratchet also covers
 syntax patterns enforced in `../kernel-lint`.
+
+Audit all workspace crates, including the default engine and FFI, with:
+
+```sh
+cargo dylint --path tools/kernel-dylint --fail-on-no-libraries \
+  --workspace -- --tests --all-features --locked --message-format=json
+```
+
+The JSON output preserves each diagnostic's crate and source location for review. The fixture
+harness checks module-file locations as well as lint names and lines, so backend and test-scope
+negatives cannot silently disappear behind warnings in another source file.
