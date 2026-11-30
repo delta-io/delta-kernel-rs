@@ -3,6 +3,7 @@ use std::sync::Mutex;
 
 use rstest::rstest;
 use serde_json::Value;
+use tempfile::TempDir;
 use url::Url;
 
 use super::*;
@@ -12,15 +13,18 @@ use crate::committer::{
 use crate::crc::FileStats;
 use crate::engine::sync::SyncEngine;
 use crate::engine::sync::plan::SyncPlanExecutor;
-use crate::expressions::{MapData, StructData, UnaryExpressionOp, lit};
+use crate::expressions::{MapData, Predicate, StructData, UnaryExpressionOp, lit};
 use crate::plans::Operation;
+use crate::scan::scan_row_schema;
 use crate::schema::{DataType, MapType, ToSchema, schema_ref};
-use crate::transaction::CommittedTransaction;
+use crate::snapshot::{Snapshot, SnapshotRef};
 use crate::transaction::declarative::test_utils::{
     assert_no_version_written, commit_actions, create_test_table, declarative_append,
     declarative_append_with, imperative_append, stage_add,
 };
-use crate::{EngineData, FilteredEngineData, KernelResultIterator, Result};
+use crate::transaction::{CommittedTransaction, FILE_ID_SCHEMA, Reads, UpdateTableOperation};
+use crate::unit_test_utils::assert_result_error_with_message;
+use crate::{EngineData, FilteredEngineData, KernelResultIterator, Result, create_row};
 
 // === Fixtures ===
 
@@ -108,6 +112,15 @@ fn commit_info_without_per_commit_fields(url: &Url) -> KernelResult<Vec<Value>> 
             info
         })
         .collect())
+}
+
+/// The text of the commit file at `version` of the table at `url`.
+fn commit_file_contents(url: &Url, version: u64) -> KernelResult<String> {
+    let table_path = url
+        .to_file_path()
+        .map_err(|_| KernelError::generic("Table URL is not a file URL"))?;
+    let commit = table_path.join(format!("_delta_log/{version:020}.json"));
+    Ok(std::fs::read_to_string(commit)?)
 }
 
 /// The batches of `relation` as engine data, so that the imperative path stages the same rows.
@@ -544,6 +557,95 @@ fn retry_after_io_error_writes_the_same_txn_id() -> Result<()> {
 }
 
 #[test]
+fn conflicting_version_returns_unsupported_and_writes_nothing() -> Result<()> {
+    let (url, _dir) = create_test_table(&[])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut declarative = declarative_append(&url, &engine)?;
+    let stats_schema = declarative.stats_schema()?;
+    declarative.add_files_ref(stage_add(
+        &executor,
+        &stats_schema,
+        "a.parquet",
+        10,
+        Some(1),
+    )?);
+
+    // Another writer takes version 1 first.
+    imperative_append(&url, &engine)?
+        .commit(&engine)?
+        .unwrap_committed();
+    let winner_commit = commit_file_contents(&url, 1)?;
+
+    let result = declarative.commit_declarative(&engine, &executor);
+    assert!(
+        matches!(
+            &result,
+            Err(crate::Error::Kernel(KernelError::Unsupported(message)))
+                if message.contains("winning commits")
+        ),
+        "Expected Unsupported naming winner discovery, got {result:?}"
+    );
+    assert_eq!(commit_file_contents(&url, 1)?, winner_commit);
+    assert_no_version_written(&url, 2)
+}
+
+#[rstest]
+fn staged_input_without_commit_support_fails_before_any_write(
+    #[values(
+        Unsupported::Remove,
+        Unsupported::DvUpdate,
+        Unsupported::CommitInfo
+    )]
+    input: Unsupported,
+) -> Result<()> {
+    let (url, _dir) = create_test_table(&[])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut txn = declarative_append(&url, &engine)?;
+    let stats_schema = txn.stats_schema()?;
+    txn.add_files_ref(stage_add(
+        &executor,
+        &stats_schema,
+        "a.parquet",
+        10,
+        Some(1),
+    )?);
+    match input {
+        Unsupported::Remove => {
+            txn.remove_files_ref(RelationRef::new("removes", FILE_ID_SCHEMA.clone()))
+        }
+        Unsupported::DvUpdate => txn.update_deletion_vectors_ref(
+            RelationRef::new("dvs", scan_row_schema()),
+            RelationRef::new("files", scan_row_schema()),
+        ),
+        Unsupported::CommitInfo => {
+            let schema = schema_ref! { nullable "engineInfo": STRING };
+            let info = create_row(&engine, schema.clone(), "connector")?;
+            txn.state.engine_commit_info = Some((info, schema));
+        }
+    }
+
+    let result = txn.commit_declarative(&engine, &executor);
+    assert!(
+        matches!(
+            &result,
+            Err(crate::Error::Kernel(KernelError::Unsupported(_)))
+        ),
+        "Expected Unsupported, got {result:?}"
+    );
+    assert_no_version_written(&url, 1)
+}
+
+/// The inputs that `commit_declarative` rejects before it writes.
+#[derive(Clone, Copy, Debug)]
+enum Unsupported {
+    Remove,
+    DvUpdate,
+    CommitInfo,
+}
+
+#[test]
 fn row_tracked_table_commit_is_unsupported_before_any_write() -> Result<()> {
     let (url, _dir) = create_test_table(&[("delta.enableRowTracking", "true")])?;
     let engine = SyncEngine::new();
@@ -571,6 +673,34 @@ fn row_tracked_table_commit_is_unsupported_before_any_write() -> Result<()> {
 }
 
 #[test]
+fn negative_file_size_fails_before_any_write() -> Result<()> {
+    let (url, _dir) = create_test_table(&[])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut txn = declarative_append(&url, &engine)?;
+    let stats_schema = txn.stats_schema()?;
+    txn.add_files_ref(stage_add(
+        &executor,
+        &stats_schema,
+        "a.parquet",
+        -1,
+        Some(1),
+    )?);
+
+    let result = txn.commit_declarative(&engine, &executor);
+    assert!(
+        matches!(
+            &result,
+            Err(crate::Error::Kernel(KernelError::InvalidTransactionState(
+                _
+            )))
+        ),
+        "Expected InvalidTransactionState, got {result:?}"
+    );
+    assert_no_version_written(&url, 1)
+}
+
+#[test]
 fn stats_without_null_count_commit_to_an_unclustered_table() -> Result<()> {
     let (url, _dir) = create_test_table(&[])?;
     let engine = SyncEngine::new();
@@ -586,5 +716,152 @@ fn stats_without_null_count_commit_to_an_unclustered_table() -> Result<()> {
     let mut expected = BTreeMap::new();
     expected.extend(imperative_stats_of(&executor, &add)?);
     assert_eq!(stats_by_path(commit_actions(&url, 1, "add")?), expected);
+    Ok(())
+}
+
+/// Creates a table that requires `numRecords` on every add, as icebergCompatV2 does.
+fn create_iceberg_table() -> Result<(Url, TempDir)> {
+    create_test_table(&[
+        ("delta.enableIcebergCompatV2", "true"),
+        ("delta.columnMapping.mode", "name"),
+    ])
+}
+
+#[test]
+fn missing_num_records_fails_before_any_write_when_the_check_applies() -> Result<()> {
+    let (url, _dir) = create_iceberg_table()?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut txn = declarative_append(&url, &engine)?;
+    let stats_schema = schema_ref! { nullable "nullCount": LONG };
+    txn.add_files_ref(stage_add_with_stats(
+        &executor,
+        "a.parquet",
+        stats_schema,
+        vec![Scalar::Long(0)],
+    )?);
+
+    let result = txn.commit_declarative(&engine, &executor);
+    assert!(
+        matches!(
+            &result,
+            Err(crate::Error::Kernel(KernelError::InvalidTransactionState(
+                _
+            )))
+        ),
+        "Expected InvalidTransactionState, got {result:?}"
+    );
+    assert_no_version_written(&url, 1)
+}
+
+#[test]
+fn mistyped_num_records_fails_before_any_write() -> Result<()> {
+    let (url, _dir) = create_iceberg_table()?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut txn = declarative_append(&url, &engine)?;
+    let stats_schema = schema_ref! { nullable "numRecords": INTEGER };
+    txn.add_files_ref(stage_add_with_stats(
+        &executor,
+        "a.parquet",
+        stats_schema,
+        vec![Scalar::Integer(1)],
+    )?);
+
+    let result = txn.commit_declarative(&engine, &executor);
+    assert_result_error_with_message(result, "Unexpected input type at stats.numRecords");
+    assert_no_version_written(&url, 1)
+}
+
+#[rstest]
+#[case::predicate(Reads {
+    predicate: Some(Arc::new(Predicate::TRUE)),
+    ..Default::default()
+})]
+#[case::files(Reads {
+    files: Some(RelationRef::new("reads", FILE_ID_SCHEMA.clone())),
+    ..Default::default()
+})]
+#[case::whole_table(Reads { whole_table: true, ..Default::default() })]
+fn blind_append_with_reads_fails_before_any_write(#[case] reads: Reads) -> Result<()> {
+    let (url, _dir) = create_test_table(&[])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let snapshot: SnapshotRef = Snapshot::builder_for(url.clone()).build(&engine)?;
+    let mut txn = snapshot
+        .update_table(UpdateTableOperation::Write, "test-engine", true)
+        .with_blind_append()
+        .with_execution_mode::<Declarative>()
+        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    let stats_schema = txn.stats_schema()?;
+    txn.add_files_ref(stage_add(
+        &executor,
+        &stats_schema,
+        "a.parquet",
+        10,
+        Some(10),
+    )?);
+    txn.reads(reads);
+    let result = txn.commit_declarative(&engine, &executor);
+    assert!(
+        matches!(
+            &result,
+            Err(crate::Error::Kernel(KernelError::InvalidTransactionState(
+                _
+            )))
+        ),
+        "Expected InvalidTransactionState, got {result:?}"
+    );
+    assert_no_version_written(&url, 1)
+}
+
+/// `expected_error` is the message of the `InvalidTransactionState` error. With `None`, the
+/// commit lands.
+#[rstest]
+#[case::no_files(false, Some("A read predicate needs the files of its scan"))]
+#[case::empty_files_relation(true, None)]
+fn read_predicate_needs_the_files_of_its_scan(
+    #[case] stage_files: bool,
+    #[case] expected_error: Option<&str>,
+) -> Result<()> {
+    let (url, _dir) = create_test_table(&[])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let files = if stage_files {
+        let no_files = PlanBuilder::values(FILE_ID_SCHEMA.clone(), Vec::new())?.build()?;
+        Some(executor.execute_and_retain("reads", no_files)?)
+    } else {
+        None
+    };
+    let mut txn = declarative_append(&url, &engine)?;
+    let stats_schema = txn.stats_schema()?;
+    txn.add_files_ref(stage_add(
+        &executor,
+        &stats_schema,
+        "a.parquet",
+        10,
+        Some(10),
+    )?);
+    txn.reads(Reads {
+        predicate: Some(Arc::new(Predicate::TRUE)),
+        files,
+        ..Default::default()
+    });
+
+    let result = txn.commit_declarative(&engine, &executor);
+    match expected_error {
+        None => assert_eq!(result?.unwrap_committed().commit_version(), 1),
+        Some(expected) => {
+            assert!(
+                matches!(
+                    &result,
+                    Err(crate::Error::Kernel(KernelError::InvalidTransactionState(message)))
+                        if message.contains(expected)
+                ),
+                "Expected InvalidTransactionState, got {result:?}"
+            );
+            assert_no_version_written(&url, 1)?;
+        }
+    }
     Ok(())
 }
