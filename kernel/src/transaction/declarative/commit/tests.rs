@@ -13,16 +13,18 @@ use crate::committer::{
 use crate::crc::FileStats;
 use crate::engine::sync::SyncEngine;
 use crate::engine::sync::plan::SyncPlanExecutor;
-use crate::expressions::{MapData, Predicate, StructData, UnaryExpressionOp, lit};
+use crate::expressions::{MapData, Predicate, UnaryExpressionOp};
 use crate::plans::Operation;
 use crate::scan::scan_row_schema;
 use crate::schema::{DataType, MapType, ToSchema, schema_ref};
 use crate::snapshot::{Snapshot, SnapshotRef};
 use crate::transaction::declarative::test_utils::{
-    assert_no_version_written, commit_actions, create_test_table, declarative_append,
-    declarative_append_with, imperative_append, stage_add,
+    assert_no_version_written, commit_actions, create_test_table, create_test_table_with,
+    declarative_append, declarative_append_with, imperative_append, stage_add, stage_add_row,
 };
-use crate::transaction::{CommittedTransaction, FILE_ID_SCHEMA, Reads, UpdateTableOperation};
+use crate::transaction::{
+    CommittedTransaction, ExecutionMode, FILE_ID_SCHEMA, Reads, UpdateTableOperation,
+};
 use crate::unit_test_utils::assert_result_error_with_message;
 use crate::{EngineData, FilteredEngineData, KernelResultIterator, Result, create_row};
 
@@ -220,27 +222,7 @@ fn stage_add_with_stats(
     stats_schema: SchemaRef,
     values: Vec<Scalar>,
 ) -> KernelResult<RelationRef> {
-    let stats = Scalar::Struct(StructData::try_new(stats_schema.clone(), values)?);
-    let schema = schema_ref! {
-        not_null "path": STRING,
-        not_null "partitionValues": { STRING => nullable STRING },
-        not_null "size": LONG,
-        not_null "modificationTime": LONG,
-        nullable "stats": (stats_schema),
-    };
-    let partition_values = Scalar::Map(MapData::try_new(
-        MapType::new(DataType::STRING, DataType::STRING, true),
-        Vec::<(&str, &str)>::new(),
-    )?);
-    let row = vec![
-        path.into(),
-        partition_values,
-        10i64.into(),
-        1i64.into(),
-        stats,
-    ];
-    let plan = PlanBuilder::values(schema, vec![row])?.build()?;
-    executor.execute_and_retain("adds", plan)
+    stage_add_row(executor, path, &[], &stats_schema, values, 10)
 }
 
 /// The values of a `stats` struct of `schema` for a file with `num_records` rows. Every field
@@ -646,7 +628,7 @@ enum Unsupported {
 }
 
 #[test]
-fn row_tracked_table_commit_is_unsupported_before_any_write() -> Result<()> {
+fn row_tracking_assigns_disjoint_row_ids_and_the_high_water_mark() -> Result<()> {
     let (url, _dir) = create_test_table(&[("delta.enableRowTracking", "true")])?;
     let engine = SyncEngine::new();
     let executor = SyncPlanExecutor::default().get_scoped();
@@ -657,19 +639,148 @@ fn row_tracked_table_commit_is_unsupported_before_any_write() -> Result<()> {
         &stats_schema,
         "a.parquet",
         10,
-        Some(1),
+        Some(2),
     )?);
+    txn.add_files_ref(stage_add(
+        &executor,
+        &stats_schema,
+        "b.parquet",
+        10,
+        Some(3),
+    )?);
+    txn.commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    // The create-table high-water mark is -1, so the first row ID is 0. The two files hold
+    // 2 and 3 rows, so their ranges are [0, 1] and [2, 4].
+    let mut base_row_ids = Vec::new();
+    for add in commit_actions(&url, 1, "add")? {
+        assert_eq!(add["defaultRowCommitVersion"], 1);
+        base_row_ids.push(
+            add["baseRowId"]
+                .as_i64()
+                .ok_or_else(|| KernelError::generic("Add has no baseRowId"))?,
+        );
+    }
+    base_row_ids.sort_unstable();
+    assert_eq!(base_row_ids, vec![0, 2]);
+
+    let domain = commit_actions(&url, 1, "domainMetadata")?
+        .into_iter()
+        .find(|domain| domain["domain"] == "delta.rowTracking")
+        .ok_or_else(|| KernelError::generic("Commit has no row tracking domain"))?;
+    let configuration: Value = serde_json::from_str(
+        domain["configuration"]
+            .as_str()
+            .ok_or_else(|| KernelError::generic("Domain has no configuration"))?,
+    )
+    .map_err(|e| KernelError::generic(e.to_string()))?;
+    assert_eq!(configuration["rowIdHighWaterMark"], 4);
+    Ok(())
+}
+
+#[test]
+fn null_num_records_on_row_tracking_table_fails_before_any_write() -> Result<()> {
+    let (url, _dir) = create_test_table(&[("delta.enableRowTracking", "true")])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut txn = declarative_append(&url, &engine)?;
+    let stats_schema = txn.stats_schema()?;
+    txn.add_files_ref(stage_add(&executor, &stats_schema, "a.parquet", 10, None)?);
 
     let result = txn.commit_declarative(&engine, &executor);
     assert!(
         matches!(
             &result,
-            Err(crate::Error::Kernel(KernelError::Unsupported(message)))
-                if message.contains("row ID")
+            Err(crate::Error::Kernel(KernelError::InvalidTransactionState(
+                _
+            )))
         ),
-        "Expected Unsupported naming row ID assignment, got {result:?}"
+        "Expected InvalidTransactionState, got {result:?}"
     );
     assert_no_version_written(&url, 1)
+}
+
+/// A table partitioned by `letter`, with column mapping in name mode and row tracking.
+fn create_partitioned_table() -> Result<(Url, TempDir)> {
+    create_test_table_with(
+        schema_ref! { nullable "id": LONG, nullable "letter": STRING },
+        &["letter"],
+        &[
+            ("delta.columnMapping.mode", "name"),
+            ("delta.enableRowTracking", "true"),
+        ],
+    )
+}
+
+/// Replaces each `partitionValues` map with its values. The physical names of the partition
+/// column differ between tables, so the keys are not compared.
+fn without_partition_keys(actions: Vec<Value>) -> Vec<Value> {
+    actions
+        .into_iter()
+        .map(|mut action| {
+            if let Some(values) = action["partitionValues"].as_object() {
+                let values: Vec<Value> = values.values().cloned().collect();
+                action["partitionValues"] = Value::Array(values);
+            }
+            action
+        })
+        .collect()
+}
+
+/// Stages an add of `path` in the partition `letter = value`, with a `numRecords` of one.
+fn stage_partitioned_add<M: ExecutionMode>(
+    txn: &Transaction<UpdateTable, M>,
+    executor: &dyn ScopedPlanExecutor,
+    path: &str,
+    value: &str,
+) -> KernelResult<RelationRef> {
+    let stats_schema = txn.stats_schema()?;
+    let physical = txn
+        .state
+        .effective_table_config
+        .physical_partition_columns()
+        .next()
+        .ok_or_else(|| KernelError::generic("The table has no partition column"))?;
+    let stats = stats_values(&stats_schema, 1);
+    stage_add_row(
+        executor,
+        path,
+        &[(physical.as_str(), value)],
+        &stats_schema,
+        stats,
+        10,
+    )
+}
+
+#[test]
+fn partitioned_row_tracked_append_writes_the_actions_of_the_imperative_append() -> Result<()> {
+    let (declarative_url, _declarative_dir) = create_partitioned_table()?;
+    let (imperative_url, _imperative_dir) = create_partitioned_table()?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+
+    let mut declarative = declarative_append(&declarative_url, &engine)?;
+    let add = stage_partitioned_add(&declarative, &executor, "letter=a/part-0.parquet", "a")?;
+    declarative.add_files_ref(add.clone());
+    declarative
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    // Each table has its own physical partition column name, so each path stages its own add.
+    let mut imperative = imperative_append(&imperative_url, &engine)?;
+    let imperative_add =
+        stage_partitioned_add(&imperative, &executor, "letter=a/part-0.parquet", "a")?;
+    for batch in relation_batches(&executor, &imperative_add)? {
+        imperative.add_files(batch);
+    }
+    imperative.commit(&engine)?.unwrap_committed();
+
+    assert_eq!(
+        without_partition_keys(commit_actions(&declarative_url, 1, "add")?),
+        without_partition_keys(commit_actions(&imperative_url, 1, "add")?)
+    );
+    Ok(())
 }
 
 #[test]

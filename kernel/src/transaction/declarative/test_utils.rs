@@ -16,6 +16,7 @@ use crate::plans::{Operation, PlanBuilder, PlanExecutor, RelationRef, ScopedPlan
 use crate::schema::{DataType, SchemaRef, ToSchema, lazy_schema_ref, schema_ref};
 use crate::snapshot::{Snapshot, SnapshotRef};
 use crate::transaction::create_table::create_table;
+use crate::transaction::data_layout::DataLayout;
 use crate::transaction::{Declarative, Imperative, Transaction, UpdateTable, UpdateTableOperation};
 use crate::{Engine, KernelError, KernelResult, Result};
 
@@ -238,18 +239,32 @@ fn long(value: Option<i64>) -> Scalar {
 
 /// Creates a table with one nullable `id` column in a temporary directory.
 pub(super) fn create_test_table(properties: &[(&str, &str)]) -> Result<(Url, TempDir)> {
+    create_test_table_with(schema_ref! { nullable "id": LONG }, &[], properties)
+}
+
+/// Creates a table with `schema` and `properties`. The table is partitioned by
+/// `partition_columns`, unless that is empty.
+pub(super) fn create_test_table_with(
+    schema: SchemaRef,
+    partition_columns: &[&str],
+    properties: &[(&str, &str)],
+) -> Result<(Url, TempDir)> {
     let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
     let engine = SyncEngine::new();
-    create_table(
+    let mut builder = create_table(
         tempdir.path().to_string_lossy(),
-        schema_ref! { nullable "id": LONG },
+        schema,
         "test-engine",
         true,
-    )
-    .with_table_properties(properties.iter().copied())
-    .build(&engine, Box::new(FileSystemCommitter::new()))?
-    .commit(&engine)?
-    .unwrap_committed();
+    );
+    if !partition_columns.is_empty() {
+        builder = builder.with_data_layout(DataLayout::partitioned(partition_columns));
+    }
+    builder
+        .with_table_properties(properties.iter().copied())
+        .build(&engine, Box::new(FileSystemCommitter::new()))?
+        .commit(&engine)?
+        .unwrap_committed();
     let url = Url::from_directory_path(tempdir.path())
         .map_err(|_| KernelError::generic("Temporary directory is not a file URL"))?;
     Ok((url, tempdir))
@@ -296,17 +311,30 @@ pub(super) fn stage_add(
     size: i64,
     num_records: Option<i64>,
 ) -> KernelResult<RelationRef> {
-    let stats_fields = stats_schema.fields().map(|field| {
-        if field.name() == "numRecords" {
-            num_records.map_or(Scalar::Null(DataType::LONG), Scalar::Long)
-        } else {
-            Scalar::Null(field.data_type().clone())
-        }
-    });
-    let stats = Scalar::Struct(StructData::try_new(
-        stats_schema.clone(),
-        stats_fields.collect(),
-    )?);
+    let stats = stats_schema
+        .fields()
+        .map(|field| {
+            if field.name() == "numRecords" {
+                num_records.map_or(Scalar::Null(DataType::LONG), Scalar::Long)
+            } else {
+                Scalar::Null(field.data_type().clone())
+            }
+        })
+        .collect();
+    stage_add_row(executor, path, &[], stats_schema, stats, size)
+}
+
+/// Stages one add of `path` in `executor` and returns its relation. The add has the partition
+/// values `partition_values`, and its `stats` struct has `stats_schema` with the values `stats`.
+pub(super) fn stage_add_row(
+    executor: &dyn ScopedPlanExecutor,
+    path: &str,
+    partition_values: &[(&str, &str)],
+    stats_schema: &SchemaRef,
+    stats: Vec<Scalar>,
+    size: i64,
+) -> KernelResult<RelationRef> {
+    let stats = Scalar::Struct(StructData::try_new(stats_schema.clone(), stats)?);
     let schema = schema_ref! {
         not_null "path": STRING,
         not_null "partitionValues": { STRING => nullable STRING },
@@ -316,7 +344,7 @@ pub(super) fn stage_add(
     };
     let partition_values = Scalar::Map(crate::expressions::MapData::try_new(
         crate::schema::MapType::new(DataType::STRING, DataType::STRING, true),
-        Vec::<(&str, &str)>::new(),
+        partition_values.to_vec(),
     )?);
     let row = vec![
         path.into(),

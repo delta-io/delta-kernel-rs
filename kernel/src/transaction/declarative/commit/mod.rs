@@ -8,25 +8,26 @@ use super::{CommitResult, Declarative, Transaction, UpdateTable, null_except};
 use crate::actions::{
     ADD_FIELD, ADD_NAME, ADD_SCHEMA, COMMIT_INFO_FIELD, COMMIT_INFO_NAME, CommitInfo,
     DOMAIN_METADATA_FIELD, DOMAIN_METADATA_NAME, DomainMetadata, METADATA_FIELD, METADATA_NAME,
-    PROTOCOL_FIELD, PROTOCOL_NAME, REMOVE_FIELD, SET_TRANSACTION_FIELD, SET_TRANSACTION_NAME,
-    as_log_add_schema,
+    NUM_RECORDS, PROTOCOL_FIELD, PROTOCOL_NAME, REMOVE_FIELD, SET_TRANSACTION_FIELD,
+    SET_TRANSACTION_NAME, as_log_add_schema,
 };
 use crate::committer::CommitResponse;
 use crate::crc::FileStatsDelta;
-use crate::expressions::{Expression, Scalar, col, column_name, null_lit};
+use crate::expressions::{BinaryExpressionOp, Expression, Scalar, col, column_name, lit, null_lit};
 use crate::metrics::CommitFailureReason;
 use crate::metrics::events::TRANSACTION_COMMIT_SPAN;
 use crate::plans::ir::nodes::Agg;
 use crate::plans::{PlanBuilder, PlanExecutorExt, RelationRef, ScopedPlanExecutor};
+use crate::row_tracking::RowTrackingDomainMetadata;
 use crate::scan::log_replay::{CLUSTERING_PROVIDER_NAME, STATS_NAME, TAGS_NAME};
-use crate::schema::{SchemaRef, StructField, StructType, lazy_schema_ref};
+use crate::schema::{DataType, SchemaRef, StructField, StructType, lazy_schema_ref};
 use crate::transaction::imperative::build_add_action_projection;
 use crate::transaction::{
     ADD_FILE_CLUSTERING_PROVIDER_FIELD, ADD_FILE_TAGS_FIELD, NonfileCommitActions,
     mandatory_add_file_schema,
 };
 use crate::utils::require;
-use crate::{Engine, KernelError, KernelResult, Result};
+use crate::{Engine, KernelError, KernelResult, Result, Version, version_as_i64};
 
 #[cfg(test)]
 mod tests;
@@ -57,13 +58,14 @@ impl Transaction<UpdateTable, Declarative> {
     /// earlier attempt.
     ///
     /// Kernel needs both arguments. It reads the log through `engine` to compute the in-commit
-    /// timestamp and the domain metadata. It builds the commit actions as plans and runs them
-    /// through `executor`, which also passes them to the committer. The staged relations and the
-    /// action relations stay in `executor`'s scope until this method returns.
+    /// timestamp, the row ID high-water mark and the domain metadata. It builds the commit actions
+    /// as plans and runs them through `executor`, which also passes them to the committer. The
+    /// staged relations and the action relations stay in `executor`'s scope until this method
+    /// returns.
     ///
     /// Before it writes anything, the commit returns [`KernelError::Unsupported`] if the
     /// transaction stages a removed file, a deletion vector update, connector commit info or a
-    /// manifest write. It also returns `Unsupported` for a table that assigns row IDs.
+    /// manifest write.
     #[instrument(
         parent = &self.state.span,
         name = TRANSACTION_COMMIT_SPAN,
@@ -155,16 +157,6 @@ impl Transaction<UpdateTable, Declarative> {
     fn ensure_commit_supported(&self) -> KernelResult<()> {
         let staged = &self.staged_data_changes;
         require!(
-            !self
-                .state
-                .effective_table_config
-                .should_assign_fresh_row_tracking_metadata(),
-            KernelError::unsupported(
-                "commit_declarative does not assign row IDs, so it cannot commit to a table \
-                 that tracks row IDs"
-            )
-        );
-        require!(
             staged.remove_files.is_empty(),
             KernelError::unsupported("commit_declarative does not support remove_files_ref")
         );
@@ -237,7 +229,7 @@ impl Transaction<UpdateTable, Declarative> {
             )?);
         }
 
-        let adds = self.retain_adds(executor)?;
+        let (adds, row_tracking_dm) = self.retain_adds(engine, executor, nonfile.commit_version)?;
         let file_stats = match &adds {
             Some(adds) => add_file_stats(executor, adds)?,
             None => FileStatsDelta {
@@ -260,7 +252,9 @@ impl Transaction<UpdateTable, Declarative> {
             relations.push(action_relation(executor, SET_TRANSACTION_NAME, &txns)?);
         }
 
-        let dm_changes = self.state.generate_domain_metadata_actions(engine, None)?;
+        let dm_changes = self
+            .state
+            .generate_domain_metadata_actions(engine, row_tracking_dm)?;
         if !dm_changes.is_empty() {
             let rows: Vec<Scalar> = dm_changes.iter().cloned().map(Scalar::from).collect();
             relations.push(action_relation(executor, DOMAIN_METADATA_NAME, &rows)?);
@@ -274,24 +268,63 @@ impl Transaction<UpdateTable, Declarative> {
     }
 
     /// Retains the adds of the commit as one relation of commit action rows. Returns `None` when
-    /// the commit adds no files.
-    fn retain_adds(&self, executor: &dyn ScopedPlanExecutor) -> KernelResult<Option<RelationRef>> {
+    /// the commit adds no files. Also returns the row tracking domain metadata of the commit, if
+    /// row tracking assigns row IDs.
+    fn retain_adds(
+        &self,
+        engine: &dyn Engine,
+        executor: &dyn ScopedPlanExecutor,
+        commit_version: Version,
+    ) -> KernelResult<(Option<RelationRef>, Option<RowTrackingDomainMetadata>)> {
         let inputs = &self.staged_data_changes.add_files;
+        let row_tracking = self
+            .state
+            .effective_table_config
+            .should_assign_fresh_row_tracking_metadata();
         let mut output = None;
         let mut projected = Vec::with_capacity(inputs.len());
         for input in inputs {
-            let (plan, add_output) = add_action_relation(input, self.state.data_change)?;
+            let (plan, add_output) =
+                add_action_relation(input, self.state.data_change, row_tracking)?;
             output.get_or_insert(add_output);
             projected.push(plan);
         }
         let Some(output) = output else {
-            return Ok(None);
+            return Ok((None, None));
         };
         let adds = PlanBuilder::union_all(projected)?;
-        let row = action_row_expression(ADD_NAME, add_action_expression(&output));
+
+        let (adds, row_ids, row_tracking_dm) = if row_tracking {
+            let high_water_mark = self
+                .state
+                .read_snapshot()?
+                .reader()
+                .get_row_tracking_high_water_mark(engine)?
+                .unwrap_or(-1);
+            let (assigned, num_records) = assign_row_ids(executor, adds)?;
+            let new_high_water_mark = high_water_mark
+                .checked_add(num_records)
+                .ok_or_else(row_id_overflow)?;
+            let first_row_id = high_water_mark.checked_add(1).ok_or_else(row_id_overflow)?;
+            let base_row_id = Expression::binary(
+                BinaryExpressionOp::Plus,
+                lit(first_row_id),
+                col!(ROW_ID_OFFSET),
+            );
+            let default_row_commit_version = lit(version_as_i64(commit_version)?);
+            (
+                assigned,
+                Some((base_row_id, default_row_commit_version)),
+                Some(RowTrackingDomainMetadata::new(new_high_water_mark)),
+            )
+        } else {
+            (adds, None, None)
+        };
+
+        let row = action_row_expression(ADD_NAME, add_action_expression(&output, row_ids));
         let plan = adds.project(row, COMMIT_ACTIONS_SCHEMA.clone())?.build()?;
         let relation = executor.execute_and_retain(ADD_NAME, plan)?;
-        Ok(Some(relation))
+        Ok((Some(relation), row_tracking_dm))
     }
 
     /// Translates the response of the committer into a commit result, as the imperative path does.
@@ -363,6 +396,48 @@ struct AddTotals {
     size: Option<i64>,
 }
 
+/// The number of adds of a commit and the sum of their `numRecords`, read from one aggregate.
+#[derive(ToSchema, TryFromStructData)]
+struct NumRecordsTotal {
+    files: i64,
+    num_records: Option<i64>,
+}
+
+/// The column that holds each add's row ID offset within the commit.
+const ROW_ID_OFFSET: &str = "rowIdOffset";
+
+/// Adds an exclusive prefix sum of `numRecords` to each add of `adds`, as [`ROW_ID_OFFSET`]. Also
+/// returns the sum of `numRecords` over all adds.
+fn assign_row_ids(
+    executor: &dyn ScopedPlanExecutor,
+    adds: PlanBuilder,
+) -> KernelResult<(PlanBuilder, i64)> {
+    let total = executor.execute_plan_into::<NumRecordsTotal>(
+        adds.clone()
+            .aggregate_ungrouped(|aggs| {
+                aggs.aggregate_as(Agg::count_star(), "files")
+                    .aggregate_as(Agg::sum(column_name!("add.numRecords")), "numRecords")
+            })?
+            .build()?,
+    )?;
+    let num_records = match total.num_records {
+        Some(num_records) => num_records,
+        // SUM is null when no row has a value. Only an empty relation may use 0.
+        None if total.files == 0 => 0,
+        None => {
+            return Err(KernelError::invalid_transaction_state(
+                "A staged add has no numRecords, so Kernel cannot assign its row IDs",
+            ));
+        }
+    };
+    let adds = adds.prefix_sum(column_name!("add.numRecords"), ROW_ID_OFFSET)?;
+    Ok((adds, num_records))
+}
+
+fn row_id_overflow() -> KernelError {
+    KernelError::generic("Row ID high water mark overflows")
+}
+
 /// Retains a relation with one commit action row per entry of `actions`, each in the `slot`
 /// column.
 fn action_relation(
@@ -403,35 +478,43 @@ fn add_struct_expression(value: impl Fn(&str) -> Option<Expression>) -> Expressi
 }
 
 /// Builds the `add` struct of a commit action row. It reads each field of `ADD_SCHEMA` from the
-/// `add` column of its input, and a field that `output` lacks is null.
-fn add_action_expression(output: &StructType) -> Expression {
-    add_struct_expression(|name| {
-        output
-            .contains(name)
-            .then(|| Expression::column([ADD_NAME, name]))
+/// `add` column of its input, and a field that `output` lacks is null. The row ID fields are
+/// `row_ids` (the base row ID and the default row commit version), or null when row tracking
+/// does not assign row IDs.
+fn add_action_expression(
+    output: &StructType,
+    row_ids: Option<(Expression, Expression)>,
+) -> Expression {
+    add_struct_expression(|name| match name {
+        "baseRowId" => row_ids.as_ref().map(|(base, _)| base.clone()),
+        "defaultRowCommitVersion" => row_ids.as_ref().map(|(_, version)| version.clone()),
+        _ if output.contains(name) => Some(Expression::column([ADD_NAME, name])),
+        _ => None,
     })
 }
 
 /// Projects one staged add relation to the `add` column of the commit, with the add struct of
 /// the imperative path. The `stats` struct is written as JSON as the relation gives it, without
 /// a cast to the table's stats schema. A missing `tags` or `clusteringProvider` column is null.
+/// With row tracking, the relation also carries `stats.numRecords` as a LONG column, for the
+/// row ID assignment.
 ///
 /// Returns the projected relation and the schema of its add struct.
 fn add_action_relation(
     input: &RelationRef,
     data_change: bool,
+    row_tracking: bool,
 ) -> KernelResult<(PlanBuilder, SchemaRef)> {
     let schema = input.schema();
     let stats = schema
         .field(STATS_NAME)
         .ok_or_else(|| KernelError::generic("Staged add relation has no stats column"))?;
-    let normalised: SchemaRef = Arc::new(StructType::try_new(
-        mandatory_add_file_schema().fields().cloned().chain([
-            StructField::nullable(STATS_NAME, stats.data_type().clone()),
-            ADD_FILE_TAGS_FIELD.clone(),
-            ADD_FILE_CLUSTERING_PROVIDER_FIELD.clone(),
-        ]),
-    )?);
+    let mut fields: Vec<StructField> = mandatory_add_file_schema().fields().cloned().collect();
+    fields.extend([
+        StructField::nullable(STATS_NAME, stats.data_type().clone()),
+        ADD_FILE_TAGS_FIELD.clone(),
+        ADD_FILE_CLUSTERING_PROVIDER_FIELD.clone(),
+    ]);
     let optional = |name: &str, field: &StructField| {
         if schema.contains(name) {
             Expression::column([name])
@@ -439,7 +522,7 @@ fn add_action_relation(
             null_lit(field.data_type().clone())
         }
     };
-    let row = Expression::struct_from([
+    let mut columns = vec![
         col!("path"),
         col!("partitionValues"),
         col!("size"),
@@ -450,10 +533,15 @@ fn add_action_relation(
             CLUSTERING_PROVIDER_NAME,
             &ADD_FILE_CLUSTERING_PROVIDER_FIELD,
         ),
-    ]);
+    ];
+    if row_tracking {
+        fields.push(StructField::nullable(NUM_RECORDS, DataType::LONG));
+        columns.push(col!(STATS_NAME, NUM_RECORDS));
+    }
+    let normalised: SchemaRef = Arc::new(StructType::try_new(fields)?);
     let (output, adds_expr) = build_add_action_projection(&normalised, data_change)?;
     let plan = PlanBuilder::relation_source(input.clone())
-        .project(row, normalised)?
+        .project(Expression::struct_from(columns), normalised)?
         .project(adds_expr, as_log_add_schema(output.clone()))?;
     Ok((plan, output))
 }

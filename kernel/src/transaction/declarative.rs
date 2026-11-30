@@ -196,10 +196,16 @@ impl<S> Transaction<S, Declarative> {
             checks.push(Box::new(AppendOnlyCheck));
         }
 
+        // Row tracking derives each file's row ID range from `numRecords`, so a null value must
+        // fail before any write.
         if self
             .state
             .effective_table_config
             .requires_stats_num_records()
+            || self
+                .state
+                .effective_table_config
+                .should_assign_fresh_row_tracking_metadata()
         {
             checks.push(Box::new(NumRecordsCheck));
         }
@@ -461,7 +467,7 @@ mod tests {
         ("delta.feature.icebergCompatV3", "supported"),
         ("delta.columnMapping.mode", "name"),
         ("delta.enableRowTracking", "true"),
-    ], false)]
+    ], true)]
     #[case::v3_enabled(&[("delta.enableIcebergCompatV3", "true")], true)]
     fn selects_checks_based_on_table_props(
         #[case] properties: &[(&str, &str)],
