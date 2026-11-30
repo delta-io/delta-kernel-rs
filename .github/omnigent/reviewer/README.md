@@ -338,7 +338,7 @@ The workflow applies these limits while preparing the initial task messages:
 | --- | --- | --- |
 | `max_patch_excerpt_bytes` | Selected patch bytes, before decoding; the same excerpt is included in orchestrator and subagent task messages. | 80,000 bytes for full review; 50,000 for incremental review, reserving 30,000 for complete-patch context |
 | `max_orchestrator_initial_task_message_bytes` | The entire initial orchestrator task message, encoded as UTF-8. | 120,000 bytes |
-| `pr_description_excerpt_text` | The original PR description, before adding any truncation warning. | 4,096 Python characters |
+| `pr_description_excerpt_text` | The description after removing recognized leading GitStack navigation, before adding any truncation warning. | 4,096 Python characters |
 
 The patch excerpt omits the assignment and other PR data. Subagent task messages contain their
 assignments, shared PR task text and optional maintainer guidance; the task builder does not apply a
@@ -351,10 +351,17 @@ instructions, tool definitions and later conversation are outside this initial-m
 It is not the model's context-window limit. The patch cap is an input-size policy, without a
 measured review-quality optimum established by this workflow.
 
-The workflow takes the description's first 4,096 characters without removing generated stack
-navigation. A long stack header can therefore crowd out author-written text. A patch exceeding
-the selected patch limit gets a truncation warning. If the orchestrator's initial task message exceeds
-120,000 UTF-8 bytes, the workflow stops before starting the orchestrator.
+The workflow removes a complete recognized leading GitStack navigation block before taking the
+description's first 4,096 characters. Unrecognized text is preserved. Review-range selection uses
+the complete original description before this cleanup.
+
+When the workflow builds the task messages, it logs supplied/total description characters after
+cleanup. In PR comment modes, if the description or patch is truncated, the main PR comment shows a
+warning with supplied/total counts and a workflow-log link.
+
+If the orchestrator's initial task message exceeds 120,000 UTF-8 bytes, preparation stops before
+any model starts. The PR Check and, in comment modes, a Conversation comment show the actual
+message size, the limit and the workflow link.
 
 ## GitHub comments, Checks and saved reports
 
@@ -384,9 +391,10 @@ PR comments.
 
 When credentials and the reviewed PR head are available, the workflow attempts to create an
 `AI Review Summary` Check Run. It includes all parsed final findings when available.
-If review-range selection fails, it shows the resolver's error. Otherwise, it shows a
-generic unavailable message and a workflow-run link for diagnostics. Its GitHub conclusion is
-`neutral`; this does not mean the AI approved the PR.
+If review-range selection or the initial-message size check fails, it shows the specific reason.
+Other failures show a generic unavailable message. The Check Run's GitHub conclusion is `neutral`;
+this does not mean the AI approved the PR. In PR comment modes, an unavailable review also produces
+a Conversation comment with the same reason and a workflow-run link, unless the job was cancelled.
 
 ### Files on the Actions runner
 
@@ -410,7 +418,7 @@ PR change patch and shared PR task text with seven-day retention.
 | `/tmp/inline_findings.json` | Validation step | Publication code reads final findings and optional locations. |
 | `/tmp/publication_record.json` | Publication step | Records final findings, confirmed comment URLs and posting errors. |
 | `/tmp/review_output_complete.txt` | Publication step | Summary, artifact and Check Run outputs include all parsed final findings. |
-| `/tmp/check-summary.txt` | Publication step or diagnostic path | Check Run reads the assessment and findings, resolver error or generic unavailable message. |
+| `/tmp/check-summary.txt` | Publication step, range resolver or task builder's initial-message size check; Check step supplies a generic fallback | Check Run and, for unavailable reviews in PR comment modes, the Conversation comment read the review or failure reason. |
 
 ### Finding comments and confirmed comment URLs
 

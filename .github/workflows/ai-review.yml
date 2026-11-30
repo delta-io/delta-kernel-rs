@@ -1012,6 +1012,7 @@ jobs:
               format_pr_diff,
               format_pr_metadata_and_description,
           )
+          from review_scope import strip_stack_navigation
 
           # Both task builders use this prefix of the fetched PR change patch. Count raw bytes
           # before decoding; the patch excerpt excludes assignment text and other PR data.
@@ -1043,8 +1044,18 @@ jobs:
               history_document, trusted_bot_logins
           )
           raw_pr_description = pr_metadata.get("body") or ""
-          pr_description_excerpt_text = raw_pr_description[:4096]
-          if len(raw_pr_description) > len(pr_description_excerpt_text):
+          pr_description = strip_stack_navigation(raw_pr_description)
+          pr_description_excerpt_text = pr_description[:4096]
+          description_truncation_notice = ""
+          print(
+              f"PR description excerpt: {len(pr_description_excerpt_text):,} of "
+              f"{len(pr_description):,} characters after GitStack navigation cleanup."
+          )
+          if len(pr_description) > len(pr_description_excerpt_text):
+              description_truncation_notice = (
+                  f"The AI review received the first 4,096 of {len(pr_description):,} characters "
+                  "of the PR description. It may miss context from the remaining text."
+              )
               pr_description_excerpt_text += (
                   "\n\n[PR description truncated at 4096 characters by the workflow.]"
               )
@@ -1064,6 +1075,16 @@ jobs:
           pathlib.Path("/tmp/review_scope.json").write_text(
               json.dumps({"incremental": incremental, "truncated": truncated})
           )
+          input_truncation_notice = (
+              f"Only {max_patch_excerpt_bytes:,} of {len(pr_change_patch_bytes):,} "
+              "patch bytes were included initially."
+              if truncated else ""
+          )
+          input_truncation_notice = " ".join(
+              notice for notice in (input_truncation_notice, description_truncation_notice) if notice
+          )
+          with pathlib.Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
+              output.write(f"input_truncation_notice={input_truncation_notice}\n")
           pr_change_patch_excerpt_text = pr_change_patch_bytes[:max_patch_excerpt_bytes].decode(
               "utf-8", errors="replace"
           )
@@ -1173,11 +1194,16 @@ jobs:
           {format_pr_diff(pr_change_patch_excerpt_text, truncation_note)}
           {description_context}
           """
-          if (
-              len(orchestrator_initial_task_text.encode("utf-8"))
-              > max_orchestrator_initial_task_message_bytes
-          ):
-              raise SystemExit("Orchestrator task exceeds the 120000-byte execution limit.")
+          orchestrator_message_bytes = len(orchestrator_initial_task_text.encode("utf-8"))
+          if orchestrator_message_bytes > max_orchestrator_initial_task_message_bytes:
+              reason = (
+                  "AI review could not start: the initial orchestrator message was "
+                  f"{orchestrator_message_bytes:,} bytes, exceeding the "
+                  f"{max_orchestrator_initial_task_message_bytes:,}-byte limit. "
+                  "No AI review was performed."
+              )
+              pathlib.Path("/tmp/check-summary.txt").write_text(reason + "\n", encoding="utf-8")
+              raise SystemExit(reason)
           pathlib.Path("/tmp/orchestrator_task.md").write_text(
               orchestrator_initial_task_text, encoding="utf-8"
           )
@@ -1461,6 +1487,7 @@ jobs:
           OUTPUT_MODE: ${{ needs.authorize.outputs.output_mode }}
           # Each retained finding gets a changed-line thread or its own Conversation comment.
           FINDING_PLACEMENT: inline-or-conversation
+          INPUT_TRUNCATION_NOTICE: ${{ steps.context.outputs.input_truncation_notice }}
           HEAD_SHA: ${{ steps.context.outputs.head_sha }}
           PR_NUMBER: ${{ needs.authorize.outputs.pr_number }}
           REPO: ${{ github.repository }}
@@ -1472,6 +1499,7 @@ jobs:
             --findings /tmp/inline_findings.json \
             --github-pr-patch /tmp/github_pr_diff.txt \
             --pr-change-patch /tmp/pr_diff.txt \
+            --input-truncation-notice "$INPUT_TRUNCATION_NOTICE" \
             --head-sha "$HEAD_SHA" \
             --run-url "$RUN_URL" \
             --repository "$REPO" \
@@ -1526,8 +1554,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ steps.context.outputs.head_sha }}
           PR_NUMBER: ${{ needs.authorize.outputs.pr_number }}
+          OUTPUT_MODE: ${{ needs.authorize.outputs.output_mode }}
           REPO: ${{ github.repository }}
           REVIEW_READY: ${{ steps.review.outputs.review_text != '' }}
+          JOB_CANCELLED: ${{ cancelled() }}
           RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
         run: |
           set -euo pipefail
@@ -1572,6 +1602,20 @@ jobs:
                 )
               }
             }' > /tmp/check-run.json
+
+          if [ "$REVIEW_READY" != "true" ] && [ "$JOB_CANCELLED" != "true" ]; then
+            case "$OUTPUT_MODE" in
+              inline|comment|collapsed)
+                jq '{body: ("<!-- ai-review-unavailable -->\n## AI review unavailable\n\n" +
+                  "Commit: `" + .head_sha[:8] + "`\n\n" + .output.summary)}' \
+                  /tmp/check-run.json > /tmp/review-unavailable-comment.json
+                if ! gh api --method POST "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+                  --input /tmp/review-unavailable-comment.json --silent; then
+                  echo "::warning::Could not publish the AI review failure comment."
+                fi
+                ;;
+            esac
+          fi
 
           if [ -n "$BOT_TOKEN" ] && \
              GH_TOKEN="$BOT_TOKEN" gh api --method POST "repos/${REPO}/check-runs" \
