@@ -62,7 +62,7 @@ use delta_kernel::arrow::buffer::NullBuffer;
 use delta_kernel::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema, TimeUnit};
 use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointConfig};
 use delta_kernel::committer::FileSystemCommitter;
-use delta_kernel::engine::arrow_conversion::TryFromKernel;
+use delta_kernel::engine::arrow_conversion::{TryFromArrow, TryFromKernel};
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::expressions::Scalar;
 use delta_kernel::object_store::memory::InMemory;
@@ -76,7 +76,7 @@ use delta_kernel::snapshot::ChecksumWriteResult;
 use delta_kernel::table_features::TableFeature;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
-use delta_kernel::{Engine, KernelResult, Result, Snapshot};
+use delta_kernel::{Engine, KernelError, KernelResult, Result, Snapshot};
 use delta_kernel_default_engine::executor::TaskExecutor;
 use delta_kernel_default_engine::executor::tokio::{
     TokioBackgroundExecutor, TokioMultiThreadExecutor,
@@ -1717,6 +1717,52 @@ impl TestTable {
     /// instead to get the correct crate-local engine type.
     pub fn engine(&self) -> DefaultEngine<TokioBackgroundExecutor> {
         DefaultEngineBuilder::new(self.store.clone()).build()
+    }
+
+    /// Writes caller-supplied actions as a classic Parquet checkpoint without updating the hint.
+    ///
+    /// Prepends the table's protocol and metadata at `version` using the physical schema of
+    /// `actions`, which must include their nullable columns but no protocol or metadata rows.
+    /// Use this to model checkpoints produced by another writer, including native stats or
+    /// partition representations that kernel's writer does not emit. Other action state is
+    /// supplied by the caller rather than replayed from the table.
+    pub fn write_checkpoint(&self, version: u64, actions: RecordBatch) -> Result<()> {
+        block_on_sync(|| async {
+            let engine = self.engine();
+            let snapshot = Snapshot::builder_for(self.table_root())
+                .at_version(version)
+                .build(&engine)?;
+            let schema =
+                Arc::new(StructType::try_from_arrow(actions.schema()).map_err(KernelError::from)?);
+            let table_actions = crate::generate_batch([(
+                "json",
+                Arc::new(StringArray::from(vec![
+                    serde_json::json!({"protocol": snapshot.table_configuration().protocol()})
+                        .to_string(),
+                    serde_json::json!({"metaData": snapshot.table_configuration().metadata()})
+                        .to_string(),
+                ])) as ArrayRef,
+            )])
+            .map_err(KernelError::from)?;
+            let table_actions = engine
+                .json_handler()
+                .parse_json(Box::new(ArrowEngineData::new(table_actions)), schema)?;
+            engine.parquet_handler().write_parquet_file(
+                snapshot
+                    .table_root()
+                    .join(&format!("_delta_log/{version:020}.checkpoint.parquet"))
+                    .map_err(KernelError::from)?,
+                Box::new(
+                    [
+                        Ok(table_actions),
+                        Ok(Box::new(ArrowEngineData::new(actions))
+                            as Box<dyn delta_kernel::EngineData>),
+                    ]
+                    .into_iter(),
+                ),
+            )?;
+            Ok(())
+        })
     }
 }
 

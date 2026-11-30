@@ -454,8 +454,6 @@ pub(super) async fn checkpoint_representation_table(
     let snapshot = Snapshot::builder_for(table.table_root())
         .build(&engine)
         .unwrap();
-    let metadata = json!({"metaData": snapshot.table_configuration().metadata()});
-    let protocol = json!({"protocol": snapshot.table_configuration().protocol()});
     let writer = snapshot.create_checkpoint_writer(&engine)?;
     let stats = |id: i64| {
         let mut stats = json!({"numRecords":10,"minValues":{"value":id},
@@ -510,7 +508,7 @@ pub(super) async fn checkpoint_representation_table(
             Some(&schema! { nullable "part_long": STRING }),
         )?
     };
-    let mut input = vec![protocol.to_string(), metadata.to_string()];
+    let mut input = Vec::new();
     for (path, id) in [("native.parquet", 10), ("base.parquet", 20)] {
         let mut row = file(path, id);
         row["add"]["stats_parsed"] = if compatible {
@@ -529,12 +527,7 @@ pub(super) async fn checkpoint_representation_table(
         input.push(row.to_string());
     }
     let batch = parse_json_impl(&StringArray::from(input), available)?;
-    engine.parquet_handler().write_parquet_file(
-        writer.checkpoint_path()?,
-        Box::new(std::iter::once(Ok(
-            Box::new(ArrowEngineData::new(batch)) as Box<dyn crate::EngineData>
-        ))),
-    )?;
+    table.write_checkpoint(0, batch)?;
     add_commit(
         table.table_root(),
         store.as_ref(),
