@@ -56,6 +56,8 @@ pub struct Declarative {
     // Each pair holds the new DV descriptors and the existing scan files to match against.
     pub(super) dv_updates: Vec<(RelationRef, RelationRef)>,
     pub(super) reads: Option<Reads>,
+    // Set by a `Retryable` commit. The next commit fails if the staging has changed.
+    pub(super) retry_fingerprint: Option<super::declarative::Fingerprint>,
 }
 
 impl ExecutionMode for Imperative {}

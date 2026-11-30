@@ -538,6 +538,133 @@ fn retry_after_io_error_writes_the_same_txn_id() -> Result<()> {
     Ok(())
 }
 
+/// A change to the staging of a retried transaction. Each variant changes one part of the
+/// retry fingerprint.
+#[derive(Clone, Copy, Debug)]
+enum RetryChange {
+    /// A second staged add relation.
+    AddedRelation,
+    /// A staged remove relation.
+    RemovedRelation,
+    /// A staged deletion vector update.
+    DvUpdate,
+    /// A read predicate.
+    Predicate,
+    /// A relation of read files.
+    ReadFiles,
+    /// A whole-table read.
+    WholeTable,
+    /// An operation metric.
+    OperationMetrics,
+    /// A user domain metadata action.
+    DomainMetadata,
+    /// A system domain metadata action.
+    SystemDomainMetadata,
+    /// A user domain removal.
+    DomainRemoval,
+    /// A txn app version.
+    TransactionVersion,
+}
+
+#[rstest]
+fn retry_with_changed_staging_fails_before_any_write(
+    #[values(
+        RetryChange::AddedRelation,
+        RetryChange::RemovedRelation,
+        RetryChange::DvUpdate,
+        RetryChange::Predicate,
+        RetryChange::ReadFiles,
+        RetryChange::WholeTable,
+        RetryChange::OperationMetrics,
+        RetryChange::DomainMetadata,
+        RetryChange::SystemDomainMetadata,
+        RetryChange::DomainRemoval,
+        RetryChange::TransactionVersion
+    )]
+    change: RetryChange,
+) -> Result<()> {
+    let (url, _dir) = create_test_table(&[])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let committer = FailFirstAttempt {
+        inner: FileSystemCommitter::new(),
+        txn_ids: Arc::new(Mutex::new(Vec::new())),
+    };
+    let mut txn = declarative_append_with(&url, &engine, Box::new(committer))?;
+    let stats_schema = txn.stats_schema()?;
+    txn.add_files_ref(stage_add(
+        &executor,
+        &stats_schema,
+        "a.parquet",
+        10,
+        Some(1),
+    )?);
+    let CommitResult::Retryable(retryable) = txn.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a retryable commit").into());
+    };
+
+    let mut txn = retryable.transaction;
+    match change {
+        RetryChange::AddedRelation => txn.add_files_ref(stage_add(
+            &executor,
+            &stats_schema,
+            "b.parquet",
+            10,
+            Some(1),
+        )?),
+        RetryChange::Predicate => txn.reads(Reads {
+            predicate: Some(Arc::new(Predicate::TRUE)),
+            files: Some(RelationRef::new("reads", FILE_ID_SCHEMA.clone())),
+            ..Default::default()
+        }),
+        RetryChange::ReadFiles => txn.reads(Reads {
+            files: Some(RelationRef::new("reads", FILE_ID_SCHEMA.clone())),
+            ..Default::default()
+        }),
+        RetryChange::WholeTable => txn.reads(Reads {
+            whole_table: true,
+            ..Default::default()
+        }),
+        RetryChange::RemovedRelation => {
+            txn.remove_files_ref(RelationRef::new("removes", FILE_ID_SCHEMA.clone()))
+        }
+        RetryChange::DvUpdate => txn.update_deletion_vectors_ref(
+            RelationRef::new("new_dvs", FILE_ID_SCHEMA.clone()),
+            RelationRef::new("files", scan_row_schema()),
+        ),
+        RetryChange::OperationMetrics => {
+            txn = txn.with_operation_metrics([("numFiles", Some("2"))])
+        }
+        RetryChange::DomainMetadata => {
+            txn = txn.with_domain_metadata("app.domain".to_string(), "{}".to_string())
+        }
+        RetryChange::SystemDomainMetadata => {
+            // No public method stages a system domain, so the test sets the state directly.
+            txn.state
+                .system_domain_metadata_additions
+                .push(DomainMetadata::new(
+                    "delta.test".to_string(),
+                    "{}".to_string(),
+                ))
+        }
+        RetryChange::DomainRemoval => {
+            txn = txn.with_domain_metadata_removed("app.removed".to_string())
+        }
+        RetryChange::TransactionVersion => txn = txn.with_transaction_id("app".to_string(), 1),
+    }
+    let result = txn.commit_declarative(&engine, &executor);
+    assert!(
+        matches!(
+            &result,
+            Err(crate::Error::Kernel(KernelError::InvalidTransactionState(
+                _
+            )))
+        ),
+        "Expected InvalidTransactionState, got {result:?}"
+    );
+    assert_no_version_written(&url, 1)
+}
+
 #[test]
 fn conflicting_version_returns_unsupported_and_writes_nothing() -> Result<()> {
     let (url, _dir) = create_test_table(&[])?;

@@ -1008,7 +1008,8 @@ pub struct PostCommitStats {
 ///   transcation must be rebased before retrying. (currently no rebase APIs exist, caller must
 ///   create new txn)
 /// - [`CommitResult::Retryable`]: an IO (retryable) error occurred during the commit. This
-///   transaction can be retried without rebasing.
+///   transaction can be retried without rebasing. A declarative retry must stage the same changes,
+///   because an earlier attempt may have landed. See [`Transaction::commit_declarative`].
 #[derive(Debug)]
 #[must_use]
 pub enum CommitResult<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {

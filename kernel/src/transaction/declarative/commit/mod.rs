@@ -24,7 +24,7 @@ use crate::schema::{DataType, SchemaRef, StructField, StructType, lazy_schema_re
 use crate::transaction::imperative::build_add_action_projection;
 use crate::transaction::{
     ADD_FILE_CLUSTERING_PROVIDER_FIELD, ADD_FILE_TAGS_FIELD, NonfileCommitActions,
-    mandatory_add_file_schema,
+    RetryableTransaction, mandatory_add_file_schema,
 };
 use crate::utils::require;
 use crate::{Engine, KernelError, KernelResult, Result, Version, version_as_i64};
@@ -51,17 +51,22 @@ impl Transaction<UpdateTable, Declarative> {
     /// because Kernel does not discover the winning commits.
     ///
     /// A [`CommitResult::Retryable`] transaction may have landed. An IO error can occur after
-    /// the commit file is written. An `Err` from a retry after an earlier `Retryable` result may
-    /// also mean that the earlier attempt landed. Retry the same `Transaction` value, which keeps
-    /// its `txnId`.
-    /// A rebuilt transaction has a new `txnId`, so Kernel does not treat it as a retry of the
-    /// earlier attempt.
+    /// the commit file is written. Retry the transaction that the result holds, because it keeps
+    /// its `txnId`. The retry must stage the same relations and reads. It must also keep each value
+    /// that a setter adds to the commit, for example domain metadata. Otherwise it returns
+    /// [`KernelError::InvalidTransactionState`] before any write.
+    ///
+    /// An `Err` consumes the transaction. An `Err` from a retry after an earlier `Retryable`
+    /// result may mean that the earlier attempt landed. A new transaction has a new `txnId`, so
+    /// Kernel does not treat it as a retry of the earlier attempt. So before the caller builds a
+    /// new transaction, it must check whether the change landed.
     ///
     /// Kernel needs both arguments. It reads the log through `engine` to compute the in-commit
     /// timestamp, the row ID high-water mark and the domain metadata. It builds the commit actions
     /// as plans and runs them through `executor`, which also passes them to the committer. The
     /// staged relations and the action relations stay in `executor`'s scope until this method
-    /// returns.
+    /// returns. An executor must not reuse a relation ID for other rows in one scope, because a
+    /// retry compares relations by ID.
     ///
     /// Before it writes anything, the commit returns [`KernelError::Unsupported`] if the
     /// transaction stages a removed file, a deletion vector update, connector commit info or a
@@ -156,6 +161,18 @@ impl Transaction<UpdateTable, Declarative> {
     /// before any relation is retained.
     fn ensure_commit_supported(&self) -> KernelResult<()> {
         let staged = &self.staged_data_changes;
+        // An earlier attempt may have landed. Staging that changed since then would be lost
+        // without this check.
+        if let Some(recorded) = &staged.retry_fingerprint {
+            let current = self.fingerprint();
+            require!(
+                *recorded == current,
+                KernelError::invalid_transaction_state(
+                    "A Retryable transaction must be retried with the same staged relations, \
+                     reads and setter values, because an earlier attempt may have landed"
+                )
+            );
+        }
         require!(
             staged.remove_files.is_empty(),
             KernelError::unsupported("commit_declarative does not support remove_files_ref")
@@ -365,10 +382,20 @@ impl Transaction<UpdateTable, Declarative> {
             Err(e) if matches!(e.without_backtrace(), KernelError::IOError(_)) => {
                 tracing::Span::current()
                     .record("failure_reason", CommitFailureReason::RetryableIo.as_ref());
-                Ok(CommitResult::Retryable(self.into_retryable(e)))
+                Ok(CommitResult::Retryable(self.into_retryable_with_staging(e)))
             }
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Returns a retryable transaction with its staging recorded. The next commit fails if the
+    /// staged file changes or reads differ, because an earlier attempt may have landed.
+    fn into_retryable_with_staging(
+        mut self,
+        error: KernelError,
+    ) -> RetryableTransaction<UpdateTable, Declarative> {
+        self.staged_data_changes.retry_fingerprint = Some(self.fingerprint());
+        self.into_retryable(error)
     }
 }
 

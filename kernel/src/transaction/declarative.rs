@@ -3,6 +3,7 @@ mod precommit;
 #[cfg(test)]
 mod test_utils;
 
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use precommit::{
@@ -15,6 +16,7 @@ use super::{
     CommitResult, CreateTable, Declarative, Transaction, UpdateTable, mandatory_add_file_schema,
 };
 use crate::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
+use crate::actions::{DomainMetadata, SetTransaction};
 use crate::engine_data::{GetData, RowVisitor};
 use crate::expressions::{ColumnName, Expression, Predicate, col, null_lit};
 use crate::plans::{Operation, Plan, PlanBuilder, RelationRef, ScopedPlanExecutor};
@@ -60,6 +62,57 @@ pub struct Reads {
     pub files: Option<RelationRef>,
     /// Whether the transaction read the whole table.
     pub whole_table: bool,
+}
+
+/// What a retry of a `Retryable` declarative commit must stage again. The earlier attempt may have
+/// landed with the earlier staging, so a retry with other staging must fail.
+///
+/// Each field compares with `==`. Relation IDs stay in lists, one list per kind, in staging order.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Fingerprint {
+    add_files: Vec<String>,
+    remove_files: Vec<String>,
+    dv_updates: Vec<(String, String)>,
+    reads: ReadsFingerprint,
+    operation_metrics: Option<HashMap<String, Option<String>>>,
+    user_domain_metadata: Vec<DomainMetadata>,
+    system_domain_metadata: Vec<DomainMetadata>,
+    user_domain_removals: Vec<String>,
+    set_transactions: Vec<SetTransaction>,
+    provided_row_tracking_high_water_mark: Option<i64>,
+}
+
+impl<S> Transaction<S, Declarative> {
+    /// Returns the fingerprint of what this transaction stages and sets.
+    pub(super) fn fingerprint(&self) -> Fingerprint {
+        let staged = &self.staged_data_changes;
+        let state = &self.state;
+        Fingerprint {
+            add_files: staged.add_files.iter().map(relation_id).collect(),
+            remove_files: staged.remove_files.iter().map(relation_id).collect(),
+            dv_updates: staged
+                .dv_updates
+                .iter()
+                .map(|(new_dvs, files)| (relation_id(new_dvs), relation_id(files)))
+                .collect(),
+            // No `reads` call and `Reads::default()` both mean that the transaction read nothing.
+            reads: staged
+                .reads
+                .as_ref()
+                .map(|reads| ReadsFingerprint {
+                    predicate: reads.predicate.clone(),
+                    files: reads.files.as_ref().map(relation_id),
+                    whole_table: reads.whole_table,
+                })
+                .unwrap_or_default(),
+            operation_metrics: state.operation_metrics.clone(),
+            user_domain_metadata: state.user_domain_metadata_additions.clone(),
+            system_domain_metadata: state.system_domain_metadata_additions.clone(),
+            user_domain_removals: state.user_domain_removals.clone(),
+            set_transactions: state.set_transactions.clone(),
+            provided_row_tracking_high_water_mark: state.provided_row_tracking_high_water_mark,
+        }
+    }
 }
 
 impl Transaction<CreateTable, Declarative> {
@@ -432,6 +485,19 @@ fn copy_when_present(schema: &StructType, source: &StructType) -> Expression {
         })
         .collect();
     null_except(schema, &copied)
+}
+
+/// The reads of a [`Fingerprint`]. The read files are compared by relation ID.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct ReadsFingerprint {
+    predicate: Option<PredicateRef>,
+    files: Option<String>,
+    whole_table: bool,
+}
+
+/// The relation ID of `relation`, as a [`Fingerprint`] stores it.
+fn relation_id(relation: &RelationRef) -> String {
+    relation.id().to_string()
 }
 
 #[cfg(test)]
