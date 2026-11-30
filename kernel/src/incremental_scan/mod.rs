@@ -96,26 +96,25 @@ impl IncrementalScanBuilder {
 
     /// Build the incremental scan stream, or `None` if the range cannot be served from commit
     /// JSONs (consumers should fall back to a full scan via [`crate::Snapshot::scan_builder`]).
-    /// That happens when the target snapshot's commit list does not cover
-    /// `(base_version, target_version]` and [`Self::read_commits_across_checkpoints`] cannot
-    /// list the rest, or when some commit in the range may record file actions
-    /// outside its commit JSON (e.g. adaptiveMetadata manifest commits). TODO(#2866): serve such
-    /// ranges by reading their file actions from the metadata tree instead of returning `None`.
+    /// That happens when the target snapshot's log segment does not cover
+    /// `(base_version, target_version]` and either [`Self::read_commits_across_checkpoints`] is
+    /// off or `_delta_log/` lacks an in-range commit that the segment does not hold. It also
+    /// happens when some commit in the range may record file actions outside its commit JSON
+    /// (e.g. adaptiveMetadata manifest commits). TODO(#2866): serve such ranges by reading their
+    /// file actions from the metadata tree instead of returning `None`.
     ///
-    /// Does not re-list `_delta_log/`: walks the target snapshot's already-validated commit
-    /// list and clips it to `(base_version, target_version]`. For catalog-managed tables
-    /// that's important — the snapshot's `log_tail` carries staged commits that a fresh
-    /// storage listing would miss. The exception is [`Self::read_commits_across_checkpoints`],
-    /// which lists the in-range commits at or before the target's checkpoint.
+    /// Reads the in-range commits after the target's checkpoint from the target snapshot's
+    /// already-validated log segment, without re-listing `_delta_log/`. For catalog-managed
+    /// tables that's important: the snapshot's `log_tail` carries staged commits that a fresh
+    /// storage listing would miss. Only [`Self::read_commits_across_checkpoints`] lists
+    /// `_delta_log/`, and only for the in-range commits at or before the target's checkpoint.
     ///
-    /// Validates only the target's reader features via [`Operation::Scan`]. By the protocol's
-    /// feature-immutability rule, the target's `readerFeatures` is a superset of every
-    /// reader feature used in any commit in `(base_version, target_version]`. Of the fields
-    /// kernel itself decodes from each row (path + deletionVector.*), only
-    /// `deletionVector.*` is feature-gated, and pre-`deletionVectors`-enable commits cannot
-    /// populate it. Consumers that decode pass-through fields (stats, partitionValues,
-    /// baseRowId) should interpret each row against the protocol at that row's commit
-    /// version, not naively against the target snapshot.
+    /// Validates only the target's reader features via [`Operation::Scan`]. When
+    /// [`Self::read_commits_across_checkpoints`] is enabled, commits in the range may predate a
+    /// feature drop, so the target's `readerFeatures` need not cover every commit in the range.
+    /// Kernel itself decodes only path and `deletionVector.*` from each row. Consumers that
+    /// decode pass-through fields (stats, partitionValues, baseRowId) should interpret each row
+    /// against the protocol at that row's commit version, not naively against the target snapshot.
     ///
     /// # Errors
     /// - `Err` if `base_version >= target_snapshot.version()` (caller error).
@@ -162,8 +161,9 @@ impl IncrementalScanBuilder {
 
         // TODO(#2493): replace this block with one `CommitRange::builder_from(...)` call once it
         // can also list the commits at or before the snapshot's checkpoint.
-        // Today we use the snapshot's already-validated commit list rather than re-listing
-        // storage. This is correct for catalog-managed tables: the snapshot's log_segment
+        // The commits after the checkpoint come from the snapshot's already-validated commit
+        // list, not from a storage listing. This is correct for catalog-managed tables: the
+        // snapshot's log_segment
         // includes any staged/ratified-but-unpublished commits passed in via `with_log_tail`,
         // which a fresh storage listing would silently miss. `CommitRange` will own this
         // listing-and-validation responsibility centrally.
@@ -182,8 +182,12 @@ impl IncrementalScanBuilder {
         } else if self.read_commits_across_checkpoints {
             // The segment holds every commit after the target's checkpoint, so the missing
             // commits end at the checkpoint version. A checkpoint exists only for a published
-            // version, so a plain listing finds them all without the catalog's log tail.
-            let end_version = snapshot_first_version.map_or(target_version, |v| v - 1);
+            // version, so a plain listing finds them all without the catalog's log tail. A
+            // segment without a checkpoint starts at version 0 and covers every range, so the
+            // `else` branch is defensive.
+            let Some(end_version) = self.target_snapshot.log_segment().checkpoint_version else {
+                return Ok(None);
+            };
             match self.list_published_commits(engine, start_version, end_version)? {
                 Some(commits) => commits,
                 None => return Ok(None),
@@ -255,11 +259,16 @@ impl IncrementalScanBuilder {
             .build(engine)
         {
             Ok(range) => range,
-            Err(
-                KernelError::StartVersionNotFound { .. }
-                | KernelError::MissingVersion(_)
-                | KernelError::EmptyLog,
-            ) => return Ok(None),
+            Err(e)
+                if matches!(
+                    e.without_backtrace(),
+                    KernelError::StartVersionNotFound { .. }
+                        | KernelError::MissingVersion(_)
+                        | KernelError::EmptyLog
+                ) =>
+            {
+                return Ok(None);
+            }
             Err(e) => return Err(e.into()),
         };
         Ok(Some(range.commit_files()?.collect::<KernelResult<_>>()?))

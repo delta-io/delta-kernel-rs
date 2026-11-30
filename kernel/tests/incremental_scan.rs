@@ -2501,13 +2501,20 @@ async fn write_table_with_checkpoint(
     Ok(())
 }
 
+// Every case starts the range at or before the checkpoint, so the target's log segment does not
+// cover it.
 #[rstest]
-#[case::checkpoint_at_start(1)]
-#[case::checkpoint_inside(2)]
-#[case::checkpoint_at_target(4)]
+#[case::checkpoint_at_start(0, 1, &[])]
+#[case::checkpoint_inside(0, 2, &[])]
+#[case::checkpoint_at_target(0, 4, &[])]
+#[case::nonzero_base(1, 3, &[])]
+#[case::nonzero_base_checkpoint_at_target(2, 4, &[])]
+#[case::base_commit_vacuumed(1, 3, &[1])]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reads_commits_across_checkpoint(
+    #[case] base_version: u64,
     #[case] checkpoint_version: u64,
+    #[case] deleted_versions: &[u64],
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (storage, engine, table_url) = setup_test_mt();
     write_table_with_checkpoint(
@@ -2518,13 +2525,18 @@ async fn reads_commits_across_checkpoint(
         checkpoint_version,
     )
     .await?;
+    for version in deleted_versions {
+        storage
+            .delete(&delta_path_for_version(*version, "json"))
+            .await?;
+    }
     let target = Snapshot::builder_for(table_url).build(engine.as_ref())?;
     assert_eq!(target.version(), 4);
 
     assert!(
         target
             .clone()
-            .incremental_scan_builder(0)
+            .incremental_scan_builder(base_version)
             .build(engine.as_ref())?
             .is_none(),
         "without the option, a range across a checkpoint is not served"
@@ -2532,7 +2544,7 @@ async fn reads_commits_across_checkpoint(
 
     let listing = unwrap_listing(
         target
-            .incremental_scan_builder(0)
+            .incremental_scan_builder(base_version)
             .read_commits_across_checkpoints()
             .build(engine.as_ref())?,
     );
