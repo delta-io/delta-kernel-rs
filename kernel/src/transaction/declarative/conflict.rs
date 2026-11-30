@@ -1,9 +1,10 @@
 //! The result of a declarative commit that hits a version conflict.
 //!
 //! On a conflict, [`Transaction::resolve_conflict`] lists the winning commits and reads their
-//! facts. If a winner carries the `txnId` of T, an earlier attempt of T landed. Kernel looks for
-//! that winner before it checks the other winners. If the scan of all winners fails, Kernel looks
-//! for it winner by winner, with a scan of only `commitInfo.txnId`. Otherwise the result holds T
+//! facts. If a winner carries the `txnId` of T, an earlier attempt of T landed. If the read of
+//! the winner facts fails with an IO error, the commit returns `Retryable`. If it fails with
+//! another error, Kernel looks for the landed attempt winner by winner, with a scan of only
+//! `commitInfo.txnId`, so that a malformed winner doesn't hide it. Otherwise the result holds T
 //! and the winners.
 
 use std::cell::OnceCell;
@@ -11,9 +12,9 @@ use std::cell::OnceCell;
 use super::commit::CommitOutcome;
 use crate::committer::{WinningCommit, WinningCommits};
 use crate::metrics::CommitFailureReason;
-use crate::plans::{RelationRef, ScopedPlanExecutor};
-use crate::transaction::conflict_view::TxnFacts;
-use crate::transaction::occ::{read_winner_commit_infos, read_winner_txn_id};
+use crate::plans::{PlanBuilder, RelationRef, ScopedPlanExecutor};
+use crate::transaction::conflict_view::{TxnFacts, winner_commits_plan};
+use crate::transaction::occ::{read_winner_facts, read_winner_txn_id};
 use crate::transaction::{
     CommitResult, ConflictedTransaction, Declarative, Transaction, UpdateTable,
 };
@@ -24,6 +25,9 @@ use crate::{Engine, KernelError, KernelResult, Result, Version};
 pub(crate) struct DeclarativeConflict {
     /// The winners, from the conflict version to the latest version that the committer reported.
     pub(crate) winners: WinningCommits,
+    /// The facts of the winners, as a `Values` relation. Building it here makes a malformed winner
+    /// fail the commit, not a later read.
+    pub(crate) winner_commits: PlanBuilder,
     /// The facts of T, read from its state when the commit conflicts.
     pub(crate) txn_facts: TxnFacts,
     /// The relation of T's read files, retained by the first `txn_read_files` call.
@@ -35,6 +39,15 @@ impl Transaction<UpdateTable, Declarative> {
     ///
     /// The committer must report `conflict_version` as the version that this transaction
     /// attempted. Any other version is an error.
+    ///
+    /// If a winner carries T's `txnId`, an earlier attempt of T landed. The result is `Committed`
+    /// at that winner's version, with no post-commit snapshot. Otherwise the result is
+    /// `Conflicted`, and it holds T and the winners.
+    ///
+    /// An IO error while listing the winners or reading their facts returns `Retryable`. The retry
+    /// must stage the same file changes and reads, or the commit fails. The next attempt conflicts
+    /// at the same version and runs the discovery again. Any other error is returned, and earlier
+    /// attempts of T may have landed.
     pub(super) fn resolve_conflict(
         self,
         engine: &dyn Engine,
@@ -64,8 +77,8 @@ impl Transaction<UpdateTable, Declarative> {
             };
         winners.validate_for_conflict(table_root, conflict_version)?;
 
-        let commit_infos = match read_winner_commit_infos(executor, &winners) {
-            Ok(commit_infos) => commit_infos,
+        let winner_facts = match read_winner_facts(executor, &winners) {
+            Ok(facts) => facts,
             Err(error) if is_io_error(&error) => return Ok(retryable_after_io(self, error)),
             Err(error) => {
                 // A winner that fails the scan can't hide a landed attempt.
@@ -79,12 +92,15 @@ impl Transaction<UpdateTable, Declarative> {
                 };
             }
         };
-        // A landed attempt returns `Committed` even when a later winner fails the checks.
-        if let Some(landed_version) = commit_infos.landed_version(&self.state.txn_id)? {
-            return Ok(self.landed_attempt(landed_version, outcome)?);
+        let txn_id = self.state.txn_id.as_str();
+        if let Some(landed) = winner_facts
+            .iter()
+            .find(|facts| facts.txn_id.as_deref() == Some(txn_id))
+        {
+            return Ok(self.landed_attempt(landed.version, outcome)?);
         }
-        commit_infos.ensure_checkable(&winners)?;
 
+        let winner_commits = winner_commits_plan(&winner_facts)?;
         let txn_facts = TxnFacts::new(
             &self.state,
             &self.staged_data_changes,
@@ -95,6 +111,7 @@ impl Transaction<UpdateTable, Declarative> {
             conflict_version,
             DeclarativeConflict {
                 winners,
+                winner_commits,
                 txn_facts,
                 txn_read_files: OnceCell::new(),
             },

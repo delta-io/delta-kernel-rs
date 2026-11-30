@@ -103,7 +103,7 @@ fn number_or_boolean_txn_id_reads_as_its_json_text(
         )],
     );
     let executor = SyncPlanExecutor::default().get_scoped();
-    let commit_infos = read_winner_commit_infos(&executor, &winners)?;
+    let commit_infos = read_winner_txn_id(&executor, &winners[0])?;
     assert_eq!(commit_infos.landed_version(expected)?, Some(7));
     Ok(())
 }
@@ -121,7 +121,7 @@ fn object_or_array_txn_id_fails_the_winner_scan(#[case] txn_id: Value) {
     );
     let executor = SyncPlanExecutor::default().get_scoped();
     assert_result_error_with_message(
-        read_winner_commit_infos(&executor, &winners),
+        read_winner_txn_id(&executor, &winners[0]),
         "expected string",
     );
 }
@@ -139,7 +139,7 @@ fn landed_winner_with_two_commit_infos_fails() -> KernelResult<()> {
         )],
     );
     let executor = SyncPlanExecutor::default().get_scoped();
-    let commit_infos = read_winner_commit_infos(&executor, &winners)?;
+    let commit_infos = read_winner_txn_id(&executor, &winners[0])?;
     assert_result_error_with_message(
         commit_infos.landed_version("t"),
         "more than one `commitInfo` action",

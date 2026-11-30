@@ -1,26 +1,27 @@
-//! The conflict view: the facts of T after a declarative conflict.
+//! The conflict view: the facts of T and of its winning commits after a declarative conflict.
 //!
 //! [`ConflictedTransaction<UpdateTable, Declarative>`](crate::transaction::ConflictedTransaction)
 //! implements [`ConflictView`]. A conflict check reads the view to decide whether T can commit on
-//! top of the winners. [`TxnFacts`] describes T.
+//! top of the winners. [`TxnFacts`] describes T, and the winner relations describe the winners.
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 use crate::actions::DomainMetadata;
-use crate::expressions::{Expression, col};
+use crate::expressions::{Expression, Scalar, col};
 use crate::plans::{PlanBuilder, RelationRef, ScopedPlanExecutor};
-use crate::schema::{SchemaRef, StructType, lazy_schema_ref};
+use crate::schema::{DataType, SchemaRef, StructType, lazy_schema_ref};
 use crate::table_configuration::TableConfiguration;
 use crate::table_properties::{ISOLATION_LEVEL, IsolationLevel};
 use crate::transaction::exec_mode::StagedDataChanges;
+use crate::transaction::occ::WinnerFacts;
 use crate::transaction::{ConflictedTransaction, Declarative, UpdateTable};
-use crate::{KernelError, KernelResult, PredicateRef, Version};
+use crate::{KernelError, KernelResult, PredicateRef, Version, version_as_i64};
 
 use super::TransactionState;
 
-/// The facts of T after a declarative conflict, as a plan relation and getters.
+/// The facts of the winners and of T after a declarative conflict, as plan relations and getters.
 ///
 /// # Executor scope
 ///
@@ -31,6 +32,10 @@ use super::TransactionState;
 ///
 /// This trait is sealed. Kernel implements it for the declarative conflict state.
 pub trait ConflictView: sealed::Sealed {
+    /// One row for each winning commit, in version order. The plan holds the rows that
+    /// `commit_declarative` built when the commit conflicted, so a clone of it reads the same rows.
+    fn winner_commits(&self) -> PlanBuilder;
+
     /// One row for each file that T read, with the schema of [`TXN_READ_FILES_SCHEMA`].
     ///
     /// The relation is empty when T ran no scan. Use [`TxnFacts::reads_whole_table`] and
@@ -48,6 +53,10 @@ mod sealed {
 }
 
 impl ConflictView for ConflictedTransaction<UpdateTable, Declarative> {
+    fn winner_commits(&self) -> PlanBuilder {
+        self.conflict.winner_commits.clone()
+    }
+
     fn txn_read_files(&self, ex: &dyn ScopedPlanExecutor) -> KernelResult<RelationRef> {
         cached(&self.conflict.txn_read_files, || {
             let files = self
@@ -245,6 +254,24 @@ impl DomainChange {
     }
 }
 
+/// The rows of [`ConflictView::winner_commits`]: one row for each winning commit.
+///
+/// - `version`: the winner's version.
+/// - `operation`, `txn_id`, `is_blind_append`, `in_commit_timestamp`: the fields of the winner's
+///   `commitInfo`. NULL when the field is absent, or when the winner has no `commitInfo`.
+/// - `has_protocol`, `has_metadata`: the winner writes a `protocol` or `metaData` action.
+/// - `is_manifest_commit`: the winner writes a top-level `checkpoint` action.
+pub static WINNER_COMMITS_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    not_null "version": LONG,
+    nullable "operation": STRING,
+    nullable "txn_id": STRING,
+    nullable "is_blind_append": BOOLEAN,
+    nullable "in_commit_timestamp": LONG,
+    not_null "has_protocol": BOOLEAN,
+    not_null "has_metadata": BOOLEAN,
+    not_null "is_manifest_commit": BOOLEAN,
+};
+
 /// The rows of [`ConflictView::txn_read_files`]: one row for each file that T read.
 ///
 /// - `file_id`: the `path` of the file's scan row. It is the same value as the `file_id` of the
@@ -252,6 +279,36 @@ impl DomainChange {
 pub static TXN_READ_FILES_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null "file_id": STRING,
 };
+
+/// Builds the `Values` relation of [`WINNER_COMMITS_SCHEMA`], with one row for each winner.
+///
+/// Returns an error when a row doesn't match the schema.
+pub(super) fn winner_commits_plan(winners: &[WinnerFacts]) -> KernelResult<PlanBuilder> {
+    let rows = winners
+        .iter()
+        .map(winner_commit_row)
+        .collect::<KernelResult<Vec<_>>>()?;
+    PlanBuilder::values(WINNER_COMMITS_SCHEMA.clone(), rows)
+}
+
+/// Returns the values of one winner's row, in the order of [`WINNER_COMMITS_SCHEMA`].
+fn winner_commit_row(facts: &WinnerFacts) -> KernelResult<Vec<Scalar>> {
+    Ok(vec![
+        Scalar::Long(version_as_i64(facts.version)?),
+        optional(facts.operation.as_deref(), DataType::STRING),
+        optional(facts.txn_id.as_deref(), DataType::STRING),
+        optional(facts.is_blind_append, DataType::BOOLEAN),
+        optional(facts.in_commit_timestamp, DataType::LONG),
+        Scalar::Boolean(facts.has_protocol),
+        Scalar::Boolean(facts.has_metadata),
+        Scalar::Boolean(facts.is_manifest_commit),
+    ])
+}
+
+/// Returns `value` as a scalar, or a null of `data_type` when it is absent.
+fn optional<T: Into<Scalar>>(value: Option<T>, data_type: DataType) -> Scalar {
+    value.map_or(Scalar::Null(data_type), Into::into)
+}
 
 /// Returns the relation in `cell`. Otherwise it builds the relation and stores it there.
 fn cached(
@@ -328,6 +385,8 @@ mod tests {
 
     use super::*;
     use crate::arrow::array::{AsArray, RecordBatch};
+    use crate::arrow::compute::concat_batches;
+    use crate::arrow::datatypes::Int64Type;
     use crate::committer::FileSystemCommitter;
     use crate::engine::arrow_data::EngineDataArrowExt;
     use crate::engine::sync::SyncEngine;
@@ -342,6 +401,52 @@ mod tests {
         CommitResult, FILE_ID_SCHEMA, Reads, Transaction, UpdateTableOperation,
     };
     use crate::{Error, Result};
+
+    /// The winning commits of the first test table. Version 1 has `commitInfo`, domain and `txn`
+    /// actions. Version 2 has `protocol` and `metaData` actions and no `commitInfo`.
+    fn winner_actions() -> Vec<(Version, Vec<Value>)> {
+        vec![
+            (
+                1,
+                vec![
+                    json!({"commitInfo": {
+                        "operation": "WRITE",
+                        "isBlindAppend": true,
+                        "txnId": "winner-txn",
+                        "tags": {
+                            "noRowsCopied": "false",
+                            "restoresDeletedRows": "true",
+                            "delta.identity.schemaUpdate": "true",
+                        },
+                    }}),
+                    json!({"domainMetadata": {
+                        "domain": "my.domain",
+                        "configuration": "{\"k\":\"v\"}",
+                        "removed": false,
+                    }}),
+                    json!({"domainMetadata": {
+                        "domain": "removed.domain",
+                        "configuration": "{}",
+                        "removed": true,
+                    }}),
+                    json!({"domainMetadata": {
+                        "domain": "delta.rowTracking",
+                        "configuration": "{\"rowIdHighWaterMark\":42}",
+                        "removed": false,
+                    }}),
+                    json!({"txn": {"appId": "app-b", "version": 7}}),
+                    json!({"txn": {"appId": "app-a", "version": 3}}),
+                ],
+            ),
+            (
+                2,
+                vec![
+                    json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}}),
+                    json!({"metaData": {"id": "table-id"}}),
+                ],
+            ),
+        ]
+    }
 
     /// Writes `winners` as commit files of the table at `url`.
     fn write_winners(url: &Url, winners: &[(Version, Vec<Value>)]) {
@@ -421,12 +526,69 @@ mod tests {
             .collect()
     }
 
+    /// Returns the rows of `plan` as one record batch.
+    fn execute_one_batch(executor: &dyn ScopedPlanExecutor, plan: Plan) -> Result<RecordBatch> {
+        let batches = execute_batches(executor, plan)?;
+        let first = batches
+            .first()
+            .ok_or_else(|| KernelError::generic("The plan returned no batch"))?;
+        concat_batches(&first.schema(), &batches)
+            .map_err(|error| KernelError::generic(error.to_string()).into())
+    }
+
     fn strings(batch: &RecordBatch, name: &str) -> Vec<Option<String>> {
         let column = batch.column_by_name(name).unwrap().as_string::<i32>();
         column
             .iter()
             .map(|value| value.map(str::to_string))
             .collect()
+    }
+
+    fn bools(batch: &RecordBatch, name: &str) -> Vec<Option<bool>> {
+        batch
+            .column_by_name(name)
+            .unwrap()
+            .as_boolean()
+            .iter()
+            .collect()
+    }
+
+    fn longs(batch: &RecordBatch, name: &str) -> Vec<Option<i64>> {
+        batch
+            .column_by_name(name)
+            .unwrap()
+            .as_primitive::<Int64Type>()
+            .iter()
+            .collect()
+    }
+
+    #[test]
+    fn winner_commits_rows_hold_the_winner_facts() -> Result<()> {
+        let (url, _dir) = create_test_table(&[])?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let txn = declarative_append(&url, &engine)?;
+        let conflicted = conflict_after_winners(&url, &engine, &executor, txn, &winner_actions())?;
+
+        let batch = execute_one_batch(&executor, conflicted.winner_commits().build()?)?;
+
+        assert_eq!(longs(&batch, "version"), vec![Some(1), Some(2)]);
+        assert_eq!(
+            strings(&batch, "operation"),
+            vec![Some("WRITE".to_string()), None]
+        );
+        assert_eq!(
+            strings(&batch, "txn_id"),
+            vec![Some("winner-txn".to_string()), None]
+        );
+        assert_eq!(bools(&batch, "is_blind_append"), vec![Some(true), None]);
+        assert_eq!(bools(&batch, "has_protocol"), vec![Some(false), Some(true)]);
+        assert_eq!(bools(&batch, "has_metadata"), vec![Some(false), Some(true)]);
+        assert_eq!(
+            bools(&batch, "is_manifest_commit"),
+            vec![Some(false), Some(false)]
+        );
+        Ok(())
     }
 
     #[rstest]

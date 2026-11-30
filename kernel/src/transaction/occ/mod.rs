@@ -34,7 +34,7 @@ use winner_check_plan::{
     ensure_no_manifest_commit, ensure_row_tracking_marks, first_winner_conflict,
     read_winner_summaries, winner_check_plan,
 };
-pub(crate) use winner_facts::{read_winner_commit_infos, read_winner_txn_id};
+pub(crate) use winner_facts::{WinnerFacts, read_winner_facts, read_winner_txn_id};
 
 use crate::action_reconciliation::plan::VERSION;
 use crate::committer::WinningCommit;
