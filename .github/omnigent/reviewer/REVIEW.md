@@ -81,8 +81,8 @@ Apply each validity decision as follows:
 When the reviewers report, deduplicate overlapping findings, drop weak or
 speculative ones (this repo has a strict, low-false-positive AI policy -- err
 toward silence), and write one orchestrator report with these sections:
-1. **Blocking issues** -- real correctness/protocol/safety defects introduced or worsened by this PR,
-   plus
+1. **Blocking issues** -- real correctness/protocol/safety defects introduced or worsened by this
+   PR, plus
    materially inaccurate PR descriptions or undisclosed breaking changes. Verify each is genuine
    before including it; if unsure, drop it.
 2. **Non-blocking notes** -- Should Fix for a concrete advisory improvement, Nit for a smaller
@@ -117,9 +117,9 @@ Each finding must include:
 
 Append the machine-readable final-finding block specified in your task message after the Markdown
 report and before the final per-run marker. Include every retained in-scope finding, with its final
-severity encoded in the ID, even when it has no changed-line location. Use null path, line and side for a
-PR-wide finding. Keep the prose and JSON claim identical. Separate the first claim paragraph from
-supporting evidence and correction advice. The publisher displays bracketed labels numbered per
+severity encoded in the ID, even when it has no changed-line location. Use null path, line and side
+for a PR-wide finding. Keep the prose and JSON claim identical. Separate the first claim paragraph
+from supporting evidence and correction advice. The publisher displays bracketed labels numbered per
 severity: `[Blocker 1]`, `[Should Fix 1]`, `[Nit 1]`. It chooses a changed-line thread when possible
 and a separate Conversation comment otherwise. There is no limit on the number of finding comments.
 Keep the separate limit on convention-only findings. Repeated findings that still apply belong in

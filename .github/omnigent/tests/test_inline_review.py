@@ -172,6 +172,10 @@ class InlineReviewTest(unittest.TestCase):
             self.assertIn(f'"{field}"', prompt)
         for heading in ("### Blocker 1", "### Should Fix 1", "### Nit 1"):
             self.assertIn(heading, prompt)
+        for section in ("Blocking issues", "Non-blocking notes", "Out of scope / existing issues"):
+            self.assertIn(f"## {section}", prompt)
+        self.assertIn("### OutOfScope 1", prompt)
+        self.assertIn("They must not appear\nin this JSON block", prompt)
         for finding_id in ("Blocker1", "ShouldFix1", "Nit1"):
             self.assertIn(finding_id, prompt)
         for side in self.inline_review.INLINE_FINDING_SIDES:
@@ -237,7 +241,8 @@ class InlineReviewTest(unittest.TestCase):
 
         for heading in ("### Blocker 1", "### Should Fix 1", "### Nit 1"):
             self.assertIn(heading, contract)
-        for section in ("Blocking issues", "Non-blocking notes", "Summary"):
+        for section in ("Blocking issues", "Non-blocking notes", "Out of scope / existing issues",
+                        "Summary"):
             self.assertIn(section, contract)
 
     def test_every_reviewer_config_sets_reasoning_effort_valid_for_its_harness(

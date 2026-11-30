@@ -34,6 +34,12 @@ _OUT_OF_SCOPE_HEADING = re.compile(
     re.I,
 )
 _OUT_OF_SCOPE_ID = re.compile(r"OutOfScope\s*[1-9][0-9]*", re.I)
+_OUT_OF_SCOPE_FINDING_HEADING = re.compile(r"^#{2,4}\s+\[?OutOfScope\s*[1-9][0-9]*\b", re.I)
+_SUMMARY_HEADING = re.compile(
+    r"(?:#{1,4}\s+|\d+\.\s+\*\*)(?:Overall assessment|(?:(?:PR|Assessment) )?Summary)"
+    r"(?:\*\*)?\s*:?\s*",
+    re.I,
+)
 
 
 class PublicationError(RuntimeError):
@@ -168,11 +174,7 @@ def review_overview(review: str) -> str:
     """Extract the assessment summary, ignoring fenced example headings."""
     boundaries = _review_sections(review)
     for index, (offset, line) in enumerate(boundaries):
-        if re.fullmatch(
-            r"(?:#{1,4}\s+|\d+\.\s+\*\*)(?:Overall assessment|(?:(?:PR|Assessment) )?Summary)"
-            r"(?:\*\*)?\s*:?\s*",
-            line,
-        ):
+        if _SUMMARY_HEADING.fullmatch(line):
             end = boundaries[index + 1][0] if index + 1 < len(boundaries) else len(review)
             return review[offset + len(line):end].strip()
     end = next((offset for offset, line in boundaries if _HEADING.match(line)
@@ -199,7 +201,7 @@ def _review_sections(review: str) -> list[tuple[int, str]]:
             r"^(?:#{1,4}\s+|\d+\.\s+\*\*(?:Blocking issues|Non-blocking notes|"
             r"Out of scope / existing issues|"
             r"Overall assessment|(?:(?:PR|Assessment) )?Summary))",
-            line,
+            line, re.I,
         )
     ]
 
@@ -209,7 +211,10 @@ def _out_of_scope_sections(review: str) -> list[tuple[int, int]]:
     sections = []
     start: int | None = None
     for offset, line in _review_sections(review):
-        if re.match(r"^(?:#{1,2}\s+|\d+\.\s+\*\*)", line):
+        if _HEADING.match(line) or _OUT_OF_SCOPE_FINDING_HEADING.match(line):
+            continue
+        if (re.match(r"^(?:#{1,2}\s+|\d+\.\s+\*\*)", line)
+                or _SUMMARY_HEADING.fullmatch(line)):
             if start is not None:
                 sections.append((start, offset))
                 start = None

@@ -6,6 +6,7 @@ import json
 import sys
 import tempfile
 import unittest
+from itertools import product
 from pathlib import Path
 from unittest.mock import patch
 
@@ -98,15 +99,23 @@ def publish(github, findings, **kwargs):
 
 class FindingPublicationTest(unittest.TestCase):
     def test_out_of_scope_findings_stay_in_reports_without_individual_comments(self):
-        for scope_id in ("OutOfScope1", "Blocker2", "ShouldFix2", "Nit2"):
-            with self.subTest(scope_id=scope_id):
+        layouts = (
+            ("## Out of scope / existing issues", "###", "## Summary"),
+            ("## Out of scope / existing issues", "##", "## Summary"),
+            ("## Out of scope / existing issues", "####", "## Summary"),
+            ("3. **Out Of Scope / Existing Issues**", "###", "## Summary"),
+            ("## Out of scope / existing issues", "###", "### Summary"),
+        )
+        for scope_id, layout in product(("OutOfScope1", "Blocker2", "ShouldFix2", "Nit2"), layouts):
+            scope_heading, finding_level, summary_heading = layout
+            with self.subTest(scope_id=scope_id, layout=layout):
                 github = FakeGitHub()
                 review = (
                     "## Blocking issues\n### Blocker 1\nNew regression.\n"
-                    "## Out of scope / existing issues\n"
-                    f"### {scope_id}\nExisting defect unaffected by this PR.\n"
+                    f"{scope_heading}\n"
+                    f"{finding_level} {scope_id}\nExisting defect unaffected by this PR.\n"
                     "Tracked at https://github.com/example/project/issues/123.\n"
-                    "## Summary\nOne in-scope bug; one existing issue."
+                    f"{summary_heading}\nOne in-scope bug; one existing issue."
                 )
                 record = publish(
                     github, [finding("Blocker1", "New regression."),
@@ -118,10 +127,11 @@ class FindingPublicationTest(unittest.TestCase):
                 self.assertEqual(len(github.inline), 1)
                 self.assertEqual(len(github.issues), 1)
                 for body in (github.issues[0]["body"], publication_check(review, record)):
-                    self.assertIn("## Out of scope / existing issues", body)
-                    self.assertIn(f"### {scope_id}", body)
+                    self.assertIn(scope_heading, body)
+                    self.assertIn(f"{finding_level} {scope_id}", body)
                     self.assertIn("Existing defect unaffected by this PR.", body)
                     self.assertIn("issues/123", body)
+                    self.assertEqual(body.count("One in-scope bug; one existing issue."), 1)
                 self.assertIn("1 Blocker", github.issues[0]["body"])
                 self.assertNotIn("2 Blockers", github.issues[0]["body"])
 

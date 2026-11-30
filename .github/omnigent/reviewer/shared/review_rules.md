@@ -3,9 +3,9 @@
 Classify scope independently of validity and severity. A finding is in scope when this PR
 introduces or worsens the problem. Name the causal change and triggering behavior.
 An existing helper defect normally belongs in a separate PR. Adding a caller alone does not
-make repairing that helper an in-scope requirement. An in-scope finding must identify caller
-misuse or a concrete regression caused by the changed integration. Report that failure against
-the changed caller; a separate helper fix can resolve it as a prerequisite.
+make repairing that helper an in-scope requirement. For a finding about an existing helper,
+identify caller misuse or a concrete regression caused by the changed integration. Report that
+failure against the changed caller; a separate helper fix can resolve it as a prerequisite.
 Unrelated improvements and existing defects unaffected by the PR belong in the separate
 "Out of scope / existing issues" section, never in blocking issues or required PR fixes.
 State the scope rationale and distinguish an existing defect from an optional suggestion.
