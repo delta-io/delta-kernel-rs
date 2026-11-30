@@ -84,7 +84,8 @@ pub(crate) mod sealed {
     use crate::transaction::occ::WinnerFacts;
 
     pub trait Sealed {
-        /// The facts of the winners, in ascending version order.
+        /// The facts of the winners, in ascending version order. The base OCC checks read them
+        /// on the driver.
         fn winner_facts(&self) -> &[WinnerFacts];
     }
 
@@ -1860,7 +1861,6 @@ mod tests {
 
         let detected = conflict_summary(detect_conflicts(
             &conflicted,
-            conflicted.conflict.winners.commits(),
             &executor,
         )?);
         let expected = (
@@ -1888,7 +1888,6 @@ mod tests {
 
         let detected = conflict_summary(detect_conflicts(
             &conflicted,
-            conflicted.conflict.winners.commits(),
             &executor,
         )?);
         let expected = (
@@ -1915,7 +1914,6 @@ mod tests {
 
         let detected = conflict_summary(detect_conflicts(
             &conflicted,
-            conflicted.conflict.winners.commits(),
             &executor,
         )?);
         assert_eq!(detected, None);

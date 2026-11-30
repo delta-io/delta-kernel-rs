@@ -9,6 +9,12 @@ use crate::transaction::occ::winner_rules::{
 };
 use crate::unit_test_utils::assert_result_error_with_message;
 
+/// The facts of the default T, as the winner rules read them.
+fn deleted_date_facts() -> LoserFacts {
+    let txn = deleted_date_txn(READ_VERSION);
+    LoserFacts::new(&txn, read_scope(&txn))
+}
+
 /// The facts of `commits` for the default T after `adjust`, with the facts of T.
 fn facts_with(
     adjust: impl FnOnce(&mut LoserFacts),

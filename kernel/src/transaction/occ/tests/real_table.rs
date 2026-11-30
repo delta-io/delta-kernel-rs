@@ -151,11 +151,7 @@ fn detect_in_table(
     let CommitResult::Conflicted(conflicted) = txn.commit_declarative(&engine, &executor)? else {
         return Err(KernelError::generic("Expected a conflicted commit").into());
     };
-    Ok(detect_conflicts(
-        &conflicted,
-        conflicted.conflict.winners.commits(),
-        &executor,
-    )?)
+    Ok(detect_conflicts(&conflicted, &executor)?)
 }
 
 // === Kernel-written winners ===

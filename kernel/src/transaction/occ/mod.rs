@@ -1,9 +1,9 @@
 //! Conflict detection for a transaction T that lost a commit race.
 //!
-//! A winner is a commit after T's checked version. The checked version is T's read version on the
-//! first check, then the last winner version of the previous check. `detect_conflicts` checks
-//! every winner against the winner rules before it checks the winners' file actions against T's
-//! reads and removes. So the reported winner can differ from Delta Spark's.
+//! A winner is a commit after T's checked version, the snapshot version that T committed on top of.
+//! `detect_conflicts` reads T and its winners from a [`ConflictView`]. It checks every winner
+//! against the winner rules before it checks the winners' file changes against T's reads and
+//! removes. So the reported winner can differ from Delta Spark's.
 //!
 //! Other differences from Delta Spark:
 //! - Kernel returns an error for a winner with more than one `commitInfo` action. Delta Spark uses
@@ -12,23 +12,27 @@
 //! - A `metaData` winner fails T unless its `delta.identity.schemaUpdate` tag is exactly `true` and
 //!   T changes no metadata.
 //! - A row-tracking backfill or unbackfill winner fails a T that rewrites any file.
+//! - The `WriteSerializable` downgrade reads T's `data_change` as the operation's data change.
+//!   Delta Spark reads the operation's `changesData`, which can differ.
 //! - Detection returns an error, not a conflict, for a T or a winner that Kernel can't check.
 //!
 //! `detect_conflicts` runs the checks in this order: the input checks on T and on the winner list,
-//! the winner facts, the winner rules, the manifest-commit check, the OCC plan, and the
-//! row-tracking check. The first check that fails decides the result. So a winner-rule conflict at
-//! a later version is reported before an OCC conflict at an earlier one, and a manifest-commit
-//! winner fails detection even when an OCC check would fail T.
+//! the winner rules, the manifest-commit check, the file-level checks, and the row-tracking check.
+//! The first check that fails decides the result. So a winner-rule conflict at a later version is
+//! reported before a file-level conflict at an earlier one, and a manifest-commit winner fails
+//! detection even when a file-level check would fail T.
+//!
+//! [`ConflictView`]: crate::transaction::conflict_view::ConflictView
 
-mod occ_plan;
+pub(crate) mod view_checks;
 mod winner_facts;
 mod winner_rules;
 
 #[cfg(test)]
 mod tests;
 
-pub use occ_plan::OccCheck;
-use occ_plan::{first_occ_conflict, occ_plan, select_read_append_versions};
+pub use view_checks::OccCheck;
+use view_checks::{CHECK, delete_delete, first_occ_conflict, read_append, read_delete, violations};
 pub(crate) use winner_facts::{WinnerDomain, WinnerFacts, read_winner_facts, read_winner_txn_id};
 pub use winner_rules::WinnerRule;
 pub(crate) use winner_rules::{
@@ -38,7 +42,7 @@ pub(crate) use winner_rules::{
 use crate::action_reconciliation::plan::VERSION;
 use crate::committer::WinningCommit;
 use crate::engine_data::RowVisitor;
-use crate::expressions::{MapToStructOptions, PredicateRef, Scalar};
+use crate::expressions::{Scalar, column_name};
 use crate::plans::ir::nodes::ScanFile;
 use crate::plans::{Operation, PlanBuilder, PlanResult, ScopedPlanExecutor};
 use crate::row_tracking::ROW_TRACKING_DOMAIN_NAME;
@@ -46,45 +50,6 @@ use crate::schema::SchemaRef;
 use crate::table_properties::IsolationLevel;
 use crate::transaction::conflict_view::{ConflictView, TxnFacts};
 use crate::{KernelError, KernelResult, Version, version_as_i64};
-
-/// Checks T against its winners, and returns the first conflict, or `None` when T can commit.
-///
-/// An error means that Kernel couldn't check T against the winners, and the caller must fail T.
-/// `ex` must be the scope of `view`, so that the relations that `view` returns are readable.
-/// `winning_commits` are the commits of `view`'s winners, in ascending version order.
-pub(crate) fn detect_conflicts(
-    view: &dyn ConflictView,
-    winning_commits: &[WinningCommit],
-    ex: &dyn ScopedPlanExecutor,
-) -> KernelResult<Option<Conflict>> {
-    let winners = view.winner_facts();
-    let facts = LoserFacts::from_view(view);
-    ensure_supported_loser(&facts)?;
-    ensure_winners_follow_checked_version(facts.checked_version, winners)?;
-    if winners.is_empty() {
-        return Ok(None);
-    }
-    if let Some(conflict) = first_winner_conflict(winners, &facts) {
-        return Ok(Some(conflict));
-    }
-    ensure_no_manifest_commit(winners)?;
-    let read_append_versions = select_read_append_versions(&facts, winners);
-    let read_files = view.txn_read_files(ex)?;
-    let file_actions = view.txn_file_changes(ex)?;
-    let plan = occ_plan(
-        &facts,
-        winning_commits,
-        &read_append_versions,
-        &read_files,
-        &file_actions,
-    )?;
-    let violations = ex.execute_op(Operation::QueryPlan(plan))?;
-    if let Some(conflict) = first_occ_conflict(violations, winners)? {
-        return Ok(Some(conflict));
-    }
-    ensure_row_tracking_marks(winners)?;
-    Ok(None)
-}
 
 /// A conflict between T and a winning commit, found by the base OCC checks.
 ///
@@ -157,34 +122,69 @@ pub enum ConflictKind {
     Occ(OccCheck),
 }
 
-/// The facts about T that conflict detection needs.
+/// Checks T against its winners, and returns the first conflict, or `None` when T can commit.
 ///
-/// Only `checked_version` changes between checks. T is never a row-tracking backfill or
-/// unbackfill and never drops a feature: Kernel reserves those operation names.
+/// An error means that Kernel couldn't check T against the winners, and the caller must fail T.
+/// `ex` must be the scope of `view`, so that the relations that `view` returns are readable.
+pub(crate) fn detect_conflicts(
+    view: &dyn ConflictView,
+    ex: &dyn ScopedPlanExecutor,
+) -> KernelResult<Option<Conflict>> {
+    let winners = view.winner_facts();
+    let facts = LoserFacts::from_view(view);
+    ensure_supported_loser(&facts)?;
+    ensure_winners_follow_checked_version(facts.checked_version, winners)?;
+    if winners.is_empty() {
+        return Ok(None);
+    }
+    if let Some(conflict) = first_winner_conflict(winners, &facts) {
+        return Ok(Some(conflict));
+    }
+    ensure_no_manifest_commit(winners)?;
+    // Each check gives the rows of one (version, file_id) pair. The rows of each check are tagged
+    // with its name, so the least (version, check) of the union is the first violation.
+    let plan = PlanBuilder::union_all([
+        violations(read_append(view, ex)?, OccCheck::ReadAppend)?,
+        violations(read_delete(view, ex)?, OccCheck::ReadDelete)?,
+        violations(delete_delete(view, ex)?, OccCheck::DeleteDelete)?,
+    ])?
+    // One row for each (check, version). Nothing reads the count.
+    .aggregate_by([column_name!(CHECK), column_name!(VERSION)], |aggs| {
+        aggs.count_star()
+    })?
+    .build()?;
+    let rows = ex.execute_op(Operation::QueryPlan(plan))?;
+    if let Some(conflict) = first_occ_conflict(rows, winners)? {
+        return Ok(Some(conflict));
+    }
+    ensure_row_tracking_marks(winners)?;
+    Ok(None)
+}
+
+/// The facts about T that the checks read, derived from [`TxnFacts`] and the read scope.
+///
+/// T is never a row-tracking backfill or unbackfill and never drops a feature: Kernel reserves
+/// those operation names.
 #[derive(Debug, Clone)]
 pub(crate) struct LoserFacts {
-    /// T's read version on the first check, then the last winner version of the previous check.
+    /// T's snapshot version, the version that T committed on top of.
     pub(crate) checked_version: Version,
     /// The table's `delta.isolationLevel`, or Serializable when the property is unset.
-    ///
-    /// Compare the value case-insensitively, and fail T when it matches no level.
     pub(crate) isolation_level: IsolationLevel,
     /// T writes a top-level `checkpoint` action, as an adaptiveMetadata manifest commit does.
     pub(crate) is_manifest_commit: bool,
     /// At least one of T's file actions has `dataChange=true`.
     pub(crate) has_data_change: bool,
-    /// T's operation changes data, like Delta Spark's `DeltaOperations.Operation.changesData`.
+    /// T's `data_change`, which Kernel reads as whether T's operation changes data. A
+    /// `data_change` of `false` tells readers that T changed no data, so a DML that sets it is
+    /// already wrong. For a compaction, this gives Delta Spark's downgrade to SnapshotIsolation.
     pub(crate) operation_changes_data: bool,
     /// T writes a `metaData` action.
     pub(crate) changes_metadata: bool,
     /// T writes an action other than a file action, `metaData`, `domainMetadata` or `commitInfo`,
     /// such as `protocol` or `txn`.
-    ///
-    /// Count `cdc` as a file action.
     pub(crate) has_other_actions: bool,
-    /// T removes a file, updates a deletion vector or adds a file again.
-    ///
-    /// Derive it from T's staged actions. It must be true when `file_actions` holds a remove.
+    /// T removes a file or updates a deletion vector.
     pub(crate) rewrites_files: bool,
     /// The domains that T writes, including removal tombstones.
     pub(crate) written_domains: Vec<String>,
@@ -217,7 +217,8 @@ impl LoserFacts {
         }
     }
 
-    /// Derives the facts of T from `view`.
+    /// Derives the facts of T from `view`. It reads no winner data, so the winner rules run
+    /// before any winner file is read.
     fn from_view(view: &dyn ConflictView) -> Self {
         Self::new(view.txn(), read_scope(view.txn()))
     }
@@ -235,16 +236,9 @@ impl LoserFacts {
 pub(crate) enum ReadScope {
     /// Any winner add or remove can conflict with T.
     WholeTable,
-    /// T read files or a read predicate.
-    Files {
-        /// The logical partition schema of T.
-        partition_schema: SchemaRef,
-        /// Always `None` on this path, which matches every winner add.
-        partition_predicate: Option<PredicateRef>,
-        /// The default options, because TxnFacts holds no scan time zone.
-        map_to_struct_options: MapToStructOptions,
-    },
-    /// T ran no scan, for example a blind append. `read_app_ids` still applies.
+    /// T read files, a predicate or both. `read_delete` loads T's read files from the view.
+    Files,
+    /// T ran no scan, for example a blind append.
     Nothing,
 }
 
@@ -290,8 +284,6 @@ pub(crate) fn scan_winners_with_constants<'a>(
 /// Returns the part of the table that T read, from the facts of T.
 ///
 /// A read predicate counts as a read, with or without read files.
-///
-/// The partition predicate is `None`, so the view path checks every winner add.
 fn read_scope(txn: &TxnFacts) -> ReadScope {
     if txn.reads_whole_table() {
         return ReadScope::WholeTable;
@@ -299,11 +291,7 @@ fn read_scope(txn: &TxnFacts) -> ReadScope {
     if !txn.has_read_files() && txn.read_predicate().is_none() {
         return ReadScope::Nothing;
     }
-    ReadScope::Files {
-        partition_schema: txn.logical_partition_schema().clone(),
-        partition_predicate: None,
-        map_to_struct_options: MapToStructOptions::default(),
-    }
+    ReadScope::Files
 }
 
 /// Rejects a T that Kernel can't check, or that read nothing but rewrites files.

@@ -195,12 +195,10 @@ fn winner_versions_must_follow_checked_version(#[case] versions: &[Version]) {
             .iter()
             .map(|&version| fake_winner_facts(version, "WRITE", false)),
     );
-    // The check fails before it reads a commit file, so the winners have no commit files.
     let view = FakeView {
-        _table: tempfile::tempdir().unwrap(),
         winners,
-        winning_commits: Vec::from_iter(versions.iter().map(|&version| fake_winner(version))),
         txn: deleted_date_txn(READ_VERSION),
+        winner_file_changes: Vec::new(),
         txn_file_changes: vec![removed_file_row(DELETED_FILE)],
         txn_read_files: vec![vec![DELETED_FILE.into()]],
     };
