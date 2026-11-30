@@ -11,5 +11,7 @@
     "commented_out_code": "examples/supplementary/commented_out_code",
     "wrong_serialize_struct_arg": "examples/general/wrong_serialize_struct_arg"
   },
-  "effects": {}
+  "effects": {
+    "non_local_effect_before_unhandled_error": "examples/general/non_local_effect_before_unhandled_error"
+  }
 }
