@@ -1,9 +1,11 @@
-//! One execution writes a V1 checkpoint and returns typed hint inputs to Kernel.
+//! One execution writes a single-part checkpoint and returns typed hint inputs to Kernel.
 
 use super::{
     CheckpointResult, NUM_ACTIONS, NUM_ADDS, RESULT_SCHEMA, ROOT_SCHEMA, STATISTICS_SCHEMA,
 };
-use crate::actions::{Metadata, Protocol};
+use crate::actions::{
+    CheckpointMetadata, DomainMetadata, Metadata, Protocol, SetTransaction, Sidecar,
+};
 use crate::checkpoint::{CheckpointWriter, LastCheckpointHintStats};
 use crate::expressions::{Expression as Expr, TryFromStructRows, col, column_name, lit, null_lit};
 use crate::plans::ir::nodes::{Agg, StatsAgg, WriteParquet};
@@ -12,18 +14,13 @@ use crate::schema::ToSchema;
 use crate::{Engine, FileMeta, KernelError, KernelResult, Result};
 
 impl CheckpointWriter {
-    /// Builds one plan that writes a classic Parquet V1 checkpoint and computes its hint inputs.
+    /// Builds one plan that writes a classic Parquet checkpoint and computes its hint inputs.
     ///
+    /// Table features select V1 or inline V2 content. V2 includes fresh checkpoint metadata.
     /// Counts cover the rows written, and the completed file descriptor supplies the byte size.
     /// Execute once and pass the complete result to [`Self::last_checkpoint_bytes_from_result`],
-    /// then atomically publish the returned `_last_checkpoint` bytes. V2 writers are rejected
-    /// before planning reads.
+    /// then atomically publish the returned `_last_checkpoint` bytes.
     pub fn declarative_checkpoint_plan(&self, engine: &dyn Engine) -> KernelResult<Plan> {
-        if self.schema_context.is_v2 {
-            return Err(KernelError::unsupported(
-                "This plan requires a V1 checkpoint writer",
-            ));
-        }
         let actions = self.checkpoint_actions(engine)?;
         let checkpoint_schema = serde_json::to_string(actions.schema())?;
         let write = WriteParquet::new(actions.schema().clone(), self.checkpoint_path()?)
@@ -38,6 +35,10 @@ impl CheckpointWriter {
                 null_lit(ROOT_SCHEMA.clone()),
                 null_lit(Protocol::schema_ref().clone()),
                 null_lit(Metadata::schema_ref().clone()),
+                null_lit(CheckpointMetadata::schema_ref().clone()),
+                null_lit(SetTransaction::schema_ref().clone()),
+                null_lit(DomainMetadata::schema_ref().clone()),
+                null_lit(Sidecar::schema_ref().clone()),
             ]),
             RESULT_SCHEMA.clone(),
         )?;
@@ -52,6 +53,10 @@ impl CheckpointWriter {
                 ]),
                 null_lit(Protocol::schema_ref().clone()),
                 null_lit(Metadata::schema_ref().clone()),
+                null_lit(CheckpointMetadata::schema_ref().clone()),
+                null_lit(SetTransaction::schema_ref().clone()),
+                null_lit(DomainMetadata::schema_ref().clone()),
+                null_lit(Sidecar::schema_ref().clone()),
             ]),
             RESULT_SCHEMA.clone(),
         )?;
@@ -64,19 +69,49 @@ impl CheckpointWriter {
                     null_lit(ROOT_SCHEMA.clone()),
                     col!("protocol"),
                     null_lit(Metadata::schema_ref().clone()),
+                    null_lit(CheckpointMetadata::schema_ref().clone()),
+                    null_lit(SetTransaction::schema_ref().clone()),
+                    null_lit(DomainMetadata::schema_ref().clone()),
+                    null_lit(Sidecar::schema_ref().clone()),
                 ]),
                 RESULT_SCHEMA.clone(),
             )?;
-        let metadata = actions.filter(col!("metaData").is_not_null())?.project(
-            Expr::struct_from([
-                null_lit(STATISTICS_SCHEMA.clone()),
-                null_lit(ROOT_SCHEMA.clone()),
-                null_lit(Protocol::schema_ref().clone()),
-                col!("metaData"),
-            ]),
-            RESULT_SCHEMA.clone(),
-        )?;
-        PlanBuilder::union_all([statistics, root, protocol, metadata])?
+        let metadata = actions
+            .clone()
+            .filter(col!("metaData").is_not_null())?
+            .project(
+                Expr::struct_from([
+                    null_lit(STATISTICS_SCHEMA.clone()),
+                    null_lit(ROOT_SCHEMA.clone()),
+                    null_lit(Protocol::schema_ref().clone()),
+                    col!("metaData"),
+                    null_lit(CheckpointMetadata::schema_ref().clone()),
+                    null_lit(SetTransaction::schema_ref().clone()),
+                    null_lit(DomainMetadata::schema_ref().clone()),
+                    null_lit(Sidecar::schema_ref().clone()),
+                ]),
+                RESULT_SCHEMA.clone(),
+            )?;
+        let checkpoint_metadata = if self.schema_context.is_v2 {
+            actions
+                .filter(col!("checkpointMetadata").is_not_null())?
+                .project(
+                    Expr::struct_from([
+                        null_lit(STATISTICS_SCHEMA.clone()),
+                        null_lit(ROOT_SCHEMA.clone()),
+                        null_lit(Protocol::schema_ref().clone()),
+                        null_lit(Metadata::schema_ref().clone()),
+                        col!("checkpointMetadata"),
+                        null_lit(SetTransaction::schema_ref().clone()),
+                        null_lit(DomainMetadata::schema_ref().clone()),
+                        null_lit(Sidecar::schema_ref().clone()),
+                    ]),
+                    RESULT_SCHEMA.clone(),
+                )?
+        } else {
+            PlanBuilder::values(RESULT_SCHEMA.clone(), vec![])?
+        };
+        PlanBuilder::union_all([statistics, root, protocol, metadata, checkpoint_metadata])?
             .semi_join(written, [], [])?
             .build()
     }
@@ -96,7 +131,24 @@ impl CheckpointWriter {
         result: PlanResult,
     ) -> Result<(FileMeta, LastCheckpointHintStats, Vec<u8>)> {
         let rows = CheckpointResult::collect_batches(result.into_data()?)?;
-        let _ = (rows.protocol, rows.meta_data);
+        if rows.checkpoint_metadata.is_some() != self.schema_context.is_v2
+            || rows
+                .checkpoint_metadata
+                .as_ref()
+                .is_some_and(|metadata| metadata.version != self.version)
+        {
+            return Err(KernelError::checkpoint_write(
+                "Checkpoint metadata does not match this writer",
+            )
+            .into());
+        }
+        let _ = (
+            rows.protocol,
+            rows.meta_data,
+            rows.txn,
+            rows.domain_metadata,
+            rows.sidecar,
+        );
         let statistics = rows.statistics;
         statistics.validate()?;
         let (root, schema) = rows.root.into_parts()?;

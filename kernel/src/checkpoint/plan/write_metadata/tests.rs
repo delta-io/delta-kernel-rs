@@ -19,18 +19,23 @@ use crate::schema::{DataType, StructField, StructType, schema, schema_ref};
 use crate::{Engine, EngineData, FileMeta, KernelError, KernelResult, Snapshot, SnapshotRef};
 
 fn checkpoint_table(
+    v2: bool,
     state: &str,
     oversized_schema: bool,
 ) -> Result<(TestTable, SnapshotRef, SyncEngine), Box<dyn std::error::Error>> {
     if !oversized_schema {
-        return super::super::write_tests::checkpoint_table(state, None);
+        return super::super::write_tests::checkpoint_table(v2, state, None);
     }
     let name = "x".repeat(CHECKPOINT_SCHEMA_THRESHOLD);
     let schema = ::test_utils::table_builder::partitioned_schema();
     let field = schema.field("part_long").unwrap().with_name(name.clone());
     let schema = schema.add([field])?.project(&["value", name.as_str()])?;
     let table = TestTableBuilder::new()
-        .with_features(FeatureSet::new().domain_metadata())
+        .with_features(if v2 {
+            FeatureSet::new().domain_metadata().v2_checkpoint()
+        } else {
+            FeatureSet::new().domain_metadata()
+        })
         .with_log_state(LogState::with_latest_version(0))
         .with_table_config(TableConfig::new().write_stats_as_struct(true))
         .with_schema(schema)
@@ -57,17 +62,22 @@ fn data_result(batches: Vec<RecordBatch>) -> PlanResult {
 }
 
 #[rstest]
-#[case::empty("empty", false)]
-#[case::mixed("mixed", false)]
-#[case::predecessor("predecessor", false)]
-#[case::deletion_vector("deletion_vector", false)]
-#[case::oversized_schema("empty", true)]
+#[case::v1_empty(false, "empty", false)]
+#[case::v1_mixed(false, "mixed", false)]
+#[case::v1_predecessor(false, "predecessor", false)]
+#[case::v2_empty(true, "empty", false)]
+#[case::v2_mixed(true, "mixed", false)]
+#[case::v2_predecessor(true, "predecessor", false)]
+#[case::v1_deletion_vector(false, "deletion_vector", false)]
+#[case::v2_deletion_vector(true, "deletion_vector", false)]
+#[case::oversized_schema(false, "empty", true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkpoint_plan_persists_statistics_and_reloads_without_older_commits(
+    #[case] v2: bool,
     #[case] state: &str,
     #[case] oversized_schema: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (table, mut snapshot, engine) = checkpoint_table(state, oversized_schema)?;
+    let (table, mut snapshot, engine) = checkpoint_table(v2, state, oversized_schema)?;
     if state == "deletion_vector" {
         ::test_utils::add_commit(
             table.table_root(),
@@ -90,11 +100,11 @@ async fn checkpoint_plan_persists_statistics_and_reloads_without_older_commits(
         .any(|file| file.location == hint_path)
         .then(|| file_bytes(&engine, &hint_path))
         .transpose()?;
-    let expected_actions = match state {
+    let expected_actions = (match state {
         "empty" => 2,
         "deletion_vector" => 7,
         _ => 6,
-    };
+    }) + usize::from(v2);
     let expected_adds = match state {
         "empty" => 0,
         "deletion_vector" => 2,
@@ -133,6 +143,7 @@ async fn checkpoint_plan_persists_statistics_and_reloads_without_older_commits(
         }),
     );
     let hint: LastCheckpointHint = serde_json::from_slice(&bytes)?;
+    assert!(hint.v2_checkpoint.is_none());
     assert!(hint.applies_to(&[ParsedLogPath::new(stored).unwrap()]));
     if let Some(previous) = previous_hint {
         assert_eq!(file_bytes(&engine, &hint_path)?, previous);
@@ -180,21 +191,27 @@ async fn checkpoint_plan_persists_statistics_and_reloads_without_older_commits(
 }
 
 #[rstest]
-#[case::negative_actions([-1, 0, 17], &["statistics", "root", "protocol", "metaData"], Some("Invalid checkpoint statistics"))]
-#[case::negative_adds([1, -1, 17], &["statistics", "root", "protocol", "metaData"], Some("Invalid checkpoint statistics"))]
-#[case::too_many_adds([1, 2, 17], &["statistics", "root", "protocol", "metaData"], Some("Invalid checkpoint statistics"))]
-#[case::too_few_non_adds([2, 1, 17], &["statistics", "root", "protocol", "metaData"], Some("Invalid checkpoint statistics"))]
-#[case::empty_boundary([2, 0, 17], &["statistics", "root", "protocol", "metaData"], None)]
-#[case::negative_bytes([1, 0, -1], &["statistics", "root", "protocol", "metaData"], Some("Invalid checkpoint statistics"))]
-#[case::short_bytes([2, 0, 16], &["statistics", "root", "protocol", "metaData"], Some("Checkpoint byte count does not match root file"))]
-#[case::long_bytes([2, 0, 18], &["statistics", "root", "protocol", "metaData"], Some("Checkpoint byte count does not match root file"))]
-#[case::late_error([2, 0, 17], &["statistics", "root", "late", "protocol", "metaData"], Some("late checkpoint result error"))]
+#[case::negative_actions(false, [-1, 0, 17], &["statistics", "root", "protocol", "metaData"], Some("Invalid checkpoint statistics"))]
+#[case::negative_adds(false, [1, -1, 17], &["statistics", "root", "protocol", "metaData"], Some("Invalid checkpoint statistics"))]
+#[case::too_many_adds(false, [1, 2, 17], &["statistics", "root", "protocol", "metaData"], Some("Invalid checkpoint statistics"))]
+#[case::too_few_non_adds(false, [2, 1, 17], &["statistics", "root", "protocol", "metaData"], Some("Invalid checkpoint statistics"))]
+#[case::empty_boundary(false, [2, 0, 17], &["statistics", "root", "protocol", "metaData"], None)]
+#[case::negative_bytes(false, [1, 0, -1], &["statistics", "root", "protocol", "metaData"], Some("Invalid checkpoint statistics"))]
+#[case::short_bytes(false, [2, 0, 16], &["statistics", "root", "protocol", "metaData"], Some("Checkpoint byte count does not match root file"))]
+#[case::long_bytes(false, [2, 0, 18], &["statistics", "root", "protocol", "metaData"], Some("Checkpoint byte count does not match root file"))]
+#[case::late_error(false, [2, 0, 17], &["statistics", "root", "late", "protocol", "metaData"], Some("late checkpoint result error"))]
+#[case::v2_too_few_non_adds(true, [3, 1, 17], &["statistics", "root", "protocol", "metaData", "checkpointMetadata"], Some("Invalid checkpoint statistics"))]
+#[case::v2_empty_boundary(true, [3, 0, 17], &["statistics", "root", "protocol", "metaData", "checkpointMetadata"], None)]
+#[case::missing_checkpoint_metadata(true, [3, 0, 17], &["statistics", "root", "protocol", "metaData"], Some("Checkpoint metadata does not match this writer"))]
+#[case::unexpected_checkpoint_metadata(false, [2, 0, 17], &["statistics", "root", "protocol", "metaData", "checkpointMetadata"], Some("Checkpoint metadata does not match this writer"))]
+#[case::wrong_checkpoint_metadata_version(true, [3, 0, 17], &["statistics", "root", "protocol", "metaData", "checkpointMetadata_wrong_version"], Some("Checkpoint metadata does not match this writer"))]
 fn checkpoint_statistics_decoder_validates_counts_and_root(
+    #[case] v2: bool,
     #[case] counts: [i64; 3],
     #[case] arms: &[&str],
     #[case] expected_error: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (_table, snapshot, engine) = checkpoint_table("empty", false)?;
+    let (_table, snapshot, engine) = checkpoint_table(v2, "empty", false)?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
     let statistics =
         json!({"numActions": counts[0], "numOfAddFiles": counts[1], "sizeInBytes": counts[2]});
@@ -209,6 +226,10 @@ fn checkpoint_statistics_decoder_validates_counts_and_root(
                 "root" => json!({"root": root}),
                 "protocol" => json!({"protocol": writer.snapshot.table_configuration().protocol()}),
                 "metaData" => json!({"metaData": writer.snapshot.table_configuration().metadata()}),
+                "checkpointMetadata" => json!({"checkpointMetadata":{"version":writer.version}}),
+                "checkpointMetadata_wrong_version" => {
+                    json!({"checkpointMetadata":{"version":writer.version+1}})
+                }
                 _ => unreachable!(),
             }
             .to_string()
@@ -237,32 +258,55 @@ fn checkpoint_statistics_decoder_validates_counts_and_root(
 
 #[rstest]
 #[case::wrong_version(
+    false,
     "00000000000000000001.checkpoint.parquet",
     17,
     "Checkpoint root does not match this writer"
 )]
 #[case::wrong_directory(
+    false,
     "other/00000000000000000000.checkpoint.parquet",
     17,
     "Checkpoint root does not match this writer"
 )]
-#[case::negative_size("00000000000000000000.checkpoint.parquet", -1, "Negative root size")]
+#[case::malformed_name(false, "not-a-log-file.parquet", 17, "Invalid checkpoint root file")]
+#[case::commit_descriptor(
+    false,
+    "00000000000000000000.json",
+    17,
+    "Checkpoint root does not match this writer"
+)]
+#[case::negative_size(false, "00000000000000000000.checkpoint.parquet", -1, "Negative root size")]
+#[case::inline_v2_mismatched_bytes(
+    true,
+    "00000000000000000000.checkpoint.parquet",
+    16,
+    "Checkpoint byte count does not match root file"
+)]
 fn checkpoint_statistics_decoder_rejects_invalid_root(
+    #[case] v2: bool,
     #[case] path: &str,
     #[case] size: i64,
     #[case] expected_error: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (_table, snapshot, engine) = checkpoint_table("empty", false)?;
+    let (_table, snapshot, engine) = checkpoint_table(v2, "empty", false)?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
-    let rows = [
-        json!({"statistics":{"numActions":2,"numOfAddFiles":0,"sizeInBytes":17}}),
+    let mut rows = vec![
+        json!({"statistics":{"numActions":2 + i64::from(v2),"numOfAddFiles":0,"sizeInBytes":17}}),
         json!({"root":{"location":writer.snapshot.log_segment().log_root.join(path)?,"size":size,"lastModified":19,"checkpointSchema":serde_json::to_string(&schema! { nullable "value": LONG })?}}),
         json!({"protocol":writer.snapshot.table_configuration().protocol()}),
         json!({"metaData":writer.snapshot.table_configuration().metadata()}),
     ];
+    if v2 {
+        rows.push(json!({"checkpointMetadata":{"version":writer.version}}));
+    }
     let schema = writer.declarative_checkpoint_plan(&engine)?.schema;
     let batch = parse_json_impl(
-        &StringArray::from(rows.map(|row| row.to_string()).to_vec()),
+        &StringArray::from(
+            rows.into_iter()
+                .map(|row| row.to_string())
+                .collect::<Vec<_>>(),
+        ),
         schema,
     )?;
     ::test_utils::assert_result_error_with_message(
@@ -291,7 +335,7 @@ fn checkpoint_schema_respects_length_limit(
         name,
         DataType::STRING,
     )])?);
-    let (_table, snapshot, engine) = checkpoint_table("empty", false)?;
+    let (_table, snapshot, engine) = checkpoint_table(false, "empty", false)?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
     let bytes = writer.serialize_checkpoint_hint(
         &crate::checkpoint::LastCheckpointHintStats {

@@ -3,9 +3,11 @@ use bytes::Bytes;
 use rstest::rstest;
 use url::Url;
 
-use crate::actions::{METADATA_FIELD, PROTOCOL_FIELD};
+use crate::actions::{
+    CHECKPOINT_METADATA_FIELD, DOMAIN_METADATA_FIELD, METADATA_FIELD, PROTOCOL_FIELD,
+    SET_TRANSACTION_FIELD, SIDECAR_FIELD,
+};
 use crate::committer::FileSystemCommitter;
-use crate::engine::PanicEngine;
 use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::sync::SyncEngine;
 use crate::path::ParsedLogPath;
@@ -15,6 +17,7 @@ use crate::unit_test_utils::plans::{execute_plan as execute, json_rows};
 use crate::{Engine, FileMeta, KernelResult, Snapshot, SnapshotRef};
 
 pub(super) fn checkpoint_table(
+    v2: bool,
     state: &str,
     structured_stats: Option<bool>,
 ) -> Result<(TestTable, SnapshotRef, SyncEngine), Box<dyn std::error::Error>> {
@@ -24,8 +27,13 @@ pub(super) fn checkpoint_table(
         LogState::with_latest_version(2)
             .maybe_with_checkpoint_at((state == "predecessor").then_some(1))
     };
+    let features = FeatureSet::new().domain_metadata().deletion_vectors();
     let builder = TestTableBuilder::new()
-        .with_features(FeatureSet::new().domain_metadata().deletion_vectors())
+        .with_features(if v2 {
+            features.v2_checkpoint()
+        } else {
+            features
+        })
         .with_log_state(log_state)
         .with_data(1, 1);
     let builder = if state == "partitioned" {
@@ -68,18 +76,24 @@ fn file_bytes(engine: &dyn Engine, path: &Url) -> KernelResult<Bytes> {
 }
 
 #[rstest]
-#[case::empty("empty")]
-#[case::mixed("mixed")]
-#[case::predecessor("predecessor")]
-#[case::deletion_vector("deletion_vector")]
-#[case::partitioned("partitioned")]
+#[case::v1_empty(false, "empty")]
+#[case::v1_mixed(false, "mixed")]
+#[case::v1_predecessor(false, "predecessor")]
+#[case::v1_deletion_vector(false, "deletion_vector")]
+#[case::v2_empty(true, "empty")]
+#[case::v2_mixed(true, "mixed")]
+#[case::v2_predecessor(true, "predecessor")]
+#[case::v2_deletion_vector(true, "deletion_vector")]
+#[case::v1_partitioned(false, "partitioned")]
+#[case::v2_partitioned(true, "partitioned")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
+    #[case] v2: bool,
     #[case] state: &str,
     #[values(None, Some(false), Some(true))] structured_stats: Option<bool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // GIVEN: a V1 table with default or explicit statistics settings and optional partitioning.
-    let (table, mut snapshot, engine) = checkpoint_table(state, structured_stats)?;
+    // GIVEN: a V1 or V2 table with configured statistics and optional partitioning.
+    let (table, mut snapshot, engine) = checkpoint_table(v2, state, structured_stats)?;
     if state == "deletion_vector" {
         let action = super::tests::add("dv.parquet", Some(0));
         ::test_utils::add_commit(
@@ -109,11 +123,11 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     )?;
     assert_eq!(
         expected.len(),
-        match state {
+        (match state {
             "empty" => 2,
             "deletion_vector" => 7,
             _ => 6,
-        }
+        }) + usize::from(v2),
     );
     let expected_adds = expected
         .iter()
@@ -138,11 +152,23 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
             }),
             (&PROTOCOL_FIELD),
             (&METADATA_FIELD),
+            (&CHECKPOINT_METADATA_FIELD),
+            (&SET_TRANSACTION_FIELD),
+            (&DOMAIN_METADATA_FIELD),
+            (&SIDECAR_FIELD),
         },
     );
     let batches = execute(&engine, plan)?;
     let rows = json_rows(&batches, false)?;
-    assert_eq!(rows.len(), 4);
+    assert_eq!(rows.len(), 4 + usize::from(v2));
+    let checkpoint_metadata = rows
+        .iter()
+        .filter_map(|row| row.get("checkpointMetadata"))
+        .collect::<Vec<_>>();
+    assert_eq!(checkpoint_metadata.len(), usize::from(v2));
+    if let Some(metadata) = checkpoint_metadata.first() {
+        assert_eq!(metadata["version"], snapshot.version());
+    }
     let root = rows.iter().find_map(|row| row.get("root")).unwrap();
     let statistics = rows.iter().find_map(|row| row.get("statistics")).unwrap();
     let descriptor = FileMeta::new(
@@ -208,6 +234,15 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
         .collect::<KernelResult<Vec<_>>>()?;
     let actual = json_rows(&persisted, false)?;
     assert_eq!(actual, expected);
+    let checkpoint_metadata = actual
+        .iter()
+        .filter_map(|row| row.get("checkpointMetadata"))
+        .collect::<Vec<_>>();
+    assert_eq!(checkpoint_metadata.len(), usize::from(v2));
+    if let Some(metadata) = checkpoint_metadata.first() {
+        assert_eq!(metadata["version"], snapshot.version());
+    }
+    assert!(actual.iter().all(|row| row.get("sidecar").is_none()));
     if state == "deletion_vector" {
         let file = actual
             .iter()
@@ -285,36 +320,5 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
             Some(r#"{"version":1}"#.into())
         );
     }
-    Ok(())
-}
-
-#[test]
-fn checkpoint_rejects_v2_output_before_engine_access() -> Result<(), Box<dyn std::error::Error>> {
-    let table = TestTableBuilder::new()
-        .with_features(FeatureSet::new().v2_checkpoint())
-        .build()?;
-    let engine = SyncEngine::new_with_store(table.store().clone());
-    let snapshot = Snapshot::builder_for(table.table_root()).build(&engine)?;
-    let log = snapshot.log_segment().log_root.clone();
-    let before = engine
-        .storage_handler()
-        .list_from(&log, None)?
-        .collect::<KernelResult<Vec<_>>>()?;
-    let writer = snapshot.create_checkpoint_writer(&engine)?;
-    ::test_utils::assert_result_error_with_message(
-        writer.declarative_checkpoint_data_plan(&PanicEngine),
-        "This plan requires a V1 checkpoint writer",
-    );
-    ::test_utils::assert_result_error_with_message(
-        writer.declarative_checkpoint_plan(&PanicEngine),
-        "This plan requires a V1 checkpoint writer",
-    );
-    assert_eq!(
-        engine
-            .storage_handler()
-            .list_from(&log, None)?
-            .collect::<KernelResult<Vec<_>>>()?,
-        before
-    );
     Ok(())
 }

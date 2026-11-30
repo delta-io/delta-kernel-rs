@@ -1,4 +1,4 @@
-//! Single-part checkpoint reconstruction using shared metadata planning and action replay.
+//! Checkpoint reconstruction using shared metadata planning and action replay.
 
 mod result;
 mod write_metadata;
@@ -7,16 +7,15 @@ use super::CheckpointWriter;
 use crate::action_reconciliation::RetentionCalculator as _;
 use crate::action_reconciliation::plan::action_set::ActionSet;
 use crate::action_reconciliation::plan::{MetadataPlanner, VERSION};
-use crate::expressions::{Expression as Expr, Predicate, col, lit};
-#[cfg(test)]
-use crate::plans::Plan;
-use crate::plans::PlanBuilder;
+use crate::actions::{CHECKPOINT_METADATA_FIELD, CHECKPOINT_METADATA_NAME, CheckpointMetadata};
+use crate::expressions::{Expression as Expr, Predicate, Scalar, col, lit, null_lit};
+use crate::plans::{Plan, PlanBuilder};
 use crate::scan::{PartitionValuesOptions, StatsOptions};
 use crate::struct_patch::ProjectionStructPatchBuilder;
 use crate::{Engine, KernelError, KernelResult};
 
 impl CheckpointWriter {
-    /// Builds the rows for a single-part V1 checkpoint.
+    /// Builds rows for a single-part V1 or inline V2 checkpoint, based on the table features.
     ///
     /// Shares source planning and typed metadata conversion with scans. File writing and
     /// publication remain with the caller. Statistics and parsed partition values follow the
@@ -30,19 +29,87 @@ impl CheckpointWriter {
     }
 
     fn checkpoint_actions(&self, engine: &dyn Engine) -> KernelResult<PlanBuilder> {
-        if self.schema_context.is_v2 {
-            return Err(KernelError::unsupported(
-                "This plan requires a V1 checkpoint writer",
-            ));
-        }
-        self.metadata_planner(ActionSet::ALL)?
+        let actions = self
+            .metadata_planner(ActionSet::ALL)?
             .with_checkpoint_info(self.snapshot.checkpoint_info(engine)?)
             .replay()?
             .filter(Predicate::and(
                 file_retention_predicate(self.deleted_file_retention_timestamp()?),
                 non_content_retention_predicate(self.get_transaction_expiration_timestamp()?),
             ))?
-            .project_patch(checkpoint_file_projection)
+            .project_patch(|patch| {
+                let patch = checkpoint_file_projection(patch);
+                if self.schema_context.is_v2 {
+                    patch.append(
+                        CHECKPOINT_METADATA_FIELD.clone(),
+                        null_lit(CHECKPOINT_METADATA_FIELD.data_type().clone()),
+                    )
+                } else {
+                    patch
+                }
+            })?;
+        if !self.schema_context.is_v2 {
+            return Ok(actions);
+        }
+        let checkpoint_metadata: Scalar = CheckpointMetadata {
+            version: self.version,
+            tags: None,
+        }
+        .into();
+        let row = actions
+            .schema()
+            .fields()
+            .map(|field| {
+                if field.name() == CHECKPOINT_METADATA_NAME {
+                    checkpoint_metadata.clone()
+                } else {
+                    Scalar::null(field.data_type().clone())
+                }
+            })
+            .collect();
+        let metadata = PlanBuilder::values(actions.schema().clone(), vec![row])?;
+        PlanBuilder::union_all([actions, metadata])
+    }
+
+    /// Builds separate content and non-content reconstruction plans for a V2 checkpoint.
+    /// Returns `(content, non_content)` for sidecar and manifest writes, respectively.
+    ///
+    /// The non-content plan reads the checkpoint root without resolving sidecars. Sidecar
+    /// references, checkpointMetadata, and publication are supplied by the write orchestration.
+    pub fn declarative_v2_checkpoint_data_plans(
+        &self,
+        engine: &dyn Engine,
+    ) -> KernelResult<(Plan, Plan)> {
+        if !self.schema_context.is_v2 {
+            return Err(KernelError::unsupported(
+                "V2 checkpoint plans require the v2Checkpoint feature",
+            ));
+        }
+        let content = self
+            .metadata_planner(ActionSet::live_adds_with_tombstones())?
+            .with_checkpoint_info(self.snapshot.checkpoint_info(engine)?)
+            .replay()?
+            .filter(file_retention_predicate(
+                self.deleted_file_retention_timestamp()?,
+            ))?
+            .project_patch(checkpoint_file_projection)?
+            .build()?;
+        let non_content = MetadataPlanner::new(
+            self.snapshot.log_segment(),
+            ActionSet {
+                live_adds: false,
+                include_tombstones: false,
+                ..ActionSet::ALL
+            },
+            false,
+        )
+        .replay()?
+        .filter(non_content_retention_predicate(
+            self.get_transaction_expiration_timestamp()?,
+        ))?
+        .project_patch(|patch| patch.drop(VERSION))?
+        .build()?;
+        Ok((content, non_content))
     }
 
     /// Configures metadata replay using this writer's output representations and schemas.
@@ -52,6 +119,11 @@ impl CheckpointWriter {
         let segment = self.snapshot.log_segment();
         let parsed_partitions = context.stats_config.write_stats_as_struct;
         // Omit VARIANT bounds from synthesized JSON: TO_JSON does not encode them as Z85.
+        if context.is_v2 && parsed_partitions && config.has_collations_feature() {
+            return Err(KernelError::unsupported(
+                "Declarative checkpoint prototype does not implement collation-stat sampling",
+            ));
+        }
         let stats = StatsOptions {
             synthesize_json: context.stats_config.write_stats_as_json,
             #[cfg(feature = "geo-type-in-dev")]
@@ -79,10 +151,7 @@ impl CheckpointWriter {
                     parsed_struct: parsed_partitions,
                     ..Default::default()
                 },
-                context
-                    .partition_schema
-                    .clone()
-                    .filter(|_| parsed_partitions),
+                context.partition_schema.clone().filter(|_| parsed_partitions),
             ))
     }
 }

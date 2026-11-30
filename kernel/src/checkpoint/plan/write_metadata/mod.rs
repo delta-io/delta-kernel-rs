@@ -1,8 +1,8 @@
-//! Complete `_last_checkpoint` metadata for single-part V1 checkpoints.
+//! Complete `_last_checkpoint` metadata for classic single-part checkpoints.
 
 mod write;
 
-use super::super::{CheckpointWriter, LastCheckpointHintStats};
+use super::super::{CheckpointWriter, LastCheckpointHintStats, V2CheckpointConfig};
 use super::result::{
     CheckpointResult, CheckpointRoot, RESULT_SCHEMA, ROOT_SCHEMA, STATISTICS_SCHEMA,
 };
@@ -37,7 +37,8 @@ impl CheckpointWriter {
         checkpoint_schema: SchemaRef,
     ) -> KernelResult<Vec<u8>> {
         stats.validate()?;
-        if stats.num_actions - stats.num_of_add_files < 2 {
+        let min_non_adds = if self.schema_context.is_v2 { 3 } else { 2 };
+        if stats.num_actions - stats.num_of_add_files < min_non_adds {
             return Err(KernelError::checkpoint_write(
                 "Invalid checkpoint statistics",
             ));
@@ -56,7 +57,12 @@ impl CheckpointWriter {
         }
         let root_size = i64::try_from(root_file.size)
             .map_err(|_| KernelError::checkpoint_write("Checkpoint root size exceeds i64"))?;
-        if stats.size_in_bytes != root_size {
+        let has_sidecars = self.schema_context.is_v2
+            && matches!(
+                &self.v2_checkpoint_config,
+                V2CheckpointConfig::WithSidecar { .. }
+            );
+        if stats.size_in_bytes < root_size || (!has_sidecars && stats.size_in_bytes != root_size) {
             return Err(KernelError::checkpoint_write(
                 "Checkpoint byte count does not match root file",
             ));

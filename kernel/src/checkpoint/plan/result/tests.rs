@@ -44,6 +44,8 @@ use crate::{EngineData, KernelError, KernelResult};
 #[case::duplicate_protocol(&["statistics", "root", "protocol", "protocol", "metaData"], Some("at least 2 rows"))]
 #[case::missing_metadata(&["statistics", "root", "protocol"], Some("0 rows"))]
 #[case::duplicate_metadata(&["statistics", "root", "protocol", "metaData", "metaData"], Some("at least 2 rows"))]
+#[case::valid_v2(&["statistics", "root", "protocol", "metaData", "checkpointMetadata"], None)]
+#[case::duplicate_checkpoint_metadata(&["statistics", "root", "protocol", "metaData", "checkpointMetadata", "checkpointMetadata"], Some("at least 2 rows"))]
 fn checkpoint_result_decodes_required_payloads(
     #[case] arms: &[&str],
     #[case] expected_error: Option<&str>,
@@ -80,6 +82,7 @@ fn checkpoint_result_decodes_required_payloads(
                     row["metaData"]["configuration"] = Value::Null;
                     row
                 }
+                "checkpointMetadata" => json!({"checkpointMetadata":{"version":0}}),
                 "root_without_schema" => {
                     let mut partial = root.clone();
                     partial.as_object_mut().unwrap().remove("checkpointSchema");
@@ -176,6 +179,16 @@ fn checkpoint_result_decodes_required_payloads(
         assert_eq!(result.root.size, 17);
         assert_eq!(result.root.last_modified, 19);
         assert_eq!(result.root.checkpoint_schema, checkpoint_schema);
+        assert_eq!(
+            result
+                .checkpoint_metadata
+                .as_ref()
+                .map(|metadata| metadata.version),
+            arms.contains(&"checkpointMetadata").then_some(0),
+        );
+        assert!(result.txn.is_empty());
+        assert!(result.domain_metadata.is_empty());
+        assert!(result.sidecar.is_empty());
         assert_eq!(result.protocol, protocol);
         assert_eq!(
             serde_json::to_value(result.meta_data)?,
