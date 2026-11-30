@@ -9,6 +9,8 @@ extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
 
+mod parameters;
+
 use rustc_ast::LitKind;
 use rustc_errors::DiagDecorator;
 use rustc_hir::def::DefKind;
@@ -65,6 +67,7 @@ pub fn register_lints(_sess: &rustc_session::Session, store: &mut rustc_lint::Li
         KERNEL_PREDICATE_CONSTANT,
     ]);
     store.register_late_lint_pass(Box::new(|_| Box::new(KernelConstructors)));
+    parameters::register(store);
 }
 
 impl<'tcx> LateLintPass<'tcx> for KernelConstructors {
