@@ -5,7 +5,9 @@
   "toolchain": "nightly-2026-08-20",
   "advisory": {
     "unnecessary_conversion_for_trait": "examples/supplementary/unnecessary_conversion_for_trait",
-    "collapsible_unwrap": "examples/restriction/collapsible_unwrap"
+    "collapsible_unwrap": "examples/restriction/collapsible_unwrap",
+    "redundant_reference": "examples/supplementary/redundant_reference",
+    "unnecessary_borrow_mut": "examples/supplementary/unnecessary_borrow_mut"
   },
   "effects": {}
 }
