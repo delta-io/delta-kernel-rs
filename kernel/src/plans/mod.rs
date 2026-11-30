@@ -41,8 +41,9 @@
 //!
 //! # Nullability
 //!
-//! Executors should return an error if a field declared non-nullable is missing or contains NULL.
-//! This expectation applies to intermediate results as well as terminal results.
+//! Executors should make a best effort to return an error if a field declared non-nullable is
+//! missing or contains NULL. This is a recommendation, not a requirement, for both intermediate
+//! and terminal results.
 //!
 //! Kernel plan authors should not assume executors enforce this expectation. A non-nullable schema
 //! annotation does not prove that the executor checked the values. Plans must account explicitly

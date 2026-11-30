@@ -307,7 +307,8 @@ impl From<FileMeta> for ScanFile {
 ///    - **Field name**: otherwise, or if no Parquet column has the requested field id, match by
 ///      column name.
 ///    - **No match**: the output column is filled with NULLs when the field is nullable. When the
-///      field is non-nullable, the executor should return an error; see [Nullability].
+///      field is non-nullable, the executor should make a best effort to return an error; see
+///      [Nullability].
 ///
 /// Parquet columns not referenced by any `schema` field are ignored.
 ///
@@ -376,7 +377,8 @@ pub struct ScanParquet {
 /// Column resolution matches [`ScanParquet`]: metadata columns, then file-constant columns
 /// (see [`Self::file_constant_columns`] and [`ScanFile::file_constants`]), then fields read from
 /// each JSON line. Missing JSON fields produce NULL for nullable `schema` fields. For a missing or
-/// NULL non-nullable field, the executor should return an error; see [Nullability].
+/// NULL non-nullable field, the executor should make a best effort to return an error; see
+/// [Nullability].
 ///
 /// [Nullability]: crate::plans#nullability
 ///

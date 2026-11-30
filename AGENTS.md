@@ -162,7 +162,7 @@ Use `cargo metadata --no-deps` to discover current workspace package names. Read
   non-NULL value, express the requirement in the plan with a predicate or explicit validation;
   filter rows only when dropping them preserves the operation's semantics. When kernel consumes
   a required value, use checked access such as `TypedGetData::get`. See the
-  [plans module](kernel/src/plans/mod.rs) for the executor's nullability contract.
+  [plans module](kernel/src/plans/mod.rs) for the executor's nullability recommendations.
 - **Column mapping:** Physical column names can differ from logical names. ALWAYS use
   the schema from `Snapshot::schema()` for user data columns. Metadata/system schema
   column names (defined by the protocol) are not subject to column mapping.
