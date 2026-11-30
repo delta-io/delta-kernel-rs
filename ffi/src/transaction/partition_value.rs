@@ -100,7 +100,6 @@ pub unsafe extern "C" fn partition_value_map_insert_string(
 /// # Safety
 ///
 /// Caller must pass valid handles and a valid `name` slice.
-/// `nullable_type` must be a valid [`NullableType`] value with an initialized active payload.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn partition_value_map_insert_int(
     mut map: Handle<ExclusivePartitionValueMap>,
@@ -350,6 +349,7 @@ pub unsafe extern "C" fn partition_value_map_insert_decimal(
 /// # Safety
 ///
 /// Caller must pass valid handles and a valid `name` slice.
+/// `nullable_type` must be a valid [`NullableType`] value with an initialized active payload.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn partition_value_map_insert_null(
     mut map: Handle<ExclusivePartitionValueMap>,
