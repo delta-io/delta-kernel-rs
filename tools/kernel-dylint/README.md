@@ -6,6 +6,8 @@ of Kernel APIs and ignore unrelated APIs with the same names.
 | Lint | Prefer |
 |---|---|
 | `kernel_named_nullability` | `StructField::nullable(...)` / `not_null(...)` for literal booleans |
+| `kernel_expression_literal` | `lit(value)` over `Expression::literal(value)` |
+| `kernel_null_literal` | `null_lit(data_type)` over `lit(Scalar::Null(data_type))` |
 | `kernel_predicate_constant` | `Predicate::TRUE` / `FALSE` over `Predicate::literal(true/false)` |
 
 The lints emit warnings with help text. They do not apply edits or add imports. Runtime boolean
@@ -41,7 +43,7 @@ CI enforces the constructor rules in the Kernel library. The fixture step retain
 to verify expected diagnostics and clean negatives. Its production command is:
 
 ```sh
-DYLINT_RUSTFLAGS='-Dkernel_named_nullability -Dkernel_predicate_constant' \
+DYLINT_RUSTFLAGS='-Dkernel_named_nullability -Dkernel_predicate_constant -Dkernel_expression_literal -Dkernel_null_literal' \
   cargo dylint --path tools/kernel-dylint --fail-on-no-libraries \
   -p delta_kernel -- --lib --all-features --locked
 ```

@@ -11,6 +11,7 @@ extern crate rustc_span;
 
 use rustc_ast::LitKind;
 use rustc_errors::DiagDecorator;
+use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_hir::{Expr, ExprKind};
 use rustc_lint::{LateContext, LateLintPass, LintContext};
@@ -27,6 +28,20 @@ declare_lint! {
 }
 
 declare_lint! {
+    /// Prefer the free expression constructor in inline expression trees.
+    pub KERNEL_EXPRESSION_LITERAL,
+    Warn,
+    "use lit instead of Expression::literal"
+}
+
+declare_lint! {
+    /// Prefer the null expression constructor over a nested scalar constructor.
+    pub KERNEL_NULL_LITERAL,
+    Warn,
+    "use null_lit instead of lit(Scalar::Null(...))"
+}
+
+declare_lint! {
     /// Prefer named predicate constants when the boolean value is literal.
     pub KERNEL_PREDICATE_CONSTANT,
     Warn,
@@ -35,13 +50,20 @@ declare_lint! {
 
 declare_lint_pass!(KernelConstructors => [
     KERNEL_NAMED_NULLABILITY,
+    KERNEL_EXPRESSION_LITERAL,
+    KERNEL_NULL_LITERAL,
     KERNEL_PREDICATE_CONSTANT,
 ]);
 
 /// Registers the Kernel constructor lints with the Dylint driver.
 #[unsafe(no_mangle)]
 pub fn register_lints(_sess: &rustc_session::Session, store: &mut rustc_lint::LintStore) {
-    store.register_lints(&[KERNEL_NAMED_NULLABILITY, KERNEL_PREDICATE_CONSTANT]);
+    store.register_lints(&[
+        KERNEL_NAMED_NULLABILITY,
+        KERNEL_EXPRESSION_LITERAL,
+        KERNEL_NULL_LITERAL,
+        KERNEL_PREDICATE_CONSTANT,
+    ]);
     store.register_late_lint_pass(Box::new(|_| Box::new(KernelConstructors)));
 }
 
@@ -72,6 +94,34 @@ impl<'tcx> LateLintPass<'tcx> for KernelConstructors {
                 DiagDecorator(|diag| {
                     diag.primary_message("field nullability is a boolean literal");
                     diag.help(format!("use StructField::{constructor}(name, data_type)"));
+                }),
+            );
+        }
+
+        if is_kernel_method(cx, def_id, "expressions::Expression", "literal")
+            && !is_kernel_item(cx, owner, "expressions::lit")
+        {
+            cx.emit_span_lint(
+                KERNEL_EXPRESSION_LITERAL,
+                expr.span,
+                DiagDecorator(|diag| {
+                    diag.primary_message("expression literals have a shorter constructor");
+                    diag.help("use delta_kernel::expressions::lit(value)");
+                }),
+            );
+        }
+
+        if is_kernel_item(cx, def_id, "expressions::lit")
+            && let [arg] = args
+            && is_null_scalar(cx, arg)
+            && !is_kernel_item(cx, owner, "expressions::null_lit")
+        {
+            cx.emit_span_lint(
+                KERNEL_NULL_LITERAL,
+                expr.span,
+                DiagDecorator(|diag| {
+                    diag.primary_message("null expressions have a dedicated constructor");
+                    diag.help("use delta_kernel::expressions::null_lit(data_type)");
                 }),
             );
         }
@@ -158,4 +208,19 @@ fn is_kernel_method(cx: &LateContext<'_>, def_id: DefId, self_type: &str, name: 
         return false;
     };
     is_kernel_item(cx, adt.did(), self_type)
+}
+
+fn is_null_scalar(cx: &LateContext<'_>, expr: &Expr<'_>) -> bool {
+    let ExprKind::Call(callee, [_]) = expr.kind else {
+        return false;
+    };
+    let Some(ctor) = called_function(cx, callee) else {
+        return false;
+    };
+    if !matches!(cx.tcx.def_kind(ctor), DefKind::Ctor(..)) {
+        return false;
+    }
+    let variant = cx.tcx.parent(ctor);
+    cx.tcx.item_name(variant).as_str() == "Null"
+        && is_kernel_item(cx, cx.tcx.parent(variant), "expressions::scalars::Scalar")
 }

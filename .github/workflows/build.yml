@@ -148,6 +148,7 @@ jobs:
         env:
           DYLINT_RUSTFLAGS: >-
             -Dkernel_named_nullability -Dkernel_predicate_constant
+            -Dkernel_expression_literal -Dkernel_null_literal
         run: >-
           cargo dylint --path tools/kernel-dylint --fail-on-no-libraries
           -p delta_kernel -- --lib --all-features --locked
