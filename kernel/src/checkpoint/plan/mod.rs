@@ -1,18 +1,32 @@
 //! Single-part checkpoint reconstruction using shared metadata planning and action replay.
 
-mod write_metadata;
-
 use super::CheckpointWriter;
 use crate::action_reconciliation::RetentionCalculator as _;
 use crate::action_reconciliation::plan::action_set::ActionSet;
 use crate::action_reconciliation::plan::{MetadataPlanner, VERSION};
-use crate::expressions::{Expression as Expr, Predicate, col, lit};
+use crate::expressions::{Expression as Expr, Predicate, col, column_name, lit};
+use crate::plans::ir::nodes::{Agg, StatsAgg, WriteParquet};
 use crate::plans::{Plan, PlanBuilder};
 use crate::scan::{PartitionValuesOptions, StatsOptions};
 use crate::struct_patch::ProjectionStructPatchBuilder;
 use crate::{Engine, KernelError, KernelResult};
 
 impl CheckpointWriter {
+    /// Builds a classic Parquet V1 checkpoint write with file metadata and action counts.
+    ///
+    /// The result contains `location`, `size`, `last_modified`, `numActions`, and
+    /// `numOfAddFiles`, in that order. Counts cover the rows written; the byte size comes from
+    /// the completed file descriptor. Execute the plan once.
+    pub fn declarative_checkpoint_plan(&self, engine: &dyn Engine) -> KernelResult<Plan> {
+        let actions = self.checkpoint_actions(engine)?;
+        let write = WriteParquet::new(actions.schema().clone(), self.checkpoint_path()?)
+            .with_stats_agg([
+                StatsAgg::new("numActions", Agg::count_star()),
+                StatsAgg::new("numOfAddFiles", Agg::count(column_name!("add"))),
+            ]);
+        PlanBuilder::write_parquet([actions], write)?.build()
+    }
+
     /// Builds the rows for a single-part V1 checkpoint.
     ///
     /// Shares source planning and typed metadata conversion with scans. File writing and
@@ -113,3 +127,6 @@ fn non_content_retention_predicate(txn_cutoff: Option<i64>) -> Predicate {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod write_tests;

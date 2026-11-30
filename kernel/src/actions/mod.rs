@@ -17,9 +17,9 @@ use self::deletion_vector::DeletionVectorDescriptor;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::amt_path_util::amt_manifest_filemeta;
 #[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::expressions::ArrayData;
-use crate::expressions::{Scalar, StructData};
-use crate::schema::derive_macro_utils::StructDataFields;
+use crate::expressions::Scalar;
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::expressions::{ArrayData, StructData};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::schema::{ArrayType, DataType, schema};
 use crate::schema::{
@@ -362,34 +362,6 @@ pub struct Metadata {
     configuration: HashMap<String, String>,
 }
 
-impl TryFrom<StructData> for Metadata {
-    type Error = KernelError;
-
-    fn try_from(value: StructData) -> KernelResult<Self> {
-        let mut fields = StructDataFields::try_new(value, Self::schema_ref())?;
-        let metadata = Self {
-            id: fields.take_field("id")?,
-            name: fields.take_field("name")?,
-            description: fields.take_field("description")?,
-            format: fields.take_field("format")?,
-            schema_string: Arc::new(fields.take_field("schemaString")?),
-            partition_columns: fields.take_field("partitionColumns")?,
-            created_time: fields.take_field("createdTime")?,
-            configuration: fields.take_field("configuration")?,
-        };
-        fields.finish()?;
-        Ok(metadata)
-    }
-}
-
-impl TryFrom<Scalar> for Metadata {
-    type Error = KernelError;
-
-    fn try_from(value: Scalar) -> KernelResult<Self> {
-        StructData::try_from(value)?.try_into()
-    }
-}
-
 impl Metadata {
     /// Reconstructs metadata from its serialized action fields.
     ///
@@ -672,30 +644,6 @@ fn parse_features(
 ) -> Option<Vec<TableFeature>> {
     let features = features?.into_iter().map(Into::into);
     Some(features.collect())
-}
-
-impl TryFrom<StructData> for Protocol {
-    type Error = KernelError;
-
-    fn try_from(value: StructData) -> KernelResult<Self> {
-        let mut fields = StructDataFields::try_new(value, Self::schema_ref())?;
-        let protocol = Self::try_new(
-            fields.take_field("minReaderVersion")?,
-            fields.take_field("minWriterVersion")?,
-            fields.take_field::<Option<Vec<String>>>("readerFeatures")?,
-            fields.take_field::<Option<Vec<String>>>("writerFeatures")?,
-        )?;
-        fields.finish()?;
-        Ok(protocol)
-    }
-}
-
-impl TryFrom<Scalar> for Protocol {
-    type Error = KernelError;
-
-    fn try_from(value: Scalar) -> KernelResult<Self> {
-        StructData::try_from(value)?.try_into()
-    }
 }
 
 impl Protocol {
@@ -1414,7 +1362,7 @@ pub(crate) struct Cdc {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[internal_api]
-#[derive(Constructor, IntoStructData, ToSchema, TryFromStructData)]
+#[derive(Constructor, IntoStructData, ToSchema)]
 pub(crate) struct SetTransaction {
     /// A unique identifier for the application performing the transaction.
     pub(crate) app_id: String,
@@ -2129,9 +2077,7 @@ impl CheckpointMetadata {
 /// Note that the `delta.*` domain is reserved for internal use.
 ///
 /// [DomainMetadata]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#domain-metadata
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema, IntoStructData, TryFromStructData,
-)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema, IntoStructData)]
 pub struct DomainMetadata {
     domain: String,
     configuration: String,
