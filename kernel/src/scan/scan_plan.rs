@@ -28,6 +28,8 @@ use crate::checkpoint::CheckpointInfo;
 use crate::expressions::{ColumnName, Predicate, lit};
 #[cfg(test)]
 use crate::expressions::{Expression as Expr, expr};
+use crate::plans::PlanBuilder;
+#[cfg(test)]
 use crate::plans::ir::plan::Plan;
 #[cfg(test)]
 use crate::schema::{
@@ -81,9 +83,9 @@ impl<'a> MetadataPlanner<'a> {
 }
 
 impl Scan {
-    /// Build the live-add metadata plan from checkpoint and commit actions.
+    /// Plan the live-add rows from checkpoint and commit actions, without building the plan.
     ///
-    /// Returns `None` for an empty result.
+    /// Returns `None` for a statically skipped scan.
     #[tracing::instrument(
         name = "scan_plan.build_metadata_scan_plan",
         skip_all,
@@ -94,7 +96,7 @@ impl Scan {
         &self,
         base: MetadataReplayBase,
         planner: &mut MetadataPlanner<'_>,
-    ) -> KernelResult<Option<Plan>> {
+    ) -> KernelResult<Option<PlanBuilder>> {
         let state = &self.state_info;
         if state.physical_predicate == PhysicalPredicate::StaticSkipAll {
             return Ok(None);
@@ -112,8 +114,8 @@ impl Scan {
         let commits = planner.commit_actions(base_version)?;
         planner
             .replay_actions(commits, checkpoint)?
-            .project_patch(|patch| patch.drop(VERSION))?
-            .build_opt()
+            .project_patch(|patch| patch.drop(VERSION))
+            .map(Some)
     }
 
     #[cfg(test)]
@@ -126,7 +128,10 @@ impl Scan {
             version: self.snapshot.log_segment().checkpoint_version,
             info: shape.into().cloned().map(Arc::new),
         };
-        self.build_metadata_scan_plan_with(base, &mut planner.clone())
+        match self.build_metadata_scan_plan_with(base, &mut planner.clone())? {
+            Some(builder) => builder.build_opt(),
+            None => Ok(None),
+        }
     }
 }
 // === Helpers ===

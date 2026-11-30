@@ -1,7 +1,7 @@
 #[cfg(feature = "declarative-plans")]
 use super::Reads;
 #[cfg(doc)]
-use super::Transaction;
+use super::{CommitResult, Transaction};
 use crate::EngineData;
 use crate::engine_data::FilteredEngineData;
 #[cfg(feature = "declarative-plans")]
@@ -14,7 +14,10 @@ use crate::plans::RelationRef;
 ///
 /// This trait is sealed; only kernel-provided execution modes can implement it.
 #[allow(private_bounds)] // Staged-data inspection is an internal implementation detail.
-pub trait ExecutionMode: sealed::Sealed + StagedDataChanges + Default + std::fmt::Debug {}
+pub trait ExecutionMode: sealed::Sealed + StagedDataChanges + Default + std::fmt::Debug {
+    /// The reason that a commit in this mode wrote nothing, in [`CommitResult::Failed`].
+    type Failure: std::fmt::Debug;
+}
 
 /// Surfaces methods for inspecting staged operations without inspecting the actual row contents.
 /// This allows validations (that are independent of the physical format of data) to share code.
@@ -60,9 +63,14 @@ pub struct Declarative {
     pub(super) retry_fingerprint: Option<super::declarative::Fingerprint>,
 }
 
-impl ExecutionMode for Imperative {}
+/// The imperative mode has no failure result, so its `Failure` type has no values.
+impl ExecutionMode for Imperative {
+    type Failure = std::convert::Infallible;
+}
 #[cfg(feature = "declarative-plans")]
-impl ExecutionMode for Declarative {}
+impl ExecutionMode for Declarative {
+    type Failure = super::CommitFailure;
+}
 
 impl StagedDataChanges for Imperative {
     fn has_adds(&self) -> bool {

@@ -510,6 +510,7 @@ void print_metric(MetricEvent event) {
     case CommitFailureReasonConflict: printf(" Conflict,\n"); break;
     case CommitFailureReasonRetryableIo: printf(" Retryable IO,\n"); break;
     case CommitFailureReasonError: printf(" Error,\n"); break;
+    case CommitFailureReasonFileGone: printf(" File gone,\n"); break;
     }
     PM_END;
     return;

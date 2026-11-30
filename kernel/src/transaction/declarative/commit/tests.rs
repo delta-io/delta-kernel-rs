@@ -20,10 +20,11 @@ use crate::schema::{DataType, MapType, ToSchema, schema_ref};
 use crate::snapshot::{Snapshot, SnapshotRef};
 use crate::transaction::declarative::test_utils::{
     assert_no_version_written, commit_actions, create_test_table, create_test_table_with,
-    declarative_append, declarative_append_with, imperative_append, stage_add, stage_add_row,
+    declarative_append, declarative_append_with, imperative_append, lookup_row_values,
+    retain_lookup_relation, stage_add, stage_add_row, stage_removes,
 };
 use crate::transaction::{
-    CommittedTransaction, ExecutionMode, FILE_ID_SCHEMA, Reads, UpdateTableOperation,
+    CommitFailure, CommittedTransaction, ExecutionMode, FILE_ID_SCHEMA, Reads, UpdateTableOperation,
 };
 use crate::unit_test_utils::assert_result_error_with_message;
 use crate::{EngineData, FilteredEngineData, KernelResultIterator, Result, create_row};
@@ -701,12 +702,7 @@ fn conflicting_version_returns_unsupported_and_writes_nothing() -> Result<()> {
 
 #[rstest]
 fn staged_input_without_commit_support_fails_before_any_write(
-    #[values(
-        Unsupported::Remove,
-        Unsupported::DvUpdate,
-        Unsupported::CommitInfo
-    )]
-    input: Unsupported,
+    #[values(Unsupported::DvUpdate, Unsupported::CommitInfo)] input: Unsupported,
 ) -> Result<()> {
     let (url, _dir) = create_test_table(&[])?;
     let engine = SyncEngine::new();
@@ -721,9 +717,6 @@ fn staged_input_without_commit_support_fails_before_any_write(
         Some(1),
     )?);
     match input {
-        Unsupported::Remove => {
-            txn.remove_files_ref(RelationRef::new("removes", FILE_ID_SCHEMA.clone()))
-        }
         Unsupported::DvUpdate => txn.update_deletion_vectors_ref(
             RelationRef::new("dvs", scan_row_schema()),
             RelationRef::new("files", scan_row_schema()),
@@ -749,7 +742,6 @@ fn staged_input_without_commit_support_fails_before_any_write(
 /// The inputs that `commit_declarative` rejects before it writes.
 #[derive(Clone, Copy, Debug)]
 enum Unsupported {
-    Remove,
     DvUpdate,
     CommitInfo,
 }
@@ -1102,4 +1094,165 @@ fn read_predicate_needs_the_files_of_its_scan(
         }
     }
     Ok(())
+}
+
+/// Removes every live file of the table at `url` in one imperative commit.
+fn remove_all_imperatively(url: &Url, engine: &SyncEngine) -> Result<()> {
+    let snapshot: SnapshotRef = Snapshot::builder_for(url.clone()).build(engine)?;
+    let scan = snapshot.scan_builder().build()?;
+    let mut txn = imperative_append(url, engine)?;
+    txn.ack_row_tracking_preservation();
+    for metadata in scan.scan_metadata(engine)? {
+        txn.remove_files(metadata?.scan_files);
+    }
+    txn.commit(engine)?.unwrap_committed();
+    Ok(())
+}
+
+/// The remove actions of commit `version`, sorted by path, without `deletionTimestamp`. The
+/// timestamp differs between two commits by design.
+fn remove_actions_without_timestamp(url: &Url, version: u64) -> Result<Vec<Value>> {
+    let mut removes = commit_actions(url, version, "remove")?;
+    for remove in &mut removes {
+        if let Value::Object(fields) = remove {
+            fields.remove("deletionTimestamp");
+        }
+    }
+    removes.sort_by_key(|remove| remove["path"].as_str().map(str::to_owned));
+    Ok(removes)
+}
+
+#[test]
+fn removes_write_the_actions_of_the_imperative_removes() -> Result<()> {
+    let (declarative_url, _declarative_dir) = create_test_table(&[])?;
+    let (imperative_url, _imperative_dir) = create_test_table(&[])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+
+    let mut declarative = declarative_append(&declarative_url, &engine)?;
+    let mut imperative = imperative_append(&imperative_url, &engine)?;
+    let stats_schema = declarative.stats_schema()?;
+    for path in ["a.parquet", "b.parquet"] {
+        let add = stage_add(&executor, &stats_schema, path, 10, Some(1))?;
+        declarative.add_files_ref(add.clone());
+        for batch in relation_batches(&executor, &add)? {
+            imperative.add_files(batch);
+        }
+    }
+    declarative
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+    imperative.commit(&engine)?.unwrap_committed();
+
+    let mut removes = declarative_append(&declarative_url, &engine)?;
+    stage_removes(&mut removes, &executor, &["a.parquet", "b.parquet"])?;
+    removes
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+    remove_all_imperatively(&imperative_url, &engine)?;
+
+    let declarative_removes = remove_actions_without_timestamp(&declarative_url, 2)?;
+    assert_eq!(declarative_removes.len(), 2);
+    assert_eq!(
+        declarative_removes,
+        remove_actions_without_timestamp(&imperative_url, 2)?
+    );
+    Ok(())
+}
+
+#[test]
+fn remove_of_a_file_removed_before_the_read_snapshot_fails_before_any_write() -> Result<()> {
+    let (url, _dir) = create_test_table(&[])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut add = declarative_append(&url, &engine)?;
+    let stats_schema = add.stats_schema()?;
+    add.add_files_ref(stage_add(
+        &executor,
+        &stats_schema,
+        "a.parquet",
+        10,
+        Some(1),
+    )?);
+    add.commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+    remove_all_imperatively(&url, &engine)?;
+
+    // The transaction is built on version 2, where `a.parquet` is gone.
+    let mut remove = declarative_append(&url, &engine)?;
+    stage_removes(&mut remove, &executor, &["a.parquet"])?;
+    let CommitResult::Failed(failure) = remove.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a failed commit").into());
+    };
+    assert_eq!(
+        failure,
+        CommitFailure::FileGone {
+            file_id: "a.parquet".to_string()
+        }
+    );
+    assert_no_version_written(&url, 3)
+}
+
+#[rstest]
+#[case::every_row_valid(10, None)]
+#[case::negative_size_in_second_batch(-1, Some("RemoveFile for 'c.parquet' has negative size -1"))]
+fn lookup_removes_are_checked_in_every_batch(
+    #[case] c_size: i64,
+    #[case] error: Option<&str>,
+) -> Result<()> {
+    let (url, _dir) = create_test_table(&[])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let txn = declarative_append(&url, &engine)?;
+    let remove = |file_id: &str, size: i64| {
+        lookup_row_values(&[
+            ("file_id", file_id.into()),
+            ("change", REMOVE_CHANGE.into()),
+            ("path", file_id.into()),
+            ("size", size.into()),
+            ("live_adds", 1i64.into()),
+        ])
+    };
+    let lookup = retain_lookup_relation(
+        &executor,
+        vec![
+            vec![remove("a.parquet", 10)?, remove("b.parquet", 10)?],
+            vec![remove("c.parquet", c_size)?],
+        ],
+    )?;
+    assert_eq!(relation_batches(&executor, &lookup)?.len(), 2);
+
+    let result = txn.validate_lookup_removes(&executor, &lookup);
+    match error {
+        None => result?,
+        Some(message) => assert_result_error_with_message(result, message),
+    }
+    Ok(())
+}
+
+#[test]
+fn two_live_adds_of_one_path_fail_before_any_write() -> Result<()> {
+    let (url, _dir) = create_test_table(&[("delta.enableDeletionVectors", "true")])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    // Replay keys an add by its path and deletion vector, so two adds of one path with
+    // different deletion vectors are both live. The table is corrupt.
+    let plain = r#"{"add":{"path":"a.parquet","partitionValues":{},"size":10,"modificationTime":1,"dataChange":true}}"#;
+    let with_dv = r#"{"add":{"path":"a.parquet","partitionValues":{},"size":10,"modificationTime":1,"dataChange":true,"deletionVector":{"storageType":"u","pathOrInlineDv":"vBn[lx{q8@P<9BNH/UT{","offset":1,"sizeInBytes":4,"cardinality":1}}}"#;
+    let table_path = url
+        .to_file_path()
+        .map_err(|_| KernelError::generic("Table URL is not a file URL"))?;
+    std::fs::write(
+        table_path.join("_delta_log/00000000000000000001.json"),
+        format!("{plain}\n{with_dv}\n"),
+    )
+    .map_err(KernelError::from)?;
+
+    let mut remove = declarative_append(&url, &engine)?;
+    stage_removes(&mut remove, &executor, &["a.parquet"])?;
+    assert_result_error_with_message(
+        remove.commit_declarative(&engine, &executor),
+        "more than one live add",
+    );
+    assert_no_version_written(&url, 2)
 }

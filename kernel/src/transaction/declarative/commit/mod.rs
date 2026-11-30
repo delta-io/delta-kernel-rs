@@ -4,16 +4,22 @@ use std::time::{Duration, Instant};
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 use tracing::instrument;
 
-use super::{CommitResult, Declarative, Transaction, UpdateTable, null_except};
+use super::lookup::{NON_SCAN_LOOKUP_COLUMNS, check_lookup, retain_lookup};
+use super::{
+    CommitResult, Declarative, REMOVE_CHANGE, Transaction, UpdateTable, null_except,
+    visit_plan_batches,
+};
 use crate::actions::{
     ADD_FIELD, ADD_NAME, ADD_SCHEMA, COMMIT_INFO_FIELD, COMMIT_INFO_NAME, CommitInfo,
     DOMAIN_METADATA_FIELD, DOMAIN_METADATA_NAME, DomainMetadata, METADATA_FIELD, METADATA_NAME,
-    NUM_RECORDS, PROTOCOL_FIELD, PROTOCOL_NAME, REMOVE_FIELD, SET_TRANSACTION_FIELD,
+    NUM_RECORDS, PROTOCOL_FIELD, PROTOCOL_NAME, REMOVE_FIELD, REMOVE_NAME, SET_TRANSACTION_FIELD,
     SET_TRANSACTION_NAME, as_log_add_schema,
 };
 use crate::committer::CommitResponse;
 use crate::crc::FileStatsDelta;
-use crate::expressions::{BinaryExpressionOp, Expression, Scalar, col, column_name, lit, null_lit};
+use crate::expressions::{
+    BinaryExpressionOp, ColumnName, Expression, Predicate, Scalar, col, column_name, lit, null_lit,
+};
 use crate::metrics::CommitFailureReason;
 use crate::metrics::events::TRANSACTION_COMMIT_SPAN;
 use crate::plans::ir::nodes::Agg;
@@ -21,7 +27,11 @@ use crate::plans::{PlanBuilder, PlanExecutorExt, RelationRef, ScopedPlanExecutor
 use crate::row_tracking::RowTrackingDomainMetadata;
 use crate::scan::log_replay::{CLUSTERING_PROVIDER_NAME, STATS_NAME, TAGS_NAME};
 use crate::schema::{DataType, SchemaRef, StructField, StructType, lazy_schema_ref};
-use crate::transaction::file_actions::build_add_action_projection;
+use crate::table_features::TableFeature;
+use crate::transaction::file_actions::{
+    build_add_action_projection, build_remove_struct_patch, validate_remove_file_batch,
+};
+use crate::transaction::imperative::write_validation::RowTrackingEnablement;
 use crate::transaction::{
     ADD_FILE_CLUSTERING_PROVIDER_FIELD, ADD_FILE_TAGS_FIELD, NonfileCommitActions,
     RetryableTransaction, mandatory_add_file_schema,
@@ -68,9 +78,15 @@ impl Transaction<UpdateTable, Declarative> {
     /// returns. An executor must not reuse a relation ID for other rows in one scope, because a
     /// retry compares relations by ID.
     ///
-    /// Before it writes anything, the commit returns [`KernelError::Unsupported`] if the
-    /// transaction stages a removed file, a deletion vector update, connector commit info or a
-    /// manifest write.
+    /// Before it writes anything, Kernel checks each staged file against the read snapshot of the
+    /// transaction. A staged file with no live add in that snapshot returns
+    /// [`CommitResult::Failed`] with
+    /// [`CommitFailure::FileGone`](crate::transaction::CommitFailure::FileGone), and nothing is
+    /// written. Kernel does not check the commits of other writers before it writes. It finds a
+    /// conflict only when the committer rejects the version.
+    ///
+    /// The commit returns [`KernelError::Unsupported`], before it writes, if the transaction stages
+    /// a deletion vector update, connector commit info or a manifest write.
     #[instrument(
         parent = &self.state.span,
         name = TRANSACTION_COMMIT_SPAN,
@@ -108,6 +124,19 @@ impl Transaction<UpdateTable, Declarative> {
         self.validate_commit()?;
         self.validate_file_actions(executor)?;
 
+        // === File lookup ===
+        let lookup = self.retain_file_lookup(engine, executor)?;
+        if let Some(lookup) = &lookup
+            && let Some(failure) = check_lookup(executor, lookup)?
+        {
+            let reason = CommitFailureReason::from(&failure);
+            tracing::Span::current().record("failure_reason", reason.as_ref());
+            return Ok(CommitResult::Failed(failure));
+        }
+        if let Some(lookup) = &lookup {
+            self.validate_lookup_removes(executor, lookup)?;
+        }
+
         // === Action generation ===
         let mut nonfile = self.state.prepare_nonfile_actions(engine)?;
         // Every attempt writes the same id, so a winner that carries it is an earlier attempt.
@@ -116,7 +145,7 @@ impl Transaction<UpdateTable, Declarative> {
             relations,
             dm_changes,
             file_stats,
-        } = self.build_commit_relations(engine, executor, &nonfile)?;
+        } = self.build_commit_relations(engine, executor, &nonfile, lookup.as_ref())?;
         let NonfileCommitActions {
             commit_version,
             kernel_commit_info,
@@ -173,10 +202,6 @@ impl Transaction<UpdateTable, Declarative> {
                 )
             );
         }
-        require!(
-            staged.remove_files.is_empty(),
-            KernelError::unsupported("commit_declarative does not support remove_files_ref")
-        );
         // A blind append must have read nothing, as Delta Spark marks it.
         if self.state.is_blind_append
             && let Some(reads) = &staged.reads
@@ -216,13 +241,85 @@ impl Transaction<UpdateTable, Declarative> {
         Ok(())
     }
 
+    /// Retains the lookup of the staged file changes. Returns `None` when the transaction stages no
+    /// file change, so the commit reads no file state.
+    fn retain_file_lookup(
+        &self,
+        engine: &dyn Engine,
+        executor: &dyn ScopedPlanExecutor,
+    ) -> Result<Option<RelationRef>> {
+        let staged = &self.staged_data_changes;
+        if staged.remove_files.is_empty() {
+            return Ok(None);
+        }
+        let snapshot = self.state.read_snapshot_opt.as_ref().ok_or_else(|| {
+            KernelError::internal_error("A declarative update has no read snapshot")
+        })?;
+        retain_lookup(engine, snapshot, staged, executor).map(Some)
+    }
+
+    /// Validates the removes of the lookup with the imperative remove rules, which need the row
+    /// IDs of the current version when row tracking is enabled. The batches are checked one at a
+    /// time, so the removes are not held in memory.
+    fn validate_lookup_removes(
+        &self,
+        executor: &dyn ScopedPlanExecutor,
+        lookup: &RelationRef,
+    ) -> KernelResult<()> {
+        let plan = PlanBuilder::relation_source(lookup.clone())
+            .filter(Predicate::eq(col!("change"), lit(REMOVE_CHANGE)))?
+            .build()?;
+        let row_tracking = if self
+            .state
+            .effective_table_config
+            .is_feature_enabled(&TableFeature::RowTracking)
+        {
+            RowTrackingEnablement::Enabled
+        } else {
+            RowTrackingEnablement::Disabled
+        };
+        visit_plan_batches(executor, plan, |batch| {
+            validate_remove_file_batch(batch, row_tracking)
+        })
+    }
+
+    /// Retains the removes of the commit, one per staged remove. Each remove is the current
+    /// version of its file on the read snapshot. Returns `None` when the transaction stages no
+    /// remove.
+    fn retain_removes(
+        &self,
+        executor: &dyn ScopedPlanExecutor,
+        lookup: Option<&RelationRef>,
+    ) -> KernelResult<Option<RelationRef>> {
+        if self.staged_data_changes.remove_files.is_empty() {
+            return Ok(None);
+        }
+        let lookup = lookup
+            .ok_or_else(|| KernelError::internal_error("Staged removes have no file lookup"))?;
+        let removes = PlanBuilder::relation_source(lookup.clone())
+            .filter(Predicate::eq(col!("change"), lit(REMOVE_CHANGE)))?;
+        let remove = build_remove_struct_patch(
+            self.state.commit_timestamp,
+            self.state.data_change,
+            &NON_SCAN_LOOKUP_COLUMNS,
+            false, /* coalesce_stats_with_parsed */
+            self.state.is_adaptive_metadata_enabled(),
+        )?;
+        let row = action_row_expression(REMOVE_NAME, Expression::struct_patch(remove)?);
+        let plan = removes
+            .project(row, COMMIT_ACTIONS_SCHEMA.clone())?
+            .build()?;
+        executor.execute_and_retain(REMOVE_NAME, plan).map(Some)
+    }
+
     /// Retains the relations of the commit actions, in commit order, and computes the file
-    /// statistics of its adds.
+    /// statistics of its adds and removes.
     fn build_commit_relations(
         &self,
         engine: &dyn Engine,
         executor: &dyn ScopedPlanExecutor,
         nonfile: &NonfileCommitActions,
+        lookup: Option<&RelationRef>,
     ) -> KernelResult<CommitRelations> {
         // The committer reads the relations in order, and the row order within a relation is
         // unspecified. The commitInfo must come first, so each head action has its own relation.
@@ -247,16 +344,8 @@ impl Transaction<UpdateTable, Declarative> {
         }
 
         let (adds, row_tracking_dm) = self.retain_adds(engine, executor, nonfile.commit_version)?;
-        let file_stats = match &adds {
-            Some(adds) => add_file_stats(executor, adds)?,
-            None => FileStatsDelta {
-                gross_add_files: 0,
-                gross_remove_files: 0,
-                gross_add_bytes: 0,
-                gross_remove_bytes: 0,
-                net_histogram: None,
-            },
-        };
+        let removes = self.retain_removes(executor, lookup)?;
+        let file_stats = file_stats(executor, adds.as_ref(), removes.as_ref())?;
         relations.extend(adds);
 
         if !nonfile.set_transactions.is_empty() {
@@ -276,6 +365,7 @@ impl Transaction<UpdateTable, Declarative> {
             let rows: Vec<Scalar> = dm_changes.iter().cloned().map(Scalar::from).collect();
             relations.push(action_relation(executor, DOMAIN_METADATA_NAME, &rows)?);
         }
+        relations.extend(removes);
 
         Ok(CommitRelations {
             relations,
@@ -415,10 +505,9 @@ struct CommitOutcome {
     committer_duration: Duration,
 }
 
-/// The number and the total size of the adds of a commit, read from one aggregate over their
-/// relation.
+/// The number and the total size of the files of one kind in a commit, read from one aggregate.
 #[derive(ToSchema, TryFromStructData)]
-struct AddTotals {
+struct FileTotals {
     files: i64,
     size: Option<i64>,
 }
@@ -573,25 +662,45 @@ fn add_action_relation(
     Ok((plan, output))
 }
 
-/// Reads the number and the total size of the files that `adds` holds.
-fn add_file_stats(
+/// Reads the file statistics of a commit from the adds and removes that it retains. A missing
+/// relation counts zero files.
+fn file_stats(
     executor: &dyn ScopedPlanExecutor,
-    adds: &RelationRef,
+    adds: Option<&RelationRef>,
+    removes: Option<&RelationRef>,
 ) -> KernelResult<FileStatsDelta> {
-    let plan = PlanBuilder::relation_source(adds.clone())
-        .aggregate_ungrouped(|aggs| {
-            aggs.aggregate_as(Agg::count_star(), "files")
-                .aggregate_as(Agg::sum(column_name!("add.size")), "size")
-        })?
-        .build()?;
-    let totals = executor.execute_plan_into::<AddTotals>(plan)?;
+    let (gross_add_files, gross_add_bytes) = file_totals(executor, adds, ADD_NAME)?;
+    let (gross_remove_files, gross_remove_bytes) = file_totals(executor, removes, REMOVE_NAME)?;
     Ok(FileStatsDelta {
-        gross_add_files: count_as_u64(totals.files)?,
-        gross_remove_files: 0,
-        gross_add_bytes: count_as_u64(totals.size.unwrap_or(0))?,
-        gross_remove_bytes: 0,
+        gross_add_files,
+        gross_remove_files,
+        gross_add_bytes,
+        gross_remove_bytes,
         net_histogram: None,
     })
+}
+
+/// Returns the number and the total size of the files in `actions`, whose rows set the `slot`
+/// column. A missing relation counts zero files.
+fn file_totals(
+    executor: &dyn ScopedPlanExecutor,
+    actions: Option<&RelationRef>,
+    slot: &str,
+) -> KernelResult<(u64, u64)> {
+    let Some(actions) = actions else {
+        return Ok((0, 0));
+    };
+    let plan = PlanBuilder::relation_source(actions.clone())
+        .aggregate_ungrouped(|aggs| {
+            aggs.aggregate_as(Agg::count_star(), "files")
+                .aggregate_as(Agg::sum(ColumnName::new([slot, "size"])), "size")
+        })?
+        .build()?;
+    let totals = executor.execute_plan_into::<FileTotals>(plan)?;
+    Ok((
+        count_as_u64(totals.files)?,
+        count_as_u64(totals.size.unwrap_or(0))?,
+    ))
 }
 
 fn count_as_u64(value: i64) -> KernelResult<u64> {

@@ -72,6 +72,8 @@ use crate::metrics::{
 use crate::metrics::{MetricId, ScanType};
 use crate::parallel::sequential_phase::SequentialPhase;
 #[cfg(feature = "declarative-plans")]
+use crate::plans::PlanBuilder;
+#[cfg(feature = "declarative-plans")]
 use crate::plans::ir::plan::Plan;
 use crate::scan::log_replay::{
     BASE_ROW_ID_NAME, CLUSTERING_PROVIDER_NAME, DEFAULT_ROW_COMMIT_VERSION_NAME,
@@ -1584,6 +1586,24 @@ impl Scan {
                  use scan_metadata instead"
             )
         );
+        match self.live_add_plan_builder(engine, report)? {
+            Some(builder) => builder.build_opt(),
+            None => Ok(None),
+        }
+    }
+
+    /// Plans the live `add` rows of this scan, as [`Self::declarative_metadata_scan_plan`] does,
+    /// without building the plan. The caller may extend the returned builder. Returns `None` when
+    /// a statically unsatisfiable predicate skips the whole table.
+    ///
+    /// This method does not check the timestamp time zone. The caller checks it when the plan
+    /// parses partition values.
+    #[cfg(feature = "declarative-plans")]
+    pub(crate) fn live_add_plan_builder(
+        &self,
+        engine: &dyn Engine,
+        report: &mut ScanPlanReport,
+    ) -> KernelResult<Option<PlanBuilder>> {
         #[cfg(feature = "adaptive-metadata-in-dev")]
         self.require_no_checkpoint_action(engine, "declarative_metadata_scan_plan")?;
 

@@ -1,4 +1,5 @@
 mod commit;
+mod lookup;
 mod precommit;
 #[cfg(test)]
 mod test_utils;
@@ -286,15 +287,16 @@ impl Transaction<UpdateTable, Declarative> {
     /// multiple times to remove multiple relations.
     ///
     /// The expected schema for `files` is [`FILE_ID_SCHEMA`]: one row per file to remove. The
-    /// relation must remain available in the executor passed to
+    /// commit removes the current version of each file on the transaction's read snapshot. A file
+    /// with no current version fails the commit with
+    /// [`CommitFailure::FileGone`](crate::transaction::CommitFailure::FileGone). The relation must
+    /// remain available in the executor passed to
     /// [`commit_declarative`](Self::commit_declarative) until commit completes. Staging does not
     /// execute the relation or validate its rows. Kernel reads only `file_id` and ignores other
     /// columns.
     ///
-    /// If another writer changes a removed file after the read, the commit conflicts with that
-    /// writer. A winner's change to a removed file conflicts with T. A conflict check over
-    /// `ConflictView` must fail T or merge it. A transaction that is built again on a newer
-    /// snapshot removes the newer version, with no check.
+    /// A transaction that is built again on a newer snapshot removes the newer version of each
+    /// file, with no check.
     pub fn remove_files_ref(&mut self, files: RelationRef) {
         self.staged_data_changes.remove_files.push(files);
     }

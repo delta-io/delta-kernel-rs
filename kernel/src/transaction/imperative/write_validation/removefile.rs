@@ -10,6 +10,10 @@ use super::utils::{
 use super::{
     FileActionUniquenessValidator, RowTrackingEnablement, StagedDataValidator, Validation,
 };
+#[cfg(feature = "declarative-plans")]
+use crate::EngineData;
+#[cfg(feature = "declarative-plans")]
+use crate::engine_data::RowVisitor;
 use crate::engine_data::{FilteredEngineData, GetData, TypedGetData as _};
 use crate::expressions::column_name;
 use crate::scan::log_replay::{
@@ -53,6 +57,17 @@ pub(crate) fn validate_remove_files(
 ) -> KernelResult<()> {
     StagedDataValidator::for_remove_files(row_tracking_enablement, uniqueness_validator)?
         .validate_selected_rows(removes)
+}
+
+/// Runs the mandatory RemoveFile rules on every row of one batch. The caller passes a batch whose
+/// rows are all selected.
+#[cfg(feature = "declarative-plans")]
+pub(in crate::transaction) fn validate_remove_file_rows(
+    batch: &dyn EngineData,
+    row_tracking_enablement: RowTrackingEnablement,
+) -> KernelResult<()> {
+    let mut validator = StagedDataValidator::for_remove_files(row_tracking_enablement, None)?;
+    RowVisitor::visit_rows_of(&mut validator, batch)
 }
 
 impl<'a> StagedDataValidator<'a> {

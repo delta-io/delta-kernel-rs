@@ -4,6 +4,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 use url::Url;
 
+use super::lookup::STAGED_FILE_LOOKUP_SCHEMA;
 use super::precommit::StagedInputs;
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::arrow::array::RecordBatch;
@@ -17,7 +18,9 @@ use crate::schema::{DataType, SchemaRef, ToSchema, lazy_schema_ref, schema_ref};
 use crate::snapshot::{Snapshot, SnapshotRef};
 use crate::transaction::create_table::create_table;
 use crate::transaction::data_layout::DataLayout;
-use crate::transaction::{Declarative, Imperative, Transaction, UpdateTable, UpdateTableOperation};
+use crate::transaction::{
+    Declarative, FILE_ID_SCHEMA, Imperative, Transaction, UpdateTable, UpdateTableOperation,
+};
 use crate::{Engine, KernelError, KernelResult, Result};
 
 /// Table-specific statistics schema used by the staged-action fixtures.
@@ -357,6 +360,44 @@ pub(super) fn stage_add_row(
     executor.execute_and_retain("adds", plan)
 }
 
+/// One row of the staged-file lookup relation. `values` sets columns by name, and every other
+/// column is null.
+pub(super) fn lookup_row_values(values: &[(&str, Scalar)]) -> KernelResult<Vec<Scalar>> {
+    if let Some((name, _)) = values
+        .iter()
+        .find(|(name, _)| STAGED_FILE_LOOKUP_SCHEMA.field(name).is_none())
+    {
+        return Err(KernelError::generic(format!(
+            "The lookup has no column {name}"
+        )));
+    }
+    Ok(STAGED_FILE_LOOKUP_SCHEMA
+        .fields()
+        .map(|field| {
+            values
+                .iter()
+                .find(|(name, _)| *name == field.name().as_str())
+                .map_or_else(
+                    || Scalar::Null(field.data_type().clone()),
+                    |(_, value)| value.clone(),
+                )
+        })
+        .collect())
+}
+
+/// Retains a hand-made staged-file lookup relation in `executor`, with one batch for each element
+/// of `batches`. Each element lists the rows of its batch.
+pub(super) fn retain_lookup_relation(
+    executor: &dyn ScopedPlanExecutor,
+    batches: Vec<Vec<Vec<Scalar>>>,
+) -> KernelResult<RelationRef> {
+    let inputs = batches
+        .into_iter()
+        .map(|rows| PlanBuilder::values(STAGED_FILE_LOOKUP_SCHEMA.clone(), rows))
+        .collect::<KernelResult<Vec<_>>>()?;
+    executor.execute_and_retain("lookup", PlanBuilder::union_all(inputs)?.build()?)
+}
+
 /// The actions of type `action_type` in commit `version` of the table at `url`. The helper
 /// crate links its own copy of this crate, so its error type differs from [`KernelError`].
 pub(super) fn commit_actions(
@@ -366,6 +407,19 @@ pub(super) fn commit_actions(
 ) -> KernelResult<Vec<Value>> {
     ::test_utils::read_actions_from_commit(url, version, action_type)
         .map_err(|e| KernelError::generic(e.to_string()))
+}
+
+/// Stages one `remove_files_ref` relation of `file_ids` on `txn`, with one row per entry of
+/// `file_ids`.
+pub(super) fn stage_removes(
+    txn: &mut Transaction<UpdateTable, Declarative>,
+    executor: &dyn ScopedPlanExecutor,
+    file_ids: &[&str],
+) -> Result<()> {
+    let rows = file_ids.iter().map(|id| vec![(*id).into()]).collect();
+    let plan = PlanBuilder::values(FILE_ID_SCHEMA.clone(), rows)?.build()?;
+    txn.remove_files_ref(executor.execute_and_retain("removes", plan)?);
+    Ok(())
 }
 
 /// Asserts that the table at `url` has no commit file at `version`.

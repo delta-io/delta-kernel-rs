@@ -12,7 +12,7 @@ use crate::actions::{
 use crate::committer::Committer;
 use crate::error::KernelError;
 use crate::expressions::ColumnName;
-use crate::metrics::MetricId;
+use crate::metrics::{CommitFailureReason, MetricId};
 use crate::scan::log_replay::STATS_NAME;
 pub use crate::scan::log_replay::{CLUSTERING_PROVIDER_NAME, TAGS_NAME};
 use crate::schema::void_utils::validate_schema_for_write;
@@ -1011,6 +1011,8 @@ pub struct PostCommitStats {
 /// - [`CommitResult::Retryable`]: an IO (retryable) error occurred during the commit. This
 ///   transaction can be retried without rebasing. A declarative retry must stage the same changes,
 ///   because an earlier attempt may have landed. See [`Transaction::commit_declarative`].
+/// - [`CommitResult::Failed`]: the commit wrote nothing, because a staged file cannot be committed.
+///   Only declarative transactions return this result, with a [`CommitFailure`].
 #[derive(Debug)]
 #[must_use]
 pub enum CommitResult<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
@@ -1025,6 +1027,28 @@ pub enum CommitResult<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     Conflicted(ConflictedTransaction<STATE, MODE>),
     /// An IO (retryable) error occurred during the commit.
     Retryable(RetryableTransaction<STATE, MODE>),
+    /// The commit wrote nothing because a staged file cannot be committed. See [`CommitFailure`].
+    Failed(MODE::Failure),
+}
+
+/// The reason that a declarative commit wrote nothing, in [`CommitResult::Failed`].
+///
+/// Each variant names the `file_id` of the staged file that fails the commit. A `file_id` is the
+/// `path` value of the file's scan row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CommitFailure {
+    /// A file that `remove_files_ref` stages has no live add in the read snapshot of the
+    /// transaction. For example, the transaction was built after another writer removed the file.
+    FileGone { file_id: String },
+}
+
+impl From<&CommitFailure> for CommitFailureReason {
+    fn from(failure: &CommitFailure) -> Self {
+        match failure {
+            CommitFailure::FileGone { .. } => CommitFailureReason::FileGone,
+        }
+    }
 }
 
 impl<STATE, MODE: ExecutionMode> CommitResult<STATE, MODE> {

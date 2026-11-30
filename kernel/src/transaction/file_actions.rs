@@ -58,6 +58,16 @@ pub(in crate::transaction) fn validate_add_file_partition_keys(
     write_validation::validate_partition_keys_batch(batch, physical_partition_columns)
 }
 
+/// Runs the mandatory remove-file rules, including the row-tracking fields, on one batch of
+/// removes.
+#[cfg(feature = "declarative-plans")]
+pub(in crate::transaction) fn validate_remove_file_batch(
+    batch: &dyn EngineData,
+    row_tracking_enablement: write_validation::RowTrackingEnablement,
+) -> KernelResult<()> {
+    write_validation::validate_remove_file_rows(batch, row_tracking_enablement)
+}
+
 /// Builds the struct patch for converting scan row metadata into a Remove action.
 ///
 /// Handles two "parsed" columns that predicate-based scans add to scan metadata:

@@ -1291,6 +1291,8 @@ pub enum CommitFailureReason {
     RetryableIo,
     /// A terminal (non-retryable) error occurred.
     Error,
+    /// A staged file has no live add in the read snapshot, so the commit wrote nothing.
+    FileGone,
 }
 
 /// A transaction commit did not succeed; `reason` distinguishes conflict, retryable IO, and
@@ -2531,6 +2533,7 @@ mod tests {
     #[case::conflict("conflict", CommitFailureReason::Conflict)]
     #[case::retryable_io("retryable_io", CommitFailureReason::RetryableIo)]
     #[case::error("error", CommitFailureReason::Error)]
+    #[case::file_gone("file_gone", CommitFailureReason::FileGone)]
     #[case::unknown_defaults_to_error("totally_unknown", CommitFailureReason::Error)]
     fn record_str_failure_reason_flips_to_expected_reason(
         #[case] value: &str,
@@ -2606,6 +2609,7 @@ mod tests {
     #[case::conflict(CommitFailureReason::Conflict, "conflict")]
     #[case::retryable_io(CommitFailureReason::RetryableIo, "retryable_io")]
     #[case::error(CommitFailureReason::Error, "error")]
+    #[case::file_gone(CommitFailureReason::FileGone, "file_gone")]
     fn commit_failure_reason_serializes_to_wire_name_and_parses_back(
         #[case] reason: CommitFailureReason,
         #[case] wire: &str,

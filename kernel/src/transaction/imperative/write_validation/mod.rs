@@ -15,6 +15,8 @@ pub(in crate::transaction) use addfile::validate_partition_keys_batch;
 pub(super) use addfile::{validate_add_files, validate_no_clustering_providers_set};
 use derive_more::Constructor;
 pub(super) use dv::validate_dv_matched_files;
+#[cfg(feature = "declarative-plans")]
+pub(in crate::transaction) use removefile::validate_remove_file_rows;
 pub(super) use removefile::validate_remove_files;
 
 use crate::engine_data::{
