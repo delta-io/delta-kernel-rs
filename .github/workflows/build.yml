@@ -147,9 +147,10 @@ jobs:
       - name: Check Kernel constructor lints
         env:
           DYLINT_RUSTFLAGS: >-
-            -Dkernel_named_nullability -Dkernel_predicate_constant
-            -Dkernel_expression_literal -Dkernel_null_literal
+            -Dkernel_named_nullability -Dkernel_expression_literal
+            -Dkernel_null_literal -Dkernel_predicate_constant
             -Akernel_vec_parameter_into_iterator -Akernel_data_type_parameter_into
+            -Akernel_prefer_guard_clause -Akernel_multiline_nested_calls
         run: >-
           cargo dylint --path tools/kernel-dylint --fail-on-no-libraries
           -p delta_kernel -- --lib --all-features --locked

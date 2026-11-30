@@ -419,3 +419,515 @@ mod parameters {
         }
     }
 }
+
+mod guard_clauses {
+    fn function_return(input: Option<i32>, output: &mut Vec<i32>) -> i32 {
+        if let Some(value) = input {
+            output.push(value);
+            value + 1
+        } else {
+            return 0;
+        }
+    }
+
+    fn function_statement(input: Option<i32>, output: &mut Vec<i32>) {
+        if let Some(value) = input {
+            output.push(value);
+            output.push(value + 1);
+        } else {
+            return;
+        };
+    }
+
+    fn success_also_returns(input: Option<i32>, output: &mut Vec<i32>) -> i32 {
+        if let Some(value) = input {
+            output.push(value);
+            return value + 1;
+        } else {
+            return 0;
+        }
+    }
+
+    fn for_tail(values: &[Option<i32>], output: &mut Vec<i32>, skipped: &mut usize) {
+        for input in values {
+            if let Some(value) = *input {
+                // expect: kernel_prefer_guard_clause
+                output.push(value);
+                output.push(value + 1);
+            } else {
+                *skipped += 1;
+            }
+        }
+    }
+
+    fn while_tail(
+        input: Option<i32>,
+        remaining: &mut usize,
+        output: &mut Vec<i32>,
+        skipped: &mut usize,
+    ) {
+        while *remaining > 0 {
+            *remaining -= 1;
+            if let Some(value) = input {
+                // expect: kernel_prefer_guard_clause
+                output.push(value);
+                output.push(value + 1);
+            } else {
+                *skipped += 1;
+            }
+        }
+    }
+
+    fn explicit_continue(values: &[Option<i32>], output: &mut Vec<i32>) {
+        for input in values {
+            if let Some(value) = *input {
+                output.push(value);
+                output.push(value + 1);
+            } else {
+                continue;
+            }
+        }
+    }
+
+    fn explicit_break(input: Option<i32>, output: &mut Vec<i32>) {
+        loop {
+            if let Some(value) = input {
+                output.push(value);
+                output.push(value + 1);
+                return;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn returning_success_with_skip(input: Option<i32>, output: &mut Vec<i32>, skipped: &mut usize) {
+        loop {
+            if let Some(value) = input {
+                output.push(value);
+                return;
+            } else {
+                *skipped += 1;
+            }
+        }
+    }
+
+    fn nested_loop(values: &[Option<i32>], output: &mut Vec<i32>, skipped: &mut usize) {
+        for _ in 0..2 {
+            for input in values {
+                if let Some(value) = *input {
+                    // expect: kernel_prefer_guard_clause
+                    output.push(value);
+                    output.push(value + 1);
+                } else {
+                    *skipped += 1;
+                }
+            }
+        }
+    }
+
+    fn retained_postlude(values: &[Option<i32>], output: &mut Vec<i32>, skipped: &mut usize) {
+        for input in values {
+            if let Some(value) = *input {
+                output.push(value);
+                output.push(value + 1);
+            } else {
+                *skipped += 1;
+            }
+            output.push(99);
+        }
+    }
+
+    fn function_postlude(input: Option<i32>, output: &mut Vec<i32>) {
+        if let Some(value) = input {
+            output.push(value);
+            output.push(value + 1);
+        } else {
+            return;
+        }
+        output.push(99);
+    }
+
+    fn no_exit_outside_loop(input: Option<i32>, output: &mut Vec<i32>) {
+        if let Some(value) = input {
+            output.push(value);
+            output.push(value + 1);
+        } else {
+            output.push(0);
+        }
+    }
+
+    fn initialized(input: Option<i32>) -> i32 {
+        let result = if let Some(value) = input {
+            let doubled = value * 2;
+            doubled + 1
+        } else {
+            return 0;
+        };
+        result
+    }
+
+    fn nested_initializer(input: Option<i32>) -> i32 {
+        let result = {
+            if let Some(value) = input {
+                let doubled = value * 2;
+                doubled + 1
+            } else {
+                return 0;
+            }
+        };
+        result
+    }
+
+    fn argument(input: Option<i32>) -> i32 {
+        std::hint::black_box(if let Some(value) = input {
+            let doubled = value * 2;
+            doubled + 1
+        } else {
+            return 0;
+        })
+    }
+
+    fn discarded_value(input: Option<i32>, output: &mut Vec<i32>) {
+        if let Some(value) = input {
+            output.push(value);
+            value + 1
+        } else {
+            return;
+        };
+    }
+
+    fn nested_closure(input: Option<i32>, output: &mut Vec<i32>) {
+        let mut work = || {
+            if let Some(value) = input {
+                output.push(value);
+                output.push(value + 1);
+            } else {
+                return;
+            }
+        };
+        work();
+    }
+
+    fn exit_in_closure(input: Option<i32>, output: &mut Vec<i32>) {
+        if let Some(value) = input {
+            output.push(value);
+            output.push(value + 1);
+        } else {
+            (|| return)();
+        }
+    }
+
+    fn exit_in_nested_loop(values: &[Option<i32>], output: &mut Vec<i32>) {
+        for input in values {
+            if let Some(value) = *input {
+                output.push(value);
+                output.push(value + 1);
+            } else {
+                for _ in 0..2 {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn else_if(input: Option<i32>, output: &mut Vec<i32>) {
+        if let Some(value) = input {
+            output.push(value);
+            output.push(value + 1);
+        } else if let Some(value) = input {
+            output.push(value);
+            output.push(value + 1);
+        } else {
+            return;
+        }
+    }
+
+    fn condition_guard(input: Option<i32>, output: &mut Vec<i32>) {
+        if let Some(value) = input
+            && value > 0
+        {
+            output.push(value);
+            output.push(value + 1);
+        } else {
+            return;
+        }
+    }
+
+    fn reference_binding(input: Option<i32>, output: &mut Vec<i32>) {
+        if let Some(ref value) = input {
+            output.push(*value);
+            output.push(*value + 1);
+        } else {
+            return;
+        }
+    }
+
+    fn already_guarded(input: Option<i32>, output: &mut Vec<i32>) {
+        let Some(value) = input else { return };
+        output.push(value);
+        output.push(value + 1);
+    }
+
+    fn loop_already_guarded(values: &[Option<i32>], output: &mut Vec<i32>, skipped: &mut usize) {
+        for input in values {
+            let Some(value) = *input else {
+                *skipped += 1;
+                continue;
+            };
+            output.push(value);
+            output.push(value + 1);
+        }
+    }
+
+    macro_rules! generated_guard {
+        ($input:expr, $output:expr) => {
+            if let Some(value) = $input {
+                $output.push(value);
+                $output.push(value + 1);
+            } else {
+                return;
+            }
+        };
+    }
+
+    fn generated(input: Option<i32>, output: &mut Vec<i32>) {
+        generated_guard!(input, output);
+    }
+}
+
+mod nested_calls {
+    use delta_kernel::expressions::StructData;
+
+    use super::*;
+
+    fn identity(value: usize) -> usize {
+        value
+    }
+    fn combine_numbers(left: usize, right: usize) -> usize {
+        left + right
+    }
+    fn combine_text(left: &str, right: &str) -> usize {
+        left.len() + right.len()
+    }
+    fn owned_text(left: &str, right: &str) -> String {
+        [left, right].concat()
+    }
+    fn borrowed_len(value: &String) -> usize {
+        value.len()
+    }
+    fn try_text(left: &str, right: &str) -> Result<usize, ()> {
+        Ok(combine_text(left, right))
+    }
+    fn is_positive(value: usize) -> bool {
+        value > 0
+    }
+    fn boolean_identity(value: bool) -> bool {
+        value
+    }
+    fn use_closure(value: impl FnOnce() -> usize) -> usize {
+        value()
+    }
+    fn outer_with_a_name_long_enough_that_combining_a_nested_call_wraps_the_line(
+        value: usize,
+    ) -> usize {
+        value
+    }
+
+    fn outermost_only() {
+        // expect-next: kernel_multiline_nested_calls
+        let _ = identity(identity(combine_text(
+            "first_argument_long_enough_to_force_the_nested_expression_to_wrap",
+            "second_argument_long_enough_to_keep_the_combined_call_multiline",
+        )));
+    }
+
+    fn one_line_child() {
+        // expect-next: kernel_multiline_nested_calls
+        let _ = outer_with_a_name_long_enough_that_combining_a_nested_call_wraps_the_line(
+            combine_numbers(123_456, 654_321),
+        );
+    }
+
+    fn borrowed_argument() {
+        // expect-next: kernel_multiline_nested_calls
+        let _ = borrowed_len(&owned_text(
+            "first_argument_long_enough_to_force_the_nested_expression_to_wrap",
+            "second_argument_long_enough_to_keep_the_combined_call_multiline",
+        ));
+    }
+
+    fn question_mark() -> Result<(), ()> {
+        // expect-next: kernel_multiline_nested_calls
+        let _ = identity(try_text(
+            "first_argument_long_enough_to_force_the_nested_expression_to_wrap",
+            "second_argument_long_enough_to_keep_the_combined_call_multiline",
+        )?);
+        Ok(())
+    }
+
+    struct Receiver;
+    impl Receiver {
+        fn accept(&self, value: usize) -> usize {
+            value
+        }
+        fn next(self) -> Self {
+            self
+        }
+    }
+
+    fn method_argument() -> Result<(), ()> {
+        // expect-next: kernel_multiline_nested_calls
+        let _ = Receiver.accept(try_text(
+            "first_argument_long_enough_to_force_the_nested_expression_to_wrap",
+            "second_argument_long_enough_to_keep_the_combined_call_multiline",
+        )?);
+        Ok(())
+    }
+
+    fn aliases_and_unrelated_names() {
+        use combine_text as unrelated_constructor;
+        // expect-next: kernel_multiline_nested_calls
+        let _ = identity(unrelated_constructor(
+            "first_argument_long_enough_to_force_the_nested_expression_to_wrap",
+            "second_argument_long_enough_to_keep_the_combined_call_multiline",
+        ));
+    }
+
+    fn kernel_enum_constructor() -> delta_kernel::KernelResult<Scalar> {
+        // expect-next: kernel_multiline_nested_calls
+        let value = Scalar::Struct(StructData::try_new(
+            std::sync::Arc::new(delta_kernel::schema::StructType::try_new([
+                StructField::nullable(
+                    "a_long_field_name_to_keep_the_constructor_wrapped",
+                    DataType::INTEGER,
+                ),
+            ])?),
+            vec![Scalar::Integer(42)],
+        )?);
+        Ok(value)
+    }
+
+    fn compact() {
+        let _ = identity(identity(combine_numbers(1, 2)));
+    }
+
+    fn one_call_simple_arguments() {
+        let _ = combine_text(
+            "first_argument_long_enough_to_force_the_nested_expression_to_wrap",
+            "second_argument_long_enough_to_keep_the_combined_call_multiline",
+        );
+    }
+
+    fn fluent_receiver_chain() {
+        let _ = Receiver.next().next().next();
+    }
+
+    fn short_argument_in_wrapped_receiver_chain() {
+        let _ = Receiver
+            .next()
+            .next()
+            .next()
+            .next()
+            .next()
+            .next()
+            .next()
+            .next()
+            .accept(combine_numbers(1, 2));
+    }
+
+    fn select_callback(_: &str, _: &str) -> fn(usize) -> usize {
+        identity
+    }
+
+    fn wrapped_callee_with_compact_invocation() {
+        let _ = select_callback(
+            "first_argument_long_enough_to_force_the_nested_expression_to_wrap",
+            "second_argument_long_enough_to_keep_the_combined_call_multiline",
+        )(combine_numbers(1, 2));
+    }
+
+    fn comment_forced_wrapping() {
+        let _ = identity(
+            // Keep this explanation next to the argument.
+            combine_numbers(1, 2),
+        );
+    }
+
+    fn conditional_argument(branch: bool) {
+        let _ = identity(if branch {
+            combine_text(
+                "first_argument_long_enough_to_force_the_nested_expression_to_wrap",
+                "second_argument_long_enough_to_keep_the_combined_call_multiline",
+            )
+        } else {
+            0
+        });
+    }
+
+    fn matched_argument(branch: bool) {
+        let _ = identity(match branch {
+            true => identity(combine_text(
+                "first_argument_long_enough_to_force_the_nested_expression_to_wrap",
+                "second_argument_long_enough_to_keep_the_combined_call_multiline",
+            )),
+            false => 0,
+        });
+    }
+
+    fn short_circuit(branch: bool) {
+        let _ = boolean_identity(
+            branch
+                && is_positive(combine_text(
+                    "first_argument_long_enough_to_force_the_nested_expression_to_wrap",
+                    "second_argument_long_enough_to_keep_the_combined_call_multiline",
+                )),
+        );
+    }
+
+    fn closure_argument() {
+        let _ = use_closure(|| {
+            identity(combine_text(
+                "first_argument_long_enough_to_force_the_nested_expression_to_wrap",
+                "second_argument_long_enough_to_keep_the_combined_call_multiline",
+            ))
+        });
+    }
+
+    const fn constant_function_with_a_name_long_enough_to_force_nested_wrapping(
+        value: usize,
+    ) -> usize {
+        value
+    }
+    const fn constant_context() -> usize {
+        constant_function_with_a_name_long_enough_to_force_nested_wrapping(
+            constant_function_with_a_name_long_enough_to_force_nested_wrapping(1),
+        )
+    }
+    static CONSTANT_CONTEXT: usize =
+        constant_function_with_a_name_long_enough_to_force_nested_wrapping(
+            constant_function_with_a_name_long_enough_to_force_nested_wrapping(1),
+        );
+
+    #[rustfmt::skip]
+    fn formatting_skipped() -> usize {
+        identity(
+            combine_numbers(
+                1,
+                2,
+            ),
+        )
+    }
+
+    macro_rules! generated_nested {
+        () => {
+            identity(combine_text(
+                "first_argument_long_enough_to_force_the_nested_expression_to_wrap",
+                "second_argument_long_enough_to_keep_the_combined_call_multiline",
+            ))
+        };
+    }
+    fn generated() {
+        let _ = generated_nested!();
+    }
+}

@@ -1,7 +1,7 @@
 # Kernel Dylint rules
 
-These compiler lints resolve Kernel's defining crate, types, and functions. They catch aliases
-of Kernel APIs and ignore unrelated APIs with the same names.
+These compiler lints resolve the defining crate, types, and functions. They catch aliases of
+Kernel APIs and ignore unrelated APIs with the same names.
 
 | Lint | Prefer |
 |---|---|
@@ -11,6 +11,8 @@ of Kernel APIs and ignore unrelated APIs with the same names.
 | `kernel_predicate_constant` | `Predicate::TRUE` / `FALSE` over `Predicate::literal(true/false)` |
 | `kernel_vec_parameter_into_iterator` | Consider `impl IntoIterator<Item = T>` for a vector only consumed by one iterator pipeline |
 | `kernel_data_type_parameter_into` | Consider `impl Into<DataType>` for a value only forwarded to a conversion constructor |
+| `kernel_prefer_guard_clause` | Review a loop-tail `if let` with short skip work for a guard and flatter success path |
+| `kernel_multiline_nested_calls` | Review nested call arguments when rustfmt wraps the combined invocation |
 
 The lints emit warnings with help text. They do not apply edits or add imports. Runtime boolean
 values and macro expansions are excluded. Helper implementations that delegate to the longer
@@ -45,13 +47,54 @@ the conversion bound. The rule checks the actual standard `Into<DataType>` bound
 it does not infer generic support from a method name. Clones, borrows, matches, storage, helper
 forwarding, and multiple uses are excluded.
 
+## Guard-clause rule scope
+
+`kernel_prefer_guard_clause` is advisory and emits review candidates without edits. It recognizes
+a plain `if let` at the end of an immediate loop body, with at least two top-level unit-valued
+success operations and one to three short, nondivergent skip-work operations. The skip work can
+become the guard's failure block followed by `continue`. The rule recognizes the compiler's
+`for` and `while` control flow and requires the immediate loop body.
+
+Retained postludes, call arguments, initializers, else-if/let chains, closures, explicit reference
+bindings, `@`/or patterns, labeled exits, and macro-generated control flow are excluded. Logging
+macros inside retained skip work are opaque statements. The loop-tail rule omits compound skip
+work such as nested loops or conditionals. Function tails, explicit return/continue/break branches,
+and diverging success paths are left to Clippy. The rule does not prove automatic equivalence:
+review binding scope, temporary lifetimes, drop order, and observable behavior before applying the
+suggestion.
+
+## Nested-call rule scope
+
+`kernel_multiline_nested_calls` is advisory. It considers an authored call or method invocation
+whose argument list wraps and directly contains another call. The nested call may fit on one
+line. Compact nested calls stay inline; one wrapped call with simple arguments does not warn.
+Receiver-only fluent chains and multiline curried callees are excluded when their actual
+invocation fits on one line. Only the outermost relevant call chain warns. Parentheses, borrows,
+and `?` are transparent; `if`, `match`, short-circuit conditions, and closures are not traversed.
+
+After finding a structural candidate, the rule runs the pinned toolchain's `rustfmt --check`
+once per source file, using the crate edition and that file's project configuration. Child
+modules are skipped by the probe, and it never writes files. Only already-formatted files warn;
+unavailable formatters, unformatted files, `rustfmt::skip` scopes, macro-generated calls, and
+const/static/const-fn contexts are omitted. Comment markers inside an invocation also suppress
+it conservatively, including markers inside string literals.
+
+The probe verifies the current formatter-wrapped layout. It does not prove that extracting a
+particular argument will make the parent fit on one line. Named statements need review for
+argument evaluation order, `?` propagation timing, conditional execution, and temporary, drop,
+and borrow lifetimes. The rule proposes no automatic rewrite or general statement-length limit.
+
 ## Prefer Clippy when it covers the pattern
 
-Check Clippy's catalog and compile a representative example before adding a custom rule.
-`ptr_arg` concerns borrowed containers and `needless_pass_by_value` concerns unconsumed values.
-The vector parameter rule addresses a consumed vector, excluding Clippy's `iter_count`,
-`suspicious_map`, and `double_ended_iterator_last` cases. The data type rule checks the actual
-conversion bound on the called constructor.
+Before adding a custom rule, check Clippy's lint catalog and compile a representative example
+with the relevant stock lints enabled. These advisory rules cover narrower gaps:
+
+| Custom rule | Clippy coverage and remaining gap |
+|---|---|
+| Owned iterator parameter | `ptr_arg` concerns borrowed containers; `needless_pass_by_value` concerns unconsumed values. This rule generalizes consumed vector parameters. `iter_count`, `suspicious_map`, and `double_ended_iterator_last` cases are excluded. |
+| `Into<DataType>` parameter | The value is consumed by a verified conversion-bound constructor; Clippy's borrowing suggestions do not propagate that bound to the wrapper's signature. |
+| Loop skip-work guard | `manual_let_else` covers initializer extraction. `needless_return`, `needless_continue`, `redundant_else`, `never_loop`, and `while_let_loop` own the explicit-exit cases; only loop-tail skip work remains custom. |
+| Formatter-wrapped nested calls | `excessive_nesting` measures nested blocks and item scopes. It does not check formatter-wrapped call arguments or propose named intermediate statements for this layout. |
 
 ## Run
 
@@ -63,7 +106,7 @@ rustup toolchain install nightly-2026-07-20 --profile minimal \
 cargo +nightly-2026-07-20 install cargo-dylint dylint-link --version 6.4.0 --locked
 ```
 
-Run the real-Kernel fixtures and the manual repository audit from the root:
+Run from the repository root:
 
 ```sh
 python3 tools/kernel-dylint/test.py
@@ -71,24 +114,37 @@ cargo dylint --path tools/kernel-dylint --fail-on-no-libraries \
   -p delta_kernel -- --lib --all-features --locked
 ```
 
-The library and fixtures use independent workspaces and lockfiles, keeping the pinned compiler
-dependency separate from Kernel's MSRV and root dependencies. The fixture harness requires the
-expected diagnostics, clean negative examples, and unchanged lockfiles. Fixtures cover direct
-calls, aliases, runtime values, preferred constructors, local lookalikes, explicit allowances,
-and macro-generated calls.
+Dylint builds and loads the library with its pinned nightly. The library and fixture have
+independent Cargo workspaces and lockfiles so this compiler dependency does not change Kernel's
+MSRV or root lockfile. `CARGO_TARGET_DIR` can keep these builds separate from normal Kernel builds.
 
-Parameter fixtures also compile proposed generic signatures with arrays and container data
-types. Negative examples cover borrowed or repeated uses, extra iterator capabilities, captures,
-trait-object and foreign boundaries, and already-generic parameters.
+The fixture test fails if any expected warning is missing, if a negative example warns, or if
+Dylint changes either standalone lockfile. It uses the real Kernel crate and covers aliased
+types/functions, local lookalikes, runtime booleans, preferred constructors, explicit suppression,
+and generated code.
 
-CI enforces the constructor rules in the Kernel library. The fixture step retains warnings
-to verify expected diagnostics and clean negatives. Its production command is:
+The parameter fixtures also compile representative proposed generic signatures with arrays and
+container data types, and cover borrowed/multiple uses, iterator capability requirements,
+captures, trait object boundaries, foreign functions, and already-generic parameters. Guard-clause
+fixtures cover loop skip-work positives and Clippy-owned function/exit cases as negatives, plus
+retained postludes, nested loops and closures, expression contexts, and already-guarded code.
+
+Nested-call fixtures include a real Kernel enum constructor, `?` and borrow wrappers, a one-line
+child whose combined call wraps, compact/fluent/conditional/closure negatives, and skipped
+formatting. The harness generates a separate unformatted crate to check suppression and prove
+the formatter probe leaves the source unchanged.
+
+The repository check above is a manual audit: advisory findings remain visible at warning level.
+CI rejects constructor warnings in the Kernel library and explicitly allows the four advisory
+rules in its production check so existing review candidates do not fill every PR's CI log:
 
 ```sh
-DYLINT_RUSTFLAGS='-Dkernel_named_nullability -Dkernel_predicate_constant -Dkernel_expression_literal -Dkernel_null_literal -Akernel_vec_parameter_into_iterator -Akernel_data_type_parameter_into' \
+DYLINT_RUSTFLAGS='-Dkernel_named_nullability -Dkernel_expression_literal -Dkernel_null_literal -Dkernel_predicate_constant -Akernel_vec_parameter_into_iterator -Akernel_data_type_parameter_into -Akernel_prefer_guard_clause -Akernel_multiline_nested_calls' \
   cargo dylint --path tools/kernel-dylint --fail-on-no-libraries \
   -p delta_kernel -- --lib --all-features --locked
 ```
 
-Parameter rules remain advisory and are explicitly allowed in the production check. Run the
-manual audit without `DYLINT_RUSTFLAGS` to inspect their candidates.
+The fixture step leaves these lints at warning level to check expected diagnostics and clean
+negative examples. The production step enforces the constructor lints and suppresses the advisory
+rules; unrelated nightly warnings are unaffected. Run the manual audit above
+without `DYLINT_RUSTFLAGS` to inspect advisory findings.

@@ -7,6 +7,41 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
+
+
+def check_unformatted(command: list[str], env: dict[str, str]) -> bool:
+    """Keep deliberately unformatted input outside the repository's formatter checks."""
+    with tempfile.TemporaryDirectory(prefix="kernel-dylint-unformatted-") as directory:
+        project = Path(directory)
+        (project / "src").mkdir()
+        (project / "Cargo.toml").write_text(
+            '[package]\nname="unformatted_fixture"\nversion="0.0.0"\nedition="2024"\n[workspace]\n'
+        )
+        (project / "Cargo.lock").write_text(
+            'version = 4\n[[package]]\nname = "unformatted_fixture"\nversion = "0.0.0"\n'
+        )
+        source = project / "src" / "lib.rs"
+        before = "pub fn outer(x:i32)->i32{x}\nfn inner(x:i32)->i32{x}\npub fn inspect()->i32{outer(\ninner(\n1,\n),\n)}\n"
+        source.write_text(before)
+        probe = command.copy()
+        probe[probe.index("--manifest-path") + 1] = str(project / "Cargo.toml")
+        result = subprocess.run(probe, cwd=project, env=env, text=True, capture_output=True)
+        warnings = []
+        for line in result.stdout.splitlines():
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if record.get("reason") == "compiler-message":
+                code = (record["message"].get("code") or {}).get("code", "")
+                if code.startswith("kernel_"):
+                    warnings.append(code)
+        if result.returncode or warnings or source.read_text() != before:
+            print(result.stderr, file=sys.stderr)
+            print(f"Unformatted/read-only formatter fixture failed: {warnings}", file=sys.stderr)
+            return False
+    return True
 
 
 def main() -> int:
@@ -70,6 +105,8 @@ def main() -> int:
         print("\n".join(rendered), file=sys.stderr)
         print(f"Missing diagnostics: {dict(expected - actual)}", file=sys.stderr)
         print(f"Unexpected diagnostics: {dict(actual - expected)}", file=sys.stderr)
+        return 1
+    if not check_unformatted(command, env):
         return 1
     print(f"Dylint fixtures passed: {sum(actual.values())} expected diagnostics; negatives clean")
     return 0
