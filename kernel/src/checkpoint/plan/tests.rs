@@ -15,19 +15,18 @@ use crate::action_reconciliation::plan::action_set::ActionSet;
 use crate::actions::{
     CHECKPOINT_METADATA_FIELD, CHECKPOINT_METADATA_NAME, CheckpointMetadata, Metadata, Protocol,
 };
-use crate::arrow::array::{AsArray as _, StringArray};
-use crate::arrow::compute::{filter, filter_record_batch, is_not_null, or};
+use crate::arrow::array::{Array as _, AsArray as _, Int64Array, StringArray};
+use crate::arrow::compute::{cast, filter_record_batch, is_not_null, is_null, or};
+use crate::arrow::datatypes::Int64Type;
 use crate::arrow::record_batch::RecordBatch;
 use crate::checkpoint::{CheckpointSpec, V2CheckpointConfig};
-use crate::committer::FileSystemCommitter;
-use crate::engine::PanicEngine;
 use crate::engine::arrow_conversion::TryFromArrow as _;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
 use crate::engine::arrow_utils::parse_json_impl;
 use crate::engine::sync::SyncEngine;
-use crate::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use crate::plans::ir::nodes::WriteParquet;
-use crate::schema::{StructType, schema};
+use crate::engine::{DelegatingEngine, PanicEngine};
+use crate::schema::{SchemaStructPatchBuilder, StructType, schema};
+use crate::struct_patch::ProjectionStructPatchBuilder;
 use crate::transaction::UpdateTableOperation;
 use crate::unit_test_utils::copy_test_table;
 use crate::unit_test_utils::plans::{execute_plan as execute, json_rows};
@@ -327,6 +326,12 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
         "maxValues":{"long_col":7},"nullCount":{"long_col":0}})
         .to_string()
     );
+    let tombstone = json!({"path":"same-path.parquet","deletionTimestamp":101,
+        "dataChange":true,"extendedFileMetadata":true,"partitionValues":{"part":"US"},
+        "size":10,"baseRowId":40,"defaultRowCommitVersion":1,
+        "stats":"{\"numRecords\":2}","tags":{"source":"commit"},
+        "deletionVector":{"storageType":"p","pathOrInlineDv":"file:///dv.bin","offset":0,
+            "sizeInBytes":1,"cardinality":1}});
     let keep_stats: Value = serde_json::from_str(keep["add"]["stats"].as_str().unwrap())?;
     let file_stats: Value = serde_json::from_str(
         add("same-path.parquet", Some(10))["add"]["stats"]
@@ -358,6 +363,7 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
             add("same-path.parquet", Some(0)),
             add("same-path.parquet", Some(10)),
             json!({"txn":{"appId":"app","version":50,"lastUpdated":999}}),
+            json!({"txn":{"appId":"legacy","version":50,"lastUpdated":999}}),
             json!({"domainMetadata":{"domain":"deleted","configuration":"old","removed":false}}),
             json!({"domainMetadata":{"domain":"updated","configuration":"old","removed":false}}),
         ],
@@ -366,9 +372,7 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
             json!({"metaData":metadata}),
             json!({"remove":{"path":"expired.parquet","deletionTimestamp":100,"dataChange":true}}),
             json!({"remove":{"path":"recent.parquet","deletionTimestamp":101,"dataChange":true}}),
-            json!({"remove":{"path":"same-path.parquet","deletionTimestamp":101,"dataChange":true,
-            "deletionVector":{"storageType":"p","pathOrInlineDv":"file:///dv.bin","offset":0,
-                "sizeInBytes":1,"cardinality":1}}}),
+            json!({"remove":tombstone}),
             json!({"txn":{"appId":"app","version":1,"lastUpdated":100}}),
             json!({"txn":{"appId":"legacy","version":1}}),
             json!({"txn":{"appId":"recent","version":1,"lastUpdated":101}}),
@@ -393,10 +397,14 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
         .await
         .unwrap();
         if version == 1 {
+            // Preserve inline and sidecar source fixtures independently of the executor route.
+            let checkpoint_engine =
+                DelegatingEngine::new(Arc::new(SyncEngine::new_with_store(store.clone())))
+                    .without_plan_executor();
             Snapshot::builder_for(table.table_root())
                 .build(&engine)
                 .unwrap()
-                .checkpoint(&engine, Some(&spec))?;
+                .checkpoint(&checkpoint_engine, Some(&spec))?;
         }
     }
     let snapshot = Snapshot::builder_for(table.table_root())
@@ -521,11 +529,11 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
 | keep.parquet      | {}              | 10   | 1                | false      |                                                                                              |
 | same-path.parquet | {}              | 10   | 1                | false      | {storageType: p, pathOrInlineDv: file:///dv.bin, offset: 10, sizeInBytes: 1, cardinality: 1} |
 +-------------------+-----------------+------+------------------+------------+----------------------------------------------------------------------------------------------+"#),
-        ("remove", &["path", "deletionTimestamp", "dataChange", "deletionVector"][..], r#"+-------------------+-------------------+------------+---------------------------------------------------------------------------------------------+
-| path              | deletionTimestamp | dataChange | deletionVector                                                                              |
-+-------------------+-------------------+------------+---------------------------------------------------------------------------------------------+
-| same-path.parquet | 101               | false      | {storageType: p, pathOrInlineDv: file:///dv.bin, offset: 0, sizeInBytes: 1, cardinality: 1} |
-+-------------------+-------------------+------------+---------------------------------------------------------------------------------------------+"#),
+        ("remove", &["path", "deletionTimestamp", "dataChange", "extendedFileMetadata", "partitionValues", "size", "deletionVector", "baseRowId", "defaultRowCommitVersion"][..], r#"+-------------------+-------------------+------------+----------------------+-----------------+------+---------------------------------------------------------------------------------------------+-----------+-------------------------+
+| path              | deletionTimestamp | dataChange | extendedFileMetadata | partitionValues | size | deletionVector                                                                              | baseRowId | defaultRowCommitVersion |
++-------------------+-------------------+------------+----------------------+-----------------+------+---------------------------------------------------------------------------------------------+-----------+-------------------------+
+| same-path.parquet | 101               | false      | true                 | {part: US}      | 10   | {storageType: p, pathOrInlineDv: file:///dv.bin, offset: 0, sizeInBytes: 1, cardinality: 1} | 40        | 1                       |
++-------------------+-------------------+------------+----------------------+-----------------+------+---------------------------------------------------------------------------------------------+-----------+-------------------------+"#),
         ("txn", &["appId", "version", "lastUpdated"][..], r#"+--------+---------+-------------+
 | appId  | version | lastUpdated |
 +--------+---------+-------------+
@@ -626,6 +634,21 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
             ::test_utils::sort_lines!(expected);
             ::test_utils::assert_batches_sorted_eq!(expected, &actual);
         }
+        for batch in batches {
+            let remove = batch.column_by_name("remove").unwrap().as_struct();
+            for field in ["stats", "tags"] {
+                assert!(remove.column_by_name(field).is_none());
+            }
+            for action in ["add", "remove"] {
+                let files = batch.column_by_name(action).unwrap().as_struct();
+                let paths = files.column_by_name("path").unwrap();
+                let changes = files.column_by_name("dataChange").unwrap().as_boolean();
+                for row in 0..batch.num_rows() {
+                    assert_eq!(files.is_null(row), paths.is_null(row));
+                    assert!(!changes.value(row));
+                }
+            }
+        }
         let rows = json_rows(batches, true)?;
         assert_eq!(
             rows.len(),
@@ -636,6 +659,20 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
             .chain(v2.then_some(CHECKPOINT_METADATA_NAME))
         {
             assert_eq!(rows.iter().filter(|row| !row[name].is_null()).count(), 1);
+        }
+        let remove = &rows
+            .iter()
+            .find(|row| row["remove"]["path"] == "same-path.parquet")
+            .unwrap()["remove"];
+        for field in [
+            "deletionVector",
+            "baseRowId",
+            "defaultRowCommitVersion",
+            "partitionValues",
+            "size",
+            "extendedFileMetadata",
+        ] {
+            assert_eq!(remove[field], tombstone[field]);
         }
         for row in rows {
             assert_eq!(
@@ -679,6 +716,8 @@ pub(super) async fn checkpoint_representation_table(
     v2: bool,
     compatible: bool,
     write_struct: bool,
+    partial_native: bool,
+    source_json: bool,
     with_variant: bool,
 ) -> KernelResult<(TestTable, SnapshotRef, SyncEngine), Box<dyn std::error::Error>> {
     let schema = partitioned_schema().project(&["value", "part_long", "part_int"])?;
@@ -766,6 +805,12 @@ pub(super) async fn checkpoint_representation_table(
             },
             writer.schema_context.partition_schema.as_deref(),
         )?
+    } else if partial_native {
+        build_checkpoint_read_schema(
+            &writer.schema_context.checkpoint_base_schema,
+            &schema! { nullable "numRecords": LONG },
+            writer.schema_context.partition_schema.as_deref(),
+        )?
     } else if compatible {
         writer.read_schema.clone()
     } else {
@@ -774,6 +819,15 @@ pub(super) async fn checkpoint_representation_table(
             &schema! { nullable "minValues": { nullable "value": STRING } },
             Some(&schema! { nullable "part_long": STRING }),
         )?
+    };
+    let available = if source_json {
+        available
+    } else {
+        Arc::new(
+            SchemaStructPatchBuilder::new()
+                .drop_at(["add"], "stats")
+                .build(&available)?,
+        )
     };
     let mut input = Vec::new();
     if v2 {
@@ -784,7 +838,10 @@ pub(super) async fn checkpoint_representation_table(
         ("base.parquet", 20),
         ("json.parquet", 40),
         ("sparse.parquet", 50),
-    ] {
+    ]
+    .into_iter()
+    .filter(|(path, _)| source_json || !matches!(*path, "json.parquet" | "sparse.parquet"))
+    {
         let mut row = file(path, id);
         row["add"]["stats_parsed"] = if path == "json.parquet" {
             Value::Null
@@ -797,7 +854,7 @@ pub(super) async fn checkpoint_representation_table(
         } else {
             json!({"minValues":{"value":"incompatible"}})
         };
-        if compatible && path == "native.parquet" {
+        if compatible && !partial_native && path == "native.parquet" {
             row["add"]["stats"] = Value::Null;
         }
         row["add"]["partitionValues_parsed"] = if compatible {
@@ -850,16 +907,30 @@ pub(super) async fn checkpoint_representation_table(
 }
 
 #[rstest]
+#[case::complete(true, false, true)]
+#[case::incompatible(false, false, true)]
+#[case::partial_with_json(true, true, true)]
+#[case::partial_native_only(true, true, false)]
 #[tokio::test]
 async fn checkpoint_uses_declared_metadata_representations(
     #[values(false, true)] v2: bool,
-    #[values(false, true)] compatible: bool,
+    #[case] compatible: bool,
+    #[case] partial_native: bool,
+    #[case] source_json: bool,
     #[values(false, true)] write_json: bool,
     #[values(false, true)] write_struct: bool,
     #[values(false, true)] parsed_partitions: bool,
 ) -> KernelResult<(), Box<dyn std::error::Error>> {
-    let (_table, snapshot, engine) =
-        checkpoint_representation_table(v2, compatible, write_struct, false).await?;
+    let (_table, snapshot, engine) = checkpoint_representation_table(
+        v2,
+        compatible,
+        write_struct,
+        partial_native,
+        source_json,
+        false,
+    )
+    .await?;
+    let has_bounds = |id| !partial_native || matches!(id, 50 | 30 | 40);
     let mut writer = snapshot.clone().create_checkpoint_writer(&engine)?;
     let shape = snapshot.checkpoint_info(&engine)?;
     let mut stats = if write_struct {
@@ -911,7 +982,10 @@ async fn checkpoint_uses_declared_metadata_representations(
         if write_json {
             let stats: Value = serde_json::from_str(row["add"]["stats"].as_str().unwrap())?;
             assert_eq!(stats["numRecords"], 10);
-            assert_eq!(stats["minValues"]["value"], expected_bound);
+            assert_eq!(
+                stats["minValues"]["value"].as_i64(),
+                has_bounds(id).then_some(expected_bound)
+            );
             if !compatible || matches!(id, 50 | 30 | 40) {
                 assert_eq!(stats["minValues"]["part_int"], id + 100);
                 assert!(row["add"]["stats"].as_str().unwrap().starts_with(' '));
@@ -920,8 +994,15 @@ async fn checkpoint_uses_declared_metadata_representations(
         }
         if write_struct {
             assert_eq!(row["add"]["stats_parsed"]["numRecords"], 10);
-            let expected = if compatible && id == 20 { 200 } else { id };
-            assert_eq!(row["add"]["stats_parsed"]["minValues"]["value"], expected);
+            let expected = if compatible && !partial_native && id == 20 {
+                200
+            } else {
+                id
+            };
+            assert_eq!(
+                row["add"]["stats_parsed"]["minValues"]["value"].as_i64(),
+                has_bounds(id).then_some(expected)
+            );
         }
         if matches!(
             row["add"]["path"].as_str(),
@@ -933,7 +1014,7 @@ async fn checkpoint_uses_declared_metadata_representations(
             assert_eq!(row["add"]["partitionValues_parsed"]["part_long"], id);
         }
     }
-    if compatible && write_json {
+    if compatible && !partial_native && write_json {
         let plan = planner
             .with_stats_filter(Some(
                 col!("add.stats_parsed.minValues.value").lt(lit(25i32)),
@@ -958,7 +1039,7 @@ async fn checkpoint_uses_declared_metadata_representations(
     }
     writer.schema_context.stats_config.write_stats_as_json = write_json;
     writer.schema_context.stats_config.write_stats_as_struct = write_struct;
-    let expected = compatible
+    let expected = (compatible && !partial_native)
         .then(|| {
             writer
                 .checkpoint_data(&engine)?
@@ -995,6 +1076,34 @@ async fn checkpoint_uses_declared_metadata_representations(
     }
     let plan = writer.declarative_checkpoint_data_plan(&engine)?;
     let actual = execute(&engine, plan)?;
+    for batch in actual.iter().filter(|_| v2 && write_struct) {
+        let batch = batch.normalize(".", None)?;
+        let ids = batch["add.partitionValues_parsed.part_long"].as_primitive::<Int64Type>();
+        let records = batch["add.stats_parsed.numRecords"].as_primitive::<Int64Type>();
+        assert_eq!(
+            records,
+            &Int64Array::from_iter(ids.iter().map(|id| id.map(|_| 10)))
+        );
+        for field in ["minValues", "maxValues", "nullCount"] {
+            let values = cast(
+                &batch[format!("add.stats_parsed.{field}.value").as_str()],
+                &crate::arrow::datatypes::DataType::Int64,
+            )?;
+            let values = values.as_primitive::<Int64Type>();
+            let expected = Int64Array::from_iter(ids.iter().map(|id| {
+                id.filter(|id| has_bounds(*id)).map(|id| {
+                    if field == "nullCount" {
+                        0
+                    } else if compatible && !partial_native && id == 20 {
+                        200
+                    } else {
+                        id
+                    }
+                })
+            }));
+            assert_eq!(values, &expected);
+        }
+    }
     if let Some(expected) = expected {
         let expected = checkpoint_reference_batches(&engine, &expected, ActionSet::ALL, v2)?;
         let expected = if write_struct {
@@ -1054,15 +1163,25 @@ async fn checkpoint_uses_declared_metadata_representations(
         ("tail.parquet", 30),
         ("json.parquet", 40),
         ("sparse.parquet", 50),
-    ] {
+    ]
+    .into_iter()
+    .filter(|(path, _)| source_json || !matches!(*path, "json.parquet" | "sparse.parquet"))
+    {
         let row = actual_rows
             .iter()
             .find(|row| row["add"]["path"] == path)
             .unwrap();
         assert_eq!(row["add"].get("stats_parsed").is_some(), v2 && write_struct);
         if v2 && write_struct {
-            let expected = if compatible && id == 20 { 200 } else { id };
-            assert_eq!(row["add"]["stats_parsed"]["minValues"]["value"], expected);
+            let expected = if compatible && !partial_native && id == 20 {
+                200
+            } else {
+                id
+            };
+            assert_eq!(
+                row["add"]["stats_parsed"]["minValues"]["value"].as_i64(),
+                has_bounds(id).then_some(expected)
+            );
             assert_eq!(row["add"]["partitionValues_parsed"]["part_long"], id);
         } else {
             assert!(row["add"].get("partitionValues_parsed").is_none());
@@ -1070,8 +1189,8 @@ async fn checkpoint_uses_declared_metadata_representations(
         if write_json {
             let stats: Value = serde_json::from_str(row["add"]["stats"].as_str().unwrap())?;
             assert_eq!(
-                stats["minValues"]["value"],
-                if compatible && id == 20 { 200 } else { id }
+                stats["minValues"]["value"].as_i64(),
+                has_bounds(id).then_some(if compatible && id == 20 { 200 } else { id })
             );
         }
     }
@@ -1080,7 +1199,7 @@ async fn checkpoint_uses_declared_metadata_representations(
             .iter()
             .filter(|row| !row[kind].is_null())
             .count()),
-        [5, 1, 1]
+        [3 + 2 * usize::from(source_json), 1, 1]
     );
 
     Ok(())
