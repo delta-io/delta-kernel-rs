@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use ::test_utils::table_builder::{FeatureSet, TableConfig, TestTableBuilder};
 use ::test_utils::{add_commit, record_batch_to_bytes};
 use itertools::Itertools as _;
@@ -10,6 +12,7 @@ use crate::arrow::array::{AsArray as _, StringArray};
 use crate::arrow::compute::{filter, is_not_null};
 use crate::arrow::record_batch::RecordBatch;
 use crate::checkpoint::{CheckpointSpec, V2CheckpointConfig};
+use crate::engine::DelegatingEngine;
 use crate::engine::arrow_utils::parse_json_impl;
 use crate::engine::sync::SyncEngine;
 use crate::object_store::ObjectStoreExt as _;
@@ -167,6 +170,12 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
         "maxValues":{"long_col":7},"nullCount":{"long_col":0}})
         .to_string()
     );
+    let tombstone = json!({"path":"same-path.parquet","deletionTimestamp":i64::MAX,
+        "dataChange":true,"extendedFileMetadata":true,"partitionValues":{"part":"US"},
+        "size":10,"baseRowId":40,"defaultRowCommitVersion":1,
+        "stats":"{\"numRecords\":2}","tags":{"source":"commit"},
+        "deletionVector":{"storageType":"p","pathOrInlineDv":"file:///dv.bin","offset":0,
+            "sizeInBytes":1,"cardinality":1}});
     let keep_stats: Value = serde_json::from_str(keep["add"]["stats"].as_str().unwrap())?;
     let file_stats: Value = serde_json::from_str(
         add("same-path.parquet", Some(10))["add"]["stats"]
@@ -202,6 +211,7 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
             add("same-path.parquet", Some(0)),
             add("same-path.parquet", Some(10)),
             json!({"txn":{"appId":"app","version":50,"lastUpdated":i64::MAX}}),
+            json!({"txn":{"appId":"legacy","version":50,"lastUpdated":i64::MAX}}),
             json!({"domainMetadata":{"domain":"deleted","configuration":"old","removed":false}}),
             json!({"domainMetadata":{"domain":"updated","configuration":"old","removed":false}}),
         ],
@@ -210,9 +220,7 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
             json!({"metaData":metadata}),
             json!({"remove":{"path":"expired.parquet","deletionTimestamp":0,"dataChange":true}}),
             json!({"remove":{"path":"recent.parquet","deletionTimestamp":i64::MAX,"dataChange":true}}),
-            json!({"remove":{"path":"same-path.parquet","deletionTimestamp":i64::MAX,"dataChange":true,
-            "deletionVector":{"storageType":"p","pathOrInlineDv":"file:///dv.bin","offset":0,
-                "sizeInBytes":1,"cardinality":1}}}),
+            json!({"remove":tombstone}),
             json!({"txn":{"appId":"app","version":1,"lastUpdated":0}}),
             json!({"txn":{"appId":"legacy","version":1}}),
             json!({"txn":{"appId":"recent","version":1,"lastUpdated":i64::MAX}}),
@@ -237,10 +245,14 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
         .await
         .unwrap();
         if version == 1 {
+            // Preserve inline and sidecar source fixtures independently of the executor route.
+            let checkpoint_engine =
+                DelegatingEngine::new(Arc::new(SyncEngine::new_with_store(store.clone())))
+                    .without_plan_executor();
             Snapshot::builder_for(table.table_root())
                 .build(&engine)
                 .unwrap()
-                .checkpoint(&engine, Some(&spec))?;
+                .checkpoint(&checkpoint_engine, Some(&spec))?;
         }
     }
     let snapshot = Snapshot::builder_for(table.table_root())
@@ -371,6 +383,20 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
             .count(),
         usize::from(v2),
     );
+    let removed = &rows
+        .iter()
+        .find(|row| row["remove"]["path"] == "same-path.parquet")
+        .unwrap()["remove"];
+    for field in [
+        "deletionVector",
+        "baseRowId",
+        "defaultRowCommitVersion",
+        "partitionValues",
+        "size",
+        "extendedFileMetadata",
+    ] {
+        assert_eq!(removed[field], tombstone[field]);
+    }
     for row in rows {
         if !row["checkpointMetadata"].is_null() {
             assert_eq!(row["checkpointMetadata"]["version"], snapshot.version());

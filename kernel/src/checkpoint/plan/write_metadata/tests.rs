@@ -282,20 +282,26 @@ fn checkpoint_validates_add_count_against_crc(
 }
 
 #[rstest]
-#[case::negative_actions(false, [-1, 0, 17], &["statistics", "root", "protocol", "metaData"], Some("Invalid checkpoint statistics"))]
-#[case::negative_adds(false, [1, -1, 17], &["statistics", "root", "protocol", "metaData"], Some("Invalid checkpoint statistics"))]
-#[case::too_many_adds(false, [1, 2, 17], &["statistics", "root", "protocol", "metaData"], Some("Invalid checkpoint statistics"))]
-#[case::too_few_non_adds(false, [2, 1, 17], &["statistics", "root", "protocol", "metaData"], Some("Invalid checkpoint statistics"))]
-#[case::empty_boundary(false, [2, 0, 17], &["statistics", "root", "protocol", "metaData"], None)]
-#[case::negative_bytes(false, [1, 0, -1], &["statistics", "root", "protocol", "metaData"], Some("Invalid checkpoint statistics"))]
-#[case::short_bytes(false, [2, 0, 16], &["statistics", "root", "protocol", "metaData"], Some("Checkpoint byte count does not match root file"))]
-#[case::long_bytes(false, [2, 0, 18], &["statistics", "root", "protocol", "metaData"], Some("Checkpoint byte count does not match root file"))]
-#[case::late_error(false, [2, 0, 17], &["statistics", "root", "late", "protocol", "metaData"], Some("late checkpoint result error"))]
-#[case::v2_too_few_non_adds(true, [3, 1, 17], &["statistics", "root", "protocol", "metaData", "checkpointMetadata"], Some("Invalid checkpoint statistics"))]
-#[case::v2_empty_boundary(true, [3, 0, 17], &["statistics", "root", "protocol", "metaData", "checkpointMetadata"], None)]
-#[case::missing_checkpoint_metadata(true, [3, 0, 17], &["statistics", "root", "protocol", "metaData"], Some("Checkpoint metadata does not match this writer"))]
-#[case::unexpected_checkpoint_metadata(false, [2, 0, 17], &["statistics", "root", "protocol", "metaData", "checkpointMetadata"], Some("Checkpoint metadata does not match this writer"))]
-#[case::wrong_checkpoint_metadata_version(true, [3, 0, 17], &["statistics", "root", "protocol", "metaData", "checkpointMetadata_wrong_version"], Some("Checkpoint metadata does not match this writer"))]
+#[case::negative_actions(false, [-1, 0, 17], &["statistics", "root", "protocol", "metaData", "hintCounts"], Some("Invalid checkpoint statistics"))]
+#[case::negative_adds(false, [1, -1, 17], &["statistics", "root", "protocol", "metaData", "hintCounts"], Some("Invalid checkpoint statistics"))]
+#[case::too_many_adds(false, [1, 2, 17], &["statistics", "root", "protocol", "metaData", "hintCounts"], Some("Invalid checkpoint statistics"))]
+#[case::too_few_non_adds(false, [2, 1, 17], &["statistics", "root", "protocol", "metaData", "hintCounts"], Some("Invalid checkpoint statistics"))]
+#[case::empty_boundary(false, [2, 0, 17], &["statistics", "root", "protocol", "metaData", "hintCounts"], None)]
+#[case::v2_too_few_non_adds(true, [3, 1, 17], &["statistics", "root", "protocol", "metaData", "checkpointMetadata", "hintCounts"], Some("Invalid checkpoint statistics"))]
+#[case::v2_empty_boundary(true, [3, 0, 17], &["statistics", "root", "protocol", "metaData", "checkpointMetadata", "hintCounts"], None)]
+#[case::negative_bytes(false, [1, 0, -1], &["statistics", "root", "protocol", "metaData", "hintCounts"], Some("Invalid checkpoint statistics"))]
+#[case::short_bytes(false, [2, 0, 16], &["statistics", "root", "protocol", "metaData", "hintCounts"], Some("Checkpoint byte count does not match root file"))]
+#[case::long_bytes(false, [2, 0, 18], &["statistics", "root", "protocol", "metaData", "hintCounts"], Some("Checkpoint byte count does not match root file"))]
+#[case::late_error(false, [2, 0, 17], &["statistics", "root", "late", "protocol", "metaData", "hintCounts"], Some("late checkpoint result error"))]
+#[case::missing_checkpoint_metadata(true, [3, 0, 17], &["statistics", "root", "protocol", "metaData", "hintCounts"], Some("Checkpoint metadata"))]
+#[case::unexpected_checkpoint_metadata(false, [2, 0, 17], &["statistics", "root", "protocol", "metaData", "hintCounts", "checkpointMetadata"], Some("Checkpoint metadata"))]
+#[case::negative_non_file_count(false, [2, 0, 17], &["statistics", "root", "protocol", "metaData", "negative_non_file_count"], Some("Invalid non-file action count"))]
+#[case::negative_sidecar_count(false, [2, 0, 17], &["statistics", "root", "protocol", "metaData", "negative_sidecar_count"], Some("Invalid sidecar count"))]
+#[case::incomplete_non_file_actions(false, [3, 0, 17], &["statistics", "root", "protocol", "metaData", "missing_txn"], Some("Incomplete checkpoint hint actions"))]
+#[case::incomplete_sidecars(false, [3, 0, 17], &["statistics", "root", "protocol", "metaData", "missing_sidecar"], Some("Incomplete checkpoint hint actions"))]
+#[case::transaction_above_limit(false, [31, 0, 17], &["statistics", "root", "protocol", "metaData", "non_file_limit", "txn"], Some("Incomplete checkpoint hint actions"))]
+#[case::sidecar_above_limit(false, [33, 0, 17], &["statistics", "root", "protocol", "metaData", "sidecar_limit", "sidecar"], Some("Incomplete checkpoint hint actions"))]
+#[case::wrong_checkpoint_metadata_version(true, [3, 0, 17], &["statistics", "root", "protocol", "metaData", "checkpointMetadata_wrong_version", "hintCounts"], Some("Checkpoint metadata does not match this writer"))]
 fn checkpoint_statistics_decoder_validates_counts_and_root(
     #[case] v2: bool,
     #[case] counts: [i64; 3],
@@ -318,9 +324,16 @@ fn checkpoint_statistics_decoder_validates_counts_and_root(
                 "protocol" => json!({"protocol": writer.snapshot.table_configuration().protocol()}),
                 "metaData" => json!({"metaData": writer.snapshot.table_configuration().metadata()}),
                 "checkpointMetadata" => json!({"checkpointMetadata":{"version":writer.version}}),
-                "checkpointMetadata_wrong_version" => {
-                    json!({"checkpointMetadata":{"version":writer.version+1}})
-                }
+                "checkpointMetadata_wrong_version" => json!({"checkpointMetadata":{"version":writer.version+1}}),
+                "hintCounts" => json!({"hintCounts":{"numNonFileActions":2+i64::from(v2),"numSidecars":0}}),
+                "negative_non_file_count" => json!({"hintCounts":{"numNonFileActions":-1,"numSidecars":0}}),
+                "negative_sidecar_count" => json!({"hintCounts":{"numNonFileActions":2,"numSidecars":-1}}),
+                "missing_txn" => json!({"hintCounts":{"numNonFileActions":3,"numSidecars":0}}),
+                "missing_sidecar" => json!({"hintCounts":{"numNonFileActions":2,"numSidecars":1}}),
+                "non_file_limit" => json!({"hintCounts":{"numNonFileActions":31,"numSidecars":0}}),
+                "sidecar_limit" => json!({"hintCounts":{"numNonFileActions":2,"numSidecars":31}}),
+                "txn" => json!({"txn":{"appId":"app","version":1}}),
+                "sidecar" => json!({"sidecar":{"path":"part.parquet","sizeInBytes":17,"modificationTime":19}}),
                 _ => unreachable!(),
             }
             .to_string()
@@ -383,10 +396,11 @@ fn checkpoint_statistics_decoder_rejects_invalid_root(
     let (_table, snapshot, engine) = checkpoint_table(v2, "empty", false)?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
     let mut rows = vec![
-        json!({"statistics":{"numActions":2 + i64::from(v2),"numOfAddFiles":0,"sizeInBytes":17}}),
+        json!({"statistics":{"numActions":2+i64::from(v2),"numOfAddFiles":0,"sizeInBytes":17}}),
         json!({"root":{"location":writer.snapshot.log_segment().log_root.join(path)?,"size":size,"lastModified":19,"checkpointSchema":serde_json::to_string(&schema! { nullable "value": LONG })?}}),
         json!({"protocol":writer.snapshot.table_configuration().protocol()}),
         json!({"metaData":writer.snapshot.table_configuration().metadata()}),
+        json!({"hintCounts":{"numNonFileActions":2+i64::from(v2),"numSidecars":0}}),
     ];
     if v2 {
         rows.push(json!({"checkpointMetadata":{"version":writer.version}}));

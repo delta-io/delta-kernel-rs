@@ -16,36 +16,42 @@ use crate::table_features::TableFeature;
 use crate::{EngineData, KernelError, KernelResult};
 
 #[rstest]
-#[case::valid(&["statistics", "root", "protocol", "metaData"], None)]
-#[case::valid_hidden_root(&["statistics", "root_hidden", "protocol", "metaData"], None)]
-#[case::invalid_protocol(&["statistics", "root", "invalid_protocol", "metaData"], Some("min_reader_version must be >="))]
-#[case::null_metadata_format(&["statistics", "root", "protocol", "null_metadata_format"], Some("cannot be null"))]
-#[case::metadata_configuration_null(&["statistics", "root", "protocol", "metadata_without_configuration"], Some("cannot be null"))]
-#[case::missing_statistics(&["root", "protocol", "metaData"], Some("0 rows"))]
-#[case::duplicate_statistics(&["statistics", "statistics", "root", "protocol", "metaData"], Some("at least 2 rows"))]
-#[case::missing_root(&["statistics", "protocol", "metaData"], Some("0 rows"))]
-#[case::missing_root_schema(&["statistics", "root_without_schema", "protocol", "metaData"], Some("cannot be null"))]
-#[case::duplicate_root(&["statistics", "root", "root", "protocol", "metaData"], Some("at least 2 rows"))]
-#[case::no_result_arm(&["statistics", "root", "empty", "protocol", "metaData"], Some("exactly one non-null variant"))]
-#[case::multiple_result_arms(&["statistics", "root", "overlapping", "protocol", "metaData"], Some("exactly one non-null variant"))]
-#[case::orphan_root_size(&["statistics_with_root_size", "root", "protocol", "metaData"], Some("cannot be null"))]
-#[case::orphan_root_time(&["statistics_with_root_time", "root", "protocol", "metaData"], Some("cannot be null"))]
-#[case::schema_on_statistics(&["statistics_with_schema", "root", "protocol", "metaData"], Some("cannot be null"))]
-#[case::orphan_add_count(&["statistics", "root_with_adds", "protocol", "metaData"], Some("cannot be null"))]
-#[case::orphan_byte_count(&["statistics", "root_with_bytes", "protocol", "metaData"], Some("cannot be null"))]
-#[case::missing_action_count(&["statistics_without_actions", "root", "protocol", "metaData"], Some("cannot be null"))]
-#[case::missing_add_count(&["statistics_without_adds", "root", "protocol", "metaData"], Some("cannot be null"))]
-#[case::missing_byte_count(&["statistics_without_bytes", "root", "protocol", "metaData"], Some("cannot be null"))]
-#[case::missing_root_location(&["statistics", "root_without_location", "protocol", "metaData"], Some("cannot be null"))]
-#[case::missing_root_size(&["statistics", "root_without_size", "protocol", "metaData"], Some("cannot be null"))]
-#[case::missing_root_time(&["statistics", "root_without_time", "protocol", "metaData"], Some("cannot be null"))]
-#[case::late_error(&["statistics", "root", "late", "protocol", "metaData"], Some("late checkpoint result error"))]
-#[case::missing_protocol(&["statistics", "root", "metaData"], Some("0 rows"))]
-#[case::duplicate_protocol(&["statistics", "root", "protocol", "protocol", "metaData"], Some("at least 2 rows"))]
-#[case::missing_metadata(&["statistics", "root", "protocol"], Some("0 rows"))]
-#[case::duplicate_metadata(&["statistics", "root", "protocol", "metaData", "metaData"], Some("at least 2 rows"))]
-#[case::valid_v2(&["statistics", "root", "protocol", "metaData", "checkpointMetadata"], None)]
-#[case::duplicate_checkpoint_metadata(&["statistics", "root", "protocol", "metaData", "checkpointMetadata", "checkpointMetadata"], Some("at least 2 rows"))]
+#[case::valid(&["statistics", "root", "protocol", "metaData", "hintCounts"], None)]
+#[case::valid_hidden_root(&["statistics", "root_hidden", "protocol", "metaData", "hintCounts"], None)]
+#[case::invalid_protocol(&["statistics", "root", "invalid_protocol", "metaData", "hintCounts"], Some("min_reader_version must be >="))]
+#[case::null_metadata_format(&["statistics", "root", "protocol", "null_metadata_format", "hintCounts"], Some("cannot be null"))]
+#[case::metadata_configuration_null(&["statistics", "root", "protocol", "metadata_without_configuration", "hintCounts"], Some("cannot be null"))]
+#[case::missing_statistics(&["root", "protocol", "metaData", "hintCounts"], Some("0 rows"))]
+#[case::duplicate_statistics(&["statistics", "statistics", "root", "protocol", "metaData", "hintCounts"], Some("at least 2 rows"))]
+#[case::missing_root(&["statistics", "protocol", "metaData", "hintCounts"], Some("0 rows"))]
+#[case::missing_root_schema(&["statistics", "root_without_schema", "protocol", "metaData", "hintCounts"], Some("cannot be null"))]
+#[case::duplicate_root(&["statistics", "root", "root", "protocol", "metaData", "hintCounts"], Some("at least 2 rows"))]
+#[case::no_result_arm(&["statistics", "root", "empty", "protocol", "metaData", "hintCounts"], Some("exactly one non-null variant"))]
+#[case::multiple_result_arms(&["statistics", "root", "overlapping", "protocol", "metaData", "hintCounts"], Some("exactly one non-null variant"))]
+#[case::orphan_root_size(&["statistics_with_root_size", "root", "protocol", "metaData", "hintCounts"], Some("cannot be null"))]
+#[case::orphan_root_time(&["statistics_with_root_time", "root", "protocol", "metaData", "hintCounts"], Some("cannot be null"))]
+#[case::schema_on_statistics(&["statistics_with_schema", "root", "protocol", "metaData", "hintCounts"], Some("cannot be null"))]
+#[case::orphan_add_count(&["statistics", "root_with_adds", "protocol", "metaData", "hintCounts"], Some("cannot be null"))]
+#[case::orphan_byte_count(&["statistics", "root_with_bytes", "protocol", "metaData", "hintCounts"], Some("cannot be null"))]
+#[case::missing_action_count(&["statistics_without_actions", "root", "protocol", "metaData", "hintCounts"], Some("cannot be null"))]
+#[case::missing_add_count(&["statistics_without_adds", "root", "protocol", "metaData", "hintCounts"], Some("cannot be null"))]
+#[case::missing_byte_count(&["statistics_without_bytes", "root", "protocol", "metaData", "hintCounts"], Some("cannot be null"))]
+#[case::missing_root_location(&["statistics", "root_without_location", "protocol", "metaData", "hintCounts"], Some("cannot be null"))]
+#[case::missing_root_size(&["statistics", "root_without_size", "protocol", "metaData", "hintCounts"], Some("cannot be null"))]
+#[case::missing_root_time(&["statistics", "root_without_time", "protocol", "metaData", "hintCounts"], Some("cannot be null"))]
+#[case::late_error(&["statistics", "root", "late", "protocol", "metaData", "hintCounts"], Some("late checkpoint result error"))]
+#[case::missing_protocol(&["statistics", "root", "metaData", "hintCounts"], Some("0 rows"))]
+#[case::duplicate_protocol(&["statistics", "root", "protocol", "protocol", "metaData", "hintCounts"], Some("at least 2 rows"))]
+#[case::missing_metadata(&["statistics", "root", "protocol", "hintCounts"], Some("0 rows"))]
+#[case::duplicate_metadata(&["statistics", "root", "protocol", "metaData", "metaData", "hintCounts"], Some("at least 2 rows"))]
+#[case::nullable_tags(&["statistics", "root", "protocol", "metaData", "hintCounts", "checkpointMetadata", "sidecar"], None)]
+#[case::valid_v2(&["statistics", "root", "protocol", "metaData", "checkpointMetadata", "hintCounts"], None)]
+#[case::duplicate_checkpoint_metadata(&["statistics", "root", "protocol", "metaData", "checkpointMetadata", "checkpointMetadata", "hintCounts"], Some("at least 2 rows"))]
+#[case::missing_hint_counts(&["statistics", "root", "protocol", "metaData"], Some("0 rows"))]
+#[case::duplicate_hint_counts(&["statistics", "root", "protocol", "metaData", "hintCounts", "hintCounts"], Some("at least 2 rows"))]
+#[case::partial_hint_counts(&["statistics", "root", "protocol", "metaData", "partial_hintCounts"], Some("cannot be null"))]
+#[case::counts_with_statistics(&["statistics", "root", "protocol", "metaData", "hintCounts", "counts_with_statistics"], Some("exactly one non-null variant"))]
+#[case::schema_on_sidecar(&["statistics", "root", "protocol", "metaData", "hintCounts", "sidecar_with_schema"], Some("cannot be null"))]
 fn checkpoint_result_decodes_required_payloads(
     #[case] arms: &[&str],
     #[case] expected_error: Option<&str>,
@@ -82,7 +88,12 @@ fn checkpoint_result_decodes_required_payloads(
                     row["metaData"]["configuration"] = Value::Null;
                     row
                 }
-                "checkpointMetadata" => json!({"checkpointMetadata":{"version":0}}),
+                "checkpointMetadata" => json!({"checkpointMetadata":{"version":0,"tags":{"kept":"value","ignored":null}}}),
+                "sidecar" => json!({"sidecar":{"path":"part.parquet","sizeInBytes":17,"modificationTime":19,"tags":{"kept":"value","ignored":null}}}),
+                "hintCounts" => json!({"hintCounts":{"numNonFileActions":2,"numSidecars":0}}),
+                "partial_hintCounts" => json!({"hintCounts":{"numNonFileActions":2}}),
+                "counts_with_statistics" => json!({"statistics":statistics,"hintCounts":{"numNonFileActions":2,"numSidecars":0}}),
+                "sidecar_with_schema" => json!({"sidecar":{"path":"part.parquet","sizeInBytes":17,"modificationTime":19},"root":{"checkpointSchema":"not JSON"}}),
                 "root_without_schema" => {
                     let mut partial = root.clone();
                     partial.as_object_mut().unwrap().remove("checkpointSchema");
@@ -186,9 +197,23 @@ fn checkpoint_result_decodes_required_payloads(
                 .map(|metadata| metadata.version),
             arms.contains(&"checkpointMetadata").then_some(0),
         );
+        assert_eq!(result.hint_counts.num_non_file_actions, 2);
+        assert_eq!(result.hint_counts.num_sidecars, 0);
         assert!(result.txn.is_empty());
         assert!(result.domain_metadata.is_empty());
-        assert!(result.sidecar.is_empty());
+        assert_eq!(result.sidecar.len(), usize::from(arms.contains(&"sidecar")));
+        for tags in result
+            .checkpoint_metadata
+            .iter()
+            .map(|metadata| &metadata.tags)
+            .chain(result.sidecar.iter().map(|sidecar| &sidecar.tags))
+        {
+            assert_eq!(tags.as_ref().unwrap().len(), 1);
+            assert_eq!(
+                tags.as_ref().unwrap().get("kept").map(String::as_str),
+                Some("value")
+            );
+        }
         assert_eq!(result.protocol, protocol);
         assert_eq!(
             serde_json::to_value(result.meta_data)?,

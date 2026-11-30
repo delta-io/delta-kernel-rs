@@ -1,10 +1,9 @@
-//! Checkpoint manifests and `_last_checkpoint` metadata over reconstructed actions and completed
-//! writes.
+//! Checkpoint manifests and complete `_last_checkpoint` metadata.
 //!
-//! Counts describe retained rows; byte sizes come from caller-supplied completed write results.
-//! V2 prefetch is bounded in the engine before returning to Kernel. Kernel serializes the hint
-//! with schema hints. A fresh checkpoint has no compacted-file
-//! chain; AMT and legacy multipart generation are outside this planner's scope.
+//! The complete checkpoint plan shares reconstruction between counts and writes. Byte sizes come
+//! from completed file descriptors; V2 prefetch is bounded in the engine. Kernel drains the result
+//! and serializes the hint, including schema hints, before publication.
+//! AMT and legacy multipart generation are outside this planner's scope.
 
 use std::sync::Arc;
 
@@ -12,13 +11,15 @@ mod write;
 
 use super::super::{CheckpointWriter, LastCheckpointHintStats, V2CheckpointConfig};
 use super::result::{
-    CheckpointHintActions, CheckpointResult, CheckpointRoot, HINT_COUNTS_SCHEMA,
-    HINT_RESULT_SCHEMA, RESULT_SCHEMA, ROOT_SCHEMA, STATISTICS_SCHEMA,
+    CheckpointResult, CheckpointRoot, HINT_COUNTS_SCHEMA, RESULT_SCHEMA, ROOT_SCHEMA,
+    STATISTICS_SCHEMA,
 };
 use crate::actions::{
     CHECKPOINT_METADATA_FIELD, CheckpointMetadata, DomainMetadata, Metadata, Protocol,
     SIDECAR_FIELD, SIDECAR_FILE_SCHEMA_TAG, SetTransaction, Sidecar,
 };
+#[cfg(test)]
+use crate::expressions::Scalar;
 use crate::expressions::{Expression as Expr, col, column_name, lit, null_lit};
 use crate::last_checkpoint_hint::{
     HintAction, LAST_CHECKPOINT_NON_FILE_ACTIONS_THRESHOLD, LAST_CHECKPOINT_SIDECARS_THRESHOLD,
@@ -26,10 +27,7 @@ use crate::last_checkpoint_hint::{
 };
 use crate::path::{CheckpointInstance, ParsedLogPath};
 use crate::plans::ir::nodes::Agg;
-use crate::plans::{Plan, RelationRef};
-#[cfg(test)]
-use crate::schema::StructField;
-use crate::schema::{DataType, SchemaRef, StructType, ToSchema, schema};
+use crate::schema::{DataType, SchemaRef, StructField, StructType, ToSchema, schema};
 use crate::{FileMeta, KernelError, KernelResult, PlanBuilder};
 
 const NUM_ACTIONS: &str = "numActions";
@@ -51,73 +49,15 @@ impl CheckpointRoot {
     }
 }
 
-impl CheckpointHintActions {
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn into_hint(self) -> KernelResult<LastCheckpointV2> {
-        let non_file_count = usize::try_from(self.hint_counts.num_non_file_actions)
-            .map_err(|_| KernelError::checkpoint_write("Invalid non-file action count"))?;
-        let sidecar_count = usize::try_from(self.hint_counts.num_sidecars)
-            .map_err(|_| KernelError::checkpoint_write("Invalid sidecar count"))?;
-        if non_file_count < 3 {
-            return Err(KernelError::checkpoint_write(
-                "Invalid checkpoint hint counts",
-            ));
-        }
-        let non_file_complete = non_file_count <= LAST_CHECKPOINT_NON_FILE_ACTIONS_THRESHOLD;
-        let sidecars_complete = sidecar_count <= LAST_CHECKPOINT_SIDECARS_THRESHOLD;
-        if (non_file_complete && 3 + self.txn.len() + self.domain_metadata.len() != non_file_count)
-            || (!non_file_complete && (!self.txn.is_empty() || !self.domain_metadata.is_empty()))
-            || (sidecars_complete && self.sidecar.len() != sidecar_count)
-            || (!sidecars_complete && !self.sidecar.is_empty())
-        {
-            return Err(KernelError::checkpoint_write(
-                "Incomplete checkpoint hint actions",
-            ));
-        }
-        let non_file_actions = non_file_complete.then(|| {
-            let mut actions = vec![
-                HintAction::Protocol(self.protocol),
-                HintAction::Metadata(self.meta_data),
-                HintAction::CheckpointMetadata(self.checkpoint_metadata),
-            ];
-            actions.extend(self.txn.into_iter().map(HintAction::Txn));
-            actions.extend(
-                self.domain_metadata
-                    .into_iter()
-                    .map(HintAction::DomainMetadata),
-            );
-            actions
-        });
-        Ok(LastCheckpointV2 {
-            path: String::new(),
-            size_in_bytes: None,
-            modification_time: None,
-            sidecar_files: sidecars_complete.then_some(self.sidecar),
-            non_file_actions,
-        })
-    }
-}
-
 impl CheckpointWriter {
-    /// Projects completed sidecar write results into sidecar actions.
-    /// Input rows contain `path` relative to `_sidecars/`, `size` in bytes, and
-    /// `file_modification` in milliseconds since the Unix epoch.
-    pub fn declarative_sidecar_actions_plan(sidecars: RelationRef) -> KernelResult<Plan> {
-        sidecar_actions(sidecars)?.build()
-    }
-
-    /// Builds the V2 manifest rows, including sidecar references and fresh checkpoint metadata.
-    /// `content_counts` contains `num_actions` and `num_of_add_files` for the sidecar input.
-    /// The engine combines these counts with completed sidecar sizes and constructs the metadata.
-    /// `content_schema` is the sidecar input schema; its bounded JSON goes in `sidecarFileSchema`.
-    /// No files are written: retain these rows for the manifest write and hint computation.
-    pub fn declarative_v2_checkpoint_manifest_plan(
+    // Combine completed sidecars, retained non-content actions, and fresh checkpoint metadata.
+    fn v2_manifest(
         &self,
-        non_content: RelationRef,
-        sidecars: RelationRef,
-        content_counts: RelationRef,
+        non_content: PlanBuilder,
+        sidecars: PlanBuilder,
+        content_counts: PlanBuilder,
         content_schema: &SchemaRef,
-    ) -> KernelResult<Plan> {
+    ) -> KernelResult<PlanBuilder> {
         if !self.schema_context.is_v2 {
             return Err(KernelError::unsupported(
                 "A V2 manifest requires a V2 checkpoint writer",
@@ -139,12 +79,7 @@ impl CheckpointWriter {
             checkpoint_schema_json(content_schema)?
                 .map(|schema| (lit(SIDECAR_FILE_SCHEMA_TAG), lit(schema))),
         );
-        let metadata = checkpoint_totals(
-            PlanBuilder::relation_source(content_counts),
-            Some(sidecars.clone()),
-            None,
-        )?
-        .project(
+        let metadata = checkpoint_totals(content_counts, Some(sidecars.clone()), None)?.project(
             Expr::struct_from([Expr::struct_from([lit(self.version), Expr::map(tags)])]),
             Arc::new(schema! { (&CHECKPOINT_METADATA_FIELD) }),
         )?;
@@ -155,55 +90,73 @@ impl CheckpointWriter {
                 .cloned()
                 .chain([SIDECAR_FIELD.clone(), CHECKPOINT_METADATA_FIELD.clone()]),
         )?);
-        let inputs = [
-            PlanBuilder::relation_source(non_content),
-            sidecar_actions(sidecars)?,
-            metadata,
-        ]
-        .into_iter()
-        .map(|input| {
-            // Disjoint action arms share a root schema; only the union needs typed null columns.
-            let expr = Expr::struct_from(schema.fields().map(|field| {
-                if input.schema().contains(field.name()) {
-                    Expr::column([field.name()])
-                } else {
-                    null_lit(field.data_type().clone())
-                }
-            }));
-            input.project(expr, schema.clone())
-        })
-        .collect::<KernelResult<Vec<_>>>()?;
-        PlanBuilder::union_all(inputs)?.build()
+        let inputs = [non_content, sidecar_actions(sidecars)?, metadata]
+            .into_iter()
+            .map(|input| {
+                // Disjoint action arms share a root schema; only the union needs typed null
+                // columns.
+                let expr = Expr::struct_from(schema.fields().map(|field| {
+                    if input.schema().contains(field.name()) {
+                        Expr::column([field.name()])
+                    } else {
+                        null_lit(field.data_type().clone())
+                    }
+                }));
+                input.project(expr, schema.clone())
+            })
+            .collect::<KernelResult<Vec<_>>>()?;
+        PlanBuilder::union_all(inputs)
     }
 
-    /// Builds typed V2 hint actions with complete repeated lists or omitted lists over the cap.
-    /// Required protocol, metadata, and checkpoint metadata are returned independently of bounds.
-    pub fn declarative_last_checkpoint_prefetch_plan(manifest: RelationRef) -> KernelResult<Plan> {
-        let actions = PlanBuilder::relation_source(manifest);
+    // Return required singletons and bound complete repeated lists in the engine.
+    fn last_checkpoint_prefetch(&self, actions: PlanBuilder) -> KernelResult<PlanBuilder> {
+        let with_sidecars = matches!(
+            &self.v2_checkpoint_config,
+            V2CheckpointConfig::WithSidecar { .. }
+        );
+        let checkpoint_metadata_count = if self.schema_context.is_v2 {
+            col!("checkpointMetadataCount")
+        } else {
+            lit(0i64)
+        };
+        let sidecar_count = if with_sidecars {
+            col!("numSidecars")
+        } else {
+            lit(0i64)
+        };
         let counts = actions
             .clone()
             .aggregate_ungrouped(|aggs| {
-                aggs.aggregate_as(Agg::count(column_name!("protocol")), "protocolCount")
+                let aggs = aggs
+                    .aggregate_as(Agg::count(column_name!("protocol")), "protocolCount")
                     .aggregate_as(Agg::count(column_name!("metaData")), "metadataCount")
-                    .aggregate_as(
-                        Agg::count(column_name!("checkpointMetadata")),
-                        "checkpointMetadataCount",
-                    )
                     .aggregate_as(Agg::count(column_name!("txn")), "txnCount")
                     .aggregate_as(
                         Agg::count(column_name!("domainMetadata")),
                         "domainMetadataCount",
+                    );
+                let aggs = if self.schema_context.is_v2 {
+                    aggs.aggregate_as(
+                        Agg::count(column_name!("checkpointMetadata")),
+                        "checkpointMetadataCount",
                     )
-                    .aggregate_as(Agg::count(column_name!("sidecar")), "numSidecars")
+                } else {
+                    aggs
+                };
+                if with_sidecars {
+                    aggs.aggregate_as(Agg::count(column_name!("sidecar")), "numSidecars")
+                } else {
+                    aggs
+                }
             })?
             .project(
                 Expr::struct_from([
                     col!("protocolCount")
                         + col!("metadataCount")
-                        + col!("checkpointMetadataCount")
+                        + checkpoint_metadata_count
                         + col!("txnCount")
                         + col!("domainMetadataCount"),
-                    col!("numSidecars"),
+                    sidecar_count,
                 ]),
                 HINT_COUNTS_SCHEMA.clone(),
             )?;
@@ -218,6 +171,8 @@ impl CheckpointWriter {
             .filter(col!("protocol").is_not_null())?
             .project(
                 Expr::struct_from([
+                    null_lit(STATISTICS_SCHEMA.clone()),
+                    null_lit(ROOT_SCHEMA.clone()),
                     col!("protocol"),
                     null_lit(Metadata::schema_ref().clone()),
                     null_lit(CheckpointMetadata::schema_ref().clone()),
@@ -226,13 +181,15 @@ impl CheckpointWriter {
                     null_lit(Sidecar::schema_ref().clone()),
                     null_lit(HINT_COUNTS_SCHEMA.clone()),
                 ]),
-                HINT_RESULT_SCHEMA.clone(),
+                RESULT_SCHEMA.clone(),
             )?;
         let metadata = actions
             .clone()
             .filter(col!("metaData").is_not_null())?
             .project(
                 Expr::struct_from([
+                    null_lit(STATISTICS_SCHEMA.clone()),
+                    null_lit(ROOT_SCHEMA.clone()),
                     null_lit(Protocol::schema_ref().clone()),
                     col!("metaData"),
                     null_lit(CheckpointMetadata::schema_ref().clone()),
@@ -241,29 +198,37 @@ impl CheckpointWriter {
                     null_lit(Sidecar::schema_ref().clone()),
                     null_lit(HINT_COUNTS_SCHEMA.clone()),
                 ]),
-                HINT_RESULT_SCHEMA.clone(),
+                RESULT_SCHEMA.clone(),
             )?;
-        let checkpoint_metadata = actions
-            .clone()
-            .filter(col!("checkpointMetadata").is_not_null())?
-            .project(
-                Expr::struct_from([
-                    null_lit(Protocol::schema_ref().clone()),
-                    null_lit(Metadata::schema_ref().clone()),
-                    col!("checkpointMetadata"),
-                    null_lit(SetTransaction::schema_ref().clone()),
-                    null_lit(DomainMetadata::schema_ref().clone()),
-                    null_lit(Sidecar::schema_ref().clone()),
-                    null_lit(HINT_COUNTS_SCHEMA.clone()),
-                ]),
-                HINT_RESULT_SCHEMA.clone(),
-            )?;
+        let checkpoint_metadata = if self.schema_context.is_v2 {
+            actions
+                .clone()
+                .filter(col!("checkpointMetadata").is_not_null())?
+                .project(
+                    Expr::struct_from([
+                        null_lit(STATISTICS_SCHEMA.clone()),
+                        null_lit(ROOT_SCHEMA.clone()),
+                        null_lit(Protocol::schema_ref().clone()),
+                        null_lit(Metadata::schema_ref().clone()),
+                        col!("checkpointMetadata"),
+                        null_lit(SetTransaction::schema_ref().clone()),
+                        null_lit(DomainMetadata::schema_ref().clone()),
+                        null_lit(Sidecar::schema_ref().clone()),
+                        null_lit(HINT_COUNTS_SCHEMA.clone()),
+                    ]),
+                    RESULT_SCHEMA.clone(),
+                )?
+        } else {
+            PlanBuilder::values(RESULT_SCHEMA.clone(), vec![])?
+        };
         let transactions = actions
             .clone()
             .filter(col!("txn").is_not_null())?
             .semi_join(complete_non_file_actions.clone(), [], [])?
             .project(
                 Expr::struct_from([
+                    null_lit(STATISTICS_SCHEMA.clone()),
+                    null_lit(ROOT_SCHEMA.clone()),
                     null_lit(Protocol::schema_ref().clone()),
                     null_lit(Metadata::schema_ref().clone()),
                     null_lit(CheckpointMetadata::schema_ref().clone()),
@@ -272,7 +237,7 @@ impl CheckpointWriter {
                     null_lit(Sidecar::schema_ref().clone()),
                     null_lit(HINT_COUNTS_SCHEMA.clone()),
                 ]),
-                HINT_RESULT_SCHEMA.clone(),
+                RESULT_SCHEMA.clone(),
             )?;
         let domains = actions
             .clone()
@@ -280,6 +245,8 @@ impl CheckpointWriter {
             .semi_join(complete_non_file_actions.clone(), [], [])?
             .project(
                 Expr::struct_from([
+                    null_lit(STATISTICS_SCHEMA.clone()),
+                    null_lit(ROOT_SCHEMA.clone()),
                     null_lit(Protocol::schema_ref().clone()),
                     null_lit(Metadata::schema_ref().clone()),
                     null_lit(CheckpointMetadata::schema_ref().clone()),
@@ -288,26 +255,34 @@ impl CheckpointWriter {
                     null_lit(Sidecar::schema_ref().clone()),
                     null_lit(HINT_COUNTS_SCHEMA.clone()),
                 ]),
-                HINT_RESULT_SCHEMA.clone(),
+                RESULT_SCHEMA.clone(),
             )?;
-        let sidecars = actions
-            .clone()
-            .filter(col!("sidecar").is_not_null())?
-            .semi_join(complete_sidecars, [], [])?
-            .project(
-                Expr::struct_from([
-                    null_lit(Protocol::schema_ref().clone()),
-                    null_lit(Metadata::schema_ref().clone()),
-                    null_lit(CheckpointMetadata::schema_ref().clone()),
-                    null_lit(SetTransaction::schema_ref().clone()),
-                    null_lit(DomainMetadata::schema_ref().clone()),
-                    col!("sidecar"),
-                    null_lit(HINT_COUNTS_SCHEMA.clone()),
-                ]),
-                HINT_RESULT_SCHEMA.clone(),
-            )?;
+        let sidecars = if with_sidecars {
+            actions
+                .clone()
+                .filter(col!("sidecar").is_not_null())?
+                .semi_join(complete_sidecars, [], [])?
+                .project(
+                    Expr::struct_from([
+                        null_lit(STATISTICS_SCHEMA.clone()),
+                        null_lit(ROOT_SCHEMA.clone()),
+                        null_lit(Protocol::schema_ref().clone()),
+                        null_lit(Metadata::schema_ref().clone()),
+                        null_lit(CheckpointMetadata::schema_ref().clone()),
+                        null_lit(SetTransaction::schema_ref().clone()),
+                        null_lit(DomainMetadata::schema_ref().clone()),
+                        col!("sidecar"),
+                        null_lit(HINT_COUNTS_SCHEMA.clone()),
+                    ]),
+                    RESULT_SCHEMA.clone(),
+                )?
+        } else {
+            PlanBuilder::values(RESULT_SCHEMA.clone(), vec![])?
+        };
         let counts = counts.project(
             Expr::struct_from([
+                null_lit(STATISTICS_SCHEMA.clone()),
+                null_lit(ROOT_SCHEMA.clone()),
                 null_lit(Protocol::schema_ref().clone()),
                 null_lit(Metadata::schema_ref().clone()),
                 null_lit(CheckpointMetadata::schema_ref().clone()),
@@ -316,7 +291,7 @@ impl CheckpointWriter {
                 null_lit(Sidecar::schema_ref().clone()),
                 Expr::struct_from([col!("numNonFileActions"), col!("numSidecars")]),
             ]),
-            HINT_RESULT_SCHEMA.clone(),
+            RESULT_SCHEMA.clone(),
         )?;
         PlanBuilder::union_all([
             protocol,
@@ -326,8 +301,7 @@ impl CheckpointWriter {
             domains,
             sidecars,
             counts,
-        ])?
-        .build()
+        ])
     }
 
     fn serialize_checkpoint_hint(
@@ -362,12 +336,12 @@ impl CheckpointWriter {
         }
         let root_size = i64::try_from(root_file.size)
             .map_err(|_| KernelError::checkpoint_write("Checkpoint root size exceeds i64"))?;
-        let has_sidecars = self.schema_context.is_v2
+        let with_sidecars = self.schema_context.is_v2
             && matches!(
                 &self.v2_checkpoint_config,
                 V2CheckpointConfig::WithSidecar { .. }
             );
-        if stats.size_in_bytes < root_size || (!has_sidecars && stats.size_in_bytes != root_size) {
+        if stats.size_in_bytes < root_size || (!with_sidecars && stats.size_in_bytes != root_size) {
             return Err(KernelError::checkpoint_write(
                 "Checkpoint byte count does not match root file",
             ));
@@ -399,12 +373,11 @@ impl CheckpointWriter {
     }
 }
 
-#[cfg(test)]
 fn action_counts(actions: PlanBuilder, includes_adds: bool) -> KernelResult<PlanBuilder> {
     let counts = actions.aggregate_ungrouped(|aggs| {
-        let aggs = aggs.aggregate_as(Agg::count_star(), "num_actions");
+        let aggs = aggs.aggregate_as(Agg::count_star(), NUM_ACTIONS);
         if includes_adds {
-            aggs.aggregate_as(Agg::count(column_name!("add")), "num_of_add_files")
+            aggs.aggregate_as(Agg::count(column_name!("add")), NUM_ADDS)
         } else {
             aggs
         }
@@ -413,10 +386,7 @@ fn action_counts(actions: PlanBuilder, includes_adds: bool) -> KernelResult<Plan
         Ok(counts)
     } else {
         counts.project_patch(|patch| {
-            patch.append(
-                StructField::not_null("num_of_add_files", DataType::LONG),
-                lit(0i64),
-            )
+            patch.append(StructField::not_null(NUM_ADDS, DataType::LONG), lit(0i64))
         })
     }
 }
@@ -424,15 +394,15 @@ fn action_counts(actions: PlanBuilder, includes_adds: bool) -> KernelResult<Plan
 // Only count rows and file descriptors enter this union; full action state stays in the engine.
 fn checkpoint_totals(
     counts: PlanBuilder,
-    sidecars: Option<RelationRef>,
-    root: Option<RelationRef>,
+    sidecars: Option<PlanBuilder>,
+    root: Option<PlanBuilder>,
 ) -> KernelResult<PlanBuilder> {
     let mut inputs = vec![counts.project(
-        Expr::struct_from([col!("num_actions"), lit(0i64), col!("num_of_add_files")]),
+        Expr::struct_from([col!(NUM_ACTIONS), lit(0i64), col!(NUM_ADDS)]),
         STATISTICS_SCHEMA.clone(),
     )?];
     for files in [sidecars, root].into_iter().flatten() {
-        inputs.push(PlanBuilder::relation_source(files).project(
+        inputs.push(files.project(
             Expr::struct_from([lit(0i64), col!("size"), lit(0i64)]),
             STATISTICS_SCHEMA.clone(),
         )?);
@@ -444,8 +414,8 @@ fn checkpoint_totals(
     })
 }
 
-fn sidecar_actions(sidecars: RelationRef) -> KernelResult<PlanBuilder> {
-    PlanBuilder::relation_source(sidecars).project(
+fn sidecar_actions(sidecars: PlanBuilder) -> KernelResult<PlanBuilder> {
+    sidecars.project(
         Expr::struct_from([Expr::struct_from([
             col!("path"),
             col!("size"),

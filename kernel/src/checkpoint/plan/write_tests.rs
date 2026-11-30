@@ -156,11 +156,19 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
             (&SET_TRANSACTION_FIELD),
             (&DOMAIN_METADATA_FIELD),
             (&SIDECAR_FIELD),
+            nullable "hintCounts": (schema! {
+                not_null "numNonFileActions": LONG,
+                not_null "numSidecars": LONG,
+            }),
         },
     );
     let batches = execute(&engine, plan)?;
     let rows = json_rows(&batches, false)?;
-    assert_eq!(rows.len(), 4 + usize::from(v2));
+    let expected_non_file_actions = 2 + usize::from(v2) + if state == "empty" { 0 } else { 2 };
+    assert_eq!(rows.len(), 3 + expected_non_file_actions);
+    let counts = rows.iter().find_map(|row| row.get("hintCounts")).unwrap();
+    assert_eq!(counts["numNonFileActions"], expected_non_file_actions);
+    assert_eq!(counts["numSidecars"], 0);
     let checkpoint_metadata = rows
         .iter()
         .filter_map(|row| row.get("checkpointMetadata"))

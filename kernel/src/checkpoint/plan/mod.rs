@@ -3,17 +3,19 @@
 mod result;
 mod write_metadata;
 
-use super::{CheckpointWriter, collation_stats};
+use std::sync::Arc;
+
+use super::CheckpointWriter;
 use crate::action_reconciliation::RetentionCalculator as _;
-use crate::action_reconciliation::log_replay::ActionReconciliationBatch;
 use crate::action_reconciliation::plan::action_set::ActionSet;
 use crate::action_reconciliation::plan::{MetadataPlanner, VERSION};
 use crate::actions::{CHECKPOINT_METADATA_FIELD, CHECKPOINT_METADATA_NAME, CheckpointMetadata};
-use crate::expressions::{Expression as Expr, Predicate, Scalar, col, column_name, lit, null_lit};
-use crate::plans::{Operation, Plan, PlanBuilder};
+use crate::expressions::{Expression as Expr, Predicate, Scalar, col, lit, null_lit};
+use crate::plans::{Plan, PlanBuilder};
 use crate::scan::{PartitionValuesOptions, StatsOptions};
+use crate::schema::StructType;
 use crate::struct_patch::ProjectionStructPatchBuilder;
-use crate::{Engine, FilteredEngineData, KernelError, KernelResult};
+use crate::{Engine, KernelError, KernelResult};
 
 impl CheckpointWriter {
     /// Builds rows for a single-part V1 or inline V2 checkpoint, based on the table features.
@@ -21,6 +23,8 @@ impl CheckpointWriter {
     /// Shares source planning and typed metadata conversion with scans. File writing and
     /// publication remain with the caller. Statistics and parsed partition values follow the
     /// writer's configuration.
+    /// Collation bounds stay in JSON, retained alongside structured stats even when
+    /// `delta.checkpoint.writeStatsAsJson` is false, without planning-time sampling.
     #[cfg(test)]
     pub(crate) fn declarative_checkpoint_data_plan(
         &self,
@@ -76,11 +80,19 @@ impl CheckpointWriter {
     ///
     /// The non-content plan reads the checkpoint root without resolving sidecars. Sidecar
     /// references, checkpointMetadata, and publication are supplied by the write orchestration.
-    /// Structured collation statistics require a planning-time sampling replay.
+    /// Collation-specific bounds stay in JSON stats, without sampling live Add actions.
     pub fn declarative_v2_checkpoint_data_plans(
         &self,
         engine: &dyn Engine,
     ) -> KernelResult<(Plan, Plan)> {
+        let (content, non_content) = self.v2_checkpoint_actions(engine)?;
+        Ok((content.build()?, non_content.build()?))
+    }
+
+    fn v2_checkpoint_actions(
+        &self,
+        engine: &dyn Engine,
+    ) -> KernelResult<(PlanBuilder, PlanBuilder)> {
         if !self.schema_context.is_v2 {
             return Err(KernelError::unsupported(
                 "V2 checkpoint plans require the v2Checkpoint feature",
@@ -92,8 +104,7 @@ impl CheckpointWriter {
             .filter(file_retention_predicate(
                 self.deleted_file_retention_timestamp()?,
             ))?
-            .project_patch(checkpoint_file_projection)?
-            .build()?;
+            .project_patch(checkpoint_file_projection)?;
         let non_content = MetadataPlanner::new(
             self.snapshot.log_segment(),
             ActionSet {
@@ -107,8 +118,7 @@ impl CheckpointWriter {
         .filter(non_content_retention_predicate(
             self.get_transaction_expiration_timestamp()?,
         ))?
-        .project_patch(|patch| patch.drop(VERSION))?
-        .build()?;
+        .project_patch(|patch| patch.drop(VERSION))?;
         Ok((content, non_content))
     }
 
@@ -123,122 +133,4 @@ impl CheckpointWriter {
         let segment = self.snapshot.log_segment();
         let write_struct = context.stats_config.write_stats_as_struct;
         let shape = self.snapshot.checkpoint_info(engine)?;
-        let sampled_stats_schema = if write_struct && config.has_collations_feature() {
-            // The engine reconciles files; only one live Add returns for versioned schema
-            // discovery.
-            let sample = MetadataPlanner::new(
-                self.snapshot.log_segment(),
-                ActionSet::live_adds_with_tombstones(),
-                false,
-            )
-            .with_checkpoint_info(shape.clone())
-            .with_stats(StatsOptions::json_only())
-            .with_stats_schemas(Some(context.stats_schema.clone()), None)
-            .with_read_collations(true)
-            .replay()?
-            .aggregate_ungrouped(|aggs| {
-                aggs.max_non_null_by(
-                    column_name!("add"),
-                    column_name!("add.path"),
-                    column_name!(VERSION),
-                )
-            })?
-            .filter(col!("add.path").is_not_null())?
-            .build()?;
-            let mut batches = engine
-                .require_plan_executor()?
-                .execute_op(Operation::QueryPlan(sample))?
-                .into_data()?
-                .map(|data| {
-                    data.map(|data| ActionReconciliationBatch {
-                        actions_count: data.len() as i64,
-                        add_actions_count: data.len() as i64,
-                        remove_actions_count: 0,
-                        filtered_data: FilteredEngineData::with_all_rows_selected(data),
-                    })
-                });
-            collation_stats::checkpoint_stats_schema(
-                &self.snapshot,
-                context.stats_schema.clone(),
-                &mut batches,
-            )?
-            .0
-        } else {
-            context.stats_schema.clone()
-        };
-        // Omit VARIANT bounds from synthesized JSON: TO_JSON does not encode them as Z85.
-        let stats = StatsOptions {
-            synthesize_json: context.stats_config.write_stats_as_json,
-            #[cfg(feature = "geo-type-in-dev")]
-            geometry_min_max: true,
-            ..if context.stats_config.write_stats_as_struct {
-                StatsOptions::all_struct()
-            } else {
-                StatsOptions::none()
-            }
-        };
-        let output_stats_schema = context
-            .stats_config
-            .write_stats_as_struct
-            .then_some(sampled_stats_schema);
-        let read_stats_schema = stats
-            .json_synthesis_schema(config)?
-            .or_else(|| output_stats_schema.clone());
-        Ok(MetadataPlanner::new(segment, actions, false)
-            .with_checkpoint_info(shape)
-            .with_prefer_reading_json_over_structured_stats()
-            .with_stats_schemas(read_stats_schema, output_stats_schema)
-            .with_read_collations(
-                config.has_collations_feature() && (stats.synthesize_json || write_struct),
-            )
-            .with_stats(stats)
-            .with_partition_values(
-                PartitionValuesOptions {
-                    parsed_struct: write_struct,
-                    ..Default::default()
-                },
-                context.partition_schema.clone().filter(|_| write_struct),
-            ))
-    }
-}
-
-// Checkpoint removes carry only tombstone metadata; sparse patches preserve null actions.
-fn checkpoint_file_projection(
-    patch: ProjectionStructPatchBuilder<'_>,
-) -> ProjectionStructPatchBuilder<'_> {
-    patch
-        .drop_at(["remove"], "stats")
-        .drop_at(["remove"], "tags")
-        .replace_expr_at(["add"], "dataChange", lit(false))
-        .replace_expr_at(["remove"], "dataChange", lit(false))
-        .drop(VERSION)
-}
-
-// Retention follows replay so expired removes and deleted domains still suppress older state.
-fn file_retention_predicate(file_cutoff: i64) -> Predicate {
-    Predicate::or(
-        col!("remove.path").is_null(),
-        Expr::coalesce([col!("remove.deletionTimestamp"), lit(0i64)]).gt(lit(file_cutoff)),
-    )
-}
-
-fn non_content_retention_predicate(txn_cutoff: Option<i64>) -> Predicate {
-    let txn_retained = match txn_cutoff {
-        // Replay has already suppressed older versions; missing lastUpdated expires with retention.
-        Some(cutoff) => Predicate::or(
-            col!("txn.appId").is_null(),
-            col!("txn.lastUpdated").gt(lit(cutoff)),
-        ),
-        None => Predicate::TRUE,
-    };
-    Predicate::and(
-        txn_retained,
-        Expr::coalesce([col!("domainMetadata.removed"), lit(false)]).eq(lit(false)),
-    )
-}
-
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-mod write_tests;
+            .with_read_collations(read_collations)
