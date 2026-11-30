@@ -5,18 +5,22 @@
 //! top of the winners. [`TxnFacts`] describes T, and the winner relations describe the winners.
 
 use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock};
 
-use crate::actions::DomainMetadata;
-use crate::expressions::{ArrayData, Expression, MapData, Predicate, Scalar, StructData, col, lit};
+use crate::action_reconciliation::plan::VERSION;
+use crate::actions::{ADD_NAME, DomainMetadata, REMOVE_NAME};
+use crate::expressions::{
+    ArrayData, ColumnName, Expression, MapData, Predicate, Scalar, StructData, col, column_name,
+    lit, null_lit,
+};
 use crate::plans::{PlanBuilder, RelationRef, ScopedPlanExecutor};
 use crate::schema::{ArrayType, DataType, MapType, SchemaRef, StructType, lazy_schema_ref};
 use crate::table_configuration::TableConfiguration;
 use crate::table_properties::{ISOLATION_LEVEL, IsolationLevel};
 use crate::transaction::declarative::{DV_UPDATE_CHANGE, FILE_ID_NAME};
 use crate::transaction::exec_mode::StagedDataChanges;
-use crate::transaction::occ::{WinnerDomain, WinnerFacts};
+use crate::transaction::occ::{WinnerDomain, WinnerFacts, scan_winners_with_constants};
 use crate::transaction::{ConflictedTransaction, Declarative, UpdateTable};
 use crate::{KernelError, KernelResult, PredicateRef, Version, version_as_i64};
 
@@ -36,6 +40,14 @@ pub trait ConflictView: sealed::Sealed {
     /// One row for each winning commit, in version order. The plan holds the rows that
     /// `commit_declarative` built when the commit conflicted, so a clone of it reads the same rows.
     fn winner_commits(&self) -> PlanBuilder;
+
+    /// One row for each file that a winner adds, removes or changes with a deletion vector. The
+    /// columns are those of [`WINNER_FILE_CHANGES_SCHEMA`]. On a partitioned table, this returns
+    /// an `Unsupported` error.
+    ///
+    /// The first call retains the relation in `ex`. Later calls return the same relation, so they
+    /// are valid only in the scope of that first call.
+    fn winner_file_changes(&self, ex: &dyn ScopedPlanExecutor) -> KernelResult<RelationRef>;
 
     /// One row for each file that T removes or changes with a deletion vector, with the schema of
     /// [`TXN_FILE_CHANGES_SCHEMA`].
@@ -63,6 +75,18 @@ mod sealed {
 impl ConflictView for ConflictedTransaction<UpdateTable, Declarative> {
     fn winner_commits(&self) -> PlanBuilder {
         self.conflict.winner_commits.clone()
+    }
+
+    fn winner_file_changes(&self, ex: &dyn ScopedPlanExecutor) -> KernelResult<RelationRef> {
+        cached(&self.conflict.winner_file_changes_retained, || {
+            if self.conflict.txn_facts.logical_partition_schema().num_fields() > 0 {
+                return Err(KernelError::unsupported(
+                    "winner_file_changes does not support partitioned tables",
+                ));
+            }
+            let plan = self.winner_file_changes_plan()?.build()?;
+            ex.execute_and_retain("winner_file_changes", plan)
+        })
     }
 
     fn txn_file_changes(&self, ex: &dyn ScopedPlanExecutor) -> KernelResult<RelationRef> {
@@ -311,6 +335,26 @@ pub static TXN_READ_FILES_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null "file_id": STRING,
 };
 
+/// The rows of [`ConflictView::winner_file_changes`]: one row for each file that a winner adds,
+/// removes or changes with a deletion vector.
+///
+/// - `version`: the winner's version.
+/// - `file_id`: the `path` of the file. A remove and an add of one path in one commit make one row.
+/// - `change_kind`: `add`, `remove`, or `dv_update`. A remove and an add of one path is a
+///   `dv_update`.
+/// - `data_change`: whether the file's actions change data. A NULL `dataChange` counts as true. A
+///   `dv_update` row changes data when either of its actions does.
+/// - `no_rows_copied`: the `noRowsCopied` tag of the winner. NULL when the tag is absent.
+///
+/// Callers read the columns by name. Kernel may add columns and `change_kind` values.
+pub static WINNER_FILE_CHANGES_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    not_null "version": LONG,
+    not_null "file_id": STRING,
+    not_null "change_kind": STRING,
+    not_null "data_change": BOOLEAN,
+    nullable "no_rows_copied": BOOLEAN,
+};
+
 /// The rows of [`ConflictView::txn_file_changes`]: one row for each file that T removes or
 /// changes with a deletion vector.
 ///
@@ -323,9 +367,12 @@ pub static TXN_FILE_CHANGES_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null "change_kind": STRING,
 };
 
-/// The `change_kind` of a remove in [`TXN_FILE_CHANGES_SCHEMA`].
+/// The `change_kind` of a winner add in [`WINNER_FILE_CHANGES_SCHEMA`].
+pub(crate) const CHANGE_KIND_ADD: &str = "add";
+/// The `change_kind` of a remove in [`WINNER_FILE_CHANGES_SCHEMA`] and [`TXN_FILE_CHANGES_SCHEMA`].
 pub(crate) const CHANGE_KIND_REMOVE: &str = "remove";
-/// The `change_kind` of a deletion-vector update in [`TXN_FILE_CHANGES_SCHEMA`].
+/// The `change_kind` of a deletion-vector update, in [`WINNER_FILE_CHANGES_SCHEMA`] and in
+/// [`TXN_FILE_CHANGES_SCHEMA`].
 pub(crate) const CHANGE_KIND_DV_UPDATE: &str = "dv_update";
 
 /// The schema of one element of the `domains` array of [`WINNER_COMMITS_SCHEMA`].
@@ -347,6 +394,19 @@ pub(super) fn winner_commits_plan(winners: &[WinnerFacts]) -> KernelResult<PlanB
         .map(winner_commit_row)
         .collect::<KernelResult<Vec<_>>>()?;
     PlanBuilder::values(WINNER_COMMITS_SCHEMA.clone(), rows)
+}
+
+/// Returns the `noRowsCopied` tag of each winner that sets it, keyed by winner version.
+pub(super) fn winner_no_rows_copied(
+    winners: &[WinnerFacts],
+) -> KernelResult<BTreeMap<Version, bool>> {
+    let mut flags = BTreeMap::new();
+    for winner in winners {
+        if let Some(flag) = typed_tag(winner.tags.as_ref(), NO_ROWS_COPIED_TAG, winner.version)? {
+            flags.insert(winner.version, flag);
+        }
+    }
+    Ok(flags)
 }
 
 /// Returns the values of one winner's row, in the order of [`WINNER_COMMITS_SCHEMA`].
@@ -519,6 +579,152 @@ fn logical_partition_schema(config: &TableConfiguration) -> KernelResult<SchemaR
     Ok(Arc::new(StructType::try_new(fields)?))
 }
 
+/// The `add` and `remove` actions of a winner commit, with the winner version and `noRowsCopied`
+/// as file constants.
+static WINNER_ACTIONS_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    not_null (VERSION): LONG,
+    nullable (ADD_NAME): {
+        not_null "path": STRING,
+        not_null "dataChange": BOOLEAN,
+    },
+    nullable (REMOVE_NAME): {
+        not_null "path": STRING,
+        not_null "dataChange": BOOLEAN,
+    },
+    nullable (NO_ROWS_COPIED): BOOLEAN,
+};
+
+/// One row for each winner add or remove. An add sets `has_add` and the add's columns, and a
+/// remove sets `has_remove` and the remove's columns. The aggregate of the winner file changes
+/// takes the first non-null value of each column, so an add and a remove of one path meet in one
+/// row.
+static WINNER_FILE_ROW_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    not_null (VERSION): LONG,
+    not_null (FILE_ID_NAME): STRING,
+    nullable (HAS_ADD): BOOLEAN,
+    nullable (HAS_REMOVE): BOOLEAN,
+    nullable (ADD_DATA_CHANGE): BOOLEAN,
+    nullable (REMOVE_DATA_CHANGE): BOOLEAN,
+    nullable (NO_ROWS_COPIED): BOOLEAN,
+};
+
+/// The columns of [`WINNER_FILE_ROW_SCHEMA`] that the aggregate keeps.
+const FILE_ROW_VALUE_COLUMNS: [&str; 5] = [
+    HAS_ADD,
+    HAS_REMOVE,
+    ADD_DATA_CHANGE,
+    REMOVE_DATA_CHANGE,
+    NO_ROWS_COPIED,
+];
+
+const HAS_ADD: &str = "has_add";
+const HAS_REMOVE: &str = "has_remove";
+const ADD_DATA_CHANGE: &str = "add_data_change";
+const REMOVE_DATA_CHANGE: &str = "remove_data_change";
+const NO_ROWS_COPIED: &str = "no_rows_copied";
+
+impl ConflictedTransaction<UpdateTable, Declarative> {
+    /// Builds the plan of the winner file changes. The plan reads each winner's commit file and
+    /// pairs the add and the remove of each path.
+    fn winner_file_changes_plan(&self) -> KernelResult<PlanBuilder> {
+        let winner_constants = self.conflict.winners.commits().iter().map(|winner| {
+            let no_rows_copied = self.conflict.winner_no_rows_copied.get(&winner.version);
+            (
+                winner,
+                vec![optional(no_rows_copied.copied(), DataType::BOOLEAN)],
+            )
+        });
+        let actions = scan_winners_with_constants(
+            winner_constants,
+            &[NO_ROWS_COPIED],
+            WINNER_ACTIONS_SCHEMA.clone(),
+        )?;
+
+        let adds = actions
+            .clone()
+            .filter(col!(ADD_NAME).is_not_null())?
+            .project(
+                Expression::struct_from([
+                    col!(VERSION),
+                    col!(ADD_NAME, "path"),
+                    lit(true),
+                    null_lit(DataType::BOOLEAN),
+                    col!(ADD_NAME, "dataChange"),
+                    null_lit(DataType::BOOLEAN),
+                    col!(NO_ROWS_COPIED),
+                ]),
+                WINNER_FILE_ROW_SCHEMA.clone(),
+            )?;
+        let removes = actions.filter(col!(REMOVE_NAME).is_not_null())?.project(
+            Expression::struct_from([
+                col!(VERSION),
+                col!(REMOVE_NAME, "path"),
+                null_lit(DataType::BOOLEAN),
+                lit(true),
+                null_lit(DataType::BOOLEAN),
+                col!(REMOVE_NAME, "dataChange"),
+                col!(NO_ROWS_COPIED),
+            ]),
+            WINNER_FILE_ROW_SCHEMA.clone(),
+        )?;
+
+        PlanBuilder::union_all([adds, removes])?
+            .aggregate_by(
+                [column_name!(VERSION), column_name!(FILE_ID_NAME)],
+                |aggs| {
+                    FILE_ROW_VALUE_COLUMNS.iter().fold(aggs, |aggs, name| {
+                        aggs.first_non_null(ColumnName::new([*name]))
+                    })
+                },
+            )?
+            .project(
+                Expression::struct_from([
+                    col!(VERSION),
+                    col!(FILE_ID_NAME),
+                    Expression::case_when(
+                        [
+                            (dv_update_predicate(), lit(CHANGE_KIND_DV_UPDATE)),
+                            (
+                                Predicate::eq(col!(HAS_ADD), lit(true)),
+                                lit(CHANGE_KIND_ADD),
+                            ),
+                        ],
+                        lit(CHANGE_KIND_REMOVE),
+                    ),
+                    Expression::from(Predicate::or_from([
+                        action_changes_data(HAS_ADD, ADD_DATA_CHANGE),
+                        action_changes_data(HAS_REMOVE, REMOVE_DATA_CHANGE),
+                    ])),
+                    col!(NO_ROWS_COPIED),
+                ]),
+                WINNER_FILE_CHANGES_SCHEMA.clone(),
+            )
+    }
+}
+
+/// Returns whether a winner file has both an add and a remove of its path, which is a `dv_update`.
+fn dv_update_predicate() -> Predicate {
+    Predicate::and(
+        Predicate::eq(col!(HAS_ADD), lit(true)),
+        Predicate::eq(col!(HAS_REMOVE), lit(true)),
+    )
+}
+
+/// Returns whether one action of a file row is a data change. The action must be present, and a
+/// NULL `dataChange` counts as true.
+fn action_changes_data(has_action: &str, data_change: &str) -> Predicate {
+    Predicate::and(
+        Predicate::eq(
+            Expression::coalesce([Expression::column([has_action]), lit(false)]),
+            lit(true),
+        ),
+        Predicate::eq(
+            Expression::coalesce([Expression::column([data_change]), lit(true)]),
+            lit(true),
+        ),
+    )
+}
+
 /// The column of the lookup that `txn_file_changes` reads.
 const CHANGE: &str = "change";
 
@@ -548,6 +754,7 @@ mod tests {
     use url::Url;
 
     use super::*;
+    use crate::actions::deletion_vector::DeletionVectorDescriptor;
     use crate::arrow::array::{Array, AsArray, RecordBatch};
     use crate::arrow::compute::concat_batches;
     use crate::arrow::datatypes::Int64Type;
@@ -557,7 +764,10 @@ mod tests {
     use crate::engine::sync::plan::{ScopedSyncPlanExecutor, SyncPlanExecutor};
     use crate::object_store::local::LocalFileSystem;
     use crate::plans::{Operation, Plan};
+    use crate::schema::StructField;
     use crate::snapshot::Snapshot;
+    use crate::transaction::create_table::create_table;
+    use crate::transaction::data_layout::DataLayout;
     use crate::transaction::declarative::lookup::STAGED_FILE_LOOKUP_SCHEMA;
     use crate::transaction::declarative::test_utils::{
         commit_actions, create_test_table, declarative_append, inline_dv, stage_add, stage_new_dv,
@@ -567,6 +777,7 @@ mod tests {
         CommitResult, FILE_ID_SCHEMA, Reads, Transaction, UpdateTableOperation,
     };
     use crate::{Error, Result};
+    use tempfile::TempDir;
 
     /// The winning commits of the first test table. Version 1 has `commitInfo`, domain and `txn`
     /// actions. Version 2 has `protocol` and `metaData` actions and no `commitInfo`.
@@ -1223,6 +1434,288 @@ mod tests {
             info["tags"] = tags;
         }
         json!({"commitInfo": info})
+    }
+
+    /// The `deletionVector` JSON of `dv`.
+    fn dv_json(dv: &DeletionVectorDescriptor) -> Value {
+        json!({
+            "storageType": dv.storage_type.to_string(),
+            "pathOrInlineDv": dv.path_or_inline_dv,
+            "sizeInBytes": dv.size_in_bytes,
+            "cardinality": dv.cardinality,
+        })
+    }
+
+    /// A winner `add` with a deletion vector, if `deletion_vector` is set.
+    fn add_json(
+        path: &str,
+        deletion_vector: Option<&DeletionVectorDescriptor>,
+        data_change: bool,
+    ) -> Value {
+        json!({"add": {
+            "path": path,
+            "partitionValues": {},
+            "size": 1,
+            "modificationTime": 1,
+            "dataChange": data_change,
+            "deletionVector": deletion_vector.map(dv_json),
+        }})
+    }
+
+    /// A winner `remove` with a deletion vector, if `deletion_vector` is set.
+    fn remove_json(
+        path: &str,
+        deletion_vector: Option<&DeletionVectorDescriptor>,
+        data_change: bool,
+    ) -> Value {
+        json!({"remove": {
+            "path": path,
+            "partitionValues": {},
+            "dataChange": data_change,
+            "deletionVector": deletion_vector.map(dv_json),
+        }})
+    }
+
+    /// The winners of the winner file change tests, at versions 1 to 6. Each row of
+    /// `winner_file_changes` comes from one of these actions.
+    fn file_change_winners() -> Result<Vec<(Version, Vec<Value>)>> {
+        Ok(vec![
+            (
+                1,
+                vec![commit_info(None), add_json("new.parquet", None, false)],
+            ),
+            (
+                2,
+                vec![
+                    commit_info(Some(json!({"noRowsCopied": "false"}))),
+                    remove_json("gone.parquet", None, true),
+                ],
+            ),
+            (
+                3,
+                vec![
+                    commit_info(Some(json!({"noRowsCopied": "true"}))),
+                    remove_json("delete.parquet", Some(&inline_dv(&[2])?), true),
+                    add_json("delete.parquet", Some(&inline_dv(&[2, 5, 7])?), true),
+                ],
+            ),
+            (
+                4,
+                vec![
+                    commit_info(Some(json!({"restoresDeletedRows": "true"}))),
+                    remove_json("restore.parquet", Some(&inline_dv(&[2, 4])?), true),
+                    add_json("restore.parquet", Some(&inline_dv(&[4])?), true),
+                ],
+            ),
+            (
+                5,
+                vec![
+                    commit_info(None),
+                    remove_json("first.parquet", None, true),
+                    add_json("first.parquet", Some(&inline_dv(&[1])?), true),
+                ],
+            ),
+            (
+                6,
+                vec![
+                    commit_info(None),
+                    remove_json("partial.parquet", None, true),
+                    add_json("partial.parquet", Some(&inline_dv(&[9])?), false),
+                ],
+            ),
+        ])
+    }
+
+    /// One row of [`ConflictView::winner_file_changes`].
+    #[derive(Debug, PartialEq)]
+    struct FileChangeRow {
+        version: i64,
+        file_id: String,
+        change_kind: String,
+        data_change: bool,
+        no_rows_copied: Option<bool>,
+    }
+
+    /// Reads the rows of `plan`, sorted by version and `file_id`.
+    fn file_change_rows(
+        executor: &dyn ScopedPlanExecutor,
+        plan: Plan,
+    ) -> Result<Vec<FileChangeRow>> {
+        let mut rows = Vec::new();
+        for batch in execute_batches(executor, plan)? {
+            let versions = longs(&batch, "version");
+            let file_ids = strings(&batch, "file_id");
+            let kinds = strings(&batch, "change_kind");
+            let data_changes = bools(&batch, "data_change");
+            let copied = bools(&batch, "no_rows_copied");
+            for row in 0..batch.num_rows() {
+                rows.push(FileChangeRow {
+                    version: versions[row].unwrap(),
+                    file_id: file_ids[row].clone().unwrap(),
+                    change_kind: kinds[row].clone().unwrap(),
+                    data_change: data_changes[row].unwrap(),
+                    no_rows_copied: copied[row],
+                });
+            }
+        }
+        rows.sort_by_key(|row| (row.version, row.file_id.clone()));
+        Ok(rows)
+    }
+
+    #[test]
+    fn winner_file_changes_classifies_each_winner_file_change() -> Result<()> {
+        let (url, _dir) = create_test_table(&[("delta.enableDeletionVectors", "true")])?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let txn = declarative_append(&url, &engine)?;
+        let conflicted =
+            conflict_with_winners(&url, &engine, &executor, txn, &file_change_winners()?)?;
+
+        let relation = conflicted.winner_file_changes(&executor)?;
+        let rows = file_change_rows(&executor, PlanBuilder::relation_source(relation).build()?)?;
+
+        let row = |version, file: &str, kind: &str| FileChangeRow {
+            version,
+            file_id: file.to_string(),
+            change_kind: kind.to_string(),
+            data_change: true,
+            no_rows_copied: None,
+        };
+        assert_eq!(
+            rows,
+            vec![
+                FileChangeRow {
+                    data_change: false,
+                    ..row(1, "new.parquet", "add")
+                },
+                FileChangeRow {
+                    no_rows_copied: Some(false),
+                    ..row(2, "gone.parquet", "remove")
+                },
+                FileChangeRow {
+                    no_rows_copied: Some(true),
+                    ..row(3, "delete.parquet", "dv_update")
+                },
+                row(4, "restore.parquet", "dv_update"),
+                row(5, "first.parquet", "dv_update"),
+                // The remove has `dataChange` true and the add has it false: a data change.
+                row(6, "partial.parquet", "dv_update"),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn winner_file_changes_returns_the_same_relation_on_a_second_call() -> Result<()> {
+        let (url, _dir) = create_test_table(&[])?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let txn = declarative_append(&url, &engine)?;
+        let winners = [(
+            1,
+            vec![commit_info(None), add_json("a.parquet", None, true)],
+        )];
+        let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
+
+        let first = conflicted.winner_file_changes(&executor)?;
+        let second = conflicted.winner_file_changes(&executor)?;
+
+        assert_eq!(first.id(), second.id());
+        Ok(())
+    }
+
+    #[test]
+    fn winner_file_changes_relation_fails_in_another_executor_scope() -> Result<()> {
+        let (url, _dir) = create_test_table(&[])?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let txn = declarative_append(&url, &engine)?;
+        let winners = [(
+            1,
+            vec![commit_info(None), add_json("a.parquet", None, true)],
+        )];
+        let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
+        let relation = conflicted.winner_file_changes(&executor)?;
+        let other_scope = SyncPlanExecutor::default().get_scoped();
+
+        // The second call returns the relation that the first scope retains.
+        let cached = conflicted.winner_file_changes(&other_scope)?;
+        assert_eq!(cached.id(), relation.id());
+        let result = execute_batches(&other_scope, PlanBuilder::relation_source(cached).build()?);
+
+        assert!(matches!(
+            result,
+            Err(Error::Kernel(KernelError::Generic(msg))) if msg.contains("unknown relation id")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn winner_file_changes_has_no_partition_column_on_an_unpartitioned_table() -> Result<()> {
+        let (url, _dir) = create_test_table(&[])?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let txn = declarative_append(&url, &engine)?;
+        let winners = [(
+            1,
+            vec![commit_info(None), add_json("a.parquet", None, true)],
+        )];
+        let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
+
+        let relation = conflicted.winner_file_changes(&executor)?;
+
+        assert_eq!(relation.schema(), &*WINNER_FILE_CHANGES_SCHEMA);
+        Ok(())
+    }
+
+    #[test]
+    fn winner_file_changes_fails_on_a_partitioned_table() -> Result<()> {
+        let (url, _dir) = create_partitioned_table()?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let txn = declarative_append(&url, &engine)?;
+        let winners = [(
+            1,
+            vec![
+                commit_info(None),
+                add_json("letter=a/part-0.parquet", None, true),
+            ],
+        )];
+        let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
+
+        let result = conflicted.winner_file_changes(&executor);
+
+        assert!(matches!(result, Err(KernelError::Unsupported(_))));
+        Ok(())
+    }
+
+    /// A table partitioned by `letter`, with column mapping in name mode.
+    fn create_partitioned_table() -> Result<(Url, TempDir)> {
+        create_table_partitioned_by(StructField::nullable("letter", DataType::STRING), "letter")
+    }
+
+    /// Creates a table with an `id` column and the field `partition`, partitioned by `column`.
+    fn create_table_partitioned_by(partition: StructField, column: &str) -> Result<(Url, TempDir)> {
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+        let engine = SyncEngine::new();
+        let schema = Arc::new(StructType::try_new([
+            StructField::nullable("id", DataType::LONG),
+            partition,
+        ])?);
+        create_table(
+            tempdir.path().to_string_lossy(),
+            schema,
+            "test-engine",
+            true,
+        )
+        .with_data_layout(DataLayout::partitioned([column]))
+        .with_table_properties([("delta.columnMapping.mode", "name")])
+        .build(&engine, Box::new(FileSystemCommitter::new()))?
+        .commit(&engine)?
+        .unwrap_committed();
+        let url = Url::from_directory_path(tempdir.path())
+            .map_err(|_| KernelError::generic("Temporary directory is not a file URL"))?;
+        Ok((url, tempdir))
     }
 
     /// One row of [`ConflictView::txn_file_changes`].

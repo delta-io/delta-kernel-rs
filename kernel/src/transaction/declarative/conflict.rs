@@ -8,12 +8,13 @@
 //! and the winners.
 
 use std::cell::OnceCell;
+use std::collections::BTreeMap;
 
 use super::commit::CommitOutcome;
 use crate::committer::{WinningCommit, WinningCommits};
 use crate::metrics::CommitFailureReason;
 use crate::plans::{PlanBuilder, RelationRef, ScopedPlanExecutor};
-use crate::transaction::conflict_view::{TxnFacts, winner_commits_plan};
+use crate::transaction::conflict_view::{TxnFacts, winner_commits_plan, winner_no_rows_copied};
 use crate::transaction::occ::{read_winner_facts, read_winner_txn_id};
 use crate::transaction::{
     CommitResult, ConflictedTransaction, Declarative, Transaction, UpdateTable,
@@ -32,6 +33,10 @@ pub(crate) struct DeclarativeConflict {
     pub(crate) txn_facts: TxnFacts,
     /// The file lookup of the failed attempt, which `txn_file_changes` reads.
     pub(crate) lookup: Option<RelationRef>,
+    /// The `noRowsCopied` tag of each winner that sets it. A winner that is absent here has no tag.
+    pub(crate) winner_no_rows_copied: BTreeMap<Version, bool>,
+    /// The winner file changes. Retained on the first call.
+    pub(crate) winner_file_changes_retained: OnceCell<RelationRef>,
     /// The relation of T's read files, retained by the first `txn_read_files` call.
     pub(crate) txn_read_files: OnceCell<RelationRef>,
 }
@@ -104,6 +109,7 @@ impl Transaction<UpdateTable, Declarative> {
         }
 
         let winner_commits = winner_commits_plan(&winner_facts)?;
+        let no_rows_copied = winner_no_rows_copied(&winner_facts)?;
         let txn_facts = TxnFacts::new(
             &self.state,
             &self.staged_data_changes,
@@ -117,6 +123,8 @@ impl Transaction<UpdateTable, Declarative> {
                 winner_commits,
                 txn_facts,
                 lookup: lookup.cloned(),
+                winner_no_rows_copied: no_rows_copied,
+                winner_file_changes_retained: OnceCell::new(),
                 txn_read_files: OnceCell::new(),
             },
         )))

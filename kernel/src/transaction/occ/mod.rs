@@ -39,7 +39,7 @@ pub(crate) use winner_facts::{WinnerDomain, WinnerFacts, read_winner_facts, read
 use crate::action_reconciliation::plan::VERSION;
 use crate::committer::WinningCommit;
 use crate::engine_data::RowVisitor;
-use crate::expressions::MapToStructOptions;
+use crate::expressions::{MapToStructOptions, Scalar};
 use crate::plans::ir::nodes::ScanFile;
 use crate::plans::{Operation, PlanBuilder, PlanResult, RelationRef, ScopedPlanExecutor};
 use crate::row_tracking::ROW_TRACKING_DOMAIN_NAME;
@@ -194,6 +194,39 @@ impl ReadScope {
     }
 }
 
+/// A JSON scan of the winners' commit files. Each winner's `constants` fill the columns
+/// `constant_names` of `schema`, after `VERSION`, which holds the winner version. The `constants`
+/// must match `constant_names` in count and order.
+pub(crate) fn scan_winners_with_constants<'a>(
+    winners: impl IntoIterator<Item = (&'a WinningCommit, Vec<Scalar>)>,
+    constant_names: &[&str],
+    schema: SchemaRef,
+) -> KernelResult<PlanBuilder> {
+    let files = winners
+        .into_iter()
+        .map(|(winner, constants)| {
+            if constants.len() != constant_names.len() {
+                return Err(KernelError::internal_error(format!(
+                    "Winner {} has {} file constants, but the scan names {}",
+                    winner.version,
+                    constants.len(),
+                    constant_names.len()
+                )));
+            }
+            let mut file_constants: Vec<Scalar> = vec![version_as_i64(winner.version)?.into()];
+            file_constants.extend(constants);
+            Ok(ScanFile {
+                meta: winner.log_path.file_meta().clone(),
+                file_constants,
+            })
+        })
+        .collect::<KernelResult<Vec<_>>>()?;
+    let names: Vec<&str> = std::iter::once(VERSION)
+        .chain(constant_names.iter().copied())
+        .collect();
+    PlanBuilder::scan_json(files, &names, schema)
+}
+
 /// Rejects a T that Kernel can't check, or that read nothing but rewrites files.
 ///
 /// Delta Spark doesn't let a writer set SnapshotIsolation as the table level. Kernel can't check T
@@ -241,16 +274,11 @@ fn scan_winners<'a>(
     winners: impl IntoIterator<Item = &'a WinningCommit>,
     schema: SchemaRef,
 ) -> KernelResult<PlanBuilder> {
-    let files = winners
-        .into_iter()
-        .map(|winner| {
-            Ok(ScanFile {
-                meta: winner.log_path.file_meta().clone(),
-                file_constants: vec![version_as_i64(winner.version)?.into()],
-            })
-        })
-        .collect::<KernelResult<Vec<_>>>()?;
-    PlanBuilder::scan_json(files, &[VERSION], schema)
+    scan_winners_with_constants(
+        winners.into_iter().map(|winner| (winner, Vec::new())),
+        &[],
+        schema,
+    )
 }
 
 fn winner_versions(winners: &[WinningCommit]) -> Vec<Version> {
