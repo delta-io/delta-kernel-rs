@@ -397,6 +397,11 @@ impl DeltaErrorParameter {
     }
 }
 
+/// Walks Delta errors and Delta error contexts, removing the first owned Kernel error.
+///
+/// Traversal borrows each frame's source so the chain stays intact until extraction succeeds.
+/// An empty source or an unsupported wrapper ends the search without changing the chain, allowing
+/// the caller to return the original Delta error on failure.
 fn take_kernel_error(mut source: &mut Option<BoxedError>) -> Option<KernelError> {
     loop {
         let error = source.as_ref()?;
@@ -464,6 +469,8 @@ mod tests {
         #[values(0, 1, 8)] depth: usize,
         #[values(false, true)] backtraced: bool,
     ) {
+        // GIVEN: a Kernel error with a known payload allocation and optional backtrace, wrapped
+        // in a Delta error and additional layers of nested Delta errors and diagnostic contexts.
         let payload = String::from("retained payload");
         let original_payload = payload.as_ptr();
         let kernel = KernelError::Generic(payload);
@@ -483,8 +490,11 @@ mod tests {
                 .with_context("operation".into());
         }
 
+        // WHEN: the outer Delta error is consumed to recover its retained Kernel error.
         let kernel = delta.try_into_kernel_error().unwrap();
 
+        // THEN: the payload and optional backtrace retain their original allocations, and an
+        // error without a backtrace does not acquire a backtrace wrapper during extraction.
         let KernelError::Generic(payload) = kernel.without_backtrace() else {
             panic!("expected retained payload");
         };
@@ -509,6 +519,8 @@ mod tests {
         #[case] source: Option<BoxedError>,
         #[values(0, 1, 8)] depth: usize,
     ) {
+        // GIVEN: a Delta error whose source chain ends or reaches an unsupported wrapper,
+        // optionally behind diagnostic contexts. An opaque wrapper may hide a Kernel error.
         let mut delta = DeltaError::path_does_not_exist("table", source);
         for _ in 0..depth {
             delta = delta.with_context("operation".into());
@@ -516,8 +528,10 @@ mod tests {
         let debug = format!("{delta:?}");
         let source_address = delta.source().map(std::ptr::from_ref);
 
+        // WHEN: extraction cannot reach an owned Kernel error through supported frames.
         let original = delta.try_into_kernel_error().unwrap_err();
 
+        // THEN: the returned Delta error retains its diagnostic fields and source allocation.
         assert_eq!(format!("{original:?}"), debug);
         match (source_address, original.source()) {
             (Some(address), Some(source)) => assert!(std::ptr::eq(source, address)),
