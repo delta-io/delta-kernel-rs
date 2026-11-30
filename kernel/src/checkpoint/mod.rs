@@ -142,6 +142,8 @@ use crate::{
 pub(crate) mod collation_stats;
 mod info;
 pub(crate) mod metrics;
+#[cfg(feature = "declarative-plans")]
+mod plan;
 mod sidecar;
 #[cfg(all(test, feature = "declarative-plans"))]
 mod spec_tests;
@@ -172,7 +174,7 @@ pub(crate) mod tests;
 /// checkpoint writing end-to-end.
 ///
 /// [Last Checkpoint File Schema]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#last-checkpoint-file-schema
-#[derive(Debug)]
+#[derive(Debug, delta_kernel_derive::ToSchema, delta_kernel_derive::TryFromStructData)]
 pub struct LastCheckpointHintStats {
     /// The total number of actions stored in the checkpoint (including actions created
     /// outside the reconciliation iterator, e.g. sidecar actions).
