@@ -23,6 +23,11 @@ def check_unformatted(command: list[str], env: dict[str, str]) -> bool:
         )
         source = project / "src" / "lib.rs"
         before = "pub fn outer(x:i32)->i32{x}\nfn inner(x:i32)->i32{x}\npub fn inspect()->i32{outer(\ninner(\n1,\n),\n)}\n"
+        before += (
+            "fn arrow_convert_to_view_type(x:i32)->i32{x}\n"
+            "pub fn inspect_tuple(left:i32,right:i32)->(i32,i32){(\n"
+            "arrow_convert_to_view_type(left),\narrow_convert_to_view_type(right),\n)}\n"
+        )
         source.write_text(before)
         probe = command.copy()
         probe[probe.index("--manifest-path") + 1] = str(project / "Cargo.toml")

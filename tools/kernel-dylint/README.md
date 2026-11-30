@@ -84,10 +84,27 @@ unavailable formatters, unformatted files, `rustfmt::skip` scopes, macro-generat
 const/static/const-fn contexts are omitted. Comment markers inside an invocation also suppress
 it conservatively, including markers inside string literals.
 
-The probe verifies the current formatter-wrapped layout. It does not prove that extracting a
-particular argument will make the parent fit on one line. Named statements need review for
-argument evaluation order, `?` propagation timing, conditional execution, and temporary, drop,
-and borrow lifetimes. The rule proposes no automatic rewrite or general statement-length limit.
+For these call invocations, the probe verifies the current formatter-wrapped layout. It does not
+prove that extracting a particular argument will make the parent fit on one line.
+
+Tuple and struct literals have a stricter, separate gate. Every element or field must be a
+direct authored call, optionally borrowed or followed by `?`, with at least two operands. The
+literal must be a complete block tail, statement, let initializer, or return value, optionally
+inside direct one-argument function or constructor path calls such as `Ok` or `Some`. The rule
+stages operands in their existing order into fresh named lets before that same statement or tail.
+It formats the entire original and proposed source through the pinned sysroot's rustfmt over
+stdin, with the source directory's configuration, the crate edition, and child modules skipped.
+It warns only when the proposal has strictly fewer physical lines, including every added let.
+Equal or longer proposals stay quiet; the repository's formatter widths are unchanged.
+
+This literal gate omits mixed operands, arrays, struct updates, attributes, macros, and literals
+inside other expressions that would require hoisting across their surrounding evaluation. An
+outer literal suppresses inner call warnings only when its measured proposal succeeds. Existing
+ordinary-call and tuple-struct/enum-constructor invocation matching is unchanged.
+
+Named statements still need review for type inference, argument evaluation order, `?` propagation
+timing, conditional execution, and temporary, drop, and borrow lifetimes. The rule proposes no
+automatic rewrite or general statement-length limit.
 
 ## Task and engine boundary rules
 
@@ -276,8 +293,11 @@ retained postludes, nested loops and closures, expression contexts, and already-
 
 Nested-call fixtures include a real Kernel enum constructor, `?` and borrow wrappers, a one-line
 child whose combined call wraps, compact/fluent/conditional/closure negatives, and skipped
-formatting. The harness generates a separate unformatted crate to check suppression and prove
-the formatter probe leaves the source unchanged.
+formatting. Literal cases include tuple and struct shortening, branch tails, colliding local
+names, outermost-only reporting, equal/longer layouts, mixed operands, attributes, forwarded
+macros, and an unsuccessful aggregate retaining an existing inner-call warning. The harness
+generates a separate unformatted crate to check suppression and prove the formatter probe leaves
+the source unchanged.
 
 The repository check above is a manual audit: advisory findings remain visible at warning level.
 CI rejects constructor warnings in the Kernel library and explicitly allows the advisory

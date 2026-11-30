@@ -66,7 +66,11 @@ impl<'tcx> LateLintPass<'tcx> for KernelErrorErasure {
 }
 
 // Forwarded macro arguments can keep authored spans, so inspect their lexical containment.
-fn in_macro_argument(cx: &LateContext<'_>, invocation: Span, targets: [Span; 2]) -> bool {
+pub(super) fn in_macro_argument(
+    cx: &LateContext<'_>,
+    invocation: Span,
+    targets: [Span; 2],
+) -> bool {
     let file = cx.sess().source_map().lookup_source_file(invocation.lo());
     let Some(source) = file.src.as_ref() else {
         return true;

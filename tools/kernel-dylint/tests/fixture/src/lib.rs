@@ -262,6 +262,7 @@ mod parameters {
     }
 
     fn data_type_multiple(data_type: DataType) -> (StructField, StructField) {
+        // expect-next: kernel_multiline_nested_calls
         (
             StructField::nullable("a", data_type.clone()),
             StructField::nullable("b", data_type),
@@ -933,5 +934,280 @@ mod nested_calls {
     }
     fn generated() {
         let _ = generated_nested!();
+    }
+
+    fn arrow_convert_to_view_type(value: usize) -> Result<usize, ()> {
+        Ok(value)
+    }
+
+    struct Pair {
+        left: usize,
+        right: usize,
+    }
+
+    fn tuple_literal(left: usize, right: usize) -> Result<(usize, usize), ()> {
+        // expect-next: kernel_multiline_nested_calls
+        Ok((
+            arrow_convert_to_view_type(left)?,
+            arrow_convert_to_view_type(right)?,
+        ))
+    }
+
+    fn struct_literal(first: usize, second: usize) -> Result<Pair, ()> {
+        // expect-next: kernel_multiline_nested_calls
+        Ok(Pair {
+            left: arrow_convert_to_view_type(first)?,
+            right: arrow_convert_to_view_type(second)?,
+        })
+    }
+
+    fn tuple_branch_tail(branch: bool, left: usize, right: usize) -> Result<(usize, usize), ()> {
+        let pair = if branch {
+            // expect-next: kernel_multiline_nested_calls
+            (
+                arrow_convert_to_view_type(left)?,
+                arrow_convert_to_view_type(right)?,
+            )
+        } else {
+            (left, right)
+        };
+        Ok(pair)
+    }
+
+    fn tuple_let_initializer(left: usize, right: usize) -> Result<(usize, usize), ()> {
+        // expect-next: kernel_multiline_nested_calls
+        let pair = (
+            arrow_convert_to_view_type(left)?,
+            arrow_convert_to_view_type(right)?,
+        );
+        Ok(pair)
+    }
+
+    fn tuple_return(left: usize, right: usize) -> Result<(usize, usize), ()> {
+        // expect-next: kernel_multiline_nested_calls
+        return Ok((
+            arrow_convert_to_view_type(left)?,
+            arrow_convert_to_view_type(right)?,
+        ));
+    }
+
+    fn wrapped_aggregate_outermost(
+        left: usize,
+        right: usize,
+    ) -> Result<Option<(usize, usize)>, ()> {
+        // expect-next: kernel_multiline_nested_calls
+        Ok(Some((
+            arrow_convert_to_view_type(left)?,
+            arrow_convert_to_view_type(right)?,
+        )))
+    }
+
+    fn compact_tuple() -> (usize, usize) {
+        (identity(1), identity(2))
+    }
+
+    struct Tiny {
+        a: usize,
+        b: usize,
+    }
+
+    fn n() -> usize {
+        0
+    }
+
+    fn compact_struct() -> Tiny {
+        Tiny { a: n(), b: n() }
+    }
+
+    fn formatter_sensitive_call(value: &str) -> usize {
+        value.len()
+    }
+
+    fn equal_tuple_layout() -> (usize, usize) {
+        (
+            formatter_sensitive_call("1234567890123456789012345678901234567890123456789012345"),
+            identity(2),
+        )
+    }
+
+    fn worse_tuple_layout() -> (usize, usize) {
+        (
+            formatter_sensitive_call("1234567890123456789012345678901234567890123456789012345"),
+            formatter_sensitive_call("1234567890123456789012345678901234567890123456789012345"),
+        )
+    }
+
+    fn equal_struct_layout() -> Pair {
+        Pair {
+            left: formatter_sensitive_call("12345678901234567890123456789012345678901234567890123"),
+            right: identity(2),
+        }
+    }
+
+    fn worse_struct_layout() -> Pair {
+        Pair {
+            left: formatter_sensitive_call("12345678901234567890123456789012345678901234567890123"),
+            right: formatter_sensitive_call("1234567890123456789012345678901234567890123456789012"),
+        }
+    }
+
+    fn collision_free_names(first: usize, second: usize) -> Result<(usize, usize), ()> {
+        // expect-next: kernel_multiline_nested_calls
+        Ok((
+            arrow_convert_to_view_type(first)?,
+            arrow_convert_to_view_type(second)?,
+        ))
+    }
+
+    fn successful_aggregate_keeps_only_outer() -> (usize, usize) {
+        // expect-next: kernel_multiline_nested_calls
+        (
+            identity(combine_text(
+                "first_argument_long_enough_to_force_the_nested_expression_to_wrap",
+                "second_argument_long_enough_to_keep_the_combined_call_multiline",
+            )),
+            identity(combine_text(
+                "first_argument_long_enough_to_force_the_nested_expression_to_wrap",
+                "second_argument_long_enough_to_keep_the_combined_call_multiline",
+            )),
+        )
+    }
+
+    fn increment(value: &mut usize) -> usize {
+        *value += 1;
+        *value
+    }
+
+    fn mixed_tuple_preserves_order(mut count: usize) -> (usize, usize) {
+        (count, increment(&mut count))
+    }
+
+    fn mixed_struct_preserves_order(mut count: usize) -> Pair {
+        Pair {
+            left: count,
+            right: increment(&mut count),
+        }
+    }
+
+    fn conditional_tuple(branch: bool) -> (usize, usize) {
+        (if branch { identity(1) } else { identity(2) }, identity(3))
+    }
+
+    fn matched_tuple(branch: bool) -> (usize, usize) {
+        (
+            match branch {
+                true => identity(1),
+                false => identity(2),
+            },
+            identity(3),
+        )
+    }
+
+    fn array_is_not_an_aggregate_candidate(left: usize, right: usize) -> Result<[usize; 2], ()> {
+        Ok([
+            arrow_convert_to_view_type(left)?,
+            arrow_convert_to_view_type(right)?,
+        ])
+    }
+
+    fn nested_tuple_argument(left: usize, right: usize) -> Result<(usize, usize), ()> {
+        combine_pairs(
+            increment(&mut 0) + 1,
+            (
+                arrow_convert_to_view_type(left)?,
+                arrow_convert_to_view_type(right)?,
+            ),
+        )
+    }
+
+    fn combine_pairs(_: usize, pair: (usize, usize)) -> Result<(usize, usize), ()> {
+        Ok(pair)
+    }
+
+    fn struct_update(pair: Pair) -> Pair {
+        Pair {
+            left: combine_numbers(1, 2),
+            right: combine_numbers(3, 4),
+            ..pair
+        }
+    }
+
+    fn failed_parent_keeps_old_child(left: usize) -> (usize, usize) {
+        (
+            // expect-next: kernel_multiline_nested_calls
+            identity(combine_text(
+                "first_argument_long_enough_to_force_the_nested_expression_to_wrap",
+                "second_argument_long_enough_to_keep_the_combined_call_multiline",
+            )),
+            left,
+        )
+    }
+
+    fn wrap<T>(value: T) -> T {
+        value
+    }
+
+    fn failed_wrapped_parent_keeps_old_warning(left: usize) -> (usize, usize) {
+        // expect-next: kernel_multiline_nested_calls
+        wrap(wrap((
+            combine_text(
+                "first_argument_long_enough_to_force_the_nested_expression_to_wrap",
+                "second_argument_long_enough_to_keep_the_combined_call_multiline",
+            ),
+            left,
+        )))
+    }
+
+    fn attributed_aggregate(left: usize, right: usize) -> Result<(usize, usize), ()> {
+        #[allow(unused_variables)]
+        let pair = (
+            arrow_convert_to_view_type(left)?,
+            arrow_convert_to_view_type(right)?,
+        );
+        Ok(pair)
+    }
+
+    fn attributed_fields(first: usize, second: usize) -> Result<Pair, ()> {
+        Ok(Pair {
+            #[cfg(all())]
+            left: arrow_convert_to_view_type(first)?,
+            right: arrow_convert_to_view_type(second)?,
+        })
+    }
+
+    fn aggregate_closure(left: usize, right: usize) -> Result<(usize, usize), ()> {
+        (|| {
+            Ok((
+                arrow_convert_to_view_type(left)?,
+                arrow_convert_to_view_type(right)?,
+            ))
+        })()
+    }
+
+    const fn aggregate_const() -> (usize, usize) {
+        (
+            constant_function_with_a_name_long_enough_to_force_nested_wrapping(1),
+            constant_function_with_a_name_long_enough_to_force_nested_wrapping(2),
+        )
+    }
+
+    macro_rules! forward_aggregate {
+        ($value:expr) => {
+            $value
+        };
+    }
+
+    fn aggregate_macro(left: usize, right: usize) -> Result<(usize, usize), ()> {
+        forward_aggregate!(Ok((
+            arrow_convert_to_view_type(left)?,
+            arrow_convert_to_view_type(right)?,
+        )))
+    }
+
+    fn aggregate_macro_operand(left: usize, right: usize) -> Result<(usize, usize), ()> {
+        Ok((
+            forward_aggregate!(arrow_convert_to_view_type(left)?),
+            arrow_convert_to_view_type(right)?,
+        ))
     }
 }
