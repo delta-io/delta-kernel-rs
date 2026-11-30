@@ -859,6 +859,38 @@ impl Snapshot {
         self.table_configuration().version()
     }
 
+    /// Returns whether blind-append files prepared against this snapshot can be reused in a
+    /// transaction built against `target`.
+    ///
+    /// Requires the same table root, protocol, and complete table metadata, with a target version
+    /// at least as new as this snapshot. Metadata comparison is conservative: even a description
+    /// change or a different serialization of the same schema prevents reuse.
+    ///
+    /// This performs no I/O and does not rebase a transaction or validate staged actions. The
+    /// caller must ensure the write is a blind append, check idempotency, and construct a fresh
+    /// transaction against `target`, regenerating transaction-specific actions such as row ID
+    /// assignments. A compatible snapshot does not guarantee commit success.
+    #[instrument(skip_all, fields(source_version = self.version(), target_version = target.version()))]
+    pub fn is_safe_to_retry_blind_append(&self, target: &Snapshot) -> bool {
+        if self.table_configuration.protocol() != target.table_configuration.protocol() {
+            debug!("Protocol mismatch, cannot retry for blind append");
+            return false;
+        }
+        if self.table_configuration.metadata() != target.table_configuration.metadata() {
+            debug!("Metadata mismatch, cannot retry for blind append");
+            return false;
+        }
+        if self.table_root() != target.table_root() {
+            debug!("Table root mismatch, cannot retry for blind append");
+            return false;
+        }
+        if self.version() > target.version() {
+            debug!("Source version is greater than target version, cannot retry for blind append");
+            return false;
+        }
+        true
+    }
+
     /// Whether this snapshot was at the latest table version when it was built.
     ///
     /// This is best-effort: `true` for an ordinary latest-version build, the catalog's ratified
@@ -2295,6 +2327,178 @@ mod tests {
     };
     use crate::utils::FoldWithOption as _;
     use crate::{FilteredEngineData, KernelError, Result};
+
+    #[rstest]
+    #[case::table_identity("id", json!("replacement"))]
+    #[case::name("name", json!("renamed"))]
+    #[case::description("description", json!("new description"))]
+    #[case::creation_time("createdTime", json!(1))]
+    #[case::partition_columns("partitionColumns", json!(["value"]))]
+    #[case::properties("configuration", json!({"delta.appendOnly": "true"}))]
+    #[case::column_mapping("configuration", json!({"delta.columnMapping.mode": "none"}))]
+    #[case::format_options(
+        "format",
+        json!({"provider": "parquet", "options": {"key": "value"}})
+    )]
+    #[case::schema(
+        "schemaString",
+        json!(serde_json::to_string(&schema! { nullable "value": LONG }).unwrap())
+    )]
+    #[case::schema_serialization(
+        "schemaString",
+        json!(serde_json::to_string_pretty(&schema! { nullable "value": INTEGER }).unwrap())
+    )]
+    #[tokio::test]
+    async fn blind_append_retry_rejects_metadata_change(
+        #[case] field: &str,
+        #[case] value: serde_json::Value,
+    ) -> Result<()> {
+        // GIVEN: files were prepared against an unpartitioned table with one integer column.
+        let store = Arc::new(InMemory::new());
+        let engine = SyncEngine::new_with_store(store.clone());
+        let root = "memory:///blind-append/";
+        let mut metadata = json!({
+            "id": "table",
+            "format": {"provider": "parquet", "options": {}},
+            "schemaString": serde_json::to_string(&schema! { nullable "value": INTEGER }).unwrap(),
+            "partitionColumns": [],
+            "configuration": {},
+            "createdTime": 0,
+        });
+        commit(
+            root,
+            &store,
+            0,
+            vec![
+                json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}}),
+                json!({"metaData": metadata}),
+            ],
+        )
+        .await;
+        let source = Snapshot::builder_for(root).build(&engine)?;
+
+        // WHEN: a later commit replaces one metadata field without changing the protocol.
+        metadata[field] = value;
+        commit(root, &store, 1, vec![json!({"metaData": metadata})]).await;
+        let target = Snapshot::builder_for(root).build(&engine)?;
+
+        // THEN: the files cannot be reused, even for changes that preserve the logical schema.
+        assert!(!source.is_safe_to_retry_blind_append(&target));
+        if field == "partitionColumns" {
+            // Equal schemas and properties do not imply the files use the same partition layout.
+            assert_eq!(source.schema(), target.schema());
+            assert_eq!(source.table_properties(), target.table_properties());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn blind_append_retry_rejects_protocol_change() -> Result<()> {
+        // GIVEN: files were prepared against a table using writer protocol version 2.
+        let store = Arc::new(InMemory::new());
+        let engine = SyncEngine::new_with_store(store.clone());
+        let root = "memory:///blind-append/";
+        add_commit(
+            root,
+            store.as_ref(),
+            0,
+            serialize_actions([
+                Action::Protocol(MockProtocolBuilder::new().with_versions(1, 2).build()),
+                metadata_action("table", &schema! { nullable "value": INTEGER }, 0),
+            ]),
+        )
+        .await
+        .unwrap();
+        let source = Snapshot::builder_for(root).build(&engine)?;
+
+        // WHEN: a later commit upgrades the writer protocol to version 3.
+        commit(
+            root,
+            &store,
+            1,
+            vec![json!({
+                "protocol": {"minReaderVersion": 1, "minWriterVersion": 3}
+            })],
+        )
+        .await;
+        let target = Snapshot::builder_for(root).build(&engine)?;
+
+        // THEN: unchanged metadata does not make a retry across protocol versions compatible.
+        assert_eq!(
+            source.table_configuration.metadata(),
+            target.table_configuration.metadata()
+        );
+        assert!(!source.is_safe_to_retry_blind_append(&target));
+        Ok(())
+    }
+
+    #[rstest]
+    fn blind_append_retry_accepts_unchanged_metadata_across_versions(
+        #[values(None, Some(2))] checkpoint: Option<u64>,
+        #[values(false, true)] with_crc: bool,
+    ) -> Result<()> {
+        // GIVEN: a table has several versions, optionally with a checkpoint and CRC.
+        let mut log_state = LogState::with_latest_version(3).maybe_with_checkpoint_at(checkpoint);
+        if with_crc {
+            log_state = log_state.with_crc_at([3]);
+        }
+        let table = TestTableBuilder::new()
+            .with_log_state(log_state)
+            .build()
+            .unwrap();
+        let engine = SyncEngine::new_with_store(table.store().clone());
+
+        // WHEN: snapshots are loaded independently at the initial and latest versions.
+        let source = Snapshot::builder_for(table.table_root())
+            .at_version(0)
+            .build(&engine)?;
+        let same_version = Snapshot::builder_for(table.table_root())
+            .at_version(0)
+            .build(&engine)?;
+        let target = Snapshot::builder_for(table.table_root()).build(&engine)?;
+
+        // THEN: unchanged metadata permits reuse at the same or a newer version, never an older
+        // version, including when the newer snapshot is loaded from a checkpoint.
+        assert!(source.is_safe_to_retry_blind_append(&source));
+        assert!(source.is_safe_to_retry_blind_append(&same_version));
+        assert!(source.is_safe_to_retry_blind_append(&target));
+        assert!(!target.is_safe_to_retry_blind_append(&source));
+        if checkpoint.is_some() {
+            assert!(!target.log_segment.listed.checkpoint_parts.is_empty());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn blind_append_retry_rejects_different_table_root() -> Result<()> {
+        // GIVEN: identical protocol and metadata actions exist at two different table roots.
+        let store = Arc::new(InMemory::new());
+        let engine = SyncEngine::new_with_store(store.clone());
+        let actions = serialize_actions([
+            Action::Protocol(MockProtocolBuilder::new().with_versions(1, 2).build()),
+            metadata_action("table", &schema! { nullable "value": INTEGER }, 0),
+        ]);
+        let source_root = "memory:///source/";
+        let target_root = "memory:///target/";
+        add_commit(source_root, store.as_ref(), 0, actions.clone())
+            .await
+            .unwrap();
+        add_commit(target_root, store.as_ref(), 0, actions)
+            .await
+            .unwrap();
+
+        // WHEN: a snapshot is loaded from each root at the same version.
+        let source = Snapshot::builder_for(source_root).build(&engine)?;
+        let target = Snapshot::builder_for(target_root).build(&engine)?;
+
+        // THEN: matching metadata, including the table ID, does not permit reuse across roots.
+        assert_eq!(
+            source.table_configuration.metadata(),
+            target.table_configuration.metadata()
+        );
+        assert!(!source.is_safe_to_retry_blind_append(&target));
+        Ok(())
+    }
 
     /// Records publication requests and optionally fails once. Tests supply destination files.
     #[derive(Default)]
