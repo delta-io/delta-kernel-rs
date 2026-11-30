@@ -132,11 +132,12 @@ pub(crate) const TIGHT_BOUNDS: &str = "tightBounds";
 pub(crate) const STATS_PARSED: &str = "stats_parsed";
 
 pub(crate) static ADD_SCHEMA: LazyLock<StructType> = LazyLock::new(Add::to_schema);
+pub(crate) static REMOVE_SCHEMA: LazyLock<StructType> = LazyLock::new(Remove::to_schema);
 
 pub(crate) static ADD_FIELD: LazyLock<StructField> =
     LazyLock::new(|| StructField::nullable(ADD_NAME, ADD_SCHEMA.clone()));
 pub(crate) static REMOVE_FIELD: LazyLock<StructField> =
-    LazyLock::new(|| StructField::nullable(REMOVE_NAME, Remove::to_schema()));
+    LazyLock::new(|| StructField::nullable(REMOVE_NAME, REMOVE_SCHEMA.clone()));
 pub(crate) static METADATA_FIELD: LazyLock<StructField> =
     LazyLock::new(|| StructField::nullable(METADATA_NAME, Metadata::to_schema()));
 pub(crate) static PROTOCOL_FIELD: LazyLock<StructField> =

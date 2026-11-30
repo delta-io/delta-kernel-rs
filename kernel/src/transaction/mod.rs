@@ -55,6 +55,7 @@ use builder::TransactionBuilderState;
 pub use builder::update_table::UpdateTableTransactionBuilder;
 pub use builder::{TransactionBuilder, TransactionType};
 use commit_info::collect_operation_metadata;
+mod actions;
 mod bound_write_context;
 mod commit_info;
 #[cfg(feature = "declarative-plans")]
