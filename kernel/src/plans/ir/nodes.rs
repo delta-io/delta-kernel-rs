@@ -306,11 +306,12 @@ impl From<FileMeta> for ScanFile {
 ///      the same field id.
 ///    - **Field name**: otherwise, or if no Parquet column has the requested field id, match by
 ///      column name.
-///    - **No match**: the output column is filled with NULLs when the field is nullable, or an
-///      error is returned when it is non-nullable.
+///    - **No match**: the output column is filled with NULLs when the field is nullable. When the
+///      field is non-nullable, the executor should return an error; see [Nullability].
 ///
 /// Parquet columns not referenced by any `schema` field are ignored.
 ///
+/// [Nullability]: crate::plans#nullability
 /// [Metadata columns]: #metadata-columns
 /// [File-constant columns]: #file-constant-columns
 /// [`StructField::create_metadata_column`]: crate::schema::StructField::create_metadata_column
@@ -374,8 +375,10 @@ pub struct ScanParquet {
 ///
 /// Column resolution matches [`ScanParquet`]: metadata columns, then file-constant columns
 /// (see [`Self::file_constant_columns`] and [`ScanFile::file_constants`]), then fields read from
-/// each JSON line. Missing JSON fields produce NULL for nullable `schema` fields and an error for
-/// non-nullable fields.
+/// each JSON line. Missing JSON fields produce NULL for nullable `schema` fields. For a missing or
+/// NULL non-nullable field, the executor should return an error; see [Nullability].
+///
+/// [Nullability]: crate::plans#nullability
 ///
 /// Output row order is unspecified: the engine is free to read `files` in any order, in
 /// parallel, and to interleave rows from different files.

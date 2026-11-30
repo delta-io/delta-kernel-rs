@@ -39,6 +39,15 @@
 //! for an unsupported one is fine, and kernel surfaces it to the caller. The sync engine's
 //! `SyncPlanExecutor` is a complete reference implementation.
 //!
+//! # Nullability
+//!
+//! Executors should return an error if a field declared non-nullable is missing or contains NULL.
+//! This expectation applies to intermediate results as well as terminal results.
+//!
+//! Kernel plan authors should not assume executors enforce this expectation. A non-nullable schema
+//! annotation does not prove that the executor checked the values. Plans must account explicitly
+//! for NULL values wherever they affect correctness, including before joins and aggregations.
+//!
 //! # Consuming terminal results
 //!
 //! [`PlanExecutor::execute_op`] and [`PlanResult::Data`] provide the generic result contract for

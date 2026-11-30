@@ -1,3 +1,11 @@
+## Plan nullability
+
+Reviewer and Checker subagents reviewing declarative plan changes should read the plan nullability
+guidance in root `AGENTS.md` from `repository: guidance` unless it is already in their task.
+Check correctness assuming an executor can return NULL for a missing or non-nullable field.
+A schema annotation or successful execution is not proof of validation. Trace predicates, joins,
+aggregations, and required-value reads before reporting a finding.
+
 ## Known issue handling
 
 Do not report a defect already described by a nearby source `TODO` or `FIXME` with a concrete

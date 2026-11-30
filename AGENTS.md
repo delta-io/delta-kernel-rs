@@ -157,6 +157,12 @@ Use `cargo metadata --no-deps` to discover current workspace package names. Read
 - **EngineData is opaque:** inspect rows through the visitor APIs. NEVER downcast to
   `ArrowEngineData` or any concrete type in production code (ok in tests). NEVER assume one batch
   per file: ALWAYS iterate.
+- **Plan nullability:** Kernel plan authors should not assume executors enforce schema nullability.
+  Treat fields as potentially NULL even when declared non-nullable. If correctness requires a
+  non-NULL value, express the requirement in the plan with a predicate or explicit validation;
+  filter rows only when dropping them preserves the operation's semantics. When kernel consumes
+  a required value, use checked access such as `TypedGetData::get`. See the
+  [plans module](kernel/src/plans/mod.rs) for the executor's nullability contract.
 - **Column mapping:** Physical column names can differ from logical names. ALWAYS use
   the schema from `Snapshot::schema()` for user data columns. Metadata/system schema
   column names (defined by the protocol) are not subject to column mapping.

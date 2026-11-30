@@ -450,7 +450,7 @@ and a `REVIEW.md` names it with a placeholder line. The line `${review_rules}` s
 | Block | Contents | Included by |
 |---|---|---|
 | `${project_guidance}` | Where project rules live, which sources are untrusted, and the limits on convention-only findings | Every subagent |
-| `${review_rules}` | Known issue handling and previous AI review handling | Orchestrator, Reviewer subagents and Checker subagent |
+| `${review_rules}` | Plan nullability, known issue handling and previous AI review handling | Orchestrator, Reviewer subagents and Checker subagent |
 | `${pr_description}` | PR description accuracy | The orchestrator and `docs-reviewer` |
 | `${maintainer}` | The maintainer role and review criteria | Both maintainer reviewers |
 | `${ci_environment}` | CI restrictions | Every subagent except `disprove-reviewer` |
