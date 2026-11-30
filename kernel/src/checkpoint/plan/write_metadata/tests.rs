@@ -6,7 +6,7 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use url::Url;
 
-use super::CHECKPOINT_SCHEMA_THRESHOLD;
+use super::{CHECKPOINT_SCHEMA_THRESHOLD, json_checksum};
 use crate::actions::{
     CHECKPOINT_METADATA_FIELD, DOMAIN_METADATA_FIELD, METADATA_FIELD, PROTOCOL_FIELD,
     SET_TRANSACTION_FIELD, SIDECAR_FIELD,
@@ -427,6 +427,7 @@ async fn checkpoint_plan_persists_statistics_and_reloads_without_older_commits(
 
     let bytes = writer.last_checkpoint_bytes_from_result(data_result(batches))?;
     let value: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(value["checksum"], json_checksum::json_checksum(&value));
     assert_eq!(
         value,
         json!({
@@ -438,7 +439,7 @@ async fn checkpoint_plan_persists_statistics_and_reloads_without_older_commits(
             "checkpointSchema": (!oversized_schema).then_some(&disk_schema),
             "tags": null,
             "v2Checkpoint": null,
-            "checksum": null,
+            "checksum": value["checksum"],
         }),
     );
     let hint: LastCheckpointHint = serde_json::from_slice(&bytes)?;
