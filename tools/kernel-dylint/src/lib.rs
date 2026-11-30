@@ -4,11 +4,13 @@ extern crate rustc_abi;
 extern crate rustc_ast;
 extern crate rustc_errors;
 extern crate rustc_hir;
+extern crate rustc_lexer;
 extern crate rustc_lint;
 extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
 
+mod error_erasure;
 mod guard_clauses;
 mod manual_collect;
 mod nested_calls;
@@ -76,6 +78,7 @@ pub fn register_lints(_sess: &rustc_session::Session, store: &mut rustc_lint::Li
     manual_collect::register(store);
     nested_calls::register(store);
     policies::register(store);
+    error_erasure::register(store);
 }
 
 impl<'tcx> LateLintPass<'tcx> for KernelConstructors {

@@ -15,6 +15,7 @@ Kernel APIs and ignore unrelated APIs with the same names. The ast-grep rules in
 | `kernel_prefer_guard_clause` | Review a loop-tail `if let` with short skip work for a guard and flatter success path |
 | `kernel_multiline_nested_calls` | Review nested call arguments when rustfmt wraps the combined invocation |
 | `kernel_unused_task_handle` | Review a genuinely unused underscore-named Tokio task handle |
+| `kernel_filter_map_error_erasure` | Review whether `Result::ok` inside an inline `Iterator::filter_map` callback intentionally discards errors |
 | `kernel_manual_by_ref_collect` | Review a fresh vector filled by a simple `Iterator::by_ref` loop before its final move |
 | `kernel_engine_data_opacity` | Use visitors instead of Arrow conversions in engine-independent Kernel code |
 
@@ -148,6 +149,85 @@ python3 tools/kernel-dylint/tests/manual_collect/check.py
 cargo test --manifest-path tools/kernel-dylint/tests/manual_collect/Cargo.toml --locked
 ```
 
+## Error-erasure review scope
+
+`kernel_filter_map_error_erasure` is advisory. It resolves standard `Iterator::filter_map` and
+`Result::ok`, including method and qualified/UFCS calls and Result type aliases. It reviews each
+conversion in the immediate inline callback body, including `entry.ok()?.path()`, conditional
+branches, and conversions of other Result values produced in that callback. A warning is a
+review candidate: best-effort parsing, skipping unreadable entries, and logging then skipping
+unknown columns can all be intentional. The rule does not prove an Err is reachable or unhandled,
+and it supplies no automatic edit or machine-applicable suggestion.
+
+Named callbacks, function-pointer adapters, nested closure/async/item bodies, and indirect helper
+calls are outside its scope. Custom APIs named `filter_map` or `ok`, ordinary Option callbacks,
+and `map_ok`/`filter_map_ok` adapters are excluded. Macro-generated code and authored expressions
+forwarded through macro arguments are omitted. The compiler lexer checks whole-file argument
+ranges, treating strings/comments as tokens; unrelated logging macros in a callback do not hide
+a surrounding conversion. Unavailable source text is omitted conservatively.
+
+The structural `kernel-itertools-preserve-result-errors` rule already reviews explicit adapters
+such as `filter_map(Result::ok)`; this compiler rule adds closure-body coverage. Stock Clippy's
+`lines_filter_map_ok` concerns `std::io::Lines` behavior, while
+`redundant_closure_for_method_calls` concerns callback syntax. Neither provides this general
+Result-to-Option contract review. None of these warnings establishes that intentional filtering
+is a defect.
+
+Use native Rust lint attributes with reasons. To keep an annotation valid in ordinary Cargo and
+Clippy builds where the Dylint library is absent, register the exact optional cfg in the annotated
+crate's Cargo.toml (or its inherited workspace lint configuration):
+
+```toml
+[lints.rust.unexpected_cfgs]
+level = "warn"
+check-cfg = ['cfg(dylint_lib, values("kernel_dylint"))']
+```
+
+Then gate the native allowance on the library being loaded:
+
+```rust
+#[cfg_attr(
+    dylint_lib = "kernel_dylint",
+    allow(
+        kernel_filter_map_error_erasure,
+        reason = "Best-effort filtering intentionally skips unreadable entries"
+    )
+)]
+fn best_effort() {
+    // ...
+}
+```
+
+The same attribute works on a statement or a narrow block. An inner allowed conversion does not
+suppress its neighbor. `expect(..., reason = "...")` can replace `allow` under the same cfg gate;
+Dylint then checks that the expectation is fulfilled. Plain `allow` works when the library is
+loaded, but can produce an unknown-lint warning in ordinary builds, so use the gated recipe for
+shared source. The fixture denies unknown lints, unexpected cfgs and unfulfilled expectations,
+and separately passes ordinary Clippy with warnings denied. No global unknown-lint allowance is
+needed.
+
+The existing structural allowance has its own format and remains unchanged:
+
+```rust
+// kernel-lint: allow kernel-itertools-preserve-result-errors -- Best-effort enumeration intentionally skips failures.
+let values = entries.filter_map(Result::ok);
+```
+
+These are separate lint systems. Rust attributes control this typed rule; the comment controls
+the structural rule. CI checks the new fixtures and portable suppressions while explicitly allowing
+this advisory in the strict constructor pass. Run a manual workspace audit to include acceptance
+helpers as well as Kernel:
+
+```sh
+cargo dylint --path tools/kernel-dylint --fail-on-no-libraries \
+  --workspace -- --tests --all-features --locked --message-format=json
+python3 tools/kernel-dylint/tests/error_erasure/check.py
+cargo +nightly-2026-07-20 clippy \
+  --manifest-path tools/kernel-dylint/tests/error_erasure/Cargo.toml --tests --locked -- -D warnings
+cargo +nightly-2026-07-20 test \
+  --manifest-path tools/kernel-dylint/tests/error_erasure/Cargo.toml --locked
+```
+
 ## Prefer Clippy when it covers the pattern
 
 Before adding a custom rule, check Clippy's lint catalog and compile a representative example
@@ -204,7 +284,7 @@ CI rejects constructor warnings in the Kernel library and explicitly allows the 
 rules in its production check so existing review candidates do not fill every PR's CI log:
 
 ```sh
-DYLINT_RUSTFLAGS='-Dkernel_named_nullability -Dkernel_expression_literal -Dkernel_null_literal -Dkernel_predicate_constant -Akernel_vec_parameter_into_iterator -Akernel_data_type_parameter_into -Akernel_prefer_guard_clause -Akernel_multiline_nested_calls -Akernel_unused_task_handle -Akernel_engine_data_opacity -Akernel_manual_by_ref_collect' \
+DYLINT_RUSTFLAGS='-Dkernel_named_nullability -Dkernel_expression_literal -Dkernel_null_literal -Dkernel_predicate_constant -Akernel_vec_parameter_into_iterator -Akernel_data_type_parameter_into -Akernel_prefer_guard_clause -Akernel_multiline_nested_calls -Akernel_unused_task_handle -Akernel_engine_data_opacity -Akernel_manual_by_ref_collect -Akernel_filter_map_error_erasure' \
   cargo dylint --path tools/kernel-dylint --fail-on-no-libraries \
   -p delta_kernel -- --lib --all-features --locked
 ```
