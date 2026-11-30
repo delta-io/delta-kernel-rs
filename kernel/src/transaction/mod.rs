@@ -62,8 +62,6 @@ mod exec_mode;
 mod file_actions;
 mod imperative;
 #[cfg(feature = "declarative-plans")]
-// Remove when a caller outside tests uses conflict detection.
-#[cfg_attr(not(test), allow(dead_code))]
 pub mod occ;
 mod operation;
 pub(crate) use operation::CommitOperation;

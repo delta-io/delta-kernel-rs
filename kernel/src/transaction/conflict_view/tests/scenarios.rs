@@ -190,7 +190,7 @@ fn dv_update_winner_reports_a_read_append_conflict() -> Result<()> {
     let winners = [(2, delete_winner("a.parquet", None, &[2, 3, 8])?)];
     let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
 
-    let detected = conflict_summary(detect_conflicts(&conflicted, &executor)?);
+    let detected = conflict_summary(base_occ(&conflicted, &executor)?);
     let expected = (
         2,
         Some("DELETE".to_string()),
@@ -214,7 +214,7 @@ fn metadata_winner_reports_a_metadata_conflict() -> Result<()> {
     )];
     let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
 
-    let detected = conflict_summary(detect_conflicts(&conflicted, &executor)?);
+    let detected = conflict_summary(base_occ(&conflicted, &executor)?);
     let expected = (
         CONFLICT_VERSION,
         Some("WRITE".to_string()),
@@ -238,7 +238,7 @@ fn blind_append_winner_under_write_serializable_gives_no_conflict() -> Result<()
     let winners = [(4, vec![blind_append, add_json("h", None, true)])];
     let conflicted = conflict_with_winners(&url, &engine, &executor, txn, &winners)?;
 
-    let detected = conflict_summary(detect_conflicts(&conflicted, &executor)?);
+    let detected = conflict_summary(base_occ(&conflicted, &executor)?);
     assert_eq!(detected, None);
     Ok(())
 }
@@ -271,7 +271,7 @@ fn dv_update_winners_of_a_file_that_t_does_not_read_conflict_as_read_append() ->
         no_rows_copied: Some(true),
     };
     assert_eq!(rows, vec![dv_update_row(2), dv_update_row(3)]);
-    let detected = conflict_summary(detect_conflicts(&conflicted, &executor)?);
+    let detected = conflict_summary(base_occ(&conflicted, &executor)?);
     let expected = (
         2,
         Some("DELETE".to_string()),
@@ -308,7 +308,7 @@ fn winner_that_removes_a_file_that_t_reads_is_a_read_delete_conflict() -> Result
         no_rows_copied: None,
     };
     assert_eq!(rows, vec![remove_row]);
-    let detected = conflict_summary(detect_conflicts(&conflicted, &executor)?);
+    let detected = conflict_summary(base_occ(&conflicted, &executor)?);
     let expected = (
         2,
         Some("DELETE".to_string()),
@@ -337,7 +337,7 @@ fn metadata_conflict_comes_before_a_later_winner_file_change() -> Result<()> {
         ],
     );
     let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
-    let detected = conflict_summary(detect_conflicts(&conflicted, &executor)?);
+    let detected = conflict_summary(base_occ(&conflicted, &executor)?);
     let expected = (
         CONFLICT_VERSION,
         Some("WRITE".to_string()),
@@ -347,7 +347,7 @@ fn metadata_conflict_comes_before_a_later_winner_file_change() -> Result<()> {
     Ok(())
 }
 
-/// Under SnapshotIsolation, `detect_conflicts` returns `Unsupported` before it checks the
+/// Under SnapshotIsolation, `base_occ` returns `Unsupported` before it checks the
 /// winners. Winner 4 has the mismatched deletion vector of `winner_with_mismatched_dv`.
 #[test]
 fn snapshot_isolation_is_unsupported_before_a_later_winner_file_change() -> Result<()> {
@@ -359,7 +359,7 @@ fn snapshot_isolation_is_unsupported_before_a_later_winner_file_change() -> Resu
     let txn = stage_t(&url, &engine, &executor)?;
     write_winners(&url, &[(4, winner_with_mismatched_dv()?)]);
     let conflicted = into_conflicted(txn.commit_declarative(&engine, &executor)?)?;
-    let err = detect_conflicts(&conflicted, &executor).unwrap_err();
+    let err = base_occ(&conflicted, &executor).unwrap_err();
     assert!(
         matches!(err.without_backtrace(), KernelError::Unsupported(_)),
         "unexpected error: {err}"

@@ -1,7 +1,7 @@
 //! Shared action builders and fixtures. T is the losing transaction. By default, T is a DELETE of
 //! the partition `DELETED_DATE` that reads and removes `DELETED_FILE`.
 
-mod detect_conflicts;
+mod base_occ;
 mod read_predicate;
 mod real_table;
 mod view_checks;
@@ -288,10 +288,10 @@ impl FakeView {
         })
     }
 
-    /// The first conflict of T in this view, from [`detect_conflicts`].
+    /// The first conflict of T in this view, from [`base_occ`].
     fn detect(&self) -> KernelResult<Option<Conflict>> {
         let executor = SyncPlanExecutor::default().get_scoped();
-        detect_conflicts(self, &executor)
+        base_occ(self, &executor)
     }
 }
 

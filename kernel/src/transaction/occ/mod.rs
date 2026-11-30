@@ -1,7 +1,7 @@
 //! Conflict detection for a transaction T that lost a commit race.
 //!
 //! A winner is a commit after T's checked version, the snapshot version that T committed on top of.
-//! `detect_conflicts` reads T and its winners from a [`ConflictView`]. It checks every winner
+//! `base_occ` reads T and its winners from a [`ConflictView`]. It checks every winner
 //! against the winner rules before it checks the winners' file changes against T's reads and
 //! removes. So the reported winner can differ from Delta Spark's.
 //!
@@ -16,11 +16,9 @@
 //!   Delta Spark reads the operation's `changesData`, which can differ.
 //! - Detection returns an error, not a conflict, for a T or a winner that Kernel can't check.
 //!
-//! `detect_conflicts` runs the checks in this order: the input checks on T and on the winner list,
-//! the winner rules, the manifest-commit check, the file-level checks, and the row-tracking check.
-//! The first check that fails decides the result. So a winner-rule conflict at a later version is
-//! reported before a file-level conflict at an earlier one, and a manifest-commit winner fails
-//! detection even when a file-level check would fail T.
+//! [`base_occ`] lists the order of its checks. The first check that fails decides the result. So a
+//! winner-rule conflict at a later version is reported before a file-level conflict at an earlier
+//! one, and a manifest-commit winner fails detection even when a file-level check would fail T.
 //!
 //! [`ConflictView`]: crate::transaction::conflict_view::ConflictView
 
@@ -124,11 +122,48 @@ pub enum ConflictKind {
     Occ(OccCheck),
 }
 
-/// Checks T against its winners, and returns the first conflict, or `None` when T can commit.
+/// Runs base OCC over a conflicted transaction T, and returns the first conflict. `None` means
+/// that base OCC found no conflict.
 ///
-/// An error means that Kernel couldn't check T against the winners, and the caller must fail T.
-/// `ex` must be the scope of `view`, so that the relations that `view` returns are readable.
-pub(crate) fn detect_conflicts(
+/// Base OCC is the file-level conflict check of Delta Spark, with the winner rules. It reads T and
+/// its winners from `view`. It runs these checks in this order, and the first check that fails
+/// decides the result:
+///
+/// 1. The input checks on T and on the winner list. For example, the table's
+///    `delta.isolationLevel` must not be `SnapshotIsolation`.
+/// 2. The winner rules, for each winner in version order. They check protocol, metadata, domain,
+///    `txn` and row-tracking backfill changes.
+/// 3. The manifest-commit check on the winners.
+/// 4. The file-level checks, by (version, check). The checks are [`OccCheck::ReadAppend`],
+///    [`OccCheck::ReadDelete`] and [`OccCheck::DeleteDelete`].
+/// 5. The row-tracking check on the `rowIdHighWaterMark` of the winners.
+///
+/// Kernel's commit path never calls this function. A connector calls it after `commit_declarative`
+/// returns `Conflicted`, with the same [`ScopedPlanExecutor`] scope as that commit.
+///
+/// # Errors
+///
+/// The winner rules, the manifest check and the row-tracking check stop at the first conflict.
+/// The file-level checks run as one plan, so an error in that plan is returned even when one of
+/// them would conflict.
+///
+/// - [`KernelError::Unsupported`] when the table's `delta.isolationLevel` is `SnapshotIsolation`,
+///   when T writes a manifest commit, when a winner is a manifest commit, or when a winner removes
+///   the `delta.rowTracking` domain.
+/// - [`KernelError::InvalidTransactionState`] when T removes a file or updates a deletion vector,
+///   and T has no reads.
+///
+/// # Examples
+///
+/// ```rust,ignore
+/// let CommitResult::Conflicted(conflicted) = txn.commit_declarative(&engine, &executor)? else {
+///     return Ok(());
+/// };
+/// if let Some(conflict) = base_occ(&conflicted, &executor)? {
+///     println!("T conflicts with version {}", conflict.version());
+/// }
+/// ```
+pub fn base_occ(
     view: &dyn ConflictView,
     ex: &dyn ScopedPlanExecutor,
 ) -> KernelResult<Option<Conflict>> {

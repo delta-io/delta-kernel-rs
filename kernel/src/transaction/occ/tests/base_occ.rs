@@ -78,7 +78,7 @@ fn check_order(
     &["app-a"],
     conflict(7, Some("DELETE"), Winner(WinnerRule::TxnConflict)),
 )]
-// T removes a file but reads nothing and doesn't rewrite files, which `detect_conflicts` accepts.
+// T removes a file but reads nothing and doesn't rewrite files, which `base_occ` accepts.
 #[case::inconsistent_facts_still_run_delete_delete(
     &[DELETED_FILE],
     &[],
@@ -105,7 +105,7 @@ fn loser_that_read_nothing(
 }
 
 #[test]
-fn detect_conflicts_without_winners_has_no_conflict() {
+fn base_occ_without_winners_has_no_conflict() {
     let view = FakeView::new(
         &[],
         deleted_date_txn(READ_VERSION),

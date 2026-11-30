@@ -15,7 +15,7 @@ use crate::transaction::create_table::create_table;
 use crate::transaction::data_layout::DataLayout;
 use crate::transaction::declarative::test_utils::stage_removes;
 use crate::transaction::occ::ConflictKind::Occ;
-use crate::transaction::occ::detect_conflicts;
+use crate::transaction::occ::base_occ;
 use crate::transaction::{CommitResult, Declarative, FILE_ID_SCHEMA, Reads, UpdateTableOperation};
 use crate::unit_test_utils::{copy_test_table, nullable_add_file, one_record_stats};
 use crate::{Snapshot, SnapshotRef};
@@ -171,7 +171,7 @@ fn detect_in_table(
     let CommitResult::Conflicted(conflicted) = txn.commit_declarative(&engine, &executor)? else {
         return Err(KernelError::generic("Expected a conflicted commit").into());
     };
-    Ok(detect_conflicts(&conflicted, &executor)?)
+    Ok(base_occ(&conflicted, &executor)?)
 }
 
 // === Kernel-written winners ===

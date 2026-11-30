@@ -1132,7 +1132,7 @@ mod tests {
     use crate::schema::{StructField, schema_ref};
     use crate::snapshot::Snapshot;
     use crate::table_features::ColumnMappingMode;
-    use crate::transaction::occ::{Conflict, ConflictKind, OccCheck, WinnerRule, detect_conflicts};
+    use crate::transaction::occ::{Conflict, ConflictKind, OccCheck, WinnerRule, base_occ};
     use crate::unit_test_utils::metadata_action;
     use crate::transaction::create_table::create_table;
     use crate::transaction::data_layout::DataLayout;
