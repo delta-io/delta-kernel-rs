@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use serde_json::Value;
@@ -9,7 +10,9 @@ use super::precommit::StagedInputs;
 use crate::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
 use crate::arrow::array::RecordBatch;
 use crate::arrow::compute::concat_batches;
-use crate::committer::FileSystemCommitter;
+use crate::committer::{
+    CommitMetadata, CommitResponse, Committer, FileSystemCommitter, PublishMetadata, WinningCommits,
+};
 use crate::engine::arrow_data::{EngineDataArrowExt, fix_nested_null_masks};
 use crate::engine::sync::SyncEngine;
 use crate::engine::sync::plan::ScopedSyncPlanExecutor;
@@ -24,7 +27,9 @@ use crate::transaction::data_layout::DataLayout;
 use crate::transaction::{
     Declarative, FILE_ID_SCHEMA, Imperative, Transaction, UpdateTable, UpdateTableOperation,
 };
-use crate::{Engine, KernelError, KernelResult, Result};
+use crate::{
+    Engine, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Result, Version,
+};
 
 /// Table-specific statistics schema used by the staged-action fixtures.
 pub(super) static STATS_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
@@ -538,4 +543,82 @@ pub(super) fn assert_no_version_written(url: &Url, version: u64) -> Result<()> {
     let commit = table_path.join(format!("_delta_log/{version:020}.json"));
     assert!(!commit.exists(), "Unexpected commit {commit:?}");
     Ok(())
+}
+
+/// Delegates to `FileSystemCommitter`, and injects IO errors. While `io_error_after_write` is
+/// set, the next declarative commit writes its commit and then returns an IO error. While
+/// `io_error_on_listing` is set, the next winner listing returns an IO error. Each flag clears
+/// when its error is returned. A test can keep a clone of a flag and set it later.
+pub(in crate::transaction) struct ConflictCommitter {
+    pub(in crate::transaction) inner: FileSystemCommitter,
+    pub(in crate::transaction) io_error_after_write: Arc<AtomicBool>,
+    pub(in crate::transaction) io_error_on_listing: Arc<AtomicBool>,
+}
+
+impl ConflictCommitter {
+    pub(in crate::transaction) fn new(
+        io_error_after_write: bool,
+        io_error_on_listing: bool,
+    ) -> Self {
+        Self {
+            inner: FileSystemCommitter::new(),
+            io_error_after_write: Arc::new(AtomicBool::new(io_error_after_write)),
+            io_error_on_listing: Arc::new(AtomicBool::new(io_error_on_listing)),
+        }
+    }
+}
+
+impl Committer for ConflictCommitter {
+    fn commit(
+        &self,
+        engine: &dyn Engine,
+        actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
+        commit_metadata: CommitMetadata,
+    ) -> KernelResult<CommitResponse> {
+        self.inner.commit(engine, actions, commit_metadata)
+    }
+
+    fn commit_declarative(
+        &self,
+        executor: &dyn ScopedPlanExecutor,
+        actions: Box<dyn Iterator<Item = RelationRef> + '_>,
+        commit_metadata: CommitMetadata,
+    ) -> KernelResult<CommitResponse> {
+        let response = self
+            .inner
+            .commit_declarative(executor, actions, commit_metadata)?;
+        if self.io_error_after_write.swap(false, Ordering::SeqCst) {
+            return Err(KernelError::IOError(std::io::Error::other(
+                "simulated IO error after the write",
+            )));
+        }
+        Ok(response)
+    }
+
+    fn get_winning_commits(
+        &self,
+        engine: &dyn Engine,
+        table_root: &Url,
+        conflict_version: Version,
+    ) -> KernelResult<WinningCommits> {
+        if self.io_error_on_listing.swap(false, Ordering::SeqCst) {
+            return Err(KernelError::IOError(std::io::Error::other(
+                "simulated IO error on listing",
+            )));
+        }
+        self.inner
+            .get_winning_commits(engine, table_root, conflict_version)
+    }
+
+    fn is_catalog_committer(&self) -> bool {
+        false
+    }
+
+    fn publish(
+        &self,
+        _engine: &dyn Engine,
+        _publish_metadata: PublishMetadata,
+    ) -> KernelResult<()> {
+        Ok(())
+    }
 }

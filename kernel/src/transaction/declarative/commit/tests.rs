@@ -22,10 +22,10 @@ use crate::snapshot::{Snapshot, SnapshotRef};
 use crate::transaction::create_table::create_table;
 use crate::transaction::data_layout::DataLayout;
 use crate::transaction::declarative::test_utils::{
-    assert_no_version_written, commit_actions, create_test_table, create_test_table_with,
-    declarative_append, declarative_append_with, dv_descriptor, imperative_append,
-    lookup_row_values, retain_lookup_relation, stage_add, stage_add_row, stage_new_dv,
-    stage_new_dv_batches, stage_removes, stage_scan_rows,
+    ConflictCommitter, assert_no_version_written, commit_actions, create_test_table,
+    create_test_table_with, declarative_append, declarative_append_with, dv_descriptor,
+    imperative_append, lookup_row_values, retain_lookup_relation, stage_add, stage_add_row,
+    stage_new_dv, stage_new_dv_batches, stage_removes, stage_scan_rows,
 };
 use crate::transaction::{
     CommitFailure, CommittedTransaction, ExecutionMode, FILE_ID_SCHEMA, Reads, UpdateTableOperation,
@@ -121,15 +121,6 @@ fn commit_info_without_per_commit_fields(url: &Url) -> KernelResult<Vec<Value>> 
             info
         })
         .collect())
-}
-
-/// The text of the commit file at `version` of the table at `url`.
-fn commit_file_contents(url: &Url, version: u64) -> KernelResult<String> {
-    let table_path = url
-        .to_file_path()
-        .map_err(|_| KernelError::generic("Table URL is not a file URL"))?;
-    let commit = table_path.join(format!("_delta_log/{version:020}.json"));
-    Ok(std::fs::read_to_string(commit)?)
 }
 
 /// The batches of `relation` as engine data, so that the imperative path stages the same rows.
@@ -673,13 +664,52 @@ fn retry_with_changed_staging_fails_before_any_write(
 }
 
 #[test]
-fn conflicting_version_returns_unsupported_and_writes_nothing() -> Result<()> {
+fn conflict_lists_the_winners() -> Result<()> {
     let (url, _dir) = create_test_table(&[])?;
     let engine = SyncEngine::new();
     let executor = SyncPlanExecutor::default().get_scoped();
-    let mut declarative = declarative_append(&url, &engine)?;
-    let stats_schema = declarative.stats_schema()?;
-    declarative.add_files_ref(stage_add(
+    let mut txn = declarative_append(&url, &engine)?;
+    let stats_schema = txn.stats_schema()?;
+    txn.add_files_ref(stage_add(
+        &executor,
+        &stats_schema,
+        "a.parquet",
+        10,
+        Some(1),
+    )?);
+    imperative_append(&url, &engine)?
+        .commit(&engine)?
+        .unwrap_committed();
+    imperative_append(&url, &engine)?
+        .commit(&engine)?
+        .unwrap_committed();
+
+    let CommitResult::Conflicted(conflicted) = txn.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a conflicted commit").into());
+    };
+    assert_eq!(conflicted.conflict_version(), 1);
+    let versions: Vec<Version> = conflicted
+        .winning_commits()
+        .iter()
+        .map(|winner| winner.version)
+        .collect();
+    assert_eq!(versions, vec![1, 2]);
+    assert_no_version_written(&url, 3)
+}
+
+/// The first attempt writes version 1, then reports an IO error. The retry finds its own `txnId`
+/// in winner 1, so it returns `Committed` with the metrics of its staging.
+#[test]
+fn landed_attempt_returns_committed_on_retry_with_one_commit() -> Result<()> {
+    let (url, _dir) = create_test_table(&[])?;
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut txn =
+        declarative_append_with(&url, &engine, Box::new(ConflictCommitter::new(true, false)))?;
+    let stats_schema = txn.stats_schema()?;
+    txn.add_files_ref(stage_add(
         &executor,
         &stats_schema,
         "a.parquet",
@@ -687,22 +717,106 @@ fn conflicting_version_returns_unsupported_and_writes_nothing() -> Result<()> {
         Some(1),
     )?);
 
-    // Another writer takes version 1 first.
+    let CommitResult::Retryable(retryable) = txn.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a retryable commit").into());
+    };
+    let committed = retryable
+        .transaction
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    assert_eq!(committed.commit_version(), 1);
+    assert!(committed.post_commit_snapshot().is_none());
+    // Version 0 has no checkpoint, so version 1 is the only commit since the last checkpoint.
+    assert_eq!(committed.post_commit_stats().commits_since_checkpoint, 1);
+    assert_eq!(commit_actions(&url, 1, "add")?.len(), 1);
+    // The landed attempt records the same success metrics as any other commit. Only the first
+    // attempt records a failure.
+    assert_eq!(
+        commit_success_file_totals(&reporter),
+        vec![(1, 0, 0, 10, 0)]
+    );
+    assert_eq!(
+        commit_failure_reasons(&reporter),
+        vec![CommitFailureReason::RetryableIo]
+    );
+    assert_no_version_written(&url, 2)
+}
+
+#[rstest]
+#[case::no_action(&[])]
+#[case::two_commit_infos(&[
+    r#"{"commitInfo":{"timestamp":1,"operation":"WRITE"}}"#,
+    r#"{"commitInfo":{"timestamp":1,"operation":"WRITE"}}"#,
+])]
+#[case::object_txn_id(&[r#"{"commitInfo":{"timestamp":1,"txnId":{"id":"a"}}}"#])]
+#[case::mistyped_metadata(&[
+    r#"{"commitInfo":{"timestamp":1,"operation":"WRITE"}}"#,
+    r#"{"metaData":"not an object"}"#,
+])]
+fn landed_attempt_returns_committed_before_a_later_winner_is_checked(
+    #[case] later_winner: &[&str],
+) -> Result<()> {
+    let (url, _dir) = create_test_table(&[])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut txn =
+        declarative_append_with(&url, &engine, Box::new(ConflictCommitter::new(true, false)))?;
+    let stats_schema = txn.stats_schema()?;
+    txn.add_files_ref(stage_add(
+        &executor,
+        &stats_schema,
+        "a.parquet",
+        10,
+        Some(1),
+    )?);
+
+    // The first attempt writes version 1, then reports an IO error. A later winner at version 2
+    // fails the winner checks.
+    let CommitResult::Retryable(retryable) = txn.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a retryable commit").into());
+    };
+    write_commit(&url, 2, later_winner)?;
+    let committed = retryable
+        .transaction
+        .commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+
+    assert_eq!(committed.commit_version(), 1);
+    assert_eq!(commit_actions(&url, 1, "add")?.len(), 1);
+    assert_no_version_written(&url, 3)
+}
+
+#[test]
+fn winner_listing_io_error_is_retryable_and_the_retry_conflicts() -> Result<()> {
+    let (url, _dir) = create_test_table(&[])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut txn =
+        declarative_append_with(&url, &engine, Box::new(ConflictCommitter::new(false, true)))?;
+    let stats_schema = txn.stats_schema()?;
+    txn.add_files_ref(stage_add(
+        &executor,
+        &stats_schema,
+        "a.parquet",
+        10,
+        Some(1),
+    )?);
     imperative_append(&url, &engine)?
         .commit(&engine)?
         .unwrap_committed();
-    let winner_commit = commit_file_contents(&url, 1)?;
 
-    let result = declarative.commit_declarative(&engine, &executor);
-    assert!(
-        matches!(
-            &result,
-            Err(crate::Error::Kernel(KernelError::Unsupported(message)))
-                if message.contains("winning commits")
-        ),
-        "Expected Unsupported naming winner discovery, got {result:?}"
-    );
-    assert_eq!(commit_file_contents(&url, 1)?, winner_commit);
+    let CommitResult::Retryable(retryable) = txn.commit_declarative(&engine, &executor)? else {
+        return Err(KernelError::generic("Expected a retryable commit").into());
+    };
+    let CommitResult::Conflicted(conflicted) = retryable
+        .transaction
+        .commit_declarative(&engine, &executor)?
+    else {
+        return Err(KernelError::generic("Expected a conflicted commit").into());
+    };
+    assert_eq!(conflicted.conflict_version(), 1);
+    assert_eq!(conflicted.winning_commits().len(), 1);
     assert_no_version_written(&url, 2)
 }
 

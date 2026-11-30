@@ -10,6 +10,8 @@ use crate::actions::{
     Protocol, SetTransaction, TIGHT_BOUNDS,
 };
 use crate::committer::Committer;
+#[cfg(feature = "declarative-plans")]
+use crate::committer::WinningCommits;
 use crate::error::KernelError;
 use crate::expressions::ColumnName;
 use crate::metrics::{CommitFailureReason, MetricId};
@@ -970,13 +972,6 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         Ok(())
     }
 
-    fn into_conflicted(self, conflict_version: Version) -> ConflictedTransaction<STATE, MODE> {
-        ConflictedTransaction {
-            transaction: self,
-            conflict_version,
-        }
-    }
-
     fn into_retryable(self, error: KernelError) -> RetryableTransaction<STATE, MODE> {
         RetryableTransaction {
             transaction: self,
@@ -1016,7 +1011,8 @@ pub struct PostCommitStats {
 #[derive(Debug)]
 #[must_use]
 pub enum CommitResult<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
-    /// The transaction was successfully committed.
+    /// The transaction was successfully committed. A declarative retry whose earlier attempt
+    /// landed returns this result at the landed version, with no post-commit snapshot.
     Committed(CommittedTransaction),
     /// This transaction conflicted with an existing version (see
     /// [ConflictedTransaction::conflict_version]). The transaction
@@ -1119,7 +1115,8 @@ impl CommittedTransaction {
         &self.post_commit_stats
     }
 
-    /// The [`SnapshotRef`] of the table after this transaction was committed.
+    /// The [`SnapshotRef`] of the table after this transaction was committed. It is `None` after
+    /// a retry whose earlier attempt landed.
     pub fn post_commit_snapshot(&self) -> Option<&SnapshotRef> {
         self.post_commit_snapshot.as_ref()
     }
@@ -1128,6 +1125,9 @@ impl CommittedTransaction {
 /// This is the result of a conflicted [Transaction]. One can retrieve the [conflict version] from
 /// this struct. In the future a rebase API will be provided (issue #1389).
 ///
+/// A declarative transaction also keeps the winning commits after its read version. With the
+/// `declarative-plans` feature, `winning_commits()` returns them.
+///
 /// [conflict version]: Self::conflict_version
 #[derive(Debug)]
 pub struct ConflictedTransaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
@@ -1135,12 +1135,24 @@ pub struct ConflictedTransaction<STATE = UpdateTable, MODE: ExecutionMode = Impe
     #[allow(dead_code)]
     transaction: Transaction<STATE, MODE>,
     conflict_version: Version,
+    // The field exists with the `declarative-plans` feature. Imperative transactions store `()`.
+    #[cfg(feature = "declarative-plans")]
+    conflict: MODE::Conflict,
 }
 
 impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
     /// The version attempted commit that yielded a conflict
     pub fn conflict_version(&self) -> Version {
         self.conflict_version
+    }
+}
+
+#[cfg(feature = "declarative-plans")]
+impl ConflictedTransaction<UpdateTable, Declarative> {
+    /// The winning commits, in ascending order, from the conflict version to the latest version
+    /// that the committer reported. The list is never empty.
+    pub fn winning_commits(&self) -> &WinningCommits {
+        &self.conflict.winners
     }
 }
 

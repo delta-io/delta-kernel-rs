@@ -74,6 +74,79 @@ fn winner_summaries_match_winners_with_several_actions() {
     assert_eq!(summaries, expected);
 }
 
+#[test]
+fn winners_without_txn_id_or_commit_info_pass_the_winner_scan() -> KernelResult<()> {
+    let (_table, winners) = table_winners(
+        READ_VERSION,
+        &[
+            (7, vec![commit_info("WRITE")]),
+            (8, vec![remove("a.parquet", true)]),
+        ],
+    );
+    let summaries = try_winner_summaries(&deleted_date_facts(&no_read_files()), &winners)?;
+    assert_eq!(summaries.len(), 2);
+    Ok(())
+}
+
+#[rstest]
+#[case::number(json!(5), "5")]
+#[case::boolean(json!(true), "true")]
+fn number_or_boolean_txn_id_reads_as_its_json_text(
+    #[case] txn_id: Value,
+    #[case] expected: &str,
+) -> KernelResult<()> {
+    let (_table, winners) = table_winners(
+        READ_VERSION,
+        &[(
+            7,
+            vec![json!({"commitInfo": {"operation": "WRITE", "txnId": txn_id}})],
+        )],
+    );
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let commit_infos = read_winner_commit_infos(&executor, &winners)?;
+    assert_eq!(commit_infos.landed_version(expected)?, Some(7));
+    Ok(())
+}
+
+#[rstest]
+#[case::object(json!({"id": "a"}))]
+#[case::array(json!(["a"]))]
+fn object_or_array_txn_id_fails_the_winner_scan(#[case] txn_id: Value) {
+    let (_table, winners) = table_winners(
+        READ_VERSION,
+        &[(
+            7,
+            vec![json!({"commitInfo": {"operation": "WRITE", "txnId": txn_id}})],
+        )],
+    );
+    let executor = SyncPlanExecutor::default().get_scoped();
+    assert_result_error_with_message(
+        read_winner_commit_infos(&executor, &winners),
+        "expected string",
+    );
+}
+
+#[test]
+fn landed_winner_with_two_commit_infos_fails() -> KernelResult<()> {
+    let (_table, winners) = table_winners(
+        READ_VERSION,
+        &[(
+            7,
+            vec![
+                json!({"commitInfo": {"operation": "WRITE", "txnId": "t"}}),
+                commit_info("WRITE"),
+            ],
+        )],
+    );
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let commit_infos = read_winner_commit_infos(&executor, &winners)?;
+    assert_result_error_with_message(
+        commit_infos.landed_version("t"),
+        "more than one `commitInfo` action",
+    );
+    Ok(())
+}
+
 /// Reads a winner check output with one row at each of `versions` as the summaries of `winners`.
 /// Each row counts one `commitInfo` action and has NULL or false in the other columns.
 fn read_output(versions: &[i64], winners: &[WinningCommit]) -> KernelResult<Vec<WinnerSummary>> {

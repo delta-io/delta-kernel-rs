@@ -12,8 +12,9 @@ use write_validation::RowTrackingEnablement;
 use super::file_actions::{build_add_action_projection, build_remove_struct_patch};
 use super::stats_verifier::StatsColumnVerifier;
 use super::{
-    CommitResult, EngineDataResultIterator, Imperative, NonfileCommitActions, PostCommitInputs,
-    Transaction, UpdateTable, add_files_schema_with, stats_verifier, with_row_tracking_cols,
+    CommitResult, ConflictedTransaction, EngineDataResultIterator, Imperative,
+    NonfileCommitActions, PostCommitInputs, Transaction, UpdateTable, add_files_schema_with,
+    stats_verifier, with_row_tracking_cols,
 };
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::CheckpointAction;
@@ -58,6 +59,19 @@ struct CommitBatches<'a> {
 // Imperative commit APIs
 // =============================================================================
 impl<STATE> Transaction<STATE, Imperative> {
+    /// Builds the result of a version conflict. Imperative transactions keep no conflict state.
+    fn into_conflicted(
+        self,
+        conflict_version: Version,
+    ) -> ConflictedTransaction<STATE, Imperative> {
+        ConflictedTransaction {
+            transaction: self,
+            conflict_version,
+            #[cfg(feature = "declarative-plans")]
+            conflict: (),
+        }
+    }
+
     /// Consume the transaction and commit it to the table. The result is a result of
     /// [CommitResult] with the following semantics:
     /// - Ok(CommitResult) for either success or a recoverable error (includes the failed

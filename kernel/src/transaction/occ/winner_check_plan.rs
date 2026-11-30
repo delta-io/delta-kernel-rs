@@ -77,13 +77,16 @@ pub(super) static WINNER_CHECK_OUTPUT_SCHEMA: LazyLock<SchemaRef> = lazy_schema_
 /// Every action field is nullable, so an action that lacks a canonical field still gets a row.
 /// The rules read the values of `domain`, `appId`, `operation` and the identity tag, and only test
 /// whether `protocol`, `metaData` and `checkpoint` are present. The row-tracking checks also read
-/// `removed` and `configuration`.
-static WINNER_ACTIONS_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+/// `removed` and `configuration`. The declarative conflict reads `commitInfo.txnId`. A number or
+/// boolean `txnId` reads as its JSON text, and an object or array `txnId` fails the scan. The
+/// winner rules do not read `txnId`.
+pub(super) static WINNER_ACTIONS_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null (VERSION): LONG,
     nullable (COMMIT_INFO_NAME): {
         nullable "operation": STRING,
         nullable "isBlindAppend": BOOLEAN,
         nullable "inCommitTimestamp": LONG,
+        nullable "txnId": STRING,
         nullable "tags": {
             nullable (IDENTITY_ONLY_METADATA_UPDATE_TAG): STRING,
         },
@@ -386,7 +389,7 @@ fn has_matches(count: &str) -> Predicate {
 }
 
 /// 1 when `predicate` holds, NULL otherwise, so `count` over a marker column gives the matches.
-fn marker(predicate: Predicate) -> Expression {
+pub(super) fn marker(predicate: Predicate) -> Expression {
     Expression::case_when([(predicate, lit(1i64))], null_lit(DataType::LONG))
 }
 

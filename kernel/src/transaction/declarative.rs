@@ -1,4 +1,5 @@
 mod commit;
+mod conflict;
 mod lookup;
 mod precommit;
 #[cfg(test)]
@@ -7,6 +8,7 @@ mod test_utils;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
+pub(crate) use conflict::DeclarativeConflict;
 use precommit::{
     AddFileFieldsCheck, AppendOnlyCheck, CheckList, ClusteringStatsCheck, DvUpdateFileCheck,
     NumRecordsCheck, StagedFileFieldsCheck, StagedFileOnceCheck, StagedInputs, UnclusteredAddCheck,
@@ -297,6 +299,9 @@ impl Transaction<UpdateTable, Declarative> {
     ///
     /// A transaction that is built again on a newer snapshot removes the newer version of each
     /// file, with no check.
+    ///
+    /// If another writer commits after the read, the commit returns [`CommitResult::Conflicted`]
+    /// with the winners. Kernel doesn't check the removed files against them.
     pub fn remove_files_ref(&mut self, files: RelationRef) {
         self.staged_data_changes.remove_files.push(files);
     }

@@ -1,5 +1,7 @@
 #[cfg(feature = "declarative-plans")]
 use super::Reads;
+#[cfg(feature = "declarative-plans")]
+use super::declarative::DeclarativeConflict;
 #[cfg(doc)]
 use super::{CommitResult, Transaction};
 use crate::EngineData;
@@ -13,10 +15,19 @@ use crate::plans::RelationRef;
 /// available. Its default value contains no staged changes.
 ///
 /// This trait is sealed; only kernel-provided execution modes can implement it.
-#[allow(private_bounds)] // Staged-data inspection is an internal implementation detail.
-pub trait ExecutionMode: sealed::Sealed + StagedDataChanges + Default + std::fmt::Debug {
+// Staged-data and conflict state are internal implementation details.
+#[allow(private_bounds)]
+pub trait ExecutionMode:
+    sealed::Sealed + StagedDataChanges + ConflictState + Default + std::fmt::Debug
+{
     /// The reason that a commit in this mode wrote nothing, in [`CommitResult::Failed`].
     type Failure: std::fmt::Debug;
+}
+
+/// The state that a mode keeps when its commit conflicts.
+pub(crate) trait ConflictState {
+    /// The conflict state of the mode. Imperative transactions keep none, so it is `()`.
+    type Conflict: std::fmt::Debug;
 }
 
 /// Surfaces methods for inspecting staged operations without inspecting the actual row contents.
@@ -70,6 +81,14 @@ impl ExecutionMode for Imperative {
 #[cfg(feature = "declarative-plans")]
 impl ExecutionMode for Declarative {
     type Failure = super::CommitFailure;
+}
+
+impl ConflictState for Imperative {
+    type Conflict = ();
+}
+#[cfg(feature = "declarative-plans")]
+impl ConflictState for Declarative {
+    type Conflict = DeclarativeConflict;
 }
 
 impl StagedDataChanges for Imperative {

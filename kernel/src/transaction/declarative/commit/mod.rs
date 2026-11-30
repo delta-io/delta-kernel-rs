@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 use tracing::instrument;
 
+use super::conflict::{is_io_error, retryable_after_io};
 use super::lookup::{NON_SCAN_LOOKUP_COLUMNS, check_dv_update_rows, check_lookup, retain_lookup};
 use super::{
     CommitResult, DV_UPDATE_CHANGE, Declarative, REMOVE_CHANGE, Transaction, UpdateTable,
@@ -63,19 +64,33 @@ impl Transaction<UpdateTable, Declarative> {
     /// Consumes the transaction and commits it to the table.
     ///
     /// The result follows [`Transaction::commit`]: `Ok` carries a [`CommitResult`], and `Err`
-    /// reports a non-retryable error. A version conflict returns [`KernelError::Unsupported`],
-    /// because Kernel does not discover the winning commits.
+    /// reports a non-retryable error. Kernel runs no version-conflict check before the commit.
+    /// The committer reports a version conflict.
     ///
-    /// A [`CommitResult::Retryable`] transaction may have landed. An IO error can occur after
-    /// the commit file is written. Retry the transaction that the result holds, because it keeps
-    /// its `txnId`. The retry must stage the same relations and reads. It must also keep each value
-    /// that a setter adds to the commit, for example domain metadata. Otherwise it returns
-    /// [`KernelError::InvalidTransactionState`] before any write.
+    /// On a version conflict, Kernel lists the winning commits through the committer and reads
+    /// their facts. Kernel checks the `txnId` of each winner, but it runs no conflict check
+    /// against the winners. If a winner carries the `txnId` of this transaction, an earlier
+    /// attempt landed. The result is then [`CommitResult::Committed`] at that winner's version,
+    /// with no post-commit snapshot. Otherwise the result is [`CommitResult::Conflicted`], which
+    /// holds this transaction and the winners. A committer that does not list winners returns
+    /// [`KernelError::Unsupported`].
     ///
-    /// An `Err` consumes the transaction. An `Err` from a retry after an earlier `Retryable`
-    /// result may mean that the earlier attempt landed. A new transaction has a new `txnId`, so
-    /// Kernel does not treat it as a retry of the earlier attempt. So before the caller builds a
-    /// new transaction, it must check whether the change landed.
+    /// A [`CommitResult::Retryable`] result means that the attempt may have landed: an IO error
+    /// can occur after the commit file is written, or while Kernel lists the winners or reads
+    /// their facts. Retry the transaction that the result holds, because it keeps its `txnId`.
+    /// The retry must stage the same relations and reads, and keep each value that a setter adds
+    /// to the commit, for example domain metadata. Otherwise it returns
+    /// [`KernelError::InvalidTransactionState`] before any write. After an IO error in the
+    /// discovery, the retry conflicts at the same version and runs the discovery again.
+    ///
+    /// An `Err` consumes the transaction. A non-IO discovery error returns `Err`, for example when
+    /// a winner has two `commitInfo` actions. If a winner holds this transaction's `txnId` and its
+    /// facts read, the result is still [`CommitResult::Committed`]. A landed winner with two
+    /// `commitInfo` actions returns `Err`. The next sentences apply to that `Err`. An `Err` from a
+    /// retry after an earlier `Retryable` result may mean that the earlier attempt landed. A new
+    /// transaction has a new `txnId`, so Kernel does not treat it as a retry of the earlier
+    /// attempt. So before the caller builds a new transaction, it must check whether the change
+    /// landed.
     ///
     /// Kernel needs both arguments. It reads the log through `engine` to compute the in-commit
     /// timestamp, the row ID high-water mark and the domain metadata. It builds the commit actions
@@ -201,6 +216,8 @@ impl Transaction<UpdateTable, Declarative> {
                 prepare_duration,
                 committer_duration,
             },
+            engine,
+            executor,
         )
     }
 }
@@ -548,6 +565,8 @@ impl Transaction<UpdateTable, Declarative> {
         self,
         commit_response: KernelResult<CommitResponse>,
         outcome: CommitOutcome,
+        engine: &dyn Engine,
+        executor: &dyn ScopedPlanExecutor,
     ) -> Result<CommitResult<UpdateTable, Declarative>> {
         match commit_response {
             Ok(CommitResponse::Committed { file_meta }) => {
@@ -575,22 +594,17 @@ impl Transaction<UpdateTable, Declarative> {
                     None,
                 )?))
             }
-            Ok(CommitResponse::Conflict { .. }) => Err(KernelError::unsupported(
-                "commit_declarative does not discover the winning commits of a conflict",
-            )
-            .into()),
-            Err(e) if matches!(e.without_backtrace(), KernelError::IOError(_)) => {
-                tracing::Span::current()
-                    .record("failure_reason", CommitFailureReason::RetryableIo.as_ref());
-                Ok(CommitResult::Retryable(self.into_retryable_with_staging(e)))
+            Ok(CommitResponse::Conflict { version }) => {
+                self.resolve_conflict(engine, executor, version, &outcome)
             }
+            Err(e) if is_io_error(&e) => Ok(retryable_after_io(self, e)),
             Err(e) => Err(e.into()),
         }
     }
 
     /// Returns a retryable transaction with its staging recorded. The next commit fails if the
     /// staged file changes or reads differ, because an earlier attempt may have landed.
-    fn into_retryable_with_staging(
+    pub(super) fn into_retryable_with_staging(
         mut self,
         error: KernelError,
     ) -> RetryableTransaction<UpdateTable, Declarative> {
@@ -608,13 +622,14 @@ struct CommitRelations {
 }
 
 /// The state that the post-commit CRC and the commit metrics are built from.
-struct CommitOutcome {
+pub(super) struct CommitOutcome {
     commit_info: CommitInfo,
     dm_changes: Vec<DomainMetadata>,
-    file_stats: FileStatsDelta,
-    num_dv_updates: u64,
-    prepare_duration: Duration,
-    committer_duration: Duration,
+    // A landed earlier attempt records the metrics of this attempt's staging.
+    pub(super) file_stats: FileStatsDelta,
+    pub(super) num_dv_updates: u64,
+    pub(super) prepare_duration: Duration,
+    pub(super) committer_duration: Duration,
 }
 
 /// The number and the total size of the files of one kind in a commit, read from one aggregate.

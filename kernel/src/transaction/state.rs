@@ -498,6 +498,45 @@ impl TransactionState {
         })
     }
 
+    /// The result of an attempt that landed at `commit_version`, found through a winner with
+    /// this transaction's `txnId`. The attempt's own file and snapshot are not available here,
+    /// so the post-commit snapshot is `None`.
+    ///
+    /// The post-commit stats are an upper bound. They add the commits after the read snapshot to
+    /// the read snapshot's counts. A checkpoint or log compaction after the read snapshot lowers
+    /// the real counts. Engines use the counts to decide when to checkpoint or compact the log, so
+    /// a higher count only makes them do so earlier.
+    #[cfg(feature = "declarative-plans")]
+    pub(super) fn landed_commit(
+        &self,
+        commit_version: Version,
+    ) -> KernelResult<CommittedTransaction> {
+        let snapshot = self.read_snapshot()?;
+        let read_version = snapshot.version();
+        let commits_after_read = commit_version.checked_sub(read_version).ok_or_else(|| {
+            KernelError::internal_error(format!(
+                "Landed commit {commit_version} is older than the read snapshot {read_version}"
+            ))
+        })?;
+        let log_segment = snapshot.log_segment();
+        let overflow = || KernelError::internal_error("Commit counts overflow");
+        let post_commit_stats = PostCommitStats {
+            commits_since_checkpoint: log_segment
+                .commits_since_checkpoint()
+                .checked_add(commits_after_read)
+                .ok_or_else(overflow)?,
+            commits_since_log_compaction: log_segment
+                .commits_since_log_compaction_or_checkpoint()
+                .checked_add(commits_after_read)
+                .ok_or_else(overflow)?,
+        };
+        Ok(CommittedTransaction {
+            commit_version,
+            post_commit_stats,
+            post_commit_snapshot: None,
+        })
+    }
+
     /// Build a [`CrcDelta`] from the transaction's commit state, the commitInfo it wrote, and a
     /// precomputed [`FileStatsDelta`].
     pub(super) fn build_crc_delta(
