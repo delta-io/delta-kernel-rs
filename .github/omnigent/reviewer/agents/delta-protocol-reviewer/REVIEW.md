@@ -92,6 +92,9 @@ End your review with a **Summary** section:
 5. **Atomic commit**: A commit file must be written atomically; partial writes are invalid.
 6. **Checkpoint validity**: A checkpoint must represent a complete, consistent snapshot of table state at that version.
 7. **readerFeatures/writerFeatures**: Only present at protocol (3, 7)+; must list all active features. The protocol distinguishes "supported" (feature is present/declared) from "enabled/active" (feature is in use). A feature can be supported without being active.
-8. **EngineData access**: In delta-kernel-rs, EngineData must never be downcast to concrete types in production code. Always use the visitor pattern (`visit_rows`, `GetData`). Flag any violation immediately.
+8. **EngineData access**: Engine-independent kernel code must read `EngineData` through the visitor
+   APIs (`visit_rows`, `GetData`) and must not downcast it to a concrete type. Flag any such
+   downcast in production code. An engine implementation converting its own `EngineData` type,
+   such as the default engine's Arrow adapter, is not a violation, and tests may downcast.
 
 ${ci_environment}

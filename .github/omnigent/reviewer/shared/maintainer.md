@@ -142,7 +142,10 @@ These patterns reflect the review standards applied across the codebase:
 - **Feature flags:** Scrutinizes that new functionality is gated behind appropriate feature flags. Checks `Cargo.toml` consistency. Catches `--all-features` compilation issues: "This will misbehave or even fail compilation for `--all-features` builds" -- requires `cfg(all(feature = "X", not(feature = "Y")))` guards.
 - **`internal-api` feature:** Unstable APIs need `#[internal_api]` attribute and the `internal-api` feature gate.
 - **Snapshot invariants:** Checks that `Snapshot` is truly immutable and that log replay is idempotent.
-- **Visitor pattern:** Any deviation from the EngineData visitor pattern in non-test code is a blocker.
+- **Visitor pattern:** Engine-independent kernel code must read `EngineData` through the visitor
+  APIs and must not downcast it to a concrete type; such violations in production code are blockers.
+  An engine implementation converting its own `EngineData` type, such as the default engine's Arrow
+  adapter in `kernel/src/engine/arrow_data.rs`, is not a violation, and tests may downcast.
 - **Protocol version bumps:** Any new table feature must bump protocol versions correctly and add to the feature list.
 - **`pub use` re-exports:** Checks that public re-exports don't accidentally expose internals.
 - **Clippy compliance:** All code must pass `cargo clippy --workspace --benches --tests --all-features -- -D warnings`.
