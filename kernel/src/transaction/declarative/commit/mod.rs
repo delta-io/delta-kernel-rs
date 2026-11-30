@@ -4,11 +4,12 @@ use std::time::{Duration, Instant};
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 use tracing::instrument;
 
-use super::lookup::{NON_SCAN_LOOKUP_COLUMNS, check_lookup, retain_lookup};
+use super::lookup::{NON_SCAN_LOOKUP_COLUMNS, check_dv_update_rows, check_lookup, retain_lookup};
 use super::{
-    CommitResult, Declarative, REMOVE_CHANGE, Transaction, UpdateTable, null_except,
-    visit_plan_batches,
+    CommitResult, DV_UPDATE_CHANGE, Declarative, REMOVE_CHANGE, Transaction, UpdateTable,
+    null_except, visit_plan_batches,
 };
+use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::actions::{
     ADD_FIELD, ADD_NAME, ADD_SCHEMA, COMMIT_INFO_FIELD, COMMIT_INFO_NAME, CommitInfo,
     DOMAIN_METADATA_FIELD, DOMAIN_METADATA_NAME, DomainMetadata, METADATA_FIELD, METADATA_NAME,
@@ -18,18 +19,23 @@ use crate::actions::{
 use crate::committer::CommitResponse;
 use crate::crc::FileStatsDelta;
 use crate::expressions::{
-    BinaryExpressionOp, ColumnName, Expression, Predicate, Scalar, col, column_name, lit, null_lit,
+    BinaryExpressionOp, ColumnName, Expression, Predicate, Scalar, UnaryExpressionOp, col,
+    column_name, lit, null_lit,
 };
 use crate::metrics::CommitFailureReason;
 use crate::metrics::events::TRANSACTION_COMMIT_SPAN;
 use crate::plans::ir::nodes::Agg;
 use crate::plans::{PlanBuilder, PlanExecutorExt, RelationRef, ScopedPlanExecutor};
 use crate::row_tracking::RowTrackingDomainMetadata;
-use crate::scan::log_replay::{CLUSTERING_PROVIDER_NAME, STATS_NAME, TAGS_NAME};
-use crate::schema::{DataType, SchemaRef, StructField, StructType, lazy_schema_ref};
+use crate::scan::log_replay::{
+    CLUSTERING_PROVIDER_NAME, STATS_NAME, TAGS_NAME, get_scan_metadata_transform_expr,
+};
+use crate::scan::restored_add_schema;
+use crate::schema::{DataType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref};
 use crate::table_features::TableFeature;
 use crate::transaction::file_actions::{
-    build_add_action_projection, build_remove_struct_patch, validate_remove_file_batch,
+    build_add_action_projection, build_remove_struct_patch, ensure_deletion_vectors_enabled,
+    validate_remove_file_batch,
 };
 use crate::transaction::imperative::write_validation::RowTrackingEnablement;
 use crate::transaction::{
@@ -86,7 +92,11 @@ impl Transaction<UpdateTable, Declarative> {
     /// conflict only when the committer rejects the version.
     ///
     /// The commit returns [`KernelError::Unsupported`], before it writes, if the transaction stages
-    /// a deletion vector update, connector commit info or a manifest write.
+    /// connector commit info or a manifest write. It also returns that error for a deletion vector
+    /// update, because Kernel does not run the rebase check of one. Before it returns, the commit
+    /// checks each deletion vector update: the file needs a non-negative `numRecords` and a new
+    /// deletion vector that differs from the current one, and with row tracking it needs valid row
+    /// IDs.
     #[instrument(
         parent = &self.state.span,
         name = TRANSACTION_COMMIT_SPAN,
@@ -135,6 +145,7 @@ impl Transaction<UpdateTable, Declarative> {
         }
         if let Some(lookup) = &lookup {
             self.validate_lookup_removes(executor, lookup)?;
+            self.validate_lookup_dv_updates(executor, lookup)?;
         }
 
         // === Action generation ===
@@ -145,6 +156,7 @@ impl Transaction<UpdateTable, Declarative> {
             relations,
             dm_changes,
             file_stats,
+            num_dv_updates,
         } = self.build_commit_relations(engine, executor, &nonfile, lookup.as_ref())?;
         let NonfileCommitActions {
             commit_version,
@@ -162,6 +174,14 @@ impl Transaction<UpdateTable, Declarative> {
             metadata,
             dm_changes.clone(),
         )?;
+        // Gate: the rebase check of a deletion vector update is not implemented.
+        if !self.staged_data_changes.dv_updates.is_empty() {
+            return Err(KernelError::unsupported(
+                "commit_declarative does not run the rebase check for \
+                 update_deletion_vectors_ref",
+            )
+            .into());
+        }
         let prepare_duration = commit_start.elapsed();
         let committer_start = Instant::now();
         let commit_response = self.state.committer.commit_declarative(
@@ -178,6 +198,7 @@ impl Transaction<UpdateTable, Declarative> {
                 commit_info: kernel_commit_info,
                 dm_changes,
                 file_stats,
+                num_dv_updates,
                 prepare_duration,
                 committer_duration,
             },
@@ -213,12 +234,6 @@ impl Transaction<UpdateTable, Declarative> {
                 )
             );
         }
-        require!(
-            staged.dv_updates.is_empty(),
-            KernelError::unsupported(
-                "commit_declarative does not support update_deletion_vectors_ref"
-            )
-        );
         // Without the files of a read predicate, a conflict check can't tell which files the
         // transaction read.
         if let Some(reads) = &staged.reads {
@@ -228,6 +243,9 @@ impl Transaction<UpdateTable, Declarative> {
                     "A read predicate needs the files of its scan in Reads::files"
                 )
             );
+        }
+        if !staged.dv_updates.is_empty() {
+            ensure_deletion_vectors_enabled(&self.state.effective_table_config)?;
         }
         require!(
             self.state.engine_commit_info.is_none(),
@@ -249,13 +267,26 @@ impl Transaction<UpdateTable, Declarative> {
         executor: &dyn ScopedPlanExecutor,
     ) -> Result<Option<RelationRef>> {
         let staged = &self.staged_data_changes;
-        if staged.remove_files.is_empty() {
+        if staged.remove_files.is_empty() && staged.dv_updates.is_empty() {
             return Ok(None);
         }
         let snapshot = self.state.read_snapshot_opt.as_ref().ok_or_else(|| {
             KernelError::internal_error("A declarative update has no read snapshot")
         })?;
         retain_lookup(engine, snapshot, staged, executor).map(Some)
+    }
+
+    /// Returns whether the table has row tracking. The remove and DV update checks read it.
+    fn row_tracking_enablement(&self) -> RowTrackingEnablement {
+        if self
+            .state
+            .effective_table_config
+            .is_feature_enabled(&TableFeature::RowTracking)
+        {
+            RowTrackingEnablement::Enabled
+        } else {
+            RowTrackingEnablement::Disabled
+        }
     }
 
     /// Validates the removes of the lookup with the imperative remove rules, which need the row
@@ -269,18 +300,23 @@ impl Transaction<UpdateTable, Declarative> {
         let plan = PlanBuilder::relation_source(lookup.clone())
             .filter(Predicate::eq(col!("change"), lit(REMOVE_CHANGE)))?
             .build()?;
-        let row_tracking = if self
-            .state
-            .effective_table_config
-            .is_feature_enabled(&TableFeature::RowTracking)
-        {
-            RowTrackingEnablement::Enabled
-        } else {
-            RowTrackingEnablement::Disabled
-        };
         visit_plan_batches(executor, plan, |batch| {
-            validate_remove_file_batch(batch, row_tracking)
+            validate_remove_file_batch(batch, self.row_tracking_enablement())
         })
+    }
+
+    /// Checks the deletion vector updates of the lookup before the commit writes anything. Each
+    /// update's file is the current version on the read snapshot, and the batches are checked one
+    /// at a time.
+    fn validate_lookup_dv_updates(
+        &self,
+        executor: &dyn ScopedPlanExecutor,
+        lookup: &RelationRef,
+    ) -> KernelResult<()> {
+        if self.staged_data_changes.dv_updates.is_empty() {
+            return Ok(());
+        }
+        check_dv_update_rows(executor, lookup, self.row_tracking_enablement())
     }
 
     /// Retains the removes of the commit, one per staged remove. Each remove is the current
@@ -296,8 +332,20 @@ impl Transaction<UpdateTable, Declarative> {
         }
         let lookup = lookup
             .ok_or_else(|| KernelError::internal_error("Staged removes have no file lookup"))?;
+        self.retain_removes_of(executor, lookup, REMOVE_CHANGE)
+            .map(Some)
+    }
+
+    /// Retains a remove of the current version of each file of the lookup rows whose change is
+    /// `change`.
+    fn retain_removes_of(
+        &self,
+        executor: &dyn ScopedPlanExecutor,
+        lookup: &RelationRef,
+        change: &str,
+    ) -> KernelResult<RelationRef> {
         let removes = PlanBuilder::relation_source(lookup.clone())
-            .filter(Predicate::eq(col!("change"), lit(REMOVE_CHANGE)))?;
+            .filter(Predicate::eq(col!("change"), lit(change)))?;
         let remove = build_remove_struct_patch(
             self.state.commit_timestamp,
             self.state.data_change,
@@ -309,7 +357,57 @@ impl Transaction<UpdateTable, Declarative> {
         let plan = removes
             .project(row, COMMIT_ACTIONS_SCHEMA.clone())?
             .build()?;
-        executor.execute_and_retain(REMOVE_NAME, plan).map(Some)
+        executor.execute_and_retain(REMOVE_NAME, plan)
+    }
+
+    /// Retains the actions of the deletion vector updates: a remove of the current version of each
+    /// file, then an add of its new version. Returns `None` when the transaction has no deletion
+    /// vector update.
+    ///
+    /// The add takes every field of the restored add of `get_scan_metadata_transform_expr`, so it
+    /// keeps the row IDs of the current version. Its `stats` are rewritten with `tightBounds` set
+    /// to `false`, as the imperative path does.
+    fn retain_dv_updates(
+        &self,
+        executor: &dyn ScopedPlanExecutor,
+        lookup: Option<&RelationRef>,
+    ) -> KernelResult<Option<(RelationRef, RelationRef)>> {
+        if self.staged_data_changes.dv_updates.is_empty() {
+            return Ok(None);
+        }
+        let lookup = lookup.ok_or_else(|| {
+            KernelError::internal_error("Staged deletion vector updates have no file lookup")
+        })?;
+        let removes = self.retain_removes_of(executor, lookup, DV_UPDATE_CHANGE)?;
+        let updates = PlanBuilder::relation_source(lookup.clone())
+            .filter(Predicate::eq(col!("change"), lit(DV_UPDATE_CHANGE)))?
+            .project_patch(|patch| {
+                patch
+                    .replace(
+                        "deletionVector",
+                        StructField::nullable(
+                            "deletionVector",
+                            DeletionVectorDescriptor::to_schema(),
+                        ),
+                        col!("new_deletion_vector"),
+                    )
+                    .replace(
+                        "stats",
+                        StructField::nullable("stats", DataType::STRING),
+                        Expression::unary(UnaryExpressionOp::SetTightBoundsFalse, col!("stats")),
+                    )
+            })?
+            .project(
+                get_scan_metadata_transform_expr(),
+                restored_add_schema().clone(),
+            )?;
+        let row =
+            action_row_expression(ADD_NAME, dv_add_action_expression(self.state.data_change)?);
+        let plan = updates
+            .project(row, COMMIT_ACTIONS_SCHEMA.clone())?
+            .build()?;
+        let adds = executor.execute_and_retain(ADD_NAME, plan)?;
+        Ok(Some((removes, adds)))
     }
 
     /// Retains the relations of the commit actions, in commit order, and computes the file
@@ -345,7 +443,14 @@ impl Transaction<UpdateTable, Declarative> {
 
         let (adds, row_tracking_dm) = self.retain_adds(engine, executor, nonfile.commit_version)?;
         let removes = self.retain_removes(executor, lookup)?;
-        let file_stats = file_stats(executor, adds.as_ref(), removes.as_ref())?;
+        let dv_updates = self.retain_dv_updates(executor, lookup)?;
+        // As in the imperative path, the gross file counts cover the staged adds and removes only.
+        // Each deletion vector update is counted by its own remove, which is the update count.
+        let file_stats = file_stats(executor, adds.iter(), removes.iter())?;
+        let num_dv_updates = match &dv_updates {
+            Some((removes, _)) => file_totals(executor, [removes], REMOVE_NAME)?.0,
+            None => 0,
+        };
         relations.extend(adds);
 
         if !nonfile.set_transactions.is_empty() {
@@ -366,11 +471,16 @@ impl Transaction<UpdateTable, Declarative> {
             relations.push(action_relation(executor, DOMAIN_METADATA_NAME, &rows)?);
         }
         relations.extend(removes);
+        if let Some((dv_remove, dv_add)) = dv_updates {
+            relations.push(dv_remove);
+            relations.push(dv_add);
+        }
 
         Ok(CommitRelations {
             relations,
             dm_changes,
             file_stats,
+            num_dv_updates,
         })
     }
 
@@ -446,12 +556,13 @@ impl Transaction<UpdateTable, Declarative> {
                     commit_info,
                     dm_changes,
                     file_stats,
+                    num_dv_updates,
                     prepare_duration,
                     committer_duration,
                 } = outcome;
                 self.state.record_commit_success_metrics(
                     &file_stats,
-                    0,
+                    num_dv_updates,
                     prepare_duration,
                     committer_duration,
                 );
@@ -494,6 +605,7 @@ struct CommitRelations {
     relations: Vec<RelationRef>,
     dm_changes: Vec<DomainMetadata>,
     file_stats: FileStatsDelta,
+    num_dv_updates: u64,
 }
 
 /// The state that the post-commit CRC and the commit metrics are built from.
@@ -501,6 +613,7 @@ struct CommitOutcome {
     commit_info: CommitInfo,
     dm_changes: Vec<DomainMetadata>,
     file_stats: FileStatsDelta,
+    num_dv_updates: u64,
     prepare_duration: Duration,
     committer_duration: Duration,
 }
@@ -609,6 +722,35 @@ fn add_action_expression(
     })
 }
 
+/// Builds the `add` struct of a deletion vector update from the restored add of
+/// [`get_scan_metadata_transform_expr`]. It copies each field that the restored add has, so the
+/// row IDs stay. `dataChange` is `data_change`, and a field that the restored add lacks is null.
+fn dv_add_action_expression(data_change: bool) -> KernelResult<Expression> {
+    let restored = restored_add_fields()?;
+    Ok(add_struct_expression(|name| {
+        if name == "dataChange" {
+            Some(lit(data_change))
+        } else if restored.contains(name) {
+            Some(Expression::column([ADD_NAME, name]))
+        } else {
+            None
+        }
+    }))
+}
+
+/// The fields of the `add` struct of [`restored_add_schema`].
+fn restored_add_fields() -> KernelResult<&'static StructType> {
+    match restored_add_schema()
+        .field(ADD_NAME)
+        .map(StructField::data_type)
+    {
+        Some(DataType::Struct(fields)) => Ok(fields.as_ref()),
+        _ => Err(KernelError::internal_error(
+            "The restored add schema has no add struct",
+        )),
+    }
+}
+
 /// Projects one staged add relation to the `add` column of the commit, with the add struct of
 /// the imperative path. The `stats` struct is written as JSON as the relation gives it, without
 /// a cast to the table's stats schema. A missing `tags` or `clusteringProvider` column is null.
@@ -662,12 +804,11 @@ fn add_action_relation(
     Ok((plan, output))
 }
 
-/// Reads the file statistics of a commit from the adds and removes that it retains. A missing
-/// relation counts zero files.
-fn file_stats(
+/// Reads the file statistics of a commit from the adds and removes that it retains.
+fn file_stats<'a>(
     executor: &dyn ScopedPlanExecutor,
-    adds: Option<&RelationRef>,
-    removes: Option<&RelationRef>,
+    adds: impl IntoIterator<Item = &'a RelationRef>,
+    removes: impl IntoIterator<Item = &'a RelationRef>,
 ) -> KernelResult<FileStatsDelta> {
     let (gross_add_files, gross_add_bytes) = file_totals(executor, adds, ADD_NAME)?;
     let (gross_remove_files, gross_remove_bytes) = file_totals(executor, removes, REMOVE_NAME)?;
@@ -680,27 +821,35 @@ fn file_stats(
     })
 }
 
-/// Returns the number and the total size of the files in `actions`, whose rows set the `slot`
-/// column. A missing relation counts zero files.
-fn file_totals(
+/// Returns the number and the total size of the files in `relations`, whose rows set the `slot`
+/// column. No relation counts zero files.
+fn file_totals<'a>(
     executor: &dyn ScopedPlanExecutor,
-    actions: Option<&RelationRef>,
+    relations: impl IntoIterator<Item = &'a RelationRef>,
     slot: &str,
 ) -> KernelResult<(u64, u64)> {
-    let Some(actions) = actions else {
-        return Ok((0, 0));
-    };
-    let plan = PlanBuilder::relation_source(actions.clone())
-        .aggregate_ungrouped(|aggs| {
-            aggs.aggregate_as(Agg::count_star(), "files")
-                .aggregate_as(Agg::sum(ColumnName::new([slot, "size"])), "size")
-        })?
-        .build()?;
-    let totals = executor.execute_plan_into::<FileTotals>(plan)?;
-    Ok((
-        count_as_u64(totals.files)?,
-        count_as_u64(totals.size.unwrap_or(0))?,
-    ))
+    let mut files = 0u64;
+    let mut size = 0u64;
+    for actions in relations {
+        let plan = PlanBuilder::relation_source(actions.clone())
+            .aggregate_ungrouped(|aggs| {
+                aggs.aggregate_as(Agg::count_star(), "files")
+                    .aggregate_as(Agg::sum(ColumnName::new([slot, "size"])), "size")
+            })?
+            .build()?;
+        let totals = executor.execute_plan_into::<FileTotals>(plan)?;
+        files = files
+            .checked_add(count_as_u64(totals.files)?)
+            .ok_or_else(file_total_overflow)?;
+        size = size
+            .checked_add(count_as_u64(totals.size.unwrap_or(0))?)
+            .ok_or_else(file_total_overflow)?;
+    }
+    Ok((files, size))
+}
+
+fn file_total_overflow() -> KernelError {
+    KernelError::internal_error("File count or size overflows in a commit")
 }
 
 fn count_as_u64(value: i64) -> KernelResult<u64> {

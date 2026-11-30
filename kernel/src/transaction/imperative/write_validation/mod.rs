@@ -18,6 +18,8 @@ pub(super) use dv::validate_dv_matched_files;
 #[cfg(feature = "declarative-plans")]
 pub(in crate::transaction) use removefile::validate_remove_file_rows;
 pub(super) use removefile::validate_remove_files;
+#[cfg(feature = "declarative-plans")]
+pub(in crate::transaction) use utils::validate_row_tracking_metadata;
 
 use crate::engine_data::{
     FilteredEngineData, FilteredRowVisitor, GetData, RowIndexIterator, RowVisitor,

@@ -24,7 +24,7 @@ use crate::scan::data_skipping::stats_schema::schema_with_all_fields_nullable;
 use crate::scan::log_replay::get_scan_metadata_transform_expr;
 use crate::scan::{restored_add_schema, scan_row_schema};
 use crate::schema::{ArrayType, SchemaRef, ToSchema, lazy_schema_ref};
-use crate::table_features::TableFeature;
+use crate::transaction::file_actions::ensure_deletion_vectors_enabled;
 use crate::{DataType, Engine, Expression, KernelResult, KernelResultIterator};
 
 impl Transaction<UpdateTable, Imperative> {
@@ -189,7 +189,7 @@ impl Transaction<UpdateTable, Imperative> {
                 "Deletion vector operations require an existing table",
             ));
         }
-        self.ensure_deletion_vectors_enabled()?;
+        ensure_deletion_vectors_enabled(&self.state.effective_table_config)?;
 
         let mut matched_dv_files = 0;
         let mut matched_files = Vec::new();
@@ -242,23 +242,6 @@ impl Transaction<UpdateTable, Imperative> {
             .dv_matched_files
             .extend(matched_files);
         self.staged_data_changes.num_dv_updates += matched_dv_files;
-        Ok(())
-    }
-
-    /// Verify the table has deletion vectors *enabled* (feature supported in both reader and
-    /// writer features AND the `delta.enableDeletionVectors` table property set to `true`).
-    fn ensure_deletion_vectors_enabled(&self) -> KernelResult<()> {
-        if !self
-            .state
-            .effective_table_config
-            .is_feature_enabled(&TableFeature::DeletionVectors)
-        {
-            return Err(KernelError::unsupported(
-                "Deletion vector writes require reader version 3, writer version 7, the \
-                 'deletionVectors' feature in both reader and writer features, and the \
-                 `delta.enableDeletionVectors` table property set to `true`",
-            ));
-        }
         Ok(())
     }
 }

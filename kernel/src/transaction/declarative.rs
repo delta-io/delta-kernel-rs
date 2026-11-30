@@ -318,15 +318,19 @@ impl Transaction<UpdateTable, Declarative> {
     /// files. It stages relations to match by file path and generate remove/add actions at commit.
     /// Staging does not execute the relations or validate their rows.
     ///
+    /// If the table does not allow deletion vector writes, the commit returns
+    /// [`KernelError::Unsupported`] before it writes anything. A table allows them when it
+    /// supports the `deletionVectors` feature and sets `delta.enableDeletionVectors` to `true`.
+    ///
     /// # Arguments
     ///
     /// * `new_dv_descriptors` - A relation with a string `path` column and a `deletionVector`
     ///   column containing the new [`DeletionVectorDescriptor`] for each file.
     /// * `existing_data_files` - Scan file metadata using [`scan_row_schema`], covering every path
-    ///   in `new_dv_descriptors`. Every row in `existing_data_files` must have an accurate
-    ///   `stats.numRecords` value. The relation holds the selected scan rows of the read
-    ///   snapshot only. A row that the scan's selection vector drops fails with the
-    ///   "existing data file rows" error.
+    ///   in `new_dv_descriptors`. The commit reads `stats.numRecords` from the current version of
+    ///   each file, so the `stats` of these rows need no accurate `numRecords`. The relation holds
+    ///   the selected scan rows of the read snapshot only. A row that the scan's selection vector
+    ///   drops fails with the "existing data file rows" error.
     ///
     /// Both relations must remain available in the executor passed to
     /// [`commit_declarative`](Self::commit_declarative) until commit completes.

@@ -14,7 +14,10 @@ use std::sync::{Arc, LazyLock};
 
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
-use super::{FILE_ID_NAME, FILE_ID_SCHEMA, REMOVE_CHANGE};
+use super::{DV_UPDATE_CHANGE, FILE_ID_NAME, FILE_ID_SCHEMA, REMOVE_CHANGE, visit_plan_batches};
+use crate::actions::NUM_RECORDS;
+use crate::actions::deletion_vector::DeletionVectorDescriptor;
+use crate::engine_data::{GetData, RowVisitor};
 use crate::expressions::{
     ColumnName, Expression, Predicate, StructData, TryFromStructRows, col, column_name, lit,
     null_lit,
@@ -22,9 +25,16 @@ use crate::expressions::{
 use crate::metrics::ScanPlanReport;
 use crate::plans::ir::nodes::Agg;
 use crate::plans::{PlanBuilder, PlanExecutorExt, RelationRef, ScopedPlanExecutor};
-use crate::scan::log_replay::SCAN_ROW_SCHEMA;
-use crate::schema::{SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref, schema};
+use crate::scan::log_replay::{
+    BASE_ROW_ID_NAME, DEFAULT_ROW_COMMIT_VERSION_NAME, FILE_CONSTANT_VALUES_NAME, SCAN_ROW_SCHEMA,
+};
+use crate::schema::{
+    ColumnNamesAndTypes, DataType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref,
+    schema,
+};
 use crate::snapshot::SnapshotRef;
+use crate::transaction::file_actions::validate_file_row_ids;
+use crate::transaction::imperative::write_validation::RowTrackingEnablement;
 use crate::transaction::{CommitFailure, Declarative};
 use crate::{Engine, KernelError, KernelResult, Result};
 
@@ -38,9 +48,10 @@ const LOOKUP_RELATION_NAME: &str = "staged_file_lookup";
 /// The rows of the lookup relation: one row per staged file.
 ///
 /// - `file_id`: the staged `file_id`.
-/// - `change`: the staged change, `remove`.
+/// - `change`: the staged change, `remove` or `dv_update`.
 /// - `num_records`: the `numRecords` of the live add's JSON stats, or null when the stats have
 ///   none.
+/// - `new_deletion_vector`: the new deletion vector of a `dv_update` change.
 /// - The scan-row columns, from the live add of the file on the read snapshot. They are null when
 ///   the file has no live add. `path` is the live add's path, and `deletionVector` is its current
 ///   deletion vector.
@@ -50,6 +61,7 @@ pub(super) static STAGED_FILE_LOOKUP_SCHEMA: LazyLock<SchemaRef> = lazy_schema_r
     not_null "file_id": STRING,
     not_null "change": STRING,
     nullable "num_records": LONG,
+    nullable "new_deletion_vector": (DeletionVectorDescriptor::to_schema()),
     ..(SCAN_ROW_SCHEMA.fields().cloned()),
     not_null "live_adds": LONG,
 };
@@ -134,6 +146,46 @@ pub(super) fn check_lookup(
         .map(|file_id| CommitFailure::FileGone { file_id }))
 }
 
+/// Checks each deletion vector update of the lookup before the commit writes anything.
+///
+/// Returns an error when the file has no non-negative `numRecords`, because a deletion vector
+/// needs it. Returns an error when the new deletion vector equals the current one, as the
+/// imperative path does. With row tracking, returns an error when the file has no valid row IDs.
+/// The batches are checked one at a time, so the updates are not held in memory.
+pub(super) fn check_dv_update_rows(
+    executor: &dyn ScopedPlanExecutor,
+    lookup: &RelationRef,
+    row_tracking: RowTrackingEnablement,
+) -> KernelResult<()> {
+    let differs = |field: &str| {
+        Predicate::distinct(
+            Expression::column(["deletionVector", field]),
+            Expression::column(["new_deletion_vector", field]),
+        )
+    };
+    let changed = Predicate::or_from(["storageType", "pathOrInlineDv", "offset"].map(differs));
+    let plan = PlanBuilder::relation_source(lookup.clone())
+        .filter(Predicate::eq(col!("change"), lit(DV_UPDATE_CHANGE)))?
+        .project(
+            Expression::struct_from([
+                col!(FILE_ID_NAME),
+                Expression::from(Predicate::not(changed)),
+                col!("new_deletion_vector.storageType"),
+                col!("new_deletion_vector.pathOrInlineDv"),
+                Expression::cast(col!("new_deletion_vector.offset"), DataType::LONG),
+                col!(FILE_CONSTANT_VALUES_NAME, BASE_ROW_ID_NAME),
+                col!(FILE_CONSTANT_VALUES_NAME, DEFAULT_ROW_COMMIT_VERSION_NAME),
+                col!("stats"),
+            ]),
+            DV_UPDATE_CHECK_SCHEMA.clone(),
+        )?
+        .build()?;
+    let mut check = DvUpdateRowCheck { row_tracking };
+    visit_plan_batches(executor, plan, |batch| {
+        RowVisitor::visit_rows_of(&mut check, batch)
+    })
+}
+
 /// A staged file whose live-add count is not one, with that count.
 #[derive(ToSchema, TryFromStructData)]
 struct FailingFile {
@@ -175,6 +227,90 @@ impl TryFromStructRows for LeastFailingFiles {
     }
 }
 
+/// The columns that [`check_dv_update_rows`] reads from a deletion vector update row.
+static DV_UPDATE_CHECK_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    nullable "file_id": STRING,
+    nullable "same_deletion_vector": BOOLEAN,
+    nullable "new_storage_type": STRING,
+    nullable "new_path_or_inline_dv": STRING,
+    nullable "new_offset": LONG,
+    nullable "base_row_id": LONG,
+    nullable "default_row_commit_version": LONG,
+    nullable "stats": STRING,
+};
+
+static DV_UPDATE_CHECK_COLUMNS: LazyLock<ColumnNamesAndTypes> =
+    LazyLock::new(|| DV_UPDATE_CHECK_SCHEMA.leaves(None));
+
+/// Checks each row of [`DV_UPDATE_CHECK_SCHEMA`], and stops at the first row that fails.
+struct DvUpdateRowCheck {
+    row_tracking: RowTrackingEnablement,
+}
+
+impl RowVisitor for DvUpdateRowCheck {
+    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+        DV_UPDATE_CHECK_COLUMNS.as_ref()
+    }
+
+    fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
+        for row in 0..row_count {
+            let file_id = getters[0].get_str(row, FILE_ID_NAME)?.unwrap_or_default();
+            // The row's own `stats` text decides: one `stats` that fails to parse makes a parsed
+            // column null in its whole batch.
+            if !has_non_negative_num_records(getters[7].get_str(row, "stats")?) {
+                return Err(KernelError::invalid_transaction_state(format!(
+                    "update_deletion_vectors_ref has no non-negative stats.numRecords for file \
+                     {file_id}; deletion vectors require an accurate numRecords"
+                )));
+            }
+            if getters[1].get_bool(row, "same_deletion_vector")? == Some(true) {
+                let storage_type = getters[2]
+                    .get_str(row, "new_storage_type")?
+                    .unwrap_or_default();
+                let path_or_inline_dv = getters[3]
+                    .get_str(row, "new_path_or_inline_dv")?
+                    .unwrap_or_default();
+                let offset = getters[4]
+                    .get_long(row, "new_offset")?
+                    .map(i32::try_from)
+                    .transpose()
+                    .map_err(|_| {
+                        KernelError::deletion_vector(format!(
+                            "deletion vector for '{file_id}' has an offset that does not fit in \
+                             an int"
+                        ))
+                    })?;
+                let dv_id = DeletionVectorDescriptor::unique_id_from_parts(
+                    storage_type,
+                    path_or_inline_dv,
+                    offset,
+                );
+                return Err(KernelError::invalid_transaction_state(format!(
+                    "Transaction contains AddFile and RemoveFile actions for path '{file_id}' \
+                     with the same deletion vector ID '{dv_id}'"
+                )));
+            }
+            if self.row_tracking == RowTrackingEnablement::Enabled {
+                validate_file_row_ids(
+                    file_id,
+                    getters[5].get_long(row, "base_row_id")?,
+                    getters[6].get_long(row, "default_row_commit_version")?,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Returns whether `stats` is a JSON object with a non-negative `numRecords` that fits in an
+/// `i64`.
+fn has_non_negative_num_records(stats: Option<&str>) -> bool {
+    stats
+        .and_then(|stats| serde_json::from_str::<serde_json::Value>(stats).ok())
+        .and_then(|stats| stats.get(NUM_RECORDS).and_then(serde_json::Value::as_i64))
+        .is_some_and(|num_records| num_records >= 0)
+}
+
 /// The schema of the input rows of the lookup. It has every column of
 /// [`STAGED_FILE_LOOKUP_SCHEMA`] except `live_adds`, which the aggregate counts. Every column is
 /// nullable, because the staged rows and the live adds set different columns.
@@ -198,10 +334,21 @@ fn staged_rows(staged: &Declarative, schema: &SchemaRef) -> KernelResult<Vec<Pla
         );
         rows.push(PlanBuilder::relation_source(files.clone()).project(row, schema.clone())?);
     }
+    for (new_dvs, _) in &staged.dv_updates {
+        let row = lookup_row(
+            schema,
+            col!("path"),
+            vec![
+                ("change", lit(DV_UPDATE_CHANGE)),
+                ("new_deletion_vector", col!("deletionVector")),
+            ],
+        );
+        rows.push(PlanBuilder::relation_source(new_dvs.clone()).project(row, schema.clone())?);
+    }
     Ok(rows)
 }
 
-/// The `file_id` of every staged remove, as rows of [`FILE_ID_SCHEMA`].
+/// The `file_id` of every staged remove and DV update, as rows of [`FILE_ID_SCHEMA`].
 fn staged_file_ids(staged: &Declarative) -> KernelResult<PlanBuilder> {
     let removes = staged.remove_files.iter().map(|rows| {
         PlanBuilder::relation_source(rows.clone()).project(
@@ -209,7 +356,13 @@ fn staged_file_ids(staged: &Declarative) -> KernelResult<PlanBuilder> {
             FILE_ID_SCHEMA.clone(),
         )
     });
-    PlanBuilder::union_all(removes.collect::<KernelResult<Vec<_>>>()?)
+    let dv_updates = staged.dv_updates.iter().map(|(new_dvs, _)| {
+        PlanBuilder::relation_source(new_dvs.clone()).project(
+            Expression::struct_from([col!("path")]),
+            FILE_ID_SCHEMA.clone(),
+        )
+    });
+    PlanBuilder::union_all(removes.chain(dv_updates).collect::<KernelResult<Vec<_>>>()?)
 }
 
 /// Builds the input rows of the live adds of the read snapshot that a staged file has.

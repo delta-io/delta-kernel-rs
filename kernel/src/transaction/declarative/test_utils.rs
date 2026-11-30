@@ -6,14 +6,16 @@ use url::Url;
 
 use super::lookup::STAGED_FILE_LOOKUP_SCHEMA;
 use super::precommit::StagedInputs;
-use crate::actions::deletion_vector::DeletionVectorDescriptor;
+use crate::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
 use crate::arrow::array::RecordBatch;
+use crate::arrow::compute::concat_batches;
 use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_data::{EngineDataArrowExt, fix_nested_null_masks};
 use crate::engine::sync::SyncEngine;
 use crate::engine::sync::plan::ScopedSyncPlanExecutor;
 use crate::expressions::{Expression, Scalar, StructData, col, lit};
 use crate::plans::{Operation, PlanBuilder, PlanExecutor, RelationRef, ScopedPlanExecutor};
+use crate::scan::scan_row_schema;
 use crate::scan::state::ScanFile;
 use crate::schema::{DataType, SchemaRef, ToSchema, lazy_schema_ref, schema_ref};
 use crate::snapshot::{Snapshot, SnapshotRef};
@@ -432,6 +434,89 @@ pub(super) fn stage_removes(
     let plan = PlanBuilder::values(FILE_ID_SCHEMA.clone(), rows)?.build()?;
     txn.remove_files_ref(executor.execute_and_retain("removes", plan)?);
     Ok(())
+}
+
+/// A deletion vector with the inline `path_or_inline_dv` and `cardinality` deleted rows.
+pub(super) fn dv_descriptor(
+    path_or_inline_dv: &str,
+    cardinality: i64,
+) -> KernelResult<DeletionVectorDescriptor> {
+    DeletionVectorDescriptor::try_new(
+        DeletionVectorStorageType::Inline,
+        path_or_inline_dv,
+        None,
+        10,
+        cardinality,
+    )
+}
+
+/// Retains a one-row `new_dvs` relation that gives `file` the deletion vector `dv`.
+pub(super) fn stage_new_dv(
+    executor: &ScopedSyncPlanExecutor,
+    file: &str,
+    dv: &DeletionVectorDescriptor,
+) -> KernelResult<RelationRef> {
+    stage_new_dv_batches(executor, &[vec![(file, dv)]])
+}
+
+/// Retains a `new_dvs` relation with one batch for each element of `batches`. Each element lists
+/// the `(file, deletion vector)` rows of its batch.
+pub(super) fn stage_new_dv_batches(
+    executor: &ScopedSyncPlanExecutor,
+    batches: &[Vec<(&str, &DeletionVectorDescriptor)>],
+) -> KernelResult<RelationRef> {
+    let schema = schema_ref! {
+        nullable "path": STRING,
+        nullable "deletionVector": (DeletionVectorDescriptor::to_schema()),
+    };
+    let mut inputs = Vec::with_capacity(batches.len());
+    for rows in batches {
+        let rows = rows
+            .iter()
+            .map(|(file, dv)| new_dv_row(file, dv))
+            .collect::<KernelResult<Vec<_>>>()?;
+        inputs.push(PlanBuilder::values(schema.clone(), rows)?);
+    }
+    let plan = PlanBuilder::union_all(inputs)?.build()?;
+    executor.execute_and_retain("new_dvs", plan)
+}
+
+/// Returns the `path` and `deletionVector` values of one row of a `new_dvs` relation.
+fn new_dv_row(file: &str, dv: &DeletionVectorDescriptor) -> KernelResult<Vec<Scalar>> {
+    let dv_value = Scalar::Struct(StructData::try_new(
+        DeletionVectorDescriptor::schema_ref().clone(),
+        vec![
+            Scalar::from(dv.storage_type.to_string()),
+            Scalar::from(dv.path_or_inline_dv.clone()),
+            Scalar::from(dv.offset),
+            Scalar::from(dv.size_in_bytes),
+            Scalar::from(dv.cardinality),
+        ],
+    )?);
+    Ok(vec![file.into(), dv_value])
+}
+
+/// Retains the scan rows of `snapshot`, as the existing files of a deletion vector update. Each
+/// scan-metadata batch keeps its selected rows, and the batches form one relation.
+pub(super) fn stage_scan_rows(
+    executor: &ScopedSyncPlanExecutor,
+    engine: &dyn Engine,
+    snapshot: &SnapshotRef,
+) -> Result<RelationRef> {
+    let mut batches = Vec::new();
+    for metadata in Arc::clone(snapshot)
+        .scan_builder()
+        .build()?
+        .scan_metadata(engine)?
+    {
+        let data = metadata?.scan_files.apply_selection_vector()?;
+        batches.push(data.try_into_record_batch()?);
+    }
+    let Some(first) = batches.first() else {
+        return Err(KernelError::generic("The snapshot has no scan metadata").into());
+    };
+    let batch = concat_batches(&first.schema(), &batches).map_err(KernelError::from)?;
+    Ok(executor.create_ref("files", scan_row_schema(), batch)?)
 }
 
 /// Asserts that the table at `url` has no commit file at `version`.

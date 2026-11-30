@@ -81,7 +81,7 @@ pub(super) fn validate_partition_keys(
 
 /// Requires non-null, non-negative `baseRowId` and `defaultRowCommitVersion`.
 /// Callers must verify that row tracking is enabled before invoking this function.
-pub(super) fn validate_row_tracking_metadata(
+pub(in crate::transaction) fn validate_row_tracking_metadata(
     path: &str,
     base_row_id: Option<i64>,
     default_row_commit_version: Option<i64>,

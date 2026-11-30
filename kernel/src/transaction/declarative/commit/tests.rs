@@ -23,8 +23,9 @@ use crate::transaction::create_table::create_table;
 use crate::transaction::data_layout::DataLayout;
 use crate::transaction::declarative::test_utils::{
     assert_no_version_written, commit_actions, create_test_table, create_test_table_with,
-    declarative_append, declarative_append_with, imperative_append, lookup_row_values,
-    retain_lookup_relation, stage_add, stage_add_row, stage_removes,
+    declarative_append, declarative_append_with, dv_descriptor, imperative_append,
+    lookup_row_values, retain_lookup_relation, stage_add, stage_add_row, stage_new_dv,
+    stage_removes, stage_scan_rows,
 };
 use crate::transaction::{
     CommitFailure, CommittedTransaction, ExecutionMode, FILE_ID_SCHEMA, Reads, UpdateTableOperation,
@@ -1638,4 +1639,157 @@ fn removes_on_a_timestamp_partitioned_table_write_the_imperative_remove_actions(
         without_partition_keys(remove_actions_without_timestamp(&imperative_url, 2)?)
     );
     Ok(())
+}
+
+// === Deletion vector updates ===
+
+/// A table with deletion vectors and one file `a.parquet` of `num_records` rows, committed at
+/// version 1.
+fn dv_table_with_a_file(num_records: Option<i64>) -> Result<(Url, TempDir)> {
+    let (url, dir) = create_test_table(&[("delta.enableDeletionVectors", "true")])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut add = declarative_append(&url, &engine)?;
+    let stats_schema = add.stats_schema()?;
+    add.add_files_ref(stage_add(
+        &executor,
+        &stats_schema,
+        "a.parquet",
+        10,
+        num_records,
+    )?);
+    add.commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+    Ok((url, dir))
+}
+
+#[rstest]
+#[case::every_row_valid(r#"{"numRecords":10}"#, None)]
+#[case::missing_num_records_in_second_batch("{}", Some("c.parquet"))]
+fn lookup_dv_updates_are_checked_in_every_batch(
+    #[case] c_stats: &str,
+    #[case] failing_file: Option<&str>,
+) -> Result<()> {
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let new_dv = Scalar::from(dv_descriptor("ab^-aqEH.-t@S}K{vb[*k^", 1)?);
+    let dv_update = |file_id: &str, stats: &str| {
+        lookup_row_values(&[
+            ("file_id", file_id.into()),
+            ("change", DV_UPDATE_CHANGE.into()),
+            ("new_deletion_vector", new_dv.clone()),
+            ("path", file_id.into()),
+            ("stats", stats.into()),
+            ("live_adds", 1i64.into()),
+        ])
+    };
+    let valid_stats = r#"{"numRecords":10}"#;
+    let lookup = retain_lookup_relation(
+        &executor,
+        vec![
+            vec![
+                dv_update("a.parquet", valid_stats)?,
+                dv_update("b.parquet", valid_stats)?,
+            ],
+            vec![dv_update("c.parquet", c_stats)?],
+        ],
+    )?;
+    assert_eq!(relation_batches(&executor, &lookup)?.len(), 2);
+
+    let result = check_dv_update_rows(&executor, &lookup, RowTrackingEnablement::Disabled);
+    match failing_file {
+        None => result?,
+        Some(file) => assert_result_error_with_message(
+            result,
+            &format!("no non-negative stats.numRecords for file {file}"),
+        ),
+    }
+    Ok(())
+}
+
+#[test]
+fn dv_update_on_a_table_without_deletion_vectors_fails_before_any_write() -> Result<()> {
+    let (url, _dir) = create_test_table(&[])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let mut add = declarative_append(&url, &engine)?;
+    let stats_schema = add.stats_schema()?;
+    add.add_files_ref(stage_add(
+        &executor,
+        &stats_schema,
+        "a.parquet",
+        10,
+        Some(10),
+    )?);
+    add.commit_declarative(&engine, &executor)?
+        .unwrap_committed();
+    let snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
+    let files = stage_scan_rows(&executor, &engine, &snapshot)?;
+
+    let mut txn = declarative_append(&url, &engine)?;
+    let dv = dv_descriptor("ab^-aqEH.-t@S}K{vb[*k^", 1)?;
+    txn.update_deletion_vectors_ref(stage_new_dv(&executor, "a.parquet", &dv)?, files);
+    let result = txn.commit_declarative(&engine, &executor);
+    assert!(
+        matches!(
+            &result,
+            Err(crate::Error::Kernel(KernelError::Unsupported(msg)))
+                if msg.contains("delta.enableDeletionVectors")
+        ),
+        "Expected Unsupported, got {result:?}"
+    );
+    assert_no_version_written(&url, 2)
+}
+
+#[test]
+fn dv_update_with_the_current_deletion_vector_fails_before_any_write() -> Result<()> {
+    let (url, _dir) = create_test_table(&[("delta.enableDeletionVectors", "true")])?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    // `a.parquet` has the deletion vector that the update stages again.
+    let add = r#"{"add":{"path":"a.parquet","partitionValues":{},"size":10,"modificationTime":1,"dataChange":true,"stats":"{\"numRecords\":10}","deletionVector":{"storageType":"i","pathOrInlineDv":"ab^-aqEH.-t@S}K{vb[*k^","sizeInBytes":10,"cardinality":1}}}"#;
+    write_commit(&url, 1, &[add])?;
+    let snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
+    let files = stage_scan_rows(&executor, &engine, &snapshot)?;
+
+    let mut txn = declarative_append(&url, &engine)?;
+    let dv = dv_descriptor("ab^-aqEH.-t@S}K{vb[*k^", 1)?;
+    txn.update_deletion_vectors_ref(stage_new_dv(&executor, "a.parquet", &dv)?, files);
+    let Err(error) = txn.commit_declarative(&engine, &executor) else {
+        return Err(KernelError::generic("Expected the commit to fail").into());
+    };
+    assert!(
+        matches!(
+            &error,
+            crate::Error::Kernel(KernelError::InvalidTransactionState(_))
+        ),
+        "Unexpected error variant: {error}"
+    );
+    assert!(
+        error.to_string().contains("same deletion vector ID"),
+        "Unexpected error: {error}"
+    );
+    assert_no_version_written(&url, 2)
+}
+
+#[test]
+fn dv_update_of_a_present_file_returns_unsupported_and_writes_nothing() -> Result<()> {
+    let (url, _dir) = dv_table_with_a_file(Some(10))?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
+    let files = stage_scan_rows(&executor, &engine, &snapshot)?;
+
+    let mut txn = declarative_append(&url, &engine)?;
+    let dv = dv_descriptor("ab^-aqEH.-t@S}K{vb[*k^", 1)?;
+    txn.update_deletion_vectors_ref(stage_new_dv(&executor, "a.parquet", &dv)?, files);
+    let result = txn.commit_declarative(&engine, &executor);
+    assert!(
+        matches!(
+            &result,
+            Err(crate::Error::Kernel(KernelError::Unsupported(msg)))
+                if msg.contains("rebase check")
+        ),
+        "Expected Unsupported, got {result:?}"
+    );
+    assert_no_version_written(&url, 2)
 }

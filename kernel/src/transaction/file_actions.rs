@@ -1,7 +1,7 @@
 //! Builds the `add` and `remove` actions that the commit paths write, and checks staged adds.
 //!
 //! The imperative and declarative paths use the same builders, so they write the same action for
-//! the same file.
+//! the same file. Both paths also check that a table allows deletion vector writes in the same way.
 
 use std::sync::LazyLock;
 
@@ -9,7 +9,6 @@ use std::sync::LazyLock;
 use super::imperative::write_validation;
 #[cfg(feature = "declarative-plans")]
 use crate::EngineData;
-use crate::KernelResult;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::BackReference;
 use crate::expressions::{
@@ -24,6 +23,9 @@ use crate::scan::log_replay::{
 use crate::schema::ToSchema;
 use crate::schema::{DataType, SchemaRef, StructField, StructType};
 use crate::struct_patch::ProjectionStructPatchBuilder;
+use crate::table_configuration::TableConfiguration;
+use crate::table_features::TableFeature;
+use crate::{KernelError, KernelResult};
 
 static DATA_CHANGE_COLUMN: LazyLock<StructField> =
     LazyLock::new(|| StructField::not_null("dataChange", DataType::BOOLEAN));
@@ -66,6 +68,32 @@ pub(in crate::transaction) fn validate_remove_file_batch(
     row_tracking_enablement: write_validation::RowTrackingEnablement,
 ) -> KernelResult<()> {
     write_validation::validate_remove_file_rows(batch, row_tracking_enablement)
+}
+
+/// Checks that the table allows deletion vector writes: the feature is supported in both the
+/// reader and the writer features, and the `delta.enableDeletionVectors` property is `true`.
+pub(in crate::transaction) fn ensure_deletion_vectors_enabled(
+    table_config: &TableConfiguration,
+) -> KernelResult<()> {
+    if !table_config.is_feature_enabled(&TableFeature::DeletionVectors) {
+        return Err(KernelError::unsupported(
+            "Deletion vector writes require reader version 3, writer version 7, the \
+             'deletionVectors' feature in both reader and writer features, and the \
+             `delta.enableDeletionVectors` table property set to `true`",
+        ));
+    }
+    Ok(())
+}
+
+/// Requires non-null, non-negative row IDs for a file of a table with row tracking. Callers check
+/// that row tracking is enabled.
+#[cfg(feature = "declarative-plans")]
+pub(in crate::transaction) fn validate_file_row_ids(
+    path: &str,
+    base_row_id: Option<i64>,
+    default_row_commit_version: Option<i64>,
+) -> KernelResult<()> {
+    write_validation::validate_row_tracking_metadata(path, base_row_id, default_row_commit_version)
 }
 
 /// Builds the struct patch for converting scan row metadata into a Remove action.
