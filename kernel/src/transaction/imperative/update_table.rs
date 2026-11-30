@@ -10,7 +10,7 @@ use super::{Imperative, Transaction, UpdateTable};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::BackReference;
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
-use crate::actions::{LOG_ADD_SCHEMA, NUM_RECORDS, TIGHT_BOUNDS};
+use crate::actions::{LOG_ADD_SCHEMA, NUM_RECORDS, set_tight_bounds_false};
 use crate::engine_data::{
     FilteredEngineData, FilteredRowVisitor, GetData, RowIndexIterator, TypedGetData,
 };
@@ -553,12 +553,12 @@ impl FilteredRowVisitor for DvMatchVisitor<'_> {
                          deletion vectors require an accurate {NUM_RECORDS}"
                     ))
                 })?;
-                let mut parsed: serde_json::Value = serde_json::from_str(&stats).map_err(|e| {
+                let parsed: serde_json::Value = serde_json::from_str(&stats).map_err(|e| {
                     KernelError::generic(format!(
                         "update_deletion_vectors: stats for {path} is not valid JSON: {e}"
                     ))
                 })?;
-                let stats_obj = parsed.as_object_mut().ok_or_else(|| {
+                let stats_obj = parsed.as_object().ok_or_else(|| {
                     KernelError::generic(format!(
                         "update_deletion_vectors: stats for {path} is not a JSON object"
                     ))
@@ -576,20 +576,14 @@ impl FilteredRowVisitor for DvMatchVisitor<'_> {
 
                 // Widen tightBounds to false (unless already false) instead of recomputing the
                 // stats.
-                let already_wide = stats_obj
-                    .get(TIGHT_BOUNDS)
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(false);
-                let new_stats = if already_wide {
-                    stats
-                } else {
-                    stats_obj.insert(TIGHT_BOUNDS.to_string(), serde_json::Value::Bool(false));
-                    serde_json::to_string(&parsed).map_err(|e| {
+                let new_stats = set_tight_bounds_false(&stats)
+                    .map_err(|e| {
                         KernelError::generic(format!(
-                            "update_deletion_vectors: failed to re-serialize stats for {path}: {e}"
+                            "update_deletion_vectors: failed to set tightBounds to false in the \
+                             stats for {path}: {e}"
                         ))
                     })?
-                };
+                    .unwrap_or(stats);
                 let deletion_vector = Scalar::Struct(StructData::try_new(
                     DeletionVectorDescriptor::schema_ref().clone(),
                     vec![

@@ -9,7 +9,6 @@ use delta_kernel_derive::{IntoStructData, ToSchema, TryFromStructData, internal_
 use derive_more::Constructor;
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
-#[cfg(all(feature = "arrow-expression", feature = "default-engine-base"))]
 use serde_json::value::RawValue;
 use tracing::warn;
 use url::Url;
@@ -138,7 +137,6 @@ pub(crate) const TIGHT_BOUNDS: &str = "tightBounds";
 /// appended when there is none, so a reader that takes the last duplicate also reads `false`.
 /// Whitespace outside the values is dropped. Each key is written again in `serde_json`'s
 /// escaping, so `"a\/b"` becomes `"a/b"`.
-#[cfg(all(feature = "arrow-expression", feature = "default-engine-base"))]
 #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
 pub(crate) fn set_tight_bounds_false(stats: &str) -> serde_json::Result<Option<String>> {
     let fields = serde_json::from_str::<OrderedFields>(stats)?.0;
@@ -2225,7 +2223,6 @@ fn schema_decode_error(error: serde_json::Error) -> Error {
 }
 
 /// Appends `"key":value` to `out`. The key is written in `serde_json`'s escaping.
-#[cfg(all(feature = "arrow-expression", feature = "default-engine-base"))]
 fn push_field(out: &mut String, key: &str, value: &str) -> serde_json::Result<()> {
     out.push_str(&serde_json::to_string(key)?);
     out.push(':');
@@ -2235,10 +2232,8 @@ fn push_field(out: &mut String, key: &str, value: &str) -> serde_json::Result<()
 
 /// The top-level members of a JSON object, in document order, with each value's raw text.
 /// Duplicate keys are kept.
-#[cfg(all(feature = "arrow-expression", feature = "default-engine-base"))]
 struct OrderedFields(Vec<(String, Box<RawValue>)>);
 
-#[cfg(all(feature = "arrow-expression", feature = "default-engine-base"))]
 impl<'de> Deserialize<'de> for OrderedFields {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> KernelResult<Self, D::Error> {
         struct FieldsVisitor;
@@ -2328,7 +2323,6 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "arrow-expression", feature = "default-engine-base"))]
     #[rstest]
     #[case::decimal_bounds_keep_every_digit(
         r#"{"numRecords":2,"minValues":{"dec":-12345678901234567890.123456789},"maxValues":{"dec":99999999999999999999.99},"tightBounds":true}"#,
@@ -2394,7 +2388,6 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "arrow-expression", feature = "default-engine-base"))]
     #[rstest]
     #[case::one_member(r#"{"numRecords": 2, "tightBounds" : false }"#)]
     #[case::every_duplicate_is_false(r#"{"tightBounds":false,"numRecords":2,"tightBounds":false}"#)]
@@ -2402,7 +2395,6 @@ mod tests {
         assert_eq!(set_tight_bounds_false(stats).unwrap(), None);
     }
 
-    #[cfg(all(feature = "arrow-expression", feature = "default-engine-base"))]
     #[rstest]
     #[case::json_array("[1]")]
     #[case::json_number("5")]

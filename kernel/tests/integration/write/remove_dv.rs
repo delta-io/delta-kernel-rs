@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use delta_kernel::actions::NUM_RECORDS;
 use delta_kernel::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
-use delta_kernel::actions::{NUM_RECORDS, TIGHT_BOUNDS};
 use delta_kernel::arrow::array::builder::{MapBuilder, MapFieldNames, StringBuilder};
 use delta_kernel::arrow::array::{
     Array, ArrayRef, AsArray, Int32Array, Int64Array, RecordBatch, StringArray, StructArray,
@@ -22,11 +22,12 @@ use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::engine_data::FilteredEngineData;
 use delta_kernel::expressions::{
-    ExpressionStructPatchBuilder, MapData, Scalar, expr, lit, null_lit,
+    ExpressionStructPatchBuilder, MapData, Scalar, UnaryExpressionOp, expr, lit, null_lit,
 };
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use delta_kernel::log_replay::FileActionKey;
 use delta_kernel::object_store::ObjectStoreExt as _;
+use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::object_store::path::Path;
 use delta_kernel::scan::{PartitionValuesOptions, StatsOptions, scan_row_schema};
 use delta_kernel::schema::{DataType, MapType, schema_ref};
@@ -41,7 +42,7 @@ use rstest_reuse::{apply, template};
 use serde_json::Deserializer;
 use tempfile::tempdir;
 use test_utils::{
-    AddActionRowTracking, assert_result_error_with_message, begin_transaction,
+    AddActionRowTracking, add_commit, assert_result_error_with_message, begin_transaction,
     begin_transaction_with, copy_directory, create_add_files_metadata, create_default_engine,
     create_default_engine_mt_executor, create_table_with_column_mapping_mode,
     deletion_vector_array, engine_store_setup, insert_data, into_record_batch,
@@ -1911,23 +1912,18 @@ async fn test_update_deletion_vectors_respects_selection_vector(
         assert_eq!(dv_id(remove), initial_dv_ids[path]);
     }
 
-    // Each new add carries its DV and widened tightBounds, with numRecords preserved.
+    // Each new add carries its DV and widened tightBounds, with the rest of the stats text kept.
+    const WIDENED_STATS: &str =
+        r#"{"numRecords":3,"nullCount":{},"minValues":{},"maxValues":{},"tightBounds":false}"#;
     for add in &adds {
         assert!(
             add["deletionVector"].is_object(),
             "new add must carry a deletion vector"
         );
-        let stats: serde_json::Value =
-            serde_json::from_str(add["stats"].as_str().unwrap()).map_err(KernelError::from)?;
         assert_eq!(
-            stats[TIGHT_BOUNDS].as_bool(),
-            Some(false),
-            "DV-updated add must widen tightBounds"
-        );
-        assert_eq!(
-            stats[NUM_RECORDS].as_i64(),
-            Some(3),
-            "numRecords must be preserved"
+            add["stats"].as_str(),
+            Some(WIDENED_STATS),
+            "DV-updated add must widen tightBounds and keep the rest of the stats text"
         );
     }
 
@@ -2060,6 +2056,118 @@ fn with_missing_extended_metadata_fields(
     )?;
     let data = evaluator.evaluate(data.as_ref())?;
     FilteredEngineData::try_new(data, selection_vector)
+}
+
+#[rstest::rstest]
+#[case::decimal_bounds_keep_every_digit(
+    r#"{"numRecords":10,"minValues":{"dec":-12345678901234567890.123456789},"maxValues":{"dec":99999999999999999999.99},"nullCount":{"dec":0},"tightBounds":true}"#,
+    r#"{"numRecords":10,"minValues":{"dec":-12345678901234567890.123456789},"maxValues":{"dec":99999999999999999999.99},"nullCount":{"dec":0},"tightBounds":false}"#
+)]
+#[case::duplicate_keys_are_kept(
+    r#"{"numRecords":10,"tightBounds":true,"numRecords":10,"tightBounds":true}"#,
+    r#"{"numRecords":10,"tightBounds":false,"numRecords":10,"tightBounds":false}"#
+)]
+#[case::already_false_tight_bounds_keeps_the_input(
+    r#"{"numRecords":10, "minValues":{"dec":1.50},"tightBounds":false}"#,
+    r#"{"numRecords":10, "minValues":{"dec":1.50},"tightBounds":false}"#
+)]
+#[tokio::test]
+async fn test_update_deletion_vectors_stats_match_set_tight_bounds_false(
+    #[case] original_stats: &str,
+    #[case] expected_stats: &str,
+) -> delta_kernel::Result<()> {
+    let (_tmp_dir, table_path, engine) = test_table_setup()?;
+    let table_url = Url::from_directory_path(&table_path).expect("table path must be a valid URL");
+    create_table(
+        &table_path,
+        schema_ref! { nullable "dec": (DataType::decimal(38, 9)?) },
+        "Test/1.0",
+        true,
+    )
+    .with_table_properties([("delta.enableDeletionVectors", "true")])
+    .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
+    .commit(engine.as_ref())?
+    .unwrap_committed();
+    let file_path = "a.parquet";
+    let add = serde_json::json!({"add": {
+        "path": file_path,
+        "partitionValues": {},
+        "size": 10,
+        "modificationTime": 1,
+        "dataChange": true,
+        "stats": original_stats,
+    }});
+    add_commit(
+        table_url.as_str(),
+        &LocalFileSystem::new(),
+        1,
+        add.to_string(),
+    )
+    .await?;
+    let stats_of_add = |version: u64| -> KernelResult<String> {
+        read_actions_from_commit(&table_url, version, "add")?
+            .into_iter()
+            .find(|add| add["path"].as_str() == Some(file_path))
+            .and_then(|add| add["stats"].as_str().map(str::to_string))
+            .ok_or_else(|| KernelError::generic(format!("no stats for {file_path}")))
+    };
+    assert_eq!(stats_of_add(1)?, original_stats);
+
+    let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
+    let mut txn = snapshot
+        .clone()
+        .update_table(UpdateTableOperation::Update, "test engine", true)
+        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+    let scan_files: Vec<_> = snapshot
+        .clone()
+        .scan_builder()
+        .build()?
+        .scan_metadata(engine.as_ref())?
+        .collect::<KernelResult<Vec<_>>>()?
+        .into_iter()
+        .map(|sm| sm.scan_files)
+        .collect();
+    let new_dv = DeletionVectorDescriptor {
+        storage_type: DeletionVectorStorageType::PersistedRelative,
+        path_or_inline_dv: "cd^-aqEH.-t@S}K{vb[*k^".to_string(),
+        offset: Some(10),
+        size_in_bytes: 40,
+        cardinality: 3,
+    };
+    txn.update_deletion_vectors(
+        HashMap::from([(file_path.to_string(), new_dv)]),
+        scan_files.into_iter().map(Ok),
+    )?;
+    let commit_version = txn
+        .commit(engine.as_ref())?
+        .unwrap_committed()
+        .commit_version();
+    let committed_stats = stats_of_add(commit_version)?;
+
+    let schema = schema_ref! { nullable "stats": STRING };
+    let evaluator = engine.evaluation_handler().new_expression_evaluator(
+        schema,
+        Arc::new(Expr::unary(
+            UnaryExpressionOp::SetTightBoundsFalse,
+            Expr::column(["stats"]),
+        )),
+        DataType::STRING,
+    )?;
+    let input = RecordBatch::try_from_iter([(
+        "stats",
+        Arc::new(StringArray::from(vec![original_stats])) as ArrayRef,
+    )])
+    .expect("stats should form a record batch");
+    let output = into_record_batch(evaluator.evaluate(&ArrowEngineData::new(input))?);
+    let output_stats = output
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("output should be a STRING column")
+        .value(0);
+    assert_eq!(committed_stats, expected_stats);
+    assert_eq!(output_stats, expected_stats);
+    Ok(())
 }
 
 #[tokio::test]

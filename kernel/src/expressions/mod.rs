@@ -200,7 +200,8 @@ pub enum UnaryExpressionOp {
     /// member is kept in its order, duplicate keys included. Each value keeps its text, with the
     /// whitespace inside it. Each `tightBounds` member is set to `false`, and one is appended when
     /// there is none. Whitespace outside the values is dropped. Each key is written again in
-    /// `serde_json`'s escaping, so `"a\/b"` becomes `"a/b"`.
+    /// `serde_json`'s escaping, so `"a\/b"` becomes `"a/b"`. Kernel's imperative deletion vector
+    /// update uses the same rewrite.
     ///
     /// If the object has a `tightBounds` member and each one is already `false`, the output is the
     /// input unchanged. A NULL input yields NULL. Other input types are an error. So is a STRING
