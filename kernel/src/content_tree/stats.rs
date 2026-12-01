@@ -2279,17 +2279,38 @@ mod tests {
     }
 
     /// The `manifestInfo` row counts the conversion reads.
-    fn manifest_row_counts_schema() -> StructType {
-        let rows_counts = [
-            ADDED_ROWS_COUNT,
-            EXISTING_ROWS_COUNT,
-            MODIFIED_ROWS_COUNT,
-            DELETED_ROWS_COUNT,
-            REPLACED_ROWS_COUNT,
-        ];
-        StructType::new_unchecked(
-            rows_counts.map(|name| StructField::not_null(name, DataType::LONG)),
-        )
+    #[derive(Clone, Copy, Default)]
+    struct ManifestRowCounts {
+        added: i64,
+        existing: i64,
+        modified: i64,
+        deleted: i64,
+        replaced: i64,
+    }
+
+    impl ManifestRowCounts {
+        /// Each count paired with its `manifestInfo` field name, in schema order.
+        fn named(self) -> [(&'static str, i64); 5] {
+            [
+                (ADDED_ROWS_COUNT, self.added),
+                (EXISTING_ROWS_COUNT, self.existing),
+                (MODIFIED_ROWS_COUNT, self.modified),
+                (DELETED_ROWS_COUNT, self.deleted),
+                (REPLACED_ROWS_COUNT, self.replaced),
+            ]
+        }
+
+        fn schema() -> StructType {
+            let fields = Self::default()
+                .named()
+                .map(|(name, _)| StructField::not_null(name, DataType::LONG));
+            StructType::new_unchecked(fields)
+        }
+
+        fn to_scalar(self) -> Scalar {
+            let values = self.named().map(|(_, count)| Scalar::Long(count));
+            struct_scalar(&Self::schema(), values.to_vec())
+        }
     }
 
     /// The entry a conversion test converts.
@@ -2298,7 +2319,7 @@ mod tests {
         /// A data file entry of the root manifest.
         RootData,
         /// A data manifest entry of the root manifest, with these `manifestInfo` row counts.
-        RootDataManifest([i64; 5]),
+        RootDataManifest(ManifestRowCounts),
         /// A data file entry of a leaf manifest, read without `contentType` or `manifestInfo`.
         LeafData,
     }
@@ -2343,7 +2364,7 @@ mod tests {
         let root_fields = |content_type: DataContentType, manifest_info: Scalar| {
             let fields = [
                 StructField::nullable(CONTENT_TYPE, DataType::INTEGER),
-                StructField::nullable(MANIFEST_INFO, manifest_row_counts_schema()),
+                StructField::nullable(MANIFEST_INFO, ManifestRowCounts::schema()),
             ];
             (
                 fields,
@@ -2352,17 +2373,14 @@ mod tests {
         };
         let level = match entry {
             TestEntry::RootData => {
-                let null_info = Scalar::Null(manifest_row_counts_schema().into());
+                let null_info = Scalar::Null(ManifestRowCounts::schema().into());
                 let (root_fields, root_values) = root_fields(DataContentType::Data, null_info);
                 fields.extend(root_fields);
                 values.extend(root_values);
                 ManifestLevel::Root
             }
             TestEntry::RootDataManifest(counts) => {
-                let info = struct_scalar(
-                    &manifest_row_counts_schema(),
-                    counts.map(Scalar::Long).to_vec(),
-                );
+                let info = counts.to_scalar();
                 let (root_fields, root_values) = root_fields(DataContentType::DataManifest, info);
                 fields.extend(root_fields);
                 values.extend(root_values);
@@ -2514,13 +2532,22 @@ mod tests {
         let expected = struct_scalar(
             &delta,
             vec![
-                Scalar::Long(15),
+                // Each count is a distinct place value, so a missing or doubled count shows up
+                // as a wrong digit.
+                Scalar::Long(11_111),
                 struct_scalar(&stat_cols(["id"]), vec![Scalar::Long(0)]),
             ],
         );
+        let counts = ManifestRowCounts {
+            added: 1,
+            existing: 10,
+            modified: 100,
+            deleted: 1_000,
+            replaced: 10_000,
+        };
 
         assert_parsed_stats_of(
-            TestEntry::RootDataManifest([1, 2, 3, 4, 5]),
+            TestEntry::RootDataManifest(counts),
             &table,
             &delta,
             content_stats,
