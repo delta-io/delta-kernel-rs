@@ -308,11 +308,11 @@ field/parameter/return-type, dependency, wire-format and file move/deletion chan
 full review. These syntax checks cannot recognize every redesign; use `/review full`
 when the architecture changes.
 
-Both task messages receive the selected diff and review scope. During incremental review they
-also receive up to 30,000 UTF-8 bytes of the complete PR change patch for checking the current
-title and description, with a notice if truncated. The complete patch remains available for
-inline placement. Findings on deleted lines from the incremental range use Conversation comments
-because those lines belong to the previous reviewed head rather than the PR base.
+Both task messages receive the complete selected diff and review scope. During incremental review
+they also receive the complete PR change patch for checking the current title and description.
+The complete patch remains available for inline placement. Findings on deleted lines from the
+incremental range use Conversation comments because those lines belong to the previous reviewed
+head rather than the PR base.
 
 Only validated output with an untruncated selected patch receives a revision stamp. The publisher
 adds it to the final main comment after all findings have confirmed destinations, including a
@@ -322,36 +322,15 @@ revision so subsequent runs can advance from it.
 
 ## Input limits
 
-The workflow applies these limits while preparing the initial task messages:
+The workflow loads `/tmp/orchestrator_task.md` inside Python and invokes Omnigent in the same
+process. The task text never passes through an OS command-line argument. The workflow includes
+the selected patch in full and applies no byte limit to the initial task messages. Model context
+windows and gateway request limits still apply; large patches also increase memory use and token
+cost across reviewers. Source-tool reads can return additional context later in the conversation.
 
-| Workflow local | What it limits | Value |
-| --- | --- | --- |
-| `max_patch_excerpt_bytes` | Selected patch bytes, before decoding; the same excerpt is included in orchestrator and subagent task messages. | 80,000 bytes for full review; 50,000 for incremental review, reserving 30,000 for complete-patch context |
-| `max_orchestrator_initial_task_message_bytes` | The entire initial orchestrator task message, encoded as UTF-8. | 120,000 bytes |
-| `pr_description_excerpt_text` | The description after removing recognized leading GitStack navigation, before adding any truncation warning. | 4,096 Python characters |
-
-The patch excerpt omits the assignment and other PR data. Subagent task messages contain their
-assignments, shared PR task text and optional maintainer guidance; the task builder does not apply a
-combined 120,000-byte limit to those messages. Source-tool reads can return additional context
-later in the conversation.
-
-The 120,000-byte guard protects the single `omnigent run -p` command argument. On Linux with
-4 KiB pages, one argument is limited to 131,072 bytes including its trailing NUL. Separate role
-instructions, tool definitions and later conversation are outside this initial-message guard.
-It is not the model's context-window limit. The patch cap is an input-size policy, without a
-measured review-quality optimum established by this workflow.
-
-The workflow removes a complete recognized leading GitStack navigation block before taking the
-description's first 4,096 characters. Unrecognized text is preserved. Review-range selection uses
-the complete original description before this cleanup.
-
-When the workflow builds the task messages, it logs supplied/total description characters after
-cleanup. If the description or patch is truncated, the main PR comment shows a
-warning with supplied/total counts and a workflow-log link.
-
-If the orchestrator's initial task message exceeds 120,000 UTF-8 bytes, preparation stops before
-any model starts. The PR Check and a Conversation comment show the actual
-message size, the limit and the workflow link.
+The workflow removes a complete recognized leading GitStack navigation block and passes the
+remaining description in full to the orchestrator and child reviewers. Unrecognized text is
+preserved. Review-range selection uses the complete original description before this cleanup.
 
 ## GitHub comments and Checks
 
@@ -395,7 +374,7 @@ a Conversation comment with the same reason and a workflow-run link, unless the 
 | `/tmp/github_pr_diff.txt` | Patch fetch | Publication code checks inline locations against GitHub's comparison. |
 | `/tmp/review_diff.txt` | Task builder | Selected full or incremental patch used for code review. |
 | `/tmp/review_scope.json` | Task builder | Validation reads the incremental/truncated flags before preparing findings and the revision stamp. |
-| `/tmp/orchestrator_task.md` | Task builder | Workflow passes the initial task text to `omnigent run -p`. |
+| `/tmp/orchestrator_task.md` | Task builder | Python loads the initial task text and invokes Omnigent in-process. |
 | `/tmp/child_task_pr_data.md` | Task builder | Dispatch hook appends shared PR task text to subagent assignments. |
 | `/tmp/child_task_root_guidance.md` | Task builder | Dispatch hook adds trusted root guidance for the two maintainer roles. |
 | `/tmp/review_raw_output.txt` | Model-run step | Validation step extracts the marked orchestrator report. |
