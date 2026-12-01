@@ -4,12 +4,16 @@
 or feature transitions.
 
 **Question:** Are `readerFeatures` and `writerFeatures` present only at reader version 3 and
-writer version 7 respectively, and required at those versions? Are reader+writer features
-in both lists and writer-only features only in `writerFeatures`?
+writer version 7 respectively, and required at those versions? At reader version 3, are
+reader+writer features in both lists and writer-only features only in `writerFeatures`?
+At reader versions 1-2 with writer version 7, only `writerFeatures` is present; reader support
+follows the legacy reader version's requirements.
 Does feature-dependent content have the required versions and feature declarations in that
 same table version? Do readers implement every declared reader feature and writers every reader
 and writer feature? Apply each requirement under its actual support, enablement, suspension,
-and transition conditions. Feature-removal permission does not imply a protocol-version downgrade.
+and transition conditions. Removing a feature from either list is prohibited unless its protocol
+section permits removal and the transition satisfies its requirements. Feature-removal permission
+does not imply a protocol-version downgrade.
 For example, row-tracking fresh-ID requirements depend on support and suspension even when
 `delta.enableRowTracking` is false.
 

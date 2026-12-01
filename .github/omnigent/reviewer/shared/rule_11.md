@@ -29,4 +29,4 @@ field's JSON representation, even if whitespace or object-key ordering changes.
 **Basis:** Delta protocol,
 [Schema Serialization Format](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#schema-serialization-format),
 including Struct Type, Struct Field, Array Type, Map Type, and Column Metadata;
-Kernel's [schema types and serialization](../../../../kernel/src/schema/mod.rs).
+Kernel's schema types and serialization in `kernel/src/schema/mod.rs`.

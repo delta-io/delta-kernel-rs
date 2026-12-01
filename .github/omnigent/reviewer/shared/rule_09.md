@@ -14,7 +14,7 @@ An invalid bound can establish the defect without reproducing a particular pruni
 **Do not flag:** Missing optional statistics, valid wide bounds, or declining an optimization when
 statistics carry insufficient information. With wide bounds, `nullCount = 0` proves all valid
 rows non-null in that column, and `nullCount = numRecords` proves all valid rows null. Treat any
-other wide-bound `nullCount` as absent.
+other wide-bound `nullCount` as absent. Checkpoint Remove tombstones omit statistics (rule_06).
 
 **Example input (illustrative):** A file has nested integer column `s.x` with values 1 and 9.
 

@@ -30,6 +30,5 @@ history already visible to readers.
 **Basis:** Delta protocol,
 [Overview](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#overview)
 and [Creation of New Log Entries](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#creation-of-new-log-entries);
-Kernel's [Committer contract](../../../../kernel/src/committer/mod.rs),
-[commit responses](../../../../kernel/src/committer/commit_types.rs),
-and [JsonHandler contract](../../../../kernel/src/lib.rs).
+Kernel's contracts in `kernel/src/committer/mod.rs`, `kernel/src/committer/commit_types.rs`,
+and `kernel/src/lib.rs`.

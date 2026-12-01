@@ -6,7 +6,7 @@
 descriptor's offset and raw serialized size select the intended DV within its storage format,
 and does `cardinality` describe the number of deleted rows? For an on-disk DV, `sizeInBytes`
 counts the magic value and serialized bitmap, excluding the file-version byte, per-DV size prefix,
-and CRC. Inline size counts decoded bytes, not the length of the base85 text.
+and CRC. Inline size is the raw byte count before base85 encoding, excluding any encoding padding.
 
 **A finding must show:** A valid descriptor and stored bitmap, the changed locator, offset, size,
 or cardinality interpretation, and the wrong bitmap, incorrect deleted-row count, or read failure.

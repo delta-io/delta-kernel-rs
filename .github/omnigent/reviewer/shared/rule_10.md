@@ -30,4 +30,4 @@ fractional seconds, independently of the process or reader time zone.
 **Basis:** Delta protocol,
 [Partition Value Serialization](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#partition-value-serialization)
 and [Schema Serialization Format](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#schema-serialization-format);
-Kernel's [partition parsing contracts](../../../../kernel/src/expressions/scalars.rs).
+Kernel's partition parsing contracts in `kernel/src/expressions/scalars.rs`.

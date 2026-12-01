@@ -5,12 +5,14 @@ log compactions, version checksum files, or `_last_checkpoint`.
 
 **Question:** Do artifact names, encodings, versions/ranges, and action placement follow the
 applicable format? Distinguish newline-delimited commit JSON from a CRC's single JSON
-object. Distinguish V1/V2 checkpoint content from classic, multipart, and UUID naming. Keep
-`sidecar` and `checkpointMetadata` actions in V2 checkpoints, and only Add/Remove actions in
-sidecar files. A consumed compaction represents its declared commit range; a CRC describes its
-named version under the checksum-file schema. Does `checkpointMetadata.version` equal the
-checkpoint version, and do sidecar references resolve under that table's `_delta_log/_sidecars/`
-directory? Do written `_last_checkpoint` fields describe the checkpoint identified by the hint?
+object. Distinguish V1/V2 checkpoint content from classic, multipart, and UUID naming.
+For V1/V2 formats, keep `sidecar` and `checkpointMetadata` actions in V2 checkpoints, with only
+Add/Remove actions in sidecars. Check that `checkpointMetadata.version` equals the checkpoint
+version and sidecar references resolve under the table's `_delta_log/_sidecars/` directory.
+Other checkpoint formats follow their feature-specific requirements.
+A consumed compaction represents its declared commit range; a CRC describes its named version
+under the checksum-file schema. Do written `_last_checkpoint` fields describe the checkpoint
+identified by the hint?
 
 **A finding must show:** A valid artifact the changed reader misinterprets, or an invalid artifact
 the changed writer produces, the applicable protocol clause, and the incorrect read or output.
