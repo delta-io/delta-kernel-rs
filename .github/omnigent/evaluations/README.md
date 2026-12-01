@@ -2,7 +2,7 @@
 
 Run these cases after changing prompts, models, or review tooling. `gate` replays the same frozen
 candidates to isolate disprove behavior; `pipeline` runs the checked-in orchestrator and reviewer
-roster, then builds the actual inline-publication payload locally. Neither mode posts to GitHub.
+roster, then records the production publisher's inline and conversation comment requests locally. Neither mode posts to GitHub.
 The existing `ai-review-config` CI job runs the runner's regression tests on each PR. Paid model
 replays are an operator-triggered pilot; they are not yet a scheduled or required CI quality gate.
 
@@ -46,7 +46,8 @@ Use a bounded `--timeout` (default 1800 seconds). Inputs are never compiled or e
 The temporary source trees contain only current source and the frozen reference, excluding labels,
 old snapshots, future commits, and Git history. The prompt contains the original diff. Source tools
 are the same bounded readers installed by CI. The copied bundles retain their production prompts,
-with resolved model names, an isolated context path, and an evaluation-only event audit policy.
+with resolved model names, isolated child task inputs, and an evaluation-only event audit policy.
+The guidance reader exposes the checked-out root `AGENTS.md`, whose digest is recorded for comparison.
 
 Artifacts include input/prompt/tool/reference digests, explicit runtime/model identifiers, elapsed
 seconds, raw stdout/stderr, tool call/result events, and the locally constructed publication payload.
