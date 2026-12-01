@@ -353,49 +353,47 @@ class ReviewScopeTest(unittest.TestCase):
         marker = "1" * 32
         review = "## Summary\nA child finding needs attention."
         for review_base in (GITHUB_BASE, PARENT):
-            for mode in ("artifact", "summary", "collapsed", "comment", "inline"):
-                with self.subTest(review_base=review_base, mode=mode):
-                    with tempfile.TemporaryDirectory() as directory:
-                        root = Path(directory)
-                        inline = (
-                            f"\n<!-- AI_REVIEW_INLINE_START_{marker} -->\n"
-                            '{"findings":[]}\n'
-                            f"<!-- AI_REVIEW_INLINE_END_{marker} -->"
-                        )
-                        (root / "review_raw_output.txt").write_text(
-                            f"<!-- AI_REVIEW_START_{marker} -->\n{review}{inline}\n"
-                            f"<!-- AI_REVIEW_END_{marker} -->\n"
-                        )
-                        (root / "review_scope.json").write_text(json.dumps({
-                            "incremental": False, "truncated": False,
-                        }))
-                        result = subprocess.run(
-                            [sys.executable, "-c", script.replace("/tmp/", f"{root}/")],
-                            cwd=repo_root,
-                            env={
-                                **os.environ,
-                                "OUTPUT_MODE": mode,
-                                "REVIEW_MARKER": marker,
-                                "REVIEW_BASE_SHA": review_base,
-                                "GITHUB_BASE_SHA": GITHUB_BASE,
-                                "HEAD_SHA": HEAD,
-                                "REPO": REPOSITORY,
-                            },
-                            capture_output=True,
-                            text=True,
-                        )
-                        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-                        prefix = (
-                            f"Reviewed range: [`{review_base}...{HEAD}`]"
-                            f"(https://github.com/{REPOSITORY}/compare/{review_base}...{HEAD}).\n\n"
-                            if review_base != GITHUB_BASE
-                            else ""
-                        )
-                        self.assertEqual(
-                            (root / "review_output.txt").read_text(),
-                            prefix + review + "\n\n"
-                            + f"<!-- ai-review-revision base={review_base} head={HEAD} -->\n",
-                        )
+            with self.subTest(review_base=review_base):
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    inline = (
+                        f"\n<!-- AI_REVIEW_INLINE_START_{marker} -->\n"
+                        '{"findings":[]}\n'
+                        f"<!-- AI_REVIEW_INLINE_END_{marker} -->"
+                    )
+                    (root / "review_raw_output.txt").write_text(
+                        f"<!-- AI_REVIEW_START_{marker} -->\n{review}{inline}\n"
+                        f"<!-- AI_REVIEW_END_{marker} -->\n"
+                    )
+                    (root / "review_scope.json").write_text(json.dumps({
+                        "incremental": False, "truncated": False,
+                    }))
+                    result = subprocess.run(
+                        [sys.executable, "-c", script.replace("/tmp/", f"{root}/")],
+                        cwd=repo_root,
+                        env={
+                            **os.environ,
+                            "REVIEW_MARKER": marker,
+                            "REVIEW_BASE_SHA": review_base,
+                            "GITHUB_BASE_SHA": GITHUB_BASE,
+                            "HEAD_SHA": HEAD,
+                            "REPO": REPOSITORY,
+                        },
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                    prefix = (
+                        f"Reviewed range: [`{review_base}...{HEAD}`]"
+                        f"(https://github.com/{REPOSITORY}/compare/{review_base}...{HEAD}).\n\n"
+                        if review_base != GITHUB_BASE
+                        else ""
+                    )
+                    self.assertEqual(
+                        (root / "review_output.txt").read_text(),
+                        prefix + review + "\n\n"
+                        + f"<!-- ai-review-revision base={review_base} head={HEAD} -->\n",
+                    )
 
     def test_workflow_diff_and_all_reviewer_prompts_use_the_resolved_scope(self) -> None:
         repo_root = Path(__file__).resolve().parents[3]
@@ -494,7 +492,6 @@ class ReviewScopeTest(unittest.TestCase):
                         "TEST_ROOT": str(temp),
                         "TEST_PATCH_BYTES": str(patch_bytes),
                         "GITHUB_OUTPUT": str(temp / "github-output"),
-                        "OUTPUT_MODE": "inline",
                         "GUIDANCE_SOURCE_ROOT": str(guidance),
                         "GITHUB_SHA": GITHUB_BASE,
                         "REPO": REPOSITORY,
@@ -534,7 +531,6 @@ class ReviewScopeTest(unittest.TestCase):
                             "JOB_CANCELLED": "false",
                             "HEAD_SHA": HEAD,
                             "PR_NUMBER": "2",
-                            "OUTPUT_MODE": "inline",
                             "REPO": REPOSITORY,
                             "RUN_URL": f"https://github.com/{REPOSITORY}/actions/runs/1",
                         },

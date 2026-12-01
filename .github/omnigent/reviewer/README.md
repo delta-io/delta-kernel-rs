@@ -1,29 +1,21 @@
 # AI review architecture and terminology
 
 [`ai-review.yml`](../../workflows/ai-review.yml) runs an orchestrator model and specialist review
-models. Python prepares their inputs and output requests; workflow steps create GitHub comments,
-Checks or saved reports. This document defines those responsibilities and the text exchanged.
+models. Python prepares their inputs and output requests; workflow steps create GitHub comments
+and Checks. This document defines those responsibilities and the text exchanged.
 Contributor disclosures belong in [`AI_POLICY.md`](../../../AI_POLICY.md).
 
 ## Request a review
 
-Post `/review [output_mode] [full]` on a PR, on its own line. For example, `/review inline`
-posts findings on changed lines where possible; `/review inline full` forces a full code review
-after a redesign. Without `full`, eligible small follow-up updates use incremental review.
-
-| Option | Result |
-| --- | --- |
-| `artifact` (default), `dark` (alias) | Save the report and supporting files as an Actions artifact. |
-| `summary` | Write the report to the Actions job summary. |
-| `inline` | Post a main Conversation comment and finding comments, using changed-line threads where possible. |
-| `comment`, `collapsed` | Post a main Conversation comment and separate Conversation finding comments. |
-| `full` | Review the complete PR change patch instead of selecting an incremental range. |
+Post `/review` on a PR, on its own line. It posts findings on changed lines where possible.
+Eligible small follow-up updates use incremental review. Use `/review full` to force a full
+code review after a redesign.
 
 Automatic reviews run inline when a non-draft PR is opened, reopened or marked ready for review.
 Pushes do not request another review. Comment commands require write-or-higher permission or an
 `AI_REVIEW_ALLOWLIST` entry. In the Actions "AI PR Review" workflow, users with write-or-higher
-permission can also dispatch a run with `pr`, `output_mode` (default `artifact`) and `full_review`
-(default `false`). Unknown comment options fail the run.
+permission can also dispatch a run with `pr` and `full_review` (default `false`). Unknown comment
+options fail the run.
 
 ## Components
 
@@ -139,15 +131,14 @@ between them. Every ORCHESTRATOR box below represents the same model session at 
              | review_publish.py formats the main comment and finding comments.  |
              | Workflow attempts the AI Review Summary Check Run.                |
              +-------------------------------------------------------------------+
-                                               | output mode selects report location
-              +--------------------------------+--------------------------------+
-              v                                v                                v
-+---------------------------+    +---------------------------+    +---------------------------+
-| GITHUB: INLINE MODE       |    | GITHUB: COMMENT OR        |    | ACTIONS: SUMMARY OR       |
-| Main Conversation comment |    | COLLAPSED MODE            |    | ARTIFACT MODE             |
-| plus one comment per      |    | Main Conversation comment |    | Job summary or artifact   |
-| final finding             |    | plus finding comments     |    |                           |
-+---------------------------+    +---------------------------+    +---------------------------+
+                                               | inline review publication
+                                               v
+                              +---------------------------------+
+                              | GITHUB                          |
+                              | Main Conversation comment plus  |
+                              | an inline thread per finding,   |
+                              | with Conversation fallback      |
+                              +---------------------------------+
 ```
 
 When credentials and the reviewed head are available, the workflow attempts to create the
@@ -263,9 +254,8 @@ Next line: 7
 6. The Docs subagent returns a candidate finding: "The command runs tests in the root workspace,
    but `integration-tests` declares a separate workspace. Run that workspace separately."
    The orchestrator receives this reviewer result, applies the checker policy where required,
-   and decides whether to include the correction in the orchestrator report. Python prepares the
-   comment request or report; the workflow's output steps create the selected GitHub objects
-   or saved report.
+   and decides whether to include the correction in the orchestrator report. The workflow publishes
+   retained findings as PR comments and includes them in the Check Run.
 
 ## PR change patch and stacked PRs
 
@@ -315,7 +305,7 @@ The base must remain unchanged and the reviewed head must be a verified ancestor
 head. Missing history, rewritten history, merge commits, unavailable or incomplete comparisons,
 more than 20 changed files, or more than 200 changed lines force a full review. Rust API/impl,
 field/parameter/return-type, dependency, wire-format and file move/deletion changes also force a
-full review. These syntax checks cannot recognize every redesign; use the `full` option above
+full review. These syntax checks cannot recognize every redesign; use `/review full`
 when the architecture changes.
 
 Both task messages receive the selected diff and review scope. During incremental review they
@@ -326,9 +316,9 @@ because those lines belong to the previous reviewed head rather than the PR base
 
 Only validated output with an untruncated selected patch receives a revision stamp. The publisher
 adds it to the final main comment after all findings have confirmed destinations, including a
-successful Conversation fallback for a rejected inline comment. Failed or incomplete publication,
-summary/artifact output and truncated reviews cannot establish a baseline. Repeated clean reviews
-record each reviewed revision so subsequent runs can advance from it.
+successful Conversation fallback for a rejected inline comment. Failed or incomplete publication
+and truncated reviews cannot establish a baseline. Repeated clean reviews record each reviewed
+revision so subsequent runs can advance from it.
 
 ## Input limits
 
@@ -356,14 +346,14 @@ description's first 4,096 characters. Unrecognized text is preserved. Review-ran
 the complete original description before this cleanup.
 
 When the workflow builds the task messages, it logs supplied/total description characters after
-cleanup. In PR comment modes, if the description or patch is truncated, the main PR comment shows a
+cleanup. If the description or patch is truncated, the main PR comment shows a
 warning with supplied/total counts and a workflow-log link.
 
 If the orchestrator's initial task message exceeds 120,000 UTF-8 bytes, preparation stops before
-any model starts. The PR Check and, in comment modes, a Conversation comment show the actual
+any model starts. The PR Check and a Conversation comment show the actual
 message size, the limit and the workflow link.
 
-## GitHub comments, Checks and saved reports
+## GitHub comments and Checks
 
 | Term | GitHub object and visible location |
 | --- | --- |
@@ -373,33 +363,28 @@ message size, the limit and the workflow link.
 | Main AI review comment | A Conversation comment with severity counts, the reviewed commit, an assessment summary and links to finding comments. |
 | Confirmed comment URL | A URL returned by GitHub or read from an existing trusted bot comment. It establishes that the comment exists. |
 | `AI Review Summary` Check Run | The commit-specific result in the PR's Checks tab, with GitHub conclusion `neutral`. |
-| Actions artifact | Downloadable files attached to a workflow run. |
 
 A **Blocker** is a supported correctness, protocol or safety defect, a materially inaccurate PR
 explanation, or an undisclosed breaking change that needs correction before approval. **Should
 Fix** is a concrete advisory improvement. A **Nit** is a smaller useful correction. The selection
 rules, including limits on convention findings, are in [`REVIEW.md`](REVIEW.md#consolidation).
 
-In PR comment modes, [`finding_publication.py`](../finding_publication.py) creates a main AI review
-comment, posts or reuses each final finding's comment, then updates the main comment with confirmed
-counts and links. [`review_publish.py`](../review_publish.py) formats the comment text. `inline`
-mode attempts inline placement; `comment` and `collapsed` modes use Conversation finding comments.
-
-In `summary` mode, the workflow writes the complete report to its Actions job summary. In
-`artifact` mode, it uploads the report and supporting files listed below. These modes create no
-PR comments.
+Automatic reviews, `/review` comments and workflow dispatch all use inline publication.
+[`finding_publication.py`](../finding_publication.py) creates a main AI review comment, posts or
+reuses each final finding's comment, then updates the main
+comment with confirmed counts and links. [`review_publish.py`](../review_publish.py) formats the
+comment text. Findings without a valid inline location become separate Conversation comments.
 
 When credentials and the reviewed PR head are available, the workflow attempts to create an
 `AI Review Summary` Check Run. It includes all parsed final findings when available.
 If review-range selection or the initial-message size check fails, it shows the specific reason.
 Other failures show a generic unavailable message. The Check Run's GitHub conclusion is `neutral`;
-this does not mean the AI approved the PR. In PR comment modes, an unavailable review also produces
+this does not mean the AI approved the PR. An unavailable review also produces
 a Conversation comment with the same reason and a workflow-run link, unless the job was cancelled.
 
 ### Files on the Actions runner
 
-`/tmp/` paths below are local to the Actions runner. Artifact mode uploads the complete report, publication record,
-PR change patch and shared PR task text with seven-day retention.
+`/tmp/` paths below are local to the Actions runner.
 
 | Runner file | Writer | Consumer and purpose |
 | --- | --- | --- |
@@ -407,7 +392,7 @@ PR change patch and shared PR task text with seven-day retention.
 | `/tmp/pr_history.json` | History fetch step | History code prepares earlier AI review text for the orchestrator. |
 | `/tmp/pr_review_comments.json` | Review-comment fetch step | History code associates earlier inline comments with diff sides. |
 | `/tmp/pr_diff.txt` | Selected-range fetch | Task builder reads the PR change patch; publication code also checks inline locations against it. |
-| `/tmp/github_pr_diff.txt` | Patch fetch | Publication code checks inline locations against GitHub's comparison; other modes reuse the PR change patch. |
+| `/tmp/github_pr_diff.txt` | Patch fetch | Publication code checks inline locations against GitHub's comparison. |
 | `/tmp/review_diff.txt` | Task builder | Selected full or incremental patch used for code review. |
 | `/tmp/review_scope.json` | Task builder | Validation reads the incremental/truncated flags before preparing findings and the revision stamp. |
 | `/tmp/orchestrator_task.md` | Task builder | Workflow passes the initial task text to `omnigent run -p`. |
@@ -417,14 +402,12 @@ PR change patch and shared PR task text with seven-day retention.
 | `/tmp/review_output.txt` | Validation step | Publication reads the extracted orchestrator report; the Check Run uses it if the prepared check summary is unavailable. |
 | `/tmp/inline_findings.json` | Validation step | Publication code reads final findings and optional locations. |
 | `/tmp/publication_record.json` | Publication step | Records final findings, confirmed comment URLs and posting errors. |
-| `/tmp/review_output_complete.txt` | Publication step | Summary, artifact and Check Run outputs include all parsed final findings. |
-| `/tmp/check-summary.txt` | Publication step, range resolver or task builder's initial-message size check; Check step supplies a generic fallback | Check Run and, for unavailable reviews in PR comment modes, the Conversation comment read the review or failure reason. |
+| `/tmp/check-summary.txt` | Publication step, range resolver or task builder's initial-message size check; Check step supplies a generic fallback | Check Run and, for unavailable reviews, the Conversation comment read the review or failure reason. |
 
 ### Finding comments and confirmed comment URLs
 
-With `FINDING_PLACEMENT=inline-or-conversation`, the workflow's `inline` mode attaches each final
-finding to a changed line when both the PR change patch and GitHub PR patch accept that
-location. That creates an inline review comment.
+The workflow attaches each final finding to a changed line when both the PR change patch and
+GitHub PR patch accept that location. That creates an inline review comment.
 Each other finding gets a separate PR Conversation comment, including PR-wide concerns and
 locations GitHub rejects. LEFT-side findings use Conversation comments when the file's two diff
 sections differ. The workflow does not limit the number of inline finding comments.
@@ -440,7 +423,6 @@ The command writes finding IDs, severities, reviewed SHA, comment URLs and posti
 `/tmp/publication_record.json`. The workflow uses that file to build the Check Run report.
 The Check Run includes all final findings. Posting errors appear in the workflow log and main
 comment; the Check Run does not add a separate comment-delivery summary.
-`summary` and `artifact` modes record their selected report output without posting finding comments.
 
 ### Main AI review comment format
 
@@ -659,7 +641,7 @@ To change a version:
 3. Commit the `.in` and `.txt` files together.
 4. Run a review from the branch before merging. Automatic reviews use the reviewer on `main`,
    so a pull request does not exercise its own lock. Push the branch to this repository, then
-   run `gh workflow run ai-review.yml --ref <branch> -f pr=<number> -f output_mode=artifact`.
+   run `gh workflow run ai-review.yml --ref <branch> -f pr=<number>`.
 5. List the packages the lock adds and drops in the pull request description.
 
 `../package.json` and `../package-lock.json` pin the Claude Code and Codex CLIs.

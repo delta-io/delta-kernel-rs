@@ -81,8 +81,7 @@ class PublicationWorkflowTest(unittest.TestCase):
                 env={
                     **os.environ, "PATH": f"{root}:{os.environ['PATH']}",
                     "FAKE_STATE": str(state), "HEAD_SHA": "a" * 40,
-                    "PR_NUMBER": "1", "REPO": "example/project", "OUTPUT_MODE": "inline",
-                    "FINDING_PLACEMENT": step["env"]["FINDING_PLACEMENT"],
+                    "PR_NUMBER": "1", "REPO": "example/project",
                     "INPUT_TRUNCATION_NOTICE": (
                         "Only 80,000 of 200,000 patch bytes were included initially. "
                         "The AI review received the first 4,096 of 5,000 characters "
@@ -96,7 +95,6 @@ class PublicationWorkflowTest(unittest.TestCase):
             self.assertTrue(record["complete"], record["errors"])
             self.assertEqual(record["findings"][0]["placement"], "conversation")
             self.assertEqual(len(json.loads(state.read_text())), 2)
-            self.assertIn("Derive the mode once", (root / "review_output_complete.txt").read_text())
             self.assertIn("Derive the mode once", (root / "check-summary.txt").read_text())
             main = json.loads(state.read_text())[0]["body"]
             self.assertIn(
@@ -159,22 +157,18 @@ class PublicationWorkflowTest(unittest.TestCase):
             self.assertFalse((root / "orchestrator_task.md").exists())
 
             cases = (
-                ("inline", "false", "false", 1),
-                ("comment", "false", "false", 1),
-                ("collapsed", "false", "false", 1),
-                ("summary", "false", "false", 0),
-                ("artifact", "false", "false", 0),
-                ("inline", "true", "false", 0),
-                ("inline", "false", "true", 0),
+                ("false", "false", 1),
+                ("true", "false", 0),
+                ("false", "true", 0),
             )
-            for mode, ready, cancelled, expected_comments in cases:
-                with self.subTest(mode=mode, ready=ready, cancelled=cancelled):
+            for ready, cancelled, expected_comments in cases:
+                with self.subTest(ready=ready, cancelled=cancelled):
                     state.write_text("[]")
                     result = subprocess.run(
                         ["bash", "-c", check["run"].replace("/tmp/", f"{root}/")],
                         cwd=repository, capture_output=True, text=True,
                         env={
-                            **env, "OUTPUT_MODE": mode,
+                            **env,
                             "REVIEW_READY": ready, "JOB_CANCELLED": cancelled,
                         },
                     )
