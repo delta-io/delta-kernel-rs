@@ -1,11 +1,13 @@
 use std::sync::LazyLock;
 
+use serde_json::Value;
+
 use crate::KernelResult;
 use crate::arrow::array::RecordBatch;
 use crate::engine::arrow_data::{EngineDataArrowExt, fix_nested_null_masks};
 use crate::engine::sync::plan::ScopedSyncPlanExecutor;
 use crate::expressions::{Expression, Scalar, StructData, col, lit};
-use crate::plans::{Operation, PlanBuilder, PlanExecutor, RelationRef};
+use crate::plans::{Operation, PlanBuilder, PlanExecutor, RelationRef, ScopedPlanExecutor};
 use crate::schema::{DataType, SchemaRef, lazy_schema_ref, schema_ref};
 
 /// Table-specific statistics schema used by the staged-action fixtures.
@@ -126,6 +128,22 @@ pub(super) fn fields_input(
             Scalar::Null(DataType::from(STATS_SCHEMA.clone())),
         ]],
     )
+}
+
+/// Parses JSON rows into a retained relation with the supplied action schema.
+pub(super) fn stage_rows(
+    executor: &ScopedSyncPlanExecutor,
+    schema: SchemaRef,
+    rows: impl IntoIterator<Item = Value>,
+) -> KernelResult<RelationRef> {
+    let rows = rows
+        .into_iter()
+        .map(|row| vec![row.to_string().into()])
+        .collect();
+    let plan = PlanBuilder::values(schema_ref! { not_null "json": STRING }, rows)?
+        .project(Expression::parse_json(col!("json"), schema.clone()), schema)?
+        .build()?;
+    executor.execute_and_retain("staged", plan)
 }
 
 fn string(value: Option<&str>) -> Scalar {

@@ -16,22 +16,8 @@ use crate::scan::scan_row_schema;
 use crate::schema::{ColumnName, SchemaRef, StructType};
 use crate::transaction::UpdateTableOperation;
 use crate::transaction::create_table::create_table;
+use crate::transaction::declarative::test_utils::stage_rows;
 use crate::unit_test_utils::{assert_result_error_with_message, load_test_table};
-
-fn stage_rows(
-    executor: &ScopedSyncPlanExecutor,
-    schema: SchemaRef,
-    rows: impl IntoIterator<Item = Value>,
-) -> KernelResult<RelationRef> {
-    let rows = rows
-        .into_iter()
-        .map(|row| vec![row.to_string().into()])
-        .collect();
-    let plan = PlanBuilder::values(schema_ref! { not_null "json": STRING }, rows)?
-        .project(Expression::parse_json(col!("json"), schema.clone()), schema)?
-        .build()?;
-    executor.execute_and_retain("staged", plan)
-}
 
 fn stage_adds(
     executor: &ScopedSyncPlanExecutor,

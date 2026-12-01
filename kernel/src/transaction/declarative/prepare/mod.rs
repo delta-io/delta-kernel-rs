@@ -21,16 +21,17 @@ use crate::transaction::actions::build_remove_action_projection;
 use crate::transaction::{Declarative, NonfileCommitActions, Transaction};
 use crate::{Engine, KernelError, KernelResult, Version, version_as_i64};
 
-/// Ordered commit action relations and the domain changes needed after commit.
+/// Ordered commit action relations and the domain changes they contain.
 #[cfg_attr(not(test), allow(dead_code))]
-struct CommitBatches {
-    actions: Vec<RelationRef>,
-    dm_changes: Vec<DomainMetadata>,
+pub(super) struct CommitBatches {
+    pub(super) actions: Vec<RelationRef>,
+    pub(super) dm_changes: Vec<DomainMetadata>,
 }
 
 impl<S> Transaction<S, Declarative> {
+    /// Retains the ordered action relations and returns their domain metadata changes.
     #[cfg_attr(not(test), allow(dead_code))]
-    fn assemble_commit_batches(
+    pub(super) fn assemble_commit_batches(
         &self,
         engine: &dyn Engine,
         executor: &dyn ScopedPlanExecutor,
