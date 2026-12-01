@@ -17,6 +17,7 @@ use crate::arrow::array::{AsArray as _, StringArray};
 use crate::arrow::compute::{filter, filter_record_batch, is_not_null, or};
 use crate::arrow::record_batch::RecordBatch;
 use crate::checkpoint::CheckpointSpec;
+use crate::committer::FileSystemCommitter;
 use crate::engine::PanicEngine;
 use crate::engine::arrow_conversion::TryFromArrow as _;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
@@ -25,6 +26,7 @@ use crate::engine::sync::SyncEngine;
 use crate::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use crate::plans::ir::nodes::WriteParquet;
 use crate::schema::{StructType, schema};
+use crate::transaction::UpdateTableOperation;
 use crate::unit_test_utils::copy_test_table;
 use crate::unit_test_utils::plans::{execute_plan as execute, json_rows};
 use crate::{FilteredEngineData, Snapshot, SnapshotRef};
@@ -133,6 +135,26 @@ fn checkpoint_writes_match_imperative_contents(
         assert_eq!(snapshot.version(), version);
     }
     let mut writer = snapshot.create_checkpoint_writer(engine.as_ref())?;
+    if writer
+        .snapshot
+        .table_properties()
+        .checkpoint_write_stats_as_struct
+        == Some(true)
+    {
+        ::test_utils::assert_result_error_with_message(
+            writer.declarative_checkpoint_data_plan(&PanicEngine),
+            "V1 checkpoint plans require JSON-only statistics",
+        );
+        let snapshot = writer
+            .snapshot
+            .clone()
+            .update_table(UpdateTableOperation::AlterTable, "test", false)
+            .with_table_properties_added([("delta.checkpoint.writeStatsAsStruct", "false")])
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
+            .commit(engine.as_ref())?
+            .unwrap_post_commit_snapshot();
+        writer = snapshot.create_checkpoint_writer(engine.as_ref())?;
+    }
     writer.schema_context.stats_config.write_stats_as_json = json_stats;
     writer.schema_context.stats_config.write_stats_as_struct = writer
         .snapshot
@@ -159,18 +181,6 @@ fn checkpoint_writes_match_imperative_contents(
     let expected = ParquetRecordBatchReaderBuilder::try_new(bytes)?
         .build()?
         .collect::<Result<Vec<_>, _>>()?;
-    if writer
-        .snapshot
-        .table_properties()
-        .checkpoint_write_stats_as_struct
-        == Some(true)
-    {
-        ::test_utils::assert_result_error_with_message(
-            writer.declarative_checkpoint_data_plan(&PanicEngine),
-            "V1 checkpoint plans require JSON-only statistics",
-        );
-        return Ok(());
-    }
     let actions = writer.checkpoint_actions(engine.as_ref())?;
     let schema = actions.schema().clone();
     let actual_path = writer
@@ -299,6 +309,7 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
                 "sizeInBytes":1,"cardinality":1}}}),
             json!({"txn":{"appId":"app","version":1,"lastUpdated":100}}),
             json!({"txn":{"appId":"legacy","version":1}}),
+            json!({"txn":{"appId":"recent","version":1,"lastUpdated":101}}),
             json!({"domainMetadata":{"domain":"deleted","configuration":"","removed":true}}),
             json!({"domainMetadata":{"domain":"updated","configuration":"new","removed":false}}),
         ],
@@ -410,6 +421,7 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
 +--------+---------+-------------+
 | app    | 1       | 100         |
 | legacy | 1       |             |
+| recent | 1       | 101         |
 +--------+---------+-------------+"#),
         ("domainMetadata", &["domain", "configuration", "removed"][..], domain_contents),
     ];
@@ -446,7 +458,16 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             if name == "txn" && txn_cutoff.is_some() {
-                assert_eq!(actual.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+                #[rustfmt::skip]
+                let expected = r#"+--------+---------+-------------+
+| appId  | version | lastUpdated |
++--------+---------+-------------+
+| recent | 1       | 101         |
++--------+---------+-------------+"#;
+                ::test_utils::assert_batches_sorted_eq!(
+                    expected.lines().collect::<Vec<_>>(),
+                    &actual
+                );
             } else {
                 let mut expected = contents.lines().collect::<Vec<_>>();
                 ::test_utils::sort_lines!(expected);
@@ -456,7 +477,7 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
         let rows = json_rows(batches, true)?;
         assert_eq!(
             rows.len(),
-            6 + usize::from(clustered) + if txn_cutoff.is_none() { 2 } else { 0 }
+            6 + usize::from(clustered) + if txn_cutoff.is_none() { 3 } else { 1 }
         );
         for name in ["protocol", "metaData"] {
             assert_eq!(rows.iter().filter(|row| !row[name].is_null()).count(), 1);
@@ -545,7 +566,10 @@ pub(super) async fn checkpoint_representation_table(
         stats
     };
     let file = |path: &str, id: i64| {
-        let mut row = add(path, (path == "native.parquet").then_some(0));
+        let mut row = add(
+            path,
+            matches!(path, "native.parquet" | "json.parquet" | "sparse.parquet").then_some(0),
+        );
         row["add"]["partitionValues"] = json!({"part_long":id.to_string()});
         let mut json_stats = stats(id);
         for field in ["minValues", "maxValues"] {
@@ -587,9 +611,20 @@ pub(super) async fn checkpoint_representation_table(
         )?
     };
     let mut input = Vec::new();
-    for (path, id) in [("native.parquet", 10), ("base.parquet", 20)] {
+    for (path, id) in [
+        ("native.parquet", 10),
+        ("base.parquet", 20),
+        ("json.parquet", 40),
+        ("sparse.parquet", 50),
+    ] {
         let mut row = file(path, id);
-        row["add"]["stats_parsed"] = if compatible {
+        row["add"]["stats_parsed"] = if path == "json.parquet" {
+            Value::Null
+        } else if compatible && path == "sparse.parquet" {
+            let mut native = stats(500);
+            native["numRecords"] = Value::Null;
+            native
+        } else if compatible {
             stats(if path == "base.parquet" { 200 } else { id })
         } else {
             json!({"minValues":{"value":"incompatible"}})
@@ -693,6 +728,8 @@ async fn checkpoint_uses_declared_metadata_representations(
             "native.parquet" => 10,
             "base.parquet" => 20,
             "tail.parquet" => 30,
+            "json.parquet" => 40,
+            "sparse.parquet" => 50,
             path => panic!("unexpected add {path}"),
         };
         let expected_bound = if compatible && id == 20 { 200 } else { id };
@@ -706,7 +743,7 @@ async fn checkpoint_uses_declared_metadata_representations(
             let stats: Value = serde_json::from_str(row["add"]["stats"].as_str().unwrap())?;
             assert_eq!(stats["numRecords"], 10);
             assert_eq!(stats["minValues"]["value"], expected_bound);
-            if !compatible || id == 30 {
+            if !compatible || matches!(id, 50 | 30 | 40) {
                 assert_eq!(stats["minValues"]["part_int"], id + 100);
                 assert!(row["add"]["stats"].as_str().unwrap().starts_with(' '));
                 assert!(row["add"]["stats"].as_str().unwrap().ends_with(' '));
@@ -719,7 +756,10 @@ async fn checkpoint_uses_declared_metadata_representations(
                 expected_bound
             );
         }
-        if row["add"]["path"] == "native.parquet" {
+        if matches!(
+            row["add"]["path"].as_str(),
+            Some("native.parquet" | "json.parquet" | "sparse.parquet")
+        ) {
             assert_eq!(row["add"]["deletionVector"]["cardinality"], 1);
         }
         if parsed_partitions {
@@ -767,7 +807,12 @@ async fn checkpoint_uses_declared_metadata_representations(
             assert_eq!(row["add"].get("stats").is_some(), write_json);
             assert_eq!(row["add"].get("stats_parsed").is_some(), write_struct);
             if write_struct {
-                assert_eq!(row["add"]["stats_parsed"]["numRecords"], 10);
+                if row["add"]["path"] == "sparse.parquet" {
+                    assert!(row["add"]["stats_parsed"]["numRecords"].is_null());
+                    assert_eq!(row["add"]["stats_parsed"]["minValues"]["value"], 500);
+                } else {
+                    assert_eq!(row["add"]["stats_parsed"]["numRecords"], 10);
+                }
             }
         }
     }
@@ -819,6 +864,8 @@ async fn checkpoint_uses_declared_metadata_representations(
         ("native.parquet", 10),
         ("base.parquet", 20),
         ("tail.parquet", 30),
+        ("json.parquet", 40),
+        ("sparse.parquet", 50),
     ] {
         let row = actual_rows
             .iter()
@@ -839,7 +886,7 @@ async fn checkpoint_uses_declared_metadata_representations(
             .iter()
             .filter(|row| !row[kind].is_null())
             .count()),
-        [3, 1, 1]
+        [5, 1, 1]
     );
 
     Ok(())
