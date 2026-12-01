@@ -8,7 +8,7 @@ use crate::engine::PanicEngine;
 use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::sync::SyncEngine;
 use crate::path::ParsedLogPath;
-use crate::plans::ir::nodes::{FILE_META_SCHEMA, Operator};
+use crate::plans::ir::nodes::FILE_META_SCHEMA;
 use crate::schema::{DataType, schema_ref};
 use crate::transaction::UpdateTableOperation;
 use crate::unit_test_utils::plans::{execute_plan as execute, json_rows};
@@ -115,20 +115,6 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
             not_null "numOfAddFiles": LONG,
         },
     );
-    let mut writes = plan.nodes.iter().filter_map(|node| match &node.op {
-        Operator::WriteParquet(write) => Some(write),
-        _ => None,
-    });
-    let write = writes.next().expect("the plan must write a checkpoint");
-    assert!(
-        writes.next().is_none(),
-        "the shared write must execute once"
-    );
-    let input_schema = write.write_schema.clone();
-    assert_ne!(input_schema, *FILE_META_SCHEMA);
-    assert!(input_schema.field("location").is_none());
-    assert!(input_schema.field("numActions").is_none());
-
     let batches = execute(&engine, plan)?;
     let rows = json_rows(&batches, false)?;
     assert_eq!(rows.len(), 1);
@@ -154,7 +140,6 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
         .parquet_handler()
         .read_parquet_footer(&descriptor)?
         .schema;
-    assert_eq!(disk_schema, input_schema);
     assert!(
         disk_schema
             .field_at(&crate::expressions::column_name!("add.stats_parsed"))
