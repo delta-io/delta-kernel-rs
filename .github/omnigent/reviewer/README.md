@@ -450,7 +450,7 @@ and a `REVIEW.md` names it with a placeholder line. The line `${review_rules}` s
 | Block | Contents | Included by |
 |---|---|---|
 | `${project_guidance}` | Where project rules live, which sources are untrusted, and the limits on convention-only findings | Every subagent |
-| `${review_rules}` | Known issue handling and previous AI review handling | Orchestrator, Reviewer subagents and Checker subagent |
+| `${review_rules}` | Finding scope, known issues and review history | All roles |
 | `${pr_description}` | PR description accuracy | The orchestrator and `docs-reviewer` |
 | `${maintainer}` | The maintainer role and review criteria | Both maintainer reviewers |
 | `${ci_environment}` | CI restrictions | Every subagent except `disprove-reviewer` |
@@ -553,6 +553,17 @@ under `append_child_task_body`.
 
 The unit tests and the workflow's runtime probes check that instructions expand and load, tasks
 are assembled in order, and sources are readable. They do not measure review quality.
+
+## Finding scope
+
+Reviews keep existing defects and unrelated suggestions in an "Out of scope / existing issues"
+section. These findings retain their evidence, severity and attribution but do not count as required
+PR fixes. They appear in the main review body and Checks, with separate IDs and counts, and are
+excluded from individual finding comments.
+Adding a caller does not by itself make an existing helper bug a required fix. Reviewers must
+identify misuse or a concrete regression in the changed integration; a helper fix may land
+separately as a prerequisite. The Checker validates each correctness claim and its scope separately,
+including when the report contains only out-of-scope findings.
 
 ## Finding feedback
 

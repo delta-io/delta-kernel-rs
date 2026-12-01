@@ -146,6 +146,7 @@ def format_review_summary(
     errors: list[str] | None = None,
     counts_available: bool = True,
     checks_url: str | None = None,
+    out_of_scope: str = "",
 ) -> str:
     """Build the main AI review Conversation comment from findings with confirmed comment URLs."""
     confirmed = [finding for finding in findings if finding.get("url")]
@@ -175,6 +176,8 @@ def format_review_summary(
             + "\n".join(rows)
             + "\n\n</details>"
         )
+    if out_of_scope:
+        parts.append(out_of_scope.strip())
     checks_url = checks_url or run_url
     parts.append(
         f"<sub>Reviewed `{head_sha[:8]}` · [Full AI review → Checks]({checks_url})"
