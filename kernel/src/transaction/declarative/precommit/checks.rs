@@ -5,6 +5,7 @@ use crate::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT};
 use crate::expressions::{ColumnName, Expression, Predicate, col, lit};
 use crate::schema::DataType;
 use crate::transaction::stats_verifier::{self, column_types_for};
+use crate::utils::require;
 use crate::{KernelError, KernelResult};
 
 // TODO: Return structured DeltaError conditions for validation failures instead of generic
@@ -336,7 +337,6 @@ impl StagedDataCheck for ClusteringStatsCheck {
 /// when the map is null.
 pub(in crate::transaction::declarative) struct PartitionValuesCheck {
     columns: Vec<String>,
-    num_columns: i32,
 }
 
 /// The failing file and the number of entries in its `partitionValues` map.
@@ -352,15 +352,13 @@ impl PartitionValuesCheck {
         columns: impl IntoIterator<Item = String>,
     ) -> KernelResult<Self> {
         let columns: Vec<String> = columns.into_iter().collect();
-        let num_columns = i32::try_from(columns.len()).map_err(|_| {
+        require!(
+            i32::try_from(columns.len()).is_ok(),
             KernelError::internal_error(
-                "Too many partition columns for partition values validation",
+                "Too many partition columns for partition values validation"
             )
-        })?;
-        Ok(Self {
-            columns,
-            num_columns,
-        })
+        );
+        Ok(Self { columns })
     }
 }
 
@@ -374,9 +372,11 @@ impl StagedDataCheck for PartitionValuesCheck {
         // explicit null test comes first because MAP_LEN and MAP_HAS_KEY yield NULL for a null
         // map. For a non-null map and non-null keys, both yield non-null results.
         let partition_values = || col!("add.partitionValues");
+        // `new` checks that the column count fits in an i32.
+        let num_columns = self.columns.len() as i32;
         let mut mismatches = vec![
             Predicate::is_null(partition_values()),
-            Predicate::ne(partition_values().map_len(), lit(self.num_columns)),
+            Predicate::ne(partition_values().map_len(), lit(num_columns)),
         ];
         for column in &self.columns {
             mismatches.push(Predicate::not(Predicate::map_has_key(
