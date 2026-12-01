@@ -1344,8 +1344,7 @@ impl RowVisitor for LeafEntryVisitor<'_> {
             }
             // Unlike the `sequence_number` check above, which validates the leaf entry itself, a
             // missing `first_row_id` only matters for the `baseRowId` of the `Add` the entry
-            // becomes. A removed entry never becomes one, so it may lack a
-            // `first_row_id`.
+            // becomes. A removed entry never becomes one, so it may lack a `first_row_id`.
             let needs_first_row_id = status.is_live() && !removed;
             let assigned = match getters[1].get_opt(row, FIRST_ROW_ID)? {
                 // An already-materialized `first_row_id` is kept and does not consume row IDs.
@@ -2944,8 +2943,7 @@ mod tests {
         }
     }
 
-    /// A fully-populated parent (`snapshot_id` 7, sequence 5, `first_row_id` 100) for the common
-    /// case.
+    /// A fully-populated parent (snapshot 7, sequence 5, `first_row_id` 100) for the common case.
     fn valid_parent() -> TrackingInfo {
         parent_tracking(Some(7), Some(5), Some(5), Some(100))
     }

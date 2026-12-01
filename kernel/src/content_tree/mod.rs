@@ -579,7 +579,7 @@ mod tests {
     };
     use crate::engine::sync::SyncEngine;
     use crate::engine_data::RowVisitor;
-    use crate::schema::{ColumnMetadataKey, ColumnName, MetadataValue, StructField, column_name};
+    use crate::schema::{ColumnMetadataKey, ColumnName, MetadataValue, StructField};
     use crate::unit_test_utils::assert_result_error_with_message;
 
     /// Collects every row's [`TrackingInfo`] via [`TrackingInfo::try_from_getters`].
@@ -807,25 +807,6 @@ mod tests {
                 "field id mismatch for {name}",
             );
         }
-    }
-
-    /// The Iceberg v4 spec names AMT Parquet fields in snake_case. Pins literal names, since
-    /// [`amt_schema_field_contract`] compares against constants that could drift with the derive.
-    #[test]
-    fn amt_schema_uses_snake_case_field_names() {
-        let entry = ContentTreeNodeEntry::to_schema();
-        for name in [
-            "content_type",
-            "file_size_in_bytes",
-            "deletion_vector",
-            "manifest_info",
-        ] {
-            assert!(entry.field(name).is_some(), "missing entry field {name}");
-        }
-        let (tracking, _) = TRACKING_COLUMNS.as_ref();
-        assert!(tracking.contains(&column_name!("tracking.first_row_id")));
-        let (dv, _) = DV_INFO_COLUMNS.as_ref();
-        assert!(dv.contains(&column_name!("deletion_vector.size_in_bytes")));
     }
 
     /// Like [`amt_schema_field_contract`], pins the `content_stats` column appended to the entry

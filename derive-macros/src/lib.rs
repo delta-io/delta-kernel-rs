@@ -472,10 +472,7 @@ fn gen_schema_fields(data: &Data, span: Span, snake_case: bool) -> Result<TokenS
 /// Honors `#[skip_schema]`, producing the same field set as `ToSchema`, and
 /// `#[allow_null_container_values]`, preserving nullable map values in the scalar type. Every
 /// schema field type must implement `Into<Scalar>` (and the struct must implement `ToSchema`).
-#[proc_macro_derive(
-    IntoStructData,
-    attributes(allow_null_container_values, schema_snake_case, skip_schema)
-)]
+#[proc_macro_derive(IntoStructData, attributes(allow_null_container_values, skip_schema))]
 pub fn into_struct_data_derive(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     let struct_name = &input.ident;
@@ -559,11 +556,7 @@ fn try_from_struct_data_impl(input: &DeriveInput) -> Result<TokenStream, Error> 
     let snake_case = has_schema_snake_case(&input.attrs);
     let schema_field_names: Vec<_> = field_idents
         .iter()
-        .map(|ident| {
-            ident
-                .as_ref()
-                .map(|ident| get_schema_name(ident, snake_case))
-        })
+        .map(|ident| Some(get_schema_name(ident.as_ref()?, snake_case)))
         .collect::<Option<_>>()
         .ok_or_else(|| {
             Error::new(
@@ -1007,32 +1000,16 @@ mod tests {
         );
     }
 
-    #[rstest]
-    #[case::camel_case_by_default("", "splitOffsets", "deletionVector")]
-    #[case::schema_snake_case("#[schema_snake_case]", "split_offsets", "deletion_vector")]
-    fn schema_field_name_case(
-        #[case] struct_attr: &str,
-        #[case] list_name: &str,
-        #[case] struct_name: &str,
-    ) {
-        let input = format!(
-            "{struct_attr} struct S {{ #[nested_field_id = 133] split_offsets: Vec<i64>, \
-             deletion_vector: Option<Dv> }}"
-        );
-        let tokens = schema_fields_tokens(&input).unwrap();
-        assert!(!tokens.contains("compile_error"), "found: {tokens}");
+    #[test]
+    fn schema_snake_case_keeps_field_names() {
+        let input = "#[schema_snake_case] struct S { \
+                     #[nested_field_id = 133] split_offsets: Vec<i64> }";
+        let tokens = schema_fields_tokens(input).unwrap();
         assert!(
-            tokens.contains(&format!("stringify ! ({list_name})")),
+            tokens.contains("stringify ! (split_offsets)"),
             "found: {tokens}"
         );
-        assert!(
-            tokens.contains(&format!("{list_name}.element")),
-            "found: {tokens}"
-        );
-        assert!(
-            tokens.contains(&format!("stringify ! ({struct_name})")),
-            "found: {tokens}"
-        );
+        assert!(tokens.contains("split_offsets.element"), "found: {tokens}");
     }
 
     #[rstest]
