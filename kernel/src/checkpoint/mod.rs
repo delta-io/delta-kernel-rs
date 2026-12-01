@@ -166,6 +166,9 @@ pub(crate) mod tests;
 /// more details.
 ///
 /// Construct via [`LastCheckpointHintStats::from_reconciliation_state`].
+/// Conversions from [`StructData`](crate::expressions::StructData) or [`Scalar::Struct`]
+/// require non-null `LONG` fields named `numActions`, `sizeInBytes`, and `numOfAddFiles`.
+/// [`CheckpointWriter::finalize`] checks numeric consistency.
 ///
 /// # Note
 /// This is intended for sophisticated connectors that customize how checkpoints are
@@ -240,11 +243,11 @@ impl LastCheckpointHintStats {
             || self.size_in_bytes < 0
             || self.num_of_add_files < 0
             || self.num_of_add_files > self.num_actions
+            || self.num_actions - self.num_of_add_files < 2
         {
-            return Err(KernelError::checkpoint_write(
-                "Checkpoint statistics must be nonnegative and the Add count must not exceed \
-                 the total action count",
-            ));
+            return Err(KernelError::checkpoint_write(format!(
+                "Invalid checkpoint statistics: {self:?}"
+            )));
         }
         Ok(())
     }
@@ -568,7 +571,7 @@ impl CheckpointWriter {
 
     /// Finalizes checkpoint creation by saving metadata about the checkpoint.
     ///
-    /// Rejects negative statistics or an Add count greater than the total action count.
+    /// Rejects negative statistics or counts that leave fewer than two non-Add actions.
     ///
     /// # Important
     /// This method **must** be called only after:
