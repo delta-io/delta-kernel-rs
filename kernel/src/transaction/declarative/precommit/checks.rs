@@ -382,8 +382,7 @@ impl StagedDataCheck for PartitionValuesCheck {
         // `new` checks that the column count fits in an i32.
         let num_columns = self.columns.len() as i32;
         let mut mismatches = vec![
-            // `MAP_LEN` and `MAP_HAS_KEY` yield NULL for a NULL map, so this test keeps a NULL map
-            // from hiding the failure.
+            // `MAP_LEN` and `MAP_HAS_KEY` return NULL for a NULL map.
             Predicate::is_null(partition_values()),
             Predicate::ne(partition_values().map_len(), lit(num_columns)),
         ];
