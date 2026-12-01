@@ -25,9 +25,10 @@ use crate::checkpoint::{
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::checkpoint::{CheckpointSpec, V2CheckpointConfig};
 use crate::committer::FileSystemCommitter;
-use crate::engine::DelegatingEngine;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::sync::SyncEngine;
+use crate::engine::{DelegatingEngine, PanicEngine};
+use crate::expressions::StructData;
 use crate::log_replay::HasSelectionVector;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
@@ -342,8 +343,16 @@ async fn read_last_checkpoint_file(store: &Arc<InMemory>) -> KernelResult<Value>
 /// Tests the `checkpoint()` API with:
 /// - A table that does not support v2Checkpoint
 /// - No version specified (latest version is used)
+#[rstest::rstest]
+#[case::valid(None)]
+#[case::negative_actions(Some((-1, 10, 0)))]
+#[case::negative_size(Some((4, -1, 1)))]
+#[case::negative_adds(Some((4, 10, -1)))]
+#[case::adds_exceed_actions(Some((4, 10, 5)))]
 #[tokio::test]
-async fn test_v1_checkpoint_latest_version_by_default() -> Result<()> {
+async fn test_v1_checkpoint_latest_version_by_default(
+    #[case] invalid_statistics: Option<(i64, i64, i64)>,
+) -> Result<()> {
     let (store, _) = new_in_memory_store();
     let engine = SyncEngine::new_with_store(store.clone());
 
@@ -407,6 +416,26 @@ async fn test_v1_checkpoint_latest_version_by_default() -> Result<()> {
         last_modified: 0,
         size: size_in_bytes,
     };
+    if let Some((num_actions, size_in_bytes, num_of_add_files)) = invalid_statistics {
+        let stats = LastCheckpointHintStats::try_from(StructData::try_new(
+            schema_ref! {
+                not_null "numActions": LONG,
+                not_null "sizeInBytes": LONG,
+                not_null "numOfAddFiles": LONG,
+            },
+            vec![
+                num_actions.into(),
+                size_in_bytes.into(),
+                num_of_add_files.into(),
+            ],
+        )?)?;
+        let error = writer.finalize(&PanicEngine, &stats).unwrap_err();
+        assert!(matches!(
+            error.without_backtrace(),
+            KernelError::CheckpointWrite(_)
+        ));
+        return Ok(());
+    }
     try_finalize_checkpoint(writer, &engine, &metadata, data_iter)?;
     // Asserts the checkpoint file contents:
     // - version: latest version (2)

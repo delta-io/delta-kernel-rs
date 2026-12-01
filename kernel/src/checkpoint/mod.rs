@@ -234,6 +234,20 @@ impl LastCheckpointHintStats {
             num_of_add_files: state.add_actions_count(),
         })
     }
+
+    fn validate(&self) -> KernelResult<()> {
+        if self.num_actions < 0
+            || self.size_in_bytes < 0
+            || self.num_of_add_files < 0
+            || self.num_of_add_files > self.num_actions
+        {
+            return Err(KernelError::checkpoint_write(
+                "Checkpoint statistics must be nonnegative and the Add count must not exceed \
+                 the total action count",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -554,6 +568,8 @@ impl CheckpointWriter {
 
     /// Finalizes checkpoint creation by saving metadata about the checkpoint.
     ///
+    /// Rejects negative statistics or an Add count greater than the total action count.
+    ///
     /// # Important
     /// This method **must** be called only after:
     /// 1. The checkpoint data iterator has been fully exhausted
@@ -573,6 +589,8 @@ impl CheckpointWriter {
         engine: &dyn Engine,
         last_checkpoint_stats: &LastCheckpointHintStats,
     ) -> KernelResult<()> {
+        last_checkpoint_stats.validate()?;
+
         // Skip writing `_last_checkpoint` if the existing hint already points to a newer
         // checkpoint, to avoid regressing the hint.
         let checkpoint_version = self.snapshot.version();
