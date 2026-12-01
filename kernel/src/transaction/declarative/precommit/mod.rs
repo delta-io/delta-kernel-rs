@@ -230,7 +230,7 @@ fn build_input(
         for relation in relations {
             for (column, expected) in columns.iter().zip(types) {
                 let actual = relation.schema().field_at(column)?.data_type();
-                if actual != expected {
+                if !is_readable_as(actual, expected) {
                     return Err(KernelError::schema(format!(
                         "Unexpected input type at {column}; expected {expected}, got {actual}"
                     )));
@@ -246,6 +246,19 @@ fn build_input(
         PlanBuilder::values(schema, vec![])
     } else {
         PlanBuilder::union_all(inputs)
+    }
+}
+
+/// True when an input column of type `actual` can be read as `expected`. Besides equal types, a
+/// map whose values are declared non-nullable can be read as a map with nullable values.
+fn is_readable_as(actual: &DataType, expected: &DataType) -> bool {
+    match (actual, expected) {
+        (DataType::Map(actual), DataType::Map(expected)) => {
+            actual.key_type() == expected.key_type()
+                && actual.value_type() == expected.value_type()
+                && (expected.value_contains_null() || !actual.value_contains_null())
+        }
+        _ => actual == expected,
     }
 }
 

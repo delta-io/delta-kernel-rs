@@ -5,9 +5,9 @@ use super::*;
 use crate::arrow::compute::concat_batches;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::sync::plan::SyncPlanExecutor;
-use crate::expressions::{col, lit};
+use crate::expressions::{MapData, col, lit};
 use crate::plans::{Operation, PlanExecutor, ScopedPlanExecutor};
-use crate::schema::{SchemaStructPatchBuilder, schema_ref};
+use crate::schema::{MapType, SchemaStructPatchBuilder, schema_ref};
 use crate::transaction::declarative::test_utils::{
     PartitionValues, STATS_SCHEMA, StagedAction, Stats, add_input, fields_input, make_ref,
 };
@@ -185,8 +185,8 @@ fn add_pv(path: &'static str, partition_values: PartitionValues) -> StagedAction
     &[add_pv("part", Some(&[("p1", Some("a")), ("p2", Some("b"))]))], Some("columns [p1]"))]
 #[case::wrong_key(&["p1", "p2"],
     &[add_pv("part", Some(&[("p1", Some("a")), ("p3", Some("b"))]))], Some("columns [p1, p2]"))]
-#[case::duplicate_key(&["p1", "p2"],
-    &[add_pv("part", Some(&[("p1", Some("a")), ("p1", Some("b"))]))], Some("columns [p1, p2]"))]
+#[case::duplicate_key(&["p1", "p2"], &[add_pv("part",
+    Some(&[("p1", Some("a")), ("p1", Some("b")), ("p2", Some("c"))]))], Some("columns [p1, p2]"))]
 #[case::null_map(&["p1"], &[add_pv("part", None)], Some("AddFile for 'part'"))]
 #[case::unpartitioned_empty_map(&[], &[add_pv("part", Some(&[]))], None)]
 #[case::unpartitioned_non_empty_map(&[],
@@ -217,6 +217,37 @@ fn partition_values_match_partition_columns(
     let message = error.to_string();
     assert!(message.contains(expected_error), "{message}");
     Ok(())
+}
+
+#[test]
+fn partition_values_accept_non_nullable_map_values() -> KernelResult<()> {
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let map_type = MapType::new(DataType::STRING, DataType::STRING, false);
+    let schema = Arc::new(StructType::try_new([
+        StructField::nullable("path", DataType::STRING),
+        StructField::nullable("partitionValues", map_type.clone()),
+        StructField::nullable("size", DataType::LONG),
+        StructField::nullable("modificationTime", DataType::LONG),
+        StructField::nullable("stats", STATS_SCHEMA.clone()),
+    ])?);
+    let partition_values = MapData::try_new(map_type, [("p1", "a")])?;
+    let values = PlanBuilder::values(
+        schema,
+        vec![vec![
+            "part".into(),
+            Scalar::Map(partition_values),
+            1i64.into(),
+            1i64.into(),
+            Scalar::Null(DataType::from(STATS_SCHEMA.clone())),
+        ]],
+    )?;
+    let adds = vec![executor.execute_and_retain("adds", values.build()?)?];
+    let checks: CheckList = vec![Box::new(PartitionValuesCheck::new(["p1".to_string()])?)];
+    let plan = build_plan(&adds, &[], &checks, &STATS_SCHEMA)?;
+    let results = executor
+        .execute_op(Operation::QueryPlan(plan))?
+        .into_data()?;
+    validate_result(results, &checks)
 }
 
 #[rstest]
