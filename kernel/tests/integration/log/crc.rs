@@ -2355,7 +2355,7 @@ fn assert_histogram_totals(
 /// The first non-zero default histogram bin boundary (8KB).
 const FIRST_BIN_BOUNDARY: i64 = 8192;
 
-/// Approximate bytes per row for `(int32, 100-char padded string)` parquet data.
+/// Approximate bytes per row for `(int32, 96-char hex string)` parquet data.
 const APPROX_BYTES_PER_ROW: i64 = 104;
 
 /// Row count guaranteed to produce a parquet file exceeding [`FIRST_BIN_BOUNDARY`].
@@ -2409,7 +2409,15 @@ async fn test_file_histogram_tracks_adds_and_removes_across_bins() -> delta_kern
     // ===== v2: insert large file (>= 8KB -> bin 1+) =====
     let n = LARGE_FILE_ROW_COUNT;
     let ids: ArrayRef = Arc::new(Int32Array::from((0..n).collect::<Vec<_>>()));
-    let strings: Vec<String> = (0..n).map(|i| format!("{i:0>100}")).collect();
+    // Hashed hex strings, so that compression cannot shrink the file below the boundary.
+    // Each string is 6 hashes of 16 hex digits each: 96 chars.
+    let strings: Vec<String> = (0..n as u64)
+        .map(|i| {
+            (1..=6u64)
+                .map(|k| format!("{:016x}", (i * 6 + k).wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+                .collect()
+        })
+        .collect();
     let data: ArrayRef = Arc::new(StringArray::from(strings));
     let committed = insert_data(snapshot.clone(), &engine, vec![ids, data])
         .await?

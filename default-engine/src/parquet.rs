@@ -621,6 +621,7 @@ mod tests {
         PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as ObjectStoreResult,
     };
     use delta_kernel::parquet::arrow::{ARROW_SCHEMA_META_KEY, PARQUET_FIELD_ID_META_KEY};
+    use delta_kernel::parquet::basic::Compression;
     use delta_kernel::schema::{
         ColumnMetadataKey, DataType, MetadataValue, StructField, StructType, schema, schema_ref,
     };
@@ -1320,11 +1321,18 @@ mod tests {
         assert_eq!(write_size, metadata.size);
         #[allow(deprecated)]
         let reader = ParquetObjectReader::new(store.clone(), path);
-        let physical_schema = ParquetRecordBatchStreamBuilder::new(reader)
-            .await
-            .unwrap()
-            .schema()
-            .clone();
+        let builder = ParquetRecordBatchStreamBuilder::new(reader).await.unwrap();
+        let physical_schema = builder.schema().clone();
+
+        // Checkpoints are written through this method, so it must compress.
+        let codecs: Vec<_> = builder
+            .metadata()
+            .row_groups()
+            .iter()
+            .flat_map(|rg| rg.columns().iter().map(|c| c.compression()))
+            .collect();
+        assert!(!codecs.is_empty());
+        assert_eq!(codecs, vec![Compression::SNAPPY; codecs.len()]);
 
         let file_meta = FileMeta {
             location: file_url,
