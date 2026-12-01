@@ -500,8 +500,8 @@ impl ParentColumns {
         }
     }
 
-    /// For the entries of a leaf whose parent has `sequence_number`, removing the entries
-    /// `removed` matches.
+    /// For a leaf's entries: `removed` matches those the parent's manifest deletion vector removes,
+    /// and an entry without a `sequenceNumber` inherits `sequence_number`.
     fn leaf(sequence_number: i64, removed: Predicate) -> Self {
         Self {
             removed,
@@ -632,12 +632,14 @@ impl EntryTransform {
         )?);
         let augmented = with_selected.append_columns(self.helper_schema.clone(), columns)?;
         let selected_entries = filter_by_predicate(self.selection_filter.as_ref(), augmented)?;
-        self.evaluator.evaluate(selected_entries.as_ref()).map_err(|e| {
-            KernelError::generic(format!(
-                "Failed to convert AMT entries to Add actions (deletion vector offset and size \
-                 must fit in an i32): {e}"
-            ))
-        })
+        self.evaluator
+            .evaluate(selected_entries.as_ref())
+            .map_err(|e| {
+                KernelError::generic(format!(
+                    "Failed to convert AMT entries to Add actions (deletion vector offset and \
+                     size must fit in an i32): {e}"
+                ))
+            })
     }
 }
 
@@ -656,8 +658,8 @@ struct LeafReadContext {
 
 impl LeafReadContext {
     /// Creates a context for the leaf at `location`, referenced by a root `DataManifest` entry with
-    /// tracking info `parent`, whose manifest deletion vector removes the entries `removed`
-    /// matches. `transform` must be built for [`ManifestKind::leaf`].
+    /// tracking info `parent`. `removed` matches the leaf entries the parent's manifest deletion
+    /// vector removes. `transform` must be built for [`ManifestKind::leaf`].
     ///
     /// # Errors
     /// Returns an error if `parent` has a null `sequenceNumber` or `firstRowId`, or if the
@@ -681,10 +683,10 @@ impl LeafReadContext {
         };
         let parent_sequence_number = require(parent.sequence_number, SEQUENCE_NUMBER)?;
         let next_first_row_id = require(parent.first_row_id, FIRST_ROW_ID)?;
-        let parent_columns = ParentColumns::leaf(parent_sequence_number, removed);
         Ok(Self {
             next_first_row_id,
-            marker: transform.marker(engine, parent_columns)?,
+            marker: transform
+                .marker(engine, ParentColumns::leaf(parent_sequence_number, removed))?,
             entry_count: 0,
         })
     }
