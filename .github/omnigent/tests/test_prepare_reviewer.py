@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+import re
 import tempfile
 import unittest
 
@@ -116,6 +117,44 @@ class PrepareReviewerTest(unittest.TestCase):
         for block in sorted((REVIEWER_DIR / "shared").glob("*.md")):
             with self.subTest(block=block.name):
                 self.assertIn(f"${{{block.stem}}}\n", instructions)
+
+    def test_rules_have_matching_unique_ids_and_complete_sections(self) -> None:
+        rules = sorted((REVIEWER_DIR / "shared").glob("rule_*.md"))
+        self.assertEqual(
+            {rule.stem for rule in rules}, {f"rule_{number:02}" for number in range(1, 14)}
+        )
+        ids = []
+        for rule in rules:
+            with self.subTest(rule=rule.name):
+                self.assertRegex(rule.stem, r"^rule_[0-9]{2,}$")
+                text = rule.read_text(encoding="utf-8")
+                headings = re.findall(r"(?m)^### (rule_[0-9]{2,}): .+$", text)
+                self.assertEqual(headings, [rule.stem])
+                self.assertTrue(text.startswith(f"### {rule.stem}: "))
+                ids.extend(headings)
+                for section in (
+                    "Applies when", "Question", "A finding must show", "Do not flag",
+                    "Example input (illustrative)", "Incorrect", "Correct", "Basis",
+                ):
+                    self.assertIn(f"**{section}:**", text)
+        self.assertEqual(len(ids), len(set(ids)))
+
+    def test_rules_are_included_once_by_the_protocol_reviewer_only(self) -> None:
+        owners = {
+            rule.stem: [] for rule in (REVIEWER_DIR / "shared").glob("rule_*.md")
+        }
+        for path in sorted(REVIEWER_DIR.rglob("REVIEW.md")):
+            with self.subTest(instructions=str(path.relative_to(REVIEWER_DIR))):
+                includes = re.findall(
+                    r"(?m)^\$\{(rule_[^}\n]+)\}$", path.read_text(encoding="utf-8")
+                )
+                self.assertEqual(len(includes), len(set(includes)), "duplicate rule include")
+                for rule_id in includes:
+                    self.assertIn(rule_id, owners)
+                    owners[rule_id].append(path.relative_to(REVIEWER_DIR))
+        for rule_id, paths in owners.items():
+            with self.subTest(rule=rule_id):
+                self.assertEqual(paths, [Path("agents/delta-protocol-reviewer/REVIEW.md")])
 
     def test_maintainer_reviewers_share_one_instruction_text(self) -> None:
         claude, codex = (
