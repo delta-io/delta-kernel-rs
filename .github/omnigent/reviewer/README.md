@@ -328,6 +328,37 @@ The workflow removes a complete recognized leading GitStack navigation block and
 remaining description in full to the orchestrator and child reviewers. Unrecognized text is
 preserved. Review-range selection uses the complete original description before this cleanup.
 
+## Limits and exceptions reported for each run
+
+The main AI review comment includes a collapsible **Limits and exceptions** section. It appears
+on successful reviews as well as unavailable-review comments and the `AI Review Summary` Check.
+An empty section says that no limits or exceptions were recorded; it does not promise that every
+changed line was examined.
+
+The workflow and source tools record these events independently of the model's final report:
+
+| Event | What the section reports |
+| --- | --- |
+| Previous-review context | GitHub history windows with omitted pages, inline-location lookups that reach their page bound, fetch failures, shortened entries, and omitted older entries. |
+| Source tools | Rejected oversized files or lines, invalid or failed requests, files skipped by the search size limit, shortened output or matching lines, and search/list budgets reached. |
+| Source pagination | Responses that reach a line or character budget and return a continuation cursor. Pagination alone does not establish that context was lost. |
+| Dispatch policy | Denials from the existing per-turn reviewer dispatch guard. The observer preserves its decisions, state updates, and turn-reset behavior. |
+| Review execution | Preparation failures, nonzero model/harness exits, validation failures, oversized reports, and incomplete reviews. Model/tool/timeout categories are included when the orchestrator reports them in an incomplete result. |
+| Publication | Errors recorded by the publisher, or a failed publication step even when it could not write its record. |
+
+Events use checked-in labels, occurrence counts, configured limits, and maximum observed sizes.
+They contain no source text, file paths, credentials, raw tool arguments, or exception messages.
+The source tools append this metadata to a runner-owned log outside the source trees; their
+source access remains read-only. The `ai-review-diagnostics-<run>-<attempt>` artifact retains the
+event log and aggregated JSON report for seven days.
+
+Model/provider errors that terminate a run are visible as run failures with a workflow-log link.
+Provider-internal retries and reviewer failures recovered inside Omnigent may not be observable.
+An `always()` collection step attempts to report cancellation, but a hard runner termination can
+prevent the section and artifact from being published. Missing or malformed diagnostics are
+shown explicitly rather than reported as a clean run. Detailed model/harness failure messages
+remain in the redacted workflow logs; source-tool errors are returned to the requesting reviewer.
+
 ## GitHub comments and Checks
 
 | Term | GitHub object and visible location |
@@ -377,6 +408,8 @@ a Conversation comment with the same reason and a workflow-run link, unless the 
 | `/tmp/review_output.txt` | Validation step | Publication reads the extracted orchestrator report; the Check Run uses it if the prepared check summary is unavailable. |
 | `/tmp/inline_findings.json` | Validation step | Publication code reads final findings and optional locations. |
 | `/tmp/publication_record.json` | Publication step | Records final findings, confirmed comment URLs and posting errors. |
+| Runner-temp `ai-review-diagnostics.jsonl` | Workflow helpers, source tools and dispatch observer | Contains fixed-code events and numeric measurements for the run. |
+| `/tmp/review_diagnostics.json` | Diagnostics collection steps | Main comment, unavailable-review comment, Check and artifact consume the aggregated events. |
 | `/tmp/check-summary.txt` | Publication step or range resolver; Check step supplies a generic fallback | Check Run and, for unavailable reviews, the Conversation comment read the review or failure reason. |
 
 ### Finding comments and confirmed comment URLs

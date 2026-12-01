@@ -46,7 +46,7 @@ guardrails:
     spawn_bounds:
       type: function
       function:
-        path: omnigent.policies.builtins.orchestration.spawn_bounds
+        path: review_diagnostics.observed_spawn_bounds
         arguments:
           # Allow the full primary reviewer roster to start in one turn.
           max_dispatches_per_turn: 6

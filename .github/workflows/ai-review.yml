@@ -451,13 +451,16 @@ jobs:
           import pathlib
           import shutil
 
-          implementation = pathlib.Path(".github/omnigent/source_context.py")
+          implementations = [
+              pathlib.Path(".github/omnigent/source_context.py"),
+              pathlib.Path(".github/omnigent/review_diagnostics.py"),
+          ]
           entrypoint_root = pathlib.Path(".github/omnigent/source_tools")
           reviewer_root = pathlib.Path(".github/omnigent/reviewer")
           agent_root = pathlib.Path(".github/omnigent/reviewer/agents")
           config_paths = list(agent_root.glob("*/config.yaml"))
           entrypoints = list(entrypoint_root.glob("*.py"))
-          if not implementation.is_file() or not entrypoints or not config_paths:
+          if not all(path.is_file() for path in implementations) or not entrypoints or not config_paths:
               raise SystemExit("AI reviewer source tool or agent configs are missing.")
 
           # Keep matching entrypoints in the parent and child bundles. Omnigent
@@ -466,7 +469,8 @@ jobs:
           for tool_root in tool_roots:
               library_dir = tool_root / "lib"
               library_dir.mkdir(parents=True, exist_ok=True)
-              shutil.copyfile(implementation, library_dir / implementation.name)
+              for implementation in implementations:
+                  shutil.copyfile(implementation, library_dir / implementation.name)
 
               target_dir = tool_root / "tools" / "python"
               target_dir.mkdir(parents=True, exist_ok=True)
@@ -862,6 +866,15 @@ jobs:
           print("Materialized AI reviewer model aliases for CI runtime.")
           PYEOF
 
+      - name: Initialize review diagnostics
+        if: steps.creds.outputs.available == 'true'
+        env:
+          DIAGNOSTICS_PATH: ${{ runner.temp }}/ai-review-diagnostics.jsonl
+        run: |
+          set -euo pipefail
+          python3 .github/omnigent/review_diagnostics.py init "$DIAGNOSTICS_PATH"
+          echo "AI_REVIEW_DIAGNOSTICS_PATH=$DIAGNOSTICS_PATH" >> "$GITHUB_ENV"
+
       - name: Collect PR data and build reviewer tasks
         if: steps.creds.outputs.available == 'true'
         id: context
@@ -883,9 +896,13 @@ jobs:
               repository(owner: $owner, name: $name) {
                 pullRequest(number: $number) {
                   comments(last: 30) {
+                    totalCount
+                    pageInfo { hasPreviousPage }
                     nodes { id url author { __typename login } body createdAt }
                   }
                   reviews(last: 30) {
+                    totalCount
+                    pageInfo { hasPreviousPage }
                     nodes {
                       id
                       url
@@ -894,6 +911,8 @@ jobs:
                       body
                       submittedAt
                       comments(first: 50) {
+                        totalCount
+                        pageInfo { hasNextPage }
                         nodes { fullDatabaseId url author { __typename login } path line originalLine body }
                       }
                     }
@@ -906,12 +925,14 @@ jobs:
             -F number="$PR_NUMBER" \
             > /tmp/pr_history.json; then
             echo "::warning::Previous AI review history is unavailable; continuing without cross-run deduplication."
+            python3 .github/omnigent/review_diagnostics.py record history_fetch_error
             printf '{}\n' > /tmp/pr_history.json
           fi
           if ! gh api \
             "repos/${REPO}/pulls/${PR_NUMBER}/comments?per_page=100&sort=created&direction=desc" \
             > /tmp/pr_review_comments.json; then
             echo "::warning::Review-comment locations are unavailable; continuing without exact inline deduplication."
+            python3 .github/omnigent/review_diagnostics.py record history_locations_error
             printf '[]\n' > /tmp/pr_review_comments.json
           fi
 
@@ -981,6 +1002,7 @@ jobs:
               format_pr_metadata_and_description,
           )
           from review_scope import strip_stack_navigation
+          from review_diagnostics import record_history_windows
 
           review_marker = os.environ["REVIEW_MARKER"]
           review_base_sha = os.environ["REVIEW_BASE_SHA"]
@@ -991,6 +1013,7 @@ jobs:
           review_comments = json.loads(
               pathlib.Path("/tmp/pr_review_comments.json").read_text()
           )
+          record_history_windows(history_document, review_comments)
           attach_inline_comment_sides(history_document, review_comments)
           history_path.write_text(json.dumps(history_document))
           trusted_bot_logins = list(DEFAULT_TRUSTED_BOT_LOGINS)
@@ -1289,6 +1312,7 @@ jobs:
           from inline_review import extract_inline_findings
           from review_incremental import publication_findings, stamp_complete_review
           from review_publish import extract_marked_review
+          from review_diagnostics import record_event
 
           raw = pathlib.Path("/tmp/review_raw_output.txt").read_text(errors="replace")
           marker = os.environ.get("REVIEW_MARKER", "")
@@ -1301,6 +1325,7 @@ jobs:
           except ValueError as error:
               incomplete = "<!-- AI_REVIEW_INCOMPLETE -->"
               if incomplete in raw:
+                  record_event("review_incomplete")
                   reason = raw.rsplit(incomplete, 1)[-1].lower()
                   known_agents = (
                       "architecture-reviewer",
@@ -1325,6 +1350,14 @@ jobs:
                       for category, terms in known_categories.items()
                       if any(term in reason for term in terms)
                   ]
+                  for category, code in (("dispatch", "review_dispatch_error"),
+                                         ("reviewer", "review_reviewer_error"),
+                                         ("disprove", "review_checker_error"),
+                                         ("model", "review_model_error"),
+                                         ("tool", "review_tool_error"),
+                                         ("timeout", "review_timeout")):
+                      if category in categories:
+                          record_event(code)
                   safe_details = []
                   if agents:
                       safe_details.append("agents=" + ",".join(agents))
@@ -1349,6 +1382,7 @@ jobs:
                   f"{start_count - end_count}."
               )
           if len(body) > 60_000:
+              record_event("review_output_chars", observed=len(body), limit=60_000)
               print("::error::AI review exceeded the 60000-character publication limit.")
               sys.exit(1)
           if any(ord(char) < 32 and char not in "\n\t" for char in body):
@@ -1387,6 +1421,24 @@ jobs:
           cat /tmp/review_output.txt >> "$GITHUB_OUTPUT"
           echo "${delim}" >> "$GITHUB_OUTPUT"
 
+      - name: Collect review diagnostics
+        if: always() && steps.creds.outputs.available == 'true'
+        env:
+          CONTEXT_OUTCOME: ${{ steps.context.outcome }}
+          REVIEW_OUTCOME: ${{ steps.run_review.outcome }}
+          VALIDATION_OUTCOME: ${{ steps.review.outcome }}
+          REVIEW_STATUS: ${{ steps.run_review.outputs.review_status }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          python3 .github/omnigent/review_diagnostics.py collect \
+            --context-outcome "$CONTEXT_OUTCOME" \
+            --review-outcome "$REVIEW_OUTCOME" \
+            --validation-outcome "$VALIDATION_OUTCOME" \
+            --review-status "$REVIEW_STATUS" \
+            --job-status "$JOB_STATUS" \
+            --output /tmp/review_diagnostics.json
+
       - name: Mint App token
         id: app-token
         if: >-
@@ -1398,6 +1450,7 @@ jobs:
           private-key: ${{ secrets.OMNIGENT_BOT_APP_KEY }}
 
       - name: Publish review findings and summary
+        id: publish-findings
         if: steps.review.outputs.review_text != ''
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
@@ -1412,6 +1465,7 @@ jobs:
             --findings /tmp/inline_findings.json \
             --github-pr-patch /tmp/github_pr_diff.txt \
             --pr-change-patch /tmp/pr_diff.txt \
+            --diagnostics /tmp/review_diagnostics.json \
             --head-sha "$HEAD_SHA" \
             --run-url "$RUN_URL" \
             --repository "$REPO" \
@@ -1419,6 +1473,17 @@ jobs:
             --trusted-bot-logins /tmp/trusted_bot_logins.json \
             --output /tmp/publication_record.json \
             --check-output /tmp/check-summary.txt
+
+      - name: Finalize review diagnostics
+        if: always() && steps.creds.outputs.available == 'true'
+        env:
+          PUBLICATION_OUTCOME: ${{ steps.publish-findings.outcome }}
+        run: |
+          set -euo pipefail
+          python3 .github/omnigent/review_diagnostics.py collect \
+            --publication /tmp/publication_record.json \
+            --publication-outcome "$PUBLICATION_OUTCOME" \
+            --output /tmp/review_diagnostics.json
 
       - name: Publish non-blocking PR check
         continue-on-error: true
@@ -1453,6 +1518,13 @@ jobs:
                 > "$summary_file"
             fi
           fi
+
+          python3 .github/omnigent/review_diagnostics.py append \
+            --summary "$summary_file" \
+            --report /tmp/review_diagnostics.json \
+            --output /tmp/check-summary-with-diagnostics.txt \
+            --run-url "$RUN_URL"
+          summary_file=/tmp/check-summary-with-diagnostics.txt
 
           jq -n \
             --rawfile summary "$summary_file" \
@@ -1500,3 +1572,14 @@ jobs:
             printf 'Published neutral check as GitHub Actions for PR #%s at %s.\n' \
               "$PR_NUMBER" "$HEAD_SHA"
           fi
+
+      - name: Save review diagnostics
+        if: always() && steps.creds.outputs.available == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ai-review-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            /tmp/review_diagnostics.json
+            ${{ runner.temp }}/ai-review-diagnostics.jsonl
+          if-no-files-found: warn
+          retention-days: 7

@@ -7,6 +7,7 @@ from collections import Counter
 from typing import Any
 
 from markdown_utils import markdown_lines
+from review_diagnostics import format_section
 
 
 BOT_MARKER = "<!-- ai-review-bot -->"
@@ -150,6 +151,7 @@ def format_review_summary(
     counts_available: bool = True,
     checks_url: str | None = None,
     out_of_scope: str = "",
+    diagnostics: dict[str, Any] | None = None,
 ) -> str:
     """Build the main AI review Conversation comment from findings with confirmed comment URLs."""
     confirmed = [finding for finding in findings if finding.get("url")]
@@ -163,6 +165,8 @@ def format_review_summary(
         + (overview.strip() or "See the full AI review in Checks.")
         + "\n\n</details>"
     )
+    if diagnostics is not None:
+        parts.append(format_section(diagnostics, run_url, publication_errors=len(errors or [])))
     rows = []
     for finding in confirmed:
         if finding["severity"] == "Nit":
