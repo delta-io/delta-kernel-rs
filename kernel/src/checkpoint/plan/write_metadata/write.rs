@@ -11,7 +11,7 @@ use crate::expressions::{Expression as Expr, TryFromStructRows, col, column_name
 use crate::plans::ir::nodes::{Agg, StatsAgg, WriteParquet};
 use crate::plans::{Plan, PlanBuilder, PlanResult};
 use crate::schema::ToSchema;
-use crate::{Engine, FileMeta, KernelError, KernelResult, Result};
+use crate::{DeltaError, Engine, FileMeta, KernelError, KernelResult, Result};
 
 impl CheckpointWriter {
     /// Builds one plan that writes a classic Parquet checkpoint and computes its hint inputs.
@@ -120,7 +120,7 @@ impl CheckpointWriter {
     ///
     /// Missing or duplicate required rows, invalid metadata, and late stream errors fail before
     /// bytes are returned. File writes have already completed; publication of these bytes is the
-    /// caller's final step.
+    /// caller's final step. A complete CRC at this snapshot's version validates the Add count.
     pub fn last_checkpoint_bytes_from_result(&self, result: PlanResult) -> Result<Vec<u8>> {
         let (_, _, bytes) = self.checkpoint_info_from_result(result)?;
         Ok(bytes)
@@ -151,6 +151,19 @@ impl CheckpointWriter {
         );
         let statistics = rows.statistics;
         statistics.validate()?;
+        if let Some(expected) = self.snapshot.get_file_stats_if_present()
+            && expected.num_files() != statistics.num_of_add_files
+        {
+            return Err(DeltaError::txn_log_failed_integrity(
+                self.snapshot.version(),
+                &format!(
+                    "Number of files - Expected: {} Computed: {}",
+                    expected.num_files(),
+                    statistics.num_of_add_files,
+                ),
+            )
+            .into());
+        }
         let (root, schema) = rows.root.into_parts()?;
         let bytes = self.serialize_checkpoint_hint(&statistics, &root, schema)?;
         Ok((root, statistics, bytes))
