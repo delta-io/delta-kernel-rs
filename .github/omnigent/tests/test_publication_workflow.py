@@ -188,7 +188,7 @@ class PublicationWorkflowTest(unittest.TestCase):
                     if comments:
                         self.assertIn(reason, comments[0]["body"])
                         self.assertIn(env["RUN_URL"], comments[0]["body"])
-            self.assertEqual(check["env"]["JOB_CANCELLED"], "${{ cancelled() }}")
+            self.assertEqual(check["env"]["JOB_CANCELLED"], "${{ job.status == 'cancelled' }}")
 
 
 if __name__ == "__main__":

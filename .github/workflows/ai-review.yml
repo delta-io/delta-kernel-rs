@@ -1557,7 +1557,7 @@ jobs:
           OUTPUT_MODE: ${{ needs.authorize.outputs.output_mode }}
           REPO: ${{ github.repository }}
           REVIEW_READY: ${{ steps.review.outputs.review_text != '' }}
-          JOB_CANCELLED: ${{ cancelled() }}
+          JOB_CANCELLED: ${{ job.status == 'cancelled' }}
           RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
         run: |
           set -euo pipefail
