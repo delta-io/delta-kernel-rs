@@ -459,6 +459,8 @@ fn _count_cols(dt: &ArrowDataType) -> usize {
         ArrowDataType::Union(fields, _) => fields.iter().map(|(_, f)| count_cols(f)).sum(),
         ArrowDataType::List(field)
         | ArrowDataType::LargeList(field)
+        | ArrowDataType::ListView(field)
+        | ArrowDataType::LargeListView(field)
         | ArrowDataType::FixedSizeList(field, _)
         | ArrowDataType::Map(field, _) => count_cols(field),
         ArrowDataType::Dictionary(_, value_field) => _count_cols(value_field.as_ref()),
@@ -3284,6 +3286,31 @@ mod tests {
             assert_eq!(mask_indices, expect_mask);
             assert_eq!(reorder_indices, expect_reorder);
         });
+    }
+
+    #[rstest]
+    #[case::list(ArrowDataType::List)]
+    #[case::large_list(ArrowDataType::LargeList)]
+    #[case::list_view(ArrowDataType::ListView)]
+    #[case::large_list_view(ArrowDataType::LargeListView)]
+    fn skipping_list_struct_counts_all_parquet_leaves(
+        #[case] list_type: fn(Arc<ArrowField>) -> ArrowDataType,
+    ) {
+        let children = vec![
+            ArrowField::new("a", ArrowDataType::Int32, false),
+            ArrowField::new("b", ArrowDataType::Int32, false),
+        ];
+        let element_type = ArrowDataType::Struct(children.into());
+        let element = Arc::new(ArrowField::new("element", element_type, false));
+        let skipped = ArrowField::new("skipped", list_type(element), false);
+        let selected = ArrowField::new("selected", ArrowDataType::Int32, false);
+        let file_schema = Arc::new(ArrowSchema::new(vec![skipped, selected]));
+        let requested_schema = schema_ref! { not_null "selected": INTEGER };
+
+        let (indices, reorder) = get_requested_indices(&requested_schema, &file_schema).unwrap();
+
+        assert_eq!(indices, [2]);
+        assert_eq!(reorder, [ReorderIndex::identity(0)]);
     }
 
     #[test]
