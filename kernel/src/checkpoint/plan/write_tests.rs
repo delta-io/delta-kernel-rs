@@ -99,7 +99,7 @@ fn reconciled_rows(writer: &CheckpointWriter, engine: &dyn Engine) -> KernelResu
 #[case::empty("empty")]
 #[case::mixed("mixed")]
 #[case::predecessor("predecessor")]
-#[case::nullable_json_and_native_dv_stats("native_stats")]
+#[case::null_native_stats("native_stats")]
 #[case::variant_native_and_json_stats("variant_stats")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
@@ -132,7 +132,7 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
         expected.len(),
         match state {
             "empty" => 2,
-            "native_stats" | "variant_stats" => 5,
+            "native_stats" | "variant_stats" => 7,
             _ => 6,
         }
     );
@@ -207,6 +207,24 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     assert!(remove.field("tags").is_none());
     let persisted = reader.build()?.collect::<Result<Vec<_>, _>>()?;
     let actual = canonical_actions(json_rows(&persisted, false)?);
+    if matches!(state, "native_stats" | "variant_stats") {
+        for (path, bound) in [("json.parquet", 40), ("sparse.parquet", 50)] {
+            let fallback = actual
+                .iter()
+                .find(|row| row["add"]["path"] == path)
+                .unwrap();
+            let raw_stats = fallback["add"]["stats"]
+                .as_str()
+                .expect("JSON statistics must survive incomplete native statistics");
+            let stats: Value = serde_json::from_str(raw_stats)?;
+            assert_eq!(stats["numRecords"], 10);
+            assert_eq!(stats["minValues"]["value"], bound);
+            assert_eq!(stats["maxValues"]["value"], bound);
+            assert_eq!(stats["minValues"]["part_int"], bound + 100);
+            assert_eq!(fallback["add"]["deletionVector"]["cardinality"], 1);
+            assert!(raw_stats.starts_with(' ') && raw_stats.ends_with(' '));
+        }
+    }
     let mut comparable = actual.clone();
     if matches!(state, "native_stats" | "variant_stats") {
         for row in &mut expected {
@@ -262,7 +280,7 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
             assert!(stats["minValues"].get("col").is_none());
             assert!(stats["maxValues"].get("col").is_none());
         }
-        assert_eq!(expected_adds, 3);
+        assert_eq!(expected_adds, 5);
     }
     for row in &actual {
         for name in ["add", "remove"] {
@@ -318,6 +336,18 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
             }
         }
         reloaded_rows.sort_by_cached_key(Value::to_string);
+    }
+    if matches!(state, "native_stats" | "variant_stats") {
+        for (path, bound) in [("json.parquet", 40), ("sparse.parquet", 50)] {
+            let fallback = reloaded_rows
+                .iter()
+                .find(|row| row["add"]["path"] == path)
+                .unwrap();
+            let stats: Value = serde_json::from_str(fallback["add"]["stats"].as_str().unwrap())?;
+            assert_eq!(stats["numRecords"], 10);
+            assert_eq!(stats["minValues"]["value"], bound);
+            assert_eq!(fallback["add"]["deletionVector"]["cardinality"], 1);
+        }
     }
     assert_eq!(reloaded_rows, expected);
     if matches!(state, "mixed" | "predecessor") {

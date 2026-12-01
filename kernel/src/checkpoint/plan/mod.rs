@@ -16,7 +16,9 @@ impl CheckpointWriter {
     ///
     /// The result contains `location`, `size`, `last_modified`, `numActions`, and
     /// `numOfAddFiles`, in that order. Counts cover the rows written; the byte size comes from
-    /// the completed file descriptor. Execute the plan once.
+    /// the completed file descriptor. Execute the plan once. The table property
+    /// `delta.checkpoint.writeStatsAsStruct` must be unset or false. This plan leaves
+    /// `_last_checkpoint` unchanged.
     pub fn declarative_checkpoint_plan(&self, engine: &dyn Engine) -> KernelResult<Plan> {
         let actions = self.checkpoint_actions(engine)?;
         let write = WriteParquet::new(actions.schema().clone(), self.checkpoint_path()?)
@@ -31,6 +33,7 @@ impl CheckpointWriter {
     ///
     /// Shares source planning and typed metadata conversion with scans. File writing and
     /// publication remain with the caller. Output statistics use the JSON representation.
+    /// The table property `delta.checkpoint.writeStatsAsStruct` must be unset or false.
     pub fn declarative_checkpoint_data_plan(&self, engine: &dyn Engine) -> KernelResult<Plan> {
         self.checkpoint_actions(engine)?.build()
     }
