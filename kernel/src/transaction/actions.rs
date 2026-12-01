@@ -28,23 +28,14 @@ pub(super) fn build_add_action_projection(
         .insert_after(
             "modificationTime",
             DATA_CHANGE_COLUMN.clone(),
-            build_add_action_field("dataChange", data_change),
+            lit(data_change),
         )
         .replace(
             "stats",
             StructField::nullable("stats", DataType::STRING),
-            build_add_action_field("stats", data_change),
+            Expression::unary(UnaryExpressionOp::TO_JSON, col!("stats")),
         )
         .build()
-}
-
-/// Maps a staged add field into its commit representation.
-pub(super) fn build_add_action_field(name: &str, data_change: bool) -> Expression {
-    match name {
-        "dataChange" => lit(data_change),
-        "stats" => Expression::unary(UnaryExpressionOp::TO_JSON, col!("stats")),
-        name => Expression::column([name]),
-    }
 }
 
 /// Builds the projection for converting scan row metadata into a Remove action.

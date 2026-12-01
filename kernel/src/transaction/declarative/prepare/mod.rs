@@ -6,23 +6,22 @@ mod tests;
 use std::sync::Arc;
 
 use delta_kernel_derive::{ToSchema, TryFromStructData};
-use indexmap::IndexMap;
 
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::actions::BackReference;
+use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::actions::{
     ADD_NAME, ADD_SCHEMA, COMMIT_INFO_NAME, DOMAIN_METADATA_NAME, DomainMetadata, METADATA_NAME,
     NUM_RECORDS, PROTOCOL_NAME, REMOVE_NAME, SET_TRANSACTION_NAME, get_commit_schema,
 };
-use crate::expressions::{Expression, Scalar, col, column_name, lit, null_lit};
+use crate::expressions::{Expression, Scalar, UnaryExpressionOp, col, column_name, lit, null_lit};
 use crate::plans::ir::nodes::Agg;
 use crate::plans::{PlanBuilder, PlanExecutorExt, RelationRef, ScopedPlanExecutor};
 use crate::row_tracking::{ROW_TRACKING_INITIAL_HIGH_WATER_MARK, RowTrackingDomainMetadata};
-use crate::scan::log_replay::{
-    BASE_ROW_ID_NAME, DEFAULT_ROW_COMMIT_VERSION_NAME, STATS_PARSED_NAME,
-};
-use crate::schema::compare::data_types_equal_ignoring_metadata;
-use crate::schema::{DataType, StructField, StructType, schema_ref};
-use crate::transaction::actions::{build_add_action_field, build_remove_action_projection};
-use crate::transaction::{Declarative, NonfileCommitActions, Transaction, add_files_schema_with};
+use crate::scan::log_replay::STATS_PARSED_NAME;
+use crate::schema::{ColumnName, DataType, ToSchema as _, schema_ref};
+use crate::transaction::actions::build_remove_action_projection;
+use crate::transaction::{Declarative, NonfileCommitActions, Transaction};
 use crate::{Engine, KernelError, KernelResult, Version, version_as_i64};
 
 /// Ordered commit action relations and the domain changes needed after commit.
@@ -201,77 +200,42 @@ fn prepare_add_files(
     data_change: bool,
     row_ids: Option<(i64, i64)>,
 ) -> KernelResult<PlanBuilder> {
-    let supported_schema = add_files_schema_with(true, true);
-    let mut fields = IndexMap::new();
-    let mut serialize_stats = false;
-    for field in staged_adds
-        .iter()
-        .flat_map(|relation| relation.schema().fields())
-    {
-        if supported_schema.contains(field.name()) {
-            let previous = fields.entry(field.name().clone()).or_insert(field.clone());
-            if field.name() == "stats"
-                && !data_types_equal_ignoring_metadata(previous.data_type(), field.data_type())
-            {
-                serialize_stats = true;
-            }
-        }
-    }
-    // Different stats schemas must be encoded before the union to preserve each file's stats.
-    if serialize_stats {
-        fields.insert(
-            "stats".to_string(),
-            StructField::nullable("stats", DataType::STRING),
-        );
-    }
-    let mut schema = StructType::try_new(fields.into_values())?;
-    if serialize_stats && row_ids.is_some() {
-        schema = schema.add([StructField::nullable(NUM_RECORDS, DataType::LONG)])?;
-    }
-    let schema = Arc::new(schema);
     let inputs = staged_adds
         .iter()
-        .map(|relation| {
-            let input = PlanBuilder::relation_source(relation.clone());
-            // StructType equality ignores field order, but UnionAll aligns columns by position.
-            if relation.schema().fields().eq(schema.fields()) {
-                return Ok(input);
-            }
-            let fields = schema.fields().map(|field| match field.name().as_str() {
-                "stats" if serialize_stats => build_add_action_field("stats", data_change),
-                NUM_RECORDS if serialize_stats => col!("stats", NUM_RECORDS),
-                name if relation.schema().contains(name) => Expression::column([name]),
-                _ => null_lit(field.data_type().clone()),
-            });
-            input.project(Expression::struct_from(fields), schema.clone())
-        })
-        .collect::<KernelResult<Vec<_>>>()?;
+        .cloned()
+        .map(PlanBuilder::relation_source);
     let mut adds = PlanBuilder::union_all(inputs)?;
-    if row_ids.is_some() {
-        let num_records = if serialize_stats {
-            column_name!(NUM_RECORDS)
-        } else {
-            column_name!("stats", NUM_RECORDS)
-        };
-        adds = adds.prefix_sum(num_records, ROW_OFFSET)?;
-    }
-    let fields = ADD_SCHEMA.fields().map(|field| {
-        let name = field.name();
-        match (name.as_str(), row_ids) {
-            ("stats", _) if serialize_stats => col!("stats"),
-            (name, Some((first_row_id, _))) if name == BASE_ROW_ID_NAME => {
-                lit(first_row_id) + col!(ROW_OFFSET)
-            }
-            (name, Some((_, commit_version))) if name == DEFAULT_ROW_COMMIT_VERSION_NAME => {
-                lit(commit_version)
-            }
-            (name, _) if name == "dataChange" || schema.contains(name) => {
-                build_add_action_field(name, data_change)
-            }
-            _ => null_lit(field.data_type().clone()),
+    let (base_row_id, commit_version) = match row_ids {
+        Some((first_row_id, commit_version)) => {
+            adds = adds.prefix_sum(column_name!("stats", NUM_RECORDS), ROW_OFFSET)?;
+            (lit(first_row_id) + col!(ROW_OFFSET), lit(commit_version))
         }
-    });
-    project_to_actions(adds, ADD_NAME, Expression::struct_from(fields))
+        None => (null_lit(DataType::LONG), null_lit(DataType::LONG)),
+    };
+    let optional_column = |name: &str| -> KernelResult<Expression> {
+        let field = ADD_SCHEMA.field_at(&ColumnName::new([name]))?;
+        Ok(if adds.schema().contains(name) {
+            Expression::column([name])
+        } else {
+            null_lit(field.data_type().clone())
+        })
+    };
+    let add = Expression::struct_from([
+        col!("path"),
+        col!("partitionValues"),
+        col!("size"),
+        col!("modificationTime"),
+        lit(data_change),
+        Expression::unary(UnaryExpressionOp::TO_JSON, col!("stats")),
+        optional_column("tags")?,
+        null_lit(DeletionVectorDescriptor::to_schema()),
+        base_row_id,
+        commit_version,
+        optional_column("clusteringProvider")?,
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        null_lit(BackReference::to_schema()),
+    ]);
+    project_to_actions(adds, ADD_NAME, add)
 }
 
 /// Returns the total physical rows across all staged adds, or None when there are no adds.

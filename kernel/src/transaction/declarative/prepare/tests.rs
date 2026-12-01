@@ -13,7 +13,7 @@ use crate::plans::{Operation, PlanExecutor};
 use crate::row_tracking::{ROW_TRACKING_DOMAIN_NAME, parse_row_tracking_high_water_mark};
 use crate::scan::log_replay::TAGS_NAME;
 use crate::scan::scan_row_schema;
-use crate::schema::{ColumnName, SchemaRef};
+use crate::schema::{ColumnName, SchemaRef, StructType};
 use crate::transaction::UpdateTableOperation;
 use crate::transaction::create_table::create_table;
 use crate::unit_test_utils::{assert_result_error_with_message, load_test_table};
@@ -131,7 +131,7 @@ fn action_batches(
     "+------+------------------+--------------+-----------+-------------------------+",
     "| a    | {\"numRecords\":3} | {key: value} | 0         | 0                       |",
     "| b    | {\"numRecords\":2} | {key: value} | 3         | 0                       |",
-    "| c    | {\"numRecords\":4} |              | 5         | 0                       |",
+    "| c    | {\"numRecords\":4} | {key: value} | 5         | 0                       |",
     "+------+------------------+--------------+-----------+-------------------------+",
 ])]
 fn assembles_create_actions_with_commit_info_first(
@@ -140,7 +140,7 @@ fn assembles_create_actions_with_commit_info_first(
     #[case] watermark: i64,
     #[case] expected_adds: &[&str],
 ) -> Result<()> {
-    // GIVEN: A row-tracking create transaction stages adds with different optional columns.
+    // GIVEN: A row-tracking create transaction stages add relations with matching schemas.
     let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
     let engine = SyncEngine::new();
     let executor = SyncPlanExecutor::default().get_scoped();
@@ -158,9 +158,9 @@ fn assembles_create_actions_with_commit_info_first(
     .with_execution_mode::<Declarative>()
     .build(&engine, Box::new(FileSystemCommitter::new()))?;
     txn.commit_timestamp = 1000;
-    for (rows, with_tags) in [(first, true), (second, false)] {
+    for rows in [first, second] {
         if !rows.is_empty() {
-            txn.add_files_ref(stage_adds(&executor, rows, with_tags)?);
+            txn.add_files_ref(stage_adds(&executor, rows, true)?);
         }
     }
 
@@ -250,36 +250,13 @@ fn assembles_create_actions_with_commit_info_first(
 }
 
 #[rstest]
-#[case::untracked(false, true, &[
-    "+------+-------------------------------------+-----------+",
-    "| path | stats                               | baseRowId |",
-    "+------+-------------------------------------+-----------+",
-    "| a    | {\"numRecords\":3}                    |           |",
-    "| b    | {\"numRecords\":2,\"tightBounds\":true} |           |",
-    "+------+-------------------------------------+-----------+",
-])]
-#[case::row_tracking(true, true, &[
-    "+------+-------------------------------------+-----------+",
-    "| path | stats                               | baseRowId |",
-    "+------+-------------------------------------+-----------+",
-    "| a    | {\"numRecords\":3}                    | 0         |",
-    "| b    | {\"numRecords\":2,\"tightBounds\":true} | 3         |",
-    "+------+-------------------------------------+-----------+",
-])]
-#[case::reordered_inputs(true, false, &[
-    "+------+------------------+-----------+",
-    "| path | stats            | baseRowId |",
-    "+------+------------------+-----------+",
-    "| a    | {\"numRecords\":3} | 0         |",
-    "| b    | {\"numRecords\":2} | 3         |",
-    "+------+------------------+-----------+",
-])]
-fn preserves_add_stats_across_staged_schemas(
-    #[case] row_tracking: bool,
+#[case::different_stats(true)]
+#[case::different_optional_columns(false)]
+fn rejects_add_relations_with_different_schemas(
+    #[values(false, true)] row_tracking: bool,
     #[case] different_stats: bool,
-    #[case] expected: &[&str],
 ) -> Result<()> {
-    // GIVEN: Staged adds have different field orderings and optionally different stats schemas.
+    // GIVEN: Staged adds differ in their stats schema or optional columns.
     let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
     let engine = SyncEngine::new();
     let executor = SyncPlanExecutor::default().get_scoped();
@@ -298,34 +275,17 @@ fn preserves_add_stats_across_staged_schemas(
     } else {
         schema_ref! { nullable NUM_RECORDS: LONG }
     };
-    let relation = stage_adds_with_stats(
+    txn.add_files_ref(stage_adds_with_stats(
         &executor,
         [("b", json!({"numRecords": 2, "tightBounds": true}))],
-        false,
+        !different_stats,
         stats_schema,
-    )?;
-    let schema = schema_ref! { ..(relation.schema().fields().rev()) };
-    let columns = schema
-        .fields()
-        .map(|field| Expression::column([field.name()]));
-    let plan = PlanBuilder::relation_source(relation)
-        .project(Expression::struct_from(columns), schema.clone())?
-        .build()?;
-    txn.add_files_ref(executor.execute_and_retain("reordered", plan)?);
+    )?);
 
-    // WHEN: The adds are prepared in the same commit.
-    let batches =
-        txn.assemble_commit_batches(&engine, &executor, &txn.prepare_nonfile_actions(&engine)?)?;
-
-    // THEN: Each stats payload is preserved and row IDs span both relations when enabled.
-    assert_batches_sorted_eq!(
-        expected,
-        &action_batches(
-            &executor,
-            &batches.actions,
-            ADD_NAME,
-            &["path", "stats", "baseRowId"]
-        )?
+    // WHEN/THEN: The raw union rejects incompatible input schemas during action preparation.
+    assert_result_error_with_message(
+        txn.assemble_commit_batches(&engine, &executor, &txn.prepare_nonfile_actions(&engine)?),
+        "schema differing from input 0",
     );
     Ok(())
 }
