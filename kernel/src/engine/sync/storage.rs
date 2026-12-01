@@ -6,7 +6,7 @@ use futures::future::ready;
 use futures::{StreamExt as _, TryStreamExt as _};
 use url::Url;
 
-use super::{put_bytes, resolve_scope};
+use super::{get_bytes, put_bytes, resolve_scope};
 use crate::object_store::path::Path;
 use crate::object_store::{DynObjectStore, ObjectStoreExt as _};
 use crate::{
@@ -94,8 +94,9 @@ impl StorageHandler for SyncStorageHandler {
         put_bytes(self.store.as_ref(), path, data, overwrite)
     }
 
-    fn copy_atomic(&self, _src: &Url, _dest: &Url) -> KernelResult<()> {
-        unimplemented!("SyncStorageHandler does not implement copy");
+    fn copy_atomic(&self, src: &Url, dest: &Url) -> KernelResult<()> {
+        let bytes = get_bytes(self.store.as_ref(), src)?;
+        put_bytes(self.store.as_ref(), dest, bytes, false)
     }
 
     fn head(&self, url: &Url) -> KernelResult<FileMeta> {
@@ -122,10 +123,13 @@ impl StorageHandler for SyncStorageHandler {
 mod tests {
     use std::fs::File;
     use std::io::Write;
+    use std::sync::Arc;
     use std::time::Duration;
 
-    use bytes::{BufMut, BytesMut};
+    use bytes::{BufMut, Bytes, BytesMut};
     use itertools::Itertools;
+    use rstest::rstest;
+    use tempfile::tempdir;
     use url::Url;
 
     use super::SyncStorageHandler;
@@ -133,6 +137,64 @@ mod tests {
     use crate::object_store::memory::InMemory;
     use crate::utils::current_time_duration;
     use crate::{KernelError, StorageHandler};
+
+    #[rstest]
+    fn copy_atomic_preserves_source_and_existing_destination(
+        #[values(false, true)] explicit_store: bool,
+        #[values(false, true)] source_exists: bool,
+        #[values(false, true)] destination_exists: bool,
+    ) -> crate::KernelResult<()> {
+        let directory = tempdir().unwrap();
+        let base = if explicit_store {
+            Url::parse("memory:///root/").unwrap()
+        } else {
+            Url::from_directory_path(directory.path()).unwrap()
+        };
+        let store = explicit_store.then(|| Arc::new(InMemory::new()) as Arc<_>);
+        let storage = SyncStorageHandler::new(store);
+        let source = base.join("source/input")?;
+        let destination = base.join("destination/output")?;
+        let source_bytes = Bytes::from_static(b"source");
+        let destination_bytes = Bytes::from_static(b"existing destination");
+        if source_exists {
+            storage.put(&source, source_bytes.clone(), false)?;
+        }
+        if destination_exists {
+            storage.put(&destination, destination_bytes.clone(), false)?;
+        }
+
+        let result = storage.copy_atomic(&source, &destination);
+
+        assert_eq!(result.is_ok(), source_exists && !destination_exists);
+        if source_exists && destination_exists {
+            assert!(matches!(
+                result.unwrap_err().without_backtrace(),
+                KernelError::FileAlreadyExists(_)
+            ));
+        }
+        if source_exists {
+            assert_eq!(
+                super::get_bytes(storage.store.as_ref(), &source)?,
+                source_bytes
+            );
+        } else {
+            assert!(storage.head(&source).is_err());
+        }
+        if destination_exists {
+            assert_eq!(
+                super::get_bytes(storage.store.as_ref(), &destination)?,
+                destination_bytes
+            );
+        } else if source_exists {
+            assert_eq!(
+                super::get_bytes(storage.store.as_ref(), &destination)?,
+                source_bytes
+            );
+        } else {
+            assert!(storage.head(&destination).is_err());
+        }
+        Ok(())
+    }
 
     /// generate json filenames that follow the spec (numbered padded to 20 chars)
     fn get_json_filename(index: usize) -> String {
