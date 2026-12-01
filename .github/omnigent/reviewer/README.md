@@ -5,6 +5,26 @@ models. Python prepares their inputs and output requests; workflow steps create 
 Checks or saved reports. This document defines those responsibilities and the text exchanged.
 Contributor disclosures belong in [`AI_POLICY.md`](../../../AI_POLICY.md).
 
+## Request a review
+
+Post `/review [output_mode] [full]` on a PR, on its own line. For example, `/review inline`
+posts findings on changed lines where possible; `/review inline full` forces a full code review
+after a redesign. Without `full`, eligible small follow-up updates use incremental review.
+
+| Option | Result |
+| --- | --- |
+| `artifact` (default), `dark` (alias) | Save the report and supporting files as an Actions artifact. |
+| `summary` | Write the report to the Actions job summary. |
+| `inline` | Post a main Conversation comment and finding comments, using changed-line threads where possible. |
+| `comment`, `collapsed` | Post a main Conversation comment and separate Conversation finding comments. |
+| `full` | Review the complete PR change patch instead of selecting an incremental range. |
+
+Automatic reviews run inline when a non-draft PR is opened, reopened or marked ready for review.
+Pushes do not request another review. Comment commands require write-or-higher permission or an
+`AI_REVIEW_ALLOWLIST` entry. In the Actions "AI PR Review" workflow, users with write-or-higher
+permission can also dispatch a run with `pr`, `output_mode` (default `artifact`) and `full_review`
+(default `false`). Unknown comment options fail the run.
+
 ## Components
 
 | Component | Responsibility |
@@ -279,9 +299,36 @@ check's instructions to refresh the description or synchronize the stack, then r
 
 A **patch excerpt** is the leading portion of the fetched PR change patch inserted into task
 messages. Selecting the commit range happens before applying the excerpt's byte limit.
-`pr_change_patch_bytes` in the workflow holds the fetched patch; `pr_change_patch_excerpt_text`
+`pr_change_patch_bytes` in the workflow holds the selected full or incremental patch;
+`pr_change_patch_excerpt_text`
 holds the decoded excerpt. Neither a fetched patch nor a model's successful return proves every
 changed line was examined.
+
+## Repeat reviews
+
+Repeat reviews use the newest trusted bot's completed main Conversation comment, stamped by the
+workflow with the effective review base and head. Legacy GitHub reviews need the same stamp and
+matching commit metadata. Individual finding comments and ordinary issue comments are ignored.
+A newer incomplete main comment prevents reuse of an older baseline.
+
+The base must remain unchanged and the reviewed head must be a verified ancestor of the current
+head. Missing history, rewritten history, merge commits, unavailable or incomplete comparisons,
+more than 20 changed files, or more than 200 changed lines force a full review. Rust API/impl,
+field/parameter/return-type, dependency, wire-format and file move/deletion changes also force a
+full review. These syntax checks cannot recognize every redesign; use the `full` option above
+when the architecture changes.
+
+Both task messages receive the selected diff and review scope. During incremental review they
+also receive up to 30,000 UTF-8 bytes of the complete PR change patch for checking the current
+title and description, with a notice if truncated. The complete patch remains available for
+inline placement. Findings on deleted lines from the incremental range use Conversation comments
+because those lines belong to the previous reviewed head rather than the PR base.
+
+Only validated output with an untruncated selected patch receives a revision stamp. The publisher
+adds it to the final main comment after all findings have confirmed destinations, including a
+successful Conversation fallback for a rejected inline comment. Failed or incomplete publication,
+summary/artifact output and truncated reviews cannot establish a baseline. Repeated clean reviews
+record each reviewed revision so subsequent runs can advance from it.
 
 ## Input limits
 
@@ -289,9 +336,9 @@ The workflow applies these limits while preparing the initial task messages:
 
 | Workflow local | What it limits | Value |
 | --- | --- | --- |
-| `max_patch_excerpt_bytes` | Raw PR change patch bytes, before decoding; the same excerpt is included in orchestrator and subagent task messages. | 80,000 bytes |
+| `max_patch_excerpt_bytes` | Selected patch bytes, before decoding; the same excerpt is included in orchestrator and subagent task messages. | 80,000 bytes for full review; 50,000 for incremental review, reserving 30,000 for complete-patch context |
 | `max_orchestrator_initial_task_message_bytes` | The entire initial orchestrator task message, encoded as UTF-8. | 120,000 bytes |
-| `pr_description_excerpt_text` | The original PR description, before adding any truncation warning. | 4,096 Python characters |
+| `pr_description_excerpt_text` | The description after removing recognized leading GitStack navigation, before adding any truncation warning. | 4,096 Python characters |
 
 The patch excerpt omits the assignment and other PR data. Subagent task messages contain their
 assignments, shared PR task text and optional maintainer guidance; the task builder does not apply a
@@ -304,10 +351,17 @@ instructions, tool definitions and later conversation are outside this initial-m
 It is not the model's context-window limit. The patch cap is an input-size policy, without a
 measured review-quality optimum established by this workflow.
 
-The workflow takes the description's first 4,096 characters without removing generated stack
-navigation. A long stack header can therefore crowd out author-written text. A patch exceeding
-80,000 bytes gets a truncation warning. If the orchestrator's initial task message exceeds
-120,000 UTF-8 bytes, the workflow stops before starting the orchestrator.
+The workflow removes a complete recognized leading GitStack navigation block before taking the
+description's first 4,096 characters. Unrecognized text is preserved. Review-range selection uses
+the complete original description before this cleanup.
+
+When the workflow builds the task messages, it logs supplied/total description characters after
+cleanup. In PR comment modes, if the description or patch is truncated, the main PR comment shows a
+warning with supplied/total counts and a workflow-log link.
+
+If the orchestrator's initial task message exceeds 120,000 UTF-8 bytes, preparation stops before
+any model starts. The PR Check and, in comment modes, a Conversation comment show the actual
+message size, the limit and the workflow link.
 
 ## GitHub comments, Checks and saved reports
 
@@ -337,9 +391,10 @@ PR comments.
 
 When credentials and the reviewed PR head are available, the workflow attempts to create an
 `AI Review Summary` Check Run. It includes all parsed final findings when available.
-If review-range selection fails, it shows the resolver's error. Otherwise, it shows a
-generic unavailable message and a workflow-run link for diagnostics. Its GitHub conclusion is
-`neutral`; this does not mean the AI approved the PR.
+If review-range selection or the initial-message size check fails, it shows the specific reason.
+Other failures show a generic unavailable message. The Check Run's GitHub conclusion is `neutral`;
+this does not mean the AI approved the PR. In PR comment modes, an unavailable review also produces
+a Conversation comment with the same reason and a workflow-run link, unless the job was cancelled.
 
 ### Files on the Actions runner
 
@@ -353,6 +408,8 @@ PR change patch and shared PR task text with seven-day retention.
 | `/tmp/pr_review_comments.json` | Review-comment fetch step | History code associates earlier inline comments with diff sides. |
 | `/tmp/pr_diff.txt` | Selected-range fetch | Task builder reads the PR change patch; publication code also checks inline locations against it. |
 | `/tmp/github_pr_diff.txt` | Patch fetch | Publication code checks inline locations against GitHub's comparison; other modes reuse the PR change patch. |
+| `/tmp/review_diff.txt` | Task builder | Selected full or incremental patch used for code review. |
+| `/tmp/review_scope.json` | Task builder | Validation reads the incremental/truncated flags before preparing findings and the revision stamp. |
 | `/tmp/orchestrator_task.md` | Task builder | Workflow passes the initial task text to `omnigent run -p`. |
 | `/tmp/child_task_pr_data.md` | Task builder | Dispatch hook appends shared PR task text to subagent assignments. |
 | `/tmp/child_task_root_guidance.md` | Task builder | Dispatch hook adds trusted root guidance for the two maintainer roles. |
@@ -361,7 +418,7 @@ PR change patch and shared PR task text with seven-day retention.
 | `/tmp/inline_findings.json` | Validation step | Publication code reads final findings and optional locations. |
 | `/tmp/publication_record.json` | Publication step | Records final findings, confirmed comment URLs and posting errors. |
 | `/tmp/review_output_complete.txt` | Publication step | Summary, artifact and Check Run outputs include all parsed final findings. |
-| `/tmp/check-summary.txt` | Publication step or diagnostic path | Check Run reads the assessment and findings, resolver error or generic unavailable message. |
+| `/tmp/check-summary.txt` | Publication step, range resolver or task builder's initial-message size check; Check step supplies a generic fallback | Check Run and, for unavailable reviews in PR comment modes, the Conversation comment read the review or failure reason. |
 
 ### Finding comments and confirmed comment URLs
 
@@ -450,7 +507,7 @@ and a `REVIEW.md` names it with a placeholder line. The line `${review_rules}` s
 | Block | Contents | Included by |
 |---|---|---|
 | `${project_guidance}` | Where project rules live, which sources are untrusted, and the limits on convention-only findings | Every subagent |
-| `${review_rules}` | Known issue handling and previous AI review handling | Orchestrator, Reviewer subagents and Checker subagent |
+| `${review_rules}` | Finding scope, known issues and review history | All roles |
 | `${pr_description}` | PR description accuracy | The orchestrator and `docs-reviewer` |
 | `${maintainer}` | The maintainer role and review criteria | Both maintainer reviewers |
 | `${ci_environment}` | CI restrictions | Every subagent except `disprove-reviewer` |
@@ -553,6 +610,17 @@ under `append_child_task_body`.
 
 The unit tests and the workflow's runtime probes check that instructions expand and load, tasks
 are assembled in order, and sources are readable. They do not measure review quality.
+
+## Finding scope
+
+Reviews keep existing defects and unrelated suggestions in an "Out of scope / existing issues"
+section. These findings retain their evidence, severity and attribution but do not count as required
+PR fixes. They appear in the main review body and Checks, with separate IDs and counts, and are
+excluded from individual finding comments.
+Adding a caller does not by itself make an existing helper bug a required fix. Reviewers must
+identify misuse or a concrete regression in the changed integration; a helper fix may land
+separately as a prerequisite. The Checker validates each correctness claim and its scope separately,
+including when the report contains only out-of-scope findings.
 
 ## Finding feedback
 
