@@ -2576,14 +2576,7 @@ fn validate_end_version(
         .ok_or(KernelError::EmptyLog)?
         .version;
     if let Some(end_version) = end_version {
-        if effective_version < end_version {
-            return Err(KernelError::MissingVersion(effective_version + 1));
-        }
-        if effective_version > end_version {
-            return Err(KernelError::invalid_log_segment(format!(
-                "effective version {effective_version} is newer than requested end version {end_version}"
-            )));
-        }
+        check_end_version(effective_version, end_version)?;
     }
     Ok(effective_version)
 }
@@ -2614,17 +2607,21 @@ fn validate_end_version_with_compactions(
             ))
             .max()
             .ok_or(KernelError::EmptyLog)?;
-    require!(
-        latest >= end_version,
-        KernelError::MissingVersion(latest + 1)
-    );
-    require!(
-        latest == end_version,
-        KernelError::invalid_log_segment(format!(
-            "effective version {latest} is newer than requested end version {end_version}"
-        ))
-    );
+    check_end_version(latest, end_version)?;
     Ok(latest)
+}
+
+/// Requires the effective version to match the requested target.
+fn check_end_version(effective_version: Version, end_version: Version) -> KernelResult<()> {
+    if effective_version < end_version {
+        return Err(KernelError::MissingVersion(effective_version + 1));
+    }
+    if effective_version > end_version {
+        return Err(KernelError::invalid_log_segment(format!(
+            "effective version {effective_version} is newer than requested end version {end_version}"
+        )));
+    }
+    Ok(())
 }
 
 /// Validates the `latest_commit_file` field of a [`LogSegmentFiles`]. Enforces:

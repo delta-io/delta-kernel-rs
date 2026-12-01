@@ -73,8 +73,8 @@ pub(crate) enum PublicationWatermark {
 /// load a fresh snapshot from storage instead. Incremental scans fall back when their original
 /// commits are absent. Original commit file statistics and CRC advancement require the
 /// corresponding original commits. Timestamp lookup may require the original commit at the snapshot
-/// version because compaction commits do not preserve `commitInfo`. Compaction-only coverage is not
-/// supported for adaptive metadata tables (AMT).
+/// version because compaction commits do not preserve `commitInfo`. Hints that omit original
+/// commits are not supported for adaptive metadata tables (AMT).
 ///
 /// Operations requiring omitted original replay files return
 /// [`KernelError::OriginalCommitsUnavailable`], separately from storage read failures.
@@ -1064,30 +1064,48 @@ mod tests {
         assert!(!expected_paths.contains(&"probe-2.parquet".to_owned()));
         assert_eq!(scan_paths(hinted.clone(), engine)?, expected_paths);
 
-        // Given cached scan metadata at version 1.
-        let previous = Snapshot::builder_for(root).at_version(1).build(engine)?;
-        let cached = previous
-            .scan_builder()
-            .build()?
-            .scan_metadata(engine)?
-            .map(|batch| batch?.scan_files.apply_selection_vector())
-            .collect::<KernelResult<Vec<_>>>()?;
+        let missing_originals = "original commit metadata is unavailable";
         let scan = hinted.clone().scan_builder().build()?;
-        assert!(!cached.is_empty());
-        let cache_used = Arc::new(AtomicBool::new(false));
-        let cache_used_by_scan = cache_used.clone();
-        let cached = cached.into_iter().inspect(move |_| {
-            cache_used_by_scan.store(true, Ordering::Relaxed);
-        });
-        // When the cache is supplied, then reuse requires a tail containing all original commits.
-        let mut from_cached = Vec::new();
-        for batch in scan.scan_metadata_from(engine, 1, cached, None)? {
-            from_cached =
-                batch?.visit_scan_files(from_cached, |paths, file| paths.push(file.path))?;
+        for cached_version in [0, 1, 3] {
+            // GIVEN: cached metadata before/at the optional checkpoint, or at the snapshot version.
+            let previous = Snapshot::builder_for(root)
+                .at_version(cached_version)
+                .build(engine)?;
+            let cached = previous
+                .scan_builder()
+                .build()?
+                .scan_metadata(engine)?
+                .map(|batch| Ok(batch?.scan_files.apply_selection_vector()?))
+                .collect::<Result<Vec<_>>>()?;
+            if cached_version > 0 {
+                assert!(!cached.is_empty());
+            }
+            let cache_used = Arc::new(AtomicBool::new(false));
+            let cache_used_by_scan = cache_used.clone();
+            let mut cached = cached.into_iter();
+            let cached = std::iter::from_fn(move || {
+                cache_used_by_scan.store(true, Ordering::Relaxed);
+                cached.next()
+            });
+            // WHEN: supplying cached metadata to the hinted scan.
+            let result = scan.scan_metadata_from(engine, cached_version, cached, None);
+            let expect_reuse = cached_version == 3 || (original_tail && cached_version == 1);
+            let checkpoint_fallback = checkpoint && cached_version == 0;
+            // THEN: reuse needs no replay at the same version, or a complete original commit tail.
+            // A newer checkpoint preserves full replay; other missing original commits are errors.
+            if expect_reuse || checkpoint_fallback {
+                let mut from_cached = Vec::new();
+                for batch in result? {
+                    from_cached = batch?
+                        .visit_scan_files(from_cached, |paths, file| paths.push(file.path))?;
+                }
+                from_cached.sort();
+                assert_eq!(from_cached, expected_paths);
+            } else {
+                assert_result_error_with_message(result, missing_originals);
+            }
+            assert_eq!(cache_used.load(Ordering::Relaxed), expect_reuse);
         }
-        from_cached.sort();
-        assert_eq!(from_cached, expected_paths);
-        assert_eq!(cache_used.load(Ordering::Relaxed), original_tail);
         let incremental = hinted.clone().incremental_scan_builder(1).build(engine)?;
         assert_eq!(incremental.is_some(), original_tail);
 
@@ -1095,7 +1113,6 @@ mod tests {
         let segment = hinted.log_segment();
         let reader = hinted.reader();
         let crc = hinted.base_crc();
-        let missing_originals = "original commit metadata is unavailable";
         if crc_version == Some(3) {
             let pm = segment.read_protocol_metadata_opt(&PanicEngine, crc)?;
             assert_eq!(pm.protocol.as_ref(), Some(config.protocol()));

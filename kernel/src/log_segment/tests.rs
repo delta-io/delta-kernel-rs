@@ -2237,11 +2237,13 @@ fn try_new_selects_complete_cover_and_preserves_original_guards(
     #[case] end: Version,
     #[case] expected: &[ExpectedFile],
 ) {
+    // GIVEN: original commits and compaction commits that together cover the requested range.
     let root = Url::parse("memory:///_delta_log/").unwrap();
     let commits: Vec<_> = originals
         .iter()
         .map(|version| create_log_path(&format!("{root}{version:020}.json")))
         .collect();
+    // WHEN: constructing a segment from the supplied inventory.
     let segment = LogSegment::try_new(
         LogSegmentFiles {
             latest_commit_file: commits.last().cloned(),
@@ -2257,6 +2259,7 @@ fn try_new_selects_complete_cover_and_preserves_original_guards(
         None,
     )
     .unwrap();
+    // THEN: retain all candidates and select a complete, non-overlapping replay cover.
     assert_eq!(segment.listed.ascending_commit_files, commits);
     assert_eq!(extract_compaction_ranges(&segment), compactions);
     assert_eq!(
@@ -2267,6 +2270,7 @@ fn try_new_selects_complete_cover_and_preserves_original_guards(
             .collect_vec(),
         expected_cover_locations(&root, expected),
     );
+    // THEN: operations requiring original commits succeed only when all of them are retained.
     if originals.len() == (end + 1) as usize {
         segment.require_original_commits().unwrap();
     } else {
@@ -2760,22 +2764,39 @@ fn test_validate_listed_log_file_different_multipart_checkpoint_versions() {
 #[case::duplicate_versions(&[1, 1], None)]
 #[case::gap_before_out_of_order(&[0, 2, 1], None)]
 #[case::newer_than_requested_end(&[1, 2], Some(1))]
+#[case::newer_than_requested_end_with_full_prefix(&[0, 1, 2, 3], Some(2))]
 fn test_validate_listed_log_file_invalid_commit_sequence(
     #[case] versions: &[Version],
     #[case] end_version: Option<Version>,
+    #[values(false, true)] with_compaction: bool,
 ) {
+    // GIVEN: an invalid original commit sequence, with or without a compaction commit candidate.
     let table_root = Url::parse("file:///test_table/").unwrap();
     let log_root = table_root.join("_delta_log/").unwrap();
+    let commits = commits(&table_root, versions.iter().copied());
+    // WHEN: validating the inventory against its requested target.
     let result = LogSegment::try_new(
         LogSegmentFiles {
-            ascending_commit_files: commits(&table_root, versions.iter().copied()),
+            latest_commit_file: commits.last().cloned(),
+            ascending_commit_files: commits,
+            ascending_compaction_files: with_compaction
+                .then(|| compaction(&table_root, 0, 1))
+                .into_iter()
+                .collect(),
             ..Default::default()
         },
         log_root,
         end_version,
         None,
     );
-    assert!(matches!(result, Err(KernelError::InvalidLogSegment(_))));
+    // THEN: both paths reject the sequence, including original commits beyond an explicit target.
+    assert!(matches!(&result, Err(KernelError::InvalidLogSegment(_))));
+    if let Some(end_version) = end_version {
+        assert_result_error_with_message(
+            result,
+            &format!("is newer than requested end version {end_version}"),
+        );
+    }
 }
 
 #[rstest]

@@ -1294,6 +1294,9 @@ impl Scan {
     /// with `TIMESTAMP` partition columns,
     /// if `existing_version` exceeds the snapshot version, or if scan metadata cannot be
     /// restored or read.
+    /// Advancing cached metadata requires original commits after `existing_version`, or returns
+    /// [`KernelError::OriginalCommitsUnavailable`]. If a newer checkpoint prevents reuse, the
+    /// existing metadata is discarded and a full scan is performed instead.
     #[allow(unused)]
     #[internal_api]
     pub(crate) fn scan_metadata_from(
@@ -1385,13 +1388,12 @@ impl Scan {
             ));
         }
 
-        // Reusing cached state needs every intervening original commit. The log segment retains
-        // original commits only after its checkpoint, so it cannot update an earlier hint.
-        // A hint may also omit original commits covered by compaction commits. In either case,
-        // disregard the cached data hint and perform a full scan.
+        // If the current log segment contains a checkpoint newer than the hint version
+        // we disregard the existing data hint, and perform a full scan. The current log segment
+        // only has deltas after the checkpoint, so we cannot update from prior versions.
         // TODO: we may be able to apply heuristics or other logic to try and fetch missing deltas
         // from the log.
-        if !log_segment.has_original_commits(Some(existing_version), self.snapshot.version()) {
+        if matches!(log_segment.checkpoint_version, Some(v) if v > existing_version) {
             return Ok(Box::new(self.scan_metadata_with_engine(engine)?));
         }
         // Likewise for an AMT checkpoint action: commits at or below its version may no longer be
@@ -1402,6 +1404,8 @@ impl Scan {
         {
             return Ok(Box::new(self.scan_metadata(engine)?));
         }
+
+        log_segment.require_original_commits_after(existing_version)?;
 
         // create a new log segment containing only the commits added after the version hint.
         let mut ascending_commit_files = log_segment.listed.ascending_commit_files.clone();
