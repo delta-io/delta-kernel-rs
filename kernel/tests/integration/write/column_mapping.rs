@@ -8,6 +8,7 @@ use delta_kernel::arrow::array::{
     Array, ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray, StructArray,
 };
 use delta_kernel::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
+use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointConfig};
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
@@ -75,12 +76,12 @@ async fn test_column_mapping_write(
         ColumnMappingMode::Id => "id",
         ColumnMappingMode::Name => "name",
     };
-    let mut latest_snapshot = create_table_and_load_snapshot(
-        &table_path,
-        schema.clone(),
-        engine.as_ref(),
-        &[("delta.columnMapping.mode", mode_str)],
-    )?;
+    let mut properties = vec![("delta.columnMapping.mode", mode_str)];
+    if declarative {
+        properties.push(("delta.feature.v2Checkpoint", "supported"));
+    }
+    let mut latest_snapshot =
+        create_table_and_load_snapshot(&table_path, schema.clone(), engine.as_ref(), &properties)?;
 
     // Get physical field paths for stats verification (top-level and nested)
     let cm = latest_snapshot
@@ -118,7 +119,8 @@ async fn test_column_mapping_write(
 
     // Step 3: Checkpoint and verify add.stats uses correct column names
     let snapshot_for_checkpoint = latest_snapshot.clone();
-    snapshot_for_checkpoint.checkpoint(checkpoint_engine.as_ref(), None)?;
+    let spec = declarative.then_some(CheckpointSpec::V2(V2CheckpointConfig::NoSidecar));
+    snapshot_for_checkpoint.checkpoint(checkpoint_engine.as_ref(), spec.as_ref())?;
     let ckpt_snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
     let add_actions = read_add_infos(&ckpt_snapshot, engine.as_ref())?;
     let mut all_stats: Vec<_> = add_actions

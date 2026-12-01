@@ -448,8 +448,16 @@ async fn test_dv_update_stats_tight_bound(
         "protocol": {
             "minReaderVersion": 3,
             "minWriterVersion": 7,
-            "readerFeatures": ["deletionVectors"],
-            "writerFeatures": ["deletionVectors"],
+            "readerFeatures": if declarative {
+                vec!["deletionVectors", "v2Checkpoint"]
+            } else {
+                vec!["deletionVectors"]
+            },
+            "writerFeatures": if declarative {
+                vec!["deletionVectors", "v2Checkpoint"]
+            } else {
+                vec!["deletionVectors"]
+            },
         }
     });
     let metadata = serde_json::json!({

@@ -1121,7 +1121,16 @@ async fn test_write_checksum_after_checkpoint_with_stale_base_resolves_from_chec
         delta_kernel::transaction::UpdateTableOperation::Write,
         "test-engine",
         true,
-        |builder| builder,
+        |builder| {
+            if declarative {
+                builder.with_table_properties_added([
+                    ("delta.checkpoint.writeStatsAsStruct", "false"),
+                    ("delta.checkpoint.writeStatsAsJson", "true"),
+                ])
+            } else {
+                builder
+            }
+        },
     )?
     .commit(engine.as_ref())?
     .unwrap_committed();

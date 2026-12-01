@@ -7,6 +7,7 @@ use delta_kernel::actions::{MAX_VALUES, MIN_VALUES};
 use delta_kernel::arrow::array::{Array, Int64Array, StringArray, StructArray};
 use delta_kernel::arrow::compute::concat_batches;
 use delta_kernel::arrow::record_batch::RecordBatch;
+use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointConfig};
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::expressions::{ArrayData, ColumnName, MapData, Scalar, column_name};
@@ -129,6 +130,12 @@ fn setup_clustered_table(
 
     let _ = create_table_txn(table_url.as_str(), schema, "Test/1.0", true)
         .with_table_properties([("delta.columnMapping.mode", cm_mode)])
+        .with_table_properties(
+            table_properties
+                .iter()
+                .copied()
+                .filter(|(key, _)| *key == "delta.feature.v2Checkpoint"),
+        )
         .with_data_layout(DataLayout::Clustered {
             columns: clustering_cols,
         })
@@ -251,14 +258,18 @@ async fn test_clustered_table_write_has_stats_parsed(
     let _ = tracing_subscriber::fmt::try_init();
 
     let clustering_cols = vec![column_name!("row_number"), column_name!("address.street")];
+    let mut table_properties = vec![
+        ("delta.checkpoint.writeStatsAsStruct", "true"),
+        ("delta.dataSkippingNumIndexedCols", "0"),
+    ];
+    if declarative {
+        table_properties.push(("delta.feature.v2Checkpoint", "supported"));
+    }
     let setup = setup_clustered_table(
         cm_mode,
         nested_schema()?,
         clustering_cols.clone(),
-        &[
-            ("delta.checkpoint.writeStatsAsStruct", "true"),
-            ("delta.dataSkippingNumIndexedCols", "0"),
-        ],
+        &table_properties,
     )?;
     let engine = &setup.engine;
     let mut snapshot = setup.snapshot;
@@ -290,7 +301,8 @@ async fn test_clustered_table_write_has_stats_parsed(
             .into_inner();
 
     let checkpoint_engine = checkpoint_engine(engine.clone(), None, declarative);
-    snapshot.checkpoint(checkpoint_engine.as_ref(), None)?;
+    let spec = declarative.then_some(CheckpointSpec::V2(V2CheckpointConfig::NoSidecar));
+    snapshot.checkpoint(checkpoint_engine.as_ref(), spec.as_ref())?;
 
     // Read checkpoint parquet directly to verify stats_parsed contains only clustering columns.
     // `ScanBuilder::with_stats(StatsOptions::all())` doesn't support stats_parsed when

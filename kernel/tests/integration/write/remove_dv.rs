@@ -52,7 +52,7 @@ use url::Url;
 
 use crate::common::write_utils::{
     checkpoint_engine, checkpoint_modes, create_dv_table_with_files, get_scan_files,
-    get_simple_int_schema, sequential_dv_descriptors, set_table_properties,
+    get_simple_int_schema, rewrite_commit, sequential_dv_descriptors, set_table_properties,
     write_data_and_check_result_and_stats,
 };
 
@@ -2244,6 +2244,25 @@ async fn test_remove_files_after_predicate_scan_includes_stats_parsed(
         setup_test_tables(schema.clone(), &[], Some(&tmp_url), "test_table").await?
     {
         let engine = Arc::new(engine);
+
+        if declarative && use_struct_stats_checkpoint {
+            rewrite_commit(
+                table_url.to_file_path().unwrap().to_str().unwrap(),
+                0,
+                |action| {
+                    if let Some(protocol) = action.get_mut("protocol") {
+                        *protocol = serde_json::json!({
+                            "minReaderVersion": 3,
+                            "minWriterVersion": 7,
+                            "readerFeatures": ["v2Checkpoint"],
+                            "writerFeatures": ["v2Checkpoint"],
+                        });
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
 
         // Write data (two parquet files with numbers [1,2,3] and [4,5,6]).
         write_data_and_check_result_and_stats(table_url.clone(), schema.clone(), engine.clone(), 1)

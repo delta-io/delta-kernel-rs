@@ -841,13 +841,20 @@ async fn test_predicate_on_file_sub_field_skips_files(
     #[values("none", "id", "name")] cm_mode: &str,
     #[values(false /* checkpoint */, true /* checkpoint */)] checkpoint: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let properties = [
+    let mut properties = vec![
         ("delta.columnMapping.mode", cm_mode),
         // A checkpoint then holds only struct statistics, so skipping must use them.
         ("delta.checkpoint.writeStatsAsStruct", "true"),
         ("delta.checkpoint.writeStatsAsJson", "false"),
     ];
-    let checkpoint = checkpoint.then_some(CheckpointSpec::V1);
+    if declarative && checkpoint {
+        properties.push(("delta.feature.v2Checkpoint", "supported"));
+    }
+    let checkpoint = checkpoint.then_some(if declarative {
+        CheckpointSpec::V2(V2CheckpointConfig::NoSidecar)
+    } else {
+        CheckpointSpec::V1
+    });
     let (_tmp_dir, engine, snapshot) =
         write_file_skipping_table(&properties, checkpoint, declarative).await?;
     let files = scan_file_count(&snapshot, engine.as_ref(), predicate.clone())?;

@@ -261,7 +261,7 @@ impl<'a> MetadataPlanner<'a> {
 
     /// Reads and filters selected actions, attaches their identity key, then prepares metadata.
     /// Representation is determined from the source shape and the requested options.
-    /// Native stats take precedence unless null or missing a required deletion-vector count.
+    /// Native stats take precedence when usable for collation bounds and deletion-vector counts.
     fn build_metadata_plan(
         &self,
         source: ActionSource,
@@ -300,6 +300,13 @@ impl<'a> MetadataPlanner<'a> {
                                 col!(ADD_NAME, "deletionVector").is_null(),
                             )
                         };
+                        // Preserve JSON collation bounds without losing native-only rows.
+                        let use_native =
+                            if self.read_collations && !schema.contains(COLLATION_STATS) {
+                                Predicate::and(use_native, col!(ADD_NAME, STATS).is_null())
+                            } else {
+                                use_native
+                            };
                         let patch = if self.stats.synthesize_json {
                             let json = Expr::case_when(
                                 [(
