@@ -24,7 +24,7 @@ use delta_kernel::{
     schema::StructType,
     struct_patch::ProjectionStructPatchBuilder,
 };
-use delta_kernel_workloads::models::Spec;
+use delta_kernel_workloads::models::{ReadExpected, SnapshotExpected, Spec, TimeTravel};
 use test_utils::copy_directory;
 use url::Url;
 
@@ -115,8 +115,27 @@ pub(super) fn execute_checkpoint_workload(
         if path.extension().is_some_and(|ext| ext == "json")
             && let LoadedTestCase::Supported(test) = TestCase::load(&path)?
         {
+            let time_travel = match &test.spec {
+                Spec::Read(spec) => spec.time_travel.as_ref(),
+                Spec::SnapshotConstruction(spec) => spec.time_travel.as_ref(),
+                Spec::Checkpoint { .. } => continue,
+            };
+            let companion_version = time_travel.map(TimeTravel::as_version).transpose();
+            // Standalone specs cover older versions whose history cleanup removed.
+            if matches!(companion_version, Ok(Some(target)) if target < version) {
+                continue;
+            }
             match &test.spec {
                 Spec::Read(spec) => {
+                    if matches!(spec.expected.as_ref(), Some(ReadExpected::Error { .. })) {
+                        execute_and_validate_workload(
+                            engine.clone(),
+                            &written_root,
+                            &test.spec,
+                            &test.expected_dir(),
+                        )?;
+                        continue;
+                    }
                     // Compare successful reads directly; golden data may have timestamp precision
                     // divergences already covered by the standalone read specs.
                     let expected = execute_read_workload(source_engine.clone(), table_root, spec)?;
@@ -125,20 +144,31 @@ pub(super) fn execute_checkpoint_workload(
                     let actual = execute_read_workload(engine.clone(), &written_root, spec)?;
                     assert_data_matches(actual.batches, &schema, expected)?;
                 }
-                Spec::SnapshotConstruction(_) => {
+                Spec::SnapshotConstruction(snapshot_spec) => {
                     execute_and_validate_workload(
                         engine.clone(),
                         &written_root,
                         &test.spec,
                         &test.expected_dir(),
                     )?;
+                    if matches!(
+                        snapshot_spec.expected.as_ref(),
+                        Some(SnapshotExpected::Error { .. })
+                    ) {
+                        continue;
+                    }
+                    let mut builder = Snapshot::builder_for(&written_root);
+                    if let Some(target) = companion_version? {
+                        builder = builder.at_version(target);
+                    }
+                    let companion = builder.build(engine.as_ref())?;
                     let spec: serde_json::Value =
                         serde_json::from_reader(std::fs::File::open(path)?)?;
                     let expected = &spec["expected"];
                     for txn in expected["setTransactions"].as_array().into_iter().flatten() {
                         let txn: SetTransaction = serde_json::from_value(txn.clone())?;
                         assert_eq!(
-                            reloaded
+                            companion
                                 .reader()
                                 .get_app_id_version(txn.app_id(), engine.as_ref())?,
                             Some(txn.version())
@@ -146,7 +176,7 @@ pub(super) fn execute_checkpoint_workload(
                     }
                     for domain in expected["domainMetadata"].as_array().into_iter().flatten() {
                         assert_eq!(
-                            reloaded.reader().get_domain_metadata(
+                            companion.reader().get_domain_metadata(
                                 domain["domain"].as_str().ok_or("Missing domain")?,
                                 engine.as_ref(),
                             )?,
@@ -207,4 +237,124 @@ fn checkpoint_actions(
         .map(|batch| batch?.apply_selection_vector()?.try_into_record_batch())
         .collect::<KernelResult<Vec<_>>>()?;
     Ok(concat_batches(&batches[0].schema(), &batches)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use delta_kernel::committer::FileSystemCommitter;
+    use delta_kernel::schema::schema_ref;
+    use delta_kernel::transaction::UpdateTableOperation;
+    use delta_kernel::transaction::create_table::create_table;
+    use serde_json::{Value, json};
+    use test_case::test_case;
+
+    use super::*;
+
+    #[test_case("expected_read_error", None; "validates_expected_read_error")]
+    #[test_case("removed_history", Some(0); "skips_companions_before_checkpoint")]
+    #[test_case("snapshot_state", Some(2); "checks_explicit_later_state")]
+    #[test_case("snapshot_state", None; "checks_latest_state")]
+    #[test_case("snapshot_state", Some(1); "checks_checkpoint_version_state")]
+    #[test_case("expected_snapshot_error", None; "keeps_expected_snapshot_error_valid")]
+    fn checkpoint_companions_respect_expected_results_and_versions(
+        scenario: &str,
+        companion_version: Option<u64>,
+    ) -> KernelResult<(), Box<dyn std::error::Error>> {
+        let case = tempfile::tempdir()?;
+        let table_path = case.path().join("delta");
+        std::fs::create_dir(&table_path)?;
+        let table_root = Url::from_directory_path(&table_path).unwrap();
+        let source_engine = test_utils::create_default_engine(&table_root)?;
+        let mut snapshot = create_table(
+            &table_root,
+            schema_ref! { nullable "id": INTEGER },
+            "acceptance-test",
+            true,
+        )
+        .with_table_properties([("delta.feature.domainMetadata", "supported")])
+        .with_transaction_id("job", 0)
+        .with_domain_metadata("app.config", "v0")
+        .build(source_engine.as_ref(), Box::new(FileSystemCommitter::new()))?
+        .commit(source_engine.as_ref())?
+        .unwrap_post_commit_snapshot();
+        for version in 1..=2 {
+            snapshot = snapshot
+                .update_table(UpdateTableOperation::Write, "acceptance-test", true)
+                .with_transaction_id("job", version)
+                .with_domain_metadata("app.config", format!("v{version}"))
+                .build(source_engine.as_ref(), Box::new(FileSystemCommitter::new()))?
+                .commit(source_engine.as_ref())?
+                .unwrap_post_commit_snapshot();
+        }
+        assert_eq!(snapshot.version(), 2);
+
+        let specs = case.path().join("specs");
+        std::fs::create_dir(&specs)?;
+        std::fs::write(
+            specs.join("successful_read.json"),
+            json!({"type": "read", "expected": {"rowCount": 0}}).to_string(),
+        )?;
+        let mut companion = match scenario {
+            "expected_read_error" => json!({
+                "type": "read",
+                "version": -1,
+                "error": {"errorCode": "DELTA_TABLE_RESTORE_VERSION_INVALID"}
+            }),
+            "expected_snapshot_error" => json!({
+                "type": "snapshotConstruction",
+                "version": -1,
+                "error": {"errorCode": "DELTA_TABLE_RESTORE_VERSION_INVALID"}
+            }),
+            "removed_history" => {
+                std::fs::write(
+                    specs.join("historical_read.json"),
+                    json!({"type": "read", "version": 0, "expected": {"rowCount": 0}}).to_string(),
+                )?;
+                json!({
+                    "type": "snapshotConstruction",
+                    "expected": {
+                        "protocol": snapshot.table_configuration().protocol(),
+                        "metadata": snapshot.table_configuration().metadata()
+                    }
+                })
+            }
+            "snapshot_state" => {
+                let expected_version = companion_version.unwrap_or(2);
+                json!({
+                    "type": "snapshotConstruction",
+                    "expected": {
+                        "protocol": snapshot.table_configuration().protocol(),
+                        "metadata": snapshot.table_configuration().metadata(),
+                        "setTransactions": [{"appId": "job", "version": expected_version}],
+                        "domainMetadata": [{
+                            "domain": "app.config",
+                            "configuration": format!("v{expected_version}")
+                        }]
+                    }
+                })
+            }
+            _ => unreachable!(),
+        };
+        if let Some(version) = companion_version {
+            companion["version"] = Value::from(version);
+        }
+        std::fs::write(specs.join("companion.json"), companion.to_string())?;
+        execute_checkpoint_workload(
+            source_engine,
+            &table_root,
+            1,
+            &case.path().join("expected/checkpoint"),
+        )?;
+        assert!(
+            table_path
+                .join("_delta_log/00000000000000000000.json")
+                .is_file()
+        );
+        assert!(
+            !table_path
+                .join("_delta_log/00000000000000000001.checkpoint.parquet")
+                .exists()
+        );
+        Ok(())
+    }
 }
