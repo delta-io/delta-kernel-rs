@@ -475,43 +475,43 @@ fn visit_expression_literal_decimal_impl(
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NullableType {
-    /// Null of type `boolean`.
+    /// Boolean type.
     Boolean,
-    /// Null of type `byte` (8-bit signed integer).
+    /// Byte type (8-bit signed integer).
     Byte,
-    /// Null of type `short` (16-bit signed integer).
+    /// Short type (16-bit signed integer).
     Short,
-    /// Null of type `integer` (32-bit signed integer).
+    /// Integer type (32-bit signed integer).
     Integer,
-    /// Null of type `long` (64-bit signed integer).
+    /// Long type (64-bit signed integer).
     Long,
-    /// Null of type `float` (32-bit IEEE 754).
+    /// Float type (32-bit IEEE 754).
     Float,
-    /// Null of type `double` (64-bit IEEE 754).
+    /// Double type (64-bit IEEE 754).
     Double,
-    /// Null of type `string`.
+    /// String type.
     String,
-    /// Null of type `binary`.
+    /// Binary type.
     Binary,
-    /// Null of type `date` (days since epoch).
+    /// Date type (days since epoch).
     Date,
-    /// Null of type `timestamp` (microseconds since epoch, UTC-adjusted).
+    /// Timestamp type (microseconds since epoch, UTC-adjusted).
     Timestamp,
-    /// Null of type `timestamp_ntz` (microseconds since epoch, no timezone).
+    /// Timestamp without time zone type (microseconds since epoch).
     TimestampNtz,
-    /// Null of a decimal type with its precision and scale.
+    /// Decimal type with its precision and scale.
     Decimal { precision: u8, scale: u8 },
-    /// Null of the year-month interval family.
+    /// Year-month interval type.
     IntervalYearMonth,
-    /// Null of the day-time interval family.
+    /// Day-time interval type.
     IntervalDayTime,
-    /// A type that this descriptor cannot reconstruct, such as a struct, array, map, variant,
-    /// void, geometry, or geography.
+    /// A type this descriptor cannot reconstruct, such as a struct, array, map, variant, void,
+    /// geometry, or geography.
     NonPrimitive,
 }
 
 impl NullableType {
-    /// Convert a [`DataType`] to the descriptor used for its typed null.
+    /// Convert a [`DataType`] to its C-compatible descriptor.
     pub(crate) fn from_data_type(data_type: &DataType) -> Self {
         match data_type {
             DataType::Primitive(primitive) => match primitive {
@@ -541,10 +541,10 @@ impl NullableType {
         }
     }
 
-    /// Reconstruct the [`DataType`] described by this typed-null value.
+    /// Reconstruct the [`DataType`] represented by this descriptor.
     ///
     /// Returns an error for [`NonPrimitive`](Self::NonPrimitive), which does not contain enough
-    /// information to reconstruct a complex type.
+    /// information to reconstruct the type.
     pub(crate) fn to_data_type(self) -> KernelResult<DataType> {
         let data_type = match self {
             Self::Boolean => DataType::BOOLEAN,
@@ -566,7 +566,7 @@ impl NullableType {
             Self::IntervalDayTime => DataType::INTERVAL_DAY_TIME,
             Self::NonPrimitive => {
                 return Err(delta_kernel::KernelError::generic(
-                    "Non-primitive null types cannot be reconstructed from NullableType. \
+                    "Non-primitive types cannot be reconstructed from NullableType. \
                      Use opaque expressions or a schema visitor instead.",
                 ));
             }
