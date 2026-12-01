@@ -31,26 +31,21 @@ pub unsafe extern "C" fn engine_data_length(data: &mut Handle<ExclusiveEngineDat
     data.len()
 }
 
-/// Allow an engine to "unwrap" an [`ExclusiveEngineData`] into the raw pointer for the case it
-/// wants to use its own engine data format
+/// Borrow a pointer to the concrete [`EngineData`] allocation behind `data`.
+///
+/// The handle retains ownership. The pointer must not be freed directly; release the data with
+/// [`crate::free_engine_data`] after all uses of this pointer. The pointer identifies the concrete
+/// Rust engine-data value, which may wrap the engine's underlying data representation.
 ///
 /// # Safety
 ///
-/// `data_handle` must be a valid pointer to a kernel allocated `ExclusiveEngineData`. The Engine
-/// must ensure the handle outlives the returned pointer.
-// TODO(frj): What is the engine actually doing with this method?? If we need access to raw extern
-// pointers, we will need to define an `ExternEngineData` trait that exposes such capability, along
-// with an ExternEngineDataVtable that implements it. See `ExternEngine` and `ExternEngineVtable`
-// for examples of how that works.
+/// `data` must be a valid handle and outlive every use of the returned pointer. The engine must
+/// access the pointer only as its original concrete `EngineData` type, respecting Rust aliasing
+/// requirements and excluding concurrent access through the handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn get_raw_engine_data(mut data: Handle<ExclusiveEngineData>) -> *mut c_void {
-    let ptr = unsafe { get_raw_engine_data_impl(&mut data) } as *mut dyn EngineData;
-    ptr as _
-}
-
-unsafe fn get_raw_engine_data_impl(data: &mut Handle<ExclusiveEngineData>) -> &mut dyn EngineData {
-    let _data = unsafe { data.as_mut() };
-    todo!() // See TODO comment for EngineData
+    let ptr = unsafe { data.as_mut() } as *mut dyn EngineData;
+    ptr.cast()
 }
 
 /// Struct to allow binding to the arrow [C Data
@@ -188,11 +183,12 @@ unsafe fn get_engine_data_impl(
 mod tests {
     use std::sync::Arc;
 
-    use delta_kernel::arrow::array::{Array, Int32Array, StructArray};
+    use delta_kernel::arrow::array::{Array, ArrayRef, Int32Array, StructArray};
     use delta_kernel::arrow::datatypes::{DataType, Field};
     use delta_kernel::arrow::ffi::to_ffi;
 
     use super::*;
+    use crate::free_engine_data;
 
     /// Build a one-column `ArrowFFIData` we can use as a free-target. Mirrors the layout
     /// produced by [`ArrowFFIData::try_from_engine_data`] (a struct array exported via
@@ -204,6 +200,23 @@ mod tests {
         let array_data = struct_array.into_data();
         let (array, schema) = to_ffi(&array_data).expect("to_ffi");
         ArrowFFIData { array, schema }
+    }
+
+    #[test]
+    fn get_raw_engine_data_borrows_the_concrete_allocation() {
+        let column = Arc::new(Int32Array::from(vec![1, 2, 3]));
+        let batch = RecordBatch::try_from_iter([("x", column.clone() as ArrayRef)]).unwrap();
+        let data: Box<dyn EngineData> = Box::new(ArrowEngineData::new(batch));
+        let expected = (data.as_ref() as *const dyn EngineData).cast::<c_void>();
+        let mut handle: Handle<ExclusiveEngineData> = data.into();
+
+        let pointer = unsafe { get_raw_engine_data(handle.shallow_copy()) };
+        assert_eq!(pointer.cast_const(), expected);
+        assert_eq!(unsafe { engine_data_length(&mut handle) }, 3);
+        assert_eq!(Arc::strong_count(&column), 2);
+
+        unsafe { free_engine_data(handle) };
+        assert_eq!(Arc::strong_count(&column), 1);
     }
 
     #[test]
