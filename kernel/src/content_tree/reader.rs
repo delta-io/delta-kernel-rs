@@ -166,7 +166,7 @@ impl ReadContext {
 }
 
 /// The Delta stats a read emits as `Add.stats_parsed`, converted from each entry's `content_stats`
-/// and `recordCount`.
+/// and `record_count`.
 pub(crate) struct StatsRead {
     /// The physical Delta stats schema: the type of `Add.stats_parsed`.
     schema: SchemaRef,
@@ -294,13 +294,13 @@ struct LeafRef {
     file_meta: FileMeta,
     /// Tracking info of the referencing root `DataManifest` entry.
     parent_info: TrackingInfo,
-    /// The root entry's decoded `manifestInfo.dv`: the leaf entry positions that are no longer
+    /// The root entry's decoded `manifest_info.dv`: the leaf entry positions that are no longer
     /// live. `None` when absent or empty.
     manifest_dv: Option<MumblingBitmap>,
-    /// The root entry's `manifestInfo.formatVersion`: the format version the leaf was written
+    /// The root entry's `manifest_info.format_version`: the format version the leaf was written
     /// with.
     format_version: i32,
-    /// Whether the root entry carries a non-empty `columnFiles` list: column updates to the leaf.
+    /// Whether the root entry carries a non-empty `column_files` list: column updates to the leaf.
     has_column_files: bool,
     /// Whether the root entry's stats rule out every row of the leaf, so it is not read.
     skipped: bool,
@@ -442,8 +442,8 @@ struct AddFieldSources {
 }
 
 impl AddFieldSources {
-    /// Root-manifest sources: read `tracking.firstRowId` / `tracking.sequenceNumber` straight off
-    /// the entry (a root entry carries both).
+    /// Root-manifest sources: read `tracking.first_row_id` / `tracking.sequence_number` straight
+    /// off the entry (a root entry carries both).
     fn root() -> Self {
         Self {
             base_row_id: Expression::column([TRACKING, FIRST_ROW_ID]),
@@ -452,7 +452,7 @@ impl AddFieldSources {
     }
 }
 
-/// Column appended to a leaf entry batch holding each entry's resolved `firstRowId`; read as
+/// Column appended to a leaf entry batch holding each entry's resolved `first_row_id`; read as
 /// `Add.baseRowId`.
 const FIRST_ROW_ID_HELPER: &str = "_firstRowId";
 
@@ -488,7 +488,7 @@ impl EntryConverter {
     /// Translates a content-tree entry batch into an `Add`-action batch, keeping only the rows that
     /// read as live data files.
     ///
-    /// An entry becomes an `Add` when its `contentType` is [`DataContentType::Data`] and its
+    /// An entry becomes an `Add` when its `content_type` is [`DataContentType::Data`] and its
     /// tracking status is [live](TrackingStatus::is_live); every other entry is dropped via the
     /// returned selection vector. [`DataContentType::DataManifest`] entries are dropped too:
     /// expanding a leaf manifest into its data files is the caller's responsibility. Rows marked in
@@ -508,7 +508,7 @@ impl EntryConverter {
     /// # Errors
     /// Returns an error if an entry carries an unknown content-type or tracking-status value, if a
     /// delete manifest entry is live, if a selected (live `Data`) entry is not Parquet, has a
-    /// non-zero partition spec id, carries column files, a `modifiedSnapshotId`, or a deletion
+    /// non-zero partition spec id, carries column files, a `modified_snapshot_id`, or a deletion
     /// vector with no `Add` equivalent, if a selected entry's `location` cannot be encoded as an
     /// `Add.path` (see [`amt_location_to_add_path`]), if the evaluator fails to evaluate, or if the
     /// selection vector length exceeds the batch.
@@ -566,7 +566,7 @@ fn make_root_entry_converter(
 /// fields from the root `DataManifest` entry that references the leaf and dropping the entries its
 /// manifest deletion vector removes.
 struct LeafReadContext {
-    /// Next unassigned `firstRowId`.
+    /// Next unassigned `first_row_id`.
     next_first_row_id: i64,
     converter: EntryConverter,
     /// The parent's manifest deletion vector over this leaf's entry positions.
@@ -585,7 +585,7 @@ impl LeafReadContext {
     /// - `ctx`: the per-read values the entry cannot supply (see [`ReadContext`]).
     ///
     /// # Errors
-    /// Returns an error if `parent` has a null `sequenceNumber` or `firstRowId`, or if the
+    /// Returns an error if `parent` has a null `sequence_number` or `first_row_id`, or if the
     /// evaluator cannot be constructed.
     fn new(
         engine: &dyn Engine,
@@ -624,12 +624,12 @@ impl LeafReadContext {
 
     /// Converts one batch of leaf entries into an `Add`-action batch, like
     /// [`EntryConverter::convert`]. Batches must be passed in manifest order, since null
-    /// `firstRowId`s are assigned, and entry positions counted, sequentially across them.
+    /// `first_row_id` values are assigned, and entry positions counted, sequentially across them.
     ///
     /// Entries the manifest deletion vector removes are dropped, but they still take part in
-    /// `firstRowId` assignment, so a surviving entry's row IDs do not change when an earlier entry
-    /// is removed. They are validated like any other leaf entry, except that their `Add`-specific
-    /// checks are skipped.
+    /// `first_row_id` assignment, so a surviving entry's row IDs do not change when an earlier
+    /// entry is removed. They are validated like any other leaf entry, except that their
+    /// `Add`-specific checks are skipped.
     ///
     /// # Errors
     /// Returns an error if an entry is malformed for a leaf (see [`LeafEntryVisitor`]), or any
@@ -674,8 +674,8 @@ impl LeafReadContext {
         };
         match dv.iter_from(end).next() {
             Some(pos) => Err(KernelError::invalid_checkpoint(format!(
-                "AMT leaf manifest '{location}' has {end} entries, but its manifestInfo.dv \
-                 removes position {pos}"
+                "AMT leaf manifest '{location}' has {end} entries, but its \
+                 {MANIFEST_INFO}.{MANIFEST_DV} removes position {pos}"
             ))),
             None => Ok(()),
         }
@@ -827,7 +827,7 @@ impl Iterator for LeafToAddActions {
                 Ok(batch) => self.convert_to_add_actions(batch.as_ref()),
                 Err(e) => Err(e),
             };
-            // Fail every later batch rather than convert it with stale `firstRowId`s.
+            // Fail every later batch rather than convert it with stale `first_row_id` values.
             if result.is_err() {
                 self.pending.clear();
             }
@@ -897,12 +897,12 @@ fn make_entry_converter(
     Ok(EntryConverter { evaluator })
 }
 
-/// Validates each leaf entry and resolves its `firstRowId`, starting from `seed`. Returns the
+/// Validates each leaf entry and resolves its `first_row_id`, starting from `seed`. Returns the
 /// per-row values and the next unassigned row ID.
 ///
-/// An entry with a `firstRowId` keeps it. An `Added` entry without one gets the next unassigned
-/// ID, which then advances by the entry's `recordCount`. Entries in `removed` are assigned IDs
-/// the same way, and may have a null `firstRowId` whatever their status.
+/// An entry with a `first_row_id` keeps it. An `Added` entry without one gets the next unassigned
+/// ID, which then advances by the entry's `record_count`. Entries in `removed` are assigned IDs
+/// the same way, and may have a null `first_row_id` whatever their status.
 ///
 /// # Errors
 /// See [`LeafEntryVisitor`].
@@ -1188,7 +1188,7 @@ fn check_selected_entry<'a>(
     if has_column_files(getters[6].get_struct_list(row, COLUMN_FILES)?)? {
         return Err(unsupported_modification(COLUMN_FILES));
     }
-    // A modification is the only reason to set `modifiedSnapshotId`, and a deletion vector is the
+    // A modification is the only reason to set `modified_snapshot_id`, and a deletion vector is the
     // only one this path recognizes, so a DV-less entry carrying one has an unrecognized
     // modification.
     let modified_snapshot_id: Option<i64> = getters[5].get_opt(row, MODIFIED_SNAPSHOT_ID)?;
@@ -1271,13 +1271,13 @@ impl RowVisitor for ColumnFileCounter {
 /// Visitor behind [`validate_and_assign_first_row_ids`].
 ///
 /// Errors if a leaf entry is not `Data`, has an unknown status, is live and non-`Added` with a null
-/// `sequenceNumber`, or needs a `firstRowId` but has a negative `recordCount`, or if assignment
+/// `sequence_number`, or needs a `first_row_id` but has a negative `record_count`, or if assignment
 /// overflows `i64`. An entry the manifest deletion vector does not remove also errors if it is live
-/// and non-`Added` with a null `firstRowId`.
+/// and non-`Added` with a null `first_row_id`.
 struct LeafEntryVisitor<'r> {
-    /// Next unassigned `firstRowId`.
+    /// Next unassigned `first_row_id`.
     next_first_row_id: i64,
-    /// Resolved `firstRowId` per row, in entry order.
+    /// Resolved `first_row_id` per row, in entry order.
     first_row_ids: Vec<Scalar>,
     removed: RemovedEntries<'r>,
 }
@@ -1334,7 +1334,7 @@ impl RowVisitor for LeafEntryVisitor<'_> {
                 )));
             }
             let status = TrackingStatus::try_from_repr(getters[2].get(row, TRACKING_STATUS)?)?;
-            // Only `Added` entries may inherit `sequenceNumber`. Dropped entries never become an
+            // Only `Added` entries may inherit `sequence_number`. Dropped entries never become an
             // `Add`, so they are not checked.
             let sequence_number: Option<i64> = getters[3].get_opt(row, SEQUENCE_NUMBER)?;
             if status.is_live() && status != TrackingStatus::Added && sequence_number.is_none() {
@@ -1342,14 +1342,14 @@ impl RowVisitor for LeafEntryVisitor<'_> {
                     "AMT content-tree live non-Added leaf entry has a null '{SEQUENCE_NUMBER}'"
                 )));
             }
-            // Unlike the `sequenceNumber` check above, which validates the leaf entry itself, a
-            // missing `firstRowId` only matters for the `baseRowId` of the `Add` the entry becomes.
-            // A removed entry never becomes one, so it may lack a `firstRowId`.
+            // Unlike the `sequence_number` check above, which validates the leaf entry itself, a
+            // missing `first_row_id` only matters for the `baseRowId` of the `Add` the entry
+            // becomes. A removed entry never becomes one, so it may lack a `first_row_id`.
             let needs_first_row_id = status.is_live() && !removed;
             let assigned = match getters[1].get_opt(row, FIRST_ROW_ID)? {
-                // An already-materialized `firstRowId` is kept and does not consume row IDs.
+                // An already-materialized `first_row_id` is kept and does not consume row IDs.
                 Some(existing) => Scalar::Long(existing),
-                // Only `Added` entries are assigned a fresh range of `recordCount` row IDs.
+                // Only `Added` entries are assigned a fresh range of `record_count` row IDs.
                 None if status == TrackingStatus::Added => {
                     let record_count: i64 = getters[0].get(row, RECORD_COUNT)?;
                     if record_count < 0 {
@@ -1807,7 +1807,7 @@ mod tests {
     }
 
     /// Writes `entries` as the leaf manifest at `path` and returns a live root `DataManifest`
-    /// entry referencing it, with the given parent `sequenceNumber` and `firstRowId`.
+    /// entry referencing it, with the given parent `sequence_number` and `first_row_id`.
     fn write_leaf(
         engine: &dyn Engine,
         path: &str,
@@ -1973,7 +1973,7 @@ mod tests {
     /// A live entry's deletion vector reaches its `Add` as a descriptor for the writer's DV file:
     /// `r` with the raw path when the content tree stores its location relative, else `p`. The
     /// deleted rows read back through it, and a DV-less entry in the same batch keeps a null
-    /// `Add.deletionVector`. A `Modified` entry also carries the `modifiedSnapshotId` of the DV
+    /// `Add.deletionVector`. A `Modified` entry also carries the `modified_snapshot_id` of the DV
     /// change.
     #[rstest]
     fn read_add_actions_from_amt_carries_deletion_vector_into_add(
@@ -2138,7 +2138,7 @@ mod tests {
         #[values(ReadShape::AsIs, ReadShape::Split)] shape: ReadShape,
     ) {
         let engine = shaped_engine(shape);
-        // Entries with an explicit `firstRowId` keep it and consume no assigned IDs.
+        // Entries with an explicit `first_row_id` keep it and consume no assigned IDs.
         let existing = |path, first_row_id, sequence_number| {
             with_status(
                 leaf_entry(
@@ -2175,7 +2175,7 @@ mod tests {
             7,
             9000,
         );
-        // An empty `columnFiles` list carries no column updates, so the leaf still reads.
+        // An empty `column_files` list carries no column updates, so the leaf still reads.
         leaf3.column_files = Some(vec![]);
         // Non-live leaves are never read, so their files need not exist.
         let deleted = data_manifest_entry("metadata/gone.parquet", 1, TrackingStatus::Deleted);
@@ -2194,8 +2194,8 @@ mod tests {
         );
 
         let actual = read_tree(&engine, &checkpoint).unwrap();
-        // Null leaf `firstRowId`s are assigned from their parent's, and null sequence numbers
-        // inherit the parent's, across batches.
+        // Null leaf `first_row_id` values are assigned from their parent's, and null sequence
+        // numbers inherit the parent's, across batches.
         let expected = expected_adds(
             &engine,
             &[
@@ -2248,7 +2248,7 @@ mod tests {
     #[case::parent_missing_sequence_number(
         |leaf: &mut ContentTreeNodeEntry| leaf.tracking.sequence_number = None,
         vec![],
-        "missing required tracking field 'sequenceNumber' (leaf manifest \
+        "missing required tracking field 'sequence_number' (leaf manifest \
          'memory:///table/metadata/leaf.parquet')"
     )]
     #[case::data_manifest_in_leaf(
@@ -2271,11 +2271,11 @@ mod tests {
     #[rstest]
     #[case::pre_v4_leaf(
         |leaf: &mut ContentTreeNodeEntry| leaf.manifest_info.as_mut().unwrap().format_version = 0,
-        "has manifestInfo.formatVersion 0"
+        "has manifest_info.format_version 0"
     )]
     #[case::column_files(
         |leaf: &mut ContentTreeNodeEntry| leaf.column_files = Some(vec![test_column_file()]),
-        "has columnFiles set"
+        "has column_files set"
     )]
     fn read_add_actions_from_amt_rejects_unreadable_leaf(
         #[case] edit_parent: fn(&mut ContentTreeNodeEntry),
@@ -2407,7 +2407,7 @@ mod tests {
     )]
     #[case::existing_null_sequence_number(
         |e: &mut ContentTreeNodeEntry| e.tracking.status = TrackingStatus::Existing,
-        "live non-Added leaf entry has a null 'sequenceNumber'"
+        "live non-Added leaf entry has a null 'sequence_number'"
     )]
     fn read_add_actions_from_amt_rejects_malformed_manifest_dv_removed_entry(
         #[case] edit_removed: fn(&mut ContentTreeNodeEntry),
@@ -2424,7 +2424,7 @@ mod tests {
     #[rstest]
     #[case::malformed(
         Bytes::from_static(b"dv"),
-        "'memory:///table/metadata/leaf.parquet' has a malformed manifestInfo.dv"
+        "'memory:///table/metadata/leaf.parquet' has a malformed manifest_info.dv"
     )]
     fn read_add_actions_from_amt_rejects_invalid_manifest_dv(
         #[case] dv: Bytes,
@@ -2481,7 +2481,7 @@ mod tests {
         let checkpoint = write_root(&engine, &[with_manifest_dv(leaf, &[0])]);
         assert_result_error_with_message(
             read_tree(&engine, &checkpoint),
-            "'memory:///table/metadata/leaf.parquet' has 0 entries, but its manifestInfo.dv \
+            "'memory:///table/metadata/leaf.parquet' has 0 entries, but its manifest_info.dv \
              removes position 0",
         );
     }
@@ -2809,7 +2809,7 @@ mod tests {
 
     #[rstest]
     #[case::orc_file_format("orc", Some(0), "has file format 'orc'")]
-    #[case::non_zero_spec_id("parquet", Some(1), "has specId 1")]
+    #[case::non_zero_spec_id("parquet", Some(1), "has spec_id 1")]
     fn live_data_entry_with_unsupported_field_errors(
         #[case] file_format: &str,
         #[case] spec_id: Option<i32>,
@@ -2943,7 +2943,7 @@ mod tests {
         }
     }
 
-    /// A fully-populated parent (`snapshotId` 7, sequence 5, `firstRowId` 100) for the common case.
+    /// A fully-populated parent (snapshot 7, sequence 5, `first_row_id` 100) for the common case.
     fn valid_parent() -> TrackingInfo {
         parent_tracking(Some(7), Some(5), Some(5), Some(100))
     }
@@ -2960,7 +2960,7 @@ mod tests {
             ctx.convert_leaf_entries_to_add_actions(entry_batch(&engine, &entries).as_ref())
                 .unwrap(),
         );
-        // baseRowId is prefix-summed from the parent's 100 by recordCount; defaultRowCommitVersion
+        // baseRowId is prefix-summed from the parent's 100 by record_count; defaultRowCommitVersion
         // inherits the parent's sequence number 5.
         let expected = expected_batch(
             &engine,
@@ -2978,7 +2978,7 @@ mod tests {
     #[test]
     fn leaf_preserves_its_own_non_null_inherited_fields() {
         let engine = SyncEngine::new();
-        // The entry carries its own sequence 99 and firstRowId 500, which win over the parent's.
+        // The entry carries its own sequence 99 and first_row_id 500, which win over the parent's.
         let entries = [leaf_entry(
             "a.parquet",
             100,
@@ -2999,7 +2999,7 @@ mod tests {
         );
     }
 
-    /// `preceding` entries need no `firstRowId` assignment, so the trailing `Added` null-id entry
+    /// `preceding` entries need no `first_row_id` assignment, so the trailing `Added` null-id entry
     /// is still assigned the parent's seed 100. `expected_preceding` lists the surviving
     /// `(path, baseRowId, defaultRowCommitVersion)` of `preceding`.
     #[rstest]
@@ -3179,8 +3179,8 @@ mod tests {
         #[case] record_count: i64,
         #[case] expected_message: &str,
     ) {
-        // An Added entry needing firstRowId assignment rejects a negative recordCount and a row-ID
-        // overflow (seed 100 + i64::MAX).
+        // An Added entry needing first_row_id assignment rejects a negative record_count and a
+        // row-ID overflow (seed 100 + i64::MAX).
         let engine = SyncEngine::new();
         let entry = leaf_entry("a.parquet", 1, record_count, None, None, None);
         let mut ctx = LeafReadContext::new(&engine, &valid_parent(), None, &read_ctx()).unwrap();
@@ -3570,7 +3570,7 @@ mod tests {
 
     /// Writes a root of two `DataManifest` entries whose `phys_id` stats are `[1, 9]` and
     /// `[200, 300]`. The first references `low`, which the test never writes; the second
-    /// references a leaf holding `high.parquet` (10 rows, `firstRowId` 1000).
+    /// references a leaf holding `high.parquet` (10 rows, `first_row_id` 1000).
     fn write_root_of_ranged_leaves(
         engine: &dyn Engine,
         low: ContentTreeNodeEntry,
