@@ -1,6 +1,7 @@
 //! Defines [`LogReplayScanner`] used by [`TableChangesScan`] to process commit files and extract
 //! the metadata needed to generate the Change Data Feed.
 
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::slice;
@@ -9,11 +10,14 @@ use std::sync::{Arc, LazyLock};
 use itertools::Itertools;
 use tracing::info;
 
-use crate::actions::visitors::{InCommitTimestampVisitor, visit_deletion_vector_at};
+use crate::actions::visitors::{
+    InCommitTimestampVisitor, visit_deletion_vector_at, visit_deletion_vector_at_with_admission,
+};
 use crate::actions::{
     ADD_FIELD, CDC_FIELD, COMMIT_INFO_NAME, METADATA_FIELD, Metadata, PROTOCOL_FIELD, Protocol,
     REMOVE_FIELD,
 };
+use crate::cancellation::{CancellationTokenRef, check_cancelled};
 use crate::engine_data::{GetData, TypedGetData};
 use crate::expressions::{ColumnName, MapToStructOptions, column_name};
 use crate::path::{AsUrl, ParsedLogPath};
@@ -21,6 +25,7 @@ use crate::scan::data_skipping::DataSkippingFilter;
 use crate::scan::state::DvInfo;
 use crate::schema::{ColumnNamesAndTypes, DataType, SchemaRef, schema_ref};
 use crate::table_changes::CdfMode;
+use crate::table_changes::replay_memory::{ReplayReservation, TableChangesReplayMemory};
 use crate::table_changes::scan_file::{cdf_scan_row_expression, cdf_scan_row_schema};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{Operation, TableFeature, format_features};
@@ -42,8 +47,21 @@ pub(crate) struct TableChangesScanMetadata {
     pub(crate) scan_metadata: Box<dyn EngineData>,
     /// The selection vector used to filter the `scan_metadata`.
     pub(crate) selection_vector: Vec<bool>,
-    /// A map from a remove action's path to its deletion vector
-    pub(crate) remove_dvs: Arc<HashMap<String, DvInfo>>,
+    remove_dvs: Arc<RemoveDvs>,
+    _selection_reservation: ReplayReservation,
+}
+
+impl TableChangesScanMetadata {
+    /// The remove actions paired with adds in this commit.
+    pub(super) fn remove_dvs(&self) -> &HashMap<String, DvInfo> {
+        &self.remove_dvs.paths
+    }
+}
+
+#[derive(Default)]
+struct RemoveDvs {
+    paths: HashMap<String, DvInfo>,
+    reservation: ReplayReservation,
 }
 
 /// Given an iterator of [`ParsedLogPath`] returns an iterator of [`TableChangesScanMetadata`].
@@ -106,10 +124,11 @@ where
     )
 }
 
-#[derive(Clone, Copy)]
 pub(super) struct ReplayOptions {
     pub(super) mode: CdfMode,
     pub(super) validate_table_id: bool,
+    pub(super) memory: Option<Arc<dyn TableChangesReplayMemory>>,
+    pub(super) cancellation_token: Option<CancellationTokenRef>,
 }
 
 impl From<CdfMode> for ReplayOptions {
@@ -117,6 +136,8 @@ impl From<CdfMode> for ReplayOptions {
         Self {
             mode,
             validate_table_id: false,
+            memory: None,
+            cancellation_token: None,
         }
     }
 }
@@ -131,7 +152,8 @@ pub(super) fn table_changes_action_iter_with_options<I>(
     options: ReplayOptions,
 ) -> Result<impl ResultIterator<TableChangesScanMetadata> + use<I>>
 where
-    I: IntoIterator<Item = ParsedLogPath>,
+    I: IntoIterator,
+    I::Item: Borrow<ParsedLogPath>,
     I::IntoIter: Send,
 {
     // Skip against the raw `{ add, remove, ... }` action batch: table_changes must resolve
@@ -153,14 +175,14 @@ where
     let result = commit_files
         .into_iter()
         .map(move |commit_file| -> Result<_> {
-            let version = commit_file.version;
+            let version = commit_file.borrow().version;
             let scanner = LogReplayScanner::try_new(
                 engine.as_ref(),
                 &mut current_configuration,
-                commit_file,
+                commit_file.borrow(),
                 &table_schema,
                 range.clone(),
-                options,
+                &options,
             )
             .map_err(|error| match error {
                 Error::Delta(error) => {
@@ -168,7 +190,12 @@ where
                 }
                 other => other,
             })?;
-            Ok(scanner.into_scan_batches(engine.clone(), filter.clone())?)
+            Ok(scanner.into_scan_batches(
+                engine.clone(),
+                filter.clone(),
+                options.memory.clone(),
+                options.cancellation_token.clone(),
+            )?)
         }) //Iterator-Result-Iterator-Result
         .flatten_ok() // Iterator-Result-Result
         .map(|x| x?.map_err(Error::from)); // Iterator-Result
@@ -217,19 +244,19 @@ where
 /// Note: As a consequence of the two phases, LogReplayScanner will iterate over each action in the
 /// commit twice. It also may use an unbounded amount of memory, proportional to the number of
 /// `add` + `remove` actions in the _single_ commit.
-struct LogReplayScanner {
+struct LogReplayScanner<'a> {
     // True if a `cdc` action was found after running [`LogReplayScanner::try_new`]
     has_cdc_action: bool,
     // A map from path to the deletion vector from the remove action. It is guaranteed that there
     // is an add action with the same path in this commit
-    remove_dvs: HashMap<String, DvInfo>,
+    remove_dvs: RemoveDvs,
     // The commit file that this replay scanner will operate on.
-    commit_file: ParsedLogPath,
+    commit_file: &'a ParsedLogPath,
     // The in-commit timestamp when enabled, or the commit file modification time otherwise.
     timestamp: i64,
 }
 
-impl LogReplayScanner {
+impl<'a> LogReplayScanner<'a> {
     /// Constructs a LogReplayScanner, performing the Prepare phase detailed in
     /// [`LogReplayScanner`]. This iterates over each action in the commit. It performs the
     /// following:
@@ -242,15 +269,14 @@ impl LogReplayScanner {
     fn try_new(
         engine: &dyn Engine,
         table_configuration: &mut TableConfiguration,
-        commit_file: ParsedLogPath,
+        commit_file: &'a ParsedLogPath,
         table_schema: &SchemaRef,
         range: RangeInclusive<Version>,
-        options: impl Into<ReplayOptions>,
+        options: &ReplayOptions,
     ) -> Result<Self> {
-        let ReplayOptions {
-            mode,
-            validate_table_id,
-        } = options.into();
+        let mode = options.mode;
+        let token = options.cancellation_token.as_ref();
+        check_cancelled(token)?;
         let visitor_schema = PreparePhaseVisitor::schema();
 
         // Note: We do not perform data skipping yet because we need to visit all add and
@@ -278,7 +304,11 @@ impl LogReplayScanner {
             in_commit_timestamp_opt = visitor.in_commit_timestamp;
         }
 
-        let mut remove_dvs = HashMap::default();
+        let mut remove_dvs = RemoveDvs {
+            reservation: ReplayReservation::new(options.memory.as_ref()),
+            ..Default::default()
+        };
+        let mut add_reservation = ReplayReservation::new(options.memory.as_ref());
         let mut add_paths = HashSet::default();
         let mut has_cdc_action = false;
 
@@ -288,10 +318,13 @@ impl LogReplayScanner {
             let mut visitor = PreparePhaseVisitor {
                 add_paths: &mut add_paths,
                 remove_dvs: &mut remove_dvs,
+                add_reservation: &mut add_reservation,
                 has_cdc_action: &mut has_cdc_action,
                 mode,
-                table_identity: validate_table_id
+                table_identity: options
+                    .validate_table_id
                     .then(|| (table_configuration.metadata().id(), commit_file.version)),
+                token,
             };
             visitor.visit_rows_of(actions.as_ref())?;
 
@@ -380,13 +413,17 @@ impl LogReplayScanner {
             }
         }
         // We resolve the remove deletion vector map after visiting the entire commit.
-        if has_cdc_action {
-            remove_dvs.clear();
-        } else {
-            // The only (path, deletion_vector) pairs we must track are ones whose path is the
-            // same as an `add` action.
-            remove_dvs.retain(|rm_path, _| add_paths.contains(rm_path));
-        }
+        let mut released = 0_usize;
+        remove_dvs.paths.retain(|path, dv| {
+            let keep = !has_cdc_action && add_paths.contains(path);
+            if !keep && remove_dvs.reservation.is_enabled() {
+                released = released
+                    .saturating_add(path.capacity())
+                    .saturating_add(dv_heap_bytes(dv));
+            }
+            keep
+        });
+        remove_dvs.reservation.shrink(released)?;
 
         // If ICT is enabled, then set the timestamp to be the ICT; otherwise, default to the
         // last_modified timestamp value
@@ -406,7 +443,7 @@ impl LogReplayScanner {
         info!(
             version = commit_file.version,
             id = table_configuration.metadata().id(),
-            remove_dvs_size = remove_dvs.len(),
+            remove_dvs_size = remove_dvs.paths.len(),
             has_cdc_action = has_cdc_action,
             file_path = %commit_file.location.as_url(),
             timestamp = timestamp,
@@ -427,6 +464,8 @@ impl LogReplayScanner {
         self,
         engine: Arc<dyn Engine>,
         filter: Option<Arc<DataSkippingFilter>>,
+        memory: Option<Arc<dyn TableChangesReplayMemory>>,
+        cancellation_token: Option<CancellationTokenRef>,
     ) -> KernelResult<impl KernelResultIterator<TableChangesScanMetadata> + use<>> {
         let Self {
             has_cdc_action,
@@ -455,6 +494,10 @@ impl LogReplayScanner {
 
         let result = action_iter.map(move |actions| -> KernelResult<_> {
             let actions = actions?;
+            let token = cancellation_token.as_ref();
+            check_cancelled(token)?;
+            let mut selection_reservation = ReplayReservation::new(memory.as_ref());
+            selection_reservation.grow(actions.len().saturating_mul(size_of::<bool>()))?;
 
             // Apply data skipping to get back a selection vector for actions that passed skipping.
             // We start our selection vector based on what was filtered. We will add to this vector
@@ -464,14 +507,19 @@ impl LogReplayScanner {
                 None => vec![true; actions.len()],
             };
 
-            let mut visitor =
-                FileActionSelectionVisitor::new(&remove_dvs, selection_vector, has_cdc_action);
+            let mut visitor = FileActionSelectionVisitor {
+                remove_dvs: &remove_dvs.paths,
+                selection_vector,
+                has_cdc_action,
+                token,
+            };
             visitor.visit_rows_of(actions.as_ref())?;
             let scan_metadata = evaluator.evaluate(actions.as_ref())?;
             Ok(TableChangesScanMetadata {
                 scan_metadata,
                 selection_vector: visitor.selection_vector,
                 remove_dvs: remove_dvs.clone(),
+                _selection_reservation: selection_reservation,
             })
         });
         Ok(result)
@@ -483,11 +531,60 @@ impl LogReplayScanner {
 struct PreparePhaseVisitor<'a> {
     has_cdc_action: &'a mut bool,
     add_paths: &'a mut HashSet<String>,
-    remove_dvs: &'a mut HashMap<String, DvInfo>,
+    remove_dvs: &'a mut RemoveDvs,
+    add_reservation: &'a mut ReplayReservation,
     mode: CdfMode,
     table_identity: Option<(&'a str, crate::Version)>,
+    token: Option<&'a CancellationTokenRef>,
 }
 impl PreparePhaseVisitor<'_> {
+    fn record_add(&mut self, path: &str) -> KernelResult<()> {
+        if self.add_reservation.is_enabled() {
+            if self.add_paths.contains(path) {
+                return Ok(());
+            }
+            self.add_reservation.ensure_hash_capacity::<String>(
+                self.add_paths.len(),
+                self.add_paths.capacity(),
+                || self.add_paths.try_reserve(1),
+            )?;
+            self.add_reservation.grow(path.len())?;
+        }
+        self.add_paths.insert(path.to_owned());
+        Ok(())
+    }
+
+    fn record_remove<'a>(
+        &mut self,
+        path: &str,
+        row: usize,
+        getters: &[&'a dyn GetData<'a>],
+    ) -> KernelResult<()> {
+        let RemoveDvs { paths, reservation } = &mut self.remove_dvs;
+        if !reservation.is_enabled() {
+            let deletion_vector = visit_deletion_vector_at(row, getters)?;
+            paths.insert(path.to_owned(), DvInfo { deletion_vector });
+            return Ok(());
+        }
+        let deletion_vector =
+            visit_deletion_vector_at_with_admission(row, getters, |bytes| reservation.grow(bytes))?;
+        let new_dv = DvInfo { deletion_vector };
+        if let Some(previous) = paths.get_mut(path) {
+            let previous = std::mem::replace(previous, new_dv);
+            let bytes = dv_heap_bytes(&previous);
+            drop(previous);
+            return reservation.shrink(bytes);
+        }
+        reservation.ensure_hash_capacity::<(String, DvInfo)>(
+            paths.len(),
+            paths.capacity(),
+            || paths.try_reserve(1),
+        )?;
+        reservation.grow(path.len())?;
+        paths.insert(path.to_owned(), new_dv);
+        Ok(())
+    }
+
     fn schema() -> SchemaRef {
         schema_ref! {
             (&ADD_FIELD),
@@ -539,6 +636,7 @@ impl RowVisitor for PreparePhaseVisitor<'_> {
             ))
         );
         for i in 0..row_count {
+            check_cancelled(self.token)?;
             if let Some((expected_id, version)) = self.table_identity {
                 require!(
                     getters[11]
@@ -552,14 +650,12 @@ impl RowVisitor for PreparePhaseVisitor<'_> {
             if let Some(path) = getters[0].get_str(i, "add.path")? {
                 // If no data was changed, we must ignore that action
                 if !*self.has_cdc_action && getters[1].get(i, "add.dataChange")? {
-                    self.add_paths.insert(path.to_string());
+                    self.record_add(path)?;
                 }
             } else if let Some(path) = getters[2].get_str(i, "remove.path")? {
                 // If no data was changed, we must ignore that action
                 if !*self.has_cdc_action && getters[3].get(i, "remove.dataChange")? {
-                    let deletion_vector = visit_deletion_vector_at(i, &getters[4..=8])?;
-                    self.remove_dvs
-                        .insert(path.to_string(), DvInfo { deletion_vector });
+                    self.record_remove(path, i, &getters[4..=8])?;
                 }
             } else if getters[9].get_str(i, "cdc.path")?.is_some()
                 && self.mode.uses_change_data_files()
@@ -571,26 +667,22 @@ impl RowVisitor for PreparePhaseVisitor<'_> {
     }
 }
 
+pub(super) fn dv_heap_bytes(dv: &DvInfo) -> usize {
+    dv.deletion_vector
+        .as_ref()
+        .map_or(0, |dv| dv.path_or_inline_dv.capacity())
+}
+
 // This visitor generates selection vectors based on the rules specified in [`LogReplayScanner`].
 // See [`LogReplayScanner::into_scan_batches`] for usage.
 struct FileActionSelectionVisitor<'a> {
     selection_vector: Vec<bool>,
     has_cdc_action: bool,
     remove_dvs: &'a HashMap<String, DvInfo>,
+    token: Option<&'a CancellationTokenRef>,
 }
 
-impl<'a> FileActionSelectionVisitor<'a> {
-    fn new(
-        remove_dvs: &'a HashMap<String, DvInfo>,
-        selection_vector: Vec<bool>,
-        has_cdc_action: bool,
-    ) -> Self {
-        FileActionSelectionVisitor {
-            selection_vector,
-            has_cdc_action,
-            remove_dvs,
-        }
-    }
+impl FileActionSelectionVisitor<'_> {
     fn schema() -> SchemaRef {
         schema_ref! {
             (&CDC_FIELD),
@@ -629,6 +721,7 @@ impl RowVisitor for FileActionSelectionVisitor<'_> {
         );
 
         for i in 0..row_count {
+            check_cancelled(self.token)?;
             if !self.selection_vector[i] {
                 continue;
             }
