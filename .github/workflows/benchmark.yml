@@ -67,6 +67,9 @@ jobs:
           cache-bin: false
           shared-key: bench
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/cache-dat-workloads
+        with:
+          acceptance: false
       - name: Compile bench harness
         run: (cd benchmarks && cargo bench --locked --bench workload_bench --no-run)
 
@@ -217,6 +220,9 @@ jobs:
           cache-bin: false
           shared-key: bench
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/cache-dat-workloads
+        with:
+          acceptance: false
       - name: Run benchmarks
         id: bench
         # The benchmark-post-comment workflow picks up the uploaded artifact
