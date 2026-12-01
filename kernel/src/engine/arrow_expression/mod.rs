@@ -18,9 +18,13 @@ use crate::schema::{DataType, PrimitiveType, SchemaRef};
 use crate::utils::require;
 use crate::{EngineData, EvaluationHandler, ExpressionEvaluator, PredicateEvaluator};
 
+pub mod collation;
 pub mod evaluate_expression;
 pub mod opaque;
 mod timestamp_timezone;
+
+#[cfg(any(test, feature = "test-utils"))]
+mod test_collator;
 
 #[cfg(test)]
 mod tests;
