@@ -7,6 +7,7 @@ use delta_kernel::actions::{MAX_VALUES, MIN_VALUES};
 use delta_kernel::arrow::array::{Array, Int64Array, StringArray, StructArray};
 use delta_kernel::arrow::compute::concat_batches;
 use delta_kernel::arrow::record_batch::RecordBatch;
+use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointConfig};
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::expressions::{ArrayData, ColumnName, MapData, Scalar, column_name};
@@ -21,6 +22,7 @@ use delta_kernel::transaction::{
 };
 use delta_kernel::{EngineData as _, Snapshot};
 use itertools::Itertools;
+use rstest_reuse::apply;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_utils::delta_kernel_default_engine::DefaultEngine;
@@ -35,12 +37,14 @@ use test_utils::{
 use url::Url;
 
 use crate::common::write_utils::{
-    assert_column_mapping_mode, assert_min_max_stats, get_simple_schema, resolve_json_path,
-    resolve_struct_field, set_table_properties, simple_id_batch,
+    assert_column_mapping_mode, assert_min_max_stats, checkpoint_engine, checkpoint_modes,
+    get_simple_schema, resolve_json_path, resolve_struct_field, set_table_properties,
+    simple_id_batch,
 };
 
+#[apply(checkpoint_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_checkpoint_non_kernel_written_table() {
+async fn test_checkpoint_non_kernel_written_table(declarative: bool) {
     // Table written by a non-kernel-integrated connector: 7 rows with columns (i, j, k), where
     // parquet field nullabilities differ from the Delta schema. DefaultEngine reads it, coerces
     // nullabilities to match the Delta schema, creates a checkpoint, and verifies the data is
@@ -71,7 +75,10 @@ async fn test_checkpoint_non_kernel_written_table() {
     let batches_before = test_utils::read_scan(&scan_before, engine.clone()).unwrap();
 
     // Create checkpoint via snapshot.checkpoint()
-    snapshot.checkpoint(engine.as_ref(), None).unwrap();
+    let checkpoint_engine = checkpoint_engine(engine.clone(), None, declarative);
+    snapshot
+        .checkpoint(checkpoint_engine.as_ref(), None)
+        .unwrap();
 
     // Read data after checkpoint
     let snapshot_after = Snapshot::builder_for(url.clone())
@@ -85,13 +92,9 @@ async fn test_checkpoint_non_kernel_written_table() {
         delta_kernel::arrow::util::pretty::pretty_format_batches(&batches_before)
             .unwrap()
             .to_string();
-    let formatted_after = delta_kernel::arrow::util::pretty::pretty_format_batches(&batches_after)
-        .unwrap()
-        .to_string();
-    assert_eq!(
-        formatted_before, formatted_after,
-        "Row data changed after checkpoint creation!"
-    );
+    let mut expected_lines: Vec<_> = formatted_before.trim().lines().collect();
+    test_utils::sort_lines!(expected_lines);
+    test_utils::assert_batches_sorted_eq!(expected_lines, &batches_after);
 
     // Verify checkpoint file exists
     let delta_log_path = table_path.join("_delta_log");
@@ -127,6 +130,12 @@ fn setup_clustered_table(
 
     let _ = create_table_txn(table_url.as_str(), schema, "Test/1.0", true)
         .with_table_properties([("delta.columnMapping.mode", cm_mode)])
+        .with_table_properties(
+            table_properties
+                .iter()
+                .copied()
+                .filter(|(key, _)| *key == "delta.feature.v2Checkpoint"),
+        )
         .with_data_layout(DataLayout::Clustered {
             columns: clustering_cols,
         })
@@ -237,25 +246,30 @@ async fn test_clustered_table_write_has_stats(
 
 /// E2E test: create a clustered table with column mapping, enable writeStatsAsStruct,
 /// write data, checkpoint, and verify stats_parsed.
-#[rstest::rstest]
+#[apply(checkpoint_modes)]
 #[case::cm_none("none")]
 #[case::cm_name("name")]
 #[case::cm_id("id")]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_clustered_table_write_has_stats_parsed(
     #[case] cm_mode: &str,
+    declarative: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let _ = tracing_subscriber::fmt::try_init();
 
     let clustering_cols = vec![column_name!("row_number"), column_name!("address.street")];
+    let mut table_properties = vec![
+        ("delta.checkpoint.writeStatsAsStruct", "true"),
+        ("delta.dataSkippingNumIndexedCols", "0"),
+    ];
+    if declarative {
+        table_properties.push(("delta.feature.v2Checkpoint", "supported"));
+    }
     let setup = setup_clustered_table(
         cm_mode,
         nested_schema()?,
         clustering_cols.clone(),
-        &[
-            ("delta.checkpoint.writeStatsAsStruct", "true"),
-            ("delta.dataSkippingNumIndexedCols", "0"),
-        ],
+        &table_properties,
     )?;
     let engine = &setup.engine;
     let mut snapshot = setup.snapshot;
@@ -286,7 +300,9 @@ async fn test_clustered_table_write_has_stats_parsed(
         get_any_level_column_physical_name(snapshot.schema().as_ref(), &column_name!("name"), cm)?
             .into_inner();
 
-    snapshot.checkpoint(engine.as_ref(), None)?;
+    let checkpoint_engine = checkpoint_engine(engine.clone(), None, declarative);
+    let spec = declarative.then_some(CheckpointSpec::V2(V2CheckpointConfig::NoSidecar));
+    snapshot.checkpoint(checkpoint_engine.as_ref(), spec.as_ref())?;
 
     // Read checkpoint parquet directly to verify stats_parsed contains only clustering columns.
     // `ScanBuilder::with_stats(StatsOptions::all())` doesn't support stats_parsed when
