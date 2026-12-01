@@ -342,6 +342,8 @@ enum SchemaChange {
 #[case::column_dropped_after_checkpoint(SchemaChange::DropColumn)]
 #[case::column_renamed_after_checkpoint(SchemaChange::RenameColumn)]
 fn data_skipping_prunes_tree_files_by_content_stats(#[case] schema_change: SchemaChange) {
+    // GIVEN: a checkpoint whose root manifest records `content_stats` for `low.parquet` and
+    // `high.parquet` under the checkpoint's schema.
     let (engine, _) = setup_adaptive_metadata_table();
     let entries = [
         added_data_entry("low.parquet", 1, 1, 0, 0),
@@ -355,6 +357,8 @@ fn data_skipping_prunes_tree_files_by_content_stats(#[case] schema_change: Schem
     let location = table_root().join("metadata/root.parquet").unwrap();
     let root = write_manifest_with_stats(&engine, location, &entries, &x_full_stats(), stats);
     let mut version = commit_root_manifest_file(&engine, &table_root(), root);
+    // GIVEN: a later commit applies `schema_change`, keeping `id`'s field ID, so the stats still
+    // match it. `column` is the logical name `id` has afterwards.
     let table_schema = test_schema_flat_with_column_mapping();
     let id = table_schema.field("id").unwrap();
     let (schema, column) = match schema_change {
@@ -392,6 +396,7 @@ fn data_skipping_prunes_tree_files_by_content_stats(#[case] schema_change: Schem
         version += 1;
     }
 
+    // WHEN: scanning the latest version for `id > 100`, by `id`'s current name.
     let predicate = Arc::new(Pred::gt(Expression::column([column]), lit(100i64)));
     let scan = snapshot_at(&engine, version)
         .scan_builder()
@@ -403,6 +408,8 @@ fn data_skipping_prunes_tree_files_by_content_stats(#[case] schema_change: Schem
         .into_iter()
         .sorted()
         .collect();
+
+    // THEN: `low.parquet`, whose `id` stats max out at 9, is pruned by its `content_stats`.
     assert_eq!(paths, strings(&["high.parquet"]));
 }
 
