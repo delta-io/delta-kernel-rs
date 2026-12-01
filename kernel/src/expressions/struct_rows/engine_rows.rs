@@ -137,6 +137,10 @@ pub(crate) fn ensure_supported(field: &StructField) -> KernelResult<()> {
             | PrimitiveType::IntervalDayTime(_)
             | PrimitiveType::IntervalYearMonth(_),
         ) => false,
+        #[cfg(feature = "nanosecond-timestamps")]
+        DataType::Primitive(PrimitiveType::TimestampNanos | PrimitiveType::TimestampNanosNtz) => {
+            false
+        }
         #[cfg(feature = "geo-type-in-dev")]
         DataType::Primitive(PrimitiveType::Geometry(_) | PrimitiveType::Geography(_)) => false,
         #[cfg(feature = "udt-in-dev")]
