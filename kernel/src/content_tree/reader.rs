@@ -40,9 +40,8 @@ use crate::engine_data::{
 };
 use crate::expressions::{
     ArrayData, ColumnName, Expression, ExpressionRef, ExpressionStructPatchBuilder, MapData,
-    Predicate, PredicateRef, Scalar, expr, lit, null_lit,
+    Predicate, PredicateRef, Scalar, col, expr, lit, null_lit,
 };
-use crate::mumbling::MumblingBitmap;
 use crate::scan::data_skipping::DataSkippingFilter;
 use crate::scan::log_replay::{
     BASE_ROW_ID_NAME, DATA_CHANGE_NAME, DEFAULT_ROW_COMMIT_VERSION_NAME, DELETION_VECTOR_NAME,
@@ -296,7 +295,7 @@ struct LeafRef {
     /// Tracking info of the referencing root `DataManifest` entry.
     parent_info: TrackingInfo,
     /// Which of the leaf's entries the root entry's `manifestInfo.dv` removes;
-    /// [`Predicate::FALSE`] when the entry has none.
+    /// [`Predicate::FALSE`] when the entry has no `manifestInfo.dv`.
     removed: Predicate,
     /// The root entry's `manifestInfo.formatVersion`: the format version the leaf was written
     /// with.
@@ -350,16 +349,15 @@ impl LeafRef {
         let size: i64 = fields[1].get(row, FILE_SIZE_IN_BYTES)?;
         let file_meta = amt_manifest_filemeta(location, size, table_root, "AMT leaf manifest")?;
         let manifest_dv: Option<&[u8]> = fields[2].get_opt(row, MANIFEST_DV)?;
-        let removed = manifest_dv
-            .map(|dv| manifest_dv_removed(Bytes::copy_from_slice(dv)))
-            .transpose()
-            .map_err(|e| {
+        let removed = match manifest_dv {
+            Some(dv) => manifest_dv_removed(Bytes::copy_from_slice(dv)).map_err(|e| {
                 KernelError::invalid_checkpoint(format!(
                     "DataManifest entry '{}' has a malformed {MANIFEST_INFO}.{MANIFEST_DV}: {e}",
                     file_meta.location
                 ))
-            })?
-            .unwrap_or(Predicate::FALSE);
+            })?,
+            None => Predicate::FALSE,
+        };
         Ok(Self {
             file_meta,
             parent_info: TrackingInfo::try_from_getters(row, tracking)?,
@@ -675,12 +673,10 @@ impl LeafReadContext {
 
 // === Helpers ===
 
-/// The predicate matching the leaf entries `manifest_dv` removes, by their `_row_index`.
+/// The predicate matching the leaf entries `manifest_dv` removes, by their `_row_index`. A position
+/// past the leaf's last entry matches no entry.
 fn manifest_dv_removed(manifest_dv: impl Into<Bytes>) -> KernelResult<Predicate> {
-    Predicate::try_mumbling_bitmap_contains(
-        manifest_dv,
-        Expression::column([LEAF_ROW_INDEX_COLUMN]),
-    )
+    Predicate::try_mumbling_bitmap_contains(manifest_dv, col!(LEAF_ROW_INDEX_COLUMN))
 }
 
 /// `schema` followed by the fields of each of `extra`.
@@ -774,8 +770,7 @@ impl LeafToAddActions {
         Ok(Self { pending, batches })
     }
 
-    /// Converts one leaf batch with the context of the leaf named by its `_file` value. Leaves
-    /// before that one produced no further batches, so they are dropped.
+    /// Converts one leaf batch with the context of the leaf named by its `_file` value.
     fn convert_to_add_actions(
         &mut self,
         batch: &dyn EngineData,
@@ -1288,9 +1283,8 @@ impl RowVisitor for LeafEntryVisitor {
     fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
         self.first_row_ids.reserve(row_count);
         for row in 0..row_count {
-            // Removal and the deletion vector's end check both assume an entry's `_row_index` is
-            // its position in the leaf, so a reader that numbers rows differently fails
-            // here instead of removing the wrong entries.
+            // Removal assumes an entry's `_row_index` is its position in the leaf, so a reader that
+            // numbers rows differently fails here instead of removing the wrong entries.
             let row_index: i64 = getters[7].get(row, LEAF_ROW_INDEX_COLUMN)?;
             let position = self.first_position + row;
             if usize::try_from(row_index).ok() != Some(position) {
@@ -1397,7 +1391,7 @@ mod tests {
     use crate::engine::arrow_conversion::TryFromArrow as _;
     use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
     use crate::engine::sync::SyncEngine;
-    use crate::expressions::{Predicate as Pred, StructData, col};
+    use crate::expressions::{Predicate as Pred, StructData};
     use crate::scan::state::DvInfo;
     use crate::schema::{StructType, schema_ref};
     use crate::unit_test_utils::adaptive_metadata_fixtures::checkpoint_action_with_root;
@@ -2361,7 +2355,8 @@ mod tests {
             &engine,
             &[
                 with_manifest_dv(with_dv, &[1, 3]),
-                with_manifest_dv(second_with_dv, &[0]),
+                // Position 5 is past the leaf's 2 entries, so it removes nothing.
+                with_manifest_dv(second_with_dv, &[0, 5]),
                 without_dv,
             ],
         );
