@@ -105,7 +105,7 @@ impl<P: ParallelLogReplayProcessor> ParallelPhase<P> {
 /// the sequential phase) and returns the processed output.
 ///
 /// # Errors
-/// Returns `KernelResult` errors for:
+/// Yields `Err` for:
 /// - File reading failures
 /// - Parquet parsing errors
 /// - Processing errors from the processor
