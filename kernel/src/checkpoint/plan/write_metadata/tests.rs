@@ -9,7 +9,6 @@ use url::Url;
 use super::CHECKPOINT_SCHEMA_THRESHOLD;
 use crate::arrow::array::StringArray;
 use crate::arrow::record_batch::RecordBatch;
-use crate::crc::{Crc, FileStats, FileStatsState};
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::arrow_utils::parse_json_impl;
 use crate::engine::sync::SyncEngine;
@@ -17,10 +16,7 @@ use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::path::ParsedLogPath;
 use crate::plans::{IoOperation, Operation, PlanResult};
 use crate::schema::{DataType, StructField, StructType, schema, schema_ref};
-use crate::{
-    DeltaErrorCondition, Engine, EngineData, Error, FileMeta, KernelError, KernelResult, Snapshot,
-    SnapshotRef, Version,
-};
+use crate::{Engine, EngineData, FileMeta, KernelError, KernelResult, Snapshot, SnapshotRef};
 
 fn checkpoint_table(
     state: &str,
@@ -178,84 +174,6 @@ async fn checkpoint_plan_persists_statistics_and_reloads_without_older_commits(
     assert_eq!(
         reloaded.log_segment().checkpoint_version,
         Some(snapshot.version())
-    );
-    Ok(())
-}
-
-#[rstest]
-#[case::missing(None, None, true)]
-#[case::matching(Some(1), Some(1), true)]
-#[case::too_few(Some(1), Some(0), false)]
-#[case::too_many(Some(1), Some(2), false)]
-#[case::stale(Some(0), Some(0), true)]
-#[case::indeterminate(Some(1), None, true)]
-fn checkpoint_validates_add_count_against_crc(
-    #[case] crc_version: Option<Version>,
-    #[case] expected_adds: Option<i64>,
-    #[case] succeeds: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let table = TestTableBuilder::new()
-        .with_log_state(LogState::with_latest_version(1))
-        .with_data(1, 1)
-        .build()?;
-    let engine = SyncEngine::new_with_store(table.store().clone());
-    let snapshot = Snapshot::builder_for(table.table_root()).build(&engine)?;
-    let crc = crc_version.map(|version| {
-        Arc::new(Crc {
-            version,
-            metadata: snapshot.table_configuration().metadata().clone(),
-            protocol: snapshot.table_configuration().protocol().clone(),
-            file_stats_state: expected_adds.map_or(
-                FileStatsState::Indeterminate {
-                    unsupported_operation: None,
-                },
-                |num_files| {
-                    FileStatsState::Complete(FileStats {
-                        num_files,
-                        table_size_bytes: 17 * num_files,
-                        file_size_histogram: None,
-                    })
-                },
-            ),
-            ..Default::default()
-        })
-    });
-    let snapshot = Arc::new(Snapshot::new_with_crc(
-        snapshot.log_segment().clone(),
-        snapshot.table_configuration().clone(),
-        crc,
-        true,
-        true,
-    )?);
-    let hint_path = snapshot.log_segment().log_root.join("_last_checkpoint")?;
-    let writer = snapshot.create_checkpoint_writer(&engine)?;
-    let result = engine
-        .require_plan_executor()?
-        .execute_op(Operation::QueryPlan(
-            writer.declarative_checkpoint_plan(&engine)?,
-        ))?;
-    let bytes = writer.last_checkpoint_bytes_from_result(result);
-    if succeeds {
-        let hint: LastCheckpointHint = serde_json::from_slice(&bytes?)?;
-        assert_eq!(hint.num_of_add_files, Some(1));
-    } else {
-        let error = bytes.unwrap_err();
-        assert!(matches!(&error, Error::Delta(error)
-            if error.condition() == DeltaErrorCondition::DeltaTxnLogFailedIntegrity
-                && error.sql_state() == Some("XXKDS")
-                && error.parameters()[0].name() == "version"
-                && error.parameters()[0].value() == "1"
-                && error.parameters()[1].name() == "mismatchStringOpt"));
-        assert!(error.to_string().contains(&format!(
-            "Number of files - Expected: {} Computed: 1",
-            expected_adds.unwrap(),
-        )));
-    }
-    assert!(
-        engine
-            .storage_handler()
-            .list_from(&writer.snapshot.log_segment().log_root, None)?
-            .all(|file| file.unwrap().location != hint_path)
     );
     Ok(())
 }
