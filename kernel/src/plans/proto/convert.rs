@@ -335,8 +335,8 @@ impl From<&SemiJoin> for proto_plan::SemiJoinNode {
     fn from(node: &SemiJoin) -> Self {
         proto_plan::SemiJoinNode {
             inverted: node.inverted,
-            probe_keys: convert_vec(&node.probe_keys),
-            build_keys: convert_vec(&node.build_keys),
+            probe_keys: node.keys.iter().map(|key| key.probe().into()).collect(),
+            build_keys: node.keys.iter().map(|key| key.build().into()).collect(),
         }
     }
 }
@@ -1131,9 +1131,9 @@ mod tests {
         IndirectDataSkippingPredicateEvaluator,
     };
     use crate::plans::ir::nodes::{
-        Agg, Aggregate, DynamicScan, FILE_META_SCHEMA, FileType, Filter, Operator, PrefixSum,
-        Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, StatsAgg, UnionAll,
-        Values, WriteJson, WriteParquet,
+        Agg, Aggregate, DynamicScan, FILE_META_SCHEMA, FileType, Filter, JoinKey, Operator,
+        PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, StatsAgg,
+        UnionAll, Values, WriteJson, WriteParquet,
     };
     use crate::plans::ir::plan::{Plan, PlanNode};
     use crate::plans::proto::expressions::expression::Kind as ExprKind;
@@ -1480,7 +1480,7 @@ mod tests {
         "aggregate"
     )]
     #[case(
-        Operator::SemiJoin(SemiJoin { inverted: false, probe_keys: vec![], build_keys: vec![] }),
+        Operator::SemiJoin(SemiJoin { inverted: false, keys: vec![] }),
         "semi_join"
     )]
     #[case(
@@ -1817,16 +1817,23 @@ mod tests {
     #[rstest]
     #[case(true)]
     #[case(false)]
-    fn from_semi_join(#[case] inverted: bool) {
+    fn from_semi_join(#[case] inverted: bool) -> KernelResult<()> {
+        let (probe, build) = (column_name!("p"), column_name!("b"));
+        let key = JoinKey::try_new(
+            probe.clone(),
+            build.clone(),
+            &schema! { nullable "p": LONG },
+            &schema! { nullable "b": LONG },
+        )?;
         let node = SemiJoin {
             inverted,
-            probe_keys: vec![column_name!("p")],
-            build_keys: vec![column_name!("b")],
+            keys: vec![key],
         };
         let proto = proto_plan::SemiJoinNode::from(&node);
         assert_eq!(proto.inverted, inverted);
-        assert_eq!(proto.probe_keys.len(), 1);
-        assert_eq!(proto.build_keys.len(), 1);
+        assert_eq!(proto.probe_keys, [proto_expr::ColumnName::from(&probe)]);
+        assert_eq!(proto.build_keys, [proto_expr::ColumnName::from(&build)]);
+        Ok(())
     }
 
     #[rstest]
