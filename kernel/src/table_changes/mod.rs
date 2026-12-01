@@ -36,14 +36,17 @@
 //! let table_change_batches = table_changes_scan.execute(engine.clone())?;
 //! # Ok::<(), delta_kernel::Error>(())
 //! ```
+use std::fmt;
 use std::sync::{Arc, LazyLock};
 
 use delta_kernel_derive::internal_api;
-use log_replay::table_changes_action_iter_with_mode;
+use log_replay::{ReplayOptions, table_changes_action_iter_with_options};
 use scan::TableChangesScanBuilder;
 use scan_file::scan_metadata_to_scan_file;
 use url::Url;
 
+use crate::cancellation::{CancellationTokenRef, check_cancelled};
+use crate::engine::CancellableEngine;
 use crate::log_segment::LogSegment;
 use crate::path::AsUrl;
 use crate::schema::compare::SchemaComparison as _;
@@ -234,6 +237,20 @@ pub struct TableChanges {
     // Both feed types share range loading and log replay. The mode is fixed at construction, and
     // each consumer method verifies that it supports that mode before doing work.
     mode: CdfMode,
+    snapshot_listing: Option<SnapshotListing>,
+}
+
+// Only listings that accept an externally loaded snapshot verify the selected table's identity.
+struct SnapshotListing {
+    cancellation_token: Option<CancellationTokenRef>,
+}
+
+impl fmt::Debug for SnapshotListing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SnapshotListing")
+            .field("has_cancellation_token", &self.cancellation_token.is_some())
+            .finish()
+    }
 }
 
 impl TableChanges {
@@ -311,6 +328,104 @@ impl TableChanges {
         )
     }
 
+    /// Creates a row-tracking change feed using an already-loaded end snapshot.
+    ///
+    /// `table_root` and `end_version` must match `end_snapshot`. `start_version` and
+    /// `end_version` are inclusive. An optional `start_snapshot` avoids loading that boundary;
+    /// its table root and version must match `table_root` and `start_version`. Otherwise,
+    /// `engine` loads the start state even when both bounds are the same. Commit discovery always
+    /// verifies the published range. The snapshots and the engines used for construction and
+    /// replay must refer to the same published table history.
+    ///
+    /// `cancellation_token` scopes handler-backed construction and replay reads, not
+    /// declarative snapshot plan execution or iteration over the buffered listing.
+    /// To retry after cancellation, construct a new listing with a fresh token.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for cancellation, mismatched snapshot identity or version, missing
+    /// published commits, or unsupported boundary states. [`Self::scan_file_listing`] validates
+    /// intermediate metadata and protocol updates, including changes to the table ID.
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    #[internal_api]
+    pub(crate) fn try_new_row_tracking_cdf_listing_with_end_snapshot(
+        table_root: Url,
+        engine: &dyn Engine,
+        start_version: Version,
+        end_version: Version,
+        end_snapshot: SnapshotRef,
+        start_snapshot: Option<SnapshotRef>,
+        cancellation_token: Option<CancellationTokenRef>,
+    ) -> Result<Self> {
+        check_cancelled(cancellation_token.as_ref())?;
+        require!(
+            end_snapshot.table_root() == &table_root,
+            KernelError::generic("CDF end snapshot belongs to a different table root").into()
+        );
+        require!(
+            end_snapshot.version() == end_version,
+            KernelError::generic(format!(
+                "CDF end snapshot version {} does not match end version {end_version}",
+                end_snapshot.version()
+            ))
+            .into()
+        );
+        if let Some(start_snapshot) = &start_snapshot {
+            require!(
+                start_snapshot.table_root() == &table_root,
+                KernelError::generic("CDF start snapshot belongs to a different table root").into()
+            );
+            require!(
+                start_snapshot.version() == start_version,
+                KernelError::generic(format!(
+                    "CDF start snapshot version {} does not match start version {start_version}",
+                    start_snapshot.version()
+                ))
+                .into()
+            );
+        }
+
+        let scoped_engine = cancellation_token
+            .as_ref()
+            .map(|token| CancellableEngine::new(engine, token.clone()));
+        let engine = scoped_engine
+            .as_ref()
+            .map_or(engine, |scoped| scoped as &dyn Engine);
+        let log_root = table_root.join("_delta_log/").map_err(KernelError::from)?;
+        let log_segment = LogSegment::for_table_changes(
+            engine.storage_handler().as_ref(),
+            log_root,
+            start_version,
+            Some(end_version),
+        )?;
+        // Data-only commits need not carry an ID. Without a supplied start snapshot, read its
+        // state independently of the end snapshot to detect table replacement at equal bounds.
+        let start_snapshot = match start_snapshot {
+            Some(snapshot) => snapshot,
+            None => Snapshot::builder_for(table_root.clone())
+                .at_version(start_version)
+                .build(engine)?,
+        };
+        check_cancelled(cancellation_token.as_ref())?;
+        require!(
+            start_snapshot.table_configuration().metadata().id()
+                == end_snapshot.table_configuration().metadata().id(),
+            KernelError::generic("CDF boundary snapshots belong to different table IDs").into()
+        );
+        start_snapshot
+            .table_configuration()
+            .ensure_operation_supported(Operation::Cdf)?;
+        check_cancelled(cancellation_token.as_ref())?;
+        Self::try_new_with_snapshots(
+            table_root,
+            log_segment,
+            &start_snapshot,
+            end_snapshot,
+            CdfMode::RowTracking,
+            Some(SnapshotListing { cancellation_token }),
+        )
+    }
+
     fn try_new_internal(
         table_root: Url,
         engine: &dyn Engine,
@@ -336,6 +451,24 @@ impl TableChanges {
         let end_snapshot = Snapshot::builder_from(start_snapshot.clone())
             .at_version(log_segment.end_version)
             .build(engine)?;
+        Self::try_new_with_snapshots(
+            table_root,
+            log_segment,
+            &start_snapshot,
+            end_snapshot,
+            mode,
+            None,
+        )
+    }
+
+    fn try_new_with_snapshots(
+        table_root: Url,
+        log_segment: LogSegment,
+        start_snapshot: &Snapshot,
+        end_snapshot: SnapshotRef,
+        mode: CdfMode,
+        snapshot_listing: Option<SnapshotListing>,
+    ) -> Result<Self> {
         end_snapshot
             .table_configuration()
             .ensure_operation_supported(Operation::Cdf)?;
@@ -356,7 +489,7 @@ impl TableChanges {
             );
             Ok(())
         };
-        check_table_config(&start_snapshot)?;
+        check_table_config(start_snapshot)?;
         check_table_config(&end_snapshot)?;
 
         if mode == CdfMode::RowTracking {
@@ -402,10 +535,11 @@ impl TableChanges {
             table_root,
             end_snapshot,
             log_segment,
-            start_version,
+            start_version: start_snapshot.version(),
             schema,
             start_table_config: start_snapshot.table_configuration().clone(),
             mode,
+            snapshot_listing,
         })
     }
 
@@ -432,8 +566,7 @@ impl TableChanges {
     ///
     /// # Errors
     ///
-    /// Returns an error unless this value was created by
-    /// [`TableChanges::try_new_row_tracking_cdf_listing`].
+    /// Returns an error if this is not a row-tracking change feed.
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     #[internal_api]
     pub(crate) fn materialized_row_id_column_name(&self) -> KernelResult<&str> {
@@ -451,8 +584,7 @@ impl TableChanges {
     ///
     /// # Errors
     ///
-    /// Returns an error unless this value was created by
-    /// [`TableChanges::try_new_row_tracking_cdf_listing`].
+    /// Returns an error if this is not a row-tracking change feed.
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     #[internal_api]
     pub(crate) fn materialized_row_commit_version_column_name(&self) -> KernelResult<&str> {
@@ -506,16 +638,14 @@ impl TableChanges {
     /// the row ID and row commit version identifies a row carried forward without change.
     /// `AddCDCFile` actions are ignored.
     ///
-    /// Both listing modes buffer the selected actions before returning. The iterator therefore
-    /// reports preparation errors immediately and uses memory proportional to the range's action
-    /// count. This method requires a [`TableChanges`] created by
-    /// [`TableChanges::try_new_row_tracking_cdf_listing`].
+    /// Both modes buffer the selected actions before returning, using memory proportional to
+    /// the range's action count. Preparation errors come from the call itself; the returned
+    /// iterator yields buffered actions without polling for cancellation.
     ///
     /// # Errors
     ///
-    /// Returns an error if this value was not created by
-    /// [`TableChanges::try_new_row_tracking_cdf_listing`] or if the log actions cannot be replayed
-    /// into a valid listing.
+    /// Returns an error if this is not a row-tracking change feed, if the log actions cannot
+    /// be replayed into a valid listing, or if the operation is cancelled.
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     #[internal_api]
     pub(crate) fn scan_file_listing(
@@ -530,25 +660,44 @@ impl TableChanges {
             )));
         }
 
+        let token = self
+            .snapshot_listing
+            .as_ref()
+            .and_then(|scope| scope.cancellation_token.as_ref());
+        check_cancelled(token)?;
+        let engine = match token {
+            Some(token) => Arc::new(CancellableEngine::new(engine.as_ref(), token.clone())),
+            None => engine,
+        };
         let commits = self.log_segment.listed.ascending_commit_files.clone();
         let schema = self.end_snapshot.schema();
-        let scan_metadata = table_changes_action_iter_with_mode(
+        let scan_metadata = table_changes_action_iter_with_options(
             engine,
             &self.start_table_config,
             commits,
             schema,
             None,
             self.start_table_config.version()..=self.end_snapshot.version(),
-            self.mode,
+            ReplayOptions {
+                mode: self.mode,
+                validate_table_id: self.snapshot_listing.is_some(),
+            },
         )?;
         // Any listing error surfaces here rather than mid-iteration.
         let actions = scan_metadata_to_scan_file(scan_metadata)
-            .map(|scan_file| Ok(TableChangesFileAction::try_from_scan_file(scan_file?)?))
+            .map(|scan_file| {
+                let scan_file = scan_file?;
+                check_cancelled(token)?;
+                Ok(TableChangesFileAction::try_from_scan_file(scan_file)?)
+            })
             .collect::<Result<Vec<_>>>()?;
         let actions = match mode {
             TableChangesListingMode::AllChanges => actions,
-            TableChangesListingMode::NetChanges => net_changes::collapse_net_changes(actions)?,
+            TableChangesListingMode::NetChanges => {
+                net_changes::collapse_net_changes(actions, token)?
+            }
         };
+        check_cancelled(token)?;
         Ok(actions.into_iter().map(Ok))
     }
 }
@@ -571,16 +720,17 @@ mod tests {
     use crate::table_changes::CDF_FIELDS;
     use crate::table_changes::test_utils::{
         TEST_MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, TEST_MATERIALIZED_ROW_ID_COLUMN_NAME,
-        row_tracking_properties, row_tracking_protocol, row_tracking_setup_actions,
-        test_deletion_vector,
+        row_tracking_metadata, row_tracking_properties, row_tracking_protocol,
+        row_tracking_setup_actions, test_deletion_vector,
     };
     use crate::table_features::TableFeature;
     use crate::table_properties::{
         COLUMN_MAPPING_MODE, ENABLE_CHANGE_DATA_FEED, MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
         MATERIALIZED_ROW_ID_COLUMN_NAME,
     };
+    use crate::unit_test_utils::recording_reads::{Read, RecordingReads};
     use crate::unit_test_utils::{
-        Action, LocalMockTable, assert_result_error_with_message,
+        Action, LocalMockTable, assert_result_error_with_message, serialize_actions,
         test_schema_flat_with_column_mapping,
     };
     use crate::{Engine, Error, FileMeta, FileSlice, KernelError, StorageHandler};
@@ -987,6 +1137,440 @@ mod tests {
         assert!(listing.iter().all(|fa| fa.remove.is_none()));
         assert_eq!(add_side("path_0").base_row_id, Some(0));
         assert_eq!(add_side("path_1").base_row_id, Some(5));
+    }
+
+    #[rstest::rstest]
+    #[case::all_changes(TableChangesListingMode::AllChanges)]
+    #[case::net_changes(TableChangesListingMode::NetChanges)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn end_snapshot_listing_reuses_snapshot_and_matches_legacy(
+        #[case] mode: TableChangesListingMode,
+        #[values(1, 2)] start: Version,
+        #[values(false, true)] retain_start: bool,
+    ) {
+        let engine: Arc<dyn Engine> = Arc::new(SyncEngine::new());
+        let mut table = LocalMockTable::new();
+        table
+            .commit(row_tracking_setup_actions(listing_test_schema()))
+            .await;
+        for version in 1..=3 {
+            table
+                .commit([Action::Add(Add {
+                    path: format!("file-{version}.parquet"),
+                    data_change: true,
+                    size: 10,
+                    base_row_id: Some(version),
+                    default_row_commit_version: Some(version),
+                    ..Default::default()
+                })])
+                .await;
+        }
+        let root = Url::from_directory_path(table.table_root()).unwrap();
+        let end = Snapshot::builder_for(root.as_str())
+            .at_version(2)
+            .build(engine.as_ref())
+            .unwrap();
+        let start_snapshot = retain_start.then(|| {
+            Snapshot::builder_for(root.as_str())
+                .at_version(start)
+                .build(engine.as_ref())
+                .unwrap()
+        });
+        let reads = RecordingReads::new(None);
+        let recording_engine = Arc::new(reads.engine());
+        let changes = Arc::new(
+            TableChanges::try_new_row_tracking_cdf_listing_with_end_snapshot(
+                root.clone(),
+                recording_engine.as_ref(),
+                start,
+                2,
+                end.clone(),
+                start_snapshot,
+                Some(reads.token.clone()),
+            )
+            .unwrap(),
+        );
+        assert!(Arc::ptr_eq(&changes.end_snapshot, &end));
+        if retain_start {
+            assert_eq!(*reads.events.lock().unwrap(), [Read::List]);
+        } else {
+            assert!(reads.events.lock().unwrap().contains(&Read::Json));
+        }
+        let listing: Vec<_> = changes
+            .scan_file_listing(recording_engine, mode)
+            .unwrap()
+            .try_collect()
+            .unwrap();
+        let legacy = Arc::new(
+            TableChanges::try_new_row_tracking_cdf_listing(root, engine.as_ref(), start, Some(2))
+                .unwrap(),
+        );
+        let expected: Vec<_> = legacy
+            .scan_file_listing(engine, mode)
+            .unwrap()
+            .try_collect()
+            .unwrap();
+        assert_eq!(listing, expected);
+        assert_equal(
+            listing
+                .iter()
+                .map(|action| action.add.as_ref().unwrap().commit_version),
+            (start as i64)..=2,
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::reversed(2, 1, false, "End cannot be before start")]
+    #[case::wrong_version(0, 0, false, "does not match end version")]
+    #[case::wrong_root(0, 1, true, "different table root")]
+    #[tokio::test]
+    async fn end_snapshot_listing_rejects_invalid_range_before_io(
+        #[case] start: Version,
+        #[case] end: Version,
+        #[case] wrong_root: bool,
+        #[case] message: &str,
+    ) {
+        let mut table = LocalMockTable::new();
+        table
+            .commit(row_tracking_setup_actions(listing_test_schema()))
+            .await;
+        table.commit([]).await;
+        let root = Url::from_directory_path(table.table_root()).unwrap();
+        let snapshot = Snapshot::builder_for(root.as_str())
+            .at_version(1)
+            .build(&SyncEngine::new())
+            .unwrap();
+        let reads = RecordingReads::new(None);
+        let root = if wrong_root {
+            root.join("other/").unwrap()
+        } else {
+            root
+        };
+        let result = TableChanges::try_new_row_tracking_cdf_listing_with_end_snapshot(
+            root,
+            &reads.engine(),
+            start,
+            end,
+            snapshot,
+            None,
+            Some(reads.token.clone()),
+        );
+        assert_result_error_with_message(result, message);
+        assert!(reads.events.lock().unwrap().is_empty());
+    }
+
+    #[rstest::rstest]
+    #[case::wrong_root(true, 0, "different table root")]
+    #[case::wrong_version(false, 1, "does not match start version")]
+    #[tokio::test]
+    async fn end_snapshot_listing_rejects_invalid_start_snapshot_before_io(
+        #[case] wrong_root: bool,
+        #[case] snapshot_version: Version,
+        #[case] message: &str,
+    ) {
+        let mut table = LocalMockTable::new();
+        let mut other = LocalMockTable::new();
+        for candidate in [&mut table, &mut other] {
+            candidate
+                .commit(row_tracking_setup_actions(listing_test_schema()))
+                .await;
+            candidate.commit([]).await;
+        }
+        let root = Url::from_directory_path(table.table_root()).unwrap();
+        let engine = SyncEngine::new();
+        let end = Snapshot::builder_for(root.clone())
+            .at_version(1)
+            .build(&engine)
+            .unwrap();
+        let start_root = if wrong_root {
+            Url::from_directory_path(other.table_root()).unwrap()
+        } else {
+            root.clone()
+        };
+        let start = Snapshot::builder_for(start_root)
+            .at_version(snapshot_version)
+            .build(&engine)
+            .unwrap();
+        let reads = RecordingReads::new(None);
+        let result = TableChanges::try_new_row_tracking_cdf_listing_with_end_snapshot(
+            root,
+            &reads.engine(),
+            0,
+            1,
+            end,
+            Some(start),
+            Some(reads.token.clone()),
+        );
+        assert_result_error_with_message(result, message);
+        assert!(reads.events.lock().unwrap().is_empty());
+    }
+
+    #[rstest::rstest]
+    #[case::interior_gap(0, 1)]
+    #[case::missing_end(0, 2)]
+    #[case::missing_only_commit(2, 2)]
+    #[tokio::test]
+    async fn end_snapshot_listing_requires_every_published_commit(
+        #[case] start: Version,
+        #[case] missing: Version,
+        #[values(false, true)] retain_start: bool,
+    ) {
+        let mut table = LocalMockTable::new();
+        table
+            .commit(row_tracking_setup_actions(listing_test_schema()))
+            .await;
+        table.commit([]).await;
+        table.commit([]).await;
+        let root = Url::from_directory_path(table.table_root()).unwrap();
+        let engine = SyncEngine::new();
+        let end = Snapshot::builder_for(root.as_str())
+            .at_version(2)
+            .build(&engine)
+            .unwrap();
+        let start_snapshot = retain_start.then(|| {
+            Snapshot::builder_for(root.as_str())
+                .at_version(start)
+                .build(&engine)
+                .unwrap()
+        });
+        let path = table
+            .table_root()
+            .join(format!("_delta_log/{missing:020}.json"));
+        std::fs::remove_file(path).unwrap();
+        let reads = RecordingReads::new(None);
+        let result = TableChanges::try_new_row_tracking_cdf_listing_with_end_snapshot(
+            root,
+            &reads.engine(),
+            start,
+            2,
+            end,
+            start_snapshot,
+            Some(reads.token.clone()),
+        );
+        if start == missing {
+            assert!(matches!(result, Err(Error::Kernel(KernelError::EmptyLog))));
+        } else {
+            assert!(matches!(
+                result,
+                Err(Error::Kernel(KernelError::MissingVersion(version))) if version == missing
+            ));
+        }
+        assert_eq!(*reads.events.lock().unwrap(), [Read::List]);
+    }
+
+    #[rstest::rstest]
+    #[case::different_end_id(false, false)]
+    #[case::intermediate_id_change(true, false)]
+    #[case::second_metadata_action_changes_id(true, true)]
+    #[tokio::test]
+    async fn end_snapshot_listing_rejects_table_replacement(
+        #[case] restore_id: bool,
+        #[case] repeat_metadata: bool,
+    ) {
+        let engine: Arc<dyn Engine> = Arc::new(SyncEngine::new());
+        let mut table = LocalMockTable::new();
+        let metadata = row_tracking_metadata(listing_test_schema());
+        table
+            .commit([
+                Action::Protocol(row_tracking_protocol()),
+                Action::Metadata(metadata.clone()),
+            ])
+            .await;
+        let mut actions = Vec::new();
+        if repeat_metadata {
+            actions.push(Action::Metadata(metadata.clone()));
+        }
+        actions.push(Action::Metadata(row_tracking_metadata(
+            listing_test_schema(),
+        )));
+        table.commit(actions).await;
+        if restore_id {
+            table.commit([Action::Metadata(metadata)]).await;
+        }
+        let root = Url::from_directory_path(table.table_root()).unwrap();
+        let end = Snapshot::builder_for(root.as_str())
+            .build(engine.as_ref())
+            .unwrap();
+        let result = TableChanges::try_new_row_tracking_cdf_listing_with_end_snapshot(
+            root,
+            engine.as_ref(),
+            0,
+            end.version(),
+            end,
+            None,
+            None,
+        );
+        if restore_id {
+            let result = Arc::new(result.unwrap())
+                .scan_file_listing(engine, TableChangesListingMode::AllChanges);
+            assert_result_error_with_message(result, "changed the selected table ID at version 1");
+        } else {
+            assert_result_error_with_message(result, "different table IDs");
+        }
+    }
+
+    #[rstest::rstest]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn end_snapshot_listing_rejects_snapshot_of_replaced_table(
+        #[values(1, 2)] end_version: Version,
+        #[values(false, true)] retain_start: bool,
+    ) {
+        let mut table = LocalMockTable::new();
+        table
+            .commit(row_tracking_setup_actions(listing_test_schema()))
+            .await;
+        table
+            .commit([Action::Add(Add {
+                path: "file.parquet".into(),
+                size: 10,
+                data_change: true,
+                base_row_id: Some(0),
+                default_row_commit_version: Some(1),
+                ..Default::default()
+            })])
+            .await;
+        table.commit([]).await;
+        let root = Url::from_directory_path(table.table_root()).unwrap();
+        let engine = SyncEngine::new();
+        let stale = Snapshot::builder_for(root.clone())
+            .at_version(end_version)
+            .build(&engine)
+            .unwrap();
+        std::fs::write(
+            table
+                .table_root()
+                .join("_delta_log/00000000000000000000.json"),
+            serialize_actions(row_tracking_setup_actions(listing_test_schema())),
+        )
+        .unwrap();
+        let start_snapshot = retain_start.then(|| {
+            Snapshot::builder_for(root.clone())
+                .at_version(1)
+                .build(&engine)
+                .unwrap()
+        });
+
+        assert_result_error_with_message(
+            TableChanges::try_new_row_tracking_cdf_listing_with_end_snapshot(
+                root,
+                &engine,
+                1,
+                end_version,
+                stale,
+                start_snapshot,
+                None,
+            ),
+            "different table IDs",
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::before_construction(None, false)]
+    #[case::during_listing(Some(Read::List), false)]
+    #[case::during_start_snapshot(Some(Read::Hint), false)]
+    #[case::during_replay(Some(Read::Json), false)]
+    #[case::cached_start_before_construction(None, true)]
+    #[case::cached_start_during_listing(Some(Read::List), true)]
+    #[case::cached_start_during_replay(Some(Read::Json), true)]
+    #[tokio::test]
+    async fn end_snapshot_listing_scopes_cancellation(
+        #[case] cancel_on: Option<Read>,
+        #[case] retain_start: bool,
+    ) {
+        let mut table = LocalMockTable::new();
+        table
+            .commit(row_tracking_setup_actions(listing_test_schema()))
+            .await;
+        let root = Url::from_directory_path(table.table_root()).unwrap();
+        let end = Snapshot::builder_for(root.as_str())
+            .build(&SyncEngine::new())
+            .unwrap();
+        let reads = RecordingReads::new(cancel_on.filter(|read| *read != Read::Json));
+        let engine = Arc::new(reads.engine());
+        if cancel_on.is_none() {
+            reads.token.cancel();
+        }
+        let result = TableChanges::try_new_row_tracking_cdf_listing_with_end_snapshot(
+            root,
+            engine.as_ref(),
+            0,
+            0,
+            end.clone(),
+            retain_start.then_some(end),
+            Some(reads.token.clone()),
+        );
+        let error = if cancel_on == Some(Read::Json) {
+            let mut replay_reads = RecordingReads::new(Some(Read::Json));
+            let recorder = Arc::get_mut(&mut replay_reads).unwrap();
+            recorder.token = reads.token.clone();
+            recorder.expected_token = Some(reads.token.clone());
+            Arc::new(result.unwrap())
+                .scan_file_listing(
+                    Arc::new(replay_reads.engine()),
+                    TableChangesListingMode::NetChanges,
+                )
+                .err()
+        } else {
+            result.err()
+        };
+        assert!(matches!(error, Some(Error::Kernel(KernelError::Cancelled))));
+        if cancel_on.is_none() {
+            assert!(reads.events.lock().unwrap().is_empty());
+        } else if cancel_on == Some(Read::List) {
+            assert_eq!(*reads.events.lock().unwrap(), [Read::List]);
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::start_snapshot(false)]
+    #[case::replay(true)]
+    #[tokio::test]
+    async fn end_snapshot_listing_preserves_read_error_when_cancelled(#[case] during_replay: bool) {
+        let mut table = LocalMockTable::new();
+        table
+            .commit(row_tracking_setup_actions(listing_test_schema()))
+            .await;
+        let root = Url::from_directory_path(table.table_root()).unwrap();
+        let end = Snapshot::builder_for(root.as_str())
+            .build(&SyncEngine::new())
+            .unwrap();
+        let mut reads = RecordingReads::new(None);
+        let token = reads.token.clone();
+        Arc::get_mut(&mut reads).unwrap().transform_json_batches = Some(Box::new(move |_, _| {
+            token.cancel();
+            Err(KernelError::generic("CDF JSON read failed"))
+        }));
+
+        let result = if during_replay {
+            let changes = TableChanges::try_new_row_tracking_cdf_listing_with_end_snapshot(
+                root,
+                &SyncEngine::new(),
+                0,
+                0,
+                end,
+                None,
+                Some(reads.token.clone()),
+            )
+            .unwrap();
+            Arc::new(changes)
+                .scan_file_listing(
+                    Arc::new(reads.engine()),
+                    TableChangesListingMode::AllChanges,
+                )
+                .map(|_| ())
+        } else {
+            TableChanges::try_new_row_tracking_cdf_listing_with_end_snapshot(
+                root,
+                &reads.engine(),
+                0,
+                0,
+                end,
+                None,
+                Some(reads.token.clone()),
+            )
+            .map(|_| ())
+        };
+        assert_result_error_with_message(result, "CDF JSON read failed");
     }
 
     #[tokio::test]
