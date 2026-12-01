@@ -1,0 +1,17 @@
+[package]
+name = "dat-download-diagnostic"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "dat-download-diagnostic"
+path = "../../acceptance/build.rs"
+
+[dependencies]
+ureq = { version = "=3.2.0", default-features = false, features = ["native-tls", "gzip"] }
+sha2 = "=0.10.9"
+flate2 = "=1.1.9"
+tar = "=0.4.45"

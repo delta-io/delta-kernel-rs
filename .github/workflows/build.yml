@@ -20,6 +20,7 @@ env:
   # attaches here, so it is pure compile overhead. Test output, logs, and panics are unaffected.
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
+  DELTA_ACCEPTANCE_DOWNLOAD_DIAGNOSTICS: dat-download-diagnostics
 
 # Supply chain security: all cargo commands that resolve dependencies use --locked to
 # enforce the committed Cargo.lock. This prevents CI from silently resolving a newer
@@ -70,6 +71,37 @@ env:
 # exact key match, so a bad entry otherwise stays in use until its key changes.
 
 jobs:
+  dat-download-probe:
+    if: github.event_name == 'pull_request'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macOS-latest, windows-latest]
+    env:
+      CARGO_TARGET_DIR: target/dat-download-probe
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@150fca883cd4034361b621bd4e6a9d34e5143606
+        with:
+          cache: false
+          toolchain: "1.100.1"
+      - name: Compile the actual acceptance downloader as a standalone binary
+        run: cargo build --locked --manifest-path .github/dat-download-probe/Cargo.toml
+      - name: Repeat downloads and preserve the first failure
+        run: python .github/scripts/probe-dat-download.py
+      - name: Upload DAT download diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: dat-download-probe-${{ matrix.os }}-${{ github.run_attempt }}
+          path: dat-download-diagnostics/
+          if-no-files-found: ignore
+          retention-days: 1
+
   benchmark-scripts:
     runs-on: ubuntu-latest
     permissions:
@@ -197,6 +229,14 @@ jobs:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: build docs
         run: cargo doc --locked --workspace --all-features --no-deps
+      - name: Upload DAT download diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: dat-download-docs-${{ github.run_attempt }}
+          path: acceptance/dat-download-diagnostics/
+          if-no-files-found: ignore
+          retention-days: 1
 
   # When we run cargo { build, clippy } --no-default-features, we want to build/lint the kernel to
   # ensure that we can build the kernel without any features enabled. Unfortunately, due to how
@@ -266,6 +306,14 @@ jobs:
         run: cargo build --locked -p feature_tests --features default-engine-rustls
       - name: test rustls TLS backend feature-tests
         run: cargo test --locked -p feature_tests --features default-engine-rustls
+      - name: Upload DAT download diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: dat-download-build-${{ matrix.os }}-${{ github.run_attempt }}
+          path: acceptance/dat-download-diagnostics/
+          if-no-files-found: ignore
+          retention-days: 1
   # Runs the test suite under two feature configurations, one per matrix leg, so they build and
   # run in parallel: `all-features` is the full workspace suite; `no-declarative-plans` runs
   # kernel + acceptance with every kernel feature except declarative-plans, to exercise the
@@ -345,6 +393,14 @@ jobs:
             target/nextest/default/junit.xml
             target/ci-telemetry/
           retention-days: 14
+      - name: Upload DAT download diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: dat-download-test-${{ matrix.os }}-${{ matrix.config }}-${{ github.run_attempt }}
+          path: acceptance/dat-download-diagnostics/
+          if-no-files-found: ignore
+          retention-days: 1
 
   # Fails red on trybuild drift, but kept out of required checks so it never blocks a merge.
   invalid-handle-code:
@@ -581,6 +637,14 @@ jobs:
           tool: cargo-llvm-cov@0.9.1
       - name: Generate code coverage
         run: cargo llvm-cov --locked --all-features --workspace --codecov --output-path codecov.json -- --skip read_table_version_hdfs --skip handle::tests::invalid_handle_code
+      - name: Upload DAT download diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: dat-download-coverage-${{ github.run_attempt }}
+          path: acceptance/dat-download-diagnostics/
+          if-no-files-found: ignore
+          retention-days: 1
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v7.0.0
         with:

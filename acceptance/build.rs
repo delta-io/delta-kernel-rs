@@ -3,6 +3,7 @@
 use std::env;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use flate2::read::GzDecoder;
@@ -15,6 +16,7 @@ const ACCEPTANCE_WORKLOADS_RELEASE: &str = "0.0.7-preview";
 const ACCEPTANCE_WORKLOADS_VERSION: &str = "0.0.7";
 const ACCEPTANCE_WORKLOADS_ARCHIVE_ENV: &str = "DELTA_ACCEPTANCE_WORKLOADS_ARCHIVE";
 const DOWNLOAD_ATTEMPTS: usize = 3;
+static DOWNLOAD_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 
 // SHA-256 of the release asset. Each download is otherwise trusted purely on TLS; verifying this
 // digest before extraction stops a tampered or MITM'd tarball from being unpacked to disk. Update
@@ -31,7 +33,18 @@ const WINDOWS_SKIP_WORKLOADS: &[&str] = &[
 ];
 
 fn main() {
-    extract_acceptance_workloads();
+    if env::args().nth(1).as_deref() == Some("--download-only") {
+        let url = env::args().nth(2).unwrap_or_else(acceptance_workloads_url);
+        download_tarball(&url, WORKLOAD_CHECKSUM);
+    } else {
+        extract_acceptance_workloads();
+    }
+}
+
+fn acceptance_workloads_url() -> String {
+    format!(
+        "https://github.com/delta-incubator/dat/releases/download/v{ACCEPTANCE_WORKLOADS_RELEASE}/v{ACCEPTANCE_WORKLOADS_VERSION}_dat_workloads.tar.gz"
+    )
 }
 
 fn download_tarball(url: &str, expected_checksum: &str) -> Vec<u8> {
@@ -56,11 +69,39 @@ fn download_tarball(url: &str, expected_checksum: &str) -> Vec<u8> {
 
 fn download(agent: &Agent, url: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let response = agent.get(url).call()?;
+    let mut response_details = format!("status={}\n", response.status());
+    for name in [
+        "content-type",
+        "content-length",
+        "content-encoding",
+        "transfer-encoding",
+        "etag",
+    ] {
+        response_details.push_str(&format!("{name}={:?}\n", response.headers().get(name)));
+    }
     let mut tarball_data: Vec<u8> = Vec::new();
-    response
+    let read_result = response
         .into_body()
         .as_reader()
-        .read_to_end(&mut tarball_data)?;
+        .read_to_end(&mut tarball_data);
+
+    if let Some(directory) = env::var_os("DELTA_ACCEPTANCE_DOWNLOAD_DIAGNOSTICS") {
+        let sequence = DOWNLOAD_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let directory = PathBuf::from(directory).join(format!("{}-{sequence}", std::process::id()));
+        std::fs::create_dir_all(&directory)?;
+        response_details.push_str(&format!(
+            "received_bytes={}\nread_error={:?}\n",
+            tarball_data.len(),
+            read_result.as_ref().err()
+        ));
+        // Preserve the bytes before checksum verification, including partial reads. Only record
+        // selected headers: redirect locations contain signed query parameters.
+        std::fs::write(directory.join("response.bin"), &tarball_data)?;
+        std::fs::write(directory.join("response.txt"), &response_details)?;
+        eprintln!("DAT download response:\n{response_details}");
+        eprintln!("Saved DAT download response to {}", directory.display());
+    }
+    read_result?;
 
     Ok(tarball_data)
 }
@@ -103,6 +144,7 @@ fn extract_acceptance_workloads() {
     // if DELTA_ACCEPTANCE_WORKLOADS_PATH is set, point `workloads/` at that locally-generated
     // corpus instead of downloading the pinned release, so a dev can iterate against their own
     // corpus.
+    println!("cargo::rerun-if-env-changed=DELTA_ACCEPTANCE_DOWNLOAD_DIAGNOSTICS");
     println!("cargo::rerun-if-env-changed=DELTA_ACCEPTANCE_WORKLOADS_PATH");
     if let Ok(local) = env::var("DELTA_ACCEPTANCE_WORKLOADS_PATH") {
         link_local_workloads(&local, &output_dir);
@@ -124,9 +166,7 @@ fn extract_acceptance_workloads() {
     }
 
     // Download from GitHub releases
-    let tarball_url = format!(
-        "https://github.com/delta-incubator/dat/releases/download/v{ACCEPTANCE_WORKLOADS_RELEASE}/v{ACCEPTANCE_WORKLOADS_VERSION}_dat_workloads.tar.gz"
-    );
+    let tarball_url = acceptance_workloads_url();
 
     let tarball_data = if let Ok(archive) = env::var(ACCEPTANCE_WORKLOADS_ARCHIVE_ENV) {
         let data = std::fs::read(&archive)
