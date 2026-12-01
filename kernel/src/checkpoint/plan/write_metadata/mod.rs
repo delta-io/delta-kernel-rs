@@ -36,10 +36,8 @@ impl CheckpointWriter {
         root_file: &FileMeta,
         checkpoint_schema: SchemaRef,
     ) -> KernelResult<Vec<u8>> {
-        if stats.num_actions < stats.num_of_add_files
-            || stats.num_of_add_files < 0
-            || stats.size_in_bytes < 0
-        {
+        stats.validate()?;
+        if stats.num_actions - stats.num_of_add_files < 2 {
             return Err(KernelError::checkpoint_write(
                 "Invalid checkpoint statistics",
             ));

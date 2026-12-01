@@ -483,13 +483,15 @@ fn checkpoint_rejects_unsupported_output_before_engine_access(
 }
 
 #[rstest]
-#[case::negative_actions([-1, 0, 17], &["statistics", "root", "protocol", "metaData"], Some("Invalid checkpoint statistics"))]
-#[case::negative_adds([1, -1, 17], &["statistics", "root", "protocol", "metaData"], Some("Invalid checkpoint statistics"))]
-#[case::too_many_adds([1, 2, 17], &["statistics", "root", "protocol", "metaData"], Some("Invalid checkpoint statistics"))]
-#[case::negative_bytes([1, 0, -1], &["statistics", "root", "protocol", "metaData"], Some("Invalid checkpoint statistics"))]
-#[case::short_bytes([1, 0, 16], &["statistics", "root", "protocol", "metaData"], Some("Checkpoint byte count does not match root file"))]
-#[case::long_bytes([1, 0, 18], &["statistics", "root", "protocol", "metaData"], Some("Checkpoint byte count does not match root file"))]
-#[case::late_error([1, 0, 17], &["statistics", "root", "late", "protocol", "metaData"], Some("late checkpoint result error"))]
+#[case::negative_actions([-1, 0, 17], &["statistics", "root", "protocol", "metaData"], Some("Checkpoint statistics must be nonnegative"))]
+#[case::negative_adds([1, -1, 17], &["statistics", "root", "protocol", "metaData"], Some("Checkpoint statistics must be nonnegative"))]
+#[case::too_many_adds([1, 2, 17], &["statistics", "root", "protocol", "metaData"], Some("Checkpoint statistics must be nonnegative"))]
+#[case::too_few_non_adds([2, 1, 17], &["statistics", "root", "protocol", "metaData"], Some("Invalid checkpoint statistics"))]
+#[case::empty_boundary([2, 0, 17], &["statistics", "root", "protocol", "metaData"], None)]
+#[case::negative_bytes([1, 0, -1], &["statistics", "root", "protocol", "metaData"], Some("Checkpoint statistics must be nonnegative"))]
+#[case::short_bytes([2, 0, 16], &["statistics", "root", "protocol", "metaData"], Some("Checkpoint byte count does not match root file"))]
+#[case::long_bytes([2, 0, 18], &["statistics", "root", "protocol", "metaData"], Some("Checkpoint byte count does not match root file"))]
+#[case::late_error([2, 0, 17], &["statistics", "root", "late", "protocol", "metaData"], Some("late checkpoint result error"))]
 fn checkpoint_statistics_decoder_validates_counts_and_root(
     #[case] counts: [i64; 3],
     #[case] arms: &[&str],
@@ -556,7 +558,7 @@ fn checkpoint_statistics_decoder_rejects_invalid_root(
     let (_table, snapshot, engine) = checkpoint_table("empty", false)?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
     let rows = [
-        json!({"statistics":{"numActions":1,"numOfAddFiles":0,"sizeInBytes":17}}),
+        json!({"statistics":{"numActions":2,"numOfAddFiles":0,"sizeInBytes":17}}),
         json!({"root":{"location":writer.snapshot.log_segment().log_root.join(path)?,"size":size,"lastModified":19,"checkpointSchema":serde_json::to_string(&schema! { nullable "value": LONG })?}}),
         json!({"protocol":writer.snapshot.table_configuration().protocol()}),
         json!({"metaData":writer.snapshot.table_configuration().metadata()}),
@@ -596,7 +598,7 @@ fn checkpoint_schema_respects_length_limit(
     let writer = snapshot.create_checkpoint_writer(&engine)?;
     let bytes = writer.serialize_checkpoint_hint(
         &crate::checkpoint::LastCheckpointHintStats {
-            num_actions: 1,
+            num_actions: 2,
             num_of_add_files: 0,
             size_in_bytes: 17,
         },
