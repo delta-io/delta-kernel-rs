@@ -591,7 +591,8 @@ by the output of `build_pr_data()`. For a maintainer reviewer, put the output of
 under `append_child_task_body`.
 
 The unit tests and the workflow's runtime probes check that instructions expand and load, tasks
-are assembled in order, and sources are readable. They do not measure review quality.
+are assembled in order, and sources are readable. They do not measure review quality. For live
+validation, follow the [pre-merge testing guide](../TESTING.md).
 
 ## Finding scope
 
@@ -603,11 +604,6 @@ Adding a caller does not by itself make an existing helper bug a required fix. R
 identify misuse or a concrete regression in the changed integration; a helper fix may land
 separately as a prerequisite. The Checker validates each correctness claim and its scope separately,
 including when the report contains only out-of-scope findings.
-
-## Testing Omnigent before merge
-
-Follow the [testing runbook](../TESTING.md) to choose a fixture, run local checks, dispatch the
-exact candidate revision, verify the selected output mode, and clean up the preview branch.
 
 ## Finding feedback
 
@@ -644,9 +640,7 @@ To change a version:
    allows, so the diff shows only what the change requires. Add `--upgrade` to refresh every
    pin, in a pull request of its own.
 3. Commit the `.in` and `.txt` files together.
-4. Follow [Testing Omnigent before merge](../TESTING.md) to run the candidate lock
-   from a preview branch and verify actual model execution. Automatic reviews use the default
-   branch's reviewer, so a pull request does not exercise its own lock.
+4. [Test the candidate lock before merge](../TESTING.md).
 5. List the packages the lock adds and drops in the pull request description.
 
 `../package.json` and `../package-lock.json` pin the Claude Code and Codex CLIs.

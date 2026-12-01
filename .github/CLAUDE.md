@@ -4,11 +4,8 @@ Workflow-authoring rules for GitHub Actions.
 
 ## Test AI reviewer changes before merge
 
-For changes to `ai-review.yml`, reviewer Python helpers, role instructions or dependency locks,
-follow [Testing Omnigent before merge](omnigent/TESTING.md).
-It covers local checks, canonical-repository preview branches, manual dispatch, verification of
-the workflow and reviewed commit SHAs, output checks and cleanup. Normal PR and `/review` events
-use the default branch's reviewer, so they do not exercise the candidate reviewer changes.
+For changes to `ai-review.yml`, reviewer helpers, instructions or dependencies, follow the
+[pre-merge testing guide](omnigent/TESTING.md). Automatic reviews use the default branch's reviewer.
 
 ## Triggers: restrict `push` to long-lived branches
 
