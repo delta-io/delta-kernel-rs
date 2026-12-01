@@ -43,15 +43,29 @@ impl LoggingMetricsReporter {
 }
 
 impl MetricsReporter for LoggingMetricsReporter {
-    fn report(&self, event: MetricEvent) {
+    fn report(&self, metric: MetricEvent) {
+        let identity = metric.identity();
         // event! needs a constant level. Detach from the parent span so the log line carries the
         // event payload alone, not the span context that produced it.
+        macro_rules! log_metric {
+            ($level:expr) => {
+                event!(
+                    parent: Span::none(),
+                    $level,
+                    operation_id = %identity.operation_id,
+                    correlation_id = identity.correlation_id.as_deref(),
+                    table_id = identity.table_id.as_deref(),
+                    table_path = identity.table_path.as_deref(),
+                    "{metric}"
+                )
+            };
+        }
         match self.level {
-            Level::ERROR => event!(parent: Span::none(), Level::ERROR, "{}", event),
-            Level::WARN => event!(parent: Span::none(), Level::WARN, "{}", event),
-            Level::INFO => event!(parent: Span::none(), Level::INFO, "{}", event),
-            Level::DEBUG => event!(parent: Span::none(), Level::DEBUG, "{}", event),
-            Level::TRACE => event!(parent: Span::none(), Level::TRACE, "{}", event),
+            Level::ERROR => log_metric!(Level::ERROR),
+            Level::WARN => log_metric!(Level::WARN),
+            Level::INFO => log_metric!(Level::INFO),
+            Level::DEBUG => log_metric!(Level::DEBUG),
+            Level::TRACE => log_metric!(Level::TRACE),
         }
     }
 }
@@ -344,8 +358,8 @@ mod tests {
     use crate::metrics::{
         CheckpointOutputStats, CheckpointProcessingStats, CheckpointWriteMode,
         CheckpointWriteOutcome, CheckpointWriteStats, CrcReadFailureReason,
-        LastCheckpointReadOutcome, MetricEvent, MetricId, ScanPlanOutcome, ScanPlanReport,
-        WithMetricsReporterLayer as _, emit_scan_plan_completed,
+        LastCheckpointReadOutcome, MetricEvent, MetricId, MetricIdentity, ScanPlanOutcome,
+        ScanPlanReport, WithMetricsReporterLayer as _, emit_scan_plan_completed,
     };
     use crate::scan::{PartitionValuesOptions, StatsOptions};
     use crate::schema::schema_ref;
@@ -477,10 +491,12 @@ mod tests {
             )
         });
         let report = ScanPlanReport {
-            operation_id: MetricId::new(),
-            table_id: "table-test".into(),
-            table_path: "s3://bucket/table%20path/".into(),
-            correlation_id: with_checkpoint.then(|| Arc::from("")),
+            identity: MetricIdentity {
+                table_id: Some("table-test".into()),
+                table_path: Some("s3://bucket/table%20path/".into()),
+                correlation_id: with_checkpoint.then(|| Arc::from("")),
+                ..MetricIdentity::new(MetricId::new())
+            },
             outcome: ScanPlanOutcome::Plan,
             duration_ns: 17,
             num_plan_nodes: 3,
@@ -532,6 +548,7 @@ mod tests {
         match (accepted, events.as_slice()) {
             (false, []) => {}
             (true, [MetricEvent::ScanPlanGenerationCompleted(actual)]) => {
+                assert_eq!(events[0].identity(), &report.identity);
                 assert_eq!(format!("{actual:?}"), format!("{report:?}"));
             }
             _ => panic!("unexpected scan-plan completions: {events:?}"),
@@ -590,6 +607,45 @@ mod tests {
         }
         fn register_filter(&mut self) -> tracing_subscriber::filter::FilterId {
             self.0.register_filter()
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::json(crate::metrics::emit_json_read_completed)]
+    #[case::parquet(crate::metrics::emit_parquet_read_completed)]
+    #[case::list(|id, n, b| crate::metrics::emit_storage_span(id, "list_completed", Duration::ZERO, n, b))]
+    #[case::read(|id, n, b| crate::metrics::emit_storage_span(id, "read_completed", Duration::ZERO, n, b))]
+    #[case::copy(|id, n, b| crate::metrics::emit_storage_span(id, "copy_completed", Duration::ZERO, n, b))]
+    fn handler_events_preserve_operation_id(
+        #[case] emit: fn(MetricId, u64, u64),
+        #[values(
+            tracing::Level::ERROR,
+            tracing::Level::WARN,
+            tracing::Level::INFO,
+            tracing::Level::DEBUG,
+            tracing::Level::TRACE
+        )]
+        level: tracing::Level,
+    ) {
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        let operation_id = MetricId::new();
+        emit(operation_id, 2, 37);
+        let events = reporter.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].identity().operation_id, operation_id);
+        let logs = capture_logs(|| {
+            super::MetricsReporter::report(
+                &super::LoggingMetricsReporter::new(level),
+                events[0].clone(),
+            )
+        });
+        assert!(
+            logs.contains(&format!("operation_id={operation_id}")),
+            "{logs}"
+        );
+        for field in ["correlation_id=", "table_id=", "table_path="] {
+            assert!(!logs.contains(field), "{logs}");
         }
     }
 
@@ -750,7 +806,7 @@ mod tests {
             (MetricEvent::CheckpointWriteFailure(event), true) => (
                 event.mode,
                 event.duration,
-                event.operation_id,
+                event.identity.operation_id,
                 event.version,
                 event.processing_stats,
                 event.output_stats,
@@ -771,7 +827,7 @@ mod tests {
                 (
                     event.mode,
                     event.duration,
-                    event.operation_id,
+                    event.identity.operation_id,
                     event.version,
                     event.processing_stats,
                     event.output_stats,

@@ -452,7 +452,7 @@ mod tests {
             .into_iter()
             .filter_map(|event| match event {
                 delta_kernel::metrics::MetricEvent::DomainMetadataLoadSuccess(read) => {
-                    Some(read.correlation_id)
+                    Some(read.identity.correlation_id)
                 }
                 _ => None,
             })

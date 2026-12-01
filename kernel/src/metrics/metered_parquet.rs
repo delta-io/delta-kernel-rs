@@ -5,8 +5,8 @@
 
 use std::sync::Arc;
 
-use crate::metrics::PrecountedMetricsIterator;
 use crate::metrics::events::emit_parquet_read_completed;
+use crate::metrics::{MetricId, PrecountedMetricsIterator};
 use crate::schema::SchemaRef;
 use crate::{
     CancellationTokenRef, EngineData, FileDataReadResultIterator, FileMeta, FileSize, KernelResult,
@@ -43,10 +43,15 @@ impl std::fmt::Debug for MeteredParquetHandler {
 impl MeteredParquetHandler {
     /// Wraps `inner` so it emits a `ParquetReadCompleted` span carrying `num_files` and the summed
     /// `bytes_read` of `files` when the iterator is exhausted or dropped.
-    fn meter(files: &[FileMeta], inner: FileDataReadResultIterator) -> FileDataReadResultIterator {
+    fn meter(
+        operation_id: MetricId,
+        files: &[FileMeta],
+        inner: FileDataReadResultIterator,
+    ) -> FileDataReadResultIterator {
         let num_files = files.len() as u64;
         let bytes_read = files.iter().map(|f| f.size).sum();
         Box::new(PrecountedMetricsIterator::new(
+            operation_id,
             inner,
             num_files,
             bytes_read,
@@ -62,10 +67,11 @@ impl ParquetHandler for MeteredParquetHandler {
         physical_schema: SchemaRef,
         predicate: Option<PredicateRef>,
     ) -> KernelResult<FileDataReadResultIterator> {
+        let operation_id = MetricId::new();
         let inner = self
             .inner
             .read_parquet_files(files, physical_schema, predicate)?;
-        Ok(Self::meter(files, inner))
+        Ok(Self::meter(operation_id, files, inner))
     }
 
     fn read_parquet_files_with_cancellation(
@@ -75,13 +81,14 @@ impl ParquetHandler for MeteredParquetHandler {
         predicate: Option<PredicateRef>,
         cancellation_token: Option<CancellationTokenRef>,
     ) -> KernelResult<FileDataReadResultIterator> {
+        let operation_id = MetricId::new();
         let inner = self.inner.read_parquet_files_with_cancellation(
             files,
             physical_schema,
             predicate,
             cancellation_token,
         )?;
-        Ok(Self::meter(files, inner))
+        Ok(Self::meter(operation_id, files, inner))
     }
 
     fn write_parquet_file(
@@ -201,29 +208,53 @@ mod tests {
         assert_eq!(e.bytes_read, 1280);
     }
 
-    #[test]
-    fn read_parquet_files_emits_on_drop_without_consumption() {
+    #[rstest::rstest]
+    #[case::exhaust(false)]
+    #[case::drop(true)]
+    fn read_parquet_files_emits_once_after_thread_handoff(#[case] drop_early: bool) {
+        // GIVEN: independent reads created on the initiating thread.
         let (reporter, _guard) = install_capture();
-        let inner: Arc<dyn ParquetHandler> = Arc::new(StubParquetHandler::default());
-        let handler = MeteredParquetHandler::new(inner);
-
+        let handler = MeteredParquetHandler::new(Arc::new(StubParquetHandler::default()));
         let files = vec![fake_file("a.parquet", 256), fake_file("b.parquet", 1024)];
-        {
-            let _iter = handler
-                .read_parquet_files(&files, delta_schema(), None)
-                .unwrap();
-        }
+        let first = handler
+            .read_parquet_files(&files, delta_schema(), None)
+            .unwrap();
+        let second = handler
+            .read_parquet_files(&files, delta_schema(), None)
+            .unwrap();
+        assert!(reporter.events().is_empty());
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
 
+        // WHEN: each iterator completes or drops on another thread.
+        std::thread::spawn(move || {
+            tracing::dispatcher::with_default(&dispatch, || {
+                for mut iter in [first, second] {
+                    if !drop_early {
+                        while iter.next().is_some() {}
+                        assert!(iter.next().is_none());
+                    }
+                }
+            })
+        })
+        .join()
+        .unwrap();
+
+        // THEN: each read emits once, with a distinct nonnil operation identity.
         let events = reporter.events();
-        let read = events
-            .iter()
-            .find(|e| matches!(e, MetricEvent::ParquetReadCompleted(_)))
-            .expect("expected ParquetReadCompleted event on drop");
-        let MetricEvent::ParquetReadCompleted(e) = read else {
-            unreachable!();
-        };
-        assert_eq!(e.num_files, 2);
-        assert_eq!(e.bytes_read, 1280);
+        assert_eq!(events.len(), 2);
+        assert_ne!(
+            events[0].identity().operation_id,
+            events[1].identity().operation_id
+        );
+        for event in events {
+            assert_ne!(event.identity().operation_id.as_bytes(), [0; 16]);
+            assert!(event.identity().correlation_id.is_none());
+            let MetricEvent::ParquetReadCompleted(event) = event else {
+                panic!("expected ParquetReadCompleted");
+            };
+            assert_eq!(event.num_files, 2);
+            assert_eq!(event.bytes_read, 1280);
+        }
     }
 
     // The metered wrapper's cancellation-aware read must forward to the inner handler's

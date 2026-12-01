@@ -1208,7 +1208,10 @@ mod tests {
             panic!("expected SnapshotBuildSuccess");
         };
         assert_eq!(success.load_type, SnapshotLoadType::SnapshotHint);
-        assert_eq!(success.correlation_id.as_deref(), Some("hint-request"));
+        assert_eq!(
+            success.identity.correlation_id.as_deref(),
+            Some("hint-request")
+        );
         Ok(())
     }
 

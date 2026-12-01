@@ -1239,8 +1239,8 @@ pub(super) mod tests {
                 _ => None,
             })
             .unwrap();
-        assert_eq!(hint.operation_id, build.operation_id);
-        assert_eq!(hint.correlation_id.as_deref(), correlation_id);
+        assert_eq!(hint.identity.operation_id, build.identity.operation_id);
+        assert_eq!(hint.identity.correlation_id.as_deref(), correlation_id);
         let id_of = |pick: fn(&MetricEvent) -> Option<&Option<Arc<str>>>| {
             events
                 .iter()
@@ -1250,15 +1250,15 @@ pub(super) mod tests {
                 .map(str::to_string)
         };
         let build_id = id_of(|e| match e {
-            MetricEvent::SnapshotBuildSuccess(s) => Some(&s.correlation_id),
+            MetricEvent::SnapshotBuildSuccess(s) => Some(&s.identity.correlation_id),
             _ => None,
         });
         let segment_id = id_of(|e| match e {
-            MetricEvent::LogSegmentLoadSuccess(s) => Some(&s.correlation_id),
+            MetricEvent::LogSegmentLoadSuccess(s) => Some(&s.identity.correlation_id),
             _ => None,
         });
         let metadata_id = id_of(|e| match e {
-            MetricEvent::ProtocolMetadataLoadSuccess(s) => Some(&s.correlation_id),
+            MetricEvent::ProtocolMetadataLoadSuccess(s) => Some(&s.identity.correlation_id),
             _ => None,
         });
         let expected = correlation_id.map(str::to_string);

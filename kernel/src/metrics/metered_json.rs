@@ -13,8 +13,8 @@ use std::sync::Arc;
 use tracing::{Dispatch, Level};
 use url::Url;
 
-use crate::metrics::PrecountedMetricsIterator;
 use crate::metrics::events::emit_json_read_completed;
+use crate::metrics::{MetricId, PrecountedMetricsIterator};
 use crate::schema::SchemaRef;
 use crate::{
     CancellationTokenRef, EngineData, FileDataReadResultIterator, FileMeta, FileSize,
@@ -51,6 +51,7 @@ impl MeteredJsonHandler {
     /// Wraps `inner` so it emits a `JsonReadCompleted` span carrying `num_files` and the summed
     /// `bytes_read` of `files` when the iterator is exhausted or dropped.
     fn meter(
+        operation_id: MetricId,
         files: &[FileMeta],
         result: KernelResult<FileDataReadResultIterator>,
     ) -> KernelResult<FileDataReadResultIterator> {
@@ -62,8 +63,13 @@ impl MeteredJsonHandler {
         })?;
         let num_files = files.len() as u64;
         let bytes_read = files.iter().map(|f| f.size).sum();
-        let inner =
-            PrecountedMetricsIterator::new(inner, num_files, bytes_read, emit_json_read_completed);
+        let inner = PrecountedMetricsIterator::new(
+            operation_id,
+            inner,
+            num_files,
+            bytes_read,
+            emit_json_read_completed,
+        );
         if let Some(trace) = trace {
             Ok(Box::new(TracedJsonRead { inner, trace }))
         } else {
@@ -87,10 +93,11 @@ impl JsonHandler for MeteredJsonHandler {
         physical_schema: SchemaRef,
         predicate: Option<PredicateRef>,
     ) -> KernelResult<FileDataReadResultIterator> {
+        let operation_id = MetricId::new();
         let result = self
             .inner
             .read_json_files(files, physical_schema, predicate);
-        Self::meter(files, result)
+        Self::meter(operation_id, files, result)
     }
 
     fn read_json_files_with_cancellation(
@@ -100,13 +107,14 @@ impl JsonHandler for MeteredJsonHandler {
         predicate: Option<PredicateRef>,
         cancellation_token: Option<CancellationTokenRef>,
     ) -> KernelResult<FileDataReadResultIterator> {
+        let operation_id = MetricId::new();
         let result = self.inner.read_json_files_with_cancellation(
             files,
             physical_schema,
             predicate,
             cancellation_token,
         );
-        Self::meter(files, result)
+        Self::meter(operation_id, files, result)
     }
 
     fn write_json_file(
@@ -355,6 +363,7 @@ mod tests {
         let MetricEvent::JsonReadCompleted(e) = read else {
             unreachable!();
         };
+        assert_ne!(e.identity.operation_id.as_bytes(), [0; 16]);
         assert_eq!(e.num_files, 2);
         assert_eq!(e.bytes_read, 150);
     }
@@ -380,6 +389,7 @@ mod tests {
         let MetricEvent::JsonReadCompleted(e) = read else {
             unreachable!();
         };
+        assert_ne!(e.identity.operation_id.as_bytes(), [0; 16]);
         assert_eq!(e.num_files, 2);
         assert_eq!(e.bytes_read, 150);
     }

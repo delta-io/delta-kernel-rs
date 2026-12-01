@@ -101,7 +101,7 @@ async fn checkpoint_reports_reconciled_counts_and_stored_bytes(
         panic!("expected CheckpointWriteSuccess");
     };
     assert_eq!(event.mode, mode);
-    let operation_id = event.operation_id;
+    let operation_id = event.identity.operation_id;
     assert_ne!(operation_id.as_bytes(), [0; 16]);
     assert_eq!(event.version, snapshot.version());
     let processing = &event.processing_stats;
@@ -185,7 +185,7 @@ async fn checkpoint_reports_reconciled_counts_and_stored_bytes(
     };
     assert_eq!(event.outcome, CheckpointWriteOutcome::AlreadyExists);
     assert_eq!(event.mode, CheckpointWriteMode::NotAttempted);
-    assert_ne!(event.operation_id, operation_id);
+    assert_ne!(event.identity.operation_id, operation_id);
     assert_eq!(event.version, snapshot.version());
     assert_eq!(event.processing_stats, CheckpointProcessingStats::default());
     assert_eq!(event.output_stats, CheckpointOutputStats::default());
@@ -261,7 +261,7 @@ async fn invalid_checkpoint_spec_reports_error_without_selecting_mode(
         panic!("expected CheckpointWriteFailure");
     };
     assert_eq!(event.mode, CheckpointWriteMode::NotAttempted);
-    assert_ne!(event.operation_id.as_bytes(), [0; 16]);
+    assert_ne!(event.identity.operation_id.as_bytes(), [0; 16]);
     assert_eq!(event.version, snapshot.version());
     assert_eq!(event.processing_stats, CheckpointProcessingStats::default());
     assert_eq!(event.output_stats, CheckpointOutputStats::default());
@@ -381,7 +381,7 @@ async fn checkpoint_input_timing_includes_setup_sidecar_peek_and_failing_pulls(
                 &event.processing_stats,
                 &event.output_stats,
                 event.duration,
-                event.operation_id,
+                event.identity.operation_id,
             )
         }
         MetricEvent::CheckpointWriteFailure(event) if fail_setup || fail_after.is_some() => {
@@ -396,7 +396,7 @@ async fn checkpoint_input_timing_includes_setup_sidecar_peek_and_failing_pulls(
                 &event.processing_stats,
                 &event.output_stats,
                 event.duration,
-                event.operation_id,
+                event.identity.operation_id,
             )
         }
         event => panic!("unexpected checkpoint event: {event:?}"),
@@ -417,7 +417,7 @@ async fn checkpoint_input_timing_includes_setup_sidecar_peek_and_failing_pulls(
     let MetricEvent::CheckpointWriteSuccess(event) = &events[1] else {
         panic!("expected successful retry");
     };
-    assert_ne!(event.operation_id, operation_id);
+    assert_ne!(event.identity.operation_id, operation_id);
     assert_eq!(event.processing_stats.num_actions_from_log_tail, 5);
     assert_eq!(event.processing_stats.num_actions_from_checkpoint, 0);
     Ok(())

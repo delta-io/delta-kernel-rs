@@ -1536,9 +1536,6 @@ impl Scan {
         let start = Instant::now();
         let metadata = self.snapshot.table_configuration().metadata();
         let mut report = ScanPlanReport {
-            table_id: metadata.id().to_owned(),
-            table_path: self.snapshot.table_root().as_str().to_owned(),
-            correlation_id: self.correlation_id.clone(),
             metadata_planning: MetadataPlanningReport {
                 stats: self.stats.clone(),
                 partition_values: self.partition_values_options.clone(),
@@ -1547,6 +1544,9 @@ impl Scan {
             },
             ..ScanPlanReport::new()
         };
+        report.identity.table_id = Some(metadata.id().into());
+        report.identity.table_path = Some(self.snapshot.table_root().as_str().into());
+        report.identity.correlation_id = self.correlation_id.clone();
         let result = self.declarative_metadata_scan_plan_inner(engine, &mut report);
         report.outcome = match &result {
             Ok(Some(plan)) => {

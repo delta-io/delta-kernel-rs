@@ -137,9 +137,11 @@ impl ScanMetrics {
         duration: Duration,
     ) -> ScanMetadataCompleted {
         ScanMetadataCompleted {
-            operation_id,
+            identity: crate::metrics::MetricIdentity {
+                correlation_id,
+                ..crate::metrics::MetricIdentity::new(operation_id)
+            },
             table_type: TableType::from_catalog_managed(is_catalog_managed),
-            correlation_id,
             scan_type,
             duration,
             num_add_files_seen: self.num_add_files_seen.load(Ordering::Relaxed),

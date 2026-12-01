@@ -17,6 +17,9 @@ use crate::{CancellationTokenRef, KernelError, Snapshot};
 /// Independent readers neither inherit a completed build token nor alter another reader's scope.
 #[test]
 fn reader_scopes_are_independent_and_release_their_tokens() {
+    // GIVEN: readers share a snapshot but have independent cancellation scopes.
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
     let engine = SyncEngine::new();
     let build_token = Arc::new(TestCancellationToken::default());
     let snapshot = Snapshot::builder_for("tests/data/app-txn-no-checkpoint")
@@ -28,6 +31,7 @@ fn reader_scopes_are_independent_and_release_their_tokens() {
 
     let token: CancellationTokenRef = Arc::new(TestCancellationToken::cancelled());
     let weak = Arc::downgrade(&token);
+    // WHEN: cancelled and independent readers look up the same transaction.
     let cancelled = snapshot.reader().with_cancellation_token(token);
     let independent =
         snapshot.reader().with_cancellation_token(
@@ -61,6 +65,22 @@ fn reader_scopes_are_independent_and_release_their_tokens() {
     reader.get_app_id_version("my-app", &engine).unwrap();
     drop(reader);
     assert!(weak.upgrade().is_none());
+    // THEN: each lookup, including failures, has its own nonnil operation ID.
+    let events = reporter.events();
+    let ids: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            MetricEvent::SetTransactionLoadSuccess(_)
+            | MetricEvent::SetTransactionLoadFailure { .. } => Some(event.identity().operation_id),
+            _ => None,
+        })
+        .collect();
+    assert!(ids.len() > 1);
+    assert!(ids.iter().all(|id| id.as_bytes() != [0; 16]));
+    assert_eq!(
+        ids.iter().collect::<std::collections::HashSet<_>>().len(),
+        ids.len()
+    );
 }
 
 /// An unscoped reader preserves cancellation already supplied by the original engine.
@@ -166,7 +186,7 @@ fn domain_reads_use_the_current_request_on_a_shared_snapshot() {
         .into_iter()
         .filter_map(|event| match event {
             MetricEvent::DomainMetadataLoadSuccess(read) => {
-                Some((read.operation_id, read.correlation_id))
+                Some((read.identity.operation_id, read.identity.correlation_id))
             }
             _ => None,
         })
@@ -218,9 +238,10 @@ fn reader_preserves_metadata_metrics_and_errors(#[values(false, true)] cancelled
                 false
             }
             MetricEvent::DomainMetadataLoadFailure { .. }
-            | MetricEvent::SetTransactionLoadFailure => true,
+            | MetricEvent::SetTransactionLoadFailure { .. } => true,
             _ => continue,
         };
+        assert_ne!(event.identity().operation_id.as_bytes(), [0; 16]);
         assert_eq!(failed, cancelled);
         metadata_events += 1;
     }
