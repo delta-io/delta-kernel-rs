@@ -21,7 +21,9 @@ use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::sync::SyncEngine;
 use crate::expressions::{Expression, Predicate as Pred, Scalar, col, lit};
 use crate::scan::{Scan, ScanMetadata};
-use crate::schema::{SchemaRef, StructType, schema_ref};
+use crate::schema::{
+    ColumnMetadataKey, DataType, MetadataValue, SchemaRef, StructField, StructType, schema_ref,
+};
 use crate::table_features::ColumnMappingMode;
 use crate::transaction::BASE_ADD_FILES_SCHEMA;
 use crate::unit_test_utils::adaptive_metadata_fixtures::{
@@ -324,6 +326,8 @@ fn data_skipping_prunes_commit_files_but_keeps_tree_files_without_stats() {
 #[derive(Debug, Clone, Copy)]
 enum SchemaChange {
     Unchanged,
+    /// Adds `added` (field ID 3), which the tree records no stats for.
+    AddColumn,
     /// Drops `name`, keeping `id` and its field ID.
     DropColumn,
     /// Renames `id` to `renamed_id`, keeping its field ID and physical name.
@@ -334,6 +338,7 @@ enum SchemaChange {
 /// field ID, so a schema change after the checkpoint action still prunes them.
 #[rstest]
 #[case::checkpoint_schema(SchemaChange::Unchanged)]
+#[case::column_added_after_checkpoint(SchemaChange::AddColumn)]
 #[case::column_dropped_after_checkpoint(SchemaChange::DropColumn)]
 #[case::column_renamed_after_checkpoint(SchemaChange::RenameColumn)]
 fn data_skipping_prunes_tree_files_by_content_stats(#[case] schema_change: SchemaChange) {
@@ -354,6 +359,20 @@ fn data_skipping_prunes_tree_files_by_content_stats(#[case] schema_change: Schem
     let id = table_schema.field("id").unwrap();
     let (schema, column) = match schema_change {
         SchemaChange::Unchanged => (None, "id"),
+        SchemaChange::AddColumn => {
+            let added = StructField::nullable("added", DataType::LONG).with_metadata([
+                (
+                    ColumnMetadataKey::ColumnMappingId.as_ref(),
+                    MetadataValue::Number(3),
+                ),
+                (
+                    ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
+                    MetadataValue::String("phys_added".to_string()),
+                ),
+            ]);
+            let fields = table_schema.fields().cloned().chain([added]);
+            (Some(StructType::new_unchecked(fields)), "id")
+        }
         SchemaChange::DropColumn => (Some(StructType::new_unchecked([id.clone()])), "id"),
         SchemaChange::RenameColumn => {
             let fields = table_schema
