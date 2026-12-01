@@ -1312,8 +1312,9 @@ pub unsafe extern "C" fn free_snapshot(snapshot: Handle<SharedSnapshot>) {
 /// [`delta_kernel::snapshot::Snapshot::checkpoint`] API across the C ABI.
 ///
 /// Pass `Option<&FfiCheckpointSpec>::None` to let the kernel auto-pick V1 or V2 based on the
-/// table's protocol features and emit an inline checkpoint with no sidecars. Pass `Some(&spec)`
-/// to force a specific shape; see [`FfiCheckpointSpec`] for the available options.
+/// table's protocol features. For V2, a Full plan executor defaults to sidecars; other engines
+/// default to inline file actions. Pass `Some(&FfiCheckpointSpec::V2NoSidecar)` to select inline
+/// V2 explicitly; see [`FfiCheckpointSpec`] for the available options.
 ///
 /// Returns [`FfiCheckpointWriteResult::Written`] with the post-checkpoint snapshot (whose log
 /// segment records the new checkpoint), or [`FfiCheckpointWriteResult::AlreadyExists`] with the
