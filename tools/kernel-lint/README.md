@@ -7,7 +7,7 @@ flow, ownership or runtime contracts. Rust compilation, Clippy, tests and code
 review remain necessary when applying a suggestion.
 
 The rules cover expression/schema shorthand, test helpers, iterator combinators,
-selected API conventions and narrow FFI patterns. [coverage.json](coverage.json)
+selected API conventions. [coverage.json](coverage.json)
 maps every audited `DOC01`–`DOC20` and `USER01`–`USER06` convention to its actual
 implementation or an explicit limitation/deferred semantic check. A matched
 pattern is not proof that its replacement is correct.
@@ -76,6 +76,25 @@ where it is still required, and check evaluation order and error timing before
 moving collection into a callee. Public signature changes require doctests,
 user-guide example compilation, and the separate Arrow integration workspace.
 
+## FFI review boundaries
+
+FFI sources remain included in the applicable expression, constructor, nesting,
+ownership and correctness checks. Two former FFI-only syntax rules are retired:
+`kernel-ffi-no-reference-parameters` and `kernel-ffi-miri-ignored-unsafe`.
+
+The [new C API guidance](../../ffi/AGENTS.md#do-not-expose-rust-references-in-new-c-apis)
+requires reviewing pointer validity, aliasing and ownership. A whole-tree
+reference-parameter match cannot distinguish a new API from an existing supported
+Rust signature. Changing a reference to a raw pointer can retain the same C pointer
+representation while changing Rust API types and safety preconditions.
+
+[Miri coverage](../../ffi/AGENTS.md#testing-under-miri) also needs review of the
+operations exercised by kept tests and unsupported foreign calls. Finding an
+unsafe block in an ignored test cannot establish that coverage is missing. Native
+and targeted Miri tests remain required by the FFI guidance; no per-call lint
+allowance is needed for these two review-only conventions. Coverage entries
+`DOC18` and `DOC20` record these limits without claiming structural enforcement.
+
 ## Setup
 
 Use an installed `ast-grep` 0.37.0, or install the pinned package explicitly:
@@ -109,9 +128,9 @@ findings. Both accept paths, `--rule REGEX`, `--format text|json|github` and
 rules that define them. Some warnings deliberately have no replacement.
 
 The baseline is a ratchet over existing syntax findings, not an approval of every
-legacy pattern. It is recorded after the reviewed pilot fixes. Constructor tests,
-legacy FFI signatures and other existing exceptions can remain accepted while new
-occurrences are flagged. Refresh accepted findings only after reviewing them:
+legacy pattern. It is recorded after the reviewed pilot fixes. Constructor tests
+and other reviewed exceptions can remain accepted while new occurrences are
+flagged. Refresh accepted findings only after reviewing them:
 
 ```sh
 python3 tools/kernel-lint/run.py baseline

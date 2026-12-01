@@ -121,21 +121,20 @@ fn check_collection<'tcx>(
     {
         return;
     }
-    cx.emit_span_lint(
-            KERNEL_MANUAL_BY_REF_COLLECT,
-            iteration.span,
-            DiagDecorator(|diag| {
-                diag.primary_message("this loop only collects an existing borrowed iterator into a fresh Vec before its final move");
-                if fallible {
-                    diag.help("consider iterator.by_ref().try_collect()? with itertools::Itertools, preserving the original Result error conversion");
-                } else if local_path(value, item) {
-                    diag.help("consider iterator.by_ref().collect::<Vec<_>>()");
-                } else {
-                    diag.help("consider iterator.by_ref().map(|item| scalar_expression).collect::<Vec<_>>()");
-                }
-                diag.note("review borrowing, allocation behavior, evaluation and drop order, and error propagation before rewriting; no automatic edit is provided");
-            }),
-        );
+    let diagnostic = DiagDecorator(|diag| {
+        diag.primary_message("this loop only collects an existing borrowed iterator into a fresh Vec before its final move");
+        if fallible {
+            diag.help("consider iterator.by_ref().try_collect()? with itertools::Itertools, preserving the original Result error conversion");
+        } else if local_path(value, item) {
+            diag.help("consider iterator.by_ref().collect::<Vec<_>>()");
+        } else {
+            diag.help(
+                "consider iterator.by_ref().map(|item| scalar_expression).collect::<Vec<_>>()",
+            );
+        }
+        diag.note("review borrowing, allocation behavior, evaluation and drop order, and error propagation before rewriting; no automatic edit is provided");
+    });
+    cx.emit_span_lint(KERNEL_MANUAL_BY_REF_COLLECT, iteration.span, diagnostic);
 }
 
 fn fresh_vec(cx: &LateContext<'_>, expr: &Expr<'_>) -> bool {

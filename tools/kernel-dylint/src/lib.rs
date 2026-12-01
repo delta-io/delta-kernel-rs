@@ -22,9 +22,9 @@ use rustc_errors::DiagDecorator;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_hir::{Expr, ExprKind};
-use rustc_lint::{LateContext, LateLintPass, LintContext};
+use rustc_lint::{LateContext, LateLintPass, LintContext, LintStore};
 use rustc_middle::ty;
-use rustc_session::{declare_lint, declare_lint_pass};
+use rustc_session::{Session, declare_lint, declare_lint_pass};
 
 dylint_linting::dylint_library!();
 
@@ -65,7 +65,7 @@ declare_lint_pass!(KernelConstructors => [
 
 /// Registers the Kernel constructor lints with the Dylint driver.
 #[unsafe(no_mangle)]
-pub fn register_lints(_sess: &rustc_session::Session, store: &mut rustc_lint::LintStore) {
+pub fn register_lints(_sess: &Session, store: &mut LintStore) {
     store.register_lints(&[
         KERNEL_NAMED_NULLABILITY,
         KERNEL_EXPRESSION_LITERAL,
@@ -102,27 +102,21 @@ impl<'tcx> LateLintPass<'tcx> for KernelConstructors {
                 .any(|name| is_kernel_method(cx, owner, "schema::StructField", name))
         {
             let constructor = if value { "nullable" } else { "not_null" };
-            cx.emit_span_lint(
-                KERNEL_NAMED_NULLABILITY,
-                expr.span,
-                DiagDecorator(|diag| {
-                    diag.primary_message("field nullability is a boolean literal");
-                    diag.help(format!("use StructField::{constructor}(name, data_type)"));
-                }),
-            );
+            let diagnostic = DiagDecorator(|diag| {
+                diag.primary_message("field nullability is a boolean literal");
+                diag.help(format!("use StructField::{constructor}(name, data_type)"));
+            });
+            cx.emit_span_lint(KERNEL_NAMED_NULLABILITY, expr.span, diagnostic);
         }
 
         if is_kernel_method(cx, def_id, "expressions::Expression", "literal")
             && !is_kernel_item(cx, owner, "expressions::lit")
         {
-            cx.emit_span_lint(
-                KERNEL_EXPRESSION_LITERAL,
-                expr.span,
-                DiagDecorator(|diag| {
-                    diag.primary_message("expression literals have a shorter constructor");
-                    diag.help("use delta_kernel::expressions::lit(value)");
-                }),
-            );
+            let diagnostic = DiagDecorator(|diag| {
+                diag.primary_message("expression literals have a shorter constructor");
+                diag.help("use delta_kernel::expressions::lit(value)");
+            });
+            cx.emit_span_lint(KERNEL_EXPRESSION_LITERAL, expr.span, diagnostic);
         }
 
         if is_kernel_item(cx, def_id, "expressions::lit")
@@ -130,14 +124,11 @@ impl<'tcx> LateLintPass<'tcx> for KernelConstructors {
             && is_null_scalar(cx, arg)
             && !is_kernel_item(cx, owner, "expressions::null_lit")
         {
-            cx.emit_span_lint(
-                KERNEL_NULL_LITERAL,
-                expr.span,
-                DiagDecorator(|diag| {
-                    diag.primary_message("null expressions have a dedicated constructor");
-                    diag.help("use delta_kernel::expressions::null_lit(data_type)");
-                }),
-            );
+            let diagnostic = DiagDecorator(|diag| {
+                diag.primary_message("null expressions have a dedicated constructor");
+                diag.help("use delta_kernel::expressions::null_lit(data_type)");
+            });
+            cx.emit_span_lint(KERNEL_NULL_LITERAL, expr.span, diagnostic);
         }
 
         if is_kernel_method(cx, def_id, "expressions::Predicate", "literal")
@@ -148,14 +139,11 @@ impl<'tcx> LateLintPass<'tcx> for KernelConstructors {
                 .any(|name| is_kernel_method(cx, owner, "expressions::Predicate", name))
         {
             let constant = if value { "TRUE" } else { "FALSE" };
-            cx.emit_span_lint(
-                KERNEL_PREDICATE_CONSTANT,
-                expr.span,
-                DiagDecorator(|diag| {
-                    diag.primary_message("predicate value is a boolean literal");
-                    diag.help(format!("use Predicate::{constant}"));
-                }),
-            );
+            let diagnostic = DiagDecorator(|diag| {
+                diag.primary_message("predicate value is a boolean literal");
+                diag.help(format!("use Predicate::{constant}"));
+            });
+            cx.emit_span_lint(KERNEL_PREDICATE_CONSTANT, expr.span, diagnostic);
         }
     }
 }

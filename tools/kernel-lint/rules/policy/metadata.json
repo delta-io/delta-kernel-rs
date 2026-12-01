@@ -90,23 +90,5 @@
     "safeFix": false,
     "limitation": "Requires resolved primitive Arrow array and ArrayRef aliases. Suggest new_null_array(&ArrowDataType::<same type>, len); preserve exact datatype, length and null representation. Decimal/timezone/nested/concrete-array consumers are excluded. No automatic rewrite is offered.",
     "notes": "Requires resolved primitive Arrow array and ArrayRef aliases. Suggest new_null_array(&ArrowDataType::<same type>, len); preserve exact datatype, length and null representation. Decimal/timezone/nested/concrete-array consumers are excluded. No automatic rewrite is offered."
-  },
-  {
-    "id": "kernel-ffi-no-reference-parameters",
-    "auditIds": [
-      "DOC18"
-    ],
-    "safeFix": false,
-    "limitation": "Structural signature policy for ffi/src. Review only new APIs/diff; never auto-change existing ABI or ownership. Rust improper_ctypes checks are complementary and do not establish pointer validity/lifetimes.",
-    "notes": "Structural signature policy for ffi/src. Review only new APIs/diff; never auto-change existing ABI or ownership. Rust improper_ctypes checks are complementary and do not establish pointer validity/lifetimes."
-  },
-  {
-    "id": "kernel-ffi-miri-ignored-unsafe",
-    "auditIds": [
-      "DOC20"
-    ],
-    "safeFix": false,
-    "limitation": "Snapshot warning for the exact cfg_attr(miri, ignore) shape. The baseline ratchet can identify new matches; this does not prove diff additions, indirect unsafe coverage or whether another Miri test covers the path. No suppression/fix is introduced.",
-    "notes": "Snapshot warning for the exact cfg_attr(miri, ignore) shape. The baseline ratchet can identify new matches; this does not prove diff additions, indirect unsafe coverage or whether another Miri test covers the path. No suppression/fix is introduced."
   }
 ]

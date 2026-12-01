@@ -53,12 +53,23 @@ counted once by location and message.
 | `collapsible_unwrap` | Test chains only under Kernel's panic policy. Preserve useful `expect` context, panic semantics and Result error information. |
 | `redundant_reference` | Private references used only to read a copyable subfield. Keep lifetimes that enforce a useful contract; the unique-lifetime check stays enabled. |
 | `unnecessary_borrow_mut` | Read-only RefCell access. Verify the narrower shared guard still expresses the intended dynamic borrowing contract. |
-| `commented_out_code` | Commented statements inside blocks. Dotted field labels can parse as Rust and warn; issue-linked disabled code can be intentional, and multiline coverage is limited. |
+| `commented_out_code` (manual only) | This heuristic often flags prose, schemas, equations and diagrams. It is excluded from recurring selection; inspect each proposed deletion explicitly. |
 | `wrong_serialize_struct_arg` | Constant Serde field/element counts. This is a correctness check with no promised LOC saving. |
 
 `unnecessary_conversion_for_trait` overlaps some Clippy ownership/conversion checks. Its array
 iterator and `Path::new` generic-argument cases cover a remaining gap. The other selected rules
 likewise reuse upstream behavior rather than reimplementing Clippy.
+
+The comment heuristic remains in the audited catalog and its positive fixtures, but is absent
+from the default selection. To run it explicitly with the pinned upstream source:
+
+```sh
+DYLINT_RUSTFLAGS='-Wcommented_out_code' cargo dylint \
+  --git https://github.com/trailofbits/dylint \
+  --rev 703f588db3e50ca3519bc9abea2eac2a9308a70d \
+  --pattern examples/supplementary/commented_out_code --fail-on-no-libraries \
+  -p delta_kernel -- --tests --all-features --locked
+```
 
 The opt-in effect audit is:
 

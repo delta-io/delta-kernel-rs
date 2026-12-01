@@ -75,15 +75,14 @@ impl<'tcx> LateLintPass<'tcx> for KernelGuardClauses {
         if !skip_iteration {
             return;
         }
-        cx.emit_span_lint(
-            KERNEL_PREFER_GUARD_CLAUSE,
-            expr.span,
-            DiagDecorator(|diag| {
-                diag.primary_message("this loop-tail if-let with skip work is a guard-clause candidate");
-                diag.help("consider let PATTERN = VALUE else { existing skip work; continue; }; followed by the success body");
-                diag.note("review binding scope, temporary lifetimes, and drop order before flattening; this is not an automatic equivalence proof");
-            }),
-        );
+        let diagnostic = DiagDecorator(|diag| {
+            diag.primary_message(
+                "this loop-tail if-let with skip work is a guard-clause candidate",
+            );
+            diag.help("consider let PATTERN = VALUE else { existing skip work; continue; }; followed by the success body");
+            diag.note("review binding scope, temporary lifetimes, and drop order before flattening; this is not an automatic equivalence proof");
+        });
+        cx.emit_span_lint(KERNEL_PREFER_GUARD_CLAUSE, expr.span, diagnostic);
     }
 }
 

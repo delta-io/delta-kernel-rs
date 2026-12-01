@@ -6,7 +6,7 @@
     "existing-clippy-partial": "Some existing Clippy checks are already configured; the whole policy is not proven.",
     "deferred-semantic": "No executable rule is claimed; the requirement remains code review until the stated analysis exists."
   },
-  "executableRuleCount": 35,
+  "executableRuleCount": 33,
   "docDerivedRules": [
     {
       "auditId": "DOC01",
@@ -274,12 +274,10 @@
       "auditId": "DOC18",
       "title": "No Rust-reference parameters in new C APIs",
       "origin": "guidance",
-      "status": "structural-subset",
-      "executableRuleIds": [
-        "kernel-ffi-no-reference-parameters"
-      ],
+      "status": "deferred-semantic",
+      "executableRuleIds": [],
       "existingChecks": [],
-      "limits": "Checks Rust reference types in selected extern C signatures under ffi/src. It is not an ABI migration, diff analysis, or a proof of pointer validity/lifetimes/ownership.",
+      "limits": "Review new C API signatures and their nullability, validity, aliasing and ownership contracts. A whole-tree reference-type pattern cannot distinguish new APIs from supported existing Rust signatures; replacing a reference with a raw pointer need not change its C pointer representation. Compiler improper_ctypes checks are complementary, not contract proofs.",
       "source": {
         "file": "ffi/AGENTS.md",
         "quote": "New `extern \"C\"` signatures should not use `&T`, `&mut T`, or `Option<&T>`."
@@ -287,7 +285,8 @@
       "complementaryExistingRustLints": [
         "improper_ctypes",
         "improper_ctypes_definitions"
-      ]
+      ],
+      "deferredReason": "Review new C API signatures and their nullability, validity, aliasing and ownership contracts. A whole-tree reference-type pattern cannot distinguish new APIs from supported existing Rust signatures; replacing a reference with a raw pointer need not change its C pointer representation. Compiler improper_ctypes checks are complementary, not contract proofs."
     },
     {
       "auditId": "DOC19",
@@ -307,16 +306,15 @@
       "auditId": "DOC20",
       "title": "No new unsafe in Miri-ignored tests",
       "origin": "guidance",
-      "status": "structural-subset",
-      "executableRuleIds": [
-        "kernel-ffi-miri-ignored-unsafe"
-      ],
+      "status": "deferred-semantic",
+      "executableRuleIds": [],
       "existingChecks": [],
-      "limits": "Checks unsafe blocks under the exact cfg_attr(miri, ignore) attribute shape. The baseline detects new matched syntax, but cannot prove indirect Miri coverage or arbitrary added-unsafe semantics.",
+      "limits": "Review newly introduced unsafe code and its actual Miri coverage. An unsafe block inside a Miri-ignored test does not establish a coverage gap: another kept test may exercise the same FFI operation, or Miri may not support the required foreign operation. Preserve native and targeted Miri tests.",
       "source": {
         "file": "ffi/AGENTS.md",
         "quote": "Never add new `unsafe` to a Miri-ignored test."
-      }
+      },
+      "deferredReason": "Review newly introduced unsafe code and its actual Miri coverage. An unsafe block inside a Miri-ignored test does not establish a coverage gap: another kept test may exercise the same FFI operation, or Miri may not support the required foreign operation. Preserve native and targeted Miri tests."
     }
   ],
   "userSupplementedRules": [

@@ -7,10 +7,19 @@ publish = false
 [lib]
 # Exercise the core-only opacity policy while using the real dependency's types.
 name = "delta_kernel"
+# The duplicate crate name conflicts in rustdoc; these fixtures contain no doctests.
+doctest = false
 
 [dependencies]
-delta_kernel = { path = "../../../../kernel", default-features = false, features = ["arrow-60", "default-engine-base"] }
+delta_kernel = { path = "../../../../kernel", default-features = false, features = ["arrow-60", "default-engine-base", "internal-api", "adaptive-metadata-in-dev"] }
 itertools = "0.14"
 tokio = { version = "1.47", features = ["rt"] }
 
+[dev-dependencies]
+rstest = "0.23"
+
 [workspace]
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+check-cfg = ['cfg(dylint_lib, values("kernel_dylint"))']

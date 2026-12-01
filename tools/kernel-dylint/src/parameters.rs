@@ -101,26 +101,29 @@ impl<'tcx> LateLintPass<'tcx> for KernelParameters {
                 && let Some(iterator) = consuming_iterator(cx, usage)
                 && has_known_consumer(cx, iterator)
             {
+                let diagnostic = DiagDecorator(|diag| {
+                    diag.primary_message(
+                        "this Vec parameter is only consumed by one iterator pipeline",
+                    );
+                    diag.help(format!(
+                        "consider impl IntoIterator<Item = {}>",
+                        args.type_at(0)
+                    ));
+                    diag.note("review call-site type inference and public API compatibility before changing the signature");
+                });
                 cx.emit_span_lint(
                     KERNEL_VEC_PARAMETER_INTO_ITERATOR,
                     syntax_ty.span,
-                    DiagDecorator(|diag| {
-                        diag.primary_message("this Vec parameter is only consumed by one iterator pipeline");
-                        diag.help(format!("consider impl IntoIterator<Item = {}>", args.type_at(0)));
-                        diag.note("review call-site type inference and public API compatibility before changing the signature");
-                    }),
+                    diagnostic,
                 );
             }
             if is_data_type && forwards_into_data_type(cx, usage) {
-                cx.emit_span_lint(
-                    KERNEL_DATA_TYPE_PARAMETER_INTO,
-                    syntax_ty.span,
-                    DiagDecorator(|diag| {
-                        diag.primary_message("this DataType parameter is only forwarded to an Into<DataType> constructor");
-                        diag.help("consider impl Into<delta_kernel::schema::DataType>");
-                        diag.note("review call-site type inference and public API compatibility before changing the signature");
-                    }),
-                );
+                let diagnostic = DiagDecorator(|diag| {
+                    diag.primary_message("this DataType parameter is only forwarded to an Into<DataType> constructor");
+                    diag.help("consider impl Into<delta_kernel::schema::DataType>");
+                    diag.note("review call-site type inference and public API compatibility before changing the signature");
+                });
+                cx.emit_span_lint(KERNEL_DATA_TYPE_PARAMETER_INTO, syntax_ty.span, diagnostic);
             }
         }
     }

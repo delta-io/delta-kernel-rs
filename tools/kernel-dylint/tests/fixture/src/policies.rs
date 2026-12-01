@@ -51,7 +51,13 @@ fn binding_move_is_a_use() {
     let _unobserved = _original; // expect: kernel_unused_task_handle
 }
 
-#[allow(kernel_unused_task_handle)]
+#[cfg_attr(
+    dylint_lib = "kernel_dylint",
+    allow(
+        kernel_unused_task_handle,
+        reason = "This fixture checks intentional task-handle suppression"
+    )
+)]
 fn intentional_detach() {
     let _background = wrapped_task();
 }

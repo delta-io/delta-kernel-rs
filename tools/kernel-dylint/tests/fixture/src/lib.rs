@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+mod causal_policy;
+mod constructor_policy;
 #[path = "backend.rs"]
 mod engine;
 mod policies;
@@ -39,7 +41,13 @@ pub fn preferred_and_runtime(nullable: bool, value: bool) {
     let _ = Predicate::FALSE;
 }
 
-#[allow(kernel_expression_literal)]
+#[cfg_attr(
+    dylint_lib = "kernel_dylint",
+    allow(
+        kernel_expression_literal,
+        reason = "This fixture checks a deliberate constructor allowance"
+    )
+)]
 pub fn intentional_constructor_test() {
     let _ = Expression::literal(42);
 }
@@ -1124,11 +1132,11 @@ mod nested_calls {
         Ok(pair)
     }
 
-    fn struct_update(pair: Pair) -> Pair {
+    fn struct_update(_pair: Pair) -> Pair {
         Pair {
             left: combine_numbers(1, 2),
             right: combine_numbers(3, 4),
-            ..pair
+            .._pair
         }
     }
 
@@ -1209,5 +1217,47 @@ mod nested_calls {
             forward_aggregate!(arrow_convert_to_view_type(left)?),
             arrow_convert_to_view_type(right)?,
         ))
+    }
+}
+
+#[cfg(test)]
+mod attribute_inputs {
+    use rstest::rstest;
+
+    const FIRST_ARGUMENT_LONG_ENOUGH_TO_REQUIRE_WRAPPING: &str = "a";
+    const SECOND_ARGUMENT_LONG_ENOUGH_TO_REQUIRE_WRAPPING: &str = "bc";
+
+    fn identity(value: usize) -> usize {
+        value
+    }
+
+    fn combine_text(left: &str, right: &str) -> usize {
+        left.len() + right.len()
+    }
+
+    #[rstest]
+    #[case(identity(combine_text(
+        FIRST_ARGUMENT_LONG_ENOUGH_TO_REQUIRE_WRAPPING,
+        SECOND_ARGUMENT_LONG_ENOUGH_TO_REQUIRE_WRAPPING,
+    )))]
+    fn case_inputs_have_no_statement_scope(#[case] value: usize) {
+        assert_eq!(value, 3);
+        // expect-next: kernel_multiline_nested_calls
+        let result = identity(combine_text(
+            FIRST_ARGUMENT_LONG_ENOUGH_TO_REQUIRE_WRAPPING,
+            SECOND_ARGUMENT_LONG_ENOUGH_TO_REQUIRE_WRAPPING,
+        ));
+        assert_eq!(result, 3);
+    }
+
+    #[rstest]
+    fn value_inputs_have_no_statement_scope(
+        #[values(identity(combine_text(
+            FIRST_ARGUMENT_LONG_ENOUGH_TO_REQUIRE_WRAPPING,
+            SECOND_ARGUMENT_LONG_ENOUGH_TO_REQUIRE_WRAPPING,
+        )))]
+        value: usize,
+    ) {
+        assert_eq!(value, 3);
     }
 }

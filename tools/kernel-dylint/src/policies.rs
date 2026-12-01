@@ -69,15 +69,12 @@ fn check_task_handle<'tcx>(cx: &LateContext<'tcx>, expr: &'tcx Expr<'tcx>) {
     if uses.used {
         return;
     }
-    cx.emit_span_lint(
-        KERNEL_UNUSED_TASK_HANDLE,
-        local.pat.span,
-        DiagDecorator(|diag| {
-            diag.primary_message("this named Tokio task handle is never used");
-            diag.help("await, return, store, or pass the handle to its supervisor; use an explicit drop or a narrow allow when detaching is intentional");
-            diag.note("dropping a JoinHandle detaches its task; a scope-bound handle does not cancel or join it");
-        }),
-    );
+    let diagnostic = DiagDecorator(|diag| {
+        diag.primary_message("this named Tokio task handle is never used");
+        diag.help("await, return, store, or pass the handle to its supervisor; use an explicit drop or a narrow allow when detaching is intentional");
+        diag.note("dropping a JoinHandle detaches its task; a scope-bound handle does not cancel or join it");
+    });
+    cx.emit_span_lint(KERNEL_UNUSED_TASK_HANDLE, local.pat.span, diagnostic);
 }
 
 struct BindingUses<'tcx> {
@@ -153,15 +150,12 @@ fn check_engine_data(cx: &LateContext<'_>, expr: &Expr<'_>) {
     {
         return;
     }
-    cx.emit_span_lint(
-        KERNEL_ENGINE_DATA_OPACITY,
-        expr.span,
-        DiagDecorator(|diag| {
-            diag.primary_message("engine-independent code converts opaque EngineData to Arrow");
-            diag.help("inspect rows through EngineData visitors, or keep the conversion in the engine backend");
-            diag.note("review test helpers and deliberate engine adapters before changing this code");
-        }),
-    );
+    let diagnostic = DiagDecorator(|diag| {
+        diag.primary_message("engine-independent code converts opaque EngineData to Arrow");
+        diag.help("inspect rows through EngineData visitors, or keep the conversion in the engine backend");
+        diag.note("review test helpers and deliberate engine adapters before changing this code");
+    });
+    cx.emit_span_lint(KERNEL_ENGINE_DATA_OPACITY, expr.span, diagnostic);
 }
 
 fn in_test_scope(cx: &LateContext<'_>, id: HirId) -> bool {

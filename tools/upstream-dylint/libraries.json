@@ -8,7 +8,6 @@
     "collapsible_unwrap": "examples/restriction/collapsible_unwrap",
     "redundant_reference": "examples/supplementary/redundant_reference",
     "unnecessary_borrow_mut": "examples/supplementary/unnecessary_borrow_mut",
-    "commented_out_code": "examples/supplementary/commented_out_code",
     "wrong_serialize_struct_arg": "examples/general/wrong_serialize_struct_arg"
   },
   "effects": {

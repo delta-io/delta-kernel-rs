@@ -81,8 +81,10 @@ After finding a structural candidate, the rule runs the pinned toolchain's `rust
 once per source file, using the crate edition and that file's project configuration. Child
 modules are skipped by the probe, and it never writes files. Only already-formatted files warn;
 unavailable formatters, unformatted files, `rustfmt::skip` scopes, macro-generated calls, and
-const/static/const-fn contexts are omitted. Comment markers inside an invocation also suppress
-it conservatively, including markers inside string literals.
+const/static/const-fn contexts are omitted. Calls inside macro arguments and attributes, including
+`rstest` case and value inputs, are excluded because those inputs provide no statement scope for
+bindings. Calls authored in the test function body remain eligible. Comment markers inside an
+invocation also suppress it conservatively, including markers inside string literals.
 
 For these call invocations, the probe verifies the current formatter-wrapped layout. It does not
 prove that extracting a particular argument will make the parent fit on one line.
@@ -130,13 +132,22 @@ and `unit_test_utils` helper modules are excluded. Connector crates and FFI adap
 this core-only policy. Indirect calls through function values and conversions hidden inside
 unrelated wrappers are outside its scope.
 
-Run `cargo clippy-safety-audit` for the existing stock ignored-result, exhaustive-enum-match, and
+Run `cargo clippy-safety-audit` for the stock ignored-result, single-variant wildcard, and
 holding-invalid-type-across-await checks. The repository config identifies tracing's `Entered` and
 `EnteredSpan` guards for that last check. The audit also enables `todo`, `unimplemented`, and
 `unreachable` to review stub and panic paths under Kernel's production error-handling policy;
 test code can intentionally use them. These optional audit warnings do not introduce blanket
 runtime, blocking, concrete-type, or wildcard-match bans. The custom opacity check adds a scoped,
 type-aware boundary that a global forbidden-method list cannot express.
+
+The broader `wildcard_enum_match_arm` check is reserved for manual review. Arrow and compiler
+classifiers often support a deliberate subset of a large enum; their fallback arm expresses that
+contract. Recurring audits keep `match_wildcard_for_single_variants` to catch a wildcard that
+stands for one known variant. To inspect the broader check explicitly, run:
+
+```sh
+cargo clippy --locked -p delta_kernel --tests --all-features -- -W clippy::wildcard_enum_match_arm
+```
 
 ## Borrowed-iterator collection rule scope
 
@@ -298,6 +309,18 @@ names, outermost-only reporting, equal/longer layouts, mixed operands, attribute
 macros, and an unsuccessful aggregate retaining an existing inner-call warning. The harness
 generates a separate unformatted crate to check suppression and prove the formatter probe leaves
 the source unchanged.
+
+Resolved enum and tuple-struct constructors use the aggregate policy, including `Self(...)`,
+aliases, and reexports. Single-argument constructors are transparent to actual nested computations;
+tuple/struct literals and positional constructor aggregates stop ordinary-call traversal. Positional
+constructors and wrapped literals warn only when the whole-file formatter probe strictly reduces
+lines. Value-only constructor arguments do not trigger ordinary-call warnings. Actual functions,
+methods, associated `new` functions, and function-pointer calls retain ordinary-call behavior.
+
+Ordinary calls containing multiline computations remain review candidates. When every nested
+computation fits on one line, a separate formatter probe substitutes short result names and checks
+that the invocation fits on one line. The probe adds no statements. This keeps inherently multiline
+argument lists quiet without imposing the aggregate extraction LOC requirement on ordinary calls.
 
 The repository check above is a manual audit: advisory findings remain visible at warning level.
 CI rejects constructor warnings in the Kernel library and explicitly allows the advisory

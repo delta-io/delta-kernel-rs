@@ -40,10 +40,10 @@ impl<'tcx> LateLintPass<'tcx> for KernelErrorErasure {
         let Node::Expr(invocation) = cx.tcx.parent_hir_node(callback.hir_id) else {
             return;
         };
-        let argument = match invocation.kind {
-            ExprKind::MethodCall(_, _, [argument], _) => argument,
-            ExprKind::Call(_, [_, argument]) => argument,
-            _ => return,
+        let (ExprKind::MethodCall(_, _, [argument], _) | ExprKind::Call(_, [_, argument])) =
+            invocation.kind
+        else {
+            return;
         };
         if invocation.span.from_expansion()
             || argument.hir_id != callback.hir_id
@@ -52,20 +52,21 @@ impl<'tcx> LateLintPass<'tcx> for KernelErrorErasure {
         {
             return;
         }
+        let diagnostic = DiagDecorator(|diag| {
+            diag.primary_message("Review whether discarding this error is intentional");
+            diag.note("Result::ok converts an error to None inside this filter_map callback; intentional best-effort filtering is valid");
+            diag.help("handle or propagate errors when needed; for intentional filtering, use a narrow cfg_attr(dylint_lib = \"kernel_dylint\", allow(kernel_filter_map_error_erasure, reason = \"...\")) and register that cfg in Cargo");
+        });
         cx.tcx.emit_node_span_lint(
             KERNEL_FILTER_MAP_ERROR_ERASURE,
             expr.hir_id,
             expr.span,
-            DiagDecorator(|diag| {
-                diag.primary_message("Review whether discarding this error is intentional");
-                diag.note("Result::ok converts an error to None inside this filter_map callback; intentional best-effort filtering is valid");
-                diag.help("handle or propagate errors when needed; for intentional filtering, use a narrow cfg_attr(dylint_lib = \"kernel_dylint\", allow(kernel_filter_map_error_erasure, reason = \"...\")) and register that cfg in Cargo");
-            }),
+            diagnostic,
         );
     }
 }
 
-// Forwarded macro arguments can keep authored spans, so inspect their lexical containment.
+// Macro and attribute inputs can keep authored spans without providing statement scope.
 pub(super) fn in_macro_argument(
     cx: &LateContext<'_>,
     invocation: Span,
@@ -92,6 +93,7 @@ pub(super) fn in_macro_argument(
     let mut offset = 0;
     let mut identifier = false;
     let mut macro_bang = false;
+    let mut attribute_prefix = false;
     for token in tokenize(source, FrontmatterAllowed::No) {
         let start = offset;
         offset += token.len as usize;
@@ -103,7 +105,9 @@ pub(super) fn in_macro_argument(
         }
         match token.kind {
             TokenKind::OpenParen | TokenKind::OpenBrace | TokenKind::OpenBracket => {
-                groups.push((token.kind, macro_bang.then_some(offset)));
+                let input =
+                    macro_bang || (token.kind == TokenKind::OpenBracket && attribute_prefix);
+                groups.push((token.kind, input.then_some(offset)));
             }
             TokenKind::CloseParen | TokenKind::CloseBrace | TokenKind::CloseBracket => {
                 let Some((opening, macro_start)) = groups.pop() else {
@@ -126,6 +130,8 @@ pub(super) fn in_macro_argument(
             _ => {}
         }
         macro_bang = token.kind == TokenKind::Bang && identifier;
+        attribute_prefix =
+            token.kind == TokenKind::Pound || (attribute_prefix && token.kind == TokenKind::Bang);
         identifier = token.kind == TokenKind::RawIdent
             || (token.kind == TokenKind::Ident
                 && !Symbol::intern(&source[start..offset]).is_reserved(|| invocation.edition()));

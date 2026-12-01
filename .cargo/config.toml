@@ -11,8 +11,6 @@ clippy-safety-audit = [
   "-W",
   "clippy::let_underscore_future",
   "-W",
-  "clippy::wildcard_enum_match_arm",
-  "-W",
   "clippy::match_wildcard_for_single_variants",
   "-W",
   "clippy::await_holding_invalid_type",
