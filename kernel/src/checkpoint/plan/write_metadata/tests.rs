@@ -179,12 +179,12 @@ async fn checkpoint_plan_persists_statistics_and_reloads_without_older_commits(
 }
 
 #[rstest]
-#[case::negative_actions([-1, 0, 17], &["statistics", "root", "protocol", "metaData"], Some("Checkpoint statistics must be nonnegative"))]
-#[case::negative_adds([1, -1, 17], &["statistics", "root", "protocol", "metaData"], Some("Checkpoint statistics must be nonnegative"))]
-#[case::too_many_adds([1, 2, 17], &["statistics", "root", "protocol", "metaData"], Some("Checkpoint statistics must be nonnegative"))]
+#[case::negative_actions([-1, 0, 17], &["statistics", "root", "protocol", "metaData"], Some("Invalid checkpoint statistics"))]
+#[case::negative_adds([1, -1, 17], &["statistics", "root", "protocol", "metaData"], Some("Invalid checkpoint statistics"))]
+#[case::too_many_adds([1, 2, 17], &["statistics", "root", "protocol", "metaData"], Some("Invalid checkpoint statistics"))]
 #[case::too_few_non_adds([2, 1, 17], &["statistics", "root", "protocol", "metaData"], Some("Invalid checkpoint statistics"))]
 #[case::empty_boundary([2, 0, 17], &["statistics", "root", "protocol", "metaData"], None)]
-#[case::negative_bytes([1, 0, -1], &["statistics", "root", "protocol", "metaData"], Some("Checkpoint statistics must be nonnegative"))]
+#[case::negative_bytes([1, 0, -1], &["statistics", "root", "protocol", "metaData"], Some("Invalid checkpoint statistics"))]
 #[case::short_bytes([2, 0, 16], &["statistics", "root", "protocol", "metaData"], Some("Checkpoint byte count does not match root file"))]
 #[case::long_bytes([2, 0, 18], &["statistics", "root", "protocol", "metaData"], Some("Checkpoint byte count does not match root file"))]
 #[case::late_error([2, 0, 17], &["statistics", "root", "late", "protocol", "metaData"], Some("late checkpoint result error"))]
