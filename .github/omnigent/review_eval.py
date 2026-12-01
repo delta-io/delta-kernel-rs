@@ -20,7 +20,11 @@ from typing import Any
 
 import yaml
 
-from inline_review import build_review_payload, extract_inline_findings, inline_prompt_instructions
+from child_task import build_root_guidance
+from finding_publication import publish_findings
+from inline_review import extract_inline_findings, inline_prompt_instructions
+from prepare_reviewer import prepare_bundle as expand_bundle
+from review_incremental import stamp_complete_review
 from review_publish import extract_marked_review
 
 ROOT = Path(__file__).resolve().parent
@@ -70,15 +74,21 @@ def case_context(case: dict[str, Any]) -> tuple[str, str]:
 
 
 def prepare_bundle(
-    destination: Path, context_path: Path, trace_path: Path, models: dict[str, str]
+    destination: Path,
+    context_path: Path,
+    guidance_path: Path,
+    trace_path: Path,
+    models: dict[str, str],
+    *,
+    source: Path = ROOT / "reviewer",
 ) -> str:
     """Copy checked-in prompts and install the same bounded source tools used in CI."""
-    shutil.copytree(
-        ROOT / "reviewer", destination, ignore=shutil.ignore_patterns("__pycache__", "*.pyc")
-    )
+    expand_bundle(destination, source)
     prompt_files = {
-        str(p.relative_to(ROOT)): p.read_text()
-        for p in (ROOT / "reviewer").rglob("*")
+        str(p.relative_to(destination)): yaml.safe_load(p.read_text())
+        if p.suffix == ".yaml"
+        else p.read_text()
+        for p in destination.rglob("*")
         if p.is_file() and p.suffix in {".yaml", ".md"}
     }
     for config_path in destination.rglob("config.yaml"):
@@ -86,10 +96,9 @@ def prepare_bundle(
         alias = config["executor"]["model"]
         config["executor"]["model"] = models[alias]
         policies = config.setdefault("guardrails", {}).setdefault("policies", {})
-        if "inject_review_context" in policies:
-            policies["inject_review_context"]["function"]["arguments"]["context_path"] = str(
-                context_path
-            )
+        if "append_child_task_body" in policies:
+            arguments = policies["append_child_task_body"]["function"]["arguments"]
+            arguments.update(pr_data_path=str(context_path), root_guidance_path=str(guidance_path))
         policies["evaluation_trace"] = {
             "type": "function",
             "on": ["tool_call", "tool_result"],
@@ -147,6 +156,24 @@ def validate_trace(path: Path) -> None:
         raise ValueError("dispatch trace lacks the disprove result")
 
 
+class ReplayGitHub:
+    """Record the publisher's requests against an empty PR in memory."""
+
+    def __init__(self) -> None:
+        self.requests: list[dict[str, Any]] = []
+
+    def read(self, path: str) -> list[dict[str, Any]]:
+        return []
+
+    def write(self, method: str, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        self.requests.append({"method": method, "path": path, "payload": payload})
+        comment_id = len(self.requests)
+        return {
+            "id": comment_id,
+            "html_url": f"https://github.com/replay/replay/issues/1#issuecomment-{comment_id}",
+        }
+
+
 def run_case(
     case: dict[str, Any],
     *,
@@ -176,7 +203,15 @@ def run_case(
         context_path = workspace / "context.md"
         context_path.write_text(context)
         bundle = workspace / "reviewer"
-        prompt_digest = prepare_bundle(bundle, context_path, trace, models)
+        guidance = workspace / "guidance"
+        guidance.mkdir()
+        shutil.copyfile(ROOT.parents[1] / "AGENTS.md", guidance / "AGENTS.md")
+        guidance_digest = digest((guidance / "AGENTS.md").read_text())
+        guidance_path = workspace / "root_guidance.md"
+        guidance_path.write_text(
+            build_root_guidance(guidance_root=guidance, revision=guidance_digest)
+        )
+        prompt_digest = prepare_bundle(bundle, context_path, guidance_path, trace, models)
         if mode == "gate":
             target = bundle / "agents/disprove-reviewer"
             prompt = context + "\n## Candidate findings\n" + case["candidates"]
@@ -194,6 +229,8 @@ def run_case(
         env.update(
             {
                 "PR_SOURCE_ROOT": str(workspace / "source"),
+                "GUIDANCE_SOURCE_ROOT": str(guidance),
+                "OMNIGENT_FEATURES": "-peer_session_messaging",
                 "DELTA_SOURCE_ROOT": str(workspace / "delta"),
                 "PYTHONPATH": str(ROOT),
                 "HARNESS_CODEX_DISABLE_NATIVE_TOOLS": "1",
@@ -207,13 +244,19 @@ def run_case(
             "case_id": case["id"],
             "mode": mode,
             "input_digest": digest(case),
+            "guidance_digest": guidance_digest,
             "prompt_digest": prompt_digest,
             "tool_digest": digest(
                 {
                     p.name: p.read_text()
                     for p in [
                         ROOT / "source_context.py",
-                        ROOT / "review_context_policy.py",
+                        ROOT / "child_task.py",
+                        ROOT / "prepare_reviewer.py",
+                        ROOT / "finding_publication.py",
+                        ROOT / "review_history.py",
+                        ROOT / "markdown_utils.py",
+                        ROOT / "review_incremental.py",
                         ROOT / "review_eval_trace.py",
                         ROOT / "inline_review.py",
                         ROOT / "review_publish.py",
@@ -255,14 +298,26 @@ def run_case(
             raw = (output / "stdout.txt").read_text()
             if mode == "pipeline":
                 body, findings = extract_inline_findings(extract_marked_review(raw, MARKER), MARKER)
-                payload, unmapped, duplicates = build_review_payload(
-                    review=body,
-                    findings=findings,
-                    diff=diff,
-                    head_sha=digest(case["after"])[:40],
+                github = ReplayGitHub()
+                head = digest(case["after"])[:40]
+                publication = publish_findings(
+                    github=github,
+                    repository="delta-io/delta-kernel-rs",
+                    pr_number=1,
+                    head_sha=head,
                     run_url="https://github.com/delta-io/delta-kernel-rs/actions/runs/0",
+                    review=stamp_complete_review(
+                        body, digest(case["before"])[:40], head, truncated=False
+                    ),
+                    structured=findings,
+                    github_pr_patch=diff,
+                    pr_change_patch=diff,
+                    trusted_bot_logins=[],
                 )
-                (output / "publication.json").write_text(json.dumps(payload, indent=2) + "\n")
+                publication["requests"] = github.requests
+                (output / "publication.json").write_text(json.dumps(publication, indent=2) + "\n")
+                if not publication["complete"]:
+                    raise ValueError(f"incomplete replay publication: {publication['errors']}")
                 # Missing hook evidence invalidates causal analysis, even if the model printed a review.
                 if not trace.exists() or not trace.read_text().strip():
                     raise ValueError(

@@ -9,6 +9,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
+from prepare_reviewer import expand_instructions, prepare_bundle as expand_bundle
 from review_eval import (
     MARKER,
     ROOT,
@@ -60,18 +61,44 @@ class ReviewEvalTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            prepare_bundle(root / "bundle", root / "context", root / "trace", MODELS)
+            local_digest = prepare_bundle(
+                root / "bundle", root / "context", root / "guidance", root / "trace", MODELS
+            )
             config = yaml.safe_load((root / "bundle/config.yaml").read_text())
             self.assertEqual(config["executor"]["model"], "test-model")
             self.assertEqual(
-                config["guardrails"]["policies"]["inject_review_context"]["function"]["arguments"][
-                    "context_path"
+                config["guardrails"]["policies"]["append_child_task_body"]["function"]["arguments"][
+                    "pr_data_path"
                 ],
                 str(root / "context"),
             )
             self.assertEqual(
-                (root / "bundle/REVIEW.md").read_text(), (ROOT / "reviewer/REVIEW.md").read_text()
+                config["guardrails"]["policies"]["append_child_task_body"]["function"]["arguments"][
+                    "root_guidance_path"
+                ],
+                str(root / "guidance"),
             )
+            ci_source = root / "ci-reviewer"
+            expand_bundle(ci_source)
+            for path in ci_source.rglob("config.yaml"):
+                config = yaml.safe_load(path.read_text())
+                config["skills"] = "none"
+                path.write_text(yaml.safe_dump(config, sort_keys=False))
+            ci_digest = prepare_bundle(
+                root / "ci-bundle",
+                root / "context",
+                root / "guidance",
+                root / "trace",
+                MODELS,
+                source=ci_source,
+            )
+            self.assertEqual(local_digest, ci_digest)
+            for source in (ROOT / "reviewer").rglob("REVIEW.md"):
+                expanded = root / "bundle" / source.relative_to(ROOT / "reviewer")
+                self.assertEqual(
+                    expanded.read_text(),
+                    expand_instructions(source.read_text(), ROOT / "reviewer/shared"),
+                )
             self.assertTrue(
                 (root / "bundle/agents/disprove-reviewer/tools/python/read_source_file.py").exists()
             )
@@ -117,9 +144,17 @@ class ReviewEvalTest(unittest.TestCase):
                 self.assertIsNone(result["cost_usd"])
 
     def test_pipeline_uses_publication_parser_and_requires_trace(self):
+        finding = {
+            "id": "Blocker1",
+            "body": "Missing counts panic on unwrap.",
+            "path": "kernel/src/count.rs",
+            "line": 2,
+            "side": "RIGHT",
+        }
+        metadata = json.dumps({"findings": [finding]})
         raw = (
-            f"<!-- AI_REVIEW_START_{MARKER} -->\nNo blocking issues.\n"
-            f'<!-- AI_REVIEW_INLINE_START_{MARKER} -->\n{{"findings":[]}}\n'
+            f"<!-- AI_REVIEW_START_{MARKER} -->\n## Blocking issues\n### Blocker 1\nMissing counts panic.\n"
+            f"<!-- AI_REVIEW_INLINE_START_{MARKER} -->\n{metadata}\n"
             f"<!-- AI_REVIEW_INLINE_END_{MARKER} -->\n<!-- AI_REVIEW_END_{MARKER} -->"
         )
         with tempfile.TemporaryDirectory() as directory:
@@ -127,7 +162,12 @@ class ReviewEvalTest(unittest.TestCase):
             result = self.run_fake(root, f"print({raw!r})", mode="pipeline")
             self.assertEqual(result["status"], "failed")
             self.assertIn("trace", result["error"])
-            self.assertTrue((root / "output/publication.json").exists())
+            publication = json.loads((root / "output/publication.json").read_text())
+            self.assertTrue(publication["complete"])
+            self.assertEqual(publication["findings"][0]["placement"], "inline")
+            self.assertEqual(
+                publication["requests"][1]["payload"]["body"].count(finding["body"]), 1
+            )
 
     def test_trace_rejects_dispatches_without_returned_evidence(self):
         events = []
@@ -178,7 +218,7 @@ class ReviewEvalTest(unittest.TestCase):
         )
         for name in (
             "Materialize reviewer model config",
-            "Collect PR context and build review prompt",
+            "Collect PR data and build reviewer tasks",
             "Materialize PR source reference",
             "Run AI review",
         ):
