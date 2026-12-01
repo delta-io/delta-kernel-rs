@@ -945,36 +945,78 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::keeps_matching_file(StatsOptions::all_struct(), 5, 1, false)]
-    #[case::prunes_non_matching_file(StatsOptions::all_struct(), 20, 0, false)]
-    #[case::json_ignores_predicate(StatsOptions::json_only(), 20, 1, false)]
-    #[case::compatible_native_without_num_records(StatsOptions::all_struct(), 5, 1, true)]
+    #[case::keeps_matching_file(
+        StatsOptions::all_struct(),
+        5,
+        1,
+        Some(DataType::STRING),
+        Some(1),
+        true
+    )]
+    #[case::prunes_non_matching_file(
+        StatsOptions::all_struct(),
+        20,
+        0,
+        Some(DataType::STRING),
+        Some(1),
+        true
+    )]
+    #[case::json_ignores_predicate(
+        StatsOptions::json_only(),
+        20,
+        1,
+        Some(DataType::STRING),
+        Some(1),
+        true
+    )]
+    #[case::compatible_native_without_num_records(
+        StatsOptions::all_struct(),
+        5,
+        1,
+        Some(DataType::LONG),
+        None,
+        true
+    )]
+    #[case::partial_with_json(StatsOptions::all(), 5, 1, None, Some(20), true)]
+    #[case::partial_native_only(StatsOptions::all(), 5, 1, None, Some(20), false)]
     fn metadata_planner_falls_back_to_json_for_incompatible_stats(
         #[case] stats: StatsOptions,
         #[case] lower_bound: i64,
         #[case] expected_rows: usize,
-        #[case] compatible_types: bool,
+        #[case] native_type: Option<DataType>,
+        #[case] native_num_records: Option<i64>,
+        #[case] has_json: bool,
     ) -> Result<()> {
         let stats_json =
             r#"{"numRecords":1,"minValues":{"x":10},"maxValues":{"x":10},"nullCount":{"x":0}}"#;
-        let (native_type, native_value) = if compatible_types {
-            (DataType::LONG, json!(1))
-        } else {
-            (DataType::STRING, json!("incompatible"))
-        };
+        let native_value = native_type.as_ref().map(|data_type| {
+            if *data_type == DataType::LONG {
+                json!(1)
+            } else {
+                json!("incompatible")
+            }
+        });
+        let native_bounds = native_type.map(|data_type| {
+            schema! {
+                nullable "minValues": { nullable "x": (data_type) },
+            }
+        });
         let file_schema = schema_ref! {
             nullable ADD_NAME: {
-                ..(ADD_SCHEMA.fields()),
+                ..(ADD_SCHEMA.fields().filter(|field| field.name() != STATS || has_json)),
                 nullable STATS_PARSED: {
-                    ..((!compatible_types).then(|| StructField::nullable("numRecords", DataType::LONG))),
-                    nullable "minValues": { nullable "x": (native_type) },
+                    ..(native_num_records.map(|_| StructField::nullable("numRecords", DataType::LONG))),
+                    ..(native_bounds.iter().flat_map(|schema| schema.fields())),
                 },
             },
         };
         let add = serde_json::json!({ "add": {
             "path": "a.parquet", "partitionValues": {}, "size": 1,
-            "modificationTime": 1, "dataChange": true, "stats": stats_json,
-            "stats_parsed": { "numRecords": 1, "minValues": { "x": native_value } },
+            "modificationTime": 1, "dataChange": true, "stats": has_json.then_some(stats_json),
+            "stats_parsed": {
+                "numRecords": native_num_records,
+                "minValues": native_value.map(|value| json!({"x":value})),
+            },
         }});
         let json = StringArray::from(vec![add.to_string()]);
         let batch = parse_json_impl(&json, file_schema)?;
@@ -1002,15 +1044,29 @@ mod tests {
             let paths = batch.column_by_name("path").unwrap().as_string::<i32>();
             assert_eq!(paths.value(0), "a.parquet");
             if let Some(schema) = scan.state_info.physical_stats_output_schema() {
-                let json = StringArray::from(vec![stats_json]);
+                let expected_stats = if native_bounds.is_none() {
+                    json!({"numRecords":20}).to_string()
+                } else {
+                    stats_json.to_owned()
+                };
+                let json = StringArray::from(vec![expected_stats]);
                 let expected = StructArray::from(parse_json_impl(&json, schema.clone())?);
                 assert_eq!(
                     batch.column_by_name(STATS_PARSED).unwrap().as_struct(),
                     &expected
                 );
-            } else {
+            }
+            if scan.stats.synthesize_json {
                 let json = batch.column_by_name(STATS).unwrap().as_string::<i32>();
-                assert_eq!(json.value(0), stats_json);
+                if has_json {
+                    assert_eq!(json.value(0), stats_json);
+                } else {
+                    assert_eq!(
+                        serde_json::from_str::<serde_json::Value>(json.value(0))
+                            .map_err(KernelError::from)?,
+                        json!({"numRecords":20}),
+                    );
+                }
             }
         }
         Ok(())

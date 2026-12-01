@@ -624,11 +624,13 @@ mod tests {
     }
 
     #[rstest]
-    #[case::struct_only_source(false)]
-    #[case::both_representations(true)]
+    #[case::struct_only_source(false, true)]
+    #[case::both_representations(true, true)]
+    #[case::json_collations_without_native_collations(true, false)]
     #[tokio::test]
     async fn read_adds_only_collations_to_the_ordinary_stats_projection(
         #[case] has_json: bool,
+        #[case] native_collations: bool,
         #[values(false, true)] parsed: bool,
     ) -> Result<()> {
         let bounds = json!({ "ICU.en_US.72": { "minValues": { "other": "B" } } });
@@ -640,13 +642,30 @@ mod tests {
                 nullable "ICU.en_US.72": { nullable "minValues": { nullable "other": STRING } },
             },
         };
+        let source = if native_collations {
+            source
+        } else {
+            SchemaStructPatchBuilder::new()
+                .drop(COLLATION_STATS)
+                .build(&source)?
+        };
         let source_stats = json!({
             "numRecords": 2,
             "minValues": { "indexed": 3, "extra_indexed": 7 },
             "tightBounds": false,
             COLLATION_STATS: bounds,
         });
-        let expected = if has_json {
+        let expected = if !native_collations {
+            json!({
+                "numRecords": 1,
+                "minValues": { "indexed": 1, "extra_indexed": 9 },
+                "tightBounds": true,
+                COLLATION_STATS: {
+                    "ICU.en_US.72": { "minValues": { "other": "X" } },
+                    "ICU.en_US.73": { "maxValues": { "other": "Z" } },
+                },
+            })
+        } else if has_json {
             json!({ "numRecords": 1, COLLATION_STATS: {
                 "ICU.en_US.72": { "minValues": { "other": "X" } },
             } })
@@ -676,8 +695,20 @@ mod tests {
         commit(store.as_ref(), 0, &actions).await;
         let mut add = add_action("mixed.parquet", expected.clone());
         add["add"]["stats"] = json!(has_json.then(|| expected.to_string()));
-        add["add"]["stats_parsed"] = source_stats.clone();
+        add["add"]["stats_parsed"] = if native_collations {
+            source_stats.clone()
+        } else {
+            expected.clone()
+        };
         actions.push(add);
+        if !native_collations {
+            let mut native = add_action("null-json.parquet", Value::Null);
+            native["add"]["stats"] = Value::Null;
+            native["add"]["stats_parsed"] = json!({
+                "numRecords": 10, "minValues": { "indexed": 5 }, "tightBounds": false,
+            });
+            actions.push(native);
+        }
         write_checkpoint_rows(&engine, source, &actions, has_json)?;
         let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
         assert_eq!(snapshot.log_segment().checkpoint_version, Some(0));
@@ -691,8 +722,12 @@ mod tests {
             scan.scan_metadata(&engine)?
                 .map(|batch| Ok(batch?.scan_files)),
         )?;
-        assert_eq!(rows.len(), 1);
-        let stats_json = rows[0]["stats"].as_str().unwrap();
+        assert_eq!(rows.len(), if native_collations { 1 } else { 2 });
+        let mixed = rows
+            .iter()
+            .find(|row| row["path"] == "mixed.parquet")
+            .unwrap();
+        let stats_json = mixed["stats"].as_str().unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(stats_json).map_err(KernelError::from)?,
             expected
@@ -701,11 +736,8 @@ mod tests {
             assert_eq!(stats_json, expected.to_string());
         }
         if parsed {
-            assert_eq!(
-                rows[0]["stats_parsed"]["numRecords"],
-                expected["numRecords"]
-            );
-            assert!(rows[0]["stats_parsed"].get(COLLATION_STATS).is_none());
+            assert_eq!(mixed["stats_parsed"]["numRecords"], expected["numRecords"]);
+            assert!(mixed["stats_parsed"].get(COLLATION_STATS).is_none());
         }
 
         #[cfg(feature = "declarative-plans")]
@@ -717,8 +749,12 @@ mod tests {
                 .into_data()?;
             let actual =
                 json_rows(data.map(|data| data.map(FilteredEngineData::with_all_rows_selected)))?;
-            assert_eq!(actual.len(), 1);
-            let stats_json = actual[0]["add"]["stats"].as_str().unwrap();
+            assert_eq!(actual.len(), if native_collations { 1 } else { 2 });
+            let mixed = actual
+                .iter()
+                .find(|row| row["add"]["path"] == "mixed.parquet")
+                .unwrap();
+            let stats_json = mixed["add"]["stats"].as_str().unwrap();
             assert_eq!(
                 &serde_json::from_str::<Value>(stats_json).map_err(KernelError::from)?,
                 if has_json { &expected } else { &source_stats }
@@ -728,16 +764,33 @@ mod tests {
             }
             if parsed {
                 assert_eq!(
-                    actual[0]["add"]["stats_parsed"],
-                    json!({
-                        "numRecords":2, "minValues":{"indexed":3}, "tightBounds":false,
-                    })
+                    mixed["add"]["stats_parsed"],
+                    if native_collations {
+                        json!({
+                            "numRecords":2, "minValues":{"indexed":3}, "tightBounds":false,
+                        })
+                    } else {
+                        json!({
+                            "numRecords":1, "minValues":{"indexed":1}, "tightBounds":true,
+                        })
+                    }
                 );
-                assert!(
-                    actual[0]["add"]["stats_parsed"]
-                        .get(COLLATION_STATS)
-                        .is_none()
-                );
+                assert!(mixed["add"]["stats_parsed"].get(COLLATION_STATS).is_none());
+            }
+            if !native_collations {
+                let native = actual
+                    .iter()
+                    .find(|row| row["add"]["path"] == "null-json.parquet")
+                    .unwrap();
+                assert!(native["add"]["stats"].is_null());
+                if parsed {
+                    assert_eq!(
+                        native["add"]["stats_parsed"],
+                        json!({
+                            "numRecords":10, "minValues":{"indexed":5}, "tightBounds":false,
+                        })
+                    );
+                }
             }
         }
         Ok(())

@@ -53,6 +53,7 @@ async fn test_write_partitioned_normal_values_roundtrip(
         PARTITION_COLS,
         cm_mode,
         write_partition_values_parsed,
+        declarative,
         normal_arrow_columns(),
         normal_partition_values()?,
     )
@@ -522,6 +523,7 @@ async fn test_write_partitioned_null_values_roundtrip(
         PARTITION_COLS,
         cm_mode,
         write_partition_values_parsed,
+        declarative,
         null_arrow_columns(),
         null_partition_values()?,
     )
@@ -640,6 +642,7 @@ async fn test_write_partitioned_path_encodes_special_chars(
         &["p"],
         cm_mode,
         true, // write_partition_values_parsed
+        declarative,
         vec![
             Arc::new(Int32Array::from(vec![1])),
             Arc::new(StringArray::from(vec![value])) as ArrayRef,
@@ -1007,15 +1010,17 @@ fn create_partitioned_table(
     partition_cols: &[&str],
     cm_mode: ColumnMappingMode,
     write_partition_values_parsed: bool,
+    declarative: bool,
 ) -> Result<Arc<Snapshot>, Box<dyn std::error::Error>> {
     let mut builder = create_table(table_path, schema, "test/1.0", true)
-        .with_data_layout(DataLayout::partitioned(partition_cols))
-        .with_table_properties([(
-            // `delta.checkpoint.writeStatsAsStruct` is what turns on `partitionValues_parsed`,
-            // which (per its name) lives only in the checkpoint; commit JSON is unaffected.
+        .with_data_layout(DataLayout::partitioned(partition_cols));
+    // Declarative V1 defaults to parsed partitions without structured statistics.
+    if !declarative || !write_partition_values_parsed {
+        builder = builder.with_table_properties([(
             "delta.checkpoint.writeStatsAsStruct",
             write_partition_values_parsed.to_string(),
         )]);
+    }
     if cm_mode != ColumnMappingMode::None {
         builder =
             builder.with_table_properties([("delta.columnMapping.mode", cm_mode_str(cm_mode))]);
@@ -1082,6 +1087,7 @@ async fn setup_and_write(
     partition_cols: &[&str],
     cm_mode: ColumnMappingMode,
     write_partition_values_parsed: bool,
+    declarative: bool,
     arrow_columns: Vec<ArrayRef>,
     partition_values: HashMap<String, Scalar>,
 ) -> Result<
@@ -1110,6 +1116,7 @@ async fn setup_and_write(
         partition_cols,
         cm_mode,
         write_partition_values_parsed,
+        declarative,
     )?;
 
     let batch = RecordBatch::try_new(arrow_data_schema, data_columns)?;
@@ -1647,6 +1654,7 @@ async fn test_partition_null_validation_mixed_nullability(
         &["p_required", "p_optional"],
         cm_mode,
         false, // write_partition_values_parsed; unused, no checkpoint in this test
+        false, // declarative
     )?;
 
     let txn = test_utils::begin_transaction_with(

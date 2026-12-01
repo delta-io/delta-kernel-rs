@@ -14,6 +14,7 @@ mod supported {
     };
     use delta_kernel::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
     use delta_kernel::arrow::record_batch::RecordBatch;
+    use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointConfig};
     use delta_kernel::committer::FileSystemCommitter;
     use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
     use delta_kernel::engine::arrow_data::ArrowEngineData;
@@ -61,6 +62,9 @@ mod supported {
         let checkpoint_engine = checkpoint_engine(engine.clone(), None, declarative);
         let snapshot = create_table_transaction(&table_path, schema.clone(), "Test/1.0", true)
             .with_table_properties([("delta.checkpoint.writeStatsAsStruct", "true")])
+            .with_table_properties(
+                declarative.then_some(("delta.feature.v2Checkpoint", "supported")),
+            )
             .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
             .commit(engine.as_ref())?
             .unwrap_post_commit_snapshot();
@@ -151,7 +155,8 @@ mod supported {
             Some(&serde_json::json!("d"))
         );
 
-        snapshot.checkpoint(checkpoint_engine.as_ref(), None)?;
+        let spec = declarative.then_some(CheckpointSpec::V2(V2CheckpointConfig::NoSidecar));
+        snapshot.checkpoint(checkpoint_engine.as_ref(), spec.as_ref())?;
         let checkpoint_path =
             load_existing_single_file_checkpoint_path(&table_path, snapshot.version());
         let checkpoint_batch = read_parquet_file(&checkpoint_path);
