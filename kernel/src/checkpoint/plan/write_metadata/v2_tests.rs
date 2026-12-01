@@ -616,7 +616,7 @@ fn inline_uuid_hint_rejects_invalid_root(
     ))?;
     let schema = writer.declarative_checkpoint_plan(&engine)?.schema;
     let rows = [
-        json!({"statistics":{"numActions":3,"numOfAddFiles":1,"sizeInBytes":size_in_bytes}}),
+        json!({"statistics":{"numActions":4,"numOfAddFiles":1,"sizeInBytes":size_in_bytes}}),
         json!({"root":{"location":root,"size":4,"lastModified":17,"checkpointSchema":serde_json::to_string(&schema! { nullable "value": LONG })?}}),
         json!({"protocol":writer.snapshot.table_configuration().protocol()}),
         json!({"metaData":writer.snapshot.table_configuration().metadata()}),

@@ -27,10 +27,10 @@ use crate::checkpoint::{CheckpointSpec, V2CheckpointConfig};
 use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::sync::SyncEngine;
-use crate::engine::{DelegatingEngine, PanicEngine};
-use crate::expressions::StructData;
 #[cfg(feature = "declarative-plans")]
 use crate::engine::sync::plan::SyncPlanExecutor;
+use crate::engine::{DelegatingEngine, PanicEngine};
+use crate::expressions::StructData;
 use crate::log_replay::HasSelectionVector;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;

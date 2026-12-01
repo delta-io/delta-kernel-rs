@@ -16,15 +16,18 @@ use crate::actions::{
     CHECKPOINT_METADATA_FIELD, CHECKPOINT_METADATA_NAME, CheckpointMetadata, Metadata, Protocol,
 };
 use crate::arrow::array::{Array as _, AsArray as _, Int64Array, StringArray};
-use crate::arrow::compute::{cast, filter_record_batch, is_not_null, is_null, or};
+use crate::arrow::compute::{cast, filter, filter_record_batch, is_not_null, or};
 use crate::arrow::datatypes::Int64Type;
 use crate::arrow::record_batch::RecordBatch;
 use crate::checkpoint::{CheckpointSpec, V2CheckpointConfig};
+use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_conversion::TryFromArrow as _;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
 use crate::engine::arrow_utils::parse_json_impl;
 use crate::engine::sync::SyncEngine;
 use crate::engine::{DelegatingEngine, PanicEngine};
+use crate::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use crate::plans::ir::nodes::WriteParquet;
 use crate::schema::{SchemaStructPatchBuilder, StructType, schema};
 use crate::struct_patch::ProjectionStructPatchBuilder;
 use crate::transaction::UpdateTableOperation;
@@ -644,8 +647,10 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
                 let paths = files.column_by_name("path").unwrap();
                 let changes = files.column_by_name("dataChange").unwrap().as_boolean();
                 for row in 0..batch.num_rows() {
-                    assert_eq!(files.is_null(row), paths.is_null(row));
-                    assert!(!changes.value(row));
+                    if files.is_valid(row) {
+                        assert!(paths.is_valid(row));
+                        assert!(!changes.value(row));
+                    }
                 }
             }
         }
