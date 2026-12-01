@@ -45,6 +45,7 @@ use crate::engine_data::{GetData, RowVisitor};
 use crate::expressions::{ColumnName, Expression, Predicate, Scalar, StructData, col, null_lit};
 use crate::plans::ir::nodes::{Agg, Aggregate};
 use crate::plans::{Plan, PlanBuilder, RelationRef};
+use crate::schema::compare::SchemaComparison;
 use crate::schema::{DataType, SchemaRef, StructField, StructType, ToSchema};
 use crate::struct_patch::StructPatchBuilder;
 use crate::{EngineData, KernelError, KernelResult, KernelResultIterator};
@@ -230,7 +231,7 @@ fn build_input(
         for relation in relations {
             for (column, expected) in columns.iter().zip(types) {
                 let actual = relation.schema().field_at(column)?.data_type();
-                if !is_readable_as(actual, expected) {
+                if actual.can_read_as_without_type_widening(expected).is_err() {
                     return Err(KernelError::schema(format!(
                         "Unexpected input type at {column}; expected {expected}, got {actual}"
                     )));
@@ -246,19 +247,6 @@ fn build_input(
         PlanBuilder::values(schema, vec![])
     } else {
         PlanBuilder::union_all(inputs)
-    }
-}
-
-/// True when an input column of type `actual` can be read as `expected`. Besides equal types, a
-/// map whose values are declared non-nullable can be read as a map with nullable values.
-fn is_readable_as(actual: &DataType, expected: &DataType) -> bool {
-    match (actual, expected) {
-        (DataType::Map(actual), DataType::Map(expected)) => {
-            actual.key_type() == expected.key_type()
-                && actual.value_type() == expected.value_type()
-                && (expected.value_contains_null() || !actual.value_contains_null())
-        }
-        _ => actual == expected,
     }
 }
 

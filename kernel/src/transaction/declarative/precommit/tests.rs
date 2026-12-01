@@ -221,32 +221,34 @@ fn partition_values_match_partition_columns(
 
 #[test]
 fn partition_values_accept_non_nullable_map_values() -> KernelResult<()> {
-    let executor = SyncPlanExecutor::default().get_scoped();
+    // GIVEN: an add whose `partitionValues` map declares non-nullable values.
     let map_type = MapType::new(DataType::STRING, DataType::STRING, false);
-    let schema = Arc::new(StructType::try_new([
-        StructField::nullable("path", DataType::STRING),
-        StructField::nullable("partitionValues", map_type.clone()),
-        StructField::nullable("size", DataType::LONG),
-        StructField::nullable("modificationTime", DataType::LONG),
-        StructField::nullable("stats", STATS_SCHEMA.clone()),
-    ])?);
-    let partition_values = MapData::try_new(map_type, [("p1", "a")])?;
-    let values = PlanBuilder::values(
-        schema,
-        vec![vec![
-            "part".into(),
-            Scalar::Map(partition_values),
-            1i64.into(),
-            1i64.into(),
-            Scalar::Null(DataType::from(STATS_SCHEMA.clone())),
-        ]],
-    )?;
-    let adds = vec![executor.execute_and_retain("adds", values.build()?)?];
+    let partition_values = MapData::try_new(map_type.clone(), [("p1", "a")])?;
+    let input = add_input(
+        STATS_SCHEMA.clone(),
+        Some("part"),
+        Some(1),
+        Some(1),
+        Some(&[]),
+    )?
+    .project_patch(|patch| {
+        patch.replace(
+            "partitionValues",
+            StructField::nullable("partitionValues", map_type),
+            lit(Scalar::Map(partition_values)),
+        )
+    })?;
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let adds = vec![executor.execute_and_retain("adds", input.build()?)?];
     let checks: CheckList = vec![Box::new(PartitionValuesCheck::new(["p1".to_string()])?)];
+
+    // WHEN: the pre-commit plan is built and executed.
     let plan = build_plan(&adds, &[], &checks, &STATS_SCHEMA)?;
     let results = executor
         .execute_op(Operation::QueryPlan(plan))?
         .into_data()?;
+
+    // THEN: the input is accepted and the add passes the check.
     validate_result(results, &checks)
 }
 
@@ -376,6 +378,17 @@ fn common_input_schema_keeps_table_statistics_independently_of_checks() -> Kerne
     "modificationTime")]
 #[case::add_missing_partition_values(true, SchemaStructPatchBuilder::new().drop("partitionValues"),
     "partitionValues")]
+#[case::add_partition_values_wrong_value_type(true, SchemaStructPatchBuilder::new().replace(
+    "partitionValues",
+    StructField::nullable("partitionValues", MapType::new(DataType::STRING, DataType::INTEGER, true)),
+), "Unexpected input type at partitionValues")]
+#[case::add_partition_values_wrong_key_type(true, SchemaStructPatchBuilder::new().replace(
+    "partitionValues",
+    StructField::nullable("partitionValues", MapType::new(DataType::INTEGER, DataType::STRING, true)),
+), "Unexpected input type at partitionValues")]
+#[case::add_partition_values_not_a_map(true, SchemaStructPatchBuilder::new()
+    .replace("partitionValues", StructField::nullable("partitionValues", DataType::STRING)),
+    "Unexpected input type at partitionValues")]
 #[case::add_missing_stats(true, SchemaStructPatchBuilder::new().drop("stats"), "stats")]
 #[case::add_missing_record_count(true,
     SchemaStructPatchBuilder::new().drop_at(["stats"], "numRecords"), "numRecords")]
