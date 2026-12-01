@@ -65,7 +65,7 @@ def inline_prompt_instructions(marker: str) -> str:
     )
     return f"""
 
-In PR comment modes, findings can appear inline or in the PR Conversation. For a completed
+Findings can appear inline or in the PR Conversation. For a completed
 review, use this complete response layout, with both the human-readable review
 and the machine-readable block inside the outer review markers:
 

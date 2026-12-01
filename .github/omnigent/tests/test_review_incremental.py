@@ -244,23 +244,21 @@ class IncrementalReviewTest(unittest.TestCase):
     def test_only_complete_matching_publication_can_establish_baseline(self):
         from review_incremental import stamp_complete_review
 
-        for failure, truncated, marker_head, mode in (
-            (None, False, HEAD, "inline"),
-            ("reject", False, HEAD, "inline"),
-            ("ambiguous-missing", False, HEAD, "inline"),
-            (None, True, HEAD, "inline"),
-            (None, False, OLD, "inline"),
-            (None, False, HEAD, "artifact"),
-            (None, False, HEAD, "summary"),
+        for failure, truncated, marker_head in (
+            (None, False, HEAD),
+            ("reject", False, HEAD),
+            ("ambiguous-missing", False, HEAD),
+            (None, True, HEAD),
+            (None, False, OLD),
         ):
-            with self.subTest(failure=failure, truncated=truncated, head=marker_head, mode=mode):
+            with self.subTest(failure=failure, truncated=truncated, head=marker_head):
                 github = FakeGitHub()
                 if failure:
                     github.failures["Nit1"] = failure
                 review = stamp_complete_review("Clean", BASE, marker_head, truncated=truncated)
-                publish(github, [finding()], review=review, head_sha=HEAD, mode=mode)
+                publish(github, [finding()], review=review, head_sha=HEAD)
                 expected = ((BASE, HEAD) if failure in (None, "reject") and not truncated
-                            and marker_head == HEAD and mode == "inline" else None)
+                            and marker_head == HEAD else None)
                 self.assertEqual(latest_reviewed_revision(self.published_history(github)), expected)
 
     def test_main_comment_requires_trusted_author_and_matching_head_metadata(self):
@@ -318,11 +316,8 @@ class IncrementalReviewTest(unittest.TestCase):
         )
         trigger = next(step for step in document["jobs"]["authorize"]["steps"]
                        if step.get("id") == "trigger")
-        for options, expected_mode, full in (
-            ("", "artifact", False), ("inline", "inline", False),
-            ("inline full", "inline", True), ("dark full", "artifact", True),
-            ("summary", "summary", False), ("collapsed", "collapsed", False),
-            ("comment full", "comment", True), ("partial", None, False),
+        for options, full in (
+            ("", False), ("full", True), ("partial", None), ("inline full", None),
         ):
             with self.subTest(options=options), tempfile.TemporaryDirectory() as directory:
                 output = Path(directory) / "output"
@@ -332,12 +327,11 @@ class IncrementalReviewTest(unittest.TestCase):
                          "COMMENT_BODY": "/review " + options, "ISSUE_NUMBER": "1",
                          "GITHUB_OUTPUT": str(output)},
                 )
-                if expected_mode is None:
+                if full is None:
                     self.assertNotEqual(result.returncode, 0)
                     continue
                 self.assertEqual(result.returncode, 0, result.stderr)
                 parsed = dict(line.split("=", 1) for line in output.read_text().splitlines())
-                self.assertEqual(parsed["output_mode"], expected_mode)
                 self.assertEqual(parsed["full_review"], str(full).lower())
 
     def test_issue_comments_cannot_establish_review_baseline(self):
