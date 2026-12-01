@@ -33,7 +33,7 @@ use crate::log_replay::HasSelectionVector;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 use crate::object_store::path::Path;
-use crate::schema::{DataType as KernelDataType, StructField, schema_ref};
+use crate::schema::{DataType as KernelDataType, StructField, ToSchema as _, schema_ref};
 use crate::table_features::TableFeature;
 use crate::transaction::UpdateTableOperation;
 use crate::transaction::create_table::create_table;
@@ -349,6 +349,8 @@ async fn read_last_checkpoint_file(store: &Arc<InMemory>) -> KernelResult<Value>
 #[case::negative_size(Some((4, -1, 1)))]
 #[case::negative_adds(Some((4, 10, -1)))]
 #[case::adds_exceed_actions(Some((4, 10, 5)))]
+#[case::too_few_non_adds(Some((2, 17, 1)))]
+#[case::empty_boundary(Some((0, 0, 0)))]
 #[tokio::test]
 async fn test_v1_checkpoint_latest_version_by_default(
     #[case] invalid_statistics: Option<(i64, i64, i64)>,
@@ -418,11 +420,7 @@ async fn test_v1_checkpoint_latest_version_by_default(
     };
     if let Some((num_actions, size_in_bytes, num_of_add_files)) = invalid_statistics {
         let stats = LastCheckpointHintStats::try_from(StructData::try_new(
-            schema_ref! {
-                not_null "numActions": LONG,
-                not_null "sizeInBytes": LONG,
-                not_null "numOfAddFiles": LONG,
-            },
+            LastCheckpointHintStats::schema_ref().clone(),
             vec![
                 num_actions.into(),
                 size_in_bytes.into(),
@@ -430,6 +428,11 @@ async fn test_v1_checkpoint_latest_version_by_default(
             ],
         )?)?;
         let error = writer.finalize(&PanicEngine, &stats).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("Invalid checkpoint statistics: {stats:?}"))
+        );
         assert!(matches!(
             error.without_backtrace(),
             KernelError::CheckpointWrite(_)
