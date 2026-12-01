@@ -121,7 +121,7 @@ fn reconciled_rows(writer: &CheckpointWriter, engine: &dyn Engine) -> KernelResu
 #[case::empty("empty", false)]
 #[case::mixed("mixed", false)]
 #[case::predecessor("predecessor", false)]
-#[case::nullable_json_and_native_dv_stats("native_stats", false)]
+#[case::null_native_stats("native_stats", false)]
 #[case::variant_native_and_json_stats("variant_stats", false)]
 #[case::oversized_schema("empty", true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -156,7 +156,7 @@ async fn checkpoint_plan_persists_statistics_and_reloads_without_older_commits(
         expected.len(),
         match state {
             "empty" => 2,
-            "native_stats" | "variant_stats" => 5,
+            "native_stats" | "variant_stats" => 7,
             _ => 6,
         }
     );
@@ -278,6 +278,24 @@ async fn checkpoint_plan_persists_statistics_and_reloads_without_older_commits(
     assert!(remove.field("tags").is_none());
     let persisted = reader.build()?.collect::<Result<Vec<_>, _>>()?;
     let actual = canonical_actions(json_rows(&persisted, false)?);
+    if matches!(state, "native_stats" | "variant_stats") {
+        for (path, bound) in [("json.parquet", 40), ("sparse.parquet", 50)] {
+            let fallback = actual
+                .iter()
+                .find(|row| row["add"]["path"] == path)
+                .unwrap();
+            let raw_stats = fallback["add"]["stats"]
+                .as_str()
+                .expect("JSON statistics must survive incomplete native statistics");
+            let stats: Value = serde_json::from_str(raw_stats)?;
+            assert_eq!(stats["numRecords"], 10);
+            assert_eq!(stats["minValues"]["value"], bound);
+            assert_eq!(stats["maxValues"]["value"], bound);
+            assert_eq!(stats["minValues"]["part_int"], bound + 100);
+            assert_eq!(fallback["add"]["deletionVector"]["cardinality"], 1);
+            assert!(raw_stats.starts_with(' ') && raw_stats.ends_with(' '));
+        }
+    }
     let mut comparable = actual.clone();
     if matches!(state, "native_stats" | "variant_stats") {
         for row in &mut expected {
@@ -333,7 +351,7 @@ async fn checkpoint_plan_persists_statistics_and_reloads_without_older_commits(
             assert!(stats["minValues"].get("col").is_none());
             assert!(stats["maxValues"].get("col").is_none());
         }
-        assert_eq!(expected_adds, 3);
+        assert_eq!(expected_adds, 5);
     }
     for row in &actual {
         for name in ["add", "remove"] {
@@ -426,6 +444,18 @@ async fn checkpoint_plan_persists_statistics_and_reloads_without_older_commits(
         }
         reloaded_rows.sort_by_cached_key(Value::to_string);
     }
+    if matches!(state, "native_stats" | "variant_stats") {
+        for (path, bound) in [("json.parquet", 40), ("sparse.parquet", 50)] {
+            let fallback = reloaded_rows
+                .iter()
+                .find(|row| row["add"]["path"] == path)
+                .unwrap();
+            let stats: Value = serde_json::from_str(fallback["add"]["stats"].as_str().unwrap())?;
+            assert_eq!(stats["numRecords"], 10);
+            assert_eq!(stats["minValues"]["value"], bound);
+            assert_eq!(fallback["add"]["deletionVector"]["cardinality"], 1);
+        }
+    }
     assert_eq!(reloaded_rows, expected);
     if matches!(state, "mixed" | "predecessor") {
         assert_eq!(
@@ -483,12 +513,12 @@ fn checkpoint_rejects_unsupported_output_before_engine_access(
 }
 
 #[rstest]
-#[case::negative_actions([-1, 0, 17], &["statistics", "root", "protocol", "metaData"], Some("Checkpoint statistics must be nonnegative"))]
-#[case::negative_adds([1, -1, 17], &["statistics", "root", "protocol", "metaData"], Some("Checkpoint statistics must be nonnegative"))]
-#[case::too_many_adds([1, 2, 17], &["statistics", "root", "protocol", "metaData"], Some("Checkpoint statistics must be nonnegative"))]
+#[case::negative_actions([-1, 0, 17], &["statistics", "root", "protocol", "metaData"], Some("Invalid checkpoint statistics"))]
+#[case::negative_adds([1, -1, 17], &["statistics", "root", "protocol", "metaData"], Some("Invalid checkpoint statistics"))]
+#[case::too_many_adds([1, 2, 17], &["statistics", "root", "protocol", "metaData"], Some("Invalid checkpoint statistics"))]
 #[case::too_few_non_adds([2, 1, 17], &["statistics", "root", "protocol", "metaData"], Some("Invalid checkpoint statistics"))]
 #[case::empty_boundary([2, 0, 17], &["statistics", "root", "protocol", "metaData"], None)]
-#[case::negative_bytes([1, 0, -1], &["statistics", "root", "protocol", "metaData"], Some("Checkpoint statistics must be nonnegative"))]
+#[case::negative_bytes([1, 0, -1], &["statistics", "root", "protocol", "metaData"], Some("Invalid checkpoint statistics"))]
 #[case::short_bytes([2, 0, 16], &["statistics", "root", "protocol", "metaData"], Some("Checkpoint byte count does not match root file"))]
 #[case::long_bytes([2, 0, 18], &["statistics", "root", "protocol", "metaData"], Some("Checkpoint byte count does not match root file"))]
 #[case::late_error([2, 0, 17], &["statistics", "root", "late", "protocol", "metaData"], Some("late checkpoint result error"))]
@@ -546,6 +576,12 @@ fn checkpoint_statistics_decoder_validates_counts_and_root(
 )]
 #[case::wrong_directory(
     "other/00000000000000000000.checkpoint.parquet",
+    17,
+    "Checkpoint root does not match this writer"
+)]
+#[case::malformed_name("not-a-log-file.parquet", 17, "Invalid checkpoint root file")]
+#[case::commit_descriptor(
+    "00000000000000000000.json",
     17,
     "Checkpoint root does not match this writer"
 )]
