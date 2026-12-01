@@ -32,7 +32,7 @@ use crate::crc::{
     size_to_u64,
 };
 use crate::engine_data::{GetData, TypedGetData as _};
-use crate::metrics::ProtocolMetadataSource;
+use crate::metrics::{ProtocolMetadataSource, SnapshotLoadMetricContext};
 use crate::path::ParsedLogPath;
 use crate::schema::{
     ColumnName, ColumnNamesAndTypes, DataType, MetadataColumnSpec, SchemaRef, StructField,
@@ -114,6 +114,7 @@ impl LogSegment {
         &self,
         engine: &dyn Engine,
         in_memory_base: Option<&Arc<Crc>>,
+        context: &SnapshotLoadMetricContext,
     ) -> KernelResult<Option<Arc<Crc>>> {
         let preferred_disk_crc = self
             .listed
@@ -121,7 +122,7 @@ impl LogSegment {
             .as_ref()
             .filter(|f| in_memory_base.is_none_or(|m| f.version > m.version));
         let disk_crc = preferred_disk_crc
-            .map(|file| read_crc_file_or_none(engine, file))
+            .map(|file| read_crc_file_or_none(engine, file, context))
             .transpose()?
             .flatten();
         Ok(disk_crc.or_else(|| in_memory_base.cloned()).filter(|crc| {
@@ -133,8 +134,12 @@ impl LogSegment {
     /// Read this segment's latest on-disk CRC (`latest_crc_file`), at whatever version it sits.
     /// Returns None when there is no CRC file or a non-cancellation read failure. The CRC may be
     /// stale (older than `end_version`).
-    pub(crate) fn read_latest_crc(&self, engine: &dyn Engine) -> KernelResult<Option<Arc<Crc>>> {
-        self.pick_latest_base_crc(engine, /* in_memory_base */ None)
+    pub(crate) fn read_latest_crc(
+        &self,
+        engine: &dyn Engine,
+        metric_context: &SnapshotLoadMetricContext,
+    ) -> KernelResult<Option<Arc<Crc>>> {
+        self.pick_latest_base_crc(engine, /* in_memory_base */ None, metric_context)
     }
 
     /// Produce a fresh `Crc` at `self.end_version` by reverse-replaying the commits in

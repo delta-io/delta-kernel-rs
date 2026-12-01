@@ -20,7 +20,7 @@ use crate::expressions::{
 };
 use crate::plans::ir::nodes::{
     Agg, Aggregate, DynamicScan, FileType, Filter, Operator, PrefixSum, Project, RelationRef,
-    ScanFile, ScanJson, ScanParquet, SemiJoin, Values, WriteJson,
+    ScanFile, ScanJson, ScanParquet, SemiJoin, Values, WriteJson, WriteParquet,
 };
 use crate::plans::ir::plan::{Plan, PlanNode};
 use crate::plans::{IoOperation, Operation};
@@ -66,8 +66,9 @@ impl From<&IoOperation> for proto_op::IoOperation {
     fn from(io: &IoOperation) -> Self {
         use proto_op::io_operation::Op;
         let op = match io {
-            IoOperation::FileListing { url } => Op::FileListing(proto_op::FileListing {
+            IoOperation::FileListing { url, end } => Op::FileListing(proto_op::FileListing {
                 url: url.to_string(),
+                end: end.as_ref().map(ToString::to_string),
             }),
             IoOperation::ReadBytes { files } => Op::ReadBytes(proto_op::ReadBytes {
                 files: convert_vec(files),
@@ -155,6 +156,7 @@ impl From<&Operator> for proto_plan::Operator {
             Operator::Aggregate(n) => Op::Aggregate(n.into()),
             Operator::PrefixSum(n) => Op::PrefixSum(n.into()),
             Operator::WriteJson(n) => Op::WriteJson(n.into()),
+            Operator::WriteParquet(n) => Op::WriteParquet(n.into()),
             Operator::SemiJoin(n) => Op::SemiJoin(n.into()),
             Operator::UnionAll(_) => Op::UnionAll(proto_plan::UnionAllNode {}),
         };
@@ -232,6 +234,26 @@ impl From<&WriteJson> for proto_plan::WriteJsonNode {
             overwrite: node.overwrite,
             ordered: node.ordered,
             schema: Some(node.schema.as_ref().into()),
+        }
+    }
+}
+
+impl From<&WriteParquet> for proto_plan::WriteParquetNode {
+    fn from(node: &WriteParquet) -> Self {
+        Self {
+            output_schema: Some(node.output_schema.as_ref().into()),
+            file_path: node.file_path.to_string(),
+            overwrite: node.overwrite,
+            ordered: node.ordered,
+            write_schema: Some(node.write_schema.as_ref().into()),
+            stats_agg: node
+                .stats_agg
+                .iter()
+                .map(|stats| proto_plan::write_parquet_node::StatsAgg {
+                    name: stats.name.clone(),
+                    agg: Some((&stats.agg).into()),
+                })
+                .collect(),
         }
     }
 }
@@ -414,6 +436,12 @@ impl From<&UnaryExpression> for proto_expr::UnaryExpression {
         proto_expr::UnaryExpression {
             op: proto_expr::UnaryExpressionOp::from(unary.op) as i32,
             expr: Some(Box::new(unary.expr.as_ref().into())),
+            to_json_full_precision_timestamps: match unary.op {
+                UnaryExpressionOp::ToJson {
+                    full_precision_timestamps,
+                } => full_precision_timestamps,
+                UnaryExpressionOp::UriEncodeFileLocation => false,
+            },
         }
     }
 }
@@ -540,7 +568,10 @@ impl From<&ExpressionFieldPatch> for proto_expr::FieldTransform {
 impl From<UnaryExpressionOp> for proto_expr::UnaryExpressionOp {
     fn from(op: UnaryExpressionOp) -> Self {
         match op {
-            UnaryExpressionOp::ToJson => proto_expr::UnaryExpressionOp::ToJson,
+            UnaryExpressionOp::ToJson { .. } => proto_expr::UnaryExpressionOp::ToJson,
+            UnaryExpressionOp::UriEncodeFileLocation => {
+                proto_expr::UnaryExpressionOp::UriEncodeFileLocation
+            }
         }
     }
 }
@@ -569,6 +600,7 @@ impl From<UnaryPredicateOp> for proto_expr::UnaryPredicateOp {
     fn from(op: UnaryPredicateOp) -> Self {
         match op {
             UnaryPredicateOp::IsNull => proto_expr::UnaryPredicateOp::IsNull,
+            UnaryPredicateOp::HasUriScheme => proto_expr::UnaryPredicateOp::HasUriScheme,
         }
     }
 }
@@ -640,7 +672,7 @@ impl From<&DecimalData> for proto_expr::DecimalData {
 impl From<&StructData> for proto_expr::StructData {
     fn from(struct_data: &StructData) -> Self {
         proto_expr::StructData {
-            fields: convert_vec(struct_data.fields()),
+            fields: struct_data.fields().map(Into::into).collect(),
             values: convert_vec(struct_data.values()),
         }
     }
@@ -1123,15 +1155,16 @@ mod tests {
         IndirectDataSkippingPredicateEvaluator,
     };
     use crate::plans::ir::nodes::{
-        Agg, Aggregate, DynamicScan, FileType, Filter, Operator, PrefixSum, Project, RelationRef,
-        ScanFile, ScanJson, ScanParquet, SemiJoin, UnionAll, Values, WriteJson,
+        Agg, Aggregate, DynamicScan, FILE_META_SCHEMA, FileType, Filter, Operator, PrefixSum,
+        Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, StatsAgg, UnionAll,
+        Values, WriteJson, WriteParquet,
     };
     use crate::plans::ir::plan::{Plan, PlanNode};
     use crate::plans::proto::{
         expressions as proto_expr, operation as proto_op, plan as proto_plan,
         schema as proto_schema,
     };
-    use crate::plans::{IoOperation, Operation};
+    use crate::plans::{IoOperation, Operation, PlanBuilder};
     use crate::schema::{
         ArrayType, DataType, DecimalType, IntervalDayToSecondType, IntervalYearToMonthType,
         MapType, MetadataValue, PrimitiveType, SchemaRef, StructField, StructType, ToSchema as _,
@@ -1255,11 +1288,16 @@ mod tests {
     #[test]
     fn from_io_operation_file_listing() {
         let url = "memory:///table/";
-        let op = Operation::IoOperation(IoOperation::file_listing(Url::parse(url).unwrap()));
+        let end = "memory:///table/:";
+        let op = Operation::IoOperation(IoOperation::file_listing(
+            Url::parse(url).unwrap(),
+            Some(Url::parse(end).unwrap()),
+        ));
         let proto_op::io_operation::Op::FileListing(file_listing) = io_op(&op) else {
             panic!("expected FileListing");
         };
         assert_eq!(file_listing.url, url);
+        assert_eq!(file_listing.end.as_deref(), Some(end));
     }
 
     #[test]
@@ -1481,6 +1519,9 @@ mod tests {
         file_path: Url::parse("memory:///out.json").unwrap(), overwrite: false,
         schema: sample_schema(), ordered: true,
     }), "write_json")]
+    #[case(Operator::WriteParquet(WriteParquet::new(
+        sample_schema(), Url::parse("memory:///out.parquet").unwrap(),
+    )), "write_parquet")]
     fn from_operator(#[case] op: Operator, #[case] expected: &str) {
         use proto_plan::operator::Op;
         let kind = match proto_plan::Operator::from(&op).op.unwrap() {
@@ -1496,26 +1537,87 @@ mod tests {
             Op::PrefixSum(_) => "prefix_sum",
             Op::UnionAll(_) => "union_all",
             Op::WriteJson(_) => "write_json",
+            Op::WriteParquet(_) => "write_parquet",
         };
         assert_eq!(kind, expected);
     }
 
     #[rstest]
-    fn from_write_json(
+    #[case::json(FileType::Json, false)]
+    #[case::parquet(FileType::Parquet, false)]
+    #[case::parquet_stats(FileType::Parquet, true)]
+    fn from_write(
+        #[case] file_type: FileType,
+        #[case] with_stats: bool,
         #[values(false, true)] overwrite: bool,
         #[values(false, true)] ordered: bool,
-    ) {
+    ) -> KernelResult<()> {
         let node = WriteJson {
-            file_path: Url::parse("memory:///output%20file.json").unwrap(),
+            file_path: Url::parse("memory:///output%20file")?,
             overwrite,
             ordered,
             schema: sample_schema(),
         };
-        let proto = proto_plan::WriteJsonNode::from(&node);
-        assert_eq!(proto.file_path, node.file_path.as_str());
-        assert_eq!(proto.overwrite, overwrite);
-        assert_eq!(proto.ordered, ordered);
-        assert_eq!(proto.schema, Some(node.schema.as_ref().into()));
+        let (path, actual_overwrite, actual_ordered, schema) = match file_type {
+            FileType::Json => {
+                let proto = proto_plan::WriteJsonNode::from(&node);
+                (
+                    proto.file_path,
+                    proto.overwrite,
+                    proto.ordered,
+                    proto.schema,
+                )
+            }
+            FileType::Parquet => {
+                let stats_agg = if with_stats {
+                    vec![StatsAgg::new("row_count", Agg::CountStar)]
+                } else {
+                    vec![]
+                };
+                let input =
+                    PlanBuilder::scan_parquet([sample_file_meta()], &[], node.schema.clone())?;
+                let plan = PlanBuilder::write_parquet(
+                    [input],
+                    WriteParquet::new(node.schema.clone(), node.file_path.clone())
+                        .with_stats_agg(stats_agg)
+                        .with_overwrite(overwrite)
+                        .with_ordered(ordered),
+                )?
+                .build()?;
+                let Operator::WriteParquet(write) = &plan.nodes.last().unwrap().op else {
+                    panic!("expected WriteParquet");
+                };
+                let expected = if with_stats {
+                    FILE_META_SCHEMA.add([StructField::not_null("row_count", DataType::LONG)])?
+                } else {
+                    FILE_META_SCHEMA.as_ref().clone()
+                };
+                assert_eq!(write.output_schema.as_ref(), &expected);
+                assert_eq!(write.output_schema, plan.schema);
+                let proto = proto_plan::WriteParquetNode::from(write);
+                assert_eq!(proto.output_schema, Some((&expected).into()));
+                let expected_stats = if with_stats {
+                    vec![proto_plan::write_parquet_node::StatsAgg {
+                        name: "row_count".into(),
+                        agg: Some((&Agg::CountStar).into()),
+                    }]
+                } else {
+                    vec![]
+                };
+                assert_eq!(proto.stats_agg, expected_stats);
+                (
+                    proto.file_path,
+                    proto.overwrite,
+                    proto.ordered,
+                    proto.write_schema,
+                )
+            }
+        };
+        assert_eq!(path, node.file_path.as_str());
+        assert_eq!(actual_overwrite, overwrite);
+        assert_eq!(actual_ordered, ordered);
+        assert_eq!(schema, Some(node.schema.as_ref().into()));
+        Ok(())
     }
 
     #[test]
@@ -1770,7 +1872,7 @@ mod tests {
         ),
         "transform"
     )]
-    #[case(Expression::unary(UnaryExpressionOp::ToJson, lit(1)), "unary")]
+    #[case(Expression::unary(UnaryExpressionOp::TO_JSON, lit(1)), "unary")]
     #[case(Expression::binary(BinaryExpressionOp::Plus, lit(1), lit(2)), "binary")]
     #[case(expr!(coalesce(1, 2)), "variadic")]
     #[case(Expression::opaque(TestOpaqueExprOp, [lit(1)]), "opaque")]
@@ -1855,14 +1957,21 @@ mod tests {
         assert!(guarded.nullability_predicate.is_some());
     }
 
-    #[test]
-    fn from_unary_expression() {
+    #[rstest]
+    fn from_unary_expression(#[values(false, true)] full_precision_timestamps: bool) {
+        let op = UnaryExpressionOp::ToJson {
+            full_precision_timestamps,
+        };
         let proto_expr::expression::Kind::Unary(unary) =
-            expr_kind_of(Expression::unary(UnaryExpressionOp::ToJson, lit(1)))
+            expr_kind_of(Expression::unary(op, lit(1)))
         else {
             panic!("expected a unary expression");
         };
         assert_eq!(unary.op, proto_expr::UnaryExpressionOp::ToJson as i32);
+        assert_eq!(
+            unary.to_json_full_precision_timestamps,
+            full_precision_timestamps
+        );
         assert!(unary.expr.is_some());
     }
 
@@ -2016,7 +2125,11 @@ mod tests {
     // === Expression and predicate operators ===
 
     #[rstest]
-    #[case(UnaryExpressionOp::ToJson, proto_expr::UnaryExpressionOp::ToJson)]
+    #[case(UnaryExpressionOp::TO_JSON, proto_expr::UnaryExpressionOp::ToJson)]
+    #[case(
+        UnaryExpressionOp::UriEncodeFileLocation,
+        proto_expr::UnaryExpressionOp::UriEncodeFileLocation
+    )]
     fn from_unary_expression_op(
         #[case] op: UnaryExpressionOp,
         #[case] expected: proto_expr::UnaryExpressionOp,
@@ -2060,6 +2173,10 @@ mod tests {
 
     #[rstest]
     #[case(UnaryPredicateOp::IsNull, proto_expr::UnaryPredicateOp::IsNull)]
+    #[case(
+        UnaryPredicateOp::HasUriScheme,
+        proto_expr::UnaryPredicateOp::HasUriScheme
+    )]
     fn from_unary_predicate_op(
         #[case] op: UnaryPredicateOp,
         #[case] expected: proto_expr::UnaryPredicateOp,
@@ -2135,7 +2252,7 @@ mod tests {
     #[case(
         Scalar::Struct(
             StructData::try_new(
-                vec![StructField::nullable("a", DataType::INTEGER)],
+                schema_ref! { nullable "a": INTEGER },
                 vec![Scalar::Integer(1)],
             )
             .unwrap(),
@@ -2274,7 +2391,7 @@ mod tests {
     #[test]
     fn from_struct_data() {
         let struct_data = StructData::try_new(
-            vec![StructField::nullable("a", DataType::INTEGER)],
+            schema_ref! { nullable "a": INTEGER },
             vec![Scalar::Integer(1)],
         )
         .unwrap();

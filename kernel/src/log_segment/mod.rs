@@ -27,7 +27,7 @@ use crate::checkpoint::collation_stats::{
 use crate::checkpoint::metrics::{CheckpointMetrics, CheckpointPhase};
 use crate::committer::CatalogCommit;
 #[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::content_tree::read_checkpoint_action;
+use crate::content_tree::{AmtStatsRequest, read_checkpoint_action};
 use crate::expressions::ColumnName;
 use crate::last_checkpoint_hint::{HintAction, LastCheckpointHint};
 use crate::log_replay::ActionsBatch;
@@ -428,6 +428,8 @@ impl LogSegment {
     /// The checkpoint schema from the `_last_checkpoint` hint, when the hint describes the selected
     /// checkpoint (see [`Self::checkpoint_hint`]) and carried a `checkpointSchema`. `None`
     /// otherwise -- the caller then reads the checkpoint footer instead.
+    // TODO(#4048): `applies_to` matches only version and naming, so this schema can describe an
+    // earlier classic-named file that another writer replaced, and hide the new file's sidecars.
     pub(crate) fn checkpoint_hint_schema(&self) -> Option<SchemaRef> {
         self.checkpoint_hint()?.checkpoint_schema.clone()
     }
@@ -522,7 +524,8 @@ impl LogSegment {
         let time_travel_version = time_travel_version.into();
         let start = std::time::Instant::now();
         let build = || {
-            let checkpoint_hint = LastCheckpointHint::try_read(storage, &log_root)?;
+            let checkpoint_hint =
+                LastCheckpointHint::try_read(storage, &log_root, &metric_context)?;
             Self::for_snapshot_impl(
                 storage,
                 log_root,
@@ -1049,10 +1052,10 @@ impl LogSegment {
     /// by the actions it carries, and the commits and checkpoint files at or below that version are
     /// not read.
     ///
-    /// `table_root` resolves the action's manifest locations. When `stats_parsed` is set, the
-    /// checkpoint's adds carry `stats_schema` as `add.stats_parsed`, read from the content tree's
-    /// `content_stats`. Those are keyed by the checkpoint's schema, so the caller sets it only when
-    /// `stats_schema` is derived from that same schema; otherwise the tree's adds carry no stats.
+    /// `table_root` resolves the action's manifest locations. `stats_schema` is the physical stats
+    /// schema the caller replays with. `amt_stats_request` reads it from the content tree's
+    /// `content_stats` as `add.stats_parsed` (see [`AmtStatsRequest::for_checkpoint`]); without it,
+    /// the tree's adds carry no stats.
     #[cfg(feature = "adaptive-metadata-in-dev")]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn read_actions_with_checkpoint_action(
@@ -1063,7 +1066,7 @@ impl LogSegment {
         commit_read_schema: SchemaRef,
         checkpoint_read_schema: SchemaRef,
         stats_schema: Option<&StructType>,
-        stats_parsed: bool,
+        amt_stats_request: Option<AmtStatsRequest<'_>>,
     ) -> KernelResult<ActionsWithCheckpointInfo<Box<dyn KernelResultIterator<ActionsBatch>>>> {
         let version = Version::try_from(checkpoint.version())
             .ok()
@@ -1103,14 +1106,16 @@ impl LogSegment {
                 .collect::<Vec<_>>(),
             commit_read_schema,
         )?;
-        let stats_parsed_schema = stats_schema.filter(|_| stats_parsed);
-        let has_stats_parsed = stats_parsed_schema.is_some();
+        let has_stats_parsed = amt_stats_request.is_some();
         let mut add_fields = Vec::new();
         if needs_json_stats_fallback(&checkpoint_read_schema, stats_schema, has_stats_parsed) {
             add_fields.push(StructField::nullable("stats", DataType::STRING));
         }
-        if let Some(schema) = stats_parsed_schema {
-            add_fields.push(StructField::nullable("stats_parsed", schema.clone()));
+        if let Some(amt_stats_request) = &amt_stats_request {
+            add_fields.push(StructField::nullable(
+                "stats_parsed",
+                amt_stats_request.schema().clone(),
+            ));
         }
         let checkpoint_read_schema =
             augment_checkpoint_read_schema(&checkpoint_read_schema, add_fields, false)?;
@@ -1120,7 +1125,7 @@ impl LogSegment {
             checkpoint,
             &LogRoot::new(table_root.clone())?,
             checkpoint_read_schema.clone(),
-            stats_parsed_schema,
+            amt_stats_request.as_ref(),
         )
         .map_err(KernelError::generic_err)?;
         Ok(ActionsWithCheckpointInfo {
@@ -1394,16 +1399,18 @@ impl LogSegment {
         Ok(actions)
     }
 
+    /// Scan files for `paths`, each tagged with file-constant `version` set to `version_of(path)`.
     #[cfg(feature = "declarative-plans")]
     fn version_tagged_scan_files<'a>(
         paths: impl IntoIterator<Item = &'a ParsedLogPath>,
+        version_of: impl Fn(&ParsedLogPath) -> KernelResult<i64>,
     ) -> KernelResult<Vec<ScanFile>> {
         paths
             .into_iter()
             .map(|path| {
                 Ok(ScanFile {
                     meta: path.location.clone(),
-                    file_constants: vec![Scalar::Long(path.version_as_i64()?)],
+                    file_constants: vec![Scalar::Long(version_of(path)?)],
                 })
             })
             .collect()
@@ -1419,7 +1426,10 @@ impl LogSegment {
         &self,
         use_compactions: bool,
     ) -> KernelResult<Vec<ScanFile>> {
-        Self::version_tagged_scan_files(self.scan_commit_paths(use_compactions))
+        Self::version_tagged_scan_files(
+            self.scan_commit_paths(use_compactions),
+            ParsedLogPath::version_as_i64,
+        )
     }
 
     /// Returns the checkpoint parts tagged with file-constant `version`, paired with the single
@@ -1444,7 +1454,10 @@ impl LogSegment {
         } else {
             FileType::Parquet
         };
-        Ok(Some((file_type, Self::version_tagged_scan_files(parts)?)))
+        Ok(Some((
+            file_type,
+            Self::version_tagged_scan_files(parts, ParsedLogPath::version_as_i64)?,
+        )))
     }
 
     /// Determines the file actions schema and extracts sidecar file references for checkpoints.
@@ -1466,6 +1479,7 @@ impl LogSegment {
         engine: &dyn Engine,
     ) -> KernelResult<(Option<SchemaRef>, Vec<FileMeta>)> {
         // Hint schema from `_last_checkpoint` avoids footer reads when available.
+        // TODO(#4048): a stale hint schema without a `sidecar` column hides the file's sidecars.
         let hint_schema = self.checkpoint_hint_schema();
 
         // All parts of a multi-part checkpoint belong to the same table version and follow
