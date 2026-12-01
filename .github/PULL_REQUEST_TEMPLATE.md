@@ -52,5 +52,8 @@ Usually one short paragraph or a few bullets: describe the main behavior and rel
 you verified, what the results establish, and material failures, gaps, or assumptions reviewers
 should scrutinize. Distinguish coverage added from validation actually run. Name test types or
 link tests when they explain confidence. Include reproduction steps for unusual validation when
-useful. Omit test totals, routine check inventories, and "all tests pass".
+useful. Omit routine check inventories and "all tests pass".
+
+Never include aggregate counts of tests run, passed, failed, or skipped, including local validation.
+Keep totals in validation logs. Describe relevant failures by test name and cause, without totals.
 -->

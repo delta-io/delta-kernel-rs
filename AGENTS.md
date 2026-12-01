@@ -323,7 +323,8 @@ Examples: `feat: add checkpoint stream support`, `fix: handle empty log segment`
 Breaking change examples: `feat!: make_physical takes column mapping and sets parquet field ids`,
 `chore!: remove the arrow-55 feature`
 
-**Description:** follow `.github/PULL_REQUEST_TEMPLATE.md`.
+**Description:** read and follow `.github/PULL_REQUEST_TEMPLATE.md` from the upstream default
+branch, even when the working branch contains an older template.
 
 ## Deep Context
 
