@@ -62,13 +62,13 @@ use crate::{
 ///
 /// Reads the root manifest eagerly and returns the `Add` actions of its live `Data` entries and of
 /// every live leaf manifest it references. When `ctx` reads stats, a leaf manifest whose root
-/// entry's `content_stats` rule out `skipping` is not read (see [`StatsRead::leaf_filter`]).
+/// entry's `content_stats` rule out `leaf_skipping` is not read (see [`StatsRead::leaf_filter`]).
 ///
 /// # Parameters
 /// - `engine`: provides the parquet and evaluation handlers.
 /// - `checkpoint`: the AMT `checkpoint` action whose content tree to read.
 /// - `ctx`: the per-read values the entries cannot supply (see [`ReadContext`]).
-/// - `skipping`: the predicate to skip leaf manifests by, or `None` to read every leaf.
+/// - `leaf_skipping`: the predicate to skip leaf manifests by, or `None` to read every leaf.
 /// - `cancellation_token`: when cancelled, stops the manifest reads with
 ///   [`KernelError::Cancelled`].
 ///
@@ -79,7 +79,9 @@ use crate::{
 /// # Errors
 /// Returns an error if a manifest cannot be read or holds a malformed or unsupported entry. Leaf
 /// manifest errors may instead surface while iterating, after which every remaining leaf batch
-/// also errors.
+/// also errors. A root `DataManifest` entry whose leaf is skipped is not parsed or checked for a
+/// duplicate location, so whether such a malformed entry fails the read depends on
+/// `leaf_skipping`.
 pub(crate) fn read_add_actions_from_amt(
     engine: &dyn Engine,
     checkpoint: &CheckpointAction,
