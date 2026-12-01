@@ -366,7 +366,7 @@ class ReviewScopeTest(unittest.TestCase):
                         f"<!-- AI_REVIEW_END_{marker} -->\n"
                     )
                     (root / "review_scope.json").write_text(json.dumps({
-                        "incremental": False, "truncated": False,
+                        "incremental": False,
                     }))
                     result = subprocess.run(
                         [sys.executable, "-c", script.replace("/tmp/", f"{root}/")],
@@ -597,7 +597,7 @@ class ReviewScopeTest(unittest.TestCase):
                 self.assertIn("+ancestor_change();", (temp / "github_pr_diff.txt").read_text())
                 self.assertNotIn("+followup_change();", (temp / "pr_diff.txt").read_text())
                 self.assertEqual(json.loads((temp / "review_scope.json").read_text()), {
-                    "incremental": incremental, "truncated": False,
+                    "incremental": incremental,
                 })
 
 

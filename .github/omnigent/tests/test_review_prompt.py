@@ -43,15 +43,21 @@ class ReviewPromptTest(unittest.TestCase):
                     Path(os.environ["CAPTURED_PROMPT"]).write_text(args[3], encoding="utf-8")
                     print("review output")
                     print("review diagnostics", file=sys.stderr)
-                    sys.exit(int(os.environ["TEST_REVIEW_STATUS"]))
+                    status = os.environ["TEST_REVIEW_STATUS"]
+                    status = int(status) if status else None
+                    if os.environ["TEST_EXIT_MODE"] == "return":
+                        return status
+                    raise SystemExit(status)
                 """))
             (root / "orchestrator_task.md").write_text(prompt, encoding="utf-8")
             output = root / "github_output"
 
-            for status in (0, 17):
-                with self.subTest(status=status):
+            for exit_mode, status in (
+                ("return", None), ("return", 0), ("return", 17), ("raise", 0), ("raise", 17),
+            ):
+                with self.subTest(exit_mode=exit_mode, status=status):
                     output.write_text("")
-                    # WHEN: the workflow starts a review with a successful or failed CLI result.
+                    # WHEN: the CLI returns a status or raises SystemExit after reading the task.
                     result = subprocess.run(
                         ["bash", "-c", step["run"].replace("/tmp/", f"{root}/")],
                         cwd=root,
@@ -64,7 +70,8 @@ class ReviewPromptTest(unittest.TestCase):
                             "GATEWAY_BASE_URL": "https://example.invalid",
                             "GITHUB_OUTPUT": str(output),
                             "CAPTURED_PROMPT": str(root / "captured_prompt.txt"),
-                            "TEST_REVIEW_STATUS": str(status),
+                            "TEST_REVIEW_STATUS": "" if status is None else str(status),
+                            "TEST_EXIT_MODE": exit_mode,
                         },
                         capture_output=True,
                         text=True,
@@ -72,7 +79,7 @@ class ReviewPromptTest(unittest.TestCase):
 
                     # THEN: all task bytes, output streams, and the CLI status survive unchanged.
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(output.read_text(), f"review_status={status}\n")
+                    self.assertEqual(output.read_text(), f"review_status={status or 0}\n")
                     self.assertEqual(
                         (root / "captured_prompt.txt").read_text(encoding="utf-8"), prompt
                     )

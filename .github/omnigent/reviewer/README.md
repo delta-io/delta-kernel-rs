@@ -38,8 +38,8 @@ task message.
 | --- | --- | --- |
 | Role instructions | Standing rules for a model role, loaded from its configured `REVIEW.md` with shared text expanded. | The Docs role checks documentation against code. |
 | Assignment | The request the orchestrator writes for a particular subagent, before Python appends the shared PR task text and any maintainer guidance. | "Review PR #1234's documentation for accuracy." |
-| Task message | The initial run-specific message delivered to a model session. | That Docs assignment plus PR metadata, reviewed SHA, description, earlier AI review text and patch excerpt. |
-| Shared PR task text | Text appended to each subagent assignment: optional review-range instructions, earlier AI review text, PR metadata, description excerpt and patch excerpt. | Python writes it to `/tmp/child_task_pr_data.md`. |
+| Task message | The initial run-specific message delivered to a model session. | That Docs assignment plus PR metadata, reviewed SHA, description after GitStack cleanup, earlier AI review text and the complete selected patch. |
+| Shared PR task text | Text appended to each subagent assignment: optional review-range instructions, earlier AI review text, PR metadata, description after GitStack cleanup and the complete selected patch. | Python writes it to `/tmp/child_task_pr_data.md`. |
 | Child task body (implementation term) | Text appended after an assignment: shared PR task text, preceded by trusted root `AGENTS.md` for the two maintainer roles. | The `append_child_task_body()` hook and its error messages use this term. |
 | Response format instructions | Requirements for the response's run-specific start/end markers and final-finding JSON with optional locations. | The workflow's `output_contract` variable contains these instructions. |
 | Trusted project guidance | Project rules selected from the trusted workflow revision. | Root `AGENTS.md`, appended inside the two maintainer task messages. |
@@ -197,7 +197,7 @@ Reviewer or Checker subagent's completed report to the orchestrator.
 | Message | Contents, in order | Producer |
 | --- | --- | --- |
 | Orchestrator role instructions | [`REVIEW.md`](REVIEW.md) with shared blocks expanded | Checked in; [`config.yaml`](config.yaml) selects `instructions`. |
-| Orchestrator task message | PR metadata/description; run-specific rules, earlier AI review text and response format instructions; patch excerpt | The "Collect PR data and build reviewer tasks" step in [`ai-review.yml`](../../workflows/ai-review.yml). The "Run AI review" step passes the text to `omnigent run -p`. |
+| Orchestrator task message | PR metadata/description; run-specific rules, earlier AI review text and response format instructions; complete selected patch | The "Collect PR data and build reviewer tasks" step in [`ai-review.yml`](../../workflows/ai-review.yml). The "Run AI review" step loads the text from disk and invokes Omnigent in-process. |
 | Subagent role instructions | `agents/<role>/REVIEW.md` with shared blocks expanded | Checked in; that role's `config.yaml` selects `instructions`. |
 | Reviewer subagent task message | Orchestrator assignment; trusted root `AGENTS.md` for the two maintainer roles; shared PR task text | The orchestrator writes the assignment; [`child_task.py`](../child_task.py) appends the remaining text. |
 | Checker subagent task message | Orchestrator assignment containing candidate findings; shared PR task text | The same dispatch hook appends the shared PR task text to the checker assignment. |
@@ -311,11 +311,10 @@ The complete patch remains available for inline placement. Findings on deleted l
 incremental range use Conversation comments because those lines belong to the previous reviewed
 head rather than the PR base.
 
-Only validated output with an untruncated selected patch receives a revision stamp. The publisher
-adds it to the final main comment after all findings have confirmed destinations, including a
-successful Conversation fallback for a rejected inline comment. Failed or incomplete publication
-and truncated reviews cannot establish a baseline. Repeated clean reviews record each reviewed
-revision so subsequent runs can advance from it.
+Only validated output receives a revision stamp. The publisher adds it to the final main comment
+after all findings have confirmed destinations, including a successful Conversation fallback for a
+rejected inline comment. Failed or incomplete publication cannot establish a baseline. Repeated
+clean reviews record each reviewed revision so subsequent runs can advance from it.
 
 ## Input limits
 
@@ -370,7 +369,7 @@ a Conversation comment with the same reason and a workflow-run link, unless the 
 | `/tmp/pr_diff.txt` | Selected-range fetch | Task builder reads the PR change patch; publication code also checks inline locations against it. |
 | `/tmp/github_pr_diff.txt` | Patch fetch | Publication code checks inline locations against GitHub's comparison. |
 | `/tmp/review_diff.txt` | Task builder | Selected full or incremental patch used for code review. |
-| `/tmp/review_scope.json` | Task builder | Validation reads the incremental/truncated flags before preparing findings and the revision stamp. |
+| `/tmp/review_scope.json` | Task builder | Validation reads the incremental flag before preparing findings. |
 | `/tmp/orchestrator_task.md` | Task builder | Python loads the initial task text and invokes Omnigent in-process. |
 | `/tmp/child_task_pr_data.md` | Task builder | Dispatch hook appends shared PR task text to subagent assignments. |
 | `/tmp/child_task_root_guidance.md` | Task builder | Dispatch hook adds trusted root guidance for the two maintainer roles. |

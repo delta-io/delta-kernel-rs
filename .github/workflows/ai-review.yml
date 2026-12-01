@@ -738,7 +738,7 @@ jobs:
                   "base": {"ref": "main", "sha": "base-probe"},
               },
               review_base_sha="base-probe",
-              body="Runtime probe", diff="+real change", review_history="", truncation_note="",
+              body="Runtime probe", diff="+real change", review_history="",
           )
           hook_arguments = yaml.safe_load(reviewer_root.joinpath("config.yaml").read_text())[
               "guardrails"
@@ -1016,7 +1016,7 @@ jobs:
           print(f"Review scope: {incremental_scope}")
           pathlib.Path("/tmp/review_diff.txt").write_text(review_diff)
           pathlib.Path("/tmp/review_scope.json").write_text(
-              json.dumps({"incremental": incremental, "truncated": False})
+              json.dumps({"incremental": incremental})
           )
           review_scope = (
               "## Review scope\n"
@@ -1049,7 +1049,7 @@ jobs:
               review_scope + build_pr_data(
                   meta=pr_metadata, review_base_sha=review_base_sha,
                   body=pr_description, diff=review_diff,
-                  review_history=prior_ai_review_text, truncation_note="",
+                  review_history=prior_ai_review_text,
               ) + description_context,
               encoding="utf-8",
           )
@@ -1110,7 +1110,7 @@ jobs:
           Failed agents: comma-separated checked-in agent names, or none
           Do not downgrade a finding to bypass a failed gate.
 
-          {format_pr_diff(review_diff, "")}
+          {format_pr_diff(review_diff)}
           {description_context}
           """
           pathlib.Path("/tmp/orchestrator_task.md").write_text(
@@ -1181,7 +1181,7 @@ jobs:
               Path("/tmp/orchestrator_task.md").read_text(encoding="utf-8"),
               "--no-session",
           ]
-          main()
+          sys.exit(main())
           PYEOF
           review_status="$?"
           set -e
@@ -1373,9 +1373,7 @@ jobs:
                   f"(https://github.com/{repository}/compare/{review_base}...{head}).\n\n"
                   + body
               )
-          body = stamp_complete_review(
-              body, review_base, head, truncated=scope["truncated"]
-          )
+          body = stamp_complete_review(body, review_base, head)
           pathlib.Path("/tmp/review_output.txt").write_text(body + "\n")
           PYEOF
 
