@@ -253,72 +253,19 @@ impl<'a> MetadataPlanner<'a> {
 
     /// Reads and filters selected actions, attaches their identity key, then prepares metadata.
     /// Representation is determined from the source shape and the requested options.
-    /// Native stats take precedence unless null or missing a required deletion-vector count.
     fn build_metadata_plan(
         &self,
         source: ActionSource,
         checkpoint_info: Option<&CheckpointInfo>,
         read_source: impl FnOnce(SchemaRef) -> KernelResult<PlanBuilder>,
     ) -> KernelResult<PlanBuilder> {
-        let (read_schema, mut current_stats_kind, has_struct_partitions) =
+        let (read_schema, current_stats_kind, has_struct_partitions) =
             self.read_schema(source, checkpoint_info)?;
-        let native_stats_schema = if current_stats_kind == StatsKind::Both {
-            get_parsed_stats_field(current_stats_kind, &read_schema)?
-                .map(|schema| Arc::new(schema.clone()))
-        } else {
-            None
-        };
         let (key_field, key_expr) = self.actions.key(source)?;
         let plan = read_source(read_schema)?
             .filter(self.actions.predicate_from_source(source))?
             .project_patch(|patch| {
-                let patch = patch.append(key_field, key_expr).fold_with(
-                    native_stats_schema.as_ref(),
-                    |patch, schema| {
-                        let native = col!(ADD_NAME, STATS_PARSED);
-                        // Deletion vectors require a record count even when other stats are
-                        // present.
-                        let use_native = if schema.contains(NUM_RECORDS) {
-                            Predicate::and(
-                                native.clone().is_not_null(),
-                                Predicate::or(
-                                    col!(ADD_NAME, "deletionVector").is_null(),
-                                    col!(ADD_NAME, STATS_PARSED, NUM_RECORDS).is_not_null(),
-                                ),
-                            )
-                        } else {
-                            Predicate::and(
-                                native.clone().is_not_null(),
-                                col!(ADD_NAME, "deletionVector").is_null(),
-                            )
-                        };
-                        let patch = if self.stats.synthesize_json {
-                            let json = Expr::case_when(
-                                [(
-                                    use_native.clone(),
-                                    Expr::unary(UnaryExpressionOp::TO_JSON, native.clone()),
-                                )],
-                                col!(ADD_NAME, STATS),
-                            );
-                            patch.replace_expr_at([ADD_NAME], STATS, json)
-                        } else {
-                            current_stats_kind = StatsKind::Struct;
-                            patch.drop_at([ADD_NAME], STATS)
-                        };
-                        if !self.stats.synthesize_json
-                            || self.stats_filter.is_some()
-                            || self.output_stats_schema.is_some()
-                        {
-                            let parsed = Expr::case_when(
-                                [(use_native, native)],
-                                Expr::parse_json(col!(ADD_NAME, STATS), Arc::clone(schema)),
-                            );
-                            patch.replace_expr_at([ADD_NAME], STATS_PARSED, parsed)
-                        } else {
-                            patch
-                        }
-                    },
-                );
+                let patch = patch.append(key_field, key_expr);
                 if self.actions.reads_removes(source) && !self.actions.include_tombstones {
                     // The key still cancels older adds without carrying the remove payload.
                     patch.drop(REMOVE_NAME)
@@ -380,15 +327,21 @@ impl<'a> MetadataPlanner<'a> {
 
         // Decide what kind of stats to read from the file by transforming `ADD_SCHEMA` based on the
         // `file_schema` and table-derived stats schema.
+        let prefer_json_stats = self.stats.synthesize_json
+            && self.output_stats_schema.is_none()
+            && self.stats_filter.is_none()
+            && get_type_of(STATS) == Some(&DataType::STRING);
         let (patch, stats_kind) = match (self.stats_schema.as_ref(), get_type_of(STATS_PARSED)) {
             // Parsed statistics are requested and present in the file
             (Some(required_stats), Some(DataType::Struct(file_parsed_stats)))
-                if LogSegment::structs_have_compatible_types(
-                    file_parsed_stats,
-                    required_stats,
-                    STATS_PARSED,
-                    CheckpointFieldKind::Stats,
-                ) =>
+                if !prefer_json_stats
+                    && file_parsed_stats.contains(NUM_RECORDS)
+                    && LogSegment::structs_have_compatible_types(
+                        file_parsed_stats,
+                        required_stats,
+                        STATS_PARSED,
+                        CheckpointFieldKind::Stats,
+                    ) =>
             {
                 let stats_schema = required_stats.clone().try_fold_with(
                     source_collation_stats(file_schema).filter(|_| self.read_collations),
@@ -401,7 +354,7 @@ impl<'a> MetadataPlanner<'a> {
                 )?;
                 let stats_parsed_field = StructField::nullable(STATS_PARSED, stats_schema);
                 let patch = patch.insert_after(STATS, stats_parsed_field);
-                if get_type_of(STATS) == Some(&DataType::STRING) {
+                if self.stats.synthesize_json && get_type_of(STATS) == Some(&DataType::STRING) {
                     (patch, StatsKind::Both)
                 } else {
                     (patch.drop(STATS), StatsKind::Struct)
@@ -444,8 +397,8 @@ impl<'a> MetadataPlanner<'a> {
         Ok((Arc::new(read_schema), stats_kind, has_struct_partitions))
     }
 
-    /// Normalizes statistics and prepares structured metadata needed by the stats filter or
-    /// requested output.
+    /// Adds structured metadata needed by the stats filter or requested output when the source
+    /// could not provide compatible native fields.
     ///
     /// * JSON stats are parsed with `stats_schema`, retaining JSON when requested alongside them.
     /// * `add.partitionValues_parsed` is inserted when parsed partition values is not already
