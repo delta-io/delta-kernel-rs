@@ -99,12 +99,7 @@ impl CheckpointWriter {
         let rows = CheckpointResult::collect_batches(batches.into_iter().map(Ok))?;
         let _ = (rows.protocol, rows.meta_data);
         let statistics = rows.statistics;
-        if statistics.num_actions < statistics.num_of_add_files
-            || statistics.num_of_add_files < 0
-            || statistics.size_in_bytes < 0
-        {
-            return Err(KernelError::checkpoint_write("Invalid checkpoint statistics").into());
-        }
+        statistics.validate()?;
         let (root, schema) = rows.root.into_parts()?;
         let bytes = self.serialize_checkpoint_hint(&statistics, &root, schema)?;
         Ok((root, statistics, bytes))
