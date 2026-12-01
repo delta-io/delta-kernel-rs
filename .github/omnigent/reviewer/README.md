@@ -331,6 +331,9 @@ comment, posts or reuses each final finding's comment, then updates the main com
 counts and links. [`review_publish.py`](../review_publish.py) formats the comment text. `inline`
 mode attempts inline placement; `comment` and `collapsed` modes use Conversation finding comments.
 
+A bare `/review` PR comment uses `inline` mode. Add `artifact`, `summary`, `collapsed` or `comment`
+to select another mode.
+
 In `summary` mode, the workflow writes the complete report to its Actions job summary. In
 `artifact` mode, it uploads the report and supporting files listed below. These modes create no
 PR comments.

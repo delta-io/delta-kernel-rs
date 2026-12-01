@@ -22,8 +22,9 @@
 #
 # Non-draft PRs from authors with write-or-higher permission or an allowlist entry are
 # reviewed on open, reopen, and ready-for-review transitions. Pushes do not trigger another
-# review. During iteration, an authorized actor can request any /review mode. Workflow
-# dispatch remains limited to actors with write-or-higher permission.
+# review. During iteration, an authorized actor can comment /review to post an inline review,
+# or add an output mode such as `/review summary`. Workflow dispatch remains limited to actors
+# with write-or-higher permission.
 # =============================================================================
 name: AI PR Review
 
@@ -125,6 +126,7 @@ jobs:
           auth_subject="$ACTOR"
           case "$EVENT_NAME" in
             issue_comment)
+              mode=inline
               command="$(grep -E '^[[:space:]]*/review([[:space:]]|$)' <<<"$COMMENT_BODY" | head -n1 || true)"
               if [ -z "$command" ]; then
                 echo "::notice::Comment mentions '/review' but not as a command; skipping."
@@ -137,10 +139,9 @@ jobs:
                   artifact|dark) mode=artifact ;;
                   summary) mode=summary ;;
                   collapsed) mode=collapsed ;;
-                  inline) mode=inline ;;
                   comment) mode=comment ;;
                   *)
-                    echo "::error::Unknown /review option '$word'. Use artifact, summary, collapsed, inline, or comment."
+                    echo "::error::Unknown /review option '$word'. Use artifact, summary, collapsed, or comment."
                     exit 1
                     ;;
                 esac
