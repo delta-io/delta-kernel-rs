@@ -332,18 +332,16 @@ impl StagedDataCheck for ClusteringStatsCheck {
 }
 
 /// Requires every staged add to have a non-null `partitionValues` map whose keys are exactly the
-/// table's physical partition columns. A key with a NULL value still counts as present.
-/// The materialized error contains the add `path` and the number of map entries, which is null
-/// when the map is null.
+/// table's physical partition columns. A key with a NULL value still counts as present. The
+/// materialized error contains the add `path`.
 pub(in crate::transaction::declarative) struct PartitionValuesCheck {
     columns: Vec<String>,
 }
 
-/// The failing file and the number of entries in its `partitionValues` map.
+/// The failing file.
 #[derive(ToSchema, TryFromStructData)]
 pub(in crate::transaction::declarative) struct PartitionValuesError {
     path: Option<String>,
-    num_keys: Option<i32>,
 }
 
 impl PartitionValuesCheck {
@@ -367,14 +365,25 @@ impl StagedDataCheck for PartitionValuesCheck {
 
     const NAME: &'static str = "add_partition_values";
 
+    /// Fails an add when its `partitionValues` map is NULL, has a different number of entries than
+    /// the table has partition columns, or is missing one of the partition columns as a key:
+    ///
+    /// ```text
+    /// add IS NOT NULL AND OR(
+    ///     add.partitionValues IS NULL,
+    ///     MAP_LEN(add.partitionValues) != N,
+    ///     NOT MAP_HAS_KEY(add.partitionValues, column_1), ...)
+    /// ```
+    ///
+    /// A map with exactly N entries that contains all N columns has no other keys, so this also
+    /// rejects extra and duplicate keys.
     fn project_error(&self) -> Expression {
-        // A map with exactly N entries that contains all N expected keys has no other keys. The
-        // explicit null test comes first because MAP_LEN and MAP_HAS_KEY yield NULL for a null
-        // map. For a non-null map and non-null keys, both yield non-null results.
         let partition_values = || col!("add.partitionValues");
         // `new` checks that the column count fits in an i32.
         let num_columns = self.columns.len() as i32;
         let mut mismatches = vec![
+            // `MAP_LEN` and `MAP_HAS_KEY` yield NULL for a NULL map, so this test keeps a NULL map
+            // from hiding the failure.
             Predicate::is_null(partition_values()),
             Predicate::ne(partition_values().map_len(), lit(num_columns)),
         ];
@@ -388,22 +397,14 @@ impl StagedDataCheck for PartitionValuesCheck {
             Predicate::is_not_null(col!("add")),
             Predicate::or_from(mismatches),
         );
-        Expression::struct_with_nullability_from(
-            [col!("add.path"), partition_values().map_len()],
-            Expression::from(is_failed),
-        )
+        Expression::struct_with_nullability_from([col!("add.path")], Expression::from(is_failed))
     }
 
     fn build_error(&self, sample: PartitionValuesError) -> KernelResult<KernelError> {
         let context = file_context(sample.path.as_deref());
-        let Some(num_keys) = sample.num_keys else {
-            return Ok(KernelError::invalid_transaction_state(format!(
-                "AddFile {context} is missing required field 'partitionValues'"
-            )));
-        };
         Ok(KernelError::invalid_partition_values(format!(
-            "AddFile {context} has {num_keys} partitionValues keys that do not match the table's \
-             physical partition columns [{}]",
+            "AddFile {context} has partitionValues that do not match the table's physical \
+             partition columns [{}]",
             self.columns.join(", ")
         )))
     }

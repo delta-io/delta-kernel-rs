@@ -269,7 +269,6 @@ impl CheckResultVisitor<'_> {
             DataType::STRING => getter
                 .get_str(0, "check result")?
                 .map(|value| Scalar::String(value.to_owned())),
-            DataType::INTEGER => getter.get_int(0, "check result")?.map(Scalar::Integer),
             DataType::LONG => getter.get_long(0, "check result")?.map(Scalar::Long),
             DataType::BOOLEAN => getter.get_bool(0, "check result")?.map(Scalar::Boolean),
             _ => return Err(invalid_summary("Unsupported error-info field type")),

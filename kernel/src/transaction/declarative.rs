@@ -159,13 +159,12 @@ mod tests {
     use crate::committer::FileSystemCommitter;
     use crate::engine::sync::SyncEngine;
     use crate::engine::sync::plan::SyncPlanExecutor;
-    use crate::expressions::{MapData, Scalar};
-    use crate::plans::PlanBuilder;
     use crate::scan::scan_row_schema;
-    use crate::schema::{DataType, MapType, ToSchema, schema_ref};
+    use crate::schema::{ToSchema, schema_ref};
     use crate::transaction::UpdateTableOperation;
     use crate::transaction::create_table::create_table;
     use crate::transaction::data_layout::DataLayout;
+    use crate::transaction::declarative::test_utils::add_input;
     use crate::transaction::exec_mode::StagedDataChanges;
     use crate::unit_test_utils::load_test_table;
 
@@ -274,6 +273,8 @@ mod tests {
         #[case] use_physical_key: bool,
         #[case] is_valid: bool,
     ) -> Result<()> {
+        // GIVEN: a table partitioned by `part` and a staged add keyed by its logical or physical
+        // partition column name.
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let mut txn = create_table(
             tempdir.path().to_string_lossy(),
@@ -294,39 +295,30 @@ mod tests {
         } else {
             "part".to_owned()
         };
-        let stats_schema = txn.stats_schema()?;
-        let partition_values = MapData::try_new(
-            MapType::new(DataType::STRING, DataType::STRING, true),
-            [(key, "a")],
-        )?;
-        let adds = PlanBuilder::values(
-            schema_ref! {
-                nullable "path": STRING,
-                nullable "partitionValues": { STRING => nullable STRING },
-                nullable "size": LONG,
-                nullable "modificationTime": LONG,
-                nullable "stats": (stats_schema.clone()),
-            },
-            vec![vec![
-                "part".into(),
-                Scalar::Map(partition_values),
-                1i64.into(),
-                1i64.into(),
-                Scalar::Null(DataType::from(stats_schema)),
-            ]],
+        let adds = add_input(
+            txn.stats_schema()?,
+            Some("part"),
+            Some(1),
+            Some(1),
+            Some(&[(key.as_str(), Some("a"))]),
         )?
         .build()?;
         let executor = SyncPlanExecutor::default().get_scoped();
         txn.add_files_ref(executor.execute_and_retain("adds", adds)?);
+
+        // WHEN: the transaction validates its staged file actions.
         let result = txn.validate_file_actions(&executor);
+
+        // THEN: the add passes only when its key is the physical partition column name.
         if is_valid {
             result?;
         } else {
             let error = result.unwrap_err();
-            assert!(
-                matches!(error, KernelError::InvalidPartitionValues(_)),
-                "{error}"
+            let is_partition_values_error = matches!(
+                error.without_backtrace(),
+                KernelError::InvalidPartitionValues(_)
             );
+            assert!(is_partition_values_error, "{error}");
         }
         Ok(())
     }

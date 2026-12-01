@@ -7,9 +7,9 @@ use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::expressions::{col, lit};
 use crate::plans::{Operation, PlanExecutor, ScopedPlanExecutor};
-use crate::schema::{MapType, SchemaStructPatchBuilder, schema_ref};
+use crate::schema::{SchemaStructPatchBuilder, schema_ref};
 use crate::transaction::declarative::test_utils::{
-    STATS_SCHEMA, StagedAction, Stats, fields_input, make_ref,
+    PartitionValues, STATS_SCHEMA, StagedAction, Stats, add_input, fields_input, make_ref,
 };
 
 fn run_checks(checks: CheckList, actions: &[StagedAction]) -> KernelResult<()> {
@@ -168,30 +168,36 @@ fn clustering_statistics(
     assert_result(run_checks(vec![Box::new(check)], actions), error)
 }
 
+fn add_pv(path: &'static str, partition_values: PartitionValues) -> StagedAction {
+    AddWithPartitionValues(path, partition_values)
+}
+
 #[rstest]
-#[case::exact_match(&["p1", "p2"], &[AddWithPartitionValues("part",
-    Some(&[("p1", Some("a")), ("p2", Some("b"))]))], None)]
-#[case::reordered_keys(&["p1", "p2"], &[AddWithPartitionValues("part",
-    Some(&[("p2", Some("b")), ("p1", Some("a"))]))], None)]
-#[case::null_value_is_present(&["p1", "p2"], &[AddWithPartitionValues("part",
-    Some(&[("p1", Some("a")), ("p2", None)]))], None)]
-#[case::missing_key(&["p1", "p2"], &[AddWithPartitionValues("part",
-    Some(&[("p1", Some("a"))]))], Some("has 1 partitionValues keys"))]
-#[case::extra_key(&["p1"], &[AddWithPartitionValues("part",
-    Some(&[("p1", Some("a")), ("p2", Some("b"))]))], Some("has 2 partitionValues keys"))]
-#[case::wrong_key(&["p1", "p2"], &[AddWithPartitionValues("part",
-    Some(&[("p1", Some("a")), ("p3", Some("b"))]))], Some("columns [p1, p2]"))]
-#[case::duplicate_key(&["p1", "p2"], &[AddWithPartitionValues("part",
-    Some(&[("p1", Some("a")), ("p1", Some("b"))]))], Some("columns [p1, p2]"))]
-#[case::unpartitioned_empty_map(&[], &[Add(Some("part"), Some(1), Some(1))], None)]
-#[case::unpartitioned_non_empty_map(&[], &[AddWithPartitionValues("part",
-    Some(&[("stray", Some("x"))]))], Some("columns []"))]
+#[case::exact_match(&["p1", "p2"],
+    &[add_pv("part", Some(&[("p1", Some("a")), ("p2", Some("b"))]))], None)]
+#[case::reordered_keys(&["p1", "p2"],
+    &[add_pv("part", Some(&[("p2", Some("b")), ("p1", Some("a"))]))], None)]
+#[case::null_value_is_present(&["p1", "p2"],
+    &[add_pv("part", Some(&[("p1", Some("a")), ("p2", None)]))], None)]
+#[case::missing_key(&["p1", "p2"],
+    &[add_pv("part", Some(&[("p1", Some("a"))]))], Some("columns [p1, p2]"))]
+#[case::extra_key(&["p1"],
+    &[add_pv("part", Some(&[("p1", Some("a")), ("p2", Some("b"))]))], Some("columns [p1]"))]
+#[case::wrong_key(&["p1", "p2"],
+    &[add_pv("part", Some(&[("p1", Some("a")), ("p3", Some("b"))]))], Some("columns [p1, p2]"))]
+#[case::duplicate_key(&["p1", "p2"],
+    &[add_pv("part", Some(&[("p1", Some("a")), ("p1", Some("b"))]))], Some("columns [p1, p2]"))]
+#[case::null_map(&["p1"], &[add_pv("part", None)], Some("AddFile for 'part'"))]
+#[case::unpartitioned_empty_map(&[], &[add_pv("part", Some(&[]))], None)]
+#[case::unpartitioned_non_empty_map(&[],
+    &[add_pv("part", Some(&[("stray", Some("x"))]))], Some("columns []"))]
+#[case::unpartitioned_null_map(&[], &[add_pv("part", None)], Some("AddFile for 'part'"))]
 #[case::ignores_removes(&["p1"], &[Remove(Some("part"), Some(1))], None)]
 #[case::first_failure(&["p1"], &[
-    AddWithPartitionValues("good", Some(&[("p1", Some("a"))])),
-    AddWithPartitionValues("missing-key", Some(&[])),
-    AddWithPartitionValues("null-map", None),
-], Some("AddFile for 'missing-key' has 0 partitionValues keys"))]
+    add_pv("good", Some(&[("p1", Some("a"))])),
+    add_pv("missing-key", Some(&[])),
+    add_pv("null-map", None),
+], Some("AddFile for 'missing-key'"))]
 fn partition_values_match_partition_columns(
     #[case] columns: &[&str],
     #[case] actions: &[StagedAction],
@@ -203,31 +209,14 @@ fn partition_values_match_partition_columns(
         return result;
     };
     let error = result.unwrap_err();
-    assert!(
-        matches!(error, KernelError::InvalidPartitionValues(_)),
-        "{error}"
+    let is_partition_values_error = matches!(
+        error.without_backtrace(),
+        KernelError::InvalidPartitionValues(_)
     );
-    assert!(error.to_string().contains(expected_error), "{error}");
+    assert!(is_partition_values_error, "{error}");
+    let message = error.to_string();
+    assert!(message.contains(expected_error), "{message}");
     Ok(())
-}
-
-#[rstest]
-#[case::partitioned(&["p1"], &[AddWithPartitionValues("part", None)])]
-#[case::unpartitioned(&[], &[AddWithPartitionValues("part", None)])]
-#[case::after_valid_add(&["p1"], &[
-    AddWithPartitionValues("good", Some(&[("p1", Some("a"))])),
-    AddWithPartitionValues("part", None),
-])]
-fn partition_values_map_is_required(
-    #[case] columns: &[&str],
-    #[case] actions: &[StagedAction],
-) -> KernelResult<()> {
-    let check = PartitionValuesCheck::new(columns.iter().map(|column| column.to_string()))?;
-    let result = run_checks(vec![Box::new(check)], actions);
-    assert_result(
-        result,
-        Some("AddFile for 'part' is missing required field 'partitionValues'"),
-    )
 }
 
 #[rstest]
@@ -256,46 +245,30 @@ fn clustering_statistics_identify_failing_physical_column(
             nullable "parent": { nullable "physical.tag": STRING },
         },
     };
-    let source_schema = schema_ref! {
-        nullable "path": STRING,
-        nullable "partitionValues": { STRING => nullable STRING },
-        nullable "size": LONG,
-        nullable "modificationTime": LONG,
-        nullable "stats": (stats_schema.clone()),
+    let id_min = if missing_id_min {
+        null_lit(DataType::LONG)
+    } else {
+        lit(1i64)
     };
-    let input = PlanBuilder::values(
-        schema_ref! { nullable "id_min": LONG, nullable "tag_min": STRING },
-        vec![vec![
-            if missing_id_min {
-                Scalar::Null(DataType::LONG)
-            } else {
-                1i64.into()
-            },
-            if missing_tag_min {
-                Scalar::Null(DataType::STRING)
-            } else {
-                "a".into()
-            },
-        ]],
+    let tag_min = if missing_tag_min {
+        null_lit(DataType::STRING)
+    } else {
+        lit("a")
+    };
+    let stats = Expression::struct_from([
+        lit(3i64),
+        Expression::struct_from([lit(0i64), Expression::struct_from([lit(0i64)])]),
+        Expression::struct_from([id_min, Expression::struct_from([tag_min])]),
+        Expression::struct_from([lit(4i64), Expression::struct_from([lit("z")])]),
+    ]);
+    let input = add_input(
+        stats_schema.clone(),
+        Some("part"),
+        Some(1),
+        Some(1),
+        Some(&[]),
     )?
-    .project(
-        Expression::struct_from([
-            lit("part"),
-            null_lit(MapType::new(DataType::STRING, DataType::STRING, true)),
-            lit(1i64),
-            lit(1i64),
-            Expression::struct_from([
-                lit(3i64),
-                Expression::struct_from([lit(0i64), Expression::struct_from([lit(0i64)])]),
-                Expression::struct_from([
-                    col!("id_min"),
-                    Expression::struct_from([col!("tag_min")]),
-                ]),
-                Expression::struct_from([lit(4i64), Expression::struct_from([lit("z")])]),
-            ]),
-        ]),
-        source_schema,
-    )?;
+    .project_patch(|patch| patch.replace_expr("stats", stats))?;
     let input = if extra_and_reordered_fields {
         input.project_patch(|patch| {
             patch

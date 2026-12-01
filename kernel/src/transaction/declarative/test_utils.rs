@@ -48,7 +48,13 @@ pub(super) fn make_ref(
         StagedAction::Add(path, size, modified) => ("adds", fields_input(*path, *size, *modified)?),
         StagedAction::AddWithPartitionValues(path, partition_values) => (
             "adds",
-            add_input(Some(path), Some(1), Some(1), *partition_values)?,
+            add_input(
+                STATS_SCHEMA.clone(),
+                Some(path),
+                Some(1),
+                Some(1),
+                *partition_values,
+            )?,
         ),
         StagedAction::Remove(path, size) => (
             "removes",
@@ -74,7 +80,7 @@ pub(super) fn make_ref(
                     leaf(stats.max)?,
                 ],
             )?);
-            let schema = add_schema();
+            let schema = add_schema(stats_schema);
             let mut input = PlanBuilder::values(
                 schema.clone(),
                 vec![vec![
@@ -128,38 +134,44 @@ pub(super) fn fields_input(
     size: Option<i64>,
     modified: Option<i64>,
 ) -> KernelResult<PlanBuilder> {
-    add_input(path, size, modified, Some(&[]))
+    add_input(STATS_SCHEMA.clone(), path, size, modified, Some(&[]))
 }
 
-fn add_input(
+/// Builds a single add row with the given stats schema, field values and `partitionValues` map,
+/// where `None` is a null map. The `stats` value is null.
+pub(super) fn add_input(
+    stats_schema: SchemaRef,
     path: Option<&str>,
     size: Option<i64>,
     modified: Option<i64>,
-    partition_values: PartitionValues,
+    partition_values: Option<&[(&str, Option<&str>)]>,
 ) -> KernelResult<PlanBuilder> {
     PlanBuilder::values(
-        add_schema(),
+        add_schema(stats_schema.clone()),
         vec![vec![
             string(path),
             partition_values_scalar(partition_values)?,
             long(size),
             long(modified),
-            Scalar::Null(DataType::from(STATS_SCHEMA.clone())),
+            Scalar::Null(DataType::from(stats_schema)),
         ]],
     )
 }
 
-fn add_schema() -> SchemaRef {
+/// Schema of an add row with the given stats schema.
+pub(super) fn add_schema(stats: SchemaRef) -> SchemaRef {
     schema_ref! {
         nullable "path": STRING,
         nullable "partitionValues": { STRING => nullable STRING },
         nullable "size": LONG,
         nullable "modificationTime": LONG,
-        nullable "stats": (STATS_SCHEMA.clone()),
+        nullable "stats": (stats),
     }
 }
 
-fn partition_values_scalar(partition_values: PartitionValues) -> KernelResult<Scalar> {
+fn partition_values_scalar(
+    partition_values: Option<&[(&str, Option<&str>)]>,
+) -> KernelResult<Scalar> {
     let map_type = MapType::new(DataType::STRING, DataType::STRING, true);
     let Some(entries) = partition_values else {
         return Ok(Scalar::Null(map_type.into()));
