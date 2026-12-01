@@ -84,6 +84,49 @@ class ReviewScopeTest(unittest.TestCase):
     def resolve(self, body: str) -> str:
         return self.module.resolve_review_base(_metadata(body), REPOSITORY, self.get_json)
 
+    def test_description_cleanup_removes_complete_generated_navigation(self) -> None:
+        link = "https://github.com/example/project/pull/1"
+        header = (
+            "## 🥞 Stacked PR\n"
+            f"Use this [link]({link}/files) to review incremental changes.\n"
+            "- [stack/parent](https://github.com/example/project/pull/2) "
+            "[[Files changed](https://github.com/example/project/pull/2/files)] [MERGED]\n"
+            f"  - [**stack/change**]({link}) [[Files changed]({link}/files)] ← _this PR_\n"
+            "    - [stack/child](https://github.com/example/project/pull/3) "
+            "[[Files changed](https://github.com/example/project/pull/3/files/abc123..def456)]\n"
+            "      - stack/unpublished\n"
+        )
+        description = "## What changes?\n\nThe author explains the change.\n"
+        cleanup = self.module.strip_stack_navigation
+        cases = (
+            ("← _this PR_", "incremental changes"),
+            ("<- this PR", "incremental changes"),
+            ("- _this PR_", "incremental changes"),
+            ("_(this PR)_", "incremental changes"),
+            ("- _this PR_", "this PR's incremental changes"),
+        )
+        for marker, incremental_text in cases:
+            with self.subTest(marker=marker, incremental_text=incremental_text):
+                navigation = header.replace("← _this PR_", marker).replace(
+                    "review incremental changes.", f"review {incremental_text}."
+                )
+                self.assertEqual(cleanup(navigation + "\n---------\n" + description), description)
+        crlf_body = (header + "\n---------\n" + description).replace("\n", "\r\n")
+        self.assertEqual(cleanup(crlf_body), description.replace("\n", "\r\n"))
+        for body in (
+            "## Stacked PR\n---\n" + description,
+            f"## Stacked PR\n- [stack/change]({link})\n---\n" + description,
+            "## Stacked PR\n"
+            f"Use this [link]({link}/files) to review incremental changes.\n---\n" + description,
+            description,
+            header + description,
+            header + "Author explanation inside the block.\n---------\n" + description,
+            "An introduction.\n" + header + "---------\n" + description,
+            "```markdown\n" + header + "---------\n```\n" + description,
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(cleanup(body), body)
+
     def test_ordinary_pr_and_stack_root_keep_github_base_and_log_reason(self) -> None:
         for body, reason in (
             ("", "ordinary PR"),
@@ -366,27 +409,38 @@ class ReviewScopeTest(unittest.TestCase):
         # Execute the actual workflow from scope resolution through prompt generation.
         script = "read -r base_sha" + context_step["run"].split("read -r base_sha", 1)[1]
         cases = (
-            ("", GITHUB_BASE, False, False),
-            (_stack_body(f"[parent]({PR_URL}/1)", PARENT), PARENT, False, False),
+            ("", GITHUB_BASE, 0, False, False),
+            ("", GITHUB_BASE, 80_000, False, False),
+            ("", GITHUB_BASE, 80_001, False, False),
+            ("A" * 4096, GITHUB_BASE, 0, False, False),
+            ("A" * 4097, GITHUB_BASE, 0, False, False),
+            ("A" * 4097, GITHUB_BASE, 80_001, False, False),
+            (
+                _stack_body(f"[parent]({PR_URL}/1)", PARENT) + "\n---------\n" + "A" * 5000,
+                PARENT, 0, False, False,
+            ),
+            (_stack_body(f"[parent]({PR_URL}/1)", PARENT), PARENT, 0, False, False),
             (
                 _stack_body(f"[parent]({PR_URL}/1)", PARENT).replace(f"..{HEAD}", f"..{FORK}"),
-                PARENT, False, False,
+                PARENT, 0, False, False,
             ),
-            (_stack_body("unlinked parent", PARENT), None, False, False),
-            ("", GITHUB_BASE, True, False),
-            (_stack_body(f"[parent]({PR_URL}/1)", PARENT), PARENT, True, False),
-            ("", GITHUB_BASE, True, True),
+            (_stack_body("unlinked parent", PARENT), None, 0, False, False),
+            ("", GITHUB_BASE, 0, True, False),
+            (_stack_body(f"[parent]({PR_URL}/1)", PARENT), PARENT, 0, True, False),
+            ("", GITHUB_BASE, 0, True, True),
         )
-        for body, review_base, incremental, large in cases:
-            with self.subTest(review_base=review_base, incremental=incremental, large=large), \
+        for body, review_base, patch_bytes, incremental, large in cases:
+            with self.subTest(
+                review_base=review_base, patch_bytes=patch_bytes, body_chars=len(body),
+                incremental=incremental, large=large,
+            ), \
                     tempfile.TemporaryDirectory() as directory:
                 temp = Path(directory)
                 guidance = temp / "guidance"
                 guidance.mkdir()
                 (guidance / "AGENTS.md").write_text("Test project rules.\n")
-                (temp / "pr_meta.json").write_text(json.dumps(_metadata(
-                    body + ("\n\n" + "界" * 4096 if large else "")
-                )))
+                body += "\n\n" + "界" * 4096 if large else ""
+                (temp / "pr_meta.json").write_text(json.dumps(_metadata(body)))
                 baseline = "9" * 40
                 history = {"data": {"repository": {"pullRequest": {"reviews": {"nodes": [{
                     "author": {"login": "github-actions", "__typename": "Bot"},
@@ -423,6 +477,9 @@ class ReviewScopeTest(unittest.TestCase):
                     "        diff += '界' * 40_000\n"
                     f"    if '/compare/{GITHUB_BASE}...' in sys.argv[2]:\n"
                     "        diff += '\\n+ancestor_change();'\n"
+                    "    size = int(os.environ['TEST_PATCH_BYTES'])\n"
+                    "    if size:\n"
+                    "        diff += 'x' * (size - len(diff.encode()) - 1)\n"
                     "    print(diff)\n"
                     "else:\n"
                     f"    print(json.dumps(json.loads({responses!r})[sys.argv[2]]))\n"
@@ -435,6 +492,7 @@ class ReviewScopeTest(unittest.TestCase):
                         **os.environ,
                         "PATH": f"{temp}:{os.environ['PATH']}",
                         "TEST_ROOT": str(temp),
+                        "TEST_PATCH_BYTES": str(patch_bytes),
                         "GITHUB_OUTPUT": str(temp / "github-output"),
                         "OUTPUT_MODE": "inline",
                         "GUIDANCE_SOURCE_ROOT": str(guidance),
@@ -473,8 +531,10 @@ class ReviewScopeTest(unittest.TestCase):
                             "TEST_ROOT": str(temp),
                             "BOT_TOKEN": "",
                             "REVIEW_READY": "false",
+                            "JOB_CANCELLED": "false",
                             "HEAD_SHA": HEAD,
                             "PR_NUMBER": "2",
+                            "OUTPUT_MODE": "inline",
                             "REPO": REPOSITORY,
                             "RUN_URL": f"https://github.com/{REPOSITORY}/actions/runs/1",
                         },
@@ -500,8 +560,27 @@ class ReviewScopeTest(unittest.TestCase):
                 output = (temp / "github-output").read_text()
                 self.assertIn(f"base_sha={GITHUB_BASE}\n", output)
                 self.assertIn(f"review_base_sha={review_base}\n", output)
+                patch_size = len((temp / "review_diff.txt").read_bytes())
+                patch_limit = 50_000 if incremental else 80_000
+                truncated = patch_size > patch_limit
+                notice = (
+                    f"Only {patch_limit:,} of {patch_size:,} patch bytes were included initially."
+                    if truncated else ""
+                )
+                description = body.split("\n---------\n", 1)[-1]
+                if len(description) > 4096:
+                    notice = (notice + " " if notice else "") + (
+                        f"The AI review received the first 4,096 of {len(description):,} "
+                        "characters of the PR description. It may miss context from the remaining text."
+                    )
+                self.assertIn(f"input_truncation_notice={notice}\n", output)
                 for name in ("orchestrator_task.md", "child_task_pr_data.md"):
                     prompt = (temp / name).read_text()
+                    self.assertIn("## PR Description\n" + description[:4096], prompt)
+                    self.assertEqual("[PR description truncated" in prompt, len(description) > 4096)
+                    if "\n---------\n" in body:
+                        self.assertNotIn("## Stacked PR", prompt)
+                    self.assertEqual("[Diff truncated" in prompt, truncated)
                     self.assertIn(f"**Review base SHA:** {review_base}", prompt)
                     self.assertIn(f"**GitHub base SHA:** {GITHUB_BASE}", prompt)
                     self.assertNotIn("**Stats:**", prompt)
@@ -532,7 +611,7 @@ class ReviewScopeTest(unittest.TestCase):
                 self.assertIn("+ancestor_change();", (temp / "github_pr_diff.txt").read_text())
                 self.assertNotIn("+followup_change();", (temp / "pr_diff.txt").read_text())
                 self.assertEqual(json.loads((temp / "review_scope.json").read_text()), {
-                    "incremental": incremental, "truncated": large,
+                    "incremental": incremental, "truncated": truncated,
                 })
 
 
