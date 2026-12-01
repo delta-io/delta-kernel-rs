@@ -3574,7 +3574,8 @@ mod tests {
             TrackingStatus::Deleted
         )]
         status: TrackingStatus,
-        #[values(false, true)] removed: bool,
+        #[values(Predicate::FALSE, manifest_dv_removed(mumbling_bitmap(&[0])).unwrap())]
+        removed: Predicate,
     ) {
         let engine = SyncEngine::new();
         let entry = with_status(
@@ -3583,12 +3584,7 @@ mod tests {
         );
         let entry = with_field(&entry.into(), path, value);
         let batch = with_row_indexes(struct_batch(&engine, &[entry]), [Scalar::Long(0)]);
-        let removed_entries = if removed {
-            manifest_dv_removed(mumbling_bitmap(&[0])).unwrap()
-        } else {
-            Predicate::FALSE
-        };
-        let mut ctx = leaf_ctx(&engine, removed_entries);
+        let mut ctx = leaf_ctx(&engine, removed);
         let err = ctx
             .convert_leaf_entries_to_add_actions(batch.as_ref())
             .err()
