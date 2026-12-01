@@ -445,10 +445,11 @@ impl ManifestReadSchema {
     }
 }
 
-/// Expressions for the `Add` fields whose source differs between root and leaf manifests: a leaf
-/// entry inherits its row-tracking fields from its parent, and only a root entry may reference a
-/// leaf, which changes how its stats count rows.
-struct AddFieldSources {
+/// Expressions for the fields of a manifest entry's `Add` whose source differs between root and
+/// leaf manifests. A leaf entry inherits its row-tracking fields from its parent. Only data file
+/// entries become `Add` actions, but the root stats expression also counts the rows of a
+/// `DataManifest` entry, since leaf skipping evaluates it over those entries.
+struct EntryFieldSources {
     /// Expression producing `Add.baseRowId`.
     base_row_id: Expression,
     /// Expression producing `Add.defaultRowCommitVersion`.
@@ -457,7 +458,7 @@ struct AddFieldSources {
     stats_parsed: Option<ExpressionRef>,
 }
 
-impl AddFieldSources {
+impl EntryFieldSources {
     /// Root-manifest sources: read `tracking.firstRowId` / `tracking.sequenceNumber` straight off
     /// the entry (a root entry carries both).
     fn root(ctx: &ReadContext) -> Self {
@@ -569,7 +570,7 @@ fn make_root_entry_converter(
     ctx: &ReadContext,
     root_schema: SchemaRef,
 ) -> KernelResult<EntryConverter> {
-    make_entry_converter(engine, ctx, &AddFieldSources::root(ctx), root_schema)
+    make_entry_converter(engine, ctx, &EntryFieldSources::root(ctx), root_schema)
 }
 
 /// Converts the entry batches of one leaf manifest into `Add` actions, filling null tracking
@@ -615,7 +616,7 @@ impl LeafReadContext {
             })
         };
         let parent_sequence_number = require(parent.sequence_number, SEQUENCE_NUMBER)?;
-        let sources = AddFieldSources {
+        let sources = EntryFieldSources {
             base_row_id: Expression::column([FIRST_ROW_ID_HELPER]),
             default_row_commit_version: expr!(coalesce(
                 path(TRACKING, SEQUENCE_NUMBER),
@@ -893,7 +894,7 @@ impl RowVisitor for FilePathVisitor {
 }
 
 /// Shared constructor for [`EntryConverter`]: builds the entry->`Add` transform (with the caller's
-/// [`AddFieldSources`]) and its evaluator.
+/// [`EntryFieldSources`]) and its evaluator.
 ///
 /// `input_schema` is the schema of the batches passed to [`EntryConverter::convert`] -- the entry
 /// schema for a root batch, or an augmented schema when a caller appends helper columns. The
@@ -901,7 +902,7 @@ impl RowVisitor for FilePathVisitor {
 fn make_entry_converter(
     engine: &dyn Engine,
     ctx: &ReadContext,
-    sources: &AddFieldSources,
+    sources: &EntryFieldSources,
     input_schema: SchemaRef,
 ) -> KernelResult<EntryConverter> {
     let output_type = DataType::from(ctx.add_schema().as_ref().clone());
@@ -936,11 +937,11 @@ fn validate_and_assign_first_row_ids(
 /// Builds the transform mapping a [`ContentTreeNodeEntry`] row to a `{ add: Add }` struct matching
 /// [`ReadContext::add_schema`].
 ///
-/// `ctx` supplies the fields the AMT entry cannot; `sources` supplies the row-tracking fields
+/// `ctx` supplies the fields the AMT entry cannot; `sources` supplies the fields
 /// whose derivation differs between root and leaf entries.
 fn build_entry_to_add_expression(
     ctx: &ReadContext,
-    sources: &AddFieldSources,
+    sources: &EntryFieldSources,
 ) -> KernelResult<Expression> {
     // TODO(#3320): read partition values from the entry's `partition` tuple once the read path
     // carries a partition spec; the AMT root written by the minimal blind-append path is
