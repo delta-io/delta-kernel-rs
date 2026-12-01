@@ -61,14 +61,14 @@ use crate::{
 /// Reads the `Add` actions for every live data file in an AMT checkpoint's content tree.
 ///
 /// Reads the root manifest eagerly and returns the `Add` actions of its live `Data` entries and of
-/// every live leaf manifest it references. When `ctx` reads stats, a leaf manifest whose root
-/// entry's `content_stats` rule out `leaf_skipping` is not read (see [`StatsRead::leaf_filter`]).
+/// every live leaf manifest it references. When `ctx` reads stats with a skipping predicate, a leaf
+/// manifest whose root entry's `content_stats` rule out the predicate is not read (see
+/// [`StatsRead::leaf_filter`]).
 ///
 /// # Parameters
 /// - `engine`: provides the parquet and evaluation handlers.
 /// - `checkpoint`: the AMT `checkpoint` action whose content tree to read.
 /// - `ctx`: the per-read values the entries cannot supply (see [`ReadContext`]).
-/// - `leaf_skipping`: the predicate to skip leaf manifests by, or `None` to read every leaf.
 /// - `cancellation_token`: when cancelled, stops the manifest reads with
 ///   [`KernelError::Cancelled`].
 ///
@@ -80,13 +80,12 @@ use crate::{
 /// Returns an error if a manifest cannot be read or holds a malformed or unsupported entry. Leaf
 /// manifest errors may instead surface while iterating, after which every remaining leaf batch
 /// also errors. A root `DataManifest` entry whose leaf is skipped is not parsed or checked for a
-/// duplicate location, so whether such a malformed entry fails the read depends on
-/// `leaf_skipping`.
+/// duplicate location, so whether such a malformed entry fails the read depends on the skipping
+/// predicate.
 pub(crate) fn read_add_actions_from_amt(
     engine: &dyn Engine,
     checkpoint: &CheckpointAction,
     ctx: &ReadContext,
-    leaf_skipping: Option<&LeafSkippingPredicate>,
     cancellation_token: Option<&CancellationTokenRef>,
 ) -> Result<Box<dyn KernelResultIterator<FilteredEngineData>>> {
     let table_root = &ctx.table_root;
@@ -96,8 +95,7 @@ pub(crate) fn read_add_actions_from_amt(
     let leaf_filter = ctx
         .stats
         .as_ref()
-        .zip(leaf_skipping)
-        .and_then(|(stats, skipping)| stats.leaf_filter(engine, skipping, schemas.root.clone()));
+        .and_then(|stats| stats.leaf_filter(engine, schemas.root.clone()));
     let mut root_actions = Vec::new();
     let mut leaves = LeafRefVisitor::new(table_root);
     let batches = engine
@@ -184,6 +182,8 @@ pub(crate) struct StatsRead {
     /// [`Self::root_expression`], it reads no `manifestInfo`, which only a `DataManifest` entry
     /// carries.
     leaf_expression: ExpressionRef,
+    /// The predicate leaf manifests are skipped by, or `None` to read every leaf.
+    leaf_skipping: Option<LeafSkippingPredicate>,
 }
 
 /// The Delta stats to read from an AMT checkpoint's content tree as `Add.stats_parsed`, and the
@@ -217,41 +217,41 @@ impl<'a> AmtStatsRequest<'a> {
     pub(crate) fn schema(&self) -> &'a StructType {
         self.schema
     }
-
-    /// The predicate to skip leaf manifests by, or `None` to read every leaf.
-    pub(crate) fn leaf_skipping(&self) -> Option<&LeafSkippingPredicate> {
-        self.leaf_skipping.as_ref()
-    }
 }
 
 /// A scan predicate over physical column names, with the physical leaf columns whose stats can
 /// rule out a leaf manifest. It does not filter the entries of a leaf that is read; those pass
 /// through data skipping during log replay.
-pub(crate) struct LeafSkippingPredicate {
+#[derive(Clone)]
+struct LeafSkippingPredicate {
     predicate: PredicateRef,
     stats_columns: HashSet<ColumnName>,
 }
 
 impl StatsRead {
-    /// Plans reading the physical Delta stats `schema` from `checkpoint`'s content tree.
+    /// Plans reading the stats `request` asks for from `checkpoint`'s content tree.
     ///
     /// `content_stats` is keyed by Parquet field ID, which the Delta stats schema does not carry,
     /// so the IDs come from the checkpoint's own metadata: the schema the manifests were written
-    /// with. Every column of `schema` must therefore be a column of the checkpoint's physical
-    /// schema, in the same order and with the same type.
-    pub(crate) fn try_new(checkpoint: &CheckpointAction, schema: &StructType) -> Result<Self> {
+    /// with. Every column of the requested schema must therefore be a column of the checkpoint's
+    /// physical schema, in the same order and with the same type.
+    pub(crate) fn try_new(
+        checkpoint: &CheckpointAction,
+        request: &AmtStatsRequest<'_>,
+    ) -> Result<Self> {
         let metadata = checkpoint.metadata();
         let mode = column_mapping_mode(checkpoint.protocol(), &metadata.parse_table_properties());
         let physical_schema = metadata.parse_schema()?.make_physical(mode)?;
-        Ok(Self::from_physical_schema(&physical_schema, schema)?)
+        Ok(Self::from_physical_schema(&physical_schema, request)?)
     }
 
     /// Like [`Self::try_new`], with the field IDs taken from `physical_schema`, the physical
     /// schema the manifests were written with.
     fn from_physical_schema(
         physical_schema: &StructType,
-        schema: &StructType,
+        request: &AmtStatsRequest<'_>,
     ) -> KernelResult<Self> {
+        let schema = request.schema;
         let content_stats = projected_stats_schema(physical_schema, schema)?;
         let expression =
             |level| parsed_stats_expression(physical_schema, schema, level).map(Arc::new);
@@ -260,20 +260,21 @@ impl StatsRead {
             content_stats: (content_stats.num_fields() > 0).then_some(content_stats),
             root_expression: expression(ManifestLevel::Root)?,
             leaf_expression: expression(ManifestLevel::Leaf)?,
+            leaf_skipping: request.leaf_skipping.clone(),
         })
     }
 
-    /// Builds the filter deciding which root manifest entries' leaves to read by `skipping`, over
-    /// root batches of `root_schema`, or `None` to read every leaf.
+    /// Builds the filter deciding which root manifest entries' leaves to read, over root batches of
+    /// `root_schema`, or `None` to read every leaf.
     ///
     /// A filter that cannot be built is not an error: skipping is an optimization, and the leaf's
     /// files still pass through data skipping during log replay.
     fn leaf_filter(
         &self,
         engine: &dyn Engine,
-        skipping: &LeafSkippingPredicate,
         root_schema: SchemaRef,
     ) -> Option<DataSkippingFilter> {
+        let skipping = self.leaf_skipping.as_ref()?;
         // Without `content_stats` every converted stat is null, so no leaf could be ruled out.
         self.content_stats.as_ref()?;
         // Root entries' `content_stats` go through the same conversion that fills
@@ -473,6 +474,23 @@ impl EntryFieldSources {
                 .map(|stats| stats.root_expression.clone()),
         }
     }
+
+    /// Leaf-manifest sources: read `Add.baseRowId` from the [`FIRST_ROW_ID_HELPER`] column the
+    /// leaf read assigns, and inherit a null `tracking.sequenceNumber` from the parent's
+    /// `parent_sequence_number`.
+    fn leaf(ctx: &ReadContext, parent_sequence_number: i64) -> Self {
+        Self {
+            base_row_id: Expression::column([FIRST_ROW_ID_HELPER]),
+            default_row_commit_version: expr!(coalesce(
+                path(TRACKING, SEQUENCE_NUMBER),
+                lit(parent_sequence_number),
+            )),
+            stats_parsed: ctx
+                .stats
+                .as_ref()
+                .map(|stats| stats.leaf_expression.clone()),
+        }
+    }
 }
 
 /// Column appended to a leaf entry batch holding each entry's resolved `firstRowId`; read as
@@ -618,17 +636,7 @@ impl LeafReadContext {
             })
         };
         let parent_sequence_number = require(parent.sequence_number, SEQUENCE_NUMBER)?;
-        let sources = EntryFieldSources {
-            base_row_id: Expression::column([FIRST_ROW_ID_HELPER]),
-            default_row_commit_version: expr!(coalesce(
-                path(TRACKING, SEQUENCE_NUMBER),
-                lit(parent_sequence_number),
-            )),
-            stats_parsed: ctx
-                .stats
-                .as_ref()
-                .map(|stats| stats.leaf_expression.clone()),
-        };
+        let sources = EntryFieldSources::leaf(ctx, parent_sequence_number);
         let input_schema = schema_with_helpers(entry_schema, &FIRST_ROW_ID_HELPER_SCHEMA);
         Ok(Self {
             next_first_row_id: require(parent.first_row_id, FIRST_ROW_ID)?,
@@ -1852,7 +1860,7 @@ mod tests {
     /// Reads `checkpoint`'s content tree, returning each batch's selected `Add` rows.
     fn read_tree(engine: &dyn Engine, checkpoint: &CheckpointAction) -> Result<Vec<RecordBatch>> {
         Ok(
-            read_add_actions_from_amt(engine, checkpoint, &read_ctx(), None, None)?
+            read_add_actions_from_amt(engine, checkpoint, &read_ctx(), None)?
                 .map(|batch| filtered_to_batch(batch?).try_into_record_batch())
                 .collect::<KernelResult<_>>()?,
         )
@@ -1930,12 +1938,13 @@ mod tests {
             StructField::nullable(MAX_VALUES, phys_id),
             StructField::nullable(TIGHT_BOUNDS, DataType::BOOLEAN),
         ]);
+        let request = AmtStatsRequest::new(&stats_schema, None, &HashSet::new());
         let ctx = ReadContext {
-            stats: with_stats.then(|| StatsRead::try_new(&checkpoint, &stats_schema).unwrap()),
+            stats: with_stats.then(|| StatsRead::try_new(&checkpoint, &request).unwrap()),
             ..read_ctx()
         };
 
-        let actual: Vec<_> = read_add_actions_from_amt(&engine, &checkpoint, &ctx, None, None)
+        let actual: Vec<_> = read_add_actions_from_amt(&engine, &checkpoint, &ctx, None)
             .unwrap()
             .map(|batch| {
                 filtered_to_batch(batch.unwrap())
@@ -2531,10 +2540,9 @@ mod tests {
             200,
         );
         let checkpoint = write_root(&engine, &[malformed, valid]);
-        let results: Vec<_> =
-            read_add_actions_from_amt(&engine, &checkpoint, &read_ctx(), None, None)
-                .unwrap()
-                .collect();
+        let results: Vec<_> = read_add_actions_from_amt(&engine, &checkpoint, &read_ctx(), None)
+            .unwrap()
+            .collect();
         let first_error = results.iter().position(KernelResult::is_err).unwrap();
         let after = &results[first_error + 1..];
         assert!(!after.is_empty());
@@ -2622,7 +2630,7 @@ mod tests {
             &[added_data_entry("a.parquet", 100, 10, 0, 5), leaf],
         );
         let read = |token: CancellationTokenRef| {
-            read_add_actions_from_amt(&engine, &checkpoint, &read_ctx(), None, Some(&token))
+            read_add_actions_from_amt(&engine, &checkpoint, &read_ctx(), Some(&token))
         };
 
         let cancelled = Arc::new(TestCancellationToken::cancelled());
@@ -3284,12 +3292,14 @@ mod tests {
 
     // === Leaf skipping ===
 
-    /// Skips leaves by `predicate` over the physical column `stats_column`.
-    fn leaf_skipping_predicate(predicate: Pred, stats_column: &str) -> LeafSkippingPredicate {
-        LeafSkippingPredicate {
-            predicate: Arc::new(predicate),
-            stats_columns: HashSet::from([ColumnName::new([stats_column])]),
-        }
+    /// Requests `schema`, skipping leaves by `predicate` over the physical column `stats_column`.
+    fn skipping_request<'a>(
+        schema: &'a StructType,
+        predicate: Pred,
+        stats_column: &str,
+    ) -> AmtStatsRequest<'a> {
+        let stats_columns = HashSet::from([ColumnName::new([stats_column])]);
+        AmtStatsRequest::new(schema, Some(Arc::new(predicate)), &stats_columns)
     }
 
     /// The scan's physical Delta stats schema over the single column `column` of type `data_type`.
@@ -3383,7 +3393,8 @@ mod tests {
         let table =
             StructType::new_unchecked([field_with_id(TABLE_COLUMN, data_type.clone(), true, 1)]);
         let schema = delta_stats_schema(TABLE_COLUMN, data_type);
-        let stats_read = StatsRead::from_physical_schema(&table, &schema).unwrap();
+        let request = skipping_request(&schema, predicate, TABLE_COLUMN);
+        let stats_read = StatsRead::from_physical_schema(&table, &request).unwrap();
         let content_stats = stats_read.content_stats.clone().unwrap();
         let mut entry = data_manifest_entry("leaf.parquet", 1, TrackingStatus::Added);
         entry.record_count = 3;
@@ -3397,10 +3408,7 @@ mod tests {
             vec![leaf_stats(&content_stats, stats.as_ref())],
         );
         let root_schema = ManifestReadSchema::new(Some(content_stats)).root;
-        let skipping = leaf_skipping_predicate(predicate, TABLE_COLUMN);
-        let filter = stats_read
-            .leaf_filter(&engine, &skipping, root_schema)
-            .unwrap();
+        let filter = stats_read.leaf_filter(&engine, root_schema).unwrap();
         let keep = filter.apply(batch.as_ref()).unwrap();
         match keep.as_slice() {
             [true] => LeafReadState::Read,
@@ -3639,13 +3647,15 @@ mod tests {
         checkpoint: &CheckpointAction,
         predicate: Pred,
     ) -> Result<Vec<(String, i64)>> {
+        let schema = phys_id_stats_schema();
+        let stats =
+            StatsRead::try_new(checkpoint, &skipping_request(&schema, predicate, "phys_id"))?;
         let ctx = ReadContext {
-            stats: Some(StatsRead::try_new(checkpoint, &phys_id_stats_schema())?),
+            stats: Some(stats),
             ..read_ctx()
         };
-        let skipping = leaf_skipping_predicate(predicate, "phys_id");
         let mut adds = Vec::new();
-        for batch in read_add_actions_from_amt(engine, checkpoint, &ctx, Some(&skipping), None)? {
+        for batch in read_add_actions_from_amt(engine, checkpoint, &ctx, None)? {
             let batch = filtered_to_batch(batch?).try_into_record_batch()?;
             let add = batch.column_by_name(ADD_NAME).unwrap().as_struct();
             let paths = add.column_by_name(PATH_NAME).unwrap().as_string::<i32>();

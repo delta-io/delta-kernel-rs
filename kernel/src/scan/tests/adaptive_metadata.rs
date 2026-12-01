@@ -424,6 +424,7 @@ enum LeafScan {
 
 /// Leaf manifests are skipped by their root entries' `content_stats`. The leaf ruled out by the
 /// predicate does not exist, so reading it fails the scan: without a predicate, no leaf is skipped.
+/// The files of a leaf that is read are pruned by their own `content_stats`.
 #[rstest]
 #[case::predicate(
     Some(Pred::gt(col!("id"), lit(100i64))),
@@ -434,26 +435,40 @@ fn data_skipping_skips_leaf_manifests_by_root_content_stats(
     #[case] predicate: Option<Pred>,
     #[case] expected: LeafScan,
 ) {
+    // GIVEN: a root of two leaves: `low`, which does not exist, and `high`. `id` (field ID 1) is
+    // never null, and is in `[1, 9]` under `low`. `high` holds `mid.parquet` with `id` in
+    // `[50, 99]` and `high.parquet` with `id` in `[200, 300]`, so its root entry is `[50, 300]`.
     let (engine, _) = setup_adaptive_metadata_table();
     let mut low = data_manifest_entry("metadata/missing.parquet", 1, TrackingStatus::Added);
     low.tracking.first_row_id = Some(0);
     let high_path = "metadata/high.parquet";
-    let high_leaf = write_manifest(
+    let high_leaf = write_manifest_with_stats(
         &engine,
         table_root().join(high_path).unwrap(),
-        &[added_data_entry("high.parquet", 1, 1, 0, 0)],
+        &[
+            added_data_entry("mid.parquet", 1, 1, 0, 0),
+            added_data_entry("high.parquet", 1, 1, 1, 0),
+        ],
+        &x_full_stats(),
+        vec![
+            x_stats(&x_full_stats(), &[50, 99, 1, 0]),
+            x_stats(&x_full_stats(), &[200, 300, 1, 0]),
+        ],
     );
     let mut high = data_manifest_entry(high_path, high_leaf.size as i64, TrackingStatus::Added);
     high.tracking.first_row_id = Some(10);
-    // `id` (field ID 1) is in `[1, 9]` under `low` and `[200, 300]` under `high`, never null.
     let stats = vec![
         x_stats(&x_full_stats(), &[1, 9, 1, 0]),
-        x_stats(&x_full_stats(), &[200, 300, 1, 0]),
+        x_stats(&x_full_stats(), &[50, 300, 2, 0]),
     ];
     let location = table_root().join("metadata/root.parquet").unwrap();
     let root = write_manifest_with_stats(&engine, location, &[low, high], &x_full_stats(), stats);
     let version = commit_root_manifest_file(&engine, &table_root(), root);
 
+    // WHEN: scanning with `predicate`.
+    // THEN: `id > 100` skips `low` by its root entry's stats, reads `high` since its range
+    // reaches 300, and prunes `mid.parquet` by its own stats. Without a predicate, the missing
+    // `low` is read.
     let scan = snapshot_at(&engine, version)
         .scan_builder()
         .with_predicate(predicate.map(Arc::new))
