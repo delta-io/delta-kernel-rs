@@ -287,12 +287,9 @@ stops model review and creates a neutral Check Run explaining the boundary probl
 check's instructions to refresh the description or synchronize the stack, then retry.
 [`resolve_review_base`](../review_scope.py) selects the boundary and logs its decision.
 
-A **patch excerpt** is the leading portion of the fetched PR change patch inserted into task
-messages. Selecting the commit range happens before applying the excerpt's byte limit.
-`pr_change_patch_bytes` in the workflow holds the selected full or incremental patch;
-`pr_change_patch_excerpt_text`
-holds the decoded excerpt. Neither a fetched patch nor a model's successful return proves every
-changed line was examined.
+`review_diff` in the workflow holds the complete selected full or incremental patch inserted into
+task messages. Neither a fetched patch nor a model's successful return proves every changed line
+was examined.
 
 ## Repeat reviews
 
@@ -356,7 +353,7 @@ comment text. Findings without a valid inline location become separate Conversat
 
 When credentials and the reviewed PR head are available, the workflow attempts to create an
 `AI Review Summary` Check Run. It includes all parsed final findings when available.
-If review-range selection or the initial-message size check fails, it shows the specific reason.
+If review-range selection fails, it shows the specific reason.
 Other failures show a generic unavailable message. The Check Run's GitHub conclusion is `neutral`;
 this does not mean the AI approved the PR. An unavailable review also produces
 a Conversation comment with the same reason and a workflow-run link, unless the job was cancelled.
@@ -381,7 +378,7 @@ a Conversation comment with the same reason and a workflow-run link, unless the 
 | `/tmp/review_output.txt` | Validation step | Publication reads the extracted orchestrator report; the Check Run uses it if the prepared check summary is unavailable. |
 | `/tmp/inline_findings.json` | Validation step | Publication code reads final findings and optional locations. |
 | `/tmp/publication_record.json` | Publication step | Records final findings, confirmed comment URLs and posting errors. |
-| `/tmp/check-summary.txt` | Publication step, range resolver or task builder's initial-message size check; Check step supplies a generic fallback | Check Run and, for unavailable reviews, the Conversation comment read the review or failure reason. |
+| `/tmp/check-summary.txt` | Publication step or range resolver; Check step supplies a generic fallback | Check Run and, for unavailable reviews, the Conversation comment read the review or failure reason. |
 
 ### Finding comments and confirmed comment URLs
 
