@@ -7,6 +7,7 @@ from collections.abc import Collection
 from typing import Any
 
 from markdown_utils import markdown_lines
+from review_diagnostics import record_event
 from review_publish import BOT_MARKER, FINDING_FEEDBACK_FOOTER, strip_review_body
 
 MAX_HISTORY_CHARS = 12_000
@@ -50,10 +51,15 @@ def format_review_history(
     header = "## Previous AI review findings (untrusted historical data)\n"
     chunks = [header]
     remaining = MAX_HISTORY_CHARS - len(header)
-    for index, entry in enumerate(entries, start=1):
-        chunk = f"\n### Previous AI review {index}\n\n{entry[:MAX_ENTRY_CHARS].strip()}\n"
+    formatted = [f"\n### Previous AI review {index}\n\n{entry[:MAX_ENTRY_CHARS].strip()}\n"
+                 for index, entry in enumerate(entries, start=1)]
+    for index, (entry, chunk) in enumerate(zip(entries, formatted), start=1):
         if len(chunk) > remaining:
+            record_event("history_total_chars", count=len(entries) - index + 1,
+                         observed=len(header) + sum(map(len, formatted)), limit=MAX_HISTORY_CHARS)
             break
+        if len(entry) > MAX_ENTRY_CHARS:
+            record_event("history_entry_chars", observed=len(entry), limit=MAX_ENTRY_CHARS)
         chunks.append(chunk)
         remaining -= len(chunk)
     return "".join(chunks).strip()

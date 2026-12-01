@@ -38,8 +38,8 @@ task message.
 | --- | --- | --- |
 | Role instructions | Standing rules for a model role, loaded from its configured `REVIEW.md` with shared text expanded. | The Docs role checks documentation against code. |
 | Assignment | The request the orchestrator writes for a particular subagent, before Python appends the shared PR task text and any maintainer guidance. | "Review PR #1234's documentation for accuracy." |
-| Task message | The initial run-specific message delivered to a model session. | That Docs assignment plus PR metadata, reviewed SHA, description, earlier AI review text and patch excerpt. |
-| Shared PR task text | Text appended to each subagent assignment: optional review-range instructions, earlier AI review text, PR metadata, description excerpt and patch excerpt. | Python writes it to `/tmp/child_task_pr_data.md`. |
+| Task message | The initial run-specific message delivered to a model session. | That Docs assignment plus PR metadata, reviewed SHA, description after GitStack cleanup, earlier AI review text and the complete selected patch. |
+| Shared PR task text | Text appended to each subagent assignment: optional review-range instructions, earlier AI review text, PR metadata, description after GitStack cleanup and the complete selected patch. | Python writes it to `/tmp/child_task_pr_data.md`. |
 | Child task body (implementation term) | Text appended after an assignment: shared PR task text, preceded by trusted root `AGENTS.md` for the two maintainer roles. | The `append_child_task_body()` hook and its error messages use this term. |
 | Response format instructions | Requirements for the response's run-specific start/end markers and final-finding JSON with optional locations. | The workflow's `output_contract` variable contains these instructions. |
 | Trusted project guidance | Project rules selected from the trusted workflow revision. | Root `AGENTS.md`, appended inside the two maintainer task messages. |
@@ -197,7 +197,7 @@ Reviewer or Checker subagent's completed report to the orchestrator.
 | Message | Contents, in order | Producer |
 | --- | --- | --- |
 | Orchestrator role instructions | [`REVIEW.md`](REVIEW.md) with shared blocks expanded | Checked in; [`config.yaml`](config.yaml) selects `instructions`. |
-| Orchestrator task message | PR metadata/description; run-specific rules, earlier AI review text and response format instructions; patch excerpt | The "Collect PR data and build reviewer tasks" step in [`ai-review.yml`](../../workflows/ai-review.yml). The "Run AI review" step passes the text to `omnigent run -p`. |
+| Orchestrator task message | PR metadata/description; run-specific rules, earlier AI review text and response format instructions; complete selected patch | The "Collect PR data and build reviewer tasks" step in [`ai-review.yml`](../../workflows/ai-review.yml). The "Run AI review" step loads the text from disk and invokes Omnigent in-process. |
 | Subagent role instructions | `agents/<role>/REVIEW.md` with shared blocks expanded | Checked in; that role's `config.yaml` selects `instructions`. |
 | Reviewer subagent task message | Orchestrator assignment; trusted root `AGENTS.md` for the two maintainer roles; shared PR task text | The orchestrator writes the assignment; [`child_task.py`](../child_task.py) appends the remaining text. |
 | Checker subagent task message | Orchestrator assignment containing candidate findings; shared PR task text | The same dispatch hook appends the shared PR task text to the checker assignment. |
@@ -287,12 +287,9 @@ stops model review and creates a neutral Check Run explaining the boundary probl
 check's instructions to refresh the description or synchronize the stack, then retry.
 [`resolve_review_base`](../review_scope.py) selects the boundary and logs its decision.
 
-A **patch excerpt** is the leading portion of the fetched PR change patch inserted into task
-messages. Selecting the commit range happens before applying the excerpt's byte limit.
-`pr_change_patch_bytes` in the workflow holds the selected full or incremental patch;
-`pr_change_patch_excerpt_text`
-holds the decoded excerpt. Neither a fetched patch nor a model's successful return proves every
-changed line was examined.
+`review_diff` in the workflow holds the complete selected full or incremental patch inserted into
+task messages. Neither a fetched patch nor a model's successful return proves every changed line
+was examined.
 
 ## Repeat reviews
 
@@ -308,50 +305,59 @@ field/parameter/return-type, dependency, wire-format and file move/deletion chan
 full review. These syntax checks cannot recognize every redesign; use `/review full`
 when the architecture changes.
 
-Both task messages receive the selected diff and review scope. During incremental review they
-also receive up to 30,000 UTF-8 bytes of the complete PR change patch for checking the current
-title and description, with a notice if truncated. The complete patch remains available for
-inline placement. Findings on deleted lines from the incremental range use Conversation comments
-because those lines belong to the previous reviewed head rather than the PR base.
+Both task messages receive the complete selected diff and review scope. During incremental review
+they also receive the complete PR change patch for checking the current title and description.
+The complete patch remains available for inline placement. Findings on deleted lines from the
+incremental range use Conversation comments because those lines belong to the previous reviewed
+head rather than the PR base.
 
-Only validated output with an untruncated selected patch receives a revision stamp. The publisher
-adds it to the final main comment after all findings have confirmed destinations, including a
-successful Conversation fallback for a rejected inline comment. Failed or incomplete publication
-and truncated reviews cannot establish a baseline. Repeated clean reviews record each reviewed
-revision so subsequent runs can advance from it.
+Only validated output receives a revision stamp. The publisher adds it to the final main comment
+after all findings have confirmed destinations, including a successful Conversation fallback for a
+rejected inline comment. Failed or incomplete publication cannot establish a baseline. Repeated
+clean reviews record each reviewed revision so subsequent runs can advance from it.
 
 ## Input limits
 
-The workflow applies these limits while preparing the initial task messages:
+The workflow loads `/tmp/orchestrator_task.md` inside Python and invokes Omnigent in the same
+process. The task text never passes through an OS command-line argument. The workflow includes
+the selected patch in full and applies no byte limit to the initial task messages. Model context
+windows and gateway request limits still apply; large patches also increase memory use and token
+cost across reviewers. Source-tool reads can return additional context later in the conversation.
 
-| Workflow local | What it limits | Value |
-| --- | --- | --- |
-| `max_patch_excerpt_bytes` | Selected patch bytes, before decoding; the same excerpt is included in orchestrator and subagent task messages. | 80,000 bytes for full review; 50,000 for incremental review, reserving 30,000 for complete-patch context |
-| `max_orchestrator_initial_task_message_bytes` | The entire initial orchestrator task message, encoded as UTF-8. | 120,000 bytes |
-| `pr_description_excerpt_text` | The description after removing recognized leading GitStack navigation, before adding any truncation warning. | 4,096 Python characters |
+The workflow removes a complete recognized leading GitStack navigation block and passes the
+remaining description in full to the orchestrator and child reviewers. Unrecognized text is
+preserved. Review-range selection uses the complete original description before this cleanup.
 
-The patch excerpt omits the assignment and other PR data. Subagent task messages contain their
-assignments, shared PR task text and optional maintainer guidance; the task builder does not apply a
-combined 120,000-byte limit to those messages. Source-tool reads can return additional context
-later in the conversation.
+## Limits and exceptions reported for each run
 
-The 120,000-byte guard protects the single `omnigent run -p` command argument. On Linux with
-4 KiB pages, one argument is limited to 131,072 bytes including its trailing NUL. Separate role
-instructions, tool definitions and later conversation are outside this initial-message guard.
-It is not the model's context-window limit. The patch cap is an input-size policy, without a
-measured review-quality optimum established by this workflow.
+The main AI review comment includes a collapsible **Limits and exceptions** section. It appears
+on successful reviews as well as unavailable-review comments and the `AI Review Summary` Check.
+An empty section says that no limits or exceptions were recorded; it does not promise that every
+changed line was examined.
 
-The workflow removes a complete recognized leading GitStack navigation block before taking the
-description's first 4,096 characters. Unrecognized text is preserved. Review-range selection uses
-the complete original description before this cleanup.
+The workflow and source tools record these events independently of the model's final report:
 
-When the workflow builds the task messages, it logs supplied/total description characters after
-cleanup. If the description or patch is truncated, the main PR comment shows a
-warning with supplied/total counts and a workflow-log link.
+| Event | What the section reports |
+| --- | --- |
+| Previous-review context | GitHub history windows with omitted pages, inline-location lookups that reach their page bound, fetch failures, shortened entries, and omitted older entries. |
+| Source tools | Rejected oversized files or lines, invalid or failed requests, files skipped by the search size limit, shortened output or matching lines, and search/list budgets reached. |
+| Source pagination | Responses that reach a line or character budget and return a continuation cursor. Pagination alone does not establish that context was lost. |
+| Dispatch policy | Denials from the existing per-turn reviewer dispatch guard. The observer preserves its decisions, state updates, and turn-reset behavior. |
+| Review execution | Preparation failures, nonzero model/harness exits, validation failures, oversized reports, and incomplete reviews. Model/tool/timeout categories are included when the orchestrator reports them in an incomplete result. |
+| Publication | Errors recorded by the publisher, or a failed publication step even when it could not write its record. |
 
-If the orchestrator's initial task message exceeds 120,000 UTF-8 bytes, preparation stops before
-any model starts. The PR Check and a Conversation comment show the actual
-message size, the limit and the workflow link.
+Events use checked-in labels, occurrence counts, configured limits, and maximum observed sizes.
+They contain no source text, file paths, credentials, raw tool arguments, or exception messages.
+The source tools append this metadata to a runner-owned log outside the source trees; their
+source access remains read-only. The `ai-review-diagnostics-<run>-<attempt>` artifact retains the
+event log and aggregated JSON report for seven days.
+
+Model/provider errors that terminate a run are visible as run failures with a workflow-log link.
+Provider-internal retries and reviewer failures recovered inside Omnigent may not be observable.
+An `always()` collection step attempts to report cancellation, but a hard runner termination can
+prevent the section and artifact from being published. Missing or malformed diagnostics are
+shown explicitly rather than reported as a clean run. Detailed model/harness failure messages
+remain in the redacted workflow logs; source-tool errors are returned to the requesting reviewer.
 
 ## GitHub comments and Checks
 
@@ -377,7 +383,7 @@ comment text. Findings without a valid inline location become separate Conversat
 
 When credentials and the reviewed PR head are available, the workflow attempts to create an
 `AI Review Summary` Check Run. It includes all parsed final findings when available.
-If review-range selection or the initial-message size check fails, it shows the specific reason.
+If review-range selection fails, it shows the specific reason.
 Other failures show a generic unavailable message. The Check Run's GitHub conclusion is `neutral`;
 this does not mean the AI approved the PR. An unavailable review also produces
 a Conversation comment with the same reason and a workflow-run link, unless the job was cancelled.
@@ -394,15 +400,17 @@ a Conversation comment with the same reason and a workflow-run link, unless the 
 | `/tmp/pr_diff.txt` | Selected-range fetch | Task builder reads the PR change patch; publication code also checks inline locations against it. |
 | `/tmp/github_pr_diff.txt` | Patch fetch | Publication code checks inline locations against GitHub's comparison. |
 | `/tmp/review_diff.txt` | Task builder | Selected full or incremental patch used for code review. |
-| `/tmp/review_scope.json` | Task builder | Validation reads the incremental/truncated flags before preparing findings and the revision stamp. |
-| `/tmp/orchestrator_task.md` | Task builder | Workflow passes the initial task text to `omnigent run -p`. |
+| `/tmp/review_scope.json` | Task builder | Validation reads the incremental flag before preparing findings. |
+| `/tmp/orchestrator_task.md` | Task builder | Python loads the initial task text and invokes Omnigent in-process. |
 | `/tmp/child_task_pr_data.md` | Task builder | Dispatch hook appends shared PR task text to subagent assignments. |
 | `/tmp/child_task_root_guidance.md` | Task builder | Dispatch hook adds trusted root guidance for the two maintainer roles. |
 | `/tmp/review_raw_output.txt` | Model-run step | Validation step extracts the marked orchestrator report. |
 | `/tmp/review_output.txt` | Validation step | Publication reads the extracted orchestrator report; the Check Run uses it if the prepared check summary is unavailable. |
 | `/tmp/inline_findings.json` | Validation step | Publication code reads final findings and optional locations. |
 | `/tmp/publication_record.json` | Publication step | Records final findings, confirmed comment URLs and posting errors. |
-| `/tmp/check-summary.txt` | Publication step, range resolver or task builder's initial-message size check; Check step supplies a generic fallback | Check Run and, for unavailable reviews, the Conversation comment read the review or failure reason. |
+| Runner-temp `ai-review-diagnostics.jsonl` | Workflow helpers, source tools and dispatch observer | Contains fixed-code events and numeric measurements for the run. |
+| `/tmp/review_diagnostics.json` | Diagnostics collection steps | Main comment, unavailable-review comment, Check and artifact consume the aggregated events. |
+| `/tmp/check-summary.txt` | Publication step or range resolver; Check step supplies a generic fallback | Check Run and, for unavailable reviews, the Conversation comment read the review or failure reason. |
 
 ### Finding comments and confirmed comment URLs
 

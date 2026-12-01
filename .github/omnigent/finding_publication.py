@@ -19,6 +19,7 @@ from typing import Any
 from inline_review import diff_positions, diff_sections
 from markdown_utils import markdown_lines
 from review_history import canonical_finding_body
+from review_diagnostics import format_section, load_report
 from review_publish import (
     BOT_MARKER, REVISION_MARKER, finding_label, format_finding, format_review_summary,
 )
@@ -230,7 +231,7 @@ def publish_findings(
     *, github: Any, repository: str, pr_number: int, head_sha: str, run_url: str,
     review: str, structured: Any, github_pr_patch: str, pr_change_patch: str | None,
     trusted_bot_logins: list[str],
-    input_truncation_notice: str = "",
+    diagnostics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Post or reuse finding comments and update the main AI review comment for one commit.
 
@@ -285,6 +286,8 @@ def publish_findings(
             f"{BOT_MARKER}\n{main_marker}\n## AI Review\n\n"
             f"Publishing findings for `{head_sha[:8]}`."
         )
+        if diagnostics is not None:
+            provisional += "\n\n" + format_section(diagnostics, run_url)
         try:
             main = github.write("POST", issue_path, {"body": provisional})
             if not _url(main) or not isinstance(main.get("id"), int):
@@ -367,7 +370,7 @@ def publish_findings(
         out_of_scope="\n\n".join(
             review[start:end].strip() for start, end in _out_of_scope_sections(review)
         ),
-        input_truncation_notice=input_truncation_notice,
+        diagnostics=diagnostics,
     )
     final_body = summary.replace(BOT_MARKER, f"{BOT_MARKER}\n{main_marker}", 1)
     if (
@@ -466,7 +469,7 @@ def main() -> None:
     ):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--pr-change-patch", type=Path)
-    parser.add_argument("--input-truncation-notice", default="")
+    parser.add_argument("--diagnostics", type=Path)
     for name in ("head-sha", "run-url", "repository"):
         parser.add_argument(f"--{name}", required=True)
     parser.add_argument("--pr-number", type=int, required=True)
@@ -482,7 +485,7 @@ def main() -> None:
             if args.pr_change_patch else None
         ),
         trusted_bot_logins=json.loads(args.trusted_bot_logins.read_text()),
-        input_truncation_notice=args.input_truncation_notice,
+        diagnostics=load_report(args.diagnostics) if args.diagnostics else None,
     )
     args.output.write_text(json.dumps(record, indent=2) + "\n")
     for error in record["errors"]:

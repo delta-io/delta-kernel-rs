@@ -6,7 +6,7 @@ which ancestry/diff lookups occurred. Mutated fixtures cover missing or untruste
 changed bases, rebases, incomplete ancestry and broad or contract-changing updates; uncertainty
 must select the complete patch.
 
-The in-memory GitHub publisher checks that only complete, untruncated reviews advance a baseline
+The in-memory GitHub publisher checks that only complete, validated reviews advance a baseline
 and that previous-head deletions remain visible without incorrect inline anchors. Workflow checks
 exercise command parsing and task construction using synthetic inputs. These regressions verify
 selection and delivery contracts, not model review quality or live GitHub behavior.
@@ -31,6 +31,7 @@ from review_incremental import (
     publication_findings,
     revision_marker,
     select_review_diff,
+    stamp_complete_review,
 )
 from review_publish import BOT_MARKER, strip_review_body
 from test_finding_publication import FakeGitHub, finding, publish
@@ -242,22 +243,22 @@ class IncrementalReviewTest(unittest.TestCase):
         self.assertIsNone(latest_reviewed_revision(self.published_history(github)))
 
     def test_only_complete_matching_publication_can_establish_baseline(self):
-        from review_incremental import stamp_complete_review
-
-        for failure, truncated, marker_head in (
-            (None, False, HEAD),
-            ("reject", False, HEAD),
-            ("ambiguous-missing", False, HEAD),
-            (None, True, HEAD),
-            (None, False, OLD),
+        # GIVEN: publication may fail or carry a stamp for another commit.
+        for failure, marker_head in (
+            (None, HEAD),
+            ("reject", HEAD),
+            ("ambiguous-missing", HEAD),
+            (None, OLD),
         ):
-            with self.subTest(failure=failure, truncated=truncated, head=marker_head):
+            with self.subTest(failure=failure, head=marker_head):
                 github = FakeGitHub()
                 if failure:
                     github.failures["Nit1"] = failure
-                review = stamp_complete_review("Clean", BASE, marker_head, truncated=truncated)
+                review = stamp_complete_review("Clean", BASE, marker_head)
+                # WHEN: the publisher attempts to deliver the validated review's findings.
                 publish(github, [finding()], review=review, head_sha=HEAD)
-                expected = ((BASE, HEAD) if failure in (None, "reject") and not truncated
+                # THEN: only confirmed delivery with a matching stamp establishes a baseline.
+                expected = ((BASE, HEAD) if failure in (None, "reject")
                             and marker_head == HEAD else None)
                 self.assertEqual(latest_reviewed_revision(self.published_history(github)), expected)
 
@@ -361,16 +362,15 @@ class IncrementalReviewTest(unittest.TestCase):
                 self.assertFull()
                 self.comparison = previous
 
-    def test_truncated_or_model_stamped_review_does_not_advance_baseline(self):
-        from review_incremental import stamp_complete_review
-
+    def test_stamping_replaces_model_supplied_revision(self):
+        # GIVEN: a review may contain revision markers supplied by the model.
         review = "## Blocking issues\n### Blocker1\nKeep this finding."
-        self.assertEqual(stamp_complete_review(review, BASE, HEAD, truncated=True), review)
-        stamped = stamp_complete_review(review, BASE, HEAD, truncated=False)
-        self.assertIn(revision_marker(BASE, HEAD), stamped)
-        model_text = review + "\n" + revision_marker(BASE, OLD)
-        self.assertEqual(stamp_complete_review(model_text, BASE, HEAD, truncated=True), review)
-        self.assertEqual(stamp_complete_review(model_text, BASE, HEAD, truncated=False), stamped)
+        for supplied in ("", revision_marker(BASE, OLD), revision_marker(BASE, OLD) * 2):
+            with self.subTest(supplied=supplied):
+                # WHEN: validation stamps the review with the actual reviewed revisions.
+                stamped = stamp_complete_review(review + "\n" + supplied, BASE, HEAD)
+                # THEN: the human-readable review and exactly one trusted stamp remain.
+                self.assertEqual(stamped, review + "\n\n" + revision_marker(BASE, HEAD))
 
     def test_invalid_revision_is_rejected(self):
         with self.assertRaises(ValueError):
