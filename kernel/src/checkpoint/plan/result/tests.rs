@@ -5,7 +5,9 @@ use serde_json::{Value, json};
 
 use super::{CheckpointResult, RESULT_SCHEMA};
 use crate::actions::Protocol;
-use crate::arrow::array::StringArray;
+use crate::arrow::array::{Array as _, AsArray as _, StringArray, StructArray, UInt32Array};
+use crate::arrow::compute::take;
+use crate::arrow::record_batch::RecordBatch;
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::arrow_utils::parse_json_impl;
 use crate::schema::{DataType, StructField, StructType, schema};
@@ -14,6 +16,8 @@ use crate::{EngineData, KernelError, KernelResult};
 
 #[rstest]
 #[case::valid(&["statistics", "root", "protocol", "metaData"], None)]
+#[case::valid_hidden_root(&["statistics", "root_hidden", "protocol", "metaData"], None)]
+#[case::metadata_configuration_null(&["statistics", "root", "protocol", "metadata_without_configuration"], Some("cannot be null"))]
 #[case::missing_statistics(&["root", "protocol", "metaData"], Some("0 rows"))]
 #[case::duplicate_statistics(&["statistics", "statistics", "root", "protocol", "metaData"], Some("at least 2 rows"))]
 #[case::missing_root(&["statistics", "protocol", "metaData"], Some("0 rows"))]
@@ -40,6 +44,7 @@ use crate::{EngineData, KernelError, KernelResult};
 fn checkpoint_result_decodes_required_payloads(
     #[case] arms: &[&str],
     #[case] expected_error: Option<&str>,
+    #[values(1, usize::MAX)] rows_per_batch: usize,
 ) -> KernelResult<()> {
     let protocol = Protocol::try_new_modern(TableFeature::EMPTY_LIST, TableFeature::EMPTY_LIST)?;
     let metadata = serde_json::to_value(crate::checkpoint::tests::create_metadata_action())?;
@@ -54,9 +59,14 @@ fn checkpoint_result_decodes_required_payloads(
         .map(|arm| {
             match *arm {
                 "statistics" => json!({"statistics": statistics}),
-                "root" => json!({"root": root}),
+                "root" | "root_hidden" => json!({"root": root}),
                 "protocol" => json!({"protocol": protocol}),
                 "metaData" => metadata.clone(),
+                "metadata_without_configuration" => {
+                    let mut row = metadata.clone();
+                    row["metaData"]["configuration"] = Value::Null;
+                    row
+                }
                 "root_without_schema" => {
                     let mut partial = root.clone();
                     partial.as_object_mut().unwrap().remove("checkpointSchema");
@@ -119,13 +129,28 @@ fn checkpoint_result_decodes_required_payloads(
     }
     let schema = Arc::new(StructType::try_new(fields)?);
     let batch = parse_json_impl(&StringArray::from(rows), schema)?;
-    let batches = std::iter::once(Ok(
-        Box::new(ArrowEngineData::new(batch)) as Box<dyn EngineData>
-    ))
-    .chain(
-        arms.contains(&"late")
-            .then(|| Err(KernelError::generic("late checkpoint result error"))),
-    );
+    let batch = if arms.contains(&"root_hidden") {
+        let root = batch["root"].as_struct();
+        let repeated = take(root, &UInt32Array::from(vec![1; batch.num_rows()]), None)?;
+        let children = repeated.as_struct().columns().to_vec();
+        assert!(children.iter().all(|child| child.null_count() == 0));
+        let root = StructArray::new(root.fields().clone(), children, root.nulls().cloned());
+        let mut columns = batch.columns().to_vec();
+        columns[1] = Arc::new(root);
+        RecordBatch::try_new(batch.schema(), columns)?
+    } else {
+        batch
+    };
+    let batches = (0..batch.num_rows())
+        .step_by(rows_per_batch)
+        .map(|offset| {
+            let len = rows_per_batch.min(batch.num_rows() - offset);
+            Ok(Box::new(ArrowEngineData::new(batch.slice(offset, len))) as Box<dyn EngineData>)
+        })
+        .chain(
+            arms.contains(&"late")
+                .then(|| Err(KernelError::generic("late checkpoint result error"))),
+        );
     let result = CheckpointResult::collect_batches(batches);
     if let Some(expected_error) = expected_error {
         ::test_utils::assert_result_error_with_message(result, expected_error);
