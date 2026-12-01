@@ -4,7 +4,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use delta_kernel::arrow::array::{Int32Array, RecordBatch};
+use delta_kernel::arrow::array::{AsArray as _, Int32Array, RecordBatch};
+use delta_kernel::arrow::datatypes::Int64Type;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
@@ -12,8 +13,11 @@ use delta_kernel::expressions::Scalar;
 use delta_kernel::schema::schema_ref;
 use delta_kernel::transaction::create_table::create_table as create_table_txn;
 use delta_kernel::transaction::{CommitResult, UpdateTableOperation};
-use delta_kernel::{KernelError, Snapshot};
+use delta_kernel::{KernelError, Snapshot, SnapshotRef};
+use rstest::rstest;
 use tempfile::tempdir;
+use test_utils::delta_kernel_default_engine::DefaultEngine;
+use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
 use test_utils::{
     begin_transaction_with, create_default_engine, setup_test_tables, write_batch_to_table,
 };
@@ -87,69 +91,141 @@ async fn test_post_commit_snapshot_create_then_insert() -> delta_kernel::Result<
     Ok(())
 }
 
-#[tokio::test]
-async fn test_post_commit_snapshot_does_not_count_stats_only_readd_twice()
--> delta_kernel::Result<()> {
-    let temp_dir = tempdir().unwrap();
-    let table_url = Url::from_directory_path(temp_dir.path()).unwrap();
-    let engine = create_default_engine(&table_url)?;
-    let schema = get_simple_int_schema();
-    let created = match create_table_txn(
+/// Writes `values` to a new Parquet file for `snapshot` and returns its add-file metadata.
+async fn write_add_metadata(
+    snapshot: &SnapshotRef,
+    engine: &DefaultEngine<TokioBackgroundExecutor>,
+    values: Vec<i32>,
+) -> delta_kernel::Result<RecordBatch> {
+    let mut txn = begin_transaction_with(
+        snapshot.clone(),
+        engine,
+        UpdateTableOperation::Write,
+        "test",
+        true,
+        |builder| builder,
+    )?;
+    txn.ack_column_defaults();
+    let write_context = txn.write_state()?.write_context_builder().build()?;
+    let batch = RecordBatch::try_new(
+        Arc::new(snapshot.schema().as_ref().try_into_arrow().unwrap()),
+        vec![Arc::new(Int32Array::from(values))],
+    )
+    .unwrap();
+    Ok(ArrowEngineData::try_from_engine_data(
+        engine
+            .write_parquet(&ArrowEngineData::new(batch), &write_context)
+            .await?,
+    )?
+    .into())
+}
+
+/// Commits `add_metadata` to `snapshot` under `operation` and returns the post-commit snapshot.
+fn commit_adds(
+    snapshot: &SnapshotRef,
+    engine: &DefaultEngine<TokioBackgroundExecutor>,
+    operation: UpdateTableOperation,
+    data_change: bool,
+    add_metadata: RecordBatch,
+) -> delta_kernel::Result<SnapshotRef> {
+    let mut txn = begin_transaction_with(
+        snapshot.clone(),
+        engine,
+        operation,
+        "test",
+        data_change,
+        |builder| builder,
+    )?;
+    txn.ack_column_defaults();
+    txn.add_files(Box::new(ArrowEngineData::new(add_metadata)));
+    Ok(txn.commit(engine)?.unwrap_post_commit_snapshot())
+}
+
+/// Creates an empty table with one int column and returns its engine and snapshot.
+fn create_empty_table(
+    table_url: &Url,
+) -> delta_kernel::Result<(Arc<DefaultEngine<TokioBackgroundExecutor>>, SnapshotRef)> {
+    let engine = create_default_engine(table_url)?;
+    let snapshot = create_table_txn(
         table_url.as_str(),
-        schema.clone(),
+        get_simple_int_schema(),
         env!("CARGO_PKG_VERSION"),
         true,
     )
     .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
     .commit(engine.as_ref())?
-    {
-        CommitResult::Committed(committed) => committed.post_commit_snapshot().unwrap().clone(),
-        _ => panic!("Create should succeed"),
-    };
+    .unwrap_post_commit_snapshot();
+    Ok((engine, snapshot))
+}
 
-    let mut write = begin_transaction_with(
-        created,
+#[tokio::test]
+async fn test_post_commit_snapshot_does_not_count_stats_only_readd_twice()
+-> delta_kernel::Result<()> {
+    // Given: a table with one file.
+    let temp_dir = tempdir().unwrap();
+    let table_url = Url::from_directory_path(temp_dir.path()).unwrap();
+    let (engine, created) = create_empty_table(&table_url)?;
+    let add_metadata = write_add_metadata(&created, engine.as_ref(), vec![1, 2, 3]).await?;
+    let written = commit_adds(
+        &created,
         engine.as_ref(),
         UpdateTableOperation::Write,
-        "test",
         true,
-        |builder| builder,
+        add_metadata.clone(),
     )?;
-    write.ack_column_defaults();
-    let write_context = write.write_state()?.write_context_builder().build()?;
-    let batch = RecordBatch::try_new(
-        Arc::new(schema.as_ref().try_into_arrow().unwrap()),
-        vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
-    )
-    .unwrap();
-    let add_metadata: RecordBatch = ArrowEngineData::try_from_engine_data(
-        engine
-            .write_parquet(&ArrowEngineData::new(batch), &write_context)
-            .await?,
-    )?
-    .into();
-    write.add_files(Box::new(ArrowEngineData::new(add_metadata.clone())));
-    let written = match write.commit(engine.as_ref())? {
-        CommitResult::Committed(committed) => committed.post_commit_snapshot().unwrap().clone(),
-        _ => panic!("Write should succeed"),
-    };
     assert_eq!(written.get_file_stats_if_present().unwrap().num_files(), 1);
 
-    let mut readd = begin_transaction_with(
-        written,
+    // When: the same file is added again with dataChange=false.
+    let readded = commit_adds(
+        &written,
         engine.as_ref(),
         UpdateTableOperation::Write,
-        "test",
         false,
-        |builder| builder,
+        add_metadata,
     )?;
-    readd.ack_column_defaults();
-    readd.add_files(Box::new(ArrowEngineData::new(add_metadata)));
-    let readded = match readd.commit(engine.as_ref())? {
-        CommitResult::Committed(committed) => committed.post_commit_snapshot().unwrap().clone(),
-        _ => panic!("Re-add should succeed"),
-    };
+
+    // Then: file stats are unknown instead of counting the file twice.
     assert_eq!(readded.get_file_stats_if_present(), None);
+    Ok(())
+}
+
+#[rstest]
+#[case::optimize(UpdateTableOperation::Optimize)]
+#[case::reorg(UpdateTableOperation::Reorg)]
+#[tokio::test]
+async fn test_post_commit_snapshot_counts_rewrite_without_data_change(
+    #[case] operation: UpdateTableOperation,
+) -> delta_kernel::Result<()> {
+    // Given: a table with one file.
+    let temp_dir = tempdir().unwrap();
+    let table_url = Url::from_directory_path(temp_dir.path()).unwrap();
+    let (engine, created) = create_empty_table(&table_url)?;
+    let first = write_add_metadata(&created, engine.as_ref(), vec![1, 2, 3]).await?;
+    let written = commit_adds(
+        &created,
+        engine.as_ref(),
+        UpdateTableOperation::Write,
+        true,
+        first,
+    )?;
+    let first_stats = written.get_file_stats_if_present().unwrap();
+
+    // When: a rewrite adds a new file with dataChange=false.
+    let rewritten_file = write_add_metadata(&written, engine.as_ref(), vec![4, 5]).await?;
+    let rewritten_size: i64 = rewritten_file
+        .column_by_name("size")
+        .unwrap()
+        .as_primitive::<Int64Type>()
+        .value(0);
+    let rewritten = commit_adds(&written, engine.as_ref(), operation, false, rewritten_file)?;
+
+    // Then: the new file is counted.
+    let stats = rewritten.get_file_stats_if_present().unwrap();
+    assert_eq!(stats.num_files(), 2);
+    assert_eq!(
+        stats.table_size_bytes(),
+        first_stats.table_size_bytes() + rewritten_size
+    );
     Ok(())
 }
 

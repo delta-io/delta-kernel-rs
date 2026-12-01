@@ -1361,7 +1361,7 @@ async fn test_adds_and_removes_accumulate() {
 
 // === Indeterminate trips ===
 
-// Three distinct ways a single commit can lose incremental safety.
+// Ways a single commit can lose incremental safety.
 #[rstest]
 #[case::remove_no_size(vec![commit_info("WRITE", None), remove("orphan", None)])]
 #[case::add_with_unsafe_op(vec![commit_info("ANALYZE STATS", None), add("a", 100)])]
@@ -1398,6 +1398,7 @@ async fn test_trips_indeterminate(#[case] v1_actions: Vec<Value>) {
 #[case::optimize("OPTIMIZE")]
 #[case::reorg("REORG")]
 #[case::recompression("RECOMPRESSION")]
+#[case::remove_column_mapping("REMOVE COLUMN MAPPING")]
 #[tokio::test]
 async fn test_rewrite_without_data_change_counts_new_files(#[case] operation: &str) {
     let crc = CrcReadTest::new()
@@ -1425,6 +1426,7 @@ async fn test_rewrite_without_data_change_counts_new_files(#[case] operation: &s
 #[case::from_crc(Some(1))]
 #[tokio::test]
 async fn test_write_checksum_declines_after_stats_only_readd(#[case] crc_at: Option<u64>) {
+    // Given: a table with one file, optionally with a CRC at that version.
     let mut test = CrcReadTest::new()
         .commit(0, create_table_actions())
         .commit(1, [commit_info("WRITE", None), add("a", 100)]);
@@ -1441,8 +1443,12 @@ async fn test_write_checksum_declines_after_stats_only_readd(#[case] crc_at: Opt
         )
         .build()
         .await;
+
+    // When: the same file is re-added with dataChange=false and a checksum is written.
     let snapshot = built.snapshot_latest_with_replay(IncrementalReplay::Unlimited);
     let result = snapshot.write_checksum(&built.engine);
+
+    // Then: the write is declined instead of counting the file twice.
     assert!(
         matches!(
             &result,

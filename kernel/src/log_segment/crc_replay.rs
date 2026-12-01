@@ -411,12 +411,21 @@ impl CrcReplayAccumulator {
                 .current_commit_operation
                 .as_deref()
                 .is_some_and(rewrites_files_without_data_change);
-        let adds = self
-            .current_commit_adds
-            .as_ref()
-            .filter(|_| !adds_may_refresh_existing_files);
         let fs = &mut self.delta.file_stats;
-        match (policy, adds, self.current_commit_removes.as_ref()) {
+        match (
+            policy,
+            self.current_commit_adds.as_ref(),
+            self.current_commit_removes.as_ref(),
+        ) {
+            _ if adds_may_refresh_existing_files => {
+                warn!(
+                    operation = ?self.current_commit_operation,
+                    "CRC reverse-replay: commit at {} adds files with dataChange=false that may \
+                     re-add existing files; defaulting to non-incremental-safe",
+                    self.current_file_url.as_deref().unwrap_or("?")
+                );
+                self.delta.is_incremental_safe = false;
+            }
             (FileStatsPolicy::ApplyAll, Some(adds), Some(removes)) => {
                 fs.accumulate(adds);
                 fs.accumulate(removes);

@@ -1537,8 +1537,10 @@ impl Snapshot {
     /// if the row count stays the same. Use `false` for metadata-only changes, such as adding a
     /// nullable column with `ALTER TABLE`, or compaction that rewrites files without changing any
     /// records. Kernel preserves this value even when no files are staged; it does not compare
-    /// file contents to verify it. Invalid names and incompatible intent are rejected by
-    /// [`UpdateTableTransactionBuilder::build`].
+    /// file contents to verify it. Adding files with `data_change = false` under an operation
+    /// other than [`UpdateTableOperation::Optimize`] or [`UpdateTableOperation::Reorg`] leaves
+    /// the post-commit file stats unknown, since those adds may re-add existing files. Invalid
+    /// names and incompatible intent are rejected by [`UpdateTableTransactionBuilder::build`].
     ///
     /// Operation, engine info, and data-change intent are required:
     ///
