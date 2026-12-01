@@ -1,5 +1,8 @@
 //! Single-part checkpoint reconstruction using shared metadata planning and action replay.
 
+#[cfg(test)]
+mod result;
+
 use super::CheckpointWriter;
 use crate::action_reconciliation::RetentionCalculator as _;
 use crate::action_reconciliation::plan::action_set::ActionSet;

@@ -154,7 +154,7 @@ pub(crate) fn ensure_supported(field: &StructField) -> KernelResult<()> {
     }
 }
 
-fn read_scalar<'a>(
+pub(crate) fn read_scalar<'a>(
     getter: &'a dyn GetData<'a>,
     row: usize,
     field: &StructField,
