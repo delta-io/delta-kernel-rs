@@ -62,6 +62,10 @@ fn download_tarball(url: &str, expected_checksum: &str) -> Vec<u8> {
 
 fn download(agent: &Agent, url: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let response = agent.get(url).call()?;
+    // ureq only rejects 4xx/5xx; GitHub's 618 jwt:expired must also enter the download retry loop.
+    if !response.status().is_success() {
+        return Err(ureq::Error::StatusCode(response.status().as_u16()).into());
+    }
     let mut data: Vec<u8> = Vec::new();
     response.into_body().as_reader().read_to_end(&mut data)?;
 
