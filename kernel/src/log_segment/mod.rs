@@ -720,6 +720,29 @@ impl LogSegment {
         end_version: impl Into<Option<Version>>,
         log_tail: Vec<ParsedLogPath>,
     ) -> Result<Self> {
+        Self::for_table_changes_with_commit_lister(
+            log_root,
+            start_version,
+            end_version,
+            |log_root, end_version| {
+                LogSegmentFiles::list_commits(
+                    storage,
+                    log_root,
+                    log_tail,
+                    Some(start_version),
+                    end_version,
+                )
+            },
+        )
+    }
+
+    /// Validates the requested bounds and the contiguous commit files returned by `list_commits`.
+    pub(crate) fn for_table_changes_with_commit_lister(
+        log_root: Url,
+        start_version: Version,
+        end_version: impl Into<Option<Version>>,
+        list_commits: impl FnOnce(&Url, Option<Version>) -> KernelResult<LogSegmentFiles>,
+    ) -> Result<Self> {
         let end_version = end_version.into();
         if let Some(end_version) = end_version
             && start_version > end_version
@@ -737,13 +760,7 @@ impl LogSegment {
 
         // TODO: compactions?
         // Inherit any cancellation token bound to `storage`.
-        let listed_files = LogSegmentFiles::list_commits(
-            storage,
-            &log_root,
-            log_tail,
-            Some(start_version),
-            end_version,
-        )?;
+        let listed_files = list_commits(&log_root, end_version)?;
         // - Here check that the start version is correct.
         // - [`LogSegment::try_new`] will verify that the `end_version` is correct if present.
         // - [`LogSegment::try_new`] also checks that there are no gaps between commits.
@@ -2424,15 +2441,7 @@ fn validate_compaction_files(compactions: &[ParsedLogPath]) -> KernelResult<()> 
 
 fn validate_log_path_fields(listed_files: &LogSegmentFiles) -> KernelResult<()> {
     for path in listed_files.iter_all_paths() {
-        let reparsed = ParsedLogPath::new(path.location.clone())
-            .ok_or_else(|| KernelError::invalid_log_path(path.location.location.as_str()))?;
-        require!(
-            reparsed == *path,
-            KernelError::invalid_log_path(format!(
-                "Parsed log path fields do not match its location: {}",
-                path.location.location
-            ))
-        );
+        path.validate_fields()?;
     }
     Ok(())
 }

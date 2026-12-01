@@ -555,6 +555,15 @@ pub(crate) fn visit_deletion_vector_at<'a>(
     row_index: usize,
     getters: &[&'a dyn GetData<'a>],
 ) -> KernelResult<Option<DeletionVectorDescriptor>> {
+    visit_deletion_vector_at_with_admission(row_index, getters, |_| Ok(()))
+}
+
+/// Reads a deletion vector and uses `admit` before copying its path or inline payload.
+pub(crate) fn visit_deletion_vector_at_with_admission<'a>(
+    row_index: usize,
+    getters: &[&'a dyn GetData<'a>],
+    admit: impl FnOnce(usize) -> KernelResult<()>,
+) -> KernelResult<Option<DeletionVectorDescriptor>> {
     if getters.len() < DELETION_VECTOR_GETTER_COUNT {
         return Err(KernelError::InternalError(format!(
             "Wrong number of DeletionVectorVisitor getters: {}",
@@ -562,18 +571,17 @@ pub(crate) fn visit_deletion_vector_at<'a>(
         )));
     }
 
-    let storage_type_opt: Option<String> =
-        getters[0].get_opt(row_index, "remove.deletionVector.storageType")?;
+    let storage_type_opt = getters[0].get_str(row_index, "remove.deletionVector.storageType")?;
     if let Some(storage_type_str) = storage_type_opt {
         let storage_type = storage_type_str.parse()?;
-        let path_or_inline_dv: String =
-            getters[1].get(row_index, "deletionVector.pathOrInlineDv")?;
+        let path_or_inline_dv: &str = getters[1].get(row_index, "deletionVector.pathOrInlineDv")?;
         let offset: Option<i32> = getters[2].get_opt(row_index, "deletionVector.offset")?;
         let size_in_bytes: i32 = getters[3].get(row_index, "deletionVector.sizeInBytes")?;
         let cardinality: i64 = getters[4].get(row_index, "deletionVector.cardinality")?;
+        admit(path_or_inline_dv.len())?;
         Ok(Some(DeletionVectorDescriptor {
             storage_type,
-            path_or_inline_dv,
+            path_or_inline_dv: path_or_inline_dv.to_owned(),
             offset,
             size_in_bytes,
             cardinality,
@@ -1073,9 +1081,7 @@ mod tests {
     use crate::actions::LOG_CHECKPOINT_SCHEMA;
     #[cfg(feature = "adaptive-metadata-in-dev")]
     use crate::actions::deletion_vector::DeletionVectorStorageType;
-    use crate::arrow::array::{BooleanArray, StringArray};
-    #[cfg(feature = "adaptive-metadata-in-dev")]
-    use crate::arrow::array::{Int32Array, Int64Array};
+    use crate::arrow::array::{BooleanArray, Int32Array, Int64Array, StringArray};
     use crate::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
     use crate::arrow::record_batch::RecordBatch;
     #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -1105,6 +1111,35 @@ mod tests {
                 .contains("Wrong number of DeletionVectorVisitor getters"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn visit_inline_deletion_vector_admits_the_encoded_descriptor_length() {
+        let encoded = "^Bg9^0rr910000000000iXQKl0rr91000f55c8Xg0@@D72lkbi5=-{L";
+        let storage_type = StringArray::from(vec!["i"]);
+        let payload = StringArray::from(vec![encoded]);
+        let offset = Int32Array::from(vec![None]);
+        let size_in_bytes = Int32Array::from(vec![44]);
+        let cardinality = Int64Array::from(vec![6]);
+        let getters: &[&dyn GetData<'_>] = &[
+            &storage_type,
+            &payload,
+            &offset,
+            &size_in_bytes,
+            &cardinality,
+        ];
+        let mut admitted = None;
+        let descriptor = visit_deletion_vector_at_with_admission(0, getters, |bytes| {
+            admitted = Some(bytes);
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(admitted, Some(encoded.len()));
+        let root = url::Url::parse("memory:///").unwrap();
+        let storage = SyncEngine::in_memory().storage_handler();
+        assert_eq!(descriptor.read(storage, &root).unwrap().len(), 6);
     }
 
     #[cfg(feature = "adaptive-metadata-in-dev")]

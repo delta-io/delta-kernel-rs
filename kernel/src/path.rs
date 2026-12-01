@@ -183,6 +183,13 @@ impl AsUrl for Url {
     }
 }
 
+struct LogPathParts<'a> {
+    filename: &'a str,
+    extension: &'a str,
+    version: Version,
+    file_type: LogPathFileType,
+}
+
 fn path_contains_delta_log_dir(mut path_segments: std::str::Split<'_, char>) -> bool {
     path_segments.any(|p| p == DELTA_LOG_DIR)
 }
@@ -196,33 +203,14 @@ impl<Location: AsUrl> ParsedLogPath<Location> {
         self.filename.capacity() + self.extension.capacity() + self.location.as_url().as_str().len()
     }
 
-    /// Returns a log path for `location`, or `None` if it does not match the log path grammar.
-    #[internal_api]
-    pub(crate) fn new(location: Location) -> Option<ParsedLogPath<Location>> {
-        let url = location.as_url();
+    fn parse_parts(url: &Url) -> Option<LogPathParts<'_>> {
         let mut path_segments = url.path_segments()?;
-        #[allow(clippy::unwrap_used)]
-        let filename = path_segments
-            .next_back()
-            .unwrap() // "the iterator always contains at least one string (which may be empty)"
-            .to_string();
+        let filename = path_segments.next_back()?;
         let subdir = path_segments.next_back();
-        if filename.is_empty() {
-            return None; // Not a valid log path
-        }
-
         let mut split = filename.split('.');
-
-        // NOTE: str::split always returns at least one item, even for the empty string.
-        #[allow(clippy::unwrap_used)]
-        let version = split.next().unwrap();
-
         // Every valid log path starts with a zero-padded 20-digit version.
-        let version = parse_numeric_path_part::<Version>(version, VERSION_LEN)?;
-
-        // Every valid log path has a file extension as its last part. Return None if it's missing.
-        let split: Vec<_> = split.collect();
-        let extension = split.last()?.to_string();
+        let version = parse_numeric_path_part::<Version>(split.next()?, VERSION_LEN)?;
+        let (_, extension) = filename.rsplit_once('.')?;
 
         // this check determines if we're in the delta log dir, or in the staged commits dir. The
         // check is:
@@ -247,26 +235,41 @@ impl<Location: AsUrl> ParsedLogPath<Location> {
         };
 
         // Parse the file type, based on the number of remaining parts
-        let file_type = match split.as_slice() {
-            ["json"] if in_delta_log_dir => LogPathFileType::Commit,
-            [uuid, "json"] if in_staged_commits_dir => {
-                // staged commits like _delta_log/_staged_commits/00000000000000000000.{uuid}.json
-                match parse_path_part::<String>(uuid, UUID_PART_LEN) {
-                    Some(_uuid) => LogPathFileType::StagedCommit,
-                    None => LogPathFileType::Unknown,
-                }
+        let parts = std::array::from_fn::<_, 5, _>(|_| split.next());
+        let file_type = match parts {
+            [Some("json"), None, ..] if in_delta_log_dir => LogPathFileType::Commit,
+            [Some(uuid), Some("json"), None, ..]
+                if in_staged_commits_dir && uuid.len() == UUID_PART_LEN =>
+            {
+                LogPathFileType::StagedCommit
             }
-            ["crc"] if in_delta_log_dir => LogPathFileType::Crc,
-            ["checkpoint", "parquet"] if in_delta_log_dir => LogPathFileType::ClassicCheckpoint,
-            ["checkpoint", uuid, "json" | "parquet"] if in_delta_log_dir => {
-                parse_path_part::<String>(uuid, UUID_PART_LEN)?;
+            [Some("crc"), None, ..] if in_delta_log_dir => LogPathFileType::Crc,
+            [Some("checkpoint"), Some("parquet"), None, ..] if in_delta_log_dir => {
+                LogPathFileType::ClassicCheckpoint
+            }
+            [
+                Some("checkpoint"),
+                Some(uuid),
+                Some("json" | "parquet"),
+                None,
+                ..,
+            ] if in_delta_log_dir => {
+                if uuid.len() != UUID_PART_LEN {
+                    return None;
+                }
                 LogPathFileType::UuidCheckpoint
             }
-            [hi, "compacted", "json"] if in_delta_log_dir => {
+            [Some(hi), Some("compacted"), Some("json"), None, ..] if in_delta_log_dir => {
                 let hi = parse_numeric_path_part(hi, VERSION_LEN)?;
                 LogPathFileType::CompactedCommit { hi }
             }
-            ["checkpoint", part_num, num_parts, "parquet"] if in_delta_log_dir => {
+            [
+                Some("checkpoint"),
+                Some(part_num),
+                Some(num_parts),
+                Some("parquet"),
+                None,
+            ] if in_delta_log_dir => {
                 let part_num = parse_numeric_path_part(part_num, MULTIPART_PART_LEN)?;
                 let num_parts = parse_numeric_path_part(num_parts, MULTIPART_PART_LEN)?;
 
@@ -283,13 +286,53 @@ impl<Location: AsUrl> ParsedLogPath<Location> {
             // Unrecognized log paths are allowed, so long as they have a valid version.
             _ => LogPathFileType::Unknown,
         };
-        Some(ParsedLogPath {
-            location,
+        Some(LogPathParts {
             filename,
             extension,
             version,
             file_type,
         })
+    }
+
+    /// Returns a log path for `location`, or `None` if it does not match the log path grammar.
+    #[internal_api]
+    pub(crate) fn new(location: Location) -> Option<ParsedLogPath<Location>> {
+        let parts = Self::parse_parts(location.as_url())?;
+        Some(ParsedLogPath {
+            filename: parts.filename.to_owned(),
+            extension: parts.extension.to_owned(),
+            version: parts.version,
+            file_type: parts.file_type,
+            location,
+        })
+    }
+
+    /// Returns the version and estimated heap bytes of a published commit path.
+    pub(crate) fn published_commit_details(url: &Url) -> Option<(Version, usize)> {
+        let parts = Self::parse_parts(url)?;
+        (parts.file_type == LogPathFileType::Commit).then(|| {
+            (
+                parts.version,
+                url.as_str().len() + parts.filename.len() + parts.extension.len(),
+            )
+        })
+    }
+
+    /// Validates the parsed fields against the location without cloning it.
+    pub(crate) fn validate_fields(&self) -> KernelResult<()> {
+        let url = self.location.as_url();
+        let parts =
+            Self::parse_parts(url).ok_or_else(|| KernelError::invalid_log_path(url.as_str()))?;
+        require!(
+            parts.filename == self.filename
+                && parts.extension == self.extension
+                && parts.version == self.version
+                && parts.file_type == self.file_type,
+            KernelError::invalid_log_path(format!(
+                "Parsed log path fields do not match its location: {url}"
+            ))
+        );
+        Ok(())
     }
 
     /// Parse a location into a commit path (published or staged), returning an error if invalid or

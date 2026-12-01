@@ -42,12 +42,13 @@ use std::sync::{Arc, LazyLock};
 use delta_kernel_derive::internal_api;
 use log_replay::{ReplayOptions, table_changes_action_iter_with_options};
 use scan::TableChangesScanBuilder;
-use scan_file::scan_metadata_to_scan_file;
+use scan_file::{append_file_actions, scan_metadata_to_scan_file};
 use url::Url;
 
 use crate::cancellation::{CancellationTokenRef, check_cancelled};
 use crate::engine::CancellableEngine;
 use crate::log_segment::LogSegment;
+use crate::log_segment_files::LogSegmentFiles;
 use crate::path::AsUrl;
 use crate::schema::compare::SchemaComparison as _;
 use crate::schema::{DataType, Schema, StructField, StructType, try_schema};
@@ -60,18 +61,30 @@ use crate::table_properties::{
 use crate::utils::{require, try_parse_uri};
 use crate::{Engine, Error, KernelError, KernelResult, KernelResultIterator, Result, Version};
 
+#[cfg(test)]
+mod admission_tests;
 mod log_replay;
 mod net_changes;
 mod physical_to_logical;
+mod replay_memory;
 mod resolve_dvs;
 pub mod scan;
 mod scan_file;
 #[cfg(test)]
 mod test_utils;
 
+pub(crate) use replay_memory::ReplayReservation;
+#[cfg_attr(not(feature = "internal-api"), allow(unused_imports))]
+#[internal_api]
+pub(crate) use replay_memory::{TableChangesMemoryReservation, TableChangesReplayMemory};
 #[cfg_attr(not(feature = "internal-api"), allow(unused_imports))]
 #[internal_api]
 pub(crate) use scan_file::{TableChangesFileAction, TableChangesScanFile};
+
+struct ListingBuffer {
+    actions: Vec<TableChangesFileAction>,
+    reservation: ReplayReservation,
+}
 
 /// Selects the history represented by [`TableChanges::scan_file_listing`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,12 +256,19 @@ pub struct TableChanges {
 // Only listings that accept an externally loaded snapshot verify the selected table's identity.
 struct SnapshotListing {
     cancellation_token: Option<CancellationTokenRef>,
+    admission: Option<ReplayAdmission>,
+}
+
+struct ReplayAdmission {
+    memory: Arc<dyn TableChangesReplayMemory>,
+    _commits: ReplayReservation,
 }
 
 impl fmt::Debug for SnapshotListing {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SnapshotListing")
             .field("has_cancellation_token", &self.cancellation_token.is_some())
+            .field("has_admission", &self.admission.is_some())
             .finish()
     }
 }
@@ -357,6 +377,70 @@ impl TableChanges {
         start_snapshot: Option<SnapshotRef>,
         cancellation_token: Option<CancellationTokenRef>,
     ) -> Result<Self> {
+        Self::try_new_snapshot_listing(
+            table_root,
+            engine,
+            start_version,
+            end_version,
+            end_snapshot,
+            start_snapshot,
+            cancellation_token,
+            None,
+        )
+    }
+
+    /// Prepares the inclusive published commit range for a memory-admitted row-tracking listing.
+    ///
+    /// The snapshot, range, and engine requirements are the same as
+    /// [`Self::try_new_row_tracking_cdf_listing_with_end_snapshot`], including optional reuse of
+    /// `start_snapshot`. The range's discovered commit paths remain charged to `memory` for the
+    /// lifetime of this value. Snapshot construction and engine-owned buffers are outside this
+    /// charge. `cancellation_token` scopes handler-backed reads and is checked during replay and
+    /// net reduction. It does not
+    /// interrupt declarative snapshot plan execution. To retry after cancellation, prepare a
+    /// new listing with a fresh token.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the snapshot or bounds disagree, a boundary is incompatible,
+    /// a published commit is missing, discovery is refused by `memory`, or cancellation
+    /// is requested.
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    #[internal_api]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_new_row_tracking_cdf_listing_from_snapshot(
+        table_root: Url,
+        engine: &dyn Engine,
+        start_version: Version,
+        end_version: Version,
+        end_snapshot: SnapshotRef,
+        start_snapshot: Option<SnapshotRef>,
+        memory: Arc<dyn TableChangesReplayMemory>,
+        cancellation_token: Option<CancellationTokenRef>,
+    ) -> Result<Self> {
+        Self::try_new_snapshot_listing(
+            table_root,
+            engine,
+            start_version,
+            end_version,
+            end_snapshot,
+            start_snapshot,
+            cancellation_token,
+            Some(memory),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_new_snapshot_listing(
+        table_root: Url,
+        engine: &dyn Engine,
+        start_version: Version,
+        end_version: Version,
+        end_snapshot: SnapshotRef,
+        start_snapshot: Option<SnapshotRef>,
+        cancellation_token: Option<CancellationTokenRef>,
+        memory: Option<Arc<dyn TableChangesReplayMemory>>,
+    ) -> Result<Self> {
         check_cancelled(cancellation_token.as_ref())?;
         require!(
             end_snapshot.table_root() == &table_root,
@@ -392,11 +476,21 @@ impl TableChanges {
             .as_ref()
             .map_or(engine, |scoped| scoped as &dyn Engine);
         let log_root = table_root.join("_delta_log/").map_err(KernelError::from)?;
-        let log_segment = LogSegment::for_table_changes(
-            engine.storage_handler().as_ref(),
+        let mut commit_reservation = ReplayReservation::new(memory.as_ref());
+        let log_segment = LogSegment::for_table_changes_with_commit_lister(
             log_root,
             start_version,
             Some(end_version),
+            |log_root, end_version| {
+                LogSegmentFiles::list_commits_with_admission(
+                    engine.storage_handler().as_ref(),
+                    log_root,
+                    vec![],
+                    Some(start_version),
+                    end_version,
+                    memory.as_ref().map(|_| &mut commit_reservation),
+                )
+            },
         )?;
         // Data-only commits need not carry an ID. Without a supplied start snapshot, read its
         // state independently of the end snapshot to detect table replacement at equal bounds.
@@ -416,14 +510,21 @@ impl TableChanges {
             .table_configuration()
             .ensure_operation_supported(Operation::Cdf)?;
         check_cancelled(cancellation_token.as_ref())?;
-        Self::try_new_with_snapshots(
+        let mut changes = Self::try_new_with_snapshots(
             table_root,
             log_segment,
             &start_snapshot,
             end_snapshot,
             CdfMode::RowTracking,
-            Some(SnapshotListing { cancellation_token }),
-        )
+        )?;
+        changes.snapshot_listing = Some(SnapshotListing {
+            cancellation_token,
+            admission: memory.map(|memory| ReplayAdmission {
+                memory,
+                _commits: commit_reservation,
+            }),
+        });
+        Ok(changes)
     }
 
     fn try_new_internal(
@@ -451,14 +552,7 @@ impl TableChanges {
         let end_snapshot = Snapshot::builder_from(start_snapshot.clone())
             .at_version(log_segment.end_version)
             .build(engine)?;
-        Self::try_new_with_snapshots(
-            table_root,
-            log_segment,
-            &start_snapshot,
-            end_snapshot,
-            mode,
-            None,
-        )
+        Self::try_new_with_snapshots(table_root, log_segment, &start_snapshot, end_snapshot, mode)
     }
 
     fn try_new_with_snapshots(
@@ -467,7 +561,6 @@ impl TableChanges {
         start_snapshot: &Snapshot,
         end_snapshot: SnapshotRef,
         mode: CdfMode,
-        snapshot_listing: Option<SnapshotListing>,
     ) -> Result<Self> {
         end_snapshot
             .table_configuration()
@@ -539,7 +632,7 @@ impl TableChanges {
             schema,
             start_table_config: start_snapshot.table_configuration().clone(),
             mode,
-            snapshot_listing,
+            snapshot_listing: None,
         })
     }
 
@@ -644,8 +737,9 @@ impl TableChanges {
     ///
     /// # Errors
     ///
-    /// Returns an error if this is not a row-tracking change feed, if the log actions cannot
-    /// be replayed into a valid listing, or if the operation is cancelled.
+    /// Listings prepared with [`Self::try_new_row_tracking_cdf_listing_from_snapshot`]
+    /// must use [`Self::scan_file_listing_with_admission`]. This method returns an error for
+    /// other unsupported listings, invalid replay actions, or cancellation.
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     #[internal_api]
     pub(crate) fn scan_file_listing(
@@ -659,6 +753,12 @@ impl TableChanges {
                  the TableChanges with TableChanges::try_new_row_tracking_cdf_listing",
             )));
         }
+        require!(
+            self.snapshot_listing
+                .as_ref()
+                .is_none_or(|scope| scope.admission.is_none()),
+            KernelError::unsupported("This CDF requires scan_file_listing_with_admission").into()
+        );
 
         let token = self
             .snapshot_listing
@@ -681,6 +781,7 @@ impl TableChanges {
             ReplayOptions {
                 mode: self.mode,
                 validate_table_id: self.snapshot_listing.is_some(),
+                ..ReplayOptions::from(self.mode)
             },
         )?;
         // Any listing error surfaces here rather than mid-iteration.
@@ -699,6 +800,82 @@ impl TableChanges {
         };
         check_cancelled(token)?;
         Ok(actions.into_iter().map(Ok))
+    }
+
+    /// Lists changes in `mode` using `engine`, returning the actions and their memory reservation.
+    ///
+    /// Admission estimates the memory for commit paths, file replay, and net reduction buffers.
+    /// Engine-owned batches and ordinary protocol and metadata reads are not charged.
+    /// The listing returns deletion vector descriptors without reading or decoding their bitmaps.
+    /// Keep the reservation alive while the returned allocations are in use.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error without a memory-admitted snapshot listing, on invalid log actions,
+    /// cancellation, or admission failure.
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    #[internal_api]
+    pub(crate) fn scan_file_listing_with_admission(
+        self: Arc<Self>,
+        engine: Arc<dyn Engine>,
+        mode: TableChangesListingMode,
+    ) -> Result<(
+        Vec<TableChangesFileAction>,
+        Box<dyn TableChangesMemoryReservation>,
+    )> {
+        let (scope, admission) = self
+            .snapshot_listing
+            .as_ref()
+            .and_then(|scope| Some((scope, scope.admission.as_ref()?)))
+            .ok_or_else(|| {
+                KernelError::unsupported("CDF admission requires an admitted snapshot listing")
+            })?;
+        let token = scope.cancellation_token.as_ref();
+        check_cancelled(token)?;
+        let engine = match token {
+            Some(token) => Arc::new(CancellableEngine::new(engine.as_ref(), token.clone())),
+            None => engine,
+        };
+        let batches = table_changes_action_iter_with_options(
+            engine,
+            &self.start_table_config,
+            &self.log_segment.listed.ascending_commit_files,
+            self.end_snapshot.schema(),
+            None,
+            self.start_table_config.version()..=self.end_snapshot.version(),
+            ReplayOptions {
+                mode: self.mode,
+                validate_table_id: true,
+                memory: Some(admission.memory.clone()),
+                cancellation_token: scope.cancellation_token.clone(),
+            },
+        )?;
+        let mut listing = ListingBuffer {
+            actions: Vec::new(),
+            reservation: ReplayReservation::new(Some(&admission.memory)),
+        };
+        for batch in batches {
+            let batch = batch?;
+            check_cancelled(token)?;
+            append_file_actions(&batch, token, &mut listing)?;
+        }
+        check_cancelled(token)?;
+        let bytes = listing.actions.iter().try_fold(
+            listing
+                .actions
+                .capacity()
+                .saturating_mul(size_of::<TableChangesFileAction>()),
+            |bytes, action| {
+                check_cancelled(token)?;
+                Ok::<_, KernelError>(bytes.saturating_add(action.heap_bytes()))
+            },
+        )?;
+        listing.reservation.resize(bytes)?;
+        if mode == TableChangesListingMode::NetChanges {
+            listing = net_changes::collapse_net_changes_with_memory(listing, token)?;
+        }
+        check_cancelled(token)?;
+        Ok((listing.actions, listing.reservation.into_reservation()?))
     }
 }
 
