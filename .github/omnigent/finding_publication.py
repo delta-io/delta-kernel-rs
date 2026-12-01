@@ -20,7 +20,9 @@ from typing import Any
 from inline_review import diff_positions, diff_sections
 from markdown_utils import markdown_lines
 from review_history import canonical_finding_body
-from review_publish import BOT_MARKER, finding_label, format_finding, format_review_summary
+from review_publish import (
+    BOT_MARKER, REVISION_MARKER, finding_label, format_finding, format_review_summary,
+)
 
 _ID = re.compile(r"\[?(Blocker|Should\s*Fix|Nit)\s*([1-9][0-9]*)\]?", re.I)
 _HEADING = re.compile(r"^#{2,4}\s+(\[?(?:Blocker|Should\s*Fix|Nit)\s*[1-9][0-9]*\]?)(.*)$", re.I)
@@ -244,6 +246,9 @@ def publish_findings(
         raise ValueError("invalid workflow run URL")
     if mode not in {"inline", "collapsed", "comment", "summary", "artifact"}:
         raise ValueError("invalid publication mode")
+    revisions = list(REVISION_MARKER.finditer(review))
+    revision = revisions[0] if len(revisions) == 1 else None
+    review = REVISION_MARKER.sub("", review).strip()
     findings, errors = collect_findings(review, structured)
     record: dict[str, Any] = {
         "head_sha": head_sha, "run_url": run_url, "mode": mode, "findings": findings,
@@ -373,6 +378,11 @@ def publish_findings(
         ),
     )
     final_body = summary.replace(BOT_MARKER, f"{BOT_MARKER}\n{main_marker}", 1)
+    if (
+        not errors and all(finding.get("url") for finding in findings)
+        and revision is not None and revision[2] == head_sha
+    ):
+        final_body += "\n\n" + revision[0]
     try:
         github.write("PATCH", f"{prefix}/issues/comments/{main['id']}", {"body": final_body})
     except PublicationError:
