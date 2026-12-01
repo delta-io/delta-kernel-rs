@@ -686,7 +686,7 @@ mod tests {
         Ok(())
     }
 
-    // Decimal is the only non-interval nullable type with a payload, so pin its parameters.
+    // Decimal is the only `NullableType` variant with a payload, so pin its parameters.
     #[tokio::test]
     async fn test_visit_clustering_columns_decimal_reports_precision_and_scale() -> KernelResult<()>
     {

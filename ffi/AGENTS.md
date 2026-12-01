@@ -872,11 +872,10 @@ The C API signatures do not expose reader state or a cancellation token.
 Domain-metadata reads live in `ffi/src/domain_metadata.rs`: `get_domain_metadata` /
 `visit_domain_metadata` for user domains, and `visit_clustering_columns`, which reports one
 descriptor per clustering column -- logical name, physical name (what per-file stats are keyed on),
-and a `NullableType` -- without exposing the guarded `delta.*` domain JSON directly. The callback
-uses the same type descriptor as `visit_expression_literal_null`, including decimal parameters and
-the interval family. Interval qualifiers are not preserved by this descriptor.
-`NullableType::NonPrimitive` marks types that need a schema visitor for their full details. It
-returns `OptionalValue<usize>`: `None` means not clustered, `Some(0)` means clustered on no columns.
+and a `NullableType` -- without exposing the guarded `delta.*` domain JSON directly. See the
+[`NullableType` Rustdoc](src/expressions/kernel_visitor.rs) for its variants and payload semantics.
+The function returns `OptionalValue<usize>`: `None` means not clustered, `Some(0)` means clustered
+on no columns.
 
 ## Commit Range Flow
 

@@ -278,6 +278,8 @@ pub unsafe extern "C" fn get_simple_testing_kernel_expression() -> Handle<Shared
         ),
         null_lit(DataType::INTEGER),
         null_lit(DataType::decimal(10, 5).unwrap()),
+        null_lit(DataType::INTERVAL_YEAR_MONTH),
+        null_lit(DataType::INTERVAL_DAY_TIME),
         Expr::binary(BinaryExpressionOp::Plus, lit(10), lit(20)),
         Expr::binary(BinaryExpressionOp::Minus, lit(50), lit(30)),
         Expr::binary(BinaryExpressionOp::Multiply, lit(5), lit(6)),
