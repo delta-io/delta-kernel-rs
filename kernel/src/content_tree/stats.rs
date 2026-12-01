@@ -693,8 +693,8 @@ impl<'a> StatsLeafVisitor<'a> for StatsSchemaCollector {
 /// `delta_stats_schema`:
 ///
 /// ```text
-/// numRecords:  long               <- recordCount (data file entry)
-///                                    manifestInfo.*RowsCount summed (data manifest entry)
+/// numRecords:  long               <- record_count (data file entry)
+///                                    manifest_info.*_rows_count summed (data manifest entry)
 /// nullCount:   {<table nesting>}  <- content_stats.<leaf>.null_value_count
 /// minValues:   {<table nesting>}  <- content_stats.<leaf>.lower_bound
 /// maxValues:   {<table nesting>}  <- content_stats.<leaf>.upper_bound
@@ -809,8 +809,8 @@ fn assemble_parsed_stats_expr(
     for field in delta_stats_schema.fields() {
         let name = field.name().as_str();
         let expr = match name {
-            // A manifest entry's `recordCount` counts the entries of the manifest it references,
-            // not rows, so its rows come from `manifestInfo` instead.
+            // A manifest entry's `record_count` counts the entries of the manifest it references,
+            // not rows, so its rows come from `manifest_info` instead.
             NUM_RECORDS => Expression::case_when(
                 [
                     (
@@ -2263,7 +2263,7 @@ mod tests {
             .clone()
     }
 
-    /// The `manifestInfo` row counts the conversion reads.
+    /// The `manifest_info` row counts the conversion reads.
     fn manifest_row_counts_schema() -> StructType {
         let rows_counts = [
             ADDED_ROWS_COUNT,
@@ -2278,7 +2278,7 @@ mod tests {
     }
 
     /// The input schema the conversion reads: `content_stats` read with [`projected_stats_schema`],
-    /// plus the entry's `recordCount`, `contentType`, and `manifestInfo` row counts.
+    /// plus the entry's `record_count`, `content_type`, and `manifest_info` row counts.
     fn parsed_stats_input_schema(table: &StructType, delta: &StructType) -> StructType {
         StructType::new_unchecked([
             StructField::nullable(
@@ -2310,7 +2310,7 @@ mod tests {
     }
 
     /// Converts a single input row and asserts the produced Delta stats equal `expected_stats`.
-    /// The row is a data manifest entry with `manifest_rows_counts` as its `manifestInfo` row
+    /// The row is a data manifest entry with `manifest_rows_counts` as its `manifest_info` row
     /// counts when given, else a data file entry. Uses the real evaluator end to end.
     fn assert_parsed_stats_of(
         manifest_rows_counts: Option<[i64; 5]>,
@@ -2436,7 +2436,7 @@ mod tests {
         let expected = struct_scalar(
             &delta,
             vec![
-                Scalar::Long(100), // numRecords <- recordCount
+                Scalar::Long(100), // numRecords <- record_count
                 struct_scalar(
                     &stat_cols(["id", "score"]),
                     vec![Scalar::Long(5), Scalar::Long(4)],
@@ -2456,8 +2456,8 @@ mod tests {
         assert_parsed_stats(&table, &delta, content_stats, 100, expected);
     }
 
-    /// A manifest entry's `recordCount` counts entries, not rows, so its `numRecords` sums the
-    /// `manifestInfo` row counts of every status, live or not.
+    /// A manifest entry's `record_count` counts entries, not rows, so its `numRecords` sums the
+    /// `manifest_info` row counts of every status, live or not.
     #[test]
     fn parsed_stats_of_manifest_entry_sums_manifest_row_counts() {
         let table = StructType::new_unchecked([field_with_id("id", DataType::LONG, true, 0)]);
