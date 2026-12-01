@@ -4,12 +4,10 @@ use std::backtrace::Backtrace;
 use std::error::Error as StdError;
 use std::fmt;
 
-use super::{BoxedError, DeltaErrorCondition};
-use crate::Version;
+use super::{BoxedError, DeltaErrorCondition, KernelError};
 use crate::schema::StructType;
 use crate::table_properties::LOG_RETENTION_DURATION;
-#[cfg(any(test, feature = "test-utils"))]
-use crate::{KernelError, KernelResult};
+use crate::{KernelResult, Version};
 
 /// A catalog-defined Delta failure that terminates the current operation.
 ///
@@ -97,12 +95,37 @@ impl DeltaError {
         self.to_string()
     }
 
-    /// Returns the backtrace captured at construction, subject to Rust's backtrace configuration.
+    /// Returns the backtrace captured when this error was constructed.
     ///
-    /// Every construction calls [`Backtrace::capture`] with no per-error opt-out. Capture is
-    /// disabled unless `RUST_BACKTRACE` or `RUST_LIB_BACKTRACE` enables it.
+    /// Every construction calls [`Backtrace::capture`]. Set `RUST_LIB_BACKTRACE` (or
+    /// `RUST_BACKTRACE` when it is unset) before the first backtrace capture; Rust caches the
+    /// environment setting. Capture also requires platform support.
     pub fn backtrace(&self) -> &Backtrace {
         &self.backtrace
+    }
+
+    /// Extracts the first underlying [`KernelError`] through Delta errors and diagnostic contexts.
+    ///
+    /// Success preserves the Kernel error's payload and backtrace, discarding the outer Delta
+    /// errors and diagnostic contexts. If the chain ends or reaches any other error type, returns
+    /// this Delta error unchanged, even if that type exposes a Kernel error through
+    /// [`StdError::source`]. Such sources can only be borrowed, so they cannot be extracted.
+    ///
+    /// ```
+    /// use delta_kernel::{DeltaError, KernelError};
+    ///
+    /// let error = DeltaError::path_does_not_exist("table", Some(Box::new(KernelError::EmptyLog)));
+    /// assert!(matches!(error.try_into_kernel_error(), Ok(KernelError::EmptyLog)));
+    ///
+    /// let error = DeltaError::path_does_not_exist("table", None);
+    /// let original = error.try_into_kernel_error().unwrap_err();
+    /// assert_eq!(original.parameters()[0].value(), "table");
+    /// ```
+    pub fn try_into_kernel_error(mut self) -> KernelResult<KernelError, Self> {
+        match take_kernel_error(&mut self.source) {
+            Some(error) => Ok(error),
+            None => Err(self),
+        }
     }
 
     /// Creates a `DELTA_PATH_DOES_NOT_EXIST` error for a table root that does not exist or has no
@@ -277,7 +300,7 @@ impl DeltaError {
 
     /// Adds diagnostic context ahead of the original source without changing catalog metadata.
     pub(crate) fn with_context(mut self, context: String) -> Self {
-        self.source = Some(Box::new(DiagnosticContext {
+        self.source = Some(Box::new(DeltaErrorContext {
             context,
             source: self.source.take(),
         }));
@@ -318,7 +341,7 @@ impl DeltaError {
 /// Operation context retained in the diagnostic source chain, outside the catalog message.
 #[derive(Debug, thiserror::Error)]
 #[error("{context}")]
-struct DiagnosticContext {
+struct DeltaErrorContext {
     context: String,
     source: Option<BoxedError>,
 }
@@ -375,6 +398,29 @@ impl DeltaErrorParameter {
     }
 }
 
+/// Walks Delta errors and Delta error contexts, removing the first owned Kernel error.
+///
+/// Traversal borrows each frame's source so the chain stays intact until extraction succeeds.
+/// An empty source or an unsupported wrapper ends the search without changing the chain, allowing
+/// the caller to return the original Delta error on failure.
+fn take_kernel_error(mut source: &mut Option<BoxedError>) -> Option<KernelError> {
+    loop {
+        if let Some(error) = source.take_if(|error| error.is::<KernelError>()) {
+            return error.downcast::<KernelError>().ok().map(|error| *error);
+        }
+        let error = source.as_mut()?;
+        source = if error.is::<DeltaError>() {
+            error
+                .downcast_mut::<DeltaError>()
+                .map(|error| &mut error.source)
+        } else {
+            error
+                .downcast_mut::<DeltaErrorContext>()
+                .map(|context| &mut context.source)
+        }?;
+    }
+}
+
 fn render_template(
     template: &str,
     parameters: &[DeltaErrorParameter],
@@ -409,6 +455,86 @@ mod tests {
     use crate::schema::StructType;
     use crate::table_features::ColumnMappingMode;
     use crate::{BoxedError, DeltaErrorCondition, Error, KernelError, Result};
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("opaque context")]
+    struct OpaqueContext(#[source] BoxedError);
+
+    #[rstest]
+    fn extracts_kernel_error_through_delta_errors_and_contexts(
+        #[values(0, 1, 8)] depth: usize,
+        #[values(false, true)] backtraced: bool,
+    ) {
+        // GIVEN: a Kernel error with a known payload allocation and optional backtrace, wrapped
+        // in a Delta error and additional layers of nested Delta errors and diagnostic contexts.
+        let payload = String::from("retained payload");
+        let original_payload = payload.as_ptr();
+        let kernel = KernelError::Generic(payload);
+        let backtrace = Box::new(Backtrace::force_capture());
+        let original_backtrace = std::ptr::from_ref(backtrace.as_ref());
+        let kernel = if backtraced {
+            KernelError::Backtraced {
+                source: Box::new(kernel),
+                backtrace,
+            }
+        } else {
+            kernel
+        };
+        let mut delta = DeltaError::path_does_not_exist("table", Some(Box::new(kernel)));
+        for _ in 0..depth {
+            delta = DeltaError::invalid_version(-1, Some(Box::new(delta)))
+                .with_context("operation".into());
+        }
+
+        // WHEN: the outer Delta error is consumed to recover its retained Kernel error.
+        let kernel = delta.try_into_kernel_error().unwrap();
+
+        // THEN: the payload and optional backtrace retain their original allocations, and an
+        // error without a backtrace does not acquire a backtrace wrapper during extraction.
+        let KernelError::Generic(payload) = kernel.without_backtrace() else {
+            panic!("expected retained payload");
+        };
+        assert_eq!(payload, "retained payload");
+        assert_eq!(payload.as_ptr(), original_payload);
+        if backtraced {
+            let KernelError::Backtraced { backtrace, .. } = kernel else {
+                panic!("expected retained backtrace");
+            };
+            assert!(std::ptr::eq(backtrace.as_ref(), original_backtrace));
+        } else {
+            assert!(matches!(kernel, KernelError::Generic(_)));
+        }
+    }
+
+    #[rstest]
+    #[case::no_source(None)]
+    #[case::foreign_source(Some(Box::new(io::Error::other("foreign cause")) as BoxedError))]
+    #[case::opaque_kernel(Some(Box::new(OpaqueContext(Box::new(KernelError::EmptyLog))) as BoxedError))]
+    #[case::empty_nested_delta(Some(Box::new(DeltaError::invalid_version(-1, None)) as BoxedError))]
+    fn failed_extraction_preserves_original_error(
+        #[case] source: Option<BoxedError>,
+        #[values(0, 1, 8)] depth: usize,
+    ) {
+        // GIVEN: a Delta error whose source chain ends or reaches an unsupported wrapper,
+        // optionally behind diagnostic contexts. An opaque wrapper may hide a Kernel error.
+        let mut delta = DeltaError::path_does_not_exist("table", source);
+        for _ in 0..depth {
+            delta = delta.with_context("operation".into());
+        }
+        let debug = format!("{delta:?}");
+        let source_address = delta.source().map(std::ptr::from_ref);
+
+        // WHEN: extraction cannot reach an owned Kernel error through supported frames.
+        let original = delta.try_into_kernel_error().unwrap_err();
+
+        // THEN: the returned Delta error retains its diagnostic fields and source allocation.
+        assert_eq!(format!("{original:?}"), debug);
+        match (source_address, original.source()) {
+            (Some(address), Some(source)) => assert!(std::ptr::eq(source, address)),
+            (None, None) => {}
+            _ => panic!("source changed"),
+        }
+    }
 
     struct LimitedWriter {
         remaining_bytes: usize,

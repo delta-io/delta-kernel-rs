@@ -339,6 +339,7 @@ void compile_snapshot_hint_abi(void)
     .metadata = metadata,
     .last_checkpoint = &last_checkpoint,
     .crc = &crc,
+    .checkpoint_type = { .tag = NoneFfiSelectedCheckpointType },
   };
   ExternResultHandleExclusiveSnapshotBuilder (*with_snapshot_hint)(
       HandleExclusiveSnapshotBuilder, const FfiSnapshotHint*) =
@@ -516,6 +517,8 @@ void print_metric(MetricEvent event) {
   case MetricEventDomainMetadataLoadSuccess:
     PM_START(DomainMetadataLoadSuccess);
     DomainMetadataLoadSuccess dmls = event.domain_metadata_load_success;
+    PM_ID(dmls, operation_id);
+    PM_SLICE(dmls, correlation_id);
     PM_BOOL(dmls, from_cache);
     PM_U64(dmls, num_domains_returned);
     PM_U64(dmls, duration_ns);
@@ -524,6 +527,9 @@ void print_metric(MetricEvent event) {
 
   case MetricEventDomainMetadataLoadFailure:
     PM_START(DomainMetadataLoadFailure);
+    ReadFailure dmlf = event.domain_metadata_load_failure;
+    PM_ID(dmlf, operation_id);
+    PM_SLICE(dmlf, correlation_id);
     PM_END;
     return;
 
@@ -544,6 +550,8 @@ void print_metric(MetricEvent event) {
   case MetricEventCrcReadSuccess:
     PM_START(CrcReadSuccess);
     CrcReadSuccess crs = event.crc_read_success;
+    PM_ID(crs, operation_id);
+    PM_SLICE(crs, correlation_id);
     PM_U64(crs, bytes_read);
     PM_U64(crs, duration_ns);
     PM_END;
@@ -551,18 +559,42 @@ void print_metric(MetricEvent event) {
 
   case MetricEventCrcReadFailure:
     PM_START(CrcReadFailure);
+    CrcReadFailure crf = event.crc_read_failure;
+    PM_ID(crf, operation_id);
+    PM_SLICE(crf, correlation_id);
+    printf("  reason:");
+    switch (crf.reason) {
+    case CrcReadFailureReasonNotFound: printf(" NotFound,\n"); break;
+    case CrcReadFailureReasonEmpty: printf(" Empty,\n"); break;
+    case CrcReadFailureReasonParsing: printf(" Parsing,\n"); break;
+    case CrcReadFailureReasonError: printf(" Error,\n"); break;
+    case CrcReadFailureReasonCancelled: printf(" Cancelled,\n"); break;
+    }
     PM_END;
     return;
 
   case MetricEventCheckpointWriteSuccess:
     PM_START(CheckpointWriteSuccess);
     CheckpointWriteSuccess cps = event.checkpoint_write_success;
+    PM_ID(cps, operation_id);
+    PM_U64(cps, version);
     printf("  outcome: %d,\n", cps.outcome.tag);
     PM_U64(cps, mode);
     PM_U64(cps, duration_ns);
+    PM_U64(cps.processing_stats, log_tail_input_duration_ns);
+    PM_U64(cps.processing_stats, checkpoint_input_duration_ns);
+    PM_U64(cps.processing_stats, reconciliation_duration_ns);
+    PM_U64(cps.processing_stats, stats_transform_duration_ns);
+    PM_U64(cps.processing_stats, output_preparation_duration_ns);
+    PM_U64(cps.processing_stats, num_actions_from_log_tail);
+    PM_U64(cps.processing_stats, num_actions_from_checkpoint);
+    PM_U64(cps.output_stats, parquet_write_duration_ns);
+    PM_U64(cps.output_stats, verification_duration_ns);
+    PM_U64(cps.output_stats, bytes_written);
+    PM_U64(cps.output_stats, num_sidecars_written);
     if (cps.outcome.tag == CheckpointWriteOutcomeWritten) {
       CheckpointWriteStats stats = cps.outcome.written.stats;
-      PM_U64(stats, bytes_written);
+      PM_U64(stats, size_in_bytes);
       PM_U64(stats, num_add_files);
       PM_U64(stats, num_remove_files);
       PM_U64(stats, num_actions);
@@ -574,8 +606,21 @@ void print_metric(MetricEvent event) {
   case MetricEventCheckpointWriteFailure:
     PM_START(CheckpointWriteFailure);
     CheckpointWriteFailure cpf = event.checkpoint_write_failure;
+    PM_ID(cpf, operation_id);
+    PM_U64(cpf, version);
     PM_U64(cpf, mode);
     PM_U64(cpf, duration_ns);
+    PM_U64(cpf.processing_stats, log_tail_input_duration_ns);
+    PM_U64(cpf.processing_stats, checkpoint_input_duration_ns);
+    PM_U64(cpf.processing_stats, reconciliation_duration_ns);
+    PM_U64(cpf.processing_stats, stats_transform_duration_ns);
+    PM_U64(cpf.processing_stats, output_preparation_duration_ns);
+    PM_U64(cpf.processing_stats, num_actions_from_log_tail);
+    PM_U64(cpf.processing_stats, num_actions_from_checkpoint);
+    PM_U64(cpf.output_stats, parquet_write_duration_ns);
+    PM_U64(cpf.output_stats, verification_duration_ns);
+    PM_U64(cpf.output_stats, bytes_written);
+    PM_U64(cpf.output_stats, num_sidecars_written);
     PM_END;
     return;
 
@@ -649,6 +694,8 @@ void print_metric(MetricEvent event) {
   case MetricEventLastCheckpointReadCompleted:
     PM_START(LastCheckpointReadCompleted);
     LastCheckpointReadCompleted hint = event.last_checkpoint_read_completed;
+    PM_ID(hint, operation_id);
+    PM_SLICE(hint, correlation_id);
     printf("  outcome:");
     switch (hint.outcome) {
     case LastCheckpointReadOutcomeSuccess: printf(" Success,\n"); break;

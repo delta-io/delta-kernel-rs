@@ -6,9 +6,9 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
+pub use delta_kernel::engine::RelaxedCounter;
 use delta_kernel::metrics::{
     CommitFailureReason, LastCheckpointReadOutcome, MetricEvent, MetricsReporter, SnapshotLoadType,
     WithMetricsReporterLayer as _,
@@ -86,35 +86,6 @@ pub fn ensure_metrics_compatible_global_subscriber() {
             tracing::callsite::rebuild_interest_cache();
         }
     });
-}
-
-/// An atomic `u64` counter using [`Ordering::Relaxed`] throughout.
-///
-/// Relaxed ordering is sufficient here: metrics are reported after the operations they
-/// describe have completed, so there are no inter-counter ordering dependencies.
-#[derive(Debug, Default)]
-pub struct RelaxedCounter(AtomicU64);
-
-impl RelaxedCounter {
-    /// Increment the counter by one.
-    pub fn inc(&self) {
-        self.0.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Add `n` to the counter.
-    pub fn add(&self, n: u64) {
-        self.0.fetch_add(n, Ordering::Relaxed);
-    }
-
-    /// Read the current value.
-    pub fn get(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
-    }
-
-    /// Reset the counter to zero.
-    pub fn reset(&self) {
-        self.0.store(0, Ordering::Relaxed);
-    }
 }
 
 /// Status label for a snapshot completion.
@@ -420,7 +391,7 @@ impl MetricsReporter for CountingReporter {
                 self.domain_metadata_domains_returned
                     .add(e.num_domains_returned);
             }
-            MetricEvent::DomainMetadataLoadFailure => {
+            MetricEvent::DomainMetadataLoadFailure { .. } => {
                 self.domain_metadata_load_failures.inc();
             }
             MetricEvent::SetTransactionLoadSuccess(e) => {
@@ -455,11 +426,12 @@ impl MetricsReporter for CountingReporter {
             MetricEvent::ProtocolMetadataLoadSuccess(_)
             | MetricEvent::ProtocolMetadataLoadFailure(_)
             | MetricEvent::LogSegmentLoadFailure(_)
-            | MetricEvent::CrcReadFailure
+            | MetricEvent::CrcReadFailure(_)
             | MetricEvent::CheckpointWriteSuccess(_)
             | MetricEvent::CheckpointWriteFailure(_)
             | MetricEvent::ChecksumWriteSuccess(_)
             | MetricEvent::ChecksumWriteFailure(_)
+            | MetricEvent::ScanPlanGenerationCompleted(_)
             | MetricEvent::ScanMetadataCompleted(_) => {}
         }
     }
@@ -517,6 +489,8 @@ mod tests {
         let reporter = CountingReporter::new();
         reporter.report(MetricEvent::LastCheckpointReadCompleted(
             delta_kernel::metrics::LastCheckpointReadCompleted {
+                operation_id: delta_kernel::metrics::MetricId::new(),
+                correlation_id: None,
                 outcome,
                 duration: dur(),
             },
@@ -679,10 +653,14 @@ mod tests {
     fn report_crc_read_completed_increments_crc_counters() {
         let reporter = CountingReporter::new();
         reporter.report(MetricEvent::CrcReadSuccess(CrcReadSuccess {
+            operation_id: delta_kernel::metrics::MetricId::new(),
+            correlation_id: None,
             duration: dur(),
             bytes_read: 512,
         }));
         reporter.report(MetricEvent::CrcReadSuccess(CrcReadSuccess {
+            operation_id: delta_kernel::metrics::MetricId::new(),
+            correlation_id: None,
             duration: dur(),
             bytes_read: 256,
         }));
@@ -695,6 +673,8 @@ mod tests {
         let reporter = CountingReporter::new();
         reporter.report(MetricEvent::DomainMetadataLoadSuccess(
             DomainMetadataLoadSuccess {
+                operation_id: delta_kernel::metrics::MetricId::new(),
+                correlation_id: None,
                 from_cache: true,
                 num_domains_returned: 3,
                 duration: dur(),
@@ -702,6 +682,8 @@ mod tests {
         ));
         reporter.report(MetricEvent::DomainMetadataLoadSuccess(
             DomainMetadataLoadSuccess {
+                operation_id: delta_kernel::metrics::MetricId::new(),
+                correlation_id: None,
                 from_cache: false,
                 num_domains_returned: 1,
                 duration: dur(),
@@ -842,11 +824,15 @@ mod tests {
             crc_versions_behind: Some(0),
         }));
         reporter.report(MetricEvent::CrcReadSuccess(CrcReadSuccess {
+            operation_id: delta_kernel::metrics::MetricId::new(),
+            correlation_id: None,
             duration: dur(),
             bytes_read: 512,
         }));
         reporter.report(MetricEvent::DomainMetadataLoadSuccess(
             DomainMetadataLoadSuccess {
+                operation_id: delta_kernel::metrics::MetricId::new(),
+                correlation_id: None,
                 from_cache: true,
                 num_domains_returned: 2,
                 duration: dur(),
@@ -923,7 +909,10 @@ mod tests {
     #[test]
     fn report_load_failures_increment_failure_counters() {
         let reporter = CountingReporter::new();
-        reporter.report(MetricEvent::DomainMetadataLoadFailure);
+        reporter.report(MetricEvent::DomainMetadataLoadFailure {
+            operation_id: delta_kernel::metrics::MetricId::new(),
+            correlation_id: None,
+        });
         reporter.report(MetricEvent::SetTransactionLoadFailure);
         assert_eq!(reporter.domain_metadata_load_failures.get(), 1);
         assert_eq!(reporter.set_transaction_load_failures.get(), 1);

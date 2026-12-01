@@ -24,9 +24,10 @@ use crate::actions::{
 use crate::checkpoint::collation_stats::{
     build_collation_stats_read_transform, source_collation_stats,
 };
+use crate::checkpoint::metrics::{CheckpointMetrics, CheckpointPhase};
 use crate::committer::CatalogCommit;
 #[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::content_tree::read_checkpoint_action;
+use crate::content_tree::{AmtStatsRequest, read_checkpoint_action};
 use crate::expressions::ColumnName;
 use crate::last_checkpoint_hint::{HintAction, LastCheckpointHint};
 use crate::log_replay::ActionsBatch;
@@ -128,14 +129,16 @@ pub(crate) struct ActionsWithCheckpointInfo<A: KernelResultIterator<ActionsBatch
     pub checkpoint_info: CheckpointReadInfo,
 }
 
-/// A [`LogSegment`] represents a contiguous section of the log and is made of checkpoint files
-/// and commit files and guarantees the following:
+/// A [`LogSegment`] represents a contiguous section of the log and is made of checkpoint files,
+/// commit files, and log compaction files. It guarantees the following:
 ///     1. Commit file versions will not have any gaps between them.
 ///     2. If checkpoint(s) is/are present in the range, only commits with versions greater than the
 ///        most recent checkpoint version are retained. There will not be a gap between the
 ///        checkpoint version and the first commit version.
 ///     3. All checkpoint_parts must belong to the same checkpoint version, and must form a complete
 ///        version. Multi-part checkpoints must have all their parts.
+///     4. Each retained log compaction starts after the checkpoint version, if any, and ends at or
+///        before `end_version`.
 ///
 /// [`LogSegment`] is used in [`Snapshot`] when built with [`LogSegment::for_snapshot`], and
 /// in `TableChanges` when built with [`LogSegment::for_table_changes`].
@@ -425,6 +428,8 @@ impl LogSegment {
     /// The checkpoint schema from the `_last_checkpoint` hint, when the hint describes the selected
     /// checkpoint (see [`Self::checkpoint_hint`]) and carried a `checkpointSchema`. `None`
     /// otherwise -- the caller then reads the checkpoint footer instead.
+    // TODO(#4048): `applies_to` matches only version and naming, so this schema can describe an
+    // earlier classic-named file that another writer replaced, and hide the new file's sidecars.
     pub(crate) fn checkpoint_hint_schema(&self) -> Option<SchemaRef> {
         self.checkpoint_hint()?.checkpoint_schema.clone()
     }
@@ -519,7 +524,8 @@ impl LogSegment {
         let time_travel_version = time_travel_version.into();
         let start = std::time::Instant::now();
         let build = || {
-            let checkpoint_hint = LastCheckpointHint::try_read(storage, &log_root)?;
+            let checkpoint_hint =
+                LastCheckpointHint::try_read(storage, &log_root, &metric_context)?;
             Self::for_snapshot_impl(
                 storage,
                 log_root,
@@ -1046,10 +1052,10 @@ impl LogSegment {
     /// by the actions it carries, and the commits and checkpoint files at or below that version are
     /// not read.
     ///
-    /// `table_root` resolves the action's manifest locations. When `stats_parsed` is set, the
-    /// checkpoint's adds carry `stats_schema` as `add.stats_parsed`, read from the content tree's
-    /// `content_stats`. Those are keyed by the checkpoint's schema, so the caller sets it only when
-    /// `stats_schema` is derived from that same schema; otherwise the tree's adds carry no stats.
+    /// `table_root` resolves the action's manifest locations. `stats_schema` is the physical stats
+    /// schema the caller replays with. `amt_stats_request` reads it from the content tree's
+    /// `content_stats` as `add.stats_parsed` (see [`AmtStatsRequest::for_checkpoint`]); without it,
+    /// the tree's adds carry no stats.
     #[cfg(feature = "adaptive-metadata-in-dev")]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn read_actions_with_checkpoint_action(
@@ -1060,7 +1066,7 @@ impl LogSegment {
         commit_read_schema: SchemaRef,
         checkpoint_read_schema: SchemaRef,
         stats_schema: Option<&StructType>,
-        stats_parsed: bool,
+        amt_stats_request: Option<AmtStatsRequest<'_>>,
     ) -> KernelResult<ActionsWithCheckpointInfo<Box<dyn KernelResultIterator<ActionsBatch>>>> {
         let version = Version::try_from(checkpoint.version())
             .ok()
@@ -1100,14 +1106,16 @@ impl LogSegment {
                 .collect::<Vec<_>>(),
             commit_read_schema,
         )?;
-        let stats_parsed_schema = stats_schema.filter(|_| stats_parsed);
-        let has_stats_parsed = stats_parsed_schema.is_some();
+        let has_stats_parsed = amt_stats_request.is_some();
         let mut add_fields = Vec::new();
         if needs_json_stats_fallback(&checkpoint_read_schema, stats_schema, has_stats_parsed) {
             add_fields.push(StructField::nullable("stats", DataType::STRING));
         }
-        if let Some(schema) = stats_parsed_schema {
-            add_fields.push(StructField::nullable("stats_parsed", schema.clone()));
+        if let Some(amt_stats_request) = &amt_stats_request {
+            add_fields.push(StructField::nullable(
+                "stats_parsed",
+                amt_stats_request.schema().clone(),
+            ));
         }
         let checkpoint_read_schema =
             augment_checkpoint_read_schema(&checkpoint_read_schema, add_fields, false)?;
@@ -1117,7 +1125,7 @@ impl LogSegment {
             checkpoint,
             &LogRoot::new(table_root.clone())?,
             checkpoint_read_schema.clone(),
-            stats_parsed_schema,
+            amt_stats_request.as_ref(),
         )
         .map_err(KernelError::generic_err)?;
         Ok(ActionsWithCheckpointInfo {
@@ -1139,6 +1147,21 @@ impl LogSegment {
         action_schema: SchemaRef,
     ) -> KernelResult<impl KernelResultIterator<ActionsBatch> + use<>> {
         self.read_original_actions(engine, action_schema.clone(), action_schema)
+    }
+
+    /// Reads checkpoint-write input, timing each source before the streams are joined.
+    pub(crate) fn read_actions_for_checkpoint(
+        &self,
+        engine: &dyn Engine,
+        action_schema: SchemaRef,
+        metrics: CheckpointMetrics,
+    ) -> KernelResult<impl KernelResultIterator<ActionsBatch> + use<>> {
+        self.read_original_actions_with_metrics(
+            engine,
+            action_schema.clone(),
+            action_schema,
+            metrics,
+        )
     }
 
     /// Read the AMT `checkpoint` action from the manifest commit that `pointer` (the snapshot's
@@ -1164,7 +1187,10 @@ impl LogSegment {
             engine
                 .json_handler()
                 .read_json_files(files, LOG_CHECKPOINT_SCHEMA.clone(), None)?;
-        require_pointed_checkpoint_action(pointer, first_checkpoint_action(batches)?)
+        let action = first_checkpoint_action(batches)?
+            .ok_or_else(|| missing_pointed_checkpoint_action(pointer))?;
+        require_pointed_checkpoint_action(pointer, &action)?;
+        Ok(action)
     }
 
     /// The listed commit at `pointer`'s version, or `None` when this segment does not list it.
@@ -1214,11 +1240,9 @@ impl LogSegment {
         Self::read_commit_files(engine, &files, schema)
     }
 
-    /// find a minimal set to cover the range of commits we want. This is greedy so not always
-    /// optimal, but we assume there are rarely overlapping compactions so this is okay. NB: This
-    /// returns files is DESCENDING ORDER, as that's what `replay` expects. This function assumes
-    /// that all files in `self.ascending_commit_files` and `self.ascending_compaction_files` are in
-    /// range for this log segment. This invariant is maintained by our listing code.
+    /// Returns commits and log compactions covering the segment's commits, newest first.
+    /// The greedy selection may not be minimal when compactions overlap. It relies on the file
+    /// range guarantees of [`LogSegment`].
     pub(crate) fn find_commit_cover(&self) -> Vec<FileMeta> {
         self.find_commit_cover_after(None)
     }
@@ -1308,11 +1332,34 @@ impl LogSegment {
         commit_schema: SchemaRef,
         checkpoint_schema: SchemaRef,
     ) -> KernelResult<impl KernelResultIterator<ActionsBatch> + use<>> {
-        let commits = self.read_commit_actions(engine, commit_schema)?;
+        self.read_original_actions_with_metrics(
+            engine,
+            commit_schema,
+            checkpoint_schema,
+            CheckpointMetrics::disabled(),
+        )
+    }
+
+    fn read_original_actions_with_metrics(
+        &self,
+        engine: &dyn Engine,
+        commit_schema: SchemaRef,
+        checkpoint_schema: SchemaRef,
+        metrics: CheckpointMetrics,
+    ) -> KernelResult<impl KernelResultIterator<ActionsBatch> + use<>> {
+        let commits = {
+            let _timer = metrics.start(CheckpointPhase::LogTailInput);
+            self.read_commit_actions(engine, commit_schema)?
+        };
         let predicate = checkpoint_action_projection_predicate(&checkpoint_schema);
+        let checkpoint = {
+            let _timer = metrics.start(CheckpointPhase::CheckpointInput);
+            self.create_checkpoint_stream(engine, checkpoint_schema, predicate, None, None)?
+        };
+        let commits = metrics.input_iterator(CheckpointPhase::LogTailInput, commits);
         let checkpoint =
-            self.create_checkpoint_stream(engine, checkpoint_schema, predicate, None, None)?;
-        Ok(commits.chain(checkpoint.actions))
+            metrics.input_iterator(CheckpointPhase::CheckpointInput, checkpoint.actions);
+        Ok(commits.chain(checkpoint))
     }
 
     /// Original published and staged commits in `(after, through]`, newest first.
@@ -1352,16 +1399,18 @@ impl LogSegment {
         Ok(actions)
     }
 
+    /// Scan files for `paths`, each tagged with file-constant `version` set to `version_of(path)`.
     #[cfg(feature = "declarative-plans")]
     fn version_tagged_scan_files<'a>(
         paths: impl IntoIterator<Item = &'a ParsedLogPath>,
+        version_of: impl Fn(&ParsedLogPath) -> KernelResult<i64>,
     ) -> KernelResult<Vec<ScanFile>> {
         paths
             .into_iter()
             .map(|path| {
                 Ok(ScanFile {
                     meta: path.location.clone(),
-                    file_constants: vec![Scalar::Long(path.version_as_i64()?)],
+                    file_constants: vec![Scalar::Long(version_of(path)?)],
                 })
             })
             .collect()
@@ -1377,7 +1426,10 @@ impl LogSegment {
         &self,
         use_compactions: bool,
     ) -> KernelResult<Vec<ScanFile>> {
-        Self::version_tagged_scan_files(self.scan_commit_paths(use_compactions))
+        Self::version_tagged_scan_files(
+            self.scan_commit_paths(use_compactions),
+            ParsedLogPath::version_as_i64,
+        )
     }
 
     /// Returns the checkpoint parts tagged with file-constant `version`, paired with the single
@@ -1402,7 +1454,10 @@ impl LogSegment {
         } else {
             FileType::Parquet
         };
-        Ok(Some((file_type, Self::version_tagged_scan_files(parts)?)))
+        Ok(Some((
+            file_type,
+            Self::version_tagged_scan_files(parts, ParsedLogPath::version_as_i64)?,
+        )))
     }
 
     /// Determines the file actions schema and extracts sidecar file references for checkpoints.
@@ -1424,6 +1479,7 @@ impl LogSegment {
         engine: &dyn Engine,
     ) -> KernelResult<(Option<SchemaRef>, Vec<FileMeta>)> {
         // Hint schema from `_last_checkpoint` avoids footer reads when available.
+        // TODO(#4048): a stale hint schema without a `sidecar` column hides the file's sidecars.
         let hint_schema = self.checkpoint_hint_schema();
 
         // All parts of a multi-part checkpoint belong to the same table version and follow
@@ -1976,6 +2032,7 @@ impl LogSegment {
 
     /// Retains the files on failure so callers can classify errors using the validated state.
     /// Commits at or before the checkpoint are filtered out before replay continuity checks.
+    /// Log compactions outside the range guaranteed by [`LogSegment`] are dropped.
     fn try_new_impl(
         listed_files: &mut LogSegmentFiles,
         log_root: Url,
@@ -2007,9 +2064,15 @@ impl LogSegment {
             &listed_files.checkpoint_parts,
             end_version,
         )?;
-        // Future compactions cannot bound replay or post-commit statistics.
+        // Like commits, compactions must start after the checkpoint: replay should only read
+        // compactions ahead of the checkpoint.
         listed_files.ascending_compaction_files.retain(|file| {
-            matches!(file.file_type, LogPathFileType::CompactedCommit { hi } if hi <= effective_version)
+            matches!(
+                file.file_type,
+                LogPathFileType::CompactedCommit { hi }
+                    if checkpoint_version.is_none_or(|cp| cp < file.version)
+                        && hi <= effective_version
+            )
         });
         validate_latest_commit_file(listed_files, effective_version)?;
         validate_crc(
@@ -2045,16 +2108,13 @@ fn first_checkpoint_action(
     Ok(None)
 }
 
-/// Returns `action`, read from the manifest commit `pointer` names, after checking that it exists
-/// and has the pointer's content root version.
+/// Errors unless `action`, read from the manifest commit `pointer` names, has the pointer's content
+/// root version.
 #[cfg(feature = "adaptive-metadata-in-dev")]
 fn require_pointed_checkpoint_action(
     pointer: &LastManifestCommit,
-    action: Option<CheckpointAction>,
-) -> KernelResult<CheckpointAction> {
-    let action = action.ok_or_else(|| {
-        last_manifest_commit_inconsistency(pointer, "that commit carries no checkpoint action")
-    })?;
+    action: &CheckpointAction,
+) -> KernelResult<()> {
     require!(
         action.content_root_version() == pointer.content_root_version,
         last_manifest_commit_inconsistency(
@@ -2065,7 +2125,13 @@ fn require_pointed_checkpoint_action(
             )
         )
     );
-    Ok(action)
+    Ok(())
+}
+
+/// The error for when the manifest commit that `pointer` names carries no checkpoint action.
+#[cfg(feature = "adaptive-metadata-in-dev")]
+fn missing_pointed_checkpoint_action(pointer: &LastManifestCommit) -> KernelError {
+    last_manifest_commit_inconsistency(pointer, "that commit carries no checkpoint action")
 }
 
 /// The error for a `pointer` that the log contradicts, as explained by `detail`.

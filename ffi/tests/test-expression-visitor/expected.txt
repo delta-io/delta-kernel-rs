@@ -101,6 +101,10 @@ StructExpression
     Integer(42)
     Double(1.111000)
   Unknown(mystery)
+  UriEncodeFileLocation
+    Column(location)
+  Unknown(cast_to_integer)
+  Unknown(strict_cast_to_integer)
   MapToStruct
     Column(pv)
   MapToStruct(timestamp_timezone=America/Los_Angeles)
@@ -160,6 +164,8 @@ And
   Not
     IsNull
       Column(col)
+  HasUriScheme
+    Column(location)
   OpaquePredicate(bar)
     Integer(42)
     Double(1.111000)

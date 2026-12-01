@@ -24,7 +24,7 @@ use crate::actions::{ADD_NAME, STATS_PARSED};
 #[cfg(test)]
 use crate::actions::{ADD_SCHEMA, REMOVE_NAME};
 #[cfg(test)]
-use crate::checkpoint::CheckpointShape;
+use crate::checkpoint::CheckpointInfo;
 use crate::expressions::{ColumnName, Predicate, lit};
 #[cfg(test)]
 use crate::expressions::{Expression as Expr, expr};
@@ -93,7 +93,7 @@ impl Scan {
     pub(super) fn build_metadata_scan_plan_with(
         &self,
         base: MetadataReplayBase,
-        mut planner: MetadataPlanner<'_>,
+        planner: &mut MetadataPlanner<'_>,
     ) -> KernelResult<Option<Plan>> {
         let state = &self.state_info;
         if state.physical_predicate == PhysicalPredicate::StaticSkipAll {
@@ -103,8 +103,8 @@ impl Scan {
         let base_version = base.version();
         let checkpoint = match base {
             MetadataReplayBase::Crc { version, files } => planner.crc_adds(version, files),
-            MetadataReplayBase::Checkpoint { shape, .. } => {
-                planner = planner.with_checkpoint_shape(shape);
+            MetadataReplayBase::Checkpoint { info, .. } => {
+                planner.checkpoint_info = info;
                 planner.checkpoint_actions()
             }
         }?;
@@ -119,14 +119,14 @@ impl Scan {
     #[cfg(test)]
     fn build_metadata_scan_plan<'a>(
         &self,
-        shape: impl Into<Option<&'a CheckpointShape>>,
+        shape: impl Into<Option<&'a CheckpointInfo>>,
         planner: &MetadataPlanner<'_>,
     ) -> KernelResult<Option<Plan>> {
         let base = MetadataReplayBase::Checkpoint {
             version: self.snapshot.log_segment().checkpoint_version,
-            shape: shape.into().cloned().map(Arc::new),
+            info: shape.into().cloned().map(Arc::new),
         };
-        self.build_metadata_scan_plan_with(base, planner.clone())
+        self.build_metadata_scan_plan_with(base, &mut planner.clone())
     }
 }
 // === Helpers ===
@@ -294,8 +294,9 @@ mod tests {
         }
     }
 
-    fn shape(kind: CheckpointKind, parsed_stats: Option<SchemaRef>) -> CheckpointShape {
-        CheckpointShape {
+    fn shape(kind: CheckpointKind, parsed_stats: Option<SchemaRef>) -> CheckpointInfo {
+        CheckpointInfo {
+            checkpoint_type: crate::checkpoint::SelectedCheckpointType::V2,
             leaf_checkpoint_schema: parquet_read_schema(parsed_stats.as_ref(), None).unwrap(),
             sidecars: if kind == CheckpointKind::Manifest {
                 Arc::from([crate::FileMeta {
@@ -441,7 +442,7 @@ mod tests {
     #[case::manifest(shape(CheckpointKind::Manifest, None), FileType::Parquet,
         vec!["scan_parquet", "filter", "project", "semi_join", "project"])]
     #[case::checkpoint_without_add(
-        CheckpointShape {
+        CheckpointInfo {
             leaf_checkpoint_schema: schema_ref! {},
             ..shape(CheckpointKind::Inline, None)
         },
@@ -449,7 +450,7 @@ mod tests {
         vec!["scan_parquet", "filter", "project", "semi_join", "project"]
     )]
     fn metadata_plan_checkpoint_arm_shape(
-        #[case] shape: CheckpointShape,
+        #[case] shape: CheckpointInfo,
         #[case] file_type: FileType,
         #[case] checkpoint_arm_tags: Vec<&'static str>,
     ) -> Result<()> {
@@ -491,7 +492,7 @@ mod tests {
             .with_predicate(Arc::new(Predicate::from_expr(expr!(col("x") > 5i64))))
             .with_partition_values(partition_values)
             .build()?;
-        let shape = CheckpointShape {
+        let shape = CheckpointInfo {
             leaf_checkpoint_schema: parquet_read_schema(
                 parsed_stats.as_ref(),
                 parsed_partitions.as_ref(),
@@ -572,13 +573,14 @@ mod tests {
         let leaf_checkpoint_schema = SchemaStructPatchBuilder::new()
             .drop_at([ADD_NAME], STATS)
             .build(&checkpoint_schema)?;
-        let shape = CheckpointShape {
+        let shape = CheckpointInfo {
             leaf_checkpoint_schema: Arc::new(leaf_checkpoint_schema),
             ..shape(kind, None)
         };
-        let plan = scan
-            .build_metadata_scan_plan(&shape, &MetadataPlanner::try_from_scan(&scan)?)?
-            .unwrap();
+        let planner = MetadataPlanner::try_from_scan(&scan)?;
+        assert_eq!(planner.report().read_collations, preserve_json);
+        assert!(!planner.report().has_filter);
+        let plan = scan.build_metadata_scan_plan(&shape, &planner)?.unwrap();
         let read_schema = leaf_read_schema(&plan);
         assert_eq!(source_collation_stats(read_schema).is_some(), preserve_json);
         assert_eq!(
@@ -616,7 +618,7 @@ mod tests {
     #[case::manifest(shape(CheckpointKind::Manifest, None), FileType::Parquet,
         vec!["scan_parquet", "filter", "project", "project", "project"])]
     #[case::checkpoint_without_add(
-        CheckpointShape {
+        CheckpointInfo {
             leaf_checkpoint_schema: schema_ref! {},
             ..shape(CheckpointKind::Inline, None)
         },
@@ -624,7 +626,7 @@ mod tests {
         vec!["scan_parquet", "filter", "project", "project", "project"]
     )]
     fn metadata_plan_checkpoint_only(
-        #[case] shape: CheckpointShape,
+        #[case] shape: CheckpointInfo,
         #[case] file_type: FileType,
         #[case] checkpoint_arm_tags: Vec<&'static str>,
     ) -> Result<()> {
@@ -889,7 +891,7 @@ mod tests {
         let planner = MetadataPlanner::try_from_scan(&scan)?;
         let file_shape = shape(CheckpointKind::Inline, planner.stats_schema.clone());
         let plan = planner
-            .with_checkpoint_shape(Arc::new(file_shape))
+            .with_checkpoint_info(Arc::new(file_shape))
             .checkpoint_actions()?
             .build()?;
         assert_eq!(tags(&plan), ["values"]);
@@ -938,12 +940,12 @@ mod tests {
                 col("x") > lit(lower_bound)
             ))))
             .build()?;
-        let file_shape = CheckpointShape {
+        let file_shape = CheckpointInfo {
             leaf_checkpoint_schema: file_schema,
             ..shape(CheckpointKind::Inline, None)
         };
         let plan = MetadataPlanner::try_from_scan(&scan)?
-            .with_checkpoint_shape(Arc::new(file_shape.clone()))
+            .with_checkpoint_info(Arc::new(file_shape.clone()))
             .checkpoint_actions()?
             .build()?;
         assert_eq!(add_struct(leaf_read_schema(&plan)), &*ADD_SCHEMA);

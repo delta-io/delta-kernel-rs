@@ -25,6 +25,7 @@ use tracing::span::Attributes;
 use tracing::warn;
 use uuid::Uuid;
 
+use super::ScanPlanReport;
 use crate::log_segment::LogSegment;
 
 // ====================================================================
@@ -101,11 +102,16 @@ pub enum MetricEvent {
     TransactionCommitSuccess(TransactionCommitSuccess),
     TransactionCommitFailure(TransactionCommitFailure),
     DomainMetadataLoadSuccess(DomainMetadataLoadSuccess),
-    DomainMetadataLoadFailure,
+    DomainMetadataLoadFailure {
+        /// Unique ID for this domain metadata read.
+        operation_id: MetricId,
+        /// Caller-supplied request identifier.
+        correlation_id: Option<Arc<str>>,
+    },
     SetTransactionLoadSuccess(SetTransactionLoadSuccess),
     SetTransactionLoadFailure,
     CrcReadSuccess(CrcReadSuccess),
-    CrcReadFailure,
+    CrcReadFailure(CrcReadFailure),
     LastCheckpointReadCompleted(LastCheckpointReadCompleted),
     CheckpointWriteSuccess(CheckpointWriteSuccess),
     CheckpointWriteFailure(CheckpointWriteFailure),
@@ -114,6 +120,7 @@ pub enum MetricEvent {
     JsonReadCompleted(JsonReadCompleted),
     ParquetReadCompleted(ParquetReadCompleted),
     ScanMetadataCompleted(ScanMetadataCompleted),
+    ScanPlanGenerationCompleted(ScanPlanReport),
     StorageListCompleted(StorageListCompleted),
     StorageReadCompleted(StorageReadCompleted),
     StorageCopyCompleted(StorageCopyCompleted),
@@ -136,22 +143,23 @@ impl MetricEvent {
             Self::ChecksumWriteSuccess(e) => e.duration = d,
             Self::ChecksumWriteFailure(e) => e.duration = d,
 
-            // Emit-based events set their duration as a creation attribute, so the
-            // span-close hook must not overwrite it.
+            // Emit-based events already carry their duration, so the span-close hook must not
+            // overwrite it.
             Self::LogSegmentLoadSuccess(_)
             | Self::LogSegmentLoadFailure(_)
             | Self::ProtocolMetadataLoadSuccess(_)
             | Self::ProtocolMetadataLoadFailure(_)
             | Self::ScanMetadataCompleted(_)
+            | Self::ScanPlanGenerationCompleted(_)
             | Self::StorageListCompleted(_)
             | Self::StorageReadCompleted(_)
             | Self::StorageCopyCompleted(_) => {}
 
             // These failure events carry no duration.
             Self::TransactionCommitFailure(_)
-            | Self::DomainMetadataLoadFailure
+            | Self::DomainMetadataLoadFailure { .. }
             | Self::SetTransactionLoadFailure
-            | Self::CrcReadFailure => {}
+            | Self::CrcReadFailure(_) => {}
 
             // Read events have no duration field.
             Self::JsonReadCompleted(_) | Self::ParquetReadCompleted(_) => {}
@@ -172,6 +180,7 @@ impl MetricEvent {
             Self::ProtocolMetadataLoadSuccess(_) => Err(ProtocolMetadataLoadSuccess::SPAN_NAME),
             Self::SetTransactionLoadSuccess(_) => Err(SetTransactionLoadSuccess::SPAN_NAME),
             Self::LastCheckpointReadCompleted(_) => Err(LastCheckpointReadCompleted::SPAN_NAME),
+            Self::ScanPlanGenerationCompleted(_) => Err(ScanPlanReport::SPAN_NAME),
             Self::ScanMetadataCompleted(_) => Err(ScanMetadataCompleted::SPAN_NAME),
             Self::JsonReadCompleted(_) => Err(JsonReadCompleted::SPAN_NAME),
             Self::ParquetReadCompleted(_) => Err(ParquetReadCompleted::SPAN_NAME),
@@ -184,9 +193,9 @@ impl MetricEvent {
             Self::ProtocolMetadataLoadFailure(_) => Err(ProtocolMetadataLoadSuccess::SPAN_NAME),
             Self::SnapshotBuildFailure(_) => Err(SnapshotBuildSuccess::SPAN_NAME),
             Self::TransactionCommitFailure(_) => Err(TransactionCommitSuccess::SPAN_NAME),
-            Self::DomainMetadataLoadFailure => Err(DomainMetadataLoadSuccess::SPAN_NAME),
+            Self::DomainMetadataLoadFailure { .. } => Err(DomainMetadataLoadSuccess::SPAN_NAME),
             Self::SetTransactionLoadFailure => Err(SetTransactionLoadSuccess::SPAN_NAME),
-            Self::CrcReadFailure => Err(CrcReadSuccess::SPAN_NAME),
+            Self::CrcReadFailure(_) => Err(CrcReadSuccess::SPAN_NAME),
             Self::CheckpointWriteFailure(_) => Err(CheckpointWriteSuccess::SPAN_NAME),
             Self::ChecksumWriteFailure(_) => Err(ChecksumWriteSuccess::SPAN_NAME),
         }
@@ -207,6 +216,7 @@ impl MetricEvent {
             Self::LastCheckpointReadCompleted(_) => Err(LastCheckpointReadCompleted::SPAN_NAME),
             Self::CheckpointWriteSuccess(_) => Err(CheckpointWriteSuccess::SPAN_NAME),
             Self::ChecksumWriteSuccess(_) => Err(ChecksumWriteSuccess::SPAN_NAME),
+            Self::ScanPlanGenerationCompleted(_) => Err(ScanPlanReport::SPAN_NAME),
             Self::ScanMetadataCompleted(_) => Err(ScanMetadataCompleted::SPAN_NAME),
             Self::JsonReadCompleted(_) => Err(JsonReadCompleted::SPAN_NAME),
             Self::ParquetReadCompleted(_) => Err(ParquetReadCompleted::SPAN_NAME),
@@ -219,9 +229,9 @@ impl MetricEvent {
             Self::ProtocolMetadataLoadFailure(_) => Err(ProtocolMetadataLoadSuccess::SPAN_NAME),
             Self::SnapshotBuildFailure(_) => Err(SnapshotBuildSuccess::SPAN_NAME),
             Self::TransactionCommitFailure(_) => Err(TransactionCommitSuccess::SPAN_NAME),
-            Self::DomainMetadataLoadFailure => Err(DomainMetadataLoadSuccess::SPAN_NAME),
+            Self::DomainMetadataLoadFailure { .. } => Err(DomainMetadataLoadSuccess::SPAN_NAME),
             Self::SetTransactionLoadFailure => Err(SetTransactionLoadSuccess::SPAN_NAME),
-            Self::CrcReadFailure => Err(CrcReadSuccess::SPAN_NAME),
+            Self::CrcReadFailure(_) => Err(CrcReadSuccess::SPAN_NAME),
             Self::CheckpointWriteFailure(_) => Err(CheckpointWriteSuccess::SPAN_NAME),
             Self::ChecksumWriteFailure(_) => Err(ChecksumWriteSuccess::SPAN_NAME),
         }
@@ -232,6 +242,20 @@ impl MetricEvent {
             return e.record_str(name, value);
         }
         if name == "failure_reason" {
+            let crc_ids = match self {
+                Self::CrcReadSuccess(e) => Some((e.operation_id, e.correlation_id.take())),
+                Self::CrcReadFailure(e) => Some((e.operation_id, e.correlation_id.take())),
+                _ => None,
+            };
+            if let Some((operation_id, correlation_id)) = crc_ids {
+                let reason = value.parse::<CrcReadFailureReason>();
+                *self = Self::CrcReadFailure(CrcReadFailure {
+                    operation_id,
+                    correlation_id,
+                    reason: reason.unwrap_or(CrcReadFailureReason::Error),
+                });
+                return reason.map(|_| ()).map_err(|_| CrcReadSuccess::SPAN_NAME);
+            }
             if let Self::TransactionCommitSuccess(e) = self {
                 let operation_id = e.operation_id;
                 let table_type = e.table_type;
@@ -290,9 +314,16 @@ impl MetricEvent {
                     reason: CommitFailureReason::Error,
                 })
             }
-            Self::DomainMetadataLoadSuccess(_) => Self::DomainMetadataLoadFailure,
+            Self::DomainMetadataLoadSuccess(e) => Self::DomainMetadataLoadFailure {
+                operation_id: e.operation_id,
+                correlation_id: e.correlation_id,
+            },
             Self::SetTransactionLoadSuccess(_) => Self::SetTransactionLoadFailure,
-            Self::CrcReadSuccess(_) => Self::CrcReadFailure,
+            Self::CrcReadSuccess(e) => Self::CrcReadFailure(CrcReadFailure {
+                operation_id: e.operation_id,
+                correlation_id: e.correlation_id,
+                reason: CrcReadFailureReason::Error,
+            }),
             Self::LastCheckpointReadCompleted(mut e) => {
                 if e.outcome == LastCheckpointReadOutcome::Unknown {
                     e.outcome = LastCheckpointReadOutcome::Error;
@@ -301,8 +332,12 @@ impl MetricEvent {
             }
             Self::CheckpointWriteSuccess(e) => {
                 Self::CheckpointWriteFailure(CheckpointWriteFailure {
+                    operation_id: e.operation_id,
+                    version: e.version,
                     mode: e.mode,
                     duration: e.duration,
+                    processing_stats: e.processing_stats,
+                    output_stats: e.output_stats,
                 })
             }
             Self::ChecksumWriteSuccess(e) => Self::ChecksumWriteFailure(ChecksumWriteFailure {
@@ -316,14 +351,15 @@ impl MetricEvent {
             | Self::ProtocolMetadataLoadFailure(_)
             | Self::SnapshotBuildFailure(_)
             | Self::TransactionCommitFailure(_)
-            | Self::DomainMetadataLoadFailure
+            | Self::DomainMetadataLoadFailure { .. }
             | Self::SetTransactionLoadFailure
-            | Self::CrcReadFailure
+            | Self::CrcReadFailure(_)
             | Self::CheckpointWriteFailure(_)
             | Self::ChecksumWriteFailure(_)
             | Self::JsonReadCompleted(_)
             | Self::ParquetReadCompleted(_)
             | Self::ScanMetadataCompleted(_)
+            | Self::ScanPlanGenerationCompleted(_)
             | Self::StorageListCompleted(_)
             | Self::StorageReadCompleted(_)
             | Self::StorageCopyCompleted(_)) => e,
@@ -343,11 +379,18 @@ impl fmt::Display for MetricEvent {
             Self::TransactionCommitSuccess(e) => e.fmt(f),
             Self::TransactionCommitFailure(e) => e.fmt(f),
             Self::DomainMetadataLoadSuccess(e) => e.fmt(f),
-            Self::DomainMetadataLoadFailure => f.write_str("DomainMetadataLoadFailure"),
+            Self::DomainMetadataLoadFailure {
+                operation_id,
+                correlation_id,
+            } => write!(
+                f,
+                "DomainMetadataLoadFailure(operation_id={operation_id}, \
+                 correlation_id={correlation_id:?})"
+            ),
             Self::SetTransactionLoadSuccess(e) => e.fmt(f),
             Self::SetTransactionLoadFailure => f.write_str("SetTransactionLoadFailure"),
             Self::CrcReadSuccess(e) => e.fmt(f),
-            Self::CrcReadFailure => f.write_str("CrcReadFailure"),
+            Self::CrcReadFailure(e) => e.fmt(f),
             Self::LastCheckpointReadCompleted(e) => e.fmt(f),
             Self::CheckpointWriteSuccess(e) => e.fmt(f),
             Self::CheckpointWriteFailure(e) => e.fmt(f),
@@ -356,6 +399,7 @@ impl fmt::Display for MetricEvent {
             Self::JsonReadCompleted(e) => e.fmt(f),
             Self::ParquetReadCompleted(e) => e.fmt(f),
             Self::ScanMetadataCompleted(e) => e.fmt(f),
+            Self::ScanPlanGenerationCompleted(e) => write!(f, "ScanPlanGenerationCompleted({e})"),
             Self::StorageListCompleted(e) => e.fmt(f),
             Self::StorageReadCompleted(e) => e.fmt(f),
             Self::StorageCopyCompleted(e) => e.fmt(f),
@@ -379,7 +423,7 @@ pub enum CheckpointWriteOutcome {
 /// Checkpoint format and sidecar-writing mode selected during a checkpoint call.
 ///
 /// The mode is retained if preparation or writing fails. It describes the selected work;
-/// [`CheckpointWriteStats::num_sidecars`] reports how many sidecars were actually written.
+/// [`CheckpointOutputStats::num_sidecars_written`] reports how many sidecar writes succeeded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, EnumString, StrumDisplay, AsRefStr, IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
 pub enum CheckpointWriteMode {
@@ -395,8 +439,16 @@ pub enum CheckpointWriteMode {
 }
 
 /// A [`crate::Snapshot::checkpoint`] call wrote a checkpoint or reported that one already exists.
+///
+/// [`CheckpointWriteOutcome::Written`] reports completed processing and output. An early
+/// [`CheckpointWriteOutcome::AlreadyExists`] reports zero processing and output values;
+/// an `AlreadyExists` return after processing starts retains the work performed.
 #[derive(Debug, Clone)]
 pub struct CheckpointWriteSuccess {
+    /// Unique identifier for this checkpoint attempt.
+    pub operation_id: MetricId,
+    /// Snapshot version being checkpointed.
+    pub version: u64,
     /// Whether the call wrote checkpoint data or reported that a checkpoint already exists.
     pub outcome: CheckpointWriteOutcome,
     /// Selected write mode, or [`CheckpointWriteMode::NotAttempted`] for an early return.
@@ -406,61 +458,178 @@ pub struct CheckpointWriteSuccess {
     /// Hint publication and returned snapshot construction are excluded. Calls that return
     /// before checkpoint data completion report elapsed time through that return.
     pub duration: Duration,
+    /// Work performed while producing checkpoint batches, including on an AlreadyExists return.
+    pub processing_stats: CheckpointProcessingStats,
+    /// Output work performed, including on an AlreadyExists return after writing starts.
+    pub output_stats: CheckpointOutputStats,
 }
 
 /// A [`crate::Snapshot::checkpoint`] call returned an error.
 ///
-/// Checkpoint data may have been written before hint publication or snapshot construction failed.
+/// Processing and output metrics retain work performed before the error and are zero for
+/// preflight failures. If hint publication or returned snapshot construction fails after checkpoint
+/// data completion, the failure event retains the completed processing and output metrics.
 #[derive(Debug, Clone)]
 pub struct CheckpointWriteFailure {
+    /// Unique identifier for this checkpoint attempt.
+    pub operation_id: MetricId,
+    /// Snapshot version being checkpointed.
+    pub version: u64,
     /// Selected write mode, preserved through the failure.
     pub mode: CheckpointWriteMode,
     /// Elapsed time through checkpoint data completion or an earlier error.
     ///
     /// Uses the same timing boundary as [`CheckpointWriteSuccess::duration`].
     pub duration: Duration,
+    /// Work performed before the error.
+    pub processing_stats: CheckpointProcessingStats,
+    /// Output work performed before the error, including successful writes before verification
+    /// fails.
+    pub output_stats: CheckpointOutputStats,
 }
 
-/// Size and action counts from a successful checkpoint write, excluding `_last_checkpoint`.
+/// Processing times and input action counts for one [`crate::Snapshot::checkpoint`] attempt.
+///
+/// Timers follow batch processing order: input, reconciliation, statistics transforms, then output
+/// preparation. Each measures elapsed time, including engine work and waits, but excludes pulls
+/// from earlier stages. Background prefetch may overlap these stages.
+///
+/// These timings exclude Parquet encoding, output writes, and `_last_checkpoint` publication.
+/// Their sum does not represent the total checkpoint duration. Unreached stages report zero;
+/// failures retain measurements accumulated before the error.
+///
+/// Action counts are taken before reconciliation and include discarded actions. If processing
+/// fails, counts include the entire received batch. Counts exclude actions generated for the new
+/// checkpoint, such as checkpoint metadata and sidecar references.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CheckpointProcessingStats {
+    /// Time setting up and consuming input from original commit files.
+    /// Includes reads, decoding, waits, and final or failing iterator calls.
+    pub log_tail_input_duration: Duration,
+
+    /// Time setting up and consuming the previous checkpoint and its sidecars.
+    /// Includes schema/footer reads, sidecar-reference extraction, decoding, waits, and final
+    /// or failing iterator calls. Includes JSON main checkpoints as well as Parquet input.
+    pub checkpoint_input_duration: Duration,
+
+    /// Time reconciling input actions and building selection vectors.
+    pub reconciliation_duration: Duration,
+
+    /// Time evaluating statistics and partition-value transforms for checkpoint output.
+    /// Reuses or converts existing statistics.
+    pub stats_transform_duration: Duration,
+
+    /// Time applying selection vectors to transformed batches.
+    ///
+    /// With sidecars, also includes projecting and filtering file and non-file actions into
+    /// separate batches, and buffering non-file batches for the main checkpoint.
+    pub output_preparation_duration: Duration,
+
+    /// Input Delta log actions from original commit files after the previous checkpoint,
+    /// or from version zero when there is no previous checkpoint.
+    pub num_actions_from_log_tail: u64,
+
+    /// Input Delta log actions from the previous checkpoint and its sidecars.
+    /// Zero when there is no previous checkpoint.
+    pub num_actions_from_checkpoint: u64,
+}
+
+/// Output work performed by one checkpoint attempt, retained on failures and AlreadyExists returns.
+///
+/// Timings measure elapsed time, including waits. They exclude `_last_checkpoint` publication.
+/// Byte and sidecar counts include only successful Parquet write calls, even if size verification
+/// subsequently fails. Bytes uploaded by a failing call are not available from the engine API.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CheckpointOutputStats {
+    /// Parquet writer time, excluding pulls from its input iterator. Includes failing write calls.
+    pub parquet_write_duration: Duration,
+    /// Time querying storage metadata and verifying written file sizes, including failures.
+    pub verification_duration: Duration,
+    /// Sum of sizes returned by successful Parquet writes of the main checkpoint and new sidecars.
+    pub bytes_written: u64,
+    /// Sidecars whose Parquet write calls returned successfully.
+    pub num_sidecars_written: u64,
+}
+
+/// Contents of a completed checkpoint, including referenced sidecars and excluding
+/// `_last_checkpoint`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CheckpointWriteStats {
-    /// Combined byte size of the main checkpoint and all sidecar files.
-    pub bytes_written: u64,
-    /// Active Add-file actions written after reconciliation.
+    /// Main checkpoint size plus every referenced sidecar's size.
+    pub size_in_bytes: u64,
+    /// Active Add actions across the completed checkpoint.
     pub num_add_files: u64,
-    /// Retained Remove-file tombstones written, excluding expired tombstones.
+    /// Retained Remove actions across the completed checkpoint.
     pub num_remove_files: u64,
-    /// All emitted actions across the main checkpoint and sidecars, including metadata and
+    /// Action rows across the main checkpoint and referenced sidecars, including metadata and
     /// sidecar references. This is not the sum of Add and Remove counts.
     pub num_actions: u64,
-    /// Actual sidecar files written; zero when none were produced.
+    /// Total sidecars referenced by the completed checkpoint.
     pub num_sidecars: u64,
 }
 
 impl CheckpointWriteSuccess {
     pub(crate) const SPAN_NAME: &'static str = "snap.checkpoint";
 
-    pub(crate) fn from_attrs(_attrs: &Attributes<'_>) -> Self {
-        Self {
+    pub(crate) fn from_attrs(attrs: &Attributes<'_>) -> Self {
+        let mut event = Self {
+            operation_id: MetricId::nil(),
+            version: 0,
             outcome: CheckpointWriteOutcome::Written {
                 stats: CheckpointWriteStats::default(),
             },
             mode: CheckpointWriteMode::NotAttempted,
             duration: Duration::ZERO,
-        }
+            processing_stats: CheckpointProcessingStats::default(),
+            output_stats: CheckpointOutputStats::default(),
+        };
+        attrs.record(&mut event);
+        event
     }
 
     fn record_u64(&mut self, name: &str, value: u64) -> Result<(), &'static str> {
-        if name == "duration_ns" {
-            self.duration = Duration::from_nanos(value);
-            return Ok(());
+        match name {
+            "version" => self.version = value,
+            "duration_ns" => self.duration = Duration::from_nanos(value),
+            "log_tail_input_duration_ns" => {
+                self.processing_stats.log_tail_input_duration = Duration::from_nanos(value)
+            }
+            "checkpoint_input_duration_ns" => {
+                self.processing_stats.checkpoint_input_duration = Duration::from_nanos(value)
+            }
+            "reconciliation_duration_ns" => {
+                self.processing_stats.reconciliation_duration = Duration::from_nanos(value)
+            }
+            "stats_transform_duration_ns" => {
+                self.processing_stats.stats_transform_duration = Duration::from_nanos(value)
+            }
+            "output_preparation_duration_ns" => {
+                self.processing_stats.output_preparation_duration = Duration::from_nanos(value)
+            }
+            "num_actions_from_log_tail" => self.processing_stats.num_actions_from_log_tail = value,
+            "num_actions_from_checkpoint" => {
+                self.processing_stats.num_actions_from_checkpoint = value
+            }
+            "parquet_write_duration_ns" => {
+                self.output_stats.parquet_write_duration = Duration::from_nanos(value)
+            }
+            "verification_duration_ns" => {
+                self.output_stats.verification_duration = Duration::from_nanos(value)
+            }
+            "bytes_written" => self.output_stats.bytes_written = value,
+            "num_sidecars_written" => self.output_stats.num_sidecars_written = value,
+            _ => return self.record_write_stats(name, value),
         }
+        Ok(())
+    }
+
+    fn record_write_stats(&mut self, name: &str, value: u64) -> Result<(), &'static str> {
         let mut stats = match self.outcome {
             CheckpointWriteOutcome::Written { stats } => stats,
             _ => CheckpointWriteStats::default(),
         };
         match name {
-            "bytes_written" => stats.bytes_written = value,
+            "size_in_bytes" => stats.size_in_bytes = value,
             "num_add_files" => stats.num_add_files = value,
             "num_remove_files" => stats.num_remove_files = value,
             "num_actions" => stats.num_actions = value,
@@ -483,12 +652,33 @@ impl CheckpointWriteSuccess {
     }
 }
 
+impl Visit for CheckpointWriteSuccess {
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        if field.name() == "version" {
+            self.version = value;
+        }
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        if let Some(id) = record_operation_id(field, value, Self::SPAN_NAME) {
+            self.operation_id = id;
+        }
+    }
+}
+
 impl fmt::Display for CheckpointWriteSuccess {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "CheckpointWriteSuccess(outcome={}, mode={}, duration={:?}",
-            self.outcome, self.mode, self.duration,
+            "CheckpointWriteSuccess(id={}, version={}, outcome={}, mode={}, \
+             duration={:?}, processing_stats={:?}, output_stats={:?}",
+            self.operation_id,
+            self.version,
+            self.outcome,
+            self.mode,
+            self.duration,
+            self.processing_stats,
+            self.output_stats,
         )?;
         if let CheckpointWriteOutcome::Written { stats } = self.outcome {
             write!(f, ", stats={stats:?}")?;
@@ -501,8 +691,14 @@ impl fmt::Display for CheckpointWriteFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "CheckpointWriteFailure(mode={}, duration={:?})",
-            self.mode, self.duration,
+            "CheckpointWriteFailure(id={}, version={}, mode={}, \
+             duration={:?}, processing_stats={:?}, output_stats={:?})",
+            self.operation_id,
+            self.version,
+            self.mode,
+            self.duration,
+            self.processing_stats,
+            self.output_stats,
         )
     }
 }
@@ -1175,6 +1371,10 @@ pub(crate) const DOMAIN_METADATA_LOADED_SPAN: &str = "snap.get_domain_metadata";
 /// system (`delta.*`) domains such as clustering or row tracking.
 #[derive(Debug, Clone)]
 pub struct DomainMetadataLoadSuccess {
+    /// Unique ID for this domain metadata read.
+    pub operation_id: MetricId,
+    /// Caller-supplied request identifier.
+    pub correlation_id: Option<Arc<str>>,
     // === Set during span lifetime ===
     pub from_cache: bool,
     pub num_domains_returned: u64,
@@ -1186,8 +1386,10 @@ pub struct DomainMetadataLoadSuccess {
 impl DomainMetadataLoadSuccess {
     pub(crate) const SPAN_NAME: &'static str = DOMAIN_METADATA_LOADED_SPAN;
 
-    pub(crate) fn from_attrs(_attrs: &Attributes<'_>) -> Self {
+    pub(crate) fn from_attrs(attrs: &Attributes<'_>) -> Self {
         Self {
+            operation_id: MetricId::from_attrs(attrs),
+            correlation_id: correlation_id_from_attrs(attrs),
             from_cache: false,
             num_domains_returned: 0,
             duration: Duration::default(),
@@ -1218,13 +1420,16 @@ impl DomainMetadataLoadSuccess {
 impl fmt::Display for DomainMetadataLoadSuccess {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
+            operation_id,
+            correlation_id,
             from_cache,
             num_domains_returned,
             duration,
         } = self;
         write!(
             f,
-            "DomainMetadataLoadSuccess(duration={duration:?}, from_cache={from_cache}, \
+            "DomainMetadataLoadSuccess(operation_id={operation_id}, \
+             correlation_id={correlation_id:?}, duration={duration:?}, from_cache={from_cache}, \
              num_domains_returned={num_domains_returned})"
         )
     }
@@ -1297,6 +1502,10 @@ pub(crate) const CRC_READ_COMPLETED_SPAN: &str = "crc_read_completed";
 /// A CRC file was read and parsed successfully. `bytes_read` is the raw byte count from storage.
 #[derive(Debug, Clone)]
 pub struct CrcReadSuccess {
+    /// Operation ID of the snapshot build that requested this CRC.
+    pub operation_id: MetricId,
+    /// Caller-supplied request identifier.
+    pub correlation_id: Option<Arc<str>>,
     // === Set during span lifetime ===
     pub bytes_read: u64,
 
@@ -1307,8 +1516,10 @@ pub struct CrcReadSuccess {
 impl CrcReadSuccess {
     pub(crate) const SPAN_NAME: &'static str = CRC_READ_COMPLETED_SPAN;
 
-    pub(crate) fn from_attrs(_attrs: &Attributes<'_>) -> Self {
+    pub(crate) fn from_attrs(attrs: &Attributes<'_>) -> Self {
         Self {
+            operation_id: MetricId::from_attrs(attrs),
+            correlation_id: correlation_id_from_attrs(attrs),
             bytes_read: 0,
             duration: Duration::default(),
         }
@@ -1330,12 +1541,60 @@ impl CrcReadSuccess {
 impl fmt::Display for CrcReadSuccess {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
+            operation_id,
+            correlation_id,
             duration,
             bytes_read,
         } = self;
         write!(
             f,
-            "CrcReadSuccess(duration={duration:?}, bytes={bytes_read})"
+            "CrcReadSuccess(operation_id={operation_id}, correlation_id={correlation_id:?}, \
+             duration={duration:?}, bytes={bytes_read})"
+        )
+    }
+}
+
+/// Why an attempted CRC read could not provide a usable checksum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumString, StrumDisplay, AsRefStr, IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+#[non_exhaustive]
+pub enum CrcReadFailureReason {
+    /// Storage reported that the requested CRC file was absent.
+    NotFound,
+    /// Storage returned no data or a zero-byte file.
+    Empty,
+    /// The file could not be decoded or failed CRC validation.
+    Parsing,
+    /// The read failed for another reason.
+    Error,
+    /// The read was cancelled; cancellation propagates instead of falling back.
+    Cancelled,
+}
+
+/// An attempted CRC read failed. Non-cancellation failures allow the caller to replay the log.
+///
+/// An absent CRC in a log listing does not cause a read attempt or emit this event.
+#[derive(Debug, Clone)]
+pub struct CrcReadFailure {
+    /// Operation ID of the snapshot build that requested this CRC.
+    pub operation_id: MetricId,
+    /// Caller-supplied request identifier.
+    pub correlation_id: Option<Arc<str>>,
+    /// The reason the CRC could not be used.
+    pub reason: CrcReadFailureReason,
+}
+
+impl fmt::Display for CrcReadFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            operation_id,
+            correlation_id,
+            reason,
+        } = self;
+        write!(
+            f,
+            "CrcReadFailure(operation_id={operation_id}, correlation_id={correlation_id:?}, \
+             reason={reason})"
         )
     }
 }
@@ -1375,6 +1634,10 @@ pub enum LastCheckpointReadOutcome {
 /// and invalid hints normally allow the caller to fall back to listing the log.
 #[derive(Debug, Clone)]
 pub struct LastCheckpointReadCompleted {
+    /// Snapshot build that requested this hint.
+    pub operation_id: MetricId,
+    /// Opaque id supplied by the caller of the enclosing snapshot build.
+    pub correlation_id: Option<Arc<str>>,
     /// Result of reading and validating the hint.
     pub outcome: LastCheckpointReadOutcome,
     /// Wall-clock time from entry through return, including storage access, parsing, and
@@ -1385,8 +1648,10 @@ pub struct LastCheckpointReadCompleted {
 impl LastCheckpointReadCompleted {
     pub(crate) const SPAN_NAME: &'static str = LAST_CHECKPOINT_READ_SPAN;
 
-    pub(crate) fn from_attrs(_attrs: &Attributes<'_>) -> Self {
+    pub(crate) fn from_attrs(attrs: &Attributes<'_>) -> Self {
         Self {
+            operation_id: MetricId::from_attrs(attrs),
+            correlation_id: correlation_id_from_attrs(attrs),
             outcome: LastCheckpointReadOutcome::Unknown,
             duration: Duration::ZERO,
         }
@@ -1411,10 +1676,16 @@ impl LastCheckpointReadCompleted {
 
 impl fmt::Display for LastCheckpointReadCompleted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { outcome, duration } = self;
+        let Self {
+            operation_id,
+            correlation_id,
+            outcome,
+            duration,
+        } = self;
         write!(
             f,
-            "LastCheckpointReadCompleted(outcome={outcome}, duration={duration:?})"
+            "LastCheckpointReadCompleted(operation_id={operation_id}, \
+             correlation_id={correlation_id:?}, outcome={outcome}, duration={duration:?})"
         )
     }
 }
@@ -2351,18 +2622,25 @@ mod tests {
     fn last_checkpoint_outcome_has_stable_label(
         #[case] label: &str,
         #[case] outcome: LastCheckpointReadOutcome,
+        #[values(None, Some("snapshot-request"))] correlation_id: Option<&str>,
     ) {
         let static_label: &'static str = outcome.into();
         assert_eq!(static_label, label);
         assert_eq!(label.parse::<LastCheckpointReadOutcome>().unwrap(), outcome);
+        let operation_id = MetricId::new();
         let mut event = MetricEvent::LastCheckpointReadCompleted(LastCheckpointReadCompleted {
+            operation_id,
+            correlation_id: correlation_id.map(Arc::from),
             outcome,
             duration: Duration::ZERO,
         });
         event.set_duration_if_applicable(Duration::from_nanos(17));
         assert_eq!(
             event.to_string(),
-            format!("LastCheckpointReadCompleted(outcome={label}, duration=17ns)")
+            format!(
+                "LastCheckpointReadCompleted(operation_id={operation_id}, \
+                 correlation_id={correlation_id:?}, outcome={label}, duration=17ns)"
+            )
         );
         assert_eq!(
             event.record_u64("outcome", 1),
@@ -2376,6 +2654,37 @@ mod tests {
             event.record_str("failure_reason", "error"),
             Err(LastCheckpointReadCompleted::SPAN_NAME)
         );
+    }
+
+    #[rstest]
+    fn read_event_display_includes_ids(
+        #[values(None, Some("read-request"))] correlation_id: Option<&str>,
+    ) {
+        let operation_id = MetricId::new();
+        let crc = MetricEvent::CrcReadSuccess(CrcReadSuccess {
+            operation_id,
+            correlation_id: correlation_id.map(Arc::from),
+            bytes_read: 12,
+            duration: Duration::ZERO,
+        });
+        let domain = MetricEvent::DomainMetadataLoadSuccess(DomainMetadataLoadSuccess {
+            operation_id,
+            correlation_id: correlation_id.map(Arc::from),
+            from_cache: false,
+            num_domains_returned: 1,
+            duration: Duration::ZERO,
+        });
+        for (name, event) in [
+            ("CrcReadSuccess", crc.clone()),
+            ("CrcReadFailure", crc.into_failure()),
+            ("DomainMetadataLoadSuccess", domain.clone()),
+            ("DomainMetadataLoadFailure", domain.into_failure()),
+        ] {
+            let text = event.to_string();
+            let prefix =
+                format!("{name}(operation_id={operation_id}, correlation_id={correlation_id:?}");
+            assert!(text.starts_with(&prefix), "{text}");
+        }
     }
 
     #[test]
@@ -2419,7 +2728,7 @@ mod tests {
     #[case::written_nonzero(
         CheckpointWriteOutcome::Written {
             stats: CheckpointWriteStats {
-                bytes_written: 50,
+                size_in_bytes: 50,
                 num_add_files: 1,
                 num_remove_files: 2,
                 num_actions: 7,
