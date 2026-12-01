@@ -1,4 +1,21 @@
 [alias]
+clippy-review-audit = [
+  "clippy",
+  "--locked",
+  "--workspace",
+  "--benches",
+  "--tests",
+  "--all-features",
+  "--",
+  "-W",
+  "clippy::manual_let_else",
+  "-W",
+  "clippy::redundant_else",
+  "-W",
+  "clippy::filter_map_next",
+  "-W",
+  "clippy::flat_map_option",
+]
 xtask = ["run", "--locked", "--package", "xtask", "--"]
 clippy-no-default-kernel-dependents = [
   "clippy",
