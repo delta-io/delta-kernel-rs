@@ -1,0 +1,14 @@
+[package]
+name = "kernel_metadata_getter_fixture"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["internal-api"]
+internal-api = ["delta_kernel/internal-api"]
+
+[dependencies]
+delta_kernel = { path = "../../../../kernel", default-features = false }
+
+[workspace]

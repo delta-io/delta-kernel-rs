@@ -18,6 +18,8 @@ Kernel APIs and ignore unrelated APIs with the same names. The ast-grep rules in
 | `kernel_filter_map_error_erasure` | Review whether `Result::ok` inside an inline `Iterator::filter_map` callback intentionally discards errors |
 | `kernel_manual_by_ref_collect` | Review a fresh vector filled by a simple `Iterator::by_ref` loop before its final move |
 | `kernel_engine_data_opacity` | Use visitors instead of Arrow conversions in engine-independent Kernel code |
+| `kernel_struct_field_metadata_getter` | Use the visible typed `StructField::get_config_value` accessor |
+| `kernel_manual_backtrace_peel` | Review test-only peels used for underlying error-kind classification |
 
 The lints emit warnings with help text. They do not apply edits or add imports. Runtime boolean
 values and macro expansions are excluded. Helper implementations that delegate to the longer
@@ -256,6 +258,54 @@ cargo +nightly-2026-07-20 test \
   --manifest-path tools/kernel-dylint/tests/error_erasure/Cargo.toml --locked
 ```
 
+## Backtrace classification review
+
+`kernel_manual_backtrace_peel` is advisory and provides no edits. In test-gated scopes and Rust
+test functions it resolves the real `KernelError::Backtraced` variant and recognizes a simple
+identity/one-layer peel match or a pure borrowed while-let peeling loop. The peeled local must
+only appear as the scrutinee of boolean variant-classification matches with wildcard payloads.
+Type/import aliases qualify; unrelated same-named enums stay quiet.
+
+Returning or moving the peeled error, payload bindings, mutation, closure capture, formatting,
+extra loop work, explicit type annotations, labels, macro-generated/forwarded candidates, and
+checks for a remaining `Backtraced` wrapper are omitted. The canonical `without_backtrace`
+implementation is excluded. These restrictions intentionally leave valid patterns unreported.
+
+The helper borrows the original error and removes every wrapper. A one-layer peel can therefore
+have different classification and drop behavior. Recursive normalization is suitable when a test
+means the underlying error kind; a deliberate one-layer or wrapper-depth assertion remains valid.
+Review intent, ownership and drop timing rather than applying a mechanical rewrite.
+
+The real-Kernel fixture checks exact diagnostics and quiet ownership/depth/macro/lookalike cases.
+Runtime tests retain a deliberate one-layer assertion and check the helper's kind, message and
+original owner with zero, one and two wrappers:
+
+```sh
+python3 tools/kernel-dylint/tests/backtrace_peeling/check.py
+cargo +nightly-2026-07-20 test --manifest-path tools/kernel-dylint/tests/backtrace_peeling/Cargo.toml --locked
+```
+
+## Typed field metadata lookup
+
+`kernel_struct_field_metadata_getter` is advisory and provides no edits. It resolves the actual
+Kernel `StructField.metadata` field, standard `HashMap::get`, and Kernel `ColumnMetadataKey`'s
+standard `AsRef<str>` implementation. Type and import aliases qualify. The field receiver must
+be a `StructField` or reference to it; keys are simple paths or local bindings. The actual
+`get_config_value` method must exist and be accessible from the calling module.
+
+The canonical getter implementation, unrelated fields/maps/keys, separated map bindings,
+custom dereference wrappers, and macro-generated or macro-forwarded expressions are omitted.
+Literal string keys stay unchanged. This is a review of an existing typed accessor, not a ban
+on direct metadata access. The real-Kernel fixture checks aliases, lookalikes, macros, borrowed
+value identity, missing and differently typed values, and API visibility with and without
+`internal-api`:
+
+```sh
+python3 tools/kernel-dylint/tests/metadata_getter/check.py
+cargo +nightly-2026-07-20 test --manifest-path tools/kernel-dylint/tests/metadata_getter/Cargo.toml --locked
+cargo +nightly-2026-07-20 test --manifest-path tools/kernel-dylint/tests/metadata_getter/Cargo.toml --locked --no-default-features
+```
+
 ## Prefer Clippy when it covers the pattern
 
 Before adding a custom rule, check Clippy's lint catalog and compile a representative example
@@ -327,7 +377,7 @@ CI rejects constructor warnings in the Kernel library and explicitly allows the 
 rules in its production check so existing review candidates do not fill every PR's CI log:
 
 ```sh
-DYLINT_RUSTFLAGS='-Dkernel_named_nullability -Dkernel_expression_literal -Dkernel_null_literal -Dkernel_predicate_constant -Akernel_vec_parameter_into_iterator -Akernel_data_type_parameter_into -Akernel_prefer_guard_clause -Akernel_multiline_nested_calls -Akernel_unused_task_handle -Akernel_engine_data_opacity -Akernel_manual_by_ref_collect -Akernel_filter_map_error_erasure' \
+DYLINT_RUSTFLAGS='-Dkernel_named_nullability -Dkernel_expression_literal -Dkernel_null_literal -Dkernel_predicate_constant -Akernel_vec_parameter_into_iterator -Akernel_data_type_parameter_into -Akernel_prefer_guard_clause -Akernel_multiline_nested_calls -Akernel_unused_task_handle -Akernel_engine_data_opacity -Akernel_manual_by_ref_collect -Akernel_filter_map_error_erasure -Akernel_struct_field_metadata_getter -Akernel_manual_backtrace_peel' \
   cargo dylint --path tools/kernel-dylint --fail-on-no-libraries \
   -p delta_kernel -- --lib --all-features --locked
 ```

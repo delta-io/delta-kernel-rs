@@ -158,7 +158,8 @@ fn check_engine_data(cx: &LateContext<'_>, expr: &Expr<'_>) {
     cx.emit_span_lint(KERNEL_ENGINE_DATA_OPACITY, expr.span, diagnostic);
 }
 
-fn in_test_scope(cx: &LateContext<'_>, id: HirId) -> bool {
+/// Identifies test-gated scopes and functions registered by the Rust test harness.
+pub(super) fn in_test_scope(cx: &LateContext<'_>, id: HirId) -> bool {
     if cx.tcx.hir_parent_id_iter(id).any(|parent| {
         find_attr!(cx.tcx, parent, CfgTrace(cfgs) => cfgs)
             .is_some_and(|cfgs| cfgs.iter().any(|(cfg, _)| requires_test(cfg)))

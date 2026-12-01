@@ -177,6 +177,16 @@ jobs:
         run: cargo +nightly-2026-07-20 clippy --manifest-path tools/kernel-dylint/tests/error_erasure/Cargo.toml --tests --locked -- -D warnings
       - name: Test intentional filtering semantics
         run: cargo +nightly-2026-07-20 test --manifest-path tools/kernel-dylint/tests/error_erasure/Cargo.toml --locked
+      - name: Test typed metadata getter diagnostics
+        run: python3 tools/kernel-dylint/tests/metadata_getter/check.py
+      - name: Test typed metadata getter semantics and reduced API
+        run: |
+          cargo +nightly-2026-07-20 test --manifest-path tools/kernel-dylint/tests/metadata_getter/Cargo.toml --locked
+          cargo +nightly-2026-07-20 test --manifest-path tools/kernel-dylint/tests/metadata_getter/Cargo.toml --locked --no-default-features
+      - name: Test backtrace classification review diagnostics
+        run: python3 tools/kernel-dylint/tests/backtrace_peeling/check.py
+      - name: Test backtrace classification ownership and wrapper depth
+        run: cargo +nightly-2026-07-20 test --manifest-path tools/kernel-dylint/tests/backtrace_peeling/Cargo.toml --locked
       - name: Check Kernel constructor lints
         env:
           DYLINT_RUSTFLAGS: >-
@@ -185,7 +195,8 @@ jobs:
             -Akernel_vec_parameter_into_iterator -Akernel_data_type_parameter_into
             -Akernel_prefer_guard_clause -Akernel_multiline_nested_calls
             -Akernel_unused_task_handle -Akernel_engine_data_opacity -Akernel_manual_by_ref_collect
-            -Akernel_filter_map_error_erasure
+            -Akernel_filter_map_error_erasure -Akernel_struct_field_metadata_getter
+            -Akernel_manual_backtrace_peel
         run: >-
           cargo dylint --path tools/kernel-dylint --fail-on-no-libraries
           -p delta_kernel -- --lib --all-features --locked

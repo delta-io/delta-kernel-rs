@@ -2699,12 +2699,7 @@ mod tests {
     // `InternalError`.
     fn assert_internal_error(result: KernelResult<impl std::fmt::Debug>, needle: &str) {
         let err = result.expect_err("must be rejected");
-        // `KernelError::internal_error` captures a backtrace, which wraps the variant in
-        // `Backtraced`.
-        let mut variant = &err;
-        while let KernelError::Backtraced { source, .. } = variant {
-            variant = source;
-        }
+        let variant = err.without_backtrace();
         assert!(
             matches!(variant, KernelError::InternalError(_)),
             "expected an internal error, got: {err}"

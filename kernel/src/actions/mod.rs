@@ -2610,10 +2610,7 @@ mod tests {
             let Error::Kernel(error) = result.unwrap_err() else {
                 panic!("expected Kernel error")
             };
-            let error = match error {
-                KernelError::Backtraced { source, .. } => *source,
-                error => error,
-            };
+            let error = error.without_backtrace();
             assert!(matches!(error, KernelError::Schema(_)));
         } else {
             result.unwrap();
@@ -2687,10 +2684,7 @@ mod tests {
         let Error::Kernel(error) = error else {
             panic!("expected Kernel error")
         };
-        let error = match error {
-            KernelError::Backtraced { source, .. } => *source,
-            error => error,
-        };
+        let error = error.without_backtrace();
         match expected_error {
             "MalformedJson" => {
                 assert!(

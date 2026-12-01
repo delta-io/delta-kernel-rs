@@ -10,9 +10,11 @@ extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
 
+mod backtrace_peeling;
 mod error_erasure;
 mod guard_clauses;
 mod manual_collect;
+mod metadata_getter;
 mod nested_calls;
 mod parameters;
 mod policies;
@@ -76,6 +78,8 @@ pub fn register_lints(_sess: &Session, store: &mut LintStore) {
     parameters::register(store);
     guard_clauses::register(store);
     manual_collect::register(store);
+    metadata_getter::register(store);
+    backtrace_peeling::register(store);
     nested_calls::register(store);
     policies::register(store);
     error_erasure::register(store);

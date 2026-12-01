@@ -149,10 +149,7 @@ async fn snapshot_schema_nesting_boundary(
     let delta_kernel::Error::Kernel(error) = result.unwrap_err() else {
         panic!("expected a kernel error");
     };
-    let error = match error {
-        KernelError::Backtraced { source, .. } => *source,
-        error => error,
-    };
+    let error = error.without_backtrace();
     assert!(matches!(error, KernelError::Schema(_)));
     Ok(())
 }

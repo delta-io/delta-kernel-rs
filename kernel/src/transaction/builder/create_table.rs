@@ -2966,8 +2966,7 @@ mod tests {
             field.name(),
         );
         let MetadataValue::String(physical_name) = field
-            .metadata
-            .get(ColumnMetadataKey::ColumnMappingPhysicalName.as_ref())
+            .get_config_value(&ColumnMetadataKey::ColumnMappingPhysicalName)
             .unwrap_or_else(|| panic!("field '{}' missing physicalName", field.name()))
         else {
             panic!("field '{}' physicalName must be a String", field.name());
@@ -2984,8 +2983,7 @@ mod tests {
     /// it's missing or wrongly typed.
     fn extract_nested_ids(field: &StructField) -> serde_json::Value {
         let MetadataValue::Other(value) = field
-            .metadata
-            .get(ColumnMetadataKey::ColumnMappingNestedIds.as_ref())
+            .get_config_value(&ColumnMetadataKey::ColumnMappingNestedIds)
             .unwrap_or_else(|| panic!("field '{}' missing nested-ids", field.name()))
         else {
             panic!("field '{}' nested-ids must be a JSON object", field.name());
