@@ -6,6 +6,7 @@ import re
 from collections.abc import Collection
 from typing import Any
 
+from inline_review import RULE_CITATION_RE
 from markdown_utils import markdown_lines
 from review_publish import BOT_MARKER, FINDING_FEEDBACK_FOOTER, strip_review_body
 
@@ -83,7 +84,7 @@ def canonical_finding_body(body: str) -> str:
         if line.strip():
             trailing_rule_index = (
                 len(lines) if fence is None
-                and re.fullmatch(r"Rule: rule_[0-9]{2,}", line.rstrip("\r\n")) else None
+                and RULE_CITATION_RE.fullmatch(line.rstrip("\r\n")) else None
             )
         if fence is None:
             line = re.sub(

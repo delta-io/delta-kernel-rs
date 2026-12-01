@@ -437,13 +437,16 @@ class FindingPublicationTest(unittest.TestCase):
     def test_rule_citation_changes_reuse_existing_inline_and_conversation_comments(self):
         for mode in ("inline", "comment"):
             with self.subTest(mode=mode):
+                # GIVEN: An existing finding in the selected delivery mode.
                 github = FakeGitHub()
                 first = publish(github, [finding()], mode=mode)
                 original = first["findings"][0]
                 for suffix in ("\n\nRule: rule_01", "\n\nRule: rule_02", ""):
                     with self.subTest(suffix=suffix):
                         entry = finding(body="A retained claim." + suffix)
+                        # WHEN: Its citation changes or disappears on a later review.
                         record = publish(github, [entry], mode=mode, run_url=RUN_URL + "2")
+                        # THEN: The same comment and fingerprint are reused, without duplication.
                         self.assertTrue(record["complete"], record["errors"])
                         retained = record["findings"][0]
                         self.assertEqual(retained["delivery"], "reused")
@@ -456,6 +459,7 @@ class FindingPublicationTest(unittest.TestCase):
                 self.assertEqual(len(comments), 1)
 
     def test_rule_citation_survives_collection_and_visible_publication(self):
+        # GIVEN: A finding with evidence, attribution, and a rule citation.
         body = (
             "Claim.\n\nExplanation: Evidence.\n\nSuggested fix: use x.\n\n"
             "Raised by: delta-protocol-reviewer\n\nRule: rule_01"
@@ -464,7 +468,9 @@ class FindingPublicationTest(unittest.TestCase):
         for mode in ("inline", "comment"):
             with self.subTest(mode=mode):
                 github = FakeGitHub()
+                # WHEN: The finding is collected and published in the selected delivery mode.
                 record = publish(github, [finding("ShouldFix1", body)], review=review, mode=mode)
+                # THEN: The citation stays visible without changing the finding's identity.
                 self.assertTrue(record["complete"], record["errors"])
                 self.assertEqual(record["findings"][0]["body"], body)
                 comment = (github.inline if mode == "inline" else github.issues[1:])[0]["body"]

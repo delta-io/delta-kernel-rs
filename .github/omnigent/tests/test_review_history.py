@@ -239,6 +239,10 @@ class ReviewHistoryTest(unittest.TestCase):
                     canonical(body + suffix + "\n\nRaised by: delta-protocol-reviewer"),
                     canonical(body),
                 )
+        self.assertEqual(
+            canonical("Claim.\r\nRule: rule_01\r\nRaised by: reviewer\r\n"),
+            canonical("Claim."),
+        )
 
     def test_rule_like_text_outside_the_reserved_trailing_line_is_preserved(self) -> None:
         canonical = _load_module().canonical_finding_body

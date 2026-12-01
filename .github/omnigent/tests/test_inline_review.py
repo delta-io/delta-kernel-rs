@@ -168,7 +168,11 @@ class InlineReviewTest(unittest.TestCase):
 
         self.assertIn(f"AI_REVIEW_INLINE_START_{marker}", prompt)
         self.assertIn("Include every final retained Blocker, Should Fix and Nit", prompt)
-        self.assertIn("`Rule: rule_<id>`", prompt)
+        citation = self.inline_review.RULE_CITATION_EXAMPLE
+        self.assertIn(f"`{citation}`", prompt)
+        self.assertIsNotNone(self.inline_review.RULE_CITATION_RE.fullmatch(citation))
+        canonical = _load_module("review_history").canonical_finding_body
+        self.assertEqual(canonical(f"Claim.\n\n{citation}"), canonical("Claim."))
         for field in self.inline_review.INLINE_FINDING_FIELDS:
             self.assertIn(f'"{field}"', prompt)
         for heading in ("### Blocker 1", "### Should Fix 1", "### Nit 1"):
