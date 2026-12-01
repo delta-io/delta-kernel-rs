@@ -83,6 +83,35 @@ pub struct LogSegmentStats {
     pub total_commit_file_bytes: u64,
 }
 
+/// Statistics for the commit and compaction files selected for a full snapshot replay.
+///
+/// Excludes checkpoints, sidecars, CRCs, originals replaced by selected compactions, and commits
+/// retained only for timestamp lookup. A scan rooted in a CRC can read fewer files than this cover.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LogReplayStats {
+    /// Number of selected commit and compaction files.
+    pub num_files: u64,
+    /// Sum of the selected file sizes in bytes.
+    pub total_file_bytes: u64,
+}
+
+impl LogReplayStats {
+    fn try_from_paths<'a>(
+        paths: impl IntoIterator<Item = &'a ParsedLogPath>,
+    ) -> KernelResult<Self> {
+        paths
+            .into_iter()
+            .try_fold(Self::default(), |mut stats, path| {
+                stats.total_file_bytes = stats
+                    .total_file_bytes
+                    .checked_add(path.location.size)
+                    .ok_or_else(|| KernelError::generic("Log segment commit file size overflow"))?;
+                stats.num_files += 1;
+                Ok(stats)
+            })
+    }
+}
+
 /// Information about checkpoint reading for data skipping optimization.
 ///
 /// Returned alongside the actions iterator from checkpoint reading functions.
@@ -343,17 +372,20 @@ impl LogSegment {
     /// Returns replay file statistics for original commits, failing if original commits are
     /// unavailable or the byte sum overflows.
     pub(crate) fn stats(&self) -> KernelResult<LogSegmentStats> {
-        self.original_commit_paths(None)?.iter().try_fold(
-            LogSegmentStats::default(),
-            |mut stats, path| {
-                stats.total_commit_file_bytes = stats
-                    .total_commit_file_bytes
-                    .checked_add(path.location.size)
-                    .ok_or_else(|| KernelError::generic("Log segment commit file size overflow"))?;
-                stats.num_commit_files += 1;
-                Ok(stats)
-            },
-        )
+        let stats = LogReplayStats::try_from_paths(self.original_commit_paths(None)?)?;
+        Ok(LogSegmentStats {
+            num_commit_files: stats.num_files,
+            total_commit_file_bytes: stats.total_file_bytes,
+        })
+    }
+
+    pub(crate) fn replay_stats(&self, use_compactions: bool) -> KernelResult<LogReplayStats> {
+        let paths = if use_compactions {
+            self.find_commit_cover_paths(None)
+        } else {
+            self.original_commit_paths(None)?
+        };
+        LogReplayStats::try_from_paths(paths)
     }
 
     /// Creates a LogSegment for a newly created table at version 0 from a single commit file.

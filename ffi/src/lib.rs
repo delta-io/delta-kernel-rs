@@ -22,7 +22,9 @@ use delta_kernel::history_manager::{
 #[cfg(feature = "default-engine-base")]
 use delta_kernel::object_store::ObjectStore;
 use delta_kernel::schema::Schema;
-use delta_kernel::snapshot::{CheckpointWriteResult, LogSegmentStats, Snapshot, SnapshotRef};
+use delta_kernel::snapshot::{
+    CheckpointWriteResult, LogReplayStats, LogSegmentStats, Snapshot, SnapshotRef,
+};
 use delta_kernel::{Engine, EngineData, FileStats, KernelResult, Version};
 use delta_kernel_ffi_macros::handle_descriptor;
 use tracing::trace;
@@ -1457,6 +1459,48 @@ pub unsafe extern "C" fn snapshot_log_segment_stats(
     let result = catch_panic(|| {
         let snapshot = unsafe { snapshot.as_ref() };
         snapshot.log_segment_stats().map(FfiLogSegmentStats::from)
+    });
+    unsafe { result.into_extern_result(&engine.as_ref()) }
+}
+
+/// Statistics for the commit and compaction files selected for full snapshot replay.
+///
+/// Excludes checkpoints, sidecars, CRCs, originals replaced by selected compactions, and commits
+/// retained only for timestamp lookup. A scan rooted in a CRC can read fewer files than this cover.
+#[derive(Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct FfiLogReplayStats {
+    /// Number of selected commit and compaction files.
+    pub num_files: u64,
+    /// Sum of the selected file sizes in bytes.
+    pub total_file_bytes: u64,
+}
+
+impl From<LogReplayStats> for FfiLogReplayStats {
+    fn from(stats: LogReplayStats) -> Self {
+        Self {
+            num_files: stats.num_files,
+            total_file_bytes: stats.total_file_bytes,
+        }
+    }
+}
+
+/// Returns full-replay commit and compaction statistics without I/O.
+///
+/// Mirrors [`Snapshot::log_replay_stats`]. Borrows both handles and uses `engine` only to allocate
+/// errors. The returned value needs no release. The total selected file size must fit in `u64`.
+///
+/// # Safety
+///
+/// Caller must pass valid snapshot and engine handles, and retain ownership of both handles.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snapshot_log_replay_stats(
+    snapshot: Handle<SharedSnapshot>,
+    engine: Handle<SharedExternEngine>,
+) -> ExternResult<FfiLogReplayStats> {
+    let result = catch_panic(|| {
+        let snapshot = unsafe { snapshot.as_ref() };
+        snapshot.log_replay_stats().map(FfiLogReplayStats::from)
     });
     unsafe { result.into_extern_result(&engine.as_ref()) }
 }

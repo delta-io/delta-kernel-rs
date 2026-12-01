@@ -80,6 +80,8 @@ pub(crate) enum PublicationWatermark {
 /// [`KernelError::OriginalCommitsUnavailable`], separately from storage read failures.
 /// An exception is `Snapshot::compact_log`, which reports gaps in listed original commits as
 /// `DELTA_VERSIONS_NOT_CONTIGUOUS`.
+/// [`Snapshot::log_replay_stats`] reports the selected compaction and commit cover without
+/// requiring the covered originals.
 #[derive(Debug, Clone)]
 #[internal_api]
 pub(crate) struct SnapshotHint {
@@ -940,7 +942,13 @@ mod tests {
             .build(&PanicEngine);
         // Then AMT requires the complete original-commit inventory.
         if originals {
-            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(
+                result.unwrap().log_replay_stats().unwrap(),
+                crate::snapshot::LogReplayStats {
+                    num_files: 3,
+                    total_file_bytes: 3
+                }
+            );
         } else {
             assert_result_error_with_message(result, "compaction-only hints for adaptive metadata");
         }
@@ -1145,6 +1153,7 @@ mod tests {
             hinted.log_segment_stats().unwrap_err().without_backtrace(),
             KernelError::OriginalCommitsUnavailable { end_version: 3, .. }
         ));
+        assert_eq!(restored.log_replay_stats()?, hinted.log_replay_stats()?);
         assert_result_error_with_message(hinted.checkpoint(engine, None), missing_originals);
         // When reading the timestamp, then the latest original commit or a current ICT CRC is
         // needed.

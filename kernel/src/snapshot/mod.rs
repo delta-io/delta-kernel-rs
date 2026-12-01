@@ -105,7 +105,7 @@ pub use reader::SnapshotReader;
 use snapshot_crc::SnapshotCrc;
 
 pub use crate::error::SnapshotHintError;
-pub use crate::log_segment::LogSegmentStats;
+pub use crate::log_segment::{LogReplayStats, LogSegmentStats};
 
 /// A shared, thread-safe reference to a [`Snapshot`].
 pub type SnapshotRef = Arc<Snapshot>;
@@ -775,6 +775,16 @@ impl Snapshot {
     /// covered by compaction commits.
     pub fn log_segment_stats(&self) -> KernelResult<LogSegmentStats> {
         self.log_segment.stats()
+    }
+
+    /// Returns statistics for the commit files selected for full scan replay without I/O.
+    ///
+    /// Uses the scan's compaction selection policy, so covered originals are not counted twice.
+    /// Adaptive metadata tables use original commits. Excludes checkpoint files and ignores CRC
+    /// shortcuts; a scan that uses cached state can read fewer files. Returns zeros when a
+    /// checkpoint covers the entire snapshot. The total selected file size must fit in [`u64`].
+    pub fn log_replay_stats(&self) -> KernelResult<LogReplayStats> {
+        self.log_segment.replay_stats(!self.has_adaptive_metadata())
     }
 
     /// Returns the selected checkpoint's type when it is known without I/O: from completed

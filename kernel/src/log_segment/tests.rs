@@ -378,14 +378,29 @@ fn log_segment_stats_counts_only_replay_commits(
         },
     };
     match expected_bytes {
-        Some(total_commit_file_bytes) => assert_eq!(
-            segment.stats().unwrap(),
-            LogSegmentStats {
-                num_commit_files: sizes.len() as u64,
-                total_commit_file_bytes,
-            }
-        ),
-        None => assert_result_error_with_message(segment.stats(), "commit file size overflow"),
+        Some(total_commit_file_bytes) => {
+            assert_eq!(
+                segment.stats().unwrap(),
+                LogSegmentStats {
+                    num_commit_files: sizes.len() as u64,
+                    total_commit_file_bytes,
+                }
+            );
+            assert_eq!(
+                segment.replay_stats(true).unwrap(),
+                LogReplayStats {
+                    num_files: sizes.len() as u64,
+                    total_file_bytes: total_commit_file_bytes,
+                }
+            );
+        }
+        None => {
+            assert_result_error_with_message(segment.stats(), "commit file size overflow");
+            assert_result_error_with_message(
+                segment.replay_stats(true),
+                "commit file size overflow",
+            );
+        }
     }
 }
 
@@ -420,7 +435,7 @@ fn log_segment_stats_counts_only_replay_commits(
     &[(2, 2), (0, 1)],
     None,
 )]
-fn original_stats_require_originals_even_with_compaction_coverage(
+fn original_and_replay_stats_distinguish_compactions(
     #[case] commit_sizes: &[u64],
     #[case] compactions: &[(Version, Version, u64)],
     #[case] expected_cover: &[(Version, Version)],
@@ -484,19 +499,43 @@ fn original_stats_require_originals_even_with_compaction_coverage(
         .iter()
         .try_fold(0u64, |total, file| total.checked_add(file.size));
     assert_eq!(cover_bytes, expected_bytes);
+    match expected_bytes {
+        Some(total_file_bytes) => assert_eq!(
+            segment.replay_stats(true).unwrap(),
+            LogReplayStats {
+                num_files: expected_cover.len() as u64,
+                total_file_bytes,
+            }
+        ),
+        None => assert_result_error_with_message(
+            segment.replay_stats(true),
+            "commit file size overflow",
+        ),
+    }
     if omit_covered_originals {
-        let error = segment.stats().unwrap_err();
-        assert!(matches!(
-            error.without_backtrace(),
-            KernelError::OriginalCommitsUnavailable { start_version: 0, end_version }
-                if *end_version == segment.end_version
-        ));
+        for error in [
+            segment.stats().unwrap_err(),
+            segment.replay_stats(false).unwrap_err(),
+        ] {
+            assert!(matches!(
+                error.without_backtrace(),
+                KernelError::OriginalCommitsUnavailable { start_version: 0, end_version }
+                    if *end_version == segment.end_version
+            ));
+        }
     } else {
         assert_eq!(
             segment.stats().unwrap(),
             LogSegmentStats {
                 num_commit_files: commit_sizes.len() as u64,
                 total_commit_file_bytes: commit_sizes.iter().sum(),
+            }
+        );
+        assert_eq!(
+            segment.replay_stats(false).unwrap(),
+            LogReplayStats {
+                num_files: commit_sizes.len() as u64,
+                total_file_bytes: commit_sizes.iter().sum(),
             }
         );
     }

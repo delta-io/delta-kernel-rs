@@ -30,12 +30,12 @@ use crate::ffi_test_utils::{
 };
 use crate::log_path::FfiLogPath;
 use crate::{
-    FfiFileStats, FfiIncrementalReplay, FfiLogSegmentStats, KernelI64Slice, KernelStringSlice,
-    OptionalValue, SharedExternEngine, engine_to_handle, free_engine, free_snapshot,
-    get_snapshot_builder, get_snapshot_builder_from, snapshot_builder_build,
+    FfiFileStats, FfiIncrementalReplay, FfiLogReplayStats, FfiLogSegmentStats, KernelI64Slice,
+    KernelStringSlice, OptionalValue, SharedExternEngine, engine_to_handle, free_engine,
+    free_snapshot, get_snapshot_builder, get_snapshot_builder_from, snapshot_builder_build,
     snapshot_builder_with_correlation_id, snapshot_builder_with_incremental_crc_replay,
     snapshot_builder_with_max_catalog_version, snapshot_builder_with_version,
-    snapshot_log_segment_stats, snapshot_timestamp,
+    snapshot_log_replay_stats, snapshot_log_segment_stats, snapshot_timestamp,
 };
 
 fn slice(value: &'static str) -> KernelStringSlice {
@@ -219,6 +219,8 @@ fn log_segment_stats_borrows_handles_and_propagates_errors_without_io(
     for _ in 0..2 {
         let result =
             unsafe { snapshot_log_segment_stats(snapshot.shallow_copy(), engine.shallow_copy()) };
+        let replay_result =
+            unsafe { snapshot_log_replay_stats(snapshot.shallow_copy(), engine.shallow_copy()) };
         match expected_bytes {
             Some(total_commit_file_bytes) => {
                 let stats = ok_or_panic(result);
@@ -236,12 +238,26 @@ fn log_segment_stats_borrows_handles_and_propagates_errors_without_io(
                         .unwrap()
                         .into()
                 );
+                assert_eq!(
+                    ok_or_panic(replay_result),
+                    FfiLogReplayStats {
+                        num_files: 2,
+                        total_file_bytes: total_commit_file_bytes
+                    }
+                );
             }
-            None => assert_extern_result_error_contains(
-                result,
-                FFIKernelError::GenericError,
-                "commit file size overflow",
-            ),
+            None => {
+                assert_extern_result_error_contains(
+                    result,
+                    FFIKernelError::GenericError,
+                    "commit file size overflow",
+                );
+                assert_extern_result_error_contains(
+                    replay_result,
+                    FFIKernelError::GenericError,
+                    "commit file size overflow",
+                );
+            }
         }
     }
     unsafe {
@@ -254,7 +270,7 @@ fn log_segment_stats_borrows_handles_and_propagates_errors_without_io(
 #[case::complete_originals(true, true)]
 #[case::latest_original_only(false, true)]
 #[case::compaction_only(false, false)]
-fn compacted_hint_reports_missing_originals_without_io(
+fn compacted_hint_reports_replay_stats_and_missing_originals_without_io(
     #[case] all_originals: bool,
     #[case] latest_original: bool,
 ) {
@@ -292,6 +308,19 @@ fn compacted_hint_reports_missing_originals_without_io(
     let snapshot = unsafe { ok_or_panic(snapshot_builder_build(builder)) };
     // Then getters require the relevant original commits and preserve borrowed handles.
     for _ in 0..2 {
+        let stats = unsafe {
+            ok_or_panic(snapshot_log_replay_stats(
+                snapshot.shallow_copy(),
+                engine.shallow_copy(),
+            ))
+        };
+        assert_eq!(
+            stats,
+            FfiLogReplayStats {
+                num_files: 1,
+                total_file_bytes: 9
+            }
+        );
         let originals =
             unsafe { snapshot_log_segment_stats(snapshot.shallow_copy(), engine.shallow_copy()) };
         if all_originals {
