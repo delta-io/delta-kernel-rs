@@ -668,9 +668,12 @@ mod tests {
             assert_eq!(actual.len(), 1);
             let stats_json = actual[0]["add"]["stats"].as_str().unwrap();
             assert_eq!(
-                serde_json::from_str::<Value>(stats_json).map_err(KernelError::from)?,
-                source_stats
+                &serde_json::from_str::<Value>(stats_json).map_err(KernelError::from)?,
+                if has_json { &expected } else { &source_stats }
             );
+            if has_json {
+                assert_eq!(stats_json, expected.to_string());
+            }
             if parsed {
                 assert_eq!(
                     actual[0]["add"]["stats_parsed"],

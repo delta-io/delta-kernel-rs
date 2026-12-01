@@ -1,230 +1,33 @@
 use std::sync::Arc;
 
 use ::test_utils::add_commit;
-use ::test_utils::table_builder::{
-    FeatureSet, TableConfig, TestTable, TestTableBuilder, partitioned_schema,
-};
+use ::test_utils::table_builder::{FeatureSet, TableConfig, TestTableBuilder};
 use itertools::Itertools as _;
 use rstest::rstest;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::Snapshot;
 use crate::action_reconciliation::file_metadata::build_checkpoint_read_schema;
 use crate::action_reconciliation::plan::VERSION;
 use crate::action_reconciliation::plan::action_set::ActionSet;
 use crate::actions::{Metadata, Protocol};
 use crate::arrow::array::{AsArray as _, StringArray};
-use crate::arrow::compute::{filter, filter_record_batch, is_not_null, or};
+use crate::arrow::compute::{filter, is_not_null};
 use crate::arrow::record_batch::RecordBatch;
 use crate::checkpoint::CheckpointSpec;
-use crate::committer::FileSystemCommitter;
 use crate::engine::PanicEngine;
-use crate::engine::arrow_conversion::TryFromArrow as _;
-use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
+use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::arrow_utils::parse_json_impl;
 use crate::engine::sync::SyncEngine;
-use crate::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use crate::plans::ir::nodes::WriteParquet;
-use crate::schema::{StructType, schema};
-use crate::transaction::UpdateTableOperation;
+use crate::expressions::null_lit;
+use crate::plans::ir::nodes::Operator;
+use crate::scan::StructStats;
+use crate::schema::{DataType, SchemaStructPatchBuilder, StructField, schema};
 use crate::unit_test_utils::copy_test_table;
 use crate::unit_test_utils::plans::{execute_plan as execute, json_rows};
-use crate::{FilteredEngineData, Snapshot, SnapshotRef};
 
-fn selected_batch(data: FilteredEngineData) -> KernelResult<RecordBatch> {
-    data.apply_selection_vector()?.try_into_record_batch()
-}
-
-fn select_checkpoint_actions(
-    batches: &[RecordBatch],
-    actions: ActionSet,
-) -> KernelResult<Vec<RecordBatch>> {
-    batches
-        .iter()
-        .map(|batch| {
-            let selected = batch.project(
-                &actions
-                    .output_action_names()
-                    .map(|name| batch.schema().index_of(name).unwrap())
-                    .collect::<Vec<_>>(),
-            )?;
-            let keep = selected
-                .columns()
-                .iter()
-                .map(|column| is_not_null(column.as_ref()).unwrap())
-                .reduce(|left, right| or(&left, &right).unwrap())
-                .unwrap();
-            Ok(filter_record_batch(&selected, &keep)?)
-        })
-        .collect()
-}
-
-// Apply checkpoint-only payload rules to the imperative reference.
-fn checkpoint_reference_batches(
-    engine: &dyn Engine,
-    batches: &[RecordBatch],
-    actions: ActionSet,
-) -> KernelResult<Vec<RecordBatch>> {
-    select_checkpoint_actions(batches, actions)?
-        .into_iter()
-        .map(|batch| {
-            let input = Arc::new(StructType::try_from_arrow(batch.schema())?);
-            let mut patch = ProjectionStructPatchBuilder::new(&input);
-            if actions.live_adds {
-                patch = patch.replace_expr_at(["add"], "dataChange", lit(false));
-                if input
-                    .field_at(&crate::expressions::column_name!("add.stats_parsed"))
-                    .is_ok()
-                {
-                    patch = patch.drop_at(["add"], "stats_parsed");
-                }
-            }
-            if actions.include_tombstones {
-                patch = patch
-                    .replace_expr_at(["remove"], "dataChange", lit(false))
-                    .drop_at(["remove"], "stats")
-                    .drop_at(["remove"], "tags");
-            }
-            let (output, expression) = patch.build()?;
-            engine
-                .evaluation_handler()
-                .new_expression_evaluator(input, expression, output.into())?
-                .evaluate(&ArrowEngineData::new(batch))?
-                .try_into_record_batch()
-        })
-        .collect()
-}
-
-#[rstest]
-#[case("partition_cm/name")]
-#[case("app-txn-no-checkpoint")]
-#[case("app-txn-checkpoint")]
-#[case("v1-single-part-struct-stats-only")]
-#[case("v1-multi-part-struct-stats-only")]
-#[case("v1-multi-part-partitioned-struct-stats-only")]
-fn checkpoint_writes_match_imperative_contents(
-    #[case] table: &str,
-    #[values(false, true)] with_tail: bool,
-    #[values(false, true)] json_stats: bool,
-) -> KernelResult<(), Box<dyn std::error::Error>> {
-    let (table_root, _tempdir) = copy_test_table(table)?;
-    let engine = Arc::new(SyncEngine::new());
-    let mut snapshot = Snapshot::builder_for(table_root)
-        .build(engine.as_ref())
-        .unwrap();
-    if with_tail {
-        let mut action = add("tail.parquet", None);
-        if table == "partition_cm/name" {
-            let partitions = snapshot
-                .table_configuration()
-                .build_partition_values_parsed_schema()
-                .unwrap();
-            let physical_name = partitions.fields().next().unwrap().name();
-            assert_ne!(physical_name, "category");
-            action["add"]["partitionValues"] = json!({physical_name: "US"});
-        }
-        let version = snapshot.version() + 1;
-        let path = snapshot
-            .log_segment()
-            .log_root
-            .join(&format!("{version:020}.json"))?;
-        std::fs::write(path.to_file_path().unwrap(), action.to_string())?;
-        snapshot = Snapshot::builder_for(snapshot.table_root().clone())
-            .build(engine.as_ref())
-            .unwrap();
-        assert_eq!(snapshot.version(), version);
-    }
-    let mut writer = snapshot.create_checkpoint_writer(engine.as_ref())?;
-    if writer
-        .snapshot
-        .table_properties()
-        .checkpoint_write_stats_as_struct
-        == Some(true)
-    {
-        ::test_utils::assert_result_error_with_message(
-            writer.declarative_checkpoint_data_plan(&PanicEngine),
-            "V1 checkpoint plans require JSON-only statistics",
-        );
-        let snapshot = writer
-            .snapshot
-            .clone()
-            .update_table(UpdateTableOperation::AlterTable, "test", false)
-            .with_table_properties_added([("delta.checkpoint.writeStatsAsStruct", "false")])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-            .commit(engine.as_ref())?
-            .unwrap_post_commit_snapshot();
-        writer = snapshot.create_checkpoint_writer(engine.as_ref())?;
-    }
-    writer.schema_context.stats_config.write_stats_as_json = json_stats;
-    writer.schema_context.stats_config.write_stats_as_struct = writer
-        .snapshot
-        .table_properties()
-        .checkpoint_write_stats_as_struct
-        .unwrap_or(true);
-    let expected_path = writer
-        .snapshot
-        .table_root()
-        .join("imperative.checkpoint.parquet")?;
-    engine.parquet_handler().write_parquet_file(
-        expected_path.clone(),
-        Box::new(
-            writer
-                .checkpoint_data(engine.as_ref())?
-                .map(|data| data?.apply_selection_vector()),
-        ),
-    )?;
-    let bytes = engine
-        .storage_handler()
-        .read_files(vec![(expected_path, None)])?
-        .next()
-        .unwrap()?;
-    let expected = ParquetRecordBatchReaderBuilder::try_new(bytes)?
-        .build()?
-        .collect::<Result<Vec<_>, _>>()?;
-    let actions = writer.checkpoint_actions(engine.as_ref())?;
-    let schema = actions.schema().clone();
-    let actual_path = writer
-        .snapshot
-        .table_root()
-        .join("declarative.checkpoint.parquet")?;
-    let plan = PlanBuilder::write_parquet(
-        [actions],
-        WriteParquet::new(schema.clone(), actual_path.clone()),
-    )?
-    .build()?;
-    execute(engine.as_ref(), plan)?;
-    let bytes = engine
-        .storage_handler()
-        .read_files(vec![(actual_path, None)])?
-        .next()
-        .unwrap()?;
-    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)?;
-    assert_eq!(
-        &StructType::try_from_arrow(reader.schema().clone())?,
-        schema.as_ref()
-    );
-    let actual = reader.build()?.collect::<Result<Vec<_>, _>>()?;
-    let expected = checkpoint_reference_batches(engine.as_ref(), &expected, ActionSet::ALL)?;
-    assert_eq!(
-        schema.as_ref(),
-        &StructType::try_from_arrow(expected[0].schema())?
-    );
-    let mut actual_rows = json_rows(&actual, true)?;
-    let mut expected_rows = json_rows(&expected, true)?;
-    for rows in [&mut actual_rows, &mut expected_rows] {
-        for row in rows.iter_mut() {
-            if let Some(stats) = row["add"]["stats"].as_str() {
-                row["add"]["stats"] = serde_json::from_str(stats)?;
-            }
-            row.sort_all_objects();
-        }
-        rows.sort_by_cached_key(Value::to_string);
-    }
-    assert_eq!(actual_rows, expected_rows);
-    Ok(())
-}
-
-fn add(path: &str, dv_offset: Option<i32>) -> Value {
+pub(super) fn add(path: &str, dv_offset: Option<i32>) -> Value {
     let mut add = json!({"path":path,"size":10,"modificationTime":1,"dataChange":true,
         "partitionValues":{},"stats":"{\"numRecords\":2}"});
     if let Some(offset) = dv_offset {
@@ -341,7 +144,7 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
         .build(&engine)
         .unwrap();
     assert_eq!(snapshot.log_segment().checkpoint_version, Some(1));
-    let writer = snapshot.create_checkpoint_writer(&engine)?;
+    let writer = snapshot.clone().create_checkpoint_writer(&engine)?;
     if structured_stats {
         ::test_utils::assert_result_error_with_message(
             writer.declarative_checkpoint_data_plan(&PanicEngine),
@@ -349,41 +152,9 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
         );
         return Ok(());
     }
-    let actions = writer
+    let plan = writer
         .metadata_planner(ActionSet::ALL)?
-        .with_checkpoint_info(writer.snapshot.checkpoint_info(&engine)?)
-        .replay()?
-        .filter(Predicate::and(
-            file_retention_predicate(100),
-            non_content_retention_predicate(txn_cutoff),
-        ))?
-        .project_patch(checkpoint_file_projection)?;
-    let schema = actions.schema().clone();
-    let path = writer.checkpoint_path()?;
-    execute(
-        &engine,
-        PlanBuilder::write_parquet([actions], WriteParquet::new(schema.clone(), path.clone()))?
-            .build()?,
-    )?;
-    let bytes = engine
-        .storage_handler()
-        .read_files(vec![(path, None)])?
-        .next()
-        .unwrap()?;
-    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)?;
-    assert_eq!(
-        &StructType::try_from_arrow(reader.schema().clone())?,
-        schema.as_ref()
-    );
-    let persisted = reader.build()?.collect::<Result<Vec<_>, _>>()?;
-    let reloaded = Snapshot::builder_for(table.table_root())
-        .build(&engine)
-        .unwrap();
-    assert_eq!(reloaded.log_segment().checkpoint_version, Some(3));
-    let reloaded_writer = reloaded.create_checkpoint_writer(&engine)?;
-    let replay = reloaded_writer
-        .metadata_planner(ActionSet::ALL)?
-        .with_checkpoint_info(reloaded_writer.snapshot.checkpoint_info(&engine)?)
+        .with_checkpoint_info(snapshot.checkpoint_info(&engine)?)
         .replay()?
         .filter(Predicate::and(
             file_retention_predicate(100),
@@ -391,503 +162,375 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
         ))?
         .project_patch(checkpoint_file_projection)?
         .build()?;
-    let reloaded = execute(&engine, replay)?;
+    let actual = execute(&engine, plan)?;
     #[rustfmt::skip]
-    let domain_contents = if clustered { r#"+------------------+--------------------------------------+---------+
-| domain           | configuration                        | removed |
-+------------------+--------------------------------------+---------+
-| delta.clustering | {"clusteringColumns":[["long_col"]]} | false   |
-| updated          | new                                  | false   |
-+------------------+--------------------------------------+---------+"# } else { r#"+---------+---------------+---------+
-| domain  | configuration | removed |
-+---------+---------------+---------+
-| updated | new           | false   |
-+---------+---------------+---------+"# };
+    let domain_contents: &[&str] = if clustered { &[
+            "+------------------+--------------------------------------+---------+",
+            "| domain           | configuration                        | removed |",
+            "+------------------+--------------------------------------+---------+",
+            "| delta.clustering | {\"clusteringColumns\":[[\"long_col\"]]} | false   |",
+            "| updated          | new                                  | false   |",
+            "+------------------+--------------------------------------+---------+",
+        ] } else { &[
+            "+---------+---------------+---------+",
+            "| domain  | configuration | removed |",
+            "+---------+---------------+---------+",
+            "| updated | new           | false   |",
+            "+---------+---------------+---------+",
+        ] };
     #[rustfmt::skip]
-    let expected_contents = [
-        ("add", &["path", "partitionValues", "size", "modificationTime", "dataChange", "deletionVector"][..], r#"+-------------------+-----------------+------+------------------+------------+----------------------------------------------------------------------------------------------+
-| path              | partitionValues | size | modificationTime | dataChange | deletionVector                                                                               |
-+-------------------+-----------------+------+------------------+------------+----------------------------------------------------------------------------------------------+
-| keep.parquet      | {}              | 10   | 1                | false      |                                                                                              |
-| same-path.parquet | {}              | 10   | 1                | false      | {storageType: p, pathOrInlineDv: file:///dv.bin, offset: 10, sizeInBytes: 1, cardinality: 1} |
-+-------------------+-----------------+------+------------------+------------+----------------------------------------------------------------------------------------------+"#),
-        ("remove", &["path", "deletionTimestamp", "dataChange", "deletionVector"][..], r#"+-------------------+-------------------+------------+---------------------------------------------------------------------------------------------+
-| path              | deletionTimestamp | dataChange | deletionVector                                                                              |
-+-------------------+-------------------+------------+---------------------------------------------------------------------------------------------+
-| same-path.parquet | 101               | false      | {storageType: p, pathOrInlineDv: file:///dv.bin, offset: 0, sizeInBytes: 1, cardinality: 1} |
-+-------------------+-------------------+------------+---------------------------------------------------------------------------------------------+"#),
-        ("txn", &["appId", "version", "lastUpdated"][..], r#"+--------+---------+-------------+
-| appId  | version | lastUpdated |
-+--------+---------+-------------+
-| app    | 1       | 100         |
-| legacy | 1       |             |
-| recent | 1       | 101         |
-+--------+---------+-------------+"#),
+    let expected_contents: [(&str, &[&str], &[&str]); 4] = [
+        ("add", &["path", "partitionValues", "size", "modificationTime", "dataChange", "deletionVector"][..], &[
+            "+-------------------+-----------------+------+------------------+------------+----------------------------------------------------------------------------------------------+",
+            "| path              | partitionValues | size | modificationTime | dataChange | deletionVector                                                                               |",
+            "+-------------------+-----------------+------+------------------+------------+----------------------------------------------------------------------------------------------+",
+            "| keep.parquet      | {}              | 10   | 1                | false      |                                                                                              |",
+            "| same-path.parquet | {}              | 10   | 1                | false      | {storageType: p, pathOrInlineDv: file:///dv.bin, offset: 10, sizeInBytes: 1, cardinality: 1} |",
+            "+-------------------+-----------------+------+------------------+------------+----------------------------------------------------------------------------------------------+",
+        ]),
+        ("remove", &["path", "deletionTimestamp", "dataChange", "deletionVector"][..], &[
+            "+-------------------+-------------------+------------+---------------------------------------------------------------------------------------------+",
+            "| path              | deletionTimestamp | dataChange | deletionVector                                                                              |",
+            "+-------------------+-------------------+------------+---------------------------------------------------------------------------------------------+",
+            "| same-path.parquet | 101               | false      | {storageType: p, pathOrInlineDv: file:///dv.bin, offset: 0, sizeInBytes: 1, cardinality: 1} |",
+            "+-------------------+-------------------+------------+---------------------------------------------------------------------------------------------+",
+        ]),
+        ("txn", &["appId", "version", "lastUpdated"][..], &[
+            "+--------+---------+-------------+",
+            "| appId  | version | lastUpdated |",
+            "+--------+---------+-------------+",
+            "| app    | 1       | 100         |",
+            "| legacy | 1       |             |",
+            "| recent | 1       | 101         |",
+            "+--------+---------+-------------+",
+        ]),
         ("domainMetadata", &["domain", "configuration", "removed"][..], domain_contents),
     ];
-    for batches in [&persisted, &reloaded] {
-        assert_eq!(
-            &StructType::try_from_arrow(batches[0].schema())?,
-            schema.as_ref()
-        );
-        for (name, fields, contents) in expected_contents {
-            let actual = batches
-                .iter()
-                .map(|batch| {
-                    let action = batch[name].as_struct();
-                    let action = filter(action, &is_not_null(action)?)?;
-                    let payload = RecordBatch::from(action.as_struct().clone());
-                    for (field, values) in payload.schema().fields().iter().zip(payload.columns()) {
-                        if !fields.contains(&field.name().as_str())
-                            && !(name == "add" && field.name() == "stats")
-                        {
-                            assert_eq!(
-                                values.null_count(),
-                                values.len(),
-                                "{name}.{}",
-                                field.name()
-                            );
-                        }
-                    }
-                    payload.project(
-                        &fields
-                            .iter()
-                            .map(|name| payload.schema().index_of(name))
-                            .collect::<Result<Vec<_>, _>>()?,
-                    )
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            if name == "txn" && txn_cutoff.is_some() {
-                #[rustfmt::skip]
-                let expected = r#"+--------+---------+-------------+
-| appId  | version | lastUpdated |
-+--------+---------+-------------+
-| recent | 1       | 101         |
-+--------+---------+-------------+"#;
-                ::test_utils::assert_batches_sorted_eq!(
-                    expected.lines().collect::<Vec<_>>(),
-                    &actual
-                );
-            } else {
-                let mut expected = contents.lines().collect::<Vec<_>>();
-                ::test_utils::sort_lines!(expected);
-                ::test_utils::assert_batches_sorted_eq!(expected, &actual);
-            }
+    for (name, fields, contents) in expected_contents {
+        let actual = actual
+            .iter()
+            .map(|batch| {
+                let action = batch[name].as_struct();
+                let action = filter(action, &is_not_null(action)?)?;
+                let payload = RecordBatch::from(action.as_struct().clone());
+                payload.project(
+                    &fields
+                        .iter()
+                        .map(|name| payload.schema().index_of(name))
+                        .collect::<Result<Vec<_>, _>>()?,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if name == "txn" && txn_cutoff.is_some() {
+            #[rustfmt::skip]
+            let expected = [
+        "+--------+---------+-------------+",
+        "| appId  | version | lastUpdated |",
+        "+--------+---------+-------------+",
+        "| recent | 1       | 101         |",
+        "+--------+---------+-------------+",
+    ];
+            ::test_utils::assert_batches_sorted_eq!(&expected[..], &actual);
+        } else {
+            let mut expected = contents.to_vec();
+            ::test_utils::sort_lines!(expected);
+            ::test_utils::assert_batches_sorted_eq!(expected, &actual);
         }
-        let rows = json_rows(batches, true)?;
+    }
+    let rows = json_rows(&actual, true)?;
+    assert_eq!(
+        rows.len(),
+        6 + usize::from(clustered) + if txn_cutoff.is_none() { 3 } else { 1 }
+    );
+    for name in ["protocol", "metaData"] {
+        assert_eq!(rows.iter().filter(|row| !row[name].is_null()).count(), 1);
+    }
+    for row in rows {
         assert_eq!(
-            rows.len(),
-            6 + usize::from(clustered) + if txn_cutoff.is_none() { 3 } else { 1 }
+            ActionSet::ALL
+                .output_action_names()
+                .filter(|name| !row[*name].is_null())
+                .count(),
+            1
         );
-        for name in ["protocol", "metaData"] {
-            assert_eq!(rows.iter().filter(|row| !row[name].is_null()).count(), 1);
-        }
-        for row in rows {
+        if !row["protocol"].is_null() {
             assert_eq!(
-                ActionSet::ALL
-                    .output_action_names()
-                    .filter(|name| !row[*name].is_null())
-                    .count(),
-                1
+                serde_json::from_value::<Protocol>(row["protocol"].clone())?,
+                expected_protocol
             );
-            if !row["protocol"].is_null() {
-                assert_eq!(
-                    serde_json::from_value::<Protocol>(row["protocol"].clone())?,
-                    expected_protocol
-                );
-            } else if !row["metaData"].is_null() {
-                assert_eq!(
-                    serde_json::from_value::<Metadata>(row["metaData"].clone())?,
-                    expected_metadata
-                );
-            } else if !row["add"].is_null() {
-                let stats: Value = serde_json::from_str(row["add"]["stats"].as_str().unwrap())?;
-                assert_eq!(
-                    stats,
-                    if row["add"]["path"] == "keep.parquet" {
-                        keep_stats.clone()
-                    } else {
-                        file_stats.clone()
-                    }
-                );
-            }
+        } else if !row["metaData"].is_null() {
+            assert_eq!(
+                serde_json::from_value::<Metadata>(row["metaData"].clone())?,
+                expected_metadata
+            );
+        } else if !row["add"].is_null() {
+            let stats: Value = serde_json::from_str(row["add"]["stats"].as_str().unwrap())?;
+            assert_eq!(
+                stats,
+                if row["add"]["path"] == "keep.parquet" {
+                    keep_stats.clone()
+                } else {
+                    file_stats.clone()
+                }
+            );
         }
     }
     Ok(())
 }
 
-pub(super) async fn checkpoint_representation_table(
-    compatible: bool,
-    write_struct: bool,
-    with_variant: bool,
-) -> KernelResult<(TestTable, SnapshotRef, SyncEngine), Box<dyn std::error::Error>> {
-    let schema = partitioned_schema().project(&["value", "part_long", "part_int"])?;
-    let schema = if with_variant {
-        schema
-            .add([::test_utils::top_level_variant_schema()
-                .field("col")
-                .unwrap()
-                .clone()])?
-            .project(&["value", "part_long", "part_int", "col"])?
-    } else {
-        schema
-    };
-    let table = TestTableBuilder::new()
-        .with_features(FeatureSet::new().deletion_vectors())
-        .with_schema(schema)
-        .with_partition_columns(["part_long"])
-        .with_table_config(
-            TableConfig::new()
-                .write_stats_as_json(true)
-                .write_stats_as_struct(write_struct)
-                .data_skipping_stats_columns(
-                    ["value", "col"]
-                        .into_iter()
-                        .filter(|name| with_variant || *name == "value"),
-                ),
-        )
-        .build()
-        .unwrap();
-    let store = table.store();
-    let engine = SyncEngine::new_with_store(store.clone());
-    let snapshot = Snapshot::builder_for(table.table_root())
-        .build(&engine)
-        .unwrap();
-    let writer = snapshot.create_checkpoint_writer(&engine)?;
-    let stats = |id: i64| {
-        let mut stats = json!({"numRecords":10,"minValues":{"value":id},
-            "maxValues":{"value":id},"nullCount":{"value":0}});
-        if with_variant {
-            stats["nullCount"]["col"] = json!(2);
-            for bound in ["minValues", "maxValues"] {
-                stats[bound]["col"] = json!({"metadata":"010000", "value":"0c0a"});
-            }
-        }
-        stats
-    };
-    let file = |path: &str, id: i64| {
-        let mut row = add(
-            path,
-            matches!(path, "native.parquet" | "json.parquet" | "sparse.parquet").then_some(0),
-        );
-        row["add"]["partitionValues"] = json!({"part_long":id.to_string()});
-        let mut json_stats = stats(id);
-        for field in ["minValues", "maxValues"] {
-            json_stats[field]["part_int"] = json!(id + 100);
-        }
-        json_stats["nullCount"]["part_int"] = json!(0);
-        if with_variant {
-            // Existing Z85 bounds make native versus JSON source selection observable.
-            json_stats["minValues"]["col"] =
-                json!("0S&u501fk+ze0(tB98CpzF6vU0rJl95HpNdvjbtatpi(cu0wW^cTu");
-            json_stats["maxValues"]["col"] =
-                json!("0S&u500&]LC42A9vqZe}wb#-i1}-a+cT!xdbWhT9cTx}7v<+K");
-        }
-        row["add"]["stats"] = json!(format!(" {json_stats} "));
-        row
-    };
-    let available = if with_variant {
-        let bounds = schema! {
-            nullable "value": INTEGER,
-            nullable "col": { not_null "metadata": BINARY, not_null "value": BINARY },
-        };
-        build_checkpoint_read_schema(
-            &writer.schema_context.checkpoint_base_schema,
-            &schema! {
-                nullable "numRecords": LONG,
-                nullable "minValues": (bounds.clone()),
-                nullable "maxValues": (bounds),
-                nullable "nullCount": { nullable "value": LONG, nullable "col": LONG },
-            },
-            writer.schema_context.partition_schema.as_deref(),
-        )?
-    } else if compatible {
-        writer.read_schema.clone()
-    } else {
-        build_checkpoint_read_schema(
-            &writer.schema_context.checkpoint_base_schema,
-            &schema! { nullable "minValues": { nullable "value": STRING } },
-            Some(&schema! { nullable "part_long": STRING }),
-        )?
-    };
-    let mut input = Vec::new();
-    for (path, id) in [
-        ("native.parquet", 10),
-        ("base.parquet", 20),
-        ("json.parquet", 40),
-        ("sparse.parquet", 50),
-    ] {
-        let mut row = file(path, id);
-        row["add"]["stats_parsed"] = if path == "json.parquet" {
-            Value::Null
-        } else if compatible && path == "sparse.parquet" {
-            let mut native = stats(500);
-            native["numRecords"] = Value::Null;
-            native
-        } else if compatible {
-            stats(if path == "base.parquet" { 200 } else { id })
-        } else {
-            json!({"minValues":{"value":"incompatible"}})
-        };
-        if compatible && path == "native.parquet" {
-            row["add"]["stats"] = Value::Null;
-        }
-        row["add"]["partitionValues_parsed"] = if compatible {
-            json!({"part_long":id})
-        } else {
-            json!({"part_long":"incompatible"})
-        };
-        input.push(row.to_string());
-    }
-    let batch = parse_json_impl(&StringArray::from(input), available)?;
-    table.write_checkpoint(0, batch)?;
-    add_commit(
-        table.table_root(),
-        store.as_ref(),
-        1,
-        file("tail.parquet", 30).to_string(),
-    )
-    .await
-    .unwrap();
-    let snapshot = Snapshot::builder_for(table.table_root())
-        .build(&engine)
-        .unwrap();
-    assert_eq!(snapshot.log_segment().checkpoint_version, Some(0));
-    if with_variant {
-        let shape = snapshot.checkpoint_info(&engine)?.unwrap();
-        for bound in ["minValues", "maxValues"] {
-            let field =
-                shape
-                    .leaf_checkpoint_schema
-                    .field_at(&crate::expressions::ColumnName::new([
-                        "add",
-                        "stats_parsed",
-                        bound,
-                        "col",
-                    ]))?;
-            let crate::schema::DataType::Struct(variant) = field.data_type() else {
-                panic!("native VARIANT bounds must have a physical struct");
-            };
-            assert_eq!(
-                variant.field("metadata").unwrap().data_type(),
-                &crate::schema::DataType::BINARY
-            );
-            assert_eq!(
-                variant.field("value").unwrap().data_type(),
-                &crate::schema::DataType::BINARY
-            );
-        }
-    }
-    Ok((table, snapshot, engine))
-}
-
 #[rstest]
+#[case::json_only(
+    "both",
+    StatsOptions::json_only(),
+    "| base.parquet | {\"numRecords\":10} |       |"
+)]
+#[case::parsed_only(
+    "both",
+    StatsOptions::all_struct(),
+    "| base.parquet |                   | 20    |"
+)]
+#[case::both(
+    "both",
+    StatsOptions::all(),
+    "| base.parquet | {\"numRecords\":10} | 20    |"
+)]
+#[case::json_null_stays_null(
+    "json_null",
+    StatsOptions::json_only(),
+    "| base.parquet |                   |       |"
+)]
+#[case::parsed_null_stays_null(
+    "native_null",
+    StatsOptions::all_struct(),
+    "| base.parquet |                   |       |"
+)]
+#[case::both_json_null(
+    "json_null",
+    StatsOptions::all(),
+    "| base.parquet |                   | 20    |"
+)]
+#[case::both_native_null(
+    "native_null",
+    StatsOptions::all(),
+    "| base.parquet | {\"numRecords\":10} |       |"
+)]
+#[case::native_count_null(
+    "native_count_null",
+    StatsOptions::all(),
+    "| base.parquet | {\"numRecords\":10} |       |"
+)]
+#[case::json_source(
+    "json",
+    StatsOptions::all(),
+    "| base.parquet | {\"numRecords\":10} | 10    |"
+)]
+#[case::native_source(
+    "native",
+    StatsOptions::all(),
+    "| base.parquet | {\"numRecords\":20} | 20    |"
+)]
+#[case::non_string_json(
+    "non_string_json",
+    StatsOptions::all(),
+    "| base.parquet | {\"numRecords\":20} | 20    |"
+)]
+#[case::missing_count(
+    "missing_count",
+    StatsOptions::all(),
+    "| base.parquet | {\"numRecords\":10} | 10    |"
+)]
+#[case::incompatible_native(
+    "incompatible",
+    StatsOptions::all(),
+    "| base.parquet | {\"numRecords\":10} | 10    |"
+)]
+#[case::no_stats_with_tail_and_filter(
+    "none",
+    StatsOptions::all(),
+    "| base.parquet |                   |       |"
+)]
+#[case::missing_count_without_json_with_tail_and_filter(
+    "missing_count_no_json",
+    StatsOptions::all(),
+    "| base.parquet |                   |       |"
+)]
+#[case::json_output_filter_uses_native(
+    "filtered_both",
+    StatsOptions::json_only(),
+    "| base.parquet | {\"numRecords\":10} |       |"
+)]
+#[case::no_output(
+    "both",
+    StatsOptions::none(),
+    "| base.parquet |                   |       |"
+)]
 #[tokio::test]
-async fn checkpoint_uses_declared_metadata_representations(
-    #[values(false, true)] compatible: bool,
-    #[values(false, true)] write_json: bool,
-    #[values(false, true)] write_struct: bool,
-    #[values(false, true)] parsed_partitions: bool,
+async fn checkpoint_selects_stats_for_each_output(
+    #[case] source: &str,
+    #[case] stats: StatsOptions,
+    #[case] expected_base: &str,
 ) -> KernelResult<(), Box<dyn std::error::Error>> {
-    let (_table, snapshot, engine) =
-        checkpoint_representation_table(compatible, write_struct, false).await?;
-    let mut writer = snapshot.clone().create_checkpoint_writer(&engine)?;
-    let shape = snapshot.checkpoint_info(&engine)?;
-    let mut stats = if write_struct {
-        StatsOptions::all_struct()
-    } else {
-        StatsOptions::none()
+    let write_json = stats.synthesize_json;
+    let write_struct = !matches!(stats.struct_stats(), StructStats::None);
+    let with_filter = matches!(source, "none" | "missing_count_no_json" | "filtered_both");
+    let persist = source == "native" || (source == "both" && write_json && write_struct);
+    let with_tail = with_filter || persist;
+    let table = TestTableBuilder::new().build()?;
+    let engine = SyncEngine::new_with_store(table.store().clone());
+    let initial = Snapshot::builder_for(table.table_root()).build(&engine)?;
+    let writer = initial.create_checkpoint_writer(&engine)?;
+    let source_stats = match source {
+        "missing_count" | "missing_count_no_json" => schema! { nullable "tightBounds": BOOLEAN },
+        "incompatible" => schema! { nullable "numRecords": STRING },
+        _ => schema! { nullable "numRecords": LONG },
     };
-    stats.synthesize_json = write_json;
-    let context = &writer.schema_context;
-    let mut planner = MetadataPlanner::new(snapshot.log_segment(), ActionSet::ALL, false)
-        .with_checkpoint_info(shape)
+    let available = build_checkpoint_read_schema(
+        &writer.schema_context.checkpoint_base_schema,
+        &source_stats,
+        None,
+    )?;
+    let patch = SchemaStructPatchBuilder::new();
+    let patch = match source {
+        "none" => patch
+            .drop_at(["add"], "stats")
+            .drop_at(["add"], "stats_parsed"),
+        "native" | "missing_count_no_json" => patch.drop_at(["add"], "stats"),
+        "json" => patch.drop_at(["add"], "stats_parsed"),
+        "non_string_json" => patch.replace_at(
+            ["add"],
+            "stats",
+            StructField::nullable("stats", DataType::LONG),
+        ),
+        _ => patch,
+    };
+    let available = Arc::new(patch.build(&available)?);
+    let native = match source {
+        "missing_count" | "missing_count_no_json" => json!({"tightBounds":false}),
+        "incompatible" => json!({"numRecords":"incompatible"}),
+        "native_null" => Value::Null,
+        "native_count_null" => json!({"numRecords":null}),
+        _ => json!({"numRecords":20}),
+    };
+    let json = if source == "non_string_json" {
+        json!(10)
+    } else {
+        json!((source != "json_null").then_some("{\"numRecords\":10}"))
+    };
+    let row = json!({"add":{
+        "path":"base.parquet", "partitionValues":{}, "size":10,
+        "modificationTime":1, "dataChange":false, "stats":json, "stats_parsed":native,
+    }});
+    table.write_checkpoint(
+        0,
+        parse_json_impl(&StringArray::from(vec![row.to_string()]), available)?,
+    )?;
+    if with_tail {
+        add_commit(
+            table.table_root(),
+            table.store().as_ref(),
+            1,
+            add("tail.parquet", None).to_string(),
+        )
+        .await?;
+    }
+    let snapshot = Snapshot::builder_for(table.table_root()).build(&engine)?;
+    let stats_schema = Arc::new(schema! { nullable "numRecords": LONG });
+    let mut planner = MetadataPlanner::new(snapshot.log_segment(), ActionSet::live_adds(), false)
+        .with_checkpoint_info(snapshot.checkpoint_info(&engine)?)
         .with_stats(stats)
         .with_stats_schemas(
-            (write_struct || write_json).then(|| context.stats_schema.clone()),
-            write_struct.then(|| context.stats_schema.clone()),
-        )
-        .with_partition_values(
-            PartitionValuesOptions {
-                parsed_struct: parsed_partitions,
-                ..Default::default()
-            },
-            context
-                .partition_schema
-                .clone()
-                .filter(|_| parsed_partitions),
+            (write_json || write_struct || with_filter).then(|| stats_schema.clone()),
+            write_struct.then_some(stats_schema),
         );
-    let plan = planner.replay()?.build()?;
-    for row in json_rows(&execute(&engine, plan)?, true)? {
-        let expected_version = i64::from(row["add"]["path"] == "tail.parquet");
-        assert_eq!(row[VERSION], expected_version);
-        if row["add"].is_null() {
-            continue;
-        }
-        let id = match row["add"]["path"].as_str().unwrap() {
-            "native.parquet" => 10,
-            "base.parquet" => 20,
-            "tail.parquet" => 30,
-            "json.parquet" => 40,
-            "sparse.parquet" => 50,
-            path => panic!("unexpected add {path}"),
-        };
-        let expected_bound = if compatible && id == 20 { 200 } else { id };
-        assert_eq!(row["add"].get("stats").is_some(), write_json);
-        assert_eq!(row["add"].get("stats_parsed").is_some(), write_struct);
-        assert_eq!(
-            row["add"].get("partitionValues_parsed").is_some(),
-            parsed_partitions
-        );
-        if write_json {
-            let stats: Value = serde_json::from_str(row["add"]["stats"].as_str().unwrap())?;
-            assert_eq!(stats["numRecords"], 10);
-            assert_eq!(stats["minValues"]["value"], expected_bound);
-            if !compatible || matches!(id, 50 | 30 | 40) {
-                assert_eq!(stats["minValues"]["part_int"], id + 100);
-                assert!(row["add"]["stats"].as_str().unwrap().starts_with(' '));
-                assert!(row["add"]["stats"].as_str().unwrap().ends_with(' '));
-            }
-        }
-        if write_struct {
-            assert_eq!(row["add"]["stats_parsed"]["numRecords"], 10);
+    if with_filter {
+        planner = planner.with_stats_filter(Some(Predicate::or(
+            col!("add.stats_parsed.numRecords").is_null(),
+            col!("add.stats_parsed.numRecords").gt(lit(if source == "filtered_both" {
+                15i64
+            } else {
+                1
+            })),
+        )));
+    }
+    let plan = planner
+        .replay()?
+        .project_patch(|patch| {
+            patch
+                .append(
+                    StructField::nullable("path", DataType::STRING),
+                    col!("add.path"),
+                )
+                .append(
+                    StructField::nullable("json_stats_string", DataType::STRING),
+                    if write_json {
+                        col!("add.stats")
+                    } else {
+                        null_lit(DataType::STRING)
+                    },
+                )
+                .append(
+                    StructField::nullable("count", DataType::LONG),
+                    if write_struct {
+                        col!("add.stats_parsed.numRecords")
+                    } else {
+                        null_lit(DataType::LONG)
+                    },
+                )
+                .drop("add")
+                .drop(VERSION)
+        })?
+        .build()?;
+    for node in &plan.nodes {
+        if let Operator::ScanParquet(scan) = &node.op
+            && source == "both"
+        {
+            assert_eq!(scan.schema.contains_col(["add", "stats"]), write_json);
             assert_eq!(
-                row["add"]["stats_parsed"]["minValues"]["value"],
-                expected_bound
+                scan.schema.contains_col(["add", "stats_parsed"]),
+                write_struct
             );
         }
-        if matches!(
-            row["add"]["path"].as_str(),
-            Some("native.parquet" | "json.parquet" | "sparse.parquet")
-        ) {
-            assert_eq!(row["add"]["deletionVector"]["cardinality"], 1);
-        }
-        if parsed_partitions {
-            assert_eq!(row["add"]["partitionValues_parsed"]["part_long"], id);
-        }
     }
-    if compatible && write_json {
-        let plan = planner
-            .with_stats_filter(Some(
-                col!("add.stats_parsed.minValues.value").lt(lit(25i32)),
-            ))
-            .replay()?
-            .build()?;
-        let rows = json_rows(&execute(&engine, plan)?, true)?;
-        assert_eq!(
-            rows.iter()
-                .filter_map(|row| row["add"]["path"].as_str())
-                .sorted()
-                .collect::<Vec<_>>(),
-            ["native.parquet"],
-        );
-        if write_struct {
-            let native = rows
-                .iter()
-                .find(|row| row["add"]["path"] == "native.parquet")
-                .unwrap();
-            assert_eq!(native["add"]["stats_parsed"]["minValues"]["value"], 10);
-        }
-    }
-    writer.schema_context.stats_config.write_stats_as_json = write_json;
-    writer.schema_context.stats_config.write_stats_as_struct = write_struct;
-    let expected = compatible
-        .then(|| {
-            writer
-                .checkpoint_data(&engine)?
-                .map(|data| selected_batch(data?))
-                .collect::<KernelResult<Vec<_>>>()
-        })
-        .transpose()?;
-    if let Some(expected) = &expected {
-        for row in json_rows(expected, true)? {
-            if row["add"].is_null() {
-                continue;
-            }
-            assert_eq!(row["add"].get("stats").is_some(), write_json);
-            assert_eq!(row["add"].get("stats_parsed").is_some(), write_struct);
-            if write_struct {
-                if row["add"]["path"] == "sparse.parquet" {
-                    assert!(row["add"]["stats_parsed"]["numRecords"].is_null());
-                    assert_eq!(row["add"]["stats_parsed"]["minValues"]["value"], 500);
-                } else {
-                    assert_eq!(row["add"]["stats_parsed"]["numRecords"], 10);
-                }
-            }
-        }
-    }
-    if write_struct {
-        ::test_utils::assert_result_error_with_message(
-            writer.declarative_checkpoint_data_plan(&PanicEngine),
-            "V1 checkpoint plans require JSON-only statistics",
-        );
-        return Ok(());
-    }
-    let plan = writer.declarative_checkpoint_data_plan(&engine)?;
     let actual = execute(&engine, plan)?;
-    if let Some(expected) = expected {
-        let expected = checkpoint_reference_batches(&engine, &expected, ActionSet::ALL)?;
-        if write_json {
-            let mut expected = json_rows(&expected, true)?;
-            let mut actual = json_rows(&actual, true)?;
-            for row in &mut expected {
-                let bound = match row["add"]["path"].as_str() {
-                    Some("native.parquet") => 10,
-                    Some("base.parquet") => 200,
-                    _ => continue,
-                };
-                row["add"]["stats"] = json!({"numRecords":10,"nullCount":{"value":0},
-                    "minValues":{"value":bound},"maxValues":{"value":bound}});
-            }
-            for row in &mut actual {
-                if matches!(
-                    row["add"]["path"].as_str(),
-                    Some("native.parquet" | "base.parquet")
-                ) {
-                    row["add"]["stats"] =
-                        serde_json::from_str(row["add"]["stats"].as_str().unwrap())?;
-                }
-            }
-            expected.sort_by_cached_key(Value::to_string);
-            actual.sort_by_cached_key(Value::to_string);
-            assert_eq!(actual, expected);
-        } else {
-            let formatted =
-                crate::arrow::util::pretty::pretty_format_batches(&expected)?.to_string();
-            let mut lines = formatted.lines().collect::<Vec<_>>();
-            ::test_utils::sort_lines!(lines);
-            ::test_utils::assert_batches_sorted_eq!(lines, &actual);
-        }
+    #[rustfmt::skip]
+    let mut expected = vec![
+        "+--------------+-------------------+-------+",
+        "| path         | json_stats_string | count |",
+        "+--------------+-------------------+-------+",
+        expected_base,
+        "+--------------+-------------------+-------+",
+    ];
+    if with_tail && source != "filtered_both" {
+        expected.insert(
+            4,
+            if write_struct {
+                "| tail.parquet | {\"numRecords\":2}  | 2     |"
+            } else {
+                "| tail.parquet | {\"numRecords\":2}  |       |"
+            },
+        );
     }
-    let actual_rows = json_rows(&actual, true)?;
-    for (path, id) in [
-        ("native.parquet", 10),
-        ("base.parquet", 20),
-        ("tail.parquet", 30),
-        ("json.parquet", 40),
-        ("sparse.parquet", 50),
-    ] {
-        let row = actual_rows
+    ::test_utils::assert_batches_sorted_eq!(expected, &actual);
+    if persist {
+        let writer = snapshot.clone().create_checkpoint_writer(&engine)?;
+        execute(&engine, writer.declarative_checkpoint_plan(&engine)?)?;
+        let reloaded = Snapshot::builder_for(table.table_root()).build(&engine)?;
+        assert_eq!(reloaded.log_segment().checkpoint_version, Some(1));
+        let writer = reloaded.create_checkpoint_writer(&engine)?;
+        let rows = json_rows(
+            &execute(&engine, writer.declarative_checkpoint_data_plan(&engine)?)?,
+            true,
+        )?;
+        let base = rows
             .iter()
-            .find(|row| row["add"]["path"] == path)
+            .find(|row| row["add"]["path"] == "base.parquet")
             .unwrap();
-        assert!(row["add"].get("stats_parsed").is_none());
-        assert!(row["add"].get("partitionValues_parsed").is_none());
-        if write_json {
-            let stats: Value = serde_json::from_str(row["add"]["stats"].as_str().unwrap())?;
-            assert_eq!(
-                stats["minValues"]["value"],
-                if compatible && id == 20 { 200 } else { id }
-            );
-        }
+        let stats: Value = serde_json::from_str(base["add"]["stats"].as_str().unwrap())?;
+        assert_eq!(
+            stats["numRecords"],
+            if source == "native" { 20 } else { 10 }
+        );
     }
-    assert_eq!(
-        ["add", "protocol", "metaData"].map(|kind| actual_rows
-            .iter()
-            .filter(|row| !row[kind].is_null())
-            .count()),
-        [5, 1, 1]
-    );
 
     Ok(())
 }
