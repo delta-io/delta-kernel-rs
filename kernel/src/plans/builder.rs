@@ -677,6 +677,8 @@ impl PlanBuilder {
                 build_keys.len(),
             )));
         }
+        // Resolve the keys first so a missing column names its side and lists that side's schema;
+        // `JoinKey::try_new` then checks the key types.
         check_columns_resolve(self.schema(), &probe_keys, "join probe")?;
         check_columns_resolve(build.schema(), &build_keys, "join build")?;
         let keys = probe_keys
@@ -862,9 +864,11 @@ mod tests {
     use crate::actions::deletion_vector::DeletionVectorDescriptor;
     use crate::expressions::{Expression, Predicate, col, column_name, expr, lit};
     use crate::plans::ir::nodes::{Agg, FileType, JoinKeyField, JoinKeyType, StatsAgg};
+    #[cfg(feature = "udt-in-dev")]
+    use crate::schema::UserDefinedType;
     use crate::schema::{
-        ArrayType, DataType, MapType, MetadataColumnSpec, StructField, StructType, UserDefinedType,
-        schema, schema_ref,
+        ArrayType, DataType, MapType, MetadataColumnSpec, StructField, StructType, schema,
+        schema_ref,
     };
 
     /// A single-file scan (present), no file-constant columns -- the trivial scan fixture.
@@ -1353,6 +1357,35 @@ mod tests {
         Ok(())
     }
 
+    #[rstest::rstest]
+    #[case::boolean(DataType::BOOLEAN, JoinKeyType::Boolean)]
+    #[case::byte(DataType::BYTE, JoinKeyType::Byte)]
+    #[case::short(DataType::SHORT, JoinKeyType::Short)]
+    #[case::integer(DataType::INTEGER, JoinKeyType::Integer)]
+    #[case::long(DataType::LONG, JoinKeyType::Long)]
+    #[case::string(DataType::STRING, JoinKeyType::String)]
+    fn semi_join_records_primitive_key_type(
+        #[case] data_type: DataType,
+        #[case] expected: JoinKeyType,
+    ) -> KernelResult<()> {
+        let plan = self_join_on(data_type)?.build()?;
+        let Operator::SemiJoin(node) = &plan.nodes[2].op else {
+            panic!("expected SemiJoin");
+        };
+        assert_eq!(node.keys[0].key_type(), &expected);
+        Ok(())
+    }
+
+    #[cfg(feature = "udt-in-dev")]
+    #[test]
+    fn semi_join_rejects_user_defined_key_type() {
+        let udt = UserDefinedType::try_new(DataType::STRING, HashMap::new()).unwrap();
+        assert_result_error_with_message(
+            self_join_on(udt.into()),
+            "is not a supported join key type",
+        );
+    }
+
     /// `aggregate` outputs the group keys followed by the aggregate columns.
     #[test]
     fn aggregate_outputs_keys_then_aggs() -> KernelResult<()> {
@@ -1533,20 +1566,23 @@ mod tests {
     }
 
     /// `semi_join`/`anti_join` mirror the probe schema, record `[probe, build]` inputs in order,
-    /// pair each probe key with its build key, and set `inverted` accordingly.
+    /// pair each probe key with its build key in order, and set `inverted` accordingly.
     #[rstest::rstest]
     fn join_mirrors_probe_and_orders_inputs(
         #[values(false, true)] inverted: bool,
     ) -> KernelResult<()> {
-        let probe = vals(id_schema());
-        // A differently named key shows the output schema comes from the probe side alone.
-        let build = vals(schema_ref! { nullable "key": STRING });
+        let probe_schema = schema_ref! { nullable "id": STRING, nullable "n": LONG };
+        let probe = vals(Arc::clone(&probe_schema));
+        // Differently named keys show the output schema comes from the probe side alone.
+        let build = vals(schema_ref! { nullable "key": STRING, nullable "m": LONG });
+        let probe_keys = [column_name!("id"), column_name!("n")];
+        let build_keys = [column_name!("key"), column_name!("m")];
         let joined = if inverted {
-            probe.anti_join(build, [column_name!("id")], [column_name!("key")])?
+            probe.anti_join(build, probe_keys, build_keys)?
         } else {
-            probe.semi_join(build, [column_name!("id")], [column_name!("key")])?
+            probe.semi_join(build, probe_keys, build_keys)?
         };
-        assert_eq!(joined.schema(), &id_schema());
+        assert_eq!(joined.schema(), &probe_schema);
 
         let plan = assert_plan(
             joined,
@@ -1556,12 +1592,14 @@ mod tests {
             panic!("expected SemiJoin");
         };
         assert_eq!(node.inverted, inverted);
-        let [key] = node.keys.as_slice() else {
-            panic!("expected one join key");
-        };
-        assert_eq!(key.probe(), &column_name!("id"));
-        assert_eq!(key.build(), &column_name!("key"));
-        assert_eq!(key.key_type(), &JoinKeyType::String);
+        let parts = |k: &JoinKey| (k.probe().clone(), k.build().clone(), k.key_type().clone());
+        assert_eq!(
+            Vec::from_iter(node.keys.iter().map(parts)),
+            [
+                (column_name!("id"), column_name!("key"), JoinKeyType::String),
+                (column_name!("n"), column_name!("m"), JoinKeyType::Long),
+            ]
+        );
         Ok(())
     }
 
@@ -1788,6 +1826,10 @@ mod tests {
         || vals(id_schema()).semi_join(vals(x_schema()), [column_name!("id")], [column_name!("x")]))]
     #[case::anti_join_key_type_mismatch("key types must match exactly",
         || vals(id_schema()).anti_join(vals(x_schema()), [column_name!("id")], [column_name!("x")]))]
+    #[case::join_key_integer_vs_long("key types must match exactly",
+        || vals(schema_ref! { nullable "i": INTEGER }).semi_join(vals(x_schema()), [column_name!("i")], [column_name!("x")]))]
+    #[case::join_build_key_unsupported("key `d` has type double; double is not a supported",
+        || vals(x_schema()).semi_join(vals(schema_ref! { nullable "d": DOUBLE }), [column_name!("x")], [column_name!("d")]))]
     #[case::join_key_reordered_struct("key types must match exactly", || {
         let probe = schema_ref! { nullable "s": { nullable "a": LONG, nullable "b": LONG } };
         let build = schema_ref! { nullable "s": { nullable "b": LONG, nullable "a": LONG } };
@@ -1801,13 +1843,11 @@ mod tests {
     #[case::join_key_array("array<string> is not a supported join key type",
         || self_join_on(DataType::from(ArrayType::new(DataType::STRING, true))))]
     #[case::join_key_struct_with_double("struct<f: double>; double is not a supported",
-        || self_join_on(DataType::from(StructType::try_new([StructField::nullable("f", DataType::DOUBLE)]).unwrap())))]
+        || self_join_on(DataType::from(schema! { nullable "f": DOUBLE })))]
     #[case::join_key_map("map<string, string> is not a supported join key type",
         || self_join_on(DataType::from(MapType::new(DataType::STRING, DataType::STRING, false))))]
     #[case::join_key_variant("variant is not a supported join key type",
         || self_join_on(DataType::unshredded_variant()))]
-    #[case::join_key_udt("is not a supported join key type", || self_join_on(
-        UserDefinedType::try_new(DataType::STRING, HashMap::new()).unwrap().into()))]
     #[case::join_key_float_absent_probe("float is not a supported join key type",
         || absent_over(schema_ref! { nullable "k": FLOAT }).semi_join(
             vals(schema_ref! { nullable "k": FLOAT }), [column_name!("k")], [column_name!("k")]))]

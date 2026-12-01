@@ -1488,16 +1488,6 @@ impl JoinKeyType {
     }
 }
 
-impl TryFrom<&DataType> for JoinKeyType {
-    type Error = KernelError;
-
-    fn try_from(data_type: &DataType) -> KernelResult<Self> {
-        Self::from_data_type(data_type).map_err(|unsupported| {
-            KernelError::generic(format!("{unsupported} is not a supported join key type"))
-        })
-    }
-}
-
 /// The unordered bag union of N input relations. All rows of all inputs appear in the
 /// output, in arbitrary order. All input schemas must agree, and the output schema
 /// is the common schema of the inputs.
