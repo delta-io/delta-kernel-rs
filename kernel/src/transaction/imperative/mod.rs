@@ -35,7 +35,6 @@ use crate::scan::data_skipping::stats_schema::schema_with_all_fields_nullable;
 use crate::scan::log_replay::{CLUSTERING_PROVIDER_NAME, STATS_PARSED_NAME, TAGS_NAME};
 use crate::scan::scan_row_schema;
 use crate::schema::{ArrayType, SchemaRef, schema_ref};
-use crate::struct_patch::ProjectionStructPatchBuilder;
 use crate::table_features::TableFeature;
 use crate::utils::require;
 use crate::{
@@ -689,10 +688,7 @@ where
         } else {
             input_schema.clone()
         };
-        let (output_schema, adds_expr) = build_add_action_projection(
-            ProjectionStructPatchBuilder::new(&input_schema),
-            data_change,
-        )?;
+        let (output_schema, adds_expr) = build_add_action_projection(&input_schema, data_change)?;
         let adds_evaluator = evaluation_handler.new_expression_evaluator(
             input_schema,
             Arc::new(Expression::struct_from([adds_expr])),
@@ -765,8 +761,7 @@ mod tests {
         } else {
             add_files_schema.clone()
         };
-        let (schema, _) =
-            build_add_action_projection(ProjectionStructPatchBuilder::new(&input_schema), true)?;
+        let (schema, _) = build_add_action_projection(&input_schema, true)?;
         let field_names: Vec<_> = schema.fields().map(|f| f.name().as_str()).collect();
         let mut expected_field_names = vec![
             "path",

@@ -410,6 +410,7 @@ fn assembles_only_one_relation_for_a_commit_with_no_other_actions() -> Result<()
 #[rstest]
 fn assembles_domain_tombstones_and_preserves_remove_metadata(
     #[values(false, true)] add_file: bool,
+    #[values(false, true)] with_parsed_stats: bool,
 ) -> Result<()> {
     // GIVEN: A table has a reserved row ID range and user domain metadata to remove.
     let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
@@ -442,11 +443,15 @@ fn assembles_domain_tombstones_and_preserves_remove_metadata(
     if add_file {
         txn.add_files_ref(stage_adds(&executor, &[("new", 2)], true)?);
     }
-    let schema = schema_ref! {
-        nullable "stats_parsed": { nullable NUM_RECORDS: LONG },
-        ..(scan_row_schema().fields().rev()),
+    let schema = if with_parsed_stats {
+        schema_ref! {
+            nullable "stats_parsed": { nullable NUM_RECORDS: LONG },
+            ..(scan_row_schema().fields().rev()),
+        }
+    } else {
+        scan_row_schema()
     };
-    let remove = json!({
+    let mut remove = json!({
         "path": "old",
         "size": 10,
         "modificationTime": 50,
@@ -454,8 +459,12 @@ fn assembles_domain_tombstones_and_preserves_remove_metadata(
             "partitionValues": {}, "baseRowId": 12, "defaultRowCommitVersion": 0,
             "tags": {"key": "value"},
         },
-        "stats_parsed": {"numRecords": 5},
     });
+    if with_parsed_stats {
+        remove[STATS_PARSED_NAME] = json!({"numRecords": 5});
+    } else {
+        remove["stats"] = json!("{\"numRecords\":5}");
+    }
     txn.remove_files_ref(stage_rows(&executor, schema, [remove])?);
 
     // WHEN: A remove and an optional add are prepared with domain removals.

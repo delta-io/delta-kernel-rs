@@ -7,9 +7,6 @@ use std::sync::Arc;
 
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
-#[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::actions::BackReference;
-use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::actions::{
     ADD_NAME, ADD_SCHEMA, COMMIT_INFO_NAME, DOMAIN_METADATA_NAME, DomainMetadata, METADATA_NAME,
     NUM_RECORDS, PROTOCOL_NAME, REMOVE_NAME, SET_TRANSACTION_NAME, get_commit_schema,
@@ -19,7 +16,7 @@ use crate::plans::ir::nodes::Agg;
 use crate::plans::{PlanBuilder, PlanExecutorExt, RelationRef, ScopedPlanExecutor};
 use crate::row_tracking::{ROW_TRACKING_INITIAL_HIGH_WATER_MARK, RowTrackingDomainMetadata};
 use crate::scan::log_replay::STATS_PARSED_NAME;
-use crate::schema::{ColumnName, DataType, ToSchema as _, schema_ref};
+use crate::schema::{DataType, schema_ref};
 use crate::transaction::actions::build_remove_action_projection;
 use crate::transaction::{Declarative, NonfileCommitActions, Transaction};
 use crate::{Engine, KernelError, KernelResult, Version, version_as_i64};
@@ -212,29 +209,17 @@ fn prepare_add_files(
         }
         None => (null_lit(DataType::LONG), null_lit(DataType::LONG)),
     };
-    let optional_column = |name: &str| -> KernelResult<Expression> {
-        let field = ADD_SCHEMA.field_at(&ColumnName::new([name]))?;
-        Ok(if adds.schema().contains(name) {
-            Expression::column([name])
-        } else {
-            null_lit(field.data_type().clone())
-        })
-    };
-    let add = Expression::struct_from([
-        col!("path"),
-        col!("partitionValues"),
-        col!("size"),
-        col!("modificationTime"),
-        lit(data_change),
-        Expression::unary(UnaryExpressionOp::TO_JSON, col!("stats")),
-        optional_column("tags")?,
-        null_lit(DeletionVectorDescriptor::to_schema()),
-        base_row_id,
-        commit_version,
-        optional_column("clusteringProvider")?,
-        #[cfg(feature = "adaptive-metadata-in-dev")]
-        null_lit(BackReference::to_schema()),
-    ]);
+    let add = Expression::struct_from(ADD_SCHEMA.fields().map(
+        |field| match field.name().as_str() {
+            "dataChange" => lit(data_change),
+            "stats" => Expression::unary(UnaryExpressionOp::TO_JSON, col!("stats")),
+            "deletionVector" => null_lit(field.data_type().clone()),
+            "baseRowId" => base_row_id.clone(),
+            "defaultRowCommitVersion" => commit_version.clone(),
+            name if adds.schema().contains(name) => Expression::column([name]),
+            _ => null_lit(field.data_type().clone()),
+        },
+    ));
     project_to_actions(adds, ADD_NAME, add)
 }
 

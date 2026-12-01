@@ -36,6 +36,9 @@ impl<S> Transaction<S, Declarative> {
     /// to add multiple relations.
     ///
     /// The expected schema for `add_metadata` is given by [`Transaction::add_files_schema`].
+    /// All add relations staged in a transaction must have identical schemas, including optional
+    /// columns and the structure of `stats`.
+    ///
     /// The relation must remain available in the executor passed to
     /// [`commit_declarative`](Self::commit_declarative) until commit completes. Staging does not
     /// execute the relation or validate its rows.
