@@ -264,13 +264,6 @@ impl StatsRead {
     /// Builds the filter deciding which root manifest entries' leaves to read by `skipping`, over
     /// root batches of `root_schema`, or `None` to read every leaf.
     ///
-    /// The filter converts each root entry's `content_stats` into Delta stats with
-    /// [`Self::root_expression`], the same conversion that fills `Add.stats_parsed`, and evaluates
-    /// the predicate over them with the Delta [`DataSkippingFilter`]. A `DataManifest` entry's
-    /// stats aggregate those of the leaf's entries, and the Delta V4 metadata RFC requires an
-    /// aggregate to be null when any entry lacks that stat, so they bound every row of the
-    /// leaf.
-    ///
     /// A filter that cannot be built is not an error: skipping is an optimization, and the leaf's
     /// files still pass through data skipping during log replay.
     fn leaf_filter(
@@ -281,6 +274,11 @@ impl StatsRead {
     ) -> Option<DataSkippingFilter> {
         // Without `content_stats` every converted stat is null, so no leaf could be ruled out.
         self.content_stats.as_ref()?;
+        // Root entries' `content_stats` go through the same conversion that fills
+        // `Add.stats_parsed`, so the Delta data skipping filter can evaluate them. A
+        // `DataManifest` entry's stats aggregate those of the leaf's entries, and the Delta V4
+        // metadata RFC requires an aggregate to be null when any entry lacks that stat, so they
+        // bound every row of the leaf.
         DataSkippingFilter::new(
             engine,
             Some(skipping.predicate.clone()),
