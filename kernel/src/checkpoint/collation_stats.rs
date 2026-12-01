@@ -22,7 +22,7 @@ use crate::struct_patch::ProjectionStructPatchBuilder;
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::{KernelError, KernelResult, Snapshot};
 
-const COLLATION_STATS: &str = "statsWithCollation";
+pub(crate) const COLLATION_STATS: &str = "statsWithCollation";
 
 /// Returns the source collation stats field, if present in parsed checkpoint stats.
 pub(crate) fn source_collation_stats(schema: &StructType) -> Option<&StructField> {
@@ -440,6 +440,8 @@ mod tests {
     async fn checkpoint_discovers_only_active_collation_bounds(
         #[case] replace_dv: bool,
         #[case] earlier_checkpoint: bool,
+        #[values(false, true)] v2: bool,
+        #[values(false, true)] write_json: bool,
     ) -> Result<()> {
         let store: Arc<DynObjectStore> = Arc::new(InMemory::new());
         let engine = SyncEngine::new_with_store(store.clone());
@@ -450,10 +452,29 @@ mod tests {
         } else {
             schema_ref! { nullable "nested": { (collated_field("leaf")) } }
         };
-        let metadata = Metadata::try_new(None, None, old_schema, vec![], 0, HashMap::new())?;
+        let metadata = Metadata::try_new(
+            None,
+            None,
+            old_schema,
+            vec![],
+            0,
+            HashMap::from([
+                ("delta.checkpoint.writeStatsAsStruct".into(), "true".into()),
+                (
+                    "delta.checkpoint.writeStatsAsJson".into(),
+                    write_json.to_string(),
+                ),
+            ]),
+        )?;
         let updated_metadata = metadata.clone().with_schema(new_schema)?;
-        let protocol =
-            Protocol::try_new_modern(["deletionVectors"], ["deletionVectors", "collations"])?;
+        let protocol = Protocol::try_new_modern(
+            ["deletionVectors"]
+                .into_iter()
+                .chain(v2.then_some("v2Checkpoint")),
+            ["deletionVectors", "collations"]
+                .into_iter()
+                .chain(v2.then_some("v2Checkpoint")),
+        )?;
         let old_dv = replace_dv.then(|| {
             json!({
                 "storageType": "p", "pathOrInlineDv": "file:///deletion-vectors.bin", "offset": 0,
@@ -550,6 +571,41 @@ mod tests {
             checkpoint_stats_schema(&snapshot, binary_stats, &mut batches)?.0,
             expected
         );
+        #[cfg(feature = "declarative-plans")]
+        {
+            let writer = checkpoint_writer(snapshot.clone(), &engine)?;
+            let plan = if v2 {
+                let (content, _) = writer.declarative_v2_checkpoint_data_plans(&engine)?;
+                content
+            } else {
+                test_utils::assert_result_error_with_message(
+                    writer.declarative_checkpoint_data_plan(&crate::engine::PanicEngine),
+                    "V1 checkpoint plans require JSON-only statistics",
+                );
+                return Ok(());
+            };
+            // Declarative output keeps dynamic collation keys in JSON, without sampling.
+            assert!(source_collation_stats(&plan.schema).is_none());
+            let data = engine
+                .require_plan_executor()?
+                .execute_op(crate::plans::Operation::QueryPlan(plan))?
+                .into_data()?;
+            let rows =
+                json_rows(data.map(|data| data.map(FilteredEngineData::with_all_rows_selected)))?;
+            let adds = rows
+                .iter()
+                .filter(|row| row["add"]["path"].is_string())
+                .collect::<Vec<_>>();
+            assert_eq!(adds.len(), 1);
+            let add = &adds[0]["add"];
+            assert_eq!(add["path"], path);
+            assert!(add["stats_parsed"].get(COLLATION_STATS).is_none());
+            assert_eq!(add["stats_parsed"]["numRecords"], 2);
+            assert!(add.get("stats").is_some());
+            let stats: Value =
+                serde_json::from_str(add["stats"].as_str().unwrap()).map_err(KernelError::from)?;
+            assert_json_contains(&stats[COLLATION_STATS], &active_bounds);
+        }
         Ok(())
     }
 
@@ -572,11 +628,13 @@ mod tests {
     }
 
     #[rstest]
-    #[case::struct_only_source(false)]
-    #[case::existing_json_wins(true)]
+    #[case::struct_only_source(false, true)]
+    #[case::both_representations(true, true)]
+    #[case::json_collations_without_native_collations(true, false)]
     #[tokio::test]
     async fn read_adds_only_collations_to_the_ordinary_stats_projection(
         #[case] has_json: bool,
+        #[case] native_collations: bool,
         #[values(false, true)] parsed: bool,
     ) -> Result<()> {
         let bounds = json!({ "ICU.en_US.72": { "minValues": { "other": "B" } } });
@@ -588,13 +646,30 @@ mod tests {
                 nullable "ICU.en_US.72": { nullable "minValues": { nullable "other": STRING } },
             },
         };
+        let source = if native_collations {
+            source
+        } else {
+            SchemaStructPatchBuilder::new()
+                .drop(COLLATION_STATS)
+                .build(&source)?
+        };
         let source_stats = json!({
             "numRecords": 2,
             "minValues": { "indexed": 3, "extra_indexed": 7 },
             "tightBounds": false,
             COLLATION_STATS: bounds,
         });
-        let expected = if has_json {
+        let expected = if !native_collations {
+            json!({
+                "numRecords": 1,
+                "minValues": { "indexed": 1, "extra_indexed": 9 },
+                "tightBounds": true,
+                COLLATION_STATS: {
+                    "ICU.en_US.72": { "minValues": { "other": "X" } },
+                    "ICU.en_US.73": { "maxValues": { "other": "Z" } },
+                },
+            })
+        } else if has_json {
             json!({ "numRecords": 1, COLLATION_STATS: {
                 "ICU.en_US.72": { "minValues": { "other": "X" } },
             } })
@@ -615,7 +690,12 @@ mod tests {
         };
         let config = HashMap::from([("delta.dataSkippingStatsColumns".into(), "indexed".into())]);
         let metadata = Metadata::try_new(None, None, table_schema, vec![], 0, config)?;
-        let protocol = Protocol::try_new_modern(Vec::<&str>::new(), ["collations"])?;
+        let protocol = Protocol::try_new_modern(
+            (!native_collations).then_some("deletionVectors"),
+            ["collations"]
+                .into_iter()
+                .chain((!native_collations).then_some("deletionVectors")),
+        )?;
         let table_root = "memory:///";
         let mut actions = vec![
             json!({ "protocol": protocol }),
@@ -624,8 +704,24 @@ mod tests {
         commit(store.as_ref(), 0, &actions).await;
         let mut add = add_action("mixed.parquet", expected.clone());
         add["add"]["stats"] = json!(has_json.then(|| expected.to_string()));
-        add["add"]["stats_parsed"] = source_stats.clone();
+        add["add"]["stats_parsed"] = if native_collations {
+            source_stats.clone()
+        } else {
+            expected.clone()
+        };
         actions.push(add);
+        if !native_collations {
+            let mut native = add_action("native.parquet", Value::Null);
+            native["add"]["stats"] = Value::Null;
+            native["add"]["stats_parsed"] = json!({
+                "numRecords": 10, "minValues": { "indexed": 5 }, "tightBounds": false,
+            });
+            native["add"]["deletionVector"] = json!({
+                "storageType": "p", "pathOrInlineDv": "file:///deletion-vectors.bin", "offset": 0,
+                "sizeInBytes": 1, "cardinality": 1,
+            });
+            actions.push(native);
+        }
         write_checkpoint_rows(&engine, source, &actions, has_json)?;
         let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
         assert_eq!(snapshot.log_segment().checkpoint_version, Some(0));
@@ -639,8 +735,12 @@ mod tests {
             scan.scan_metadata(&engine)?
                 .map(|batch| Ok(batch?.scan_files)),
         )?;
-        assert_eq!(rows.len(), 1);
-        let stats_json = rows[0]["stats"].as_str().unwrap();
+        assert_eq!(rows.len(), if native_collations { 1 } else { 2 });
+        let mixed = rows
+            .iter()
+            .find(|row| row["path"] == "mixed.parquet")
+            .unwrap();
+        let stats_json = mixed["stats"].as_str().unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(stats_json).map_err(KernelError::from)?,
             expected
@@ -649,11 +749,8 @@ mod tests {
             assert_eq!(stats_json, expected.to_string());
         }
         if parsed {
-            assert_eq!(
-                rows[0]["stats_parsed"]["numRecords"],
-                expected["numRecords"]
-            );
-            assert!(rows[0]["stats_parsed"].get(COLLATION_STATS).is_none());
+            assert_eq!(mixed["stats_parsed"]["numRecords"], expected["numRecords"]);
+            assert!(mixed["stats_parsed"].get(COLLATION_STATS).is_none());
         }
 
         #[cfg(feature = "declarative-plans")]
@@ -665,21 +762,54 @@ mod tests {
                 .into_data()?;
             let actual =
                 json_rows(data.map(|data| data.map(FilteredEngineData::with_all_rows_selected)))?;
-            assert_eq!(actual.len(), 1);
-            let stats_json = actual[0]["add"]["stats"].as_str().unwrap();
+            assert_eq!(actual.len(), if native_collations { 1 } else { 2 });
+            let mixed = actual
+                .iter()
+                .find(|row| row["add"]["path"] == "mixed.parquet")
+                .unwrap();
+            let stats_json = mixed["add"]["stats"].as_str().unwrap();
             assert_eq!(
                 serde_json::from_str::<Value>(stats_json).map_err(KernelError::from)?,
-                if has_json {
-                    expected.clone()
-                } else {
+                if native_collations {
                     source_stats
+                } else {
+                    expected
                 }
             );
-            if has_json {
-                assert_eq!(stats_json, expected.to_string());
-            }
             if parsed {
-                assert_eq!(actual[0]["add"]["stats_parsed"], rows[0]["stats_parsed"]);
+                assert_eq!(
+                    mixed["add"]["stats_parsed"],
+                    if native_collations {
+                        json!({
+                            "numRecords":2, "minValues":{"indexed":3}, "tightBounds":false,
+                        })
+                    } else {
+                        json!({
+                            "numRecords":1, "minValues":{"indexed":1}, "tightBounds":true,
+                        })
+                    }
+                );
+                assert!(mixed["add"]["stats_parsed"].get(COLLATION_STATS).is_none());
+            }
+            if !native_collations {
+                let native = actual
+                    .iter()
+                    .find(|row| row["add"]["path"] == "native.parquet")
+                    .unwrap();
+                let stats_json = native["add"]["stats"]
+                    .as_str()
+                    .expect("NULL JSON must retain native deletion-vector statistics");
+                let stats: Value = serde_json::from_str(stats_json).map_err(KernelError::from)?;
+                assert_eq!(stats["numRecords"], 10);
+                assert_eq!(native["add"]["deletionVector"]["cardinality"], 1);
+                if parsed {
+                    assert_eq!(
+                        native["add"]["stats_parsed"],
+                        json!({
+                            "numRecords":10, "minValues":{"indexed":5}, "tightBounds":false,
+                        })
+                    );
+                }
             }
         }
         Ok(())
@@ -832,6 +962,10 @@ mod tests {
             snapshot,
             schema_context,
             read_schema,
+            #[cfg(feature = "declarative-plans")]
+            v2_checkpoint_config: crate::checkpoint::V2CheckpointConfig::NoSidecar,
+            #[cfg(feature = "declarative-plans")]
+            checkpoint_naming: Default::default(),
         })
     }
 

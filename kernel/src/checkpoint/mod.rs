@@ -9,10 +9,16 @@
 //! ## Checkpoint Types and Selection Logic
 //! This API supports two checkpoint types, selected based on table features:
 //!
-//! | Table Feature    | Resulting Checkpoint Type                   | Description                                                                                                             |
-//! |------------------|---------------------------------------------|-------------------------------------------------------------------------------------------------------------------------|
-//! | No v2Checkpoints | Single-file Classic-named V1                | Follows V1 specification without [`CheckpointMetadata`] action                                                          |
-//! | v2Checkpoints    | Classic-named V2 (with or without sidecars) | Follows V2 specification with [`CheckpointMetadata`] action while maintaining backward compatibility via classic naming |
+//! | Table feature | Checkpoint content | Default root |
+//! |---------------|--------------------|--------------|
+//! | No v2Checkpoint | V1, without [`CheckpointMetadata`] | Classic-named Parquet |
+//! | v2Checkpoint | V2, with [`CheckpointMetadata`] | Classic-named Parquet |
+//!
+//! A declarative writer defaults to a single-part checkpoint. V2 writers can select sidecars
+//! with `CheckpointWriter::with_v2_checkpoint_config` and UUID-named Parquet roots with
+//! `CheckpointWriter::with_checkpoint_naming`. `Snapshot::checkpoint` keeps sidecars as its V2
+//! executor default and honors an explicit `V2CheckpointConfig::NoSidecar`.
+//! Handler-based V2 writes support inline file actions or sidecars.
 //!
 //! For more information on the V1/V2 specifications, see the following protocol section:
 //! <https://github.com/delta-io/delta/blob/master/PROTOCOL.md#checkpoint-specs>
@@ -92,12 +98,10 @@
 //! ## Warning
 //! Multi-part (V1) checkpoints are DEPRECATED and UNSAFE.
 //!
-//! ## Note
-//! We currently do not plan to support UUID-named V2 checkpoints, since S3's put-if-absent
-//! semantics remove the need for UUIDs to ensure uniqueness. Supporting only classic-named
-//! checkpoints avoids added complexity, such as coordinating naming decisions between kernel and
-//! engine, and handling coexistence with legacy V1 checkpoints. If a compelling use case arises
-//! in the future, we can revisit this decision.
+//! ## Root Naming
+//! [`Snapshot::checkpoint`] writes a classic-named Parquet root. For UUID-named V2 roots, create
+//! a writer, select `CheckpointNaming::Uuid`, execute its declarative checkpoint plan, and
+//! atomically publish the bytes returned by `CheckpointWriter::last_checkpoint_bytes_from_result`.
 //!
 //! [`CheckpointMetadata`]: crate::actions::CheckpointMetadata
 //! [`FileMeta`]: crate::FileMeta
@@ -142,6 +146,8 @@ use crate::{
 pub(crate) mod collation_stats;
 mod info;
 pub(crate) mod metrics;
+#[cfg(feature = "declarative-plans")]
+mod plan;
 mod sidecar;
 #[cfg(all(test, feature = "declarative-plans"))]
 mod spec_tests;
@@ -164,6 +170,9 @@ pub(crate) mod tests;
 /// more details.
 ///
 /// Construct via [`LastCheckpointHintStats::from_reconciliation_state`].
+/// Conversions from [`StructData`](crate::expressions::StructData) or [`Scalar::Struct`]
+/// require non-null `LONG` fields named `numActions`, `sizeInBytes`, and `numOfAddFiles`.
+/// [`CheckpointWriter::finalize`] checks numeric consistency.
 ///
 /// # Note
 /// This is intended for sophisticated connectors that customize how checkpoints are
@@ -172,7 +181,7 @@ pub(crate) mod tests;
 /// checkpoint writing end-to-end.
 ///
 /// [Last Checkpoint File Schema]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#last-checkpoint-file-schema
-#[derive(Debug)]
+#[derive(Debug, delta_kernel_derive::ToSchema, delta_kernel_derive::TryFromStructData)]
 pub struct LastCheckpointHintStats {
     /// The total number of actions stored in the checkpoint (including actions created
     /// outside the reconciliation iterator, e.g. sidecar actions).
@@ -232,6 +241,20 @@ impl LastCheckpointHintStats {
             num_of_add_files: state.add_actions_count(),
         })
     }
+
+    fn validate(&self) -> KernelResult<()> {
+        if self.num_actions < 0
+            || self.size_in_bytes < 0
+            || self.num_of_add_files < 0
+            || self.num_of_add_files > self.num_actions
+            || self.num_actions - self.num_of_add_files < 2
+        {
+            return Err(KernelError::checkpoint_write(format!(
+                "Invalid checkpoint statistics: {self:?}"
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -283,7 +306,7 @@ pub enum CheckpointSpec {
 ///
 /// Note: "File actions" here means `add` and `remove` actions. "Non-file actions" means
 /// the rest (`protocol`, `metaData`, `txn`, etc.).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum V2CheckpointConfig {
     /// Write a V2 checkpoint without sidecar files.
     NoSidecar,
@@ -348,6 +371,17 @@ pub(crate) static CHECKPOINT_ACTIONS_SCHEMA_V2: LazyLock<SchemaRef> = lazy_schem
     (&CHECKPOINT_METADATA_FIELD),
 };
 
+/// Root naming for declarative checkpoint writes.
+#[cfg(feature = "declarative-plans")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CheckpointNaming {
+    /// `<version>.checkpoint.parquet`, for V1 or V2 checkpoints.
+    #[default]
+    Classic,
+    /// `<version>.checkpoint.<uuid>.parquet`, for V2 checkpoints.
+    Uuid,
+}
+
 /// Orchestrates the process of creating a checkpoint for a table.
 ///
 /// The [`CheckpointWriter`] is the entry point for generating checkpoint data for a Delta table.
@@ -372,6 +406,10 @@ pub struct CheckpointWriter {
 
     schema_context: CheckpointSchemaContext,
     read_schema: SchemaRef,
+    #[cfg(feature = "declarative-plans")]
+    checkpoint_naming: CheckpointNaming,
+    #[cfg(feature = "declarative-plans")]
+    v2_checkpoint_config: V2CheckpointConfig,
 }
 
 impl RetentionCalculator for CheckpointWriter {
@@ -404,6 +442,10 @@ impl CheckpointWriter {
             snapshot,
             schema_context,
             read_schema,
+            #[cfg(feature = "declarative-plans")]
+            checkpoint_naming: CheckpointNaming::default(),
+            #[cfg(feature = "declarative-plans")]
+            v2_checkpoint_config: V2CheckpointConfig::NoSidecar,
         })
     }
 
@@ -552,6 +594,8 @@ impl CheckpointWriter {
 
     /// Finalizes checkpoint creation by saving metadata about the checkpoint.
     ///
+    /// Rejects negative statistics or counts that leave fewer than two non-Add actions.
+    ///
     /// # Important
     /// This method **must** be called only after:
     /// 1. The checkpoint data iterator has been fully exhausted
@@ -571,6 +615,8 @@ impl CheckpointWriter {
         engine: &dyn Engine,
         last_checkpoint_stats: &LastCheckpointHintStats,
     ) -> KernelResult<()> {
+        last_checkpoint_stats.validate()?;
+
         // Skip writing `_last_checkpoint` if the existing hint already points to a newer
         // checkpoint, to avoid regressing the hint.
         let checkpoint_version = self.snapshot.version();

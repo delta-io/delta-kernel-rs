@@ -1,5 +1,7 @@
 //! Integration tests for parsed partition-value output (`partitionValues_parsed`).
 
+#![allow(clippy::too_many_arguments)]
+
 use std::fs::File;
 use std::sync::Arc;
 
@@ -29,6 +31,7 @@ use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::{Engine, Snapshot, SnapshotRef};
 use rstest::rstest;
+use rstest_reuse::apply;
 #[cfg(feature = "declarative-plans")]
 use test_utils::CapturingReporter;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
@@ -42,6 +45,8 @@ use test_utils::{
     test_context, test_table_setup_mt,
 };
 use url::Url;
+
+use crate::common::write_utils::{checkpoint_engine, checkpoint_modes};
 
 /// Typed partition values use physical names across column mapping modes, with or without a
 /// checkpoint.
@@ -332,12 +337,12 @@ fn parallel_scan_metadata_reports_derived_partition_values_source() {
 // stays "" for string, becomes empty bytes for binary, and becomes null for every other type.
 
 /// Writes a foreign-writer table under `table_path`: protocol + metadata declaring string, binary,
-/// and integer partition columns (with `writeStatsAsStruct` enabled so a checkpoint writes its own
-/// `partitionValues_parsed` column), followed by one `add` commit holding `add_actions`.
+/// and integer partition columns, followed by one `add` commit holding `add_actions`.
 /// Returns the table URL.
 async fn write_foreign_partition_table(
     table_path: &std::path::Path,
     add_actions: &[String],
+    declarative: bool,
 ) -> Url {
     std::fs::create_dir_all(table_path).unwrap();
     let url = Url::from_directory_path(table_path).unwrap();
@@ -355,7 +360,7 @@ async fn write_foreign_partition_table(
     })
     .to_string();
     let protocol = r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}"#;
-    let metadata = serde_json::json!({
+    let mut metadata = serde_json::json!({
         "metaData": {
             "id": "00000000-0000-0000-0000-000000000000",
             "format": {"provider": "parquet", "options": {}},
@@ -364,8 +369,14 @@ async fn write_foreign_partition_table(
             "configuration": {"delta.checkpoint.writeStatsAsStruct": "true"},
             "createdTime": 1700000000000_i64,
         },
-    })
-    .to_string();
+    });
+    if declarative {
+        metadata["metaData"]["configuration"]
+            .as_object_mut()
+            .unwrap()
+            .remove("delta.checkpoint.writeStatsAsStruct");
+    }
+    let metadata = metadata.to_string();
 
     add_commit(
         &table_root,
@@ -404,10 +415,11 @@ fn add_action(path: &str, p_str: &str, p_bin: &str, p_int: &str) -> String {
 /// commit) or read from a kernel-written checkpoint's native `partitionValues_parsed` column: the
 /// checkpoint reconstructs that column with the same cast, so a checkpoint never changes the value
 /// a scan surfaces. The `native_checkpoint` axis exercises both sources.
-#[rstest]
+#[apply(checkpoint_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parsed_partition_values_read_foreign_empty_string(
     #[values(false, true)] native_checkpoint: bool,
+    declarative: bool,
 ) {
     let temp_dir = tempfile::tempdir().unwrap();
     let table_path = temp_dir.path().join("foreign-empty-string");
@@ -419,6 +431,7 @@ async fn parsed_partition_values_read_foreign_empty_string(
             "",
             "",
         )],
+        declarative,
     )
     .await;
     let engine = create_default_engine_mt_executor(&url).unwrap();
@@ -427,7 +440,10 @@ async fn parsed_partition_values_read_foreign_empty_string(
         let snapshot = Snapshot::builder_for(url.clone())
             .build(engine.as_ref())
             .unwrap();
-        snapshot.checkpoint(engine.as_ref(), None).unwrap();
+        let checkpoint_engine = checkpoint_engine(engine.clone(), None, declarative);
+        snapshot
+            .checkpoint(checkpoint_engine.as_ref(), None)
+            .unwrap();
     }
 
     // Confirm the scan reads from the intended source: the checkpoint axis must actually place a
@@ -489,9 +505,12 @@ fn collect_path(paths: &mut Vec<String>, scan_file: ScanFile) {
 /// - the same holds for the binary column (`p_bin`), whose "" reconstructs as empty bytes.
 ///
 /// The checkpoint axis verifies that native parsed checkpoint values preserve these semantics.
-#[rstest]
+#[apply(checkpoint_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn empty_string_partition_pruning(#[values(false, true)] native_checkpoint: bool) {
+async fn empty_string_partition_pruning(
+    #[values(false, true)] native_checkpoint: bool,
+    declarative: bool,
+) {
     let temp_dir = tempfile::tempdir().unwrap();
     let table_path = temp_dir.path().join("empty-string-pruning");
     let url = write_foreign_partition_table(
@@ -500,6 +519,7 @@ async fn empty_string_partition_pruning(#[values(false, true)] native_checkpoint
             add_action("p_str=/empty.parquet", "", "", ""),
             add_action("p_str=other/other.parquet", "other", "other", "7"),
         ],
+        declarative,
     )
     .await;
     let engine = create_default_engine_mt_executor(&url).unwrap();
@@ -508,7 +528,10 @@ async fn empty_string_partition_pruning(#[values(false, true)] native_checkpoint
         let snapshot = Snapshot::builder_for(url.clone())
             .build(engine.as_ref())
             .unwrap();
-        snapshot.checkpoint(engine.as_ref(), None).unwrap();
+        let checkpoint_engine = checkpoint_engine(engine.clone(), None, declarative);
+        snapshot
+            .checkpoint(checkpoint_engine.as_ref(), None)
+            .unwrap();
     }
 
     let surviving = |predicate: Predicate| -> Vec<String> {
@@ -568,7 +591,7 @@ async fn empty_string_partition_pruning(#[values(false, true)] native_checkpoint
     );
 }
 
-#[rstest]
+#[apply(checkpoint_modes)]
 #[case::default_utc(None, "2024-01-15 12:30:45.123456", "2024-01-15T12:30:45.123456Z")]
 #[case::explicit_utc(
     Some("UTC"),
@@ -622,6 +645,7 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
     #[values("none", "id", "name")] cm_mode: &str,
     #[case] expected_ts: &str,
     #[values(false, true)] write_parsed_partition: bool,
+    declarative: bool,
 ) {
     // === Init a table with one file in a checkpoint and one in JSON ===
     let (_temp_dir, table_path, engine) = test_table_setup_mt().unwrap();
@@ -630,6 +654,7 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
         engine.as_ref(),
         cm_mode,
         write_parsed_partition,
+        declarative,
     );
 
     insert_raw_timestamp_partitions(
@@ -643,7 +668,10 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
     let snapshot = Snapshot::builder_for(&table_path)
         .build(engine.as_ref())
         .unwrap();
-    snapshot.checkpoint(engine.as_ref(), None).unwrap();
+    let checkpoint_engine = checkpoint_engine(engine.clone(), None, declarative);
+    snapshot
+        .checkpoint(checkpoint_engine.as_ref(), None)
+        .unwrap();
 
     insert_raw_timestamp_partitions(
         &snapshot,
@@ -742,7 +770,7 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
     );
 }
 
-#[rstest]
+#[apply(checkpoint_modes)]
 #[case::utc_before(
     Predicate::from_expr(expr!(
         col("p_ts") < lit(Scalar::Timestamp(timestamp_micros("2024-01-15T16:00:00Z")))
@@ -843,6 +871,7 @@ async fn offset_less_timestamp_partition_predicates_with_json_and_checkpoint(
     #[case] write_parsed_partition: bool,
     #[values(false, true)] parsed_struct_on_scan: bool,
     #[values("none", "id", "name")] cm_mode: &str,
+    declarative: bool,
 ) {
     let (_temp_dir, table_path, engine) = test_table_setup_mt().unwrap();
     let snapshot = create_timestamp_partition_table_with_parsed_partition(
@@ -850,6 +879,7 @@ async fn offset_less_timestamp_partition_predicates_with_json_and_checkpoint(
         engine.as_ref(),
         cm_mode,
         write_parsed_partition,
+        declarative,
     );
 
     insert_raw_timestamp_partitions(
@@ -869,7 +899,10 @@ async fn offset_less_timestamp_partition_predicates_with_json_and_checkpoint(
     let snapshot = Snapshot::builder_for(&table_path)
         .build(engine.as_ref())
         .unwrap();
-    snapshot.checkpoint(engine.as_ref(), None).unwrap();
+    let checkpoint_engine = checkpoint_engine(engine.clone(), None, declarative);
+    snapshot
+        .checkpoint(checkpoint_engine.as_ref(), None)
+        .unwrap();
 
     insert_raw_timestamp_partitions(
         &snapshot,
@@ -1175,7 +1208,8 @@ fn create_timestamp_partition_table(
     cm_mode: &str,
 ) -> SnapshotRef {
     create_timestamp_partition_table_with_parsed_partition(
-        table_path, engine, cm_mode, true, /* write_parsed_partition */
+        table_path, engine, cm_mode, true,
+        /* write_parsed_partition */ false, /* declarative */
     )
 }
 
@@ -1184,6 +1218,7 @@ fn create_timestamp_partition_table_with_parsed_partition(
     engine: &dyn Engine,
     cm_mode: &str,
     write_parsed_partition: bool,
+    declarative: bool,
 ) -> SnapshotRef {
     let schema = schema_ref! {
         nullable "p_ts": TIMESTAMP,
@@ -1193,17 +1228,24 @@ fn create_timestamp_partition_table_with_parsed_partition(
     };
     create_table(table_path, schema, "Test/1.0", true)
         .with_data_layout(DataLayout::partitioned(["p_ts", "p_ntz", "p_int"]))
-        .with_table_properties([
-            ("delta.columnMapping.mode", cm_mode),
-            (
-                "delta.checkpoint.writeStatsAsStruct",
-                if write_parsed_partition {
-                    "true"
-                } else {
-                    "false"
-                },
-            ),
-        ])
+        .with_table_properties(
+            [
+                ("delta.columnMapping.mode", cm_mode),
+                (
+                    "delta.checkpoint.writeStatsAsStruct",
+                    if write_parsed_partition {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                ),
+            ]
+            .into_iter()
+            // Declarative V1 defaults to parsed partitions without requesting structured stats.
+            .filter(|(key, value)| {
+                !(declarative && *key == "delta.checkpoint.writeStatsAsStruct" && *value == "true")
+            }),
+        )
         .build(engine, Box::new(FileSystemCommitter::new()))
         .unwrap()
         .commit(engine)

@@ -24,10 +24,12 @@ use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use rstest::rstest;
+use rstest_reuse::apply;
 use test_utils::{get_column, read_scan, test_table_setup_mt, write_batch_to_table};
 use url::Url;
 
 use crate::common::read_utils::read_parquet_file;
+use crate::common::write_utils::{checkpoint_engine, checkpoint_modes};
 
 // ==============================================================================
 // Tests
@@ -35,12 +37,13 @@ use crate::common::read_utils::read_parquet_file;
 
 /// Writes one row with a normal everyday value for every partition column type, reads it
 /// back, checkpoints, reloads from checkpoint, and verifies the values survive both paths.
-#[rstest]
+#[apply(checkpoint_modes)]
 #[case::cm_none(ColumnMappingMode::None)]
 #[case::cm_name(ColumnMappingMode::Name)]
 #[case::cm_id(ColumnMappingMode::Id)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_write_partitioned_normal_values_roundtrip(
+    declarative: bool,
     #[case] cm_mode: ColumnMappingMode,
     #[values(true, false)] write_partition_values_parsed: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -50,6 +53,7 @@ async fn test_write_partitioned_normal_values_roundtrip(
         PARTITION_COLS,
         cm_mode,
         write_partition_values_parsed,
+        declarative,
         normal_arrow_columns(),
         normal_partition_values()?,
     )
@@ -127,7 +131,7 @@ async fn test_write_partitioned_normal_values_roundtrip(
     // ===== Step 4: Scan and verify values survive checkpoint + reload. =====
     // This is the only step affected by `write_partition_values_parsed`: the
     // post-checkpoint scan reads back through `partitionValues_parsed`.
-    verify_and_checkpoint(&snapshot, engine, assert_normal_values)?;
+    verify_and_checkpoint(&snapshot, engine, declarative, assert_normal_values)?;
 
     Ok(())
 }
@@ -503,12 +507,13 @@ async fn materialized_partitioned_interval_roundtrip(
 
 /// Writes one row with all null partition values, reads it back, checkpoints, reloads
 /// from checkpoint, and verifies every partition column is null in both reads.
-#[rstest]
+#[apply(checkpoint_modes)]
 #[case::cm_none(ColumnMappingMode::None)]
 #[case::cm_name(ColumnMappingMode::Name)]
 #[case::cm_id(ColumnMappingMode::Id)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_write_partitioned_null_values_roundtrip(
+    declarative: bool,
     #[case] cm_mode: ColumnMappingMode,
     #[values(true, false)] write_partition_values_parsed: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -518,6 +523,7 @@ async fn test_write_partitioned_null_values_roundtrip(
         PARTITION_COLS,
         cm_mode,
         write_partition_values_parsed,
+        declarative,
         null_arrow_columns(),
         null_partition_values()?,
     )
@@ -553,7 +559,12 @@ async fn test_write_partitioned_null_values_roundtrip(
     // ===== Step 4: Scan and verify all-null values survive checkpoint + reload. =====
     // This is the only step affected by `write_partition_values_parsed`: the
     // post-checkpoint scan reads back through `partitionValues_parsed`.
-    verify_and_checkpoint(&snapshot, engine, assert_all_partition_columns_null)?;
+    verify_and_checkpoint(
+        &snapshot,
+        engine,
+        declarative,
+        assert_all_partition_columns_null,
+    )?;
 
     Ok(())
 }
@@ -577,7 +588,7 @@ macro_rules! platform_path {
 /// string `a<char>b`, so `add.path` must start with `p=a<encoded>b/` (the encoded partition
 /// directory plus its trailing separator) and end in `.parquet`. The `partitionValues` map
 /// should carry the raw value unchanged.
-#[rstest]
+#[apply(checkpoint_modes)]
 // === Chars in both Hive and URI sets: Hive `%XX` -> URI `%25XX` (double-encoded) ===
 #[case::percent("a%b", "p=a%2525b/")]
 #[case::quote("a\"b", "p=a%2522b/")]
@@ -611,6 +622,7 @@ macro_rules! platform_path {
 #[case::del("a\x7Fb", "p=a%257Fb/")]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_write_partitioned_path_encodes_special_chars(
+    declarative: bool,
     #[case] value: &str,
     #[case] expected_path_prefix: &str,
     #[values(
@@ -630,6 +642,7 @@ async fn test_write_partitioned_path_encodes_special_chars(
         &["p"],
         cm_mode,
         true, // write_partition_values_parsed
+        declarative,
         vec![
             Arc::new(Int32Array::from(vec![1])),
             Arc::new(StringArray::from(vec![value])) as ArrayRef,
@@ -666,7 +679,7 @@ async fn test_write_partitioned_path_encodes_special_chars(
     }
 
     // ===== Step 5: Scan and verify the row round-trips across checkpoint + reload. =====
-    verify_and_checkpoint(&snapshot, engine, |sorted| {
+    verify_and_checkpoint(&snapshot, engine, declarative, |sorted| {
         assert_eq!(sorted.num_rows(), 1);
         assert_eq!(
             sorted
@@ -997,15 +1010,17 @@ fn create_partitioned_table(
     partition_cols: &[&str],
     cm_mode: ColumnMappingMode,
     write_partition_values_parsed: bool,
+    declarative: bool,
 ) -> Result<Arc<Snapshot>, Box<dyn std::error::Error>> {
     let mut builder = create_table(table_path, schema, "test/1.0", true)
-        .with_data_layout(DataLayout::partitioned(partition_cols))
-        .with_table_properties([(
-            // `delta.checkpoint.writeStatsAsStruct` is what turns on `partitionValues_parsed`,
-            // which (per its name) lives only in the checkpoint; commit JSON is unaffected.
+        .with_data_layout(DataLayout::partitioned(partition_cols));
+    // Declarative V1 defaults to parsed partitions without structured statistics.
+    if !declarative || !write_partition_values_parsed {
+        builder = builder.with_table_properties([(
             "delta.checkpoint.writeStatsAsStruct",
             write_partition_values_parsed.to_string(),
         )]);
+    }
     if cm_mode != ColumnMappingMode::None {
         builder =
             builder.with_table_properties([("delta.columnMapping.mode", cm_mode_str(cm_mode))]);
@@ -1072,6 +1087,7 @@ async fn setup_and_write(
     partition_cols: &[&str],
     cm_mode: ColumnMappingMode,
     write_partition_values_parsed: bool,
+    declarative: bool,
     arrow_columns: Vec<ArrayRef>,
     partition_values: HashMap<String, Scalar>,
 ) -> Result<
@@ -1100,6 +1116,7 @@ async fn setup_and_write(
         partition_cols,
         cm_mode,
         write_partition_values_parsed,
+        declarative,
     )?;
 
     let batch = RecordBatch::try_new(arrow_data_schema, data_columns)?;
@@ -1119,12 +1136,14 @@ async fn setup_and_write(
 fn verify_and_checkpoint(
     snapshot: &Arc<Snapshot>,
     engine: Arc<dyn delta_kernel::Engine>,
+    declarative: bool,
     assert_fn: impl Fn(&RecordBatch),
 ) -> Result<(), Box<dyn std::error::Error>> {
     let sorted = read_sorted(snapshot, engine.clone())?;
     assert_fn(&sorted);
 
-    snapshot.checkpoint(engine.as_ref(), None)?;
+    let checkpoint_engine = checkpoint_engine(engine.clone(), None, declarative);
+    snapshot.checkpoint(checkpoint_engine.as_ref(), None)?;
     let reloaded = Snapshot::builder_for(snapshot.table_root()).build(engine.as_ref())?;
     let sorted = read_sorted(&reloaded, engine)?;
     assert_fn(&sorted);
@@ -1635,6 +1654,7 @@ async fn test_partition_null_validation_mixed_nullability(
         &["p_required", "p_optional"],
         cm_mode,
         false, // write_partition_values_parsed; unused, no checkpoint in this test
+        false, // declarative
     )?;
 
     let txn = test_utils::begin_transaction_with(
