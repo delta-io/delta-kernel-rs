@@ -6,6 +6,7 @@ import json
 import sys
 import tempfile
 import unittest
+from itertools import product
 from pathlib import Path
 from unittest.mock import patch
 
@@ -97,6 +98,87 @@ def publish(github, findings, **kwargs):
 
 
 class FindingPublicationTest(unittest.TestCase):
+    def test_out_of_scope_findings_stay_in_reports_without_individual_comments(self):
+        layouts = (
+            ("## Out of scope / existing issues", "###", "## Summary"),
+            ("## Out of scope / existing issues", "##", "## Summary"),
+            ("## Out of scope / existing issues", "####", "## Summary"),
+            ("3. **Out Of Scope / Existing Issues**", "###", "## Summary"),
+            ("## Out of scope / existing issues", "###", "### Summary"),
+        )
+        for scope_id, layout in product(("OutOfScope1", "Blocker2", "ShouldFix2", "Nit2"), layouts):
+            scope_heading, finding_level, summary_heading = layout
+            with self.subTest(scope_id=scope_id, layout=layout):
+                github = FakeGitHub()
+                review = (
+                    "## Blocking issues\n### Blocker 1\nNew regression.\n"
+                    f"{scope_heading}\n"
+                    f"{finding_level} {scope_id}\nExisting defect unaffected by this PR.\n"
+                    "Tracked at https://github.com/example/project/issues/123.\n"
+                    f"{summary_heading}\nOne in-scope bug; one existing issue."
+                )
+                record = publish(
+                    github, [finding("Blocker1", "New regression."),
+                             finding(scope_id, "Existing defect unaffected by this PR.")],
+                    review=review,
+                )
+                self.assertTrue(record["complete"], record["errors"])
+                self.assertEqual([item["id"] for item in record["findings"]], ["Blocker1"])
+                self.assertEqual(len(github.inline), 1)
+                self.assertEqual(len(github.issues), 1)
+                for body in (github.issues[0]["body"], publication_check(review, record)):
+                    self.assertIn(scope_heading, body)
+                    self.assertIn(f"{finding_level} {scope_id}", body)
+                    self.assertIn("Existing defect unaffected by this PR.", body)
+                    self.assertIn("issues/123", body)
+                    self.assertEqual(body.count("One in-scope bug; one existing issue."), 1)
+                self.assertIn("1 Blocker", github.issues[0]["body"])
+                self.assertNotIn("2 Blockers", github.issues[0]["body"])
+
+    def test_return_to_in_scope_section_publishes_notes(self):
+        github = FakeGitHub()
+        review = (
+            "## Out of scope / existing issues\n### OutOfScope 1\nExisting issue.\n"
+            "## Non-blocking notes\n### Nit 1\nUseful correction.\n## Summary\nOne of each."
+        )
+        record = publish(github, [finding("Nit1", "Useful correction.")], review=review)
+        self.assertTrue(record["complete"], record["errors"])
+        self.assertEqual(len(github.inline), 1)
+        self.assertIn("OutOfScope 1", github.issues[0]["body"])
+        self.assertNotIn("Useful correction.", github.issues[0]["body"])
+
+    def test_scope_heading_inside_code_fence_does_not_change_finding_scope(self):
+        github = FakeGitHub()
+        review = (
+            "## Non-blocking notes\n### Nit 1\nA documentation correction.\n"
+            "```markdown\n## Out of scope / existing issues\n```\n"
+            "### Nit 2\nAnother correction.\n## Summary\nTwo notes."
+        )
+        record = publish(github, [], review=review)
+        self.assertTrue(record["complete"], record["errors"])
+        self.assertEqual(len(record["findings"]), 2)
+        self.assertEqual(len(github.issues), 3)
+
+    def test_out_of_scope_only_review_has_no_finding_comments_or_blockers(self):
+        for mode in ("inline", "comment", "collapsed", "summary", "artifact"):
+            with self.subTest(mode=mode):
+                github = FakeGitHub()
+                review = (
+                    "## Out of scope / existing issues\n### OutOfScope 1\nExisting issue.\n"
+                    "## Summary\nNo in-scope findings; one existing issue."
+                )
+                record = publish(github, [], review=review, mode=mode)
+                self.assertTrue(record["complete"], record["errors"])
+                self.assertEqual(record["findings"], [])
+                self.assertEqual(github.inline, [])
+                self.assertIn("Existing issue.", publication_check(review, record))
+                if mode in {"summary", "artifact"}:
+                    self.assertEqual(github.writes, [])
+                else:
+                    self.assertEqual(len(github.issues), 1)
+                    self.assertIn("0 Blockers", github.issues[0]["body"])
+                    self.assertIn("Existing issue.", github.issues[0]["body"])
+
     def test_two_threads_and_three_conversation_findings_have_confirmed_destinations(self):
         github = FakeGitHub()
         entries = [finding("Nit1"), finding("Nit2", "Another claim.", line=2)]

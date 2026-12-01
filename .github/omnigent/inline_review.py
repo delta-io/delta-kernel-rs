@@ -70,7 +70,7 @@ review, use this complete response layout, with both the human-readable review
 and the machine-readable block inside the outer review markers:
 
 {review_start}
-<human-readable review, including findings and Summary>
+<human-readable review grouped under the section headings below, with findings and Summary>
 {start}
 {example}
 {end}
@@ -79,9 +79,15 @@ and the machine-readable block inside the outer review markers:
 Do not close the outer review before the machine-readable block. For a completed
 review, the outer review end marker must be the final line of your response.
 
-Include every final retained Blocker, Should Fix and Nit in this block. Use null
-for path, line and side when no usable changed line exists. Include each retained finding exactly
-once in the Markdown report and exactly once in the JSON block. Use Markdown headings
+Use `## Blocking issues`, `## Non-blocking notes`, and
+`## Out of scope / existing issues` for the nonempty finding groups, followed by `## Summary`.
+Keep out-of-scope findings under their own section with `### OutOfScope 1` headings and separate
+`OutOfScope1` IDs, even when in-scope findings move to individual comments. They must not appear
+in this JSON block or count as required fixes.
+
+Include every final retained Blocker, Should Fix and Nit from the in-scope sections in this block.
+Use null for path, line and side when no usable changed line exists. Include each retained finding
+exactly once in the Markdown report and exactly once in the JSON block. Use Markdown headings
 `### Blocker 1`, `### Should Fix 1` or `### Nit 1`, numbering from 1 within each severity.
 Use compact JSON IDs such as `Blocker1`, `ShouldFix1` or `Nit1`; pair each Markdown finding
 with its JSON entry by severity and number.
