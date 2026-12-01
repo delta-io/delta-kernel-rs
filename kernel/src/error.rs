@@ -184,7 +184,7 @@ pub enum SnapshotHintError {
         /// The version described by the snapshot hint.
         hint: Version,
     },
-    /// The hint has neither a complete checkpoint nor commit version zero.
+    /// The hint has neither a complete checkpoint nor replay coverage starting at version zero.
     #[error("Invalid snapshot hint: snapshot history does not start at version 0")]
     MissingHistoryAnchor,
     /// The supplied CRC describes a different table version.
@@ -336,6 +336,20 @@ pub enum KernelError {
     /// The payload is the lowest version that the operation requires but cannot obtain.
     #[error("Table version {0} is missing or unavailable for this log operation.")]
     MissingVersion(Version),
+
+    /// Original commit metadata is not retained for every version in the required inclusive range.
+    ///
+    /// This does not establish that the files are absent from storage. A connector can discover
+    /// original commits and retry at the same snapshot version, preserving catalog visibility
+    /// bounds.
+    #[error("original commit metadata is unavailable for versions {start_version}..={end_version}")]
+    OriginalCommitsUnavailable {
+        /// First version required by the operation, not necessarily the first missing original
+        /// commit.
+        start_version: Version,
+        /// Last version required by the operation.
+        end_version: Version,
+    },
 
     /// The requested start version is unavailable from the queried log segment, though later
     /// versions remain.

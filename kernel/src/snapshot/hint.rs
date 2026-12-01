@@ -64,6 +64,24 @@ pub(crate) enum PublicationWatermark {
 /// by themselves require the caller to supply `max_catalog_version`. Without an explicit target, a
 /// catalog-managed snapshot still requires that bound. Explicit targets must not exceed a supplied
 /// bound.
+///
+/// Compaction commits may replace covered original commits when the selected files form a complete,
+/// non-overlapping replay cover from a checkpoint or version zero. Such hints support scans and
+/// preserve the supplied protocol and metadata without replay. Other state queries may use a
+/// current CRC, but log replay for protocol, metadata, transactions, domains, and checkpoints
+/// requires original commits. Advancing the snapshot also requires original commits; callers can
+/// load a fresh snapshot from storage instead. Incremental scans fall back when their original
+/// commits are absent. Original commit file statistics and CRC advancement require the
+/// corresponding original commits. Timestamp lookup may require the original commit at the snapshot
+/// version because compaction commits do not preserve `commitInfo`. Compaction-only coverage is not
+/// supported for adaptive metadata tables (AMT).
+///
+/// Operations requiring omitted original replay files return
+/// [`KernelError::OriginalCommitsUnavailable`], separately from storage read failures.
+/// An exception is `Snapshot::compact_log`, which reports gaps in listed original commits as
+/// `DELTA_VERSIONS_NOT_CONTIGUOUS`.
+/// [`Snapshot::log_replay_stats`] reports the selected compaction and commit cover without
+/// requiring the covered originals.
 #[derive(Debug, Clone)]
 #[internal_api]
 pub(crate) struct SnapshotHint {
@@ -119,8 +137,9 @@ impl SnapshotHint {
     /// Returns an error if `table_root` is invalid,
     /// [`SnapshotHintError::LogPathOutsideRoot`] if any path is outside `table_root`'s `_delta_log`
     /// root. Returns an error when the supplied paths cannot be grouped into a valid log-segment
-    /// file set. Compacted paths are retained; callers must also supply the individual commits
-    /// required for replay.
+    /// file set. Snapshot construction checks that commits and compaction commits cover the replay
+    /// range; it rejects gaps and overlapping ranges that cannot be selected as a complete
+    /// cover.
     #[internal_api]
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
@@ -337,18 +356,9 @@ impl SnapshotHint {
         } = *self;
         let built_as_latest = freshness == SnapshotHintFreshness::Latest
             && max_catalog_version.is_none_or(|max| max <= version);
-        let latest_commit_version = log_segment_files
-            .latest_commit_file
-            .as_ref()
-            .or_else(|| log_segment_files.ascending_commit_files.last())
-            .map(|path| path.version);
         // Retained staged paths can remain after a published downgrade. Their presence alone does
         // not impose the MCV requirement for newly supplied catalog tails.
-        validate_catalog_version_bounds(
-            requested_version,
-            max_catalog_version,
-            latest_commit_version,
-        )?;
+        validate_catalog_version_bounds(requested_version, max_catalog_version, Some(version))?;
 
         // Construction validates every path against one root, and grouping preserves locations.
         // One retained path suffices to reject a hint attached to a different table's builder.
@@ -379,7 +389,12 @@ impl SnapshotHint {
                     .listed
                     .ascending_commit_files
                     .first()
-                    .is_some_and(|path| path.version == 0),
+                    .is_some_and(|p| p.version == 0)
+                || log_segment
+                    .listed
+                    .ascending_compaction_files
+                    .first()
+                    .is_some_and(|p| p.version == 0),
             KernelError::from(SnapshotHintError::MissingHistoryAnchor).into()
         );
         let table_configuration =
@@ -435,8 +450,14 @@ fn validate_snapshot_hint_paths<'a>(
 mod tests {
     use std::error::Error as _;
     use std::sync::Arc;
+    #[cfg(feature = "declarative-plans")]
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use itertools::Itertools;
+    #[cfg(feature = "declarative-plans")]
+    use test_utils::log_compaction::write_compaction_from_commits;
+    #[cfg(feature = "declarative-plans")]
+    use test_utils::table_builder::{FeatureSet, LogState, TestTableBuilder};
     use test_utils::{
         TestAction, actions_to_string, actions_to_string_catalog_managed, add_commit,
         add_staged_commit, assert_result_error_with_message,
@@ -446,10 +467,15 @@ mod tests {
     use crate::cancellation::CancellationTokenRef;
     #[cfg(feature = "declarative-plans")]
     use crate::engine::DelegatingEngine;
+    use crate::engine::PanicEngine;
     use crate::engine::sync::SyncEngine;
+    #[cfg(feature = "declarative-plans")]
+    use crate::metrics::ProtocolMetadataSource;
     use crate::metrics::{MeteredDeltaEngine, MetricEvent, SnapshotLoadType};
     use crate::path::LogPathFileType;
     use crate::schema::schema_ref;
+    #[cfg(feature = "declarative-plans")]
+    use crate::snapshot::IncrementalReplay;
     use crate::snapshot::builder::tests::catalog_managed_tests::{
         create_log_path as create_catalog_log_path, setup_catalog_managed_test,
     };
@@ -769,22 +795,55 @@ mod tests {
         assert_eq!(hint.log_segment_files.ascending_compaction_files.len(), 1);
     }
 
-    #[test]
-    fn snapshot_hint_compacted_paths_do_not_fill_commit_gaps() -> Result<()> {
-        const TABLE_ROOT: &str = "memory:///target/";
-        let log_paths = [
-            "memory:///target/_delta_log/00000000000000000000.json",
-            "memory:///target/_delta_log/00000000000000000000.00000000000000000002.compacted.json",
-            "memory:///target/_delta_log/00000000000000000002.json",
-        ]
-        .into_iter()
-        .map(|path| LogPath::try_new(create_log_path_with_size(path, 1).location))
-        .collect::<KernelResult<Vec<_>>>()?;
+    #[rstest::rstest]
+    #[case::originals(&[0, 1, 2, 3], &[], None, 3, true)]
+    #[case::prefix(&[], &[(0, 3)], None, 3, true)]
+    #[case::suffix(&[0], &[(1, 3)], None, 3, true)]
+    #[case::interior(&[0, 3], &[(1, 2)], None, 3, true)]
+    #[case::interior_with_overlapping_originals(&[0, 2], &[(0, 2)], None, 2, true)]
+    #[case::after_checkpoint(&[], &[(2, 3)], Some(1), 3, true)]
+    #[case::checkpoint_original(&[1], &[(2, 3)], Some(1), 3, true)]
+    #[case::adjacent(&[], &[(0, 1), (2, 3)], None, 3, true)]
+    #[case::shorter_compaction_completes_cover(&[], &[(0, 2), (0, 3), (3, 5)], None, 5, true)]
+    #[case::original_completes_cover(&[0], &[(0, 2), (1, 4)], None, 4, true)]
+    #[case::gap(&[0], &[(2, 3)], None, 3, false)]
+    #[case::checkpoint_gap(&[], &[(3, 4)], Some(1), 4, false)]
+    #[case::overlap_without_suffix(&[], &[(0, 2), (2, 4)], None, 4, false)]
+    #[case::overlap_with_suffix(&[3, 4], &[(0, 2), (2, 4)], None, 4, true)]
+    #[case::missing_anchor(&[], &[(1, 3)], None, 3, false)]
+    #[case::past_target(&[0], &[(1, 3)], None, 2, false)]
+    fn compacted_hint_requires_complete_replay_coverage(
+        #[case] commits: &[Version],
+        #[case] compactions: &[(Version, Version)],
+        #[case] checkpoint: Option<Version>,
+        #[case] version: Version,
+        #[case] valid: bool,
+        #[values(false, true)] with_catalog_bound: bool,
+    ) -> Result<()> {
+        // Given a hint inventory with original commits, compaction commits, and an optional
+        // checkpoint.
+        let root = "memory:///target/";
+        let names = commits
+            .iter()
+            .map(|v| format!("{v:020}.json"))
+            .chain(
+                compactions
+                    .iter()
+                    .map(|(lo, hi)| format!("{lo:020}.{hi:020}.compacted.json")),
+            )
+            .chain(checkpoint.map(|v| format!("{v:020}.checkpoint.parquet")));
+        let paths = names
+            .map(|name| {
+                LogPath::try_new(
+                    create_log_path_with_size(&format!("{root}_delta_log/{name}"), 1).location,
+                )
+            })
+            .try_collect()?;
         let hint = SnapshotHint::try_new(
-            TABLE_ROOT,
-            2,
+            root,
+            version,
             PublicationWatermark::InferFromLogPaths,
-            log_paths,
+            paths,
             Protocol::try_new_legacy(1, 2)?,
             Metadata::default().with_schema(schema_ref! { nullable "id": INTEGER })?,
             None,
@@ -792,13 +851,349 @@ mod tests {
             SnapshotHintFreshness::Unverified,
             None,
         )?;
-        let (engine, _store, _table_root) = setup_test();
-        assert_log_segment_hint_error(
-            SnapshotBuilder::new_for(TABLE_ROOT)
-                .with_snapshot_hint(hint)
-                .build(engine.as_ref()),
-            "Table version 1 is missing",
+        // When constructing the snapshot without I/O, with or without a catalog bound.
+        let result = Snapshot::builder_for(root)
+            .fold_with(
+                with_catalog_bound.then_some(version),
+                SnapshotBuilder::with_max_catalog_version,
+            )
+            .with_snapshot_hint(hint.clone())
+            .build(&PanicEngine);
+        // Then only complete replay coverage is accepted and survives export/rebuild.
+        assert_eq!(result.is_ok(), valid, "{result:?}");
+        if let Ok(snapshot) = result {
+            assert_eq!(snapshot.version(), version);
+            let rebuilt = Snapshot::builder_for(root)
+                .with_snapshot_hint(snapshot.to_snapshot_hint()?)
+                .build(&PanicEngine)?;
+            assert_eq!(rebuilt.log_segment(), snapshot.log_segment());
+
+            // When an explicit target or a different bound is supplied, then catalog limits hold.
+            if with_catalog_bound {
+                for bound in [version, version + 1] {
+                    let bounded = Snapshot::builder_for(root)
+                        .at_version(version)
+                        .with_max_catalog_version(bound)
+                        .with_snapshot_hint(hint.clone())
+                        .build(&PanicEngine)?;
+                    assert_eq!(bounded.log_segment(), snapshot.log_segment());
+                }
+                assert_result_error_with_message(
+                    Snapshot::builder_for(root)
+                        .at_version(version)
+                        .with_max_catalog_version(version - 1)
+                        .with_snapshot_hint(hint.clone())
+                        .build(&PanicEngine),
+                    "exceeds max catalog version",
+                );
+                for bound in [version - 1, version + 1] {
+                    assert_hint_error(
+                        Snapshot::builder_for(root).with_max_catalog_version(bound),
+                        hint.clone(),
+                        &PanicEngine,
+                        "does not match snapshot hint version",
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    #[rstest::rstest]
+    fn compacted_hint_amt_requires_original_commits(#[values(false, true)] originals: bool) {
+        // Given an AMT hint with compaction commits and optionally all original commits.
+        let root = "memory:///target/";
+        let config = crate::unit_test_utils::adaptive_metadata_table_configuration(
+            crate::unit_test_utils::test_schema_flat_with_column_mapping(),
+            &[],
         );
+        let names =
+            std::iter::once("00000000000000000000.00000000000000000002.compacted.json".into())
+                .chain(
+                    (0..=2)
+                        .filter(|_| originals)
+                        .map(|v| format!("{v:020}.json")),
+                );
+        let paths = names
+            .map(|name| {
+                LogPath::try_new(
+                    create_log_path_with_size(&format!("{root}_delta_log/{name}"), 1).location,
+                )
+                .unwrap()
+            })
+            .collect();
+        let hint = SnapshotHint::try_new(
+            root,
+            2,
+            PublicationWatermark::InferFromLogPaths,
+            paths,
+            config.protocol().clone(),
+            config.metadata().clone(),
+            None,
+            None,
+            SnapshotHintFreshness::Unverified,
+            None,
+        )
+        .unwrap();
+        // When the hint is built without I/O.
+        let result = Snapshot::builder_for(root)
+            .with_snapshot_hint(hint)
+            .build(&PanicEngine);
+        // Then AMT requires the complete original-commit inventory.
+        if originals {
+            assert_eq!(
+                result.unwrap().log_replay_stats().unwrap(),
+                crate::snapshot::LogReplayStats {
+                    num_files: 3,
+                    total_file_bytes: 3
+                }
+            );
+        } else {
+            assert_result_error_with_message(result, "compaction-only hints for adaptive metadata");
+        }
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[rstest::rstest]
+    #[case::prefix(&[(0, 3)], false, false, false)]
+    #[case::suffix(&[(2, 3)], false, false, false)]
+    #[case::after_checkpoint(&[(2, 3)], true, false, false)]
+    #[case::adjacent(&[(0, 1), (2, 3)], false, false, false)]
+    #[case::overlapping_alternatives(&[(0, 1), (0, 2), (2, 3)], false, false, false)]
+    #[case::ict(&[(0, 3)], false, true, false)]
+    #[case::prefix_then_originals(&[(0, 1)], false, false, true)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compacted_hint_scans_with_seeded_pm_and_guards_original_only_operations(
+        #[case] compactions: &[(Version, Version)],
+        #[case] checkpoint: bool,
+        #[case] ict: bool,
+        #[case] original_tail: bool,
+        #[values(false, true)] use_plan: bool,
+        #[values(false, true)] retain_latest_commit: bool,
+        #[values(None, Some(2), Some(3))] crc_version: Option<Version>,
+    ) -> KernelResult<(), Box<dyn std::error::Error>> {
+        // Given a table with adds, a remove, transaction/domain state, and optional ICT/checkpoint.
+        let table = TestTableBuilder::new()
+            .with_log_state(
+                LogState::with_latest_version(1).maybe_with_checkpoint_at(checkpoint.then_some(1)),
+            )
+            .with_features(if ict {
+                FeatureSet::new().domain_metadata().ict()
+            } else {
+                FeatureSet::new().domain_metadata()
+            })
+            .build()?;
+        let root = table.table_root();
+        let store = table.store().as_ref();
+        let timestamp = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis(),
+        )? + 100;
+        for version in [2, 3] {
+            let actions = [
+                serde_json::json!({"commitInfo": {
+                    "operation": "WRITE", "inCommitTimestamp": timestamp + version as i64
+                }})
+                .to_string(),
+                actions_to_string(if version == 3 {
+                    vec![
+                        TestAction::Add("probe-3.parquet".into()),
+                        TestAction::Remove("probe-2.parquet".into()),
+                    ]
+                } else {
+                    vec![TestAction::Add("probe-2.parquet".into())]
+                }),
+                serde_json::json!({"txn": {"appId": "probe", "version": version}}).to_string(),
+                serde_json::json!({"domainMetadata": {
+                    "domain": "probe", "configuration": version.to_string(), "removed": false
+                }})
+                .to_string(),
+            ];
+            add_commit(root, store, version, actions.join("\n")).await?;
+        }
+        for &(start, end) in compactions {
+            write_compaction_from_commits(root, store, start, end).await?;
+        }
+        let inner = Arc::new(SyncEngine::new_with_store(table.store().clone()));
+        let engine: Arc<dyn Engine> = if use_plan {
+            inner
+        } else {
+            Arc::new(DelegatingEngine::new(inner).without_plan_executor())
+        };
+        let engine = engine.as_ref();
+        let original = Snapshot::builder_for(root).build(engine)?;
+        let config = original.table_configuration();
+        let mut hint = original.to_snapshot_hint()?;
+        hint.crc = None;
+        hint.log_segment_files
+            .ascending_commit_files
+            .retain(|file| {
+                !compactions
+                    .iter()
+                    .any(|&(start, end)| (start..=end).contains(&file.version))
+            });
+        if !retain_latest_commit && !original_tail {
+            hint.log_segment_files.latest_commit_file = None;
+        }
+        // When covered original commits are omitted from the hint and it is built without I/O.
+        let hinted = Snapshot::builder_for(root)
+            .with_snapshot_hint(hint)
+            .build(&PanicEngine)?;
+        // Then the snapshot and its exported hint retain the supplied version and configuration.
+        assert_eq!(hinted.version(), 3);
+        assert_eq!(hinted.table_configuration(), config);
+        let restored = Snapshot::builder_for(root)
+            .with_snapshot_hint(hinted.to_snapshot_hint()?)
+            .build(&PanicEngine)?;
+        assert_eq!(restored.table_configuration(), config);
+
+        // Given an optional CRC base, including stale CRCs injected through the internal API.
+        let hinted = if let Some(version) = crc_version {
+            let base = Snapshot::builder_for(root)
+                .at_version(version)
+                .build(engine)?
+                .write_checksum(engine)?
+                .1;
+            Arc::new(Snapshot::new_with_crc(
+                hinted.log_segment().clone(),
+                hinted.table_configuration().clone(),
+                base.crc_at_version().cloned(),
+                false,
+                false,
+            )?)
+        } else {
+            hinted
+        };
+        // When both inventories are scanned, then compaction replay preserves adds and removes.
+        let expected_paths = scan_paths(original.clone(), engine)?;
+        assert!(expected_paths.contains(&"probe-3.parquet".to_owned()));
+        assert!(!expected_paths.contains(&"probe-2.parquet".to_owned()));
+        assert_eq!(scan_paths(hinted.clone(), engine)?, expected_paths);
+
+        // Given cached scan metadata at version 1.
+        let previous = Snapshot::builder_for(root).at_version(1).build(engine)?;
+        let cached = previous
+            .scan_builder()
+            .build()?
+            .scan_metadata(engine)?
+            .map(|batch| batch?.scan_files.apply_selection_vector())
+            .collect::<KernelResult<Vec<_>>>()?;
+        let scan = hinted.clone().scan_builder().build()?;
+        assert!(!cached.is_empty());
+        let cache_used = Arc::new(AtomicBool::new(false));
+        let cache_used_by_scan = cache_used.clone();
+        let cached = cached.into_iter().inspect(move |_| {
+            cache_used_by_scan.store(true, Ordering::Relaxed);
+        });
+        // When the cache is supplied, then reuse requires a tail containing all original commits.
+        let mut from_cached = Vec::new();
+        for batch in scan.scan_metadata_from(engine, 1, cached, None)? {
+            from_cached =
+                batch?.visit_scan_files(from_cached, |paths, file| paths.push(file.path))?;
+        }
+        from_cached.sort();
+        assert_eq!(from_cached, expected_paths);
+        assert_eq!(cache_used.load(Ordering::Relaxed), original_tail);
+        let incremental = hinted.clone().incremental_scan_builder(1).build(engine)?;
+        assert_eq!(incremental.is_some(), original_tail);
+
+        // When state is requested, then a CRC or retained original commits must supply it.
+        let segment = hinted.log_segment();
+        let reader = hinted.reader();
+        let crc = hinted.base_crc();
+        let missing_originals = "original commit metadata is unavailable";
+        if crc_version == Some(3) {
+            let pm = segment.read_protocol_metadata_opt(&PanicEngine, crc)?;
+            assert_eq!(pm.protocol.as_ref(), Some(config.protocol()));
+            assert_eq!(pm.metadata.as_ref(), Some(config.metadata()));
+            assert_eq!(reader.get_app_id_version("probe", &PanicEngine)?, Some(3));
+            assert_eq!(
+                reader.get_domain_metadata("probe", &PanicEngine)?,
+                Some("3".to_owned())
+            );
+        } else {
+            assert_result_error_with_message(
+                segment.read_protocol_metadata_opt(&PanicEngine, crc),
+                missing_originals,
+            );
+        }
+        if original_tail && crc_version == Some(2) {
+            assert_eq!(reader.get_app_id_version("probe", engine)?, Some(3));
+            assert_eq!(
+                reader.get_domain_metadata("probe", engine)?,
+                Some("3".to_owned())
+            );
+            let (advanced, source) = segment
+                .try_build_crc_within_budget(engine, crc, IncrementalReplay::Unlimited)?
+                .expect("retained original commits advance the CRC beyond the compacted prefix");
+            assert_eq!(advanced.version, 3);
+            assert_eq!(source, ProtocolMetadataSource::CrcAdvancedByReplay);
+            let written = hinted.write_checksum(engine)?.1;
+            assert_eq!(written.crc_at_version(), Some(&advanced));
+        } else if crc_version != Some(3) {
+            assert_result_error_with_message(
+                reader.get_app_id_version("probe", engine),
+                missing_originals,
+            );
+            assert_result_error_with_message(
+                reader.get_domain_metadata("probe", engine),
+                missing_originals,
+            );
+            assert!(
+                segment
+                    .try_build_crc_within_budget(engine, crc, IncrementalReplay::Unlimited)?
+                    .is_none()
+            );
+            assert_result_error_with_message(hinted.write_checksum(engine), missing_originals);
+        }
+        // Then whole-segment operations still reject missing original commits.
+        assert!(matches!(
+            hinted.log_segment_stats().unwrap_err().without_backtrace(),
+            KernelError::OriginalCommitsUnavailable { end_version: 3, .. }
+        ));
+        assert_eq!(restored.log_replay_stats()?, hinted.log_replay_stats()?);
+        assert_result_error_with_message(hinted.checkpoint(engine, None), missing_originals);
+        // When reading the timestamp, then the latest original commit or a current ICT CRC is
+        // needed.
+        if original_tail || retain_latest_commit || (ict && crc_version == Some(3)) {
+            assert_eq!(
+                reader.get_timestamp(engine)?,
+                original.reader().get_timestamp(engine)?
+            );
+        } else {
+            let error = reader.get_timestamp(engine).unwrap_err();
+            assert!(matches!(
+                error.without_backtrace(),
+                KernelError::OriginalCommitsUnavailable {
+                    start_version: 3,
+                    end_version: 3
+                }
+            ));
+        }
+        // When rebuilding from this snapshot, then only explicit same-version reuse succeeds.
+        let reused = Snapshot::builder_from(hinted.clone())
+            .at_version(3)
+            .build(&PanicEngine)?;
+        assert_eq!(reused.table_configuration(), config);
+        let (reporter, _guard) = measuring_reporter();
+        for (index, version) in [None, Some(4)].into_iter().enumerate() {
+            assert_result_error_with_message(
+                Snapshot::builder_from(hinted.clone())
+                    .fold_with(version, |builder, version| builder.at_version(version))
+                    .build(&PanicEngine),
+                missing_originals,
+            );
+            assert_eq!(
+                reporter
+                    .events()
+                    .iter()
+                    .filter(|event| matches!(event, MetricEvent::LogSegmentLoadFailure(_)))
+                    .count(),
+                index + 1,
+            );
+        }
         Ok(())
     }
 

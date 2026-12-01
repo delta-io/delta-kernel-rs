@@ -105,7 +105,7 @@ pub use reader::SnapshotReader;
 use snapshot_crc::SnapshotCrc;
 
 pub use crate::error::SnapshotHintError;
-pub use crate::log_segment::LogSegmentStats;
+pub use crate::log_segment::{LogReplayStats, LogSegmentStats};
 
 /// A shared, thread-safe reference to a [`Snapshot`].
 pub type SnapshotRef = Arc<Snapshot>;
@@ -236,6 +236,12 @@ impl Snapshot {
 
     /// Create a new [`IncrementalSnapshotBuilder`] to incrementally update an existing [`Snapshot`]
     /// to a more recent version.
+    ///
+    /// If a snapshot hint omitted original commits in favor of compaction commits, building from
+    /// that snapshot returns [`KernelError::OriginalCommitsUnavailable`] unless the same
+    /// version is explicitly requested. This also applies to a refresh without a target
+    /// version, even if the table has not changed. Load a fresh snapshot with
+    /// [`Self::builder_for`] to refresh it.
     pub fn builder_from(existing_snapshot: SnapshotRef) -> IncrementalSnapshotBuilder {
         SnapshotBuilder::new_from(existing_snapshot)
     }
@@ -303,6 +309,11 @@ impl Snapshot {
         crc: Option<Arc<Crc>>,
     ) -> Result<SnapshotCrc> {
         table_configuration.ensure_operation_supported(Operation::SnapshotLoad)?;
+        require!(
+            !table_configuration.is_feature_enabled(&TableFeature::AdaptiveMetadataPreview)
+                || log_segment.has_complete_original_commits(),
+            KernelError::unsupported("compaction-only hints for adaptive metadata tables").into()
+        );
         Ok(SnapshotCrc::try_new(
             crc,
             table_configuration.version(),
@@ -760,8 +771,20 @@ impl Snapshot {
     /// # Errors
     ///
     /// Returns an error if the total commit file size exceeds [`u64::MAX`].
+    /// Returns [`KernelError::OriginalCommitsUnavailable`] if the hint omits original commits
+    /// covered by compaction commits.
     pub fn log_segment_stats(&self) -> KernelResult<LogSegmentStats> {
         self.log_segment.stats()
+    }
+
+    /// Returns statistics for the commit files selected for full scan replay without I/O.
+    ///
+    /// Uses the scan's compaction selection policy, so covered originals are not counted twice.
+    /// Adaptive metadata tables use original commits. Excludes checkpoint files and ignores CRC
+    /// shortcuts; a scan that uses cached state can read fewer files. Returns zeros when a
+    /// checkpoint covers the entire snapshot. The total selected file size must fit in [`u64`].
+    pub fn log_replay_stats(&self) -> KernelResult<LogReplayStats> {
+        self.log_segment.replay_stats(!self.has_adaptive_metadata())
     }
 
     /// Returns the selected checkpoint's type when it is known without I/O: from completed
@@ -1072,6 +1095,9 @@ impl Snapshot {
         // `setTransactions` field) has no authoritative transaction set, so it cannot root the
         // scan and falls through to the full replay below.
         if let Some(base) = self.tail_replay_base_crc(engine)?
+            && self
+                .log_segment()
+                .has_original_commits(Some(base.version), self.version())
             && let SetTransactionState::Complete(base_active) = &base.set_transaction_state
         {
             debug!(
@@ -1309,6 +1335,9 @@ impl Snapshot {
         // `domainMetadata` field) has no authoritative active-domain set, so it cannot root the
         // scan and falls through to the full replay below.
         if let Some(base) = self.tail_replay_base_crc(engine)?
+            && self
+                .log_segment()
+                .has_original_commits(Some(base.version), self.version())
             && let DomainMetadataState::Complete(base_active) = &base.domain_metadata_state
         {
             debug!(
@@ -1436,14 +1465,10 @@ impl Snapshot {
             }
         }
 
-        // Fallback: read the ICT from latest_commit_file
-        match &self.log_segment.listed.latest_commit_file {
-            Some(commit_file_meta) => {
-                let ict = commit_file_meta.read_in_commit_timestamp(engine)?;
-                Ok(Some(ict))
-            }
-            None => Err(KernelError::MissingVersion(self.version())),
-        }
+        // Fallback: read the ICT from the latest original commit.
+        self.latest_commit_file()?
+            .read_in_commit_timestamp(engine)
+            .map(Some)
     }
 
     /// The `lastManifestCommit` (adaptiveMetadata) as of this snapshot's version: the latest
@@ -1514,13 +1539,7 @@ impl Snapshot {
             .in_commit_timestamp_enablement()?
         {
             InCommitTimestampEnablement::NotEnabled => {
-                match &self.log_segment.listed.latest_commit_file {
-                    Some(commit_file_meta) => {
-                        let ts = commit_file_meta.location.last_modified;
-                        Ok(ts)
-                    }
-                    None => Err(KernelError::MissingVersion(self.version())),
-                }
+                Ok(self.latest_commit_file()?.location.last_modified)
             }
             InCommitTimestampEnablement::Enabled { .. } => {
                 self.get_in_commit_timestamp(engine)?.ok_or_else(|| {
@@ -1532,6 +1551,23 @@ impl Snapshot {
                 })
             }
         }
+    }
+
+    fn latest_commit_file(&self) -> KernelResult<&ParsedLogPath> {
+        self.log_segment
+            .listed
+            .latest_commit_file
+            .as_ref()
+            .ok_or_else(|| {
+                if !self.log_segment.has_complete_original_commits() {
+                    KernelError::OriginalCommitsUnavailable {
+                        start_version: self.version(),
+                        end_version: self.version(),
+                    }
+                } else {
+                    KernelError::MissingVersion(self.version())
+                }
+            })
     }
 
     // ============================================================================

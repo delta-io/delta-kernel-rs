@@ -11,15 +11,12 @@ use delta_kernel::actions::{Add, LastManifestCommit};
 use delta_kernel::crc::Crc;
 use delta_kernel::engine::{DelegatingEngine, PanicEngine};
 use delta_kernel::last_checkpoint_hint::{LastCheckpointHint, LastCheckpointV2};
-use delta_kernel::log_segment::LogSegment;
 use delta_kernel::metrics::{MetricEvent, SnapshotLoadType};
 use delta_kernel::path::{LogPathFileType, ParsedLogPath};
 use delta_kernel::snapshot::{IncrementalReplay, PublicationWatermark, Snapshot};
 use delta_kernel::{FileMeta, FileSlice, KernelResult, KernelResultIterator, StorageHandler};
 use test_utils::table_builder::{LogState, TestTableBuilder};
-use test_utils::{
-    CapturingReporter, TestCatalogCommitter, compacted_log_path_for_versions, create_log_path,
-};
+use test_utils::{CapturingReporter, TestCatalogCommitter};
 use url::Url;
 
 use super::*;
@@ -33,12 +30,12 @@ use crate::ffi_test_utils::{
 };
 use crate::log_path::FfiLogPath;
 use crate::{
-    FfiFileStats, FfiIncrementalReplay, FfiLogSegmentStats, KernelI64Slice, KernelStringSlice,
-    OptionalValue, SharedExternEngine, engine_to_handle, free_engine, free_snapshot,
-    get_snapshot_builder, get_snapshot_builder_from, snapshot_builder_build,
+    FfiFileStats, FfiIncrementalReplay, FfiLogReplayStats, FfiLogSegmentStats, KernelI64Slice,
+    KernelStringSlice, OptionalValue, SharedExternEngine, engine_to_handle, free_engine,
+    free_snapshot, get_snapshot_builder, get_snapshot_builder_from, snapshot_builder_build,
     snapshot_builder_with_correlation_id, snapshot_builder_with_incremental_crc_replay,
     snapshot_builder_with_max_catalog_version, snapshot_builder_with_version,
-    snapshot_log_segment_stats,
+    snapshot_log_replay_stats, snapshot_log_segment_stats, snapshot_timestamp,
 };
 
 fn slice(value: &'static str) -> KernelStringSlice {
@@ -222,6 +219,8 @@ fn log_segment_stats_borrows_handles_and_propagates_errors_without_io(
     for _ in 0..2 {
         let result =
             unsafe { snapshot_log_segment_stats(snapshot.shallow_copy(), engine.shallow_copy()) };
+        let replay_result =
+            unsafe { snapshot_log_replay_stats(snapshot.shallow_copy(), engine.shallow_copy()) };
         match expected_bytes {
             Some(total_commit_file_bytes) => {
                 let stats = ok_or_panic(result);
@@ -239,12 +238,127 @@ fn log_segment_stats_borrows_handles_and_propagates_errors_without_io(
                         .unwrap()
                         .into()
                 );
+                assert_eq!(
+                    ok_or_panic(replay_result),
+                    FfiLogReplayStats {
+                        num_files: 2,
+                        total_file_bytes: total_commit_file_bytes
+                    }
+                );
             }
-            None => assert_extern_result_error_contains(
-                result,
-                FFIKernelError::GenericError,
-                "commit file size overflow",
-            ),
+            None => {
+                assert_extern_result_error_contains(
+                    result,
+                    FFIKernelError::GenericError,
+                    "commit file size overflow",
+                );
+                assert_extern_result_error_contains(
+                    replay_result,
+                    FFIKernelError::GenericError,
+                    "commit file size overflow",
+                );
+            }
+        }
+    }
+    unsafe {
+        free_snapshot(snapshot);
+        free_engine(engine);
+    }
+}
+
+#[rstest::rstest]
+#[case::complete_originals(true, true)]
+#[case::latest_original_only(false, true)]
+#[case::compaction_only(false, false)]
+fn compacted_hint_reports_replay_stats_and_missing_originals_without_io(
+    #[case] all_originals: bool,
+    #[case] latest_original: bool,
+) {
+    // Given compaction coverage with all, some, or no original commits.
+    let engine = test_engine();
+    let mut paths = vec![FfiLogPath::new(
+        slice(
+            "memory:///hinted-table/_delta_log/00000000000000000000.00000000000000000001.compacted.json",
+        ),
+        99,
+        9,
+    )];
+    if all_originals {
+        paths.push(FfiLogPath::new(
+            slice("memory:///hinted-table/_delta_log/00000000000000000000.json"),
+            41,
+            17,
+        ));
+    }
+    if latest_original {
+        paths.push(FfiLogPath::new(
+            slice("memory:///hinted-table/_delta_log/00000000000000000001.json"),
+            42,
+            23,
+        ));
+    }
+    let hint = test_snapshot_hint(&paths, 1, FfiSnapshotHintFreshness::Latest);
+    // When the hint is built with an engine that rejects I/O.
+    let builder = unsafe {
+        ok_or_panic(snapshot_builder_with_snapshot_hint(
+            test_builder(&engine),
+            &hint,
+        ))
+    };
+    let snapshot = unsafe { ok_or_panic(snapshot_builder_build(builder)) };
+    // Then getters require the relevant original commits and preserve borrowed handles.
+    for _ in 0..2 {
+        let stats = unsafe {
+            ok_or_panic(snapshot_log_replay_stats(
+                snapshot.shallow_copy(),
+                engine.shallow_copy(),
+            ))
+        };
+        assert_eq!(
+            stats,
+            FfiLogReplayStats {
+                num_files: 1,
+                total_file_bytes: 9
+            }
+        );
+        let originals =
+            unsafe { snapshot_log_segment_stats(snapshot.shallow_copy(), engine.shallow_copy()) };
+        if all_originals {
+            assert_eq!(
+                ok_or_panic(originals),
+                FfiLogSegmentStats {
+                    num_commit_files: 2,
+                    total_commit_file_bytes: 40
+                }
+            );
+        } else {
+            assert_extern_result_error_contains(
+                originals,
+                FFIKernelError::OriginalCommitsUnavailable,
+                "versions 0..=1",
+            );
+            let domain = unsafe {
+                crate::domain_metadata::snapshot_row_tracking_high_water_mark(
+                    snapshot.shallow_copy(),
+                    engine.shallow_copy(),
+                )
+            };
+            assert_extern_result_error_contains(
+                domain,
+                FFIKernelError::OriginalCommitsUnavailable,
+                "versions 0..=1",
+            );
+        }
+        let timestamp =
+            unsafe { snapshot_timestamp(snapshot.shallow_copy(), engine.shallow_copy()) };
+        if latest_original {
+            assert_eq!(ok_or_panic(timestamp), 42);
+        } else {
+            assert_extern_result_error_contains(
+                timestamp,
+                FFIKernelError::OriginalCommitsUnavailable,
+                "versions 1..=1",
+            );
         }
     }
     unsafe {
@@ -545,56 +659,6 @@ fn snapshot_hint_export_borrows_inputs_and_calls_visitor_once() {
 extern "C" fn count_hint_visits(context: NullableCvoid, _hint: *const FfiSnapshotHint) {
     let visits = unsafe { &mut *context.unwrap().as_ptr().cast::<usize>() };
     *visits += 1;
-}
-
-#[test]
-fn snapshot_hint_export_round_trips_compaction_paths() {
-    let engine = test_engine();
-    let paths = [
-        FfiLogPath::new(
-            slice("memory:///hinted-table/_delta_log/00000000000000000000.json"),
-            1,
-            1,
-        ),
-        FfiLogPath::new(
-            slice("memory:///hinted-table/_delta_log/00000000000000000001.json"),
-            2,
-            2,
-        ),
-    ];
-    let hint = test_snapshot_hint(&paths, 1, FfiSnapshotHintFreshness::Unverified);
-    let builder = unsafe {
-        ok_or_panic(snapshot_builder_with_snapshot_hint(
-            test_builder(&engine),
-            &hint,
-        ))
-    };
-    let source = unsafe { ok_or_panic(snapshot_builder_build(builder)) };
-    let source_ref = unsafe { source.as_ref() };
-    let mut files = source_ref.log_segment().listed.clone();
-    files.ascending_compaction_files.push(
-        create_log_path(
-            source_ref.table_root(),
-            compacted_log_path_for_versions(0, 1, "json"),
-        )
-        .into(),
-    );
-    let snapshot = Snapshot::new(
-        LogSegment::try_new(
-            files,
-            source_ref.log_segment().log_root.clone(),
-            Some(1),
-            None,
-        )
-        .unwrap(),
-        source_ref.table_configuration().clone(),
-    )
-    .unwrap();
-    let snapshot: Handle<SharedSnapshot> = Arc::new(snapshot).into();
-    unsafe { free_snapshot(source) };
-
-    assert_exported_paths_and_round_trip(snapshot);
-    unsafe { free_engine(engine) };
 }
 
 struct CopiedHintPaths {
@@ -1647,9 +1711,15 @@ fn aggregate_with_rejects_null_nonempty_log_path_array() {
 }
 
 #[rstest::rstest]
-#[case::complete(true)]
-#[case::missing_commit(false)]
-fn aggregate_with_log_compaction_requires_individual_commits(#[case] complete: bool) {
+#[case::all_originals(2, 1)]
+#[case::latest_original_only(1, 1)]
+#[case::compaction_only(0, 1)]
+#[case::incomplete_coverage(0, 2)]
+fn aggregate_with_log_compaction_validates_replay_coverage(
+    #[case] original_commits: usize,
+    #[case] version: Version,
+) {
+    // Given compaction [0,1] with all, some, or no original commits.
     let engine = test_engine();
     let builder = test_builder(&engine);
     let log_path = FfiLogPath::new(
@@ -1663,20 +1733,26 @@ fn aggregate_with_log_compaction_requires_individual_commits(#[case] complete: b
     let paths = [
         log_path,
         FfiLogPath::new(
-            slice("memory:///hinted-table/_delta_log/00000000000000000000.json"),
-            0,
-            0,
-        ),
-        FfiLogPath::new(
             slice("memory:///hinted-table/_delta_log/00000000000000000001.json"),
             1234,
             0,
         ),
+        FfiLogPath::new(
+            slice("memory:///hinted-table/_delta_log/00000000000000000000.json"),
+            0,
+            0,
+        ),
     ];
-    let supplied_paths = if complete { &paths[..] } else { &paths[..1] };
-    let hint = test_snapshot_hint(supplied_paths, 1, FfiSnapshotHintFreshness::Unverified);
+    let supplied_paths = &paths[..=original_commits];
+    let hint = test_snapshot_hint(
+        supplied_paths,
+        version,
+        FfiSnapshotHintFreshness::Unverified,
+    );
+    // When building at the requested version.
     let builder = unsafe { ok_or_panic(snapshot_builder_with_snapshot_hint(builder, &hint)) };
-    if !complete {
+    // Then uncovered versions fail; covered hints preserve their inventory and round-trip.
+    if version > 1 {
         assert_extern_result_error_contains(
             unsafe { snapshot_builder_build(builder) },
             FFIKernelError::InvalidSnapshotHint,
@@ -1687,26 +1763,29 @@ fn aggregate_with_log_compaction_requires_individual_commits(#[case] complete: b
     }
     let snapshot = unsafe { ok_or_panic(snapshot_builder_build(builder)) };
     let source = unsafe { snapshot.as_ref() };
-    assert_eq!(source.version(), 1);
-    assert_eq!(source.log_segment().listed.ascending_commit_files.len(), 2);
+    assert_eq!(source.version(), version);
+    assert_eq!(
+        source.log_segment().listed.ascending_commit_files.len(),
+        original_commits
+    );
     assert_eq!(
         source.log_segment().listed.ascending_compaction_files.len(),
         1
     );
-    assert_eq!(
-        unsafe {
-            ok_or_panic(crate::snapshot_timestamp(
-                snapshot.shallow_copy(),
-                engine.shallow_copy(),
-            ))
-        },
-        1234
-    );
-
-    unsafe {
-        free_snapshot(snapshot);
-        free_engine(engine);
+    let timestamp =
+        unsafe { crate::snapshot_timestamp(snapshot.shallow_copy(), engine.shallow_copy()) };
+    if original_commits > 0 {
+        assert_eq!(ok_or_panic(timestamp), 1234);
+    } else {
+        assert_extern_result_error_with_message(
+            timestamp,
+            FFIKernelError::OriginalCommitsUnavailable,
+            None,
+        );
     }
+
+    assert_exported_paths_and_round_trip(snapshot);
+    unsafe { free_engine(engine) };
 }
 
 #[test]
