@@ -375,7 +375,9 @@ class JobTest(FixtureTest):
         self.assertEqual(logs["source_run"], f"https://github.com/{REPO}/actions/runs/{RUN}")
 
     def test_reports_which_runtime_inputs_changed_and_runs_fresh(self):
+        # GIVEN: The PR recorded its original runner image and Rust tools.
         self.source()
+        # WHEN: The queue uses a new image and its rustc and rustdoc report a different commit.
         self.env["ImageVersion"] = "20261202.1"
         original = self.probe
 
@@ -385,6 +387,7 @@ class JobTest(FixtureTest):
         self.probe = changed_compiler
         outputs, log = self.invoke(["job", "--toolchain", "stable", "--job-name", "docs"],
                                    queue_event())
+        # THEN: The worker requests fresh validation and identifies all changed inputs.
         self.assertEqual(outputs, {"reuse": "false"})
         self.assertEqual(log["reason"], "runtime_changed")
         self.assertEqual(log["changed"], ["image", "rustc", "rustdoc"])

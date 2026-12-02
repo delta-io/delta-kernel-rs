@@ -220,6 +220,7 @@ jobs:
           cargo +$(cargo msrv show --output-format minimal) nextest run --locked
           cargo +$(cargo msrv show --output-format minimal) test --doc
   docs:
+    name: &docs-job-name docs
     needs: ci-reuse
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
@@ -235,17 +236,20 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
       - name: Check for a matching job result
         id: ci-reuse
+        # Windows searches the launching process's directory when locating executables.
+        working-directory: &probe-directory ${{ runner.temp }}
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         continue-on-error: true
         timeout-minutes: 1
         shell: bash
         env:
+          CI_JOB_NAME: *docs-job-name
           GITHUB_TOKEN: ${{ github.token }}
           CI_REUSE_SOURCE: &reuse-source ${{ needs.ci-reuse.result == 'success' && needs.ci-reuse.outputs.source || '' }}
           CI_PYTHON: &hosted-python ${{ runner.os == 'Windows' && 'python' || 'python3' }}
         run: >-
-          "$CI_PYTHON" -I .github/scripts/ci_reuse.py job
-          --job-name "docs" --toolchain stable
+          "$CI_PYTHON" -I "$GITHUB_WORKSPACE/.github/scripts/ci_reuse.py" job
+          --job-name "$CI_JOB_NAME" --toolchain stable
       # This name is recorded by Actions before caches or PR commands can execute.
       - &record-identity
         name: CI result identity ${{ steps.ci-reuse.outputs.identity }}
@@ -303,6 +307,7 @@ jobs:
   # 3. build the default engine by itself with defaults off and an explicit Arrow feature.
   # 4. lint the remaining packages that only have no-feature kernel dependency.
   build:
+    name: &build-job-name build (${{ matrix.os }})
     needs: ci-reuse
     if: ${{ !cancelled() }}
     env:
@@ -325,17 +330,19 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
       - name: Check for a matching job result
         id: ci-reuse
+        working-directory: *probe-directory
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         continue-on-error: true
         timeout-minutes: 1
         shell: bash
         env:
+          CI_JOB_NAME: *build-job-name
           GITHUB_TOKEN: ${{ github.token }}
           CI_REUSE_SOURCE: *reuse-source
           CI_PYTHON: *hosted-python
         run: >-
-          "$CI_PYTHON" -I .github/scripts/ci_reuse.py job
-          --job-name "build (${{ matrix.os }})" --toolchain stable --component clippy
+          "$CI_PYTHON" -I "$GITHUB_WORKSPACE/.github/scripts/ci_reuse.py" job
+          --job-name "$CI_JOB_NAME" --toolchain stable --component clippy
       - *record-identity
       - *verified-match
       - *authorize-reuse
@@ -431,6 +438,7 @@ jobs:
               - 'ffi-proc-macros/**'
       - name: Check for a matching job result
         id: ci-reuse
+        working-directory: *probe-directory
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         continue-on-error: true
         timeout-minutes: 1
@@ -442,7 +450,7 @@ jobs:
           CI_JOB_NAME: *native-test-name
           FFI_CHANGED: ${{ matrix.config == 'no-declarative-plans' && 'false' || steps.filter.outputs.ffi }}
         run: >-
-          "$CI_PYTHON" -I .github/scripts/ci_reuse.py job
+          "$CI_PYTHON" -I "$GITHUB_WORKSPACE/.github/scripts/ci_reuse.py" job
           --job-name "$CI_JOB_NAME" --toolchain stable --nextest --ffi-changed "$FFI_CHANGED"
       - *record-identity
       - *verified-match
@@ -669,6 +677,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
       - name: Check for a matching job result
         id: ci-reuse
+        working-directory: *probe-directory
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         continue-on-error: true
         timeout-minutes: 1
@@ -679,7 +688,7 @@ jobs:
           CI_PYTHON: *hosted-python
           CI_JOB_NAME: *miri-job-name
         run: >-
-          "$CI_PYTHON" -I .github/scripts/ci_reuse.py job
+          "$CI_PYTHON" -I "$GITHUB_WORKSPACE/.github/scripts/ci_reuse.py" job
           --job-name "$CI_JOB_NAME" --toolchain nightly --component miri --nextest
       - *record-identity
       - *verified-match

@@ -58,11 +58,15 @@ class WorkflowTest(unittest.TestCase):
                 self.assertEqual(before_probe, ['filter'] if name == 'test' else [])
                 probe, marker, match, reuse = steps[guard_index:guard_index + 4]
                 self.assertTrue(probe['continue-on-error'])
+                self.assertEqual(probe['working-directory'], '${{ runner.temp }}')
                 self.assertEqual(probe['if'], "github.event_name == 'pull_request' || "
                                               "github.event_name == 'merge_group'")
                 self.assertEqual(probe['env']['CI_PYTHON'],
                                  "${{ runner.os == 'Windows' && 'python' || 'python3' }}")
-                self.assertIn('"$CI_PYTHON" -I .github/scripts/ci_reuse.py job', probe['run'])
+                self.assertIn('"$CI_PYTHON" -I "$GITHUB_WORKSPACE/.github/scripts/ci_reuse.py" job',
+                              probe['run'])
+                self.assertEqual(probe['env']['CI_JOB_NAME'], job['name'])
+                self.assertIn('--job-name "$CI_JOB_NAME"', probe['run'])
                 self.assertEqual(marker['name'],
                                  'CI result identity ${{ steps.ci-reuse.outputs.identity }}')
                 self.assertEqual(marker['if'], "steps.ci-reuse.outcome == 'success' && "
@@ -103,7 +107,6 @@ class WorkflowTest(unittest.TestCase):
         steps = {step.get('id'): step for step in job['steps']}
         self.assertEqual(steps['filter']['if'], "matrix.config == 'all-features'")
         guard = steps['ci-reuse']
-        self.assertEqual(guard['env']['CI_JOB_NAME'], job['name'])
         self.assertEqual(guard['env']['FFI_CHANGED'], "${{ matrix.config == 'no-declarative-plans' "
                                                      "&& 'false' || steps.filter.outputs.ffi }}")
         self.assertIn('--ffi-changed "$FFI_CHANGED"', guard['run'])
