@@ -230,7 +230,6 @@ def publish_findings(
     *, github: Any, repository: str, pr_number: int, head_sha: str, run_url: str,
     review: str, structured: Any, github_pr_patch: str, pr_change_patch: str | None,
     trusted_bot_logins: list[str],
-    input_truncation_notice: str = "",
 ) -> dict[str, Any]:
     """Post or reuse finding comments and update the main AI review comment for one commit.
 
@@ -367,7 +366,6 @@ def publish_findings(
         out_of_scope="\n\n".join(
             review[start:end].strip() for start, end in _out_of_scope_sections(review)
         ),
-        input_truncation_notice=input_truncation_notice,
     )
     final_body = summary.replace(BOT_MARKER, f"{BOT_MARKER}\n{main_marker}", 1)
     if (
@@ -466,7 +464,6 @@ def main() -> None:
     ):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--pr-change-patch", type=Path)
-    parser.add_argument("--input-truncation-notice", default="")
     for name in ("head-sha", "run-url", "repository"):
         parser.add_argument(f"--{name}", required=True)
     parser.add_argument("--pr-number", type=int, required=True)
@@ -482,7 +479,6 @@ def main() -> None:
             if args.pr_change_patch else None
         ),
         trusted_bot_logins=json.loads(args.trusted_bot_logins.read_text()),
-        input_truncation_notice=args.input_truncation_notice,
     )
     args.output.write_text(json.dumps(record, indent=2) + "\n")
     for error in record["errors"]:
