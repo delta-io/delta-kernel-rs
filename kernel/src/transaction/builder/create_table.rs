@@ -318,7 +318,8 @@ fn validate_partition_columns(schema: &StructType, partition_columns: &[ColumnNa
                 "Partition column '{col}' has geospatial type '{}'. \
                  Geospatial columns cannot be partition columns.",
                 field.data_type()
-            )));
+            ))
+            .into());
         }
 
         let DataType::Primitive(_) = field.data_type() else {
@@ -839,7 +840,7 @@ fn maybe_apply_column_mapping_for_table_create(
 /// called after validation.
 fn validate_extract_table_features_and_properties(
     property_batches: Vec<Vec<(String, String)>>,
-) -> KernelResult<ValidatedTableProperties> {
+) -> Result<ValidatedTableProperties> {
     let mut reader_features = Vec::new();
     let mut writer_features = Vec::new();
 
@@ -858,9 +859,16 @@ fn validate_extract_table_features_and_properties(
 
     for (feature, (key, value)) in feature_signals {
         if value != SET_TABLE_FEATURE_SUPPORTED_VALUE {
-            return Err(KernelError::generic(format!(
+            // TODO(#3421): Remove the generic error following the migration.
+            let source = KernelError::generic(format!(
                 "Invalid value '{value}' for '{key}'. Only '{SET_TABLE_FEATURE_SUPPORTED_VALUE}' is allowed."
-            )));
+            ));
+            return Err(DeltaError::unsupported_feature_status(
+                feature.as_ref(),
+                &value,
+                Some(Box::new(source)),
+            )
+            .into());
         }
 
         // VariantShredding requires VariantType as a dependency
@@ -1324,7 +1332,7 @@ mod tests {
     /// Validates `properties` as a single `with_table_properties` call.
     fn validate_properties(
         properties: HashMap<String, String>,
-    ) -> KernelResult<ValidatedTableProperties> {
+    ) -> Result<ValidatedTableProperties> {
         validate_extract_table_features_and_properties(vec![properties.into_iter().collect()])
     }
 
@@ -1832,7 +1840,8 @@ mod tests {
                     "unsupported".to_string(),
                 )],
             ]),
-            "Only 'supported' is allowed",
+            "Expecting the status for table feature deletionVectors to be \"supported\", \
+             but got \"unsupported\".",
         );
     }
 
@@ -1898,7 +1907,7 @@ mod tests {
                 "interval 7 days".to_string(),
             ),
         ]));
-        let Err(error) = result else {
+        let Err(Error::Kernel(error)) = result else {
             panic!("expected retention compatibility error");
         };
         assert!(

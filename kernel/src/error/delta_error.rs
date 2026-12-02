@@ -145,6 +145,22 @@ impl DeltaError {
         )
     }
 
+    /// Reports a table-feature property whose status is not supported.
+    pub fn unsupported_feature_status(
+        feature: &str,
+        status: &str,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaUnsupportedFeatureStatus,
+            vec![
+                DeltaErrorParameter::new("feature", feature),
+                DeltaErrorParameter::new("status", status),
+            ],
+            source,
+        )
+    }
+
     /// Reports a scan of a table whose schema has no columns.
     pub fn read_table_without_columns(
         table_name: impl ToString,
