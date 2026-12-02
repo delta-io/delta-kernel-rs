@@ -95,7 +95,6 @@ impl RestObjectStore {
         let mut last_failure = None::<RetryFailure>;
         loop {
             let exhausted = retries >= self.max_retries;
-            // Fetch headers per attempt so a refreshable provider can produce a fresh token.
             let headers = self.headers()?;
             match make(&self.client, headers).send().await {
                 Ok(resp) if !exhausted && is_retryable_http_status(resp.status()) => {
@@ -124,21 +123,6 @@ impl RestObjectStore {
         }
     }
 
-    /// PUT a `Create`, verifying the result on an ambiguous outcome (5xx or transient transport
-    /// error). Reads the object back to distinguish a write that landed (success) from a real
-    /// conflict, retrying only while the write is confirmed absent.
-    ///
-    /// Does not call [`ensure_success_response`] directly on every status: policy is encoded in
-    /// [`classify_put_create_response`]. HTTP 5xx and retry-time 409 are ambiguous (read-back +
-    /// retry), not terminal errors.
-    ///
-    /// A `409` (conflict) on the *first* attempt is a genuine pre-existing object and returns
-    /// `AlreadyExists` immediately. On a *retry*, a `409` is most likely the writer's own
-    /// already-landed write (the prior attempt succeeded despite an ambiguous error), so it is
-    /// routed through the read-back instead of being trusted verbatim.
-    ///
-    /// Assumes the backend writes objects verbatim and atomically, and that commit bodies carry
-    /// writer-unique content -- so a byte-for-byte match implies we wrote it, not a competitor.
     async fn put_create_verified(
         &self,
         path: &str,
@@ -149,7 +133,6 @@ impl RestObjectStore {
         let mut retries = 0u32;
         let mut last_failure = None::<RetryFailure>;
         loop {
-            // Fetch headers per attempt so a refreshable provider can produce a fresh token.
             let disposition = classify_put_create_response(
                 self.client
                     .put(url)
@@ -173,9 +156,6 @@ impl RestObjectStore {
                 PutCreateDisposition::Ambiguous { failure } => last_failure = Some(failure),
             }
 
-            // Ambiguous outcome -- read back to tell a landed write from a real conflict. A
-            // transient read-back failure leaves the outcome ambiguous, so treat it like an absent
-            // write and consume a retry rather than making it terminal.
             match self.read_back(path, &body).await {
                 Ok(WriteState::Matches) => {
                     if let Some(failure) = last_failure.as_ref().filter(|_| retries > 0) {
@@ -312,10 +292,7 @@ impl RestObjectStore {
         let store = self.clone();
         let stream = async_stream::stream! {
             let mut page_token: Option<String> = None;
-            // start_from applies only to the first request; page_token drives later pages.
             let mut start_from = start_from;
-            // Listings must be ascending by path across the whole stream; verified here so a
-            // misordered backend fails loudly instead of corrupting log replay.
             let mut last_path: Option<Path> = None;
             'pages: loop {
                 let url = store.config.directory_url(&store.base_url, &prefix);
@@ -357,7 +334,6 @@ impl RestObjectStore {
                     Err(e) => { yield Err(e); break; }
                 };
                 for meta in page.objects {
-                    // Enforce the exclusive-offset contract client-side.
                     if let Some(off) = &exclusive_offset
                         && meta.location <= *off
                     {
@@ -410,8 +386,6 @@ fn parse_content_range(header: &str) -> ObjectStoreResult<(std::ops::Range<u64>,
     let (start, end) = range_part.split_once('-').ok_or_else(invalid)?;
     let start = start.parse::<u64>().map_err(|_| invalid())?;
     let end = end.parse::<u64>().map_err(|_| invalid())?;
-    // Reject a reversed or out-of-bounds range: `end < start` would underflow in
-    // `GetResult::bytes()`, and `start > total` is nonsensical for a partial response.
     if end < start || start > total {
         return Err(invalid());
     }
@@ -491,8 +465,6 @@ impl ObjectStore for RestObjectStore {
             range.is_valid().map_err(generic_error)?;
         }
 
-        // A head-only request resolves metadata via HTTP HEAD and returns an empty body, so we
-        // don't download the object just to read its size/etag (e.g. parquet footer probes).
         if options.head {
             let meta = self.head_meta(path_str, location).await?;
             options.check_preconditions(&meta)?;
@@ -509,8 +481,6 @@ impl ObjectStore for RestObjectStore {
         let (content, headers, status) = self.get_file(path_str, range_header.as_deref()).await?;
 
         let (range, total_size) = if let Some(requested) = &options.range {
-            // A ranged request that comes back non-partial (a 200 with the full body) must not be
-            // silently treated as the requested slice. Mirror object_store's `NotPartial` behavior.
             if status != reqwest::StatusCode::PARTIAL_CONTENT {
                 return Err(generic_error(format!(
                     "ranged GET for `{path_str}` returned a non-partial response (HTTP {status}); \
@@ -537,7 +507,6 @@ impl ObjectStore for RestObjectStore {
             }
             (actual, total)
         } else {
-            // Derive byte range + total size from Content-Range (if present) or the body length.
             match headers
                 .get(reqwest::header::CONTENT_RANGE)
                 .and_then(|v| v.to_str().ok())
@@ -557,8 +526,6 @@ impl ObjectStore for RestObjectStore {
             e_tag,
             version: None,
         };
-        // Enforce client-side conditional preconditions (if_match / if_none_match /
-        // if_modified_since / if_unmodified_since) against the resolved metadata.
         options.check_preconditions(&meta)?;
 
         let stream = Box::pin(futures::stream::once(futures::future::ready(Ok(content))));
@@ -576,8 +543,6 @@ impl ObjectStore for RestObjectStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> ObjectStoreResult<PutResult> {
-        // Update (a conditional/compare-and-set put) is not supported: Delta's commit path never
-        // issues it, and the REST file API has no compare-and-set primitive to back it.
         let overwrite = match opts.mode {
             PutMode::Overwrite => true,
             PutMode::Create => false,
@@ -587,8 +552,6 @@ impl ObjectStore for RestObjectStore {
         let url = self.config.file_url(&self.base_url, path_str);
         let query = self.config.put_query(overwrite);
         let body: Bytes = payload.into();
-        // A non-idempotent PUT is only safe to retry when we can verify the write landed, so the
-        // verify path is gated on `Create` + verification enabled.
         if !overwrite && self.verify_on_ambiguous {
             return self.put_create_verified(path_str, &url, &query, body).await;
         }
@@ -616,9 +579,6 @@ impl ObjectStore for RestObjectStore {
         offset: &Path,
     ) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
         let prefix = prefix.map(|p| p.as_ref().to_string()).unwrap_or_default();
-        // `offset` is a full path beginning with `prefix`; the REST list offset is relative to
-        // the directory being listed, so send only the leaf portion. The full `offset` is kept
-        // to enforce exclusivity client-side.
         let offset_str = {
             let raw = offset.as_ref();
             if !prefix.is_empty() && raw.starts_with(&prefix) {
@@ -627,11 +587,6 @@ impl ObjectStore for RestObjectStore {
                 raw.to_string()
             }
         };
-        // NOTE: This intentionally diverges from `ObjectStore::list_with_offset`, which is
-        // expected to behave like recursive `list(prefix)` filtered by `offset`. Delta log
-        // continuation only needs direct children because `_delta_log` is flat.
-        // TODO: Split the Delta-log-specific REST listing path from the general `ObjectStore`
-        // method so `list_with_offset` can preserve the recursive trait contract.
         self.list_paginated(prefix, Some(offset_str), Some(offset.clone()), false)
     }
 
@@ -649,9 +604,6 @@ impl ObjectStore for RestObjectStore {
             }
         }))
     }
-
-    // === Operations Delta never issues against a REST file store ===
-    // These return NotSupported.
 
     async fn list_with_delimiter(&self, _prefix: Option<&Path>) -> ObjectStoreResult<ListResult> {
         Err(not_supported("list_with_delimiter"))
@@ -703,7 +655,6 @@ mod tests {
 
     #[test]
     fn parse_content_range_rejects_reversed_range() {
-        // `end < start` would underflow in GetResult::bytes(); it must be an error.
         assert!(parse_content_range("bytes 5-2/10").is_err());
     }
 

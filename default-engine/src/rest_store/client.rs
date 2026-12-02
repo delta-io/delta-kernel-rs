@@ -35,10 +35,6 @@ pub struct RestClientOptions {
     pub timeout_secs: Option<u64>,
 }
 
-// === mTLS configuration ===
-//
-// reqwest's `Identity` is built differently per backend: rustls wants a single PEM bundle
-// (cert followed by key), native-tls takes cert and key as separate PEM buffers.
 #[cfg(any(feature = "rustls", feature = "native-tls"))]
 fn configure_mtls(
     builder: ClientBuilder,
@@ -58,9 +54,6 @@ fn configure_mtls(
     Ok(builder.identity(identity).add_root_certificate(ca_cert))
 }
 
-// Pin the TLS backend when both are compiled in: prefer rustls (the crate's default feature),
-// since reqwest otherwise defaults to native-tls and would mismatch the rustls-built identity.
-// native-tls is used only when it is the sole backend.
 #[cfg(any(feature = "rustls", feature = "native-tls"))]
 fn pin_tls_backend(
     mut builder: ClientBuilder,
@@ -70,10 +63,6 @@ fn pin_tls_backend(
     {
         builder = builder.use_rustls_tls();
         if opts.allow_invalid_hostnames {
-            // reqwest's rustls backend requires tls_certs_only(...) when
-            // tls_danger_accept_invalid_hostnames(true) is set; otherwise build() fails.
-            // This selects its webpki verifier instead of the platform verifier, so load system
-            // roots explicitly to keep validating the server's certificate chain.
             let roots = hostname_bypass_roots(
                 rustls_native_certs::load_native_certs(),
                 opts.ca_path.is_some(),
@@ -109,7 +98,6 @@ pub fn build_rest_client(opts: &RestClientOptions) -> ObjectStoreResult<Client> 
                 builder = configure_mtls(builder, cert, key, ca).map_err(generic_error)?;
             }
             (None, None, None) => {}
-            // A partial mTLS config is an error, not a silent fall-through to a plain client.
             _ => {
                 return Err(generic_error(
                     "partial mTLS config: cert_path, key_path, and ca_path must be set \
@@ -144,8 +132,6 @@ pub fn build_rest_client(opts: &RestClientOptions) -> ObjectStoreResult<Client> 
     builder.build().map_err(generic_error)
 }
 
-// Returns system roots only. has_ca_certificate permits an empty result because configure_mtls
-// reads ca_path and appends that CA to the same builder before build().
 #[cfg(feature = "rustls")]
 fn hostname_bypass_roots(
     roots: rustls_native_certs::CertificateResult,

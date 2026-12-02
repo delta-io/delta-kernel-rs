@@ -67,10 +67,6 @@ async fn list_from_impl(
     path: Url,
     end: Option<Url>,
 ) -> KernelResult<BoxStream<'static, KernelResult<FileMeta>>> {
-    // The offset is used for list-after; the prefix is used to restrict the listing to a specific
-    // directory. Unfortunately, `Path` provides no easy way to check whether a name is
-    // directory-like, because it strips trailing /, so we're reduced to manually checking the
-    // original URL.
     let offset = Path::from_url_path(path.path())?;
     let prefix = if path.path().ends_with('/') {
         offset.clone()
@@ -91,7 +87,6 @@ async fn list_from_impl(
         .map(move |meta| {
             let meta = meta?;
             let mut location = path.clone();
-            // Unlike set_path, this escapes literal '%' characters in object keys.
             location
                 .path_segments_mut()
                 .map_err(|()| {
@@ -107,8 +102,6 @@ async fn list_from_impl(
         });
 
     if !has_ordered_listing {
-        // Local filesystem doesn't return a sorted list. Drop entries at or after `end` before
-        // sorting so protocol subdirs (e.g. `_staged_commits/`) are not part of the sort.
         let mut items: Vec<_> = stream
             .filter(move |item| ready(keep_listing(item, end.as_ref())))
             .try_collect()
@@ -130,8 +123,6 @@ async fn read_files_impl(
     let files = stream::iter(files).map(move |(url, range)| {
         let store = store.clone();
         async move {
-            // File URLs need OS path conversion. Other schemes need object-store URL decoding so
-            // already escaped path segments do not get escaped again.
             let path = if url.scheme() == "file" {
                 let file_path = url.to_file_path().map_err(|_| {
                     KernelError::InvalidTableLocation(format!("Invalid file URL: {url}"))
@@ -143,7 +134,6 @@ async fn read_files_impl(
                 Path::from_url_path(url.path())?
             };
             if url.is_presigned() {
-                // have to annotate type here or rustc can't figure it out
                 Ok::<bytes::Bytes, KernelError>(reqwest::get(url).await?.bytes().await?)
             } else if let Some(rng) = range {
                 Ok(store.get_range(&path, rng).await?)
@@ -154,8 +144,6 @@ async fn read_files_impl(
         }
     });
 
-    // We allow executing up to `readahead` futures concurrently and
-    // buffer the results. This allows us to achieve async concurrency.
     Ok(Box::pin(files.buffered(readahead)))
 }
 
@@ -165,9 +153,6 @@ async fn copy_atomic_impl(
     src_path: Path,
     dest_path: Path,
 ) -> KernelResult<()> {
-    // Read source file then write atomically with PutMode::Create. Note that a GET/PUT is not
-    // necessarily atomic, but since the source file is immutable, we aren't exposed to the
-    // possibility of source file changing while we do the PUT.
     let data = store.get(&src_path).await?.bytes().await?;
     store
         .put_opts(&dest_path, data.into(), PutMode::Create.into())
@@ -313,9 +298,7 @@ impl<E: TaskExecutor> StorageHandler for ObjectStoreStorageHandler<E> {
 ///   name."
 fn supports_ordered_listing(url: &Url) -> bool {
     !((url.scheme() == "file")
-        // S3 Directory Buckets
         || url.domain().map(|d| d.contains("--x-s3")).unwrap_or(false)
-        // S3 Directory Bucket Access Points
         || url.domain().map(|d| d.contains("-xa-s3")).unwrap_or(false))
 }
 
@@ -472,7 +455,6 @@ mod tests {
         let expected_names: Vec<Path> =
             (0..10).map(|i| delta_path_for_version(i, "json")).collect();
 
-        // put them in in reverse order
         for name in expected_names.iter().rev() {
             tmp_store.put(name, data.clone().into()).await.unwrap();
         }
@@ -504,13 +486,11 @@ mod tests {
     #[tokio::test]
     async fn list_from_rejects_url_without_path_segments() {
         let store = Arc::new(InMemory::new());
-        // A non-empty listing is needed to reach URL construction.
         store
             .put(&Path::from("table/file.json"), "data".into())
             .await
             .unwrap();
 
-        // mailto: URLs cannot be modified through path_segments_mut().
         let directory_url = Url::parse("mailto:table/").unwrap();
         let error = list_from_impl(store, directory_url, None)
             .await
@@ -544,14 +524,12 @@ mod tests {
         #[case] encoded_table_name: &str,
         #[values(1, 3)] file_count: usize,
     ) {
-        // === Prepare objects under the literal table name ===
         let store = Arc::new(InMemory::new());
         for index in (0..file_count).rev() {
             let key = Path::parse(format!("{raw_table_name}/file_{index}.json")).unwrap();
             store.put(&key, "data".into()).await.unwrap();
         }
 
-        // === Call the listing implementation using the escaped directory URL ===
         let directory_url = Url::parse(&format!("s3://bucket/{encoded_table_name}/")).unwrap();
         let files: Vec<_> = list_from_impl(store, directory_url, None)
             .await
@@ -560,7 +538,6 @@ mod tests {
             .await
             .unwrap();
 
-        // === Check that every returned URL preserves the table name and file order ===
         assert_eq!(files.len(), file_count);
         for (index, file) in files.iter().enumerate() {
             assert_eq!(
@@ -570,8 +547,6 @@ mod tests {
         }
     }
 
-    // Decoding a listed URL must recover the raw key, including literal text such as "%2F".
-    // Cloud URL schemes use an in-memory store here, so the test needs no network access.
     #[rstest::rstest]
     #[case("table", "table")]
     #[case("table%2F", "table%252F")]
@@ -594,7 +569,6 @@ mod tests {
         )]
         base_url: &str,
     ) {
-        // === Prepare objects using their literal names ===
         let store = Arc::new(InMemory::new());
         let expected_data = Bytes::from("kernel-data");
         let expected_keys: Vec<_> = (0..3)
@@ -606,7 +580,6 @@ mod tests {
             })
             .collect();
 
-        // Insert in reverse order so the assertions below also check the returned version order.
         for key in expected_keys.iter().rev() {
             store.put(key, expected_data.clone().into()).await.unwrap();
         }
@@ -614,7 +587,6 @@ mod tests {
         let engine = DefaultEngineBuilder::new(store.clone()).build();
         let storage = engine.storage_handler();
 
-        // === List using the correctly escaped directory URL ===
         let directory_url = Url::parse(&format!("{base_url}{encoded_name}/_delta_log/")).unwrap();
         let listed_files: Vec<_> = storage
             .list_from(&directory_url, None)
@@ -622,17 +594,14 @@ mod tests {
             .try_collect()
             .unwrap();
 
-        // === Check the listing and read each returned URL ===
         assert_eq!(listed_files.len(), expected_keys.len());
         for (version, (file, key)) in listed_files.iter().zip(&expected_keys).enumerate() {
-            // For example, raw "table%2F" must appear as "table%252F" in the URL.
             assert_eq!(
                 file.location.as_str(),
                 format!("{directory_url}{version:020}.{encoded_name}.json")
             );
             assert_eq!(Path::from_url_path(file.location.path()).unwrap(), *key);
 
-            // Constructing the URL must preserve the object's size and modification time.
             let metadata = store.head(key).await.unwrap();
             assert_eq!(file.size, metadata.size);
             assert_eq!(
@@ -640,7 +609,6 @@ mod tests {
                 metadata.last_modified.timestamp_millis()
             );
 
-            // Reading a listed URL must return the original bytes.
             let read_back: Vec<_> = storage
                 .read_files(vec![(file.location.clone(), None)])
                 .unwrap()
@@ -649,7 +617,6 @@ mod tests {
             assert_eq!(read_back, vec![expected_data.clone()]);
         }
 
-        // Resuming after the first listed URL must exclude that file and keep the remaining order.
         let after_first: Vec<_> = storage
             .list_from(&listed_files[0].location, None)
             .unwrap()
@@ -677,7 +644,6 @@ mod tests {
             .await
             .unwrap();
 
-        // "%41" decodes to "A". Different bytes expose a read from the wrong existing key.
         let decoy_key = Path::parse("tableA/fileA.json").unwrap();
         store.put(&decoy_key, "wrong file".into()).await.unwrap();
 
@@ -699,14 +665,12 @@ mod tests {
         assert_eq!(read_back, vec![expected_data]);
     }
 
-    // Check the same name preservation on disk, where reading file:// URLs uses OS path conversion.
     #[rstest::rstest]
     #[tokio::test]
     async fn listing_preserves_literal_percent_in_local_paths(
         #[values("table", "table%2F", "table%252F", "table%41", "table%20", "table%")]
         raw_directory: &str,
     ) {
-        // === Prepare a real file inside the literal directory name ===
         let (tmp, store, storage) = setup_test();
         let file_path = tmp
             .path()
@@ -716,7 +680,6 @@ mod tests {
         let expected_data = Bytes::from("kernel-data");
         store.put(&key, expected_data.clone().into()).await.unwrap();
 
-        // === List the directory using a file:// URL ===
         let directory_url = Url::from_directory_path(file_path.parent().unwrap()).unwrap();
         let listed_files: Vec<_> = storage
             .list_from(&directory_url, None)
@@ -724,7 +687,6 @@ mod tests {
             .try_collect()
             .unwrap();
 
-        // === Check that the listed URL points to the file we created and reads its bytes ===
         let expected_url = Url::from_file_path(&file_path).unwrap();
         assert_eq!(listed_files.len(), 1);
         assert_eq!(listed_files[0].location, expected_url);
@@ -741,7 +703,6 @@ mod tests {
     async fn test_copy() {
         let (tmp, store, handler) = setup_test();
 
-        // basic
         let data = Bytes::from("test-data");
         let src_path = Path::from_absolute_path(tmp.path().join("src.txt")).unwrap();
         store.put(&src_path, data.clone().into()).await.unwrap();
@@ -754,13 +715,11 @@ mod tests {
             data
         );
 
-        // copy to existing fails
         assert!(matches!(
             handler.copy_atomic(&src_url, &dest_url),
             Err(KernelError::FileAlreadyExists(_))
         ));
 
-        // copy from non-existing fails
         let missing_url = Url::from_file_path(tmp.path().join("missing.txt")).unwrap();
         let new_dest_url = Url::from_file_path(tmp.path().join("new_dest.txt")).unwrap();
         assert!(handler.copy_atomic(&missing_url, &new_dest_url).is_err());
@@ -781,7 +740,6 @@ mod tests {
         assert_eq!(file_meta.location, file_url);
         assert_eq!(file_meta.size, data.len() as u64);
 
-        // Verify timestamp is within the expected range
         let meta_time = Duration::from_millis(file_meta.last_modified as u64);
         assert!(
             meta_time.abs_diff(write_time) < Duration::from_millis(100),
@@ -809,7 +767,6 @@ mod tests {
         let file_url = Url::from_file_path(tmp.path().join("put.txt")).unwrap();
         handler.put(&file_url, data.clone(), false).unwrap();
 
-        // Read back via read_files and verify content
         let read_back: Vec<Bytes> = handler
             .read_files(vec![(file_url, None)])
             .unwrap()
@@ -827,17 +784,14 @@ mod tests {
         let file_url = Url::from_file_path(tmp.path().join("put.txt")).unwrap();
         handler.put(&file_url, data, false).unwrap();
 
-        // Second put with overwrite=false should fail
         let new_data = Bytes::from("updated");
         assert!(matches!(
             handler.put(&file_url, new_data.clone(), false),
             Err(KernelError::FileAlreadyExists(_))
         ));
 
-        // Put with overwrite=true should succeed
         handler.put(&file_url, new_data.clone(), true).unwrap();
 
-        // Verify the content was overwritten
         let read_back: Vec<Bytes> = handler
             .read_files(vec![(file_url, None)])
             .unwrap()
@@ -874,8 +828,6 @@ mod tests {
         ));
         handler.delete(&missing_url).unwrap();
     }
-    // The cancellation-aware overrides feed the racing helper, so an already-cancelled token stops
-    // the operation instead of performing I/O.
     #[test]
     fn precancelled_token_short_circuits_list_and_read() {
         let (tempdir, _store, handler) = setup_test();
@@ -889,8 +841,6 @@ mod tests {
         assert!(matches!(read, Err(KernelError::Cancelled)));
     }
 
-    // Upper-bound comparison uses percent-decoded paths, so a caller-built bound that still
-    // contains unreserved escapes (t%61ble) matches listed locations rebuilt from object keys.
     #[rstest::rstest]
     #[case::ordered("s3://bucket/")]
     #[case::unordered("file:///")]
@@ -948,8 +898,6 @@ mod tests {
         assert_eq!(loaded.schema(), created.schema());
     }
 
-    // Ordered stores stream in native/object-key order. Comparing the bound in that same
-    // percent-decoded space keeps take_while from stopping early on URL-string reorderings.
     #[rstest::rstest]
     #[case::ascii("a.json", ["a.json", "z.json"], "m", &["a.json"])]
     #[case::unicode_after_bound("é.json", ["z.json", "é.json"], "m", &[])]
@@ -972,7 +920,6 @@ mod tests {
                 .await
                 .unwrap();
         }
-        // InMemory preserves native key order, like an ordinary S3 bucket.
         let native: Vec<_> = store
             .list(Some(&Path::from("dir")))
             .map_ok(|meta| meta.location)

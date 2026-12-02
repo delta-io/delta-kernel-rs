@@ -6,17 +6,9 @@ use delta_kernel::object_store::path::Path;
 use delta_kernel::object_store::{self, Error, ObjectStore};
 use url::Url;
 
-/// Alias for convenience
 type ClosureReturn = Result<(Box<dyn ObjectStore>, Path), Error>;
-/// This type alias makes it easier to reference the handler closure(s)
-///
-/// It uses a HashMap<String, String> which _must_ be converted in [store_from_url_opts]
-/// because we cannot use generics in this scenario.
 type HandlerClosure = Arc<dyn Fn(&Url, HashMap<String, String>) -> ClosureReturn + Send + Sync>;
-/// hashmap containing scheme => handler fn mappings to allow consumers of delta-kernel-rs provide
-/// their own url opts parsers for different scemes
 type Handlers = HashMap<String, HandlerClosure>;
-/// The URL_REGISTRY contains the custom URL scheme handlers that will parse URL options
 static URL_REGISTRY: LazyLock<RwLock<Handlers>> = LazyLock::new(|| RwLock::new(HashMap::default()));
 
 /// Insert a new URL handler for [store_from_url_opts] with the given `scheme`. This allows
@@ -89,8 +81,6 @@ where
     K: AsRef<str>,
     V: Into<String>,
 {
-    // First attempt to use any schemes registered via insert_url_handler,
-    // falling back to the default behavior of delta_kernel::object_store::parse_url_opts
     let (store, _path) = if let Ok(handlers) = URL_REGISTRY.read() {
         if let Some(handler) = handlers.get(url.scheme()) {
             let options = options
@@ -122,7 +112,6 @@ mod tests {
     use super::{URL_REGISTRY, insert_url_handler, store_from_url_opts};
     use crate::*;
 
-    /// Example funciton of doing testing of a custom [HdfsObjectStore] construction
     fn parse_url_opts_hdfs_native<I, K, V>(
         url: &Url,
         options: I,
@@ -162,9 +151,6 @@ mod tests {
 
         let url: Url = Url::parse("hdfs://example").expect("Failed to parse URL");
         let options: HashMap<String, String> = HashMap::default();
-        // Currently constructing an [HdfsObjectStore] won't work if there isn't an actual HDFS
-        // to connect to, so the only way to really verify that we got the object store we
-        // expected is to inspect the `store` on the error v_v
         match store_from_url_opts(&url, options) {
             Err(delta_kernel::KernelError::ObjectStore(object_store::Error::Generic {
                 store,

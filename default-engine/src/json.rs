@@ -31,13 +31,8 @@ use crate::executor::TaskExecutor;
 
 #[derive(Debug)]
 pub struct DefaultJsonHandler<E: TaskExecutor> {
-    /// The object store to read files from
     store: Arc<DynObjectStore>,
-    /// The executor to run async tasks on
     task_executor: Arc<E>,
-    /// The maximum number of read requests to buffer in memory at once. Note that this actually
-    /// controls two things: the number of concurrent requests (done by `buffered`) and the size of
-    /// the buffer (via our `sync_channel`).
     buffer_size: NonZero<usize>,
     /// Limit the number of rows per batch. That is, for batch_size = N, then each RecordBatch
     /// yielded by the stream will have at most N rows.
@@ -96,13 +91,9 @@ async fn read_json_files_impl(
         return Ok(Box::pin(stream::empty()));
     }
 
-    // Build Arrow schema from only the real JSON columns, omitting any metadata columns
-    // (e.g. FilePath) that the JSON reader cannot populate from the file content.
     let json_arrow_schema = Arc::new(json_arrow_schema(&physical_schema)?);
-    // Build the reorder index vec once; apply it to every batch via reorder_struct_array.
     let reorder_indices: Arc<[_]> = build_json_reorder_indices(&physical_schema)?.into();
 
-    // An iterator of futures that open each file and post-process each resulting batch.
     let file_futures = files.into_iter().map(move |file| {
         let store = store.clone();
         let json_arrow_schema = json_arrow_schema.clone();
@@ -110,7 +101,6 @@ async fn read_json_files_impl(
         async move {
             let file_path = file.location.to_string();
             let batch_stream = open_json_file(store, json_arrow_schema, batch_size, file).await?;
-            // Re-insert synthesized metadata columns (e.g. file path) at their schema positions.
             let tagged = batch_stream
                 .map(move |result| fixup_json_read(result?, &reorder_indices, &file_path))
                 .boxed();
@@ -118,7 +108,6 @@ async fn read_json_files_impl(
         }
     });
 
-    // Create a stream from that iterator which buffers up to `buffer_size` futures at a time.
     let result_stream = stream::iter(file_futures)
         .buffered(buffer_size)
         .try_flatten()
@@ -127,8 +116,6 @@ async fn read_json_files_impl(
     Ok(Box::pin(result_stream))
 }
 
-/// Internal async implementation of write_json_file
-/// Note: for now we just buffer all the data and write it out all at once
 async fn write_json_file_impl(
     store: Arc<DynObjectStore>,
     path: Url,
@@ -193,7 +180,6 @@ impl<E: TaskExecutor> JsonHandler for DefaultJsonHandler<E> {
         )
     }
 
-    // note: for now we just buffer all the data and write it out all at once
     fn write_json_file(
         &self,
         path: &Url,
@@ -226,9 +212,6 @@ async fn open_json_file(
             let reader = builder.build(BufReader::new(file))?;
             let reader = futures::stream::iter(reader).map_err(KernelError::from);
 
-            // Emit exactly one error, then stop the stream. We check seen_error BEFORE
-            // updating it so the first error passes through, but subsequent items don't.
-            // This is necessary because Arrow's Reader loops the same error indefinitely.
             let mut seen_error = false;
             let reader = reader.take_while(move |result| {
                 let return_this = !seen_error;
@@ -253,12 +236,6 @@ async fn open_json_file(
                         };
                     }
 
-                    // NB (from Decoder::decode docs):
-                    // Read JSON objects from `buf` (param), returning the number of bytes read
-                    //
-                    // This method returns once `batch_size` objects have been parsed since the
-                    // last call to [`Self::flush`], or `buf` is exhausted. Any remaining bytes
-                    // should be included in the next call to [`Self::decode`]
                     let decoded = match decoder.decode(buffered.as_ref()) {
                         Ok(decoded) => decoded,
                         Err(e) => return Poll::Ready(Some(Err(e.into()))),
@@ -312,28 +289,21 @@ mod tests {
     /// block until the earlier keys are requested.
     ///
     /// WARN: Does not handle duplicate keys, and will fail on duplicate requests of the same key.
-    // TODO(zach): we can handle duplicate requests if we retain the ordering of the keys track
-    // that all of the keys prior to the one requested have been resolved.
     #[derive(Debug)]
     struct OrderedGetStore<T: ObjectStore> {
-        // The ObjectStore we are wrapping
         inner: T,
-        // Combined state: queue and wakers, protected by a single mutex
         state: Mutex<KeysAndWakers>,
     }
 
     #[derive(Debug)]
     struct KeysAndWakers {
-        // Queue of paths in order which they will resolve
         ordered_keys: VecDeque<Path>,
-        // Map of paths to wakers for pending get requests
         wakers: HashMap<Path, Waker>,
     }
 
     impl<T: ObjectStore> OrderedGetStore<T> {
         fn new(inner: T, ordered_keys: &[Path]) -> Self {
             let ordered_keys = ordered_keys.to_vec();
-            // Check for duplicates
             let mut seen = HashSet::new();
             for key in ordered_keys.iter() {
                 if !seen.insert(key) {
@@ -379,60 +349,32 @@ mod tests {
             self.inner.put_multipart_opts(location, opts).await
         }
 
-        // A GET request is fulfilled by checking if the requested path is next in order:
-        // - if yes, remove the path from the queue and proceed with the GET request, then wake the
-        //   next path in order
-        // - if no, register the waker and wait
         async fn get_opts(
             &self,
             location: &Path,
             options: GetOptions,
         ) -> ObjectStoreResult<GetResult> {
-            // object_store implements `head()` via `get_opts(..., head = true)`.
-            // The ordering queue is only meant to serialize content reads for the test, so
-            // skip queue accounting for HEAD probes used while constructing FileMeta.
             if options.head {
                 return self.inner.get_opts(location, options).await;
             }
 
-            // Do the actual GET request first, then introduce any artificial ordering delays as
-            // needed
             let result = self.inner.get_opts(location, options).await;
 
-            // we implement a future which only resolves once the requested path is next in order
             future::poll_fn(move |cx| {
                 let mut state = self.state.lock().unwrap();
                 let Some(next_key) = state.ordered_keys.front() else {
                     panic!("Ran out of keys before {location}");
                 };
                 if next_key == location {
-                    // We are next in line. Nobody else can remove our key, and our successor
-                    // cannot race with us to register itself because we hold the lock.
-                    //
-                    // first, remove our key from the queue.
-                    //
-                    // note: safe to unwrap because we just checked that the front key exists (and
-                    // is the same as our requested location)
                     state.ordered_keys.pop_front().unwrap();
 
-                    // there are three possible cases, either:
-                    // 1. the key has already been requested, hence there is a waker waiting, and we
-                    //    need to wake it up
-                    // 2. the next key has no waker registered, in which case we do nothing, and
-                    //    whenever the request for said key is made, it will either be next in line
-                    //    or a waker will be registered - either case ensuring that the request is
-                    //    completed
-                    // 3. the next key is the last key in the queue, in which case there is nothing
-                    //    left to do (no need to wake anyone)
                     if let Some(next_key) = state.ordered_keys.front().cloned()
                         && let Some(waker) = state.wakers.remove(&next_key)
                     {
-                        waker.wake(); // NOTE: Not async, returns instantly.
+                        waker.wake();
                     }
                     Poll::Ready(())
                 } else {
-                    // We are not next in line, so wait on our key. Nobody can race to remove it
-                    // because we own it; nobody can race to wake us because we hold the lock.
                     if state
                         .wakers
                         .insert(location.clone(), cx.waker().clone())
@@ -445,11 +387,6 @@ mod tests {
             })
             .await;
 
-            // When we return this result, the future succeeds instantly. Any pending wake() call
-            // will not be processed before the next time we yield -- unless our executor is
-            // multi-threaded and happens to have another thread available. In that case, the
-            // serialization point is the moment our next-key poll_fn issues the wake call (or
-            // proves no wake is needed).
             result
         }
 
@@ -516,17 +453,11 @@ mod tests {
         assert_eq!(batch.len(), 4);
     }
 
-    // Test that operationParameters with boolean/numeric primitives are coerced to strings.
-    // Some delta logs contain values like `"statsOnLoad": false` instead of `"statsOnLoad":
-    // "false"`. Without `with_coerce_primitive(true)`, this would fail with:
-    // "whilst decoding field 'commitInfo': whilst decoding field 'operationParameters': expected
-    // string got false"
     #[test]
     fn test_parse_json_coerce_operation_parameters() {
         let store = Arc::new(LocalFileSystem::new());
         let handler = DefaultJsonHandler::new(store, Arc::new(TokioBackgroundExecutor::new()));
 
-        // JSON with operationParameters containing boolean and numeric primitives (not strings)
         let json_strings = StringArray::from(vec![
             r#"{"commitInfo":{"timestamp":1677811178585,"operation":"WRITE","operationParameters":{"mode":"ErrorIfExists","statsOnLoad":false,"numRetries":5},"isolationLevel":"WriteSerializable","isBlindAppend":true,"operationMetrics":{"numFiles":"1","numOutputRows":"10","numOutputBytes":"635"},"engineInfo":"Runtime/<unknown>","txnId":"a6a94671-55ef-450e-9546-b8465b9147de"}}"#,
         ]);
@@ -540,27 +471,22 @@ mod tests {
 
         assert_eq!(batch.num_rows(), 1);
 
-        // Verify the operationParameters were parsed correctly with primitives coerced to strings
         let commit_info = batch.column_by_name("commitInfo").unwrap().as_struct();
         let op_params = commit_info
             .column_by_name("operationParameters")
             .unwrap()
             .as_map();
 
-        // The map should have 3 entries: mode, statsOnLoad, numRetries
         let map_entries = op_params.value(0);
         assert_eq!(map_entries.len(), 3);
 
-        // Extract keys and values from the map
         let keys = map_entries.column(0).as_string::<i32>();
         let values = map_entries.column(1).as_string::<i32>();
 
-        // Build a HashMap for easier lookup
         let params: std::collections::HashMap<_, _> = (0..keys.len())
             .map(|i| (keys.value(i), values.value(i)))
             .collect();
 
-        // Verify coerced primitive values: boolean false -> "false", integer 5 -> "5"
         assert_eq!(params.get("statsOnLoad"), Some(&"false"));
         assert_eq!(params.get("numRetries"), Some(&"5"));
         assert_eq!(params.get("mode"), Some(&"ErrorIfExists"));
@@ -619,7 +545,6 @@ mod tests {
         assert_eq!(data.len(), 1);
         assert_eq!(data[0].num_rows(), 4);
 
-        // limit batch size
         let handler = handler.with_batch_size(NonZero::new(2).unwrap());
         let data: Vec<RecordBatch> = handler
             .read_json_files(files, get_commit_schema().clone(), None)
@@ -635,7 +560,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_ordered_get_store() {
-        // note we don't want to go over 1000 since we only buffer 1000 requests at a time
         let num_paths = 1000;
         let ordered_paths: Vec<Path> = (0..num_paths)
             .map(|i| Path::from(format!("/test/path{i}")))
@@ -655,13 +579,10 @@ mod tests {
                 .unwrap();
         }
 
-        // Create ordered store with natural order (0, 1, 2, ...)
         let ordered_store = Arc::new(OrderedGetStore::new(memory_store, &ordered_paths));
 
         let (tx, rx) = mpsc::channel();
 
-        // Spawn tasks to GET each path in our somewhat jumbled order
-        // They should complete in order (0, 1, 2, ...) due to OrderedGetStore
         let handles = jumbled_paths.into_iter().map(|path| {
             let store = ordered_store.clone();
             let tx = tx.clone();
@@ -671,14 +592,9 @@ mod tests {
             })
         });
 
-        // TODO(zach): we need to join all the handles otherwise none of the tasks run? despite the
-        // docs?
         future::join_all(handles).await;
         drop(tx);
 
-        // NB (from mpsc::Receiver::recv): This function will always block the current thread if
-        // there is no data available and it's possible for more data to be sent (at least one
-        // sender still exists).
         let mut completed = Vec::new();
         while let Ok(path) = rx.recv() {
             completed.push(path);
@@ -716,7 +632,6 @@ mod tests {
         let schema = schema_ref! { nullable "name": BOOLEAN };
         let default_engine = DefaultEngineBuilder::new(Arc::new(LocalFileSystem::new())).build();
 
-        // Helper to check that we get expected number of errors then stream ends
         let check_errors = |file_urls: Vec<_>, expected_errors: usize| {
             let file_vec: Vec<_> = file_urls
                 .into_iter()
@@ -741,11 +656,9 @@ mod tests {
             );
         };
 
-        // CASE 1: Single failing file
         info!("\nAttempting to read single malformed JSON file...");
         check_errors(vec![file_url1.clone()], 1);
 
-        // CASE 2: Two failing files
         info!("\nAttempting to read two malformed JSON files...");
         check_errors(vec![file_url1, file_url2], 2);
 
@@ -754,19 +667,13 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn test_read_json_files_ordering() {
-        // this test checks that the read_json_files method returns the files in order in the
-        // presence of an ObjectStore (OrderedGetStore) that resolves paths in a jumbled order:
-        // 1. we set up a list of FileMetas (and some random JSON content) in order
-        // 2. we then set up an ObjectStore to resolves those paths in a jumbled order
-        // 3. then call read_json_files and check that the results are in order
         let ordered_paths: Vec<Path> = (0..1000)
             .map(|i| Path::from(format!("test/path{i}")))
             .collect();
 
         let test_list: &[(usize, Vec<Path>)] = &[
-            // test 1: buffer_size = 1000, just 1000 jumbled paths
             (
-                1000, // buffer_size
+                1000,
                 ordered_paths[100..400]
                     .iter()
                     .chain(ordered_paths[400..].iter().rev())
@@ -774,9 +681,8 @@ mod tests {
                     .cloned()
                     .collect(),
             ),
-            // test 2: buffer_size = 4, jumbled paths in groups of 4
             (
-                4, // buffer_size
+                4,
                 (0..250)
                     .flat_map(|i| {
                         [
@@ -799,10 +705,8 @@ mod tests {
         }
 
         for (buffer_size, jumbled_paths) in test_list {
-            // set up our ObjectStore to resolve paths in a jumbled order
             let store = Arc::new(OrderedGetStore::new(memory_store.fork(), jumbled_paths));
 
-            // convert the paths to FileMeta
             let ordered_file_meta: Vec<_> = ordered_paths
                 .iter()
                 .map(|path| {
@@ -820,10 +724,8 @@ mod tests {
                 })
                 .collect();
 
-            // note: join_all is ordered
             let files = future::join_all(ordered_file_meta).await;
 
-            // fire off the read_json_files call (for all the files in order)
             let handler = DefaultJsonHandler::new(
                 store,
                 Arc::new(TokioMultiThreadExecutor::new(
@@ -840,7 +742,6 @@ mod tests {
                 .try_collect()
                 .unwrap();
 
-            // check the order
             let all_values: Vec<i32> = data
                 .iter()
                 .flat_map(|batch| {
@@ -852,7 +753,6 @@ mod tests {
         }
     }
 
-    // Helper function to create test data
     fn create_test_data(values: Vec<&str>) -> KernelResult<Box<dyn EngineData>> {
         let schema = Arc::new(ArrowSchema::new(vec![Field::new(
             "dog",
@@ -864,7 +764,6 @@ mod tests {
         Ok(Box::new(ArrowEngineData::new(batch)))
     }
 
-    // Helper function to read JSON file asynchronously
     async fn read_json_file(
         store: &Arc<InMemory>,
         path: &Path,
@@ -900,7 +799,6 @@ mod tests {
         let path = Url::parse("memory:///test/data/00000000000000000001.json")?;
         let object_path = Path::from("/test/data/00000000000000000001.json");
 
-        // First write with no existing file
         let data = create_test_data(vec!["remi", "wilson"])?;
         let filtered_data = Ok(FilteredEngineData::with_all_rows_selected(data));
         let result =
@@ -912,7 +810,6 @@ mod tests {
         let json = read_json_file(&store, &object_path).await?;
         assert_eq!(json, vec![json!({"dog": "remi"}), json!({"dog": "wilson"})]);
 
-        // Second write with existing file
         let data = create_test_data(vec!["seb", "tia"])?;
         let filtered_data = Ok(FilteredEngineData::with_all_rows_selected(data));
         let result =
@@ -925,7 +822,6 @@ mod tests {
             let json = read_json_file(&store, &object_path).await?;
             assert_eq!(json, vec![json!({"dog": "seb"}), json!({"dog": "tia"})]);
         } else {
-            // Verify the second write fails with FileAlreadyExists error
             match result {
                 Err(KernelError::FileAlreadyExists(err_path)) => {
                     assert_eq!(err_path, object_path.to_string());
@@ -962,11 +858,6 @@ mod tests {
         assert!(stored_bytes.is_empty());
         Ok(())
     }
-
-    // === JsonHandler contract tests ===
-    //
-    // Calls the shared contract helper in `engine::tests` against `DefaultJsonHandler` (the
-    // matching `SyncJsonHandler` invocation lives in `engine/sync/json.rs`).
 
     #[test]
     fn json_handler_file_path_contract() {

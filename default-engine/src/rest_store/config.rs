@@ -161,8 +161,6 @@ impl RestEndpointConfig {
                             .into()
                     }
                 };
-                // Fail loudly on an unparseable path rather than silently dropping it, so a
-                // misbehaving backend cannot corrupt log replay with a partial listing.
                 let location = Path::parse(path).map_err(|e| {
                     generic_error(format!("list entry path `{path}` is not a valid path: {e}"))
                 })?;

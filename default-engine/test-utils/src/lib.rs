@@ -1,11 +1,4 @@
 //! Shared test helpers for `delta_kernel_default_engine`'s own test suite.
-//!
-//! This crate sits inside `default-engine/` as a workspace member so default-engine's tests can
-//! pull in common helpers (record-batch conversion, error assertions, etc.) without duplicating
-//! them. It cannot live in the workspace `test_utils` crate because `test_utils` itself depends
-//! on `delta_kernel_default_engine`, which would form an `default_engine -> test_utils ->
-//! default_engine` cycle if added to default-engine as a normal dep. Keeping these helpers in
-//! a sibling crate dev-depended by default-engine sidesteps that.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

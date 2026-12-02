@@ -31,7 +31,6 @@ pub use auth::{
 };
 pub use client::{RestClientOptions, build_rest_client};
 pub use config::RestEndpointConfig;
-// Re-exported so callers can name the header type in `AuthHeaderProvider`'s public API.
 pub use reqwest::header::HeaderMap;
 pub use store::RestObjectStore;
 

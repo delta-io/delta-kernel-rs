@@ -234,7 +234,6 @@ async fn head_uses_http_head_and_returns_meta_without_body() {
         .unwrap();
     assert_eq!(res.meta.size, 42);
     assert_eq!(res.meta.e_tag.as_deref(), Some("\"abc\""));
-    // head must not stream a body.
     let body = res.bytes().await.unwrap();
     assert!(body.is_empty());
 }
@@ -326,7 +325,6 @@ async fn put_update_is_not_supported() {
 #[tokio::test]
 async fn list_paginates_across_pages() {
     let server = MockServer::start().await;
-    // First page (no page_token) returns one file + a token; second page returns two.
     Mock::given(method("GET"))
         .and(path("/dirs/d"))
         .and(wiremock::matchers::query_param_is_missing("page_token"))
@@ -401,7 +399,6 @@ async fn list_not_found_mid_pagination_yields_error() {
         .await;
     let store = store_for(&server, HeaderMap::new());
     let results: Vec<_> = store.list(Some(&Path::from("d"))).collect::<Vec<_>>().await;
-    // First-page entry is yielded, then the mid-pagination 404 surfaces as an error.
     assert_eq!(results.len(), 2);
     assert!(results[0].is_ok());
     assert!(
@@ -585,7 +582,6 @@ async fn list_out_of_order_across_pages_yields_error() {
 #[test]
 fn parse_list_rejects_unparseable_entry_path() {
     let config = test_config();
-    // A `\0` byte in the path is not a valid object-store path.
     let body = "{\"contents\":[{\"path\":\"d/\\u0000bad\",\"size\":1}]}";
     assert!(matches!(
         config.parse_list(body.as_bytes()),
@@ -596,7 +592,6 @@ fn parse_list_rejects_unparseable_entry_path() {
 #[tokio::test]
 async fn auth_headers_are_sent() {
     let server = MockServer::start().await;
-    // Only matches when the provider's header is present.
     Mock::given(method("GET"))
         .and(path("/files/a.txt"))
         .and(header("x-test-auth", "secret"))
@@ -657,7 +652,6 @@ async fn config_driven_list_parses_and_reads() {
         entry_last_modified_field: "last_modified".into(),
         entry_strip_prefix: None,
     };
-    // Listing with one file and one subdirectory; the directory entry must be filtered out.
     Mock::given(method("GET"))
         .and(path("/api/2.0/fs/directories/d"))
         .respond_with(ResponseTemplate::new(200).set_body_string(
@@ -958,7 +952,6 @@ async fn put_create_verified_retries_until_write_lands() {
 #[tokio::test]
 async fn put_create_verified_retry_conflict_matches_own_write_succeeds() {
     let server = MockServer::start().await;
-    // Attempt 1 PUT -> 500 (ambiguous); attempt 2 PUT -> 409 (our own landed write).
     Mock::given(method("PUT"))
         .and(path("/files/a.txt"))
         .respond_with(ResponseTemplate::new(500))
@@ -972,7 +965,6 @@ async fn put_create_verified_retry_conflict_matches_own_write_succeeds() {
         .with_priority(2)
         .mount(&server)
         .await;
-    // Read-back after attempt 1 -> 404 (absent, consume a retry); after attempt 2 -> matching body.
     Mock::given(method("GET"))
         .and(path("/files/a.txt"))
         .respond_with(ResponseTemplate::new(404))
@@ -1060,7 +1052,6 @@ fn build_rest_client_rejects_malformed_dns_override() {
 fn build_rest_client_plain_and_valid_dns_override_succeed() {
     assert!(build_rest_client(&RestClientOptions::default()).is_ok());
     let opts = RestClientOptions {
-        // Empty entries are skipped; a valid `host=ip:port` is accepted.
         dns_overrides: vec!["".into(), "example.com=127.0.0.1:8443".into()],
         timeout_secs: Some(5),
         ..Default::default()

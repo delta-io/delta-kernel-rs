@@ -194,7 +194,6 @@ mod tests {
 
     #[test]
     fn test_verify_all_null_column_allows_null_min_max() {
-        // nullCount == numRecords means all rows are null, so null min/max is valid
         let batch = create_add_file_batch(
             vec!["file1.parquet"],
             vec![Some(100)],
@@ -210,7 +209,6 @@ mod tests {
 
     #[test]
     fn test_verify_partial_null_column_requires_min_max() {
-        // nullCount < numRecords means not all rows are null, so min/max must be present
         let batch = create_add_file_batch(
             vec!["file1.parquet"],
             vec![Some(100)],
@@ -293,7 +291,6 @@ mod tests {
 
     #[test]
     fn test_verify_multiple_columns() {
-        // Both columns have valid stats
         let batch = create_two_column_batch(
             vec!["file1.parquet"],
             vec![Some(100)],
@@ -310,7 +307,6 @@ mod tests {
         ];
         assert!(StatsColumnVerifier::new(columns).verify(&[batch]).is_ok());
 
-        // col_a valid, col_b missing minValues
         let batch = create_two_column_batch(
             vec!["file1.parquet"],
             vec![Some(100)],
@@ -388,7 +384,6 @@ mod tests {
 
         let stats = collect_stats(&batch, &[column_name!("col")]).unwrap();
 
-        // numRecords should match row count
         let num_records = stats
             .column_by_name("numRecords")
             .unwrap()
@@ -397,7 +392,6 @@ mod tests {
             .unwrap();
         assert_eq!(num_records.value(0), num_rows as i64);
 
-        // All-null/empty columns are present in minValues/maxValues with null values
         let min_values = stats
             .column_by_name("minValues")
             .unwrap()
@@ -418,9 +412,6 @@ mod tests {
     /// Round-trip test: collect_stats produces stats that pass verification for every
     /// stats-eligible type. Covers non-null, all-null, and empty patterns per type.
     #[rstest]
-    // Note: BOOLEAN and BINARY are omitted for non-null cases because collect_stats does not
-    // produce min/max for those types (they fall through to the wildcard in compute_leaf_agg).
-    // All-null cases are still tested since null min/max is valid when nullCount == numRecords.
     #[case::boolean_all_null(
         Arc::new(BooleanArray::from(vec![None::<bool>, None, None])) as ArrayRef,
         DataType::BOOLEAN,
@@ -554,16 +545,12 @@ mod tests {
         verifier.verify(&[engine_data]).unwrap();
     }
 
-    // ============================================================================
-    // verify_num_records_present tests
-    // ============================================================================
-
     #[rstest]
     #[case::empty_input(vec![], None, vec![])]
     #[case::all_present(
         vec![vec![("a.parquet", Some(10)), ("b.parquet", Some(20))]],
-        None/* expected_first_offender */,
-        vec![]/* later_offenders */,
+        None                             ,
+        vec![]                     ,
     )]
     #[case::first_offender_named_later_offenders_hidden(
         vec![vec![("a.parquet", Some(10)), ("b.parquet", None), ("c.parquet", None)]],
@@ -674,7 +661,7 @@ mod tests {
         let zero_inner_struct_array = StructArray::new(
             Fields::from(vec![col_field]),
             vec![Arc::new(Int64Array::from(vec![None as Option<i64>; n])) as ArrayRef],
-            None, /* null buffer */
+            None,
         );
         let stats_struct_array = StructArray::new(
             stats_fields.clone(),
@@ -684,7 +671,6 @@ mod tests {
                 Arc::new(zero_inner_struct_array.clone()) as ArrayRef,
                 Arc::new(zero_inner_struct_array) as ArrayRef,
             ],
-            // null buffer: rows with stats_present[i] == false are null
             Some(stats_present.into_iter().collect()),
         );
         let schema = Arc::new(ArrowSchema::new(vec![

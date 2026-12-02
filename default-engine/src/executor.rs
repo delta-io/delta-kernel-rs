@@ -1,4 +1,3 @@
-// TODO: (#1112) remove panics in this file
 #![allow(clippy::unwrap_used)]
 #![allow(clippy::expect_used)]
 #![allow(clippy::panic)]
@@ -69,8 +68,6 @@ pub mod tokio {
     pub struct TokioBackgroundExecutor {
         sender: ManuallyDrop<tokio::sync::mpsc::Sender<BoxFuture<'static, ()>>>,
         handle: Handle,
-        /// `Option` because `join` takes ownership; we `take` it in `Drop` to move the
-        /// handle out. Never `None` outside of `Drop`.
         thread: Option<std::thread::JoinHandle<()>>,
     }
 
@@ -78,10 +75,7 @@ pub mod tokio {
         fn drop(&mut self) {
             // SAFETY: The inner `Sender` has not been dropped yet because this is
             // the only drop site and `Drop::drop` runs exactly once.
-            // Drop sender first to close the channel, signaling the background
-            // thread to exit its recv loop.
             unsafe { ManuallyDrop::drop(&mut self.sender) };
-            // Join the thread so that runtime shutdown completes before we return.
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
             }
@@ -122,8 +116,6 @@ pub mod tokio {
 
     impl TokioBackgroundExecutor {
         fn send_future(&self, fut: BoxFuture<'static, ()>) {
-            // We cannot call `blocking_send()` because that calls `block_on`
-            // internally and panics if called within an async context. 🤦
             let mut fut = Some(fut);
             loop {
                 match self.sender.try_send(fut.take().unwrap()) {
@@ -148,15 +140,10 @@ pub mod tokio {
             T: Future + Send + 'static,
             T::Output: Send + 'static,
         {
-            // We cannot call `tokio::runtime::Runtime::block_on` here because
-            // it panics if called within an async context. So instead we spawn
-            // the future on the runtime and send the result back using a channel.
             let (sender, receiver) = channel::<T::Output>();
 
             let fut = Box::pin(async move {
                 let task_output = task.await;
-                // `std::sync::mpsc::Sender::send` never waits for channel capacity, so this
-                // synchronous handoff is safe to do directly from the async task.
                 sender.send(task_output).ok();
             });
 
@@ -195,8 +182,6 @@ pub mod tokio {
     #[derive(Debug)]
     pub struct TokioMultiThreadExecutor {
         handle: tokio::runtime::Handle,
-        /// If Some, this executor owns the runtime and will keep it alive.
-        /// If None, the executor borrows an external runtime via `handle`.
         _runtime: Option<tokio::runtime::Runtime>,
     }
 
@@ -258,19 +243,13 @@ pub mod tokio {
             T: Future + Send + 'static,
             T::Output: Send + 'static,
         {
-            // We cannot call `tokio::runtime::Runtime::block_on` here because
-            // it panics if called within an async context. So instead we spawn
-            // the future on the runtime and send the result back using a channel.
             let (sender, receiver) = channel::<T::Output>();
 
             let fut = Box::pin(async move {
                 let task_output = task.await;
-                // `std::sync::mpsc::Sender::send` never waits for channel capacity, so this
-                // synchronous handoff is safe to do directly from the async task.
                 sender.send(task_output).ok();
             });
 
-            // We throw away the handle, but it should continue on.
             self.handle.spawn(fut);
 
             let recv = || {
@@ -280,14 +259,8 @@ pub mod tokio {
             };
 
             if tokio::runtime::Handle::try_current().is_ok() {
-                // Use block_in_place to tell Tokio we're about to block - this allows
-                // the runtime to move tasks off this worker's local queue so they can
-                // be stolen by other workers. Only use block_in_place if we're inside
-                // a Tokio runtime.
                 tokio::task::block_in_place(recv)
             } else {
-                // If we're not inside a Tokio runtime, we can't use block_in_place,
-                // so we just block on the receiver.
                 recv()
             }
         }
@@ -320,7 +293,6 @@ pub mod tokio {
         use crate::*;
 
         async fn test_executor(executor: impl TaskExecutor) {
-            // Can run a task
             let task = async {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 2 + 2
@@ -328,7 +300,6 @@ pub mod tokio {
             let result = executor.block_on(task);
             assert_eq!(result, 4);
 
-            // Can spawn a task
             let (sender, receiver) = channel::<i32>();
             executor.spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -363,9 +334,7 @@ pub mod tokio {
             let (tx, rx) = channel::<i32>();
 
             let handle = std::thread::spawn(move || {
-                // Outer block_on
                 let result = executor.block_on(async move {
-                    // Inner block_on
                     let inner_result = executor_clone.block_on(async {
                         tokio::time::sleep(Duration::from_millis(1)).await;
                         42
@@ -375,7 +344,6 @@ pub mod tokio {
                 tx.send(result).ok();
             });
 
-            // Wait with timeout - if this times out, we have a deadlock
             let timeout = Duration::from_secs(5);
             let result = rx
                 .recv_timeout(timeout)
@@ -389,14 +357,12 @@ pub mod tokio {
             let executor = TokioMultiThreadExecutor::new_owned_runtime(None, None)
                 .expect("Failed to create executor");
 
-            // Test block_on works
             let result = executor.block_on(async {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 2 + 2
             });
             assert_eq!(result, 4, "block_on should return the correct result");
 
-            // Test spawn works
             let (sender, receiver) = channel::<i32>();
             executor.spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -459,13 +425,11 @@ pub mod tokio {
             let executor = TokioMultiThreadExecutor::new_owned_runtime(None, None)
                 .expect("Failed to create executor");
 
-            // Verify we're not inside a Tokio runtime
             assert!(
                 tokio::runtime::Handle::try_current().is_err(),
                 "Test must run outside of a Tokio runtime"
             );
 
-            // block_on should work even though we're not inside a Tokio runtime
             let result = executor.block_on(async {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 42
@@ -479,7 +443,6 @@ pub mod tokio {
         )]
         #[case::background(TokioBackgroundExecutor::new())]
         fn can_enter_a_runtime<T: TaskExecutor>(#[case] executor: T) {
-            // Verify we're not inside a Tokio runtime
             assert!(
                 tokio::runtime::Handle::try_current().is_err(),
                 "Test must run outside of a Tokio runtime"

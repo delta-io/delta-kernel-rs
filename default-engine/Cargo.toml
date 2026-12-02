@@ -9,7 +9,6 @@ readme.workspace = true
 version.workspace = true
 rust-version.workspace = true
 
-# for cargo-release
 [package.metadata.release]
 pre-release-replacements = [
   { file = "../README.md", search = "delta_kernel_default_engine = \\{ version = \"[a-z0-9\\.-]+\"", replace = "delta_kernel_default_engine = { version = \"{{version}}\"" },

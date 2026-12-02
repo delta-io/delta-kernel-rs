@@ -103,15 +103,12 @@ impl DataFileMetadata {
         for (k, v) in partition_values {
             builder.keys().append_value(k);
             match v.as_deref() {
-                // The serialization layer already converts empty strings to None, so
-                // Some("") should not occur. The empty check is purely defensive.
                 Some(val) if !val.is_empty() => builder.values().append_value(val),
                 _ => builder.values().append_null(),
             }
         }
         builder.append(true)?;
         let partitions = Arc::new(builder.finish());
-        // this means max size we can write is i64::MAX (~8EB)
         let size: i64 = self.file_meta.size.try_into().map_err(|_| {
             KernelError::generic("Failed to convert parquet metadata 'size' to i64")
         })?;
@@ -120,8 +117,6 @@ impl DataFileMetadata {
 
         let stats_array = Arc::new(self.stats.clone());
 
-        // Build schema dynamically based on stats (stats schema varies based on collected
-        // statistics)
         let key_value_struct = DataType::Struct(
             vec![
                 Field::new("key", DataType::Utf8, false),
@@ -187,11 +182,6 @@ impl<E: TaskExecutor> DefaultParquetHandler<E> {
         self
     }
 
-    // Write `data` to `{path}/<uuid>.parquet` as parquet using ArrowWriter and return the parquet
-    // metadata (where `<uuid>` is a generated UUIDv4).
-    //
-    // Note: after encoding the data as parquet, this issues a PUT followed by a HEAD to storage in
-    // order to obtain metadata about the object just written.
     async fn write_parquet(
         &self,
         path: &url::Url,
@@ -203,7 +193,6 @@ impl<E: TaskExecutor> DefaultParquetHandler<E> {
         let record_batch = batch.record_batch();
         validate_file_values_for_write(record_batch, physical_schema)?;
 
-        // Collect statistics before writing (includes numRecords)
         let stats = collect_stats(record_batch, stats_columns, physical_schema)?;
 
         let options = data_file_writer_options(&record_batch.schema(), physical_schema)?;
@@ -218,7 +207,6 @@ impl<E: TaskExecutor> DefaultParquetHandler<E> {
             .try_into()
             .map_err(|_| KernelError::generic("unable to convert usize to u64"))?;
         let name: String = format!("{}.parquet", Uuid::new_v4());
-        // fail if path does not end with a trailing slash
         if !path.path().ends_with('/') {
             return Err(KernelError::generic(format!(
                 "Path must end with a trailing slash: {path}"
@@ -283,14 +271,6 @@ async fn read_parquet_files_impl(
 
     let arrow_schema = Arc::new(physical_schema.as_ref().try_into_arrow()?);
 
-    // get the first FileMeta to decide how to fetch the file.
-    // NB: This means that every file in `FileMeta` _must_ have the same scheme or things will break
-    // s3://    -> aws   (ParquetOpener)
-    // nothing  -> local (ParquetOpener)
-    // https:// -> assume presigned URL (and fetch without object_store)
-    //   -> reqwest to get data
-    //   -> parse to parquet
-    // SAFETY: we did is_empty check above, this is ok.
     if files[0].location.is_presigned() {
         let file_opener = Box::new(PresignedUrlOpener::new(
             batch_size,
@@ -303,14 +283,12 @@ async fn read_parquet_files_impl(
         return Ok(Box::pin(stream));
     }
 
-    // an iterator of futures that open each file
     let file_futures = files.into_iter().map(move |file| {
         let store = store.clone();
         let schema = physical_schema.clone();
         let predicate = predicate.clone();
         async move { open_parquet_file(store, schema, predicate, None, batch_size, file).await }
     });
-    // create a stream from that iterator which buffers up to `buffer_size` futures at a time
     let result_stream = stream::iter(file_futures)
         .buffered(buffer_size)
         .try_flatten()
@@ -377,7 +355,6 @@ impl<E: TaskExecutor> ParquetHandler for DefaultParquetHandler<E> {
         self.task_executor.block_on(async move {
             let path = Path::from_url_path(location.path())?;
 
-            // Get first batch to initialize writer with schema
             let first_batch = data.next().ok_or_else(|| {
                 KernelError::generic("Cannot write parquet file with empty data iterator")
             })??;
@@ -390,10 +367,8 @@ impl<E: TaskExecutor> ParquetHandler for DefaultParquetHandler<E> {
             let mut writer =
                 AsyncArrowWriter::try_new_with_options(object_writer, schema, writer_options())?;
 
-            // Write the first batch
             writer.write(&first_record_batch).await?;
 
-            // Write remaining batches
             for result in data {
                 let engine_data = result?;
                 let arrow_data = ArrowEngineData::try_from_engine_data(engine_data)?;
@@ -401,7 +376,6 @@ impl<E: TaskExecutor> ParquetHandler for DefaultParquetHandler<E> {
                 writer.write(&batch).await?;
             }
 
-            // finish() writes the footer; bytes_written() is accurate only after finish().
             writer.finish().await?;
             Ok(writer.bytes_written() as u64)
         })
@@ -441,7 +415,6 @@ impl<E: TaskExecutor> ParquetHandler for DefaultParquetHandler<E> {
             Ok(ParquetFooter { schema })
         };
 
-        // Race the footer read against cancellation so a cancelled request stops promptly.
         match cancellation_token {
             Some(token) => super::block_on_or_cancelled(&self.task_executor, token, footer_future)
                 .unwrap_or(Err(KernelError::Cancelled)),
@@ -465,23 +438,12 @@ async fn open_parquet_file(
     #[allow(deprecated)]
     let mut reader = {
         use delta_kernel::object_store::ObjectStoreScheme;
-        // HACK: unfortunately, `ParquetObjectReader` under the hood does a suffix range
-        // request which isn't supported by Azure. For now we just detect if the URL is
-        // pointing to azure and if so, do a HEAD request so we can pass in file size to the
-        // reader which will cause the reader to avoid a suffix range request.
-        // see also: https://github.com/delta-io/delta-kernel-rs/issues/968
 
-        // Since the `Remove` action's size value is optional as specified in the delta protocol
-        // https://github.com/delta-io/delta/blob/master/PROTOCOL.md#add-file-and-remove-file,
-        // the extracted size will be zero in this case. Thus, this function
-        // need to handle the case of zero file_meta.size.
         if file_meta.size != 0 {
             ParquetObjectReader::new(store, path).with_file_size(file_meta.size)
         } else if let Ok((ObjectStoreScheme::MicrosoftAzure, _)) =
             ObjectStoreScheme::parse(&file_meta.location)
         {
-            // also note doing HEAD then actual GET isn't atomic, and leaves us vulnerable
-            // to file changing between the two calls.
             let meta = store.head(&path).await?;
             ParquetObjectReader::new(store, path).with_file_size(meta.size)
         } else {
@@ -554,11 +516,10 @@ impl FileOpener for PresignedUrlOpener {
         let table_schema = self.table_schema.clone();
         let predicate = self.predicate.clone();
         let limit = self.limit;
-        let client = self.client.clone(); // uses Arc internally according to reqwest docs
+        let client = self.client.clone();
         let file_location = file_meta.location.to_string();
 
         Ok(Box::pin(async move {
-            // fetch the file from the interweb
             let reader = client.get(&file_location).send().await?.bytes().await?;
             let metadata = ArrowReaderMetadata::load(&reader, reader_options())?;
             let (requested_ordering, mask) = parquet_read_plan(&table_schema, &metadata)?;
@@ -679,7 +640,6 @@ mod tests {
 
     #[async_trait::async_trait]
     impl<T: ObjectStore> delta_kernel::object_store::ObjectStore for GetOptsCountingStore<T> {
-        // ===== The method we instrument: count footer-fetch GETs =====
         async fn get_opts(
             &self,
             location: &Path,
@@ -689,9 +649,6 @@ mod tests {
             self.inner.get_opts(location, options).await
         }
 
-        // ===== Everything else: behavior unchanged, delegate to inner =====
-        // Overridden (not inherited) so column-chunk data reads delegate straight to inner and
-        // stay off the get_opts counter.
         async fn get_ranges(
             &self,
             location: &Path,
@@ -815,8 +772,6 @@ mod tests {
         let url = Url::from_file_path(&path).unwrap();
         let location = Path::from_url_path(url.path()).unwrap();
 
-        // Baseline: how many `get_opts` calls a single footer load makes (one or more range GETs,
-        // depending on parquet version). The reader builder must not exceed this.
         let baseline_store = Arc::new(GetOptsCountingStore::new(LocalFileSystem::new()));
         #[allow(deprecated)]
         let mut reader =
@@ -831,8 +786,6 @@ mod tests {
         );
         let physical_schema = Arc::new(metadata.schema().clone().try_into_kernel().unwrap());
 
-        // `open_parquet_file` must reuse the loaded footer rather than re-fetch it when building
-        // the reader, so its footer GETs equal a single load, not double.
         let counting_store = Arc::new(GetOptsCountingStore::new(LocalFileSystem::new()));
         let file_meta = FileMeta {
             location: url,
@@ -916,7 +869,6 @@ mod tests {
         let bytes = record_batch_to_bytes(&expected);
         let file_size = bytes.len() as u64;
 
-        // HTTP and HTTPS select the same presigned-URL branch; HTTP avoids local TLS setup.
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/data.parquet"))
@@ -1124,7 +1076,6 @@ mod tests {
         partition_values_builder.append(true).unwrap();
         let partition_values = partition_values_builder.finish();
 
-        // Build expected schema dynamically based on stats
         let stats_field = Field::new("stats", stats.data_type().clone(), true);
         let schema = Arc::new(delta_kernel::arrow::datatypes::Schema::new(vec![
             Field::new("path", ArrowDataType::Utf8, false),
@@ -1202,14 +1153,12 @@ mod tests {
         } = write_metadata;
         let expected_location = Url::parse("memory:///data/").unwrap();
 
-        // head the object to get metadata
         let meta = store
             .head(&Path::from_url_path(location.path()).unwrap())
             .await
             .unwrap();
         let expected_size = meta.size;
 
-        // check that last_modified is within 10s of now
         let now: i64 = current_time_ms().unwrap();
 
         let filename = location.path().split('/').next_back().unwrap();
@@ -1217,7 +1166,6 @@ mod tests {
         assert_eq!(expected_size, size);
         assert!(now - last_modified < 10_000);
 
-        // Check numRecords from stats
         let num_records = stats
             .column_by_name(NUM_RECORDS)
             .unwrap()
@@ -1227,7 +1175,6 @@ mod tests {
             .value(0);
         assert_eq!(num_records, 3);
 
-        // check we can read back
         let path = Path::from_url_path(location.path()).unwrap();
         #[allow(deprecated)]
         let reader = ParquetObjectReader::new(store.clone(), path);
@@ -1302,20 +1249,16 @@ mod tests {
             .unwrap(),
         ));
 
-        // Create iterator with single batch
         let data_iter: Box<dyn KernelResultIterator<Box<dyn EngineData>>> =
             Box::new(std::iter::once(Ok(engine_data)));
 
-        // Test writing through the trait method
         let file_url = Url::parse("memory:///test/data.parquet").unwrap();
         let write_size = parquet_handler
             .write_parquet_file(file_url.clone(), data_iter)
             .unwrap();
 
-        // Verify we can read the file back
         let path = Path::from_url_path(file_url.path()).unwrap();
         let metadata = store.head(&path).await.unwrap();
-        // The reported size must be non-zero and match the size reported by storage.
         assert_ne!(write_size, 0);
         assert_eq!(write_size, metadata.size);
         #[allow(deprecated)]
@@ -1383,7 +1326,6 @@ mod tests {
             size: metadata.size,
         };
 
-        // With a batch size of 4, the 10-row file should be split into batches of 4, 4, 2.
         let handler =
             DefaultParquetHandler::new(store.clone(), Arc::new(TokioBackgroundExecutor::new()))
                 .with_batch_size(NonZero::new(4).unwrap());
@@ -1410,73 +1352,61 @@ mod tests {
             Arc::new(TokioBackgroundExecutor::new()),
         ));
 
-        // Create test data with all Delta-supported primitive types
         let engine_data: Box<dyn EngineData> = Box::new(ArrowEngineData::new(
             RecordBatch::try_from_iter(vec![
-                // Byte (i8)
                 (
                     "byte_col",
                     Arc::new(Int8Array::from(vec![1i8, 2, 3, 4, 5])) as Arc<dyn Array>,
                 ),
-                // Short (i16)
                 (
                     "short_col",
                     Arc::new(Int16Array::from(vec![100i16, 200, 300, 400, 500])) as Arc<dyn Array>,
                 ),
-                // Integer (i32)
                 (
                     "int_col",
                     Arc::new(Int32Array::from(vec![1000i32, 2000, 3000, 4000, 5000]))
                         as Arc<dyn Array>,
                 ),
-                // Long (i64)
                 (
                     "long_col",
                     Arc::new(Int64Array::from(vec![10000i64, 20000, 30000, 40000, 50000]))
                         as Arc<dyn Array>,
                 ),
-                // Float (f32)
                 (
                     "float_col",
                     Arc::new(Float32Array::from(vec![1.1f32, 2.2, 3.3, 4.4, 5.5]))
                         as Arc<dyn Array>,
                 ),
-                // Double (f64)
                 (
                     "double_col",
                     Arc::new(Float64Array::from(vec![1.11f64, 2.22, 3.33, 4.44, 5.55]))
                         as Arc<dyn Array>,
                 ),
-                // Boolean
                 (
                     "bool_col",
                     Arc::new(BooleanArray::from(vec![true, false, true, false, true]))
                         as Arc<dyn Array>,
                 ),
-                // String
                 (
                     "string_col",
                     Arc::new(StringArray::from(vec!["a", "b", "c", "d", "e"])) as Arc<dyn Array>,
                 ),
-                // Binary
                 (
                     "binary_col",
                     Arc::new(BinaryArray::from_vec(vec![
                         b"bin1", b"bin2", b"bin3", b"bin4", b"bin5",
                     ])) as Arc<dyn Array>,
                 ),
-                // Date
                 (
                     "date_col",
                     Arc::new(Date32Array::from(vec![18262, 18263, 18264, 18265, 18266]))
-                        as Arc<dyn Array>, // Days since epoch (2020-01-01 onwards)
+                        as Arc<dyn Array>,
                 ),
-                // Timestamp (with UTC timezone)
                 (
                     "timestamp_col",
                     Arc::new(
                         TimestampMicrosecondArray::from(vec![
-                            1609459200000000i64, // 2021-01-01 00:00:00 UTC
+                            1609459200000000i64,
                             1609545600000000i64,
                             1609632000000000i64,
                             1609718400000000i64,
@@ -1485,18 +1415,16 @@ mod tests {
                         .with_timezone("UTC"),
                     ) as Arc<dyn Array>,
                 ),
-                // TimestampNtz (without timezone)
                 (
                     "timestamp_ntz_col",
                     Arc::new(TimestampMicrosecondArray::from(vec![
-                        1609459200000000i64, // 2021-01-01 00:00:00
+                        1609459200000000i64,
                         1609545600000000i64,
                         1609632000000000i64,
                         1609718400000000i64,
                         1609804800000000i64,
                     ])) as Arc<dyn Array>,
                 ),
-                // Decimal (precision 10, scale 2)
                 (
                     "decimal_col",
                     Arc::new(
@@ -1509,17 +1437,14 @@ mod tests {
             .unwrap(),
         ));
 
-        // Create iterator with single batch
         let data_iter: Box<dyn KernelResultIterator<Box<dyn EngineData>>> =
             Box::new(std::iter::once(Ok(engine_data)));
 
-        // Write the data
         let file_url = Url::parse("memory:///roundtrip/test.parquet").unwrap();
         parquet_handler
             .write_parquet_file(file_url.clone(), data_iter)
             .unwrap();
 
-        // Read it back
         let path = Path::from_url_path(file_url.path()).unwrap();
         let metadata = store.head(&path).await.unwrap();
         #[allow(deprecated)]
@@ -1547,14 +1472,12 @@ mod tests {
             .try_collect()
             .unwrap();
 
-        // Verify the data
         assert_eq!(data.len(), 1);
         assert_eq!(data[0].num_rows(), 5);
         assert_eq!(data[0].num_columns(), 13);
 
         let mut col_idx = 0;
 
-        // Verify byte column
         let byte_col = data[0]
             .column(col_idx)
             .as_any()
@@ -1563,7 +1486,6 @@ mod tests {
         assert_eq!(byte_col.values(), &[1i8, 2, 3, 4, 5]);
         col_idx += 1;
 
-        // Verify short column
         let short_col = data[0]
             .column(col_idx)
             .as_any()
@@ -1572,7 +1494,6 @@ mod tests {
         assert_eq!(short_col.values(), &[100i16, 200, 300, 400, 500]);
         col_idx += 1;
 
-        // Verify int column
         let int_col = data[0]
             .column(col_idx)
             .as_any()
@@ -1581,7 +1502,6 @@ mod tests {
         assert_eq!(int_col.values(), &[1000i32, 2000, 3000, 4000, 5000]);
         col_idx += 1;
 
-        // Verify long column
         let long_col = data[0]
             .column(col_idx)
             .as_any()
@@ -1590,7 +1510,6 @@ mod tests {
         assert_eq!(long_col.values(), &[10000i64, 20000, 30000, 40000, 50000]);
         col_idx += 1;
 
-        // Verify float column
         let float_col = data[0]
             .column(col_idx)
             .as_any()
@@ -1599,7 +1518,6 @@ mod tests {
         assert_eq!(float_col.values(), &[1.1f32, 2.2, 3.3, 4.4, 5.5]);
         col_idx += 1;
 
-        // Verify double column
         let double_col = data[0]
             .column(col_idx)
             .as_any()
@@ -1608,7 +1526,6 @@ mod tests {
         assert_eq!(double_col.values(), &[1.11f64, 2.22, 3.33, 4.44, 5.55]);
         col_idx += 1;
 
-        // Verify bool column
         let bool_col = data[0]
             .column(col_idx)
             .as_any()
@@ -1618,7 +1535,6 @@ mod tests {
         assert!(!bool_col.value(1));
         col_idx += 1;
 
-        // Verify string column
         let string_col = data[0]
             .column(col_idx)
             .as_any()
@@ -1628,7 +1544,6 @@ mod tests {
         assert_eq!(string_col.value(4), "e");
         col_idx += 1;
 
-        // Verify binary column
         let binary_col = data[0]
             .column(col_idx)
             .as_any()
@@ -1638,7 +1553,6 @@ mod tests {
         assert_eq!(binary_col.value(4), b"bin5");
         col_idx += 1;
 
-        // Verify date column
         let date_col = data[0]
             .column(col_idx)
             .as_any()
@@ -1647,7 +1561,6 @@ mod tests {
         assert_eq!(date_col.values(), &[18262, 18263, 18264, 18265, 18266]);
         col_idx += 1;
 
-        // Verify timestamp column (with UTC timezone)
         let timestamp_col = data[0]
             .column(col_idx)
             .as_any()
@@ -1662,7 +1575,6 @@ mod tests {
         );
         col_idx += 1;
 
-        // Verify timestamp_ntz column (without timezone)
         let timestamp_ntz_col = data[0]
             .column(col_idx)
             .as_any()
@@ -1673,7 +1585,6 @@ mod tests {
         assert!(timestamp_ntz_col.timezone().is_none());
         col_idx += 1;
 
-        // Verify decimal column
         let decimal_col = data[0]
             .column(col_idx)
             .as_any()
@@ -1691,7 +1602,6 @@ mod tests {
     /// StructField::get_config_value with ColumnMetadataKey::ParquetFieldId.
     #[test]
     fn test_parquet_footer_read_with_field_id() {
-        // Write parquet file with field ID
         let field = Field::new("value", ArrowDataType::Int64, false).with_metadata(HashMap::from(
             [(PARQUET_FIELD_ID_META_KEY.to_string(), "42".to_string())],
         ));
@@ -1710,7 +1620,6 @@ mod tests {
         writer.write(&batch).unwrap();
         writer.close().unwrap();
 
-        // Read footer and verify field ID accessibility
         let store = Arc::new(LocalFileSystem::new());
         let handler = DefaultParquetHandler::new(store, Arc::new(TokioBackgroundExecutor::new()));
         let file_size = std::fs::metadata(&file_path).unwrap().len();
@@ -1727,8 +1636,6 @@ mod tests {
             .find(|f| f.name() == "value")
             .unwrap();
 
-        // Field ID is transformed to kernel key when reading. arrow->kernel parses the
-        // `PARQUET:field_id` string back into kernel's canonical `MetadataValue::Number(i64)`.
         assert_eq!(
             field
                 .metadata()
@@ -1736,7 +1643,6 @@ mod tests {
             Some(&MetadataValue::Number(42))
         );
 
-        // Field ID should be accessible via documented API
         let field_id = field.get_config_value(&ColumnMetadataKey::ParquetFieldId)
             .expect("Field ID should be accessible via ColumnMetadataKey::ParquetFieldId per lib.rs:836-837");
 
@@ -1755,8 +1661,6 @@ mod tests {
     /// [`ColumnMetadataKey::ParquetFieldId`]: delta_kernel::schema::ColumnMetadataKey::ParquetFieldId
     #[test]
     fn test_read_parquet_with_field_id_matching() {
-        // Write parquet with field IDs using PARQUET_FIELD_ID_META_KEY (Parquet's native key)
-        // The kernel will transform these to parquet.field.id when reading
         let fields = vec![
             Field::new("id", ArrowDataType::Int64, false).with_metadata(HashMap::from([(
                 PARQUET_FIELD_ID_META_KEY.to_string(),
@@ -1785,7 +1689,6 @@ mod tests {
         writer.write(&batch).unwrap();
         writer.close().unwrap();
 
-        // Create kernel schema with DIFFERENT names but SAME field IDs
         let kernel_schema = schema_ref! {
             (StructField::not_null("user_id", delta_kernel::schema::DataType::LONG)
                     .with_metadata([(
@@ -1799,7 +1702,6 @@ mod tests {
                     )])),
         };
 
-        // Read using kernel schema with different column names
         let store = Arc::new(LocalFileSystem::new());
         let handler = DefaultParquetHandler::new(store, Arc::new(TokioBackgroundExecutor::new()));
         let file_meta = FileMeta {
@@ -1808,7 +1710,6 @@ mod tests {
             size: std::fs::metadata(&file_path).unwrap().len(),
         };
 
-        // Should successfully match by field ID despite different names
         let data: Vec<RecordBatch> = handler
             .read_parquet_files(slice::from_ref(&file_meta), kernel_schema, None)
             .unwrap()
@@ -1816,12 +1717,9 @@ mod tests {
             .try_collect()
             .unwrap();
 
-        // Verify data was correctly matched by field ID
         assert_eq!(data.len(), 1);
         let batch = &data[0];
 
-        // Verify columns were renamed to match the kernel schema (the names from the parquet
-        // file's schema are discarded; the matching agreed on field IDs only).
         let schema = batch.schema();
         assert_eq!(schema.field(0).name(), "user_id");
         assert_eq!(schema.field(1).name(), "user_name");
@@ -1843,8 +1741,6 @@ mod tests {
         assert_eq!(name_col.value(2), "charlie");
     }
 
-    // Verifies that write_parquet (the internal stats-collecting path) does not embed the Arrow
-    // IPC schema in the Parquet file metadata.
     #[tokio::test]
     async fn write_parquet_omits_arrow_schema_metadata() {
         let store = Arc::new(InMemory::new());
@@ -1885,7 +1781,6 @@ mod tests {
 
     #[tokio::test]
     async fn write_parquet_file_creates_parent_directories() {
-        // GIVEN a file path whose parent directories do not exist
         let temp_dir = tempfile::tempdir().unwrap();
         let nested_path = temp_dir.path().join("a/b/c/output.parquet");
         assert!(!nested_path.parent().unwrap().exists());
@@ -1906,13 +1801,11 @@ mod tests {
         let data_iter: Box<dyn KernelResultIterator<Box<dyn EngineData>>> =
             Box::new(std::iter::once(Ok(engine_data)));
 
-        // WHEN we write a parquet file to that path
         let file_url = Url::from_file_path(&nested_path).unwrap();
         parquet_handler
             .write_parquet_file(file_url.clone(), data_iter)
             .unwrap();
 
-        // THEN the file is created and contains the expected data
         assert!(nested_path.exists());
 
         let path = Path::from_url_path(file_url.path()).unwrap();
@@ -1934,11 +1827,6 @@ mod tests {
             .unwrap();
         assert_eq!(col.values(), &[1, 2, 3]);
     }
-
-    // === ParquetHandler contract tests ===
-    //
-    // These call the shared contract helpers in `engine::tests` against `DefaultParquetHandler`
-    // (the matching `SyncParquetHandler` invocations live in `engine/sync/parquet.rs`).
 
     fn default_parquet_handler() -> DefaultParquetHandler<TokioBackgroundExecutor> {
         DefaultParquetHandler::new(

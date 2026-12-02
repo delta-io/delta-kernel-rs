@@ -70,7 +70,6 @@ pub(crate) fn stream_future_to_cancellable_iter<U: Send + 'static, E: executor::
             task_executor,
         }));
     };
-    // Race even the initial stream-producing future against cancellation.
     let stream = match block_on_or_cancelled(&task_executor, token.clone(), stream_future) {
         Some(result) => result?,
         None => return Err(KernelError::Cancelled),
@@ -114,13 +113,11 @@ impl<T: Send + 'static, E: executor::TaskExecutor> Iterator for BlockingStreamIt
     type Item = T;
 
     fn next(&mut self) -> Option<Self::Item> {
-        // Move the stream into the future so we can block on it.
         let mut stream = self.stream.take()?;
         let (item, stream) = self
             .task_executor
             .block_on(async move { (stream.next().await, stream) });
 
-        // We must not poll an exhausted stream after it returned None.
         if item.is_some() {
             self.stream = Some(stream);
         }
@@ -148,14 +145,11 @@ impl<U: Send + 'static, E: executor::TaskExecutor> Iterator for CancellableStrea
             (item, stream)
         }) {
             Some((item, stream)) => {
-                // We must not poll an exhausted stream after it returned None.
                 if item.is_some() {
                     self.stream = Some(stream);
                 }
                 item
             }
-            // Cancelled: `stream` was moved into the (now-dropped) future, releasing buffered
-            // work. Emit one terminal error; the taken `self.stream` stays `None`, fusing us.
             None => Some(Err(KernelError::Cancelled)),
         }
     }
@@ -178,9 +172,6 @@ pub struct DefaultEngine<E: TaskExecutor> {
     storage: Arc<MeteredStorageHandler>,
     json: Arc<MeteredJsonHandler>,
     parquet: Arc<MeteredParquetHandler>,
-    /// Concrete parquet handler retained so [`Self::write_parquet`] and
-    /// [`Self::default_parquet_handler`] can reach the inherent `write_parquet_file`
-    /// helper, which the [`ParquetHandler`] trait surface doesn't expose.
     raw_parquet: Arc<DefaultParquetHandler<E>>,
     evaluation: Arc<ArrowEvaluationHandler>,
 }
@@ -351,9 +342,6 @@ impl<E: TaskExecutor> DefaultEngine<E> {
     /// Returns the concrete [`DefaultParquetHandler`] for callers that need the inherent
     /// async `write_parquet_file` helper not exposed by the [`ParquetHandler`] trait.
     /// For the metered trait surface used by reads, use [`Self::parquet_handler`].
-    ///
-    /// TODO(#2701): lift the inherent helper onto [`DefaultEngine`] so this accessor
-    /// (and the `raw_parquet` field) can be removed.
     pub fn default_parquet_handler(&self) -> Arc<DefaultParquetHandler<E>> {
         self.raw_parquet.clone()
     }
@@ -425,21 +413,11 @@ impl<E: TaskExecutor> Engine for DefaultEngine<E> {
 }
 
 trait UrlExt {
-    // Check if a given url is a presigned url and can be used
-    // to access the object store via simple http requests
     fn is_presigned(&self) -> bool;
 }
 
 impl UrlExt for Url {
     fn is_presigned(&self) -> bool {
-        // We search a URL query string for these keys to see if we should consider it a presigned
-        // URL:
-        // - AWS: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-query-string-auth.html
-        // - Cloudflare R2: https://developers.cloudflare.com/r2/api/s3/presigned-urls/
-        // - Azure Blob (SAS): https://learn.microsoft.com/en-us/rest/api/storageservices/create-user-delegation-sas#version-2020-12-06-and-later
-        // - Google Cloud Storage: https://cloud.google.com/storage/docs/authentication/signatures
-        // - Alibaba Cloud OSS: https://www.alibabacloud.com/help/en/oss/user-guide/upload-files-using-presigned-urls
-        // - Databricks presigned URLs
         const PRESIGNED_KEYS: &[&str] = &[
             "X-Amz-Signature",
             "sp",
@@ -548,7 +526,6 @@ mod tests {
                 .unwrap();
         assert!(url.is_presigned());
 
-        // assert that query keys are case insensitive
         let url = Url::parse("https://example.com?x-gooG-credenTIAL=foo").unwrap();
         assert!(url.is_presigned());
 
@@ -559,16 +536,12 @@ mod tests {
         assert!(!url.is_presigned());
     }
 
-    // `block_on_or_cancelled` must return `None` (cancel won the race) when the future never
-    // completes on its own and the token fires while it is pending -- the `Either::Right` arm
-    // that the pre-cancelled fast-path never exercises.
     #[test]
     fn block_on_or_cancelled_none_when_cancel_wins_race() {
         let executor = Arc::new(executor::tokio::TokioBackgroundExecutor::new());
         let token = Arc::new(test_utils::TestCancellationToken::default());
         let ct: CancellationTokenRef = token.clone();
 
-        // Fire cancellation shortly after the block begins; the only way out is the cancel arm.
         let firing = token.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -579,8 +552,6 @@ mod tests {
         assert!(out.is_none(), "cancel must win the select and yield None");
     }
 
-    // A stream that yields two items then blocks forever is cancelled mid-stream: the iterator
-    // yields the ready items, then exactly one `Err(Cancelled)`, then fuses.
     #[test]
     fn cancellable_stream_iterator_cancels_mid_stream_then_fuses() {
         use futures::stream;
@@ -589,7 +560,6 @@ mod tests {
         let token = Arc::new(test_utils::TestCancellationToken::default());
         let ct: CancellationTokenRef = token.clone();
 
-        // 0, 1, then a pending tail that never resolves on its own.
         let make_stream = async move {
             let head = stream::iter(vec![Ok(0i32), Ok(1i32)]);
             let tail = stream::once(std::future::pending::<KernelResult<i32>>());

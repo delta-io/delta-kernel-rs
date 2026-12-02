@@ -28,7 +28,6 @@ use delta_kernel::schema::{
 };
 use delta_kernel::{KernelError, KernelResult};
 
-/// Maximum prefix length for string statistics (Delta protocol requirement).
 const STRING_PREFIX_LENGTH: usize = 32;
 
 /// Maximum expansion when searching for a valid max truncation point.
@@ -40,10 +39,6 @@ const ASCII_MAX_CHAR: char = '\x7F';
 /// Maximum Unicode code point - used as tie-breaker for max values when truncated char is
 /// non-ASCII.
 const UTF8_MAX_CHAR: char = '\u{10FFFF}';
-
-// ============================================================================
-// String truncation for Delta statistics
-// ============================================================================
 
 /// Truncate a string for min statistics.
 ///
@@ -76,26 +71,18 @@ fn truncate_max_string(s: &str) -> Option<Cow<'_, str>> {
         return Some(Cow::Borrowed(s));
     }
 
-    // Start at STRING_PREFIX_LENGTH chars
     let char_indices: Vec<(usize, char)> =
         s.char_indices().take(STRING_EXPANSION_LIMIT + 1).collect();
 
-    // We can expand up to STRING_EXPANSION_LIMIT chars looking for a valid truncation point
     let max_chars = char_indices.len().min(STRING_EXPANSION_LIMIT);
 
-    // Start from STRING_PREFIX_LENGTH and look for a valid truncation point
     for len in STRING_PREFIX_LENGTH..=max_chars {
         if len >= char_indices.len() {
-            // Reached end of string - return original
             return Some(Cow::Borrowed(s));
         }
 
         let (_, next_char) = char_indices[len];
 
-        // If the character being truncated is U+10FFFF (max Unicode code point), we cannot
-        // use this position. The tie-breaker must be >= the truncated char, but nothing is
-        // greater than U+10FFFF. Include it in the prefix and check the next character.
-        // (In Scala/Java this is a surrogate pair requiring substring check; in Rust it's one char)
         if next_char == UTF8_MAX_CHAR {
             continue;
         }
@@ -103,7 +90,6 @@ fn truncate_max_string(s: &str) -> Option<Cow<'_, str>> {
         let truncation_byte_idx = char_indices[len].0;
         let truncated = &s[..truncation_byte_idx];
 
-        // Choose tie-breaker based on the character being truncated
         let tie_breaker = if next_char < ASCII_MAX_CHAR {
             ASCII_MAX_CHAR
         } else {
@@ -113,22 +99,15 @@ fn truncate_max_string(s: &str) -> Option<Cow<'_, str>> {
         return Some(Cow::Owned(format!("{truncated}{tie_breaker}")));
     }
 
-    // Could not find a valid truncation point within expansion limit
     None
 }
 
-// ============================================================================
-// Min/Max computation using Arrow compute kernels
-// ============================================================================
-
-/// Aggregation type selector.
 #[derive(Clone, Copy)]
 enum Agg {
     Min,
     Max,
 }
 
-/// Compute aggregation for a primitive array.
 fn agg_primitive<T>(column: &ArrayRef, agg: Agg) -> KernelResult<Option<ArrayRef>>
 where
     T: ArrowPrimitiveType,
@@ -148,7 +127,6 @@ where
     Ok(result.map(|v| Arc::new(PrimitiveArray::<T>::from(vec![Some(v)])) as ArrayRef))
 }
 
-/// Compute aggregation for a timestamp array, preserving timezone.
 fn agg_timestamp<T>(
     column: &ArrayRef,
     tz: Option<Arc<str>>,
@@ -173,7 +151,6 @@ where
     }))
 }
 
-/// Compute aggregation for a decimal128 array, preserving precision and scale.
 fn agg_decimal(
     column: &ArrayRef,
     precision: u8,
@@ -197,7 +174,6 @@ fn agg_decimal(
         .map_err(|e| KernelError::generic(format!("Invalid decimal precision/scale: {e}")))
 }
 
-/// Compute aggregation for a string array.
 fn agg_string(column: &ArrayRef, agg: Agg) -> KernelResult<Option<ArrayRef>> {
     let array = column
         .as_string_opt::<i32>()
@@ -209,11 +185,6 @@ fn agg_string(column: &ArrayRef, agg: Agg) -> KernelResult<Option<ArrayRef>> {
     Ok(result.map(|v| Arc::new(StringArray::from(vec![Some(v)])) as ArrayRef))
 }
 
-/// Compute aggregation for a large string array.
-///
-/// Unlike StringArray, Arrow's compute kernels don't provide min/max for LargeStringArray,
-/// so we iterate manually. `iter()` yields `Option<&str>` per element (None for nulls),
-/// and `flatten()` filters out nulls so we only compare non-null values.
 fn agg_large_string(column: &ArrayRef, agg: Agg) -> KernelResult<Option<ArrayRef>> {
     let array = column
         .as_string_opt::<i64>()
@@ -225,10 +196,6 @@ fn agg_large_string(column: &ArrayRef, agg: Agg) -> KernelResult<Option<ArrayRef
     Ok(result.map(|v| Arc::new(LargeStringArray::from(vec![Some(v)])) as ArrayRef))
 }
 
-/// Compute aggregation for a string view array.
-///
-/// Like LargeStringArray, Arrow's compute kernels don't provide min/max for StringViewArray.
-/// See `agg_large_string` for explanation of `iter().flatten()`.
 fn agg_string_view(column: &ArrayRef, agg: Agg) -> KernelResult<Option<ArrayRef>> {
     let array = column
         .as_string_view_opt()
@@ -245,7 +212,6 @@ fn agg_string_view(column: &ArrayRef, agg: Agg) -> KernelResult<Option<ArrayRef>
 /// The result is the raw aggregate; [`truncate_stats_bound`] truncates string bounds.
 fn compute_leaf_agg(column: &ArrayRef, agg: Agg) -> KernelResult<Option<ArrayRef>> {
     match column.data_type() {
-        // Integer types
         DataType::Int8 => agg_primitive::<Int8Type>(column, agg),
         DataType::Int16 => agg_primitive::<Int16Type>(column, agg),
         DataType::Int32 => agg_primitive::<Int32Type>(column, agg),
@@ -255,15 +221,12 @@ fn compute_leaf_agg(column: &ArrayRef, agg: Agg) -> KernelResult<Option<ArrayRef
         DataType::UInt32 => agg_primitive::<UInt32Type>(column, agg),
         DataType::UInt64 => agg_primitive::<UInt64Type>(column, agg),
 
-        // Float types
         DataType::Float32 => agg_primitive::<Float32Type>(column, agg),
         DataType::Float64 => agg_primitive::<Float64Type>(column, agg),
 
-        // Date types
         DataType::Date32 => agg_primitive::<Date32Type>(column, agg),
         DataType::Date64 => agg_primitive::<Date64Type>(column, agg),
 
-        // Timestamp types (preserve timezone)
         DataType::Timestamp(TimeUnit::Second, tz) => {
             agg_timestamp::<TimestampSecondType>(column, tz.clone(), agg)
         }
@@ -277,24 +240,16 @@ fn compute_leaf_agg(column: &ArrayRef, agg: Agg) -> KernelResult<Option<ArrayRef
             agg_timestamp::<TimestampNanosecondType>(column, tz.clone(), agg)
         }
 
-        // Decimal type (preserve precision/scale)
         DataType::Decimal128(p, s) => agg_decimal(column, *p, *s, agg),
 
-        // String types
         DataType::Utf8 => agg_string(column, agg),
         DataType::LargeUtf8 => agg_large_string(column, agg),
         DataType::Utf8View => agg_string_view(column, agg),
 
-        // Unsupported types (structs handled separately, others return no min/max)
         _ => Ok(None),
     }
 }
 
-// ============================================================================
-// Combined stats computation (single traversal)
-// ============================================================================
-
-/// Statistics computed for a column (leaf or nested struct).
 #[derive(Default)]
 struct ColumnStats {
     null_count: Option<ArrayRef>,
@@ -315,9 +270,6 @@ fn compute_column_stats(
     null_count_only_filter: &ColumnTrie<'_>,
 ) -> KernelResult<ColumnStats> {
     match column.data_type() {
-        // A struct column that the filter marks as a terminal leaf (e.g. Variant, which is a
-        // struct at the Arrow level but a leaf for stats purposes) gets nullCount only, no
-        // recursion into sub-fields and no min/max.
         DataType::Struct(_) if filter.is_terminal(path) => Ok(ColumnStats {
             null_count: Some(Arc::new(Int64Array::from(vec![column.null_count() as i64]))),
             min_value: None,
@@ -328,10 +280,8 @@ fn compute_column_stats(
                 .as_struct_opt()
                 .ok_or_else(|| KernelError::generic("Failed to downcast column to StructArray"))?;
 
-            // Propagate struct-level nulls to all descendants
             let fixed_struct = fix_nested_null_masks(struct_array.clone());
 
-            // Accumulators for each stat type
             let mut null_fields: Vec<Field> = Vec::new();
             let mut null_arrays: Vec<ArrayRef> = Vec::new();
             let mut min_fields: Vec<Field> = Vec::new();
@@ -365,7 +315,6 @@ fn compute_column_stats(
                 path.pop();
             }
 
-            // Build result structs (None if empty)
             let build_struct =
                 |fields: Vec<Field>, arrays: Vec<ArrayRef>| -> KernelResult<Option<ArrayRef>> {
                     if fields.is_empty() {
@@ -384,11 +333,6 @@ fn compute_column_stats(
                 max_value: build_struct(max_fields, max_arrays)?,
             })
         }
-        // Void columns (Arrow `Null` / kernel `VOID`): every value is null by definition,
-        // and the column has no parquet representation. We still need to publish nullCount
-        // for IS NULL / IS NOT NULL data skipping, so synthesize it from the array length.
-        // Use `column.len()` rather than `column.null_count()` because `NullArray` has no
-        // null buffer and the inherited `Array::null_count` default returns 0.
         DataType::Null => {
             if !filter.contains_prefix_of(path) {
                 return Ok(ColumnStats::default());
@@ -400,13 +344,10 @@ fn compute_column_stats(
             })
         }
         _ => {
-            // Leaf: check filter, compute all stats together
             if !filter.contains_prefix_of(path) {
                 return Ok(ColumnStats::default());
             }
 
-            // Logical nulls: a dictionary key can be valid but point at a null value, which
-            // `null_count` does not count.
             let null_count: Option<ArrayRef> = Some(Arc::new(Int64Array::from(vec![
                 column.logical_null_count() as i64,
             ])));
@@ -428,11 +369,6 @@ fn compute_column_stats(
                 });
             }
 
-            // When min/max is None (all nulls or unsupported type), emit a null-valued
-            // single-element array to keep the field present in the stats struct. This
-            // allows downstream consumers (like StatsColumnVerifier) to find the column and
-            // check nullCount == numRecords. The JSON serializer omits null fields, so
-            // the on-disk format still matches Spark's ignoreNullFields behavior.
             let null_fallback = || -> ArrayRef { Arc::new(new_null_array(column.data_type(), 1)) };
             Ok(ColumnStats {
                 null_count,
@@ -443,7 +379,6 @@ fn compute_column_stats(
     }
 }
 
-/// Accumulates (field_name, array) pairs for building a stats struct.
 struct StatsAccumulator {
     name: &'static str,
     fields: Vec<Field>,
@@ -538,7 +473,6 @@ fn collect_stats_raw(
     let null_count_only_filter = ColumnTrie::from_columns(null_count_only_columns);
     let schema = batch.schema();
 
-    // Collect all stats in a single traversal
     let mut null_counts = StatsAccumulator::new(NULL_COUNT);
     let mut min_values = StatsAccumulator::new(MIN_VALUES);
     let mut max_values = StatsAccumulator::new(MAX_VALUES);
@@ -547,7 +481,6 @@ fn collect_stats_raw(
         let mut path = vec![field.name().to_string()];
         let column = batch.column(col_idx);
 
-        // Single traversal computes all three stats
         let stats = compute_column_stats(column, &mut path, &filter, &null_count_only_filter)?;
 
         if let Some(arr) = stats.null_count {
@@ -561,7 +494,6 @@ fn collect_stats_raw(
         }
     }
 
-    // Build output struct
     let mut fields = vec![Field::new(NUM_RECORDS, DataType::Int64, true)];
     let mut arrays: Vec<Arc<dyn Array>> =
         vec![Arc::new(Int64Array::from(vec![batch.num_rows() as i64]))];
@@ -573,17 +505,12 @@ fn collect_stats_raw(
         }
     }
 
-    // tightBounds
     fields.push(Field::new(TIGHT_BOUNDS, DataType::Boolean, true));
     arrays.push(Arc::new(BooleanArray::from(vec![true])));
 
     StructArray::try_new(fields.into(), arrays, None)
         .map_err(|e| KernelError::generic(format!("Failed to create stats struct: {e}")))
 }
-
-// ============================================================================
-// File-level stats aggregation
-// ============================================================================
 
 /// Accumulates per-row-group Delta statistics into a single file-level statistics struct.
 ///
@@ -649,12 +576,9 @@ pub struct FileStatsAccumulator {
     state: AccumulatorState,
 }
 
-/// Makes the terminal state representable, so a failed merge cannot be forgotten.
 #[derive(Debug)]
 enum AccumulatorState {
-    /// One raw aggregate, or `None` if no batch has been merged.
     Open(Option<StructArray>),
-    /// A merge failed, so the row groups merged so far can never be published.
     Failed,
 }
 
@@ -680,7 +604,6 @@ impl FileStatsAccumulator {
     /// has a different Arrow schema than the first batch merged, it produces a different statistics
     /// shape, or statistics collection or aggregation fails.
     pub fn merge(&mut self, batch: &RecordBatch) -> KernelResult<()> {
-        // Catch every error path in one place, so no failure can leave publishable state behind.
         self.try_merge(batch)
             .inspect_err(|_| self.state = AccumulatorState::Failed)
     }
@@ -689,11 +612,8 @@ impl FileStatsAccumulator {
         let AccumulatorState::Open(total) = &mut self.state else {
             return Err(KernelError::stats_validation(FAILED));
         };
-        // Comparing derived stats shapes instead would collapse every nullCount-only leaf to the
-        // same Int64.
         let first_schema = self.batch_schema.get_or_insert_with(|| batch.schema());
         if first_schema != &batch.schema() {
-            // `Debug`: schema equality covers the schema's metadata map, which `Display` omits.
             return Err(KernelError::schema(format!(
                 "all row groups in a file must have the same schema; expected {:?} but got {:?}",
                 first_schema,
@@ -729,35 +649,7 @@ impl FileStatsAccumulator {
     }
 }
 
-/// Combine two raw statistics rows, rejecting different shapes and preserving untruncated bounds.
-///
-/// Concatenate `left` and `right` into two rows, then reduce to one: sum record and null counts,
-/// take each column's minimum and maximum, and AND `tightBounds`.
-///
-/// For a column `n`, batches `[5, null, 1]` and `[9, 2]` produce the following statistics:
-///
-/// | Statistic | Left | Right | Merged |
-/// | --- | --- | --- | --- |
-/// | `numRecords` | 3 | 2 | 5 |
-/// | `nullCount.n` | 1 | 0 | 1 |
-/// | `minValues.n` | 1 | 2 | 1 |
-/// | `maxValues.n` | 5 | 9 | 9 |
-/// | `tightBounds` | true | true | true |
-///
-/// Keep string bounds raw during merges and truncate them only in `finish()`.
-///
-/// For example, let `m = "\u{10FFFF}".repeat(65)`. The max-string truncator returns a null upper
-/// bound for `m` because it's too long. Consider three batches:
-///
-/// 1. `[m]` retains `m` as its maximum.
-/// 2. Merging `["apple"]` still has maximum `m`, but truncating it would produce a null bound.
-/// 3. Merging `["banana"]` would then ignore that null and select `"banana"` as the maximum.
-///
-/// Since `m > "banana"`, this would underestimate the file's maximum and could incorrectly skip
-/// matching rows. Retaining `m` until `finish()` instead leaves the final maximum absent, which
-/// safely prevents data skipping from relying on an invalid upper bound.
 fn merge_raw_stats(left: &StructArray, right: &StructArray) -> KernelResult<StructArray> {
-    // Equal batch schemas can hide different nested field names in the underlying arrays.
     if left.data_type() != right.data_type() {
         return Err(KernelError::schema(format!(
             "all row groups must produce the same statistics shape; batch schemas compare \
@@ -775,7 +667,6 @@ fn merge_raw_stats(left: &StructArray, right: &StructArray) -> KernelResult<Stru
     reduce_stats(combined, TruncateStats::No)
 }
 
-/// Whether to truncate string bounds when reducing statistics.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TruncateStats {
     Yes,
@@ -806,8 +697,6 @@ fn reduce_stats(stats: &StructArray, truncate_stats: TruncateStats) -> KernelRes
             MIN_VALUES => reduce_stats_children(col, &|c| reduce_minmax(c, Agg::Min))?,
             MAX_VALUES => reduce_stats_children(col, &|c| reduce_minmax(c, Agg::Max))?,
             TIGHT_BOUNDS => reduce_bool_and_leaf(col)?,
-            // Keep in sync with the sections `collect_stats_raw` produces. User columns live inside
-            // the sub-structs, so an unrecognized top-level name is a kernel bug, not bad input.
             other => {
                 return Err(KernelError::internal_error(format!(
                     "cannot reduce unknown stats section: {other}"
@@ -842,10 +731,6 @@ fn reduce_stats_children(
     )?))
 }
 
-/// Sum an Int64 count leaf (`numRecords` or a `nullCount` leaf) to one row.
-///
-/// A null count is unknown, not zero, and the protocol defines no default for it, so a null leaf is
-/// an error rather than a silently invented count.
 fn reduce_count_leaf(array: &ArrayRef) -> KernelResult<ArrayRef> {
     let arr = array
         .as_primitive_opt::<Int64Type>()
@@ -859,9 +744,6 @@ fn reduce_count_leaf(array: &ArrayRef) -> KernelResult<ArrayRef> {
     Ok(Arc::new(Int64Array::from(vec![sum])))
 }
 
-/// AND a Boolean `tightBounds` leaf to one row: tight only if every row group was tight.
-///
-/// A null is an error rather than an assumed bound tightness.
 fn reduce_bool_and_leaf(array: &ArrayRef) -> KernelResult<ArrayRef> {
     let arr = array
         .as_boolean_opt()
@@ -910,8 +792,6 @@ fn is_interval_type(data_type: &KernelDataType) -> bool {
     primitive_type.is_interval()
 }
 
-/// Returns the `stats_columns` that get only `nullCount`: intervals, and the `file` sub-fields
-/// without min/max statistics (`checksum` and `inline`).
 fn null_count_only_column_names(
     schema: &StructType,
     stats_columns: &[ColumnName],
@@ -993,7 +873,6 @@ mod tests {
 
         let stats = collect_stats(&batch, &[column_name!("id"), column_name!("value")]).unwrap();
 
-        // Check nullCount struct
         let null_count = stats
             .column_by_name(NULL_COUNT)
             .unwrap()
@@ -1001,7 +880,6 @@ mod tests {
             .downcast_ref::<StructArray>()
             .unwrap();
 
-        // id has 0 nulls
         let id_null_count = null_count
             .column_by_name("id")
             .unwrap()
@@ -1010,7 +888,6 @@ mod tests {
             .unwrap();
         assert_eq!(id_null_count.value(0), 0);
 
-        // value has 1 null
         let value_null_count = null_count
             .column_by_name("value")
             .unwrap()
@@ -1024,7 +901,6 @@ mod tests {
     /// in a struct, so `nullCount` counts it.
     #[test]
     fn test_collect_stats_null_counts_dictionary_null_values() {
-        // Rows: "a", a valid key for a null value, a null key.
         let dict = || {
             Arc::new(DictionaryArray::<Int32Type>::new(
                 Int32Array::from(vec![Some(0), Some(1), None]),
@@ -1033,7 +909,6 @@ mod tests {
         };
         let dict_type = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
         let child = Field::new("uri", dict_type.clone(), true);
-        // The struct is null in the first row, so its `uri` is null there too.
         let s = StructArray::new(
             Fields::from(vec![child.clone()]),
             vec![dict()],
@@ -1072,7 +947,6 @@ mod tests {
         )
         .unwrap();
 
-        // Only collect stats for "id", not "value"
         let stats = collect_stats(&batch, &[column_name!("id")]).unwrap();
 
         let null_count = stats
@@ -1082,7 +956,6 @@ mod tests {
             .downcast_ref::<StructArray>()
             .unwrap();
 
-        // Only id should be present
         assert!(null_count.column_by_name("id").is_some());
         assert!(null_count.column_by_name("value").is_none());
     }
@@ -1110,7 +983,6 @@ mod tests {
 
         let stats = collect_stats(&batch, &[column_name!("number"), column_name!("name")]).unwrap();
 
-        // Check minValues
         let min_values = stats
             .column_by_name(MIN_VALUES)
             .unwrap()
@@ -1134,7 +1006,6 @@ mod tests {
             .unwrap();
         assert_eq!(name_min.value(0), "apple");
 
-        // Check maxValues
         let max_values = stats
             .column_by_name(MAX_VALUES)
             .unwrap()
@@ -1179,7 +1050,6 @@ mod tests {
 
         let stats = collect_stats(&batch, &[column_name!("value")]).unwrap();
 
-        // numRecords should be 3
         let num_records = stats
             .column_by_name(NUM_RECORDS)
             .unwrap()
@@ -1188,7 +1058,6 @@ mod tests {
             .unwrap();
         assert_eq!(num_records.value(0), 3);
 
-        // nullCount should be 3
         let null_count = stats
             .column_by_name(NULL_COUNT)
             .unwrap()
@@ -1203,10 +1072,6 @@ mod tests {
             .unwrap();
         assert_eq!(value_null_count.value(0), 3);
 
-        // All-null columns are present in minValues/maxValues but with null values.
-        // The field must exist so that StatsColumnVerifier can find it via visit_rows and
-        // check nullCount == numRecords. The JSON serializer omits null fields, so
-        // the on-disk format still matches Spark's ignoreNullFields behavior.
         let min_values = stats
             .column_by_name(MIN_VALUES)
             .unwrap()
@@ -1226,11 +1091,6 @@ mod tests {
         assert!(max_col.is_null(0));
     }
 
-    // A void column reaches stats only if a connector or direct caller bypasses the
-    // kernel-side physical write schema, which strips void columns. Even so, we must
-    // publish nullCount = numRecords rather than 0, because `NullArray` has no null
-    // buffer and the inherited `Array::null_count` default returns 0. Min/max are not
-    // meaningful for void.
     #[rstest::rstest]
     #[case::non_empty(5)]
     #[case::empty(0)]
@@ -1254,17 +1114,12 @@ mod tests {
             .unwrap();
         assert_eq!(v_null_count.value(0), length as i64);
 
-        // Void columns do not participate in min/max stats. With void as the only stats
-        // column, both struct accumulators stay empty and the fields are omitted entirely.
         assert!(stats.column_by_name("minValues").is_none());
         assert!(stats.column_by_name("maxValues").is_none());
     }
 
     #[test]
     fn test_collect_stats_void_column_nested_in_struct() {
-        // Worst realistic shape for the latent bug: void buried inside a struct alongside
-        // a non-void sibling. The recursion must reach the `DataType::Null` arm so that
-        // `s.v` records `nullCount = numRecords`, while `s.a` still gets full min/max.
         let inner_fields = Fields::from(vec![
             Field::new("a", DataType::Int64, false),
             Field::new("v", DataType::Null, true),
@@ -1306,8 +1161,6 @@ mod tests {
             .unwrap();
         assert_eq!(v_null_count.value(0), 4);
 
-        // `s.a` keeps its min/max; `s.v` does not appear under min/max because void has no
-        // ordering.
         let s_min = stats
             .column_by_name("minValues")
             .unwrap()
@@ -1330,14 +1183,11 @@ mod tests {
         let batch =
             RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![1, 2, 3]))]).unwrap();
 
-        // No stats columns requested
         let stats = collect_stats(&batch, &[]).unwrap();
 
-        // Should still have numRecords and tightBounds
         assert!(stats.column_by_name(NUM_RECORDS).is_some());
         assert!(stats.column_by_name(TIGHT_BOUNDS).is_some());
 
-        // Should not have nullCount, minValues, maxValues
         assert!(stats.column_by_name(NULL_COUNT).is_none());
         assert!(stats.column_by_name(MIN_VALUES).is_none());
         assert!(stats.column_by_name(MAX_VALUES).is_none());
@@ -1347,7 +1197,6 @@ mod tests {
     fn test_collect_stats_string_truncation_ascii() {
         let schema = Arc::new(Schema::new(vec![Field::new("text", DataType::Utf8, false)]));
 
-        // Create an ASCII string longer than 32 characters
         let long_string = "a".repeat(50);
         let batch = RecordBatch::try_new(
             schema,
@@ -1357,7 +1206,6 @@ mod tests {
 
         let stats = collect_stats(&batch, &[column_name!("text")]).unwrap();
 
-        // Check minValues - should be truncated to exactly 32 chars
         let min_values = stats
             .column_by_name(MIN_VALUES)
             .unwrap()
@@ -1375,7 +1223,6 @@ mod tests {
         assert_eq!(text_min.value(0).len(), 32);
         assert_eq!(text_min.value(0), "a".repeat(32));
 
-        // Check maxValues - should be 32 chars + 0x7F tie-breaker (since 'a' < 0x7F)
         let max_values = stats
             .column_by_name(MAX_VALUES)
             .unwrap()
@@ -1398,9 +1245,6 @@ mod tests {
     fn test_collect_stats_string_truncation_non_ascii() {
         let schema = Arc::new(Schema::new(vec![Field::new("text", DataType::Utf8, false)]));
 
-        // Create a string where the character BEING TRUNCATED (at position 32) is non-ASCII.
-        // The tie-breaker is chosen based on the first char being removed, not the last kept.
-        // 32 'a's followed by 'À' (>= 0x7F) followed by more chars
         let long_string = format!("{}À{}", "a".repeat(32), "b".repeat(20));
         let batch = RecordBatch::try_new(
             schema,
@@ -1410,7 +1254,6 @@ mod tests {
 
         let stats = collect_stats(&batch, &[column_name!("text")]).unwrap();
 
-        // Check maxValues - should use UTF8_MAX_CHAR since 'À' (the truncated char) >= 0x7F
         let max_values = stats
             .column_by_name(MAX_VALUES)
             .unwrap()
@@ -1425,7 +1268,6 @@ mod tests {
             .downcast_ref::<StringArray>()
             .unwrap();
 
-        // Should be 32 'a's + U+10FFFF (tie-breaker for non-ASCII truncated char)
         let expected_max = format!("{}\u{10FFFF}", "a".repeat(32));
         assert_eq!(text_max.value(0), expected_max);
     }
@@ -1434,7 +1276,6 @@ mod tests {
     fn test_collect_stats_string_no_truncation_needed() {
         let schema = Arc::new(Schema::new(vec![Field::new("text", DataType::Utf8, false)]));
 
-        // String within 32 chars - should not be truncated
         let short_string = "hello world";
         let batch = RecordBatch::try_new(
             schema,
@@ -1479,22 +1320,17 @@ mod tests {
 
     #[test]
     fn test_truncate_min_string() {
-        // Short string - no truncation
         assert_eq!(truncate_min_string("hello"), "hello");
 
-        // Exactly 32 chars - no truncation
         let s32 = "a".repeat(32);
         assert_eq!(truncate_min_string(&s32), s32);
 
-        // Long string - truncated to 32 chars
         let s50 = "a".repeat(50);
         assert_eq!(truncate_min_string(&s50), "a".repeat(32));
 
-        // Multi-byte characters
-        let multi = format!("{}À", "a".repeat(35)); // 'À' is 2 bytes in UTF-8
+        let multi = format!("{}À", "a".repeat(35));
         assert_eq!(truncate_min_string(&multi).chars().count(), 32);
 
-        // Exactly 32 characters but more than 32 bytes: keep the whole string
         let s32_multibyte = format!("{}é", "a".repeat(31));
         assert_eq!(s32_multibyte.chars().count(), 32);
         assert!(s32_multibyte.len() > STRING_PREFIX_LENGTH);
@@ -1503,15 +1339,11 @@ mod tests {
 
     #[test]
     fn test_truncate_max_string() {
-        // Short string - no truncation, returns Cow::Borrowed
         assert_eq!(truncate_max_string("hello").as_deref(), Some("hello"));
 
-        // Exactly 32 chars - no truncation
         let s32 = "a".repeat(32);
         assert_eq!(truncate_max_string(&s32).as_deref(), Some(s32.as_str()));
 
-        // Long ASCII string - truncated with 0x7F tie-breaker
-        // The 33rd char ('a') is < 0x7F, so we use 0x7F
         let s50 = "a".repeat(50);
         let expected = format!("{}\x7F", "a".repeat(32));
         assert_eq!(
@@ -1519,8 +1351,6 @@ mod tests {
             Some(expected.as_str())
         );
 
-        // Non-ASCII at truncation point - uses UTF8_MAX_CHAR
-        // 32 'a's then 'À' (which is >= 0x7F), so we use UTF8_MAX
         let non_ascii = format!("{}À{}", "a".repeat(32), "b".repeat(20));
         let expected = format!("{}\u{10FFFF}", "a".repeat(32));
         assert_eq!(
@@ -1528,17 +1358,13 @@ mod tests {
             Some(expected.as_str())
         );
 
-        // U+10FFFF at truncation point - must skip past it
-        // 32 'a's then U+10FFFF then 'b' - we can't truncate at U+10FFFF (no tie-breaker > it)
-        // so we include U+10FFFF in prefix and use 'b' to determine tie-breaker
         let with_max_char = format!("{}\u{10FFFF}b{}", "a".repeat(32), "c".repeat(10));
-        let expected = format!("{}\u{10FFFF}\x7F", "a".repeat(32)); // 'b' < 0x7F
+        let expected = format!("{}\u{10FFFF}\x7F", "a".repeat(32));
         assert_eq!(
             truncate_max_string(&with_max_char).as_deref(),
             Some(expected.as_str())
         );
 
-        // Retain the final searchable position at the expansion limit.
         let prefix = "a".repeat(STRING_PREFIX_LENGTH);
         let max_chars = UTF8_MAX_CHAR.to_string().repeat(STRING_PREFIX_LENGTH);
         let valid_at_limit = format!("{prefix}{max_chars}beyond");
@@ -1548,14 +1374,12 @@ mod tests {
             Some(expected.as_str())
         );
 
-        // No bound exists when every searchable position is U+10FFFF.
         let no_valid_bound = format!("{prefix}{max_chars}{UTF8_MAX_CHAR}");
         assert_eq!(truncate_max_string(&no_valid_bound), None);
     }
 
     #[test]
     fn test_collect_stats_nested_struct() {
-        // Schema: { nested: { a: int64, b: string } }
         let nested_fields = Fields::from(vec![
             Field::new("a", DataType::Int64, false),
             Field::new("b", DataType::Utf8, true),
@@ -1566,7 +1390,6 @@ mod tests {
             false,
         )]));
 
-        // Build nested struct data
         let a_array = Arc::new(Int64Array::from(vec![10, 5, 20]));
         let b_array = Arc::new(StringArray::from(vec![Some("zebra"), Some("apple"), None]));
         let nested_struct = StructArray::try_new(
@@ -1585,7 +1408,6 @@ mod tests {
         )
         .unwrap();
 
-        // Check nullCount.nested.a = 0, nullCount.nested.b = 1
         let null_count = stats
             .column_by_name(NULL_COUNT)
             .unwrap()
@@ -1616,7 +1438,6 @@ mod tests {
             .unwrap();
         assert_eq!(b_null.value(0), 1);
 
-        // Check minValues.nested.a = 5, minValues.nested.b = "apple"
         let min_values = stats
             .column_by_name(MIN_VALUES)
             .unwrap()
@@ -1647,7 +1468,6 @@ mod tests {
             .unwrap();
         assert_eq!(b_min.value(0), "apple");
 
-        // Check maxValues.nested.a = 20, maxValues.nested.b = "zebra"
         let max_values = stats
             .column_by_name(MAX_VALUES)
             .unwrap()
@@ -1681,7 +1501,6 @@ mod tests {
 
     #[test]
     fn test_collect_stats_complex_types_null_count_only() {
-        // Schema with list column - should have nullCount but no min/max
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new(
@@ -1691,14 +1510,13 @@ mod tests {
             ),
         ]));
 
-        // Build list array: [[1, 2], null, [4, 5, 6]]
         let values = Int64Array::from(vec![1, 2, 4, 5, 6]);
         let offsets = OffsetBuffer::new(vec![0, 2, 2, 5].into());
         let list_array = ListArray::new(
             Arc::new(Field::new("item", DataType::Int64, true)),
             offsets,
             Arc::new(values),
-            Some(vec![true, false, true].into()), // second element is null
+            Some(vec![true, false, true].into()),
         );
 
         let batch = RecordBatch::try_new(
@@ -1710,7 +1528,6 @@ mod tests {
         )
         .unwrap();
 
-        // Request stats for both columns
         let stats = collect_stats(&batch, &[column_name!("id"), column_name!("list_col")]).unwrap();
 
         let null_count = stats
@@ -1720,7 +1537,6 @@ mod tests {
             .downcast_ref::<StructArray>()
             .unwrap();
 
-        // id should have null count = 0
         let id_nulls = null_count
             .column_by_name("id")
             .unwrap()
@@ -1729,7 +1545,6 @@ mod tests {
             .unwrap();
         assert_eq!(id_nulls.value(0), 0);
 
-        // list_col should have null count = 1
         let list_nulls = null_count
             .column_by_name("list_col")
             .unwrap()
@@ -1738,7 +1553,6 @@ mod tests {
             .unwrap();
         assert_eq!(list_nulls.value(0), 1);
 
-        // minValues should have id but NOT list_col
         let min_values = stats
             .column_by_name(MIN_VALUES)
             .unwrap()
@@ -1748,7 +1562,6 @@ mod tests {
         assert!(min_values.column_by_name("id").is_some());
         assert!(min_values.column_by_name("list_col").is_none());
 
-        // maxValues should have id but NOT list_col
         let max_values = stats
             .column_by_name(MAX_VALUES)
             .unwrap()
@@ -1761,7 +1574,6 @@ mod tests {
 
     #[test]
     fn test_collect_stats_map_null_count_only() {
-        // === GIVEN: a batch with an id column and a map column (1 null out of 3 rows) ===
         let map_field = Field::new(
             "entries",
             DataType::Struct(Fields::from(vec![
@@ -1792,7 +1604,7 @@ mod tests {
             Arc::new(map_field),
             OffsetBuffer::new(vec![0, 1, 1, 2].into()),
             entries,
-            Some(vec![true, false, true].into()), // second element is null
+            Some(vec![true, false, true].into()),
             false,
         );
         let batch = RecordBatch::try_new(
@@ -1804,10 +1616,8 @@ mod tests {
         )
         .unwrap();
 
-        // === WHEN: collecting stats for both columns ===
         let stats = collect_stats(&batch, &[column_name!("id"), column_name!("map_col")]).unwrap();
 
-        // === THEN: map_col has nullCount=1 but no min/max ===
         let null_count = child_struct(&stats, NULL_COUNT);
         let map_nulls = null_count
             .column_by_name("map_col")
@@ -1822,12 +1632,6 @@ mod tests {
 
     #[test]
     fn test_collect_stats_variant_terminal_struct_null_count_only() {
-        // Variant is Struct { metadata: Binary, value: Binary } at the Arrow level, but
-        // stats_column_names lists it as a terminal leaf ["v"]. The is_terminal guard in
-        // compute_column_stats must produce nullCount at the struct level without recursing
-        // into metadata/value sub-fields.
-
-        // === GIVEN: a batch with an id column and a Variant column (1 null out of 3 rows) ===
         let variant_fields = Fields::from(vec![
             Field::new("metadata", DataType::Binary, false),
             Field::new("value", DataType::Binary, false),
@@ -1850,7 +1654,7 @@ mod tests {
                     Some([0x0C].as_slice()),
                 ])) as ArrayRef,
             ],
-            Some(NullBuffer::from_iter([true, false, true])), // row 1 is null
+            Some(NullBuffer::from_iter([true, false, true])),
         );
         let batch = RecordBatch::try_new(
             schema,
@@ -1861,10 +1665,8 @@ mod tests {
         )
         .unwrap();
 
-        // === WHEN: collecting stats with "v" as a terminal column ===
         let stats = collect_stats(&batch, &[column_name!("id"), column_name!("v")]).unwrap();
 
-        // === THEN: v has nullCount=1 at the struct level, no recursion, no min/max ===
         let null_count = child_struct(&stats, NULL_COUNT);
         let v_nulls = null_count
             .column_by_name("v")
@@ -1872,7 +1674,6 @@ mod tests {
             .as_primitive::<Int64Type>();
         assert_eq!(v_nulls.value(0), 1);
 
-        // v must NOT be recursed into, no nested metadata/value in nullCount
         assert!(null_count.column_by_name("metadata").is_none());
         assert!(null_count.column_by_name("value").is_none());
 
@@ -1883,20 +1684,14 @@ mod tests {
 
     #[test]
     fn test_collect_stats_struct_with_nulls_at_struct_level() {
-        // Schema: { my_struct: { a: int32, b: int32 (nullable) } }
-        // Test both struct-level nulls and field-level nulls
         let child_fields = Fields::from(vec![
             Field::new("a", DataType::Int32, false),
             Field::new("b", DataType::Int32, true),
         ]);
 
         let a_values = Int32Array::from(vec![1, 2, 3, 4]);
-        // b has field-level nulls at rows 0 and 2
         let b_values = Int32Array::from(vec![None, Some(20), None, Some(40)]);
 
-        // Struct validity: [false, true, true, false]
-        // In Arrow: false = null, true = valid
-        // So rows 0 and 3 have null structs (entire struct is null)
         let nulls = NullBuffer::from(vec![false, true, true, false]);
 
         let struct_array = StructArray::new(
@@ -1919,20 +1714,6 @@ mod tests {
         )
         .unwrap();
 
-        // Visualizing the data:
-        // Row 0: struct=NULL,  (a=1, b=None are "invisible")
-        // Row 1: struct=VALID, a=2, b=20
-        // Row 2: struct=VALID, a=3, b=None
-        // Row 3: struct=NULL,  (a=4, b=40 are "invisible")
-        //
-        // Expected behavior (struct nulls propagate to children):
-        // - a: visible values are [2, 3], nullCount = 2 (rows 0, 3 are struct-null)
-        // - b: visible values are [20, None], nullCount = 3 (rows 0, 3 struct-null + row 2
-        //   field-null)
-        // - a: min=2, max=3
-        // - b: min=20, max=20
-
-        // nullCount includes struct-level nulls
         assert_eq!(
             get_stat::<Int64Type>(&stats, NULL_COUNT, "my_struct", "a"),
             2
@@ -1942,7 +1723,6 @@ mod tests {
             3
         );
 
-        // minValues excludes values from null struct rows
         assert_eq!(
             get_stat::<Int32Type>(&stats, MIN_VALUES, "my_struct", "a"),
             2
@@ -1952,7 +1732,6 @@ mod tests {
             20
         );
 
-        // maxValues excludes values from null struct rows
         assert_eq!(
             get_stat::<Int32Type>(&stats, MAX_VALUES, "my_struct", "a"),
             3
@@ -2058,7 +1837,6 @@ mod tests {
         assert_batches_sorted_eq!(expected_lines, &[RecordBatch::from(merged)]);
     }
 
-    /// Extracts a named child column from a StructArray, downcasting it to StructArray.
     fn child_struct<'a>(parent: &'a StructArray, name: &str) -> &'a StructArray {
         parent
             .column_by_name(name)
@@ -2068,7 +1846,6 @@ mod tests {
             .unwrap()
     }
 
-    /// Reads a primitive leaf of a nested column: `stats[stat_name][struct_name][field_name]`.
     fn get_stat<T>(
         stats: &StructArray,
         stat_name: &str,
@@ -2081,7 +1858,6 @@ mod tests {
         flat_stat::<T>(child_struct(stats, stat_name), struct_name, field_name)
     }
 
-    /// Reads a primitive leaf of a top-level column: `stats[stat_name][field_name]`.
     fn flat_stat<T>(stats: &StructArray, stat_name: &str, field_name: &str) -> T::Native
     where
         T: delta_kernel::arrow::datatypes::ArrowPrimitiveType,
@@ -2093,7 +1869,6 @@ mod tests {
             .value(0)
     }
 
-    /// Reads a string leaf directly under `struct_array`, `None` if the bound is null.
     fn string_leaf<'a>(struct_array: &'a StructArray, field_name: &str) -> Option<&'a str> {
         let leaf = struct_array
             .column_by_name(field_name)
@@ -2229,13 +2004,9 @@ mod tests {
                 );
             }
             (serde_json::Value::String(s), serde_json::Value::String(k)) => {
-                // Spark uses "Z" suffix for TZ timestamps and no suffix for NTZ.
                 let s_normalized = s.trim_end_matches('Z').trim_end_matches("+00:00");
                 let k_normalized = k.trim_end_matches('Z').trim_end_matches("+00:00");
 
-                // Spark (Jackson) always includes fractional seconds (e.g., ".000") while Arrow's
-                // JSON encoder omits them when they are zero. Strip zero-only fractional parts
-                // so both formats compare equal.
                 if s_normalized.contains('T') && k_normalized.contains('T') {
                     let normalize_ts = |ts: &str| -> String {
                         if let Some(dot_pos) = ts.rfind('.') {
@@ -2267,36 +2038,29 @@ mod tests {
         }
     }
 
-    // Verify that the `assert_stats_match` test helper correctly accepts equivalent values.
     #[test]
     fn test_assert_stats_match_accepts_equivalent_values() {
-        // Extra kernel keys are ignored
         let spark = serde_json::json!({"a": 1, "b": "hello"});
         let kernel = serde_json::json!({"a": 1, "b": "hello", "extra": true});
         assert_stats_match(&spark, &kernel, "");
 
-        // Nested objects with extra kernel keys
         let spark = serde_json::json!({"outer": {"inner": 42}});
         let kernel = serde_json::json!({"outer": {"inner": 42, "extra": 0}});
         assert_stats_match(&spark, &kernel, "");
 
-        // Timestamp with trailing ".000Z" vs no fractional part
         let spark = serde_json::json!({"ts": "2023-06-15T12:30:00.000Z"});
         let kernel = serde_json::json!({"ts": "2023-06-15T12:30:00Z"});
         assert_stats_match(&spark, &kernel, "");
 
-        // Timestamp NTZ (no Z suffix) with trailing ".000"
         let spark = serde_json::json!({"ts": "2023-06-15T12:30:00.000"});
         let kernel = serde_json::json!({"ts": "2023-06-15T12:30:00"});
         assert_stats_match(&spark, &kernel, "");
 
-        // Non-zero fractional seconds with different trailing zeros
         let spark = serde_json::json!({"ts": "2023-06-15T12:30:00.500Z"});
         let kernel = serde_json::json!({"ts": "2023-06-15T12:30:00.5Z"});
         assert_stats_match(&spark, &kernel, "");
     }
 
-    // Verify that the `assert_stats_match` test helper correctly rejects mismatched values.
     #[test]
     fn test_assert_stats_match_rejects_mismatches() {
         let result = std::panic::catch_unwind(|| {
@@ -2467,8 +2231,6 @@ mod tests {
         Some("a".repeat(32)),
         Some(format!("{}\x7F", "b".repeat(32)))
     )]
-    // Over 32 bytes but under 32 chars: `truncate_max_string` gates on byte length but searches for
-    // the truncation point by char count, so the range is empty and no max is published.
     #[case::no_max_bound_published(
         "\u{6f22}".repeat(11),
         "a".to_string(),
@@ -2520,7 +2282,6 @@ mod tests {
         }
     }
 
-    // Splits past the fixture's row count exercise merging empty row groups.
     #[rstest::rstest]
     fn test_file_stats_accumulator_matches_spark(
         #[values(1, 2, 3, 4, 6, 32, 128)] n_row_groups: usize,
@@ -2541,8 +2302,6 @@ mod tests {
         let merged = acc.finish().unwrap().expect("merged stats");
 
         assert_matches_spark_stats(&merged, &spark_stats);
-        // Spark's JSON omits bounds it did not publish and never carries tightBounds, so only
-        // single-shot collection covers those.
         let single = super::collect_stats(&whole, &stats_columns, &physical_schema).unwrap();
         assert_eq!(
             to_json(&merged).unwrap().as_string::<i32>().value(0),
@@ -2550,8 +2309,6 @@ mod tests {
         );
     }
 
-    // A zero-row row group still counts as merged: it contributes numRecords and null bounds, so
-    // only an accumulator that merged nothing yields `None`.
     #[rstest::rstest]
     #[case::no_row_groups(vec![], None, None)]
     #[case::one_row_group(vec![vec![1i64, 2, 3]], Some(3), Some((1, 3)))]
@@ -2605,7 +2362,6 @@ mod tests {
         );
     }
 
-    // Every Arrow string type takes its own arm in `compute_leaf_agg`.
     #[rstest::rstest]
     #[case::ascii("z".repeat(40))]
     #[case::unicode("\u{6f22}".repeat(40))]
@@ -2669,7 +2425,6 @@ mod tests {
         let mut acc = FileStatsAccumulator::new(&[column_name!("n")], &physical_schema);
         acc.merge(&batch).unwrap();
 
-        // Seed a large count without allocating an impossible number of rows.
         let AccumulatorState::Open(Some(total)) = &mut acc.state else {
             panic!("first merge must produce statistics");
         };
@@ -2696,12 +2451,8 @@ mod tests {
         assert_result_error_with_message(acc.finish(), FAILED);
     }
 
-    // A malformed stats tree is a kernel bug, not bad caller input, so the guards report
-    // `InternalError`.
     fn assert_internal_error(result: KernelResult<impl std::fmt::Debug>, needle: &str) {
         let err = result.expect_err("must be rejected");
-        // `KernelError::internal_error` captures a backtrace, which wraps the variant in
-        // `Backtraced`.
         let mut variant = &err;
         while let KernelError::Backtraced { source, .. } = variant {
             variant = source;
@@ -2749,8 +2500,6 @@ mod tests {
         );
     }
 
-    // Neither reducer may invent a value: a null count is unknown, not zero, and a null
-    // tightBounds must not be assumed tight.
     #[test]
     fn test_leaf_reducers_reject_null_leaves() {
         let counts = Arc::new(Int64Array::from(vec![Some(1), None])) as ArrayRef;
@@ -2780,7 +2529,6 @@ mod tests {
         Arc::new(Int64Array::from(values.to_vec()))
     }
 
-    // A one-row batch with one struct column `s` whose fields are named in the given order.
     fn nested_batch(field_names: [&str; 2], values: [i64; 2]) -> RecordBatch {
         let fields: Fields = field_names
             .iter()
@@ -2804,7 +2552,6 @@ mod tests {
         )
     }
 
-    // Each case differs only in ways the derived stats shape would not catch.
     #[rstest::rstest]
     #[case::reordered_columns(
         batch_of(
@@ -2835,7 +2582,6 @@ mod tests {
         batch_of(vec![Field::new("a", DataType::Int64, false)], vec![i64s(&[3, 4])]),
         vec![column_name!("a")]
     )]
-    // Both derive an Int64 nullCount leaf, but `Null` counts rows while a list counts nulls.
     #[case::void_column_vs_list_column(
         batch_of(
             vec![Field::new("c", DataType::Null, true)],
@@ -2859,12 +2605,10 @@ mod tests {
             matches!(err, KernelError::Schema(_)),
             "expected a schema error, got: {err}"
         );
-        // A failed merge is terminal, so the first row group can never be published on its own.
         assert_result_error_with_message(acc.merge(&first), FAILED);
         let err = acc
             .finish()
             .expect_err("an accumulator that failed a merge must not publish statistics");
-        // Its own variant, so callers can match the failure without matching on the message.
         assert!(
             matches!(&err, KernelError::StatsValidation(msg) if msg == FAILED),
             "expected a stats validation error, got: {err}"
@@ -2876,8 +2620,6 @@ mod tests {
         #[values(1, 2, 4)] matching_merges: usize,
     ) {
         let declared = nested_batch(["x", "y"], [1, 2]);
-        // `with_match_field_names(false)` is the only way to get a schema-equal batch whose nested
-        // field names differ.
         let renamed = RecordBatch::try_new_with_options(
             declared.schema(),
             nested_batch(["p", "q"], [3, 4]).columns().to_vec(),
@@ -2904,8 +2646,6 @@ mod tests {
         assert_result_error_with_message(acc.finish(), FAILED);
     }
 
-    // Exists to compile: a connector holds the accumulator in its writer struct, so `merge` must be
-    // callable through `&mut self`.
     #[test]
     fn test_file_stats_accumulator_usable_as_struct_field() {
         struct Writer {
@@ -2927,13 +2667,11 @@ mod tests {
         assert!(writer.acc.finish().unwrap().is_some());
     }
 
-    // Arrow erases interval columns to plain integers, so only the kernel schema can classify them.
     #[rstest::rstest]
     fn test_file_stats_accumulator_interval_column_gets_null_count_only(
         #[values(KernelDataType::INTERVAL_YEAR_MONTH, KernelDataType::INTERVAL_DAY_TIME)]
         interval_type: KernelDataType,
     ) {
-        // Year-month intervals are Int32 in Arrow, day-time intervals Int64.
         let arrow_type = if interval_type == KernelDataType::INTERVAL_YEAR_MONTH {
             DataType::Int32
         } else {
@@ -2971,7 +2709,6 @@ mod tests {
                     .is_none(),
                 "interval column must not appear in {section}"
             );
-            // The sibling column still gets bounds, so the exclusion is targeted.
             assert!(child_struct(&merged, section).column_by_name("n").is_some());
         }
     }
@@ -3049,8 +2786,6 @@ mod tests {
             .unwrap();
             RecordBatch::try_new(schema.clone(), vec![Arc::new(struct_array) as ArrayRef]).unwrap()
         };
-        // Both exceed the 32-char prefix and the file-level max comes from the second row group, so
-        // truncating before reducing would give the wrong bound.
         let short_prefix = format!("{}zzz", "a".repeat(40));
         let long_prefix = format!("{}aaa", "b".repeat(40));
         let cols = vec![column_name!("s", "long"), column_name!("s", "empty")];
