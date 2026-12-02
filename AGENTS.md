@@ -38,8 +38,10 @@ Choose where to document something by the reader's task and the scope of the exp
   that would make everyday API navigation harder if included in rustdoc. Keep enough context to
   follow each page, and link to rustdoc for API details. Follow the
   [guide maintenance policy](docs/user-guide/README.md#maintenance).
-- **Source comments** explain implementation invariants, pitfalls, and low-level design decisions
-  next to the code they concern.
+- **Implementation decisions** belong in `docs/adr/`. The
+  [comment ratchet](tools/comments/README.md) bans new implementation comments while existing
+  comments are reviewed incrementally. Keep caller-facing Rustdoc, local unsafe proofs, legal
+  notices, and tool directives.
 - **Agent docs** explain repository workflows, test helpers, code conventions, source navigation,
   and internal design considerations spanning modules. Link to source comments for implementation
   details.
@@ -266,8 +268,8 @@ Use `cargo metadata --no-deps` to discover current workspace package names. Read
   ownership and lifetime requirements.
 - Type and module docs explain the abstraction, how to use it, and its relationships with other
   abstractions. Don't inventory members that rustdoc already lists.
-- Keep implementation rationale and maintainer commentary in code comments unless callers need
-  the information to use the API.
+- Keep implementation rationale in ADRs unless callers need the information in Rustdoc to use
+  the API. Keep unsafe proofs beside the operation they justify.
 - Add small, runnable doctests for important entry points when they clarify usage or invariants.
   Scale their number and size to the API's complexity and importance; prefer focused examples over
   a monolithic one. An invariant tested by a doctest need not have a duplicate unit test. Don't add
@@ -286,14 +288,11 @@ A separate "Returns an `Option<ColumnName>`" section would add nothing to the si
 
 ### Code comments
 
-- Code comments state intent and explain "why": don't restate what the code self-documents.
-- Comments earn their place only for hidden invariants, real-bug workarounds, constraints the
-  reader can't see from the code itself, or
-  [test phase descriptions](AGENTS/testing.md#test-readability).
-- Don't enumerate what grep can answer. Lists like `// Used by a, b, c` rot the
-  moment `d` lands. Describe the shape; let the reader grep.
-- Use `==` as a visual section divider in comments (e.g. `// === Helpers ===` or
-  `// ============`).
+- Run `python3 tools/comments/check.py` after source edits. See the
+  [comment policy](tools/comments/README.md) for installation and exact scope.
+- Use `/delete-comment [path]` to review legacy comments. Delete tautologies and stale comments,
+  track excuses in issues, and move decisions into ADRs. Then run the checker with `--prune`.
+- Never expand the baseline or relabel implementation comments as Rustdoc to bypass the rule.
 
 ### Shared conventions
 

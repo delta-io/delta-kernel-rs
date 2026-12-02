@@ -5,22 +5,10 @@ changing tests or test helpers.
 
 ## Test readability
 
-New or substantially changed nontrivial tests must describe each phase with a comment immediately
-before the corresponding code:
-
-```rust
-// GIVEN: <the starting state and conditions relevant to the behavior being tested>
-// WHEN: <the operation or state transition being tested>
-// THEN: <the expected observable result or invariant the assertions verify>
-```
-
-A test is nontrivial when understanding its behavior requires following unusual setup, branching,
-multiple state transitions, or non-obvious assertions. Short tests whose phases and purpose are
-obvious may omit these comments. Lifecycle tests may repeat `WHEN`/`THEN` pairs.
-
-Write enough detail that the comments alone explain the scenario. For example,
-`// THEN: the payload and optional backtrace retain their original allocations.` explains an
-ownership contract; `// THEN: check the result.` does not.
+Use descriptive test names, setup helpers, and focused assertions to make each phase clear.
+For complex invariants or non-obvious design choices, record the rationale in the owning ADR.
+The [comment ratchet](../tools/comments/README.md) applies to test phase comments as well as
+production comments; review legacy phase descriptions during the owning module's audit.
 
 ## Building the table under test
 

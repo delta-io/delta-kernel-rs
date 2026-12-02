@@ -48,6 +48,10 @@ See [documentation ownership](AGENTS.md#documentation-ownership) for where an ex
 and the [comment and documentation style](AGENTS.md#comment--doc-style) for Rustdoc and code
 comments.
 
+The [implementation-comment ratchet](tools/comments/README.md) rejects new implementation comments
+and requires shrinking its baseline after deletions. Use `/delete-comment [path]` for another
+cleanup batch. Public API documentation and local unsafe proofs remain in source.
+
 PRs that do not follow these principles are much more time consuming to review, and less likely to
 get prompt reviews.
 

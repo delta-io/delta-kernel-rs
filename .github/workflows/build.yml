@@ -70,6 +70,25 @@ env:
 # exact key match, so a bad entry otherwise stays in use until its key changes.
 
 jobs:
+  comments:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: "3.12"
+      - name: Install comment parser
+        run: python3 -m pip install -r tools/comments/requirements.txt
+      - name: Test comment ratchet
+        run: python3 -m unittest discover -s tools/comments -p 'test_*.py'
+      - name: Reject new implementation comments
+        run: python3 tools/comments/check.py --base-ref HEAD^
+
   benchmark-scripts:
     runs-on: ubuntu-latest
     permissions:
