@@ -34,8 +34,9 @@ impl<S> Transaction<S, Declarative> {
     /// add/append/insert data (files) to the table. Note that this API can be called multiple times
     /// to add multiple relations.
     ///
-    /// The expected schema for `add_metadata` is given by [`Transaction::add_files_schema`].
-    /// The relation must remain available in the executor passed to
+    /// The expected schema for `add_metadata` is given by [`Transaction::add_files_schema`]. The
+    /// `partitionValues` keys of each row must be exactly the table's physical partition column
+    /// names. The relation must remain available in the executor passed to
     /// [`commit_declarative`](Self::commit_declarative) until commit completes. Staging does not
     /// execute the relation or validate its rows.
     pub fn add_files_ref(&mut self, add_metadata: RelationRef) {
@@ -268,6 +269,8 @@ mod tests {
     #[case::no_mapping_logical_key("none", false, true)]
     #[case::name_mapping_physical_key("name", true, true)]
     #[case::name_mapping_logical_key("name", false, false)]
+    #[case::id_mapping_physical_key("id", true, true)]
+    #[case::id_mapping_logical_key("id", false, false)]
     fn partition_values_check_uses_physical_partition_columns(
         #[case] column_mapping: &str,
         #[case] use_physical_key: bool,

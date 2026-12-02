@@ -338,7 +338,7 @@ pub(in crate::transaction::declarative) struct PartitionValuesCheck {
     columns: Vec<String>,
 }
 
-/// The failing file.
+/// The add rejected by the partition values check.
 #[derive(ToSchema, TryFromStructData)]
 pub(in crate::transaction::declarative) struct PartitionValuesError {
     path: Option<String>,

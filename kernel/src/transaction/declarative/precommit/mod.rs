@@ -231,6 +231,8 @@ fn build_input(
         for relation in relations {
             for (column, expected) in columns.iter().zip(types) {
                 let actual = relation.schema().field_at(column)?.data_type();
+                // Reading without widening also accepts a map whose values are declared
+                // non-nullable where the input schema expects nullable values.
                 if actual.can_read_as_without_type_widening(expected).is_err() {
                     return Err(KernelError::schema(format!(
                         "Unexpected input type at {column}; expected {expected}, got {actual}"
