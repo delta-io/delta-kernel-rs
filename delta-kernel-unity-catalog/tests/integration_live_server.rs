@@ -106,7 +106,6 @@ async fn live_load_table_builds_log_tail() {
     );
     let table_url = Url::parse(&resp.metadata.location).expect("location is not a valid URL");
 
-    // Pure transform (no I/O): proves the commit wire shape maps onto kernel log paths.
     let log_tail = log_tail_from_commits(&resp.commits, table_url)
         .expect("log_tail_from_commits failed on the server's commit list");
     assert_eq!(
@@ -134,14 +133,11 @@ async fn live_create_table() {
     };
     let catalog = std::env::var("UC_TEST_CATALOG").unwrap_or_else(|_| "unity".to_string());
     let schema_name = std::env::var("UC_TEST_SCHEMA").unwrap_or_else(|_| "default".to_string());
-    // Unique per run so reruns never collide on the staging-tables POST (which 409s on a name
-    // already present).
     let name = format!("kernel_rs_create_test_{}", uuid::Uuid::new_v4().simple());
     let name = name.as_str();
 
     let uc_client = client(&url, &token);
 
-    // ===== Step 1: reserve a staging table -> allocate uuid + storage + staging credentials =====
     let resp = uc_client
         .create_staging_table(
             &catalog,
@@ -153,7 +149,6 @@ async fn live_create_table() {
         .await
         .expect("create_staging_table failed");
 
-    // ===== Step 2: Build the engine over the staging storage location =====
     let table_root =
         normalize_table_root(&Url::parse(&resp.location).expect("location is not a valid URL"));
     let store = store_from_url_opts(
@@ -163,19 +158,12 @@ async fn live_create_table() {
     .expect("failed to build object store from staging credentials");
     let engine = Arc::new(DefaultEngineBuilder::new(store).build());
 
-    // A server backed by local-FS storage (e.g. the server in CI) allocates the table location
-    // logically without creating the directory; kernel lists the table root during create-table and
-    // `LocalFileSystem` errors on a missing path (a cloud object store returns empty). Create it
-    // for file:// locations so the create-table build can proceed.
     if table_root.scheme() == "file"
         && let Ok(path) = table_root.to_file_path()
     {
         std::fs::create_dir_all(&path).expect("failed to create local table directory");
     }
 
-    // ===== Step 3: Define the schema =====
-    // A nested struct so clustering can target both a top-level and a nested
-    // column.
     let schema: SchemaRef = schema_ref! {
         not_null "id": INTEGER,
         nullable "name": STRING,
@@ -185,10 +173,6 @@ async fn live_create_table() {
         },
     };
 
-    // ===== Step 4: Invoke kernel to write the v0 commit (00.json) via the UC committer =====
-    // The v0 path writes directly to storage and does not call the catalog. Enable row tracking so
-    // the create body carries `delta.rowTracking`, and cluster on `name` and the nested
-    // `address.city` so it carries `delta.clustering`.
     let mut disk_props = get_required_properties_for_disk(&resp.table_id);
     disk_props.insert("delta.enableRowTracking".to_string(), "true".to_string());
     let committer = Box::new(UCCommitter::new(
@@ -212,9 +196,6 @@ async fn live_create_table() {
     .expect("failed to commit create-table transaction")
     .unwrap_committed();
 
-    // ===== Step 5: Load the post-commit v0 snapshot =====
-    // The table is catalog-managed, so the snapshot build requires the catalog's max version; the
-    // just-created table is at v0.
     let snapshot = Snapshot::builder_for(table_root.clone())
         .with_max_catalog_version(0)
         .build(engine.as_ref())
@@ -225,10 +206,8 @@ async fn live_create_table() {
         "post-create snapshot should be at version 0"
     );
 
-    // ===== Step 6: Build the typed create body and register the table with UC (POST tables) =====
     let req = build_uc_create_table_request(&snapshot, engine.as_ref(), name)
         .expect("failed to build CreateTableRequest");
-    // Empty create forwards the initial row-tracking watermark and the clustering columns.
     assert_eq!(
         req.domain_metadata["delta.rowTracking"]["rowIdHighWaterMark"].as_i64(),
         Some(-1),
@@ -256,7 +235,6 @@ async fn live_create_table() {
         .await
         .expect("create_table failed");
 
-    // ===== Step 7: Verify registration: the table loads and its uuid matches the staging id =====
     let loaded = uc_client
         .load_table(&catalog, &schema_name, name)
         .await
@@ -266,7 +244,6 @@ async fn live_create_table() {
         "loaded table uuid should match the staging table id"
     );
 
-    // ===== Step 8: Append 3 rows through the connector write path, then scan them back =====
     let uc = client(&url, &token);
     let pre = uc
         .load_table(&catalog, &schema_name, name)
@@ -310,7 +287,6 @@ async fn live_create_table() {
         .expect("load_table after append failed");
     let snapshot = snapshot_from_load_table(&post, engine.as_ref());
 
-    // Appending 3 rows to a row-tracking table assigns IDs 0..=2, advancing the mark from -1 to 2.
     let row_tracking = snapshot
         .reader()
         .get_domain_metadata_internal("delta.rowTracking", engine.as_ref())

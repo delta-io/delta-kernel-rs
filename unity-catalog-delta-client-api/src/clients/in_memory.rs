@@ -10,10 +10,6 @@ use crate::models::{
     Commit, LoadTableResponse, TableIdentifier, TableMetadata, UpdateTableRequest,
 };
 
-// ============================================================================
-// TableData
-// ============================================================================
-
 /// In-memory representation of a UC-managed Delta table's commit state.
 pub struct TableData {
     /// The highest version that has been ratified (committed) to this table.
@@ -72,13 +68,8 @@ impl TableData {
     }
 }
 
-// ============================================================================
-// InMemoryUpdateTableClient
-// ============================================================================
-
 /// An in-memory implementation of [`UpdateTableClient`] for testing.
 pub struct InMemoryUpdateTableClient {
-    // table id -> table data
     tables: RwLock<HashMap<String, TableData>>,
 }
 
@@ -156,7 +147,6 @@ impl UpdateTableClient for InMemoryUpdateTableClient {
         _target: &TableIdentifier,
         request: UpdateTableRequest,
     ) -> Result<()> {
-        // Identify the target table from the assert-table-uuid requirement.
         let table_id = request
             .table_uuid()
             .ok_or_else(|| {
@@ -174,10 +164,6 @@ impl UpdateTableClient for InMemoryUpdateTableClient {
         table.update_table(&request)
     }
 }
-
-// ============================================================================
-// Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -236,7 +222,6 @@ mod tests {
         assert_eq!(resp.latest_table_version, Some(10));
         assert_eq!(resp.commits.len(), 10);
 
-        // Backfill cleanup: commit 11 with backfilled=5 keeps versions 6..=11
         client
             .update_table(&target(), commit_request(11, Some(5)))
             .await

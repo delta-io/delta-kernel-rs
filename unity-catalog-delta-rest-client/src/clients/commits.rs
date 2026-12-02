@@ -47,16 +47,11 @@ impl UpdateTableClient for UCUpdateTableRestClient {
             );
             let url = self.base_url.join(&path)?;
 
-            // Single attempt. UC rejects a resubmit of an already-ratified version with a version
-            // conflict. Retries belong in the transaction layer.
             let response = self.http_client.post(url).json(&request).send().await?;
             handle_empty_response(response).await
         }
         .await;
         result.map_err(|error| match &error {
-            // The update-table API uses HTTP 429 ResourceExhaustedException for a full
-            // unpublished-commit queue; ordinary throttling uses TooManyRequestsException.
-            // https://github.com/unitycatalog/unitycatalog/blob/main/api/delta.yaml
             Error::HttpStatusError { status, message }
                 if *status == StatusCode::TOO_MANY_REQUESTS.as_u16()
                     && serde_json::from_str::<DeltaErrorResponse>(message).is_ok_and(|body| {

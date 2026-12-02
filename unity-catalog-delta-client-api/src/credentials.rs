@@ -41,8 +41,6 @@ pub struct StorageCredential {
     pub config: HashMap<String, String>,
 }
 
-// Manual `Debug` that redacts `config`: it holds live secrets (`s3.secret-access-key`,
-// `azure.sas-token`, `gcs.oauth-token`) that must not leak into logs or error output.
 impl std::fmt::Debug for StorageCredential {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StorageCredential")
@@ -63,8 +61,6 @@ mod tests {
 
     #[test]
     fn storage_credential_decodes_empty_config_and_absent_expiration() {
-        // Local `file://` storage: the server sends an empty `config` object (no cloud keys
-        // apply) and omits the nullable `expiration-time-ms`.
         let json = r#"{"prefix":"file:///tmp/t/","operation":"READ_WRITE","config":{}}"#;
         let cred: StorageCredential = serde_json::from_str(json).unwrap();
         assert_eq!(cred.operation, Operation::ReadWrite);

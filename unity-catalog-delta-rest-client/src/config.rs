@@ -4,8 +4,6 @@ use url::Url;
 
 use crate::error::Result;
 
-/// The client's own `User-Agent` token, always sent first. Connectors append their engine,
-/// connector, and kernel versions via [`ClientConfigBuilder::with_additional_user_agent`].
 fn client_user_agent() -> String {
     format!(
         "Unity-Catalog-Delta-Rest-Rust-Client/{}",
@@ -13,8 +11,6 @@ fn client_user_agent() -> String {
     )
 }
 
-/// Compose the full `User-Agent`: the client's own token followed by each caller-supplied
-/// `name/version` pair, space-separated.
 fn compose_user_agent(additional_versions: &[(String, String)]) -> String {
     let mut ua = client_user_agent();
     for (name, version) in additional_versions {
@@ -35,7 +31,6 @@ pub struct ClientConfig {
     pub retry_max_delay: Duration,
 }
 
-// Manual Debug to avoid leaking the bearer token.
 impl std::fmt::Debug for ClientConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClientConfig")
@@ -66,16 +61,13 @@ impl ClientConfig {
         user_agent: String,
     ) -> Result<Self> {
         let workspace_str = workspace.into();
-        // add http(s) prefix if not present
         let base_url =
             if workspace_str.starts_with("http://") || workspace_str.starts_with("https://") {
                 workspace_str
             } else {
                 format!("https://{workspace_str}")
             };
-        // parse the URL
         let mut workspace_url = Url::parse(&base_url)?;
-        // normalize with trailing slash
         if !workspace_url.path().ends_with('/') {
             workspace_url.set_path(&format!("{}/", workspace_url.path()));
         }

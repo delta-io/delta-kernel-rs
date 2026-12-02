@@ -17,7 +17,6 @@ pub fn build_http_client(config: &ClientConfig) -> Result<Client> {
             header::CONTENT_TYPE,
             header::HeaderValue::from_static("application/json"),
         ),
-        // Identifies the calling client to UC.
         (
             header::USER_AGENT,
             header::HeaderValue::from_str(config.user_agent())?,
@@ -71,7 +70,6 @@ where
         tokio::time::sleep(config.retry_base_delay * (retry + 1)).await;
     }
 
-    // this is actually unreachable since we return in the loop for Ok/Err after all retries
     Err(Error::MaxRetriesExceeded)
 }
 

@@ -33,7 +33,6 @@ pub fn log_tail_from_commits(commits: &[Commit], table_root: Url) -> Result<Vec<
         .into_iter()
         .map(|c| {
             let version = c.version.try_into().map_err(|_| {
-                // TODO(3421): Remove the KernelError generic source following the error migration
                 DeltaError::invalid_version(
                     c.version,
                     Some(Box::new(KernelError::generic(format!(
@@ -79,7 +78,6 @@ pub fn snapshot_builder_from_load_table(resp: &LoadTableResponse) -> Result<Snap
         let max_catalog_version: u64 = version.try_into().map_err(|_| {
             DeltaError::invalid_version(
                 version,
-                // TODO(3421): Remove the KernelError generic source following the error migration
                 Some(Box::new(KernelError::generic(
                     "catalog reported a negative table version",
                 ))),
@@ -123,7 +121,7 @@ mod tests {
                         "00000000000000000003.3a0d65cd-4056-49b8-937b-95f9e3ee90e5.json",
                         100,
                         0,
-                    ), // gap: version 2 missing
+                    ),
                 ],
             },
         );
@@ -204,7 +202,6 @@ mod tests {
         #[values("memory:///my_table", "memory:///my_table/")] table_root: &str,
     ) {
         let staged_1 = format!("00000000000000000001.{UUID}.json");
-        // Out of order, mixing published and staged names.
         let commits = vec![
             Commit::new(2, 0, "00000000000000000002.json", 100, 0),
             Commit::new(0, 0, "00000000000000000000.json", 100, 0),

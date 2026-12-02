@@ -24,7 +24,6 @@ use crate::constants::{
 };
 use crate::errors;
 
-/// Convenience macro: returns an error if a condition is not met.
 macro_rules! require {
     ($cond:expr, $err:expr) => {
         if !($cond) {
@@ -68,8 +67,6 @@ impl<C: UpdateTableClient> UCCommitter<C> {
         }
     }
 
-    /// Returns true if the commit metadata has the `catalogManaged` feature in both reader and
-    /// writer features.
     fn has_catalog_managed_feature(commit_metadata: &CommitMetadata) -> bool {
         commit_metadata.has_writer_feature(CATALOG_MANAGED_FEATURE)
             && commit_metadata.has_reader_feature(CATALOG_MANAGED_FEATURE)
@@ -90,7 +87,6 @@ impl<C: UpdateTableClient> UCCommitter<C> {
             Self::has_catalog_managed_feature(commit_metadata),
             errors::missing_feature(CATALOG_MANAGED_FEATURE)
         );
-        // UC mandates vacuumProtocolCheck for its catalog-managed tables.
         require!(
             commit_metadata.has_writer_feature(VACUUM_PROTOCOL_CHECK_FEATURE)
                 && commit_metadata.has_reader_feature(VACUUM_PROTOCOL_CHECK_FEATURE),
@@ -214,10 +210,6 @@ impl<C: UpdateTableClient> UCCommitter<C> {
         let handle = tokio::runtime::Handle::try_current().map_err(|_| {
             DeltaError::generic("UCCommitter may only be used within a tokio runtime")
         })?;
-        // `block_in_place` panics if the current runtime isn't multi-threaded. We can't check for
-        // that up front: `runtime_flavor()` can't tell a real single-threaded runtime (where this
-        // panics) apart from the FFI case (single-threaded on top of multi-threaded, where it's
-        // fine). So we let it run and catch the panic.
         let result = catch_unwind(AssertUnwindSafe(|| {
             tokio::task::block_in_place(|| {
                 handle.block_on(async move {
@@ -241,8 +233,6 @@ impl<C: UpdateTableClient> UCCommitter<C> {
             Ok(_) => Ok(CommitResponse::Committed {
                 file_meta: committed,
             }),
-            // TODO(#2970): classify version conflicts as CommitResponse::Conflict so the
-            // transaction layer can rebase/retry, instead of collapsing every error to Generic.
             Err(e) => Err(DeltaError::Generic(format!("UC update_table error: {e}"))),
         }
     }
@@ -479,7 +469,6 @@ mod tests {
         let commit_metadata = catalog_managed_commit_metadata(table_root.clone(), 0);
         let committer = test_committer();
         let engine = DefaultEngine::builder(Arc::new(LocalFileSystem::new())).build();
-        // Create the _delta_log directory
         fs::create_dir_all(tmp_dir.path().join("_delta_log")).unwrap();
 
         let result = commit_with_style(&committer, &engine, style, commit_metadata).unwrap();
@@ -579,7 +568,6 @@ mod tests {
         let committer = test_committer();
         let engine = DefaultEngine::builder(Arc::new(LocalFileSystem::new())).build();
 
-        // Pre-create the commit file to trigger a conflict
         let delta_log = tmp_dir.path().join("_delta_log");
         fs::create_dir_all(&delta_log).unwrap();
         fs::write(delta_log.join("00000000000000000000.json"), "existing").unwrap();
@@ -622,7 +610,6 @@ mod tests {
     fn commit_version_0_rejects_missing_table_id(#[case] style: CommitStyle) {
         let tmp_dir = tempfile::tempdir().unwrap();
         let table_root = url::Url::from_directory_path(tmp_dir.path()).unwrap();
-        // Has features but missing io.unitycatalog.tableId in config
         let commit_metadata = CommitMetadata::new_unchecked_with(
             table_root,
             0,
@@ -654,7 +641,6 @@ mod tests {
     fn commit_version_0_rejects_missing_ict_enablement(#[case] style: CommitStyle) {
         let tmp_dir = tempfile::tempdir().unwrap();
         let table_root = url::Url::from_directory_path(tmp_dir.path()).unwrap();
-        // Has features and tableId but missing delta.enableInCommitTimestamps=true
         let commit_metadata = CommitMetadata::new_unchecked_with(
             table_root,
             0,
@@ -686,7 +672,6 @@ mod tests {
     fn commit_version_non_zero_rejects_non_catalog_managed_table(#[case] style: CommitStyle) {
         let tmp_dir = tempfile::tempdir().unwrap();
         let table_root = url::Url::from_directory_path(tmp_dir.path()).unwrap();
-        // Version >= 1 but without catalogManaged feature (simulates downgrade attempt)
         let commit_metadata = CommitMetadata::new_unchecked(table_root, 1).unwrap();
         let committer = test_committer();
         let engine = DefaultEngine::builder(Arc::new(LocalFileSystem::new())).build();
@@ -698,8 +683,6 @@ mod tests {
         );
     }
 
-    // A default `#[tokio::test]` is a current-thread runtime. `block_in_place` would panic there,
-    // so the committer must reject the flavor with an error instead.
     #[rstest]
     #[case::imperative(CommitStyle::Imperative)]
     #[cfg_attr(
@@ -793,7 +776,6 @@ mod tests {
         let tmp_dir = tempfile::tempdir().unwrap();
         let table_root = url::Url::from_directory_path(tmp_dir.path()).unwrap();
         let commit_metadata = catalog_managed_commit_metadata(table_root, 1);
-        // Committer initialized with a different table ID than what's in the metadata.
         let committer = UCCommitter::new(
             Arc::new(MockUpdateTableClient::default()),
             "different-table-id",
@@ -829,8 +811,6 @@ mod tests {
         let staged_dir = tmp_dir.path().join("_delta_log/_staged_commits");
         let versions = [10u64, 11, 12];
 
-        // ===== GIVEN =====
-        // Create catalog commits
         let catalog_commits: Vec<CatalogCommit> = versions
             .into_iter()
             .map(|v| {
@@ -842,21 +822,18 @@ mod tests {
             })
             .collect();
 
-        // Write staged commit files to disk
         fs::create_dir_all(&staged_dir).unwrap();
         for commit in &catalog_commits {
             let path = commit.location().to_file_path().unwrap();
             fs::write(&path, format!("version: {}", commit.version())).unwrap();
         }
 
-        // Write 10.json file to disk (should be skipped, not error)
         let existing_published = published_commit_url(&table_root, 10)
             .to_file_path()
             .unwrap();
         fs::create_dir_all(existing_published.parent().unwrap()).unwrap();
         fs::write(&existing_published, "version: 10").unwrap();
 
-        // ===== WHEN =====
         let publish_metadata = PublishMetadata::try_new(12, catalog_commits).unwrap();
         let committer = UCCommitter::new(
             Arc::new(MockUpdateTableClient::default()),
@@ -866,7 +843,6 @@ mod tests {
         let engine = DefaultEngine::builder(Arc::new(LocalFileSystem::new())).build();
         committer.publish(&engine, publish_metadata).unwrap();
 
-        // ===== THEN =====
         for v in versions {
             let path = published_commit_url(&table_root, v).to_file_path().unwrap();
             assert!(path.exists());

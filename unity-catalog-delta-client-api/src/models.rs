@@ -4,10 +4,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::credentials::StorageCredential;
 
-// ============================================================================
-// update_table: typed requirements + updates
-// ============================================================================
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub struct Commit {
@@ -179,10 +175,6 @@ impl UpdateTableRequest {
     }
 }
 
-// ============================================================================
-// load_table: read-side response
-// ============================================================================
-
 /// Response from `GET /delta/v1/catalogs/{c}/schemas/{s}/tables/{t}`
 /// (`load_table`).
 ///
@@ -197,7 +189,6 @@ pub struct LoadTableResponse {
     #[serde(default)]
     pub commits: Vec<Commit>,
     /// Optional UniForm conversion metadata. Modeled as opaque JSON.
-    // TODO: decode into a typed struct once a consumer needs UniForm metadata.
     #[serde(default)]
     pub uniform: Option<serde_json::Value>,
     /// Highest version the catalog knows about, including data-only commits.
@@ -238,10 +229,6 @@ pub struct TableMetadata {
     pub last_commit_timestamp_ms: Option<i64>,
 }
 
-// ============================================================================
-// /config: protocol negotiation
-// ============================================================================
-
 /// Response from `GET /delta/v1/config`.
 ///
 /// The server returns the list of versioned endpoints the client should use
@@ -254,10 +241,6 @@ pub struct CatalogConfig {
     /// Negotiated protocol version, e.g. `"1.0"`.
     pub protocol_version: String,
 }
-
-// ============================================================================
-// Protocol wire type
-// ============================================================================
 
 /// Typed Delta protocol wire model (mirrors kernel's `Protocol` action).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -274,10 +257,6 @@ pub struct Protocol {
     #[serde(default)]
     pub writer_features: Vec<String>,
 }
-
-// ============================================================================
-// create-table: staging-tables and tables (CREATE flow)
-// ============================================================================
 
 /// Body of a `POST /delta/v1/catalogs/{c}/schemas/{s}/staging-tables` request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -343,10 +322,6 @@ pub struct CreateTableRequest {
     /// endpoint), in epoch milliseconds.
     pub last_commit_timestamp_ms: i64,
 }
-
-// ============================================================================
-// reportMetrics: post-commit telemetry
-// ============================================================================
 
 /// Body of a `POST /delta/v1/catalogs/{c}/schemas/{s}/tables/{t}/metrics` request.
 ///
@@ -419,8 +394,6 @@ mod tests {
 
     #[test]
     fn load_table_response_decodes_full_body() {
-        // Both load_table and update_table return this full table-state body. Decode a
-        // representative one and pin the kebab-case field renames on TableMetadata.
         let body = r#"{
             "metadata": {
                 "etag": "e1",
@@ -444,8 +417,6 @@ mod tests {
         assert_eq!(resp.metadata.last_commit_timestamp_ms, Some(6));
         assert_eq!(resp.latest_table_version, Some(7));
     }
-
-    // === Serde golden tests: pin the wire tag + renamed keys for the tagged enums. ===
 
     fn sample_commit() -> Commit {
         Commit::new(7, 1234, "00000000000000000007.uuid.json", 100, 5678)
@@ -553,7 +524,6 @@ mod tests {
             );
         }
 
-        // One of each type is allowed.
         assert!(
             UpdateTableRequest::new(
                 vec![
@@ -600,7 +570,6 @@ mod tests {
             "more than one AddCommit must be rejected"
         );
 
-        // A single AddCommit alongside the other singletons is accepted.
         assert!(
             UpdateTableRequest::new(
                 vec![],
@@ -662,8 +631,6 @@ mod tests {
 
     #[test]
     fn create_staging_table_response_decodes_renamed_fields() {
-        // Pin the `table-id` rename and that storage-credentials / optional advertisement
-        // fields decode.
         let body = r#"{
             "table-id": "abc",
             "table-type": "MANAGED",
@@ -726,12 +693,9 @@ mod tests {
             last_commit_timestamp_ms: 42,
         };
         let v = serde_json::to_value(&req).unwrap();
-        // Field renames.
         assert_eq!(v["location"], "s3://bucket/t");
         assert_eq!(v["table-type"], "MANAGED");
         assert_eq!(v["last-commit-timestamp-ms"], 42);
-        // Protocol is sent typed and separate; properties carry only raw configuration (the server
-        // derives `delta.feature.*` / versions itself), so no derived keys leak into `properties`.
         assert_eq!(v["protocol"]["min-reader-version"], 3);
         assert_eq!(v["properties"]["delta.appendOnly"], "true");
         assert!(v["properties"].get("delta.minReaderVersion").is_none());
@@ -740,7 +704,6 @@ mod tests {
                 .get("delta.feature.catalogManaged")
                 .is_none()
         );
-        // Empty domain metadata is omitted from the wire body.
         assert!(v.get("domain-metadata").is_none());
     }
 
@@ -798,7 +761,6 @@ mod tests {
         assert_eq!(cr["num-files-added"], 3);
         assert_eq!(cr["num-bytes-removed"], 100);
         assert_eq!(cr["num-rows-inserted"], 42);
-        // Absent optional row counts are omitted from the wire body.
         assert!(cr.get("num-rows-removed").is_none());
         assert!(cr.get("num-rows-updated").is_none());
         assert_eq!(cr["file-size-histogram"]["commit-version"], 7);

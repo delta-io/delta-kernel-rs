@@ -16,16 +16,16 @@ merged baseline.
 
 ## Remaining subsystem PRs
 
-Target these 15 remaining cleanup PRs. These are scope boundaries, not limits on the number of
-files or comments. The completed default-engine audit and shared setup PR are separate from this
-remaining count. Keep an existing coherent subsystem together even when it takes several audit
-sessions; reconsider a boundary only when the resulting change lacks reviewable cohesion.
+There are 13 unaudited subsystem scopes left. Default engine, schema/column mapping, and catalog
+integration have completed audits; their cleanup PRs can still be awaiting review or merge. These
+are scope boundaries, not limits on the number of files or comments. Keep an existing coherent
+subsystem together even when it takes several audit sessions; reconsider a boundary only when the
+resulting change lacks reviewable cohesion.
 
 Most kernel source paths below are relative to `kernel/src/`.
 
 | PR scope | Primary coverage |
 |---|---|
-| Schema and column mapping | `schema/`, `clustering.rs`, schema-related fixtures |
 | Scans and change-data reads | `scan/`, `incremental_scan/`, `table_changes/`, `commit_range/`, `partition/` |
 | Snapshots and history | `snapshot/`, `history_manager/`, `last_checkpoint_hint.rs` |
 | Log discovery and replay | `log_segment/`, `log_segment_files/`, `log_reader/`, `log_path.rs`, `log_replay/`, `log_compaction/` |
@@ -36,7 +36,6 @@ Most kernel source paths below are relative to `kernel/src/`.
 | Expressions and declarative plans | `expressions/`, `kernel_predicates/`, `transforms/`, `plans/`, `kernel/proto/` |
 | Adaptive metadata | `content_tree/`, `amt_path_util.rs` |
 | FFI and C examples | `ffi/`, `ffi-proc-macros/`, their examples and fixtures |
-| Catalog integration | `delta-kernel-unity-catalog/` and both `unity-catalog-delta-*` client crates |
 | Core infrastructure and utilities | Errors, cancellation, metrics, parallel helpers, paths/URIs, column tries, struct patches, crate-root/build glue, and `derive-macros/` |
 | Shared tests and workload tooling | Shared kernel test helpers, cross-product fixtures, `test-utils/`, `acceptance/`, `workloads/`, `benchmarks/`, `feature-tests/`, `mem-test/`, `integration-tests/` |
 | Repository automation and docs | `.github/`, `xtask/`, release scripts, root configuration, and documentation assets |
@@ -50,6 +49,13 @@ above; individual file, module, or crate boundaries do not automatically create 
 The default-engine audit is complete in [PR #4256](https://github.com/delta-io/delta-kernel-rs/pull/4256).
 Its ledger records every original comment group's disposition and confirms zero remaining
 implementation comments. Caller-facing documentation and the genuine local unsafe proof remain.
+
+The schema/column-mapping audit is complete in
+[PR #4258](https://github.com/delta-io/delta-kernel-rs/pull/4258), covering `schema/`,
+`table_features/column_mapping.rs`, `clustering.rs`, and their dedicated integration tests. The
+[catalog ledger](comment-audits/catalog.json) records the completed audit of all three catalog
+crates, including their manifests and tests. Both scopes have zero implementation comments left;
+their exact file ownership is pinned in their ledgers.
 
 ## Completion for each cleanup PR
 

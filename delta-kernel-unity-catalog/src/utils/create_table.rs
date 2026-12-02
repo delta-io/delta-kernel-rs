@@ -3,9 +3,6 @@
 //! These utilities help connectors create UC-managed tables by providing the required properties
 //! for both the Delta log (disk) and the UC server registration.
 //!
-//! TODO(#3032): add a high-level helper that runs the whole flow (reserve staging table, vend
-//! credentials, kernel v0 commit, register with UC) in one call.
-//!
 //! # Usage
 //!
 //! ```ignore
@@ -48,10 +45,7 @@ use crate::constants::{
 /// catalog-managed. Note: ICT enablement is handled automatically by kernel's CREATE TABLE
 /// when the `catalogManaged` feature is present.
 ///
-/// TODO(delta-io/delta#7179): this hardcodes the required table features and properties. The create
-/// table flow should instead derive them from the `createStagingTable` response's advertised
-/// `required_protocol` and `required_properties`, so it stays correct if UC changes what it
-/// requires.
+/// This returns a fixed set; it does not incorporate server-advertised staging requirements.
 pub fn get_required_properties_for_disk(uc_table_id: &str) -> HashMap<String, String> {
     [
         (CATALOG_MANAGED_FEATURE_KEY, FEATURE_SUPPORTED),
@@ -74,9 +68,6 @@ pub fn get_required_properties_for_disk(uc_table_id: &str) -> HashMap<String, St
 ///
 /// This is a convenience over the public `store_from_url_opts`: connectors can build a store
 /// themselves by passing option keys directly. It only translates S3's key names today.
-///
-/// TODO(#3016): also translate GCS (`gcs.*`) and Azure (`azure.*`) credential keys so connectors
-/// don't each re-derive the mapping.
 pub fn aws_object_store_options(
     creds: &[StorageCredential],
     region: &str,
@@ -103,11 +94,6 @@ pub fn aws_object_store_options(
 /// User properties set via `create_table`'s `with_table_properties` flow through automatically
 /// (they land in `metaData.configuration`). To add or override properties afterward, mutate
 /// `req.properties` on the returned request before sending.
-///
-/// UC requires `delta.checkpointPolicy=v2` in the request body, but kernel's CREATE TABLE rejects
-/// it as a table property, so it never lands in the committed metadata. This function adds it to
-/// the request body so callers get a complete, contract-valid request.
-///
 /// # Errors
 ///
 /// Returns an error if `snapshot` is not at version 0, if the schema can't be serialized, or if the
@@ -140,7 +126,6 @@ pub fn build_uc_create_table_request(
     );
     let wire_protocol = to_wire_protocol(protocol);
 
-    // UC only recognizes the `delta.clustering` and `delta.rowTracking` domain metadatas.
     let uc_recognized_domains = HashSet::from([CLUSTERING_DOMAIN_NAME, ROW_TRACKING_DOMAIN_NAME]);
     let mut domain_metadata: HashMap<String, serde_json::Value> = HashMap::new();
     for (domain, dm) in snapshot
@@ -169,8 +154,6 @@ pub fn build_uc_create_table_request(
     })
 }
 
-/// Convert a kernel `Protocol` into the api crate's wire `Protocol`. The api crate is kernel-free,
-/// so it defines its own serializable transport type rather than reusing `delta_kernel::Protocol`.
 fn to_wire_protocol(protocol: &Protocol) -> WireProtocol {
     WireProtocol {
         min_reader_version: protocol.min_reader_version(),
@@ -289,7 +272,6 @@ mod tests {
         assert!(!req.properties.contains_key("delta.minReaderVersion"));
         assert!(!req.properties.contains_key("delta.lastUpdateVersion"));
 
-        // Clustering surfaces under domain_metadata in typed JSON form.
         let clustering = req
             .domain_metadata
             .get("delta.clustering")
@@ -366,9 +348,6 @@ mod tests {
         );
     }
 
-    // Clustering columns are forwarded verbatim from the committed `delta.clustering` domain. Under
-    // column mapping the committed paths are physical names, so the request must carry those, not
-    // the logical names.
     #[rstest]
     #[case::logical_names_without_column_mapping(false)]
     #[case::physical_names_under_column_mapping(true)]
@@ -418,7 +397,6 @@ mod tests {
         let table_path = "memory:///test_create_req_version/";
         let schema = schema_ref! { nullable "id": INTEGER };
 
-        // Create a table (version 0) and append (version 1).
         let disk_props = get_required_properties_for_disk("test-table-id");
         let _ = create_table(table_path, schema, "Test/1.0", true)
             .with_table_properties(disk_props)
@@ -438,14 +416,12 @@ mod tests {
             .unwrap();
         assert!(result.is_committed());
 
-        // Load snapshot at version 1.
         let snapshot = Snapshot::builder_for(table_path)
             .with_max_catalog_version(1)
             .build(&engine)
             .unwrap();
         assert_eq!(snapshot.version(), 1);
 
-        // Should fail because version != 0.
         let err = build_uc_create_table_request(&snapshot, &engine, "x").unwrap_err();
         assert!(
             err.to_string().contains("version 0"),
