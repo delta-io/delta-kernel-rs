@@ -591,7 +591,8 @@ by the output of `build_pr_data()`. For a maintainer reviewer, put the output of
 under `append_child_task_body`.
 
 The unit tests and the workflow's runtime probes check that instructions expand and load, tasks
-are assembled in order, and sources are readable. They do not measure review quality.
+are assembled in order, and sources are readable. They do not measure review quality. For live
+validation, follow the [pre-merge testing guide](../TESTING.md).
 
 ## Finding scope
 
@@ -639,9 +640,7 @@ To change a version:
    allows, so the diff shows only what the change requires. Add `--upgrade` to refresh every
    pin, in a pull request of its own.
 3. Commit the `.in` and `.txt` files together.
-4. Run a review from the branch before merging. Automatic reviews use the reviewer on `main`,
-   so a pull request does not exercise its own lock. Push the branch to this repository, then
-   run `gh workflow run ai-review.yml --ref <branch> -f pr=<number>`.
+4. [Test the candidate lock before merge](../TESTING.md).
 5. List the packages the lock adds and drops in the pull request description.
 
 `../package.json` and `../package-lock.json` pin the Claude Code and Codex CLIs.
