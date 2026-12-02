@@ -258,8 +258,20 @@ jobs:
         if: steps.ci-reuse.outcome == 'success' && steps.ci-reuse.outputs.identity != ''
         shell: bash
         run: ':'
+      # Only trusted preflight plus this successful guard can authorize omitting work.
+      - &authorize-reuse
+        name: Reuse verified PR job
+        id: reused
+        if: >-
+          github.event_name == 'merge_group'
+          && needs.ci-reuse.result == 'success'
+          && needs.ci-reuse.outputs.source != ''
+          && steps.ci-reuse.outcome == 'success'
+          && steps.ci-reuse.outputs.reuse == 'true'
+        shell: bash
+        run: ':'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: &run-fresh ${{ steps.ci-reuse.outcome != 'success' || steps.ci-reuse.outputs.reuse != 'true' }}
+        if: &run-fresh ${{ steps.reused.outcome != 'success' }}
         with:
           prefix-key: v1-rust
           cache-bin: false
@@ -330,6 +342,7 @@ jobs:
         if: steps.ci-reuse.outcome == 'success' && steps.ci-reuse.outputs.identity != ''
         shell: bash
         run: ':'
+      - *authorize-reuse
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: *run-fresh
         with:
@@ -439,6 +452,7 @@ jobs:
         if: steps.ci-reuse.outcome == 'success' && steps.ci-reuse.outputs.identity != ''
         shell: bash
         run: ':'
+      - *authorize-reuse
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: *run-fresh
         with:
@@ -458,7 +472,7 @@ jobs:
           mkdir -p target/ci-telemetry
           bash .github/scripts/runner-info.sh | tee target/ci-telemetry/runner-info.txt
       - name: all-features tests
-        if: ${{ (steps.ci-reuse.outcome != 'success' || steps.ci-reuse.outputs.reuse != 'true') && (matrix.config == 'all-features') }}
+        if: ${{ (steps.reused.outcome != 'success') && (matrix.config == 'all-features') }}
         shell: bash
         env:
           FFI_CHANGED: ${{ steps.filter.outputs.ffi }}
@@ -472,7 +486,7 @@ jobs:
           grep -q 'invalid_field' <<< "$output"
           grep -q 'Invalid uuid' <<< "$output"
       - name: no-declarative-plans tests
-        if: ${{ (steps.ci-reuse.outcome != 'success' || steps.ci-reuse.outputs.reuse != 'true') && (matrix.config == 'no-declarative-plans') }}
+        if: ${{ (steps.reused.outcome != 'success') && (matrix.config == 'no-declarative-plans') }}
         shell: bash
         run: |
           cargo nextest run --locked -p delta_kernel -p acceptance --no-default-features --features internal-api,prettyprint,test-utils,integration-test,arrow,arrow-conversion,arrow-expression,schema-diff,check-constraints-in-dev,adaptive-metadata-in-dev,default-engine-base -E 'not test(read_table_version_hdfs) and not test(invalid_handle_code)'
@@ -482,7 +496,7 @@ jobs:
         shell: bash
         run: test -s target/nextest/default/junit.xml
       - name: Upload test timings and runner information
-        if: ${{ (steps.ci-reuse.outcome != 'success' || steps.ci-reuse.outputs.reuse != 'true') && (always()) }}
+        if: ${{ (steps.reused.outcome != 'success') && (always()) }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: tests-${{ matrix.os }}-${{ matrix.config }}-${{ github.run_attempt }}
@@ -678,6 +692,7 @@ jobs:
         if: steps.ci-reuse.outcome == 'success' && steps.ci-reuse.outputs.identity != ''
         shell: bash
         run: ':'
+      - *authorize-reuse
       # Fresh rust-src timestamps make Miri rebuild its sysroot after a toolchain install.
       - name: Prepare Miri sysroot
         if: *run-fresh
@@ -721,7 +736,7 @@ jobs:
         if: *run-fresh
         run: test -s target/nextest/default-miri/junit.xml
       - name: Upload Miri timings and runner information
-        if: ${{ (steps.ci-reuse.outcome != 'success' || steps.ci-reuse.outputs.reuse != 'true') && (always()) }}
+        if: ${{ (steps.reused.outcome != 'success') && (always()) }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: miri-${{ matrix.partition }}-${{ github.run_attempt }}

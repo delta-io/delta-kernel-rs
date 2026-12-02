@@ -274,7 +274,7 @@ def runtime_fingerprint(env: dict, toolchain: str, components: list[str], nextes
                 "runner image identity is unavailable")
         image[name] = value
     require(ffi_changed in (None, "true", "false"), "FFI test selection is invalid")
-    require(set(components) <= {"clippy", "miri", "rustfmt"}, "Rust component is unsupported")
+    require(set(components) <= {"clippy", "miri"}, "Rust component is unsupported")
     directory = env.get("RUNNER_TEMP")
     require(bool(directory) and Path(directory).is_dir(),
             "runner temporary directory is unavailable")
@@ -282,9 +282,10 @@ def runtime_fingerprint(env: dict, toolchain: str, components: list[str], nextes
                 ("rustdoc", ["rustdoc", "-Vv"], "rustdoc "),
                 ("cargo", ["cargo", "-Vv"], "cargo ")]
     for component in sorted(set(components)):
-        binary = "clippy-driver" if component == "clippy" else component
-        expected = "clippy " if component == "clippy" else component + " "
-        commands.append((component, [binary, "--version"], expected))
+        command = (["clippy-driver", "--version"] if component == "clippy"
+                   else ["cargo", "miri", "--version"])
+        expected = "clippy " if component == "clippy" else "miri "
+        commands.append((component, command, expected))
     if nextest:
         commands.append(("nextest", ["cargo", "nextest", "--version"], "cargo-nextest "))
     versions = {}
@@ -384,7 +385,7 @@ def main(argv=None, env=None, api=None, probe=None) -> int:
     job_parser = subparsers.add_parser("job")
     job_parser.add_argument("--toolchain", choices=("stable", "nightly"), required=True)
     job_parser.add_argument("--job-name", required=True)
-    job_parser.add_argument("--component", choices=("clippy", "miri", "rustfmt"), action="append",
+    job_parser.add_argument("--component", choices=("clippy", "miri"), action="append",
                             default=[])
     job_parser.add_argument("--nextest", action="store_true")
     job_parser.add_argument("--ffi-changed", choices=("true", "false"))

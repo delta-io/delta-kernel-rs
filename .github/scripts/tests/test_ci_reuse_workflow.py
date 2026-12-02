@@ -9,17 +9,29 @@ import yaml
 ROOT = Path(__file__).resolve().parents[3]
 WORKFLOW = yaml.safe_load((ROOT / '.github/workflows/build.yml').read_text())
 REUSED_JOBS = ('docs', 'build', 'test', 'miri')
-FRESH = "steps.ci-reuse.outcome != 'success' || steps.ci-reuse.outputs.reuse != 'true'"
+FRESH = "steps.reused.outcome != 'success'"
 
 
-def evaluate_guard(expression, outcome, reuse, config='all-features'):
-    """Evaluate the workflow's explicit guard; GitHub's implicit status behavior is separate."""
-    expression = expression.removeprefix('${{').removesuffix('}}').strip()
-    for name, value in [('steps.ci-reuse.outcome', outcome),
-                        ('steps.ci-reuse.outputs.reuse', reuse), ('matrix.config', config)]:
-        expression = expression.replace(name, repr(value))
-    expression = expression.replace('always()', 'True').replace('&&', ' and ').replace('||', ' or ')
-    return eval(expression, {'__builtins__': {}}, {})
+def evaluate_guard(expression, outcome, reuse, config='all-features', *,
+                   event='merge_group', preflight='success', source='verified-proof'):
+    """Evaluate the actual authorization and work guards; implicit status checks are separate."""
+    authorization = next(s for s in WORKFLOW['jobs']['docs']['steps']
+                         if s.get('id') == 'reused')['if']
+    values = [('github.event_name', event), ('needs.ci-reuse.result', preflight),
+              ('needs.ci-reuse.outputs.source', source), ('steps.ci-reuse.outcome', outcome),
+              ('steps.ci-reuse.outputs.reuse', reuse), ('matrix.config', config)]
+
+    def evaluate(value):
+        value = value.removeprefix('${{').removesuffix('}}').strip()
+        for name, replacement in values:
+            value = value.replace(name, repr(replacement))
+        value = value.replace('always()', 'True').replace('&&', ' and ').replace('||', ' or ')
+        return eval(' '.join(value.split()), {'__builtins__': {}}, {})
+
+    authorized = evaluate(authorization)
+    expression = expression.replace('steps.reused.outcome',
+                                    repr('success' if authorized else 'skipped'))
+    return evaluate(expression)
 
 
 class WorkflowTest(unittest.TestCase):
@@ -47,7 +59,7 @@ class WorkflowTest(unittest.TestCase):
             steps = WORKFLOW['jobs'][name]['steps']
             marker = next(i for i, s in enumerate(steps)
                           if s.get('name', '').startswith('CI result identity '))
-            for step in steps[marker + 1:]:
+            for step in steps[marker + 2:]:
                 expression = step.get('if', '')
                 with self.subTest(job=name, step=step.get('name', step.get('uses'))):
                     self.assertIn(FRESH, expression)
@@ -70,6 +82,26 @@ class WorkflowTest(unittest.TestCase):
                                              selected)
                     self.assertFalse(evaluate_guard(expression, 'success', 'true'))
 
+    def test_untrusted_helper_success_cannot_authorize_skipping_work(self):
+        # GIVEN: a PR-controlled helper reports success and reuse=true without trusted evidence.
+        cases = [{'event': 'pull_request'}, {'event': 'push'}, {'source': ''},
+                 *({'preflight': result} for result in ('failure', 'skipped', 'cancelled', ''))]
+        for name in REUSED_JOBS:
+            steps = WORKFLOW['jobs'][name]['steps']
+            authorization = next(i for i, step in enumerate(steps) if step.get('id') == 'reused')
+            for step in steps[authorization + 1:]:
+                for case in cases:
+                    for config in ('all-features', 'no-declarative-plans'):
+                        with self.subTest(job=name, step=step.get('name', step.get('uses')),
+                                          case=case, config=config):
+                            expression = step['if']
+                            selected = ('all-features' not in expression
+                                        and 'no-declarative-plans' not in expression
+                                        or f"'{config}'" in expression)
+                            # WHEN/THEN: immutable GitHub contexts still require normal work.
+                            self.assertEqual(evaluate_guard(expression, 'success', 'true',
+                                                             config, **case), selected)
+
     def test_identity_requires_success_and_precedes_caches_and_pr_execution(self):
         for name in REUSED_JOBS:
             job = WORKFLOW['jobs'][name]
@@ -83,6 +115,9 @@ class WorkflowTest(unittest.TestCase):
                 self.assertIn('python -I .github/scripts/ci_reuse.py job', steps[guard]['run'])
                 self.assertIn("needs.ci-reuse.result == 'success'",
                               steps[guard]['env']['CI_REUSE_SOURCE'])
+                self.assertEqual(steps[guard + 2]['id'], 'reused')
+                self.assertEqual(steps[guard + 2]['run'], ':')
+                self.assertNotIn('continue-on-error', steps[guard + 2])
                 self.assertEqual(marker['if'],
                                  "steps.ci-reuse.outcome == 'success' && "
                                  "steps.ci-reuse.outputs.identity != ''")

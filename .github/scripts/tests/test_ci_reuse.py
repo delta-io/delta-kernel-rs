@@ -122,6 +122,8 @@ class FixtureTest(unittest.TestCase):
         tool = command[3]
         if tool == "cargo" and command[4:] == ["nextest", "--version"]:
             return "cargo-nextest 0.9.132"
+        if tool == "cargo" and command[4:] == ["miri", "--version"]:
+            return "miri 0.1.0 (123)"
         return {"rustc": "rustc 1.94.0\nbinary: rustc\ncommit-hash: 123",
                 "rustdoc": "rustdoc 1.94.0\ncommit-hash: 123",
                 "cargo": "cargo 1.94.0\ncommit-hash: 456", "miri": "miri 0.1.0 (123)",
@@ -420,7 +422,7 @@ class JobTest(FixtureTest):
         base = ci.runtime_fingerprint(self.env, "nightly", [], False, None, probe)
         full = ci.runtime_fingerprint(self.env, "nightly", ["miri", "clippy"], True, None, probe)
         self.assertNotEqual(base, full)
-        self.assertIn(["rustup", "run", "nightly", "miri", "--version"], calls)
+        self.assertIn(["rustup", "run", "nightly", "cargo", "miri", "--version"], calls)
         self.assertIn(["rustup", "run", "nightly", "clippy-driver", "--version"], calls)
         self.assertIn(["rustup", "run", "nightly", "cargo", "nextest", "--version"], calls)
         self.assertIn(["rustup", "run", "nightly", "rustdoc", "-Vv"], calls)

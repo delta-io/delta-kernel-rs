@@ -49,8 +49,11 @@ compiler, missing component metadata, unsupported events, expired run data, and 
 failures all request fresh work. The API client uses bounded read-only requests and rejects
 redirects rather than forwarding the token.
 
-The guard is best-effort. Only an actual successful guard outcome with `reuse=true` can skip
-work. A crash, timeout, missing output, or partial output runs the original steps. The identity
+The guard is best-effort. A separate GitHub-controlled step authorizes reuse only on a queue
+event with a successful, nonempty trusted preflight and an actual successful guard outcome with
+`reuse=true`. A PR-modified helper cannot authorize skipping work when preflight rejected its
+policy. Every expensive step checks this authorization step's outcome. A crash, timeout, missing
+output, or partial output runs the original steps. The identity
 marker also requires a successful producer. Failed or skipped preflight jobs do not implicitly
 skip their dependent build jobs. Cancelling the workflow still cancels validation and leaves
 required checks blocking.
