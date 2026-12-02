@@ -1294,6 +1294,9 @@ impl Scan {
     /// with `TIMESTAMP` partition columns,
     /// if `existing_version` exceeds the snapshot version, or if scan metadata cannot be
     /// restored or read.
+    /// Advancing cached metadata requires original commits after `existing_version`, or returns
+    /// [`KernelError::OriginalCommitsUnavailable`]. If a newer checkpoint prevents reuse, the
+    /// existing metadata is discarded and a full scan is performed instead.
     #[allow(unused)]
     #[internal_api]
     pub(crate) fn scan_metadata_from(
@@ -1401,6 +1404,8 @@ impl Scan {
         {
             return Ok(Box::new(self.scan_metadata(engine)?));
         }
+
+        log_segment.require_original_commits_after(existing_version)?;
 
         // create a new log segment containing only the commits added after the version hint.
         let mut ascending_commit_files = log_segment.listed.ascending_commit_files.clone();

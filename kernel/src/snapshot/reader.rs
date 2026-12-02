@@ -22,6 +22,13 @@ use crate::{CancellationTokenRef, Engine, KernelResult};
 /// metadata is not cached in the snapshot. In-memory getters such as [`Snapshot::schema`] and
 /// [`Snapshot::version`] remain on the snapshot.
 ///
+/// A snapshot hint can omit original commits covered by compaction commits. When a getter needs
+/// those original commits and cannot answer from retained CRC state, it returns
+/// [`OriginalCommitsUnavailable`](crate::KernelError::OriginalCommitsUnavailable). It does not
+/// discover the missing paths. The connector can resolve original commits or load a fresh snapshot
+/// at the same version before retrying; catalog-managed reads must preserve their catalog
+/// visibility bounds.
+///
 /// Getters run synchronously and may block on I/O. By default, they use the supplied engine's
 /// normal cancellation and timeout behavior. [`Self::with_cancellation_token`] adds cooperative
 /// cancellation to handler-backed reads; it does not make the getters asynchronous. Cached

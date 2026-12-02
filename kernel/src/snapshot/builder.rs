@@ -173,6 +173,8 @@ impl SnapshotBuilder<FromTableRoot> {
     /// Catalog-version, table-root URI, protocol, and metadata failures retain their Kernel error
     /// variants, so a local table root that does not exist is
     /// [`KernelError::InvalidTableLocation`].
+    /// Hints that omit original commits on adaptive metadata tables return
+    /// [`KernelError::Unsupported`].
     #[allow(dead_code)]
     #[internal_api]
     pub(crate) fn with_snapshot_hint(mut self, hint: impl Into<Box<SnapshotHint>>) -> Self {
