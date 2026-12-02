@@ -36,6 +36,21 @@ class SourceContextTest(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
 
+    def test_read_source_lines_returns_numbered_lines_and_raises_on_invalid_requests(self):
+        (self.roots["pr"] / "lib.rs").write_text("a\nb\nc\n", encoding="utf-8")
+        (self.roots["pr"] / "big.txt").write_text("x" * 40_001, encoding="utf-8")
+        (self.root / "secret.txt").write_text("secret\n", encoding="utf-8")
+        read = self.source_context.read_source_lines
+        self.assertEqual(read("pr", "lib.rs", 2, 5), [(2, "b"), (3, "c")])
+        self.assertEqual(read("pr", "lib.rs", 9, 5), [])
+        (self.roots["pr"] / "wide.txt").write_text(("y" * 9_999 + "\n") * 5, encoding="utf-8")
+        self.assertEqual(len(read("pr", "wide.txt", 1, 10)), 4)
+        (self.roots["pr"] / "long.txt").write_text("z" * 40_001 + "\n", encoding="utf-8")
+        for path, start in (("long.txt", 1), ("missing.rs", 1), ("../secret.txt", 1), ("lib.rs", 0),
+                            ("big.txt", 1)):
+            with self.subTest(path=path, start=start), self.assertRaises((OSError, ValueError)):
+                read("pr", path, start, 5)
+
     def test_read_list_and_search_are_confined_to_each_root(self):
         secret = self.root / "secret.txt"
         secret.write_text("do not expose\n", encoding="utf-8")

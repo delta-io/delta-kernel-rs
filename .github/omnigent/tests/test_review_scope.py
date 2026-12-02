@@ -598,6 +598,7 @@ class ReviewScopeTest(unittest.TestCase):
                 self.assertNotIn("+followup_change();", (temp / "pr_diff.txt").read_text())
                 self.assertEqual(json.loads((temp / "review_scope.json").read_text()), {
                     "incremental": incremental,
+                    "review_base_sha": review_base,
                 })
 
 

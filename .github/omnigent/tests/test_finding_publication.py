@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -592,6 +593,39 @@ class FindingPublicationTest(unittest.TestCase):
         )
         self.assertIn("Finding counts unavailable", body)
         self.assertNotIn("0 Blockers", body)
+
+
+class GitHubTransportTest(unittest.TestCase):
+    def run_gh(self, returncode=0, stdout="", stderr=""):
+        completed = subprocess.CompletedProcess([], returncode, stdout, stderr)
+        return patch.object(finding_publication.subprocess, "run", return_value=completed)
+
+    def test_failures_expose_the_http_status_and_ambiguity(self):
+        for stderr, status, ambiguous in (("gh: Not Found (HTTP 404)", 404, False),
+                                          ("gh: Bad Gateway (HTTP 502)", 502, True),
+                                          ("connection reset", None, True)):
+            with self.subTest(stderr=stderr), self.run_gh(1, stderr=stderr), \
+                 self.assertRaises(PublicationError) as raised:
+                finding_publication.GitHub().read("repos/o/r")
+            self.assertEqual((raised.exception.status, raised.exception.ambiguous),
+                             (status, ambiguous))
+
+    def test_pages_post_empty_and_read_use_the_expected_gh_commands(self):
+        github = finding_publication.GitHub()
+        with self.run_gh(stdout="[[1],[2]]") as run:
+            self.assertEqual(github.pages("graphql", "-f", "query=q"), [[1], [2]])
+            self.assertEqual(run.call_args.args[0],
+                             ["gh", "api", "--paginate", "--slurp", "graphql", "-f", "query=q"])
+        with self.run_gh() as run:
+            self.assertIsNone(github.post_empty("repos/o/r/actions/runs/1/rerun"))
+            self.assertEqual(run.call_args.args[0],
+                             ["gh", "api", "--method", "POST", "repos/o/r/actions/runs/1/rerun"])
+        with self.run_gh(stdout="not json"), self.assertRaises(PublicationError):
+            github.read("repos/o/r")
+
+    def test_normalize_login_ignores_case_and_bot_suffix(self):
+        self.assertEqual(finding_publication.normalize_login("Omnigent[bot]"), "omnigent")
+        self.assertEqual(finding_publication.normalize_login(None), "")
 
 
 if __name__ == "__main__":

@@ -137,6 +137,36 @@ def read_source_file(
         return f"Error: {exc}"
 
 
+def read_source_lines(
+    repository: Repository,
+    path: str,
+    start_line: int = 1,
+    line_count: int = 400,
+) -> list[tuple[int, str]]:
+    """Read up to `line_count` (number, text) pairs starting at one-based `start_line`.
+
+    Applies the same path confinement and file and output size limits as `read_source_file`
+    and raises `OSError` or `ValueError` instead of returning an error string. A window over
+    the output limit is cut to the lines that fit; a first line over the limit raises.
+    """
+    if start_line < 1 or not 1 <= line_count <= 1000:
+        raise ValueError("start_line must be positive and line_count must be 1 through 1000")
+    _, target = _resolve(repository, path)
+    if not target.is_file():
+        raise ValueError("path is not a file")
+    lines = _lines(_read_text(target))[start_line - 1 : start_line - 1 + line_count]
+    numbered = []
+    chars = 0
+    for offset, line in enumerate(lines):
+        chars += len(line) + 1
+        if chars > _MAX_OUTPUT_CHARS:
+            if not numbered:
+                raise ValueError(f"source line {start_line} exceeds the output limit")
+            break
+        numbered.append((start_line + offset, line))
+    return numbered
+
+
 def list_source_files(
     repository: Repository,
     path: str = "",

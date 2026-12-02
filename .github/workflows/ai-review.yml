@@ -18,18 +18,23 @@
 # rename because the old login may later belong to someone else.
 # Optional named-bot comments:
 #   vars.OMNIGENT_BOT_APP_ID + secrets.OMNIGENT_BOT_APP_KEY
-#   vars.OMNIGENT_BOT_LOGIN  Exact GitHub App login used for history deduplication.
+#   vars.OMNIGENT_BOT_LOGIN  Exact GitHub App login used for history deduplication. It also
+#                            identifies trusted waiting checks when the final review App is set.
+# Optional final review App (see "Final review App" in .github/omnigent/reviewer/README.md):
+#   vars.FINAL_REVIEW_APP_ID      Client ID of the App that submits the approval.
+#   secrets.FINAL_REVIEW_APP_KEY  Its private key, stored in the "final-review" Environment.
+#   vars.OMNIGENT_BOT_LOGIN       Required when vars.OMNIGENT_BOT_APP_ID is also set.
 #
 # Non-draft PRs from authors with write-or-higher permission or an allowlist entry are
-# reviewed on open, reopen, and ready-for-review transitions. Pushes do not trigger another
-# review. During iteration, an authorized actor can request another review with /review. Workflow
-# dispatch remains limited to actors with write-or-higher permission.
+# reviewed on open, reopen, and ready-for-review transitions. FINAL_REVIEW_APP_ID also enables
+# a full review on push and a commit-pinned approval when feedback verification succeeds.
+# Authorized actors can request /review. Workflow dispatch requires write-or-higher permission.
 # =============================================================================
 name: AI PR Review
 
 on:
   pull_request_target:
-    types: [opened, reopened, ready_for_review]
+    types: [opened, reopened, ready_for_review, synchronize]
   issue_comment:
     types: [created]
   workflow_dispatch:
@@ -47,10 +52,13 @@ permissions:
   contents: read
 
 concurrency:
-  # Keep comments isolated until the authorize job has parsed and approved a command.
+  # Keep comments isolated until the authorize job has parsed and approved a command. Push runs
+  # are isolated while they are authorized; the review job's per-PR group below still lets a
+  # later review supersede an earlier one.
   group: >-
     ai-review-${{
-      github.event_name == 'issue_comment' && github.run_id ||
+      (github.event_name == 'issue_comment' || github.event.action == 'synchronize') &&
+      format('event-{0}', github.run_id) ||
       github.event.pull_request.number ||
       github.event.issue.number ||
       inputs.pr
@@ -84,7 +92,8 @@ jobs:
         ) ||
         (
           github.event_name == 'pull_request_target' &&
-          github.event.pull_request.draft == false
+          github.event.pull_request.draft == false &&
+          (github.event.action != 'synchronize' || vars.FINAL_REVIEW_APP_ID != '')
         ) ||
         github.event_name == 'workflow_dispatch'
       )
@@ -237,6 +246,10 @@ jobs:
       contents: read
       issues: write
       pull-requests: write
+    outputs:
+      base_sha: ${{ steps.context.outputs.base_sha }}
+      head_sha: ${{ steps.context.outputs.head_sha }}
+      verified_discussion: ${{ steps.final-review.outputs.fingerprint }}
     steps:
       - name: Require GATEWAY_HOST for the egress allowlist
         env:
@@ -876,7 +889,7 @@ jobs:
         if: steps.creds.outputs.available == 'true'
         id: context
         env:
-          FORCE_FULL_REVIEW: ${{ needs.authorize.outputs.full_review }}
+          FORCE_FULL_REVIEW: ${{ vars.FINAL_REVIEW_APP_ID != '' && 'true' || needs.authorize.outputs.full_review }}
           GH_TOKEN: ${{ github.token }}
           OMNIGENT_BOT_LOGIN: ${{ vars.OMNIGENT_BOT_LOGIN }}
           PR_NUMBER: ${{ needs.authorize.outputs.pr_number }}
@@ -1026,7 +1039,7 @@ jobs:
           print(f"Review scope: {incremental_scope}")
           pathlib.Path("/tmp/review_diff.txt").write_text(review_diff)
           pathlib.Path("/tmp/review_scope.json").write_text(
-              json.dumps({"incremental": incremental})
+              json.dumps({"incremental": incremental, "review_base_sha": review_base_sha})
           )
           review_scope = (
               "## Review scope\n"
@@ -1428,6 +1441,29 @@ jobs:
             --output /tmp/publication_record.json \
             --check-output /tmp/check-summary.txt
 
+      - name: Verify resolved feedback against the reviewed commit
+        id: final-review
+        continue-on-error: true
+        if: >-
+          vars.FINAL_REVIEW_APP_ID != '' &&
+          steps.review.outputs.review_text != '' &&
+          github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ needs.authorize.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.context.outputs.head_sha }}
+          BASE_SHA: ${{ steps.context.outputs.base_sha }}
+          MODEL: ${{ vars.MODEL }}
+          OMNIGENT_BOT_APP_ID: ${{ vars.OMNIGENT_BOT_APP_ID }}
+          OMNIGENT_BOT_LOGIN: ${{ vars.OMNIGENT_BOT_LOGIN }}
+          PR_SOURCE_ROOT: ${{ github.workspace }}/pr
+          ANTHROPIC_AUTH_TOKEN: ${{ secrets.LLM_API_KEY }}
+          GATEWAY_BASE_URL: ${{ secrets.GATEWAY_BASE_URL }}
+        run: |
+          export ANTHROPIC_BASE_URL="${GATEWAY_BASE_URL%/}/anthropic"
+          python3 .github/omnigent/final_review.py verify
+
       - name: Publish non-blocking PR check
         continue-on-error: true
         if: >-
@@ -1441,6 +1477,12 @@ jobs:
           PR_NUMBER: ${{ needs.authorize.outputs.pr_number }}
           REPO: ${{ github.repository }}
           REVIEW_READY: ${{ steps.review.outputs.review_text != '' }}
+          FINAL_REVIEW_EXTERNAL_ID: >-
+            ${{ steps.final-review.outputs.external_id ||
+            (vars.FINAL_REVIEW_APP_ID != '' &&
+            github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+            format('final-review:{0}:{1}:finished', needs.authorize.outputs.pr_number,
+            github.run_id)) || '' }}
           JOB_CANCELLED: ${{ job.status == 'cancelled' }}
           RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
         run: |
@@ -1468,6 +1510,7 @@ jobs:
             --arg head_sha "$HEAD_SHA" \
             --arg details_url "$RUN_URL" \
             --arg review_ready "$REVIEW_READY" \
+            --arg external_id "${FINAL_REVIEW_EXTERNAL_ID:-}" \
             --arg title "$title" \
             '{
               name: $name,
@@ -1485,7 +1528,8 @@ jobs:
                   + "\n\n---\n[Workflow run](" + $details_url + ")"
                 )
               }
-            }' > /tmp/check-run.json
+            } + (if $external_id == "" then {} else {external_id: $external_id} end)' \
+            > /tmp/check-run.json
 
           if [ "$REVIEW_READY" != "true" ] && [ "$JOB_CANCELLED" != "true" ]; then
             jq '{body: ("<!-- ai-review-unavailable -->\n## AI review unavailable\n\n" +
@@ -1508,3 +1552,45 @@ jobs:
             printf 'Published neutral check as GitHub Actions for PR #%s at %s.\n' \
               "$PR_NUMBER" "$HEAD_SHA"
           fi
+
+  # Holds the only job that can read FINAL_REVIEW_APP_KEY. Restrict the "final-review"
+  # Environment to the default branch so no other ref can mint the App token.
+  approve:
+    name: Approve the verified revision
+    runs-on: ubuntu-latest
+    needs: [authorize, review]
+    timeout-minutes: 10
+    if: >-
+      vars.FINAL_REVIEW_APP_ID != '' &&
+      needs.review.outputs.verified_discussion != '' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    environment: final-review
+    permissions:
+      contents: read
+    steps:
+      - name: Check out trusted reviewer code
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/omnigent
+          persist-credentials: false
+
+      - name: Authenticate the final review App
+        id: final-app
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
+        with:
+          client-id: ${{ vars.FINAL_REVIEW_APP_ID }}
+          private-key: ${{ secrets.FINAL_REVIEW_APP_KEY }}
+          permission-pull-requests: write
+
+      - name: Approve the verified revision
+        env:
+          GH_TOKEN: ${{ steps.final-app.outputs.token }}
+          APP_SLUG: ${{ steps.final-app.outputs.app-slug }}
+          VERIFIED_DISCUSSION: ${{ needs.review.outputs.verified_discussion }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ needs.authorize.outputs.pr_number }}
+          HEAD_SHA: ${{ needs.review.outputs.head_sha }}
+          BASE_SHA: ${{ needs.review.outputs.base_sha }}
+          RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+        run: python3 .github/omnigent/final_review.py approve
