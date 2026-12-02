@@ -25,7 +25,7 @@ use crate::{Engine, KernelError, KernelResult, Version, version_as_i64};
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) struct CommitBatches {
     pub(super) actions: Vec<RelationRef>,
-    pub(super) dm_changes: Vec<DomainMetadata>,
+    pub(super) domain_metadata_changes: Vec<DomainMetadata>,
 }
 
 impl<S> Transaction<S, Declarative> {
@@ -52,35 +52,35 @@ impl<S> Transaction<S, Declarative> {
         }
 
         // Prepare row tracking metadata
-        let assign_row_ids = self
-            .effective_table_config
-            .should_assign_fresh_row_tracking_metadata();
-        let RowTrackingInfo {
-            first_row_id,
-            commit_version,
-            watermark,
-        } = if assign_row_ids {
-            self.prepare_row_tracking(engine, executor, nonfile.commit_version)?
-        } else {
-            RowTrackingInfo::default()
-        };
+        let row_tracking_info =
+            self.prepare_row_tracking(engine, executor, nonfile.commit_version)?;
 
         // Convert all staged changes into action relations
-        let dm_changes = self.generate_domain_metadata_actions(engine, watermark)?;
-        let mut action_plans = vec![
+        let mut action_plans = Vec::new();
+        let staged_adds = &self.staged_data_changes.add_files;
+        if !staged_adds.is_empty() {
+            action_plans.push(prepare_add_files(
+                staged_adds,
+                self.data_change,
+                row_tracking_info.as_ref(),
+            )?);
+        }
+        let domain_metadata_changes = self.generate_domain_metadata_actions(
+            engine,
+            row_tracking_info.map(|info| info.watermark),
+        )?;
+        action_plans.extend([
             actions_as_values(PROTOCOL_NAME, nonfile.protocol.clone())?,
             actions_as_values(METADATA_NAME, nonfile.metadata.clone())?,
             actions_as_values(
                 SET_TRANSACTION_NAME,
                 nonfile.set_transactions.iter().cloned(),
             )?,
-            actions_as_values(DOMAIN_METADATA_NAME, dm_changes.iter().cloned())?,
-        ];
-        let staged_adds = &self.staged_data_changes.add_files;
-        let row_ids = first_row_id.zip(commit_version);
-        if !staged_adds.is_empty() && (!assign_row_ids || row_ids.is_some()) {
-            action_plans.push(prepare_add_files(staged_adds, self.data_change, row_ids)?);
-        }
+            actions_as_values(
+                DOMAIN_METADATA_NAME,
+                domain_metadata_changes.iter().cloned(),
+            )?,
+        ]);
         for relation in &self.staged_data_changes.remove_files {
             let remove = build_remove_action_projection(
                 self.commit_timestamp,
@@ -88,11 +88,12 @@ impl<S> Transaction<S, Declarative> {
                 relation.schema().contains(STATS_PARSED_NAME),
                 false, // adaptive_metadata_enabled
             );
-            action_plans.push(project_to_actions(
+            let remove_plan = project_to_actions(
                 PlanBuilder::relation_source(relation.clone()),
                 REMOVE_NAME,
                 remove,
-            )?);
+            )?;
+            action_plans.push(remove_plan);
         }
 
         // UnionAll can reorder rows, so keep CommitInfo in its own relation to be written first.
@@ -105,7 +106,7 @@ impl<S> Transaction<S, Declarative> {
         }
         Ok(CommitBatches {
             actions,
-            dm_changes,
+            domain_metadata_changes,
         })
     }
 
@@ -114,18 +115,24 @@ impl<S> Transaction<S, Declarative> {
         engine: &dyn Engine,
         executor: &dyn ScopedPlanExecutor,
         commit_version: Version,
-    ) -> KernelResult<RowTrackingInfo> {
+    ) -> KernelResult<Option<RowTrackingInfo>> {
+        if !self
+            .effective_table_config
+            .should_assign_fresh_row_tracking_metadata()
+        {
+            return Ok(None);
+        }
+
         // TODO: Move the record-count aggregation into the pre-commit plan.
-        let num_records = match count_add_records(executor, &self.staged_data_changes.add_files)? {
-            Some(num_records) => num_records,
-            None => {
-                return Ok(RowTrackingInfo {
-                    watermark: self
-                        .is_create_table()
-                        .then(RowTrackingDomainMetadata::initial),
-                    ..RowTrackingInfo::default()
-                });
-            }
+        let num_records = if let Some(num_records) =
+            count_add_records(executor, &self.staged_data_changes.add_files)?
+        {
+            num_records
+        } else if self.is_create_table() {
+            // Initialize the row-tracking domain for an empty create.
+            0
+        } else {
+            return Ok(None);
         };
         // TODO: Read domain metadata through declarative plans instead of imperative helper
         let watermark = self
@@ -135,11 +142,11 @@ impl<S> Transaction<S, Declarative> {
         let new_watermark = watermark
             .checked_add(num_records)
             .ok_or_else(row_id_overflow)?;
-        Ok(RowTrackingInfo {
-            first_row_id: Some(first_row_id),
-            commit_version: Some(version_as_i64(commit_version)?),
-            watermark: Some(RowTrackingDomainMetadata::new(new_watermark)),
-        })
+        Ok(Some(RowTrackingInfo {
+            first_row_id,
+            commit_version: version_as_i64(commit_version)?,
+            watermark: RowTrackingDomainMetadata::new(new_watermark),
+        }))
     }
 }
 
@@ -184,11 +191,10 @@ fn project_to_actions(
     input.project(Expression::struct_from(columns), schema.clone())
 }
 
-#[derive(Default)]
 struct RowTrackingInfo {
-    first_row_id: Option<i64>,
-    commit_version: Option<i64>,
-    watermark: Option<RowTrackingDomainMetadata>,
+    first_row_id: i64,
+    commit_version: i64,
+    watermark: RowTrackingDomainMetadata,
 }
 
 const ROW_OFFSET: &str = "rowIdOffset";
@@ -196,17 +202,23 @@ const ROW_OFFSET: &str = "rowIdOffset";
 fn prepare_add_files(
     staged_adds: &[RelationRef],
     data_change: bool,
-    row_ids: Option<(i64, i64)>,
+    row_tracking_info: Option<&RowTrackingInfo>,
 ) -> KernelResult<PlanBuilder> {
+    // Assumes all staged actions have already been validated by pre-commit checks (e.g.
+    // non-negative num_records, partition values, clusteringProvider, etc.).
+    // TODO: Add additional pre-commit checks to cover all of the above.
     let inputs = staged_adds
         .iter()
         .cloned()
         .map(PlanBuilder::relation_source);
     let mut adds = PlanBuilder::union_all(inputs)?;
-    let (base_row_id, commit_version) = match row_ids {
-        Some((first_row_id, commit_version)) => {
+    let (base_row_id, commit_version) = match row_tracking_info {
+        Some(info) => {
             adds = adds.prefix_sum(column_name!("stats", NUM_RECORDS), ROW_OFFSET)?;
-            (lit(first_row_id) + col!(ROW_OFFSET), lit(commit_version))
+            (
+                lit(info.first_row_id) + col!(ROW_OFFSET),
+                lit(info.commit_version),
+            )
         }
         None => (null_lit(DataType::LONG), null_lit(DataType::LONG)),
     };
