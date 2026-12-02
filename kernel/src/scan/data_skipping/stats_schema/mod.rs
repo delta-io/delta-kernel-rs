@@ -195,6 +195,28 @@ pub(crate) fn expected_stats_schema(
     StructType::try_new(fields)
 }
 
+/// Selects nullable physical STRING fields for collation bounds, excluding containers.
+pub(crate) fn collation_bounds_schema(schema: &StructType) -> Option<StructType> {
+    StringBoundsTransform
+        .transform_struct(schema)
+        .map(Cow::into_owned)
+}
+
+struct StringBoundsTransform;
+
+impl<'a> SchemaTransform<'a> for StringBoundsTransform {
+    transform_output_type!(|'a, T| Option<Cow<'a, T>>);
+
+    fn transform_struct_field(&mut self, field: &'a StructField) -> Option<Cow<'a, StructField>> {
+        let data_type = match field.data_type() {
+            DataType::Struct(child) => DataType::from(self.transform_struct(child)?.into_owned()),
+            data_type if data_type == &DataType::STRING => DataType::STRING,
+            _ => return None,
+        };
+        Some(Cow::Owned(StructField::nullable(field.name(), data_type)))
+    }
+}
+
 /// Returns the column names that should have statistics collected.
 ///
 /// This extracts just the column names without building the full stats schema,

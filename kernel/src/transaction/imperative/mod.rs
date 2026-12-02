@@ -843,14 +843,15 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use ::test_utils::get_column;
+    use ::test_utils::{get_column, read_actions_from_commit};
     use rstest::rstest;
 
     use super::*;
     use crate::actions::{ADD_SCHEMA, MAX_VALUES, MIN_VALUES, NULL_COUNT, NUM_RECORDS};
     use crate::arrow::array::builder::{MapBuilder, MapFieldNames, StringBuilder};
     use crate::arrow::array::{
-        ArrayRef, BooleanArray, Int64Array, StringArray, StructArray, new_null_array,
+        Array, ArrayRef, BooleanArray, Decimal128Array, Float64Array, Int64Array, StringArray,
+        StructArray, new_null_array,
     };
     use crate::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
     use crate::arrow::record_batch::RecordBatch;
@@ -1202,6 +1203,88 @@ mod tests {
             data_change
         );
         assert!(adds.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn typed_statistics_preserve_decimal_float_and_collation_bounds_in_commit() -> Result<()> {
+        // GIVEN: typed bounds that cannot survive conversion through a JSON double.
+        let directory = tempfile::tempdir().map_err(KernelError::from)?;
+        let table_url = url::Url::from_directory_path(directory.path()).unwrap();
+        let engine = SyncEngine::new();
+        let mut transaction = create_table(
+            table_url.as_str(),
+            schema_ref! {
+                nullable "amount": (DataType::decimal(19, 2)?),
+                nullable "reading": DOUBLE,
+                nullable "physical.with.dot": { nullable "name": STRING },
+            },
+            "test",
+            true,
+        )
+        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+        let amount: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![1_234_567_890_123_456_690i128])
+                .with_precision_and_scale(19, 2)
+                .unwrap(),
+        );
+        let reading: ArrayRef = Arc::new(Float64Array::from(vec![f64::INFINITY]));
+        let bounds = StructArray::from(
+            RecordBatch::try_from_iter([("amount", amount), ("reading", reading)]).unwrap(),
+        );
+        let names = StructArray::from(
+            RecordBatch::try_from_iter([(
+                "name",
+                Arc::new(StringArray::from(vec!["Alice"])) as ArrayRef,
+            )])
+            .unwrap(),
+        );
+        let physical = StructArray::from(
+            RecordBatch::try_from_iter([("physical.with.dot", Arc::new(names) as ArrayRef)])
+                .unwrap(),
+        );
+        let version = StructArray::from(
+            RecordBatch::try_from_iter([("minValues", Arc::new(physical) as ArrayRef)]).unwrap(),
+        );
+        let collations = StructArray::from(
+            RecordBatch::try_from_iter([("ICU.en_US.72", Arc::new(version) as ArrayRef)]).unwrap(),
+        );
+        let stats = StructArray::from(
+            RecordBatch::try_from_iter([
+                (
+                    "numRecords",
+                    Arc::new(Int64Array::from(vec![1])) as ArrayRef,
+                ),
+                ("maxValues", Arc::new(bounds) as ArrayRef),
+                ("statsWithCollation", Arc::new(collations) as ArrayRef),
+            ])
+            .unwrap(),
+        );
+        let metadata = create_valid_add_file_batch(false);
+        let mut fields = metadata.schema().fields().to_vec();
+        let mut columns = metadata.columns().to_vec();
+        fields[4] = Arc::new(crate::arrow::datatypes::Field::new(
+            "stats",
+            stats.data_type().clone(),
+            true,
+        ));
+        columns[4] = Arc::new(stats);
+        let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap();
+
+        // WHEN: the normal typed add-files API creates the commit.
+        transaction.add_files(Box::new(ArrowEngineData::new(batch)));
+        transaction.commit(&engine)?.unwrap_committed();
+
+        // THEN: serialized bounds retain the exact decimal and the versioned identifier.
+        let adds = read_actions_from_commit(&table_url, 0, "add").unwrap();
+        let stats = adds[0]["stats"].as_str().unwrap();
+        assert!(stats.contains("12345678901234566.90"), "{stats}");
+        let stats: serde_json::Value = serde_json::from_str(stats).map_err(KernelError::from)?;
+        assert_eq!(stats["maxValues"]["reading"], "Infinity");
+        assert_eq!(
+            stats["statsWithCollation"]["ICU.en_US.72"]["minValues"]["physical.with.dot"]["name"],
+            "Alice"
+        );
         Ok(())
     }
 
