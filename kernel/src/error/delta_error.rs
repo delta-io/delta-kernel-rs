@@ -113,6 +113,22 @@ impl DeltaError {
         )
     }
 
+    /// Reports a nested field rejected by an operation requiring top-level columns.
+    pub fn unsupported_nested_field_in_operation(
+        operation: &str,
+        field_name: &str,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaUnsupportedNestedFieldInOperation,
+            vec![
+                DeltaErrorParameter::new("operation", operation),
+                DeltaErrorParameter::new("fieldName", field_name),
+            ],
+            source,
+        )
+    }
+
     /// Reports a scan of a table whose schema has no columns.
     pub fn read_table_without_columns(
         table_name: impl ToString,

@@ -50,6 +50,8 @@ pub enum DeltaErrorCondition {
     DeltaTruncatedTransactionLog,
     /// `DELTA_TXN_LOG_FAILED_INTEGRITY` (SQLSTATE `XXKDS`).
     DeltaTxnLogFailedIntegrity,
+    /// `DELTA_UNSUPPORTED_NESTED_FIELD_IN_OPERATION` (SQLSTATE `0AKDC`).
+    DeltaUnsupportedNestedFieldInOperation,
     /// `DELTA_VERSIONS_NOT_CONTIGUOUS` (SQLSTATE `KD00C`).
     DeltaVersionsNotContiguous,
     /// `DELTA_VERSION_INVALID` (SQLSTATE `42815`).
@@ -172,6 +174,12 @@ impl DeltaErrorCondition {
                 sql_state: Some("XXKDS"),
                 parameter_names: &["version", "mismatchStringOpt"],
                 message_template: "The transaction log has failed integrity checks. Failed verification at version <version> of:\n<mismatchStringOpt>",
+            },
+            Self::DeltaUnsupportedNestedFieldInOperation => ConditionMetadata {
+                name: "DELTA_UNSUPPORTED_NESTED_FIELD_IN_OPERATION",
+                sql_state: Some("0AKDC"),
+                parameter_names: &["operation", "fieldName"],
+                message_template: "Nested field is not supported in the <operation> (field = <fieldName>).",
             },
             Self::DeltaVersionsNotContiguous => ConditionMetadata {
                 name: "DELTA_VERSIONS_NOT_CONTIGUOUS",
