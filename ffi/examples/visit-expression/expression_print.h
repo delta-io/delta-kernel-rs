@@ -39,6 +39,44 @@ void print_opaque_op_name(void* op_type, KernelStringSlice name) {
   printf("%s(%.*s)\n", (char*) op_type, len, name.ptr);
 }
 
+static const char* nullable_type_name(NullableType_Tag tag) {
+  switch (tag) {
+    case NullableTypeBoolean:
+      return "Boolean";
+    case NullableTypeByte:
+      return "Byte";
+    case NullableTypeShort:
+      return "Short";
+    case NullableTypeInteger:
+      return "Integer";
+    case NullableTypeLong:
+      return "Long";
+    case NullableTypeFloat:
+      return "Float";
+    case NullableTypeDouble:
+      return "Double";
+    case NullableTypeString:
+      return "String";
+    case NullableTypeBinary:
+      return "Binary";
+    case NullableTypeDate:
+      return "Date";
+    case NullableTypeTimestamp:
+      return "Timestamp";
+    case NullableTypeTimestampNtz:
+      return "TimestampNtz";
+    case NullableTypeDecimal:
+      return "Decimal";
+    case NullableTypeIntervalYearMonth:
+      return "IntervalYearMonth";
+    case NullableTypeIntervalDayTime:
+      return "IntervalDayTime";
+    case NullableTypeNonPrimitive:
+      return "NonPrimitive";
+  }
+  return "Unknown";
+}
+
 void print_tree_helper(ExpressionItem ref, int depth) {
   print_n_spaces(depth);
   switch (ref.type) {
@@ -210,58 +248,15 @@ void print_tree_helper(ExpressionItem ref, int depth) {
         case Null: {
           struct NullTypeInfo* nt = &lit->value.null_type;
           const struct NullableType nullable_type = nt->nullable_type;
-          switch (nullable_type.tag) {
-            case NullableTypeBoolean:
-              printf("Null(Boolean)\n");
-              break;
-            case NullableTypeByte:
-              printf("Null(Byte)\n");
-              break;
-            case NullableTypeShort:
-              printf("Null(Short)\n");
-              break;
-            case NullableTypeInteger:
-              printf("Null(Integer)\n");
-              break;
-            case NullableTypeLong:
-              printf("Null(Long)\n");
-              break;
-            case NullableTypeFloat:
-              printf("Null(Float)\n");
-              break;
-            case NullableTypeDouble:
-              printf("Null(Double)\n");
-              break;
-            case NullableTypeString:
-              printf("Null(String)\n");
-              break;
-            case NullableTypeBinary:
-              printf("Null(Binary)\n");
-              break;
-            case NullableTypeDate:
-              printf("Null(Date)\n");
-              break;
-            case NullableTypeTimestamp:
-              printf("Null(Timestamp)\n");
-              break;
-            case NullableTypeTimestampNtz:
-              printf("Null(TimestampNtz)\n");
-              break;
-            case NullableTypeDecimal:
-              printf(
-                  "Null(Decimal(%u,%u))\n",
-                  (unsigned int)nullable_type.decimal.precision,
-                  (unsigned int)nullable_type.decimal.scale);
-              break;
-            case NullableTypeIntervalYearMonth:
-              printf("Null(IntervalYearMonth)\n");
-              break;
-            case NullableTypeIntervalDayTime:
-              printf("Null(IntervalDayTime)\n");
-              break;
-            case NullableTypeNonPrimitive:
-              printf("Null(NonPrimitive)\n");
-              break;
+          const char* name = nullable_type_name(nullable_type.tag);
+          if (nullable_type.tag == NullableTypeDecimal) {
+            printf(
+                "Null(%s(%u,%u))\n",
+                name,
+                (unsigned int)nullable_type.decimal.precision,
+                (unsigned int)nullable_type.decimal.scale);
+          } else {
+            printf("Null(%s)\n", name);
           }
           break;
         }
