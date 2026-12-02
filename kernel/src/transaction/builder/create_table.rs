@@ -323,11 +323,17 @@ fn validate_partition_columns(schema: &StructType, partition_columns: &[ColumnNa
         })?;
 
         let DataType::Primitive(_) = field.data_type() else {
-            return Err(KernelError::generic(format!(
+            // TODO(#3421): Remove the generic error following the migration.
+            let source = KernelError::generic(format!(
                 "Partition column '{col}' has non-primitive type '{}'. \
                  Partition columns must have primitive types.",
                 field.data_type()
-            ))
+            ));
+            return Err(DeltaError::invalid_partition_column_type(
+                col_name,
+                field.data_type(),
+                Some(Box::new(source)),
+            )
             .into());
         };
     }
@@ -2245,12 +2251,8 @@ mod tests {
         let columns = vec![ColumnName::new([col_name])];
         let result = validate_partition_columns(&schema, &columns);
         assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("non-primitive type")
-        );
+        assert!(matches!(result.unwrap_err(), crate::Error::Delta(error)
+            if error.name() == "DELTA_INVALID_PARTITION_COLUMN_TYPE"));
     }
 
     #[rstest::rstest]

@@ -34,6 +34,8 @@ pub enum DeltaErrorCondition {
     DeltaFailedCastPartitionValue,
     /// `DELTA_INVALID_CDC_RANGE` (SQLSTATE `22003`).
     DeltaInvalidCdcRange,
+    /// `DELTA_INVALID_PARTITION_COLUMN_TYPE` (SQLSTATE `42996`).
+    DeltaInvalidPartitionColumnType,
     /// `DELTA_LOG_FILE_NOT_FOUND` (SQLSTATE `42K03`).
     DeltaLogFileNotFound,
     /// `DELTA_PARSING_UNSUPPORTED_DATA_TYPE` (SQLSTATE `KD009`).
@@ -124,6 +126,12 @@ impl DeltaErrorCondition {
                 sql_state: Some("22003"),
                 parameter_names: &["start", "end"],
                 message_template: "CDC range from start <start> to end <end> was invalid. End cannot be before start.",
+            },
+            Self::DeltaInvalidPartitionColumnType => ConditionMetadata {
+                name: "DELTA_INVALID_PARTITION_COLUMN_TYPE",
+                sql_state: Some("42996"),
+                parameter_names: &["name", "dataType"],
+                message_template: "Using column <name> of type <dataType> as a partition column is not supported.",
             },
             Self::DeltaLogFileNotFound => ConditionMetadata {
                 name: "DELTA_LOG_FILE_NOT_FOUND",

@@ -129,6 +129,22 @@ impl DeltaError {
         )
     }
 
+    /// Reports a schema type unsupported for a partition column.
+    pub fn invalid_partition_column_type(
+        name: &str,
+        data_type: &DataType,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaInvalidPartitionColumnType,
+            vec![
+                DeltaErrorParameter::new("name", name),
+                DeltaErrorParameter::new("dataType", data_type),
+            ],
+            source,
+        )
+    }
+
     /// Reports a scan of a table whose schema has no columns.
     pub fn read_table_without_columns(
         table_name: impl ToString,
