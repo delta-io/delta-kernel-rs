@@ -1,4 +1,13 @@
-"""Keep result reuse behind the same Actions checks in every supported job."""
+"""Check when build.yml allows a merge queue job to skip its workload.
+
+These tests parse the workflow YAML and inspect each supported job's step order and conditions.
+The queue preflight must use the base commit. Each worker must record a verified match before
+enforce mode can skip work. Observe mode runs the workload even on a match, so its fresh result
+can be compared with the prediction.
+
+On a fresh run, the workflow must preserve the native test configuration and attempt timing uploads
+even after a failure. The required format job must run the verifier tests.
+"""
 
 import unittest
 from pathlib import Path

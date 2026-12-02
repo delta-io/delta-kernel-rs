@@ -1,4 +1,19 @@
-"""Exercise the CI proof through recorded GitHub objects and isolated runtime probes."""
+"""Check when a merge queue job can trust a passing PR job to cover the same work.
+
+The fixture models a fork PR whose tested merge commit and queue candidate have different SHAs
+and identical files. It runs ci_reuse.py with simulated GitHub responses, checkout SHAs, and
+tool versions.
+
+* PrepareTest checks which PR build can supply results. If the base, file tree, or .github
+  directory differs, every queue job must run fresh. If one PR job skipped its identity step,
+  verified sibling jobs are still eligible.
+* PaginationTest checks that the GitHub client rejects incomplete result sets, limits request
+  time and response size, and refuses redirects.
+* JobTest follows a PR job's recorded inputs through queue preflight to the worker's decision.
+  Before logging `would_reuse`, the worker must match those inputs and recheck the PR run.
+  A compiler change, a different FFI test selection, or a rerun requires fresh validation.
+  The CLI tests check the Actions outputs and the reason in the JSON decision log.
+"""
 
 from __future__ import annotations
 
@@ -137,6 +152,7 @@ class FixtureTest(unittest.TestCase):
                 "rustfmt": "rustfmt 1.8.0 (123)"}[tool]
 
     def source(self):
+        """Build CI_REUSE_SOURCE as if the PR job ran with the fixture's current runner inputs."""
         inputs = ci.runtime_inputs(self.env, self.args.toolchain, self.args.component,
                                    self.args.nextest, self.args.ffi_changed, self.probe)
         source = self.prepare()
