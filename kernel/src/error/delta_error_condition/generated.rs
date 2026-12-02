@@ -14,6 +14,8 @@ use super::ConditionMetadata;
 pub enum DeltaErrorCondition {
     /// `DELTA_ADAPTIVE_METADATA_REQUIRES_COLUMN_MAPPING_ID_MODE` (SQLSTATE `42000`).
     DeltaAdaptiveMetadataRequiresColumnMappingIdMode,
+    /// `DELTA_CANNOT_WRITE_EMPTY_SCHEMA.TABLE_NO_COLUMNS` (SQLSTATE `428GU`).
+    DeltaCannotWriteEmptySchemaTableNoColumns,
     /// `DELTA_CHANGELOG_ROW_TRACKING_DISABLED_IN_RANGE` (SQLSTATE `0AKDE`).
     DeltaChangelogRowTrackingDisabledInRange,
     /// `DELTA_CHANGE_DATA_FEED_INCOMPATIBLE_SCHEMA_CHANGE` (SQLSTATE `0AKDC`).
@@ -70,6 +72,12 @@ impl DeltaErrorCondition {
                 sql_state: Some("42000"),
                 parameter_names: &["feature", "prop", "mode"],
                 message_template: "The table feature '<feature>' requires column mapping mode 'id', but the table property '<prop>' is set to '<mode>'. Recreate the table with '<prop>' = 'id', or omit the property to have it set automatically.",
+            },
+            Self::DeltaCannotWriteEmptySchemaTableNoColumns => ConditionMetadata {
+                name: "DELTA_CANNOT_WRITE_EMPTY_SCHEMA.TABLE_NO_COLUMNS",
+                sql_state: Some("428GU"),
+                parameter_names: &[],
+                message_template: "The Delta table is not writable because parts of the schema are not supported.\nReason: The table schema has no columns defined.",
             },
             Self::DeltaChangelogRowTrackingDisabledInRange => ConditionMetadata {
                 name: "DELTA_CHANGELOG_ROW_TRACKING_DISABLED_IN_RANGE",

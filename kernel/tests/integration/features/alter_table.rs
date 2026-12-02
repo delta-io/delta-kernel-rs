@@ -1217,10 +1217,21 @@ async fn empty_create_then_add_column(
         .build(engine.as_ref(), committer())?
         .write_state()
         .expect_err("write_state() must reject empty-schema snapshots");
+    let Error::Delta(write_state_err) = write_state_err else {
+        panic!("expected Delta error")
+    };
+    assert_eq!(
+        write_state_err.name(),
+        "DELTA_CANNOT_WRITE_EMPTY_SCHEMA.TABLE_NO_COLUMNS"
+    );
+    assert_eq!(write_state_err.sql_state(), Some("428GU"));
+    assert!(write_state_err.parameters().is_empty());
+    let source = std::error::Error::source(&write_state_err)
+        .unwrap()
+        .downcast_ref::<KernelError>()
+        .unwrap();
     assert!(
-        write_state_err.to_string().contains("empty schema")
-            && write_state_err.to_string().contains("update_table"),
-        "write_state error must point at update_table, got: {write_state_err}"
+        matches!(source.without_backtrace(), KernelError::Generic(message) if message.contains("update_table"))
     );
 
     v0.update_table(UpdateTableOperation::AlterTable, "test-engine", false)

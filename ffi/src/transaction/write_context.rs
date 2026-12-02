@@ -280,7 +280,6 @@ pub unsafe extern "C" fn update_table_txn_get_unpartitioned_write_context(
     let engine = unsafe { engine.as_ref() };
     let result = txn
         .write_state()
-        .map_err(delta_kernel::Error::from)
         .and_then(|state| state.write_context_builder().build())
         .map(|context| Arc::new(context).into());
     unsafe { result.into_extern_result(&engine) }
@@ -303,7 +302,6 @@ pub unsafe extern "C" fn create_table_txn_get_unpartitioned_write_context(
     let engine = unsafe { engine.as_ref() };
     let result = txn
         .write_state()
-        .map_err(delta_kernel::Error::from)
         .and_then(|state| state.write_context_builder().build())
         .map(|context| Arc::new(context).into());
     unsafe { result.into_extern_result(&engine) }

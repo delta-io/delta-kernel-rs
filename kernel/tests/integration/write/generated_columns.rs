@@ -177,7 +177,7 @@ async fn column_mapped_and_partitioned_tables_return_logical_names_and_require_a
     assert_eq!(from_snapshot, EVENT_YEAR);
 
     let txn = begin_transaction(snapshot, engine.as_ref())?;
-    assert_gate_error(txn.write_state().map_err(Into::into));
+    assert_gate_error(txn.write_state());
     Ok(())
 }
 
@@ -238,9 +238,7 @@ async fn write_state_and_commits_require_ack_only_on_tables_with_generated_colum
         GatedOp::MetadataOnlyCommit | GatedOp::WriteState => {}
     }
     let result = if op == GatedOp::WriteState {
-        txn.write_state()
-            .map(|_write_state| ())
-            .map_err(delta_kernel::Error::from)
+        txn.write_state().map(|_write_state| ())
     } else {
         txn.commit(engine.as_ref()).map(|committed| {
             let _committed = committed.unwrap_committed();

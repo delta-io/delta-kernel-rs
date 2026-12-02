@@ -170,6 +170,15 @@ impl DeltaError {
         )
     }
 
+    /// Reports a data write attempted against an existing table with no columns.
+    pub fn cannot_write_table_without_columns(source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaCannotWriteEmptySchemaTableNoColumns,
+            vec![],
+            source,
+        )
+    }
+
     /// Reports a scan of a table whose schema has no columns.
     pub fn read_table_without_columns(
         table_name: impl ToString,
