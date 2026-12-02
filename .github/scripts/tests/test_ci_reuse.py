@@ -24,6 +24,7 @@ TREE, BASE_TREE, HEAD_TREE, POLICY, OTHER = (character * 40 for character in "ef
 RUN = 201
 WORKFLOW = {"id": 91, "path": ".github/workflows/build.yml"}
 PREFIX = "repos/" + REPO
+FINGERPRINT = "4" * 64 + ".4444" * len(ci.RUNTIME_FIELDS)
 
 
 def run_metadata(**changes):
@@ -35,11 +36,11 @@ def run_metadata(**changes):
     return {**value, **changes}
 
 
-def marker(fingerprint="4" * 64, checkout=CHECKOUT, base=BASE, head=HEAD):
-    return ci.MARKER_PREFIX + ":".join(("v1", checkout, base, head, fingerprint))
+def marker(fingerprint=FINGERPRINT, checkout=CHECKOUT, base=BASE, head=HEAD):
+    return ci.MARKER_PREFIX + ":".join(("v2", checkout, base, head, fingerprint))
 
 
-def source_job(name="docs", fingerprint="4" * 64):
+def source_job(name="docs", fingerprint=FINGERPRINT):
     return {"id": 301, "run_id": RUN, "run_attempt": 1, "name": name,
             "runner_id": 101, "status": "completed", "conclusion": "success",
             "steps": [{"name": "Set up job", "status": "completed", "conclusion": "success"},
@@ -106,17 +107,22 @@ class FixtureTest(unittest.TestCase):
         self.env = {"GITHUB_EVENT_NAME": "merge_group", "GITHUB_REPOSITORY": REPO,
                     "GITHUB_SHA": CANDIDATE, "GITHUB_RUN_ATTEMPT": "1",
                     "GITHUB_RUN_ID": "101", "GITHUB_TOKEN": "test-token",
+                    "GITHUB_WORKSPACE": "/checkout",
                     "RUSTUP_TOOLCHAIN": "stable", "RUNNER_TEMP": self.directory.name,
                     "ImageOS": "ubuntu24", "ImageVersion": "20261201.1",
                     "RUNNER_OS": "Linux", "RUNNER_ARCH": "X64"}
         self.api = FakeGitHub()
+        self.checkout = CANDIDATE
         self.args = argparse.Namespace(toolchain="stable", component=[], nextest=False,
                                        ffi_changed=None, job_name="docs")
 
     def prepare(self):
-        return ci.prepare(queue_event(), self.env, self.api, "build.yml")
+        return ci.prepare(queue_event(), self.env, self.api, "build.yml", {})
 
     def probe(self, command, directory):
+        if command == ["git", "rev-parse", "--verify", "HEAD"]:
+            self.assertEqual(directory, self.env["GITHUB_WORKSPACE"])
+            return self.checkout
         self.assertEqual(directory, self.directory.name)
         self.assertEqual(command[:3], ["rustup", "run", self.args.toolchain])
         tool = command[3]
@@ -131,10 +137,10 @@ class FixtureTest(unittest.TestCase):
                 "rustfmt": "rustfmt 1.8.0 (123)"}[tool]
 
     def source(self):
-        fingerprint = ci.runtime_fingerprint(self.env, self.args.toolchain, self.args.component,
-                                             self.args.nextest, self.args.ffi_changed, self.probe)
+        inputs = ci.runtime_inputs(self.env, self.args.toolchain, self.args.component,
+                                   self.args.nextest, self.args.ffi_changed, self.probe)
         source = self.prepare()
-        source["jobs"] = {self.args.job_name: fingerprint}
+        source["jobs"] = {self.args.job_name: ci.runtime_fingerprint(inputs)}
         self.env["CI_REUSE_SOURCE"] = json.dumps(source)
         return source
 
@@ -149,7 +155,7 @@ class FixtureTest(unittest.TestCase):
             status = ci.main(command, values, self.api, self.probe)
         self.assertEqual(status, 0)
         outputs = dict(line.split("=", 1) for line in output_path.read_text().splitlines())
-        return outputs, logs.getvalue()
+        return outputs, json.loads(logs.getvalue().removeprefix("CI result reuse: "))
 
 
 class PrepareTest(FixtureTest):
@@ -157,7 +163,7 @@ class PrepareTest(FixtureTest):
         # GIVEN: GitHub reports an executed source job on the same base and file tree.
         source = self.prepare()
         # THEN: only authenticated job input fingerprints are returned for runtime comparison.
-        self.assertEqual(source["jobs"], {"docs": "4" * 64})
+        self.assertEqual(source["jobs"], {"docs": FINGERPRINT})
         self.assertEqual(source["checkout_sha"], CHECKOUT)
         self.assertEqual(source["queue_sha"], CANDIDATE)
         self.assertEqual(source["head_repository"], FORK)
@@ -212,6 +218,14 @@ class PrepareTest(FixtureTest):
             self.prepare()
         self.assertFalse(any(path.endswith("/jobs") for path, _ in self.api.calls))
 
+    def test_newer_run_for_another_branch_or_fork_does_not_hide_matching_source(self):
+        runs = self.api.responses[PREFIX + f"/actions/workflows/{WORKFLOW['id']}/runs"]
+        newer = {"id": RUN + 1, "created_at": "2026-12-01T01:00:00Z"}
+        runs["workflow_runs"].extend([run_metadata(**newer, head_branch="other"),
+                                      run_metadata(**newer, head_repository={"full_name": REPO})])
+        runs["total_count"] = len(runs["workflow_runs"])
+        self.assertEqual(self.prepare()["run_id"], RUN)
+
     def test_rejects_forged_missing_duplicate_and_unsuccessful_markers(self):
         changes = [lambda j: j.update(runner_id=None), lambda j: j.update(run_attempt=2),
                    lambda j: j.update(run_id=RUN + 1), lambda j: j.update(conclusion="skipped"),
@@ -235,11 +249,14 @@ class PrepareTest(FixtureTest):
         with self.assertRaisesRegex(ci.ReuseUnavailable, "duplicate"):
             self.prepare()
 
-    def test_optional_jobs_need_not_publish_input_markers(self):
+    def test_skipped_identity_and_optional_job_leave_verified_sibling_eligible(self):
         jobs = self.api.responses[PREFIX + f"/actions/runs/{RUN}/jobs"]
+        windows = source_job("build (windows-latest)")
+        windows["steps"][1].update(name=ci.MARKER_PREFIX, conclusion="skipped")
+        jobs["jobs"].append(windows)
         jobs["jobs"].append({"name": "optional", "steps": [], "conclusion": "skipped"})
-        jobs["total_count"] = 2
-        self.assertEqual(self.prepare()["jobs"], {"docs": "4" * 64})
+        jobs["total_count"] = len(jobs["jobs"])
+        self.assertEqual(self.prepare()["jobs"], {"docs": FINGERPRINT})
 
     def test_new_attempt_during_preflight_invalidates_the_source(self):
         self.api.responses[PREFIX + f"/actions/runs/{RUN}"] = run_metadata(run_attempt=2)
@@ -250,14 +267,16 @@ class PrepareTest(FixtureTest):
         outputs, logs = self.invoke(["prepare", "--workflow", "build.yml"], queue_event())
         self.assertEqual(set(outputs), {"source"})
         self.assertEqual(json.loads(outputs["source"])["run_id"], RUN)
-        self.assertIn("verified PR build", logs)
+        self.assertEqual(logs["decision"], "source_verified")
+        self.assertEqual(logs["source_run"], f"https://github.com/{REPO}/actions/runs/{RUN}")
 
     def test_api_failure_writes_only_empty_proof_and_explains_fallback(self):
         self.api.responses[PREFIX + "/pulls/7"] = OSError("API temporarily unavailable")
         outputs, logs = self.invoke(["prepare"], queue_event())
         self.assertEqual(outputs, {"source": ""})
-        self.assertIn("fresh validation", logs)
-        self.assertIn("API temporarily unavailable", logs)
+        self.assertEqual(logs["decision"], "run_fresh")
+        self.assertEqual(logs["reason"], "evidence_unavailable")
+        self.assertIn("API temporarily unavailable", logs["message"])
 
     def test_main_push_and_pr_prepare_do_not_contact_github(self):
         for event in ("push", "pull_request"):
@@ -326,43 +345,69 @@ class PaginationTest(unittest.TestCase):
 
 class JobTest(FixtureTest):
     def test_pr_records_actual_merge_checkout_without_contacting_github(self):
-        outputs, _ = self.invoke(["job", "--toolchain", "stable", "--job-name", "docs"],
+        self.checkout = CHECKOUT
+        outputs, logs = self.invoke(["job", "--toolchain", "stable", "--job-name", "docs"],
                                  pull_event(), {"GITHUB_EVENT_NAME": "pull_request",
                                                 "GITHUB_SHA": CHECKOUT})
         self.assertEqual(outputs["reuse"], "false")
-        self.assertTrue(outputs["identity"].startswith(f"v1:{CHECKOUT}:{BASE}:{HEAD}:"))
+        self.assertTrue(outputs["identity"].startswith(f"v2:{CHECKOUT}:{BASE}:{HEAD}:"))
+        self.assertEqual(logs["inputs"]["image"]["ImageVersion"], self.env["ImageVersion"])
         self.assertEqual(self.api.calls, [])
 
-    def test_matching_runtime_reuses_only_a_current_successful_source(self):
-        # GIVEN: a trusted preflight selected a job whose installed inputs match this runner.
-        self.source()
-        # WHEN: this queue worker rechecks the source run after acquiring its runner.
-        result = ci.job_result(queue_event(), self.env, self.args, self.api, self.probe)
-        # THEN: it may omit validation, with the queue candidate retained in its own identity.
-        self.assertEqual(result["reuse"], "true")
-        self.assertTrue(result["identity"].startswith(f"v1:{CANDIDATE}:{BASE}:{HEAD}:"))
-        self.assertEqual(self.api.calls[-1][0], PREFIX + f"/actions/runs/{RUN}")
-
     def test_queue_entrypoint_publishes_reuse_only_after_complete_verification(self):
-        self.source()
-        outputs, logs = self.invoke(["job", "--toolchain", "stable", "--job-name", "docs"],
-                                    queue_event())
+        command = ["job", "--toolchain", "stable", "--job-name", "docs"]
+        # GIVEN: Actions recorded the identity produced during PR validation.
+        self.checkout = CHECKOUT
+        producer, _ = self.invoke(command, pull_event(),
+                                  {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_SHA": CHECKOUT})
+        jobs = self.api.responses[PREFIX + f"/actions/runs/{RUN}/jobs"]["jobs"]
+        jobs[0]["steps"][1]["name"] = ci.MARKER_PREFIX + producer["identity"]
+        # WHEN: The preflight verifies that record and a queue worker compares its own inputs.
+        proof, _ = self.invoke(["prepare"], queue_event())
+        self.checkout = CANDIDATE
+        outputs, logs = self.invoke(command, queue_event(), {"CI_REUSE_SOURCE": proof["source"]})
+        # THEN: The worker records a match after checking that the selected source is still valid.
         self.assertEqual(outputs["reuse"], "true")
-        self.assertIn("reusing matching successful PR job", logs)
+        self.assertTrue(outputs["identity"].startswith(f"v2:{CANDIDATE}:{BASE}:{HEAD}:"))
+        self.assertEqual(self.api.calls[-1][0], PREFIX + f"/actions/runs/{RUN}")
+        self.assertEqual(logs["decision"], "would_reuse")
+        self.assertEqual(logs["job"], "docs")
+        self.assertEqual(logs["source_run"], f"https://github.com/{REPO}/actions/runs/{RUN}")
 
-    def test_image_and_compiler_changes_force_fresh_validation(self):
+    def test_reports_which_runtime_inputs_changed_and_runs_fresh(self):
         self.source()
         self.env["ImageVersion"] = "20261202.1"
-        with self.assertRaisesRegex(ci.ReuseUnavailable, "changed"):
-            ci.job_result(queue_event(), self.env, self.args, self.api, self.probe)
-        self.env["ImageVersion"] = "20261201.1"
         original = self.probe
 
-        def changed(command, directory):
+        def changed_compiler(command, directory):
             return original(command, directory).replace("commit-hash: 123", "commit-hash: 999")
 
-        with self.assertRaisesRegex(ci.ReuseUnavailable, "changed"):
-            ci.job_result(queue_event(), self.env, self.args, self.api, changed)
+        self.probe = changed_compiler
+        outputs, log = self.invoke(["job", "--toolchain", "stable", "--job-name", "docs"],
+                                   queue_event())
+        self.assertEqual(outputs, {"reuse": "false"})
+        self.assertEqual(log["reason"], "runtime_changed")
+        self.assertEqual(log["changed"], ["image", "rustc", "rustdoc"])
+
+    def test_diagnostic_tags_alone_cannot_authorize_a_match(self):
+        source = self.source()
+        _, tags = source["jobs"]["docs"].split(".", 1)
+        source["jobs"]["docs"] = "0" * 64 + "." + tags
+        outputs, log = self.invoke(["job", "--toolchain", "stable", "--job-name", "docs"],
+                                   queue_event(), {"CI_REUSE_SOURCE": json.dumps(source)})
+        self.assertEqual(outputs, {"reuse": "false"})
+        self.assertEqual(log["reason"], "runtime_changed")
+
+    def test_wrong_local_checkout_never_records_or_reuses_a_result(self):
+        self.source()
+        self.checkout = OTHER
+        for name, event, sha in (("pull_request", pull_event(), CHECKOUT),
+                                 ("merge_group", queue_event(), CANDIDATE)):
+            with self.subTest(event=name):
+                outputs, log = self.invoke(["job", "--toolchain", "stable", "--job-name", "docs"],
+                                           event, {"GITHUB_EVENT_NAME": name, "GITHUB_SHA": sha})
+                self.assertEqual(outputs, {"reuse": "false"})
+                self.assertEqual(log["reason"], "checkout_mismatch")
 
     def test_failed_or_rerun_source_invalidates_previously_verified_inputs(self):
         self.source()
@@ -371,18 +416,20 @@ class JobTest(FixtureTest):
             with self.subTest(changes=changes):
                 self.api.responses[PREFIX + f"/actions/runs/{RUN}"] = run_metadata(**changes)
                 with self.assertRaises(ci.ReuseUnavailable):
-                    ci.job_result(queue_event(), self.env, self.args, self.api, self.probe)
+                    ci.job_result(queue_event(), self.env, self.args, {}, self.api, self.probe)
 
     def test_ffi_changed_flag_is_part_of_native_test_identity(self):
         self.args.job_name = "test (ubuntu-latest)"
         self.args.ffi_changed = "false"
         self.source()
         self.args.ffi_changed = "true"
-        with self.assertRaisesRegex(ci.ReuseUnavailable, "selection changed"):
-            ci.job_result(queue_event(), self.env, self.args, self.api, self.probe)
+        details = {}
+        with self.assertRaises(ci.ReuseUnavailable):
+            ci.job_result(queue_event(), self.env, self.args, details, self.api, self.probe)
+        self.assertEqual(details["changed"], ["ffi_changed"])
         self.args.ffi_changed = None
         with self.assertRaisesRegex(ci.ReuseUnavailable, "require FFI"):
-            ci.job_result(queue_event(), self.env, self.args, self.api, self.probe)
+            ci.job_result(queue_event(), self.env, self.args, {}, self.api, self.probe)
 
     def test_missing_or_foreign_source_and_target_rerun_never_reuse(self):
         source = self.source()
@@ -401,6 +448,7 @@ class JobTest(FixtureTest):
         self.assertEqual(outputs, {"reuse": "false"})
 
     def test_missing_versions_or_image_do_not_publish_partial_identity(self):
+        self.checkout = CHECKOUT
         for name in ("ImageOS", "ImageVersion", "RUNNER_OS", "RUNNER_ARCH", "RUSTUP_TOOLCHAIN"):
             with self.subTest(name=name):
                 outputs, _ = self.invoke(
@@ -408,20 +456,20 @@ class JobTest(FixtureTest):
                     {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_SHA": CHECKOUT, name: ""})
                 self.assertEqual(outputs, {"reuse": "false"})
         with self.assertRaisesRegex(ci.ReuseUnavailable, "version is unavailable"):
-            ci.runtime_fingerprint(self.env, "stable", [], False, None, lambda *_: "unknown")
+            ci.runtime_inputs(self.env, "stable", [], False, None, lambda *_: "unknown")
 
     def test_windows_uppercase_environment_keys_preserve_image_identity(self):
         # GIVEN: Python's Windows environment mapping uppercases every variable name.
-        expected = ci.runtime_fingerprint(self.env, "stable", [], False, None, self.probe)
+        expected = ci.runtime_inputs(self.env, "stable", [], False, None, self.probe)
         windows_keys = {name.upper(): value for name, value in self.env.items()}
         # WHEN/THEN: canonicalizing key case preserves the observed image and compiler inputs.
-        actual = ci.runtime_fingerprint(windows_keys, "stable", [], False, None, self.probe)
+        actual = ci.runtime_inputs(windows_keys, "stable", [], False, None, self.probe)
         self.assertEqual(actual, expected)
 
     def test_conflicting_image_key_cases_are_not_reusable_evidence(self):
         self.env["IMAGEVERSION"] = "another-image"
         with self.assertRaisesRegex(ci.ReuseUnavailable, "ambiguous"):
-            ci.runtime_fingerprint(self.env, "stable", [], False, None, self.probe)
+            ci.runtime_inputs(self.env, "stable", [], False, None, self.probe)
 
     def test_miri_clippy_and_nextest_versions_are_included(self):
         calls = []
@@ -432,8 +480,8 @@ class JobTest(FixtureTest):
             calls.append(command)
             return self.probe(command, directory)
 
-        base = ci.runtime_fingerprint(self.env, "nightly", [], False, None, probe)
-        full = ci.runtime_fingerprint(self.env, "nightly", ["miri", "clippy"], True, None, probe)
+        base = ci.runtime_inputs(self.env, "nightly", [], False, None, probe)
+        full = ci.runtime_inputs(self.env, "nightly", ["miri", "clippy"], True, None, probe)
         self.assertNotEqual(base, full)
         self.assertIn(["rustup", "run", "nightly", "cargo", "miri", "--version"], calls)
         self.assertIn(["rustup", "run", "nightly", "clippy-driver", "--version"], calls)
@@ -446,10 +494,10 @@ class JobTest(FixtureTest):
         outputs, logs = self.invoke(["job", "--toolchain", "stable", "--job-name", "docs"],
                                     queue_event())
         self.assertEqual(outputs, {"reuse": "false"})
-        self.assertIn("timeout", logs)
+        self.assertIn("timeout", logs["message"])
 
     def test_main_push_performs_no_probe_and_never_reuses(self):
-        with patch.object(ci, "runtime_fingerprint",
+        with patch.object(ci, "runtime_inputs",
                           side_effect=AssertionError("unexpected probe")):
             output, _ = self.invoke(["job", "--toolchain", "stable", "--job-name", "docs"],
                                      {}, {"GITHUB_EVENT_NAME": "push"})

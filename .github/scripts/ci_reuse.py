@@ -23,13 +23,16 @@ import urllib.request
 from pathlib import Path
 
 SHA = re.compile(r"[0-9a-f]{40}\Z")
-FINGERPRINT = re.compile(r"[0-9a-f]{64}\Z")
+# The full digest decides equality. Short per-field tags identify differences in the job log.
+RUNTIME_FIELDS = ("image", "toolchain", "rustc", "cargo", "rustdoc", "clippy", "miri", "nextest",
+                  "ffi_changed")
+FINGERPRINT = re.compile(r"[0-9a-f]{64}" + r"\.[0-9a-f]{4}" * len(RUNTIME_FIELDS))
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 QUEUE_REF = re.compile(r"refs/heads/gh-readonly-queue/main/pr-([1-9][0-9]*)-[0-9a-f]{40}\Z")
 MARKER_PREFIX = "CI result identity "
 MARKER = re.compile(
-    re.escape(MARKER_PREFIX) + r"v1:([0-9a-f]{40}):([0-9a-f]{40}):"
-    r"([0-9a-f]{40}):([0-9a-f]{64})\Z"
+    re.escape(MARKER_PREFIX) + r"v2:([0-9a-f]{40}):([0-9a-f]{40}):"
+    r"([0-9a-f]{40}):(" + FINGERPRINT.pattern + r")\Z"
 )
 MAX_PAGES = 10
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -39,6 +42,10 @@ TIMEOUT_SECONDS = 8
 
 class ReuseUnavailable(Exception):
     """An input or observation cannot establish a reusable result."""
+
+    def __init__(self, message: str, reason: str = "invalid_evidence"):
+        super().__init__(message)
+        self.reason = reason
 
 
 class NoRedirects(urllib.request.HTTPRedirectHandler):
@@ -101,9 +108,9 @@ class GitHub:
         raise ReuseUnavailable("GitHub API collection exceeded the page limit")
 
 
-def require(condition: bool, reason: str) -> None:
+def require(condition: bool, message: str, reason: str = "invalid_evidence") -> None:
     if not condition:
-        raise ReuseUnavailable(reason)
+        raise ReuseUnavailable(message, reason)
 
 
 def checked_sha(value: object, description: str) -> str:
@@ -126,7 +133,7 @@ def repository_name(env: dict) -> str:
 
 def queue_context(event: dict, env: dict) -> tuple[str, str, int]:
     require(env.get("GITHUB_EVENT_NAME") == "merge_group", "this is not a merge queue run")
-    require(env.get("GITHUB_RUN_ATTEMPT") == "1", "queue reruns use fresh validation")
+    require(env.get("GITHUB_RUN_ATTEMPT") == "1", "queue reruns use fresh validation", "queue_rerun")
     group = event.get("merge_group", {})
     require(isinstance(group, dict), "merge group is missing")
     require(group.get("base_ref") == "refs/heads/main", "queue base is not main")
@@ -147,26 +154,26 @@ def validate_run(run: dict, repository: str, workflow: dict, head: str, fork: st
     require(run.get("workflow_id") == workflow["id"] and run.get("path") == workflow["path"],
             "source run uses another workflow")
     require(run.get("head_sha") == head, "source run tests another PR head")
-    require(run.get("run_attempt") == 1, "source reruns use fresh validation")
+    require(run.get("run_attempt") == 1, "source reruns use fresh validation", "source_rerun")
     require(run.get("status") == "completed" and run.get("conclusion") == "success",
-            "latest source run did not complete successfully")
+            "latest source run did not complete successfully", "source_not_successful")
 
 
-def prepare(event: dict, env: dict, api: GitHub, workflow_file: str) -> dict:
+def prepare(event: dict, env: dict, api: GitHub, workflow_file: str, details: dict) -> dict:
     """Authenticate one prior successful run; individual jobs still compare runtime inputs."""
     require(workflow_file == "build.yml", "workflow is not supported for result reuse")
     repository = repository_name(env)
     prefix = "repos/" + repository
     candidate, base, number = queue_context(event, env)
     require(api.get(prefix + "/git/ref/heads/main").get("object", {}).get("sha") == base,
-            "main advanced beyond the queue base")
+            "main advanced beyond the queue base", "base_changed")
     pull = api.get(prefix + f"/pulls/{number}")
     require(pull.get("state") == "open" and not pull.get("draft", False),
             "queue PR is not open and ready")
     require(pull.get("base", {}).get("ref") == "main"
             and pull.get("base", {}).get("repo", {}).get("full_name") == repository
             and pull.get("base", {}).get("sha") == base,
-            "PR base differs from the queue base")
+            "PR base differs from the queue base", "base_changed")
     head = checked_sha(pull.get("head", {}).get("sha"), "PR head")
     fork = pull.get("head", {}).get("repo", {}).get("full_name", "")
     require(isinstance(fork, str) and REPOSITORY.fullmatch(fork) is not None,
@@ -177,13 +184,16 @@ def prepare(event: dict, env: dict, api: GitHub, workflow_file: str) -> dict:
             "workflow identity is unavailable")
     runs = api.collection(prefix + f"/actions/workflows/{workflow['id']}/runs", "workflow_runs",
                           {"event": "pull_request", "head_sha": head})
-    require(bool(runs), "no PR workflow run exists for this head")
+    branch = pull["head"].get("ref")
+    require(isinstance(branch, str) and bool(branch), "PR branch identity is missing")
+    runs = [r for r in runs if r.get("head_branch") == branch
+            and (r.get("head_repository") or {}).get("full_name") == fork]
+    require(bool(runs), "no PR workflow run exists for this fork, branch and head", "no_source_run")
     require(all(isinstance(run.get("id"), int) and isinstance(run.get("created_at"), str)
                 for run in runs), "source run ordering is unavailable")
     run = max(runs, key=lambda item: (item["created_at"], item["id"]))
+    details["source_run"] = f"https://github.com/{repository}/actions/runs/{run['id']}"
     validate_run(run, repository, workflow, head, fork)
-    require(run.get("head_branch") == pull.get("head", {}).get("ref"),
-            "source run belongs to another PR branch")
     jobs = api.collection(prefix + f"/actions/runs/{run['id']}/jobs", "jobs", {"filter": "all"})
     require(bool(jobs), "source workflow jobs are missing")
     names = [job.get("name") for job in jobs]
@@ -200,14 +210,17 @@ def prepare(event: dict, env: dict, api: GitHub, workflow_file: str) -> dict:
         if not records:
             continue
         require(len(records) == 1, "source job has multiple input records")
-        marker = MARKER.fullmatch(records[0].get("name", ""))
+        record = records[0]
+        if (record.get("name") == MARKER_PREFIX and record.get("status") == "completed"
+                and record.get("conclusion") == "skipped"):
+            continue
+        marker = MARKER.fullmatch(record.get("name", ""))
         require(marker is not None, "source job input record is malformed")
         require(job.get("run_id") == run["id"] and job.get("run_attempt") == 1
                 and isinstance(job.get("runner_id"), int) and job["runner_id"] > 0
                 and job.get("status") == "completed" and job.get("conclusion") == "success",
                 "input record does not belong to a successful executed source job")
-        require(records[0].get("status") == "completed"
-                and records[0].get("conclusion") == "success",
+        require(record.get("status") == "completed" and record.get("conclusion") == "success",
                 "source input record did not execute successfully")
         actual, recorded_base, recorded_head, fingerprint = marker.groups()
         require(recorded_base == base and recorded_head == head,
@@ -230,11 +243,11 @@ def prepare(event: dict, env: dict, api: GitHub, workflow_file: str) -> dict:
     queued = commit(candidate)
     tested = commit(checkout)
     require([parent.get("sha") for parent in queued["parents"]] == [base],
-            "queue candidate is not a single PR on its base")
+            "queue candidate is not a single PR on its base", "queue_parents_changed")
     require([parent.get("sha") for parent in tested["parents"]] == [base, head],
-            "PR build did not test this exact base and PR head")
+            "PR build did not test this exact base and PR head", "tested_parents_changed")
     require(queued["tree"]["sha"] == tested["tree"]["sha"],
-            "PR and queue runs have different file trees")
+            "PR and queue runs have different file trees", "tree_changed")
     policy_trees = []
     root_trees = {}
     for sha in (base, head, checkout, candidate):
@@ -251,19 +264,24 @@ def prepare(event: dict, env: dict, api: GitHub, workflow_file: str) -> dict:
         policy_trees.append(checked_sha(policies[0].get("sha"), "CI policy tree"))
     # The API's PR-head SHA is authoritative. Checking it also prevents a modified PR workflow
     # from authenticating its own fabricated marker by naming an unrelated merge commit.
-    require(len(set(policy_trees)) == 1, "CI workflow or helper policy changed")
+    require(len(set(policy_trees)) == 1, "CI workflow or helper policy changed", "policy_changed")
     current = api.get(prefix + f"/actions/runs/{run['id']}")
     validate_run(current, repository, workflow, head, fork)
     require(current.get("id") == run["id"], "source run identity changed")
-    return {"version": 1, "repository": repository, "workflow": workflow_file,
+    return {"version": 2, "repository": repository, "workflow": workflow_file,
             "workflow_id": workflow["id"], "path": workflow["path"], "run_id": run["id"],
             "head_repository": fork, "head_sha": head, "base_sha": base,
             "checkout_sha": checkout, "queue_sha": candidate, "jobs": markers}
 
 
-def runtime_fingerprint(env: dict, toolchain: str, components: list[str], nextest: bool,
-                        ffi_changed: str | None, probe=None) -> str:
-    """Hash the installed Rust tools, runner image, and event-dependent test selection."""
+def read_command(command: list[str], directory: str) -> str:
+    return subprocess.run(command, cwd=directory, check=True, capture_output=True,
+                          text=True, timeout=TIMEOUT_SECONDS).stdout.strip()
+
+
+def runtime_inputs(env: dict, toolchain: str, components: list[str], nextest: bool,
+                   ffi_changed: str | None, probe=read_command) -> dict:
+    """Read the hosted image and probe Rust tools outside the checkout."""
     require(env.get("RUSTUP_TOOLCHAIN") == toolchain,
             "job does not retain the fingerprinted Rust toolchain")
     image = {}
@@ -291,30 +309,30 @@ def runtime_fingerprint(env: dict, toolchain: str, components: list[str], nextes
         commands.append(("nextest", ["cargo", "nextest", "--version"], "cargo-nextest "))
     versions = {}
     for name, command, expected in commands:
-        arguments = ["rustup", "run", toolchain, *command]
-        if probe is None:
-            result = subprocess.run(arguments, cwd=directory, check=True, capture_output=True,
-                                    text=True, timeout=TIMEOUT_SECONDS)
-            output = result.stdout.strip()
-        else:
-            output = probe(arguments, directory).strip()
+        output = probe(["rustup", "run", toolchain, *command], directory).strip()
         require(output.startswith(expected) and len(output) <= 16 * 1024,
                 name + " version is unavailable")
         versions[name] = output
-    data = {"version": 1, "toolchain": toolchain, "image": image, "tools": versions,
-            "ffi_changed": ffi_changed}
-    encoded = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
-    return hashlib.sha256(encoded).hexdigest()
+    return {"toolchain": toolchain, "image": image, **versions, "ffi_changed": ffi_changed}
 
 
-def job_result(event: dict, env: dict, args: argparse.Namespace, api=None, probe=None) -> dict:
+def runtime_fingerprint(inputs: dict) -> str:
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+    tags = [digest(inputs.get(key))[:4] for key in RUNTIME_FIELDS]
+    return ".".join([digest(inputs), *tags])
+
+
+def job_result(event: dict, env: dict, args: argparse.Namespace, details: dict, api=None,
+               probe=read_command) -> dict:
     """Record PR inputs, or reuse one authenticated job with identical current runtime inputs."""
     result = {"reuse": "false"}
     event_name = env.get("GITHUB_EVENT_NAME")
     if event_name not in ("pull_request", "merge_group"):
         return result
     repository = repository_name(env)
-    require(env.get("GITHUB_RUN_ATTEMPT") == "1", "reruns use fresh validation")
+    require(env.get("GITHUB_RUN_ATTEMPT") == "1", "reruns use fresh validation", "rerun")
     if args.job_name.startswith("test ("):
         require(args.ffi_changed in ("true", "false"),
                 "native tests require FFI selection evidence")
@@ -322,9 +340,10 @@ def job_result(event: dict, env: dict, args: argparse.Namespace, api=None, probe
     if event_name == "merge_group":
         candidate, base, _ = queue_context(event, env)
         raw = env.get("CI_REUSE_SOURCE", "")
-        require(bool(raw) and len(raw) <= MAX_SOURCE_BYTES, "no verified PR source is available")
+        require(bool(raw) and len(raw) <= MAX_SOURCE_BYTES, "see Find reusable PR build",
+                "no_preflight_proof")
         source = json.loads(raw)
-        require(isinstance(source, dict) and source.get("version") == 1
+        require(isinstance(source, dict) and source.get("version") == 2
                 and source.get("repository") == repository
                 and source.get("workflow") == "build.yml"
                 and source.get("path") == ".github/workflows/build.yml"
@@ -337,6 +356,7 @@ def job_result(event: dict, env: dict, args: argparse.Namespace, api=None, probe
                 and isinstance(source.get("run_id"), int) and source["run_id"] > 0
                 and isinstance(source.get("workflow_id"), int) and source["workflow_id"] > 0,
                 "source proof identity is incomplete")
+        details["source_run"] = f"https://github.com/{repository}/actions/runs/{source['run_id']}"
     else:
         pull = event.get("pull_request", {})
         require(pull.get("base", {}).get("ref") == "main"
@@ -345,15 +365,24 @@ def job_result(event: dict, env: dict, args: argparse.Namespace, api=None, probe
         base = checked_sha(pull.get("base", {}).get("sha"), "PR base")
         head = checked_sha(pull.get("head", {}).get("sha"), "PR head")
         checkout = checked_sha(env.get("GITHUB_SHA"), "PR merge checkout")
-    fingerprint = runtime_fingerprint(env, args.toolchain, args.component, args.nextest,
-                                      args.ffi_changed, probe)
-    result["identity"] = ":".join(("v1", checkout, base, head, fingerprint))
+    require(probe(["git", "rev-parse", "--verify", "HEAD"], env["GITHUB_WORKSPACE"]) == checkout,
+            "checked-out HEAD differs from the event SHA", "checkout_mismatch")
+    inputs = runtime_inputs(env, args.toolchain, args.component, args.nextest,
+                            args.ffi_changed, probe)
+    fingerprint = runtime_fingerprint(inputs)
+    result["identity"] = ":".join(("v2", checkout, base, head, fingerprint))
     if source is None:
+        details["inputs"] = inputs
         return result
     expected = source["jobs"].get(args.job_name)
     require(isinstance(expected, str) and FINGERPRINT.fullmatch(expected) is not None,
-            "source job did not publish an authenticated input record")
-    require(expected == fingerprint, "compiler, runner image, or test selection changed")
+            "source job did not publish an authenticated input record", "no_job_record")
+    if expected != fingerprint:
+        changed = [key for key, old, new in zip(RUNTIME_FIELDS, expected.split(".")[1:],
+                                                fingerprint.split(".")[1:]) if old != new]
+        details["changed"] = changed
+        details["inputs"] = inputs
+        raise ReuseUnavailable("compare runtime inputs with the source job log", "runtime_changed")
     if api is None:
         api = GitHub(env.get("GITHUB_TOKEN", ""))
     current = api.get(f"repos/{repository}/actions/runs/{source['run_id']}")
@@ -377,7 +406,7 @@ def write_outputs(outputs: dict, env: dict) -> None:
             output.write(name + "=" + value + "\n")
 
 
-def main(argv=None, env=None, api=None, probe=None) -> int:
+def main(argv=None, env=None, api=None, probe=read_command) -> int:
     """Write only complete proofs; every expected evidence failure requests normal CI."""
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -389,37 +418,36 @@ def main(argv=None, env=None, api=None, probe=None) -> int:
     job_parser.add_argument("--component", choices=("clippy", "miri"), action="append",
                             default=[])
     job_parser.add_argument("--nextest", action="store_true")
-    job_parser.add_argument("--ffi-changed", choices=("true", "false"))
+    job_parser.add_argument("--ffi-changed")
     args = parser.parse_args(argv)
     env = dict(os.environ if env is None else env)
     outputs = {"source": ""} if args.command == "prepare" else {"reuse": "false"}
+    details = {"decision": "run_fresh", "reason": "unsupported_event"}
+    if args.command == "job":
+        details["job"] = args.job_name
     try:
-        if args.command == "prepare" and env.get("GITHUB_EVENT_NAME") != "merge_group":
-            reason = "fresh validation outside the merge queue"
-        elif args.command == "job" and env.get("GITHUB_EVENT_NAME") not in (
-                "pull_request", "merge_group"):
-            reason = "fresh validation outside PR and queue runs"
-        else:
-            event = read_event(env)
-            if args.command == "prepare":
-                api = api or GitHub(env.get("GITHUB_TOKEN", ""))
-                source = prepare(event, env, api, args.workflow)
-                serialized = json.dumps(source, sort_keys=True, separators=(",", ":"))
-                require(len(serialized) <= MAX_SOURCE_BYTES,
-                        "source proof exceeds the output limit")
-                outputs["source"] = serialized
-                reason = f"verified PR build run {source['run_id']} for per-job input comparison"
+        event_name = env.get("GITHUB_EVENT_NAME")
+        if args.command == "prepare" and event_name == "merge_group":
+            api = api or GitHub(env.get("GITHUB_TOKEN", ""))
+            source = prepare(read_event(env), env, api, args.workflow, details)
+            serialized = json.dumps(source, sort_keys=True, separators=(",", ":"))
+            require(len(serialized) <= MAX_SOURCE_BYTES, "source proof exceeds the output limit")
+            outputs["source"] = serialized
+            details.update(decision="source_verified", reason="matching_pr_build")
+        elif args.command == "job" and event_name in ("pull_request", "merge_group"):
+            outputs = job_result(read_event(env), env, args, details, api, probe)
+            if outputs["reuse"] == "true":
+                details.update(decision="would_reuse", reason="matching_inputs")
             else:
-                outputs = job_result(event, env, args, api, probe)
-                reason = ("reusing matching successful PR job" if outputs["reuse"] == "true"
-                          else "recorded inputs; running validation")
+                details.update(decision="recorded", reason="pr_inputs")
     except (ReuseUnavailable, OSError, ValueError, KeyError, TypeError, AttributeError,
             subprocess.SubprocessError) as error:
         # Outputs are committed together only after verification; a failed proof never leaves a
         # partially written reuse=true or source result for subsequent steps to consume.
         outputs = {"source": ""} if args.command == "prepare" else {"reuse": "false"}
-        reason = "fresh validation: " + str(error)
-    print("CI result reuse: " + reason.replace("\n", " ").replace("\r", " "))
+        reason = error.reason if isinstance(error, ReuseUnavailable) else "evidence_unavailable"
+        details.update(reason=reason, message=str(error))
+    print("CI result reuse: " + json.dumps(details, sort_keys=True))
     write_outputs(outputs, env)
     return 0
 

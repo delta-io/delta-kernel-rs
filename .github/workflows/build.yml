@@ -96,23 +96,9 @@ jobs:
           if [ -f .github/scripts/ci_reuse.py ]; then
             python3 -I .github/scripts/ci_reuse.py prepare --workflow build.yml
           else
-            echo "The queue base has no result verifier; running fresh CI."
+            echo 'CI result reuse: {"decision":"run_fresh","reason":"no_base_verifier"}'
             echo "source=" >> "$GITHUB_OUTPUT"
           fi
-
-  ci-reuse-tests:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
-        with:
-          python-version: "3.12"
-      - name: Install workflow test dependencies
-        run: python -m pip install --no-deps PyYAML==6.0.3
-      - name: Test CI result verification and workflow guards
-        run: python -m unittest discover --start-directory .github/scripts/tests --pattern 'test_*.py'
 
   benchmark-scripts:
     runs-on: ubuntu-latest
@@ -162,6 +148,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
       - name: Install nightly with rustfmt
         uses: actions-rust-lang/setup-rust-toolchain@150fca883cd4034361b621bd4e6a9d34e5143606 # v1.15.4
         with:
@@ -170,6 +158,13 @@ jobs:
           components: rustfmt
       - name: format
         run: cargo +nightly fmt -- --check
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12"
+      - name: Install workflow test dependencies
+        run: python -m pip install --no-deps PyYAML==6.0.3
+      - name: Test CI result verification and workflow guards
+        run: python -m unittest discover --start-directory .github/scripts/tests --pattern 'test_*.py'
 
   msrv:
     runs-on: ubuntu-latest
@@ -232,9 +227,6 @@ jobs:
       RUSTDOCFLAGS: -D warnings
       RUSTUP_TOOLCHAIN: stable
     steps:
-      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
-        with:
-          python-version: "3.12"
       - name: Install minimal stable
         uses: actions-rust-lang/setup-rust-toolchain@150fca883cd4034361b621bd4e6a9d34e5143606 # v1.15.4
         with:
@@ -249,25 +241,33 @@ jobs:
         shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          CI_REUSE_SOURCE: ${{ needs.ci-reuse.result == 'success' && needs.ci-reuse.outputs.source || '' }}
+          CI_REUSE_SOURCE: &reuse-source ${{ needs.ci-reuse.result == 'success' && needs.ci-reuse.outputs.source || '' }}
+          CI_PYTHON: &hosted-python ${{ runner.os == 'Windows' && 'python' || 'python3' }}
         run: >-
-          python -I .github/scripts/ci_reuse.py job
+          "$CI_PYTHON" -I .github/scripts/ci_reuse.py job
           --job-name "docs" --toolchain stable
       # This name is recorded by Actions before caches or PR commands can execute.
-      - name: CI result identity ${{ steps.ci-reuse.outputs.identity }}
+      - &record-identity
+        name: CI result identity ${{ steps.ci-reuse.outputs.identity }}
         if: steps.ci-reuse.outcome == 'success' && steps.ci-reuse.outputs.identity != ''
         shell: bash
         run: ':'
-      # Only trusted preflight plus this successful guard can authorize omitting work.
-      - &authorize-reuse
-        name: Reuse verified PR job
-        id: reused
+      - &verified-match
+        name: Would reuse verified PR job
+        id: verified-match
         if: >-
           github.event_name == 'merge_group'
           && needs.ci-reuse.result == 'success'
           && needs.ci-reuse.outputs.source != ''
           && steps.ci-reuse.outcome == 'success'
           && steps.ci-reuse.outputs.reuse == 'true'
+        shell: bash
+        run: ':'
+      # Observe matches by default. Only enforcement may skip the original validation.
+      - &authorize-reuse
+        name: Reuse verified PR job
+        id: reused
+        if: steps.verified-match.outcome == 'success' && vars.CI_REUSE_MODE == 'enforce'
         shell: bash
         run: ':'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -316,9 +316,6 @@ jobs:
           - ubuntu-latest
           - windows-latest
     steps:
-      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
-        with:
-          python-version: "3.12"
       - name: Install minimal stable with clippy
         uses: actions-rust-lang/setup-rust-toolchain@150fca883cd4034361b621bd4e6a9d34e5143606 # v1.15.4
         with:
@@ -334,14 +331,13 @@ jobs:
         shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          CI_REUSE_SOURCE: ${{ needs.ci-reuse.result == 'success' && needs.ci-reuse.outputs.source || '' }}
+          CI_REUSE_SOURCE: *reuse-source
+          CI_PYTHON: *hosted-python
         run: >-
-          python -I .github/scripts/ci_reuse.py job
+          "$CI_PYTHON" -I .github/scripts/ci_reuse.py job
           --job-name "build (${{ matrix.os }})" --toolchain stable --component clippy
-      - name: CI result identity ${{ steps.ci-reuse.outputs.identity }}
-        if: steps.ci-reuse.outcome == 'success' && steps.ci-reuse.outputs.identity != ''
-        shell: bash
-        run: ':'
+      - *record-identity
+      - *verified-match
       - *authorize-reuse
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: *run-fresh
@@ -400,7 +396,8 @@ jobs:
   test:
     needs: ci-reuse
     if: ${{ !cancelled() }}
-    name: test (${{ matrix.os }}${{ matrix.config == 'no-declarative-plans' && ', no-decl' || '' }})
+    name: &native-test-name >-
+      test (${{ matrix.os }}${{ matrix.config == 'no-declarative-plans' && ', no-decl' || '' }})
     env:
       RUSTUP_TOOLCHAIN: stable
     runs-on: ${{ matrix.os }}
@@ -415,9 +412,6 @@ jobs:
           - all-features
           - no-declarative-plans
     steps:
-      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
-        with:
-          python-version: "3.12"
       - name: Install minimal stable with clippy and rustfmt
         uses: actions-rust-lang/setup-rust-toolchain@150fca883cd4034361b621bd4e6a9d34e5143606 # v1.15.4
         with:
@@ -429,6 +423,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
       - uses: dorny/paths-filter@de90cc6fb38fc0963ad72b210f1f284cd68cea36 # v3.0.2
         id: filter
+        if: matrix.config == 'all-features'
         with:
           filters: |
             ffi:
@@ -442,16 +437,15 @@ jobs:
         shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          CI_REUSE_SOURCE: ${{ needs.ci-reuse.result == 'success' && needs.ci-reuse.outputs.source || '' }}
-          CI_JOB_NAME: test (${{ matrix.os }}${{ matrix.config == 'no-declarative-plans' && ', no-decl' || '' }})
-          FFI_CHANGED: ${{ steps.filter.outputs.ffi }}
+          CI_REUSE_SOURCE: *reuse-source
+          CI_PYTHON: *hosted-python
+          CI_JOB_NAME: *native-test-name
+          FFI_CHANGED: ${{ matrix.config == 'no-declarative-plans' && 'false' || steps.filter.outputs.ffi }}
         run: >-
-          python -I .github/scripts/ci_reuse.py job
+          "$CI_PYTHON" -I .github/scripts/ci_reuse.py job
           --job-name "$CI_JOB_NAME" --toolchain stable --nextest --ffi-changed "$FFI_CHANGED"
-      - name: CI result identity ${{ steps.ci-reuse.outputs.identity }}
-        if: steps.ci-reuse.outcome == 'success' && steps.ci-reuse.outputs.identity != ''
-        shell: bash
-        run: ':'
+      - *record-identity
+      - *verified-match
       - *authorize-reuse
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: *run-fresh
@@ -472,7 +466,7 @@ jobs:
           mkdir -p target/ci-telemetry
           bash .github/scripts/runner-info.sh | tee target/ci-telemetry/runner-info.txt
       - name: all-features tests
-        if: ${{ (steps.reused.outcome != 'success') && (matrix.config == 'all-features') }}
+        if: ${{ steps.reused.outcome != 'success' && matrix.config == 'all-features' }}
         shell: bash
         env:
           FFI_CHANGED: ${{ steps.filter.outputs.ffi }}
@@ -486,7 +480,7 @@ jobs:
           grep -q 'invalid_field' <<< "$output"
           grep -q 'Invalid uuid' <<< "$output"
       - name: no-declarative-plans tests
-        if: ${{ (steps.reused.outcome != 'success') && (matrix.config == 'no-declarative-plans') }}
+        if: ${{ steps.reused.outcome != 'success' && matrix.config == 'no-declarative-plans' }}
         shell: bash
         run: |
           cargo nextest run --locked -p delta_kernel -p acceptance --no-default-features --features internal-api,prettyprint,test-utils,integration-test,arrow,arrow-conversion,arrow-expression,schema-diff,check-constraints-in-dev,adaptive-metadata-in-dev,default-engine-base -E 'not test(read_table_version_hdfs) and not test(invalid_handle_code)'
@@ -496,7 +490,7 @@ jobs:
         shell: bash
         run: test -s target/nextest/default/junit.xml
       - name: Upload test timings and runner information
-        if: ${{ (steps.reused.outcome != 'success') && (always()) }}
+        if: ${{ always() && steps.reused.outcome != 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: tests-${{ matrix.os }}-${{ matrix.config }}-${{ github.run_attempt }}
@@ -655,7 +649,7 @@ jobs:
   miri:
     needs: ci-reuse
     if: ${{ !cancelled() }}
-    name: "Miri (shard ${{ matrix.partition }}/5)"
+    name: &miri-job-name "Miri (shard ${{ matrix.partition }}/5)"
     runs-on: ubuntu-latest
     env:
       # Use the latest nightly so CI gets Miri fixes and new checks without manual pin updates.
@@ -667,9 +661,6 @@ jobs:
       matrix:
         partition: [1, 2, 3, 4, 5]
     steps:
-      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
-        with:
-          python-version: "3.12"
       - name: Install Miri
         run: rustup toolchain install "$MIRI_TOOLCHAIN" --component miri
       - uses: taiki-e/install-action@98ec31d284eb962f41c14065e9391a955aa810cf # nextest
@@ -684,14 +675,14 @@ jobs:
         shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          CI_REUSE_SOURCE: ${{ needs.ci-reuse.result == 'success' && needs.ci-reuse.outputs.source || '' }}
+          CI_REUSE_SOURCE: *reuse-source
+          CI_PYTHON: *hosted-python
+          CI_JOB_NAME: *miri-job-name
         run: >-
-          python -I .github/scripts/ci_reuse.py job
-          --job-name "Miri (shard ${{ matrix.partition }}/5)" --toolchain nightly --component miri --nextest
-      - name: CI result identity ${{ steps.ci-reuse.outputs.identity }}
-        if: steps.ci-reuse.outcome == 'success' && steps.ci-reuse.outputs.identity != ''
-        shell: bash
-        run: ':'
+          "$CI_PYTHON" -I .github/scripts/ci_reuse.py job
+          --job-name "$CI_JOB_NAME" --toolchain nightly --component miri --nextest
+      - *record-identity
+      - *verified-match
       - *authorize-reuse
       # Fresh rust-src timestamps make Miri rebuild its sysroot after a toolchain install.
       - name: Prepare Miri sysroot
@@ -736,7 +727,7 @@ jobs:
         if: *run-fresh
         run: test -s target/nextest/default-miri/junit.xml
       - name: Upload Miri timings and runner information
-        if: ${{ (steps.reused.outcome != 'success') && (always()) }}
+        if: ${{ always() && steps.reused.outcome != 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: miri-${{ matrix.partition }}-${{ github.run_attempt }}

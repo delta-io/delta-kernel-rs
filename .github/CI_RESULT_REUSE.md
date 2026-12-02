@@ -1,86 +1,77 @@
-# Reusing PR build results in the merge queue
+# Merge queue CI result reuse
 
-`build.yml` can reuse a successful PR job when the merge queue candidate has the same tested
-inputs. GitHub still owns queue ordering and requires the existing check names. Every matrix
-job starts on its normal runner; a verified match skips compilation, tests, and cache operations
-inside that job.
+`build.yml` can reuse successful PR results for build/Clippy, native tests, rustdoc, and Miri.
+Every queue job still starts on its usual runner and reports its existing check name.
 
-The supported jobs are Rust build/Clippy, native tests, rustdoc, and Miri. Format, FFI builds,
-MSRV checks, coverage, semver, and PR metadata checks run normally. Semver has a different
-comparison baseline on PR and queue events. FFI and MSRV also have moving package or tool inputs
-that this verifier does not authenticate.
+## Rollout
 
-## What a match proves
+- **Observe (default).** Leave the repository Actions variable `CI_REUSE_MODE` unset. A verified
+  match marks **Would reuse verified PR job** successful, then CI runs the full job.
+- **Enforce.** Set `CI_REUSE_MODE=enforce`. A verified match also marks **Reuse verified PR job**
+  successful and skips the job's compilation, tests, and cache steps. Unset it to resume observing.
+- **Remove the rollout switch.** Once enforcement is permanent, remove
+  `&& vars.CI_REUSE_MODE == 'enforce'` from the shared **Reuse verified PR job** step.
 
-A queue-only preflight executes `.github/scripts/ci_reuse.py` from the immutable queue base,
-with read-only GitHub permissions. It requires:
+The verifier runs in both modes. Pushes to `main` still execute the full build and populate caches.
 
-- The queue targets `main`, and live `main` still equals the candidate's base revision.
-- The candidate is a single squash commit directly on that base, for the current open PR head.
-- The latest PR run of this repository's build workflow completed successfully on its first
-  attempt. It belongs to the expected fork and branch.
-- GitHub reports real executed source jobs and successful input-record steps. Check-only records,
-  duplicate names, malformed records, missing pages, and ambiguous results are rejected.
-- The recorded PR merge commit has exactly the expected base and PR-head parents. Its Git tree
-  equals the queue candidate's Git tree.
-- The `.github` Git subtree matches the trusted base in the PR head, tested merge commit, and
-  queue candidate. Changes to workflows, helper code, or other CI policy require fresh work.
+## What qualifies
 
-A source job records its identity in a GitHub-evaluated step name before cache restoration or
-PR commands execute. This includes the actual checkout, base, PR head, and a runtime fingerprint.
-The source workflow and helper must match the trusted policy before the record is accepted.
-A PR-uploaded archive, label, or file cannot authorize reuse.
+The queue preflight runs the verifier from the immutable queue base with read-only permissions.
+It checks the live `main` revision, the open PR, and the latest build run for the PR head in its
+fork and branch. Both queue and source runs must be on their first attempt and the source run
+must have succeeded. The tested PR merge commit must have the exact base and head as parents.
+The single-parent queue commit must have the same base and file tree. The `.github` subtree must
+match the base in the PR head, tested merge commit, and queue commit.
 
-Each queue job independently compares its actual hosted image, OS, architecture, Rust compiler,
-Cargo, and rustdoc with that source job. Build jobs also compare Clippy; Miri jobs compare Miri
-and nextest; native tests compare nextest and the resolved `FFI_CHANGED` flag. That flag matters
-because the pinned path filter uses different mechanisms on PR and queue events. The explicit
-`RUSTUP_TOOLCHAIN` keeps checkout contents and nested directories from changing the selected
-compiler after its identity is recorded.
+A source job records its checkout and runtime identity in an Actions step before running project
+commands. Each queue job needs its own successful source record, compares its hosted image,
+OS, architecture and installed Rust tools, and rechecks the source run. Native all-features
+tests also compare the FFI path-filter result because it selects an additional test. An absent
+source marker sends that job through fresh CI. Missing preflight evidence sends all jobs through
+fresh CI, including on the PR that introduces the verifier.
 
-Each queue job rechecks that the source run remains successful on its first attempt. A source
-rerun or queue rerun uses fresh validation. A new queue candidate gets a new proof tied to its
-own immutable commit and base. Advancing `main` never transfers an old proof to that candidate.
+The candidate's workflow YAML controls checkout, conditions, and commands. Changes to that YAML
+still need workflow review. The base verifier authenticates the evidence consumed by those
+conditions. Reuse assumes the validated workload depends on the tested files and recorded inputs.
+Keep workloads that depend on the event, Git history, or mutable external state fresh unless the
+verifier accounts for those inputs.
 
-## Misses and failures
+## Check rollout results
 
-Normal validation is the default. No matching run, changed source/base/policy, another image or
-compiler, missing component metadata, unsupported events, expired run data, and GitHub API
-failures all request fresh work. The API client uses bounded read-only requests and rejects
-redirects rather than forwarding the token.
+In **Find reusable PR build**, the preflight logs its decision once. In each supported job,
+**Check for a matching job result** logs a `CI result reuse: ` JSON record with the decision,
+reason, job name, source-run URL when known, and changed fingerprint dimensions on a mismatch.
 
-The guard is best-effort. A separate GitHub-controlled step authorizes reuse only on a queue
-event with a successful, nonempty trusted preflight and an actual successful guard outcome with
-`reuse=true`. A PR-modified helper cannot authorize skipping work when preflight rejected its
-policy. Every expensive step checks this authorization step's outcome. A crash, timeout, missing
-output, or partial output runs the original steps. The identity
-marker also requires a successful producer. Failed or skipped preflight jobs do not implicitly
-skip their dependent build jobs. Cancelling the workflow still cancels validation and leaves
-required checks blocking.
+Choose a window with fewer than 1,000 queue runs (GitHub's filtered search limit). Each attempt
+header is followed by TSV rows for run ID, attempt, job, verifier, prediction, enforcement, and
+final job outcome.
 
-This is a result-reuse decision, not a Cargo artifact-cache hit. On a miss, the existing cache
-restore/build/test path runs unchanged. On a hit, those cache operations are unnecessary.
-All push-to-`main` cache writers and the separate benchmark cache warmer still run after merging.
+```bash
+window=2026-12-01..2026-12-07  # replace with the rollout dates
+api=repos/delta-io/delta-kernel-rs/actions
+gh api --paginate "$api/workflows/build.yml/runs?event=merge_group&created=$window&per_page=100" \
+  --jq '.workflow_runs[] | .id as $id | range(1; .run_attempt + 1) | [$id, .] | @tsv' |
+while read -r run attempt; do
+  printf '# run %s attempt %s\n' "$run" "$attempt"
+  gh api --paginate "$api/runs/$run/attempts/$attempt/jobs?per_page=100" --jq '
+    def step($n): [.steps[]? | select(.name == $n) | .conclusion][0] // "missing";
+    .jobs[] | select(.name | test("^(docs$|build \\(|test \\(|Miri \\()")) |
+    [.run_id, .run_attempt, .name, step("Check for a matching job result"),
+     step("Would reuse verified PR job"), step("Reuse verified PR job"), (.conclusion // .status)]
+    | @tsv'
+done
+```
 
-## Activation and verification
+For each job, divide successful would-reuse steps by first-attempt jobs that reached the verifier.
+Across queue candidates, count those with any or all supported jobs matching. A successful enforced-reuse
+step counts an actual hit. Keep cancellations, missing workers and reruns separate. In observe mode,
+investigate every match whose fresh validation failed and sample misses by reason and runner.
+Compare total runner-minutes and elapsed time from queue arrival to the last required check,
+including preflight and checks that always run.
 
-The preflight reads the verifier from the queue base. If that base has no verifier, it returns
-no proof and runs normal CI. This makes the introduction PR a cold start. Its own CI-policy
-changes also prevent reuse. Later PRs can match once their CI policy equals `main`.
-
-No branch-protection migration, new secret, write token, archive cache, or repository setting is
-required. To disable reuse, skip the `ci-reuse` preflight job; absent proof runs fresh validation.
-
-Run the verifier and workflow-contract tests with:
+The required `format` job runs the verifier and workflow-contract tests. To run them locally:
 
 ```bash
 python -m pip install --no-deps PyYAML==6.0.3
 python -m unittest discover --start-directory .github/scripts/tests --pattern 'test_*.py'
 ```
-
-The workflow tests check the actual fresh-work expressions, matrix check names, producer ordering,
-read-only permissions, and post-merge cache policy. Unit tests exercise API pagination, source
-identity, altered inputs, reruns, malformed evidence, genuine-job checks, and failure fallback.
-Hosted PR CI must also confirm that Actions records the dynamic identity step names and that the
-fingerprint commands work on each supported runner. A successful queue reuse hit is observable
-in the guard's log as `reusing matching successful PR job`.
