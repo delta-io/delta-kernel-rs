@@ -179,6 +179,21 @@ impl DeltaError {
         )
     }
 
+    /// Reports staged domain metadata additions on a table without domainMetadata support.
+    pub fn domain_metadata_not_supported(
+        domain_names: &[&str],
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaDomainMetadataNotSupported,
+            vec![DeltaErrorParameter::new(
+                "domainNames",
+                domain_names.join(", "),
+            )],
+            source,
+        )
+    }
+
     /// Reports a scan of a table whose schema has no columns.
     pub fn read_table_without_columns(
         table_name: impl ToString,

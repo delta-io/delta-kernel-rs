@@ -28,6 +28,8 @@ pub enum DeltaErrorCondition {
     DeltaDeletionVectorChecksumMismatch,
     /// `DELTA_DELETION_VECTOR_SIZE_MISMATCH` (SQLSTATE `XXKDS`).
     DeltaDeletionVectorSizeMismatch,
+    /// `DELTA_DOMAIN_METADATA_NOT_SUPPORTED` (SQLSTATE `0A000`).
+    DeltaDomainMetadataNotSupported,
     /// `DELTA_DUPLICATE_COLUMNS_FOUND.EXISTING_SCHEMA` (SQLSTATE `42711`).
     DeltaDuplicateColumnsFoundExistingSchema,
     /// `DELTA_DUPLICATE_COLUMNS_FOUND.PARTITION_COLUMNS` (SQLSTATE `42711`).
@@ -114,6 +116,12 @@ impl DeltaErrorCondition {
                 sql_state: Some("XXKDS"),
                 parameter_names: &[],
                 message_template: "Deletion vector integrity check failed. Encountered a size mismatch.",
+            },
+            Self::DeltaDomainMetadataNotSupported => ConditionMetadata {
+                name: "DELTA_DOMAIN_METADATA_NOT_SUPPORTED",
+                sql_state: Some("0A000"),
+                parameter_names: &["domainNames"],
+                message_template: "Detected DomainMetadata action(s) for domains <domainNames>, but DomainMetadataTableFeature is not enabled.",
             },
             Self::DeltaDuplicateColumnsFoundExistingSchema => ConditionMetadata {
                 name: "DELTA_DUPLICATE_COLUMNS_FOUND.EXISTING_SCHEMA",
