@@ -19,6 +19,7 @@ automatically.
 | Writing or updating a PR description | `.github/PULL_REQUEST_TEMPLATE.md` |
 | Any user-guide edit | `docs/user-guide/CLAUDE.md` |
 | Writing or changing a test, test helper, or test table | `AGENTS/testing.md` |
+| Auditing or removing implementation comments | `tools/comments/README.md` and `docs/comment-audit-plan.md` |
 | Adding test data under `kernel/tests/data/` | `kernel/tests/README.md` |
 | Finding the module that owns a behavior | `AGENTS/architecture.md` |
 | Changing metric events, reporters, or tracing layers | `kernel/src/metrics/README.md` |
@@ -98,9 +99,10 @@ cargo check-no-default-engine
 cargo clippy-no-default-kernel-leaves
 ```
 
-Before pushing, run the format, lint, and doc check, then all tests and the doctests. CI runs more
-than that: it passes `--locked`, runs the no-default-features aliases above, verifies the MSRV, and
-runs the `ffi` tests under Miri. `.github/workflows/build.yml` is authoritative.
+Before committing or pushing, run the workspace build, format, lint, and doc checks, then all tests
+and the doctests. CI runs more than that: it passes `--locked`, runs the no-default-features aliases
+above, verifies the MSRV, and runs the `ffi` tests under Miri. `.github/workflows/build.yml` is
+authoritative.
 
 Use `cargo metadata --no-deps` to discover current workspace package names. Read each crate's
 `Cargo.toml` for its feature flags; the manifests are the source of truth.
@@ -290,9 +292,26 @@ A separate "Returns an `Option<ColumnName>`" section would add nothing to the si
 
 - Run `python3 tools/comments/check.py` after source edits. See the
   [comment policy](tools/comments/README.md) for installation and exact scope.
+- Put shared lint, policy, and skill setup in one PR, then use one cleanup PR per module or crate
+  following the [PR scopes](docs/comment-audit-plan.md). Include the module's owned tests,
+  examples, and manifests. Smaller working batches contribute to that module's PR.
+- Inventory and baseline membership do not count as semantic review. Record every file in scope
+  and every implementation comment's reviewed category, reason, and disposition in
+  `docs/comment-audits/<module>.json`. Report partial coverage explicitly; mark a module complete
+  only when every in-scope implementation comment is accounted for.
 - Use `/delete-comment [path]` to review legacy comments. Delete tautologies and stale comments,
-  track excuses in issues, and move decisions into ADRs. Then run the checker with `--prune`.
-- Never expand the baseline or relabel implementation comments as Rustdoc to bypass the rule.
+  track excuses in concrete local issue drafts, and move non-obvious decisions into focused ADRs.
+  Follow the [skill](.agents/skills/delete-comment/SKILL.md) for classification and migration.
+- Keep issue drafts in `docs/comment-issues/` unpublished unless the user explicitly requests
+  publication. Each draft needs the affected symbol, failure mode, and acceptance criteria.
+- Preserve caller contracts, runnable documentation, genuine local unsafe proofs, legal notices,
+  and tool directives. Record their retention separately from implementation-comment categories;
+  a marker alone does not establish that a comment is a safety proof or directive.
+- Keep cleanup behavior-preserving. Put implementation fixes discovered by the audit in follow-up
+  changes, and verify that comment removal did not change executable code.
+- Shrink the baseline with `--prune`; never expand it or relabel implementation comments as
+  Rustdoc, strings, or exempt markers to bypass the rule. Verify cleanup changes before committing
+  or pushing using the [build and test requirements](#build--test-commands).
 
 ### Shared conventions
 
