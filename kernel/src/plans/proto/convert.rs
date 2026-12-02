@@ -1,6 +1,7 @@
 //! Conversions from the kernel plan IR into the prost-generated proto wire types.
 
-use super::plan::agg as proto_agg;
+use super::plan::join_key_type::Kind as JoinKeyTypeKind;
+use super::plan::{JoinKeyPrimitiveType as JoinKeyPrimitive, agg as proto_agg};
 #[cfg(feature = "geo-type-in-dev")]
 use super::schema::EdgeInterpolationAlgorithm as EdgeAlgo;
 use super::schema::SimplePrimitiveType as Simple;
@@ -19,8 +20,9 @@ use crate::expressions::{
     VariadicExpressionOp,
 };
 use crate::plans::ir::nodes::{
-    Agg, Aggregate, DynamicScan, FileType, Filter, Operator, PrefixSum, Project, RelationRef,
-    ScanFile, ScanJson, ScanParquet, SemiJoin, Values, WriteJson, WriteParquet,
+    Agg, Aggregate, DynamicScan, FileType, Filter, JoinKey, JoinKeyField, JoinKeyType, Operator,
+    PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, Values, WriteJson,
+    WriteParquet,
 };
 use crate::plans::ir::plan::{Plan, PlanNode};
 use crate::plans::{IoOperation, Operation};
@@ -335,8 +337,44 @@ impl From<&SemiJoin> for proto_plan::SemiJoinNode {
     fn from(node: &SemiJoin) -> Self {
         proto_plan::SemiJoinNode {
             inverted: node.inverted,
-            probe_keys: convert_vec(&node.probe_keys),
-            build_keys: convert_vec(&node.build_keys),
+            keys: convert_vec(&node.keys),
+        }
+    }
+}
+
+impl From<&JoinKey> for proto_plan::JoinKey {
+    fn from(key: &JoinKey) -> Self {
+        proto_plan::JoinKey {
+            probe: Some(key.probe().into()),
+            build: Some(key.build().into()),
+            key_type: Some(key.key_type().into()),
+        }
+    }
+}
+
+impl From<&JoinKeyType> for proto_plan::JoinKeyType {
+    fn from(key_type: &JoinKeyType) -> Self {
+        let primitive = |primitive: JoinKeyPrimitive| JoinKeyTypeKind::Primitive(primitive as i32);
+        let kind = match key_type {
+            JoinKeyType::Boolean => primitive(JoinKeyPrimitive::Boolean),
+            JoinKeyType::Byte => primitive(JoinKeyPrimitive::Byte),
+            JoinKeyType::Short => primitive(JoinKeyPrimitive::Short),
+            JoinKeyType::Integer => primitive(JoinKeyPrimitive::Integer),
+            JoinKeyType::Long => primitive(JoinKeyPrimitive::Long),
+            JoinKeyType::String => primitive(JoinKeyPrimitive::String),
+            JoinKeyType::Struct(fields) => JoinKeyTypeKind::Struct(proto_plan::JoinKeyStructType {
+                fields: convert_vec(fields),
+            }),
+        };
+        proto_plan::JoinKeyType { kind: Some(kind) }
+    }
+}
+
+impl From<&JoinKeyField> for proto_plan::JoinKeyField {
+    fn from(field: &JoinKeyField) -> Self {
+        proto_plan::JoinKeyField {
+            name: field.name.clone(),
+            key_type: Some((&field.key_type).into()),
         }
     }
 }
@@ -1121,6 +1159,7 @@ mod tests {
 
     #[cfg(feature = "geo-type-in-dev")]
     use super::EdgeAlgo;
+    use super::{JoinKeyPrimitive, JoinKeyTypeKind};
     use crate::actions::deletion_vector::DeletionVectorDescriptor;
     use crate::expressions::{
         ArrayData, BinaryExpressionOp, BinaryPredicateOp, ColumnName, DecimalData, Expression,
@@ -1134,9 +1173,9 @@ mod tests {
         IndirectDataSkippingPredicateEvaluator,
     };
     use crate::plans::ir::nodes::{
-        Agg, Aggregate, DynamicScan, FILE_META_SCHEMA, FileType, Filter, Operator, PrefixSum,
-        Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, StatsAgg, UnionAll,
-        Values, WriteJson, WriteParquet,
+        Agg, Aggregate, DynamicScan, FILE_META_SCHEMA, FileType, Filter, JoinKey, JoinKeyField,
+        JoinKeyType, Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet,
+        SemiJoin, StatsAgg, UnionAll, Values, WriteJson, WriteParquet,
     };
     use crate::plans::ir::plan::{Plan, PlanNode};
     use crate::plans::proto::expressions::expression::Kind as ExprKind;
@@ -1483,7 +1522,7 @@ mod tests {
         "aggregate"
     )]
     #[case(
-        Operator::SemiJoin(SemiJoin { inverted: false, probe_keys: vec![], build_keys: vec![] }),
+        Operator::SemiJoin(SemiJoin { inverted: false, keys: vec![] }),
         "semi_join"
     )]
     #[case(
@@ -1820,16 +1859,78 @@ mod tests {
     #[rstest]
     #[case(true)]
     #[case(false)]
-    fn from_semi_join(#[case] inverted: bool) {
+    fn from_semi_join(#[case] inverted: bool) -> KernelResult<()> {
+        let (probe, build) = (column_name!("p"), column_name!("b"));
+        let key = JoinKey::try_new(
+            probe.clone(),
+            build.clone(),
+            &schema! { nullable "p": LONG },
+            &schema! { nullable "b": LONG },
+        )?;
         let node = SemiJoin {
             inverted,
-            probe_keys: vec![column_name!("p")],
-            build_keys: vec![column_name!("b")],
+            keys: vec![key],
         };
         let proto = proto_plan::SemiJoinNode::from(&node);
         assert_eq!(proto.inverted, inverted);
-        assert_eq!(proto.probe_keys.len(), 1);
-        assert_eq!(proto.build_keys.len(), 1);
+        let expected = proto_plan::JoinKey {
+            probe: Some((&probe).into()),
+            build: Some((&build).into()),
+            key_type: Some(proto_join_key_primitive(JoinKeyPrimitive::Long)),
+        };
+        assert_eq!(proto.keys, [expected]);
+        Ok(())
+    }
+
+    fn proto_join_key_primitive(primitive: JoinKeyPrimitive) -> proto_plan::JoinKeyType {
+        proto_plan::JoinKeyType {
+            kind: Some(JoinKeyTypeKind::Primitive(primitive as i32)),
+        }
+    }
+
+    #[rstest]
+    #[case(JoinKeyType::Boolean, JoinKeyPrimitive::Boolean)]
+    #[case(JoinKeyType::Byte, JoinKeyPrimitive::Byte)]
+    #[case(JoinKeyType::Short, JoinKeyPrimitive::Short)]
+    #[case(JoinKeyType::Integer, JoinKeyPrimitive::Integer)]
+    #[case(JoinKeyType::Long, JoinKeyPrimitive::Long)]
+    #[case(JoinKeyType::String, JoinKeyPrimitive::String)]
+    fn from_join_key_primitive_type(
+        #[case] key_type: JoinKeyType,
+        #[case] expected: JoinKeyPrimitive,
+    ) {
+        let proto = proto_plan::JoinKeyType::from(&key_type);
+        assert_eq!(proto, proto_join_key_primitive(expected));
+    }
+
+    #[test]
+    fn from_join_key_struct_type_keeps_field_names_order_and_nesting() {
+        let field = |name: &str, key_type| JoinKeyField {
+            name: name.to_string(),
+            key_type,
+        };
+        let dv = JoinKeyType::Struct(vec![field("offset", JoinKeyType::Integer)]);
+        let key_type =
+            JoinKeyType::Struct(vec![field("path", JoinKeyType::String), field("dv", dv)]);
+
+        let proto_field = |name: &str, key_type| proto_plan::JoinKeyField {
+            name: name.to_string(),
+            key_type: Some(key_type),
+        };
+        let proto_struct = |fields| proto_plan::JoinKeyType {
+            kind: Some(JoinKeyTypeKind::Struct(proto_plan::JoinKeyStructType {
+                fields,
+            })),
+        };
+        let offset = proto_field(
+            "offset",
+            proto_join_key_primitive(JoinKeyPrimitive::Integer),
+        );
+        let expected = proto_struct(vec![
+            proto_field("path", proto_join_key_primitive(JoinKeyPrimitive::String)),
+            proto_field("dv", proto_struct(vec![offset])),
+        ]);
+        assert_eq!(proto_plan::JoinKeyType::from(&key_type), expected);
     }
 
     #[rstest]
