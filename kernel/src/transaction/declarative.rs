@@ -47,7 +47,8 @@ impl<S> Transaction<S, Declarative> {
     /// columns as described in [`Transaction::add_files_schema`]. Schema errors leave the staged
     /// relations unchanged. Field order is ignored, including within nested structs.
     /// All add relations staged in a transaction must have identical schemas, including optional
-    /// columns and the structure of `stats`.
+    /// columns and the structure of `stats`. The `partitionValues` keys of each row must match
+    /// the table's physical partition column names.
     ///
     /// The relation must remain available in the executor passed to
     /// [`commit_declarative`](Self::commit_declarative) until commit completes. Staging does not
@@ -585,6 +586,8 @@ mod tests {
     #[case::no_mapping_logical_key("none", false, true)]
     #[case::name_mapping_physical_key("name", true, true)]
     #[case::name_mapping_logical_key("name", false, false)]
+    #[case::id_mapping_physical_key("id", true, true)]
+    #[case::id_mapping_logical_key("id", false, false)]
     fn partition_values_check_uses_physical_partition_columns(
         #[case] column_mapping: &str,
         #[case] use_physical_key: bool,
