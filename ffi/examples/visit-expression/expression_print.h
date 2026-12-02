@@ -39,8 +39,9 @@ void print_opaque_op_name(void* op_type, KernelStringSlice name) {
   printf("%s(%.*s)\n", (char*) op_type, len, name.ptr);
 }
 
-static const char* nullable_type_name(NullableType_Tag tag) {
-  switch (tag) {
+static const char* nullable_type_name(
+    struct NullableType nullable_type, char* name_buffer, size_t name_buffer_size) {
+  switch (nullable_type.tag) {
     case NullableTypeBoolean:
       return "Boolean";
     case NullableTypeByte:
@@ -66,7 +67,13 @@ static const char* nullable_type_name(NullableType_Tag tag) {
     case NullableTypeTimestampNtz:
       return "TimestampNtz";
     case NullableTypeDecimal:
-      return "Decimal";
+      snprintf(
+          name_buffer,
+          name_buffer_size,
+          "Decimal(%u,%u)",
+          (unsigned int)nullable_type.decimal.precision,
+          (unsigned int)nullable_type.decimal.scale);
+      return name_buffer;
     case NullableTypeIntervalYearMonth:
       return "IntervalYearMonth";
     case NullableTypeIntervalDayTime:
@@ -248,16 +255,9 @@ void print_tree_helper(ExpressionItem ref, int depth) {
         case Null: {
           struct NullTypeInfo* nt = &lit->value.null_type;
           const struct NullableType nullable_type = nt->nullable_type;
-          const char* name = nullable_type_name(nullable_type.tag);
-          if (nullable_type.tag == NullableTypeDecimal) {
-            printf(
-                "Null(%s(%u,%u))\n",
-                name,
-                (unsigned int)nullable_type.decimal.precision,
-                (unsigned int)nullable_type.decimal.scale);
-          } else {
-            printf("Null(%s)\n", name);
-          }
+          char name_buffer[32];
+          const char* name = nullable_type_name(nullable_type, name_buffer, sizeof(name_buffer));
+          printf("Null(%s)\n", name);
           break;
         }
         case Struct:
