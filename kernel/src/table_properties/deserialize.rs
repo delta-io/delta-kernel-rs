@@ -157,11 +157,8 @@ pub(crate) fn parse_column_names(s: &str) -> Option<Vec<ColumnName>> {
         .ok()
 }
 
-/// Deserialize an interval string of the form "interval 5 days" into an `Option<Duration>`.
-/// Returns `Some` if successfully parses, and `None` otherwise.
-///
-/// Tokens after the first `<number> <unit>` pair are ignored, so this is for reading values that
-/// are already stored. Use [`parse_interval_strict`] to validate values being written.
+/// Parses snapshot interval properties, ignoring tokens after the first number/unit pair.
+/// Use [`parse_interval_strict`] for validation, including comparisons with stored values.
 pub(crate) fn parse_interval(s: &str) -> Option<Duration> {
     parse_interval_prefix(s)
         .ok()

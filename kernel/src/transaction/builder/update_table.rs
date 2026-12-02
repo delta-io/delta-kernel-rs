@@ -155,7 +155,10 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// two entries for the same `delta.*` key (including exact duplicates and case variants) are
     /// rejected at [`build`](Self::build). Non-`delta.*` application properties are accepted with
     /// their original key casing. Recognized config-only `delta.*` keys are rewritten to their
-    /// canonical form and value-validated during [`build`](Self::build).
+    /// canonical form and value-validated during [`build`](Self::build). When a call sets
+    /// `delta.logRetentionDuration` or `delta.deletedFileRetentionDuration`, `build` also rejects
+    /// the update if the resulting log retention is shorter than deleted-file retention (absent
+    /// keys use the protocol defaults) or if a stored retention value cannot be parsed.
     ///
     /// Feature-enabling `delta.*` properties (for example `delta.enableDeletionVectors`),
     /// `delta.feature.*` signals, CHECK constraints, and unknown `delta.*` keys are rejected.

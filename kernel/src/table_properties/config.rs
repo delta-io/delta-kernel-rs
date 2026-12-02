@@ -195,8 +195,8 @@ pub(crate) fn validate_property_values_for_update(
 ///
 /// Absent keys use the protocol defaults (`interval 30 days` and `interval 1 week`). Matches
 /// Spark's `validateTombstoneAndLogRetentionDurationCompatibility`. Present values must be valid
-/// intervals, including values that were already stored on the table. This is the CREATE check;
-/// UPDATE goes through [`validate_retention_for_property_adds`].
+/// intervals. This is the CREATE check; UPDATE goes through
+/// [`validate_retention_for_property_adds`].
 pub(crate) fn validate_log_and_deleted_file_retention(
     table_properties: &HashMap<String, String>,
 ) -> KernelResult<()> {
@@ -208,6 +208,8 @@ pub(crate) fn validate_log_and_deleted_file_retention(
 ///
 /// Skips the check unless `validated_adds` sets a retention key, so updates to unrelated
 /// properties do not fail on retention values the caller never touched (Spark behaves the same).
+/// When the check runs, it compares the resulting stored-plus-added pair, so a stored value for
+/// the key not being set must also parse as a valid interval.
 pub(crate) fn validate_retention_for_property_adds(
     existing: &HashMap<String, String>,
     validated_adds: &HashMap<String, String>,
@@ -752,8 +754,7 @@ mod tests {
         let non_editable = FEATURE_ENABLEMENT_PROPERTIES
             .iter()
             .chain(KERNEL_MANAGED_PROPERTIES.iter())
-            .chain(OTHER_RECOGNIZED_PROPERTIES.iter())
-            .filter(|def| !matches!(def.access, PropertyAccess::Editable(_)));
+            .chain(OTHER_RECOGNIZED_PROPERTIES.iter());
 
         for def in non_editable {
             for key in [def.key.to_string(), def.key.to_ascii_uppercase()] {
@@ -859,7 +860,7 @@ mod tests {
         let error = validate_retention_for_property_adds(&existing, &adds).unwrap_err();
         assert!(
             matches!(
-                &error,
+                error.without_backtrace(),
                 KernelError::InvalidTransactionState(message)
                 if message.contains(&format!("Invalid value '{existing_value}' for table property '{existing_key}'"))
             ),
@@ -885,7 +886,7 @@ mod tests {
         let error = validate_retention_for_property_adds(&existing, &adds).unwrap_err();
         assert!(
             matches!(
-                &error,
+                error.without_backtrace(),
                 KernelError::InvalidTransactionState(message)
                 if message.contains(&format!("Invalid value '{existing_value}' for table property '{existing_key}'"))
             ),
@@ -931,12 +932,50 @@ mod tests {
         let error = validate_retention_for_property_adds(&existing, &adds).unwrap_err();
         assert!(
             matches!(
-                &error,
+                error.without_backtrace(),
                 KernelError::InvalidTransactionState(message)
                 if message.contains("needs to be greater than or equal to")
             ),
             "error={error}"
         );
+    }
+
+    #[rstest]
+    #[case::short_log_against_default_deleted(&[], "interval 3 days", false)]
+    #[case::long_log_against_default_deleted(&[], "interval 10 days", true)]
+    #[case::replaces_unparseable_stored_log(
+        &[(LOG_RETENTION_DURATION, "2 weeks")],
+        "interval 30 days",
+        true
+    )]
+    fn update_retention_check_when_setting_log_retention(
+        #[case] existing: &[(&str, &str)],
+        #[case] new_log_value: &str,
+        #[case] expect_ok: bool,
+    ) {
+        let existing: HashMap<String, String> = existing
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        let adds = HashMap::from([(
+            LOG_RETENTION_DURATION.to_string(),
+            new_log_value.to_string(),
+        )]);
+        let result = validate_retention_for_property_adds(&existing, &adds);
+        if expect_ok {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(
+                    error.without_backtrace(),
+                    KernelError::InvalidTransactionState(message)
+                    if message.contains("needs to be greater than or equal to")
+                        && message.contains(DEFAULT_DELETED_FILE_RETENTION_DURATION)
+                ),
+                "error={error}"
+            );
+        }
     }
 
     #[test]
@@ -954,7 +993,7 @@ mod tests {
         .unwrap_err();
         assert!(
             matches!(
-                &error,
+                error.without_backtrace(),
                 KernelError::Generic(message)
                 if message.contains("needs to be greater than or equal to")
             ),

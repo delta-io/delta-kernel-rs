@@ -18,9 +18,10 @@ use test_utils::{assert_result_error_with_message, test_table_setup};
 /// `cm_mode_none` and `row_tracking_disabled` are blocked by V3's dependency check
 /// (`maybe_enable_iceberg_compat_v3_dependencies`); `iceberg_compat_v2_active` is blocked by
 /// V2/V3 mutual exclusion in `maybe_enable_iceberg_compat_v2_dependencies`; and
-/// `iceberg_compat_v1_active` is blocked earlier because `delta.enableIcebergCompatV1` is not in
-/// `ALLOWED_DELTA_PROPERTIES` for CREATE TABLE. Keep it here so that in the future when we
-/// support that property for create table, we will remember to update this test.
+/// `iceberg_compat_v1_active` is blocked earlier because the table-property registry lists
+/// `delta.enableIcebergCompatV1` as `recognized(...)`, which CREATE TABLE does not accept. Keep it
+/// here so that in the future when we support that property for create table, we will remember to
+/// update this test.
 #[rstest]
 #[case::cm_mode_none(
     &[("delta.columnMapping.mode", "none")],

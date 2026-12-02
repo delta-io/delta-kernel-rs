@@ -752,17 +752,11 @@ fn maybe_apply_column_mapping_for_table_create(
     Ok((effective_schema, column_mapping_mode))
 }
 
-/// Validates and transforms table properties for CREATE TABLE.
+/// Merges CREATE property batches into canonical properties and explicit protocol features.
 ///
-/// This function:
-/// 1. Validates feature signals (`delta.feature.*`) against `ALLOWED_DELTA_FEATURES`
-/// 2. Validates remaining properties through the shared table-property registry (case-insensitive
-///    canonicalization and value checks)
-/// 3. Removes feature signals from properties (they shouldn't be stored in metadata)
-/// 4. Extracts reader/writer features from validated feature signals
-/// 5. Checks that log retention is at least deleted-file retention
-///
-/// Non-delta properties (user/application properties) are always allowed.
+/// Delta keys match case-insensitively. Duplicates within a batch are rejected; later batches win.
+/// Values and retention compatibility are checked after merging.
+/// Feature signals are omitted from stored properties.
 ///
 /// Note: This function does not auto-set enablement properties. A feature signal like
 /// `delta.feature.deletionVectors=supported` adds the feature to the protocol but does
@@ -817,9 +811,11 @@ fn validate_extract_table_features_and_properties(
     })
 }
 
-/// Resolves the `delta.feature.*` entries of one `with_table_properties` call to their canonical
-/// features. Prefix and feature name match case-insensitively, and two entries for the same
-/// feature in one call are rejected.
+/// Maps the `delta.feature.*` entries of one `with_table_properties` call to the
+/// [`TableFeature`]s they name, keeping each entry's original key and value for error messages.
+/// Prefix and feature name match case-insensitively, so `DELTA.FEATURE.DeletionVectors` and
+/// `delta.feature.deletionVectors` both map to [`TableFeature::DeletionVectors`]. Two entries
+/// that map to the same feature in one call are rejected.
 fn canonicalize_feature_signals(
     signals: Vec<(String, String)>,
 ) -> KernelResult<HashMap<TableFeature, (String, String)>> {
@@ -896,9 +892,10 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
     /// Sets table properties for the new Delta table.
     ///
     /// Custom application properties (those not starting with `delta.`) are always allowed.
-    /// Delta properties (`delta.*`) are validated against an allow list during [`build()`].
-    /// Feature flags (`delta.feature.*=supported`) are supported for the subset of features
-    /// listed in `ALLOWED_DELTA_FEATURES`.
+    /// Delta properties (`delta.*`) are validated during [`build()`] by the shared table-property
+    /// registry: keys match case-insensitively and are stored in their canonical spelling, and
+    /// values must be valid for the property. Feature flags (`delta.feature.*=supported`) are
+    /// supported for the subset of features listed in `ALLOWED_DELTA_FEATURES`.
     ///
     /// This method can be called multiple times. If a property key already exists from a
     /// previous call, the new value will overwrite the old one. For `delta.*` keys this holds
@@ -1001,7 +998,7 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
     /// - Verifies the table doesn't already exist
     /// - Validates the schema and metadata annotations
     /// - Validates the data layout is valid
-    /// - Validates table properties against the allow list
+    /// - Validates table property keys and values
     ///
     /// Non-null columns (`nullable: false`) are allowed. The `invariants` writer feature is
     /// auto-added to the protocol when the schema has any non-null column.
@@ -1022,6 +1019,10 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
     /// - Schema or metadata annotation validation fails
     /// - The data layout is invalid
     /// - Unsupported delta properties or feature flags are specified
+    /// - A delta property has an invalid value
+    /// - A single `with_table_properties` call sets the same delta property or feature flag more
+    ///   than once, including through different key spellings
+    /// - `delta.logRetentionDuration` is shorter than `delta.deletedFileRetentionDuration`
     /// - The value of `delta.parquet.compression.codec` is not a recognized codec
     /// - Connector commit information does not contain exactly one row
     /// - An application transaction identifier occurs more than once
@@ -1821,7 +1822,7 @@ mod tests {
         };
         assert!(
             matches!(
-                &error,
+                error.without_backtrace(),
                 KernelError::Generic(message)
                 if message.contains("needs to be greater than or equal to")
             ),
@@ -1831,7 +1832,7 @@ mod tests {
 
     #[test]
     fn test_validate_unsupported_properties() {
-        // Delta properties not on allow list are rejected
+        // Delta properties CREATE does not accept are rejected
         let mut properties = HashMap::new();
         properties.insert(ENABLE_ICEBERG_COMPAT_V1.to_string(), "true".to_string());
         assert_result_error_with_message(
@@ -2526,35 +2527,39 @@ mod tests {
         "DELTA.enableDeletionVectors",
         "true",
         ENABLE_DELETION_VECTORS,
-        TableFeature::DeletionVectors
+        TableFeature::DeletionVectors,
+        true
     )]
     #[case::column_mapping(
         "DELTA.columnMapping.mode",
         "name",
         COLUMN_MAPPING_MODE,
-        TableFeature::ColumnMapping
+        TableFeature::ColumnMapping,
+        true
     )]
     #[case::row_tracking(
         "DELTA.enableRowTracking",
         "true",
         ENABLE_ROW_TRACKING,
-        TableFeature::RowTracking
+        TableFeature::RowTracking,
+        false
     )]
     fn test_create_mixed_case_enablement_adds_protocol_feature(
         #[case] input_key: &str,
         #[case] value: &str,
         #[case] canonical_key: &str,
         #[case] feature: TableFeature,
+        #[case] expected_reader: bool,
     ) {
         let mut validated =
             validate_properties(HashMap::from([(input_key.to_string(), value.to_string())]))
                 .unwrap();
         maybe_auto_enable_property_driven_features(&mut validated);
 
-        assert!(
-            validated.reader_features.contains(&feature)
-                || validated.writer_features.contains(&feature),
-            "expected {feature:?} after mixed-case enablement"
+        assert!(validated.writer_features.contains(&feature));
+        assert_eq!(
+            validated.reader_features.contains(&feature),
+            expected_reader
         );
         assert_eq!(
             validated.properties.get(canonical_key).map(String::as_str),
@@ -2763,9 +2768,8 @@ mod tests {
 
     /// Property combinations that violate V3's dependency requirements must be rejected by
     /// `maybe_enable_iceberg_compat_v3_dependencies`. Some of these properties (e.g.
-    /// `delta.rowTrackingSuspended`, `delta.enableIcebergCompatV1`) aren't in the CREATE-TABLE
-    /// allow-list, so we construct `ValidatedTableProperties` directly to get around the
-    /// allow-list.
+    /// `delta.rowTrackingSuspended`, `delta.enableIcebergCompatV1`) can't be set through CREATE
+    /// TABLE, so we construct `ValidatedTableProperties` directly to bypass property validation.
     #[rstest]
     #[case::cm_mode_none(
         &[(COLUMN_MAPPING_MODE, "none")],
@@ -3077,8 +3081,8 @@ mod tests {
         );
     }
 
-    /// Builds `ValidatedTableProperties` directly because some of these properties are not in
-    /// the CREATE TABLE allow-list.
+    /// Builds `ValidatedTableProperties` directly because CREATE TABLE does not accept some of
+    /// these properties.
     #[cfg(feature = "adaptive-metadata-in-dev")]
     #[rstest]
     #[case::cm_mode_name(COLUMN_MAPPING_MODE, "name")]
