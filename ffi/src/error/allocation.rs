@@ -187,7 +187,8 @@ mod tests {
     use std::process::Command;
     use std::sync::Arc;
 
-    use delta_kernel::{DeltaError, DeltaErrorCondition, Engine, Error, KernelError};
+    use delta_kernel::schema::{DataType, StructType};
+    use delta_kernel::{BoxedError, DeltaError, DeltaErrorCondition, Engine, Error, KernelError};
     use rstest::rstest;
 
     use super::{DeltaErrorInfo, ErrorAllocators, KernelErrorInfo};
@@ -338,6 +339,55 @@ mod tests {
         KernelResult,
         Result,
         EngineResult,
+    }
+
+    #[rstest]
+    #[case::table_exists(|source| DeltaError::table_already_exists("table", source))]
+    #[case::nested_partition(|source| DeltaError::unsupported_nested_field_in_operation("PARTITIONED BY", "a.b", source))]
+    #[case::duplicate_partition(|source| DeltaError::duplicate_partition_column("p", source))]
+    #[case::missing_partition(|source| DeltaError::partition_column_not_found("p", &StructType::try_new([]).unwrap(), source))]
+    #[case::partition_type(|source| DeltaError::invalid_partition_column_type("p", &DataType::from(StructType::try_new([]).unwrap()), source))]
+    #[case::feature_status(|source| DeltaError::unsupported_feature_status("domainMetadata", "invalid", source))]
+    #[case::not_null(|source| DeltaError::not_null_constraint_violated("p", source))]
+    #[case::empty_schema(DeltaError::cannot_write_table_without_columns)]
+    #[case::domains(|source| DeltaError::domain_metadata_not_supported(&["app.first", "app.second"], source))]
+    fn transaction_conditions_preserve_ffi_fields_and_legacy_source(
+        #[case] make_error: fn(Option<BoxedError>) -> DeltaError,
+    ) {
+        // GIVEN: a migrated transaction condition retaining its legacy Kernel cause.
+        let source = KernelError::invalid_partition_values("legacy transaction failure");
+        let source_message = source.to_string();
+        let error = make_error(Some(Box::new(source)));
+        let mut expected = vec![
+            ("condition".to_string(), error.name().to_string()),
+            (
+                "sql_state".to_string(),
+                error.sql_state().unwrap().to_string(),
+            ),
+        ];
+        expected.extend(
+            error
+                .parameters()
+                .iter()
+                .map(|p| (p.name().to_string(), p.value().to_string())),
+        );
+        expected.push(("message".to_string(), error.message()));
+        let mut output = Capture::default();
+        let context = std::ptr::from_mut(&mut output).cast();
+        let allocators = ErrorAllocators {
+            context,
+            allocate_kernel_error: kernel,
+            allocate_delta_error: delta,
+        };
+
+        // WHEN: the FFI allocator converts the outer Delta error.
+        let pointer = unsafe { allocators.allocate_error(error.into()) };
+
+        // THEN: the Delta callback receives the full catalog fields and original cause message.
+        assert_eq!(pointer, context);
+        assert_eq!(output.calls, 1);
+        assert_eq!(output.fields, expected);
+        assert_eq!(output.sources, [source_message]);
     }
 
     #[rstest]

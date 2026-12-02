@@ -397,6 +397,7 @@ mod tests {
         #[case] matching: PartitionKeyMatching,
         #[case] second_name: &str,
     ) {
+        // GIVEN: expected input names that collide under the selected matching rule.
         let expected = [
             ExpectedPartitionKey {
                 input_name: "p",
@@ -407,7 +408,9 @@ mod tests {
                 logical_name: "other",
             },
         ];
+        // WHEN: key validation checks the partition declaration.
         let error = validate_keys(&expected, HashMap::new(), matching).unwrap_err();
+        // THEN: the duplicate condition preserves the rejected name and Kernel cause.
         let crate::Error::Delta(error) = error else {
             panic!("expected Delta error")
         };
@@ -665,7 +668,8 @@ mod tests {
         } else {
             assert!(matches!(
                 result,
-                Err(crate::Error::Kernel(KernelError::InvalidPartitionValues(_)))
+                Err(crate::Error::Kernel(source))
+                    if matches!(source.without_backtrace(), KernelError::InvalidPartitionValues(_))
             ));
         }
     }
@@ -792,14 +796,17 @@ mod tests {
     fn partition_binding_missing_schema_column_returns_delta_error(
         #[values(false, true)] physical_keys: bool,
     ) {
+        // GIVEN: a declared partition column absent from the logical schema.
         let schema = schema! { not_null "id": INTEGER };
         let columns = ["missing".to_string()];
         let values = HashMap::from([("missing".to_string(), Scalar::Integer(42))]);
+        // WHEN: either logical or physical keys are bound.
         let result = if physical_keys {
             validate_physical_partition_values(&columns, &schema, ColumnMappingMode::None, values)
         } else {
             validate_partition_values(&columns, &schema, values)
         };
+        // THEN: both entry points expose the missing logical name, schema, and original cause.
         let crate::Error::Delta(error) = result.unwrap_err() else {
             panic!("expected Delta error")
         };

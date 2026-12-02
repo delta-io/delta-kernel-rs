@@ -298,8 +298,8 @@ async fn test_create_table_already_exists() -> delta_kernel::Result<()> {
         Err(delta_kernel::Error::Delta(ref error))
             if error.condition() == delta_kernel::DeltaErrorCondition::DeltaTableAlreadyExists
                 && error.parameters()[0].value() == table_path
-                && matches!(std::error::Error::source(error).unwrap().downcast_ref::<KernelError>(),
-                    Some(KernelError::TableAlreadyExistsAtPath(path)) if path == &table_path)
+                && matches!(std::error::Error::source(error).unwrap().downcast_ref::<KernelError>().unwrap().without_backtrace(),
+                    KernelError::TableAlreadyExistsAtPath(path) if path == &table_path)
     ));
 
     Ok(())
@@ -1067,17 +1067,32 @@ fn test_create_table_special_char_column_name(
 }
 
 #[rstest]
-#[case::known_feature("domainMetadata")]
-#[case::unknown_feature("unknownFeature")]
-fn invalid_feature_status_returns_delta_before_feature_validation(
+#[case::known_feature("domainMetadata", true)]
+#[case::unknown_feature("unknownFeature", false)]
+fn invalid_feature_status_preserves_feature_validation_order(
     #[case] feature: &str,
+    #[case] known_feature: bool,
 ) -> delta_kernel::Result<()> {
+    // GIVEN: a known or unknown feature with an invalid status.
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let key = format!("delta.feature.{feature}");
+    // WHEN: the public create-table builder validates its properties.
     let error = create_table(&table_path, simple_schema()?, "test", true)
         .with_table_properties([(key.as_str(), "invalid")])
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
         .unwrap_err();
+    // THEN: unknown features are rejected before status validation.
+    if !known_feature {
+        let delta_kernel::Error::Kernel(error) = error else {
+            panic!("expected Kernel error")
+        };
+        assert!(matches!(error.without_backtrace(), KernelError::Generic(_)));
+        assert!(error.to_string().contains(&format!(
+            "Enabling feature '{feature}' via '{key}' is not supported during CREATE TABLE"
+        )));
+        return Ok(());
+    }
+    // THEN: a known feature with an invalid status preserves the Generic cause in a Delta error.
     let delta_kernel::Error::Delta(error) = error else {
         panic!("expected Delta error")
     };
@@ -1094,8 +1109,10 @@ fn invalid_feature_status_returns_delta_before_feature_validation(
     assert!(matches!(
         std::error::Error::source(&error)
             .unwrap()
-            .downcast_ref::<KernelError>(),
-        Some(KernelError::Generic(_))
+            .downcast_ref::<KernelError>()
+            .unwrap()
+            .without_backtrace(),
+        KernelError::Generic(_)
     ));
     Ok(())
 }
