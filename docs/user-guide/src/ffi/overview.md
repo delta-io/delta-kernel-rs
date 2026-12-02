@@ -137,12 +137,17 @@ Replace the input handle with the result; on error, the builder has been dropped
 | `get_snapshot_builder` | Create a snapshot builder from a table path |
 | `get_snapshot_builder_from` | Create a snapshot builder incrementally from an existing snapshot |
 | `snapshot_builder_with_version` | Pin the snapshot to a specific table version |
-| `snapshot_builder_recover_missing_checkpoint` | Recover a fresh builder from a missing conventional checkpoint by replaying an older complete history. Incremental builders consume and replace their handle but ignore this setting |
+| `snapshot_builder_recover_missing_checkpoint` | Let a fresh builder recover when `_last_checkpoint` names a missing conventional checkpoint |
 | `snapshot_builder_with_incremental_crc_replay` | Set the stale CRC replay mode for fresh or incremental builds (`Disabled`, `UpToCommits`, or `Unlimited`) |
 | `snapshot_builder_with_log_tail` | Provide a log tail for catalog-managed tables |
 | `snapshot_builder_with_max_catalog_version` | Bound the snapshot to the version the catalog has ratified |
 | `snapshot_builder_build` | Consume the builder and produce the snapshot |
 | `free_snapshot_builder` / `free_snapshot` | Release snapshot-related handles |
+
+Missing-checkpoint recovery replays from an older complete checkpoint or from commit zero through
+the target version. Enable it only when the storage location contains a single table history,
+because Kernel can't distinguish commits left by a former table at a reused location. Incremental
+builders consume and replace their handle but ignore this fresh-build setting.
 
 **Snapshot inspection**
 

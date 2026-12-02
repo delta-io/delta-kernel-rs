@@ -210,7 +210,7 @@ pub use log_compaction::{LogCompactionWriter, should_compact};
 #[cfg(feature = "declarative-plans")]
 pub use plans::{IoOperation, Operation, PlanBuilder, PlanExecutor, PlanExecutorExt, PlanResult};
 use schema::StructField;
-pub use snapshot::{Snapshot, SnapshotReader, SnapshotRef};
+pub use snapshot::{Snapshot, SnapshotBuilder, SnapshotReader, SnapshotRef};
 
 // `test-utils` exposes the test engines without requiring Arrow or declarative plans.
 #[cfg(any(

@@ -159,14 +159,21 @@ impl SnapshotBuilder<FromTableRoot> {
         }
     }
 
-    /// Recover from a missing conventional checkpoint by replaying from an older complete
-    /// checkpoint or from commit zero. All intervening commits through the target must exist.
+    /// Recovers from a missing conventional checkpoint by replaying from an older complete
+    /// checkpoint or from commit zero.
+    ///
+    /// Strict checkpoint handling is the default. Without this option, [`build`](Self::build)
+    /// returns [`KernelError::InvalidCheckpoint`] when `_last_checkpoint` names a conventional
+    /// checkpoint that no longer exists. Recovery succeeds only when every commit from the
+    /// selected older checkpoint, or commit zero, through the target version exists.
     /// Without a requested version or catalog bound, recovery needs a storage or catalog commit
     /// at or after the hinted version. From the first version in the catalog tail, only its
     /// commits count.
     ///
     /// Enable this only when the storage location is dedicated to a single table history.
     /// Kernel cannot distinguish commits left by a former table at a reused location.
+    /// This option is unavailable on [`IncrementalSnapshotBuilder`], which updates an existing
+    /// snapshot without consulting `_last_checkpoint`.
     pub fn recover_missing_checkpoint(mut self) -> Self {
         self.missing_checkpoint = MissingCheckpointPolicy::Recover;
         self

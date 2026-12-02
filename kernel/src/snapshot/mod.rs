@@ -230,6 +230,10 @@ impl Snapshot {
     /// Create a new [`SnapshotBuilder`] to build a new [`Snapshot`] for a given table root. If you
     /// instead have an existing [`Snapshot`] you would like to do minimal work to update, consider
     /// using [`Snapshot::builder_from`] instead.
+    ///
+    /// Fresh builders reject a `_last_checkpoint` hint whose conventional checkpoint is missing.
+    /// For a location that contains one table history, use
+    /// [`SnapshotBuilder::recover_missing_checkpoint`] to opt into replay from older history.
     pub fn builder_for(table_root: impl AsRef<str>) -> SnapshotBuilder {
         SnapshotBuilder::new_for(table_root)
     }

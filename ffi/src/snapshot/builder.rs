@@ -454,29 +454,42 @@ mod tests {
 
     use delta_kernel::metrics::MetricEvent;
     use delta_kernel::object_store::ObjectStoreExt;
+    use delta_kernel::object_store::memory::InMemory;
     use delta_kernel::object_store::path::Path;
     use rstest::rstest;
     use serde_json::json;
-    use test_utils::table_builder::{LogState, TestTableBuilder};
-    use test_utils::{CapturingReporter, TestAction, actions_to_string};
+    use test_utils::{CapturingReporter, TestAction, actions_to_string, add_commit};
 
     use super::*;
     use crate::error::FFIKernelError;
     use crate::ffi_test_utils::{
-        assert_extern_result_error_with_message, engine_handle_for_store, error_only_engine_handle,
-        install_thread_local_metrics_reporter, ok_or_panic, recover_error, setup_snapshot,
+        assert_extern_result_error_contains, assert_extern_result_error_with_message,
+        engine_handle_for_store, error_only_engine_handle, install_thread_local_metrics_reporter,
+        ok_or_panic, recover_error, setup_snapshot,
     };
     use crate::{free_engine, free_snapshot, kernel_string_slice};
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn snapshot_builder_recovers_when_hinted_checkpoint_is_missing() {
-        // GIVEN a table whose checkpoint hint names a checkpoint that no longer exists.
-        let table = TestTableBuilder::new()
-            .with_log_state(LogState::with_latest_version(5).with_checkpoint_at([1]))
-            .build()
+    #[tokio::test]
+    async fn snapshot_builder_recovery_is_opt_in_and_recovers_missing_checkpoint() {
+        // GIVEN: a JSON-only table whose checkpoint hint names a checkpoint that doesn't exist.
+        let store = Arc::new(InMemory::new());
+        let table_root = "memory:///";
+        for version in 0..=4 {
+            let actions = if version == 0 {
+                vec![TestAction::Metadata]
+            } else {
+                vec![TestAction::Add(format!("part-{version}.parquet"))]
+            };
+            add_commit(
+                table_root,
+                store.as_ref(),
+                version,
+                actions_to_string(actions),
+            )
+            .await
             .unwrap();
-        table
-            .store()
+        }
+        store
             .put(
                 &Path::from("_delta_log/_last_checkpoint"),
                 json!({"version": 3, "size": 1}).to_string().into(),
@@ -484,12 +497,28 @@ mod tests {
             .await
             .unwrap();
 
-        let engine = engine_handle_for_store(table.store().clone());
+        let engine = engine_handle_for_store(store);
         let engine_owner = unsafe { engine.clone_as_arc() };
         let baseline = Arc::strong_count(&engine_owner);
-        let table_root = table.table_root();
 
-        // WHEN recovery is enabled on a pinned snapshot builder.
+        // WHEN: the caller builds without enabling recovery.
+        let strict_builder = unsafe {
+            ok_or_panic(get_snapshot_builder(
+                kernel_string_slice!(table_root),
+                engine.shallow_copy(),
+            ))
+        };
+        let strict_builder = unsafe { snapshot_builder_with_version(strict_builder, 4) };
+
+        // THEN: strict handling remains the default and the consumed builder releases its engine.
+        assert_extern_result_error_contains(
+            unsafe { snapshot_builder_build(strict_builder) },
+            FFIKernelError::InvalidCheckpoint,
+            "Had a _last_checkpoint hint but didn't find any checkpoints",
+        );
+        assert_eq!(Arc::strong_count(&engine_owner), baseline);
+
+        // WHEN: recovery is enabled on a pinned snapshot builder.
         let builder = unsafe {
             ok_or_panic(get_snapshot_builder(
                 kernel_string_slice!(table_root),
@@ -501,7 +530,7 @@ mod tests {
         let builder = unsafe { snapshot_builder_recover_missing_checkpoint(builder) };
         assert_eq!(Arc::strong_count(&engine_owner), baseline + 1);
 
-        // THEN the expected snapshot builds and each retained handle is released exactly once.
+        // THEN: the expected snapshot builds and each retained handle is released exactly once.
         let snapshot = unsafe { ok_or_panic(snapshot_builder_build(builder)) };
         assert_eq!(unsafe { snapshot.as_ref() }.version(), 4);
         assert_eq!(Arc::strong_count(&engine_owner), baseline);
