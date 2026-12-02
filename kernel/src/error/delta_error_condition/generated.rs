@@ -48,6 +48,8 @@ pub enum DeltaErrorCondition {
     DeltaTableAlreadyExists,
     /// `DELTA_TRUNCATED_TRANSACTION_LOG` (SQLSTATE `42K03`).
     DeltaTruncatedTransactionLog,
+    /// `DELTA_UNSUPPORTED_NESTED_FIELD_IN_OPERATION` (SQLSTATE `0AKDC`).
+    DeltaUnsupportedNestedFieldInOperation,
     /// `DELTA_VERSIONS_NOT_CONTIGUOUS` (SQLSTATE `KD00C`).
     DeltaVersionsNotContiguous,
     /// `DELTA_VERSION_INVALID` (SQLSTATE `42815`).
@@ -164,6 +166,12 @@ impl DeltaErrorCondition {
                 sql_state: Some("42K03"),
                 parameter_names: &["path", "version", "logRetentionKey", "logRetention", "checkpointRetentionKey", "checkpointRetention"],
                 message_template: "<path>: Unable to reconstruct state at version <version> as the transaction log has been truncated due to manual deletion or the log retention policy (<logRetentionKey>=<logRetention>) and checkpoint retention policy (<checkpointRetentionKey>=<checkpointRetention>)",
+            },
+            Self::DeltaUnsupportedNestedFieldInOperation => ConditionMetadata {
+                name: "DELTA_UNSUPPORTED_NESTED_FIELD_IN_OPERATION",
+                sql_state: Some("0AKDC"),
+                parameter_names: &["operation", "fieldName"],
+                message_template: "Nested field is not supported in the <operation> (field = <fieldName>).",
             },
             Self::DeltaVersionsNotContiguous => ConditionMetadata {
                 name: "DELTA_VERSIONS_NOT_CONTIGUOUS",

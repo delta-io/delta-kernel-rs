@@ -276,35 +276,37 @@ struct DataLayoutResult {
 /// 4. Of a supported primitive type (Struct, Array, and Map are rejected because the Delta protocol
 ///    does not define their partition-value serialization)
 /// 5. A strict subset of the schema columns (at least one non-partition column required)
-fn validate_partition_columns(
-    schema: &StructType,
-    partition_columns: &[ColumnName],
-) -> KernelResult<()> {
+fn validate_partition_columns(schema: &StructType, partition_columns: &[ColumnName]) -> Result<()> {
     if partition_columns.is_empty() {
-        return Err(KernelError::generic(
-            "Partitioning requires at least one column",
-        ));
+        return Err(KernelError::generic("Partitioning requires at least one column").into());
     }
     if partition_columns.len() >= schema.fields().len() {
-        return Err(KernelError::generic(
-            "Table must have at least one non-partition column",
-        ));
+        return Err(
+            KernelError::generic("Table must have at least one non-partition column").into(),
+        );
     }
 
     let mut seen = HashSet::new();
     for col in partition_columns {
         let path = col.path();
         if path.len() != 1 {
-            return Err(KernelError::generic(format!(
+            // TODO(#3421): Remove the generic error following the migration.
+            let source = KernelError::generic(format!(
                 "Partition column '{}' must be a top-level column (nested paths are not supported)",
                 col
-            )));
+            ));
+            return Err(DeltaError::unsupported_nested_field_in_operation(
+                "PARTITIONED BY",
+                &col.to_string(),
+                Some(Box::new(source)),
+            )
+            .into());
         }
 
         if !seen.insert(col) {
-            return Err(KernelError::generic(format!(
-                "Duplicate partition column: '{col}'"
-            )));
+            return Err(
+                KernelError::generic(format!("Duplicate partition column: '{col}'")).into(),
+            );
         }
 
         // Safety: path.len() == 1 is enforced by the top-level check above
@@ -318,7 +320,8 @@ fn validate_partition_columns(
                 "Partition column '{col}' has non-primitive type '{}'. \
                  Partition columns must have primitive types.",
                 field.data_type()
-            )));
+            ))
+            .into());
         };
     }
     Ok(())
@@ -338,7 +341,7 @@ fn apply_data_layout(
     effective_schema: &SchemaRef,
     column_mapping_mode: ColumnMappingMode,
     validated: &mut ValidatedTableProperties,
-) -> KernelResult<DataLayoutResult> {
+) -> Result<DataLayoutResult> {
     match data_layout {
         DataLayout::None => Ok(DataLayoutResult::default()),
 
@@ -2207,12 +2210,8 @@ mod tests {
         let columns = vec![column_name!("address.city")];
         let result = validate_partition_columns(&schema, &columns);
         assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("must be a top-level column")
-        );
+        assert!(matches!(result.unwrap_err(), crate::Error::Delta(error)
+            if error.name() == "DELTA_UNSUPPORTED_NESTED_FIELD_IN_OPERATION"));
     }
 
     #[rstest::rstest]
@@ -2257,9 +2256,9 @@ mod tests {
         };
 
         let error = validate_partition_columns(&schema, &[column_name!("nested.col")])
-            .expect_err("nested partition columns must be rejected")
-            .to_string();
-        assert!(error.contains("must be a top-level column"));
+            .expect_err("nested partition columns must be rejected");
+        assert!(matches!(error, crate::Error::Delta(error)
+            if error.name() == "DELTA_UNSUPPORTED_NESTED_FIELD_IN_OPERATION"));
     }
 
     #[rstest::rstest]
