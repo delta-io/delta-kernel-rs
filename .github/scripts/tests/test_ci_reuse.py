@@ -410,6 +410,19 @@ class JobTest(FixtureTest):
         with self.assertRaisesRegex(ci.ReuseUnavailable, "version is unavailable"):
             ci.runtime_fingerprint(self.env, "stable", [], False, None, lambda *_: "unknown")
 
+    def test_windows_uppercase_environment_keys_preserve_image_identity(self):
+        # GIVEN: Python's Windows environment mapping uppercases every variable name.
+        expected = ci.runtime_fingerprint(self.env, "stable", [], False, None, self.probe)
+        windows_keys = {name.upper(): value for name, value in self.env.items()}
+        # WHEN/THEN: canonicalizing key case preserves the observed image and compiler inputs.
+        actual = ci.runtime_fingerprint(windows_keys, "stable", [], False, None, self.probe)
+        self.assertEqual(actual, expected)
+
+    def test_conflicting_image_key_cases_are_not_reusable_evidence(self):
+        self.env["IMAGEVERSION"] = "another-image"
+        with self.assertRaisesRegex(ci.ReuseUnavailable, "ambiguous"):
+            ci.runtime_fingerprint(self.env, "stable", [], False, None, self.probe)
+
     def test_miri_clippy_and_nextest_versions_are_included(self):
         calls = []
         self.args.toolchain = "nightly"

@@ -268,7 +268,8 @@ def runtime_fingerprint(env: dict, toolchain: str, components: list[str], nextes
             "job does not retain the fingerprinted Rust toolchain")
     image = {}
     for name in ("ImageOS", "ImageVersion", "RUNNER_OS", "RUNNER_ARCH"):
-        value = env.get(name)
+        value = env.get(name, env.get(name.upper()))
+        require(env.get(name.upper(), value) == value, "runner image identity is ambiguous")
         require(isinstance(value, str) and bool(value) and len(value) <= 256
                 and "\n" not in value and "\r" not in value,
                 "runner image identity is unavailable")
