@@ -88,6 +88,8 @@ fn test_create_table_with_materialize_partition_columns_partitioned_and_not(
     "0AKDC", "fieldName", "date.child")]
 #[case::duplicate(&["date", "date"], DeltaErrorCondition::DeltaDuplicateColumnsFoundPartitionColumns,
     "42711", "duplicateCols", "date")]
+#[case::missing(&["missing"], DeltaErrorCondition::DeltaPartitionColumnNotFound,
+    "42703", "columnName", "missing")]
 fn partition_validation_returns_delta_error(
     #[case] columns: &[&str],
     #[case] condition: DeltaErrorCondition,
