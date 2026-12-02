@@ -29,8 +29,8 @@ pub enum FfiDataFilesToDeleteMode {
 /// cannot detect commits or catalog updates after the snapshot was built. For catalog-managed
 /// tables, use the latest catalog-ratified log tail. Returned paths are absolute URLs. Kernel does
 /// not delete files; the caller applies connector-specific protection and path filters. `Lite`
-/// anchors are exclusive; keep a persisted anchor below `V_cut` while its CDC files remain
-/// protected. `None` means a statically empty LITE range; a present plan may still yield zero rows.
+/// anchors are exclusive and the candidate range includes `V_cut`. `None` means a statically empty
+/// LITE range; a present plan may still yield zero rows.
 /// Free returned bytes with [`crate::free_kernel_bytes`].
 ///
 /// # Safety
@@ -99,9 +99,9 @@ fn snapshot_data_files_to_delete_plan_impl(
 ///
 /// Connectors can compose this plan with their own candidate relation, including file inventory,
 /// then apply connector-specific protections and deletion. `cut_version` is the retention boundary:
-/// live Adds are replayed from the selected checkpoint/CRC, Add DVs and CDC at or after the cut are
-/// protected, and Remove paths/DVs strictly after the cut are protected. `None` starts the history
-/// scan at version 0. The plan has non-null `absolute_path` and nullable `relative_path` columns.
+/// live Adds are replayed from the selected checkpoint/CRC, Add DVs at or after the cut are
+/// protected; CDC and Remove paths/DVs are protected only after the cut. `None` scans from version
+/// 0. The plan has non-null `absolute_path` and nullable `relative_path` columns.
 ///
 /// # Safety
 ///
