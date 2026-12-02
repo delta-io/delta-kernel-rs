@@ -1471,7 +1471,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::missing_feature("app.config", None, "domainMetadata")]
+    #[case::missing_feature("app.config", None, "DomainMetadataTableFeature")]
     #[case::reserved_domain(
         "delta.custom",
         Some(("delta.feature.domainMetadata", "supported")),
@@ -1496,10 +1496,29 @@ mod tests {
             builder = builder.with_table_properties([property]);
         }
 
-        assert_result_error_with_message(
-            builder.build(&SyncEngine::new(), Box::new(FileSystemCommitter::new())),
-            expected,
-        );
+        let error = builder
+            .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))
+            .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        if property.is_none() {
+            let crate::Error::Delta(error) = error else {
+                panic!("expected Delta error")
+            };
+            assert_eq!(error.name(), "DELTA_DOMAIN_METADATA_NOT_SUPPORTED");
+            assert_eq!(error.parameters()[0].value(), domain);
+            assert!(matches!(
+                std::error::Error::source(&error)
+                    .unwrap()
+                    .downcast_ref::<KernelError>()
+                    .unwrap()
+                    .without_backtrace(),
+                KernelError::Unsupported(_)
+            ));
+        } else {
+            assert!(
+                matches!(error, crate::Error::Kernel(source) if matches!(source.without_backtrace(), KernelError::Generic(_)))
+            );
+        }
         Ok(())
     }
 
