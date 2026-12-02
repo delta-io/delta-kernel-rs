@@ -1,5 +1,5 @@
 use rstest::rstest;
-use serde_json::{Value, json};
+use serde_json::json;
 use test_utils::assert_batches_sorted_eq;
 
 use super::*;
@@ -11,62 +11,14 @@ use crate::engine::sync::SyncEngine;
 use crate::engine::sync::plan::{ScopedSyncPlanExecutor, SyncPlanExecutor};
 use crate::plans::{Operation, PlanExecutor};
 use crate::row_tracking::{ROW_TRACKING_DOMAIN_NAME, parse_row_tracking_high_water_mark};
-use crate::scan::log_replay::TAGS_NAME;
 use crate::scan::scan_row_schema;
-use crate::schema::{ColumnName, SchemaRef, StructType};
+use crate::schema::{ColumnName, StructType};
 use crate::transaction::UpdateTableOperation;
 use crate::transaction::create_table::create_table;
-use crate::transaction::declarative::test_utils::stage_rows;
+use crate::transaction::declarative::test_utils::{
+    StagedAction, Stats, add_with_stats, make_ref, stage_rows,
+};
 use crate::unit_test_utils::{assert_result_error_with_message, load_test_table};
-
-fn stage_adds(
-    executor: &ScopedSyncPlanExecutor,
-    rows: &[(&str, i64)],
-    with_tags: bool,
-) -> KernelResult<RelationRef> {
-    let rows = rows
-        .iter()
-        .map(|&(path, count)| (path, json!({"numRecords": count})));
-    stage_adds_with_stats(
-        executor,
-        rows,
-        with_tags,
-        schema_ref! { nullable NUM_RECORDS: LONG },
-    )
-}
-
-fn stage_adds_with_stats<'a>(
-    executor: &ScopedSyncPlanExecutor,
-    rows: impl IntoIterator<Item = (&'a str, Value)>,
-    with_tags: bool,
-    stats_schema: SchemaRef,
-) -> KernelResult<RelationRef> {
-    let schema = schema_ref! {
-        nullable "stats": (stats_schema),
-        not_null "path": STRING,
-        not_null "partitionValues": { STRING => nullable STRING },
-        not_null "size": LONG,
-        not_null "modificationTime": LONG,
-    };
-    let schema = if with_tags {
-        schema_ref! {
-            ..(schema.fields()),
-            nullable TAGS_NAME: { STRING => nullable STRING },
-        }
-    } else {
-        schema
-    };
-    stage_rows(
-        executor,
-        schema,
-        rows.into_iter().map(|(path, stats)| {
-            json!({
-                "path": path, "partitionValues": {}, "size": 10, "modificationTime": 100,
-                "stats": stats, "tags": {"key": "value"},
-            })
-        }),
-    )
-}
 
 fn action_batches(
     executor: &ScopedSyncPlanExecutor,
@@ -104,14 +56,18 @@ fn action_batches(
     "+------+-------+------+-----------+-------------------------+",
     "+------+-------+------+-----------+-------------------------+",
 ])]
-#[case::zero_records(&[("empty.parquet", 0)], &[], -1, &[
+#[case::zero_records(&[add_with_stats("empty.parquet", Stats::with_num_records(0))], &[], -1, &[
     "+---------------+------------------+--------------+-----------+-------------------------+",
     "| path          | stats            | tags         | baseRowId | defaultRowCommitVersion |",
     "+---------------+------------------+--------------+-----------+-------------------------+",
     "| empty.parquet | {\"numRecords\":0} | {key: value} | 0         | 0                       |",
     "+---------------+------------------+--------------+-----------+-------------------------+",
 ])]
-#[case::two_relations(&[("a", 3), ("b", 2)], &[("c", 4)], 8, &[
+#[case::two_relations(&[
+    add_with_stats("a", Stats::with_num_records(3)),
+    add_with_stats("b", Stats::with_num_records(2)),
+],
+    &[add_with_stats("c", Stats::with_num_records(4))], 8, &[
     "+------+------------------+--------------+-----------+-------------------------+",
     "| path | stats            | tags         | baseRowId | defaultRowCommitVersion |",
     "+------+------------------+--------------+-----------+-------------------------+",
@@ -121,8 +77,8 @@ fn action_batches(
     "+------+------------------+--------------+-----------+-------------------------+",
 ])]
 fn assembles_create_actions_with_commit_info_first(
-    #[case] first: &[(&str, i64)],
-    #[case] second: &[(&str, i64)],
+    #[case] first: &[StagedAction],
+    #[case] second: &[StagedAction],
     #[case] watermark: i64,
     #[case] expected_adds: &[&str],
 ) -> Result<()> {
@@ -146,7 +102,16 @@ fn assembles_create_actions_with_commit_info_first(
     txn.commit_timestamp = 1000;
     for rows in [first, second] {
         if !rows.is_empty() {
-            txn.add_files_ref(stage_adds(&executor, rows, true)?);
+            let actions = rows
+                .iter()
+                .cloned()
+                .map(|action| {
+                    action
+                        .with_tags(json!({"key": "value"}))
+                        .with_stats_schema(schema_ref! { nullable NUM_RECORDS: LONG })
+                })
+                .collect::<Vec<_>>();
+            txn.add_files_ref(make_ref(&executor, &actions)?);
         }
     }
 
@@ -236,11 +201,16 @@ fn assembles_create_actions_with_commit_info_first(
 }
 
 #[rstest]
-#[case::different_stats(true)]
-#[case::different_optional_columns(false)]
+#[case::different_stats(add_with_stats("b", Stats::with_num_records(2)).with_stats_schema(
+    schema_ref! { nullable NUM_RECORDS: LONG, nullable "tightBounds": BOOLEAN }
+))]
+#[case::different_optional_columns(add_with_stats("b", Stats::with_num_records(2))
+    .with_stats_schema(schema_ref! { nullable NUM_RECORDS: LONG })
+    .with_tags(json!({"key": "value"}))
+)]
 fn rejects_add_relations_with_different_schemas(
     #[values(false, true)] row_tracking: bool,
-    #[case] different_stats: bool,
+    #[case] second: StagedAction,
 ) -> Result<()> {
     // GIVEN: Staged adds differ in their stats schema or optional columns.
     let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
@@ -255,18 +225,12 @@ fn rejects_add_relations_with_different_schemas(
     .with_table_properties([("delta.enableRowTracking", row_tracking.to_string())])
     .with_execution_mode::<Declarative>()
     .build(&engine, Box::new(FileSystemCommitter::new()))?;
-    txn.add_files_ref(stage_adds(&executor, &[("a", 3)], false)?);
-    let stats_schema = if different_stats {
-        schema_ref! { nullable NUM_RECORDS: LONG, nullable "tightBounds": BOOLEAN }
-    } else {
-        schema_ref! { nullable NUM_RECORDS: LONG }
-    };
-    txn.add_files_ref(stage_adds_with_stats(
+    txn.add_files_ref(make_ref(
         &executor,
-        [("b", json!({"numRecords": 2, "tightBounds": true}))],
-        !different_stats,
-        stats_schema,
+        &[add_with_stats("a", Stats::with_num_records(3))
+            .with_stats_schema(schema_ref! { nullable NUM_RECORDS: LONG })],
     )?);
+    txn.add_files_ref(make_ref(&executor, &[second])?);
 
     // WHEN/THEN: The raw union rejects incompatible input schemas during action preparation.
     assert_result_error_with_message(
@@ -284,7 +248,11 @@ fn assembles_append_without_row_tracking_fields() -> Result<()> {
         .update_table(UpdateTableOperation::Write, "test-engine", true)
         .with_execution_mode::<Declarative>()
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
-    txn.add_files_ref(stage_adds(&executor, &[("new.parquet", 3)], false)?);
+    txn.add_files_ref(make_ref(
+        &executor,
+        &[add_with_stats("new.parquet", Stats::with_num_records(3))
+            .with_stats_schema(schema_ref! { nullable NUM_RECORDS: LONG })],
+    )?);
 
     let batches = txn.assemble_commit_batches(
         engine.as_ref(),
@@ -326,11 +294,10 @@ fn assembles_append_without_row_tracking_fields() -> Result<()> {
 }
 
 #[rstest]
-#[case::null_stats(Value::Null)]
-#[case::missing_num_records(json!({}))]
-#[case::null_num_records(json!({"numRecords": null}))]
-#[case::negative_num_records(json!({"numRecords": -1}))]
-fn rejects_invalid_num_records_when_assigning_row_ids(#[case] stats: Value) -> Result<()> {
+#[case::null_stats(Stats { null_parent: true, ..Stats::default() })]
+#[case::missing_num_records(Stats::default())]
+#[case::negative_num_records(Stats::with_num_records(-1))]
+fn rejects_invalid_num_records_when_assigning_row_ids(#[case] stats: Stats) -> Result<()> {
     // GIVEN: One staged add has missing or negative row-count statistics.
     let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
     let engine = SyncEngine::new();
@@ -344,14 +311,14 @@ fn rejects_invalid_num_records_when_assigning_row_ids(#[case] stats: Value) -> R
     .with_table_properties([("delta.enableRowTracking", "true")])
     .with_execution_mode::<Declarative>()
     .build(&engine, Box::new(FileSystemCommitter::new()))?;
-    txn.add_files_ref(stage_adds_with_stats(
+    let stats_schema = txn.stats_schema()?;
+    txn.add_files_ref(make_ref(
         &executor,
-        [
-            ("valid.parquet", json!({"numRecords": 3})),
-            ("invalid.parquet", stats),
+        &[
+            add_with_stats("valid.parquet", Stats::with_num_records(3))
+                .with_stats_schema(stats_schema.clone()),
+            add_with_stats("invalid.parquet", stats).with_stats_schema(stats_schema),
         ],
-        false,
-        txn.stats_schema()?,
     )?);
 
     // WHEN/THEN: Pre-commit validation rejects the invalid row count before action preparation.
@@ -427,7 +394,12 @@ fn assembles_domain_tombstones_and_preserves_remove_metadata(
         .build(&engine, Box::new(FileSystemCommitter::new()))?;
     txn.commit_timestamp = 1000;
     if add_file {
-        txn.add_files_ref(stage_adds(&executor, &[("new", 2)], true)?);
+        txn.add_files_ref(make_ref(
+            &executor,
+            &[add_with_stats("new", Stats::with_num_records(2))
+                .with_tags(json!({"key": "value"}))
+                .with_stats_schema(schema_ref! { nullable NUM_RECORDS: LONG })],
+        )?);
     }
     let schema = if with_parsed_stats {
         schema_ref! {
