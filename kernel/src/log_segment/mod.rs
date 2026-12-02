@@ -1387,6 +1387,7 @@ impl LogSegment {
         })
         .filter(|path| oldest_exclusive.is_none_or(|oldest| path.version > oldest));
 
+        // Cloning all_files is cheap: it copies iterator state and references, not file metadata.
         let start_version = oldest_exclusive
             .and_then(|version| version.checked_add(1))
             .or_else(|| all_files.clone().next().map(|file| file.version));
