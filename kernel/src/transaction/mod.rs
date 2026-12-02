@@ -2638,7 +2638,8 @@ mod tests {
         }
         let err = builder.build().unwrap_err();
         assert!(
-            matches!(err, Error::Kernel(KernelError::InvalidPartitionValues(_))),
+            matches!(&err, Error::Kernel(source)
+                if matches!(source.without_backtrace(), KernelError::InvalidPartitionValues(_))),
             "unexpected error: {err}"
         );
         let err = err.to_string();

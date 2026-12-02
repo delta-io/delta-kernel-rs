@@ -98,7 +98,9 @@ fn partition_validation_returns_delta_error(
     #[case] parameter_name: &str,
     #[case] parameter_value: &str,
 ) -> delta_kernel::Result<()> {
+    // GIVEN: a create-table location and an invalid partition declaration.
     let (_temp_dir, table_path, engine) = test_table_setup()?;
+    // WHEN: the public builder validates the declaration.
     let error = create_table(&table_path, partition_test_schema()?, "test", true)
         .with_data_layout(DataLayout::Partitioned {
             columns: columns
@@ -108,6 +110,7 @@ fn partition_validation_returns_delta_error(
         })
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
         .unwrap_err();
+    // THEN: the catalog fields identify the failure and retain its original Kernel cause.
     let Error::Delta(error) = error else {
         panic!("expected Delta error: {error:?}")
     };
@@ -120,8 +123,13 @@ fn partition_validation_returns_delta_error(
             .any(|p| p.name() == parameter_name && p.value() == parameter_value)
     );
     assert!(matches!(
-        error.source().unwrap().downcast_ref::<KernelError>(),
-        Some(KernelError::Generic(_))
+        error
+            .source()
+            .unwrap()
+            .downcast_ref::<KernelError>()
+            .unwrap()
+            .without_backtrace(),
+        KernelError::Generic(_)
     ));
     Ok(())
 }
@@ -131,12 +139,15 @@ fn partition_validation_returns_delta_error(
 #[case::map(MapType::new(DataType::STRING, DataType::INTEGER, true).into())]
 #[case::struct_type(delta_kernel::schema::schema! { nullable "nested": INTEGER }.into())]
 fn create_rejects_complex_partition_type(#[case] data_type: DataType) -> delta_kernel::Result<()> {
+    // GIVEN: a create-table location and an invalid partition declaration.
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = schema_ref! { nullable "id": INTEGER, nullable "p": (data_type.clone()) };
+    // WHEN: the public builder validates the declaration.
     let error = create_table(&table_path, schema, "test", true)
         .with_data_layout(DataLayout::partitioned(["p"]))
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
         .unwrap_err();
+    // THEN: the catalog fields identify the failure and retain its original Kernel cause.
     let Error::Delta(error) = error else {
         panic!("expected Delta error")
     };
@@ -147,8 +158,13 @@ fn create_rejects_complex_partition_type(#[case] data_type: DataType) -> delta_k
     assert_eq!(error.parameters()[0].value(), "p");
     assert_eq!(error.parameters()[1].value(), data_type.to_string());
     assert!(matches!(
-        error.source().unwrap().downcast_ref::<KernelError>(),
-        Some(KernelError::Generic(_))
+        error
+            .source()
+            .unwrap()
+            .downcast_ref::<KernelError>()
+            .unwrap()
+            .without_backtrace(),
+        KernelError::Generic(_)
     ));
     Ok(())
 }

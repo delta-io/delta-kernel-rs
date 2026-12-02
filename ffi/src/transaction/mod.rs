@@ -147,9 +147,10 @@ mod tests {
     use delta_kernel_ffi::engine_data::{ArrowFFIData, get_engine_data};
     use delta_kernel_ffi::error::FFIKernelError;
     use delta_kernel_ffi::ffi_test_utils::{
-        TEST_ERROR_ALLOCATORS, allocate_bytes, allocate_str, assert_extern_result_error_contains,
-        assert_extern_result_error_with_message, build_snapshot, build_update_table_txn,
-        engine_handle_for_store, ok_or_panic, recover_bytes, recover_error, recover_string,
+        TEST_ERROR_ALLOCATORS, allocate_bytes, allocate_str, assert_extern_result_delta_error,
+        assert_extern_result_error_contains, assert_extern_result_error_with_message,
+        build_snapshot, build_update_table_txn, engine_handle_for_store, ok_or_panic,
+        recover_bytes, recover_error, recover_string,
     };
     use delta_kernel_ffi::tests::get_default_engine;
     use itertools::Itertools;
@@ -1691,12 +1692,11 @@ mod tests {
         });
 
         let result = unsafe { update_table_txn_commit(txn, engine.shallow_copy()) };
-        assert_extern_result_error_with_message(
+        assert_extern_result_delta_error(
             result,
-            FFIKernelError::UnsupportedError,
-            Some(
-                "Unsupported: Domain metadata operations require writer version 7 and the 'domainMetadata' writer feature",
-            ),
+            "DELTA_DOMAIN_METADATA_NOT_SUPPORTED",
+            "Detected DomainMetadata action(s) for domains myDomain, but \
+             DomainMetadataTableFeature is not enabled.",
         );
 
         unsafe { free_engine(engine) };
@@ -4508,7 +4508,10 @@ mod tests {
             ExternResult::Err(e) => {
                 // Clean up the error to prevent leaks
                 let error = unsafe { recover_error(e) };
-                assert_eq!(error.etype, FFIKernelError::TableAlreadyExistsAtPath);
+                assert_eq!(
+                    error.condition.as_deref(),
+                    Some("DELTA_TABLE_ALREADY_EXISTS")
+                );
                 assert!(
                     error.message.contains("already exists"),
                     "Expected 'already exists' error, got: {}",

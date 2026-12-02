@@ -150,6 +150,7 @@ async fn test_set_domain_metadata_unsupported_writer_feature(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let _ = tracing_subscriber::fmt::try_init();
 
+    // GIVEN: a table without domainMetadata support.
     let schema = get_simple_int_schema();
 
     let table_name = "test_domain_metadata_unsupported";
@@ -167,6 +168,7 @@ async fn test_set_domain_metadata_unsupported_writer_feature(
     )
     .await?;
 
+    // WHEN: additions, optionally mixed with removal intent, are committed.
     let snapshot = Snapshot::builder_for(table_url.clone()).build(&engine)?;
     let mut transaction = begin_transaction(snapshot, &engine)?
         .with_domain_metadata("app.config".to_string(), "test_config".to_string());
@@ -177,6 +179,7 @@ async fn test_set_domain_metadata_unsupported_writer_feature(
     }
     let res = transaction.commit(&engine);
 
+    // THEN: the Delta error names only additions and preserves the Unsupported cause.
     let error = res.unwrap_err();
     let delta_kernel::Error::Delta(error) = error else {
         panic!("expected Delta error")
