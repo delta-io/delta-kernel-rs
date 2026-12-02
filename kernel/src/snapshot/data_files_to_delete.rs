@@ -60,9 +60,8 @@ pub enum DataFilesToDeleteMode {
     /// Recursively list the table root and retain old, unprotected files.
     Full,
     /// Derive candidates from commits in `(anchor_version, V_cut]`. `None` means to start at
-    /// version 0. The anchor is exclusive. Because CDC files at `V_cut` remain reachable, a
-    /// connector persisting LITE progress must leave its anchor below `V_cut` until a later run
-    /// advances the cutoff past it, or those CDC files will be skipped.
+    /// version 0. The anchor is exclusive and the cut version is inclusive; CDC at the cut is
+    /// eligible in that run.
     Lite { anchor_version: Option<Version> },
 }
 
@@ -230,7 +229,7 @@ impl Snapshot {
         let commit_actions = commit_actions_plan(self, engine, first_commit, self.version())?;
         let add_dvs = filter_commit_actions_from_version(commit_actions.clone(), cut_version)?
             .filter(Expr::column([ADD_NAME, DELETION_VECTOR]).is_not_null())?;
-        let cdc_actions = filter_commit_actions_from_version(commit_actions.clone(), cut_version)?;
+        let cdc_actions = filter_commit_actions_after_version(commit_actions.clone(), cut_version)?;
         let remove_actions = match cut_version {
             Some(cut_version) => match cut_version.checked_add(1) {
                 Some(first_remove) => {
@@ -416,6 +415,19 @@ fn filter_commit_actions_from_version(
     };
     let version = version_as_i64(version)?;
     Ok(plan.filter(Expr::column([VERSION]).ge(lit(version)))?)
+}
+
+fn filter_commit_actions_after_version(
+    plan: PlanBuilder,
+    cut_version: Option<Version>,
+) -> Result<PlanBuilder> {
+    match cut_version {
+        Some(version) => match version.checked_add(1) {
+            Some(first_version) => filter_commit_actions_from_version(plan, Some(first_version)),
+            None => empty_commit_actions_plan(),
+        },
+        None => Ok(plan),
+    }
 }
 
 fn empty_commit_actions_plan() -> Result<PlanBuilder> {
@@ -982,6 +994,7 @@ mod tests {
                 }
             })
             .to_string(),
+            serde_json::json!({"cdc": {"path": "cut-cdc.parquet"}}).to_string(),
         ]
         .join("\n");
         add_commit(table.table_root(), store.as_ref(), 2, second_commit)
@@ -1011,6 +1024,7 @@ mod tests {
             "memory:///ab/deletion_vector_d2c639aa-8816-431a-aaf6-d3fe2512ff61.bin".to_owned(),
             "memory:///old%20file.parquet".to_owned(),
             "memory:///old-cdc.parquet".to_owned(),
+            "memory:///cut-cdc.parquet".to_owned(),
             "s3://external/data.parquet".to_owned(),
         ];
         expected.sort();
@@ -1023,13 +1037,14 @@ mod tests {
             },
         )
         .with_deleted_file_retention(Duration::ZERO);
-        assert!(
+        assert_eq!(
             execute_paths(
                 &engine,
                 snapshot.get_data_files_to_delete(&engine, &after_version_one)?,
-            )?
-            .is_empty()
+            )?,
+            vec!["memory:///cut-cdc.parquet".to_owned()]
         );
+
         Ok(())
     }
 

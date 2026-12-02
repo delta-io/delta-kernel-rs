@@ -111,8 +111,8 @@ candidates, classify clones, or delete files. Free returned bytes with `free_ker
 `snapshot_data_files_to_delete_plan(snapshot, engine, mode, now_ms, retention_ms, anchor_version)`
 returns `OptionalValue<KernelOwnedBytes>` containing a serialized `Operation::QueryPlan`, or `None`
 when the LITE range is statically empty; a present plan can still yield zero rows. `Full` requires
-`anchor_version=None`; `Lite` accepts an exclusive anchor. An anchor at or after V_cut produces an
-empty range. Keep a persisted LITE anchor below V_cut while its CDC files remain protected.
+`anchor_version=None`; `Lite` accepts an exclusive anchor and includes `V_cut` in its candidates.
+An anchor at or after V_cut produces an empty range.
 The caller must supply a fresh latest snapshot and, for catalog-managed tables, its latest
 catalog-ratified tail. Kernel rejects explicitly pinned snapshots but cannot observe later commits.
 The caller frees returned bytes with `free_kernel_bytes`, executes the plan, applies connector
