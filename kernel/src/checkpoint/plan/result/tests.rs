@@ -10,6 +10,7 @@ use crate::arrow::compute::take;
 use crate::arrow::record_batch::RecordBatch;
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::arrow_utils::parse_json_impl;
+use crate::expressions::TryFromStructRows;
 use crate::schema::{DataType, StructField, StructType, schema};
 use crate::table_features::TableFeature;
 use crate::{EngineData, KernelError, KernelResult};
@@ -17,6 +18,8 @@ use crate::{EngineData, KernelError, KernelResult};
 #[rstest]
 #[case::valid(&["statistics", "root", "protocol", "metaData"], None)]
 #[case::valid_hidden_root(&["statistics", "root_hidden", "protocol", "metaData"], None)]
+#[case::invalid_protocol(&["statistics", "root", "invalid_protocol", "metaData"], Some("min_reader_version must be >="))]
+#[case::null_metadata_format(&["statistics", "root", "protocol", "null_metadata_format"], Some("cannot be null"))]
 #[case::metadata_configuration_null(&["statistics", "root", "protocol", "metadata_without_configuration"], Some("cannot be null"))]
 #[case::missing_statistics(&["root", "protocol", "metaData"], Some("0 rows"))]
 #[case::duplicate_statistics(&["statistics", "statistics", "root", "protocol", "metaData"], Some("at least 2 rows"))]
@@ -25,11 +28,11 @@ use crate::{EngineData, KernelError, KernelResult};
 #[case::duplicate_root(&["statistics", "root", "root", "protocol", "metaData"], Some("at least 2 rows"))]
 #[case::no_result_arm(&["statistics", "root", "empty", "protocol", "metaData"], Some("exactly one non-null variant"))]
 #[case::multiple_result_arms(&["statistics", "root", "overlapping", "protocol", "metaData"], Some("exactly one non-null variant"))]
-#[case::orphan_root_size(&["statistics_with_root_size", "root", "protocol", "metaData"], Some("exactly one non-null variant"))]
-#[case::orphan_root_time(&["statistics_with_root_time", "root", "protocol", "metaData"], Some("exactly one non-null variant"))]
-#[case::schema_on_statistics(&["statistics_with_schema", "root", "protocol", "metaData"], Some("exactly one non-null variant"))]
-#[case::orphan_add_count(&["statistics", "root_with_adds", "protocol", "metaData"], Some("exactly one non-null variant"))]
-#[case::orphan_byte_count(&["statistics", "root_with_bytes", "protocol", "metaData"], Some("exactly one non-null variant"))]
+#[case::orphan_root_size(&["statistics_with_root_size", "root", "protocol", "metaData"], Some("cannot be null"))]
+#[case::orphan_root_time(&["statistics_with_root_time", "root", "protocol", "metaData"], Some("cannot be null"))]
+#[case::schema_on_statistics(&["statistics_with_schema", "root", "protocol", "metaData"], Some("cannot be null"))]
+#[case::orphan_add_count(&["statistics", "root_with_adds", "protocol", "metaData"], Some("cannot be null"))]
+#[case::orphan_byte_count(&["statistics", "root_with_bytes", "protocol", "metaData"], Some("cannot be null"))]
 #[case::missing_action_count(&["statistics_without_actions", "root", "protocol", "metaData"], Some("cannot be null"))]
 #[case::missing_add_count(&["statistics_without_adds", "root", "protocol", "metaData"], Some("cannot be null"))]
 #[case::missing_byte_count(&["statistics_without_bytes", "root", "protocol", "metaData"], Some("cannot be null"))]
@@ -61,6 +64,16 @@ fn checkpoint_result_decodes_required_payloads(
                 "statistics" => json!({"statistics": statistics}),
                 "root" | "root_hidden" => json!({"root": root}),
                 "protocol" => json!({"protocol": protocol}),
+                "invalid_protocol" => {
+                    let mut invalid = serde_json::to_value(&protocol).unwrap();
+                    invalid["minReaderVersion"] = json!(0);
+                    json!({"protocol": invalid})
+                }
+                "null_metadata_format" => {
+                    let mut invalid = metadata.clone();
+                    invalid["metaData"]["format"] = Value::Null;
+                    invalid
+                }
                 "metaData" => metadata.clone(),
                 "metadata_without_configuration" => {
                     let mut row = metadata.clone();
