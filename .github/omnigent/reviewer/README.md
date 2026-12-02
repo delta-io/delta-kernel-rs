@@ -472,6 +472,15 @@ defect; independent findings can cite the same rule.
 
 ## Shared instruction blocks
 
+Role prompts and shared blocks are maintained in
+[`.agents/skills/delta-kernel-review/references/`](../../../.agents/skills/delta-kernel-review/references/),
+with review rules in [`.agents/rules/`](../../../.agents/rules/). The CI `REVIEW.md`,
+`agents/<role>/REVIEW.md` and `shared/` paths are relative symlinks to those sources;
+editing through either path changes the same instructions used by the skill.
+`prepare_reviewer.py` dereferences the links when copying the bundle, then expands only the copy.
+The workflow excludes both agent directories and `.github/omnigent` from its project-guidance
+snapshot so review policy is not injected again as repository guidance.
+
 Each `REVIEW.md` contains that role's instructions in reading order, including placeholders for
 shared instruction blocks. Text that several roles share is reached through [`shared/`](shared),
 and a `REVIEW.md` names it with a placeholder line. The line `${review_rules}` stands for

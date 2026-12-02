@@ -2,7 +2,7 @@
 .DS_Store
 
 # IDE
-# .claude — keep private by default, allowlist published slash commands
+# .claude — keep private by default, allowlist published commands and skills
 .claude/*
 !.claude/commands/
 .claude/commands/*
