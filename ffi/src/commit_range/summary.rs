@@ -740,12 +740,15 @@ mod tests {
         let result = validate(plan, &engine, batches);
 
         assert_eq!(Arc::strong_count(&observer), 1);
-        match result {
-            ExternResult::Ok(summaries) => {
-                assert!(valid_result);
-                assert_eq!(into_batch(summaries).num_rows(), 1);
-            }
-            ExternResult::Err(_) => assert!(!valid_result),
+        if valid_result {
+            assert_eq!(into_batch(ok_or_panic(result)).num_rows(), 1);
+        } else {
+            // This also releases the error, which the test's error allocator owns until then.
+            assert_extern_result_error_contains(
+                result,
+                FFIKernelError::CommitRangeError,
+                "no row for version 1",
+            );
         }
 
         unsafe {
