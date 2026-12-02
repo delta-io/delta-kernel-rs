@@ -118,12 +118,9 @@ class PrepareReviewerTest(unittest.TestCase):
             with self.subTest(block=block.name):
                 self.assertIn(f"${{{block.stem}}}\n", instructions)
 
-    def test_rules_have_matching_unique_ids_and_complete_sections(self) -> None:
+    def test_rules_have_matching_ids_and_complete_sections(self) -> None:
         rules = sorted((REVIEWER_DIR / "shared").glob("rule_*.md"))
-        self.assertEqual(
-            {rule.stem for rule in rules}, {f"rule_{number:02}" for number in range(1, 14)}
-        )
-        ids = []
+        self.assertTrue(rules, "no rule files found")
         for rule in rules:
             with self.subTest(rule=rule.name):
                 self.assertRegex(rule.stem, r"^rule_[0-9]{2,}$")
@@ -131,30 +128,47 @@ class PrepareReviewerTest(unittest.TestCase):
                 headings = re.findall(r"(?m)^### (rule_[0-9]{2,}): .+$", text)
                 self.assertEqual(headings, [rule.stem])
                 self.assertTrue(text.startswith(f"### {rule.stem}: "))
-                ids.extend(headings)
                 for section in (
                     "Applies when", "Question", "A finding must show", "Do not flag",
                     "Example input (illustrative)", "Incorrect", "Correct", "Basis",
                 ):
                     self.assertIn(f"**{section}:**", text)
-        self.assertEqual(len(ids), len(set(ids)))
 
-    def test_rules_are_included_once_by_the_protocol_reviewer_only(self) -> None:
-        owners = {
-            rule.stem: [] for rule in (REVIEWER_DIR / "shared").glob("rule_*.md")
+    def test_rules_have_one_logical_owner_and_shared_application_instructions(self) -> None:
+        # GIVEN: Both Maintainer entrypoints represent the same logical owner.
+        reviewer_owners = {
+            "delta-protocol-reviewer": "protocol",
+            "maintainer-claude-reviewer": "maintainer",
+            "maintainer-codex-reviewer": "maintainer",
+            "architecture-reviewer": "architecture",
+            "test-coverage-reviewer": "tests",
+            "docs-reviewer": "docs",
         }
+        owners = {
+            rule.stem: set() for rule in (REVIEWER_DIR / "shared").glob("rule_*.md")
+        }
+        # WHEN: Collect the rule assignments from each reviewer entrypoint.
         for path in sorted(REVIEWER_DIR.rglob("REVIEW.md")):
             with self.subTest(instructions=str(path.relative_to(REVIEWER_DIR))):
+                text = path.read_text(encoding="utf-8")
                 includes = re.findall(
-                    r"(?m)^\$\{(rule_[^}\n]+)\}$", path.read_text(encoding="utf-8")
+                    r"(?m)^\$\{(rule_[^}\n]+)\}$", text
                 )
                 self.assertEqual(len(includes), len(set(includes)), "duplicate rule include")
+                if includes:
+                    self.assertIn(path.parent.name, reviewer_owners)
+                    lines = text.splitlines()
+                    self.assertEqual(lines.count("${applying_rules}"), 1)
+                    self.assertLess(
+                        lines.index("${applying_rules}"), lines.index(f"${{{includes[0]}}}")
+                    )
                 for rule_id in includes:
                     self.assertIn(rule_id, owners)
-                    owners[rule_id].append(path.relative_to(REVIEWER_DIR))
-        for rule_id, paths in owners.items():
+                    owners[rule_id].add(reviewer_owners[path.parent.name])
+        # THEN: Every rule belongs to exactly one logical owner.
+        for rule_id, assigned in owners.items():
             with self.subTest(rule=rule_id):
-                self.assertEqual(paths, [Path("agents/delta-protocol-reviewer/REVIEW.md")])
+                self.assertEqual(len(assigned), 1, assigned)
 
     def test_maintainer_reviewers_share_one_instruction_text(self) -> None:
         claude, codex = (
