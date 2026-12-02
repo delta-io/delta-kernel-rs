@@ -248,10 +248,15 @@ fn validate_types(
             expected_type,
             DataType::Struct(_) | DataType::Array(_) | DataType::Map(_)
         ) {
-            return Err(KernelError::invalid_partition_values(format!(
+            let source = KernelError::invalid_partition_values(format!(
                 "partition column '{col_name}' has non-primitive type {expected_type:?}. \
                  Partition columns must be primitive types."
-            ))
+            ));
+            return Err(DeltaError::invalid_partition_column_type(
+                col_name,
+                expected_type,
+                Some(Box::new(source)),
+            )
             .into());
         }
         if would_serialize_to_null(value) {
@@ -722,8 +727,24 @@ mod tests {
         #[case] data_type: DataType,
         #[case] value: Scalar,
     ) {
-        let err = assert_type_err(data_type, value);
-        assert!(err.contains("non-primitive type"), "{err}");
+        let schema = schema! { not_null "p": (data_type.clone()) };
+        let values = HashMap::from([("p".to_string(), value)]);
+        let error = validate_types(&schema, &values).unwrap_err();
+        let crate::Error::Delta(error) = error else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(error.name(), "DELTA_INVALID_PARTITION_COLUMN_TYPE");
+        assert_eq!(error.sql_state(), Some("42996"));
+        assert_eq!(error.parameters()[0].value(), "p");
+        assert_eq!(error.parameters()[1].value(), data_type.to_string());
+        assert!(matches!(
+            std::error::Error::source(&error)
+                .unwrap()
+                .downcast_ref::<KernelError>()
+                .unwrap()
+                .without_backtrace(),
+            KernelError::InvalidPartitionValues(_)
+        ));
     }
 
     #[test]

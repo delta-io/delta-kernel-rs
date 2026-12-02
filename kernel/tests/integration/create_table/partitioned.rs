@@ -6,6 +6,7 @@ use std::error::Error as _;
 
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::expressions::ColumnName;
+use delta_kernel::schema::{ArrayType, DataType, MapType, schema_ref};
 use delta_kernel::snapshot::Snapshot;
 use delta_kernel::table_features::TableFeature;
 use delta_kernel::transaction::create_table::create_table;
@@ -118,6 +119,33 @@ fn partition_validation_returns_delta_error(
             .iter()
             .any(|p| p.name() == parameter_name && p.value() == parameter_value)
     );
+    assert!(matches!(
+        error.source().unwrap().downcast_ref::<KernelError>(),
+        Some(KernelError::Generic(_))
+    ));
+    Ok(())
+}
+
+#[rstest]
+#[case::array(ArrayType::new(DataType::INTEGER, true).into())]
+#[case::map(MapType::new(DataType::STRING, DataType::INTEGER, true).into())]
+#[case::struct_type(delta_kernel::schema::schema! { nullable "nested": INTEGER }.into())]
+fn create_rejects_complex_partition_type(#[case] data_type: DataType) -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let schema = schema_ref! { nullable "id": INTEGER, nullable "p": (data_type.clone()) };
+    let error = create_table(&table_path, schema, "test", true)
+        .with_data_layout(DataLayout::partitioned(["p"]))
+        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+        .unwrap_err();
+    let Error::Delta(error) = error else {
+        panic!("expected Delta error")
+    };
+    assert_eq!(
+        error.condition(),
+        DeltaErrorCondition::DeltaInvalidPartitionColumnType
+    );
+    assert_eq!(error.parameters()[0].value(), "p");
+    assert_eq!(error.parameters()[1].value(), data_type.to_string());
     assert!(matches!(
         error.source().unwrap().downcast_ref::<KernelError>(),
         Some(KernelError::Generic(_))
