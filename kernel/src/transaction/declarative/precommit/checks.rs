@@ -331,9 +331,9 @@ impl StagedDataCheck for ClusteringStatsCheck {
     }
 }
 
-/// Requires every staged add to have a non-null `partitionValues` map whose keys are exactly the
-/// table's physical partition columns. A key with a NULL value still counts as present. The
-/// materialized error contains the add `path`.
+/// Requires every staged add to have a non-null `partitionValues` map whose keys are the table's
+/// physical partition columns. A key with a NULL value still counts as present. The materialized
+/// error contains the add `path`.
 pub(in crate::transaction::declarative) struct PartitionValuesCheck {
     columns: Vec<String>,
 }
