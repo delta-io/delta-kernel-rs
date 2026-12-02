@@ -28,9 +28,6 @@ pub(crate) fn validate_schema(
     cdf_enabled: bool,
 ) -> KernelResult<()> {
     let mut validator = SchemaValidator::new(column_mapping_mode);
-    // We reuse the SchemaTransform trait for its recursive traversal machinery.
-    // The validator never transforms the schema -- it only inspects fields and
-    // collects errors. The return value is intentionally discarded.
     validator.transform_struct(schema);
     validator.into_result()?;
     validate_collation_annotations(schema)?;
@@ -121,23 +118,8 @@ impl<'a> SchemaTransform<'a> for SchemaValidator {
             self.errors.push(e.to_string());
         }
 
-        // Check duplicate paths. We use a null-byte separator instead of dots because
-        // column names can contain literal dots when column mapping is enabled. A dot
-        // separator would make column "a.b" indistinguishable from nested field b in
-        // struct a. Null bytes cannot appear in column names, so they are safe to use.
         self.current_path.push(field.name().to_ascii_lowercase());
 
-        // Reject `delta.invariants` metadata on any field. Kernel cannot evaluate SQL
-        // expression invariants, so reject at create time with a clear, path-aware error.
-        //
-        // Note: unlike `NonNullFieldChecker`, this validator intentionally does NOT
-        // skip recursion into variant internals. Variants are not expected to carry
-        // `delta.invariants`; if they ever do, bubble the error up loudly instead of
-        // silently skipping it.
-        //
-        // When kernel gains SQL expression invariant support, remove this rejection
-        // and replace it with a check that delegates to the invariant evaluation
-        // pipeline.
         if field.has_invariants() {
             self.errors.push(format!(
                 "Column '{}' has `delta.invariants` metadata; SQL expression invariants \
@@ -170,7 +152,6 @@ fn validate_field_name(name: &str, cm_enabled: bool) -> KernelResult<()> {
         return Err(KernelError::generic("Column name cannot be empty"));
     }
     if cm_enabled {
-        // Newlines break metadata serialization regardless of column mapping mode.
         if name.contains('\n') {
             return Err(KernelError::generic(format!(
                 "Column name '{name}' contains a newline character, which is not allowed"
@@ -199,8 +180,6 @@ mod tests {
     use crate::schema::{
         ArrayType, ColumnMetadataKey, DataType, MetadataValue, StructField, StructType, schema,
     };
-
-    // === Schema builders for test cases ===
 
     fn simple_schema() -> StructType {
         schema! {
@@ -293,14 +272,6 @@ mod tests {
         }
     }
 
-    // === Helpers for building invariants metadata ===
-    //
-    // These tests assert that `delta.invariants` metadata is rejected at CREATE TABLE.
-    // When kernel gains SQL expression invariant support (see tracking issue for
-    // invariant evaluation), these tests should be repurposed to feed a supported
-    // invariant expression through the full write path instead of being deleted
-    // outright.
-
     fn field_with_invariant(name: &str, data_type: DataType, nullable: bool) -> StructField {
         let mut field = StructField::new(name, data_type, nullable);
         field.metadata.insert(
@@ -341,8 +312,6 @@ mod tests {
         }
     }
 
-    // === Valid schemas ===
-
     #[rstest]
     #[case::simple(simple_schema(), ColumnMappingMode::None)]
     #[case::underscores_digits(schema_with_underscores(), ColumnMappingMode::None)]
@@ -353,7 +322,7 @@ mod tests {
     #[case::empty_cm_name(schema! {}, ColumnMappingMode::Name)]
     #[case::empty_cm_id(schema! {}, ColumnMappingMode::Id)]
     fn valid_schema_accepted(#[case] schema: StructType, #[case] cm: ColumnMappingMode) {
-        assert!(validate_schema(&schema, cm, false /* cdf_enabled */).is_ok());
+        assert!(validate_schema(&schema, cm, false).is_ok());
     }
 
     #[rstest]
@@ -389,7 +358,7 @@ mod tests {
         )]
         cm: ColumnMappingMode,
     ) {
-        validate_schema(&schema, cm, true /* cdf_enabled */).unwrap();
+        validate_schema(&schema, cm, true).unwrap();
     }
 
     #[rstest]
@@ -452,8 +421,6 @@ mod tests {
         }
     }
 
-    // === Invalid schemas ===
-
     #[rstest]
     #[case::space_without_cm(schema_with_space(), ColumnMappingMode::None, &["invalid character"])]
     #[case::semicolon_without_cm(schema_with_semicolon(), ColumnMappingMode::None, &["invalid character"])]
@@ -480,7 +447,7 @@ mod tests {
         #[case] cm: ColumnMappingMode,
         #[case] expected_errs: &[&str],
     ) {
-        let result = validate_schema(&schema, cm, false /* cdf_enabled */);
+        let result = validate_schema(&schema, cm, false);
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         for expected in expected_errs {
@@ -491,19 +458,13 @@ mod tests {
         }
     }
 
-    // === delta.invariants metadata rejection ===
-
     #[rstest]
     #[case::top_level(schema_top_level_invariant(), "x")]
     #[case::nested_struct(schema_nested_invariant(), "parent.child")]
     #[case::array_nested(schema_array_nested_invariant(), "arr.child")]
     #[case::map_nested(schema_map_nested_invariant(), "map.child")]
     fn invariants_metadata_rejected(#[case] schema: StructType, #[case] expected_path: &str) {
-        let result = validate_schema(
-            &schema,
-            ColumnMappingMode::None,
-            false, /* cdf_enabled */
-        );
+        let result = validate_schema(&schema, ColumnMappingMode::None, false);
         let err = result.expect_err("expected delta.invariants metadata rejection");
         let msg = err.to_string();
         assert!(

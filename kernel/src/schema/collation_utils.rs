@@ -138,7 +138,6 @@ fn is_string_target(data_type: &DataType, suffix: &str) -> bool {
                     .strip_prefix(".value")
                     .is_some_and(|suffix| is_string_target(map.value_type(), suffix))
         }
-        // Nested structs own their annotations on their child StructFields.
         _ => data_type == &DataType::STRING && suffix.is_empty(),
     }
 }

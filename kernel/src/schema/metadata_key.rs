@@ -129,7 +129,6 @@ impl Display for MetadataKey {
     }
 }
 
-// Spark column-comment and existence-default keys supplement ColumnMetadataKey.
 const EXTRA_KNOWN_KEYS: &[&str] = &["comment", "EXISTS_DEFAULT"];
 
 fn known_key(key: &str) -> Option<&'static str> {

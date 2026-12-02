@@ -147,7 +147,6 @@ async fn read_udt_as_sql_type_preserves_logical_schema(
             false,
         )?)
     };
-    // Mapping adds field names and IDs after parsing the independently typed fixtures.
     let expected = if mapping_mode == ColumnMappingMode::None {
         expected
     } else {
@@ -180,7 +179,6 @@ async fn read_udt_as_sql_type_preserves_logical_schema(
         );
     }
     if mapping_mode != ColumnMappingMode::None {
-        // Isolate name and ID lookup without rewriting fields inside a UDT's sqlType.
         physical_fields = physical_fields
             .iter()
             .map(|field| isolate_column_mapping_field(field, mapping_mode))
@@ -201,7 +199,6 @@ async fn read_udt_as_sql_type_preserves_logical_schema(
             sql_struct.num_columns() > 1,
             "reordered sqlType fixture must have multiple fields"
         );
-        // Reversing the fields distinguishes sqlType-name matching from positional matching.
         let fields = sql_struct
             .fields()
             .iter()

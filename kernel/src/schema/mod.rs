@@ -18,7 +18,6 @@ use serde::{Deserialize, Serialize};
 use strum::{Display as StrumDisplay, EnumString};
 use tracing::warn;
 
-// re-export because many call sites that use schemas do not necessarily use expressions
 pub(crate) use crate::expressions::{ColumnName, column_name};
 use crate::reserved_field_ids::FILE_NAME;
 use crate::schema::collation_utils::rewrite_collation_field_prefix;
@@ -220,10 +219,6 @@ pub enum MetadataValue {
     String(String),
     #[from]
     Boolean(bool),
-    // The [PROTOCOL](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#struct-field) states
-    // only that the metadata is "A JSON map containing information about this column.", so we can
-    // actually have any valid json here. `Other` is therefore a catchall for things we don't need
-    // to handle.
     Other(serde_json::Value),
 }
 
@@ -233,7 +228,7 @@ impl Display for MetadataValue {
             MetadataValue::Number(n) => write!(f, "{n}"),
             MetadataValue::String(s) => write!(f, "{s}"),
             MetadataValue::Boolean(b) => write!(f, "{b}"),
-            MetadataValue::Other(v) => write!(f, "{v}"), // just write the json back
+            MetadataValue::Other(v) => write!(f, "{v}"),
         }
     }
 }
@@ -272,15 +267,8 @@ pub enum ColumnMetadataKey {
     /// ```
     #[strum(serialize = "delta.columnMapping.nested.ids")]
     ColumnMappingNestedIds,
-    // "parquet.field.id" is not defined by the Delta protocol, but follows the convention
-    // established by delta-spark and other Delta ecosystem implementations for storing
-    // Parquet field IDs in StructField metadata.
     #[strum(serialize = "parquet.field.id")]
     ParquetFieldId,
-    // The Delta protocol defines this key for IcebergCompatV2/V3 nested field ids. It is
-    // legacy and will be replaced by `delta.columnMapping.nested.ids` (which kernel
-    // uses everywhere). Kept here for protocol compatibility only.
-    // Tracking issue: <https://github.com/delta-io/delta/issues/6688>
     #[strum(serialize = "parquet.field.nested.ids")]
     ParquetFieldNestedIds,
     #[strum(serialize = "delta.generationExpression")]
@@ -405,10 +393,6 @@ impl StructField {
     /// column name.
     const DEFAULT_ROW_INDEX_COLUMN_NAME: &'static str = "_metadata.row_index";
 
-    /////////////////
-    // Static methods
-    /////////////////
-
     /// Creates a new field
     pub fn new(name: impl Into<String>, data_type: impl Into<DataType>, nullable: bool) -> Self {
         Self {
@@ -455,10 +439,6 @@ impl StructField {
         });
         &DEFAULT_ROW_INDEX_COLUMN
     }
-
-    ///////////////////
-    // Instance methods
-    ///////////////////
 
     /// Replaces `self.metadata` with the list of <key, value> pairs in `metadata`.
     pub fn with_metadata(
@@ -788,8 +768,6 @@ impl StructField {
         match column_mapping_mode {
             ColumnMappingMode::Id => {
                 let Some(MetadataValue::Number(fid)) = field_id else {
-                    // `validate_and_extract_column_mapping_annotations` should have verified that
-                    // this has a field Id
                     warn!(
                         "StructField with name {} is missing field id in the Id column mapping mode",
                         self.name()
@@ -797,19 +775,13 @@ impl StructField {
                     debug_assert!(false);
                     return base_metadata;
                 };
-                // Insert the parquet field id matching the column mapping id
                 base_metadata.insert(parquet_field_id_key.into(), MetadataValue::Number(*fid));
-                // Ensure that physical name is present
                 debug_assert!(base_metadata.contains_key(physical_name_key));
             }
             ColumnMappingMode::Name => {
-                // Logical metadata should have the column mapping metadata keys
                 debug_assert!(base_metadata.contains_key(physical_name_key));
                 debug_assert!(base_metadata.contains_key(field_id_key));
 
-                // Retain column mapping id and insert parquet field id so that
-                // Parquet files carry field IDs in Name mode as well (matching
-                // the Delta protocol requirement and Delta Spark behaviour).
                 let Some(MetadataValue::Number(fid)) = field_id else {
                     warn!(
                         "StructField with name {} is missing field id in the Name column mapping mode",
@@ -819,16 +791,13 @@ impl StructField {
                     return base_metadata;
                 };
                 base_metadata.insert(parquet_field_id_key.into(), MetadataValue::Number(*fid));
-                // TODO(#1070): Remove nested column ids when they are supported in kernel
             }
             ColumnMappingMode::None => {
                 base_metadata.remove(physical_name_key);
                 base_metadata.remove(field_id_key);
                 base_metadata.remove(parquet_field_id_key);
-                // TODO(#1070): Remove nested column ids when they are supported in kernel
             }
         }
-        // Keep collation paths rooted at the physical field name, as required by the protocol.
         let physical_name = self.physical_name(column_mapping_mode);
         if let Some(annotation) = base_metadata.get_mut(ColumnMetadataKey::Collations.as_ref()) {
             rewrite_collation_field_prefix(annotation, self.name(), physical_name);
@@ -863,13 +832,8 @@ impl Display for StructField {
 pub struct StructType {
     type_name: String,
     /// Fields are Arc-wrapped so schema subsets can share them.
-    // We use indexmap to preserve the order of fields as they are defined in the schema
-    // while also allowing for fast lookup by name. The alternative is to do a linear search
-    // for each field by name would be potentially quite expensive for large schemas.
     fields: IndexMap<String, Arc<StructField>>,
     /// The metadata columns in this struct
-    // We use a dedicated map for metadata columns to allow for fast lookup without having to
-    // iterate over all fields.
     metadata_columns: HashMap<MetadataColumnSpec, usize>,
 }
 
@@ -878,7 +842,6 @@ pub struct StructTypeBuilder {
 }
 
 impl Clone for StructType {
-    // Preserve deep-copy behavior; only share_selected_fields shares fields between schemas.
     fn clone(&self) -> Self {
         Self {
             type_name: self.type_name.clone(),
@@ -965,14 +928,11 @@ impl StructType {
         let mut metadata_columns = HashMap::new();
         let mut seen_lowercase_names = HashSet::new();
 
-        // Validate each field during insertion
         for (i, field) in fields.into_iter().enumerate() {
-            // Verify that there are no nested metadata columns
             if !matches!(field.data_type, DataType::Primitive(_)) {
                 Self::ensure_no_metadata_columns_in_field(&field)?;
             }
 
-            // Check for duplicate metadata columns
             if let Some(metadata_column_spec) = field.get_metadata_column_spec()
                 && metadata_columns.insert(metadata_column_spec, i).is_some()
             {
@@ -981,8 +941,6 @@ impl StructType {
                 )));
             }
 
-            // Delta column names are case-insensitive; reject schemas with duplicates that differ
-            // only by case.
             let key = field.name.to_lowercase();
             if !seen_lowercase_names.insert(key) {
                 return Err(KernelError::schema(format!(
@@ -1174,8 +1132,6 @@ impl StructType {
             })?;
             visit_field(field);
             if i < path.len() - 1 {
-                // A `file` column's sub-fields are addressable like a struct's, for example in
-                // statistics, predicates, and clustering columns.
                 let (DataType::Struct(inner) | DataType::File(inner)) = field.data_type() else {
                     return Err(KernelError::generic(format!(
                         "Cannot resolve column '{col}': intermediate field '{field_name}' \
@@ -1274,7 +1230,6 @@ impl StructType {
 
     /// Gets the number of fields in this struct type.
     pub fn num_fields(&self) -> usize {
-        // O(1) for indexmap
         self.fields.len()
     }
 
@@ -1284,7 +1239,7 @@ impl StructType {
     /// count Array/Map containers themselves. This matches the traversal pattern used by
     /// `assign_column_mapping_metadata` when assigning column IDs, so the result equals the
     /// expected `delta.columnMapping.maxColumnId` for a newly created table.
-    #[allow(unused)] // Only used by integration tests (create_table/column_mapping.rs)
+    #[allow(unused)]
     #[internal_api]
     pub(crate) fn total_struct_fields(&self) -> usize {
         fn count_data_type(dt: &DataType) -> usize {
@@ -1376,7 +1331,6 @@ impl StructType {
 
         match &field.data_type {
             DataType::Struct(struct_type) => {
-                // Only check leaf fields; nested structs were validated at their creation
                 Self::ensure_no_metadata_columns(&mut struct_type.fields().filter(|f| {
                     !matches!(f.data_type, DataType::Struct(_) | DataType::Variant(_))
                 }))?;
@@ -1394,8 +1348,6 @@ impl StructType {
                     Self::ensure_no_metadata_columns(&mut struct_type.fields())?;
                 }
             }
-            // Primitive types cannot contain nested metadata columns, and variant and file types
-            // are validated at creation
             DataType::Primitive(_) | DataType::Variant(_) | DataType::File(_) => {}
             #[cfg(feature = "udt-in-dev")]
             DataType::UserDefined(_) => {}
@@ -1435,12 +1387,9 @@ fn write_indent(f: &mut Formatter<'_>, levels: &[bool]) -> std::fmt::Result {
     let mut it = levels.iter().peekable();
 
     while let Some(is_last) = it.next() {
-        // Final level → draw branch
         if it.peek().is_none() {
             write!(f, "{}", if *is_last { "└─" } else { "├─" })?;
-        }
-        // Parent levels → vertical line or empty space
-        else {
+        } else {
             write!(f, "{}", if *is_last { "   " } else { "│  " })?;
         }
     }
@@ -1726,8 +1675,6 @@ pub(crate) fn normalize_column_names_to_schema_casing(
                         }
                     }
                     None => {
-                        // Field name not found at this level -- keep remaining path
-                        // unchanged so validation reports the user's original input.
                         normalized.extend(path[i..].iter().cloned());
                         break;
                     }
@@ -1749,8 +1696,6 @@ impl ColumnNamesAndTypes {
     }
 }
 
-// Spark 4.x accepts omitted metadata, but defaults nullability only when both keys are omitted.
-// These coupled defaults require custom deserialization for direct and nested schema fields.
 impl<'de> Deserialize<'de> for StructField {
     fn deserialize<D>(deserializer: D) -> KernelResult<Self, D::Error>
     where
@@ -2164,15 +2109,10 @@ impl PrimitiveType {
         use PrimitiveType::*;
         matches!(
             (self, target),
-            // Integer widening: smaller types can be read as larger ones
             (Byte, Short | Integer | Long)
                 | (Short, Integer | Long)
                 | (Integer, Long)
-                // Float widening: float can be read as double
                 | (Float, Double)
-                // Timestamp equivalence: both are i64 microseconds since epoch, differing only
-                // in timezone semantics. The parquet representation is identical, so reading
-                // one as the other is safe at the data layer.
                 | (Timestamp, TimestampNtz)
                 | (TimestampNtz, Timestamp)
         )
@@ -2441,9 +2381,6 @@ fn normalize_interval_type(s: &str) -> Option<PrimitiveType> {
     parse_interval_type(s).and_then(IntervalFieldRange::primitive_type)
 }
 
-// Custom Deserialize to provide clear error messages for unsupported types.
-// The derived impl would produce: "unknown variant `unknown type`, expected one of ..."
-// This impl produces: "Unsupported Delta table type: 'unknown type'"
 impl<'de> serde::Deserialize<'de> for PrimitiveType {
     fn deserialize<D>(deserializer: D) -> KernelResult<Self, D::Error>
     where
@@ -2465,12 +2402,10 @@ impl<'de> serde::Deserialize<'de> for PrimitiveType {
             "timestamp" => Ok(PrimitiveType::Timestamp),
             "timestamp_ntz" => Ok(PrimitiveType::TimestampNtz),
             "void" => Ok(PrimitiveType::Void),
-            // Accept canonical and narrowed interval spellings
             s if s.starts_with("interval ") => {
                 normalize_interval_type(s).ok_or_else(|| unsupported_delta_type_error(s))
             }
             decimal_str if decimal_str.starts_with("decimal(") && decimal_str.ends_with(')') => {
-                // Parse decimal type
                 let mut parts = decimal_str[8..decimal_str.len() - 1].split(',');
                 let precision = parts
                     .next()
@@ -2486,7 +2421,6 @@ impl<'de> serde::Deserialize<'de> for PrimitiveType {
                     .ok_or_else(|| {
                         serde::de::Error::custom(format!("Invalid scale in decimal: {decimal_str}"))
                     })?;
-                // Reject extra parts (e.g., decimal(10,2,99))
                 if parts.next().is_some() {
                     return Err(serde::de::Error::custom(format!(
                         "Invalid decimal format (expected 2 parts): {decimal_str}"
@@ -2507,10 +2441,6 @@ impl<'de> serde::Deserialize<'de> for PrimitiveType {
             #[cfg(feature = "geo-type-in-dev")]
             geo_str if geo_str.starts_with("geography(") && geo_str.ends_with(')') => {
                 let inner = &geo_str["geography(".len()..geo_str.len() - 1];
-                // Kernel accepts only the canonical serialized form that every writer emits:
-                //   geography(<crs>, <algorithm>)
-                // TODO(#2949): reevaluate whether accepting padded input like
-                // geography(  EPSG:4326 ,  vincenty  ) is desired.
                 match inner.split_once(',') {
                     Some((crs, algo_str)) => {
                         let algorithm: EdgeInterpolationAlgorithm =
@@ -2613,10 +2543,6 @@ impl From<SchemaRef> for DataType {
     }
 }
 
-// Custom Deserialize to preserve error messages from PrimitiveType.
-// Serde's untagged enum only reports the last variant's error, discarding PrimitiveType's
-// clear "Unsupported Delta table type: 'X'" message. We deserialize to Value first, then
-// dispatch based on structure (string -> Primitive/Variant, object -> Array/Struct/Map).
 impl<'de> serde::Deserialize<'de> for DataType {
     fn deserialize<D>(deserializer: D) -> KernelResult<Self, D::Error>
     where
@@ -2627,7 +2553,6 @@ impl<'de> serde::Deserialize<'de> for DataType {
 
         let value = Value::deserialize(deserializer)?;
 
-        // String values are either primitive types, "variant" or "file"
         if let Value::String(s) = &value {
             if s == "variant" {
                 return match DataType::unshredded_variant() {
@@ -2639,17 +2564,14 @@ impl<'de> serde::Deserialize<'de> for DataType {
                 return Ok(DataType::file_type());
             }
 
-            // Try PrimitiveType - this will give us good error messages for unsupported types
             return PrimitiveType::deserialize(value.clone())
                 .map(DataType::Primitive)
                 .map_err(|e| Error::custom(e.to_string()));
         }
 
-        // Object values are complex types - dispatch based on "type" field
         if let Value::Object(map) = &value
             && let Some(Value::String(type_str)) = map.get("type")
         {
-            // Value-to-type conversion recurses outside the JSON decoder's stack-growth adapter.
             return match type_str.as_str() {
                 "array" => ArrayType::deserialize(serde_stacker::Deserializer::new(value))
                     .map(DataType::from)
@@ -2668,7 +2590,6 @@ impl<'de> serde::Deserialize<'de> for DataType {
             };
         }
 
-        // Fallback error with the actual value that failed
         Err(Error::custom(format!(
             "Invalid data type: {}",
             serde_json::to_string(&value).unwrap_or_else(|_| format!("{value:?}"))
@@ -2893,8 +2814,6 @@ impl DataType {
     /// Create a new [`DataType::Variant`] from the provided fields. For unshredded variants, you
     /// should prefer using [`DataType::unshredded_variant`].
     pub fn variant_type(fields: impl IntoIterator<Item = StructField>) -> KernelResult<Self> {
-        // Different from regular StructTypes, Variants are not allowed to contain metadata columns
-        // at all, so we also need to check their top-level primitive types.
         Ok(DataType::Variant(Box::new(StructType::try_from_results(
             fields.into_iter().map(|field| {
                 if field.is_metadata_column() {
@@ -2922,7 +2841,7 @@ impl DataType {
             DataType::Struct(inner) => write_struct_type(inner, f, levels),
 
             DataType::Array(inner) => {
-                levels.push(true); // only one child → last
+                levels.push(true);
                 write_indent(f, levels)?;
                 writeln!(f, "array_element: {}", inner.element_type)?;
                 inner.element_type.fmt_recursive(f, levels)?;
@@ -2931,15 +2850,13 @@ impl DataType {
             }
 
             DataType::Map(inner) => {
-                // key
-                levels.push(false); // map_key is NOT last
+                levels.push(false);
                 write_indent(f, levels)?;
                 writeln!(f, "map_key: {}", inner.key_type)?;
                 inner.key_type.fmt_recursive(f, levels)?;
                 levels.pop();
 
-                // value
-                levels.push(true); // map_value IS last at this level
+                levels.push(true);
                 write_indent(f, levels)?;
                 writeln!(f, "map_value: {}", inner.value_type)?;
                 inner.value_type.fmt_recursive(f, levels)?;
@@ -3153,15 +3070,10 @@ impl<'a> SchemaTransform<'a> for MakePhysical<'a> {
     }
 
     fn transform_variant(&mut self, stype: &'a StructType) -> KernelResult<Cow<'a, StructType>> {
-        // There is no column mapping metadata inside the struct fields of a variant, so
-        // we do not recurse into the variant fields
         Ok(Cow::Borrowed(stype))
     }
 
     fn transform_file(&mut self, stype: &'a StructType) -> KernelResult<Cow<'a, StructType>> {
-        // The FILE group's inner field names (`uri`, `offset`, ...) are fixed literals that are not
-        // subject to column mapping and carry no column mapping metadata, so we do not recurse
-        // into them.
         Ok(Cow::Borrowed(stype))
     }
 }
@@ -3473,7 +3385,6 @@ mod tests {
         assert_eq!(serde_json::to_string(&file).unwrap(), "\"file\"");
         assert_eq!(serde_json::from_str::<DataType>("\"file\"").unwrap(), file);
 
-        // The canonical file has exactly the six protocol-defined, nullable fields.
         let DataType::File(fields) = &file else {
             panic!("expected a file type");
         };
@@ -3603,7 +3514,6 @@ mod tests {
         #[case] fields: &str,
         #[case] expected_error: &str,
     ) {
-        // Raw JSON preserves duplicate keys so the deserializer can reject them.
         let json = format!(r#"{{"name":"value","type":"long",{fields}}}"#);
         assert_result_error_with_message(
             serde_json::from_str::<StructField>(&json),
@@ -3796,15 +3706,12 @@ mod tests {
     #[rstest]
     #[case("money")]
     #[case("unknown type")]
-    // invalid orderings across year-month and day-time
     #[case("interval month to day")]
     #[case("interval year to second")]
-    // invalid orderings within year-month and day-time
     #[case("interval month to year")]
     #[case("interval year to year")]
     #[case("interval second to day")]
     #[case("interval minute to minute")]
-    // too many fields
     #[case("interval year to month to year")]
     fn test_unsupported_type_error_message(#[case] unsupported_type: &str) {
         let data = format!(
@@ -4167,10 +4074,6 @@ mod tests {
 
     #[test]
     fn test_make_physical_tolerates_stale_annotations_when_column_mapping_disabled() {
-        // A table can carry `delta.columnMapping.*` annotations after mapping was enabled and then
-        // disabled. They are inert while mapping is off, so `make_physical` (the read path)
-        // tolerates them: the field keeps its logical name and the CM keys are dropped from the
-        // physical metadata, leaving a schema indistinguishable from a table that never had them.
         let data = example_schema_metadata();
         let field: StructField = serde_json::from_str(data).unwrap();
         let schema = schema! { (field.clone()) };
@@ -4191,10 +4094,8 @@ mod tests {
                 .metadata
                 .contains_key(ColumnMetadataKey::ColumnMappingPhysicalName.as_ref())
         );
-        // Non-column-mapping metadata is untouched.
         assert!(physical.metadata.contains_key("delta.identity.start"));
 
-        // The nested leaf `d` is likewise tolerated: logical name kept, CM keys dropped.
         let DataType::Array(atype) = &physical.data_type else {
             panic!("Expected an Array");
         };
@@ -4266,7 +4167,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::accepted_same_phy_name_different_paths(fixtures::same_phy_name_different_paths(), /*expected_error_substring*/None)]
+    #[case::accepted_same_phy_name_different_paths(fixtures::same_phy_name_different_paths(), None)]
     #[case::rejected_deeply_nested_repeat_physical_paths(
         fixtures::deeply_nested_repeat_physical_paths(),
         Some({
@@ -4285,7 +4186,6 @@ mod tests {
         #[values(MakePhysicalMode::ValidateRead, MakePhysicalMode::ValidateStrict)]
         validation_mode: MakePhysicalMode,
     ) {
-        // The same dedup rules should apply under both CM modes.
         for mode in [ColumnMappingMode::Name, ColumnMappingMode::Id] {
             let result = schema.make_physical(mode);
             let mut walker = MakePhysical {
@@ -4342,7 +4242,6 @@ mod tests {
                 );
                 let physical_field = field.make_physical(mode).unwrap();
 
-                // Parquet field id should only be present in id column mapping mode
                 match mode {
                     ColumnMappingMode::Id => {
                         assert!(matches!(
@@ -4385,7 +4284,6 @@ mod tests {
                     "col-a7f4159c-53be-4cb0-b81a-f7e5240cfc49"
                 );
 
-                // The subfield should also have ParquetFieldId present it column mapping id mode
                 match mode {
                     ColumnMappingMode::Id => {
                         assert!(matches!(
@@ -4522,14 +4420,12 @@ mod tests {
 
     #[test]
     fn test_has_invariants() {
-        // Schema with no invariants
         let schema = schema! {
             nullable "a": STRING,
             nullable "b": INTEGER,
         };
         assert!(!schema_has_invariants(&schema));
 
-        // Schema with top-level invariant
         let mut field = StructField::nullable("c", DataType::STRING);
         field.metadata.insert(
             ColumnMetadataKey::Invariants.as_ref().into(),
@@ -4542,7 +4438,6 @@ mod tests {
         };
         assert!(schema_has_invariants(&schema));
 
-        // Schema with nested invariant in a struct
         let nested = schema! {
             ({
                 let mut field = StructField::nullable("d", DataType::INTEGER);
@@ -4561,7 +4456,6 @@ mod tests {
         };
         assert!(schema_has_invariants(&schema));
 
-        // Schema with nested invariant in an array of structs
         let array_element = schema! {
             ({
                 let mut field = StructField::nullable("d", DataType::INTEGER);
@@ -4580,7 +4474,6 @@ mod tests {
         };
         assert!(schema_has_invariants(&schema));
 
-        // Schema with nested invariant in a map value that's a struct
         let map_value = schema! {
             ({
                 let mut field = StructField::nullable("d", DataType::INTEGER);
@@ -4640,8 +4533,6 @@ mod tests {
     }
 
     fn variant_only_schema() -> StructType {
-        // Variant internal fields (metadata, value) are protocol-defined non-null but
-        // must NOT be counted as user-controlled non-null fields.
         schema! { nullable "v": unshredded_variant() }
     }
 
@@ -4665,11 +4556,9 @@ mod tests {
         ];
         let struct_type = StructType::new_unchecked(fields.clone());
 
-        // Test fields() method returns reference iterator
         let field_names: Vec<_> = struct_type.fields().map(|f| f.name()).collect();
         assert_eq!(field_names, vec!["field1", "field2", "field3"]);
 
-        // Test that we can still access the struct_type after using fields()
         assert_eq!(struct_type.field("field1").unwrap().name, "field1");
     }
 
@@ -4681,7 +4570,6 @@ mod tests {
         ];
         let struct_type = StructType::new_unchecked(fields);
 
-        // Test owned iteration (consumes the struct)
         let mut field_names = Vec::new();
         for field in struct_type {
             field_names.push(field.name);
@@ -4698,14 +4586,12 @@ mod tests {
         ];
         let struct_type = StructType::new_unchecked(fields);
 
-        // Test reference iteration (does not consume the struct)
         let mut field_names = Vec::new();
         for field in &struct_type {
             field_names.push(field.name().clone());
         }
         assert_eq!(field_names, vec!["x", "y", "z"]);
 
-        // Should still be able to use struct_type after iteration
         assert_eq!(struct_type.field("x").unwrap().name, "x");
     }
 
@@ -4718,17 +4604,14 @@ mod tests {
             StructField::nullable("field4", DataType::DATE),
         ];
 
-        // Test ExactSizeIterator for reference iterator
         let struct_type = StructType::new_unchecked(fields.clone());
         let ref_iter = struct_type.fields();
         assert_eq!(ref_iter.len(), 4);
 
-        // Test ExactSizeIterator for &StructType into_iter
         let struct_type = StructType::new_unchecked(fields.clone());
         let into_ref_iter = (&struct_type).into_iter();
         assert_eq!(into_ref_iter.len(), 4);
 
-        // Test ExactSizeIterator for StructType into_iter (consuming)
         let struct_type = StructType::new_unchecked(fields);
         let into_owned_iter = struct_type.into_iter();
         assert_eq!(into_owned_iter.len(), 4);
@@ -4741,7 +4624,6 @@ mod tests {
 
         let struct_type = StructType::new_unchecked([field_with_metadata]);
 
-        // Test that metadata is preserved through iteration
         for field in &struct_type {
             assert_eq!(field.metadata().len(), 1);
             assert_eq!(
@@ -4750,7 +4632,6 @@ mod tests {
             );
         }
 
-        // Test consuming iterator preserves metadata
         for field in struct_type {
             assert_eq!(field.metadata().len(), 1);
             assert_eq!(
@@ -4764,7 +4645,6 @@ mod tests {
     fn test_empty_struct_type_iterator() {
         let struct_type = StructType::new_unchecked(std::iter::empty::<StructField>());
 
-        // Test all iterator methods with empty struct
         assert_eq!(struct_type.fields().count(), 0);
         assert_eq!((&struct_type).into_iter().count(), 0);
         assert_eq!(struct_type.into_iter().count(), 0);
@@ -4779,15 +4659,12 @@ mod tests {
         ];
         let struct_type = StructType::new_unchecked(fields);
 
-        // IndexMap should preserve insertion order
         let field_names: Vec<_> = struct_type.fields().map(|f| f.name()).collect();
         assert_eq!(field_names, vec!["zebra", "apple", "banana"]);
 
-        // Order should be the same across different iterator methods
         let ref_names: Vec<_> = (&struct_type).into_iter().map(|f| f.name()).collect();
         assert_eq!(ref_names, vec!["zebra", "apple", "banana"]);
 
-        // Test consuming iterator maintains order too
         let owned_names: Vec<_> = struct_type.into_iter().map(|f| f.name).collect();
         assert_eq!(owned_names, vec!["zebra", "apple", "banana"]);
     }
@@ -4800,13 +4677,11 @@ mod tests {
         ];
         let struct_type = StructType::new_unchecked(original_fields.clone());
 
-        // Test collecting from reference iterator
         let collected_refs: Vec<&StructField> = struct_type.fields().collect();
         assert_eq!(collected_refs.len(), 2);
         assert_eq!(collected_refs[0].name, "field1");
         assert_eq!(collected_refs[1].name, "field2");
 
-        // Test collecting from consuming iterator
         let collected_owned: Vec<StructField> = struct_type.into_iter().collect();
         assert_eq!(collected_owned.len(), 2);
         assert_eq!(collected_owned[0].name, "field1");
@@ -4823,11 +4698,9 @@ mod tests {
         ];
         let struct_type = StructType::new_unchecked(fields);
 
-        // Test filter - find nullable fields
         let nullable_count = struct_type.fields().filter(|f| f.is_nullable()).count();
         assert_eq!(nullable_count, 2);
 
-        // Test map and filter chain
         let required_field_names: Vec<_> = struct_type
             .fields()
             .filter(|f| !f.is_nullable())
@@ -4835,7 +4708,6 @@ mod tests {
             .collect();
         assert_eq!(required_field_names, vec!["required_int", "required_long"]);
 
-        // Test enumerate
         for (index, field) in struct_type.fields().enumerate() {
             match index {
                 0 => assert_eq!(field.name, "nullable_string"),
@@ -4857,18 +4729,14 @@ mod tests {
         ];
         let struct_type = StructType::new_unchecked(fields);
 
-        // Test iterating from both ends using reference iterator
         let mut iter = struct_type.fields();
 
-        // Forward iteration
         assert_eq!(iter.next().unwrap().name, "first");
         assert_eq!(iter.next().unwrap().name, "second");
 
-        // Backward iteration
         assert_eq!(iter.next_back().unwrap().name, "fourth");
         assert_eq!(iter.next_back().unwrap().name, "third");
 
-        // Should be exhausted
         assert!(iter.next().is_none());
         assert!(iter.next_back().is_none());
     }
@@ -4882,19 +4750,14 @@ mod tests {
         ];
         let struct_type = StructType::new_unchecked(fields);
 
-        // Test iterating from both ends using owned iterator
         let mut iter = struct_type.into_iter();
 
-        // Backward iteration first
         assert_eq!(iter.next_back().unwrap().name, "gamma");
 
-        // Forward iteration
         assert_eq!(iter.next().unwrap().name, "alpha");
 
-        // Backward iteration again
         assert_eq!(iter.next_back().unwrap().name, "beta");
 
-        // Should be exhausted
         assert!(iter.next().is_none());
         assert!(iter.next_back().is_none());
     }
@@ -4908,11 +4771,9 @@ mod tests {
         ];
         let struct_type = StructType::new_unchecked(fields);
 
-        // Test collecting in reverse order using DoubleEndedIterator
         let reversed_names: Vec<_> = struct_type.fields().rev().map(|f| f.name()).collect();
         assert_eq!(reversed_names, vec!["three", "two", "one"]);
 
-        // Test that we can still use the original struct
         assert_eq!(struct_type.field("two").unwrap().name, "two");
     }
 
@@ -4925,15 +4786,12 @@ mod tests {
         ];
         let struct_type = StructType::new_unchecked(fields);
 
-        // Test DoubleEndedIterator with &StructType into_iter
         let mut iter = (&struct_type).into_iter();
 
-        // Mix forward and backward iteration
         assert_eq!(iter.next().unwrap().name, "x");
         assert_eq!(iter.next_back().unwrap().name, "z");
         assert_eq!(iter.next().unwrap().name, "y");
 
-        // Should be exhausted
         assert!(iter.next().is_none());
         assert!(iter.next_back().is_none());
     }
@@ -4946,15 +4804,12 @@ mod tests {
         ];
         let struct_type = StructType::new_unchecked(fields);
 
-        // Verify that reference iterator implements FusedIterator
         let mut iter = struct_type.fields();
 
-        // Exhaust the iterator
         assert!(iter.next().is_some());
         assert!(iter.next().is_some());
         assert!(iter.next().is_none());
 
-        // FusedIterator guarantees that calling next() after exhaustion always returns None
         assert!(iter.next().is_none());
         assert!(iter.next().is_none());
         assert!(iter.next().is_none());
@@ -4968,15 +4823,12 @@ mod tests {
         ];
         let struct_type = StructType::new_unchecked(fields);
 
-        // Verify that owned iterator implements FusedIterator
         let mut iter = struct_type.into_iter();
 
-        // Exhaust the iterator
         assert!(iter.next().is_some());
         assert!(iter.next().is_some());
         assert!(iter.next().is_none());
 
-        // FusedIterator guarantees that calling next() after exhaustion always returns None
         assert!(iter.next().is_none());
         assert!(iter.next().is_none());
         assert!(iter.next().is_none());
@@ -4987,14 +4839,11 @@ mod tests {
         let fields = vec![StructField::nullable("field_a", DataType::BOOLEAN)];
         let struct_type = StructType::new_unchecked(fields);
 
-        // Verify that &StructType into_iter implements FusedIterator
         let mut iter = (&struct_type).into_iter();
 
-        // Exhaust the iterator
         assert!(iter.next().is_some());
         assert!(iter.next().is_none());
 
-        // FusedIterator guarantees that calling next() after exhaustion always returns None
         assert!(iter.next().is_none());
         assert!(iter.next().is_none());
     }
@@ -5003,14 +4852,11 @@ mod tests {
     fn test_fused_double_ended_iterator_empty() {
         let struct_type = StructType::new_unchecked(std::iter::empty::<StructField>());
 
-        // Test both forward and backward iteration on empty iterator
         let mut iter = struct_type.fields();
 
-        // Empty iterator should return None immediately
         assert!(iter.next().is_none());
         assert!(iter.next_back().is_none());
 
-        // FusedIterator guarantees continued None after exhaustion
         assert!(iter.next().is_none());
         assert!(iter.next_back().is_none());
     }
@@ -5020,15 +4866,12 @@ mod tests {
         let fields = vec![StructField::nullable("single", DataType::STRING)];
         let struct_type = StructType::new_unchecked(fields);
 
-        // Test DoubleEndedIterator with single element
         let mut iter = struct_type.fields();
 
-        // Should get the single element from next()
         assert_eq!(iter.next().unwrap().name, "single");
         assert!(iter.next().is_none());
         assert!(iter.next_back().is_none());
 
-        // Test getting single element from next_back()
         let struct_type =
             StructType::new_unchecked([StructField::not_null("single2", DataType::INTEGER)]);
         let mut iter = struct_type.into_iter();
@@ -5040,7 +4883,6 @@ mod tests {
 
     #[test]
     fn test_metadata_column_spec() -> KernelResult<()> {
-        // Test text_value
         assert_eq!(MetadataColumnSpec::RowIndex.text_value(), "row_index");
         assert_eq!(MetadataColumnSpec::RowId.text_value(), "row_id");
         assert_eq!(
@@ -5049,7 +4891,6 @@ mod tests {
         );
         assert_eq!(MetadataColumnSpec::FilePath.text_value(), "_file");
 
-        // Test data_type
         assert_eq!(MetadataColumnSpec::RowIndex.data_type(), DataType::LONG);
         assert_eq!(MetadataColumnSpec::RowId.data_type(), DataType::LONG);
         assert_eq!(
@@ -5058,13 +4899,11 @@ mod tests {
         );
         assert_eq!(MetadataColumnSpec::FilePath.data_type(), DataType::STRING);
 
-        // Test nullable
         assert!(!MetadataColumnSpec::RowIndex.nullable());
         assert!(!MetadataColumnSpec::RowId.nullable());
         assert!(!MetadataColumnSpec::RowCommitVersion.nullable());
         assert!(!MetadataColumnSpec::FilePath.nullable());
 
-        // Test reserved_field_id
         assert_eq!(MetadataColumnSpec::RowIndex.reserved_field_id(), None);
         assert_eq!(MetadataColumnSpec::RowId.reserved_field_id(), None);
         assert_eq!(
@@ -5076,7 +4915,6 @@ mod tests {
             Some(crate::reserved_field_ids::FILE_NAME)
         );
 
-        // Test from_str
         assert_eq!(
             MetadataColumnSpec::from_str("row_index")?,
             MetadataColumnSpec::RowIndex
@@ -5094,7 +4932,6 @@ mod tests {
             MetadataColumnSpec::FilePath
         );
 
-        // Test invalid from_str
         assert!(MetadataColumnSpec::from_str("invalid").is_err());
 
         Ok(())
@@ -5166,7 +5003,6 @@ mod tests {
         let schema_with_metadata =
             schema.add_metadata_column("row_index1", MetadataColumnSpec::RowIndex)?;
 
-        // Adding another row index metadata column should fail
         let result =
             schema_with_metadata.add_metadata_column("row_index2", MetadataColumnSpec::RowIndex);
 
@@ -5176,7 +5012,6 @@ mod tests {
 
     #[test]
     fn test_duplicate_field_name_case_insensitive() {
-        // Delta column names are case-insensitive per protocol; (Value, value) is invalid
         let result = StructType::try_new([
             StructField::nullable("Value", DataType::INTEGER),
             StructField::nullable("value", DataType::STRING),
@@ -5186,7 +5021,6 @@ mod tests {
 
     #[test]
     fn test_duplicate_field_name_exact() {
-        // Exact duplicate (same name twice) is rejected via the case-insensitive check
         let result = StructType::try_new([
             StructField::nullable("id", DataType::INTEGER),
             StructField::nullable("id", DataType::STRING),
@@ -5196,7 +5030,6 @@ mod tests {
 
     #[test]
     fn test_nested_metadata_columns_validation_struct() -> KernelResult<()> {
-        // Test that metadata columns in nested structs are rejected
         let nested_field_with_metadata =
             StructField::create_metadata_column("nested_row_index", MetadataColumnSpec::RowIndex);
         let nested_struct = StructType {
@@ -5221,7 +5054,6 @@ mod tests {
 
     #[test]
     fn test_nested_metadata_columns_validation_array() -> KernelResult<()> {
-        // Test that metadata columns in array element structs are rejected
         let nested_field_with_metadata =
             StructField::create_metadata_column("nested_row_index", MetadataColumnSpec::RowIndex);
         let nested_struct = StructType {
@@ -5247,7 +5079,6 @@ mod tests {
 
     #[test]
     fn test_nested_metadata_columns_validation_map() -> KernelResult<()> {
-        // Test that metadata columns in map key structs or map value structs are rejected
         let nested_field_with_metadata =
             StructField::create_metadata_column("nested_row_index", MetadataColumnSpec::RowIndex);
         let nested_struct = StructType {
@@ -5286,16 +5117,13 @@ mod tests {
             )),
         };
 
-        // Test string identifier
         assert!(schema.contains("regular_col"));
         assert!(schema.contains("row_index_col"));
         assert!(!schema.contains("nonexistent"));
 
-        // Test String identifier
         assert!(schema.contains("regular_col"));
         assert!(schema.contains("row_index_col"));
 
-        // Test MetadataColumnSpec identifier
         assert!(schema.contains_metadata_column(&MetadataColumnSpec::RowIndex));
         assert!(!schema.contains_metadata_column(&MetadataColumnSpec::RowId));
         Ok(())
@@ -5305,7 +5133,6 @@ mod tests {
     fn test_metadata_column_serialization() -> KernelResult<()> {
         let field = StructField::create_metadata_column("test_row_id", MetadataColumnSpec::RowId);
 
-        // Test that serialization works
         let json = serde_json::to_string(&field)?;
         let deserialized: StructField = serde_json::from_str(&json)?;
 
@@ -5361,7 +5188,6 @@ mod tests {
         }"#;
         let field: StructField = serde_json::from_str(field_json).unwrap();
 
-        // With ColumnMappingMode::None, should return logical name even though physical name exists
         assert_eq!(field.physical_name(ColumnMappingMode::None), "logical_name");
     }
 
@@ -5378,7 +5204,6 @@ mod tests {
         }"#;
         let field: StructField = serde_json::from_str(field_json).unwrap();
 
-        // With ColumnMappingMode::Id, should return physical name
         assert_eq!(
             field.physical_name(ColumnMappingMode::Id),
             "physical_name_col123"
@@ -5397,7 +5222,6 @@ mod tests {
         }"#;
         let field: StructField = serde_json::from_str(field_json).unwrap();
 
-        // With ColumnMappingMode::Name, should return physical name
         assert_eq!(
             field.physical_name(ColumnMappingMode::Name),
             "physical_name_col456"
@@ -5414,7 +5238,6 @@ mod tests {
         }"#;
         let field: StructField = serde_json::from_str(field_json).unwrap();
 
-        // With ColumnMappingMode::Id but no physical name, should fallback to logical name
         assert_eq!(field.physical_name(ColumnMappingMode::Id), "logical_name");
     }
 
@@ -5428,7 +5251,6 @@ mod tests {
         }"#;
         let field: StructField = serde_json::from_str(field_json).unwrap();
 
-        // With ColumnMappingMode::Name but no physical name, should fallback to logical name
         assert_eq!(field.physical_name(ColumnMappingMode::Name), "logical_name");
     }
 
@@ -5534,9 +5356,6 @@ mod tests {
 
     #[test]
     fn test_parquet_field_id_key_value() {
-        // Verify the string value of ColumnMetadataKey::ParquetFieldId matches the convention
-        // used by delta-spark and other Delta ecosystem implementations. This is not part of
-        // the Delta protocol spec, so we pin the value here to catch accidental changes.
         assert_eq!(
             ColumnMetadataKey::ParquetFieldId.as_ref(),
             "parquet.field.id"
@@ -5609,7 +5428,6 @@ mod tests {
                 .column_default()
                 .unwrap()
                 .expect("default must be present");
-            // Kernel cannot parse a non-primitive default, so it surfaces via raw SQL.
             assert_eq!(column_default.raw_sql(), raw_sql);
             assert_eq!(column_default.data_type(), &data_type);
             assert_eq!(column_default.to_scalar().unwrap(), None);
@@ -5692,28 +5510,24 @@ mod tests {
             },
         };
 
-        // Mismatched casing -> normalized to schema
         let cols = vec![column_name!("eventdate")];
         assert_eq!(
             normalize_column_names_to_schema_casing(&schema, &cols)[0].path(),
             ["EventDate"]
         );
 
-        // Nested path -> each field name normalized
         let cols = vec![column_name!("address.city")];
         assert_eq!(
             normalize_column_names_to_schema_casing(&schema, &cols)[0].path(),
             ["Address", "City"]
         );
 
-        // Already matching -> unchanged
         let cols = vec![column_name!("id")];
         assert_eq!(
             normalize_column_names_to_schema_casing(&schema, &cols)[0].path(),
             ["id"]
         );
 
-        // Unrecognized -> keeps original
         let cols = vec![column_name!("nonexistent")];
         assert_eq!(
             normalize_column_names_to_schema_casing(&schema, &cols)[0].path(),

@@ -33,7 +33,6 @@ impl<'a> SchemaTransform<'a> for FileInMapKey {
         if UsesFile.transform(ktype).is_err() {
             return Err(());
         }
-        // Keep descending: the key may itself contain maps.
         self.transform(ktype)
     }
 }
@@ -46,14 +45,12 @@ pub(crate) fn schema_has_file_in_map_key(schema: &Schema) -> bool {
 }
 
 pub(crate) fn validate_file_type_feature_support(tc: &TableConfiguration) -> KernelResult<()> {
-    // A `file` is not comparable, so it can never be a map key, regardless of the table's features.
     require!(
         !schema_has_file_in_map_key(&tc.logical_schema()),
         KernelError::schema(
             "A map key type must not contain a FILE column: FILE is not comparable"
         )
     );
-    // Both the reader and writer need to have either the FileType or the FileTypePreview features.
     let protocol = tc.protocol();
     if !protocol.has_table_feature(&TableFeature::FileType)
         && !protocol.has_table_feature(&TableFeature::FileTypePreview)
@@ -71,7 +68,6 @@ pub(crate) fn validate_file_type_feature_support(tc: &TableConfiguration) -> Ker
 /// The parts of a schema that lead to `file` values: each `file`, and the structs, arrays and maps
 /// that contain one. Other fields are left out, so validating and writing `file` values walk only
 /// these paths.
-// Validating and writing `file` values, the only users, need `default-engine-base`.
 #[cfg(feature = "default-engine-base")]
 #[derive(Debug)]
 pub(crate) enum FilePaths {
@@ -104,7 +100,6 @@ impl FilePaths {
             DataType::Array(array_type) => Self::from_data_type(array_type.element_type())?
                 .map(|element| Self::Array(Box::new(element))),
             DataType::Map(map_type) => {
-                // Table schemas with a `file` in a map key are rejected when they are loaded.
                 if Self::from_data_type(map_type.key_type())?.is_some() {
                     return Err(KernelError::internal_error(
                         "A map key type must not contain a `file`",
@@ -182,7 +177,6 @@ mod tests {
         ] {
             let protocol_with = Protocol::try_new_modern([&reader], [&writer]).unwrap();
 
-            // ReaderWriter features must be listed on both sides
             assert_result_error_with_message(
                 Protocol::try_new_modern([&reader], TableFeature::EMPTY_LIST),
                 "Reader features must contain only ReaderWriter features that are also listed in writer features",

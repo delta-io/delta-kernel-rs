@@ -39,7 +39,6 @@ async fn read_nullable_struct_with_required_child(
         .commit(engine.as_ref())?
         .unwrap_committed();
 
-    // The Parquet field permits nulls that the Delta schema forbids when its parent is present.
     let file_struct = StructArray::try_new(
         vec![Field::new("c", ArrowDataType::Int32, true)].into(),
         vec![Arc::new(Int32Array::from(vec![Some(42), None]))],

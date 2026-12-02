@@ -72,8 +72,6 @@ impl UserDefinedType {
                 "A UDT sqlType must not contain a metadata column",
             ));
         }
-        // A `file` must be visible in the schema, so the table features and handling it requires
-        // apply; a UDT is visited as a leaf.
         if UsesFile.transform(&sql_type).is_err() {
             return Err(KernelError::schema(
                 "A UDT sqlType must not contain a `file`",
@@ -105,7 +103,6 @@ impl UserDefinedType {
 
 impl Serialize for UserDefinedType {
     fn serialize<S: Serializer>(&self, serializer: S) -> KernelResult<S::Ok, S::Error> {
-        // The required `type` and `sqlType` members are separate from the engine annotation.
         const REQUIRED_UDT_FIELD_COUNT: usize = 2;
 
         let mut map =

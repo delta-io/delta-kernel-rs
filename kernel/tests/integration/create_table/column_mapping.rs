@@ -111,14 +111,12 @@ pub(super) fn assert_column_mapping_config(snapshot: &Snapshot, expected_mode: C
             );
         }
         ColumnMappingMode::None => {
-            // No maxColumnId property
             let config = table_config.metadata().configuration();
             assert!(
                 config.get("delta.columnMapping.maxColumnId").is_none(),
                 "maxColumnId should not be present when column mapping mode is None"
             );
 
-            // No column mapping metadata on any field
             for field in snapshot.schema().fields() {
                 assert!(
                     field.column_mapping_id().is_none(),
@@ -143,7 +141,6 @@ fn test_create_table_with_column_mapping_name_mode() -> delta_kernel::Result<()>
 
     let schema = simple_schema()?;
 
-    // Create table and load snapshot (this validates column mapping annotations on read)
     let snapshot = create_table_and_load_snapshot(
         &table_path,
         schema,
@@ -153,7 +150,6 @@ fn test_create_table_with_column_mapping_name_mode() -> delta_kernel::Result<()>
 
     assert_column_mapping_config(&snapshot, ColumnMappingMode::Name);
 
-    // Verify schema preserves field names, types, and nullability
     let read_schema = snapshot.schema();
     assert_eq!(read_schema.fields().count(), 2);
 
@@ -176,7 +172,6 @@ fn test_create_table_with_column_mapping_id_mode() -> delta_kernel::Result<()> {
 
     let schema = schema_ref! { nullable "id": INTEGER };
 
-    // Create table and load snapshot (validates column mapping on read)
     let snapshot = create_table_and_load_snapshot(
         &table_path,
         schema,
@@ -186,7 +181,6 @@ fn test_create_table_with_column_mapping_id_mode() -> delta_kernel::Result<()> {
 
     assert_column_mapping_config(&snapshot, ColumnMappingMode::Id);
 
-    // Verify schema
     let read_schema = snapshot.schema();
     assert_eq!(read_schema.fields().count(), 1);
     let id_field = read_schema.field("id").expect("id field should exist");
@@ -202,10 +196,8 @@ fn test_column_mapping_mode_none_no_annotations() -> delta_kernel::Result<()> {
 
     let schema = simple_schema()?;
 
-    // Create table WITHOUT column mapping and load snapshot
     let snapshot = create_table_and_load_snapshot(&table_path, schema, engine.as_ref(), &[])?;
 
-    // Verify protocol does NOT have columnMapping feature
     assert!(
         !snapshot
             .table_configuration()
@@ -213,10 +205,8 @@ fn test_column_mapping_mode_none_no_annotations() -> delta_kernel::Result<()> {
         "Protocol should NOT have columnMapping feature when mode is not set"
     );
 
-    // Verify no column mapping config (mode=None, no maxColumnId, no field metadata)
     assert_column_mapping_config(&snapshot, ColumnMappingMode::None);
 
-    // Verify schema preserves fields
     let read_schema = snapshot.schema();
     assert_eq!(read_schema.fields().count(), 2);
     assert!(read_schema.field("id").is_some());
@@ -234,7 +224,6 @@ fn test_column_mapping_feature_only_without_mode() -> delta_kernel::Result<()> {
 
     let schema = simple_schema()?;
 
-    // Create table with ONLY the feature flag, no delta.columnMapping.mode
     let _ = create_table(&table_path, schema, "Test/1.0", true)
         .with_table_properties([("delta.feature.columnMapping", "supported")])
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
@@ -243,7 +232,6 @@ fn test_column_mapping_feature_only_without_mode() -> delta_kernel::Result<()> {
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
 
-    // Feature IS in the protocol (the feature signal put it there)
     assert!(
         snapshot
             .table_configuration()
@@ -251,7 +239,6 @@ fn test_column_mapping_feature_only_without_mode() -> delta_kernel::Result<()> {
         "Protocol should list columnMapping as a supported feature"
     );
 
-    // But mode is None, no maxColumnId, no field metadata
     assert_column_mapping_config(&snapshot, ColumnMappingMode::None);
 
     Ok(())
@@ -263,7 +250,6 @@ fn test_column_mapping_invalid_mode_rejected() {
 
     let schema = schema_ref! { nullable "id": INTEGER };
 
-    // Try to create table with invalid column mapping mode
     let result = create_table(&table_path, schema, "Test/1.0", true)
         .with_table_properties([("delta.columnMapping.mode", "invalid")])
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
@@ -300,10 +286,8 @@ fn test_create_table_strips_stale_column_mapping_when_disabled(
             .add_metadata([(key.as_ref(), MetadataValue::Number(2))])),
     };
 
-    // No column mapping mode set -> mode resolves to None -> the stray annotation is stripped.
     let snapshot = create_table_and_load_snapshot(&table_path, schema, engine.as_ref(), &[])?;
 
-    // Mode is None and the persisted schema carries no residual column-mapping metadata.
     assert_column_mapping_config(&snapshot, ColumnMappingMode::None);
     let value = snapshot.schema().field("value").unwrap().clone();
     assert!(
@@ -360,26 +344,21 @@ fn test_create_clustered_table_with_column_mapping(
 
     let schema = simple_schema()?;
 
-    // Create clustered table with column mapping enabled
     let _ = create_table(&table_path, schema, "Test/1.0", true)
         .with_table_properties([("delta.columnMapping.mode", "name")])
         .with_data_layout(DataLayout::clustered(clustering_cols.iter().copied()))
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
         .commit(engine.as_ref())?;
 
-    // Load snapshot (validates column mapping annotations on read)
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
 
-    // Verify column mapping configuration
     assert_column_mapping_config(&snapshot, ColumnMappingMode::Name);
 
-    // Verify clustering-specific features
     let table_config = snapshot.table_configuration();
     assert!(table_config.is_feature_supported(&TableFeature::ClusteredTable));
     assert!(table_config.is_feature_supported(&TableFeature::DomainMetadata));
 
-    // Verify clustering domain metadata exists and uses physical column names
     let clustering_columns = snapshot
         .reader()
         .get_physical_clustering_columns(engine.as_ref())?;
@@ -393,7 +372,6 @@ fn test_create_clustered_table_with_column_mapping(
         columns.len()
     );
 
-    // With column mapping enabled, clustering domain metadata stores physical names
     for (i, col) in columns.iter().enumerate() {
         let physical_name: &str = col.path()[0].as_ref();
         let logical_name = clustering_cols[i];
@@ -410,7 +388,6 @@ fn test_create_clustered_table_with_column_mapping(
 fn test_column_mapping_nested_schema() -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
-    // Create nested schema
     let schema = schema_ref! {
         nullable "id": INTEGER,
         nullable "address": {
@@ -419,7 +396,6 @@ fn test_column_mapping_nested_schema() -> delta_kernel::Result<()> {
         },
     };
 
-    // Create table and load snapshot (validates column mapping for nested schema on read)
     let snapshot = create_table_and_load_snapshot(
         &table_path,
         schema,
@@ -427,14 +403,11 @@ fn test_column_mapping_nested_schema() -> delta_kernel::Result<()> {
         &[("delta.columnMapping.mode", "name")],
     )?;
 
-    // Verify column mapping config (maxColumnId = 4: id, address, street, city)
     assert_column_mapping_config(&snapshot, ColumnMappingMode::Name);
 
-    // Verify schema preserves the full nested structure
     let read_schema = snapshot.schema();
     assert_eq!(read_schema.fields().count(), 2);
 
-    // Verify top-level fields
     let id_field = read_schema.field("id").expect("id field should exist");
     assert_eq!(id_field.data_type(), &DataType::INTEGER);
     assert!(id_field.is_nullable());
@@ -444,7 +417,6 @@ fn test_column_mapping_nested_schema() -> delta_kernel::Result<()> {
         .expect("address field should exist");
     assert!(address_field.is_nullable());
 
-    // Verify nested struct fields are preserved
     match address_field.data_type() {
         DataType::Struct(nested) => {
             assert_eq!(nested.fields().count(), 2);
@@ -469,13 +441,6 @@ fn test_column_mapping_nested_schema() -> delta_kernel::Result<()> {
 fn test_column_mapping_schema_with_maps_and_arrays() -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
-    // Schema:
-    //   id: int (not null)
-    //   tags: map<string, string>
-    //   scores: array<int>
-    //   metadata: struct<
-    //     labels: map<string, array<int>>
-    //   >
     let schema = schema_ref! {
         nullable "id": INTEGER,
         nullable "tags": { STRING => nullable STRING },
@@ -485,10 +450,6 @@ fn test_column_mapping_schema_with_maps_and_arrays() -> delta_kernel::Result<()>
         },
     };
 
-    // Create table with column mapping and read back the snapshot.
-    // The snapshot read exercises validate_schema_column_mapping, which verifies
-    // that all fields (including map key/value, array element, and nested structs)
-    // have valid column mapping metadata.
     let snapshot = create_table_and_load_snapshot(
         &table_path,
         schema.clone(),
@@ -496,10 +457,8 @@ fn test_column_mapping_schema_with_maps_and_arrays() -> delta_kernel::Result<()>
         &[("delta.columnMapping.mode", "name")],
     )?;
 
-    // First verify column mapping annotations (IDs, physical names, maxColumnId, feature flags)
     assert_column_mapping_config(&snapshot, ColumnMappingMode::Name);
 
-    // Then strip column mapping metadata and verify the schema structure matches the input.
     let read_schema = strip_column_mapping_metadata(&snapshot.schema());
     assert_eq!(&read_schema, schema.as_ref(), "Schema roundtrip mismatch");
 
@@ -698,11 +657,6 @@ fn test_create_table_dup_physical_name(
     Ok(())
 }
 
-// ============================================================================
-// CREATE TABLE accepts pre-populated column mapping metadata (Spark parity).
-// See https://github.com/delta-io/delta-kernel-rs/issues/2377.
-// ============================================================================
-
 /// Connector-supplied CM metadata survives create -> reload: a complete annotation is kept
 /// verbatim, a lone `id` keeps its value and gets a generated `col-<uuid>` physical name, and
 /// a lone `physicalName` is kept while an id is allocated. `assert_column_mapping_config` also
@@ -740,7 +694,6 @@ fn test_create_table_preserves_or_fills_cm_metadata(
 
     match expected_id {
         Some(id) => assert_eq!(f.column_mapping_id(), Some(id)),
-        // No id supplied: kernel allocates one.
         None => assert!(f.column_mapping_id().expect("id must be allocated") > 0),
     }
     match expected_physical {
@@ -748,7 +701,6 @@ fn test_create_table_preserves_or_fills_cm_metadata(
             f.get_config_value(&ColumnMetadataKey::ColumnMappingPhysicalName),
             Some(&MetadataValue::String(phys.to_string()))
         ),
-        // No physical name supplied: kernel fills `col-<uuid>`.
         None => match f.get_config_value(&ColumnMetadataKey::ColumnMappingPhysicalName) {
             Some(MetadataValue::String(s)) => assert!(s.starts_with("col-")),
             other => panic!("expected col-<uuid>, got {other:?}"),
@@ -784,7 +736,6 @@ fn test_create_table_sparse_preserved_ids_seed_assignment() -> delta_kernel::Res
     assert_column_mapping_config(&snapshot, ColumnMappingMode::Name);
     let read_schema = snapshot.schema();
 
-    // Preserved ids untouched.
     assert_eq!(read_schema.field("a").unwrap().column_mapping_id(), Some(1));
     assert_eq!(
         read_schema.field("b").unwrap().column_mapping_id(),
@@ -792,7 +743,6 @@ fn test_create_table_sparse_preserved_ids_seed_assignment() -> delta_kernel::Res
     );
     assert_eq!(read_schema.field("c").unwrap().column_mapping_id(), Some(5));
 
-    // Bare fields seed above the preserved max (100), in field order.
     for (name, expected_id) in [("bare1", 101), ("bare2", 102), ("bare3", 103)] {
         assert_eq!(
             read_schema.field(name).unwrap().column_mapping_id(),
@@ -810,7 +760,6 @@ fn test_create_table_sparse_preserved_ids_seed_assignment() -> delta_kernel::Res
 fn test_create_table_preserves_preexisting_metadata_in_nested_types() -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
-    // Nested struct with one fully-annotated leaf preserved at id=42.
     let schema = schema_ref! {
         nullable "bare": STRING,
         nullable "outer": {
@@ -828,7 +777,6 @@ fn test_create_table_preserves_preexisting_metadata_in_nested_types() -> delta_k
     assert_column_mapping_config(&snapshot, ColumnMappingMode::Name);
     let read_schema = snapshot.schema();
 
-    // Preserved leaf kept verbatim.
     let outer = read_schema.field("outer").unwrap();
     let DataType::Struct(inner) = outer.data_type() else {
         panic!("outer must remain a struct");
@@ -840,7 +788,6 @@ fn test_create_table_preserves_preexisting_metadata_in_nested_types() -> delta_k
         Some(&MetadataValue::String("phys-leaf".to_string()))
     );
 
-    // bare and outer seed above the nested preserved max (42), in field order.
     assert_eq!(
         read_schema.field("bare").unwrap().column_mapping_id(),
         Some(43)

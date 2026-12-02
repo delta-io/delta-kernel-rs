@@ -64,7 +64,6 @@ async fn test_column_mapping_write(
             .build(),
     );
 
-    // Step 1: Create table
     let mode_str = match cm_mode {
         ColumnMappingMode::None => "none",
         ColumnMappingMode::Id => "id",
@@ -77,7 +76,6 @@ async fn test_column_mapping_write(
         &[("delta.columnMapping.mode", mode_str)],
     )?;
 
-    // Get physical field paths for stats verification (top-level and nested)
     let cm = latest_snapshot
         .table_properties()
         .column_mapping_mode
@@ -95,14 +93,11 @@ async fn test_column_mapping_write(
     )?
     .into_inner();
 
-    // Step 2: Write two batches
     for data in nested_batches()? {
         latest_snapshot =
             write_batch_to_table(&latest_snapshot, engine.as_ref(), data, HashMap::new()).await?;
     }
 
-    // Enable writeStatsAsStruct so the checkpoint contains native stats_parsed.
-    // CREATE TABLE doesn't allow this property yet, so we write a metadata-update commit directly.
     latest_snapshot = set_table_properties(
         &table_path,
         &table_url,
@@ -111,7 +106,6 @@ async fn test_column_mapping_write(
         &[("delta.checkpoint.writeStatsAsStruct", "true")],
     )?;
 
-    // Step 3: Checkpoint and verify add.stats uses correct column names
     let snapshot_for_checkpoint = latest_snapshot.clone();
     snapshot_for_checkpoint.checkpoint(engine.as_ref(), None)?;
     let ckpt_snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
@@ -124,15 +118,12 @@ async fn test_column_mapping_write(
     assert_eq!(all_stats.len(), 2, "should have stats for 2 files");
     all_stats.sort_by_key(|s| s[MIN_VALUES][&row_number_physical[0]].as_i64().unwrap());
 
-    // Batch 1: row_number 1..3, address.street "st1".."st3"
     assert_min_max_stats(all_stats[0], &row_number_physical, 1, 3);
     assert_min_max_stats(all_stats[0], &street_physical, "st1", "st3");
 
-    // Batch 2: row_number 4..6, address.street "st4".."st6"
     assert_min_max_stats(all_stats[1], &row_number_physical, 4, 6);
     assert_min_max_stats(all_stats[1], &street_physical, "st4", "st6");
 
-    // Step 3b: Verify stats_parsed in scan metadata uses correct physical column names
     {
         let scan = ckpt_snapshot
             .scan_builder()
@@ -184,7 +175,6 @@ async fn test_column_mapping_write(
         assert_eq!(stats_rows[1], (4, 6, "st4".to_string(), "st6".to_string()));
     }
 
-    // Step 4: Read parquet footer to verify physical names and native field_id
     {
         let parquet_path = &add_actions
             .first()
@@ -196,11 +186,7 @@ async fn test_column_mapping_write(
         let obj_meta = store
             .head(&Path::from_url_path(parquet_url.path())?)
             .await?;
-        let file_meta = FileMeta::new(
-            parquet_url,
-            0, /* last_modified */
-            obj_meta.size as u64,
-        );
+        let file_meta = FileMeta::new(parquet_url, 0, obj_meta.size as u64);
         let footer = engine.parquet_handler().read_parquet_footer(&file_meta)?;
         let footer_schema = footer.schema;
 
@@ -235,7 +221,6 @@ async fn test_column_mapping_write(
         }
     }
 
-    // Step 5: Read data back to verify correctness
     {
         let post_ckpt_snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
         let scan = post_ckpt_snapshot.scan_builder().build()?;
@@ -256,10 +241,8 @@ async fn test_column_mapping_write(
             "Should have 6 rows from two written batches"
         );
 
-        // Verify logical column names and data values
         let combined_struct = StructArray::from(combined);
 
-        // Top-level: row_number should contain [1..=6]
         let row_numbers: &Int64Array =
             resolve_struct_field(&combined_struct, &["row_number".into()]);
         let mut vals: Vec<i64> = (0..row_numbers.len())
@@ -268,7 +251,6 @@ async fn test_column_mapping_write(
         vals.sort();
         assert_eq!(vals, vec![1, 2, 3, 4, 5, 6]);
 
-        // Nested: address.street should contain ["st1"..="st6"]
         let streets: &StringArray =
             resolve_struct_field(&combined_struct, &["address".into(), "street".into()]);
         let mut street_vals: Vec<&str> = (0..streets.len()).map(|i| streets.value(i)).collect();
@@ -276,7 +258,6 @@ async fn test_column_mapping_write(
         assert_eq!(street_vals, vec!["st1", "st2", "st3", "st4", "st5", "st6"]);
     }
 
-    // Step 6: Remove files and verify remove.stats matches original add.stats
     {
         let original_add_stats: Vec<serde_json::Value> =
             add_actions.iter().filter_map(|a| a.stats.clone()).collect();
@@ -320,7 +301,6 @@ async fn test_column_mapping_partitioned_write(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let _ = tracing_subscriber::fmt::try_init();
 
-    // Copy test data to a temp dir so we can write to it
     let tmp_dir = tempfile::tempdir()?;
     copy_directory(std::path::Path::new(table_dir), tmp_dir.path())?;
     let table_url = Url::from_directory_path(tmp_dir.path()).unwrap();
@@ -346,7 +326,6 @@ async fn test_column_mapping_partitioned_write(
     .into_inner()
     .remove(0);
 
-    // Verify physical name for column mapping mode
     if table_dir.ends_with("none") {
         assert_eq!(physical_name, "category");
     } else {
@@ -356,7 +335,6 @@ async fn test_column_mapping_partitioned_write(
         );
     }
 
-    // Write data with partition value
     let data_schema = schema_ref! { nullable "value": INTEGER };
     let batch = RecordBatch::try_new(
         Arc::new(data_schema.as_ref().try_into_arrow()?),
@@ -365,14 +343,12 @@ async fn test_column_mapping_partitioned_write(
     let partition_values = HashMap::from([("category".to_string(), Scalar::String("A".into()))]);
     write_batch_to_table(&snapshot, engine.as_ref(), batch, partition_values).await?;
 
-    // Read commit log and verify add.partitionValues key uses physical name
     let add_actions = read_actions_from_commit(&table_url, 1, "add")?;
     assert!(!add_actions.is_empty(), "no add action found in commit log");
     for add in &add_actions {
         assert_partition_values(add, &physical_name, "A");
     }
 
-    // Remove the written file and verify remove action preserves physical names
     let post_write_snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
     let remove_actions =
         remove_all_and_get_remove_actions(&post_write_snapshot, &table_url, engine.as_ref())?;
@@ -387,8 +363,6 @@ async fn test_column_mapping_partitioned_write(
     Ok(())
 }
 
-// Two fields with same physical name at different physical paths is valid. Write
-// should succeed.
 #[rstest::rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_same_phy_name_different_path(
@@ -412,7 +386,6 @@ async fn test_same_phy_name_different_path(
         .commit(engine.as_ref())?
         .unwrap_post_commit_snapshot();
 
-    // Build a RecordBatch matching the logical schema.
     let arrow_schema: ArrowSchema = logical_schema.as_ref().try_into_arrow()?;
     let inner_fields_of =
         |outer: &str| match arrow_schema.field_with_name(outer).unwrap().data_type() {
@@ -436,7 +409,6 @@ async fn test_same_phy_name_different_path(
 
     let snapshot = write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new()).await?;
 
-    // Scan back and verify the round-tripped rows.
     let scan = snapshot.scan_builder().build()?;
     let batches = read_scan(&scan, engine.clone())?;
     let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
@@ -459,7 +431,6 @@ async fn test_duplicated_phy_path_rejected(
     let schema = fixtures::nested_field_with_same_phy_path();
     let schema_json = serde_json::to_string(&schema)?;
     let escaped = serde_json::to_string(&schema_json)?;
-    // Create a v0 commit in a hack way to bypass create_table validation.
     let v0 = format!(
         r#"{{"protocol":{{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":["columnMapping"],"writerFeatures":["columnMapping"]}}}}
 {{"metaData":{{"id":"test-id","format":{{"provider":"parquet","options":{{}}}},"schemaString":{escaped},"partitionColumns":[],"configuration":{{"delta.columnMapping.mode":"{cm_mode}","delta.columnMapping.maxColumnId":"4"}},"createdTime":1700000000000}}}}
@@ -497,8 +468,6 @@ async fn test_read_and_append_tolerates_stale_column_mapping_when_disabled()
             .build(),
     );
 
-    // A `value` column carrying a stale physicalName + id, with no columnMapping feature in the
-    // protocol and mode absent (so it resolves to None).
     let stale_schema = schema! {
         nullable "id": INTEGER,
         (StructField::nullable("value", DataType::INTEGER).add_metadata([
@@ -510,8 +479,6 @@ async fn test_read_and_append_tolerates_stale_column_mapping_when_disabled()
         ])),
     };
     let escaped = serde_json::to_string(&serde_json::to_string(&stale_schema)?)?;
-    // Create a v0 commit directly to bypass create_table validation (which would reject the
-    // stale annotations on the write path).
     let v0 = format!(
         r#"{{"protocol":{{"minReaderVersion":1,"minWriterVersion":2}}}}
 {{"metaData":{{"id":"stale-cm-id","format":{{"provider":"parquet","options":{{}}}},"schemaString":{escaped},"partitionColumns":[],"configuration":{{}},"createdTime":1700000000000}}}}
@@ -519,10 +486,8 @@ async fn test_read_and_append_tolerates_stale_column_mapping_when_disabled()
     );
     add_commit(table_url.as_str(), store.as_ref(), 0, v0).await?;
 
-    // Snapshot load succeeds and reports column mapping disabled.
     let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
     assert_eq!(snapshot.table_properties().column_mapping_mode, None);
-    // The `value` column resolves by its logical name, not the stale physical name.
     let physical_name = get_any_level_column_physical_name(
         snapshot.schema().as_ref(),
         &column_name!("value"),
@@ -532,7 +497,6 @@ async fn test_read_and_append_tolerates_stale_column_mapping_when_disabled()
     .remove(0);
     assert_eq!(physical_name, "value");
 
-    // Write data through the tolerated snapshot and read it back to confirm the full path works.
     let batch = RecordBatch::try_new(
         Arc::new(snapshot.schema().as_ref().try_into_arrow()?),
         vec![

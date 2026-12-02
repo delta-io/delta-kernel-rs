@@ -145,7 +145,6 @@ async fn connector_uses_only_exact_operation_collation_stats(
         })
         .collect();
     assert_eq!(selected.len(), if matching { 2 } else { adds.len() });
-    // The ID predicate encodes the connector's selected files for this one-row-per-file fixture.
     let scan = snapshot
         .clone()
         .scan_builder()

@@ -40,7 +40,6 @@ async fn test_clustered_table_write_and_checkpoint(
     };
     let expected_clustering = vec![column_name!("id"), column_name!("city")];
 
-    // Create table clustered on "id" and "city"
     let create_result = create_table(&table_path, schema, "Test/1.0", true)
         .with_data_layout(DataLayout::Clustered {
             columns: expected_clustering.clone(),
@@ -49,7 +48,6 @@ async fn test_clustered_table_write_and_checkpoint(
         .commit(engine.as_ref())?;
 
     let snapshot = if use_fresh_snapshot {
-        // Open a fresh snapshot (as if a different process is writing)
         let table_url = delta_kernel::try_parse_uri(&table_path)?;
         Snapshot::builder_for(table_url).build(engine.as_ref())?
     } else {
@@ -62,7 +60,6 @@ async fn test_clustered_table_write_and_checkpoint(
         }
     };
 
-    // First write: 3 rows
     let batch = generate_batch(vec![
         ("id", vec![1, 2, 3].into_arrow_array()),
         ("name", vec!["alice", "bob", "charlie"].into_arrow_array()),
@@ -74,7 +71,6 @@ async fn test_clustered_table_write_and_checkpoint(
     let snapshot = write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new()).await?;
     assert_eq!(snapshot.version(), 1);
 
-    // Second write: 2 more rows
     let batch = generate_batch(vec![
         ("id", vec![4, 5].into_arrow_array()),
         ("name", vec!["dave", "eve"].into_arrow_array()),
@@ -83,7 +79,6 @@ async fn test_clustered_table_write_and_checkpoint(
     let snapshot = write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new()).await?;
     assert_eq!(snapshot.version(), 2);
 
-    // Verify stats include all clustering columns
     let add_infos = read_add_infos(&snapshot, engine.as_ref())?;
     assert!(!add_infos.is_empty());
     for info in &add_infos {
@@ -101,16 +96,13 @@ async fn test_clustered_table_write_and_checkpoint(
         }
     }
 
-    // Verify data readable before checkpoint
     let scan = snapshot.clone().scan_builder().build()?;
     let batches = read_scan(&scan, engine.clone())?;
     let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
     assert_eq!(total_rows, 5);
 
-    // Checkpoint
     snapshot.checkpoint(engine.as_ref(), None)?;
 
-    // Load fresh snapshot from checkpoint and verify everything survived
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
     let fresh = Snapshot::builder_for(table_url).build(engine.as_ref())?;
     assert_eq!(fresh.version(), 2);
@@ -119,7 +111,6 @@ async fn test_clustered_table_write_and_checkpoint(
     let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
     assert_eq!(total_rows, 5);
 
-    // Verify stats still include clustering columns after checkpoint
     let add_infos = read_add_infos(&fresh, engine.as_ref())?;
     assert!(!add_infos.is_empty());
     for info in &add_infos {
@@ -153,7 +144,6 @@ async fn test_clustered_table_write_all_null_clustering_column() {
         nullable "region_id": INTEGER,
     };
 
-    // Create table clustered on "category" and "region_id"
     let create_result = create_table(&table_path, schema, "Test/1.0", true)
         .with_data_layout(DataLayout::Clustered {
             columns: vec![column_name!("category"), column_name!("region_id")],
@@ -169,8 +159,6 @@ async fn test_clustered_table_write_all_null_clustering_column() {
         .expect("post-commit snapshot should exist")
         .clone();
 
-    // Write a batch where region_id is ALL nulls.
-    // This should succeed -- all-null clustering columns are valid.
     let all_null_region: ArrayRef = Arc::new(Int32Array::from(vec![None, None, None]));
     let batch = generate_batch(vec![
         ("category", vec!["a", "b", "c"].into_arrow_array()),
@@ -183,15 +171,11 @@ async fn test_clustered_table_write_all_null_clustering_column() {
         .unwrap();
     assert_eq!(snapshot.version(), 1);
 
-    // Verify data is readable
     let scan = snapshot.clone().scan_builder().build().unwrap();
     let batches = read_scan(&scan, engine.clone()).unwrap();
     let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
     assert_eq!(total_rows, 3);
 
-    // Verify stats: region_id should have nullCount=3. The JSON serializer omits null
-    // fields (matching Spark's ignoreNullFields), so minValues/maxValues should not
-    // contain region_id in the serialized JSON stats.
     let add_infos = read_add_infos(&snapshot, engine.as_ref()).unwrap();
     assert_eq!(add_infos.len(), 1);
     let stats = add_infos[0].stats.as_ref().expect("should have stats");

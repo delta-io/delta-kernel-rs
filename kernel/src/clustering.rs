@@ -86,14 +86,12 @@ pub(crate) fn validate_clustering_columns(
 ) -> KernelResult<()> {
     use std::collections::HashSet;
 
-    // Structural validation: at least one column required
     if columns.is_empty() {
         return Err(KernelError::generic(
             "Clustering requires at least one column",
         ));
     }
 
-    // Validate each column and check for duplicates
     let mut seen = HashSet::new();
     for col in columns {
         if !seen.insert(col) {
@@ -138,7 +136,6 @@ pub(crate) fn create_clustering_domain_metadata(columns: &[ColumnName]) -> Domai
             .map(|c| c.path().iter().map(|s| s.to_string()).collect())
             .collect(),
     };
-    // ClusteringDomainMetadata serialization cannot fail (only contains Vec<Vec<String>>)
     #[allow(clippy::unwrap_used)]
     let config = serde_json::to_string(&metadata).unwrap();
 
@@ -227,7 +224,6 @@ mod tests {
             },
         };
 
-        // Nested leaf column with eligible type should succeed
         let columns = vec![column_name!("user.address.city")];
         assert!(validate_clustering_columns(&schema, &columns).is_ok());
     }
@@ -238,7 +234,6 @@ mod tests {
             not_null "parent": { not_null "field": STRING },
         };
 
-        // Clustering on an entire struct (not a leaf primitive) should fail
         let columns = vec![column_name!("parent")];
         let result = validate_clustering_columns(&schema, &columns);
         assert!(result.is_err());
@@ -249,7 +244,6 @@ mod tests {
     fn test_validate_clustering_nested_intermediate_not_struct() {
         let schema = schema! { not_null "flat_col": STRING };
 
-        // Trying to traverse into a non-struct field should fail
         let columns = vec![column_name!("flat_col", "child")];
         let result = validate_clustering_columns(&schema, &columns);
         assert!(result.is_err());
@@ -267,7 +261,6 @@ mod tests {
             not_null "parent": { not_null "field": STRING },
         };
 
-        // Nested field that doesn't exist should fail
         let columns = vec![column_name!("parent", "nonexistent")];
         let result = validate_clustering_columns(&schema, &columns);
         assert!(result.is_err());
@@ -286,14 +279,12 @@ mod tests {
 
         assert_eq!(dm.domain(), CLUSTERING_DOMAIN_NAME);
 
-        // Verify roundtrip: the JSON we create should be parseable back
         let parsed = parse_clustering_columns(dm.configuration()).unwrap();
         assert_eq!(parsed, columns);
     }
 
     #[test]
     fn test_create_and_parse_roundtrip() {
-        // Test that create and parse are inverses
         let original = vec![
             column_name!("id"),
             column_name!("timestamp"),
@@ -306,7 +297,6 @@ mod tests {
 
     #[test]
     fn test_validate_clustering_columns_supported_types() {
-        // All supported primitive types
         let schema = schema! {
             not_null "byte_col": BYTE,
             not_null "short_col": SHORT,
@@ -321,7 +311,6 @@ mod tests {
             not_null "decimal_col": (DataType::decimal(10, 2).unwrap()),
         };
 
-        // Each supported type should be valid for clustering
         for field in schema.fields() {
             let columns = vec![ColumnName::new([field.name()])];
             assert!(
@@ -334,7 +323,6 @@ mod tests {
 
     #[test]
     fn test_validate_clustering_columns_unsupported_primitive_types() {
-        // Boolean and Binary are primitives but not supported for clustering
         let schema = schema! {
             not_null "bool_col": BOOLEAN,
             not_null "binary_col": BINARY,
@@ -405,8 +393,6 @@ mod tests {
         }
     }
 
-    // Structural validation tests - parameterized with rstest
-
     /// Test that any number of clustering columns is allowed (no protocol-imposed limit).
     #[rstest::rstest]
     #[case::four(4)]
@@ -449,7 +435,6 @@ mod tests {
     #[test]
     fn test_validate_clustering_columns_empty_name_rejected() {
         let schema = schema! { not_null "id": INTEGER };
-        // Create a ColumnName with empty path (can't easily express in rstest case)
         let columns: Vec<ColumnName> = vec![ColumnName::new(Vec::<String>::new())];
         let result = validate_clustering_columns(&schema, &columns);
         assert!(result.is_err());

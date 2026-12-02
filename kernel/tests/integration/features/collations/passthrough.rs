@@ -142,8 +142,6 @@ async fn reads_all_collation_bounds_and_annotations(
         );
         if nested && expected.0.num_rows() == 2 {
             let email = physical_path(&snapshot, &column_name!("email"));
-            // Binary bounds put uppercase B before lowercase a; the fixture's collation bounds
-            // reverse that order.
             assert_eq!(
                 resolve_json_path(&stats["minValues"], &email),
                 "Bob.Dylan@Example.Com"
@@ -474,7 +472,6 @@ async fn crc_and_time_travel_keep_schema_and_protocol_at_each_version(
     let store = engine
         .get_object_store_for_url(before.table_root())
         .unwrap();
-    // Simulate a writer upgrading the protocol; ALTER cannot enable table features.
     add_commit(
         table_root,
         store.as_ref(),
@@ -820,7 +817,6 @@ async fn checkpoint_repeatedly_preserves_multiple_identifiers_and_sparse_bounds(
             if write_json {
                 assert_eq!(&actual, expected);
             } else {
-                // Struct-only JSON synthesis preserves collation bounds without binary bounds.
                 for bounds in actual["statsWithCollation"]
                     .as_object_mut()
                     .unwrap()

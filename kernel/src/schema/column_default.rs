@@ -338,7 +338,6 @@ mod tests {
             }
             (Ok(d), Expect::Unparsable) => {
                 assert_eq!(d.to_scalar().unwrap(), None);
-                // A parse failure must not drop the raw SQL; connectors fall back to it.
                 assert_eq!(d.raw_sql(), raw_sql);
             }
             (Err(e), Expect::NewErr(needle)) => {
@@ -436,8 +435,6 @@ mod tests {
 
     #[test]
     fn to_scalar_errors_on_non_literal_parsed_expression() {
-        // The parser only emits literals, so construct a non-literal directly to reach the
-        // defensive error arm.
         let int_ty = DataType::INTEGER;
         let d = ColumnDefault {
             raw_sql: "x".into(),

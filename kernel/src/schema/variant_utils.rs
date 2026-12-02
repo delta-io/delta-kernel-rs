@@ -24,8 +24,6 @@ pub(crate) fn schema_contains_variant_type(schema: &Schema) -> bool {
 }
 
 pub(crate) fn validate_variant_type_feature_support(tc: &TableConfiguration) -> KernelResult<()> {
-    // Both the reader and writer need to have either the VariantType or the VariantTypePreview
-    // features.
     let protocol = tc.protocol();
     if !protocol.has_table_feature(&TableFeature::VariantType)
         && !protocol.has_table_feature(&TableFeature::VariantTypePreview)
@@ -98,7 +96,6 @@ mod tests {
         ] {
             let protocol_with = Protocol::try_new_modern([&reader], [&writer]).unwrap();
 
-            // ReaderWriter features must be listed on both sides
             assert_result_error_with_message(
                 Protocol::try_new_modern([&reader], TableFeature::EMPTY_LIST),
                 "Reader features must contain only ReaderWriter features that are also listed in writer features",

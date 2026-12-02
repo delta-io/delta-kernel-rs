@@ -131,10 +131,6 @@ impl SchemaComparison for Nullable {
         read_nullable: &Nullable,
         _allow_type_widening: bool,
     ) -> SchemaComparisonResult {
-        // The case to avoid is when the column is nullable, but the read schema specifies the
-        // column as non-nullable. So we avoid the case where !read_nullable && nullable
-        // Hence we check that !(!read_nullable && existing_nullable)
-        // == read_nullable || !existing_nullable
         require!(read_nullable.0 || !self.0, Error::NullabilityTightening);
         Ok(())
     }
@@ -189,7 +185,6 @@ impl SchemaComparison for StructType {
             Error::InvalidSchema
         );
 
-        // Check that the field names are a subset of the read fields.
         if lowercase_field_map
             .keys()
             .any(|name| !lowercase_read_field_names.contains(name))
@@ -202,8 +197,6 @@ impl SchemaComparison for StructType {
                     existing_field.can_read_as_internal(read_field, allow_type_widening)?
                 }
                 None => {
-                    // Note: Delta spark does not perform the following check. Hence it ignores
-                    // non-null fields that exist in the read schema that aren't in this schema.
                     require!(read_field.is_nullable(), Error::NewNonNullableColumn);
                 }
             }
@@ -255,12 +248,9 @@ impl SchemaComparison for DataType {
                     .value_type()
                     .can_read_as_internal(read_map.value_type(), allow_type_widening)?;
             }
-            // Exact match, including UDT annotations.
             (a, b) if a == b => {}
-            // Type widening: smaller primitive types can be read as larger ones
             (Self::Primitive(a), Self::Primitive(b))
                 if allow_type_widening && a.can_widen_to(b) => {}
-            // Any other type change is incompatible
             _ => return Err(Error::TypeMismatch),
         };
         Ok(())
@@ -355,7 +345,6 @@ mod tests {
     }
     #[test]
     fn different_field_name_case_fails() {
-        // names differing only in case are not the same
         let existing_schema = schema! {
             not_null "id": LONG,
             not_null "name": STRING,
@@ -434,10 +423,8 @@ mod tests {
             nullable "location": STRING,
         };
 
-        // Read `a` as `b`. `b` adds a new nullable column. This is compatible with `a`'s schema.
         assert!(a.can_read_as(&b).is_ok());
 
-        // Read `b` as `a`. `a` is missing a column that is present in `b`.
         assert!(matches!(b.can_read_as(&a), Err(Error::MissingColumn)));
     }
     #[rstest]
@@ -458,13 +445,11 @@ mod tests {
             not_null "location": STRING,
         };
 
-        // Read `a` as `b`. `b` has an extra non-nullable column.
         assert!(matches!(
             mode.can_read_as(&a, &b),
             Err(Error::NewNonNullableColumn)
         ));
 
-        // Read `b` as `a`. `a` is missing a column that is present in `b`.
         assert!(matches!(
             mode.can_read_as(&b, &a),
             Err(Error::MissingColumn)
@@ -491,7 +476,6 @@ mod tests {
             Err(Error::InvalidSchema)
         ));
 
-        // Checks in the inverse order
         assert!(matches!(
             read_schema.can_read_as(&existing_schema),
             Err(Error::InvalidSchema)
@@ -538,24 +522,19 @@ mod tests {
     }
 
     #[rstest]
-    // Physical type reinterpretation (not general widening -- can_read_as rejects these)
     #[case::integer_to_date(PrimitiveType::Integer, PrimitiveType::Date, true)]
     #[case::long_to_timestamp(PrimitiveType::Long, PrimitiveType::Timestamp, true)]
     #[case::long_to_timestamp_ntz(PrimitiveType::Long, PrimitiveType::TimestampNtz, true)]
-    // Reverse (narrowing) is rejected
     #[case::date_to_integer(PrimitiveType::Date, PrimitiveType::Integer, false)]
     #[case::timestamp_to_long(PrimitiveType::Timestamp, PrimitiveType::Long, false)]
     #[case::timestamp_ntz_to_long(PrimitiveType::TimestampNtz, PrimitiveType::Long, false)]
-    // Cross-type combinations are rejected
     #[case::long_to_date(PrimitiveType::Long, PrimitiveType::Date, false)]
     #[case::integer_to_timestamp(PrimitiveType::Integer, PrimitiveType::Timestamp, false)]
     #[case::integer_to_timestamp_ntz(PrimitiveType::Integer, PrimitiveType::TimestampNtz, false)]
     #[case::byte_to_date(PrimitiveType::Byte, PrimitiveType::Date, false)]
-    // Identity
     #[case::date_identity(PrimitiveType::Date, PrimitiveType::Date, true)]
     #[case::timestamp_identity(PrimitiveType::Timestamp, PrimitiveType::Timestamp, true)]
     #[case::long_identity(PrimitiveType::Long, PrimitiveType::Long, true)]
-    // Widening (superset of can_widen_to)
     #[case::byte_to_long(PrimitiveType::Byte, PrimitiveType::Long, true)]
     #[case::short_to_integer(PrimitiveType::Short, PrimitiveType::Integer, true)]
     #[case::float_to_double(PrimitiveType::Float, PrimitiveType::Double, true)]
@@ -632,7 +611,6 @@ mod tests {
         #[values(ComparisonMode::AllowTypeWidening, ComparisonMode::ForbidTypeWidening)]
         mode: ComparisonMode,
     ) {
-        // Cannot change between incompatible types
         assert!(matches!(
             mode.can_read_as(&DataType::STRING, &DataType::INTEGER),
             Err(Error::TypeMismatch)

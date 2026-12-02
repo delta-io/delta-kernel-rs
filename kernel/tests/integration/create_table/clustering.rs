@@ -54,7 +54,6 @@ async fn test_create_clustered_table(
         .iter()
         .map(|p| ColumnName::new(p.iter().copied()))
         .collect();
-    // Schema fields are all lowercase; normalization converts user casing to schema casing
     let expected_cols: Vec<ColumnName> = col_paths
         .iter()
         .map(|p| ColumnName::new(p.iter().map(|s| s.to_lowercase()).collect::<Vec<_>>()))
@@ -109,14 +108,12 @@ async fn test_clustering_with_explicit_feature_signal_no_duplicates() -> delta_k
 
     let schema = simple_schema()?;
 
-    // Combine BOTH: explicit feature signal AND clustering (which auto-adds domainMetadata)
     let _ = create_table(&table_path, schema, "Test/1.0", true)
         .with_table_properties([("delta.feature.domainMetadata", "supported")])
         .with_data_layout(DataLayout::clustered(["id"]))
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
         .commit(engine.as_ref())?;
 
-    // Read back using kernel APIs and verify no duplicate features
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
     let protocol = snapshot.table_configuration().protocol();
@@ -124,7 +121,6 @@ async fn test_clustering_with_explicit_feature_signal_no_duplicates() -> delta_k
         .writer_features()
         .expect("Writer features should exist");
 
-    // Count occurrences of DomainMetadata - should be exactly 1, not 2
     let domain_metadata_count = writer_features
         .iter()
         .filter(|f| **f == TableFeature::DomainMetadata)
@@ -135,7 +131,6 @@ async fn test_clustering_with_explicit_feature_signal_no_duplicates() -> delta_k
         "domainMetadata should appear exactly once, not {domain_metadata_count} times (duplicate detected!)"
     );
 
-    // Verify clustering columns via snapshot read path
     let clustering_columns = snapshot
         .reader()
         .get_physical_clustering_columns(engine.as_ref())?;
@@ -148,18 +143,15 @@ async fn test_clustering_with_explicit_feature_signal_no_duplicates() -> delta_k
 async fn test_clustering_stats_columns_within_limit() -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
-    // Build schema with 10 columns (cluster on column 5, within default 32 limit)
     let fields: Vec<StructField> = (0..10)
         .map(|i| StructField::nullable(format!("col{i}"), DataType::INTEGER))
         .collect();
     let schema = Arc::new(StructType::try_new(fields)?);
 
-    // Create clustered table on col5
     let txn = create_table(&table_path, schema, "Test/1.0", true)
         .with_data_layout(DataLayout::clustered(["col5"]))
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
 
-    // Verify stats_columns includes the clustering column
     let stats_cols = txn.stats_columns();
     assert!(
         stats_cols.iter().any(|c| c.to_string() == "col5"),
@@ -173,26 +165,21 @@ async fn test_clustering_stats_columns_within_limit() -> delta_kernel::Result<()
 async fn test_clustering_stats_columns_beyond_limit() -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
-    // Build schema with 40 columns (cluster on column 35, beyond default 32 limit)
     let fields: Vec<StructField> = (0..40)
         .map(|i| StructField::nullable(format!("col{i}"), DataType::INTEGER))
         .collect();
     let schema = Arc::new(StructType::try_new(fields)?);
 
-    // Create clustered table on col35 (position > 32)
     let txn = create_table(&table_path, schema, "Test/1.0", true)
         .with_data_layout(DataLayout::clustered(["col35"]))
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
 
-    // Verify stats_columns includes the clustering column even beyond limit
     let stats_cols = txn.stats_columns();
     assert!(
         stats_cols.iter().any(|c| c.to_string() == "col35"),
         "Clustering column col35 should be in stats columns even beyond DEFAULT_NUM_INDEXED_COLS"
     );
 
-    // Verify we have exactly 33 stats columns: first 32 + col35
-    // (col35 is added in Pass 2 of collect_columns)
     assert_eq!(
         stats_cols.len(),
         33,

@@ -121,13 +121,10 @@ async fn column_mapping_support_matrix(
         table_config.is_feature_supported(&TableFeature::ColumnMapping),
         expected_supported,
     );
-    // Enablement tracks support here: the mode property is set, so a supported feature is enabled
-    // and an unsupported one is not.
     assert_eq!(
         table_config.is_feature_enabled(&TableFeature::ColumnMapping),
         expected_supported,
     );
-    // The logical schema always reports display names, whatever the reader-list shape.
     assert_eq!(field_names(&snapshot), vec![ID_LOGICAL, PAYLOAD_LOGICAL]);
     Ok(())
 }
@@ -147,7 +144,6 @@ async fn orphaned_column_mapping_resolves_data_columns(
     let scenario = format!("cm_orphan_read_{mode}");
     let (store, engine, table_url) = engine_store_setup(&scenario, None);
 
-    // Orphaned protocol: columnMapping writer-side only.
     let commit = format!(
         "{}\n{}\n",
         protocol_action(&[], &["columnMapping"]),
@@ -155,9 +151,6 @@ async fn orphaned_column_mapping_resolves_data_columns(
     );
     add_commit(table_url.as_str(), store.as_ref(), 0, commit).await?;
 
-    // The data file's columns are addressed the way each mode expects: `name` mode matches by the
-    // physical column name; `id` mode matches by the parquet `PARQUET:field_id` metadata (the
-    // physical names are intentionally omitted so a name-based read could not accidentally pass).
     let (id_field, payload_field) = match mode {
         "name" => (
             ArrowField::new(ID_PHYSICAL, ArrowDataType::Int32, true),
@@ -210,12 +203,8 @@ async fn orphaned_column_mapping_resolves_data_columns(
 
     let batch = &batches[0];
     assert_eq!(batch.num_rows(), 2);
-    // Scan output is addressed by logical names ...
     assert_eq!(batch.schema().field(0).name(), ID_LOGICAL);
     assert_eq!(batch.schema().field(1).name(), PAYLOAD_LOGICAL);
-    // ... and carries the real values for every column, so the mode-specific column resolution
-    // fired. Assert `id` too: a broken physical mapping for it would otherwise surface as nulls
-    // with the test still green.
     let id = batch
         .column(0)
         .as_any()
@@ -256,9 +245,7 @@ async fn load_error(
 /// Shapes that must still be rejected at load. The orphaned-feature exemption is scoped to legacy
 /// ReaderWriter features present writer-side, so it must not admit any of these.
 #[rstest]
-// A non-legacy ReaderWriter feature (deletionVectors) missing from readerFeatures.
 #[case::non_legacy_writer_only(&[], &["columnMapping", "deletionVectors"])]
-// A ReaderWriter feature listed only in readerFeatures (the spec forbids this outright).
 #[case::reader_only(&["columnMapping"], &["appendOnly"])]
 #[tokio::test]
 async fn invalid_protocol_shapes_are_rejected(
@@ -286,7 +273,6 @@ async fn invalid_protocol_shapes_are_rejected(
 #[tokio::test]
 async fn reader_v3_without_reader_features_is_rejected() {
     let (store, engine, table_url) = engine_store_setup("cm_absent_reader_list", None);
-    // readerFeatures is omitted from the protocol action entirely.
     let protocol = json!({
         "protocol": {
             "minReaderVersion": 3,

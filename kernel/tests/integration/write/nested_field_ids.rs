@@ -24,19 +24,15 @@ async fn test_nested_field_ids_round_trip() {
     let kernel_schema = build_kernel_schema(nested_ids_meta_key);
     let arrow_schema: ArrowSchema = (&kernel_schema).try_into_arrow().unwrap();
 
-    // Empty record batch is enough; the parquet writer still emits the schema (with field ids)
-    // in the file footer regardless of row count.
     let record_batch = RecordBatch::new_empty(Arc::new(arrow_schema));
     let local_path = write_via_default_engine(record_batch);
     let id_by_path = collect_all_parquet_field_ids(&local_path);
 
     let expected: HashMap<String, i64> = [
-        // array_in_map: map<int, array<int>>
         ("array_in_map", 1),
         ("array_in_map.key_value.key", 100),
         ("array_in_map.key_value.value", 101),
         ("array_in_map.key_value.value.list.element", 102),
-        // map_in_list: list<map<int, int>>
         ("map_in_list", 2),
         ("map_in_list.list.element", 200),
         ("map_in_list.list.element.key_value.key", 201),
@@ -113,7 +109,6 @@ fn build_kernel_schema(nested_ids_meta_key: &str) -> StructType {
 /// temp directory and return the resulting on-disk path.
 fn write_via_default_engine(record_batch: RecordBatch) -> std::path::PathBuf {
     let temp_dir = tempfile::tempdir().unwrap();
-    // Keep the tempdir so the file outlives this function; the OS cleans it up on test exit.
     let dir_path = temp_dir.keep();
     let file_path = dir_path.join("data.parquet");
     let location = Url::from_file_path(&file_path).unwrap();

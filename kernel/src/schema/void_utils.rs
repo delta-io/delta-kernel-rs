@@ -117,13 +117,6 @@ impl<'a> SchemaTransform<'a> for ValidateForWrite {
     }
 
     fn transform_struct_field(&mut self, field: &'a StructField) -> KernelResult<()> {
-        // Reject void inside a struct nested in Array or Map. `StripVoidFields` can drop
-        // the field from the physical schema, but the logical-to-physical write transform
-        // built by `add_void_stripping_inner` descends only through struct fields. Allowing
-        // this case would leave the runtime expression passing the void field through while
-        // the physical schema no longer expects it, putting the two out of sync at write
-        // time. Lifting this restriction requires extending the runtime transform to descend
-        // into Array elements and Map keys/values.
         if self.container_depth > 0 && *field.data_type() == DataType::VOID {
             return Err(KernelError::schema(
                 "Void type is not allowed inside a struct nested in Array or Map",
@@ -194,8 +187,6 @@ mod tests {
         schema,
     };
 
-    // ---- validate_schema_for_write tests ----
-
     #[test]
     fn test_validator_catches_void_in_map_from_json() {
         let json = r#"{
@@ -210,7 +201,6 @@ mod tests {
             "metadata": {}
         }"#;
 
-        // Deserialization succeeds — serde populates fields directly
         let field: StructField = serde_json::from_str(json).unwrap();
         if let DataType::Map(map_type) = field.data_type() {
             assert_eq!(*map_type.value_type(), DataType::VOID);
@@ -218,7 +208,6 @@ mod tests {
             panic!("expected map type");
         }
 
-        // The dedicated validator is what actually catches this
         let schema = schema! {
             (field),
         };
@@ -432,8 +421,6 @@ mod tests {
             .unwrap_or_else(|e| panic!("{desc}: unexpected validation error: {e}"));
     }
 
-    // ---- validate_schema_for_write tests ----
-
     #[rstest::rstest]
     #[case(
         "with void column",
@@ -530,8 +517,6 @@ mod tests {
         );
     }
 
-    // ---- strip_void_from_schema tests ----
-
     #[rstest::rstest]
     #[case(
         "schema with no void is noop",
@@ -599,9 +584,6 @@ mod tests {
         assert_eq!(*stripped, expected, "{desc}");
     }
 
-    // A container that has Void as its only "interior" type collapses when the void
-    // primitive is filtered: ArrayType / MapType cannot be reconstructed without their
-    // element / key / value, so the containing field disappears.
     #[rstest::rstest]
     #[case::array_of_void(DataType::from(ArrayType::new(DataType::VOID, true)))]
     #[case::map_with_void_value(DataType::from(MapType::new(
