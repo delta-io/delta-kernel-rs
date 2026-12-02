@@ -19,7 +19,7 @@ use crate::schema::{MetadataColumnSpec, SchemaRef};
 use crate::utils::FoldWithOption as _;
 use crate::{
     Engine, EngineData, Error, FileMeta, KernelError, KernelResult, KernelResultIterator,
-    PredicateRef, Result,
+    PredicateRef, Result, ResultIterator,
 };
 
 /// The result of building a [`TableChanges`] scan over a table. This can be used to get the change
@@ -165,7 +165,7 @@ impl TableChangesScan {
     fn scan_metadata(
         &self,
         engine: Arc<dyn Engine>,
-    ) -> Result<impl Iterator<Item = Result<TableChangesScanMetadata>> + Send + use<>> {
+    ) -> Result<impl ResultIterator<TableChangesScanMetadata> + use<>> {
         let commits = self
             .table_changes
             .log_segment
@@ -224,7 +224,7 @@ impl TableChangesScan {
     pub fn execute(
         &self,
         engine: Arc<dyn Engine>,
-    ) -> Result<impl Iterator<Item = Result<Box<dyn EngineData>>> + Send + use<>> {
+    ) -> Result<impl ResultIterator<Box<dyn EngineData>> + use<>> {
         let scan_metadata = self.scan_metadata(engine.clone())?;
         let scan_files = scan_metadata_to_scan_file(scan_metadata);
 

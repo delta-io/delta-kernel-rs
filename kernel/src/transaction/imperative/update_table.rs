@@ -25,7 +25,9 @@ use crate::scan::log_replay::get_scan_metadata_transform_expr;
 use crate::scan::{ScanMetadata, restored_add_schema, scan_row_schema};
 use crate::schema::{ArrayType, SchemaRef, ToSchema, lazy_schema_ref};
 use crate::table_features::TableFeature;
-use crate::{DataType, Engine, Error, Expression, KernelResult, KernelResultIterator, Result};
+use crate::{
+    DataType, Engine, Error, Expression, KernelResult, KernelResultIterator, Result, ResultIterator,
+};
 
 impl Transaction<UpdateTable, Imperative> {
     /// Remove files from the table in this transaction. This API generally enables the engine to
@@ -108,8 +110,8 @@ impl Transaction<UpdateTable, Imperative> {
     /// txn.update_deletion_vectors(dv_map, files_iter)?;
     /// ```
     pub fn scan_metadata_to_engine_data(
-        scan_metadata: impl Iterator<Item = Result<ScanMetadata>> + Send,
-    ) -> impl Iterator<Item = Result<FilteredEngineData>> + Send {
+        scan_metadata: impl ResultIterator<ScanMetadata>,
+    ) -> impl ResultIterator<FilteredEngineData> {
         scan_metadata.map(|result| result.map(|metadata| metadata.scan_files))
     }
 
@@ -182,7 +184,7 @@ impl Transaction<UpdateTable, Imperative> {
     pub(crate) fn update_deletion_vectors(
         &mut self,
         new_dv_descriptors: HashMap<String, DeletionVectorDescriptor>,
-        existing_data_files: impl Iterator<Item = Result<FilteredEngineData>> + Send,
+        existing_data_files: impl ResultIterator<FilteredEngineData>,
     ) -> Result<()> {
         if self.is_create_table() {
             return Err(Error::Kernel(KernelError::generic(

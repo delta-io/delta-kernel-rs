@@ -14,7 +14,7 @@ use delta_kernel::object_store::ObjectStoreExt as _;
 use delta_kernel::scan::StatsOptions;
 use delta_kernel::schema::schema_ref;
 use delta_kernel::transaction::{CommitResult, UpdateTableOperation};
-use delta_kernel::{EngineData, KernelError, KernelResult, Result, Snapshot};
+use delta_kernel::{EngineData, KernelError, KernelResult, Result, ResultIterator, Snapshot};
 use itertools::Itertools;
 use tempfile::tempdir;
 use test_utils::{
@@ -51,7 +51,7 @@ async fn write_parquet_file(
 }
 
 fn count_total_scan_rows(
-    scan_result_iter: impl Iterator<Item = Result<Box<dyn EngineData>>> + Send,
+    scan_result_iter: impl ResultIterator<Box<dyn EngineData>>,
 ) -> Result<usize> {
     scan_result_iter
         .map(|result| Ok(result?.len()))

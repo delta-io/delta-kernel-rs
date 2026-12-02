@@ -29,7 +29,9 @@ use crate::unit_test_utils::{
     Action, LocalMockTable, MockProtocolBuilder, MockTableConfigurationBuilder,
     assert_result_error_with_message,
 };
-use crate::{DeltaErrorCondition, Engine, Error, KernelError, Predicate, Result, Version};
+use crate::{
+    DeltaErrorCondition, Engine, Error, KernelError, Predicate, Result, ResultIterator, Version,
+};
 
 fn table_changes_action_iter<I>(
     engine: Arc<dyn Engine>,
@@ -37,7 +39,7 @@ fn table_changes_action_iter<I>(
     commits: I,
     schema: SchemaRef,
     predicate: Option<(crate::PredicateRef, SchemaRef)>,
-) -> Result<impl Iterator<Item = Result<TableChangesScanMetadata>> + Send>
+) -> Result<impl ResultIterator<TableChangesScanMetadata>>
 where
     I: IntoIterator<Item = ParsedLogPath>,
 {
@@ -62,7 +64,7 @@ fn table_changes_action_iter_with_mode<I>(
     schema: SchemaRef,
     predicate: Option<(crate::PredicateRef, SchemaRef)>,
     mode: CdfMode,
-) -> Result<impl Iterator<Item = Result<TableChangesScanMetadata>> + Send>
+) -> Result<impl ResultIterator<TableChangesScanMetadata>>
 where
     I: IntoIterator<Item = ParsedLogPath>,
 {
@@ -217,7 +219,7 @@ fn get_segment(
     Ok(log_segment.listed.ascending_commit_files)
 }
 
-fn result_to_sv(iter: impl Iterator<Item = Result<TableChangesScanMetadata>> + Send) -> Vec<bool> {
+fn result_to_sv(iter: impl ResultIterator<TableChangesScanMetadata>) -> Vec<bool> {
     iter.map_ok(|scan_metadata| scan_metadata.selection_vector.into_iter())
         .flatten_ok()
         .try_collect()

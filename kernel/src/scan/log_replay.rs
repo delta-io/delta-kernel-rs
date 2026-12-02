@@ -38,6 +38,7 @@ use crate::table_features::ColumnMappingMode;
 use crate::utils::{FoldWithOption as _, require};
 use crate::{
     Engine, Error, ExpressionEvaluator, KernelError, KernelResult, KernelResultIterator, Result,
+    ResultIterator,
 };
 
 /// Read-time stats toggles consumed by [`ScanLogReplayProcessor`].
@@ -1328,10 +1329,7 @@ pub(crate) fn scan_action_iter<I>(
     checkpoint_info: CheckpointReadInfo,
     stats_options: ScanStatsOptions,
     partition_values_options: ScanPartitionValuesOptions,
-) -> Result<(
-    impl Iterator<Item = Result<ScanMetadata>> + Send + use<I>,
-    Arc<ScanMetrics>,
-)>
+) -> Result<(impl ResultIterator<ScanMetadata> + use<I>, Arc<ScanMetrics>)>
 where
     I: KernelResultIterator<ActionsBatch>,
 {

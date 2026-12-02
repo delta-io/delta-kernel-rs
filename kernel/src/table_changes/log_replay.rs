@@ -27,7 +27,7 @@ use crate::table_features::{Operation, TableFeature, format_features};
 use crate::utils::require;
 use crate::{
     DeltaError, Engine, EngineData, Error, KernelError, KernelResult, KernelResultIterator,
-    PredicateRef, Result, RowVisitor, Version,
+    PredicateRef, Result, ResultIterator, RowVisitor, Version,
 };
 
 #[cfg(test)]
@@ -60,7 +60,7 @@ pub(crate) fn table_changes_action_iter<I>(
     table_schema: SchemaRef,
     physical_predicate: Option<(PredicateRef, SchemaRef)>,
     range: RangeInclusive<Version>,
-) -> Result<impl Iterator<Item = Result<TableChangesScanMetadata>> + Send + use<I>>
+) -> Result<impl ResultIterator<TableChangesScanMetadata> + use<I>>
 where
     I: IntoIterator<Item = ParsedLogPath>,
     I::IntoIter: Send,
@@ -90,7 +90,7 @@ pub(crate) fn table_changes_action_iter_with_mode<I>(
     physical_predicate: Option<(PredicateRef, SchemaRef)>,
     range: RangeInclusive<Version>,
     mode: CdfMode,
-) -> Result<impl Iterator<Item = Result<TableChangesScanMetadata>> + Send + use<I>>
+) -> Result<impl ResultIterator<TableChangesScanMetadata> + use<I>>
 where
     I: IntoIterator<Item = ParsedLogPath>,
     I::IntoIter: Send,

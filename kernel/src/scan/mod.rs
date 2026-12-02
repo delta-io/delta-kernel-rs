@@ -89,7 +89,7 @@ use crate::transforms::{ExpressionTransform, SchemaTransform, transform_output_t
 use crate::utils::{FoldWithOption as _, IteratorExt, require};
 use crate::{
     DeltaError, Engine, EngineData, Error, FileMeta, KernelError, KernelResult,
-    KernelResultIterator, Result, SnapshotRef, Version,
+    KernelResultIterator, Result, ResultIterator, SnapshotRef, Version,
 };
 
 pub(crate) mod data_skipping;
@@ -1233,14 +1233,14 @@ impl Scan {
     pub fn scan_metadata(
         &self,
         engine: &dyn Engine,
-    ) -> Result<impl Iterator<Item = Result<ScanMetadata>> + Send + use<>> {
+    ) -> Result<impl ResultIterator<ScanMetadata> + use<>> {
         self.with_cancellable_engine(engine, |engine| self.scan_metadata_with_engine(engine))
     }
 
     fn scan_metadata_with_engine(
         &self,
         engine: &dyn Engine,
-    ) -> Result<impl Iterator<Item = Result<ScanMetadata>> + Send + use<>> {
+    ) -> Result<impl ResultIterator<ScanMetadata> + use<>> {
         let actions_with_checkpoint_info = self.replay_for_scan_metadata(engine)?;
         self.scan_metadata_inner(engine, actions_with_checkpoint_info)
     }
@@ -1302,7 +1302,7 @@ impl Scan {
         existing_version: Version,
         existing_data: impl IntoIterator<Item = Box<dyn EngineData>, IntoIter: Send + 'static>,
         existing_predicate: Option<PredicateRef>,
-    ) -> Result<Box<dyn Iterator<Item = Result<ScanMetadata>> + Send>> {
+    ) -> Result<Box<dyn ResultIterator<ScanMetadata>>> {
         self.with_cancellable_engine(engine, |engine| {
             self.scan_metadata_from_with_engine(
                 engine,
@@ -1319,7 +1319,7 @@ impl Scan {
         existing_version: Version,
         existing_data: impl IntoIterator<Item = Box<dyn EngineData>, IntoIter: Send + 'static>,
         _existing_predicate: Option<PredicateRef>,
-    ) -> Result<Box<dyn Iterator<Item = Result<ScanMetadata>> + Send>> {
+    ) -> Result<Box<dyn ResultIterator<ScanMetadata>>> {
         // TODO(#3609): scan_metadata_from does not reuse existing partitionValues_parsed
         // from compatible checkpoints. Support reusing those values and enable connector-supplied
         // timezone support.
@@ -1467,7 +1467,7 @@ impl Scan {
         &self,
         engine: &dyn Engine,
         actions_with_checkpoint_info: ActionsWithCheckpointInfo<I>,
-    ) -> Result<impl Iterator<Item = Result<ScanMetadata>> + Send + use<I>>
+    ) -> Result<impl ResultIterator<ScanMetadata> + use<I>>
     where
         I: KernelResultIterator<ActionsBatch>,
     {
@@ -1877,7 +1877,7 @@ impl Scan {
     pub fn execute(
         &self,
         engine: Arc<dyn Engine>,
-    ) -> Result<impl Iterator<Item = Result<Box<dyn EngineData>>> + Send + use<>> {
+    ) -> Result<impl ResultIterator<Box<dyn EngineData>> + use<>> {
         if self.state_info.skip_row_transforms {
             return Err(Error::Kernel(KernelError::unsupported(
                 "Scan::execute is not supported when row transforms are disabled by \
