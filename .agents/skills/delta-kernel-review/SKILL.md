@@ -14,4 +14,5 @@ when dispatching reviewers:
 - [Documentation reviewer](references/docs-reviewer.md)
 - [Disprove reviewer](references/disprove-reviewer.md)
 
-`${name}` placeholders refer to the matching files in [shared](references/shared/).
+`${name}` placeholders refer to the matching files in [shared](references/shared/),
+including links to the [review rules](../../rules/).

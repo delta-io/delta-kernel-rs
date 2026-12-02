@@ -473,7 +473,7 @@ defect; independent findings can cite the same rule.
 ## Shared instruction blocks
 
 Each `REVIEW.md` contains that role's instructions in reading order, including placeholders for
-shared instruction blocks. Text that several roles share is stored once under [`shared/`](shared),
+shared instruction blocks. Text that several roles share is reached through [`shared/`](shared),
 and a `REVIEW.md` names it with a placeholder line. The line `${review_rules}` stands for
 `shared/review_rules.md`.
 
@@ -518,8 +518,10 @@ in place of the checked-out directory. To inspect a role's expanded instructions
 
 ### Numbered rules
 
-Files named `shared/rule_NN.md` contain focused review criteria with applicability, an evidence
-standard, legitimate cases, paired incorrect/correct examples, and links to public authority.
+Files named [`.agents/rules/rule_NN.md`](../../../.agents/rules/) contain focused review criteria
+with applicability, an evidence standard, legitimate cases, paired incorrect/correct examples,
+and links to public authority.
+The `shared/rule_NN.md` paths link to these files.
 Each rule uses the same `rule_` ID with at least two digits in its filename, heading, include,
 and any finding citation. IDs stay stable when a rule's title or owner changes.
 
