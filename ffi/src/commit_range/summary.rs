@@ -15,7 +15,7 @@ use std::sync::{Arc, LazyLock};
 use delta_kernel::commit_range::{
     CommitRange, CommitSummary, CommitSummaryPlan, RangeBase, SchemaChange, TableState,
 };
-use delta_kernel::expressions::{ArrayData, ColumnName, MapData, Scalar, StructData};
+use delta_kernel::expressions::{ArrayData, MapData, Scalar, StructData};
 use delta_kernel::schema::{ArrayType, DataType, MapType, SchemaRef, StructField, lazy_schema_ref};
 use delta_kernel::{Engine, EngineData, KernelError, KernelResult, Operation, Result};
 use delta_kernel_ffi_macros::handle_descriptor;
@@ -178,13 +178,14 @@ pub unsafe extern "C" fn commit_summary_plan_get_plan(
 /// | `operationMetrics` | map of string to string | The operation's metrics as recorded. |
 ///
 /// Each `schemaChanges` element has a not-null integer `kind`, the discriminant of an
-/// [`FfiSchemaChangeKind`], and a not-null `column`: the path of the changed field in the
-/// schema before the commit, or of the struct that received the field for `AddColumn` (empty
-/// for the root). The path segments `element`, `key`, and `value` address the element of an
-/// array and the key and value of a map. `newName` is set for `RenameColumn`, `oldDataType` and
-/// `newDataType` (Delta type JSON) for `ChangeColumnType`, and `field` (Delta field JSON) for
-/// `AddColumn`. A commit after which earlier data files may no longer be readable as the
-/// table's columns reports every top-level column as a `DropColumn` and an `AddColumn`.
+/// [`FfiSchemaChangeKind`], and a not-null `column`: the path of the changed field, in the
+/// field names from before the commit. For `AddColumn` it is the path of the struct that
+/// received the field, followed by the name of the added field. The path segments `element`,
+/// `key`, and `value` address the element of an array and the key and value of a map.
+/// `newName` is set for `RenameColumn`, `oldDataType` and `newDataType` (Delta type JSON) for
+/// `ChangeColumnType`, and `nullable`, whether the added field is nullable, for `AddColumn`. A
+/// commit after which earlier data files may no longer be readable as the table's columns
+/// reports every top-level column as a `DropColumn` and an `AddColumn`.
 ///
 /// The evaluation handler of `engine` creates the returned batch, so the batch has the data
 /// format of that engine. The caller owns the returned handle and must release it with
@@ -286,7 +287,7 @@ static SCHEMA_CHANGE_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     nullable "newName": STRING,
     nullable "oldDataType": STRING,
     nullable "newDataType": STRING,
-    nullable "field": STRING,
+    nullable "nullable": BOOLEAN,
 };
 static SCHEMA_CHANGE_ARRAY: LazyLock<ArrayType> =
     LazyLock::new(|| ArrayType::new(SCHEMA_CHANGE_SCHEMA.clone(), false));
@@ -340,19 +341,22 @@ fn summary_row(summary: &CommitSummary) -> KernelResult<Vec<Scalar>> {
 fn schema_change_scalar(change: &SchemaChange) -> KernelResult<Scalar> {
     let type_json = |data_type: &DataType| serde_json::to_string(data_type).map_err(json_error);
     // The values that only some kinds of change set.
-    let (mut new_name, mut old_type, mut new_type, mut added_field) = (None, None, None, None);
+    let (mut new_name, mut old_type, mut new_type, mut added_nullable) = (None, None, None, None);
     let (kind, column) = match change {
-        SchemaChange::AddColumn { parent, field } => {
-            added_field = Some(serde_json::to_string(field).map_err(json_error)?);
-            (FfiSchemaChangeKind::AddColumn, parent.as_ref())
+        SchemaChange::AddColumn {
+            column,
+            nullable: is_nullable,
+        } => {
+            added_nullable = Some(*is_nullable);
+            (FfiSchemaChangeKind::AddColumn, column)
         }
-        SchemaChange::DropColumn { column } => (FfiSchemaChangeKind::DropColumn, Some(column)),
+        SchemaChange::DropColumn { column } => (FfiSchemaChangeKind::DropColumn, column),
         SchemaChange::RenameColumn {
             column,
             new_name: name,
         } => {
             new_name = Some(name.clone());
-            (FfiSchemaChangeKind::RenameColumn, Some(column))
+            (FfiSchemaChangeKind::RenameColumn, column)
         }
         SchemaChange::ChangeColumnType {
             column,
@@ -361,25 +365,24 @@ fn schema_change_scalar(change: &SchemaChange) -> KernelResult<Scalar> {
         } => {
             old_type = Some(type_json(old)?);
             new_type = Some(type_json(new)?);
-            (FfiSchemaChangeKind::ChangeColumnType, Some(column))
+            (FfiSchemaChangeKind::ChangeColumnType, column)
         }
-        SchemaChange::SetNullable { column } => (FfiSchemaChangeKind::SetNullable, Some(column)),
-        SchemaChange::SetNotNull { column } => (FfiSchemaChangeKind::SetNotNull, Some(column)),
+        SchemaChange::SetNullable { column } => (FfiSchemaChangeKind::SetNullable, column),
+        SchemaChange::SetNotNull { column } => (FfiSchemaChangeKind::SetNotNull, column),
         other => {
             return Err(KernelError::internal_error(format!(
                 "Schema change {other:?} has no FFI representation"
             )));
         }
     };
-    let segments = column.map_or(&[][..], ColumnName::path);
-    let column = ArrayData::try_new(STRING_ARRAY.clone(), segments.iter().cloned())?;
+    let column = ArrayData::try_new(STRING_ARRAY.clone(), column.path().iter().cloned())?;
     let values = vec![
         (kind as i32).into(),
         column.into(),
         nullable(new_name, &DataType::STRING),
         nullable(old_type, &DataType::STRING),
         nullable(new_type, &DataType::STRING),
-        nullable(added_field, &DataType::STRING),
+        nullable(added_nullable, &DataType::BOOLEAN),
     ];
     Ok(StructData::try_new(SCHEMA_CHANGE_SCHEMA.clone(), values)?.into())
 }
@@ -411,6 +414,7 @@ mod tests {
     use delta_kernel::arrow::datatypes::{Int32Type, Int64Type};
     use delta_kernel::engine::arrow_data::EngineDataArrowExt as _;
     use delta_kernel::engine::sync::SyncEngine;
+    use delta_kernel::expressions::ColumnName;
     use delta_kernel::object_store::memory::InMemory;
     use rstest::rstest;
     use test_utils::add_commit;
@@ -595,12 +599,16 @@ mod tests {
                 .value(0),
             FfiSchemaChangeKind::AddColumn as i32
         );
-        let field = added
-            .column_by_name("field")
-            .unwrap()
-            .as_string::<i32>()
-            .value(0);
-        assert!(field.contains("\"name\":\"value\""));
+        let added_column = added.column_by_name("column").unwrap();
+        let added_column = added_column.as_list::<i32>().value(0);
+        assert_eq!(added_column.as_string::<i32>().value(0), "value");
+        assert!(
+            added
+                .column_by_name("nullable")
+                .unwrap()
+                .as_boolean()
+                .value(0)
+        );
         assert_eq!(changes.value(1).len(), 0);
 
         // The metrics map holds what the commits recorded.
@@ -765,9 +773,9 @@ mod tests {
         &change.values()[index.unwrap()]
     }
 
-    /// What the row of `change` holds: its kind, its column path, and its `newName`,
-    /// `oldDataType`, `newDataType` and `field`.
-    fn encoded(change: &SchemaChange) -> (i32, Vec<String>, [Option<String>; 4]) {
+    /// What the row of `change` holds: its kind, its column path, its `newName`, `oldDataType`
+    /// and `newDataType`, and its `nullable`.
+    fn encoded(change: &SchemaChange) -> (i32, Vec<String>, [Option<String>; 3], Option<bool>) {
         let Scalar::Struct(row) = schema_change_scalar(change).unwrap() else {
             panic!("a schema change is a struct");
         };
@@ -786,11 +794,17 @@ mod tests {
             .array_elements()
             .iter()
             .map(|segment| text(segment).unwrap());
-        let details = ["newName", "oldDataType", "newDataType", "field"];
+        let nullable = match field(&row, "nullable") {
+            Scalar::Boolean(nullable) => Some(*nullable),
+            Scalar::Null(_) => None,
+            other => panic!("expected a boolean or null, got {other:?}"),
+        };
+        let texts = ["newName", "oldDataType", "newDataType"];
         (
             *kind,
             column.collect(),
-            details.map(|name| text(field(&row, name))),
+            texts.map(|name| text(field(&row, name))),
+            nullable,
         )
     }
 
@@ -798,49 +812,38 @@ mod tests {
     fn every_kind_of_schema_change_has_its_own_kind_value_and_columns() {
         let column = || ColumnName::new(["list", "element"]);
         let path = || vec!["list".to_string(), "element".to_string()];
-        let added = StructField::nullable("c", DataType::LONG);
-        let added_json = serde_json::to_string(&added).unwrap();
         let some = |text: &str| Some(text.to_string());
+        let no_text = || [None, None, None];
 
         // The kind values are part of the C interface, so they are spelled out here.
-        let add_to_struct = SchemaChange::AddColumn {
-            parent: Some(column()),
-            field: added.clone(),
-        };
-        let field_only = [None, None, None, some(&added_json)];
-        assert_eq!(encoded(&add_to_struct), (0, path(), field_only.clone()));
-        let add_to_root = SchemaChange::AddColumn {
-            parent: None,
-            field: added,
-        };
-        assert_eq!(encoded(&add_to_root), (0, vec![], field_only));
+        for nullable in [true, false] {
+            let add = SchemaChange::AddColumn {
+                column: column(),
+                nullable,
+            };
+            assert_eq!(encoded(&add), (0, path(), no_text(), Some(nullable)));
+        }
 
         let drop = SchemaChange::DropColumn { column: column() };
-        assert_eq!(encoded(&drop), (1, path(), [None, None, None, None]));
+        assert_eq!(encoded(&drop), (1, path(), no_text(), None));
 
         let rename = SchemaChange::RenameColumn {
             column: column(),
             new_name: "c".to_string(),
         };
-        assert_eq!(encoded(&rename), (2, path(), [some("c"), None, None, None]));
+        assert_eq!(encoded(&rename), (2, path(), [some("c"), None, None], None));
 
         let change_type = SchemaChange::ChangeColumnType {
             column: column(),
             old_type: DataType::INTEGER,
             new_type: DataType::LONG,
         };
-        let types = [None, some("\"integer\""), some("\"long\""), None];
-        assert_eq!(encoded(&change_type), (3, path(), types));
+        let types = [None, some("\"integer\""), some("\"long\"")];
+        assert_eq!(encoded(&change_type), (3, path(), types, None));
 
         let set_nullable = SchemaChange::SetNullable { column: column() };
-        assert_eq!(
-            encoded(&set_nullable),
-            (4, path(), [None, None, None, None])
-        );
+        assert_eq!(encoded(&set_nullable), (4, path(), no_text(), None));
         let set_not_null = SchemaChange::SetNotNull { column: column() };
-        assert_eq!(
-            encoded(&set_not_null),
-            (5, path(), [None, None, None, None])
-        );
+        assert_eq!(encoded(&set_not_null), (5, path(), no_text(), None));
     }
 }

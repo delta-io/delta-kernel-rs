@@ -161,8 +161,8 @@ fn dropped(name: &str) -> SchemaChange {
 
 fn added(field: StructField) -> SchemaChange {
     SchemaChange::AddColumn {
-        parent: None,
-        field,
+        column: ColumnName::new([field.name()]),
+        nullable: field.is_nullable(),
     }
 }
 

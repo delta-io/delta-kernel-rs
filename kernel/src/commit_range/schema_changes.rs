@@ -39,10 +39,10 @@ use crate::{KernelError, KernelResult};
 pub enum SchemaChange {
     /// A column or nested field was added. A struct added with all its fields is one change.
     AddColumn {
-        /// The struct that received the field; `None` is the root schema.
-        parent: Option<ColumnName>,
-        /// The added field.
-        field: StructField,
+        /// The path of the added field.
+        column: ColumnName,
+        /// Whether the added field is nullable.
+        nullable: bool,
     },
     /// A column or nested field was removed. A struct removed with all its fields is one change.
     DropColumn { column: ColumnName },
@@ -104,8 +104,8 @@ fn replace_all_columns(before: &StructType, after: &StructType) -> Vec<SchemaCha
         column: ColumnName::new([field.name()]),
     });
     let added = after.fields().map(|field| SchemaChange::AddColumn {
-        parent: None,
-        field: field.clone(),
+        column: ColumnName::new([field.name()]),
+        nullable: field.is_nullable(),
     });
     dropped.chain(added).collect()
 }
@@ -149,12 +149,11 @@ impl SchemaComparison {
                 None => changes.push(SchemaChange::DropColumn { column }),
             }
         }
-        let parent = (!path.is_empty()).then(|| path.clone());
         for field in after.fields() {
             if unmatched.contains_key(field.physical_name(self.after_mode)) {
                 changes.push(SchemaChange::AddColumn {
-                    parent: parent.clone(),
-                    field: field.clone(),
+                    column: field_path(path, field),
+                    nullable: field.is_nullable(),
                 });
             }
         }
@@ -299,8 +298,8 @@ mod tests {
 
     fn add(parent: &[&str], field: StructField) -> SchemaChange {
         SchemaChange::AddColumn {
-            parent: (!parent.is_empty()).then(|| column(parent)),
-            field,
+            column: field_path(&column(parent), &field),
+            nullable: field.is_nullable(),
         }
     }
 
