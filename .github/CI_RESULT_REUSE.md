@@ -1,7 +1,26 @@
 # Merge queue CI result reuse
 
-`build.yml` can reuse successful PR results for build/Clippy, native tests, rustdoc, and Miri.
-Every queue job still starts on its usual runner and reports its existing check name.
+[build.yml](workflows/build.yml) can reuse successful PR results for build/Clippy, native tests,
+rustdoc, and Miri.
+
+## How a PR result reaches the merge queue
+
+1. **Record the inputs on the PR.** Before its workload starts, each participating job records
+   its checkout and a fingerprint of its runner image, architecture, tool versions, and test
+   selection in a GitHub Actions step name. It then runs the workload normally.
+2. **The queue verifies one PR build for all jobs.** For a single PR queued on current `main`,
+   **Find reusable PR build** runs the [verifier](scripts/ci_reuse.py) from that base commit.
+   The latest PR build must have passed on its first attempt and tested the exact base and PR head.
+   Its files must match the queue candidate, and its `.github` directory must match the base.
+   The verifier passes the run ID and fingerprints keyed by job name to the queue workers.
+   If this check fails or the queue run is a rerun, every job runs fresh.
+3. **Each queue worker verifies its own job.** After checkout and tool setup, it compares its
+   runtime fingerprint with the one for its job name. If they match and the PR run is still
+   successful on its first attempt, it records `would_reuse`. The rollout mode controls whether
+   the worker skips the workload. Missing or mismatched evidence makes that job run fresh.
+
+For example, in enforce mode, Linux docs can reuse a passing result while Windows tests run fresh
+after a Windows image update. Both jobs still report their usual checks on the queue commit.
 
 ## Rollout
 
@@ -12,9 +31,8 @@ Every queue job still starts on its usual runner and reports its existing check 
 - **Remove the rollout switch.** Once enforcement is permanent, remove
   `&& vars.CI_REUSE_MODE == 'enforce'` from the shared **Reuse verified PR job** step.
 
-Observation starts once the [verifier](scripts/ci_reuse.py) is on `main` and a PR build has
-recorded matching inputs. The introduction PR runs fresh. Pushes to `main` continue to populate
-caches in either mode.
+Observation starts once the verifier is on `main` and a PR build has recorded matching inputs.
+The introduction PR runs fresh. Pushes to `main` continue to populate caches in either mode.
 
 ## Check rollout results
 
