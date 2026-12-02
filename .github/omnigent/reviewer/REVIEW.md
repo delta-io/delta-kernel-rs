@@ -115,6 +115,11 @@ Each finding must include:
 - `Suggested fix:` with a concrete change. Include a short code snippet when
   it makes the fix clearer; omit snippets for trivial one-line fixes.
 
+If a reviewer cites an applicable numbered rule, preserve one trailing `Rule: rule_<id>` line in
+both the Markdown finding and its JSON body. `<id>` is the cited rule's numeric ID, including
+leading zeros. The citation does not set severity, replace evidence, or bypass the disprove gate.
+General findings need no rule citation.
+
 Append the machine-readable final-finding block specified in your task message after the Markdown
 report and before the final per-run marker. Include every retained in-scope finding, with its final
 severity encoded in the ID, even when it has no changed-line location. Use null path, line and side

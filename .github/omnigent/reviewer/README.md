@@ -67,7 +67,7 @@ between them. Every ORCHESTRATOR box below represents the same model session at 
 +-------------------------------------------+     +-------------------------------------------+
 | TRUSTED WORKFLOW REVISION                 |     | GITHUB AND REFERENCE DATA                 |
 | Workflow/Python, config.yaml, REVIEW.md,  |     | PR metadata, original description, patch, |
-| shared instruction text and AGENTS.md     |     | earlier AI reviews, PR/Delta source       |
+| shared rules/policy and AGENTS.md         |     | earlier AI reviews, PR/Delta source       |
 +-------------------------------------------+     +-------------------------------------------+
                       | selected code/instructions                      | review data
                       +------------------------+------------------------+
@@ -75,6 +75,7 @@ between them. Every ORCHESTRATOR box below represents the same model session at 
              +-------------------------------------------------------------------+
              | (1) GITHUB ACTIONS WORKFLOW: shell and Python helpers             |
              | Select review base/head; fetch PR data; prepare message text.     |
+             | prepare_reviewer.py expands shared blocks into role REVIEW.md.    |
              | Save the PR patch and task text as files on the Actions runner.   |
              | Start Omnigent with the orchestrator configuration and task.      |
              +-------------------------------------------------------------------+
@@ -93,6 +94,7 @@ between them. Every ORCHESTRATOR box below represents the same model session at 
              |                + shared PR task text.                             |
              | Include trusted root AGENTS.md for the two maintainer roles only. |
              | Start each selected subagent with its configured instructions.    |
+             | Protocol instructions include its assigned rules.                 |
              +-------------------------------------------------------------------+
                                                | task message for each selected role
         (4) AVAILABLE REVIEWER SUBAGENTS: DOCS + OTHER SELECTED RELEVANT ROLES
@@ -108,7 +110,7 @@ between them. Every ORCHESTRATOR box below represents the same model session at 
 +-------------+ +-------------+ +-------------+ +-------------+ +-------------+ +-------------+
        |               |               |               |               |               |
        +---------------+---------------+-------+-------+---------------+---------------+
-                                               | reviewer results: candidate findings or none
+                                               | candidate findings (optional Rule: rule_NN) or none
                                                v
 +-----------------------------------------------------+     +---------------------------------+
 | (5) ORCHESTRATOR MODEL SESSION                      |---->| CHECKER SUBAGENT                |
@@ -121,6 +123,7 @@ between them. Every ORCHESTRATOR box below represents the same model session at 
              +-------------------------------------------------------------------+
              | (6) ORCHESTRATOR MODEL SESSION                                    |
              | Merge duplicates; select findings; write the orchestrator report. |
+             | Preserve cited Rule IDs in Markdown and JSON finding bodies.      |
              +-------------------------------------------------------------------+
                                                | orchestrator report + optional inline-location JSON
                                                v
@@ -128,6 +131,7 @@ between them. Every ORCHESTRATOR box below represents the same model session at 
              | (7) GITHUB ACTIONS WORKFLOW: shell and Python helpers             |
              | Python checks and extracts the orchestrator report.               |
              | finding_publication.py posts or reuses each finding comment.      |
+             | Compare without the trailing Rule line; keep it in new comments.  |
              | review_publish.py formats the main comment and finding comments.  |
              | Workflow attempts the AI Review Summary Check Run.                |
              +-------------------------------------------------------------------+
@@ -474,10 +478,22 @@ labels such as `[Should Fix 1]`.
 
 **Suggested fix:** <the proposed correction>
 
+Rule: rule_01
+
 ---
 <sub>Raised by: <reviewer names> · Reviewed `<short SHA>` · [AI Review](<main URL>)</sub>
 <sub>Feedback: react 👍 if helpful, 👎 if unhelpful or incorrect, or 👀 if out of scope.</sub>
 ```
+
+Rule-based findings end with one citation such as `Rule: rule_01`, identifying the primary applicable
+rule. General findings omit it. The citation stays in the Markdown finding and JSON `body`; the JSON
+fields remain unchanged. Citations do not set severity, bypass checking, or establish
+that other rules passed. They are model-supplied references, without validation against a rule
+or its revision. Finding comparison ignores one trailing `Rule: rule_NN` line outside fenced
+code, after removing attribution and publication footers. Adding, changing, or removing that
+line therefore permits reuse of an existing comment. Reuse leaves the original comment body and
+citation unchanged; the current citation remains in the new report. A rule ID does not identify a
+defect; independent findings can cite the same rule.
 
 ## Shared instruction blocks
 
@@ -490,6 +506,7 @@ and a `REVIEW.md` names it with a placeholder line. The line `${review_rules}` s
 |---|---|---|
 | `${project_guidance}` | Where project rules live, which sources are untrusted, and the limits on convention-only findings | Every subagent |
 | `${review_rules}` | Finding scope, known issues and review history | All roles |
+| `${applying_rules}` | Rule interpretation and citations | Protocol |
 | `${pr_description}` | PR description accuracy | The orchestrator and `docs-reviewer` |
 | `${maintainer}` | The maintainer role and review criteria | Both maintainer reviewers |
 | `${ci_environment}` | CI restrictions | Every subagent except `disprove-reviewer` |
@@ -523,6 +540,23 @@ python3 .github/omnigent/prepare_reviewer.py /tmp/reviewer
 The "Expand reviewer instructions" step in `ai-review.yml` runs the same command and uses the copy
 in place of the checked-out directory. To inspect a role's expanded instructions, read its
 `REVIEW.md` in the prepared copy.
+
+### Numbered rules
+
+Files named `shared/rule_NN.md` contain focused review criteria with applicability, an evidence
+standard, legitimate cases, paired incorrect/correct examples, and links to public authority.
+Each rule uses the same `rule_` ID with at least two digits in its filename, heading, include,
+and any finding citation. IDs stay stable when a rule's title or owner changes.
+
+The owning role's `REVIEW.md` includes `${applying_rules}` before its numbered rules, then each rule
+once with a whole-line placeholder such as `${rule_01}`. The
+[Protocol reviewer](agents/delta-protocol-reviewer/REVIEW.md#rules) shows its
+assigned rules in reading order. Rules use the existing shared-block expansion and remain
+alongside general expert review and reporting policy. Omnigent receives the expanded Markdown as
+role instructions; it does not parse the rule sections into executable checks.
+The include list defines assignment; rules have no runtime ownership metadata. Keep placeholders
+out of shared blocks because expansion does not support nested includes. The preparation tests
+check rule identity, required sections, unique assignment, and complete expansion.
 
 ## How a subagent task message is assembled
 
