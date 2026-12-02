@@ -466,10 +466,9 @@ fn visit_expression_literal_decimal_impl(
 
 /// C-compatible type descriptor for a typed null literal or clustering column.
 ///
-/// The decimal variant carries its precision and scale. The interval variants identify only the
-/// year-month or day-time family; they do not preserve an individual qualifier. The C
-/// representation is a tagged union, so only the payload selected by `tag` is active.
-/// `NonPrimitive` reports a type that this descriptor cannot reconstruct.
+/// The decimal variant carries its precision and scale. The C representation is a tagged union,
+/// so only the payload selected by `tag` is active. `NonPrimitive` reports a type that this
+/// descriptor cannot reconstruct.
 ///
 /// cbindgen:prefix-with-name=true
 #[repr(C)]
@@ -578,7 +577,6 @@ impl NullableType {
 /// Visit a typed null literal expression.
 ///
 /// The `nullable_type` identifies the null's data type and carries decimal parameters when needed.
-/// Its interval variants identify the interval family without preserving an individual qualifier.
 ///
 /// Returns an error for [`NullableType::NonPrimitive`] or invalid decimal precision and scale.
 /// # Safety
