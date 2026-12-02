@@ -17,8 +17,6 @@ tool versions.
 
 from __future__ import annotations
 
-import argparse
-import copy
 import importlib.util
 import io
 import json
@@ -26,7 +24,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 MODULE = Path(__file__).resolve().parents[1] / "ci_reuse.py"
 SPEC = importlib.util.spec_from_file_location("ci_reuse", MODULE)
@@ -39,40 +37,33 @@ TREE, BASE_TREE, HEAD_TREE, POLICY, OTHER = (character * 40 for character in "ef
 RUN = 201
 WORKFLOW = {"id": 91, "path": ".github/workflows/build.yml"}
 PREFIX = "repos/" + REPO
+RUN_PATH = f"{PREFIX}/actions/runs/{RUN}"
+RUNS_PATH = f"{PREFIX}/actions/workflows/{WORKFLOW['id']}/runs"
 FINGERPRINT = "4" * 64 + ".4444" * len(ci.RUNTIME_FIELDS)
+PR_EVENT = {"pull_request": {"base": {"sha": BASE, "ref": "main", "repo": {"full_name": REPO}},
+                             "head": {"sha": HEAD}}}
+QUEUE_EVENT = {"merge_group": {"head_sha": CANDIDATE, "base_sha": BASE,
+                               "base_ref": "refs/heads/main",
+                               "head_ref": f"refs/heads/gh-readonly-queue/main/pr-7-{BASE}"}}
 
 
 def run_metadata(**changes):
-    value = {"id": RUN, "repository": {"full_name": REPO},
-             "head_repository": {"full_name": FORK}, "head_branch": "feature",
-             "head_sha": HEAD, "event": "pull_request", "workflow_id": WORKFLOW["id"],
-             "path": WORKFLOW["path"], "run_attempt": 1, "status": "completed",
-             "conclusion": "success", "created_at": "2026-12-01T00:00:00Z"}
-    return {**value, **changes}
+    return {"id": RUN, "repository": {"full_name": REPO},
+            "head_repository": {"full_name": FORK}, "head_branch": "feature",
+            "head_sha": HEAD, "event": "pull_request", "workflow_id": WORKFLOW["id"],
+            "path": WORKFLOW["path"], "run_attempt": 1, "status": "completed",
+            "conclusion": "success", "created_at": "2026-12-01T00:00:00Z", **changes}
 
 
-def marker(fingerprint=FINGERPRINT, checkout=CHECKOUT, base=BASE, head=HEAD):
-    return ci.MARKER_PREFIX + ":".join(("v2", checkout, base, head, fingerprint))
+def marker(base=BASE, head=HEAD):
+    return f"{ci.MARKER_PREFIX}v2:{CHECKOUT}:{base}:{head}:{FINGERPRINT}"
 
 
-def source_job(name="docs", fingerprint=FINGERPRINT):
-    return {"id": 301, "run_id": RUN, "run_attempt": 1, "name": name,
+def source_job(name="docs", marker_name=marker()):
+    return {"run_id": RUN, "run_attempt": 1, "name": name,
             "runner_id": 101, "status": "completed", "conclusion": "success",
             "steps": [{"name": "Set up job", "status": "completed", "conclusion": "success"},
-                      {"name": marker(fingerprint), "status": "completed",
-                       "conclusion": "success"}]}
-
-
-def queue_event():
-    return {"merge_group": {"head_sha": CANDIDATE, "base_sha": BASE,
-                            "base_ref": "refs/heads/main",
-                            "head_ref": f"refs/heads/gh-readonly-queue/main/pr-7-{BASE}"}}
-
-
-def pull_event():
-    return {"pull_request": {"base": {"sha": BASE, "ref": "main",
-                                      "repo": {"full_name": REPO}},
-                             "head": {"sha": HEAD}}}
+                      {"name": marker_name, "status": "completed", "conclusion": "success"}]}
 
 
 def git_commit(sha, tree, parents):
@@ -80,7 +71,12 @@ def git_commit(sha, tree, parents):
 
 
 class FakeGitHub(ci.GitHub):
+    """Keep the run listing and the final run lookup independent so tests can model a rerun."""
+
     def __init__(self):
+        self.runs = [run_metadata()]
+        self.jobs = [source_job()]
+        self.calls = []
         self.responses = {
             PREFIX + "/git/ref/heads/main": {"object": {"sha": BASE}},
             PREFIX + "/pulls/7": {"state": "open", "draft": False,
@@ -88,11 +84,8 @@ class FakeGitHub(ci.GitHub):
                                             "repo": {"full_name": REPO}},
                                    "head": {"sha": HEAD, "ref": "feature",
                                             "repo": {"full_name": FORK}}},
-            PREFIX + "/actions/workflows/build.yml": copy.deepcopy(WORKFLOW),
-            PREFIX + f"/actions/workflows/{WORKFLOW['id']}/runs": {
-                "total_count": 1, "workflow_runs": [run_metadata()]},
-            PREFIX + f"/actions/runs/{RUN}/jobs": {"total_count": 1, "jobs": [source_job()]},
-            PREFIX + f"/actions/runs/{RUN}": run_metadata(),
+            PREFIX + "/actions/workflows/build.yml": WORKFLOW,
+            RUN_PATH: run_metadata(),
             PREFIX + "/git/commits/" + BASE: git_commit(BASE, BASE_TREE, [OTHER]),
             PREFIX + "/git/commits/" + HEAD: git_commit(HEAD, HEAD_TREE, [BASE]),
             PREFIX + "/git/commits/" + CHECKOUT: git_commit(CHECKOUT, TREE, [BASE, HEAD]),
@@ -102,70 +95,63 @@ class FakeGitHub(ci.GitHub):
             self.responses[PREFIX + "/git/trees/" + tree] = {
                 "sha": tree, "truncated": False,
                 "tree": [{"path": ".github", "type": "tree", "sha": POLICY}]}
-        self.calls = []
 
     def get(self, path, params=None):
         self.calls.append((path, params))
-        key = (path, params.get("page", 1)) if params else path
-        value = self.responses.get(key, self.responses.get(path))
+        if path == RUNS_PATH:
+            return {"workflow_runs": self.runs, "total_count": len(self.runs)}
+        if path == RUN_PATH + "/jobs":
+            return {"jobs": self.jobs, "total_count": len(self.jobs)}
+        if path not in self.responses:
+            raise AssertionError(f"unexpected API request: {path}")
+        value = self.responses[path]
         if isinstance(value, Exception):
             raise value
-        if value is None:
-            raise AssertionError(f"unexpected API request: {path} {params}")
-        return copy.deepcopy(value)
+        return value
 
 
 class FixtureTest(unittest.TestCase):
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory()
-        self.addCleanup(self.directory.cleanup)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory = Path(temp.name)
         self.env = {"GITHUB_EVENT_NAME": "merge_group", "GITHUB_REPOSITORY": REPO,
                     "GITHUB_SHA": CANDIDATE, "GITHUB_RUN_ATTEMPT": "1",
-                    "GITHUB_RUN_ID": "101", "GITHUB_TOKEN": "test-token",
-                    "GITHUB_WORKSPACE": "/checkout",
-                    "RUSTUP_TOOLCHAIN": "stable", "RUNNER_TEMP": self.directory.name,
+                    "GITHUB_WORKSPACE": "/checkout", "RUNNER_TEMP": str(self.directory),
+                    "RUSTUP_TOOLCHAIN": "stable",
                     "ImageOS": "ubuntu24", "ImageVersion": "20261201.1",
                     "RUNNER_OS": "Linux", "RUNNER_ARCH": "X64"}
         self.api = FakeGitHub()
         self.checkout = CANDIDATE
-        self.args = argparse.Namespace(toolchain="stable", component=[], nextest=False,
-                                       ffi_changed=None, job_name="docs")
+        self.versions = {("rustc", "-Vv"): "rustc 1.94.0\ncommit-hash: 123",
+                         ("rustdoc", "-Vv"): "rustdoc 1.94.0\ncommit-hash: 123",
+                         ("cargo", "-Vv"): "cargo 1.94.0\ncommit-hash: 456",
+                         ("clippy-driver", "--version"): "clippy 0.1.94",
+                         ("cargo", "miri", "--version"): "miri 0.1.0",
+                         ("cargo", "nextest", "--version"): "cargo-nextest 0.9.132"}
 
     def prepare(self):
-        return ci.prepare(queue_event(), self.env, self.api, "build.yml", {})
+        return ci.prepare(QUEUE_EVENT, self.env, self.api, "build.yml", {})
 
     def probe(self, command, directory):
         if command == ["git", "rev-parse", "--verify", "HEAD"]:
             self.assertEqual(directory, self.env["GITHUB_WORKSPACE"])
             return self.checkout
-        self.assertEqual(directory, self.directory.name)
-        self.assertEqual(command[:3], ["rustup", "run", self.args.toolchain])
-        tool = command[3]
-        if tool == "cargo" and command[4:] == ["nextest", "--version"]:
-            return "cargo-nextest 0.9.132"
-        if tool == "cargo" and command[4:] == ["miri", "--version"]:
-            return "miri 0.1.0 (123)"
-        return {"rustc": "rustc 1.94.0\nbinary: rustc\ncommit-hash: 123",
-                "rustdoc": "rustdoc 1.94.0\ncommit-hash: 123",
-                "cargo": "cargo 1.94.0\ncommit-hash: 456", "miri": "miri 0.1.0 (123)",
-                "clippy-driver": "clippy 0.1.94 (123)",
-                "rustfmt": "rustfmt 1.8.0 (123)"}[tool]
+        self.assertEqual(directory, str(self.directory))
+        self.assertEqual(command[:3], ["rustup", "run", self.env["RUSTUP_TOOLCHAIN"]])
+        tool = tuple(command[3:])
+        self.assertIn(tool, self.versions)
+        return self.versions[tool]
 
-    def source(self):
-        """Build CI_REUSE_SOURCE as if the PR job ran with the fixture's current runner inputs."""
-        inputs = ci.runtime_inputs(self.env, self.args.toolchain, self.args.component,
-                                   self.args.nextest, self.args.ffi_changed, self.probe)
-        source = self.prepare()
-        source["jobs"] = {self.args.job_name: ci.runtime_fingerprint(inputs)}
-        self.env["CI_REUSE_SOURCE"] = json.dumps(source)
-        return source
-
-    def invoke(self, command, event, env=None):
-        target = Path(self.directory.name)
-        event_path, output_path = target / "event.json", target / "output"
-        event_path.write_text(json.dumps(event))
+    def invoke(self, command, event="merge_group", *, payload=None, **env):
+        event_path, output_path = self.directory / "event.json", self.directory / "output"
+        if payload is None:
+            payload = {"merge_group": QUEUE_EVENT, "pull_request": PR_EVENT}.get(event, {})
+        event_path.write_text(json.dumps(payload))
         output_path.write_text("")
-        values = {**self.env, **(env or {}), "GITHUB_EVENT_PATH": str(event_path),
+        sha = CHECKOUT if event == "pull_request" else CANDIDATE
+        values = {**self.env, "GITHUB_EVENT_NAME": event, "GITHUB_SHA": sha, **env,
+                  "GITHUB_EVENT_PATH": str(event_path),
                   "GITHUB_OUTPUT": str(output_path)}
         with redirect_stdout(io.StringIO()) as logs:
             status = ci.main(command, values, self.api, self.probe)
@@ -175,352 +161,292 @@ class FixtureTest(unittest.TestCase):
 
 
 class PrepareTest(FixtureTest):
-    def test_accepts_same_base_and_tree_from_successful_fork_pr(self):
-        # GIVEN: GitHub reports an executed source job on the same base and file tree.
-        source = self.prepare()
-        # THEN: only authenticated job input fingerprints are returned for runtime comparison.
-        self.assertEqual(source["jobs"], {"docs": FINGERPRINT})
-        self.assertEqual(source["checkout_sha"], CHECKOUT)
-        self.assertEqual(source["queue_sha"], CANDIDATE)
-        self.assertEqual(source["head_repository"], FORK)
-        self.assertIn((PREFIX + f"/actions/runs/{RUN}/jobs",
-                       {"filter": "all", "per_page": 100, "page": 1}), self.api.calls)
-
     def test_rejects_candidate_base_tree_and_policy_mismatches(self):
+        responses = self.api.responses
+        queued = responses[PREFIX + "/git/commits/" + CANDIDATE]
+        tested = responses[PREFIX + "/git/commits/" + CHECKOUT]
         cases = [
-            (PREFIX + "/git/ref/heads/main", lambda v: v["object"].update(sha=OTHER)),
-            (PREFIX + "/git/commits/" + CANDIDATE,
-             lambda v: v.update(parents=[{"sha": OTHER}])),
-            (PREFIX + "/git/commits/" + CANDIDATE,
-             lambda v: v.update(parents=[{"sha": BASE}, {"sha": OTHER}])),
-            (PREFIX + "/git/commits/" + CHECKOUT,
-             lambda v: v.update(parents=[{"sha": OTHER}, {"sha": HEAD}])),
-            (PREFIX + "/git/commits/" + CHECKOUT,
-             lambda v: v.update(tree={"sha": OTHER})),
-            (PREFIX + "/git/trees/" + HEAD_TREE,
-             lambda v: v["tree"][0].update(sha=OTHER)),
-            (PREFIX + "/git/trees/" + BASE_TREE, lambda v: v.update(truncated=True)),
+            (responses[PREFIX + "/git/ref/heads/main"]["object"], {"sha": OTHER}, "main advanced"),
+            (queued, {"parents": [{"sha": OTHER}]}, "single PR"),
+            (queued, {"parents": [{"sha": BASE}, {"sha": OTHER}]}, "single PR"),
+            (tested, {"parents": [{"sha": OTHER}, {"sha": HEAD}]}, "exact base"),
+            (tested, {"tree": {"sha": OTHER}}, "different file trees"),
+            (responses[PREFIX + "/git/trees/" + HEAD_TREE]["tree"][0], {"sha": OTHER}, "policy"),
+            (responses[PREFIX + "/git/trees/" + BASE_TREE], {"truncated": True}, "incomplete"),
         ]
-        for path, mutate in cases:
-            with self.subTest(path=path, mutate=mutate):
-                self.api = FakeGitHub()
-                mutate(self.api.responses[path])
-                with self.assertRaises(ci.ReuseUnavailable):
+        for record, changes, reason in cases:
+            with self.subTest(changes=changes, reason=reason), patch.dict(record, changes):
+                with self.assertRaisesRegex(ci.ReuseUnavailable, reason):
                     self.prepare()
 
-    def test_rejects_wrong_event_repository_workflow_head_fork_and_rerun(self):
+    def test_rejects_unrelated_rerun_or_unsuccessful_source_builds(self):
         cases = [dict(event="push"), dict(repository={"full_name": FORK}),
                  dict(head_repository={"full_name": REPO}), dict(workflow_id=92),
                  dict(path=".github/workflows/other.yml"), dict(head_sha=OTHER),
                  dict(run_attempt=2), dict(status="in_progress", conclusion=None),
                  dict(conclusion="failure"), dict(conclusion="cancelled"),
-                 dict(head_branch="another-feature")]
+                 dict(head_branch="other")]
         for changes in cases:
-            with self.subTest(changes=changes):
-                self.api = FakeGitHub()
-                self.api.responses[PREFIX + f"/actions/workflows/{WORKFLOW['id']}/runs"][
-                    "workflow_runs"] = [run_metadata(**changes)]
+            with self.subTest(changes=changes), patch.dict(self.api.runs[0], changes):
                 with self.assertRaises(ci.ReuseUnavailable):
                     self.prepare()
 
-    def test_latest_unsuccessful_run_does_not_revive_an_older_success(self):
-        # GIVEN: the same PR head has an old successful run and a newer pending run.
-        self.api.responses[PREFIX + f"/actions/workflows/{WORKFLOW['id']}/runs"] = {
-            "total_count": 2, "workflow_runs": [run_metadata(),
-                run_metadata(id=RUN + 1, status="queued", conclusion=None,
-                             created_at="2026-12-01T01:00:00Z")]}
-        # WHEN/THEN: selecting the latest run rejects reuse before reading jobs from the old run.
+    def test_only_the_latest_run_for_this_fork_and_branch_counts(self):
+        # GIVEN: Other branches and forks can have newer builds of the same commit.
+        later = "2026-12-01T01:00:00Z"
+        self.api.runs.extend([run_metadata(id=RUN + 1, created_at=later, head_branch="other"),
+                              run_metadata(id=RUN + 2, created_at=later,
+                                           head_repository={"full_name": REPO})])
+        self.assertEqual(self.prepare()["run_id"], RUN)
+        # WHEN: A newer build starts on the original fork and branch.
+        self.api.runs.append(run_metadata(id=RUN + 3, created_at=later, status="queued",
+                                          conclusion=None))
+        self.api.calls.clear()
+        # THEN: The old passing jobs cannot supply results while that build is pending.
         with self.assertRaisesRegex(ci.ReuseUnavailable, "did not complete"):
             self.prepare()
         self.assertFalse(any(path.endswith("/jobs") for path, _ in self.api.calls))
 
-    def test_newer_run_for_another_branch_or_fork_does_not_hide_matching_source(self):
-        runs = self.api.responses[PREFIX + f"/actions/workflows/{WORKFLOW['id']}/runs"]
-        newer = {"id": RUN + 1, "created_at": "2026-12-01T01:00:00Z"}
-        runs["workflow_runs"].extend([run_metadata(**newer, head_branch="other"),
-                                      run_metadata(**newer, head_repository={"full_name": REPO})])
-        runs["total_count"] = len(runs["workflow_runs"])
-        self.assertEqual(self.prepare()["run_id"], RUN)
-
-    def test_rejects_forged_missing_duplicate_and_unsuccessful_markers(self):
-        changes = [lambda j: j.update(runner_id=None), lambda j: j.update(run_attempt=2),
-                   lambda j: j.update(run_id=RUN + 1), lambda j: j.update(conclusion="skipped"),
-                   lambda j: j["steps"][1].update(conclusion="skipped"),
-                   lambda j: j["steps"][1].update(name=marker(base=OTHER)),
-                   lambda j: j["steps"][1].update(name=marker(head=OTHER)),
-                   lambda j: j["steps"].append(copy.deepcopy(j["steps"][1])),
-                   lambda j: j.update(steps=[]),
-                   lambda j: j["steps"][1].update(name=ci.MARKER_PREFIX + "v1:bad")]
-        for mutate in changes:
-            with self.subTest(mutate=mutate):
-                self.api = FakeGitHub()
-                mutate(self.api.responses[PREFIX + f"/actions/runs/{RUN}/jobs"]["jobs"][0])
+    def test_rejects_invalid_source_jobs_and_identity_steps(self):
+        job = self.api.jobs[0]
+        step = job["steps"][-1]
+        cases = [
+            (job, {"runner_id": None}), (job, {"run_attempt": 2}), (job, {"run_id": RUN + 1}),
+            (job, {"conclusion": "skipped"}), (job, {"steps": []}), (job, {"steps": [step, step]}),
+            (step, {"conclusion": "skipped"}), (step, {"name": marker(base=OTHER)}),
+            (step, {"name": marker(head=OTHER)}), (step, {"name": ci.MARKER_PREFIX + "v1:bad"}),
+        ]
+        for record, changes in cases:
+            with self.subTest(changes=changes), patch.dict(record, changes):
                 with self.assertRaises(ci.ReuseUnavailable):
                     self.prepare()
 
     def test_duplicate_job_names_do_not_hide_a_missing_worker(self):
-        jobs = self.api.responses[PREFIX + f"/actions/runs/{RUN}/jobs"]
-        jobs["jobs"].append(copy.deepcopy(jobs["jobs"][0]))
-        jobs["total_count"] = 2
+        self.api.jobs.append(source_job())
         with self.assertRaisesRegex(ci.ReuseUnavailable, "duplicate"):
             self.prepare()
 
     def test_skipped_identity_and_optional_job_leave_verified_sibling_eligible(self):
-        jobs = self.api.responses[PREFIX + f"/actions/runs/{RUN}/jobs"]
-        windows = source_job("build (windows-latest)")
-        windows["steps"][1].update(name=ci.MARKER_PREFIX, conclusion="skipped")
-        jobs["jobs"].append(windows)
-        jobs["jobs"].append({"name": "optional", "steps": [], "conclusion": "skipped"})
-        jobs["total_count"] = len(jobs["jobs"])
+        windows = source_job("build (windows-latest)", ci.MARKER_PREFIX)
+        windows["steps"][-1]["conclusion"] = "skipped"
+        self.api.jobs.extend([windows, {"name": "optional", "steps": [], "conclusion": "skipped"}])
         self.assertEqual(self.prepare()["jobs"], {"docs": FINGERPRINT})
 
     def test_new_attempt_during_preflight_invalidates_the_source(self):
-        self.api.responses[PREFIX + f"/actions/runs/{RUN}"] = run_metadata(run_attempt=2)
+        self.api.responses[RUN_PATH] = run_metadata(run_attempt=2)
         with self.assertRaisesRegex(ci.ReuseUnavailable, "reruns"):
             self.prepare()
 
-    def test_prepare_entrypoint_publishes_one_complete_source_output(self):
-        outputs, logs = self.invoke(["prepare", "--workflow", "build.yml"], queue_event())
-        self.assertEqual(set(outputs), {"source"})
-        self.assertEqual(json.loads(outputs["source"])["run_id"], RUN)
-        self.assertEqual(logs["decision"], "source_verified")
-        self.assertEqual(logs["source_run"], f"https://github.com/{REPO}/actions/runs/{RUN}")
-
-    def test_api_failure_writes_only_empty_proof_and_explains_fallback(self):
+    def test_api_failure_writes_empty_source_and_logs_why(self):
         self.api.responses[PREFIX + "/pulls/7"] = OSError("API temporarily unavailable")
-        outputs, logs = self.invoke(["prepare"], queue_event())
+        outputs, log = self.invoke(["prepare"])
         self.assertEqual(outputs, {"source": ""})
-        self.assertEqual(logs["decision"], "run_fresh")
-        self.assertEqual(logs["reason"], "evidence_unavailable")
-        self.assertIn("API temporarily unavailable", logs["message"])
-
-    def test_main_push_and_pr_prepare_do_not_contact_github(self):
-        for event in ("push", "pull_request"):
-            with self.subTest(event=event):
-                self.api = FakeGitHub()
-                output, _ = self.invoke(["prepare"], {}, {"GITHUB_EVENT_NAME": event})
-                self.assertEqual(output, {"source": ""})
-                self.assertEqual(self.api.calls, [])
+        self.assertEqual(log["decision"], "run_fresh")
+        self.assertEqual(log["reason"], "evidence_unavailable")
+        self.assertIn("API temporarily unavailable", log["message"])
 
     def test_malformed_event_and_queue_rerun_request_fresh_validation(self):
-        cases = [(queue_event(), {"GITHUB_RUN_ATTEMPT": "2"}),
-                 (queue_event(), {"GITHUB_SHA": OTHER}), ({"merge_group": {}}, {})]
-        for event, env in cases:
-            with self.subTest(event=event, env=env):
-                outputs, _ = self.invoke(["prepare"], event, env)
+        for changes in (dict(GITHUB_RUN_ATTEMPT="2"), dict(GITHUB_SHA=OTHER), dict(payload={})):
+            with self.subTest(changes=changes):
+                outputs, _ = self.invoke(["prepare"], **changes)
                 self.assertEqual(outputs, {"source": ""})
 
 
 class PaginationTest(unittest.TestCase):
-    def test_reads_all_pages_and_preserves_job_filter(self):
-        api = FakeGitHub()
-        api.responses["items"] = {"total_count": 101, "jobs": [{"id": i} for i in range(100)]}
-        api.responses[("items", 2)] = {"total_count": 101, "jobs": [{"id": 100}]}
-        self.assertEqual(len(api.collection("items", "jobs", {"filter": "all"})), 101)
-        self.assertEqual(api.calls[-1][1], {"filter": "all", "per_page": 100, "page": 2})
+    def setUp(self):
+        self.api = ci.GitHub("test-token")
 
-    def test_missing_changing_and_overlarge_collections_are_not_evidence(self):
+    def test_reads_all_pages_with_the_job_filter_and_rejects_a_changing_count(self):
+        # GIVEN: GitHub reports one more job than fits on the first page.
+        jobs = [{"id": i} for i in range(101)]
+        pages = [{"total_count": 101, "jobs": jobs[:100]}, {"total_count": 101, "jobs": jobs[100:]}]
+        self.api.get = Mock(side_effect=pages)
+        self.assertEqual(self.api.collection("items", "jobs", {"filter": "all"}), jobs)
+        self.api.get.assert_called_with("items", {"filter": "all", "per_page": 100, "page": 2})
+        # WHEN: A second read sees another job appear between pages.
+        pages[1] = {"total_count": 102, "jobs": [{}, {}]}
+        self.api.get.side_effect = pages
+        # THEN: The verifier rejects the inconsistent job list.
+        with self.assertRaisesRegex(ci.ReuseUnavailable, "changed"):
+            self.api.collection("items", "jobs")
+
+    def test_rejects_incomplete_or_oversized_api_results(self):
         cases = [{"total_count": 1, "jobs": []}, {"total_count": 1001, "jobs": []},
                  {"total_count": 1}, {"total_count": -1, "jobs": []},
-                 {"total_count": True, "jobs": [{}]},
-                 {"total_count": 0, "jobs": [{}]}]
+                 {"total_count": True, "jobs": [{}]}, {"total_count": 0, "jobs": [{}]}]
         for response in cases:
             with self.subTest(response=response):
-                api = FakeGitHub()
-                api.responses["items"] = response
+                self.api.get = Mock(return_value=response)
                 with self.assertRaises(ci.ReuseUnavailable):
-                    api.collection("items", "jobs")
-        api.responses["items"] = {"total_count": 101, "jobs": [{}] * 100}
-        api.responses[("items", 2)] = {"total_count": 102, "jobs": [{}, {}]}
-        with self.assertRaisesRegex(ci.ReuseUnavailable, "changed"):
-            api.collection("items", "jobs")
+                    self.api.collection("items", "jobs")
 
     def test_http_requests_are_get_only_and_bounded(self):
-        response = Mock()
-        response.__enter__ = Mock(return_value=response)
-        response.__exit__ = Mock(return_value=None)
+        self.api.opener = MagicMock()
+        response = self.api.opener.open.return_value.__enter__.return_value
         response.read.return_value = b'{"ok":true}'
-        api = ci.GitHub("test-token")
-        api.opener = Mock()
-        api.opener.open.return_value = response
-        self.assertEqual(api.get("repos/test/repo", {"page": 1}), {"ok": True})
-        request = api.opener.open.call_args.args[0]
+        self.assertEqual(self.api.get("repos/test/repo", {"page": 1}), {"ok": True})
+        request = self.api.opener.open.call_args.args[0]
         self.assertEqual(request.get_method(), "GET")
         self.assertEqual(request.full_url, "https://api.github.com/repos/test/repo?page=1")
-        self.assertEqual(api.opener.open.call_args.kwargs["timeout"], ci.TIMEOUT_SECONDS)
-        self.assertEqual(response.read.call_args.args, (ci.MAX_RESPONSE_BYTES + 1,))
+        self.assertEqual(self.api.opener.open.call_args.kwargs["timeout"], ci.TIMEOUT_SECONDS)
+        response.read.assert_called_once_with(ci.MAX_RESPONSE_BYTES + 1)
         response.read.return_value = b"x" * (ci.MAX_RESPONSE_BYTES + 1)
         with self.assertRaisesRegex(ci.ReuseUnavailable, "size limit"):
-            api.get("repos/test/repo")
+            self.api.get("repos/test/repo")
 
     def test_api_redirect_never_forwards_the_token(self):
+        handler = next(h for h in self.api.opener.handlers if isinstance(h, ci.NoRedirects))
         with self.assertRaisesRegex(ci.ReuseUnavailable, "redirected"):
-            ci.NoRedirects().redirect_request(None, None, 302, "redirect", {},
-                                             "https://example.com/")
+            handler.redirect_request(None, None, 302, "redirect", {}, "https://example.com/")
 
 
 class JobTest(FixtureTest):
-    def test_pr_records_actual_merge_checkout_without_contacting_github(self):
-        self.checkout = CHECKOUT
-        outputs, logs = self.invoke(["job", "--toolchain", "stable", "--job-name", "docs"],
-                                 pull_event(), {"GITHUB_EVENT_NAME": "pull_request",
-                                                "GITHUB_SHA": CHECKOUT})
-        self.assertEqual(outputs["reuse"], "false")
-        self.assertTrue(outputs["identity"].startswith(f"v2:{CHECKOUT}:{BASE}:{HEAD}:"))
-        self.assertEqual(logs["inputs"]["image"]["ImageVersion"], self.env["ImageVersion"])
-        self.assertEqual(self.api.calls, [])
+    def job(self, name="docs", *options, **env):
+        return self.invoke(["job", "--toolchain", "stable", "--job-name", name, *options], **env)
 
-    def test_queue_entrypoint_publishes_reuse_only_after_complete_verification(self):
-        command = ["job", "--toolchain", "stable", "--job-name", "docs"]
-        # GIVEN: Actions recorded the identity produced during PR validation.
+    def prepare_matching_source(self, name="docs", *options):
+        """Record the PR job's inputs and pass its verified result to the queue worker."""
         self.checkout = CHECKOUT
-        producer, _ = self.invoke(command, pull_event(),
-                                  {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_SHA": CHECKOUT})
-        jobs = self.api.responses[PREFIX + f"/actions/runs/{RUN}/jobs"]["jobs"]
-        jobs[0]["steps"][1]["name"] = ci.MARKER_PREFIX + producer["identity"]
-        # WHEN: The preflight verifies that record and a queue worker compares its own inputs.
-        proof, _ = self.invoke(["prepare"], queue_event())
+        pr, _ = self.job(name, *options, event="pull_request")
+        self.api.jobs = [source_job(name, ci.MARKER_PREFIX + pr["identity"])]
         self.checkout = CANDIDATE
-        outputs, logs = self.invoke(command, queue_event(), {"CI_REUSE_SOURCE": proof["source"]})
-        # THEN: The worker records a match after checking that the selected source is still valid.
-        self.assertEqual(outputs["reuse"], "true")
-        self.assertTrue(outputs["identity"].startswith(f"v2:{CANDIDATE}:{BASE}:{HEAD}:"))
-        self.assertEqual(self.api.calls[-1][0], PREFIX + f"/actions/runs/{RUN}")
-        self.assertEqual(logs["decision"], "would_reuse")
-        self.assertEqual(logs["job"], "docs")
-        self.assertEqual(logs["source_run"], f"https://github.com/{REPO}/actions/runs/{RUN}")
+        source = self.prepare()
+        self.env["CI_REUSE_SOURCE"] = json.dumps(source)
+        return source
+
+    def assert_runs_fresh(self, *args, **env):
+        outputs, log = self.job(*args, **env)
+        self.assertEqual(outputs, {"reuse": "false"})
+        self.assertEqual(log["decision"], "run_fresh")
+        return log
+
+    def test_pr_identity_is_verified_before_the_queue_worker_records_a_match(self):
+        # GIVEN: A PR worker records its checkout and image without reading the GitHub API.
+        self.checkout = CHECKOUT
+        pr, log = self.job(event="pull_request")
+        self.assertEqual(pr["reuse"], "false")
+        self.assertTrue(pr["identity"].startswith(f"v2:{CHECKOUT}:{BASE}:{HEAD}:"))
+        self.assertEqual(log["inputs"]["image"]["ImageVersion"], self.env["ImageVersion"])
+        self.assertEqual(self.api.calls, [])
+        # WHEN: Actions publishes that identity and preflight selects the fork PR's job.
+        self.api.jobs = [source_job("docs", ci.MARKER_PREFIX + pr["identity"])]
+        outputs, log = self.invoke(["prepare", "--workflow", "build.yml"])
+        self.assertEqual(set(outputs), {"source"})
+        source = json.loads(outputs["source"])
+        self.assertEqual(source["checkout_sha"], CHECKOUT)
+        self.assertEqual(source["queue_sha"], CANDIDATE)
+        self.assertEqual(source["head_repository"], FORK)
+        self.assertEqual(source["run_id"], RUN)
+        self.assertEqual(log["decision"], "source_verified")
+        source_url = f"https://github.com/{REPO}/actions/runs/{RUN}"
+        self.assertEqual(log["source_run"], source_url)
+        self.assertIn((RUN_PATH + "/jobs", {"filter": "all", "per_page": 100, "page": 1}),
+                      self.api.calls)
+        # THEN: The queue worker matches its own checkout and inputs and rechecks the source run.
+        self.checkout = CANDIDATE
+        self.api.calls.clear()
+        queue, log = self.job(CI_REUSE_SOURCE=outputs["source"])
+        self.assertEqual(queue["reuse"], "true")
+        self.assertTrue(queue["identity"].startswith(f"v2:{CANDIDATE}:{BASE}:{HEAD}:"))
+        self.assertIn((RUN_PATH, None), self.api.calls)
+        self.assertEqual(log["decision"], "would_reuse")
+        self.assertEqual(log["reason"], "matching_inputs")
+        self.assertEqual(log["job"], "docs")
+        self.assertEqual(log["source_run"], source_url)
 
     def test_reports_which_runtime_inputs_changed_and_runs_fresh(self):
         # GIVEN: The PR recorded its original runner image and Rust tools.
-        self.source()
-        # WHEN: The queue uses a new image and its rustc and rustdoc report a different commit.
+        self.prepare_matching_source()
+        # WHEN: The queue uses a new image and Rust compiler build.
         self.env["ImageVersion"] = "20261202.1"
-        original = self.probe
-
-        def changed_compiler(command, directory):
-            return original(command, directory).replace("commit-hash: 123", "commit-hash: 999")
-
-        self.probe = changed_compiler
-        outputs, log = self.invoke(["job", "--toolchain", "stable", "--job-name", "docs"],
-                                   queue_event())
-        # THEN: The worker requests fresh validation and identifies all changed inputs.
-        self.assertEqual(outputs, {"reuse": "false"})
+        for tool in ("rustc", "rustdoc"):
+            self.versions[tool, "-Vv"] = f"{tool} 1.94.0\ncommit-hash: 999"
+        # THEN: The worker requests fresh validation and identifies the changed inputs.
+        log = self.assert_runs_fresh()
         self.assertEqual(log["reason"], "runtime_changed")
         self.assertEqual(log["changed"], ["image", "rustc", "rustdoc"])
 
     def test_diagnostic_tags_alone_cannot_authorize_a_match(self):
-        source = self.source()
+        source = self.prepare_matching_source()
         _, tags = source["jobs"]["docs"].split(".", 1)
         source["jobs"]["docs"] = "0" * 64 + "." + tags
-        outputs, log = self.invoke(["job", "--toolchain", "stable", "--job-name", "docs"],
-                                   queue_event(), {"CI_REUSE_SOURCE": json.dumps(source)})
-        self.assertEqual(outputs, {"reuse": "false"})
+        log = self.assert_runs_fresh(CI_REUSE_SOURCE=json.dumps(source))
         self.assertEqual(log["reason"], "runtime_changed")
 
     def test_wrong_local_checkout_never_records_or_reuses_a_result(self):
-        self.source()
+        self.prepare_matching_source()
         self.checkout = OTHER
-        for name, event, sha in (("pull_request", pull_event(), CHECKOUT),
-                                 ("merge_group", queue_event(), CANDIDATE)):
-            with self.subTest(event=name):
-                outputs, log = self.invoke(["job", "--toolchain", "stable", "--job-name", "docs"],
-                                           event, {"GITHUB_EVENT_NAME": name, "GITHUB_SHA": sha})
-                self.assertEqual(outputs, {"reuse": "false"})
+        for event in ("pull_request", "merge_group"):
+            with self.subTest(event=event):
+                log = self.assert_runs_fresh(event=event)
                 self.assertEqual(log["reason"], "checkout_mismatch")
 
-    def test_failed_or_rerun_source_invalidates_previously_verified_inputs(self):
-        self.source()
-        for changes in (dict(run_attempt=2), dict(status="in_progress", conclusion=None),
-                        dict(conclusion="failure"), dict(repository={"full_name": FORK})):
+    def test_worker_rechecks_the_source_run_before_reuse(self):
+        self.prepare_matching_source()
+        cases = [(run_metadata(run_attempt=2), "source_rerun"),
+                 (run_metadata(status="in_progress", conclusion=None), "source_not_successful"),
+                 (run_metadata(conclusion="failure"), "source_not_successful"),
+                 (run_metadata(repository={"full_name": FORK}), "invalid_evidence")]
+        for response, reason in cases:
+            with self.subTest(response=response):
+                self.api.responses[RUN_PATH] = response
+                log = self.assert_runs_fresh()
+                self.assertEqual(log["reason"], reason)
+        self.api.responses[RUN_PATH] = OSError("timeout")
+        log = self.assert_runs_fresh()
+        self.assertIn("timeout", log["message"])
+
+    def test_native_test_requires_the_same_ffi_selection(self):
+        name = "test (ubuntu-latest)"
+        self.prepare_matching_source(name, "--ffi-changed", "false")
+        log = self.assert_runs_fresh(name, "--ffi-changed", "true")
+        self.assertEqual(log["changed"], ["ffi_changed"])
+        log = self.assert_runs_fresh(name)
+        self.assertIn("require FFI", log["message"])
+
+    def test_missing_or_foreign_source_and_queue_rerun_never_reuse(self):
+        source = self.prepare_matching_source()
+        for raw in ("", "{"):
+            self.assert_runs_fresh(CI_REUSE_SOURCE=raw)
+        for changes in (dict(queue_sha=OTHER), dict(base_sha=OTHER), dict(repository=FORK),
+                        dict(jobs={})):
             with self.subTest(changes=changes):
-                self.api.responses[PREFIX + f"/actions/runs/{RUN}"] = run_metadata(**changes)
-                with self.assertRaises(ci.ReuseUnavailable):
-                    ci.job_result(queue_event(), self.env, self.args, {}, self.api, self.probe)
+                self.assert_runs_fresh(CI_REUSE_SOURCE=json.dumps({**source, **changes}))
+        log = self.assert_runs_fresh(GITHUB_RUN_ATTEMPT="2")
+        self.assertEqual(log["reason"], "rerun")
 
-    def test_ffi_changed_flag_is_part_of_native_test_identity(self):
-        self.args.job_name = "test (ubuntu-latest)"
-        self.args.ffi_changed = "false"
-        self.source()
-        self.args.ffi_changed = "true"
-        details = {}
-        with self.assertRaises(ci.ReuseUnavailable):
-            ci.job_result(queue_event(), self.env, self.args, details, self.api, self.probe)
-        self.assertEqual(details["changed"], ["ffi_changed"])
-        self.args.ffi_changed = None
-        with self.assertRaisesRegex(ci.ReuseUnavailable, "require FFI"):
-            ci.job_result(queue_event(), self.env, self.args, {}, self.api, self.probe)
-
-    def test_missing_or_foreign_source_and_target_rerun_never_reuse(self):
-        source = self.source()
-        variants = ["", "{", json.dumps({**source, "queue_sha": OTHER}),
-                    json.dumps({**source, "base_sha": OTHER}),
-                    json.dumps({**source, "repository": FORK}),
-                    json.dumps({**source, "jobs": {}})]
-        for raw in variants:
-            with self.subTest(raw=raw):
-                outputs, _ = self.invoke(
-                    ["job", "--toolchain", "stable", "--job-name", "docs"], queue_event(),
-                    {"CI_REUSE_SOURCE": raw})
-                self.assertEqual(outputs, {"reuse": "false"})
-        outputs, _ = self.invoke(["job", "--toolchain", "stable", "--job-name", "docs"],
-                                 queue_event(), {"GITHUB_RUN_ATTEMPT": "2"})
-        self.assertEqual(outputs, {"reuse": "false"})
-
-    def test_missing_versions_or_image_do_not_publish_partial_identity(self):
+    def test_pr_omits_identity_when_an_input_is_missing(self):
         self.checkout = CHECKOUT
         for name in ("ImageOS", "ImageVersion", "RUNNER_OS", "RUNNER_ARCH", "RUSTUP_TOOLCHAIN"):
             with self.subTest(name=name):
-                outputs, _ = self.invoke(
-                    ["job", "--toolchain", "stable", "--job-name", "docs"], pull_event(),
-                    {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_SHA": CHECKOUT, name: ""})
-                self.assertEqual(outputs, {"reuse": "false"})
-        with self.assertRaisesRegex(ci.ReuseUnavailable, "version is unavailable"):
-            ci.runtime_inputs(self.env, "stable", [], False, None, lambda *_: "unknown")
+                self.assert_runs_fresh(event="pull_request", **{name: ""})
+        self.versions["rustc", "-Vv"] = "unknown"
+        log = self.assert_runs_fresh(event="pull_request")
+        self.assertIn("version is unavailable", log["message"])
 
-    def test_windows_uppercase_environment_keys_preserve_image_identity(self):
-        # GIVEN: Python's Windows environment mapping uppercases every variable name.
+    def test_windows_image_keys_must_agree_regardless_of_case(self):
         expected = ci.runtime_inputs(self.env, "stable", [], False, None, self.probe)
-        windows_keys = {name.upper(): value for name, value in self.env.items()}
-        # WHEN/THEN: canonicalizing key case preserves the observed image and compiler inputs.
-        actual = ci.runtime_inputs(windows_keys, "stable", [], False, None, self.probe)
+        windows = {name.upper(): value for name, value in self.env.items()}
+        actual = ci.runtime_inputs(windows, "stable", [], False, None, self.probe)
         self.assertEqual(actual, expected)
-
-    def test_conflicting_image_key_cases_are_not_reusable_evidence(self):
-        self.env["IMAGEVERSION"] = "another-image"
+        windows["ImageVersion"] = "another-image"
         with self.assertRaisesRegex(ci.ReuseUnavailable, "ambiguous"):
-            ci.runtime_inputs(self.env, "stable", [], False, None, self.probe)
+            ci.runtime_inputs(windows, "stable", [], False, None, self.probe)
 
-    def test_miri_clippy_and_nextest_versions_are_included(self):
-        calls = []
-        self.args.toolchain = "nightly"
+    def test_optional_tool_versions_belong_to_jobs_that_use_them(self):
         self.env["RUSTUP_TOOLCHAIN"] = "nightly"
+        base = ci.runtime_inputs(self.env, "nightly", [], False, None, self.probe)
+        full = ci.runtime_inputs(self.env, "nightly", ["miri", "clippy"], True, None, self.probe)
+        self.assertEqual(full["rustdoc"], self.versions["rustdoc", "-Vv"])
+        self.assertEqual({key: full[key] for key in full.keys() - base.keys()},
+                         {"clippy": "clippy 0.1.94", "miri": "miri 0.1.0",
+                          "nextest": "cargo-nextest 0.9.132"})
 
-        def probe(command, directory):
-            calls.append(command)
-            return self.probe(command, directory)
-
-        base = ci.runtime_inputs(self.env, "nightly", [], False, None, probe)
-        full = ci.runtime_inputs(self.env, "nightly", ["miri", "clippy"], True, None, probe)
-        self.assertNotEqual(base, full)
-        self.assertIn(["rustup", "run", "nightly", "cargo", "miri", "--version"], calls)
-        self.assertIn(["rustup", "run", "nightly", "clippy-driver", "--version"], calls)
-        self.assertIn(["rustup", "run", "nightly", "cargo", "nextest", "--version"], calls)
-        self.assertIn(["rustup", "run", "nightly", "rustdoc", "-Vv"], calls)
-
-    def test_source_api_failure_commits_no_reuse_or_identity_output(self):
-        self.source()
-        self.api.responses[PREFIX + f"/actions/runs/{RUN}"] = OSError("timeout")
-        outputs, logs = self.invoke(["job", "--toolchain", "stable", "--job-name", "docs"],
-                                    queue_event())
-        self.assertEqual(outputs, {"reuse": "false"})
-        self.assertIn("timeout", logs["message"])
-
-    def test_main_push_performs_no_probe_and_never_reuses(self):
-        with patch.object(ci, "runtime_inputs",
-                          side_effect=AssertionError("unexpected probe")):
-            output, _ = self.invoke(["job", "--toolchain", "stable", "--job-name", "docs"],
-                                     {}, {"GITHUB_EVENT_NAME": "push"})
-        self.assertEqual(output, {"reuse": "false"})
+    def test_non_queue_preflight_and_main_push_job_do_no_work(self):
+        self.probe = Mock(side_effect=AssertionError("unexpected probe"))
+        for event in ("push", "pull_request"):
+            self.assertEqual(self.invoke(["prepare"], event)[0], {"source": ""})
+        self.assertEqual(self.job(event="push")[0], {"reuse": "false"})
         self.assertEqual(self.api.calls, [])
 
 
