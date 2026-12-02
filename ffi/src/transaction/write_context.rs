@@ -5,7 +5,7 @@ use delta_kernel::expressions::Scalar;
 use delta_kernel::transaction::{
     BoundWriteContext, BoundWriteContextBuilder, RowTrackingMetadataColumns, WriteState,
 };
-use delta_kernel::{KernelError, KernelResult};
+use delta_kernel::{KernelError, KernelResult, Result};
 use delta_kernel_ffi_macros::handle_descriptor;
 
 use super::partition_value::{ExclusivePartitionValueMap, PartitionValueMap};
@@ -280,6 +280,7 @@ pub unsafe extern "C" fn update_table_txn_get_unpartitioned_write_context(
     let engine = unsafe { engine.as_ref() };
     let result = txn
         .write_state()
+        .map_err(delta_kernel::Error::from)
         .and_then(|state| state.write_context_builder().build())
         .map(|context| Arc::new(context).into());
     unsafe { result.into_extern_result(&engine) }
@@ -302,6 +303,7 @@ pub unsafe extern "C" fn create_table_txn_get_unpartitioned_write_context(
     let engine = unsafe { engine.as_ref() };
     let result = txn
         .write_state()
+        .map_err(delta_kernel::Error::from)
         .and_then(|state| state.write_context_builder().build())
         .map(|context| Arc::new(context).into());
     unsafe { result.into_extern_result(&engine) }
@@ -376,9 +378,9 @@ pub unsafe extern "C" fn create_table_txn_get_partitioned_write_context(
 }
 
 fn partitioned_write_context_impl(
-    build: impl FnOnce(HashMap<String, Scalar>) -> KernelResult<BoundWriteContext>,
+    build: impl FnOnce(HashMap<String, Scalar>) -> Result<BoundWriteContext>,
     partition_values: PartitionValueMap,
-) -> KernelResult<Handle<SharedWriteContext>> {
+) -> Result<Handle<SharedWriteContext>> {
     let context = build(partition_values.inner)?;
     Ok(Arc::new(context).into())
 }

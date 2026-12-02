@@ -18,7 +18,7 @@ use crate::table_properties::{
     MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, MATERIALIZED_ROW_ID_COLUMN_NAME,
 };
 use crate::utils::require;
-use crate::{DataType, Expression, KernelError, KernelResult};
+use crate::{DataType, Expression, KernelError, KernelResult, Result};
 
 const WRITE_STATE_FORMAT_VERSION: u32 = 1;
 
@@ -158,19 +158,24 @@ impl BoundWriteContextBuilder {
     ///   is not in the table properties.
     /// - The connector specifies a row-tracking metadata column that conflicts with another logical
     ///   field.
-    pub fn build(self) -> KernelResult<BoundWriteContext> {
+    ///
+    /// Duplicate partition keys return a catalog-defined Delta error. Other validation failures
+    /// retain their Kernel error classification.
+    pub fn build(self) -> Result<BoundWriteContext> {
         let is_partitioned = !self.write_state.logical_partition_columns.is_empty();
         require!(
             is_partitioned || self.partition_values.is_none(),
             KernelError::invalid_partition_values(
                 "table is not partitioned; partition values are not allowed"
             )
+            .into()
         );
         require!(
             !is_partitioned || self.partition_values.is_some(),
             KernelError::invalid_partition_values(
                 "table is partitioned; partition values are required"
             )
+            .into()
         );
         let has_row_tracking_columns = self.logical_row_id_col_name.is_some()
             || self.logical_row_commit_version_col_name.is_some();
@@ -180,6 +185,7 @@ impl BoundWriteContextBuilder {
                 "Kernel does not allow writing materialized Row IDs or Row Commit Versions when \
                  Row Tracking is not enabled"
             )
+            .into()
         );
         require!(
             !has_row_tracking_columns || !self.write_state.iceberg_compat_v3_enabled,
@@ -187,6 +193,7 @@ impl BoundWriteContextBuilder {
                 "Kernel does not support writing materialized Row IDs or Row Commit Versions to \
                  IcebergCompatV3 tables"
             )
+            .into()
         );
         let logical_data_schema = self.build_logical_data_schema()?;
         let physical_data_schema = self.build_physical_data_schema()?;
@@ -790,7 +797,7 @@ mod tests {
             ColumnMappingMode::Id
         )]
         column_mapping_mode: ColumnMappingMode,
-    ) -> KernelResult<()> {
+    ) -> Result<()> {
         let mut write_state = partitioned_write_state(
             column_mapping_mode,
             false, /* materialize_partition_columns */

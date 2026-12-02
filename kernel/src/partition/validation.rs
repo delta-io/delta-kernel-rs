@@ -27,7 +27,7 @@ use crate::expressions::Scalar;
 use crate::partition::serialization::would_serialize_to_null;
 use crate::schema::{DataType, StructType};
 use crate::table_features::ColumnMappingMode;
-use crate::{KernelError, KernelResult};
+use crate::{DeltaError, KernelError, Result};
 
 /// Validates and normalizes partition keys and value types against the table schema.
 /// Returns the map re-keyed to schema case.
@@ -44,7 +44,7 @@ pub(crate) fn validate_partition_values(
     logical_partition_columns: &[String],
     logical_schema: &StructType,
     logical_partition_values: HashMap<String, Scalar>,
-) -> KernelResult<HashMap<String, Scalar>> {
+) -> Result<HashMap<String, Scalar>> {
     let expected_keys: Vec<_> = logical_partition_columns
         .iter()
         .map(|name| ExpectedPartitionKey {
@@ -67,7 +67,7 @@ pub(crate) fn validate_physical_partition_values(
     logical_schema: &StructType,
     column_mapping_mode: ColumnMappingMode,
     physical_partition_values: HashMap<String, Scalar>,
-) -> KernelResult<HashMap<String, Scalar>> {
+) -> Result<HashMap<String, Scalar>> {
     let mut expected_keys = Vec::with_capacity(logical_partition_columns.len());
     for logical_name in logical_partition_columns {
         let field = logical_schema.field(logical_name).ok_or_else(|| {
@@ -121,7 +121,7 @@ fn validate_and_rekey_partition_values(
     logical_schema: &StructType,
     partition_values: HashMap<String, Scalar>,
     matching: PartitionKeyMatching,
-) -> KernelResult<HashMap<String, Scalar>> {
+) -> Result<HashMap<String, Scalar>> {
     let normalized = validate_keys(expected_keys, partition_values, matching)?;
     validate_types(logical_schema, &normalized)?;
     Ok(normalized)
@@ -144,18 +144,23 @@ fn validate_keys(
     expected_keys: &[ExpectedPartitionKey<'_>],
     partition_values: HashMap<String, Scalar>,
     matching: PartitionKeyMatching,
-) -> KernelResult<HashMap<String, Scalar>> {
+) -> Result<HashMap<String, Scalar>> {
     let mut schema_lookup = HashMap::with_capacity(expected_keys.len());
     for expected in expected_keys {
         if schema_lookup
             .insert(matching.lookup_key(expected.input_name), expected)
             .is_some()
         {
-            return Err(KernelError::invalid_partition_values(format!(
+            let source = KernelError::invalid_partition_values(format!(
                 "duplicate {} partition column '{}' in table schema",
                 matching.namespace(),
                 expected.input_name
-            )));
+            ));
+            return Err(DeltaError::duplicate_partition_column(
+                expected.input_name,
+                Some(Box::new(source)),
+            )
+            .into());
         }
     }
     let expected_names = expected_keys
@@ -175,9 +180,12 @@ fn validate_keys(
             ))
         })?;
         if normalized.contains_key(expected.logical_name) {
-            return Err(KernelError::invalid_partition_values(format!(
+            let source = KernelError::invalid_partition_values(format!(
                 "duplicate partition column '{key}' (normalized to same key as a previously provided entry)"
-            )));
+            ));
+            return Err(
+                DeltaError::duplicate_partition_column(&key, Some(Box::new(source))).into(),
+            );
         }
         normalized.insert(expected.logical_name.to_string(), value);
     }
@@ -188,7 +196,8 @@ fn validate_keys(
                 "missing partition column '{}'. Provided: [{}]",
                 expected.input_name,
                 provided_names.join(", ")
-            )));
+            ))
+            .into());
         }
     }
 
@@ -221,7 +230,7 @@ fn validate_keys(
 fn validate_types(
     logical_schema: &StructType,
     logical_partition_values: &HashMap<String, Scalar>,
-) -> KernelResult<()> {
+) -> Result<()> {
     for (col_name, value) in logical_partition_values {
         let field = logical_schema.field(col_name).ok_or_else(|| {
             KernelError::invalid_partition_values(format!(
@@ -236,14 +245,16 @@ fn validate_types(
             return Err(KernelError::invalid_partition_values(format!(
                 "partition column '{col_name}' has non-primitive type {expected_type:?}. \
                  Partition columns must be primitive types."
-            )));
+            ))
+            .into());
         }
         if would_serialize_to_null(value) {
             if !field.nullable {
                 return Err(KernelError::invalid_partition_values(format!(
                     "partition column '{col_name}' is not nullable but received a value that \
                      serializes to null (null scalar, empty string, or empty binary)"
-                )));
+                ))
+                .into());
             }
             continue;
         }
@@ -252,7 +263,8 @@ fn validate_types(
             return Err(KernelError::invalid_partition_values(format!(
                 "partition column '{col_name}' has type {expected_type:?} but got \
                  value of type {actual_type:?}"
-            )));
+            ))
+            .into());
         }
     }
     Ok(())
@@ -295,7 +307,7 @@ mod tests {
     fn validate_logical_keys(
         logical_partition_columns: &[String],
         logical_partition_values: HashMap<String, Scalar>,
-    ) -> KernelResult<HashMap<String, Scalar>> {
+    ) -> Result<HashMap<String, Scalar>> {
         let expected_keys = logical_partition_columns
             .iter()
             .map(|name| ExpectedPartitionKey {
@@ -363,6 +375,42 @@ mod tests {
         assert!(!result.contains_key("YEAR"));
     }
 
+    #[rstest]
+    #[case::logical(PartitionKeyMatching::LogicalCaseInsensitive, "P")]
+    #[case::physical(PartitionKeyMatching::PhysicalExact, "p")]
+    fn duplicate_expected_partition_keys_return_delta_error(
+        #[case] matching: PartitionKeyMatching,
+        #[case] second_name: &str,
+    ) {
+        let expected = [
+            ExpectedPartitionKey {
+                input_name: "p",
+                logical_name: "p",
+            },
+            ExpectedPartitionKey {
+                input_name: second_name,
+                logical_name: "other",
+            },
+        ];
+        let error = validate_keys(&expected, HashMap::new(), matching).unwrap_err();
+        let crate::Error::Delta(error) = error else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(
+            error.name(),
+            "DELTA_DUPLICATE_COLUMNS_FOUND.PARTITION_COLUMNS"
+        );
+        assert_eq!(error.parameters()[0].value(), second_name);
+        assert!(matches!(
+            std::error::Error::source(&error)
+                .unwrap()
+                .downcast_ref::<KernelError>()
+                .unwrap()
+                .without_backtrace(),
+            KernelError::InvalidPartitionValues(_)
+        ));
+    }
+
     #[test]
     fn test_validate_partition_keys_duplicate_after_normalization_returns_error() {
         let cols = vec!["col".to_string()];
@@ -370,10 +418,25 @@ mod tests {
             ("COL".to_string(), Scalar::Integer(1)),
             ("col".to_string(), Scalar::Integer(2)),
         ]);
-        let result = validate_logical_keys(&cols, values);
-        assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("duplicate"), "{err}");
+        let error = validate_logical_keys(&cols, values).unwrap_err();
+        let crate::Error::Delta(error) = error else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(
+            error.name(),
+            "DELTA_DUPLICATE_COLUMNS_FOUND.PARTITION_COLUMNS"
+        );
+        assert_eq!(error.sql_state(), Some("42711"));
+        assert_eq!(error.parameters()[0].name(), "duplicateCols");
+        assert!(matches!(error.parameters()[0].value(), "COL" | "col"));
+        let source = std::error::Error::source(&error)
+            .unwrap()
+            .downcast_ref::<KernelError>()
+            .unwrap();
+        assert!(matches!(
+            source.without_backtrace(),
+            KernelError::InvalidPartitionValues(_)
+        ));
     }
 
     // ============================================================================
@@ -572,7 +635,7 @@ mod tests {
         } else {
             assert!(matches!(
                 result,
-                Err(KernelError::InvalidPartitionValues(_))
+                Err(crate::Error::Kernel(KernelError::InvalidPartitionValues(_)))
             ));
         }
     }

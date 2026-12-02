@@ -304,9 +304,13 @@ fn validate_partition_columns(schema: &StructType, partition_columns: &[ColumnNa
         }
 
         if !seen.insert(col) {
-            return Err(
-                KernelError::generic(format!("Duplicate partition column: '{col}'")).into(),
-            );
+            // TODO(#3421): Remove the generic error following the migration.
+            let source = KernelError::generic(format!("Duplicate partition column: '{col}'"));
+            return Err(DeltaError::duplicate_partition_column(
+                &col.to_string(),
+                Some(Box::new(source)),
+            )
+            .into());
         }
 
         // Safety: path.len() == 1 is enforced by the top-level check above
@@ -2178,7 +2182,7 @@ mod tests {
     #[rstest::rstest]
     #[case::clustered_invalid_col(DataLayout::clustered(["nonexistent"]), "not found in schema")]
     #[case::partitioned_invalid_col(DataLayout::partitioned(["nonexistent"]), "not found in schema")]
-    #[case::partitioned_duplicate(DataLayout::partitioned(["id", "id"]), "Duplicate partition column")]
+    #[case::partitioned_duplicate(DataLayout::partitioned(["id", "id"]), "The duplicate was found in the partition columns.")]
     #[case::partitioned_empty(DataLayout::Partitioned { columns: vec![] }, "at least one column")]
     #[case::partitioned_all_columns(DataLayout::partitioned(["id", "name", "date"]), "at least one non-partition column")]
     fn test_apply_data_layout_validation_errors(
