@@ -201,7 +201,7 @@ pub use engine_data::{
 };
 pub use error::{
     BoxedError, DeltaError, DeltaErrorCondition, DeltaErrorParameter, Error, KernelError,
-    KernelResult, KernelResultIterator, Result,
+    KernelResult, KernelResultIterator, Result, ResultIterator,
 };
 use expressions::Scalar;
 pub use expressions::{Expression, ExpressionRef, Predicate, PredicateRef};

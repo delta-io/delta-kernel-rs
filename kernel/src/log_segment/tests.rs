@@ -1,3 +1,4 @@
+use std::error::Error as _;
 use std::iter;
 use std::sync::{Arc, LazyLock};
 
@@ -1226,29 +1227,32 @@ async fn test_non_contiguous_log() {
         LogSegment::for_table_changes(storage.as_ref(), log_root.clone(), 0, None);
     assert!(matches!(
         log_segment_res,
-        Err(KernelError::MissingVersion(1))
+        Err(Error::Kernel(KernelError::MissingVersion(1)))
     ));
 
     let log_segment_res =
         LogSegment::for_table_changes(storage.as_ref(), log_root.clone(), 1, None);
     assert!(matches!(
         log_segment_res,
-        Err(KernelError::StartVersionNotFound {
+        Err(Error::Kernel(KernelError::StartVersionNotFound {
             requested: 1,
             earliest: 2
-        })
+        }))
     ));
 
     let log_segment_res = LogSegment::for_table_changes(storage.as_ref(), log_root, 0, Some(1));
     assert!(matches!(
         log_segment_res,
-        Err(KernelError::MissingVersion(1))
+        Err(Error::Kernel(KernelError::MissingVersion(1)))
     ));
 }
 
+#[rstest]
 #[tokio::test]
-async fn table_changes_fails_with_larger_start_version_than_end() {
-    // Commit with version 1 is missing
+async fn table_changes_fails_with_larger_start_version_than_end(
+    #[values(false, true)] with_log_tail: bool,
+) {
+    // GIVEN: a log containing both versions requested by the reversed range.
     let (storage, log_root) = build_log_with_paths_and_checkpoint(
         &[
             delta_path_for_version(0, "json"),
@@ -1257,11 +1261,33 @@ async fn table_changes_fails_with_larger_start_version_than_end() {
         None,
     )
     .await;
-    let log_segment_res = LogSegment::for_table_changes(storage.as_ref(), log_root, 1, Some(0));
-    assert_result_error_with_message(
-        log_segment_res,
-        "Generic delta kernel error: Failed to build LogSegment: start_version cannot be greater than end_version",
+    // WHEN: the requested CDF range is reversed, with or without a supplied log tail.
+    let result = if with_log_tail {
+        LogSegment::for_table_changes_with_log_tail(storage.as_ref(), log_root, 1, Some(0), vec![])
+    } else {
+        LogSegment::for_table_changes(storage.as_ref(), log_root, 1, Some(0))
+    };
+    // THEN: the range condition retains the requested bounds and the original validation error.
+    let Error::Delta(error) = result.unwrap_err() else {
+        panic!("expected Delta range error")
+    };
+    assert_eq!(error.name(), "DELTA_INVALID_CDC_RANGE");
+    assert_eq!(error.sql_state(), Some("22003"));
+    assert_eq!(
+        error
+            .parameters()
+            .iter()
+            .map(|p| (p.name(), p.value()))
+            .collect::<Vec<_>>(),
+        [("start", "1"), ("end", "0")]
     );
+    let source = error
+        .source()
+        .unwrap()
+        .downcast_ref::<KernelError>()
+        .unwrap();
+    assert!(matches!(source, KernelError::Generic(message)
+        if message == "Failed to build LogSegment: start_version cannot be greater than end_version"));
 }
 
 #[test_log::test(rstest::rstest)]
@@ -6260,7 +6286,9 @@ async fn snapshot_checkpoint_gap_preserves_replay_context(#[case] target: Option
     ));
     assert!(matches!(
         LogSegment::for_table_changes(storage.as_ref(), log_root, 4, Some(7)),
-        Err(KernelError::MissingVersion(_)) | Err(KernelError::StartVersionNotFound { .. }),
+        Err(Error::Kernel(
+            KernelError::MissingVersion(_) | KernelError::StartVersionNotFound { .. }
+        )),
     ));
 }
 

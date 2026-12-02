@@ -115,6 +115,26 @@ pub type BoxedError = Box<dyn std::error::Error + Send + Sync + 'static>;
 /// [`KernelResult`]; `?` converts their errors into [`Error::Kernel`].
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// A `Send` iterator of [`Result<T>`] items.
+///
+/// Use `impl ResultIterator<T>` for unboxed streams. At `dyn` and stored-iterator
+/// boundaries, erase with `Box<dyn ResultIterator<T>>` (`'static`) or
+/// `Box<dyn ResultIterator<T> + '_>` (borrowed).
+///
+/// ```
+/// use delta_kernel::{Result, ResultIterator};
+///
+/// fn values() -> impl ResultIterator<i32> {
+///     [Ok(1), Ok(2)].into_iter()
+/// }
+///
+/// assert_eq!(values().collect::<Result<Vec<_>>>()?, vec![1, 2]);
+/// # Ok::<(), delta_kernel::Error>(())
+/// ```
+pub trait ResultIterator<T>: Iterator<Item = Result<T>> + Send {}
+
+impl<T, I> ResultIterator<T> for I where I: Iterator<Item = Result<T>> + Send {}
+
 /// A result whose error defaults to [`KernelError`].
 pub type KernelResult<T, E = KernelError> = std::result::Result<T, E>;
 
@@ -753,5 +773,18 @@ impl From<object_store::Error> for KernelError {
 impl From<Infallible> for KernelError {
     fn from(value: Infallible) -> Self {
         match value {}
+    }
+}
+
+/// Classifies a partition parse failure after obsolete file actions have been removed.
+pub(crate) fn partition_value_error(error: KernelError) -> Error {
+    if let KernelError::ParseError(value, data_type) = error.without_backtrace() {
+        Error::Delta(DeltaError::failed_cast_partition_value(
+            &value.clone(),
+            &data_type.clone(),
+            Some(Box::new(error)),
+        ))
+    } else {
+        Error::Kernel(error)
     }
 }
