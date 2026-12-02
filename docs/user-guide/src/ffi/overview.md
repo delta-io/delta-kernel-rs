@@ -394,35 +394,6 @@ Kernel's expression system is exposed through two parallel surfaces:
   `visit_expression` / `visit_predicate`, supplying an `EngineExpressionVisitor`
   struct whose function pointers Kernel invokes as it traverses the tree.
 
-Typed nulls use `NullableType` in both directions: `visit_expression_literal_null` accepts it, and
-the `EngineExpressionVisitor.visit_literal_null` callback receives it. Its decimal variant carries
-precision and scale. Its interval variants identify only the year-month or day-time family and do
-not preserve an individual qualifier. The clustering-column callback uses the same descriptor. In
-C, `NullableType` is a tagged union; read or initialize only the payload selected by its tag.
-`NullableTypeNonPrimitive` indicates that a schema visitor or opaque expression is needed to
-reconstruct the type.
-
-For example, a decimal null carries its parameters in the decimal payload:
-
-```c
-NullableType decimal_null = {
-  .tag = NullableTypeDecimal,
-  .decimal = {.precision = 10, .scale = 2},
-};
-visit_expression_literal_null(state, decimal_null, &error_allocators);
-```
-
-Simple primitive and interval-family variants need only their tag:
-
-```c
-NullableType year_null = {
-  .tag = NullableTypeIntervalYearMonth,
-};
-NullableType day_null = {
-  .tag = NullableTypeIntervalDayTime,
-};
-```
-
 Most engines need only one of the two surfaces.
 
 | Function | Purpose |
