@@ -161,6 +161,15 @@ impl DeltaError {
         )
     }
 
+    /// Reports a null-equivalent value supplied for a NOT NULL column.
+    pub fn not_null_constraint_violated(column_name: &str, source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaNotNullConstraintViolated,
+            vec![DeltaErrorParameter::new("columnName", column_name)],
+            source,
+        )
+    }
+
     /// Reports a scan of a table whose schema has no columns.
     pub fn read_table_without_columns(
         table_name: impl ToString,
