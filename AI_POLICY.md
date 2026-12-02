@@ -10,7 +10,7 @@ We recognize that AI coding assistants are part of many developers' workflows. T
 
 **Understand and own your changes.** Every change you push and every review you leave reflects on your professional character and reputation – regardless of whether you used tools like AI. If you use AI tools to assist with code generation, you must fully understand every line of the resulting contribution. You should be able to explain the design, justify implementation choices, and debug issues during review. If you cannot, the contribution is not ready to submit. 
 
-Additionally, please **write your own PR description** and ensure it is crisp, complete, and correct.
+**Own your PR description.** You may use AI tools to draft it, following the [PR template](.github/PULL_REQUEST_TEMPLATE.md). You are responsible for checking its accuracy and explaining your reasons for the change. Give reviewers enough context to understand and assess the PR without prior knowledge of the affected code. Keep it succinct and avoid unnecessary jargon.
 
 **Call out unknowns.** If there are any parts of the change you are less confident about – AI generated or otherwise – leave comments on your own PR explaining the concern and what steps you took to verify correctness. Reviewers can then focus their attention where it matters most.
 
@@ -43,6 +43,11 @@ Automated bots or agents that post AI-generated content without human review are
 **Our reviewing capacity is limited**. Large PRs that lack the requisite understanding may not get reviewed and may eventually be closed. If you want to contribute but are unfamiliar with the codebase, a high-quality issue with a clear problem statement and reproducible example is often a more valuable starting point than an AI-generated PR out of thin air.
 
 ### Disclosures
+
+The CI reviewer sends PR titles, descriptions and code diffs to a large language model service.
+It posts automated suggestions as inline review comments or PR Conversation comments. These
+suggestions do not replace human review. See the [reviewer workflow](.github/omnigent/reviewer/README.md)
+for the comment format and the steps that produce it.
 
 AI tools were used to refine early drafts of this policy, and the final content was edited, reviewed, and approved by human maintainers.
 

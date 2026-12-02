@@ -62,9 +62,11 @@ Organize your findings by severity:
 ### Critical (must fix)
 - Incorrect documentation that would mislead users
 - Doc comments describing wrong behavior, wrong parameters, or wrong return values
-- Missing doc comments on public items
+- Missing or wrong `# Safety` section, or another missing safety obligation on an unsafe API,
+  when it leaves callers unable to uphold the safety contract
 
 ### Important (should fix)
+- Missing doc comments on public items. Ordinary documentation omissions are non-blocking.
 - Stale references to renamed items
 - Documentation in READMEs, `AGENTS.md`, or `CLAUDE.md` that contradicts current code
 - Style violations (emoji, temporal references, restating code)

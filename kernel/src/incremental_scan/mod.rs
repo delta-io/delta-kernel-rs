@@ -103,8 +103,8 @@ impl IncrementalScanBuilder {
     /// # Errors
     /// - `Err` if `base_version >= target_snapshot.version()` (caller error).
     /// - [`KernelError::Unsupported`] if typed partition value output is requested.
-    /// - [`KernelError::MissingColumn`] if a [`with_predicate`](Self::with_predicate) predicate
-    ///   references a column absent from the table schema.
+    /// - A catalog-backed Delta error if a [`with_predicate`](Self::with_predicate) predicate
+    ///   references an absent column or its path traverses a non-nested field.
     /// - `Err` if the target snapshot's protocol contains an unsupported reader feature.
     /// - `Err` if the engine fails to read the log.
     pub fn build(self, engine: &dyn Engine) -> Result<Option<IncrementalScanStream>> {
@@ -215,7 +215,7 @@ impl IncrementalScanBuilder {
     /// constructed. [`AddSkipping::SkipAll`] when the predicate statically excludes every file
     /// ([`PhysicalPredicate::StaticSkipAll`]); the stream still reports Removes but yields no
     /// live Adds. [`AddSkipping::Filter`] carries the reusable [`DataSkippingFilter`].
-    fn resolve_add_skipping(&self, engine: &dyn Engine) -> KernelResult<AddSkipping> {
+    fn resolve_add_skipping(&self, engine: &dyn Engine) -> Result<AddSkipping> {
         let Some(predicate) = self.predicate.as_ref() else {
             return Ok(AddSkipping::KeepAll);
         };

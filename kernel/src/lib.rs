@@ -201,14 +201,14 @@ pub use engine_data::{
 };
 pub use error::{
     BoxedError, DeltaError, DeltaErrorCondition, DeltaErrorParameter, Error, KernelError,
-    KernelResult, KernelResultIterator, Result,
+    KernelResult, KernelResultIterator, Result, ResultIterator,
 };
 use expressions::Scalar;
 pub use expressions::{Expression, ExpressionRef, Predicate, PredicateRef};
 pub use file_uri::{ReferencedFilePath, resolve_file_uri};
 pub use log_compaction::{LogCompactionWriter, should_compact};
 #[cfg(feature = "declarative-plans")]
-pub use plans::{IoOperation, Operation, PlanBuilder, PlanExecutor, PlanResult};
+pub use plans::{IoOperation, Operation, PlanBuilder, PlanExecutor, PlanExecutorExt, PlanResult};
 use schema::StructField;
 pub use snapshot::{Snapshot, SnapshotReader, SnapshotRef};
 
