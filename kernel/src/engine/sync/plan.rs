@@ -715,6 +715,11 @@ pub(super) fn encode_keys_as_rows(
         .iter()
         .map(|name| extract_column(batch, name))
         .try_collect()?;
+    encode_arrays_as_rows(&arrays)
+}
+
+/// Encodes the rows of non-empty, equal-length `arrays` as one [`OwnedRow`] key per row.
+pub(super) fn encode_arrays_as_rows(arrays: &[ArrayRef]) -> KernelResult<Vec<OwnedRow>> {
     // Constructing RowConverter requires a `SortField`. We initialize default, unsorted field for
     // each column.
     let sort_fields = arrays
@@ -722,7 +727,7 @@ pub(super) fn encode_keys_as_rows(
         .map(|array| SortField::new(array.data_type().clone()))
         .collect();
     let converter = RowConverter::new(sort_fields)?;
-    let rows = converter.convert_columns(&arrays)?;
+    let rows = converter.convert_columns(arrays)?;
     Ok(rows.iter().map(|row| row.owned()).collect())
 }
 

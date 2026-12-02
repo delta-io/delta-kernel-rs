@@ -12,7 +12,9 @@ use url::Url;
 
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::expressions::{ColumnName, ExpressionRef, PredicateRef, Scalar, StructData};
-use crate::schema::{DataType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref};
+use crate::schema::{
+    DataType, PrimitiveType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref,
+};
 use crate::utils::CollectInto;
 use crate::{FileMeta, KernelError, KernelResult};
 
@@ -23,9 +25,10 @@ use crate::{FileMeta, KernelError, KernelResult};
 /// Plan node operators, grouped below by input arity. Each variant wraps a payload struct
 /// documenting that operator's semantics, invariants, and output shape.
 ///
-/// An operator that reshapes its rows (a source, projection, aggregation, or file scan) carries a
-/// caller-declared `schema` field holding its output schema. File writes emit [`FILE_META_SCHEMA`]
-/// followed by any configured statistics; see [`WriteParquet`].
+/// An operator that reshapes its rows carries a `schema` field holding its output schema. Sources,
+/// projections, aggregations, and file scans take it from the caller. Operators that add columns,
+/// such as joins and prefix sums, derive it from their inputs in `try_new`. File writes emit
+/// [`FILE_META_SCHEMA`] followed by any configured statistics; see [`WriteParquet`].
 /// The remaining operators inherit an input's schema; each payload's docs name which input.
 #[derive(Debug, Clone, Display, From)]
 #[strum(serialize_all = "snake_case")]
@@ -1388,19 +1391,20 @@ pub struct SemiJoin {
 /// # Key semantics
 ///
 /// - Keys match pairwise: `left_keys[i]` is compared with `right_keys[i]`. Key columns may be
-///   nested. Paired keys must have the same [`DataType`], including nested nullability and
-///   metadata.
-/// - Keys compare with null-safe equality (SQL `IS NOT DISTINCT FROM`): a NULL key matches a NULL
-///   key on the other side, like the grouping equality of [`Aggregate`]. Plans that must not match
-///   NULL keys filter them out before the join.
+///   nested inside structs. Each key must have a primitive type, and paired keys must have the same
+///   type.
+/// - Keys compare with SQL equality (`=`): a row whose key has a NULL part never matches, even a
+///   NULL key on the other side. A nested key is NULL when its leaf or any struct on its path is
+///   NULL. Such rows are dropped from the output. Float keys follow SQL equality, so `0.0` matches
+///   `-0.0` and NaN matches NaN.
 /// - Key columns from both sides stay in the output.
 ///
 /// # Implementation Contract
 ///
-/// Each input has at most one row per key, so the output never has more rows than either input.
-/// The plan producer guarantees this. NULL counts as a key value, so each side has at most one row
-/// with a NULL key. A duplicate key on either side is a contract violation. Executors should
-/// return an error for it, as the reference executor does.
+/// Each input has at most one row per non-NULL key, so the output never has more rows than either
+/// input. The plan producer guarantees this. Rows with a NULL key part never match, so any number
+/// of them is allowed. A duplicate non-NULL key on either side is a contract violation. Executors
+/// should return an error for it, as the reference executor does.
 ///
 /// # Example
 ///
@@ -1412,9 +1416,9 @@ pub struct SemiJoin {
 /// -----+-----         -----+----
 ///  a   |  10           b   | x
 ///  b   |  20           c   | y
-///  d   |  40           e   | z
+/// NULL |  30          NULL | z
 ///
-/// output (keys present on both sides):
+/// output (non-NULL keys present on both sides):
 /// path | size | file | dv
 /// -----+------+------+----
 ///  b   |  20  |  b   | x
@@ -1435,8 +1439,8 @@ impl InnerJoin {
     /// # Errors
     ///
     /// Returns [`KernelError::Schema`] if no keys are given, the key counts differ, a key is absent
-    /// from its input schema, paired keys have different types, or both inputs have a top-level
-    /// field with the same name (case-insensitive).
+    /// from its input schema, a key is not primitive, paired keys have different types, or both
+    /// inputs have a top-level field with the same name (case-insensitive).
     pub fn try_new(
         left_schema: &StructType,
         right_schema: &StructType,
@@ -1510,22 +1514,25 @@ impl InnerJoin {
 #[derive(Debug, Clone)]
 pub struct UnionAll;
 
-/// Returns the type of the `key` column in `schema`. `side` names the join input in errors.
+/// Returns the primitive type of the `key` column in `schema`. `side` names the join input in
+/// errors.
 fn key_type<'a>(
     schema: &'a StructType,
     key: &ColumnName,
     side: &str,
-) -> KernelResult<&'a DataType> {
-    let fields = schema.fields_of_path(key).map_err(|_| {
+) -> KernelResult<&'a PrimitiveType> {
+    let field = schema.field_at(key).map_err(|_| {
         KernelError::schema(format!(
             "inner join: {side} key `{key}` not found, schema has {:?}",
             Vec::from_iter(schema.fields().map(|f| f.name())),
         ))
     })?;
-    fields
-        .last()
-        .map(|field| field.data_type())
-        .ok_or_else(|| KernelError::schema(format!("inner join: {side} key is empty")))
+    match field.data_type() {
+        DataType::Primitive(primitive) => Ok(primitive),
+        other => Err(KernelError::schema(format!(
+            "inner join: {side} key `{key}` has type {other}, keys must have a primitive type"
+        ))),
+    }
 }
 
 #[cfg(test)]

@@ -701,8 +701,8 @@ impl PlanBuilder {
         Ok(Self::present(schema, node, vec![probe, build]))
     }
 
-    /// Inner join: emit one row per key present in both `self` (left) and `right`, holding the left
-    /// columns followed by the right columns. Inputs are recorded as `[left, right]`. See
+    /// Inner join: emit one row per non-NULL key present in both `self` (left) and `right`, holding
+    /// the left columns followed by the right columns. Inputs are recorded as `[left, right]`. See
     /// [`InnerJoin`] for the unique-key contract and NULL key semantics.
     ///
     /// Joining with an absent input yields an absent result with the joined schema.
@@ -730,7 +730,8 @@ impl PlanBuilder {
     /// let plan = files
     ///     .inner_join(dvs, [column_name!("path")], [column_name!("file")])?
     ///     .build()?;
-    /// assert_eq!(plan.schema.fields().len(), 4);
+    /// let names = Vec::from_iter(plan.schema.fields().map(|field| field.name().as_str()));
+    /// assert_eq!(names, ["path", "size", "file", "dv"]);
     /// # Ok::<(), delta_kernel::KernelError>(())
     /// ```
     pub fn inner_join(
@@ -1561,16 +1562,29 @@ mod tests {
         Ok(())
     }
 
+    #[rstest::rstest]
+    fn inner_join_appends_right_schema(
+        #[values(false, true)] right_absent: bool,
+    ) -> KernelResult<()> {
+        let right = if right_absent {
+            absent_over(key_schema())
+        } else {
+            vals(key_schema())
+        };
+        let joined =
+            vals(id_schema()).inner_join(right, [column_name!("id")], [column_name!("key")])?;
+        let expected_schema = schema_ref! { nullable "id": STRING, nullable "key": STRING };
+        assert_eq!(joined.schema(), &expected_schema);
+        Ok(())
+    }
+
     #[test]
-    fn inner_join_appends_right_schema_and_orders_inputs() -> KernelResult<()> {
+    fn inner_join_records_keys_and_orders_inputs() -> KernelResult<()> {
         let joined = vals(id_schema()).inner_join(
             vals(key_schema()),
             [column_name!("id")],
             [column_name!("key")],
         )?;
-        let expected_schema = schema_ref! { nullable "id": STRING, nullable "key": STRING };
-        assert_eq!(joined.schema(), &expected_schema);
-
         let plan = assert_plan(
             joined,
             &[(&[], "values"), (&[], "values"), (&[0, 1], "inner_join")],
@@ -1580,18 +1594,6 @@ mod tests {
         };
         assert_eq!(node.left_keys, [column_name!("id")]);
         assert_eq!(node.right_keys, [column_name!("key")]);
-        Ok(())
-    }
-
-    #[test]
-    fn inner_join_with_absent_input_keeps_joined_schema() -> KernelResult<()> {
-        let joined = vals(id_schema()).inner_join(
-            absent_over(key_schema()),
-            [column_name!("id")],
-            [column_name!("key")],
-        )?;
-        let expected_schema = schema_ref! { nullable "id": STRING, nullable "key": STRING };
-        assert_eq!(joined.schema(), &expected_schema);
         Ok(())
     }
 
@@ -1825,6 +1827,11 @@ mod tests {
         || vals(id_schema()).inner_join(vals(key_schema()), [], []))]
     #[case::inner_join_key_type_mismatch("has type string but right key `x` has type long",
         || vals(id_schema()).inner_join(vals(x_schema()), [column_name!("id")], [column_name!("x")]))]
+    #[case::inner_join_non_primitive_key("keys must have a primitive type", || {
+        let left = schema_ref! { nullable "add": (schema! { nullable "path": STRING }) };
+        let right = schema_ref! { nullable "file": (schema! { nullable "path": STRING }) };
+        vals(left).inner_join(vals(right), [column_name!("add")], [column_name!("file")])
+    })]
     #[case::inner_join_duplicate_output_name("Duplicate field name",
         || vals(id_schema()).inner_join(vals(id_schema()), [column_name!("id")], [column_name!("id")]))]
     // dynamic scan file constants
