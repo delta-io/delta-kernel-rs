@@ -3,12 +3,16 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::plan::encode_keys_as_rows;
-use crate::arrow::array::{ArrayRef, RecordBatch, UInt32Array};
-use crate::arrow::compute::{interleave, take};
-use crate::arrow::datatypes::Schema as ArrowSchema;
+use super::plan::encode_arrays_as_rows;
+use crate::arrow::array::{Array as _, ArrayRef, AsArray as _, RecordBatch, UInt32Array};
+use crate::arrow::buffer::NullBuffer;
+use crate::arrow::compute::{interleave_record_batch, take_record_batch};
+use crate::arrow::datatypes::{
+    DataType as ArrowDataType, Float32Type, Float64Type, Schema as ArrowSchema,
+};
 use crate::arrow::row::OwnedRow;
 use crate::engine::arrow_conversion::TryFromKernel as _;
+use crate::engine::arrow_expression::extract_column;
 use crate::expressions::ColumnName;
 use crate::plans::ir::nodes::InnerJoin;
 use crate::{KernelError, KernelResult};
@@ -18,22 +22,26 @@ type RowPosition = (usize, usize);
 
 /// Evaluates an [`InnerJoin`] as a hash join that builds on `right` and probes with `left`.
 ///
-/// Emits one batch per left batch with at least one match, in left row order. Returns an error if
-/// either input has a duplicate key, including a second NULL key.
+/// Emits one batch per left batch with at least one match, in left row order. Rows with a NULL key
+/// part never match. Returns an error if either input has a duplicate non-NULL key.
 pub(super) fn eval_inner_join(
     join: &InnerJoin,
     left: &[RecordBatch],
     right: &[RecordBatch],
 ) -> KernelResult<Vec<RecordBatch>> {
     let right_rows = index_rows_by_key(right, &join.right_keys)?;
+    let right_batches = Vec::from_iter(right);
     let output_schema = Arc::new(ArrowSchema::try_from_kernel(&join.schema)?);
     let mut left_keys_seen = HashSet::new();
     let mut output = Vec::with_capacity(left.len());
     for batch in left {
         let mut left_matches = Vec::new();
         let mut right_matches = Vec::new();
-        let keys = encode_keys_as_rows(batch, &join.left_keys)?;
+        let keys = encode_non_null_keys(batch, &join.left_keys)?;
         for (row_idx, key) in keys.into_iter().enumerate() {
+            let Some(key) = key else {
+                continue;
+            };
             if let Some(&right_row) = right_rows.get(&key) {
                 left_matches.push(u32::try_from(row_idx).map_err(KernelError::internal_error)?);
                 right_matches.push(right_row);
@@ -45,28 +53,26 @@ pub(super) fn eval_inner_join(
         if left_matches.is_empty() {
             continue;
         }
-        let left_matches = UInt32Array::from(left_matches);
-        let mut columns = Vec::with_capacity(output_schema.fields().len());
-        for column in batch.columns() {
-            columns.push(take(column, &left_matches, None)?);
-        }
-        let right_columns = right.first().map_or(0, RecordBatch::num_columns);
-        for column_idx in 0..right_columns {
-            columns.push(interleave_right_column(right, column_idx, &right_matches)?);
-        }
+        let left_rows = take_record_batch(batch, &UInt32Array::from(left_matches))?;
+        let right_rows = interleave_record_batch(&right_batches, &right_matches)?;
+        let columns = [left_rows.columns(), right_rows.columns()].concat();
         output.push(RecordBatch::try_new(Arc::clone(&output_schema), columns)?);
     }
     Ok(output)
 }
 
-/// Maps each key of `input` to the position of its row. Returns an error on a duplicate key.
+/// Maps each non-NULL key of `input` to the position of its row. Returns an error on a duplicate
+/// key.
 fn index_rows_by_key(
     input: &[RecordBatch],
     keys: &[ColumnName],
 ) -> KernelResult<HashMap<OwnedRow, RowPosition>> {
     let mut rows = HashMap::new();
     for (batch_idx, batch) in input.iter().enumerate() {
-        for (row_idx, key) in encode_keys_as_rows(batch, keys)?.into_iter().enumerate() {
+        for (row_idx, key) in encode_non_null_keys(batch, keys)?.into_iter().enumerate() {
+            let Some(key) = key else {
+                continue;
+            };
             if rows.insert(key, (batch_idx, row_idx)).is_some() {
                 return Err(duplicate_key_error("right", keys));
             }
@@ -75,18 +81,61 @@ fn index_rows_by_key(
     Ok(rows)
 }
 
-/// Gathers column `column_idx` of `batches` at `positions`, in `positions` order.
-fn interleave_right_column(
-    batches: &[RecordBatch],
-    column_idx: usize,
-    positions: &[RowPosition],
-) -> KernelResult<ArrayRef> {
-    let arrays = Vec::from_iter(
-        batches
-            .iter()
-            .map(|batch| batch.column(column_idx).as_ref()),
-    );
-    Ok(interleave(&arrays, positions)?)
+/// Encodes the `keys` of each row of `batch`, or `None` for a row with a NULL key part.
+///
+/// A nested key is NULL when its leaf or any struct on its path is NULL. Arrow does not fold a
+/// parent struct's NULLs into its children, so every level of the path is checked. Float keys are
+/// normalized so that SQL-equal values encode equally.
+fn encode_non_null_keys(
+    batch: &RecordBatch,
+    keys: &[ColumnName],
+) -> KernelResult<Vec<Option<OwnedRow>>> {
+    let mut key_nulls: Option<NullBuffer> = None;
+    let mut key_arrays = Vec::with_capacity(keys.len());
+    for key in keys {
+        for depth in 1..=key.path().len() {
+            let array = extract_column(batch, &key.path()[..depth])?;
+            key_nulls = NullBuffer::union(key_nulls.as_ref(), array.logical_nulls().as_ref());
+            if depth == key.path().len() {
+                key_arrays.push(normalize_floats(array));
+            }
+        }
+    }
+    let encoded = encode_arrays_as_rows(&key_arrays)?;
+    let is_valid = |row_idx| {
+        key_nulls
+            .as_ref()
+            .is_none_or(|nulls| nulls.is_valid(row_idx))
+    };
+    let keys = encoded.into_iter().enumerate();
+    Ok(keys
+        .map(|(row_idx, key)| is_valid(row_idx).then_some(key))
+        .collect())
+}
+
+/// Maps `-0.0` to `0.0` and every NaN to one canonical NaN, so float keys follow SQL equality and
+/// match the way Spark normalizes join keys. Other arrays are returned unchanged.
+fn normalize_floats(array: ArrayRef) -> ArrayRef {
+    // IEEE addition gives `-0.0 + 0.0 == +0.0` and leaves every other non-NaN value unchanged.
+    match array.data_type() {
+        ArrowDataType::Float32 => {
+            let normalize = |v: f32| if v.is_nan() { f32::NAN } else { v + 0.0 };
+            Arc::new(
+                array
+                    .as_primitive::<Float32Type>()
+                    .unary::<_, Float32Type>(normalize),
+            )
+        }
+        ArrowDataType::Float64 => {
+            let normalize = |v: f64| if v.is_nan() { f64::NAN } else { v + 0.0 };
+            Arc::new(
+                array
+                    .as_primitive::<Float64Type>()
+                    .unary::<_, Float64Type>(normalize),
+            )
+        }
+        _ => array,
+    }
 }
 
 fn duplicate_key_error(side: &str, keys: &[ColumnName]) -> KernelError {
@@ -100,7 +149,8 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::arrow::array::{Int64Array, StringArray, StructArray};
+    use crate::arrow::array::{Float64Array, Int64Array, StringArray, StructArray};
+    use crate::arrow::buffer::NullBuffer;
     use crate::arrow::util::pretty::pretty_format_batches;
     use crate::engine::arrow_data::EngineDataArrowExt as _;
     use crate::engine::sync::plan::SyncPlanExecutor;
@@ -117,18 +167,21 @@ mod tests {
         schema_ref! { nullable "file": STRING, not_null "dv": STRING }
     }
 
+    fn batch(schema: &SchemaRef, columns: Vec<ArrayRef>) -> RecordBatch {
+        let schema = Arc::new(ArrowSchema::try_from_kernel(schema.as_ref()).unwrap());
+        RecordBatch::try_new(schema, columns).unwrap()
+    }
+
     fn left(paths: &[Option<&str>], sizes: &[i64]) -> RecordBatch {
-        let paths = Arc::new(StringArray::from(paths.to_vec())) as ArrayRef;
-        let sizes = Arc::new(Int64Array::from(sizes.to_vec())) as ArrayRef;
-        let schema = Arc::new(ArrowSchema::try_from_kernel(left_schema().as_ref()).unwrap());
-        RecordBatch::try_new(schema, vec![paths, sizes]).unwrap()
+        let paths = Arc::new(StringArray::from(paths.to_vec()));
+        let sizes = Arc::new(Int64Array::from(sizes.to_vec()));
+        batch(&left_schema(), vec![paths, sizes])
     }
 
     fn right(files: &[Option<&str>], dvs: &[&str]) -> RecordBatch {
-        let files = Arc::new(StringArray::from(files.to_vec())) as ArrayRef;
-        let dvs = Arc::new(StringArray::from(dvs.to_vec())) as ArrayRef;
-        let schema = Arc::new(ArrowSchema::try_from_kernel(right_schema().as_ref()).unwrap());
-        RecordBatch::try_new(schema, vec![files, dvs]).unwrap()
+        let files = Arc::new(StringArray::from(files.to_vec()));
+        let dvs = Arc::new(StringArray::from(dvs.to_vec()));
+        batch(&right_schema(), vec![files, dvs])
     }
 
     fn join_path_with_file(
@@ -159,14 +212,14 @@ mod tests {
 | b    | 20   | b    | x  |
 +------+------+------+----+"
     )]
-    #[case::null_keys_match_each_other(
-        vec![left(&[None, Some("a")], &[10, 20])],
-        vec![right(&[Some("b"), None], &["x", "y"])],
+    #[case::repeated_null_keys_never_match(
+        vec![left(&[None, Some("a"), None], &[10, 20, 30])],
+        vec![right(&[None, None, Some("a")], &["x", "y", "z"])],
         "\
 +------+------+------+----+
 | path | size | file | dv |
 +------+------+------+----+
-|      | 10   |      | y  |
+| a    | 20   | a    | z  |
 +------+------+------+----+"
     )]
     #[case::multiple_batches_on_both_sides(
@@ -213,16 +266,20 @@ mod tests {
 
     #[test]
     fn inner_join_matches_all_key_columns() -> KernelResult<()> {
-        let left_schema = schema_ref! { not_null "path": STRING, not_null "version": LONG };
-        let right_schema = schema_ref! { not_null "file": STRING, not_null "commit": LONG };
-        let batch = |schema: &SchemaRef, paths: &[&str], versions: &[i64]| {
-            let paths = Arc::new(StringArray::from(paths.to_vec())) as ArrayRef;
-            let versions = Arc::new(Int64Array::from(versions.to_vec())) as ArrayRef;
-            let schema = Arc::new(ArrowSchema::try_from_kernel(schema.as_ref()).unwrap());
-            RecordBatch::try_new(schema, vec![paths, versions]).unwrap()
+        // GIVEN: two-column keys where `(a, NULL)` appears on both sides.
+        let left_schema = schema_ref! { not_null "path": STRING, nullable "version": LONG };
+        let right_schema = schema_ref! { not_null "file": STRING, nullable "commit": LONG };
+        let path_version = |schema: &SchemaRef, paths: &[&str], versions: &[Option<i64>]| {
+            let paths = Arc::new(StringArray::from(paths.to_vec()));
+            let versions = Arc::new(Int64Array::from(versions.to_vec()));
+            batch(schema, vec![paths, versions])
         };
-        let left = batch(&left_schema, &["a", "a", "b"], &[1, 2, 1]);
-        let right = batch(&right_schema, &["a", "b"], &[2, 2]);
+        let left = path_version(
+            &left_schema,
+            &["a", "a", "b", "a"],
+            &[Some(1), Some(2), Some(1), None],
+        );
+        let right = path_version(&right_schema, &["a", "b", "a"], &[Some(2), Some(2), None]);
         let join = InnerJoin::try_new(
             &left_schema,
             &right_schema,
@@ -230,8 +287,10 @@ mod tests {
             [column_name!("file"), column_name!("commit")],
         )?;
 
+        // WHEN: the join runs.
         let output = eval_inner_join(&join, &[left], &[right])?;
 
+        // THEN: only `(a, 2)` matches. A key with a NULL part never matches.
         let expected = "\
 +------+---------+------+--------+
 | path | version | file | commit |
@@ -244,17 +303,16 @@ mod tests {
 
     #[test]
     fn inner_join_matches_nested_key() -> KernelResult<()> {
-        // GIVEN: a left input keyed by the nested `add.path` and a right input keyed by `file`.
+        // GIVEN: a left input keyed by the nested `add.path`, where the NULL third `add` struct
+        // hides the child path `c`, and a right input keyed by `file`.
         let add_schema = schema! { not_null "path": STRING };
-        let left_schema = schema_ref! { not_null "add": (add_schema.clone()) };
+        let left_schema = schema_ref! { nullable "add": (add_schema.clone()) };
         let add_fields = ArrowSchema::try_from_kernel(&add_schema)?.fields().clone();
-        let paths = Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef;
-        let add = Arc::new(StructArray::try_new(add_fields, vec![paths], None)?) as ArrayRef;
-        let left_batch = RecordBatch::try_new(
-            Arc::new(ArrowSchema::try_from_kernel(left_schema.as_ref())?),
-            vec![add],
-        )?;
-        let right_batch = right(&[Some("b")], &["x"]);
+        let paths = Arc::new(StringArray::from(vec!["a", "b", "c"])) as ArrayRef;
+        let add_validity = Some(NullBuffer::from(vec![true, true, false]));
+        let add = StructArray::try_new(add_fields, vec![paths], add_validity)?;
+        let left_batch = batch(&left_schema, vec![Arc::new(add)]);
+        let right_batch = right(&[Some("b"), Some("c")], &["x", "y"]);
         let join = InnerJoin::try_new(
             &left_schema,
             &right_schema(),
@@ -265,7 +323,7 @@ mod tests {
         // WHEN: the join runs.
         let output = eval_inner_join(&join, &[left_batch], &[right_batch])?;
 
-        // THEN: only the left row whose nested path matches is emitted.
+        // THEN: only the row with a non-NULL nested path that matches is emitted.
         let expected = "\
 +-----------+------+----+
 | add       | file | dv |
@@ -274,6 +332,57 @@ mod tests {
 +-----------+------+----+";
         assert_eq!(pretty(&output), expected);
         Ok(())
+    }
+
+    #[test]
+    fn inner_join_matches_sql_equal_float_keys() -> KernelResult<()> {
+        // GIVEN: float keys where `-0.0` and `0.0`, and NaNs with different bits, are SQL-equal.
+        let left_schema = schema_ref! { not_null "x": DOUBLE };
+        let right_schema = schema_ref! { not_null "y": DOUBLE, not_null "tag": STRING };
+        let other_nan = f64::from_bits(f64::NAN.to_bits() ^ 1);
+        let left_keys = Float64Array::from(vec![-0.0, other_nan]);
+        let left_batch = batch(&left_schema, vec![Arc::new(left_keys)]);
+        let right_keys = Float64Array::from(vec![0.0, f64::NAN]);
+        let tags = StringArray::from(vec!["zero", "nan"]);
+        let right_batch = batch(&right_schema, vec![Arc::new(right_keys), Arc::new(tags)]);
+        let join = InnerJoin::try_new(
+            &left_schema,
+            &right_schema,
+            [column_name!("x")],
+            [column_name!("y")],
+        )?;
+
+        // WHEN: the join runs.
+        let output = eval_inner_join(&join, &[left_batch], &[right_batch])?;
+
+        // THEN: both left rows match, and the left key values are emitted unchanged.
+        let tags = Vec::from_iter(output[0].column(2).as_string::<i32>().iter().flatten());
+        let left_values = output[0].column(0).as_primitive::<Float64Type>();
+        assert_eq!(tags, ["zero", "nan"]);
+        assert!(left_values.value(0).is_sign_negative());
+        assert!(left_values.value(1).is_nan());
+        Ok(())
+    }
+
+    #[test]
+    fn inner_join_rejects_sql_equal_float_keys_as_duplicates() {
+        let left_schema = schema_ref! { not_null "x": DOUBLE };
+        let right_schema = schema_ref! { not_null "y": DOUBLE };
+        let left_batch = batch(
+            &left_schema,
+            vec![Arc::new(Float64Array::from(vec![0.0, -0.0]))],
+        );
+        let join = InnerJoin::try_new(
+            &left_schema,
+            &right_schema,
+            [column_name!("x")],
+            [column_name!("y")],
+        )
+        .unwrap();
+
+        let result = eval_inner_join(&join, &[left_batch], &[]);
+
+        assert_result_error_with_message(result, "left input has a duplicate key");
     }
 
     #[rstest]
@@ -287,11 +396,6 @@ mod tests {
         vec![right(&[Some("b")], &["x"])],
         "left input has a duplicate key"
     )]
-    #[case::left_null_keys(
-        vec![left(&[None, None], &[10, 20])],
-        vec![right(&[Some("a")], &["x"])],
-        "left input has a duplicate key"
-    )]
     #[case::right_in_one_batch(
         vec![left(&[Some("a")], &[10])],
         vec![right(&[Some("a"), Some("a")], &["x", "y"])],
@@ -300,11 +404,6 @@ mod tests {
     #[case::right_across_batches(
         vec![left(&[Some("b")], &[10])],
         vec![right(&[Some("a")], &["x"]), right(&[Some("a")], &["y"])],
-        "right input has a duplicate key"
-    )]
-    #[case::right_null_keys(
-        vec![left(&[Some("a")], &[10])],
-        vec![right(&[None, None], &["x", "y"])],
         "right input has a duplicate key"
     )]
     fn inner_join_rejects_duplicate_keys(

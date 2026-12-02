@@ -10,10 +10,10 @@ use crate::schema::SchemaRef;
 /// One node in a plan: an [`Operator`] and the indices of its input nodes.
 ///
 /// A node is identified by its position in [`Plan::nodes`]; `inputs` lists those indices for
-/// the upstream nodes this operator reads from. `inputs` order is interpreted per [`Operator`]
-/// (e.g. for `Operator::SemiJoin` the convention is `[probe, build]`, and for
-/// `Operator::InnerJoin` it is `[left, right]`). `Operator::UnionAll`
-/// emits the rows of all inputs regardless of input order.
+/// the upstream nodes this operator reads from. `inputs` order is interpreted per [`Operator`], and
+/// each multi-input operator's payload docs state its order (e.g. `[probe, build]` for
+/// `Operator::SemiJoin`). `Operator::UnionAll` emits the rows of all inputs regardless of input
+/// order.
 #[derive(Debug, Clone)]
 pub struct PlanNode {
     pub op: Operator,
