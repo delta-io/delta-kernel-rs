@@ -15,45 +15,38 @@ use crate::{Engine, KernelResult};
 impl<MODE: ExecutionMode> Transaction<CreateTable, MODE> {
     /// Transforms the clustering-domain configuration staged for table creation.
     ///
-    /// Only `delta.clustering` is supported. The callback must return a JSON object with the same
-    /// physical clustering column paths. If the callback or validation fails, the configuration
-    /// is unchanged.
+    /// The callback must return a JSON object with the same physical clustering column paths.
+    /// If the callback or validation fails, the configuration is unchanged.
     ///
     /// Extension fields are opaque to Kernel. Other writers may drop them when rewriting the
     /// domain; the Delta protocol does not guarantee their preservation.
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     #[internal_api]
-    pub(crate) fn transform_system_domain_metadata(
+    pub(crate) fn transform_clustering_metadata(
         &mut self,
-        domain: &str,
         transform: impl FnOnce(&str) -> KernelResult<String>,
     ) -> KernelResult<()> {
-        if domain != CLUSTERING_DOMAIN_NAME {
-            return Err(KernelError::unsupported(format!(
-                "System domain metadata transforms are not supported for '{domain}'"
-            )));
-        }
         let metadata = self
             .system_domain_metadata_additions
             .iter_mut()
-            .find(|metadata| metadata.domain() == domain)
+            .find(|metadata| metadata.domain() == CLUSTERING_DOMAIN_NAME)
             .ok_or_else(|| {
-                KernelError::generic(format!("System domain '{domain}' is not staged by Kernel"))
+                KernelError::generic("Clustering domain metadata is not staged by Kernel")
             })?;
         let configuration = transform(metadata.configuration())?;
         if !serde_json::from_str::<serde_json::Value>(&configuration)?.is_object() {
             return Err(KernelError::generic(
-                "System domain metadata configuration must be a JSON object",
+                "Clustering metadata configuration must be a JSON object",
             ));
         }
         if parse_clustering_columns(&configuration)?
             != parse_clustering_columns(metadata.configuration())?
         {
             return Err(KernelError::generic(
-                "System domain metadata transform cannot change clustering columns",
+                "Clustering metadata transform cannot change clustering columns",
             ));
         }
-        *metadata = DomainMetadata::new(domain.to_owned(), configuration);
+        *metadata = DomainMetadata::new(CLUSTERING_DOMAIN_NAME.to_owned(), configuration);
         Ok(())
     }
 }
