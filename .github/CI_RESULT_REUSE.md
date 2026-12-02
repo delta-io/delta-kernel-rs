@@ -6,10 +6,11 @@ rustdoc, and Miri.
 ## How the merge queue reuses a PR job result
 
 1. **Each participating PR job records what it tested.** Before running its workload, the job
-   records the checked-out commit and a fingerprint of its runner image, architecture, tool
-   versions, and test selection in an Actions step name.
+   records the base SHA, PR-head SHA, checked-out commit, and a fingerprint of its runner image,
+   architecture, tool versions, and test selection in an Actions step name.
 2. **One queue job verifies the PR build.** For a single PR queued on current `main`,
    **Find reusable PR build** runs the [verifier](scripts/ci_reuse.py) from the base commit.
+   It retrieves the PR build's recorded step names through GitHub's Jobs API.
    The latest build for that PR must have passed on its first attempt and tested the exact base
    and PR head. The tested files must match the queue candidate, and the `.github` directory must
    match the base across all revisions. If those checks pass, the verifier gives the queue jobs
@@ -20,6 +21,27 @@ rustdoc, and Miri.
    is still successful on its first attempt, then logs `would_reuse`. In observe mode, the workflow
    runs the workload anyway. In enforce mode, it skips the matching workload. A job with missing
    or different inputs runs normally in either mode.
+
+Here, `X` is the PR build's base, `H` its PR head, `M` its tested merge commit, and `F` a job's
+runtime fingerprint. GitHub retains the identity step name and the build/job conclusions:
+
+```text
+PR CI                    GitHub                         Queue preflight
+  |                         |                                  |
+  |-- record X, H, M, F --->|                                  |
+  |-- build completes ----->|                                  |
+  |                         |-- queue base + candidate ------->|
+  |                         |<-- query main + PR state --------|
+  |                         |-- main SHA + PR head ----------->|
+  |                         |<-- fetch PR build + job records -|
+  |                         |-- X, H, M, F + conclusions ----->|
+  |                         |<-- query Git commit data --------|
+  |                         |-- parents + file trees --------->|
+```
+
+Preflight requires `recorded X == queue base == current main`, along with the commit, file-tree,
+and policy checks above. If the queue base or current `main` is `Y` instead of recorded `X`,
+preflight rejects reuse and the queue runs fresh validation.
 
 For example, if only the Windows runner image changes, enforce mode can reuse the passing Linux
 docs result and still run the Windows tests. GitHub reports both jobs under their usual check names.
