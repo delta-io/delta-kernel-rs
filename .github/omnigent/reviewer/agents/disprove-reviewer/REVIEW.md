@@ -1,1 +1,1 @@
-../../../../../.agents/skills/kernel-review/references/disprove-reviewer.md
+../../../../../.agents/skills/delta-kernel-review/references/disprove-reviewer.md

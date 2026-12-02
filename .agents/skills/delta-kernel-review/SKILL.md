@@ -1,5 +1,5 @@
 ---
-name: kernel-review
+name: delta-kernel-review
 description: Review delta-kernel-rs changes using the repository's AI reviewer prompts.
 ---
 

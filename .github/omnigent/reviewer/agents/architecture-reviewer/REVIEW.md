@@ -1,1 +1,1 @@
-../../../../../.agents/skills/kernel-review/references/architecture-reviewer.md
+../../../../../.agents/skills/delta-kernel-review/references/architecture-reviewer.md

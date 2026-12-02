@@ -1,1 +1,1 @@
-../../../../../.agents/skills/kernel-review/references/docs-reviewer.md
+../../../../../.agents/skills/delta-kernel-review/references/docs-reviewer.md

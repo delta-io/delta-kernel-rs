@@ -9,7 +9,7 @@
 !.claude/commands/update-user-guide.md
 !.claude/skills/
 .claude/skills/*
-!.claude/skills/kernel-review
+!.claude/skills/delta-kernel-review
 /.codex/
 .cursor/
 .dir-locals.el

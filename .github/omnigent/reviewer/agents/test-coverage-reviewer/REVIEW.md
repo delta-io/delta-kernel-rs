@@ -1,1 +1,1 @@
-../../../../../.agents/skills/kernel-review/references/test-coverage-reviewer.md
+../../../../../.agents/skills/delta-kernel-review/references/test-coverage-reviewer.md

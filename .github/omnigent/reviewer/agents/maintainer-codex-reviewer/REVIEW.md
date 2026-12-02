@@ -1,1 +1,1 @@
-../../../../../.agents/skills/kernel-review/references/maintainer-codex-reviewer.md
+../../../../../.agents/skills/delta-kernel-review/references/maintainer-codex-reviewer.md

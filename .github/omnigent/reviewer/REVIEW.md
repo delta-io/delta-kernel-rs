@@ -1,1 +1,1 @@
-../../../.agents/skills/kernel-review/references/orchestrator.md
+../../../.agents/skills/delta-kernel-review/references/orchestrator.md
