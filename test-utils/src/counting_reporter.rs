@@ -464,7 +464,7 @@ mod tests {
 
     use delta_kernel::metrics::{
         CrcReadSuccess, DomainMetadataLoadSuccess, LogSegmentLoadSuccess, LogSegmentLoadType,
-        MetricId, MetricIdentity, ProtocolMetadataLoadSuccess, ProtocolMetadataSource,
+        MetricContext, MetricId, ProtocolMetadataLoadSuccess, ProtocolMetadataSource,
         SetTransactionLoadSuccess, SnapshotBuildFailure, SnapshotBuildSuccess, SnapshotLoadType,
         StorageCopyCompleted, StorageListCompleted, StorageReadCompleted, TableType,
         TransactionCommitFailure, TransactionCommitSuccess,
@@ -489,10 +489,10 @@ mod tests {
         let reporter = CountingReporter::new();
         reporter.report(MetricEvent::LastCheckpointReadCompleted(
             delta_kernel::metrics::LastCheckpointReadCompleted {
-                identity: MetricIdentity {
+                ctx: MetricContext {
                     operation_id: MetricId::new(),
                     correlation_id: None,
-                    ..MetricIdentity::new(MetricId::new())
+                    ..MetricContext::new(MetricId::new())
                 },
                 outcome,
                 duration: dur(),
@@ -535,12 +535,12 @@ mod tests {
     fn report_storage_list_completed_increments_list_counters() {
         let reporter = CountingReporter::new();
         reporter.report(MetricEvent::StorageListCompleted(StorageListCompleted {
-            identity: MetricIdentity::new(MetricId::new()),
+            ctx: MetricContext::new(MetricId::new()),
             duration: dur(),
             num_files: 10,
         }));
         reporter.report(MetricEvent::StorageListCompleted(StorageListCompleted {
-            identity: MetricIdentity::new(MetricId::new()),
+            ctx: MetricContext::new(MetricId::new()),
             duration: dur(),
             num_files: 5,
         }));
@@ -552,7 +552,7 @@ mod tests {
     fn report_storage_read_completed_increments_read_counters() {
         let reporter = CountingReporter::new();
         reporter.report(MetricEvent::StorageReadCompleted(StorageReadCompleted {
-            identity: MetricIdentity::new(MetricId::new()),
+            ctx: MetricContext::new(MetricId::new()),
             duration: dur(),
             num_files: 3,
             bytes_read: 1024,
@@ -566,7 +566,7 @@ mod tests {
     fn report_storage_copy_completed_increments_copy_counter() {
         let reporter = CountingReporter::new();
         reporter.report(MetricEvent::StorageCopyCompleted(StorageCopyCompleted {
-            identity: MetricIdentity::new(MetricId::new()),
+            ctx: MetricContext::new(MetricId::new()),
             duration: dur(),
         }));
         assert_eq!(reporter.copy_calls.get(), 1);
@@ -587,10 +587,10 @@ mod tests {
             match status {
                 SnapshotCompletionStatus::Success => {
                     reporter.report(MetricEvent::SnapshotBuildSuccess(SnapshotBuildSuccess {
-                        identity: MetricIdentity {
+                        ctx: MetricContext {
                             operation_id: MetricId::new(),
                             correlation_id: None,
-                            ..MetricIdentity::new(MetricId::new())
+                            ..MetricContext::new(MetricId::new())
                         },
                         table_type: TableType::PathBased,
                         load_type,
@@ -600,10 +600,10 @@ mod tests {
                 }
                 SnapshotCompletionStatus::Failure => {
                     reporter.report(MetricEvent::SnapshotBuildFailure(SnapshotBuildFailure {
-                        identity: MetricIdentity {
+                        ctx: MetricContext {
                             operation_id: MetricId::new(),
                             correlation_id: None,
-                            ..MetricIdentity::new(MetricId::new())
+                            ..MetricContext::new(MetricId::new())
                         },
                         table_type: TableType::PathBased,
                         load_type,
@@ -627,9 +627,9 @@ mod tests {
     fn report_log_segment_loaded_increments_log_replay_counters() {
         let reporter = CountingReporter::new();
         reporter.report(MetricEvent::LogSegmentLoadSuccess(LogSegmentLoadSuccess {
-            identity: MetricIdentity {
+            ctx: MetricContext {
                 correlation_id: None,
-                ..MetricIdentity::new(MetricId::new())
+                ..MetricContext::new(MetricId::new())
             },
             table_type: TableType::PathBased,
             load_type: LogSegmentLoadType::Full,
@@ -650,9 +650,9 @@ mod tests {
     fn report_log_segment_loaded_without_crc_does_not_increment_crc_counter() {
         let reporter = CountingReporter::new();
         reporter.report(MetricEvent::LogSegmentLoadSuccess(LogSegmentLoadSuccess {
-            identity: MetricIdentity {
+            ctx: MetricContext {
                 correlation_id: None,
-                ..MetricIdentity::new(MetricId::new())
+                ..MetricContext::new(MetricId::new())
             },
             table_type: TableType::PathBased,
             load_type: LogSegmentLoadType::Full,
@@ -670,17 +670,17 @@ mod tests {
     fn report_crc_read_completed_increments_crc_counters() {
         let reporter = CountingReporter::new();
         reporter.report(MetricEvent::CrcReadSuccess(CrcReadSuccess {
-            identity: MetricIdentity {
+            ctx: MetricContext {
                 correlation_id: None,
-                ..MetricIdentity::new(MetricId::new())
+                ..MetricContext::new(MetricId::new())
             },
             duration: dur(),
             bytes_read: 512,
         }));
         reporter.report(MetricEvent::CrcReadSuccess(CrcReadSuccess {
-            identity: MetricIdentity {
+            ctx: MetricContext {
                 correlation_id: None,
-                ..MetricIdentity::new(MetricId::new())
+                ..MetricContext::new(MetricId::new())
             },
             duration: dur(),
             bytes_read: 256,
@@ -694,10 +694,10 @@ mod tests {
         let reporter = CountingReporter::new();
         reporter.report(MetricEvent::DomainMetadataLoadSuccess(
             DomainMetadataLoadSuccess {
-                identity: MetricIdentity {
+                ctx: MetricContext {
                     operation_id: MetricId::new(),
                     correlation_id: None,
-                    ..MetricIdentity::new(MetricId::new())
+                    ..MetricContext::new(MetricId::new())
                 },
                 from_cache: true,
                 num_domains_returned: 3,
@@ -706,10 +706,10 @@ mod tests {
         ));
         reporter.report(MetricEvent::DomainMetadataLoadSuccess(
             DomainMetadataLoadSuccess {
-                identity: MetricIdentity {
+                ctx: MetricContext {
                     operation_id: MetricId::new(),
                     correlation_id: None,
-                    ..MetricIdentity::new(MetricId::new())
+                    ..MetricContext::new(MetricId::new())
                 },
                 from_cache: false,
                 num_domains_returned: 1,
@@ -726,7 +726,7 @@ mod tests {
         let reporter = CountingReporter::new();
         reporter.report(MetricEvent::SetTransactionLoadSuccess(
             SetTransactionLoadSuccess {
-                identity: MetricIdentity::new(MetricId::new()),
+                ctx: MetricContext::new(MetricId::new()),
                 from_cache: true,
                 found: true,
                 duration: dur(),
@@ -734,7 +734,7 @@ mod tests {
         ));
         reporter.report(MetricEvent::SetTransactionLoadSuccess(
             SetTransactionLoadSuccess {
-                identity: MetricIdentity::new(MetricId::new()),
+                ctx: MetricContext::new(MetricId::new()),
                 from_cache: false,
                 found: false,
                 duration: dur(),
@@ -750,10 +750,10 @@ mod tests {
         let reporter = CountingReporter::new();
         reporter.report(MetricEvent::TransactionCommitSuccess(
             TransactionCommitSuccess {
-                identity: MetricIdentity {
+                ctx: MetricContext {
                     operation_id: MetricId::new(),
                     correlation_id: None,
-                    ..MetricIdentity::new(MetricId::new())
+                    ..MetricContext::new(MetricId::new())
                 },
                 table_type: TableType::PathBased,
                 commit_version: 1,
@@ -787,10 +787,10 @@ mod tests {
         ] {
             reporter.report(MetricEvent::TransactionCommitFailure(
                 TransactionCommitFailure {
-                    identity: MetricIdentity {
+                    ctx: MetricContext {
                         operation_id: MetricId::new(),
                         correlation_id: None,
-                        ..MetricIdentity::new(MetricId::new())
+                        ..MetricContext::new(MetricId::new())
                     },
                     table_type: TableType::PathBased,
                     reason,
@@ -808,10 +808,10 @@ mod tests {
         let reporter = CountingReporter::new();
         reporter.report(MetricEvent::ProtocolMetadataLoadSuccess(
             ProtocolMetadataLoadSuccess {
-                identity: MetricIdentity {
+                ctx: MetricContext {
                     operation_id: MetricId::new(),
                     correlation_id: None,
-                    ..MetricIdentity::new(MetricId::new())
+                    ..MetricContext::new(MetricId::new())
                 },
                 table_type: TableType::PathBased,
                 load_type: LogSegmentLoadType::Full,
@@ -839,24 +839,24 @@ mod tests {
     fn reset_zeros_all_counters() {
         let reporter = Arc::new(CountingReporter::new());
         reporter.report(MetricEvent::StorageListCompleted(StorageListCompleted {
-            identity: MetricIdentity::new(MetricId::new()),
+            ctx: MetricContext::new(MetricId::new()),
             duration: dur(),
             num_files: 10,
         }));
         reporter.report(MetricEvent::StorageReadCompleted(StorageReadCompleted {
-            identity: MetricIdentity::new(MetricId::new()),
+            ctx: MetricContext::new(MetricId::new()),
             duration: dur(),
             num_files: 3,
             bytes_read: 1024,
         }));
         reporter.report(MetricEvent::StorageCopyCompleted(StorageCopyCompleted {
-            identity: MetricIdentity::new(MetricId::new()),
+            ctx: MetricContext::new(MetricId::new()),
             duration: dur(),
         }));
         reporter.report(MetricEvent::LogSegmentLoadSuccess(LogSegmentLoadSuccess {
-            identity: MetricIdentity {
+            ctx: MetricContext {
                 correlation_id: None,
-                ..MetricIdentity::new(MetricId::new())
+                ..MetricContext::new(MetricId::new())
             },
             table_type: TableType::PathBased,
             load_type: LogSegmentLoadType::Full,
@@ -867,19 +867,19 @@ mod tests {
             crc_versions_behind: Some(0),
         }));
         reporter.report(MetricEvent::CrcReadSuccess(CrcReadSuccess {
-            identity: MetricIdentity {
+            ctx: MetricContext {
                 correlation_id: None,
-                ..MetricIdentity::new(MetricId::new())
+                ..MetricContext::new(MetricId::new())
             },
             duration: dur(),
             bytes_read: 512,
         }));
         reporter.report(MetricEvent::DomainMetadataLoadSuccess(
             DomainMetadataLoadSuccess {
-                identity: MetricIdentity {
+                ctx: MetricContext {
                     operation_id: MetricId::new(),
                     correlation_id: None,
-                    ..MetricIdentity::new(MetricId::new())
+                    ..MetricContext::new(MetricId::new())
                 },
                 from_cache: true,
                 num_domains_returned: 2,
@@ -888,16 +888,16 @@ mod tests {
         ));
         reporter.report(MetricEvent::SetTransactionLoadSuccess(
             SetTransactionLoadSuccess {
-                identity: MetricIdentity::new(MetricId::new()),
+                ctx: MetricContext::new(MetricId::new()),
                 from_cache: true,
                 found: true,
                 duration: dur(),
             },
         ));
         reporter.report(MetricEvent::SnapshotBuildSuccess(SnapshotBuildSuccess {
-            identity: MetricIdentity {
+            ctx: MetricContext {
                 correlation_id: None,
-                ..MetricIdentity::new(MetricId::new())
+                ..MetricContext::new(MetricId::new())
             },
             table_type: TableType::PathBased,
             load_type: SnapshotLoadType::SnapshotHint,
@@ -905,9 +905,9 @@ mod tests {
             duration: dur(),
         }));
         reporter.report(MetricEvent::SnapshotBuildFailure(SnapshotBuildFailure {
-            identity: MetricIdentity {
+            ctx: MetricContext {
                 correlation_id: None,
-                ..MetricIdentity::new(MetricId::new())
+                ..MetricContext::new(MetricId::new())
             },
             table_type: TableType::PathBased,
             load_type: SnapshotLoadType::SnapshotHint,
@@ -963,10 +963,10 @@ mod tests {
     fn report_load_failures_increment_failure_counters() {
         let reporter = CountingReporter::new();
         reporter.report(MetricEvent::DomainMetadataLoadFailure {
-            identity: MetricIdentity::new(MetricId::new()),
+            ctx: MetricContext::new(MetricId::new()),
         });
         reporter.report(MetricEvent::SetTransactionLoadFailure {
-            identity: MetricIdentity::new(MetricId::new()),
+            ctx: MetricContext::new(MetricId::new()),
         });
         assert_eq!(reporter.domain_metadata_load_failures.get(), 1);
         assert_eq!(reporter.set_transaction_load_failures.get(), 1);

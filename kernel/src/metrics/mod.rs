@@ -7,7 +7,7 @@
 //! [`FrameReporterLayer`] separately reports dynamic enter/exit notifications for tracing spans
 //! that opt in with [`ENABLE_CALL_FRAME_FIELD`]. It does not create or modify [`MetricEvent`]s.
 //!
-//! Every event owns a [`MetricIdentity`]. Operation IDs identify Kernel operations; optional
+//! Every event owns a [`MetricContext`]. Operation IDs identify Kernel operations; optional
 //! correlation IDs identify caller requests. Handler operations have independent operation IDs
 //! and no caller correlation unless their API supplies it.
 //!
@@ -29,7 +29,7 @@
 //!                 println!("Snapshot completed: v{} in {:?}", e.version, e.duration);
 //!             }
 //!             MetricEvent::SnapshotBuildFailure(e) => {
-//!                 println!("Snapshot {} failed after {:?}", e.identity.operation_id, e.duration);
+//!                 println!("Snapshot {} failed after {:?}", e.ctx.operation_id, e.duration);
 //!             }
 //!             _ => {}
 //!         }
@@ -100,8 +100,8 @@ pub use events::{
     ChecksumWriteOutcome, ChecksumWriteResolutionMode, ChecksumWriteSuccess, CommitFailureReason,
     CrcReadFailure, CrcReadFailureReason, CrcReadSuccess, DomainMetadataLoadSuccess,
     JsonReadCompleted, LastCheckpointReadCompleted, LastCheckpointReadOutcome,
-    LogSegmentLoadFailure, LogSegmentLoadSuccess, LogSegmentLoadType, MetricEvent, MetricId,
-    MetricIdentity, ParquetReadCompleted, ProtocolMetadataLoadFailure, ProtocolMetadataLoadSuccess,
+    LogSegmentLoadFailure, LogSegmentLoadSuccess, LogSegmentLoadType, MetricContext, MetricEvent,
+    MetricId, ParquetReadCompleted, ProtocolMetadataLoadFailure, ProtocolMetadataLoadSuccess,
     ProtocolMetadataSource, ScanMetadataCompleted, ScanType, SetTransactionLoadSuccess,
     SnapshotBuildFailure, SnapshotBuildSuccess, SnapshotLoadMetricContext, SnapshotLoadType,
     StorageCopyCompleted, StorageListCompleted, StorageReadCompleted, TableType,

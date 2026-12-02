@@ -289,7 +289,7 @@ mod tests {
             .collect();
         assert_eq!(crc_events.len(), 1);
         assert!(
-            matches!(&crc_events[0], MetricEvent::CrcReadSuccess(e) if e.bytes_read > 0 && e.identity.operation_id == context.operation_id && e.identity.correlation_id == context.correlation_id)
+            matches!(&crc_events[0], MetricEvent::CrcReadSuccess(e) if e.bytes_read > 0 && e.ctx.operation_id == context.operation_id && e.ctx.correlation_id == context.correlation_id)
         );
     }
 
@@ -375,8 +375,8 @@ mod tests {
         let events = reporter.events();
         assert!(
             matches!(events.as_slice(), [MetricEvent::CrcReadFailure(event)] if event.reason == expected
-                && event.identity.operation_id == context.operation_id
-                && event.identity.correlation_id == context.correlation_id),
+                && event.ctx.operation_id == context.operation_id
+                && event.ctx.correlation_id == context.correlation_id),
             "expected one CRC failure with reason {expected}: {events:?}"
         );
     }

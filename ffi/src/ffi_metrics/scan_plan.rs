@@ -3,7 +3,7 @@
 use delta_kernel::metrics as kernel;
 use delta_kernel::scan::StructStats;
 
-use super::{MetricEvent, MetricIdentity};
+use super::{MetricContext, MetricEvent};
 use crate::checkpoint::{FfiCheckpointMetrics, visit};
 use crate::delta_types::{FfiColumnName, FfiColumnNameArray};
 use crate::scan::{FfiPartitionValuesOptions, FfiStatsOptions};
@@ -35,8 +35,7 @@ pub enum ReplayBase {
 /// for the metric callback; copy every retained value before returning.
 #[repr(C)]
 pub struct ScanPlanReport {
-    /// Identity shared by the operation's metric events.
-    pub identity: MetricIdentity,
+    pub ctx: MetricContext,
     pub outcome: ScanPlanOutcome,
     pub duration_ns: u64,
 
@@ -111,7 +110,7 @@ pub(super) fn with_event<F: FnOnce(MetricEvent)>(event: &kernel::ScanPlanReport,
                 duration_ns: metrics.duration_ns,
             });
         let record = ScanPlanReport {
-            identity: (&event.identity).into(),
+            ctx: (&event.ctx).into(),
             outcome: match event.outcome {
                 kernel::ScanPlanOutcome::Plan => ScanPlanOutcome::Plan,
                 kernel::ScanPlanOutcome::Empty => ScanPlanOutcome::Empty,
@@ -217,11 +216,11 @@ mod tests {
             None
         };
         let event = kernel::ScanPlanReport {
-            identity: kernel::MetricIdentity {
+            ctx: kernel::MetricContext {
                 table_id: Some("table-test".into()),
                 table_path: Some("s3://bucket/table%20path/".into()),
                 correlation_id: Some("scan-test".into()),
-                ..kernel::MetricIdentity::new(kernel::MetricId::new())
+                ..kernel::MetricContext::new(kernel::MetricId::new())
             },
             outcome: if failed {
                 kernel::ScanPlanOutcome::Error
@@ -264,21 +263,18 @@ mod tests {
                 panic!("expected scan-plan metric");
             };
             assert_eq!(
-                record.identity.operation_id.bytes,
-                event.identity.operation_id.as_bytes()
+                record.ctx.operation_id.bytes,
+                event.ctx.operation_id.as_bytes()
             );
-            assert_eq!(
-                unsafe { String::try_from_slice(&record.identity.table_id) }.unwrap(),
-                "table-test"
-            );
-            assert_eq!(
-                unsafe { String::try_from_slice(&record.identity.table_path) }.unwrap(),
-                "s3://bucket/table%20path/"
-            );
-            assert_eq!(
-                unsafe { String::try_from_slice(&record.identity.correlation_id) }.unwrap(),
-                "scan-test"
-            );
+            for (field, expected) in [
+                (&record.ctx.table_id, "table-test"),
+                (&record.ctx.table_path, "s3://bucket/table%20path/"),
+                (&record.ctx.correlation_id, "scan-test"),
+            ] {
+                let actual = Option::from(field)
+                    .map(|slice| unsafe { String::try_from_slice(slice).unwrap() });
+                assert_eq!(actual.as_deref(), Some(expected));
+            }
             assert_eq!(
                 record.outcome,
                 if failed {

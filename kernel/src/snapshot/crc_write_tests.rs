@@ -100,7 +100,7 @@ fn crc_write_reports_utf8_bytes_and_completes_while_snapshot_is_alive(
     let MetricEvent::ChecksumWriteSuccess(event) = &events[initial_write_count] else {
         panic!("expected ChecksumWriteSuccess");
     };
-    assert_ne!(event.identity.operation_id.as_bytes(), [0; 16]);
+    assert_ne!(event.ctx.operation_id.as_bytes(), [0; 16]);
     assert_eq!(event.resolution_mode, expected_mode);
     assert!(event.duration > Duration::ZERO);
     assert!(event.duration <= elapsed);
@@ -151,14 +151,14 @@ fn crc_write_already_exists_reports_no_bytes(
     let events = write_events(&reporter);
     assert_eq!(events.len(), 2);
     assert_ne!(
-        events[0].identity().operation_id,
-        events[1].identity().operation_id
+        events[0].context().operation_id,
+        events[1].context().operation_id
     );
     let MetricEvent::ChecksumWriteSuccess(event) = &events[1] else {
         panic!("expected ChecksumWriteSuccess");
     };
     assert_eq!(event.outcome, ChecksumWriteOutcome::AlreadyExists);
-    assert_ne!(event.identity.operation_id.as_bytes(), [0; 16]);
+    assert_ne!(event.ctx.operation_id.as_bytes(), [0; 16]);
     assert_eq!(event.resolution_mode, expected_mode);
     assert!(event.duration > Duration::ZERO);
     assert!(event.duration <= elapsed);
@@ -204,7 +204,7 @@ fn crc_write_resolution_or_validation_error_retains_mode_and_duration(
     let MetricEvent::ChecksumWriteFailure(event) = &events[initial_write_count] else {
         panic!("expected ChecksumWriteFailure");
     };
-    assert_ne!(event.identity.operation_id.as_bytes(), [0; 16]);
+    assert_ne!(event.ctx.operation_id.as_bytes(), [0; 16]);
     assert_eq!(event.resolution_mode, expected_mode);
     assert!(event.duration > Duration::ZERO);
     assert!(event.duration <= elapsed);

@@ -71,7 +71,7 @@ fn reader_scopes_are_independent_and_release_their_tokens() {
         .iter()
         .filter_map(|event| match event {
             MetricEvent::SetTransactionLoadSuccess(_)
-            | MetricEvent::SetTransactionLoadFailure { .. } => Some(event.identity().operation_id),
+            | MetricEvent::SetTransactionLoadFailure { .. } => Some(event.context().operation_id),
             _ => None,
         })
         .collect();
@@ -186,7 +186,7 @@ fn domain_reads_use_the_current_request_on_a_shared_snapshot() {
         .into_iter()
         .filter_map(|event| match event {
             MetricEvent::DomainMetadataLoadSuccess(read) => {
-                Some((read.identity.operation_id, read.identity.correlation_id))
+                Some((read.ctx.operation_id, read.ctx.correlation_id))
             }
             _ => None,
         })
@@ -241,7 +241,7 @@ fn reader_preserves_metadata_metrics_and_errors(#[values(false, true)] cancelled
             | MetricEvent::SetTransactionLoadFailure { .. } => true,
             _ => continue,
         };
-        assert_ne!(event.identity().operation_id.as_bytes(), [0; 16]);
+        assert_ne!(event.context().operation_id.as_bytes(), [0; 16]);
         assert_eq!(failed, cancelled);
         metadata_events += 1;
     }

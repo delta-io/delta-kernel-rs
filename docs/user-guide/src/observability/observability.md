@@ -124,25 +124,25 @@ When a snapshot loads, you'll see output like:
 Every callback receives a `MetricEvent` enum value. Events fall into three
 categories: snapshot lifecycle, scan metadata, and storage/file I/O.
 
-Every metric event exposes its owned identity through `MetricEvent::identity()`. Event payloads
-store it in `identity`, with an operation ID and optional correlation ID, table metadata ID, and
+Every metric event exposes its owned `MetricContext` through `MetricEvent::context()`. Event payloads
+store it in `ctx`, with an operation ID and optional correlation ID, table metadata ID, and
 table-root URL. The optional fields remain unset when the emitting operation lacks that context.
 Table identity is available on scan-plan reports; other events leave it unset.
 
 ### Snapshot lifecycle events
 
 These events track the process of loading a [Snapshot](../concepts/architecture.md)
-from the Delta log. Each carries an `identity.operation_id` (`MetricId`) that ties all
+from the Delta log. Each carries a `ctx.operation_id` (`MetricId`) that ties all
 events from the same snapshot load together.
 
 | Event | Fields | What it measures |
 |-------|--------|------------------|
-| `LogSegmentLoadSuccess` | `identity.operation_id`, `duration`, `num_commit_files`, `num_checkpoint_files`, `num_compaction_files`, `has_latest_crc_file` | Time to list and organize log files into a log segment. |
-| `LogSegmentLoadFailure` | `identity.operation_id`, `duration` | Time spent before log segment loading failed. |
-| `ProtocolMetadataLoadSuccess` | `identity.operation_id`, `duration` | Time to read protocol and metadata actions from the log. |
-| `ProtocolMetadataLoadFailure` | `identity.operation_id`, `duration` | Time spent before protocol/metadata loading failed. |
-| `SnapshotBuildSuccess` | `identity.operation_id`, `version`, `duration` | End-to-end snapshot creation, including the table version that was loaded. |
-| `SnapshotBuildFailure` | `identity.operation_id`, `duration` | Time spent before snapshot creation failed. Use this to track error rates. |
+| `LogSegmentLoadSuccess` | `ctx.operation_id`, `duration`, `num_commit_files`, `num_checkpoint_files`, `num_compaction_files`, `has_latest_crc_file` | Time to list and organize log files into a log segment. |
+| `LogSegmentLoadFailure` | `ctx.operation_id`, `duration` | Time spent before log segment loading failed. |
+| `ProtocolMetadataLoadSuccess` | `ctx.operation_id`, `duration` | Time to read protocol and metadata actions from the log. |
+| `ProtocolMetadataLoadFailure` | `ctx.operation_id`, `duration` | Time spent before protocol/metadata loading failed. |
+| `SnapshotBuildSuccess` | `ctx.operation_id`, `version`, `duration` | End-to-end snapshot creation, including the table version that was loaded. |
+| `SnapshotBuildFailure` | `ctx.operation_id`, `duration` | Time spent before snapshot creation failed. Use this to track error rates. |
 
 ### Scan metadata events
 
@@ -151,7 +151,7 @@ parallel scan. It describes the corresponding log replay work:
 
 | Field | Meaning |
 |-------|---------|
-| `identity.operation_id` | Unique ID for this scan, useful for correlation. |
+| `ctx.operation_id` | Unique ID for this scan, useful for correlation. |
 | `scan_type` | Which scan path produced the event (see below). |
 | `duration` | Wall-clock time from scan start to iterator exhaustion. |
 | `num_add_files_seen` | Add actions in replay input before predicate filtering and deduplication. Includes checkpoint and delta files. |
@@ -180,7 +180,7 @@ For `parallel_scan_metadata`, `finish()` emits the sequential-phase event. If it
 returns parallel work, call `state.log_metrics()` exactly once after all workers
 complete to emit the parallel-phase event. Action counts and timings are phase-local;
 `peak_hash_set_size` is the whole-scan high-water mark and should not be combined.
-Join the two events by `identity.operation_id` to obtain whole-scan metrics.
+Join the two events by `ctx.operation_id` to obtain whole-scan metrics.
 
 ### Storage and file I/O events
 
@@ -197,8 +197,8 @@ snapshot build's operation and correlation IDs.
 | `StorageCopyCompleted` | `duration` | A storage copy/rename call. |
 | `JsonReadCompleted` | `num_files`, `bytes_read` | One `JsonHandler::read_json_files` call completed. `bytes_read` is the sum of on-disk file sizes. |
 | `ParquetReadCompleted` | `num_files`, `bytes_read` | One `ParquetHandler::read_parquet_files` call completed. `bytes_read` is the sum of on-disk file sizes. |
-| `CrcReadSuccess` | `identity.operation_id`, `identity.correlation_id`, `duration`, `bytes_read` | One CRC file read and parsed successfully. `bytes_read` is the raw byte count from storage. |
-| `CrcReadFailure` | `identity.operation_id`, `identity.correlation_id`, `reason` | An attempted CRC read failed. The reason distinguishes missing files, empty reads, parsing or validation failures, storage errors, and cancellation. An unset or unrecognized reason reports `error`. Non-cancellation failures allow log replay. |
+| `CrcReadSuccess` | `ctx.operation_id`, `ctx.correlation_id`, `duration`, `bytes_read` | One CRC file read and parsed successfully. `bytes_read` is the raw byte count from storage. |
+| `CrcReadFailure` | `ctx.operation_id`, `ctx.correlation_id`, `reason` | An attempted CRC read failed. The reason distinguishes missing files, empty reads, parsing or validation failures, storage errors, and cancellation. An unset or unrecognized reason reports `error`. Non-cancellation failures allow log replay. |
 
 > [!NOTE]
 > If you implement a custom `JsonHandler` or `ParquetHandler`, call
@@ -221,7 +221,7 @@ to count `_last_checkpoint` read attempts and record their duration by outcome. 
 hint normally leads to log listing. A file-not-found error returned directly by storage propagates
 instead of falling back, but still reports `NotFound`. Use snapshot events to measure snapshot
 failures separately from hint availability. The hint event shares the snapshot build's
-`identity.operation_id` and optional `identity.correlation_id`.
+`ctx.operation_id` and optional `ctx.correlation_id`.
 
 ### Checksum write events
 
@@ -234,7 +234,7 @@ for the call's behavior.
 
 ## Correlating events with MetricId
 
-Every event includes `identity.operation_id` of type `MetricId`. This is a
+Every event includes `ctx.operation_id` of type `MetricId`. This is a
 UUID that uniquely identifies an operation instance. The main events for a snapshot
 load share the same `MetricId`:
 
@@ -243,7 +243,7 @@ load share the same `MetricId`:
 3. `SnapshotBuildSuccess` or `SnapshotBuildFailure` (final outcome and total duration)
 
 Checkpoint hint and CRC reads use that same ID when they occur. Connectors can also supply
-a `identity.correlation_id` for their request.
+a correlation ID for their request, available as `ctx.correlation_id`.
 
 You can store the `MetricId` in your monitoring system as a trace ID or
 correlation key. Because everything flows through `tracing`, you can also
@@ -288,15 +288,15 @@ impl MetricsReporter for CorrelatingReporter {
         match event {
             // 1. Buffer each intermediate step, success OR failure, under its operation_id.
             //    `ref e` borrows the id so `event` can still move into the buffer.
-            MetricEvent::LogSegmentLoadSuccess(ref e) => self.buffer(e.identity.operation_id, event),
-            MetricEvent::LogSegmentLoadFailure(ref e) => self.buffer(e.identity.operation_id, event),
-            MetricEvent::ProtocolMetadataLoadSuccess(ref e) => self.buffer(e.identity.operation_id, event),
-            MetricEvent::ProtocolMetadataLoadFailure(ref e) => self.buffer(e.identity.operation_id, event),
+            MetricEvent::LogSegmentLoadSuccess(ref e) => self.buffer(e.ctx.operation_id, event),
+            MetricEvent::LogSegmentLoadFailure(ref e) => self.buffer(e.ctx.operation_id, event),
+            MetricEvent::ProtocolMetadataLoadSuccess(ref e) => self.buffer(e.ctx.operation_id, event),
+            MetricEvent::ProtocolMetadataLoadFailure(ref e) => self.buffer(e.ctx.operation_id, event),
 
             // 2. The terminal event drains the group. The buffered steps reconstruct the
             //    timeline; on failure, the last step shows where the build broke.
             MetricEvent::SnapshotBuildSuccess(e) => {
-                let steps = self.drain(e.identity.operation_id);
+                let steps = self.drain(e.ctx.operation_id);
                 println!(
                     "Snapshot v{} completed in {:?} ({} sub-events)",
                     e.version,
@@ -305,10 +305,10 @@ impl MetricsReporter for CorrelatingReporter {
                 );
             }
             MetricEvent::SnapshotBuildFailure(e) => {
-                let steps = self.drain(e.identity.operation_id);
+                let steps = self.drain(e.ctx.operation_id);
                 println!(
                     "Snapshot {} failed after {:?} ({} sub-events); last step: {:?}",
-                    e.identity.operation_id,
+                    e.ctx.operation_id,
                     e.duration,
                     steps.len(),
                     steps.last()

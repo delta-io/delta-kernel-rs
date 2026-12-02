@@ -1544,9 +1544,9 @@ impl Scan {
             },
             ..ScanPlanReport::new()
         };
-        report.identity.table_id = Some(metadata.id().into());
-        report.identity.table_path = Some(self.snapshot.table_root().as_str().into());
-        report.identity.correlation_id = self.correlation_id.clone();
+        report.ctx.table_id = Some(metadata.id().into());
+        report.ctx.table_path = Some(self.snapshot.table_root().as_str().into());
+        report.ctx.correlation_id = self.correlation_id.clone();
         let result = self.declarative_metadata_scan_plan_inner(engine, &mut report);
         report.outcome = match &result {
             Ok(Some(plan)) => {

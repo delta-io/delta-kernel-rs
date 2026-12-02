@@ -231,7 +231,7 @@ mod tests {
         let MetricEvent::StorageListCompleted(e) = listed else {
             unreachable!();
         };
-        assert_ne!(e.identity.operation_id.as_bytes(), [0; 16]);
+        assert_ne!(e.ctx.operation_id.as_bytes(), [0; 16]);
         assert_eq!(e.num_files, 2);
     }
 
@@ -255,7 +255,7 @@ mod tests {
         let MetricEvent::StorageReadCompleted(e) = read else {
             unreachable!();
         };
-        assert_ne!(e.identity.operation_id.as_bytes(), [0; 16]);
+        assert_ne!(e.ctx.operation_id.as_bytes(), [0; 16]);
         assert_eq!(e.num_files, 2);
         assert_eq!(e.bytes_read, 40);
     }

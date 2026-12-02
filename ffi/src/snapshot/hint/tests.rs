@@ -322,7 +322,7 @@ fn snapshot_hint_build_preserves_correlation_id() {
     assert_eq!(completions.len(), 1);
     assert_eq!(completions[0].load_type, SnapshotLoadType::SnapshotHint);
     assert_eq!(
-        completions[0].identity.correlation_id.as_deref(),
+        completions[0].ctx.correlation_id.as_deref(),
         Some("hint-request")
     );
     unsafe {

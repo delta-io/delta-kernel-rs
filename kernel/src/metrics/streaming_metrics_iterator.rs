@@ -197,7 +197,7 @@ mod tests {
         // THEN: a failed item contributes no counts, and the completion preserves the initial ID.
         let events = reporter.events();
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].identity().operation_id, operation_id);
+        assert_eq!(events[0].context().operation_id, operation_id);
         match &events[0] {
             MetricEvent::StorageReadCompleted(e) => assert_eq!((e.num_files, e.bytes_read), (1, 8)),
             MetricEvent::StorageListCompleted(e) => assert_eq!(e.num_files, 1),

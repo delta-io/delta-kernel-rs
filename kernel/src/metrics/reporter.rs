@@ -44,7 +44,7 @@ impl LoggingMetricsReporter {
 
 impl MetricsReporter for LoggingMetricsReporter {
     fn report(&self, metric: MetricEvent) {
-        let identity = metric.identity();
+        let ctx = metric.context();
         // event! needs a constant level. Detach from the parent span so the log line carries the
         // event payload alone, not the span context that produced it.
         macro_rules! log_metric {
@@ -52,10 +52,10 @@ impl MetricsReporter for LoggingMetricsReporter {
                 event!(
                     parent: Span::none(),
                     $level,
-                    operation_id = %identity.operation_id,
-                    correlation_id = identity.correlation_id.as_deref(),
-                    table_id = identity.table_id.as_deref(),
-                    table_path = identity.table_path.as_deref(),
+                    operation_id = %ctx.operation_id,
+                    correlation_id = ctx.correlation_id.as_deref(),
+                    table_id = ctx.table_id.as_deref(),
+                    table_path = ctx.table_path.as_deref(),
                     "{metric}"
                 )
             };
@@ -349,7 +349,7 @@ mod tests {
     use tracing_subscriber::{Layer, Registry, registry, reload};
     use uuid::Uuid;
 
-    use super::ReportGeneratorLayer;
+    use super::{LoggingMetricsReporter, MetricsReporter as _, ReportGeneratorLayer};
     use crate::checkpoint::{CheckpointInfo, SelectedCheckpointType};
     use crate::metrics::events::{
         SNAPSHOT_COMPLETED_SPAN, SnapshotLoadMetricContext, emit_log_segment_load_failure,
@@ -358,7 +358,7 @@ mod tests {
     use crate::metrics::{
         CheckpointOutputStats, CheckpointProcessingStats, CheckpointWriteMode,
         CheckpointWriteOutcome, CheckpointWriteStats, CrcReadFailureReason,
-        LastCheckpointReadOutcome, MetricEvent, MetricId, MetricIdentity, ScanPlanOutcome,
+        LastCheckpointReadOutcome, MetricContext, MetricEvent, MetricId, ScanPlanOutcome,
         ScanPlanReport, WithMetricsReporterLayer as _, emit_scan_plan_completed,
     };
     use crate::scan::{PartitionValuesOptions, StatsOptions};
@@ -491,11 +491,11 @@ mod tests {
             )
         });
         let report = ScanPlanReport {
-            identity: MetricIdentity {
+            ctx: MetricContext {
                 table_id: Some("table-test".into()),
                 table_path: Some("s3://bucket/table%20path/".into()),
                 correlation_id: with_checkpoint.then(|| Arc::from("")),
-                ..MetricIdentity::new(MetricId::new())
+                ..MetricContext::new(MetricId::new())
             },
             outcome: ScanPlanOutcome::Plan,
             duration_ns: 17,
@@ -548,7 +548,7 @@ mod tests {
         match (accepted, events.as_slice()) {
             (false, []) => {}
             (true, [MetricEvent::ScanPlanGenerationCompleted(actual)]) => {
-                assert_eq!(events[0].identity(), &report.identity);
+                assert_eq!(events[0].context(), &report.ctx);
                 assert_eq!(format!("{actual:?}"), format!("{report:?}"));
             }
             _ => panic!("unexpected scan-plan completions: {events:?}"),
@@ -611,13 +611,15 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::json(crate::metrics::emit_json_read_completed)]
-    #[case::parquet(crate::metrics::emit_parquet_read_completed)]
-    #[case::list(|id, n, b| crate::metrics::emit_storage_span(id, "list_completed", Duration::ZERO, n, b))]
-    #[case::read(|id, n, b| crate::metrics::emit_storage_span(id, "read_completed", Duration::ZERO, n, b))]
-    #[case::copy(|id, n, b| crate::metrics::emit_storage_span(id, "copy_completed", Duration::ZERO, n, b))]
-    fn handler_events_preserve_operation_id(
+    #[case::json(crate::metrics::emit_json_read_completed, false)]
+    #[case::parquet(crate::metrics::emit_parquet_read_completed, false)]
+    #[case::list(|id, n, b| crate::metrics::emit_storage_span(id, "list_completed", Duration::ZERO, n, b), false)]
+    #[case::read(|id, n, b| crate::metrics::emit_storage_span(id, "read_completed", Duration::ZERO, n, b), false)]
+    #[case::copy(|id, n, b| crate::metrics::emit_storage_span(id, "copy_completed", Duration::ZERO, n, b), false)]
+    #[case::copy_with_context(|id, n, b| crate::metrics::emit_storage_span(id, "copy_completed", Duration::ZERO, n, b), true)]
+    fn handler_events_and_logging_preserve_context(
         #[case] emit: fn(MetricId, u64, u64),
+        #[case] with_context: bool,
         #[values(
             tracing::Level::ERROR,
             tracing::Level::WARN,
@@ -627,25 +629,42 @@ mod tests {
         )]
         level: tracing::Level,
     ) {
+        // GIVEN: a handler emits a completion carrying the ID created when its call began.
         let reporter = Arc::new(CapturingReporter::default());
         let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let operation_id = MetricId::new();
         emit(operation_id, 2, 37);
-        let events = reporter.events();
+        let mut events = reporter.events();
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].identity().operation_id, operation_id);
-        let logs = capture_logs(|| {
-            super::MetricsReporter::report(
-                &super::LoggingMetricsReporter::new(level),
-                events[0].clone(),
-            )
-        });
+        assert_eq!(events[0].context().operation_id, operation_id);
+        if with_context {
+            // Copy events omit context from Display, so only structured fields can expose it.
+            let MetricEvent::StorageCopyCompleted(event) = &mut events[0] else {
+                panic!("expected StorageCopyCompleted");
+            };
+            event.ctx.correlation_id = Some("copy-request".into());
+            event.ctx.table_id = Some("copy-table-id".into());
+            event.ctx.table_path = Some("memory:///copy-table/".into());
+        }
+
+        // WHEN: the reporter writes the metric at the configured level.
+        let logs = capture_logs(|| LoggingMetricsReporter::new(level).report(events[0].clone()));
+
+        // THEN: structured fields retain the operation ID and each optional context value.
         assert!(
             logs.contains(&format!("operation_id={operation_id}")),
             "{logs}"
         );
-        for field in ["correlation_id=", "table_id=", "table_path="] {
-            assert!(!logs.contains(field), "{logs}");
+        for (field, expected) in [
+            ("correlation_id", "copy-request"),
+            ("table_id", "copy-table-id"),
+            ("table_path", "memory:///copy-table/"),
+        ] {
+            if with_context {
+                assert!(logs.contains(&format!("{field}=\"{expected}\"")), "{logs}");
+            } else {
+                assert!(!logs.contains(&format!("{field}=")), "{logs}");
+            }
         }
     }
 
@@ -806,7 +825,7 @@ mod tests {
             (MetricEvent::CheckpointWriteFailure(event), true) => (
                 event.mode,
                 event.duration,
-                event.identity.operation_id,
+                event.ctx.operation_id,
                 event.version,
                 event.processing_stats,
                 event.output_stats,
@@ -827,7 +846,7 @@ mod tests {
                 (
                     event.mode,
                     event.duration,
-                    event.identity.operation_id,
+                    event.ctx.operation_id,
                     event.version,
                     event.processing_stats,
                     event.output_stats,

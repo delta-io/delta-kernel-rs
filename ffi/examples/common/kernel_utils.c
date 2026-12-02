@@ -404,11 +404,25 @@ void print_log_segment_load_type(LogSegmentLoadType lt) {
 #define PM_SLICE(s, f) ((s).f.len>0?printf("  " #f ": %.*s,\n", (int)(s).f.len, (s).f.ptr):printf("  " #f ": \"\",\n"))
 
 // print out metrics as json(ish) objects
-static void print_metric_identity(const MetricIdentity* identity) {
-  PM_ID(*identity, operation_id);
-  PM_SLICE(*identity, correlation_id);
-  PM_SLICE(*identity, table_id);
-  PM_SLICE(*identity, table_path);
+static void print_optional_metric_string(const char* name,
+                                         const OptionalValueKernelStringSlice* value) {
+  if (value->tag == SomeKernelStringSlice) {
+    KernelStringSlice slice = value->some;
+    if (slice.len > 0) {
+      printf("  %s: %.*s,\n", name, (int)slice.len, slice.ptr);
+    } else {
+      printf("  %s: \"\",\n", name);
+    }
+  } else {
+    printf("  %s: null,\n", name);
+  }
+}
+
+static void print_metric_context(const MetricContext* ctx) {
+  PM_ID(*ctx, operation_id);
+  print_optional_metric_string("correlation_id", &ctx->correlation_id);
+  print_optional_metric_string("table_id", &ctx->table_id);
+  print_optional_metric_string("table_path", &ctx->table_path);
 }
 
 void print_metric(MetricEvent event) {
@@ -416,7 +430,7 @@ void print_metric(MetricEvent event) {
   case MetricEventLogSegmentLoadSuccess:
     PM_START(LogSegmentLoadSuccess);
     LogSegmentLoadSuccess lsls = event.log_segment_load_success;
-    print_metric_identity(&lsls.identity);
+    print_metric_context(&lsls.ctx);
     print_table_type(lsls.table_type);
     print_log_segment_load_type(lsls.load_type);
     PM_U64(lsls, duration_ns);
@@ -431,7 +445,7 @@ void print_metric(MetricEvent event) {
   case MetricEventLogSegmentLoadFailure:
     PM_START(LogSegmentLoadFailure);
     LogSegmentLoadFailure lslf = event.log_segment_load_failure;
-    print_metric_identity(&lslf.identity);
+    print_metric_context(&lslf.ctx);
     print_table_type(lslf.table_type);
     print_log_segment_load_type(lslf.load_type);
     PM_U64(lslf, duration_ns);
@@ -441,7 +455,7 @@ void print_metric(MetricEvent event) {
   case MetricEventProtocolMetadataLoadSuccess:
     PM_START(ProtocolMetadataLoadSuccess);
     ProtocolMetadataLoadSuccess pmls = event.protocol_metadata_load_success;
-    print_metric_identity(&pmls.identity);
+    print_metric_context(&pmls.ctx);
     print_table_type(pmls.table_type);
     print_log_segment_load_type(pmls.load_type);
     PM_U64(pmls, duration_ns);
@@ -451,7 +465,7 @@ void print_metric(MetricEvent event) {
   case MetricEventProtocolMetadataLoadFailure:
     PM_START(ProtocolMetadataLoadFailure);
     ProtocolMetadataLoadFailure pmlf = event.protocol_metadata_load_failure;
-    print_metric_identity(&pmlf.identity);
+    print_metric_context(&pmlf.ctx);
     print_table_type(pmlf.table_type);
     print_log_segment_load_type(pmlf.load_type);
     PM_U64(pmlf, duration_ns);
@@ -461,7 +475,7 @@ void print_metric(MetricEvent event) {
   case MetricEventSnapshotBuildSuccess:
     PM_START(SnapshotBuildSuccess);
     SnapshotBuildSuccess sbs = event.snapshot_build_success;
-    print_metric_identity(&sbs.identity);
+    print_metric_context(&sbs.ctx);
     print_table_type(sbs.table_type);
     print_load_type(sbs.load_type);
     PM_U64(sbs, version);
@@ -472,7 +486,7 @@ void print_metric(MetricEvent event) {
   case MetricEventSnapshotBuildFailure:
     PM_START(SnapshotBuildFailure);
     SnapshotBuildFailure slf = event.snapshot_build_failure;
-    print_metric_identity(&slf.identity);
+    print_metric_context(&slf.ctx);
     print_table_type(slf.table_type);
     print_load_type(slf.load_type);
     PM_U64(slf, duration_ns);
@@ -482,7 +496,7 @@ void print_metric(MetricEvent event) {
   case MetricEventTransactionCommitSuccess:
     PM_START(TransactionCommitSuccess);
     TransactionCommitSuccess tcs = event.transaction_commit_success;
-    print_metric_identity(&tcs.identity);
+    print_metric_context(&tcs.ctx);
     print_table_type(tcs.table_type);
     PM_U64(tcs, commit_version);
     PM_U64(tcs, num_add_files);
@@ -502,7 +516,7 @@ void print_metric(MetricEvent event) {
   case MetricEventTransactionCommitFailure:
     PM_START(TransactionCommitFailure);
     TransactionCommitFailure tcf = event.transaction_commit_failure;
-    print_metric_identity(&tcf.identity);
+    print_metric_context(&tcf.ctx);
     print_table_type(tcf.table_type);
     printf("  reason:");
     switch (tcf.reason) {
@@ -516,7 +530,7 @@ void print_metric(MetricEvent event) {
   case MetricEventDomainMetadataLoadSuccess:
     PM_START(DomainMetadataLoadSuccess);
     DomainMetadataLoadSuccess dmls = event.domain_metadata_load_success;
-    print_metric_identity(&dmls.identity);
+    print_metric_context(&dmls.ctx);
     PM_BOOL(dmls, from_cache);
     PM_U64(dmls, num_domains_returned);
     PM_U64(dmls, duration_ns);
@@ -526,14 +540,14 @@ void print_metric(MetricEvent event) {
   case MetricEventDomainMetadataLoadFailure:
     PM_START(DomainMetadataLoadFailure);
     ReadFailure dmlf = event.domain_metadata_load_failure;
-    print_metric_identity(&dmlf.identity);
+    print_metric_context(&dmlf.ctx);
     PM_END;
     return;
 
   case MetricEventSetTransactionLoadSuccess:
     PM_START(SetTransactionLoadSuccess);
     SetTransactionLoadSuccess stls = event.set_transaction_load_success;
-    print_metric_identity(&stls.identity);
+    print_metric_context(&stls.ctx);
     PM_BOOL(stls, from_cache);
     PM_BOOL(stls, found);
     PM_U64(stls, duration_ns);
@@ -542,14 +556,14 @@ void print_metric(MetricEvent event) {
 
   case MetricEventSetTransactionLoadFailure:
     PM_START(SetTransactionLoadFailure);
-    print_metric_identity(&event.set_transaction_load_failure.identity);
+    print_metric_context(&event.set_transaction_load_failure.ctx);
     PM_END;
     return;
 
   case MetricEventCrcReadSuccess:
     PM_START(CrcReadSuccess);
     CrcReadSuccess crs = event.crc_read_success;
-    print_metric_identity(&crs.identity);
+    print_metric_context(&crs.ctx);
     PM_U64(crs, bytes_read);
     PM_U64(crs, duration_ns);
     PM_END;
@@ -558,7 +572,7 @@ void print_metric(MetricEvent event) {
   case MetricEventCrcReadFailure:
     PM_START(CrcReadFailure);
     CrcReadFailure crf = event.crc_read_failure;
-    print_metric_identity(&crf.identity);
+    print_metric_context(&crf.ctx);
     printf("  reason:");
     switch (crf.reason) {
     case CrcReadFailureReasonNotFound: printf(" NotFound,\n"); break;
@@ -573,7 +587,7 @@ void print_metric(MetricEvent event) {
   case MetricEventCheckpointWriteSuccess:
     PM_START(CheckpointWriteSuccess);
     CheckpointWriteSuccess cps = event.checkpoint_write_success;
-    print_metric_identity(&cps.identity);
+    print_metric_context(&cps.ctx);
     PM_U64(cps, version);
     printf("  outcome: %d,\n", cps.outcome.tag);
     PM_U64(cps, mode);
@@ -603,7 +617,7 @@ void print_metric(MetricEvent event) {
   case MetricEventCheckpointWriteFailure:
     PM_START(CheckpointWriteFailure);
     CheckpointWriteFailure cpf = event.checkpoint_write_failure;
-    print_metric_identity(&cpf.identity);
+    print_metric_context(&cpf.ctx);
     PM_U64(cpf, version);
     PM_U64(cpf, mode);
     PM_U64(cpf, duration_ns);
@@ -624,7 +638,7 @@ void print_metric(MetricEvent event) {
   case MetricEventJsonReadCompleted:
     PM_START(MetricEventJsonReadCompleted);
     JsonReadCompleted jrc = event.json_read_completed;
-    print_metric_identity(&jrc.identity);
+    print_metric_context(&jrc.ctx);
     PM_U64(jrc, num_files);
     PM_U64(jrc, bytes_read);
     PM_END;
@@ -633,7 +647,7 @@ void print_metric(MetricEvent event) {
   case MetricEventParquetReadCompleted:
     PM_START(MetricEventParquetReadCompleted);
     ParquetReadCompleted prc = event.parquet_read_completed;
-    print_metric_identity(&prc.identity);
+    print_metric_context(&prc.ctx);
     PM_U64(prc, num_files);
     PM_U64(prc, bytes_read);
     PM_END;
@@ -642,7 +656,7 @@ void print_metric(MetricEvent event) {
   case MetricEventScanMetadataCompleted:
     PM_START(ScanMetadataCompleted);
     ScanMetadataCompleted smc = event.scan_metadata_completed;
-    print_metric_identity(&smc.identity);
+    print_metric_context(&smc.ctx);
     print_table_type(smc.table_type);
     printf("  scan_type:");
     switch (smc.scan_type) {
@@ -668,7 +682,7 @@ void print_metric(MetricEvent event) {
   case MetricEventStorageListCompleted:
     PM_START(MetricEventStorageListCompleted);
     StorageListCompleted slc = event.storage_list_completed;
-    print_metric_identity(&slc.identity);
+    print_metric_context(&slc.ctx);
     PM_U64(slc, duration_ns);
     PM_U64(slc, num_files);
     PM_END;
@@ -677,7 +691,7 @@ void print_metric(MetricEvent event) {
   case MetricEventStorageReadCompleted:
     PM_START(MetricEventStorageReadCompleted);
     StorageReadCompleted src = event.storage_read_completed;
-    print_metric_identity(&src.identity);
+    print_metric_context(&src.ctx);
     PM_U64(src, duration_ns);
     PM_U64(src, num_files);
     PM_U64(src, bytes_read);
@@ -687,7 +701,7 @@ void print_metric(MetricEvent event) {
   case MetricEventStorageCopyCompleted:
     PM_START(MetricEventStorageCopyCompleted);
     StorageCopyCompleted scc = event.storage_copy_completed;
-    print_metric_identity(&scc.identity);
+    print_metric_context(&scc.ctx);
     PM_U64(scc, duration_ns);
     PM_END;
     return;
@@ -695,7 +709,7 @@ void print_metric(MetricEvent event) {
   case MetricEventLastCheckpointReadCompleted:
     PM_START(LastCheckpointReadCompleted);
     LastCheckpointReadCompleted hint = event.last_checkpoint_read_completed;
-    print_metric_identity(&hint.identity);
+    print_metric_context(&hint.ctx);
     printf("  outcome:");
     switch (hint.outcome) {
     case LastCheckpointReadOutcomeSuccess: printf(" Success,\n"); break;

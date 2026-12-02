@@ -243,12 +243,12 @@ mod tests {
         let events = reporter.events();
         assert_eq!(events.len(), 2);
         assert_ne!(
-            events[0].identity().operation_id,
-            events[1].identity().operation_id
+            events[0].context().operation_id,
+            events[1].context().operation_id
         );
         for event in events {
-            assert_ne!(event.identity().operation_id.as_bytes(), [0; 16]);
-            assert!(event.identity().correlation_id.is_none());
+            assert_ne!(event.context().operation_id.as_bytes(), [0; 16]);
+            assert!(event.context().correlation_id.is_none());
             let MetricEvent::ParquetReadCompleted(event) = event else {
                 panic!("expected ParquetReadCompleted");
             };
