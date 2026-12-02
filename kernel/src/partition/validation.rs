@@ -261,10 +261,14 @@ fn validate_types(
         }
         if would_serialize_to_null(value) {
             if !field.nullable {
-                return Err(KernelError::invalid_partition_values(format!(
+                let source = KernelError::invalid_partition_values(format!(
                     "partition column '{col_name}' is not nullable but received a value that \
                      serializes to null (null scalar, empty string, or empty binary)"
-                ))
+                ));
+                return Err(DeltaError::not_null_constraint_violated(
+                    col_name,
+                    Some(Box::new(source)),
+                )
                 .into());
             }
             continue;
@@ -607,9 +611,24 @@ mod tests {
         #[case] data_type: DataType,
         #[case] value: Scalar,
     ) {
-        let err = assert_type_err(data_type, value);
-        assert!(err.contains("not nullable"), "{err}");
-        assert!(err.contains("'p'"), "{err}");
+        let schema = schema! { not_null "p": (data_type) };
+        let values = HashMap::from([("p".to_string(), value)]);
+        let error = validate_types(&schema, &values).unwrap_err();
+        let crate::Error::Delta(error) = error else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(error.name(), "DELTA_NOT_NULL_CONSTRAINT_VIOLATED");
+        assert_eq!(error.sql_state(), Some("23502"));
+        assert_eq!(error.parameters()[0].name(), "columnName");
+        assert_eq!(error.parameters()[0].value(), "p");
+        assert!(matches!(
+            std::error::Error::source(&error)
+                .unwrap()
+                .downcast_ref::<KernelError>()
+                .unwrap()
+                .without_backtrace(),
+            KernelError::InvalidPartitionValues(_)
+        ));
     }
 
     /// Type mismatch: every non-null Scalar variant against the wrong schema type.

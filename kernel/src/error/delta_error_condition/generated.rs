@@ -38,6 +38,8 @@ pub enum DeltaErrorCondition {
     DeltaInvalidPartitionColumnType,
     /// `DELTA_LOG_FILE_NOT_FOUND` (SQLSTATE `42K03`).
     DeltaLogFileNotFound,
+    /// `DELTA_NOT_NULL_CONSTRAINT_VIOLATED` (SQLSTATE `23502`).
+    DeltaNotNullConstraintViolated,
     /// `DELTA_PARSING_UNSUPPORTED_DATA_TYPE` (SQLSTATE `KD009`).
     DeltaParsingUnsupportedDataType,
     /// `DELTA_PARTITION_COLUMN_NOT_FOUND` (SQLSTATE `42703`).
@@ -140,6 +142,12 @@ impl DeltaErrorCondition {
                 sql_state: Some("42K03"),
                 parameter_names: &["version", "checkpointVersion", "logPath"],
                 message_template: "Unable to retrieve the delta log files to construct table version <version> starting from checkpoint version <checkpointVersion> at <logPath>.",
+            },
+            Self::DeltaNotNullConstraintViolated => ConditionMetadata {
+                name: "DELTA_NOT_NULL_CONSTRAINT_VIOLATED",
+                sql_state: Some("23502"),
+                parameter_names: &["columnName"],
+                message_template: "NOT NULL constraint violated for column: <columnName>.\n",
             },
             Self::DeltaParsingUnsupportedDataType => ConditionMetadata {
                 name: "DELTA_PARSING_UNSUPPORTED_DATA_TYPE",

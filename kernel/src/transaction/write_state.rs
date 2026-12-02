@@ -159,9 +159,9 @@ impl BoundWriteContextBuilder {
     /// - The connector specifies a row-tracking metadata column that conflicts with another logical
     ///   field.
     ///
-    /// Duplicate partition keys, missing schema columns, and unsupported partition-column types
-    /// return catalog-defined Delta errors. Other validation failures retain their Kernel
-    /// classification.
+    /// Duplicate partition keys, missing schema columns, unsupported partition types, and NOT NULL
+    /// violations return catalog-defined Delta errors. Other validation failures retain their
+    /// Kernel classification.
     pub fn build(self) -> Result<BoundWriteContext> {
         let is_partitioned = !self.write_state.logical_partition_columns.is_empty();
         require!(
@@ -707,7 +707,7 @@ mod tests {
                 physical_name.clone(),
                 Scalar::Null(DataType::INTEGER),
             )]))
-            .contains("is not nullable")
+            .contains("NOT NULL constraint violated")
         );
         if column_mapping_mode != ColumnMappingMode::None {
             assert_ne!(physical_name, "year");
