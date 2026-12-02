@@ -8,6 +8,7 @@ use chrono::Utc;
 use itertools::Itertools;
 use tracing::warn;
 
+use super::super::arrow_utils::NonFiniteFloatEncoderFactory;
 use super::timestamp_timezone::TimestampTimezone;
 use crate::arrow::array::types::*;
 use crate::arrow::array::{
@@ -1169,6 +1170,7 @@ fn to_json_with_timestamp_formats(
             ));
             let options = EncoderOptions::default()
                 .with_struct_mode(StructMode::ObjectOnly)
+                .with_encoder_factory(Arc::new(NonFiniteFloatEncoderFactory))
                 .with_timestamp_format(timestamp_formats.ntz.to_string())
                 .with_timestamp_tz_format(timestamp_formats.tz.to_string());
             let mut encoder = make_encoder(&field, struct_array, &options)?;
@@ -1473,9 +1475,9 @@ mod tests {
     use super::*;
     use crate::arrow::array::{
         ArrayData as ArrowArrayData, ArrayRef, BinaryArray, BooleanArray, Date32Array,
-        DictionaryArray, Float32Array, Float64Array, Int32Array, Int64Array, LargeStringArray,
-        ListArray, MapBuilder, StringArray, StringBuilder, StringViewArray, StructArray,
-        TimestampMicrosecondArray, TimestampMillisecondArray,
+        Decimal128Array, DictionaryArray, Float32Array, Float64Array, Int32Array, Int64Array,
+        LargeStringArray, ListArray, MapBuilder, StringArray, StringBuilder, StringViewArray,
+        StructArray, TimestampMicrosecondArray, TimestampMillisecondArray,
     };
     use crate::arrow::buffer::{OffsetBuffer, ScalarBuffer};
     use crate::arrow::datatypes::{
@@ -3005,6 +3007,148 @@ mod tests {
         let result = evaluate_expression(&expr, &batch, Some(&DataType::STRING)).unwrap();
         let result = result.as_any().downcast_ref::<StringArray>().unwrap();
         result.value(0).to_string()
+    }
+
+    #[rstest]
+    fn test_to_json_preserves_decimal_and_long_bounds(
+        #[values(false, true)] full_precision_timestamps: bool,
+    ) {
+        // GIVEN: decimal bounds that binary floating point cannot represent exactly.
+        let unscaled = 12_345_678_901_234_567_890_123_456_789_012_345_678i128;
+        let decimals: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![unscaled, -unscaled])
+                .with_precision_and_scale(38, 18)
+                .unwrap(),
+        );
+        let integers: ArrayRef = Arc::new(Int64Array::from(vec![i64::MIN, i64::MAX]));
+        let bounds = StructArray::from(
+            RecordBatch::try_from_iter([("amount", decimals), ("count", integers)]).unwrap(),
+        );
+        let batch = RecordBatch::try_from_iter([("bounds", Arc::new(bounds) as ArrayRef)]).unwrap();
+
+        // WHEN: the same JSON operator used for file statistics serializes typed bounds.
+        let op = UnaryExpressionOp::ToJson {
+            full_precision_timestamps,
+        };
+        let result = evaluate_expression(&Expr::unary(op, col!("bounds")), &batch, None).unwrap();
+        let result = result.as_string::<i32>();
+
+        // THEN: every decimal digit and both signed 64-bit limits remain exact numeric tokens.
+        assert_eq!(
+            result.value(0),
+            r#"{"amount":12345678901234567890.123456789012345678,"count":-9223372036854775808}"#
+        );
+        assert_eq!(
+            result.value(1),
+            r#"{"amount":-12345678901234567890.123456789012345678,"count":9223372036854775807}"#
+        );
+
+        // WHEN: a statistics reader decodes the JSON using the declared types.
+        let encoded =
+            RecordBatch::try_from_iter([("json", Arc::new(result.clone()) as ArrayRef)]).unwrap();
+        let schema = schema_ref! {
+            nullable "amount": (DataType::decimal(38, 18).unwrap()),
+            nullable "count": LONG,
+        };
+        let decoded =
+            evaluate_expression(&Expr::parse_json(col!("json"), schema), &encoded, None).unwrap();
+
+        // THEN: the reader reconstructs the original values without a floating-point conversion.
+        let amounts = decoded
+            .as_struct()
+            .column(0)
+            .as_primitive::<Decimal128Type>();
+        let counts = decoded.as_struct().column(1).as_primitive::<Int64Type>();
+        assert_eq!(amounts.values().as_ref(), &[unscaled, -unscaled]);
+        assert_eq!(counts.values().as_ref(), &[i64::MIN, i64::MAX]);
+    }
+
+    #[rstest]
+    fn test_to_json_preserves_floating_point_bounds(
+        #[values(false, true)] double: bool,
+        #[values(false, true)] full_precision_timestamps: bool,
+    ) {
+        // GIVEN: nested floating-point bounds, including signed zero and absent values.
+        let values = vec![
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+            Some(-0.0),
+            Some(1.25),
+            None,
+        ];
+        let values: ArrayRef = if double {
+            Arc::new(Float64Array::from(values))
+        } else {
+            Arc::new(Float32Array::from(
+                values
+                    .into_iter()
+                    .map(|value| value.map(|v| v as f32))
+                    .collect::<Vec<_>>(),
+            ))
+        };
+        let bounds = StructArray::from(vec![(
+            Arc::new(ArrowField::new("value", values.data_type().clone(), true)),
+            values,
+        )]);
+        let stats = StructArray::from(vec![(
+            Arc::new(ArrowField::new(
+                "maxValues",
+                bounds.data_type().clone(),
+                true,
+            )),
+            Arc::new(bounds) as ArrayRef,
+        )]);
+        let batch = RecordBatch::try_from_iter([("stats", Arc::new(stats) as ArrayRef)]).unwrap();
+
+        // WHEN: typed statistics are serialized by the transaction's JSON operator.
+        let op = UnaryExpressionOp::ToJson {
+            full_precision_timestamps,
+        };
+        let result = evaluate_expression(&Expr::unary(op, col!("stats")), &batch, None).unwrap();
+        let result = result.as_string::<i32>();
+
+        // THEN: non-finite bounds remain values, and nulls stay absent.
+        let expected = [
+            r#""NaN""#,
+            r#""Infinity""#,
+            r#""-Infinity""#,
+            "-0.0",
+            "1.25",
+        ];
+        for (row, value) in expected.iter().enumerate() {
+            assert_eq!(
+                result.value(row),
+                format!(r#"{{"maxValues":{{"value":{value}}}}}"#)
+            );
+        }
+        assert_eq!(result.value(5), r#"{"maxValues":{}}"#);
+
+        // WHEN: the statistics reader parses the serialized bounds.
+        let encoded =
+            RecordBatch::try_from_iter([("json", Arc::new(result.clone()) as ArrayRef)]).unwrap();
+        let data_type = if double {
+            DataType::DOUBLE
+        } else {
+            DataType::FLOAT
+        };
+        let schema = schema_ref! {
+            nullable "maxValues": { nullable "value": (data_type) },
+        };
+        let decoded =
+            evaluate_expression(&Expr::parse_json(col!("json"), schema), &encoded, None).unwrap();
+        let values = decoded.as_struct().column(0).as_struct().column(0);
+        let values = cast(values, &ArrowDataType::Float64).unwrap();
+        let values = values.as_primitive::<Float64Type>();
+
+        // THEN: non-finite bounds, signed zero, and nulls round-trip without losing presence.
+        assert!(!values.is_null(0));
+        assert!(values.value(0).is_nan());
+        assert_eq!(values.value(1), f64::INFINITY);
+        assert_eq!(values.value(2), f64::NEG_INFINITY);
+        assert_eq!(values.value(3).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(values.value(4), 1.25);
+        assert!(values.is_null(5));
     }
 
     /// Base64 would render `0xABCD` as `q80=`.

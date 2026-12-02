@@ -24,8 +24,9 @@ use crate::arrow::array::{
 use crate::arrow::buffer::NullBuffer;
 use crate::arrow::compute::{CastOptions, cast_with_options};
 use crate::arrow::datatypes::{
-    DataType as ArrowDataType, Field as ArrowField, FieldRef as ArrowFieldRef,
-    Fields as ArrowFields, Int64Type, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
+    ArrowPrimitiveType, DataType as ArrowDataType, Field as ArrowField, FieldRef as ArrowFieldRef,
+    Fields as ArrowFields, Float32Type, Float64Type, Int64Type, Schema as ArrowSchema,
+    SchemaRef as ArrowSchemaRef,
 };
 use crate::arrow::json::writer::{LineDelimited, NullableEncoder, make_encoder};
 use crate::arrow::json::{Encoder, EncoderFactory, EncoderOptions, ReaderBuilder, WriterBuilder};
@@ -1606,7 +1607,7 @@ impl EncoderFactory for NullValueMapEncoderFactory {
         &self,
         field: &'a ArrowFieldRef,
         array: &'a dyn ArrowArray,
-        _options: &'a EncoderOptions,
+        options: &'a EncoderOptions,
     ) -> KernelResult<Option<NullableEncoder<'a>>, crate::arrow::error::ArrowError> {
         // `make_encoder` needs a new `EncoderOptions` in order to set `with_explicit_nulls`. The
         // lifetime of the created encoder becomes tied to the lifetime of the `EncoderOptions`,
@@ -1617,8 +1618,11 @@ impl EncoderFactory for NullValueMapEncoderFactory {
         // return a `Result`; a per-row wrapper would have to unwrap them.
         match array.data_type() {
             ArrowDataType::Map(_, _) => {
-                static MAP_OPTIONS: LazyLock<EncoderOptions> =
-                    LazyLock::new(|| EncoderOptions::default().with_explicit_nulls(true));
+                static MAP_OPTIONS: LazyLock<EncoderOptions> = LazyLock::new(|| {
+                    EncoderOptions::default()
+                        .with_explicit_nulls(true)
+                        .with_encoder_factory(Arc::new(NonFiniteFloatEncoderFactory))
+                });
                 // A map with non-string keys is valid Arrow but unsupported by Arrow's JSON map
                 // encoder. If every map is null (for example, `[null, null]`), the JSON writer
                 // omits the field and never encodes a key, so preserve that generic behavior.
@@ -1630,7 +1634,59 @@ impl EncoderFactory for NullValueMapEncoderFactory {
                 // key and value encoders for every row.
                 make_encoder(field, array, &MAP_OPTIONS).map(Some)
             }
-            _ => Ok(None),
+            _ => NonFiniteFloatEncoderFactory.make_default_encoder(field, array, options),
+        }
+    }
+}
+
+/// Preserves floating-point bounds that Arrow's default JSON encoder replaces with null.
+#[derive(Debug)]
+pub(crate) struct NonFiniteFloatEncoderFactory;
+
+impl EncoderFactory for NonFiniteFloatEncoderFactory {
+    fn make_default_encoder<'a>(
+        &self,
+        field: &'a ArrowFieldRef,
+        array: &'a dyn ArrowArray,
+        _options: &'a EncoderOptions,
+    ) -> KernelResult<Option<NullableEncoder<'a>>, crate::arrow::error::ArrowError> {
+        static DEFAULT_OPTIONS: LazyLock<EncoderOptions> = LazyLock::new(EncoderOptions::default);
+        let encoder: Box<dyn Encoder + 'a> = match array.data_type() {
+            ArrowDataType::Float32 => Box::new(NonFiniteFloatEncoder {
+                values: array.as_primitive::<Float32Type>(),
+                default: make_encoder(field, array, &DEFAULT_OPTIONS)?,
+            }),
+            ArrowDataType::Float64 => Box::new(NonFiniteFloatEncoder {
+                values: array.as_primitive::<Float64Type>(),
+                default: make_encoder(field, array, &DEFAULT_OPTIONS)?,
+            }),
+            _ => return Ok(None),
+        };
+        Ok(Some(NullableEncoder::new(encoder, array.nulls().cloned())))
+    }
+}
+
+struct NonFiniteFloatEncoder<'a, T: ArrowPrimitiveType> {
+    values: &'a PrimitiveArray<T>,
+    default: NullableEncoder<'a>,
+}
+
+impl<T: ArrowPrimitiveType> Encoder for NonFiniteFloatEncoder<'_, T>
+where
+    T::Native: Into<f64>,
+{
+    fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
+        let value: f64 = self.values.value(idx).into();
+        if value.is_finite() {
+            self.default.encode(idx, out);
+        } else {
+            out.extend_from_slice(if value.is_nan() {
+                b"\"NaN\""
+            } else if value.is_sign_negative() {
+                b"\"-Infinity\""
+            } else {
+                b"\"Infinity\""
+            });
         }
     }
 }
