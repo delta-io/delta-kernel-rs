@@ -70,9 +70,10 @@ pub enum SchemaChange {
 ///
 /// [`SchemaChange`] describes how fields are matched. In terms of column mapping, a field is
 /// matched within the struct that holds it by its physical name, which without column mapping is
-/// its name. Fields keep their identity within one mode and when column mapping is turned on in
-/// `name` mode. Across any other change of the mode, every top-level field is reported as a
-/// [`SchemaChange::DropColumn`] and a [`SchemaChange::AddColumn`].
+/// its name. Fields keep their identity within one mode. When column mapping is turned on in
+/// `name` mode, a field keeps it if its physical name is the name it had before. Across any other
+/// change of the mode, every top-level field is reported as a [`SchemaChange::DropColumn`] and
+/// a [`SchemaChange::AddColumn`].
 ///
 /// The order of the fields of a struct is not compared, and changes to field metadata are not
 /// reported.
@@ -277,6 +278,15 @@ mod tests {
     const NAME: ColumnMappingMode = ColumnMappingMode::Name;
     const ID: ColumnMappingMode = ColumnMappingMode::Id;
 
+    /// Asserts that `actual` holds the changes `expected` in any order: the changes describe a
+    /// difference, not a sequence.
+    fn assert_same_changes(actual: &[SchemaChange], expected: &[SchemaChange]) {
+        assert_eq!(actual.len(), expected.len(), "{actual:?} != {expected:?}");
+        for change in expected {
+            assert!(actual.contains(change), "{actual:?} lacks {change:?}");
+        }
+    }
+
     fn column(path: &[&str]) -> ColumnName {
         ColumnName::new(path.iter().copied())
     }
@@ -440,7 +450,8 @@ mod tests {
         #[case] after: StructType,
         #[case] expected: Vec<SchemaChange>,
     ) {
-        assert_eq!(diff_schemas(&before, NONE, &after, NONE).unwrap(), expected);
+        let changes = diff_schemas(&before, NONE, &after, NONE).unwrap();
+        assert_same_changes(&changes, &expected);
     }
 
     #[rstest]
@@ -492,7 +503,7 @@ mod tests {
         let before = StructType::try_new(before).unwrap();
         let after = StructType::try_new(after).unwrap();
         let changes = diff_schemas(&before, mode, &after, mode).unwrap();
-        assert_eq!(changes, expected);
+        assert_same_changes(&changes, &expected);
     }
 
     #[rstest]
@@ -527,14 +538,14 @@ mod tests {
         vec![stored_as("a", 1, "a"), mapped_int("b", 2)],
         vec![drop_column(&["b"]), add(&[], mapped_int("b", 2))],
     )]
-    fn turning_column_mapping_on_in_name_mode_keeps_the_columns(
+    fn turning_column_mapping_on_in_name_mode_keeps_the_columns_stored_under_their_names(
         #[case] after: Vec<StructField>,
         #[case] expected: Vec<SchemaChange>,
     ) {
         let before = schema! { nullable "a": INTEGER, nullable "b": INTEGER };
         let after = StructType::try_new(after).unwrap();
         let changes = diff_schemas(&before, NONE, &after, NAME).unwrap();
-        assert_eq!(changes, expected);
+        assert_same_changes(&changes, &expected);
     }
 
     #[rstest]
@@ -559,6 +570,6 @@ mod tests {
             add(&[], stored_as("a", 1, "a")),
             add(&[], nested),
         ];
-        assert_eq!(changes, expected);
+        assert_same_changes(&changes, &expected);
     }
 }

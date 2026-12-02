@@ -62,8 +62,9 @@ pub enum FfiSchemaChangeKind {
 /// the table in `snapshot_before_start`.
 ///
 /// `snapshot_before_start` must be the snapshot of the range's table at the version before the
-/// range's start version, whatever the range's ordering. Only its protocol and metadata are
-/// used. Every commit of the range then reports what it changed. For a range that starts at version
+/// range's start version, whatever the range's ordering. Kernel takes the state of the table
+/// from it and does not keep the snapshot. Every commit of the range then reports what it
+/// changed. For a range that starts at version
 /// 0, or whose preceding version can no longer be loaded, use
 /// [`commit_range_get_commit_summary_plan_at_first_version`].
 ///
@@ -96,8 +97,8 @@ pub unsafe extern "C" fn commit_range_get_commit_summary_plan(
 /// available.
 ///
 /// `start_snapshot` must be the snapshot of the range's table at the range's start version,
-/// whatever the range's ordering. Only its protocol and metadata are used. The first commit of
-/// the range then reports no schema changes.
+/// whatever the range's ordering. Kernel takes the state of the table from it and does not keep
+/// the snapshot. The first commit of the range then reports no schema changes.
 /// For a start version other than 0 that is an assumption, which the documentation of
 /// `RangeBase::AtFirstVersion` in the kernel crate describes: call this only if the version
 /// before the start version cannot be loaded.
@@ -166,9 +167,9 @@ pub unsafe extern "C" fn commit_summary_plan_get_plan(
 /// | :---- | :---- | :---- |
 /// | `version` | long, not null | The commit's version. |
 /// | `timestamp` | long, not null | The commit's timestamp in milliseconds since the epoch. |
-/// | `partitionColumns` | array of string, not null | The table's partition columns as of the commit. |
-/// | `partitionColumnsChanged` | boolean, not null | Whether the commit changed the table's partition columns. |
-/// | `rowTrackingEnabled` | boolean, not null | Whether row tracking is enabled on the table as of the commit. |
+/// | `partitionColumns` | array of string, not null | The partition columns as of the commit. |
+/// | `partitionColumnsChanged` | boolean, not null | Whether the commit changed them. |
+/// | `rowTrackingEnabled` | boolean, not null | Whether row tracking is enabled as of the commit. |
 /// | `schemaChanges` | array of struct, not null | The commit's schema changes; see below. |
 /// | `hasDataChange` | boolean | Whether the commit changed the table's data. |
 /// | `numAddedFiles` | long | The number of files the commit added. |
@@ -185,9 +186,10 @@ pub unsafe extern "C" fn commit_summary_plan_get_plan(
 /// `AddColumn`. A commit after which earlier data files may no longer be readable as the
 /// table's columns reports every top-level column as a `DropColumn` and an `AddColumn`.
 ///
-/// The caller owns the returned handle and must release it with
-/// [`free_engine_data`](crate::free_engine_data) or consume it with
-/// [`get_raw_arrow_data`](crate::engine_data::get_raw_arrow_data).
+/// The evaluation handler of `engine` creates the returned batch, so the batch has the data
+/// format of that engine. The caller owns the returned handle and must release it with
+/// [`free_engine_data`](crate::free_engine_data). An engine whose data is Arrow can instead
+/// consume it with [`get_raw_arrow_data`](crate::engine_data::get_raw_arrow_data).
 ///
 /// # Safety
 ///
@@ -763,30 +765,82 @@ mod tests {
         &change.values()[index.unwrap()]
     }
 
-    fn string(value: &str) -> Scalar {
-        Scalar::String(value.to_string())
+    /// What the row of `change` holds: its kind, its column path, and its `newName`,
+    /// `oldDataType`, `newDataType` and `field`.
+    fn encoded(change: &SchemaChange) -> (i32, Vec<String>, [Option<String>; 4]) {
+        let Scalar::Struct(row) = schema_change_scalar(change).unwrap() else {
+            panic!("a schema change is a struct");
+        };
+        let Scalar::Integer(kind) = field(&row, "kind") else {
+            panic!("a kind is an integer");
+        };
+        let Scalar::Array(column) = field(&row, "column") else {
+            panic!("a column path is an array");
+        };
+        let text = |value: &Scalar| match value {
+            Scalar::String(text) => Some(text.clone()),
+            Scalar::Null(_) => None,
+            other => panic!("expected a string or null, got {other:?}"),
+        };
+        let column = column
+            .array_elements()
+            .iter()
+            .map(|segment| text(segment).unwrap());
+        let details = ["newName", "oldDataType", "newDataType", "field"];
+        (
+            *kind,
+            column.collect(),
+            details.map(|name| text(field(&row, name))),
+        )
     }
 
     #[test]
-    fn type_change_reports_its_path_and_the_old_and_new_type() {
-        let change = SchemaChange::ChangeColumnType {
-            column: ColumnName::new(["list", "element"]),
+    fn every_kind_of_schema_change_has_its_own_kind_value_and_columns() {
+        let column = || ColumnName::new(["list", "element"]);
+        let path = || vec!["list".to_string(), "element".to_string()];
+        let added = StructField::nullable("c", DataType::LONG);
+        let added_json = serde_json::to_string(&added).unwrap();
+        let some = |text: &str| Some(text.to_string());
+
+        // The kind values are part of the C interface, so they are spelled out here.
+        let add_to_struct = SchemaChange::AddColumn {
+            parent: Some(column()),
+            field: added.clone(),
+        };
+        let field_only = [None, None, None, some(&added_json)];
+        assert_eq!(encoded(&add_to_struct), (0, path(), field_only.clone()));
+        let add_to_root = SchemaChange::AddColumn {
+            parent: None,
+            field: added,
+        };
+        assert_eq!(encoded(&add_to_root), (0, vec![], field_only));
+
+        let drop = SchemaChange::DropColumn { column: column() };
+        assert_eq!(encoded(&drop), (1, path(), [None, None, None, None]));
+
+        let rename = SchemaChange::RenameColumn {
+            column: column(),
+            new_name: "c".to_string(),
+        };
+        assert_eq!(encoded(&rename), (2, path(), [some("c"), None, None, None]));
+
+        let change_type = SchemaChange::ChangeColumnType {
+            column: column(),
             old_type: DataType::INTEGER,
             new_type: DataType::LONG,
         };
-        let Scalar::Struct(change) = schema_change_scalar(&change).unwrap() else {
-            panic!("a schema change is a struct");
-        };
+        let types = [None, some("\"integer\""), some("\"long\""), None];
+        assert_eq!(encoded(&change_type), (3, path(), types));
 
-        let kind = Scalar::Integer(FfiSchemaChangeKind::ChangeColumnType as i32);
-        assert_eq!(field(&change, "kind"), &kind);
-        assert_eq!(field(&change, "oldDataType"), &string("\"integer\""));
-        assert_eq!(field(&change, "newDataType"), &string("\"long\""));
-        assert_eq!(field(&change, "newName"), &Scalar::Null(DataType::STRING));
-        assert_eq!(field(&change, "field"), &Scalar::Null(DataType::STRING));
-        let Scalar::Array(column) = field(&change, "column") else {
-            panic!("a column path is an array");
-        };
-        assert_eq!(column.array_elements(), [string("list"), string("element")]);
+        let set_nullable = SchemaChange::SetNullable { column: column() };
+        assert_eq!(
+            encoded(&set_nullable),
+            (4, path(), [None, None, None, None])
+        );
+        let set_not_null = SchemaChange::SetNotNull { column: column() };
+        assert_eq!(
+            encoded(&set_not_null),
+            (5, path(), [None, None, None, None])
+        );
     }
 }

@@ -220,7 +220,7 @@ impl CommitRange {
         start_snapshot: Option<SnapshotRef>,
         actions: &[DeltaAction],
     ) -> Result<impl Iterator<Item = Result<CommitAction>> + Send + use<>> {
-        self.require_commit_actions_supported()?;
+        self.require_commit_actions_supported("Commit action iteration")?;
         if actions.is_empty() {
             return Err(Error::Kernel(KernelError::CommitRange(
                 "at least one DeltaAction must be requested".to_string(),
@@ -256,12 +256,12 @@ impl CommitRange {
         })
     }
 
-    fn require_commit_actions_supported(&self) -> KernelResult<()> {
+    /// Checks that the commits of this range can be read, which `operation` needs. `operation`
+    /// starts the error message.
+    fn require_commit_actions_supported(&self, operation: &str) -> KernelResult<()> {
         require!(
             self.supports_commit_actions,
-            KernelError::CommitRange(
-                "Commit action iteration is not supported for this range".to_string()
-            )
+            KernelError::CommitRange(format!("{operation} is not supported for this range"))
         );
         Ok(())
     }
@@ -510,6 +510,8 @@ mod tests {
     use crate::engine::sync::SyncEngine;
     use crate::engine_data::RowVisitor;
     use crate::object_store::memory::InMemory;
+    #[cfg(feature = "declarative-cdf-in-dev")]
+    use crate::schema::{ColumnMetadataKey, DataType, MetadataValue};
     use crate::unit_test_utils::TestCancellationToken;
     use crate::utils::FoldWithOption as _;
     use crate::{DeltaError, DeltaErrorCondition, Error, LogPath, Snapshot};
@@ -1315,12 +1317,7 @@ mod tests {
 
     /// Gives `field` the column mapping ID `id` and the physical name `physical_name`.
     #[cfg(feature = "declarative-cdf-in-dev")]
-    fn mapped_as(
-        field: crate::schema::StructField,
-        id: i64,
-        physical_name: &str,
-    ) -> crate::schema::StructField {
-        use crate::schema::{ColumnMetadataKey, MetadataValue};
+    fn mapped_as(field: StructField, id: i64, physical_name: &str) -> StructField {
         field.with_metadata([
             (
                 ColumnMetadataKey::ColumnMappingId.as_ref(),
@@ -1335,19 +1332,14 @@ mod tests {
 
     /// Gives `field` the column mapping ID `id` and a physical name derived from it.
     #[cfg(feature = "declarative-cdf-in-dev")]
-    pub(super) fn mapped(field: crate::schema::StructField, id: i64) -> crate::schema::StructField {
+    pub(super) fn mapped(field: StructField, id: i64) -> StructField {
         mapped_as(field, id, &format!("col-{id}"))
     }
 
     /// A nullable INTEGER field with the column mapping ID `id` that the table's data files
     /// store as `physical_name`.
     #[cfg(feature = "declarative-cdf-in-dev")]
-    pub(super) fn stored_as(
-        name: &str,
-        id: i64,
-        physical_name: &str,
-    ) -> crate::schema::StructField {
-        use crate::schema::{DataType, StructField};
+    pub(super) fn stored_as(name: &str, id: i64, physical_name: &str) -> StructField {
         mapped_as(
             StructField::nullable(name, DataType::INTEGER),
             id,
@@ -1357,8 +1349,7 @@ mod tests {
 
     /// A nullable INTEGER field with the column mapping ID `id`.
     #[cfg(feature = "declarative-cdf-in-dev")]
-    pub(super) fn mapped_int(name: &str, id: i64) -> crate::schema::StructField {
-        use crate::schema::{DataType, StructField};
+    pub(super) fn mapped_int(name: &str, id: i64) -> StructField {
         mapped(StructField::nullable(name, DataType::INTEGER), id)
     }
 

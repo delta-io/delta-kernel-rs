@@ -56,7 +56,7 @@ impl CommitRange {
     /// than the one its [`RangeBase`] variant requires. Returns an error if Kernel cannot read
     /// the table in that state.
     pub fn get_commit_summary_plan(&self, base: RangeBase) -> Result<CommitSummaryPlan> {
-        self.require_commit_actions_supported()?;
+        self.require_commit_actions_supported("A commit summary plan")?;
         let (state, anchor_version, anchor_name) = match &base {
             RangeBase::BeforeStart(state) => {
                 let before_start = self.start_version.checked_sub(1).ok_or_else(|| {
@@ -220,13 +220,9 @@ impl CommitSummaryPlan {
     ///
     /// # Errors
     ///
-    /// Returns an error if a commit of the range is invalid according to the Delta protocol, as
-    /// far as the plan reads the commit: Kernel cannot read its protocol or metadata, it lacks
-    /// an in-commit timestamp that its table requires, it holds more than one protocol,
-    /// metadata, or commit info action, or one of its `add` or `remove` actions lacks its `path`
-    /// or `dataChange`. Returns an error if Kernel does not support reading the
-    /// table as of a commit, or if `plan_result` does not hold exactly one row for every commit
-    /// of the range.
+    /// Returns an error if a commit of the range is invalid according to the Delta protocol as
+    /// far as the plan reads the commit, if Kernel does not support reading the table as of a
+    /// commit, or if `plan_result` does not hold exactly one row for every commit of the range.
     pub fn validate_and_get_commit_summaries(
         self,
         plan_result: impl IntoIterator<Item = KernelResult<Box<dyn EngineData>>>,
@@ -298,6 +294,11 @@ impl CommitSummaryPlan {
 /// A value that the commit does not record, or that Kernel cannot derive, is `None`. `None` never
 /// means zero or false: a connector that needs a value it did not get must assume the least
 /// convenient one.
+///
+/// Two facts have no `None`. The first commit of a range that was summarized with
+/// [`RangeBase::AtFirstVersion`] reports no [`schema_changes`](Self::schema_changes) and no
+/// [change of the partition columns](Self::partition_columns_changed), although Kernel does
+/// not know the table before it.
 #[derive(Debug, Clone)]
 pub struct CommitSummary {
     version: Version,
@@ -397,7 +398,7 @@ impl CommitSummary {
     /// [`operation`](Self::operation), the names and meanings are conventions of the writer.
     ///
     /// The plan reads every metric as a string. A metric recorded as a JSON number or boolean
-    /// is reported as its JSON text. One recorded as a JSON array or object is not a string:
+    /// is reported as text. One recorded as a JSON array or object is not a string:
     /// what the plan's scan makes of it is up to the engine that executes the plan, and Kernel's
     /// own JSON readers fail.
     pub fn operation_metrics(&self) -> Option<&HashMap<String, String>> {
@@ -426,8 +427,8 @@ fn summarize_commit(
             row.num_metadata_actions,
             row.metadata.is_some(),
         ),
-        // Without a single commitInfo, the commit's timestamp and operation are ambiguous. No
-        // field of it is required to read it.
+        // A commit with more than one commitInfo has no single timestamp and operation. No
+        // field of a commitInfo is required to read it.
         (COMMIT_INFO_NAME, row.num_commit_info_actions, true),
     ] {
         require!(

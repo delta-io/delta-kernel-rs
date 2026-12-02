@@ -343,6 +343,45 @@ async fn metrics_recorded_as_numbers_or_booleans_are_reported_as_their_json_text
 }
 
 #[tokio::test]
+async fn null_metric_is_omitted_and_empty_metrics_are_reported_as_empty() {
+    let commit_info = |metrics: serde_json::Value| {
+        let commit_info = serde_json::json!({
+            "commitInfo": {"timestamp": 0, "operation": "WRITE", "operationMetrics": metrics}
+        });
+        commit_info.to_string()
+    };
+    let create = [
+        VALID_PROTOCOL_LINE,
+        VALID_METADATA_LINE,
+        &commit_info(serde_json::json!({"numFiles": "1", "numOutputRows": null})),
+    ]
+    .join("\n");
+    let commits = [(0, &*create), (1, &*commit_info(serde_json::json!({})))];
+
+    let summaries = summarize_commits(&commits, 0, 1).await.unwrap();
+
+    let metrics = vec![("numFiles", "1")];
+    assert_eq!(operation(&summaries[0]), (Some("WRITE"), Some(metrics)));
+    assert_eq!(operation(&summaries[1]), (Some("WRITE"), Some(vec![])));
+}
+
+#[tokio::test]
+async fn range_without_commit_range_validation_has_no_summary_plan() {
+    let create = [VALID_PROTOCOL_LINE, VALID_METADATA_LINE].join("\n");
+    let (engine, table_root) = engine_with_commits(&[(0, &create)]).await;
+    let range = CommitRange::builder_for(table_root, 0)
+        .with_commit_range_validation(false)
+        .build(engine.as_ref())
+        .unwrap();
+
+    let base = base_of(engine.as_ref(), table_root, 0);
+    assert_result_error_with_message(
+        range.get_commit_summary_plan(base),
+        "A commit summary plan is not supported for this range",
+    );
+}
+
+#[tokio::test]
 async fn every_commit_reports_the_schema_and_partition_columns_as_of_it() {
     let before = schema! { nullable "id": LONG };
     let after = schema! { nullable "id": LONG, nullable "part": STRING };
