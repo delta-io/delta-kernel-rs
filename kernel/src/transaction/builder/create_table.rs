@@ -839,7 +839,7 @@ fn maybe_apply_column_mapping_for_table_create(
 /// called after validation.
 fn validate_extract_table_features_and_properties(
     properties: HashMap<String, String>,
-) -> KernelResult<ValidatedTableProperties> {
+) -> Result<ValidatedTableProperties> {
     let mut reader_features = Vec::new();
     let mut writer_features = Vec::new();
 
@@ -859,9 +859,16 @@ fn validate_extract_table_features_and_properties(
 
         // Validate that the value is "supported"
         if value != SET_TABLE_FEATURE_SUPPORTED_VALUE {
-            return Err(KernelError::generic(format!(
+            // TODO(#3421): Remove the generic error following the migration.
+            let source = KernelError::generic(format!(
                 "Invalid value '{value}' for '{key}'. Only '{SET_TABLE_FEATURE_SUPPORTED_VALUE}' is allowed."
-            )));
+            ));
+            return Err(DeltaError::unsupported_feature_status(
+                feature_name,
+                value,
+                Some(Box::new(source)),
+            )
+            .into());
         }
 
         // Parse feature name to TableFeature (unknown features become TableFeature::Unknown)
@@ -872,7 +879,8 @@ fn validate_extract_table_features_and_properties(
         if !ALLOWED_DELTA_FEATURES.contains(&feature) {
             return Err(KernelError::generic(format!(
                 "Enabling feature '{feature_name}' via '{key}' is not supported during CREATE TABLE"
-            )));
+            ))
+            .into());
         }
 
         // VariantShredding requires VariantType as a dependency
@@ -893,14 +901,16 @@ fn validate_extract_table_features_and_properties(
         if strip_check_constraint_prefix(key).is_some() {
             return Err(KernelError::generic(format!(
                 "Setting CHECK constraint property '{key}' is not supported during CREATE TABLE"
-            )));
+            ))
+            .into());
         }
         if key.starts_with(DELTA_PROPERTY_PREFIX)
             && !ALLOWED_DELTA_PROPERTIES.contains(&key.as_str())
         {
             return Err(KernelError::generic(format!(
                 "Setting delta property '{key}' is not supported during CREATE TABLE"
-            )));
+            ))
+            .into());
         }
         if key == PARQUET_COMPRESSION_CODEC {
             // Reject unsupported codecs at creation; snapshot parsing remains tolerant of them.
