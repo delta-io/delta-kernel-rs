@@ -1591,16 +1591,22 @@ mod tests {
         #[values(false, true)] parallel: bool,
         #[values(false, true)] obsolete: bool,
         #[values(false, true)] skip_row_transforms: bool,
+        #[values(false, true)] with_predicate: bool,
     ) {
         // GIVEN: an invalid date partition on an Add that may be obsolete or skip row transforms.
         let engine = SyncEngine::new();
         let schema = schema_ref! { nullable "date": DATE };
-        let mut state = get_simple_state_info(schema, vec!["date".into()]).unwrap();
+        let predicate = with_predicate.then(|| Arc::new(col!("date").is_not_null()));
+        let mut state = get_state_info(
+            schema,
+            vec!["date".into()],
+            predicate,
+            &[],
+            HashMap::new(),
+            vec![],
+        )
+        .unwrap();
         state.skip_row_transforms = skip_row_transforms;
-        state.physical_predicate = PhysicalPredicate::Some(
-            Arc::new(col!("date").is_not_null()),
-            schema_ref! { nullable "date": DATE },
-        );
         let mut processor = ScanLogReplayProcessor::new(
             &engine,
             Arc::new(state),
@@ -1631,15 +1637,15 @@ mod tests {
             )
             .unwrap();
         let batch = ActionsBatch::new(batch, !parallel);
-        // WHEN: commit or checkpoint replay processes the Add with a partition predicate.
+        // WHEN: commit or checkpoint replay processes the Add.
         let result = if parallel {
             processor.process_actions_batch_parallel(batch)
         } else {
             processor.process_actions_batch_sequential(batch)
         };
-        // THEN: only live Adds requiring transforms report a cast error, retaining raw input and
-        // cause.
-        if obsolete || skip_row_transforms {
+        // THEN: only live Adds requiring partition parsing report a cast error, retaining input
+        // and cause.
+        if obsolete || (skip_row_transforms && !with_predicate) {
             assert_eq!(result.unwrap().has_selected_rows(), !obsolete);
         } else {
             let error = result.err().expect("invalid active partition");
