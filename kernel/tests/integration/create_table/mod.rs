@@ -293,7 +293,11 @@ async fn test_create_table_already_exists() -> delta_kernel::Result<()> {
 
     assert!(matches!(
         result,
-        Err(delta_kernel::Error::Kernel(KernelError::TableAlreadyExistsAtPath(path))) if path == table_path
+        Err(delta_kernel::Error::Delta(ref error))
+            if error.condition() == delta_kernel::DeltaErrorCondition::DeltaTableAlreadyExists
+                && error.parameters()[0].value() == table_path
+                && matches!(std::error::Error::source(error).unwrap().downcast_ref::<KernelError>(),
+                    Some(KernelError::TableAlreadyExistsAtPath(path)) if path == &table_path)
     ));
 
     Ok(())

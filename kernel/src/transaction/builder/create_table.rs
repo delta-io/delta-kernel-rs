@@ -56,7 +56,7 @@ use crate::transaction::create_table::CreateTableTransaction;
 use crate::transaction::data_layout::DataLayout;
 use crate::transaction::{CommitOperation, CreateTable, ExecutionMode, Imperative, Transaction};
 use crate::utils::{current_time_ms, try_parse_uri};
-use crate::{Engine, KernelError, KernelResult, Result, StorageHandler};
+use crate::{DeltaError, Engine, KernelError, KernelResult, Result, StorageHandler};
 
 /// Table features allowed to be enabled via `delta.feature.*=supported` during CREATE TABLE.
 ///
@@ -171,7 +171,7 @@ fn ensure_table_does_not_exist(
     storage: &dyn StorageHandler,
     delta_log_url: &Url,
     table_path: &str,
-) -> KernelResult<()> {
+) -> Result<()> {
     match storage.list_from(delta_log_url, None) {
         Ok(mut files) => {
             // files.next() returns Option<KernelResult<FileMeta>>
@@ -180,16 +180,20 @@ fn ensure_table_does_not_exist(
             // - Some(Err(other)) means real error -> propagate
             // - None means empty iterator -> OK for new table
             match files.next() {
-                Some(Ok(_)) => Err(KernelError::TableAlreadyExistsAtPath(
-                    table_path.to_string(),
-                )),
+                Some(Ok(_)) => Err(DeltaError::table_already_exists(
+                    table_path,
+                    Some(Box::new(KernelError::TableAlreadyExistsAtPath(
+                        table_path.to_string(),
+                    ))),
+                )
+                .into()),
                 Some(Err(KernelError::FileNotFound(_))) | None => {
                     // Path doesn't exist or empty - OK for new table
                     Ok(())
                 }
                 Some(Err(e)) => {
                     // Real error (permissions, network, etc.) - propagate
-                    Err(e)
+                    Err(e.into())
                 }
             }
         }
@@ -201,7 +205,7 @@ fn ensure_table_does_not_exist(
         }
         Err(e) => {
             // Real error - propagate
-            Err(e)
+            Err(e.into())
         }
     }
 }

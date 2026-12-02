@@ -104,6 +104,15 @@ impl DeltaError {
         &self.backtrace
     }
 
+    /// Reports an existing table at the requested create-table location.
+    pub fn table_already_exists(table_name: &str, source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaTableAlreadyExists,
+            vec![DeltaErrorParameter::new("tableName", table_name)],
+            source,
+        )
+    }
+
     /// Reports a scan of a table whose schema has no columns.
     pub fn read_table_without_columns(
         table_name: impl ToString,

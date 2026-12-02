@@ -44,6 +44,8 @@ pub enum DeltaErrorCondition {
     DeltaPathDoesNotExist,
     /// `DELTA_READ_TABLE_WITHOUT_COLUMNS` (SQLSTATE `428GU`).
     DeltaReadTableWithoutColumns,
+    /// `DELTA_TABLE_ALREADY_EXISTS` (SQLSTATE `42P07`).
+    DeltaTableAlreadyExists,
     /// `DELTA_TRUNCATED_TRANSACTION_LOG` (SQLSTATE `42K03`).
     DeltaTruncatedTransactionLog,
     /// `DELTA_VERSIONS_NOT_CONTIGUOUS` (SQLSTATE `KD00C`).
@@ -150,6 +152,12 @@ impl DeltaErrorCondition {
                 sql_state: Some("428GU"),
                 parameter_names: &["tableName"],
                 message_template: "You are trying to read a Delta table <tableName> that does not have any columns.\n\nWrite some new data with the option `mergeSchema = true` to be able to read the table.",
+            },
+            Self::DeltaTableAlreadyExists => ConditionMetadata {
+                name: "DELTA_TABLE_ALREADY_EXISTS",
+                sql_state: Some("42P07"),
+                parameter_names: &["tableName"],
+                message_template: "Table <tableName> already exists.",
             },
             Self::DeltaTruncatedTransactionLog => ConditionMetadata {
                 name: "DELTA_TRUNCATED_TRANSACTION_LOG",
