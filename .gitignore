@@ -7,6 +7,9 @@
 !.claude/commands/
 .claude/commands/*
 !.claude/commands/update-user-guide.md
+!.claude/skills/
+.claude/skills/*
+!.claude/skills/kernel-review
 /.codex/
 .cursor/
 .dir-locals.el

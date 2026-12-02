@@ -336,6 +336,7 @@ jobs:
           git archive --format=tar "$GITHUB_SHA" -- '*.md' \
             ':(exclude)*CHANGELOG.md' \
             ':(exclude)docs/user-guide/src' \
+            ':(exclude).agents/skills/kernel-review' \
             ':(exclude).github/omnigent' |
             tar --extract --file - --directory "$guidance_dir" \
               --no-same-owner --no-same-permissions
@@ -511,7 +512,9 @@ jobs:
 
           guidance_root = pathlib.Path(os.environ["GUIDANCE_SOURCE_ROOT"])
           guidance = read_root_guidance(guidance_root)
-          for excluded in ("CHANGELOG.md", "docs/user-guide/src", ".github/omnigent"):
+          for excluded in (
+              "CHANGELOG.md", "docs/user-guide/src", ".github/omnigent", ".agents/skills/kernel-review"
+          ):
               if guidance_root.joinpath(excluded).exists():
                   print(f"::error::The guidance snapshot must not contain {excluded}.")
                   sys.exit(1)
