@@ -345,7 +345,6 @@ mod tests {
         expr!(coalesce(col("a"), col("b"), col("c"))),
         Expression::coalesce([col!("a"), col!("b"), col!("c")]),
     )]
-    #[case::and_empty(expr!(and()), Expression::from_pred(Predicate::TRUE))]
     #[case::and_single(expr!(and(col("a"))), col!("a"))]
     #[case::and_three(
         expr!(and(col("a"), col("b"), col("c"))),

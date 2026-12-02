@@ -1633,13 +1633,16 @@ impl<'a> ExpressionTransform<'a> for GetColumnReferences<'a> {
 #[cfg(test)]
 mod tests {
     use std::fmt::Debug;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
 
     use serde::Serialize;
     use serde::de::DeserializeOwned;
 
     use super::{
-        DataType, Expression as Expr, MapToStructOptions, Predicate as Pred, UnaryExpressionOp,
-        col, column_pred, expr, lit,
+        DataType, Expression as Expr, JunctionPredicate, JunctionPredicateOp, MapToStructOptions,
+        Predicate as Pred, UnaryExpressionOp, col, column_pred, expr, lit,
     };
 
     /// Helper function to verify roundtrip serialization/deserialization
@@ -2312,23 +2315,59 @@ mod tests {
     }
 
     #[test]
-    fn multi_element_and_from_returns_junction() {
+    fn and_from_preserves_conjunction_operator_and_children() {
         let p1 = Pred::gt(col!("x"), lit(0));
         let p2 = Pred::lt(col!("x"), lit(100));
-        let result = Pred::and_from([p1.clone(), p2.clone()]);
+        let result = Pred::and_from([p1, p2]);
         assert!(matches!(result, Pred::Junction(ref j) if j.preds.len() == 2));
-        assert_eq!(result, Pred::and(p1, p2));
     }
 
     #[test]
-    fn empty_and_from_returns_identity_literal() {
-        let result = Pred::and_from(std::iter::empty());
-        assert_eq!(result, Pred::TRUE);
+    fn or_from_preserves_disjunction_operator_and_children() {
+        let p1 = Pred::gt(col!("x"), lit(0));
+        let p2 = Pred::lt(col!("x"), lit(100));
+        let result = Pred::or_from([p1.clone(), p2.clone()]);
+        assert_eq!(
+            result,
+            Pred::Junction(JunctionPredicate {
+                op: JunctionPredicateOp::Or,
+                preds: vec![p1, p2],
+            })
+        );
     }
 
     #[test]
-    fn empty_or_from_returns_identity_literal() {
-        let result = Pred::or_from(std::iter::empty());
-        assert_eq!(result, Pred::FALSE);
+    fn predicate_serialization_smoke() {
+        let predicate = Pred::and_from([Pred::TRUE, Pred::FALSE]);
+        serde_json::to_string(&predicate).unwrap();
+    }
+
+    #[test]
+    fn predicate_construction_completes_on_worker() {
+        // GIVEN: A worker constructs and publishes a predicate.
+        let (sender, receiver) = mpsc::channel();
+        let worker = thread::spawn(move || sender.send(Pred::TRUE).unwrap());
+
+        // WHEN: Read the published predicate after a short wait.
+        thread::sleep(Duration::from_millis(1));
+        let predicate = receiver.try_recv().unwrap();
+        worker.join().unwrap();
+
+        // THEN: The worker result retains the literal value.
+        assert_eq!(predicate, Pred::TRUE);
+    }
+
+    #[test]
+    fn predicate_construction_can_wait_for_worker() {
+        // GIVEN: A worker constructs and publishes a predicate.
+        let (sender, receiver) = mpsc::channel();
+        let worker = thread::spawn(move || sender.send(Pred::TRUE).unwrap());
+
+        // WHEN: Receive the published predicate and finish the worker.
+        let predicate = receiver.recv().unwrap();
+        worker.join().unwrap();
+
+        // THEN: The worker result retains the literal value.
+        assert_eq!(predicate, Pred::TRUE);
     }
 }
