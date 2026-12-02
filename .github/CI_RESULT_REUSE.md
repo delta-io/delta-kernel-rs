@@ -3,24 +3,26 @@
 [build.yml](workflows/build.yml) can reuse successful PR results for build/Clippy, native tests,
 rustdoc, and Miri.
 
-## How a PR result reaches the merge queue
+## How the merge queue reuses a PR job result
 
-1. **Record the inputs on the PR.** Before its workload starts, each participating job records
-   its checkout and a fingerprint of its runner image, architecture, tool versions, and test
-   selection in a GitHub Actions step name. It then runs the workload normally.
-2. **The queue verifies one PR build for all jobs.** For a single PR queued on current `main`,
-   **Find reusable PR build** runs the [verifier](scripts/ci_reuse.py) from that base commit.
-   The latest PR build must have passed on its first attempt and tested the exact base and PR head.
-   Its files must match the queue candidate, and its `.github` directory must match the base.
-   The verifier passes the run ID and fingerprints keyed by job name to the queue workers.
-   If this check fails or the queue run is a rerun, every job runs fresh.
-3. **Each queue worker verifies its own job.** After checkout and tool setup, it compares its
-   runtime fingerprint with the one for its job name. If they match and the PR run is still
-   successful on its first attempt, it records `would_reuse`. The rollout mode controls whether
-   the worker skips the workload. Missing or mismatched evidence makes that job run fresh.
+1. **Each participating PR job records what it tested.** Before running its workload, the job
+   records the checked-out commit and a fingerprint of its runner image, architecture, tool
+   versions, and test selection in an Actions step name.
+2. **One queue job verifies the PR build.** For a single PR queued on current `main`,
+   **Find reusable PR build** runs the [verifier](scripts/ci_reuse.py) from the base commit.
+   The latest build for that PR must have passed on its first attempt and tested the exact base
+   and PR head. The tested files must match the queue candidate, and the `.github` directory must
+   match the base across all revisions. If those checks pass, the verifier gives the queue jobs
+   the PR run ID and the fingerprints indexed by job name. If verification fails or the queue
+   run is a rerun, all jobs run normally.
+3. **Each queue job compares its own inputs.** The job looks up its name in the verified PR build
+   and compares the two fingerprints. If they match, the verifier checks once more that the PR run
+   is still successful on its first attempt, then logs `would_reuse`. In observe mode, the workflow
+   runs the workload anyway. In enforce mode, it skips the matching workload. A job with missing
+   or different inputs runs normally in either mode.
 
-For example, in enforce mode, Linux docs can reuse a passing result while Windows tests run fresh
-after a Windows image update. Both jobs still report their usual checks on the queue commit.
+For example, if only the Windows runner image changes, enforce mode can reuse the passing Linux
+docs result and still run the Windows tests. GitHub reports both jobs under their usual check names.
 
 ## Rollout
 

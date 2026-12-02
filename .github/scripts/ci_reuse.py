@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Determine whether a merge queue job can reuse a successful PR job.
 
-On a PR, the job command records the checkout and runtime inputs in an Actions step name before
-the workload runs. On the queue, prepare runs once from the queue base. It verifies the PR run
-and file tree, then gives each queue worker the fingerprint recorded by its matching PR job.
-The worker runs the job command again to compare inputs on its own runner.
+Before a PR workload runs, the job command logs the full runtime inputs. The workflow records
+the checked-out commit and a fingerprint of those inputs in an Actions step name.
+On the queue, prepare runs once from the queue base. It verifies the PR run and file tree,
+then gives each queue job the fingerprint from the PR job of the same name. The queue job
+runs the job command again to compare the inputs on its own runner.
 
 The candidate's build.yml controls which workloads participate and whether to act on a match.
 Only opt in workloads whose results depend on the tested files and the inputs recorded here.
