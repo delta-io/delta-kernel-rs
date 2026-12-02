@@ -15,6 +15,7 @@ use bytes::Bytes;
 use itertools::Itertools;
 
 use super::aggs::eval_aggregate;
+use super::inner_join::eval_inner_join;
 use super::json::try_create_from_json;
 use super::parquet::{parquet_footer, try_create_from_parquet};
 use super::prefix_sum::eval_prefix_sum;
@@ -275,6 +276,9 @@ impl SyncPlanExecutor {
             }
             Operator::SemiJoin(join) => {
                 eval_semi_join(join, &results[inputs[0]], &results[inputs[1]])
+            }
+            Operator::InnerJoin(join) => {
+                eval_inner_join(&join, &results[inputs[0]], &results[inputs[1]])
             }
         }
     }

@@ -43,9 +43,9 @@ use delta_kernel_derive::internal_api;
 use url::Url;
 
 use super::ir::nodes::{
-    Aggregate, AggregateBuilder, DynamicScan, FILE_META_SCHEMA, FileType, Filter, Operator,
-    PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, UnionAll, Values,
-    WriteJson, WriteParquet,
+    Aggregate, AggregateBuilder, DynamicScan, FILE_META_SCHEMA, FileType, Filter, InnerJoin,
+    Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, UnionAll,
+    Values, WriteJson, WriteParquet,
 };
 use super::ir::plan::{Plan, PlanNode};
 use crate::expressions::{ColumnName, Expression, ExpressionRef, PredicateRef, Scalar, StructData};
@@ -701,6 +701,54 @@ impl PlanBuilder {
         Ok(Self::present(schema, node, vec![probe, build]))
     }
 
+    /// Inner join: emit one row per key present in both `self` (left) and `right`, holding the left
+    /// columns followed by the right columns. Inputs are recorded as `[left, right]`. See
+    /// [`InnerJoin`] for the unique-key contract and NULL key semantics.
+    ///
+    /// Joining with an absent input yields an absent result with the joined schema.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error under the same conditions as [`InnerJoin::try_new`].
+    ///
+    /// # Example
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use delta_kernel::PlanBuilder;
+    /// # use delta_kernel::expressions::column_name;
+    /// # use delta_kernel::schema::{DataType, StructField, StructType};
+    /// let files = Arc::new(StructType::try_new([
+    ///     StructField::not_null("path", DataType::STRING),
+    ///     StructField::not_null("size", DataType::LONG),
+    /// ])?);
+    /// let dvs = Arc::new(StructType::try_new([
+    ///     StructField::not_null("file", DataType::STRING),
+    ///     StructField::nullable("dv", DataType::STRING),
+    /// ])?);
+    /// let files = PlanBuilder::values(files, vec![vec!["a".into(), 10i64.into()]])?;
+    /// let dvs = PlanBuilder::values(dvs, vec![vec!["a".into(), "x".into()]])?;
+    /// let plan = files
+    ///     .inner_join(dvs, [column_name!("path")], [column_name!("file")])?
+    ///     .build()?;
+    /// assert_eq!(plan.schema.fields().len(), 4);
+    /// # Ok::<(), delta_kernel::KernelError>(())
+    /// ```
+    pub fn inner_join(
+        self,
+        right: PlanBuilder,
+        left_keys: impl IntoIterator<Item = ColumnName>,
+        right_keys: impl IntoIterator<Item = ColumnName>,
+    ) -> KernelResult<Self> {
+        let join = InnerJoin::try_new(self.schema(), right.schema(), left_keys, right_keys)?;
+        let schema = Arc::clone(&join.schema);
+        match (self.0, right.0) {
+            (PlanBuilderRoot::Present(left), PlanBuilderRoot::Present(right)) => {
+                Ok(Self::present(schema, join, vec![left, right]))
+            }
+            _ => Ok(Self::absent(schema)),
+        }
+    }
+
     /// Unordered bag union of `inputs` into a [`UnionAll`]. All inputs must share the same schema;
     /// absent inputs are dropped, and a lone present input is forwarded unchanged.
     ///
@@ -886,6 +934,12 @@ mod tests {
     fn x_schema() -> SchemaRef {
         schema_ref! {
             nullable "x": LONG,
+        }
+    }
+
+    fn key_schema() -> SchemaRef {
+        schema_ref! {
+            nullable "key": STRING,
         }
     }
 
@@ -1254,6 +1308,10 @@ mod tests {
         absent_src().semi_join(vals(x_schema()), [column_name!("id")], [column_name!("x")]))]
     #[case::anti_join_absent_probe(
         absent_src().anti_join(vals(x_schema()), [column_name!("id")], [column_name!("x")]))]
+    #[case::inner_join_absent_left(
+        absent_src().inner_join(vals(key_schema()), [column_name!("id")], [column_name!("key")]))]
+    #[case::inner_join_absent_right(vals(id_schema())
+        .inner_join(absent_over(key_schema()), [column_name!("id")], [column_name!("key")]))]
     #[case::union_all_of_absent(PlanBuilder::union_all([absent_src(), absent_src()]))]
     fn collapses_to_absent(#[case] builder: KernelResult<PlanBuilder>) -> KernelResult<()> {
         assert!(builder?.build_opt()?.is_none()); // absent has no plan to run
@@ -1503,6 +1561,40 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn inner_join_appends_right_schema_and_orders_inputs() -> KernelResult<()> {
+        let joined = vals(id_schema()).inner_join(
+            vals(key_schema()),
+            [column_name!("id")],
+            [column_name!("key")],
+        )?;
+        let expected_schema = schema_ref! { nullable "id": STRING, nullable "key": STRING };
+        assert_eq!(joined.schema(), &expected_schema);
+
+        let plan = assert_plan(
+            joined,
+            &[(&[], "values"), (&[], "values"), (&[0, 1], "inner_join")],
+        );
+        let Operator::InnerJoin(node) = &plan.nodes[2].op else {
+            panic!("expected InnerJoin");
+        };
+        assert_eq!(node.left_keys, [column_name!("id")]);
+        assert_eq!(node.right_keys, [column_name!("key")]);
+        Ok(())
+    }
+
+    #[test]
+    fn inner_join_with_absent_input_keeps_joined_schema() -> KernelResult<()> {
+        let joined = vals(id_schema()).inner_join(
+            absent_over(key_schema()),
+            [column_name!("id")],
+            [column_name!("key")],
+        )?;
+        let expected_schema = schema_ref! { nullable "id": STRING, nullable "key": STRING };
+        assert_eq!(joined.schema(), &expected_schema);
+        Ok(())
+    }
+
     fn dynamic_scan_node(
         input_schema: &SchemaRef,
         out_schema: SchemaRef,
@@ -1722,6 +1814,19 @@ mod tests {
         || vals(id_schema()).anti_join(vals(x_schema()), [column_name!("id")], [column_name!("nope")]))]
     #[case::join_key_arity("must match",
         || vals(id_schema()).semi_join(vals(x_schema()), [column_name!("id")], [column_name!("x"), column_name!("x")]))]
+    // inner-join keys and output schema
+    #[case::inner_join_unknown_left_key("left key `nope` not found",
+        || vals(id_schema()).inner_join(vals(key_schema()), [column_name!("nope")], [column_name!("key")]))]
+    #[case::inner_join_unknown_right_key("right key `nope` not found",
+        || vals(id_schema()).inner_join(vals(key_schema()), [column_name!("id")], [column_name!("nope")]))]
+    #[case::inner_join_key_arity("1 left key(s)",
+        || vals(id_schema()).inner_join(vals(key_schema()), [column_name!("id")], [column_name!("key"), column_name!("key")]))]
+    #[case::inner_join_no_keys("at least one key",
+        || vals(id_schema()).inner_join(vals(key_schema()), [], []))]
+    #[case::inner_join_key_type_mismatch("has type string but right key `x` has type long",
+        || vals(id_schema()).inner_join(vals(x_schema()), [column_name!("id")], [column_name!("x")]))]
+    #[case::inner_join_duplicate_output_name("Duplicate field name",
+        || vals(id_schema()).inner_join(vals(id_schema()), [column_name!("id")], [column_name!("id")]))]
     // dynamic scan file constants
     #[case::dynamic_scan_missing_source("`version`", || build_dynamic_scan_with_schemas(
         dynamic_scan_input_missing("version"),

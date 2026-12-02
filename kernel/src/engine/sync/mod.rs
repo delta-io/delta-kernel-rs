@@ -42,6 +42,9 @@ mod storage;
 mod aggs;
 
 #[cfg(feature = "declarative-plans")]
+mod inner_join;
+
+#[cfg(feature = "declarative-plans")]
 mod prefix_sum;
 
 #[cfg(feature = "declarative-plans")]

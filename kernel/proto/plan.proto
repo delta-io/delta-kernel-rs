@@ -168,6 +168,12 @@ message SemiJoinNode {
   repeated delta.kernel.expressions.ColumnName build_keys = 3;
 }
 
+message InnerJoinNode {
+  repeated delta.kernel.expressions.ColumnName left_keys = 1;
+  repeated delta.kernel.expressions.ColumnName right_keys = 2;
+  delta.kernel.schema.StructType schema = 3;
+}
+
 message PrefixSumNode {
   delta.kernel.expressions.ColumnName input = 1;
   string output = 2;
@@ -192,6 +198,7 @@ message Operator {
     DynamicScanNode dynamic_scan = 7;
     AggregateNode aggregate = 8;
     SemiJoinNode semi_join = 9;
+    InnerJoinNode inner_join = 14;
     PrefixSumNode prefix_sum = 12;
     // Sinks (write nodes)
     WriteJsonNode write_json = 11;

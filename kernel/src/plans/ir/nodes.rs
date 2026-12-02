@@ -48,6 +48,7 @@ pub enum Operator {
 
     // === Binary operators (2 inputs) =========================================
     SemiJoin(SemiJoin),
+    InnerJoin(InnerJoin),
 
     // === N-ary operators (variable inputs) ===================================
     UnionAll(UnionAll),
@@ -1374,6 +1375,105 @@ pub struct SemiJoin {
     pub build_keys: Vec<ColumnName>,
 }
 
+/// Joins two inputs one to one on equal keys.
+///
+/// The child nodes are `[left, right]` in this order, so `inputs.len() == 2`. The join emits one
+/// row for each key present on both sides, built from the left row followed by the right row. This
+/// is analogous to a SQL `INNER JOIN` on unique keys.
+///
+/// The output `schema` lists all left fields followed by all right fields.
+/// [`InnerJoin::try_new`] derives it and rejects inputs that share a top-level field name
+/// (case-insensitive), so callers project away or rename clashing columns first.
+///
+/// # Key semantics
+///
+/// - Keys match pairwise: `left_keys[i]` is compared with `right_keys[i]`. Key columns may be
+///   nested. Paired keys must have the same [`DataType`], including nested nullability and
+///   metadata.
+/// - Keys compare with null-safe equality (SQL `IS NOT DISTINCT FROM`): a NULL key matches a NULL
+///   key on the other side, like the grouping equality of [`Aggregate`]. Plans that must not match
+///   NULL keys filter them out before the join.
+/// - Key columns from both sides stay in the output.
+///
+/// # Implementation Contract
+///
+/// Each input has at most one row per key, so the output never has more rows than either input.
+/// The plan producer guarantees this. NULL counts as a key value, so each side has at most one row
+/// with a NULL key. A duplicate key on either side is a contract violation. Executors should
+/// return an error for it, as the reference executor does.
+///
+/// # Example
+///
+/// ```text
+/// InnerJoin { left_keys: ["path"], right_keys: ["file"] }
+///
+/// left                right
+/// path | size         file | dv
+/// -----+-----         -----+----
+///  a   |  10           b   | x
+///  b   |  20           c   | y
+///  d   |  40           e   | z
+///
+/// output (keys present on both sides):
+/// path | size | file | dv
+/// -----+------+------+----
+///  b   |  20  |  b   | x
+/// ```
+#[derive(Debug, Clone)]
+pub struct InnerJoin {
+    /// Key columns of the left input.
+    pub left_keys: Vec<ColumnName>,
+    /// Key columns of the right input, matched pairwise with [`Self::left_keys`].
+    pub right_keys: Vec<ColumnName>,
+    /// Left input schema followed by the right input schema.
+    pub schema: SchemaRef,
+}
+
+impl InnerJoin {
+    /// Builds an [`InnerJoin`] of `left_schema` and `right_schema` on the paired keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelError::Schema`] if no keys are given, the key counts differ, a key is absent
+    /// from its input schema, paired keys have different types, or both inputs have a top-level
+    /// field with the same name (case-insensitive).
+    pub fn try_new(
+        left_schema: &StructType,
+        right_schema: &StructType,
+        left_keys: impl IntoIterator<Item = ColumnName>,
+        right_keys: impl IntoIterator<Item = ColumnName>,
+    ) -> KernelResult<Self> {
+        let left_keys = Vec::from_iter(left_keys);
+        let right_keys = Vec::from_iter(right_keys);
+        if left_keys.is_empty() {
+            return Err(KernelError::schema("inner join: requires at least one key"));
+        }
+        if left_keys.len() != right_keys.len() {
+            return Err(KernelError::schema(format!(
+                "inner join: {} left key(s) {left_keys:?} but {} right key(s) {right_keys:?}",
+                left_keys.len(),
+                right_keys.len(),
+            )));
+        }
+        for (left_key, right_key) in left_keys.iter().zip(&right_keys) {
+            let left_type = key_type(left_schema, left_key, "left")?;
+            let right_type = key_type(right_schema, right_key, "right")?;
+            if left_type != right_type {
+                return Err(KernelError::schema(format!(
+                    "inner join: left key `{left_key}` has type {left_type} but right key \
+                     `{right_key}` has type {right_type}"
+                )));
+            }
+        }
+        let schema = Arc::new(left_schema.add(right_schema.fields().cloned())?);
+        Ok(Self {
+            left_keys,
+            right_keys,
+            schema,
+        })
+    }
+}
+
 /// The unordered bag union of N input relations. All rows of all inputs appear in the
 /// output, in arbitrary order. All input schemas must agree, and the output schema
 /// is the common schema of the inputs.
@@ -1409,6 +1509,24 @@ pub struct SemiJoin {
 /// ```
 #[derive(Debug, Clone)]
 pub struct UnionAll;
+
+/// Returns the type of the `key` column in `schema`. `side` names the join input in errors.
+fn key_type<'a>(
+    schema: &'a StructType,
+    key: &ColumnName,
+    side: &str,
+) -> KernelResult<&'a DataType> {
+    let fields = schema.fields_of_path(key).map_err(|_| {
+        KernelError::schema(format!(
+            "inner join: {side} key `{key}` not found, schema has {:?}",
+            Vec::from_iter(schema.fields().map(|f| f.name())),
+        ))
+    })?;
+    fields
+        .last()
+        .map(|field| field.data_type())
+        .ok_or_else(|| KernelError::schema(format!("inner join: {side} key is empty")))
+}
 
 #[cfg(test)]
 mod tests {
@@ -1703,6 +1821,42 @@ mod tests {
     fn prefix_sum_rejects_duplicate_output_name() {
         let input = schema(&[("n", true)]);
         let result = PrefixSum::try_new(input.as_ref(), column_name!("n"), "n");
+        assert_result_error_with_message(result, "Duplicate field name");
+    }
+
+    #[test]
+    fn inner_join_schema_keeps_left_then_right_fields() {
+        let left = schema! {
+            not_null "add": (schema! { not_null "path": STRING, nullable "size": LONG }),
+        };
+        let right = schema! { nullable "file": STRING, nullable "dv": STRING };
+
+        let join = InnerJoin::try_new(
+            &left,
+            &right,
+            [column_name!("add.path")],
+            [column_name!("file")],
+        )
+        .unwrap();
+
+        let expected = schema! {
+            not_null "add": (schema! { not_null "path": STRING, nullable "size": LONG }),
+            nullable "file": STRING,
+            nullable "dv": STRING,
+        };
+        assert_eq!(*join.schema, expected);
+    }
+
+    #[test]
+    fn inner_join_rejects_field_names_that_differ_only_in_case() {
+        let left = schema! { not_null "path": STRING };
+        let right = schema! { not_null "PATH": STRING };
+        let result = InnerJoin::try_new(
+            &left,
+            &right,
+            [column_name!("path")],
+            [column_name!("PATH")],
+        );
         assert_result_error_with_message(result, "Duplicate field name");
     }
 }

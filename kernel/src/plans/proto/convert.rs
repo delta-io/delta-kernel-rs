@@ -19,8 +19,8 @@ use crate::expressions::{
     VariadicExpressionOp,
 };
 use crate::plans::ir::nodes::{
-    Agg, Aggregate, DynamicScan, FileType, Filter, Operator, PrefixSum, Project, RelationRef,
-    ScanFile, ScanJson, ScanParquet, SemiJoin, Values, WriteJson, WriteParquet,
+    Agg, Aggregate, DynamicScan, FileType, Filter, InnerJoin, Operator, PrefixSum, Project,
+    RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, Values, WriteJson, WriteParquet,
 };
 use crate::plans::ir::plan::{Plan, PlanNode};
 use crate::plans::{IoOperation, Operation};
@@ -158,6 +158,7 @@ impl From<&Operator> for proto_plan::Operator {
             Operator::WriteJson(n) => Op::WriteJson(n.into()),
             Operator::WriteParquet(n) => Op::WriteParquet(n.into()),
             Operator::SemiJoin(n) => Op::SemiJoin(n.into()),
+            Operator::InnerJoin(n) => Op::InnerJoin(n.into()),
             Operator::UnionAll(_) => Op::UnionAll(proto_plan::UnionAllNode {}),
         };
         proto_plan::Operator { op: Some(op) }
@@ -337,6 +338,16 @@ impl From<&SemiJoin> for proto_plan::SemiJoinNode {
             inverted: node.inverted,
             probe_keys: convert_vec(&node.probe_keys),
             build_keys: convert_vec(&node.build_keys),
+        }
+    }
+}
+
+impl From<&InnerJoin> for proto_plan::InnerJoinNode {
+    fn from(node: &InnerJoin) -> Self {
+        proto_plan::InnerJoinNode {
+            left_keys: convert_vec(&node.left_keys),
+            right_keys: convert_vec(&node.right_keys),
+            schema: Some(node.schema.as_ref().into()),
         }
     }
 }
@@ -1134,9 +1145,9 @@ mod tests {
         IndirectDataSkippingPredicateEvaluator,
     };
     use crate::plans::ir::nodes::{
-        Agg, Aggregate, DynamicScan, FILE_META_SCHEMA, FileType, Filter, Operator, PrefixSum,
-        Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, StatsAgg, UnionAll,
-        Values, WriteJson, WriteParquet,
+        Agg, Aggregate, DynamicScan, FILE_META_SCHEMA, FileType, Filter, InnerJoin, Operator,
+        PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, StatsAgg,
+        UnionAll, Values, WriteJson, WriteParquet,
     };
     use crate::plans::ir::plan::{Plan, PlanNode};
     use crate::plans::proto::expressions::expression::Kind as ExprKind;
@@ -1487,6 +1498,14 @@ mod tests {
         "semi_join"
     )]
     #[case(
+        Operator::InnerJoin(InnerJoin {
+            left_keys: vec![],
+            right_keys: vec![],
+            schema: sample_schema(),
+        }),
+        "inner_join"
+    )]
+    #[case(
         Operator::PrefixSum(PrefixSum {
             input: ColumnName::new(["n"]),
             output: "offset".to_string(),
@@ -1514,6 +1533,7 @@ mod tests {
             Op::DynamicScan(_) => "dynamic_scan",
             Op::Aggregate(_) => "aggregate",
             Op::SemiJoin(_) => "semi_join",
+            Op::InnerJoin(_) => "inner_join",
             Op::PrefixSum(_) => "prefix_sum",
             Op::UnionAll(_) => "union_all",
             Op::WriteJson(_) => "write_json",
@@ -1830,6 +1850,28 @@ mod tests {
         assert_eq!(proto.inverted, inverted);
         assert_eq!(proto.probe_keys.len(), 1);
         assert_eq!(proto.build_keys.len(), 1);
+    }
+
+    #[test]
+    fn from_inner_join() {
+        let left = schema! { not_null "path": STRING, nullable "size": LONG };
+        let right = schema! { not_null "file": STRING, nullable "dv": STRING };
+        let node = InnerJoin::try_new(
+            &left,
+            &right,
+            [column_name!("path")],
+            [column_name!("file")],
+        )
+        .unwrap();
+
+        let proto = proto_plan::InnerJoinNode::from(&node);
+
+        let left_keys = Vec::from_iter(proto.left_keys.iter().map(|key| key.path.clone()));
+        let right_keys = Vec::from_iter(proto.right_keys.iter().map(|key| key.path.clone()));
+        let schema = StructType::try_from(proto.schema.unwrap()).unwrap();
+        assert_eq!(left_keys, [["path"]]);
+        assert_eq!(right_keys, [["file"]]);
+        assert_eq!(schema, *node.schema);
     }
 
     #[rstest]
