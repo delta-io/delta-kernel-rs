@@ -435,17 +435,18 @@ class FindingPublicationTest(unittest.TestCase):
         self.assertEqual(len(github.inline), 2)
 
     def test_rule_citation_changes_reuse_existing_inline_and_conversation_comments(self):
-        for mode in ("inline", "comment"):
-            with self.subTest(mode=mode):
-                # GIVEN: An existing finding in the selected delivery mode.
+        for placement in ("inline", "conversation"):
+            with self.subTest(placement=placement):
+                # GIVEN: The changed-line location selects inline or conversation delivery.
                 github = FakeGitHub()
-                first = publish(github, [finding()], mode=mode)
+                line = 1 if placement == "inline" else 42
+                first = publish(github, [finding(line=line)])
                 original = first["findings"][0]
                 for suffix in ("\n\nRule: rule_01", "\n\nRule: rule_02", ""):
                     with self.subTest(suffix=suffix):
-                        entry = finding(body="A retained claim." + suffix)
+                        entry = finding(body="A retained claim." + suffix, line=line)
                         # WHEN: Its citation changes or disappears on a later review.
-                        record = publish(github, [entry], mode=mode, run_url=RUN_URL + "2")
+                        record = publish(github, [entry], run_url=RUN_URL + "2")
                         # THEN: The same comment and fingerprint are reused, without duplication.
                         self.assertTrue(record["complete"], record["errors"])
                         retained = record["findings"][0]
@@ -453,7 +454,7 @@ class FindingPublicationTest(unittest.TestCase):
                         self.assertEqual(retained["url"], original["url"])
                         self.assertEqual(retained["fingerprint"], original["fingerprint"])
                         self.assertEqual(retained["body"], entry["body"])
-                comments = github.inline if mode == "inline" else [
+                comments = github.inline if placement == "inline" else [
                     item for item in github.issues if "<!-- ai-review-finding " in item["body"]
                 ]
                 self.assertEqual(len(comments), 1)
@@ -465,15 +466,20 @@ class FindingPublicationTest(unittest.TestCase):
             "Raised by: delta-protocol-reviewer\n\nRule: rule_01"
         )
         review = f"### Should Fix 1\n{body}\n\n## Summary\nAssessment."
-        for mode in ("inline", "comment"):
-            with self.subTest(mode=mode):
+        for placement in ("inline", "conversation"):
+            with self.subTest(placement=placement):
+                line = 1 if placement == "inline" else 42
                 github = FakeGitHub()
-                # WHEN: The finding is collected and published in the selected delivery mode.
-                record = publish(github, [finding("ShouldFix1", body)], review=review, mode=mode)
+                # WHEN: Its changed-line location selects inline or conversation delivery.
+                record = publish(
+                    github, [finding("ShouldFix1", body, line=line)], review=review
+                )
                 # THEN: The citation stays visible without changing the finding's identity.
                 self.assertTrue(record["complete"], record["errors"])
                 self.assertEqual(record["findings"][0]["body"], body)
-                comment = (github.inline if mode == "inline" else github.issues[1:])[0]["body"]
+                comment = (
+                    github.inline if placement == "inline" else github.issues[1:]
+                )[0]["body"]
                 self.assertIn("**[Should Fix 1]** Claim.", comment)
                 self.assertIn("**Explanation:** Evidence.", comment)
                 self.assertIn("**Suggested fix:** use x.", comment)
