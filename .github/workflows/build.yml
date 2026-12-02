@@ -88,8 +88,7 @@ jobs:
         with:
           ref: ${{ github.event.merge_group.base_sha }}
           persist-credentials: false
-      # The post-merge comment reads the mode from this run, even if the variable changes later.
-      - name: "CI reuse mode: ${{ vars.CI_REUSE_MODE == 'enforce' && 'enforce' || 'observe' }}"
+      - name: Find a matching successful PR build
         id: proof
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -100,6 +99,10 @@ jobs:
             echo 'CI result reuse: {"decision":"run_fresh","reason":"no_base_verifier"}'
             echo "source=" >> "$GITHUB_OUTPUT"
           fi
+      # The post-merge reporter reads step conclusions. A successful lookup can return no source.
+      - name: "Verified PR build: ${{ vars.CI_REUSE_MODE == 'enforce' && 'enforce' || 'observe' }}"
+        if: steps.proof.outcome == 'success' && steps.proof.outputs.source != ''
+        run: 'true'
 
   benchmark-scripts:
     runs-on: ubuntu-latest

@@ -1,4 +1,4 @@
-"""Check that a merged PR's comment counts observed matches and actual reuse separately."""
+"""A verified PR build can yield zero matches. Only evaluated jobs count toward the total."""
 
 import runpy
 import unittest
@@ -30,7 +30,7 @@ class CommentTest(unittest.TestCase):
         for mode, reuse, expected in cases:
             with self.subTest(mode=mode):
                 # GIVEN: Two workers matched, one probe failed, and the remaining jobs never probed.
-                jobs = [job("Find reusable PR build", (f"CI reuse mode: {mode}", "success")),
+                jobs = [job("Find reusable PR build", (f"Verified PR build: {mode}", "success")),
                         worker("docs", match="success", reuse=reuse),
                         worker("build (windows-latest)", match="success"),
                         worker("test (ubuntu-latest)", probe="failure"),
@@ -40,7 +40,17 @@ class CommentTest(unittest.TestCase):
                 # THEN: Enforce mode counts only the worker whose reuse step succeeded.
                 self.assertEqual(body, expected)
 
-    def test_missing_mode_or_no_evaluated_jobs_leaves_the_pr_quiet(self):
-        self.assertIsNone(summary([worker("docs")]))
-        mode = job("Find reusable PR build", ("CI reuse mode: observe", "success"))
-        self.assertIsNone(summary([mode, worker("docs", probe="skipped")]))
+    def test_verified_build_with_no_matches_reports_zero_in_both_modes(self):
+        for mode, verb in [("observe", "matched"), ("enforce", "reused")]:
+            with self.subTest(mode=mode):
+                verified = job("Find reusable PR build", (f"Verified PR build: {mode}", "success"))
+                body = summary([verified, worker("docs"), worker("build")])
+                self.assertTrue(body.endswith(f"**0 of 2 jobs** {verb} passing PR results."), body)
+                self.assertIsNone(summary([verified, worker("docs", probe="skipped")]))
+
+    def test_only_a_successful_verification_can_trigger_a_comment(self):
+        for step in [("Verified PR build: observe", "skipped"),
+                     ("Verified PR build: enforce", "failure"),
+                     ("CI reuse mode: observe", "success")]:
+            with self.subTest(step=step):
+                self.assertIsNone(summary([job("Find reusable PR build", step), worker("docs")]))

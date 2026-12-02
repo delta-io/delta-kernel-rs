@@ -24,12 +24,16 @@ FRESH = "steps.reused.outcome != 'success'"
 class WorkflowTest(unittest.TestCase):
     def test_preflight_only_runs_trusted_base_code_with_read_permissions(self):
         job = JOBS['ci-reuse']
-        checkout, proof = job['steps']
+        checkout, proof, verified = job['steps']
         self.assertEqual(job['if'], "github.event_name == 'merge_group'")
         self.assertEqual(checkout['with']['ref'], '${{ github.event.merge_group.base_sha }}')
         self.assertFalse(checkout['with']['persist-credentials'])
         self.assertEqual(job['outputs']['source'], '${{ steps.proof.outputs.source }}')
         self.assertEqual(proof['id'], 'proof')
+        mode = "${{ vars.CI_REUSE_MODE == 'enforce' && 'enforce' || 'observe' }}"
+        self.assertEqual(verified['name'], 'Verified PR build: ' + mode)
+        self.assertEqual(verified['if'], "steps.proof.outcome == 'success' && "
+                                         "steps.proof.outputs.source != ''")
         self.assertEqual(WORKFLOW['permissions'],
                          {'contents': 'read', 'actions': 'read', 'pull-requests': 'read'})
 

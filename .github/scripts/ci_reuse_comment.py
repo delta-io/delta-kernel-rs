@@ -17,7 +17,7 @@ def summary(jobs):
         steps = {step["name"]: step["conclusion"] for step in job.get("steps", [])}
         if job["name"] == "Find reusable PR build":
             for value in ("observe", "enforce"):
-                if f"CI reuse mode: {value}" in steps:
+                if steps.get(f"Verified PR build: {value}") == "success":
                     mode = value
         if steps.get("Check for a matching job result") in ("success", "failure"):
             workers.append(steps)

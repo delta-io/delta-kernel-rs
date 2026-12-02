@@ -31,12 +31,18 @@ docs result and still run the Windows tests. GitHub reports both jobs under thei
 - **Enforce.** Set `CI_REUSE_MODE=enforce`. A verified match also marks **Reuse verified PR job**
   successful and skips the job's compilation, tests, and cache steps. Unset it to resume observing.
 - **Remove the rollout switch.** Once enforcement is permanent, remove
-  `&& vars.CI_REUSE_MODE == 'enforce'` from the shared **Reuse verified PR job** step.
+  `&& vars.CI_REUSE_MODE == 'enforce'` from the shared **Reuse verified PR job** step and
+  name the preflight step **Verified PR build: enforce** so the comment reports actual reuse.
 
 Observation starts once the verifier is on `main` and a PR build has recorded matching inputs.
 The introduction PR runs fresh. Pushes to `main` continue to populate caches in either mode.
 
 ## Check rollout results
+
+After merge, the PR gets a comment if the queue verified a source PR build and at least one job
+checked for a match. The comment links to the queue run and counts matches (observe) or reused
+results (enforce) out of the jobs that checked. For example, if every runner image changed, the
+comment reports zero.
 
 In **Find reusable PR build**, the preflight logs its decision once. In each supported job,
 **Check for a matching job result** logs a `CI result reuse: ` JSON record with the decision,
