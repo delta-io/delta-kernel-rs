@@ -303,7 +303,8 @@ class IncrementalReviewTest(unittest.TestCase):
         self.assertEqual(len(context_steps), 1)
         context = context_steps[0]
         self.assertEqual(
-            context["env"]["FORCE_FULL_REVIEW"], "${{ needs.authorize.outputs.full_review }}"
+            context["env"]["FORCE_FULL_REVIEW"],
+            "${{ vars.FINAL_REVIEW_APP_ID != '' && 'true' || needs.authorize.outputs.full_review }}"
         )
         self.assertIn('force_full=os.environ.get("FORCE_FULL_REVIEW") == "true"', context["run"])
         self.assertIn("Complete PR diff for title and description verification", context["run"])

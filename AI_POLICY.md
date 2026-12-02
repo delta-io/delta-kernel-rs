@@ -45,6 +45,8 @@ Automated bots or agents that post AI-generated content without human review are
 ### Disclosures
 
 The CI reviewer sends PR titles, descriptions and code diffs to a large language model service.
+When maintainers enable the final review App, it also sends public PR discussion to the service
+to verify requested fixes before submitting a commit-specific automated approval.
 It posts automated suggestions as inline review comments or PR Conversation comments. These
 suggestions do not replace human review. See the [reviewer workflow](.github/omnigent/reviewer/README.md)
 for the comment format and the steps that produce it.
