@@ -88,7 +88,8 @@ jobs:
         with:
           ref: ${{ github.event.merge_group.base_sha }}
           persist-credentials: false
-      - name: Find a matching successful PR build
+      # The post-merge comment reads the mode from this run, even if the variable changes later.
+      - name: "CI reuse mode: ${{ vars.CI_REUSE_MODE == 'enforce' && 'enforce' || 'observe' }}"
         id: proof
         env:
           GITHUB_TOKEN: ${{ github.token }}
