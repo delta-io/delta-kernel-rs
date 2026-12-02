@@ -159,8 +159,8 @@ impl BoundWriteContextBuilder {
     /// - The connector specifies a row-tracking metadata column that conflicts with another logical
     ///   field.
     ///
-    /// Duplicate partition keys return a catalog-defined Delta error. Other validation failures
-    /// retain their Kernel error classification.
+    /// Duplicate partition keys and partition columns missing from the logical schema return
+    /// catalog-defined Delta errors. Other validation failures retain their Kernel classification.
     pub fn build(self) -> Result<BoundWriteContext> {
         let is_partitioned = !self.write_state.logical_partition_columns.is_empty();
         require!(

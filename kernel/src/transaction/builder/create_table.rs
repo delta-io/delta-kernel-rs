@@ -316,7 +316,10 @@ fn validate_partition_columns(schema: &StructType, partition_columns: &[ColumnNa
         // Safety: path.len() == 1 is enforced by the top-level check above
         let col_name = &path[0];
         let field = schema.field(col_name).ok_or_else(|| {
-            KernelError::generic(format!("Partition column '{col}' not found in schema"))
+            // TODO(#3421): Remove the generic error following the migration.
+            let source =
+                KernelError::generic(format!("Partition column '{col}' not found in schema"));
+            DeltaError::partition_column_not_found(col_name, schema, Some(Box::new(source)))
         })?;
 
         let DataType::Primitive(_) = field.data_type() else {
@@ -2181,7 +2184,7 @@ mod tests {
 
     #[rstest::rstest]
     #[case::clustered_invalid_col(DataLayout::clustered(["nonexistent"]), "not found in schema")]
-    #[case::partitioned_invalid_col(DataLayout::partitioned(["nonexistent"]), "not found in schema")]
+    #[case::partitioned_invalid_col(DataLayout::partitioned(["nonexistent"]), "Partition column")]
     #[case::partitioned_duplicate(DataLayout::partitioned(["id", "id"]), "The duplicate was found in the partition columns.")]
     #[case::partitioned_empty(DataLayout::Partitioned { columns: vec![] }, "at least one column")]
     #[case::partitioned_all_columns(DataLayout::partitioned(["id", "name", "date"]), "at least one non-partition column")]

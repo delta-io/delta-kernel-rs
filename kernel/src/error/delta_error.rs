@@ -391,7 +391,7 @@ impl DeltaError {
         )
     }
 
-    /// Reports the duplicate partition column `name` stored in table metadata.
+    /// Reports a duplicate name in partition declarations or supplied partition keys.
     pub fn duplicate_partition_column(name: &str, source: Option<BoxedError>) -> Self {
         Self::new(
             DeltaErrorCondition::DeltaDuplicateColumnsFoundPartitionColumns,

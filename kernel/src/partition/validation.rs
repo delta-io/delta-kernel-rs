@@ -71,9 +71,14 @@ pub(crate) fn validate_physical_partition_values(
     let mut expected_keys = Vec::with_capacity(logical_partition_columns.len());
     for logical_name in logical_partition_columns {
         let field = logical_schema.field(logical_name).ok_or_else(|| {
-            KernelError::invalid_partition_values(format!(
+            let source = KernelError::invalid_partition_values(format!(
                 "partition column '{logical_name}' not found in table schema"
-            ))
+            ));
+            DeltaError::partition_column_not_found(
+                logical_name,
+                logical_schema,
+                Some(Box::new(source)),
+            )
         })?;
         let physical_name = field.physical_name(column_mapping_mode);
         expected_keys.push(ExpectedPartitionKey {
@@ -233,9 +238,10 @@ fn validate_types(
 ) -> Result<()> {
     for (col_name, value) in logical_partition_values {
         let field = logical_schema.field(col_name).ok_or_else(|| {
-            KernelError::invalid_partition_values(format!(
+            let source = KernelError::invalid_partition_values(format!(
                 "partition column '{col_name}' not found in table schema"
-            ))
+            ));
+            DeltaError::partition_column_not_found(col_name, logical_schema, Some(Box::new(source)))
         })?;
         let expected_type = field.data_type();
         if matches!(
@@ -726,8 +732,57 @@ mod tests {
         let values = HashMap::from([("nonexistent".to_string(), Scalar::Integer(42))]);
         let result = validate_types(&schema, &values);
         assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("not found in table schema"), "{err}");
+        let crate::Error::Delta(error) = result.unwrap_err() else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(error.name(), "DELTA_PARTITION_COLUMN_NOT_FOUND");
+        assert_eq!(error.sql_state(), Some("42703"));
+        assert_eq!(error.parameters()[0].value(), "nonexistent");
+        assert!(matches!(
+            std::error::Error::source(&error)
+                .unwrap()
+                .downcast_ref::<KernelError>()
+                .unwrap()
+                .without_backtrace(),
+            KernelError::InvalidPartitionValues(_)
+        ));
+    }
+
+    #[rstest]
+    fn partition_binding_missing_schema_column_returns_delta_error(
+        #[values(false, true)] physical_keys: bool,
+    ) {
+        let schema = schema! { not_null "id": INTEGER };
+        let columns = ["missing".to_string()];
+        let values = HashMap::from([("missing".to_string(), Scalar::Integer(42))]);
+        let result = if physical_keys {
+            validate_physical_partition_values(&columns, &schema, ColumnMappingMode::None, values)
+        } else {
+            validate_partition_values(&columns, &schema, values)
+        };
+        let crate::Error::Delta(error) = result.unwrap_err() else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(error.name(), "DELTA_PARTITION_COLUMN_NOT_FOUND");
+        assert_eq!(
+            error
+                .parameters()
+                .iter()
+                .map(|p| (p.name(), p.value()))
+                .collect::<Vec<_>>(),
+            [
+                ("columnName", "missing"),
+                ("schemaMap", schema.to_string().as_str())
+            ]
+        );
+        assert!(matches!(
+            std::error::Error::source(&error)
+                .unwrap()
+                .downcast_ref::<KernelError>()
+                .unwrap()
+                .without_backtrace(),
+            KernelError::InvalidPartitionValues(_)
+        ));
     }
 
     /// validate_partition_values normalizes keys to schema case and type-checks in one call.
