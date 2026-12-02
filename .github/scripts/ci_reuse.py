@@ -352,7 +352,7 @@ def job_result(event: dict, env: dict, args: argparse.Namespace, details: dict, 
     require(env.get("GITHUB_RUN_ATTEMPT") == "1", "reruns use fresh validation", "rerun")
     # The all-features workload uses the path filter to select an extra FFI test. PR and queue
     # events obtain the changed files differently. Other native configurations pass a fixed value.
-    if args.job_name.startswith("test ("):
+    if args.require_ffi_selection:
         require(args.ffi_changed in ("true", "false"),
                 "native tests require FFI selection evidence")
     source = None
@@ -438,6 +438,7 @@ def main(argv=None, env=None, api=None, probe=read_command) -> int:
     job_parser.add_argument("--component", choices=("clippy", "miri"), action="append",
                             default=[])
     job_parser.add_argument("--nextest", action="store_true")
+    job_parser.add_argument("--require-ffi-selection", action="store_true")
     job_parser.add_argument("--ffi-changed")
     args = parser.parse_args(argv)
     env = dict(os.environ if env is None else env)

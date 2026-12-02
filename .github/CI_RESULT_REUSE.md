@@ -33,6 +33,8 @@ docs result and still run the Windows tests. GitHub reports both jobs under thei
 - **Remove the rollout switch.** Once enforcement is permanent, remove
   `&& vars.CI_REUSE_MODE == 'enforce'` from the shared **Reuse verified PR job** step and
   name the preflight step **Verified PR build: enforce** so the comment reports actual reuse.
+  In the same change, update the authorization-condition and preflight-name assertions in
+  [test_ci_reuse_workflow.py](scripts/tests/test_ci_reuse_workflow.py).
 
 Observation starts once the verifier is on `main` and a PR build has recorded matching inputs.
 The introduction PR runs fresh. Pushes to `main` continue to populate caches in either mode.

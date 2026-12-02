@@ -455,7 +455,8 @@ jobs:
           FFI_CHANGED: ${{ matrix.config == 'no-declarative-plans' && 'false' || steps.filter.outputs.ffi }}
         run: >-
           "$CI_PYTHON" -I "$GITHUB_WORKSPACE/.github/scripts/ci_reuse.py" job
-          --job-name "$CI_JOB_NAME" --toolchain stable --nextest --ffi-changed "$FFI_CHANGED"
+          --job-name "$CI_JOB_NAME" --toolchain stable --nextest
+          --require-ffi-selection --ffi-changed "$FFI_CHANGED"
       - *record-identity
       - *verified-match
       - *authorize-reuse
@@ -667,14 +668,13 @@ jobs:
       # Use the latest nightly so CI gets Miri fixes and new checks without manual pin updates.
       # Each new nightly changes the rust-cache key, so PR and merge-queue runs rebuild
       # dependencies until a successful shard-1 job on main saves a cache entry for that nightly.
-      MIRI_TOOLCHAIN: nightly
       RUSTUP_TOOLCHAIN: nightly
     strategy:
       matrix:
         partition: [1, 2, 3, 4, 5]
     steps:
       - name: Install Miri
-        run: rustup toolchain install "$MIRI_TOOLCHAIN" --component miri
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --component miri
       - uses: taiki-e/install-action@98ec31d284eb962f41c14065e9391a955aa810cf # nextest
         with:
           tool: cargo-nextest@0.9.132
@@ -693,7 +693,7 @@ jobs:
           CI_JOB_NAME: *miri-job-name
         run: >-
           "$CI_PYTHON" -I "$GITHUB_WORKSPACE/.github/scripts/ci_reuse.py" job
-          --job-name "$CI_JOB_NAME" --toolchain nightly --component miri --nextest
+          --job-name "$CI_JOB_NAME" --toolchain "$RUSTUP_TOOLCHAIN" --component miri --nextest
       - *record-identity
       - *verified-match
       - *authorize-reuse

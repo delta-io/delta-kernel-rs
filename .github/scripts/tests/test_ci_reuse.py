@@ -226,6 +226,14 @@ class PrepareTest(FixtureTest):
         with self.assertRaisesRegex(ci.ReuseUnavailable, "duplicate"):
             self.prepare()
 
+    def test_jobs_that_checked_out_different_commits_invalidate_the_source(self):
+        # GIVEN: A conflicting checkout precedes the verified merge checkout.
+        other = f"{ci.MARKER_PREFIX}v2:{OTHER}:{BASE}:{HEAD}:{FINGERPRINT}"
+        self.api.jobs.insert(0, source_job("build (ubuntu-latest)", other))
+        # WHEN/THEN: Preflight rejects the source before accepting either job.
+        with self.assertRaisesRegex(ci.ReuseUnavailable, "different commits"):
+            self.prepare()
+
     def test_skipped_identity_and_optional_job_leave_verified_sibling_eligible(self):
         windows = source_job("build (windows-latest)", ci.MARKER_PREFIX)
         windows["steps"][-1]["conclusion"] = "skipped"
@@ -281,16 +289,21 @@ class PaginationTest(unittest.TestCase):
                     self.api.collection("items", "jobs")
 
     def test_http_requests_are_get_only_and_bounded(self):
+        # GIVEN: The HTTP opener returns a small JSON object through its context manager.
         self.api.opener = MagicMock()
         response = self.api.opener.open.return_value.__enter__.return_value
         response.read.return_value = b'{"ok":true}'
+        # WHEN: The client requests one page of results.
         self.assertEqual(self.api.get("repos/test/repo", {"page": 1}), {"ok": True})
+        # THEN: It uses GET with a timeout and reads at most one byte past the size limit.
         request = self.api.opener.open.call_args.args[0]
         self.assertEqual(request.get_method(), "GET")
         self.assertEqual(request.full_url, "https://api.github.com/repos/test/repo?page=1")
         self.assertEqual(self.api.opener.open.call_args.kwargs["timeout"], ci.TIMEOUT_SECONDS)
         response.read.assert_called_once_with(ci.MAX_RESPONSE_BYTES + 1)
+        # WHEN: The next response exceeds the size limit.
         response.read.return_value = b"x" * (ci.MAX_RESPONSE_BYTES + 1)
+        # THEN: The client rejects it before parsing JSON.
         with self.assertRaisesRegex(ci.ReuseUnavailable, "size limit"):
             self.api.get("repos/test/repo")
 
@@ -397,12 +410,23 @@ class JobTest(FixtureTest):
         self.assertIn("timeout", log["message"])
 
     def test_native_test_requires_the_same_ffi_selection(self):
-        name = "test (ubuntu-latest)"
-        self.prepare_matching_source(name, "--ffi-changed", "false")
-        log = self.assert_runs_fresh(name, "--ffi-changed", "true")
-        self.assertEqual(log["changed"], ["ffi_changed"])
-        log = self.assert_runs_fresh(name)
-        self.assertIn("require FFI", log["message"])
+        for name in ("test (ubuntu-latest)", "native tests (ubuntu-latest)"):
+            with self.subTest(job=name):
+                # GIVEN: A native-test job requires FFI evidence, regardless of its display name.
+                required = "--require-ffi-selection"
+                self.prepare_matching_source(name, required, "--ffi-changed", "false")
+                # WHEN/THEN: The same selection permits a match; a different one runs fresh.
+                outputs, log = self.job(name, required, "--ffi-changed", "false")
+                self.assertEqual(outputs["reuse"], "true")
+                self.assertEqual(log["decision"], "would_reuse")
+                log = self.assert_runs_fresh(name, required, "--ffi-changed", "true")
+                self.assertEqual(log["changed"], ["ffi_changed"])
+                # WHEN/THEN: Missing or invalid selection evidence also requires fresh validation.
+                for selection in (None, "", "unknown"):
+                    with self.subTest(selection=selection):
+                        options = [] if selection is None else ["--ffi-changed", selection]
+                        log = self.assert_runs_fresh(name, required, *options)
+                        self.assertIn("require FFI", log["message"])
 
     def test_missing_or_foreign_source_and_queue_rerun_never_reuse(self):
         source = self.prepare_matching_source()

@@ -122,6 +122,7 @@ class WorkflowTest(unittest.TestCase):
         guard = steps['ci-reuse']
         self.assertEqual(guard['env']['FFI_CHANGED'], "${{ matrix.config == 'no-declarative-plans' "
                                                      "&& 'false' || steps.filter.outputs.ffi }}")
+        self.assertIn('--require-ffi-selection', guard['run'])
         self.assertIn('--ffi-changed "$FFI_CHANGED"', guard['run'])
 
 
