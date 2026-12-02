@@ -23,7 +23,7 @@ use crate::arrow::record_batch::RecordBatch;
 use crate::arrow::util::display::array_value_to_string;
 use crate::committer::FileSystemCommitter;
 use crate::engine::DelegatingEngine;
-use crate::engine::arrow_data::ArrowEngineData;
+use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
 use crate::engine::arrow_utils::parse_json_impl;
 use crate::engine::parquet_row_group_skipping::ParquetRowGroupSkipping;
 use crate::engine::sync::SyncEngine;
@@ -737,18 +737,12 @@ fn add_with_data_change(path: &str, data_change: bool) -> String {
 fn scan_files_data_change(scan_metadata: Vec<ScanMetadata>) -> HashMap<String, bool> {
     let mut data_change_by_path = HashMap::new();
     for scan_files in scan_metadata.into_iter().map(selected_scan_files) {
-        let batch = RecordBatch::from(ArrowEngineData::try_from_engine_data(scan_files).unwrap());
-        let paths = batch.column_by_name("path").unwrap().as_string::<i32>();
-        let data_change = batch
-            .column_by_name("fileConstantValues")
-            .unwrap()
-            .as_struct()
-            .column_by_name("dataChange")
-            .unwrap()
-            .as_boolean();
-        for row in 0..batch.num_rows() {
-            assert!(data_change.is_valid(row), "null dataChange at row {row}");
-            data_change_by_path.insert(paths.value(row).to_string(), data_change.value(row));
+        let batch = scan_files.try_into_record_batch().unwrap();
+        let paths = batch["path"].as_string::<i32>();
+        let data_change = batch["fileConstantValues"].as_struct()["dataChange"].as_boolean();
+        for (path, data_change) in paths.iter().zip(data_change) {
+            let data_change = data_change.expect("null dataChange");
+            data_change_by_path.insert(path.unwrap().to_string(), data_change);
         }
     }
     data_change_by_path
@@ -757,7 +751,8 @@ fn scan_files_data_change(scan_metadata: Vec<ScanMetadata>) -> HashMap<String, b
 /// Scan rows carry each live add's stored `dataChange`, whether it is replayed from a commit, a
 /// checkpoint, or cached scan metadata passed to `scan_metadata_from`.
 #[rstest]
-fn scan_metadata_preserves_stored_add_data_change(
+#[tokio::test]
+async fn scan_metadata_preserves_stored_add_data_change(
     #[values(false, true)] with_checkpoint: bool,
     #[values(false, true)] from_cached_metadata: bool,
 ) {
@@ -772,49 +767,39 @@ fn scan_metadata_preserves_stored_add_data_change(
             add_with_data_change("v0_false.parquet", false),
         ])
         .collect();
-    futures::executor::block_on(async {
-        add_commit(table_root, store.as_ref(), 0, version_0.join("\n")).await?;
-        add_commit(
-            table_root,
-            store.as_ref(),
-            1,
-            add_with_data_change("v1_false.parquet", false),
-        )
-        .await
-    })
-    .unwrap();
     if with_checkpoint {
         let schema = crate::actions::get_all_actions_schema()
             .project(&[PROTOCOL_NAME, METADATA_NAME, ADD_NAME])
             .unwrap();
         let checkpoint = parse_json_impl(&StringArray::from(version_0), schema).unwrap();
-        futures::executor::block_on(async {
-            store
-                .put(
-                    &delta_path_for_version(0, "checkpoint.parquet"),
-                    record_batch_to_bytes(&checkpoint).into(),
-                )
-                .await?;
-            // Without the commit, version 0 can only be replayed from the checkpoint.
-            store.delete(&delta_path_for_version(0, "json")).await
-        })
-        .unwrap();
+        // Without a version 0 commit, version 0 can only be replayed from the checkpoint.
+        store
+            .put(
+                &delta_path_for_version(0, "checkpoint.parquet"),
+                record_batch_to_bytes(&checkpoint).into(),
+            )
+            .await
+            .unwrap();
+    } else {
+        add_commit(table_root, store.as_ref(), 0, version_0.join("\n"))
+            .await
+            .unwrap();
     }
+    let v1 = add_with_data_change("v1_false.parquet", false);
+    add_commit(table_root, store.as_ref(), 1, v1).await.unwrap();
 
-    let scan = Snapshot::builder_for(table_root)
-        .build(&engine)
-        .unwrap()
-        .scan_builder()
-        .build()
-        .unwrap();
-    let scan_metadata: Vec<_> = if from_cached_metadata {
-        let cached: Vec<_> = Snapshot::builder_for(table_root)
-            .at_version(0)
+    let scan_at = |version: Version| {
+        Snapshot::builder_for(table_root)
+            .at_version(version)
             .build(&engine)
             .unwrap()
             .scan_builder()
             .build()
             .unwrap()
+    };
+    let scan = scan_at(1);
+    let scan_metadata: Vec<_> = if from_cached_metadata {
+        let cached: Vec<_> = scan_at(0)
             .scan_metadata(&engine)
             .unwrap()
             .map_ok(selected_scan_files)
@@ -823,10 +808,10 @@ fn scan_metadata_preserves_stored_add_data_change(
         scan.scan_metadata_from(&engine, 0, cached, None)
             .unwrap()
             .try_collect()
-            .unwrap()
     } else {
-        scan.scan_metadata(&engine).unwrap().try_collect().unwrap()
-    };
+        scan.scan_metadata(&engine).unwrap().try_collect()
+    }
+    .unwrap();
 
     let expected = HashMap::from([
         ("v0_true.parquet".to_string(), true),
