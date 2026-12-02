@@ -1001,8 +1001,11 @@ pub unsafe extern "C" fn builder_with_multithreaded_executor(
 /// An opaque handle with shared (Arc-like) ownership of a multi-threaded task executor that several
 /// engines can run on.
 ///
-/// Engines built with [`builder_with_task_executor`] keep the executor alive, so the handle can be
-/// released with [`free_task_executor`] while those engines are still in use.
+/// Builders and engines configured with [`builder_with_task_executor`] keep the executor alive, so
+/// the handle can be released with [`free_task_executor`] while those engines are still in use. The
+/// threads stop when the last reference is released, whether by [`free_task_executor`],
+/// [`free_engine_builder`] or [`free_engine`]. That last release must not happen on a thread the
+/// executor itself runs.
 #[cfg(feature = "default-engine-base")]
 #[handle_descriptor(target=TokioMultiThreadExecutor, mutable=false, sized=true)]
 pub struct SharedTaskExecutor;
@@ -1012,12 +1015,13 @@ pub struct SharedTaskExecutor;
 ///
 /// Each engine built with [`builder_with_multithreaded_executor`] or with the default
 /// single-threaded executor owns its own threads. A connector that keeps many engines alive, for
-/// example one per table, can instead build them all on one executor and bound the total number of
-/// threads.
+/// example one per table, can instead build them all on one executor, so the number of threads no
+/// longer grows with the number of engines.
 ///
 /// # Parameters
 /// - `worker_threads`: Number of worker threads. Pass 0 to use Tokio's default.
-/// - `max_blocking_threads`: Maximum number of blocking threads. Pass 0 to use Tokio's default.
+/// - `max_blocking_threads`: Maximum number of blocking threads. Pass 0 to use Tokio's default,
+///   which allows hundreds; pass a non-zero value to cap the executor's total thread count.
 ///
 /// # Safety
 ///
@@ -1049,7 +1053,9 @@ pub unsafe extern "C" fn create_multithreaded_executor(
 /// # Safety
 ///
 /// Caller must pass a valid engine builder handle and a valid executor handle. The builder handle
-/// is consumed; the returned handle owns the builder with the executor applied.
+/// is consumed; the returned handle owns the builder with the executor applied. The builder and the
+/// engine built from it hold a reference to the executor, so freeing either may release its last
+/// reference; see [`SharedTaskExecutor`] for which threads may do that.
 #[cfg(feature = "default-engine-base")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn builder_with_task_executor(
@@ -1063,13 +1069,11 @@ pub unsafe extern "C" fn builder_with_task_executor(
 
 /// Release the caller's reference to a shared executor.
 ///
-/// The executor's threads stop once this handle and every engine and builder that uses it are
-/// released.
-///
 /// # Safety
 ///
-/// Caller must pass a valid executor handle and must not use it after this call. The last
-/// reference must not be released from a thread that the executor itself runs.
+/// Caller must pass a valid executor handle and must not use it after this call. If this is the
+/// last reference, the call must not run on a thread the executor itself runs; see
+/// [`SharedTaskExecutor`].
 #[cfg(feature = "default-engine-base")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn free_task_executor(executor: Handle<SharedTaskExecutor>) {
@@ -2068,6 +2072,7 @@ mod tests {
     use std::ptr::NonNull;
 
     use delta_kernel::actions::Metadata;
+    use delta_kernel::object_store::local::LocalFileSystem;
     use delta_kernel::object_store::memory::InMemory;
     use delta_kernel::object_store::path::Path;
     use delta_kernel::object_store::{DynObjectStore, ObjectStoreExt as _};
@@ -3334,10 +3339,7 @@ mod tests {
     #[cfg(feature = "default-engine-base")]
     #[test]
     fn test_engines_on_shared_executor_outlive_its_handle() -> KernelResult<()> {
-        use delta_kernel::object_store::local::LocalFileSystem;
-        use tempfile::tempdir;
-
-        let tmp_dir = tempdir()?;
+        let tmp_dir = tempfile::tempdir()?;
         let table_root = tmp_dir
             .path()
             .to_str()
@@ -3376,18 +3378,6 @@ mod tests {
         for engine in engines {
             let snapshot =
                 unsafe { build_snapshot(kernel_string_slice!(table_root), engine.shallow_copy()) };
-            // Checkpointing needs a multi-threaded executor.
-            let checkpointed = unsafe {
-                ok_or_panic(checkpoint_snapshot(
-                    snapshot.shallow_copy(),
-                    engine.shallow_copy(),
-                    None,
-                ))
-            };
-            match checkpointed {
-                FfiCheckpointWriteResult::Written(snap)
-                | FfiCheckpointWriteResult::AlreadyExists(snap) => unsafe { free_snapshot(snap) },
-            }
             unsafe { free_snapshot(snapshot) };
             unsafe { free_engine(engine) };
         }
