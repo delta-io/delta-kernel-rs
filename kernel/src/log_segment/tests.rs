@@ -5899,6 +5899,18 @@ struct CrcPruningCase {
     after_commits: &[],
     after_compactions: &[],
 })]
+//                      0  1  2  3  4  5  6  7  8  9
+// commits:             x  x  x  x  x  x  x  x  x  x
+// crc:                                            |
+// after commits:       (none)
+#[case::crc_at_end_version(CrcPruningCase {
+    commits: &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+    compactions: &[],
+    checkpoint: None,
+    crc_version: 9,
+    after_commits: &[],
+    after_compactions: &[],
+})]
 #[tokio::test]
 async fn test_segment_crc_filtering(
     #[case] case: CrcPruningCase,
@@ -5948,6 +5960,14 @@ async fn test_segment_crc_filtering(
             .collect_vec()
     );
     assert_eq!(extract_compaction_ranges(&after), case.after_compactions);
+    assert_eq!(
+        after
+            .listed
+            .latest_commit_file
+            .as_ref()
+            .map(|commit| commit.version),
+        case.after_commits.iter().copied().rfind(keep_original)
+    );
     assert!(after.checkpoint_version.is_none());
     assert!(after.listed.checkpoint_parts.is_empty());
     let originals = after.original_commit_paths(None);
