@@ -3,6 +3,10 @@ name: delta-kernel-review
 description: Review delta-kernel-rs changes using the repository's AI reviewer prompts.
 ---
 
+These prompts target the Omnigent CI reviewer, including `sys_session_send` dispatch,
+per-run markers, and `repository: guidance` tools. Adapt those bindings when running elsewhere.
+Install `.agents/rules/` alongside `.agents/skills/` so the relative rule links resolve.
+
 Follow the [orchestrator prompt](references/orchestrator.md), using the matching references
 when dispatching reviewers:
 

@@ -131,7 +131,7 @@ class PrepareReviewerTest(unittest.TestCase):
         self.assertEqual(
             {path.resolve(strict=True) for path in references.glob("*.md")}, expected_prompts
         )
-        canonical_rules = sorted(rules.glob("*.md"))
+        canonical_rules = sorted(path for path in rules.glob("*.md") if path.name != "README.md")
         self.assertTrue(canonical_rules)
         for rule in canonical_rules:
             with self.subTest(rule=rule.name):
