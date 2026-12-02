@@ -38,6 +38,12 @@ on:
   merge_group:
 ```
 
+## Merge queue result reuse
+
+For changes to build result reuse, preserve the trust and fallback contracts in
+[CI_RESULT_REUSE.md](CI_RESULT_REUSE.md). Existing matrix jobs must still report their original
+check names. Run `.github/scripts/tests` after changing the verifier or guarded workflow steps.
+
 ## Never `paths`/`paths-ignore` a workflow whose jobs are required checks
 
 Do NOT add `paths` or `paths-ignore` filters to a workflow whose jobs are required
