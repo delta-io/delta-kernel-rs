@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Verify an existing PR result before omitting merge queue build work.
+"""Determine whether a merge queue job can reuse a successful PR job.
 
-The prepare command authenticates a successful PR run and its tested Git objects against the
-queue candidate. The job command compares the current runner and installed Rust tools with an
-executed source job. GitHub stores each job's input identity in a successful step name; uploaded
-artifacts and PR-authored success flags are not evidence. Missing or uncertain evidence means
-fresh validation, including when GitHub's APIs or local version probes are unavailable.
+On a PR, the job command records the checkout and runtime inputs in an Actions step name before
+the workload runs. On the queue, prepare runs once from the queue base. It verifies the PR run
+and file tree, then gives each queue worker the fingerprint recorded by its matching PR job.
+The worker runs the job command again to compare inputs on its own runner.
+
+The candidate's build.yml controls which workloads participate and whether to act on a match.
+Only opt in workloads whose results depend on the tested files and the inputs recorded here.
+A workload that reads the event name or commit history can differ between a PR and a queue run.
 """
 
 from __future__ import annotations
@@ -23,7 +26,8 @@ import urllib.request
 from pathlib import Path
 
 SHA = re.compile(r"[0-9a-f]{40}\Z")
-# The full digest decides equality. Short per-field tags identify differences in the job log.
+# Tag i in a fingerprint describes RUNTIME_FIELDS[i]. Tags locate differences for the log, while
+# the full SHA-256 digest covers every input, including fields whose short tags collide.
 RUNTIME_FIELDS = ("image", "toolchain", "rustc", "cargo", "rustdoc", "clippy", "miri", "nextest",
                   "ffi_changed")
 FINGERPRINT = re.compile(r"[0-9a-f]{64}" + r"\.[0-9a-f]{4}" * len(RUNTIME_FIELDS))
@@ -160,7 +164,11 @@ def validate_run(run: dict, repository: str, workflow: dict, head: str, fork: st
 
 
 def prepare(event: dict, env: dict, api: GitHub, workflow_file: str, details: dict) -> dict:
-    """Authenticate one prior successful run; individual jobs still compare runtime inputs."""
+    """Return the source run and a job-name-to-fingerprint map for this queue candidate.
+
+    An absent identity leaves that worker out of the map. Conflicting evidence about
+    the run, checkout, or CI policy invalidates the source for every worker.
+    """
     require(workflow_file == "build.yml", "workflow is not supported for result reuse")
     repository = repository_name(env)
     prefix = "repos/" + repository
@@ -182,6 +190,8 @@ def prepare(event: dict, env: dict, api: GitHub, workflow_file: str, details: di
     require(isinstance(workflow.get("id"), int)
             and workflow.get("path") == ".github/workflows/" + workflow_file,
             "workflow identity is unavailable")
+    # Multiple PR branches can point to the same commit. Choose the newest run for this PR
+    # before checking its conclusion so an older success cannot hide a pending or failed build.
     runs = api.collection(prefix + f"/actions/workflows/{workflow['id']}/runs", "workflow_runs",
                           {"event": "pull_request", "head_sha": head})
     branch = pull["head"].get("ref")
@@ -194,6 +204,9 @@ def prepare(event: dict, env: dict, api: GitHub, workflow_file: str, details: di
     run = max(runs, key=lambda item: (item["created_at"], item["id"]))
     details["source_run"] = f"https://github.com/{repository}/actions/runs/{run['id']}"
     validate_run(run, repository, workflow, head, fork)
+
+    # A job contributes a fingerprint only if Actions ran both the job and its identity step.
+    # All contributing jobs must agree on which merge commit they checked out.
     jobs = api.collection(prefix + f"/actions/runs/{run['id']}/jobs", "jobs", {"filter": "all"})
     require(bool(jobs), "source workflow jobs are missing")
     names = [job.get("name") for job in jobs]
@@ -211,6 +224,7 @@ def prepare(event: dict, env: dict, api: GitHub, workflow_file: str, details: di
             continue
         require(len(records) == 1, "source job has multiple input records")
         record = records[0]
+        # Actions retains the bare step-name prefix when the PR probe produced no identity.
         if (record.get("name") == MARKER_PREFIX and record.get("status") == "completed"
                 and record.get("conclusion") == "skipped"):
             continue
@@ -242,12 +256,16 @@ def prepare(event: dict, env: dict, api: GitHub, workflow_file: str, details: di
 
     queued = commit(candidate)
     tested = commit(checkout)
+    # The queue squashes onto main, while PR CI checks out a two-parent merge. Compare parents
+    # to establish which revisions were combined, then compare trees to establish identical files.
     require([parent.get("sha") for parent in queued["parents"]] == [base],
             "queue candidate is not a single PR on its base", "queue_parents_changed")
     require([parent.get("sha") for parent in tested["parents"]] == [base, head],
             "PR build did not test this exact base and PR head", "tested_parents_changed")
     require(queued["tree"]["sha"] == tested["tree"]["sha"],
             "PR and queue runs have different file trees", "tree_changed")
+    # A workflow can publish its own step names. Check the CI policy against the trusted base
+    # on the API-reported PR head as well as the commits named in the evidence.
     policy_trees = []
     root_trees = {}
     for sha in (base, head, checkout, candidate):
@@ -262,8 +280,6 @@ def prepare(event: dict, env: dict, api: GitHub, workflow_file: str, details: di
                     if entry.get("path") == ".github" and entry.get("type") == "tree"]
         require(len(policies) == 1, "CI policy tree is missing or ambiguous")
         policy_trees.append(checked_sha(policies[0].get("sha"), "CI policy tree"))
-    # The API's PR-head SHA is authoritative. Checking it also prevents a modified PR workflow
-    # from authenticating its own fabricated marker by naming an unrelated merge commit.
     require(len(set(policy_trees)) == 1, "CI workflow or helper policy changed", "policy_changed")
     current = api.get(prefix + f"/actions/runs/{run['id']}")
     validate_run(current, repository, workflow, head, fork)
@@ -326,13 +342,15 @@ def runtime_fingerprint(inputs: dict) -> str:
 
 def job_result(event: dict, env: dict, args: argparse.Namespace, details: dict, api=None,
                probe=read_command) -> dict:
-    """Record PR inputs, or reuse one authenticated job with identical current runtime inputs."""
+    """Publish a PR identity or report whether this queue worker matches its source job."""
     result = {"reuse": "false"}
     event_name = env.get("GITHUB_EVENT_NAME")
     if event_name not in ("pull_request", "merge_group"):
         return result
     repository = repository_name(env)
     require(env.get("GITHUB_RUN_ATTEMPT") == "1", "reruns use fresh validation", "rerun")
+    # The all-features workload uses the path filter to select an extra FFI test. PR and queue
+    # events obtain the changed files differently. Other native configurations pass a fixed value.
     if args.job_name.startswith("test ("):
         require(args.ffi_changed in ("true", "false"),
                 "native tests require FFI selection evidence")
@@ -365,6 +383,8 @@ def job_result(event: dict, env: dict, args: argparse.Namespace, details: dict, 
         base = checked_sha(pull.get("base", {}).get("sha"), "PR base")
         head = checked_sha(pull.get("head", {}).get("sha"), "PR head")
         checkout = checked_sha(env.get("GITHUB_SHA"), "PR merge checkout")
+    # A workflow can set a checkout ref independently of the event SHA. Both the producer and
+    # the consumer must be on the commit they claim to validate.
     require(probe(["git", "rev-parse", "--verify", "HEAD"], env["GITHUB_WORKSPACE"]) == checkout,
             "checked-out HEAD differs from the event SHA", "checkout_mismatch")
     inputs = runtime_inputs(env, args.toolchain, args.component, args.nextest,
@@ -385,13 +405,12 @@ def job_result(event: dict, env: dict, args: argparse.Namespace, details: dict, 
         raise ReuseUnavailable("compare runtime inputs with the source job log", "runtime_changed")
     if api is None:
         api = GitHub(env.get("GITHUB_TOKEN", ""))
+    # A source rerun can start while this worker is waiting for a runner.
     current = api.get(f"repos/{repository}/actions/runs/{source['run_id']}")
     validate_run(current, repository,
                  {"id": source["workflow_id"], "path": source["path"]}, head,
                  source.get("head_repository", ""))
     require(current.get("id") == source["run_id"], "source run identity changed")
-    # A partial queue rerun cannot reuse an earlier preflight output; queue_context rejects it.
-    # This read also rejects a PR run that was rerun or invalidated while this runner waited.
     result["reuse"] = "true"
     return result
 
@@ -442,8 +461,6 @@ def main(argv=None, env=None, api=None, probe=read_command) -> int:
                 details.update(decision="recorded", reason="pr_inputs")
     except (ReuseUnavailable, OSError, ValueError, KeyError, TypeError, AttributeError,
             subprocess.SubprocessError) as error:
-        # Outputs are committed together only after verification; a failed proof never leaves a
-        # partially written reuse=true or source result for subsequent steps to consume.
         outputs = {"source": ""} if args.command == "prepare" else {"reuse": "false"}
         reason = error.reason if isinstance(error, ReuseUnavailable) else "evidence_unavailable"
         details.update(reason=reason, message=str(error))

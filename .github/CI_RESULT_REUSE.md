@@ -12,29 +12,9 @@ Every queue job still starts on its usual runner and reports its existing check 
 - **Remove the rollout switch.** Once enforcement is permanent, remove
   `&& vars.CI_REUSE_MODE == 'enforce'` from the shared **Reuse verified PR job** step.
 
-The verifier runs in both modes. Pushes to `main` still execute the full build and populate caches.
-
-## What qualifies
-
-The queue preflight runs the verifier from the immutable queue base with read-only permissions.
-It checks the live `main` revision, the open PR, and the latest build run for the PR head in its
-fork and branch. Both queue and source runs must be on their first attempt and the source run
-must have succeeded. The tested PR merge commit must have the exact base and head as parents.
-The single-parent queue commit must have the same base and file tree. The `.github` subtree must
-match the base in the PR head, tested merge commit, and queue commit.
-
-A source job records its checkout and runtime identity in an Actions step before running project
-commands. Each queue job needs its own successful source record, compares its hosted image,
-OS, architecture and installed Rust tools, and rechecks the source run. Native all-features
-tests also compare the FFI path-filter result because it selects an additional test. An absent
-source marker sends that job through fresh CI. Missing preflight evidence sends all jobs through
-fresh CI, including on the PR that introduces the verifier.
-
-The candidate's workflow YAML controls checkout, conditions, and commands. Changes to that YAML
-still need workflow review. The base verifier authenticates the evidence consumed by those
-conditions. Reuse assumes the validated workload depends on the tested files and recorded inputs.
-Keep workloads that depend on the event, Git history, or mutable external state fresh unless the
-verifier accounts for those inputs.
+Observation starts once the [verifier](scripts/ci_reuse.py) is on `main` and a PR build has
+recorded matching inputs. The introduction PR runs fresh. Pushes to `main` continue to populate
+caches in either mode.
 
 ## Check rollout results
 
@@ -63,15 +43,8 @@ done
 ```
 
 For each job, divide successful would-reuse steps by first-attempt jobs that reached the verifier.
-Across queue candidates, count those with any or all supported jobs matching. A successful enforced-reuse
-step counts an actual hit. Keep cancellations, missing workers and reruns separate. In observe mode,
-investigate every match whose fresh validation failed and sample misses by reason and runner.
+Count queue candidates with any or all jobs matching. A successful enforcement step counts an
+actual hit. Keep cancellations, missing workers and reruns separate. In observe mode, investigate
+every match whose fresh validation failed and sample misses by reason and runner.
 Compare total runner-minutes and elapsed time from queue arrival to the last required check,
 including preflight and checks that always run.
-
-The required `format` job runs the verifier and workflow-contract tests. To run them locally:
-
-```bash
-python -m pip install --no-deps PyYAML==6.0.3
-python -m unittest discover --start-directory .github/scripts/tests --pattern 'test_*.py'
-```

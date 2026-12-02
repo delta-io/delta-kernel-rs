@@ -40,9 +40,14 @@ on:
 
 ## Merge queue result reuse
 
-For changes to build result reuse, preserve the trust and fallback contracts in
-[CI_RESULT_REUSE.md](CI_RESULT_REUSE.md). Existing matrix jobs must still report their original
-check names. Run `.github/scripts/tests` after changing the verifier or guarded workflow steps.
+[ci_reuse.py](scripts/ci_reuse.py) defines which PR job results the queue can reuse.
+[CI_RESULT_REUSE.md](CI_RESULT_REUSE.md) covers rollout and monitoring. Preserve existing matrix
+check names. The required `format` job runs the verifier and workflow tests. To run them locally:
+
+```bash
+python3 -m pip install --no-deps PyYAML==6.0.3
+python3 -m unittest discover -s .github/scripts/tests
+```
 
 ## Never `paths`/`paths-ignore` a workflow whose jobs are required checks
 
