@@ -292,13 +292,16 @@ A separate "Returns an `Option<ColumnName>`" section would add nothing to the si
 
 - Run `python3 tools/comments/check.py` after source edits. See the
   [comment policy](tools/comments/README.md) for installation and exact scope.
-- Put shared lint, policy, and skill setup in one PR, then use one cleanup PR per module or crate
-  following the [PR scopes](docs/comment-audit-plan.md). Include the module's owned tests,
-  examples, and manifests. Smaller working batches contribute to that module's PR.
+- Put shared lint, policy, and skill setup in one PR, then use one cleanup PR per coherent
+  subsystem following the [PR scopes](docs/comment-audit-plan.md). Use the completed default-engine
+  audit as the reference for size and cohesion. A subsystem can span multiple Rust modules and
+  related crates; group small utilities into their owning subsystem. File, module, and crate
+  boundaries do not automatically define PR boundaries. Include owned tests, examples, and
+  manifests. Smaller working batches contribute to the subsystem's PR.
 - Inventory and baseline membership do not count as semantic review. Record every file in scope
   and every implementation comment's reviewed category, reason, and disposition in
-  `docs/comment-audits/<module>.json`. Report partial coverage explicitly; mark a module complete
-  only when every in-scope implementation comment is accounted for.
+  `docs/comment-audits/<subsystem>.json`. Report partial coverage explicitly; mark a subsystem
+  complete only when every in-scope implementation comment is accounted for.
 - Use `/delete-comment [path]` to review legacy comments. Delete tautologies and stale comments,
   track excuses in concrete local issue drafts, and move non-obvious decisions into focused ADRs.
   Follow the [skill](.agents/skills/delete-comment/SKILL.md) for classification and migration.

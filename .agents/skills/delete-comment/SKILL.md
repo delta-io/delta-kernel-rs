@@ -5,18 +5,21 @@ description: Review and remove implementation comments in delta-kernel-rs, migra
 
 Read [the comment policy](../../../tools/comments/README.md) and
 [PR scopes](../../../docs/comment-audit-plan.md). The optional argument is a file or directory.
-Without one, choose the next pending module from the plan. Use one cleanup PR per module or
-crate, including its owned tests, ADRs, issue drafts, and baseline changes. Audit large scopes in
-smaller working batches, then assemble the module's PR. Track partial coverage explicitly and
-mark a module ready only after every implementation comment in its agreed scope is reviewed.
-Honor an explicitly narrower user scope without treating it as a completed module audit.
+Without one, choose the next pending subsystem from the plan. Use one cleanup PR per coherent
+subsystem, using default-engine as the size and cohesion reference. A scope can include several
+Rust modules and related crates, plus owned tests, examples, ADRs, issue drafts, and baseline
+changes. Group small utilities together. Audit large scopes in smaller working batches, then
+assemble the subsystem's PR. Track partial coverage explicitly and mark it ready only after every
+implementation comment in the agreed scope is reviewed. Honor an explicitly narrower user scope
+without treating it as a completed subsystem audit.
 
 Run `python3 tools/comments/check.py --inventory` to locate comment groups, then read their
 surrounding code and relevant callers. Inventory is mechanical; classification requires review.
 Do not assign categories from keywords alone.
 
-For each reviewed implementation comment, record its original path, text, category, reason, and
-destination in `docs/comment-audits/<module>.json`:
+For each reviewed implementation comment, record its original path, pinned base/location and text
+fingerprint, category, reason, and destination in `docs/comment-audits/<subsystem>.json`. Include
+the original text when useful:
 
 - **Tautology:** delete text that repeats names, calls, branches, assertions, or signatures.
 - **Stale:** confirm the mismatch with current code, then delete it.

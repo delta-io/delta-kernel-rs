@@ -55,13 +55,14 @@ language. No inference about comment quality is made by the scanner.
 
 Use `/delete-comment [path]` in Claude Code, or the repository's `delete-comment` skill in Codex.
 The shared instructions live in [SKILL.md](../../.agents/skills/delete-comment/SKILL.md).
-Use [one cleanup PR per module](../../docs/comment-audit-plan.md), following a shared setup PR
-for the lint and skill. Working batches within a module contribute to that module's PR.
+Use [one cleanup PR per coherent subsystem](../../docs/comment-audit-plan.md), following a shared
+setup PR for the lint and skill. Use default-engine as the size and cohesion reference; related
+Rust modules and crates can share a PR. Smaller working batches contribute to the subsystem PR.
 
 Delete tautologies and stale text. Delete excuses after recording an issue with concrete
 acceptance criteria. Move non-obvious decisions into `docs/adr/`; retain local unsafe proofs and
-caller-facing API contracts. Record reviewed classifications in a per-module ledger under
-`docs/comment-audits/`. Baseline entries await semantic review until their module ledger explicitly
+caller-facing API contracts. Record reviewed classifications in a per-subsystem ledger under
+`docs/comment-audits/`. Baseline entries await semantic review until their subsystem ledger explicitly
 records a classification or a protected-comment disposition.
 
 Issue drafts in `docs/comment-issues/` are local, unfiled proposals until a GitHub URL is recorded.
