@@ -7,20 +7,20 @@ the default branch's reviewer, so they do not exercise unmerged changes. See the
 ## Choose a test
 
 Record the candidate PR's exact head SHA, the fixture PR's expected head and review base (or
-expected failure), the output mode and the expected result. For a stacked candidate, use that
+expected failure), and the expected result. For a stacked candidate, use that
 PR's own head, including required ancestors; a later stack tip tests a different candidate.
 
 Choose a fixture that exercises the change:
 
-- Setup or dependencies: a nonempty diff in `artifact` mode, with actual model execution.
+- Setup or dependencies: a nonempty diff, with actual model execution and a validated report.
 - Publication: a designated test PR with a finding for the changed destination. No findings
   means finding publication remains untested. Check expected fallback or duplicate suppression.
 - Stack boundaries: a child PR with a known immediate parent; inherited changes must be excluded.
   For ambiguous ancestry, expect resolution to stop before model execution and the Check Run to
   explain the boundary error. The scope unit tests also cover this failure.
-- Truncation: a diff above the candidate's [patch limit](reviewer/README.md#input-limits), in
-  `artifact` mode. Verify the supplied bytes and warning; smaller diffs test only the normal path.
-- Actions summary: a nonempty diff in `summary` mode, with the report in the job summary.
+- Truncation: a diff above the candidate's [patch limit](reviewer/README.md#input-limits).
+  Verify the supplied/total byte counts and the main comment's warning; smaller diffs test only
+  the normal path.
 
 Keep the fixture unchanged if possible: dispatch accepts a PR number and reads its current head
 during input collection. Another review of the same PR can cancel yours across workflow branches.
@@ -53,7 +53,6 @@ AI_REVIEW_REPO=delta-io/delta-kernel-rs
 AI_REVIEW_REMOTE=upstream
 AI_REVIEW_SHA=replace-with-full-candidate-pr-head-sha
 AI_REVIEW_PR=1234  # Fixture PR to review.
-AI_REVIEW_MODE=artifact
 AI_REVIEW_REF="ci/ai-review-preview-${AI_REVIEW_SHA:0:12}-$$"
 
 ai_review_gh() {
@@ -79,16 +78,19 @@ git push --force-with-lease="refs/heads/$AI_REVIEW_REF:" \
 
 ## Dispatch and verify
 
-Live runs spend model quota and can publish a neutral `AI Review Summary` Check Run in every mode.
-Use the output mode chosen for the test:
+Use a designated fixture PR: live runs spend model quota and can publish PR comments and a
+neutral `AI Review Summary` Check Run.
 
 ```bash
 ai_review_gh workflow run ai-review.yml --repo "$AI_REVIEW_REPO" \
-  --ref "$AI_REVIEW_REF" -f pr="$AI_REVIEW_PR" -f output_mode="$AI_REVIEW_MODE"
+  --ref "$AI_REVIEW_REF" -f pr="$AI_REVIEW_PR" -f full_review=true
 ai_review_gh run list --repo "$AI_REVIEW_REPO" --workflow ai-review.yml \
   --branch "$AI_REVIEW_REF" --event workflow_dispatch --limit 5 \
   --json databaseId,headSha,url,status,conclusion
 ```
+
+This requests a full review. Omit `full_review` when testing
+[incremental reviews](reviewer/README.md#repeat-reviews).
 
 When the new run appears, select the one whose `headSha` matches the candidate. Use its ID for
 all remaining commands:
@@ -104,7 +106,8 @@ Inspect the logs even if the run fails:
 
 - Confirm `workflow_dispatch` and the candidate SHA in the run metadata and checkout log.
 - Confirm the fixture head (`HEAD_SHA` in `Materialize PR source reference`) and selected base
-  (scope-resolution log). If the fixture moved, assess whether it still exercises the test.
+  (scope-resolution log), and the full or incremental range in the `Review scope:` log. If the
+  fixture moved, assess whether it still exercises the test.
 - For live model tests, confirm `Install Omnigent`, `Validate AI reviewer runtime`, `Run AI review`
   and `Validate review output` all executed successfully. Green runs that skip models, including
   offline replays, do not establish live execution.
@@ -112,37 +115,23 @@ Inspect the logs even if the run fails:
 - On the actual reviewed commit, find the `AI Review Summary` check whose summary links to this
   run. Verify its report or expected diagnostic; a neutral conclusion alone proves neither.
 
-For a validated report, check the selected destination:
+Inspect the main Conversation comment and each finding's inline thread or Conversation fallback.
+Match run URLs, timestamps, commit and comment IDs to this run. Compare the findings with the
+expected result, including fallback behavior and duplicate suppression. The main comment must
+link to confirmed finding comments; check logs for publication errors. See
+[finding publication](reviewer/README.md#finding-comments-and-confirmed-comment-urls).
 
-- `artifact`: download the report with the command below. Read `review_output.txt`, compare the
-  head/base in `child_task_pr_data.md` with the fixture, and compare its patch excerpt with
-  `pr_diff.txt`. Check any completion or coverage records; output validation alone does not prove
-  full input coverage or completion of every reviewer.
-- `inline`: inspect the `COMMENT` review and line comments. If publication falls back to a
-  Conversation comment, confirm it preserves the findings.
-- `comment` or `collapsed`: inspect the Conversation comment.
-- `summary`: inspect the Actions job summary.
+Output validation alone does not prove full input coverage or completion of every reviewer.
+Inspect any completion or coverage records the candidate emits.
 
-```bash
-AI_REVIEW_EVIDENCE="$(mktemp -d)"
-ai_review_gh run download "$AI_REVIEW_RUN" --repo "$AI_REVIEW_REPO" \
-  --name "ai-review-$AI_REVIEW_PR-$AI_REVIEW_RUN" --dir "$AI_REVIEW_EVIDENCE"
-```
-
-Only `artifact` mode uploads report files. For published reviews/comments, match run URLs,
-timestamps, commit and comment IDs to this run. Verify duplicate suppression in logs and comment
-history when expected. Compare each output with the fixture's expected result.
-
-Record the candidate SHA, actual reviewed head/base, mode, run and output links, results and
+Record the candidate SHA, actual reviewed head/base and scope, run and comment links, results and
 untested paths in the PR description. Distinguish live execution from replay. If the candidate
 changes afterward, state which revision ran live and how later edits were checked.
 
 ## Clean up
 
-Save evidence before the
-[artifacts expire](reviewer/README.md#github-comments-checks-and-saved-reports). After the run
-finishes, delete only your preview ref. The exact-SHA lease rejects deletion if someone moved it.
-Keep PR branches, the run and downloaded evidence.
+Save the run/comment links and logs. After the run finishes, delete only your preview ref.
+The exact-SHA lease rejects deletion if someone moved it. Keep PR branches and the workflow run.
 
 ```bash
 git push --force-with-lease="refs/heads/$AI_REVIEW_REF:$AI_REVIEW_SHA" \
