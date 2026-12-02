@@ -139,15 +139,21 @@ declarative plan (`ffi/src/commit_range/summary.rs`). The engine executes the pl
 hands the result back for validation:
 
 ```
-commit_range_get_commit_summary_plan(range, engine)          // -> SharedCommitSummaryPlan
-     // or commit_range_get_commit_summary_plan_with_snapshot(range, engine, start_snapshot)
-  -> commit_summary_plan_get_plan(plan)                      // -> proto bytes of the plan to execute
-  -> commit_summary_plan_validate(plan, engine, batches, n)  // -> ExclusiveEngineData: one row per commit
+commit_range_get_commit_summary_plan(range, engine, snapshot_before_start)  // -> SharedCommitSummaryPlan
+     // or commit_range_get_commit_summary_plan_at_first_version(range, engine, start_snapshot)
+  -> commit_summary_plan_get_plan(plan)  // -> proto bytes of the plan to execute
+  -> commit_summary_plan_validate_and_get_commit_summaries(plan, engine, batches, n)
+     // consumes the plan -> ExclusiveEngineData: one row per commit
 ```
 
-`commit_summary_plan_validate` consumes every engine data handle it is given, on success and on
-error. Free the plan bytes with `free_kernel_bytes` and the plan with `free_commit_summary_plan`.
-The columns of the returned batch are documented on `commit_summary_plan_validate`.
+The commits of the range apply to the table as of the snapshot at the version before the range.
+Use the `_at_first_version` variant, with the snapshot at the range's start version, only for a
+range that starts at version 0 or whose preceding version can no longer be loaded.
+
+`commit_summary_plan_validate_and_get_commit_summaries` consumes the plan and every engine data
+handle it is given, on success and on error. Free the plan bytes with `free_kernel_bytes`. Free
+the plan with `free_commit_summary_plan` only if it was never passed to validation. The columns
+of the returned batch are documented on `commit_summary_plan_validate_and_get_commit_summaries`.
 
 ## Incremental Scan Flow
 

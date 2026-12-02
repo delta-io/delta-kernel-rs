@@ -1,6 +1,3 @@
-#[cfg(feature = "declarative-cdf-in-dev")]
-pub mod summary;
-
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use delta_kernel::commit_range::{CommitAction, CommitRange, DeltaAction as KernelDeltaAction};
@@ -17,6 +14,9 @@ use crate::{
     ExternEngine, ExternResult, IntoExternResult, KernelStringSlice, NullableCvoid,
     SharedExternEngine, SharedSnapshot, unwrap_and_parse_path_as_url,
 };
+
+#[cfg(feature = "declarative-cdf-in-dev")]
+pub mod summary;
 
 /// An opaque, shared handle owning a [`CommitRange`] produced by
 /// [`commit_range_builder_build`]. The caller owns the handle and must release it with

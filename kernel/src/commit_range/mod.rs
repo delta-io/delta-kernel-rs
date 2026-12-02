@@ -27,7 +27,7 @@
 //! the table's schema and partition columns, the schema changes it made, whether it changed data,
 //! how many files it added and removed, and the operation and metrics its writer recorded. Prefer
 //! it to [`CommitRange::commits`] when a connector needs these facts for many commits and can
-//! execute a declarative plan: the plan reads the commit files in parallel, where the iterator
+//! execute a declarative plan: the plan can read the commit files in parallel, where the iterator
 //! reads them one at a time.
 //!
 //! Summarizing takes two steps. The connector executes the returned plan with its own query
@@ -82,7 +82,7 @@ use delta_kernel_derive::internal_api;
 #[cfg(feature = "declarative-cdf-in-dev")]
 pub use schema_changes::SchemaChange;
 #[cfg(feature = "declarative-cdf-in-dev")]
-pub use summary::{CommitSummary, CommitSummaryPlan};
+pub use summary::{CommitSummary, CommitSummaryPlan, RangeBase, TableState};
 use url::Url;
 
 use crate::actions::{
@@ -233,8 +233,8 @@ impl CommitRange {
                     CommitOrdering::AscendingOrder => (self.start_version, "start_version"),
                     CommitOrdering::DescendingOrder => (self.end_version, "end_version"),
                 };
-                let table_config =
-                    self.snapshot_configuration(snapshot, anchor_version, anchor_name)?;
+                let table_config = snapshot.table_configuration();
+                self.ensure_table_at(table_config, "snapshot", anchor_version, anchor_name)?;
                 (
                     Some(table_config.protocol().clone()),
                     Some(table_config.metadata().clone()),
@@ -266,31 +266,30 @@ impl CommitRange {
         Ok(())
     }
 
-    /// Returns the table configuration of `snapshot` after checking that the snapshot belongs to
-    /// this range's table at `anchor_version` and that kernel can scan it. `anchor_name` names the
-    /// anchor in errors.
-    fn snapshot_configuration<'a>(
+    /// Checks that `table_config` is the configuration of this range's table at `anchor_version`
+    /// and that kernel can scan the table. In errors, `state_name` names where the configuration
+    /// comes from and `anchor_name` names the anchor.
+    fn ensure_table_at(
         &self,
-        snapshot: &'a SnapshotRef,
+        table_config: &TableConfiguration,
+        state_name: &str,
         anchor_version: Version,
         anchor_name: &str,
-    ) -> Result<&'a TableConfiguration> {
-        if snapshot.table_root() != &self.table_root {
+    ) -> Result<()> {
+        if table_config.table_root() != &self.table_root {
             return Err(Error::Kernel(KernelError::CommitRange(format!(
-                "snapshot table root ({}) does not match commit range table root ({})",
-                snapshot.table_root(),
+                "{state_name} table root ({}) does not match commit range table root ({})",
+                table_config.table_root(),
                 self.table_root,
             ))));
         }
-        if snapshot.version() != anchor_version {
+        if table_config.version() != anchor_version {
             return Err(Error::Kernel(KernelError::CommitRange(format!(
-                "snapshot version {} does not match {anchor_name} ({anchor_version})",
-                snapshot.version(),
+                "{state_name} version {} does not match {anchor_name} ({anchor_version})",
+                table_config.version(),
             ))));
         }
-        let table_config = snapshot.table_configuration();
-        table_config.ensure_operation_supported(Operation::Scan)?;
-        Ok(table_config)
+        table_config.ensure_operation_supported(Operation::Scan)
     }
 }
 
@@ -1314,9 +1313,13 @@ mod tests {
         )
     }
 
-    /// Gives `field` the column mapping ID `id` and a physical name derived from it.
+    /// Gives `field` the column mapping ID `id` and the physical name `physical_name`.
     #[cfg(feature = "declarative-cdf-in-dev")]
-    pub(super) fn mapped(field: crate::schema::StructField, id: i64) -> crate::schema::StructField {
+    fn mapped_as(
+        field: crate::schema::StructField,
+        id: i64,
+        physical_name: &str,
+    ) -> crate::schema::StructField {
         use crate::schema::{ColumnMetadataKey, MetadataValue};
         field.with_metadata([
             (
@@ -1325,9 +1328,31 @@ mod tests {
             ),
             (
                 ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
-                MetadataValue::String(format!("col-{id}")),
+                MetadataValue::String(physical_name.to_string()),
             ),
         ])
+    }
+
+    /// Gives `field` the column mapping ID `id` and a physical name derived from it.
+    #[cfg(feature = "declarative-cdf-in-dev")]
+    pub(super) fn mapped(field: crate::schema::StructField, id: i64) -> crate::schema::StructField {
+        mapped_as(field, id, &format!("col-{id}"))
+    }
+
+    /// A nullable INTEGER field with the column mapping ID `id` that the table's data files
+    /// store as `physical_name`.
+    #[cfg(feature = "declarative-cdf-in-dev")]
+    pub(super) fn stored_as(
+        name: &str,
+        id: i64,
+        physical_name: &str,
+    ) -> crate::schema::StructField {
+        use crate::schema::{DataType, StructField};
+        mapped_as(
+            StructField::nullable(name, DataType::INTEGER),
+            id,
+            physical_name,
+        )
     }
 
     /// A nullable INTEGER field with the column mapping ID `id`.
@@ -1734,5 +1759,21 @@ mod tests {
             ),
             _ => panic!("expected error {expected_err:?}, got {first_err:?}"),
         }
+    }
+
+    #[test]
+    fn version_context_keeps_the_kind_and_the_backtrace_of_a_backtraced_schema_error() {
+        let error = KernelError::Backtraced {
+            source: Box::new(KernelError::schema("shares its physical name")),
+            backtrace: Box::new(std::backtrace::Backtrace::force_capture()),
+        };
+
+        let error = with_version_context(3, error);
+
+        assert!(matches!(error, KernelError::Backtraced { .. }));
+        assert!(matches!(
+            error.without_backtrace(),
+            KernelError::Schema(message) if message == "commit v=3: shares its physical name"
+        ));
     }
 }

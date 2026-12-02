@@ -3,13 +3,12 @@
 //! module docs describes the flow and which checks are Kernel's.
 //!
 //! The rows of the plan belong to Kernel. Their schema is an implementation detail: pass them to
-//! [`CommitSummaryPlan::validate`] unchanged instead of reading them.
+//! [`CommitSummaryPlan::validate_and_get_commit_summaries`] unchanged instead of reading them.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 use itertools::Itertools as _;
-use url::Url;
 
 use super::actions::{ensure_commit_readable, resolve_commit_timestamp};
 use super::schema_changes::{SchemaChange, diff_schemas};
@@ -30,11 +29,10 @@ use crate::plans::{Plan, PlanBuilder};
 use crate::schema::{
     ColumnNamesAndTypes, DataType, SchemaRef, StructField, lazy_schema_ref, schema,
 };
-use crate::snapshot::SnapshotRef;
 use crate::table_configuration::TableConfiguration;
-use crate::table_features::{ColumnMappingMode, TableFeature};
+use crate::table_features::TableFeature;
 use crate::utils::require;
-use crate::{EngineData, KernelError, KernelResult, Result, Version};
+use crate::{EngineData, KernelError, KernelResult, Result, Snapshot, Version};
 
 #[cfg(test)]
 mod tests;
@@ -43,31 +41,41 @@ impl CommitRange {
     /// Returns the plan that summarizes the commits of this range, together with the state that
     /// validates the plan's result. See [`CommitSummaryPlan`] for how to use it.
     ///
-    /// Kernel reads no commit to build the plan. With a `start_snapshot`, every summary reports the
-    /// table's schema and partition columns, and every commit is validated against
-    /// the table's full protocol and metadata. Without one, a summary reports them only once a
-    /// commit of the range has set them, and validation uses the protocol and metadata actions of
-    /// the range alone.
+    /// Kernel reads no commit to build the plan. `base` tells Kernel the state of the table that
+    /// the commits of the range apply to; see [`RangeBase`] for which one to pass. Every commit
+    /// is validated against the table's full protocol and metadata, and every summary reports
+    /// the table's schema and partition columns.
     ///
-    /// `start_snapshot` must be the snapshot of this range's table at its start version, whatever
-    /// the range's [`CommitOrdering`]. This differs from [`CommitRange::commits`], which anchors a
-    /// descending range at its end version.
+    /// The versions that `base` requires are relative to this range's start version, its lowest
+    /// version, whatever the range's [`CommitOrdering`].
     ///
     /// # Errors
     ///
     /// Returns [`KernelError::CommitRange`] if the range was built with commit range validation
-    /// disabled, or if `start_snapshot` belongs to a different table or version.
-    pub fn get_commit_summary_plan(
-        &self,
-        start_snapshot: Option<SnapshotRef>,
-    ) -> Result<CommitSummaryPlan> {
+    /// disabled, or if the state of `base` belongs to a different table or to a version other
+    /// than the one its [`RangeBase`] variant requires. Returns an error if Kernel cannot read
+    /// the table in that state.
+    pub fn get_commit_summary_plan(&self, base: RangeBase) -> Result<CommitSummaryPlan> {
         self.require_commit_actions_supported()?;
-        let start_configuration = start_snapshot
-            .map(|snapshot| {
-                self.snapshot_configuration(&snapshot, self.start_version, "start_version")
-                    .cloned()
-            })
-            .transpose()?;
+        let (state, anchor_version, anchor_name) = match &base {
+            RangeBase::BeforeStart(state) => {
+                let before_start = self.start_version.checked_sub(1).ok_or_else(|| {
+                    KernelError::CommitRange(
+                        "a commit range that starts at version 0 has no version before it; \
+                         summarize it with RangeBase::AtFirstVersion"
+                            .to_string(),
+                    )
+                })?;
+                (state, before_start, "the version before start_version")
+            }
+            RangeBase::AtFirstVersion(state) => (state, self.start_version, "start_version"),
+        };
+        self.ensure_table_at(
+            &state.table_config,
+            "table state",
+            anchor_version,
+            anchor_name,
+        )?;
 
         let (files, commits): (Vec<_>, Vec<_>) = self
             .commit_files
@@ -83,39 +91,96 @@ impl CommitRange {
             .process_results(|pairs| pairs.unzip())?;
         Ok(CommitSummaryPlan {
             plan: summary_plan(files)?,
-            table_root: self.table_root.clone(),
             commits,
             commit_ordering: self.commit_ordering,
-            start_configuration,
+            base,
         })
     }
+}
+
+/// The state of a table as of one version, as far as Kernel needs it to interpret the commits
+/// that follow: an opaque value that a connector obtains from Kernel and passes back to it.
+///
+/// A connector gets one from a snapshot with [`TableState::from_snapshot`] and passes it to
+/// [`CommitRange::get_commit_summary_plan`] in a [`RangeBase`].
+#[derive(Debug, Clone)]
+pub struct TableState {
+    /// The table's protocol and metadata.
+    table_config: Arc<TableConfiguration>,
+}
+
+impl TableState {
+    /// The state of the table of `snapshot` as of the snapshot's version.
+    pub fn from_snapshot(snapshot: &Snapshot) -> Self {
+        Self {
+            table_config: Arc::new(snapshot.table_configuration().clone()),
+        }
+    }
+}
+
+/// The state of the table that the commits of a [`CommitRange`] apply to, for
+/// [`CommitRange::get_commit_summary_plan`].
+///
+/// Pass [`RangeBase::BeforeStart`] whenever the version before the range can be loaded. Only
+/// with it does Kernel know what the first commit of the range changed.
+#[derive(Debug, Clone)]
+pub enum RangeBase {
+    /// The state of the table at the version before the range's start version. Every commit of
+    /// the range reports what it changed.
+    BeforeStart(TableState),
+    /// The state of the table at the range's start version, for a range that starts at the first
+    /// version of the table that can be loaded: version 0, or a version whose predecessor is no
+    /// longer available, for example after the table's log was cleaned up.
+    ///
+    /// The first commit of the range is then the start of the table's available history and
+    /// reports no schema changes. Every later commit reports what it changed.
+    ///
+    /// For version 0 this is exact: no data precedes the table's first commit. For a later
+    /// version it is an assumption, and Kernel cannot check it. It is wrong only if all of the
+    /// following hold:
+    ///
+    /// - The version before the range's start version cannot be loaded, which means that the table
+    ///   has a checkpoint at the start version.
+    /// - The commit at the start version changes the table's schema or partition columns in a way
+    ///   that data written with the schema before it cannot be read with the schema after it, for
+    ///   example by replacing the table.
+    /// - The same commit removes data files, which were written with the schema before it.
+    ///
+    /// A connector that then reads the removed files with the table's later schema, for example
+    /// to produce the rows that the commit deleted, reads them with a schema that does not
+    /// match them.
+    AtFirstVersion(TableState),
 }
 
 /// A plan that summarizes the commits of a [`CommitRange`], and the state Kernel needs to turn
 /// the plan's result into [`CommitSummary`] values.
 ///
-/// Execute [`plan`](Self::plan) with a query engine, then pass every batch it produces to
-/// [`validate`](Self::validate):
+/// Summarizing takes two steps: execute [`plan`](Self::plan) with a query engine, then pass
+/// every batch it produces to
+/// [`validate_and_get_commit_summaries`](Self::validate_and_get_commit_summaries), which
+/// consumes this value:
 ///
 /// ```no_run
 /// # use std::sync::Arc;
-/// # use delta_kernel::commit_range::CommitRange;
+/// # use delta_kernel::commit_range::{CommitRange, RangeBase, TableState};
 /// # use delta_kernel::{Engine, Operation, Snapshot};
 /// # fn summarize(engine: Arc<dyn Engine>) -> delta_kernel::Result<()> {
-/// let start_snapshot = Snapshot::builder_for("file:///data/T")
-///     .at_version(3)
+/// let before_start = Snapshot::builder_for("file:///data/T")
+///     .at_version(2)
 ///     .build(engine.as_ref())?;
 /// let range = CommitRange::builder_for("file:///data/T", 3)
 ///     .with_end_version(7)
 ///     .build(engine.as_ref())?;
 ///
-/// let summary_plan = range.get_commit_summary_plan(Some(start_snapshot))?;
+/// let base = RangeBase::BeforeStart(TableState::from_snapshot(&before_start));
+/// let summary_plan = range.get_commit_summary_plan(base)?;
 /// // Any query engine can run the plan. Here the engine's own plan executor does.
 /// let rows = engine
 ///     .require_plan_executor()?
 ///     .execute_op(Operation::QueryPlan(summary_plan.plan().clone()))?
 ///     .into_data()?;
-/// for commit in summary_plan.validate(rows)? {
+/// let summaries = summary_plan.validate_and_get_commit_summaries(rows)?;
+/// for commit in &summaries {
 ///     println!("v={} changed data: {:?}", commit.version(), commit.has_data_change());
 /// }
 /// # Ok(())
@@ -124,12 +189,11 @@ impl CommitRange {
 #[derive(Debug, Clone)]
 pub struct CommitSummaryPlan {
     plan: Plan,
-    table_root: Url,
     /// The version and file modification time of every commit, in ascending version order.
     commits: Vec<(Version, i64)>,
     commit_ordering: CommitOrdering,
-    /// The table configuration at the first commit, when the caller supplied its snapshot.
-    start_configuration: Option<TableConfiguration>,
+    /// The state of the table that the commits apply to.
+    base: RangeBase,
 }
 
 impl CommitSummaryPlan {
@@ -138,8 +202,8 @@ impl CommitSummaryPlan {
         &self.plan
     }
 
-    /// Validates the rows that [`plan`](Self::plan) produced and returns one summary per commit of
-    /// the range, in the range's [`CommitOrdering`].
+    /// Validates the rows that [`plan`](Self::plan) produced and returns one summary per commit
+    /// of the range, in the range's [`CommitOrdering`].
     ///
     /// `plan_result` must hold every row of the plan, in any order and batching.
     ///
@@ -149,29 +213,43 @@ impl CommitSummaryPlan {
     ///
     /// - A commit with more than one `protocol`, `metaData`, or `commitInfo` action is rejected,
     ///   because the plan cannot tell which one comes first.
-    /// - An in-commit timestamp is used wherever the commit records it, without checking that
-    ///   `commitInfo` is the commit's first action.
-    /// - The actions of a commit are not checked for the fields that the Delta protocol requires of
-    ///   them. An `add` or `remove` action without a `path` is not counted as a file, and one
-    ///   without `dataChange` counts as not changing data.
+    /// - Where in-commit timestamps apply, the timestamp is taken from the commit's `commitInfo`
+    ///   without checking that it is the commit's first action.
+    /// - Of the fields that the Delta protocol requires of an `add` or `remove` action, only `path`
+    ///   and `dataChange` are checked, because the plan reads no other.
     ///
     /// # Errors
     ///
-    /// Returns an error if Kernel cannot read a commit's protocol or metadata, if a commit lacks
-    /// an in-commit timestamp that its table requires, if a commit holds more than one protocol,
-    /// metadata, or commit info action, or if `plan_result` does not hold exactly one row for
-    /// every commit of the range.
-    pub fn validate(
-        &self,
+    /// Returns an error if a commit of the range is invalid according to the Delta protocol, as
+    /// far as the plan reads the commit: Kernel cannot read its protocol or metadata, it lacks
+    /// an in-commit timestamp that its table requires, it holds more than one protocol,
+    /// metadata, or commit info action, or one of its `add` or `remove` actions lacks its `path`
+    /// or `dataChange`. Returns an error if Kernel does not support reading the
+    /// table as of a commit, or if `plan_result` does not hold exactly one row for every commit
+    /// of the range.
+    pub fn validate_and_get_commit_summaries(
+        self,
         plan_result: impl IntoIterator<Item = KernelResult<Box<dyn EngineData>>>,
     ) -> Result<Vec<CommitSummary>> {
         let rows = self.read_rows(plan_result)?;
-        let mut state = TableState::new(self.start_configuration.as_ref())?;
+        // The state before the first commit of the table's available history is unknown, so
+        // that commit reports no changes to the schema and the partition columns.
+        let (state, first_commit_reports_changes) = match self.base {
+            RangeBase::BeforeStart(state) => (state, true),
+            RangeBase::AtFirstVersion(state) => (state, false),
+        };
+        let mut table_config = state.table_config;
         let mut summaries = Vec::with_capacity(self.commits.len());
-        for (&(version, last_modified), row) in self.commits.iter().zip(rows) {
-            let summary = state
-                .advance(&self.table_root, version, last_modified, row)
-                .map_err(|error| add_version_context(version, error))?;
+        for (index, (&(version, last_modified), row)) in self.commits.iter().zip(rows).enumerate() {
+            let reports_changes = index > 0 || first_commit_reports_changes;
+            let summary = summarize_commit(
+                &mut table_config,
+                version,
+                last_modified,
+                row,
+                reports_changes,
+            )
+            .map_err(|error| add_version_context(version, error))?;
             summaries.push(summary);
         }
         if self.commit_ordering == CommitOrdering::DescendingOrder {
@@ -190,40 +268,25 @@ impl CommitSummaryPlan {
         for batch in plan_result {
             visitor.visit_rows_of(batch?.as_ref())?;
         }
-        // The commits are in ascending version order, so sorted rows can be matched to them in
-        // one pass.
         let mut rows = visitor.rows;
-        rows.sort_unstable_by_key(|&(version, _)| version);
-        let mut rows = rows.into_iter().peekable();
-        let not_a_commit = |version| {
-            KernelError::CommitRange(format!(
-                "Commit summary result has a row for version {version}, which is not a commit \
-                 of the range"
-            ))
-        };
-        let mut commit_rows = Vec::with_capacity(self.commits.len());
-        for &(version, _) in &self.commits {
-            match rows.next_if(|&(row_version, _)| row_version <= version) {
-                Some((row_version, row)) if row_version == version => commit_rows.push(row),
-                Some((row_version, _)) => return Err(not_a_commit(row_version)),
+        let commit_rows = self
+            .commits
+            .iter()
+            .map(|&(version, _)| {
                 // Every action of a commit contributes to its row, so only a commit file without
                 // any action has none. Such a file is not a valid commit.
-                None => {
-                    return Err(KernelError::CommitRange(format!(
+                rows.remove(&version).ok_or_else(|| {
+                    KernelError::CommitRange(format!(
                         "Commit summary result has no row for version {version}"
-                    )));
-                }
-            }
-            require!(
-                rows.peek()
-                    .is_none_or(|&(row_version, _)| row_version != version),
-                KernelError::CommitRange(format!(
-                    "Commit summary result has more than one row for version {version}"
-                ))
-            );
-        }
-        if let Some((version, _)) = rows.next() {
-            return Err(not_a_commit(version));
+                    ))
+                })
+            })
+            .collect::<KernelResult<Vec<_>>>()?;
+        if let Some(version) = rows.keys().min() {
+            return Err(KernelError::CommitRange(format!(
+                "Commit summary result has a row for version {version}, which is not a commit \
+                 of the range"
+            )));
         }
         Ok(commit_rows)
     }
@@ -239,8 +302,11 @@ impl CommitSummaryPlan {
 pub struct CommitSummary {
     version: Version,
     timestamp: i64,
-    table: Option<TableShape>,
-    schema_changes: Option<Vec<SchemaChange>>,
+    /// The table configuration as of this commit, shared with the other commits that it applies
+    /// to. It carries the version of the commit that set it last, not `version`.
+    table_config: Arc<TableConfiguration>,
+    schema_changes: Vec<SchemaChange>,
+    partition_columns_changed: bool,
     has_data_change: Option<bool>,
     num_added_files: Option<i64>,
     num_removed_files: Option<i64>,
@@ -260,43 +326,40 @@ impl CommitSummary {
         self.timestamp
     }
 
-    /// The logical schema of the table as of this commit, or `None` if it is unknown: the summary
-    /// plan was built without a start snapshot and no commit of the range up to this one set the
-    /// table's metadata.
-    pub fn schema(&self) -> Option<&SchemaRef> {
-        self.table.as_ref().map(|table| &table.schema)
+    /// The logical schema of the table as of this commit.
+    pub fn schema(&self) -> &SchemaRef {
+        self.table_config.logical_schema_ref()
     }
 
-    /// The logical names of the table's partition columns as of this commit, or `None` under the
-    /// same condition as [`schema`](Self::schema).
-    pub fn partition_columns(&self) -> Option<&[String]> {
-        self.table
-            .as_ref()
-            .map(|table| table.partition_columns.as_ref())
+    /// The logical names of the table's partition columns as of this commit.
+    pub fn partition_columns(&self) -> &[String] {
+        self.table_config.metadata().partition_columns()
     }
 
-    /// The changes this commit made to the table's schema. It is empty if the commit left the
-    /// schema unchanged, and `None` if the changes are unknown. A commit that sets neither the
-    /// table's protocol nor its metadata changes nothing. The changes of a commit that sets one
-    /// of them are unknown if Kernel does not know the table's schema or its column mapping mode
-    /// before the commit: the commit is the first of the range, or the range was summarized
-    /// without a start snapshot and no earlier commit of it has set the metadata, or the
-    /// protocol. To learn what the first commit of a range changed, compare its
-    /// [`schema`](Self::schema) with the snapshot before the range.
+    /// Whether this commit changed the table's partition columns: their names or their order.
+    /// Data files written before such a commit are laid out by other columns than
+    /// [`partition_columns`](Self::partition_columns) names.
     ///
-    /// On a table with column mapping, fields are matched by their column mapping ID. A column
-    /// that was dropped and added back under the same name is therefore reported as a
-    /// [`SchemaChange::DropColumn`] and a [`SchemaChange::AddColumn`], even though
-    /// [`schema`](Self::schema) names the same columns before and after. Without column mapping,
-    /// fields are matched by their exact name: a field whose name changes, even if only in case,
-    /// is reported as a [`SchemaChange::DropColumn`] and a [`SchemaChange::AddColumn`]. The order
-    /// of the fields of a struct is not compared.
+    /// The first commit of a range that was summarized with [`RangeBase::AtFirstVersion`]
+    /// reports no change, like its [`schema_changes`](Self::schema_changes).
+    pub fn partition_columns_changed(&self) -> bool {
+        self.partition_columns_changed
+    }
+
+    /// Whether row tracking is enabled on the table as of this commit.
+    pub fn is_row_tracking_enabled(&self) -> bool {
+        self.table_config
+            .is_feature_enabled(&TableFeature::RowTracking)
+    }
+
+    /// The changes this commit made to the table's schema, which is empty if the commit left
+    /// the schema unchanged. See [`SchemaChange`] for how columns are matched and for the
+    /// commits that report every column as dropped and added.
     ///
-    /// A commit that changes the column mapping mode reports a
-    /// [`SchemaChange::ChangeColumnMappingMode`], and its fields are matched by name unless
-    /// column mapping is in effect both before and after it.
-    pub fn schema_changes(&self) -> Option<&[SchemaChange]> {
-        self.schema_changes.as_deref()
+    /// The first commit of a range that was summarized with [`RangeBase::AtFirstVersion`]
+    /// reports no changes; see there for when that is an assumption.
+    pub fn schema_changes(&self) -> &[SchemaChange] {
+        &self.schema_changes
     }
 
     /// Whether the commit changed the table's data: it added or removed a file that does.
@@ -304,7 +367,7 @@ impl CommitSummary {
     ///
     /// On a table with adaptive metadata, the commit itself records whether it changes data,
     /// and that takes precedence over its files. This is `None` if such a commit does not
-    /// record it, and if a commit records neither that nor its file changes in the commit file.
+    /// record it.
     pub fn has_data_change(&self) -> Option<bool> {
         self.has_data_change
     }
@@ -342,189 +405,115 @@ impl CommitSummary {
     }
 }
 
-/// The schema and partition columns of a table at one commit.
-#[derive(Debug, Clone)]
-struct TableShape {
-    schema: SchemaRef,
-    partition_columns: Arc<[String]>,
-    /// The column mapping mode in effect, or `None` while the table's protocol is unknown: column
-    /// mapping needs protocol support.
-    column_mapping_mode: Option<ColumnMappingMode>,
-}
-
-impl TableShape {
-    fn try_new(metadata: &Metadata, table_config: Option<&TableConfiguration>) -> Result<Self> {
-        let schema = match table_config {
-            Some(table_config) => table_config.logical_schema(),
-            None => Arc::new(metadata.parse_schema()?),
-        };
-        Ok(Self {
-            schema,
-            partition_columns: metadata.partition_columns().into(),
-            column_mapping_mode: table_config.map(TableConfiguration::column_mapping_mode),
-        })
+/// Applies the commit that `row` describes to `table_config`, the configuration of the table
+/// before the commit, and returns the summary of the commit. A commit that does not report
+/// changes reports that it left the schema and the partition columns as they were.
+fn summarize_commit(
+    table_config: &mut Arc<TableConfiguration>,
+    version: Version,
+    last_modified: i64,
+    row: SummaryRow,
+    reports_changes: bool,
+) -> Result<CommitSummary> {
+    for (action, count, is_read) in [
+        (
+            PROTOCOL_NAME,
+            row.num_protocol_actions,
+            row.protocol.is_some(),
+        ),
+        (
+            METADATA_NAME,
+            row.num_metadata_actions,
+            row.metadata.is_some(),
+        ),
+        // Without a single commitInfo, the commit's timestamp and operation are ambiguous. No
+        // field of it is required to read it.
+        (COMMIT_INFO_NAME, row.num_commit_info_actions, true),
+    ] {
+        require!(
+            count <= 1,
+            KernelError::InvalidProtocol(format!(
+                "found {count} {action} actions, but a commit may hold at most one"
+            ))
+            .into()
+        );
+        // An action that lacks the field by which Kernel recognizes it would be ignored.
+        require!(
+            count == 0 || is_read,
+            KernelError::InvalidProtocol(format!(
+                "found a {action} action without a field that the Delta protocol requires"
+            ))
+            .into()
+        );
     }
+    // The file counts and the data change of the commit follow from the paths and the
+    // `dataChange` of its add and remove actions.
+    require!(
+        row.num_add_paths == row.num_add_actions && row.num_remove_paths == row.num_remove_actions,
+        KernelError::InvalidProtocol("found an add or remove action without a path".to_string())
+            .into()
+    );
+    require!(
+        row.num_data_change_flags == row.num_add_actions + row.num_remove_actions,
+        KernelError::InvalidProtocol(
+            "found an add or remove action without dataChange".to_string()
+        )
+        .into()
+    );
 
-    /// Whether column mapping is in effect, so that the schema's fields carry column mapping IDs.
-    fn has_column_mapping(&self) -> bool {
-        self.column_mapping_mode
-            .is_some_and(|mode| mode != ColumnMappingMode::None)
-    }
-
-    /// The changes of the commit that turned `previous` into this shape, or `None` if they are
-    /// unknown: without the column mapping mode before the commit, Kernel knows neither whether
-    /// the commit changed the mode nor how to match the fields.
-    ///
-    /// `sets_metadata` tells whether the commit set the table's metadata. A commit that only
-    /// sets the protocol leaves the schema as it is, but it can put the column mapping mode that
-    /// the metadata asks for into effect. Fields are matched by column mapping ID only if both
-    /// shapes have column mapping.
-    fn changes_since(
-        &self,
-        previous: &Self,
-        sets_metadata: bool,
-    ) -> KernelResult<Option<Vec<SchemaChange>>> {
-        let mode_change = match (previous.column_mapping_mode, self.column_mapping_mode) {
-            (None, _) => return Ok(None),
-            (Some(old_mode), Some(new_mode)) if old_mode != new_mode => {
-                Some(SchemaChange::ChangeColumnMappingMode { old_mode, new_mode })
-            }
-            _ => None,
-        };
-        let mut changes = Vec::from_iter(mode_change);
-        if sets_metadata {
-            changes.extend(diff_schemas(
-                &previous.schema,
-                &self.schema,
-                previous.has_column_mapping() && self.has_column_mapping(),
-            )?);
+    let mut schema_changes = Vec::new();
+    let mut partition_columns_changed = false;
+    if row.protocol.is_some() || row.metadata.is_some() {
+        let after =
+            TableConfiguration::try_new_from(table_config, row.metadata, row.protocol, version)?;
+        ensure_commit_readable(Some(&after), None)?;
+        if reports_changes {
+            schema_changes = diff_schemas(
+                table_config.logical_schema_ref(),
+                table_config.column_mapping_mode(),
+                after.logical_schema_ref(),
+                after.column_mapping_mode(),
+            )?;
+            partition_columns_changed =
+                after.metadata().partition_columns() != table_config.metadata().partition_columns();
         }
-        Ok(Some(changes))
-    }
-}
-
-/// The protocol, metadata, and derived table state in effect while walking the commits in
-/// ascending version order.
-struct TableState {
-    protocol: Option<Protocol>,
-    metadata: Option<Metadata>,
-    /// Present iff both the protocol and the metadata are known.
-    table_config: Option<TableConfiguration>,
-    /// Present iff the metadata is known.
-    schema: Option<TableShape>,
-    /// Whether a commit has been applied. Until then, the state is the one after the first
-    /// commit, if it is known at all: a start snapshot already includes that commit.
-    has_advanced: bool,
-}
-
-impl TableState {
-    fn new(start_configuration: Option<&TableConfiguration>) -> Result<Self> {
-        let schema = start_configuration
-            .map(|config| TableShape::try_new(config.metadata(), Some(config)))
-            .transpose()?;
-        Ok(Self {
-            protocol: start_configuration.map(|config| config.protocol().clone()),
-            metadata: start_configuration.map(|config| config.metadata().clone()),
-            table_config: start_configuration.cloned(),
-            schema,
-            has_advanced: false,
-        })
+        *table_config = Arc::new(after);
     }
 
-    /// Applies the commit described by `row` and returns its summary.
-    fn advance(
-        &mut self,
-        table_root: &Url,
-        version: Version,
-        last_modified: i64,
-        row: SummaryRow,
-    ) -> Result<CommitSummary> {
-        for (action, count) in [
-            (PROTOCOL_NAME, row.num_protocol_actions),
-            (METADATA_NAME, row.num_metadata_actions),
-            // Without a single commitInfo, the commit's timestamp and operation are ambiguous.
-            (COMMIT_INFO_NAME, row.num_commit_info_actions),
-        ] {
-            require!(
-                count <= 1,
-                KernelError::InvalidProtocol(format!(
-                    "found {count} {action} actions, but a commit may hold at most one"
-                ))
-                .into()
-            );
-        }
-
-        let sets_protocol = row.protocol.is_some();
-        let sets_metadata = row.metadata.is_some();
-        // The table shape before the commit, if the commit can change it and it is known.
-        let mut previous = None;
-        if sets_protocol || sets_metadata {
-            self.protocol = row.protocol.or(self.protocol.take());
-            self.metadata = row.metadata.or(self.metadata.take());
-            self.table_config = match (&self.protocol, &self.metadata) {
-                (Some(protocol), Some(metadata)) => Some(TableConfiguration::try_new(
-                    metadata.clone(),
-                    protocol.clone(),
-                    table_root.clone(),
-                    version,
-                )?),
-                _ => None,
-            };
-            ensure_commit_readable(self.table_config.as_ref(), self.protocol.as_ref())?;
-            let current = self
-                .metadata
-                .as_ref()
-                .map(|metadata| TableShape::try_new(metadata, self.table_config.as_ref()))
-                .transpose()?;
-            // The table shape before the first commit is unknown.
-            previous = std::mem::replace(&mut self.schema, current).filter(|_| self.has_advanced);
-        }
-        self.has_advanced = true;
-
-        let timestamp = resolve_commit_timestamp(
-            version,
-            last_modified,
-            self.table_config.as_ref(),
-            row.in_commit_timestamp,
-        )?;
-        let schema_changes = match (&previous, &self.schema) {
-            _ if !sets_protocol && !sets_metadata => Some(Vec::new()),
-            (Some(previous), Some(current)) => current.changes_since(previous, sets_metadata)?,
-            // The table's schema before or after the commit is unknown.
-            _ => None,
-        };
-        // A manifest commit whose content root is at its own version records its file changes
-        // only in the adaptive metadata tree. TODO(#2866): count them from the tree.
-        let files_only_in_tree = row
-            .content_root_version
-            .is_some_and(|root| Version::try_from(root) == Ok(version));
-        let files_in_commit = !files_only_in_tree;
-        // On a table with adaptive metadata, the commit records whether it changes data, and
-        // that takes precedence over its files. The protocol alone tells whether the table has
-        // adaptive metadata. While the protocol is unknown, a commit that records whether it
-        // changes data is taken at its word.
-        let adaptive_metadata = self
-            .protocol
-            .as_ref()
-            .map(|protocol| protocol.has_table_feature(&TableFeature::AdaptiveMetadataPreview));
-        let files_change_data = files_in_commit.then_some(row.num_data_change_files > 0);
-        let has_data_change = match adaptive_metadata {
-            Some(true) => row.data_change,
-            Some(false) => files_change_data,
-            None => row.data_change.or(files_change_data),
-        };
-        Ok(CommitSummary {
-            version,
-            timestamp,
-            table: self.schema.clone(),
-            schema_changes,
-            has_data_change,
-            num_added_files: files_in_commit.then_some(row.num_added_files),
-            num_removed_files: files_in_commit.then_some(row.num_removed_files),
-            operation: row.operation,
-            operation_metrics: row.operation_metrics,
-        })
-    }
+    let timestamp = resolve_commit_timestamp(
+        version,
+        last_modified,
+        Some(table_config.as_ref()),
+        row.in_commit_timestamp,
+    )?;
+    // A manifest commit whose content root is at its own version records its file changes
+    // only in the adaptive metadata tree. TODO(#2866): count them from the tree.
+    let files_in_commit = row
+        .content_root_version
+        .is_none_or(|root| Version::try_from(root) != Ok(version));
+    // On a table with adaptive metadata, the commit records whether it changes data, and
+    // that takes precedence over its files. The protocol alone tells whether the table has
+    // adaptive metadata.
+    let has_adaptive_metadata = table_config
+        .protocol()
+        .has_table_feature(&TableFeature::AdaptiveMetadataPreview);
+    let has_data_change = if has_adaptive_metadata {
+        row.data_change
+    } else {
+        files_in_commit.then_some(row.num_data_change_files > 0)
+    };
+    Ok(CommitSummary {
+        version,
+        timestamp,
+        table_config: Arc::clone(table_config),
+        schema_changes,
+        partition_columns_changed,
+        has_data_change,
+        num_added_files: files_in_commit.then_some(row.num_add_actions),
+        num_removed_files: files_in_commit.then_some(row.num_remove_actions),
+        operation: row.operation,
+        operation_metrics: row.operation_metrics,
+    })
 }
 
 /// One row of the summary plan: what the commit file of one version contains.
@@ -542,15 +531,22 @@ struct SummaryRow {
     num_protocol_actions: i64,
     num_metadata_actions: i64,
     num_commit_info_actions: i64,
-    num_added_files: i64,
-    num_removed_files: i64,
+    num_add_actions: i64,
+    num_remove_actions: i64,
+    /// The `add` actions that hold a `path`.
+    num_add_paths: i64,
+    /// The `remove` actions that hold a `path`.
+    num_remove_paths: i64,
+    /// The `add` and `remove` actions that hold `dataChange`.
+    num_data_change_flags: i64,
+    /// The `add` and `remove` actions whose `dataChange` is true.
     num_data_change_files: i64,
 }
 
-/// Reads the rows of the summary plan along with their commit versions.
+/// Reads the rows of the summary plan by their commit versions.
 #[derive(Default)]
 struct SummaryRowVisitor {
-    rows: Vec<(Version, SummaryRow)>,
+    rows: HashMap<Version, SummaryRow>,
 }
 
 impl RowVisitor for SummaryRowVisitor {
@@ -569,7 +565,7 @@ impl RowVisitor for SummaryRowVisitor {
                 getters.len()
             ))
         };
-        let [version, rest @ ..] = getters else {
+        let [versions, rest @ ..] = getters else {
             return Err(wrong_getters());
         };
         let (protocol, rest) = rest
@@ -587,19 +583,23 @@ impl RowVisitor for SummaryRowVisitor {
             num_protocol_actions,
             num_metadata_actions,
             num_commit_info_actions,
-            num_added_files,
-            num_removed_files,
+            num_add_actions,
+            num_remove_actions,
+            num_add_paths,
+            num_remove_paths,
+            num_data_change_flags,
             num_data_change_files,
         ] = rest
         else {
             return Err(wrong_getters());
         };
 
+        self.rows.reserve(row_count);
         for row in 0..row_count {
-            let version: i64 = version.get(row, VERSION)?;
-            let version = Version::try_from(version).map_err(|_| {
+            let raw_version: i64 = versions.get(row, VERSION)?;
+            let version = Version::try_from(raw_version).map_err(|_| {
                 KernelError::CommitRange(format!(
-                    "Commit summary result has a row for the invalid version {version}"
+                    "Commit summary result has a row for the invalid version {raw_version}"
                 ))
             })?;
             let in_commit = |error| with_version_context(version, error);
@@ -615,11 +615,19 @@ impl RowVisitor for SummaryRowVisitor {
                 num_metadata_actions: num_metadata_actions.get(row, NUM_METADATA_ACTIONS)?,
                 num_commit_info_actions: num_commit_info_actions
                     .get(row, NUM_COMMIT_INFO_ACTIONS)?,
-                num_added_files: num_added_files.get(row, NUM_ADDED_FILES)?,
-                num_removed_files: num_removed_files.get(row, NUM_REMOVED_FILES)?,
+                num_add_actions: num_add_actions.get(row, NUM_ADD_ACTIONS)?,
+                num_remove_actions: num_remove_actions.get(row, NUM_REMOVE_ACTIONS)?,
+                num_add_paths: num_add_paths.get(row, NUM_ADD_PATHS)?,
+                num_remove_paths: num_remove_paths.get(row, NUM_REMOVE_PATHS)?,
+                num_data_change_flags: num_data_change_flags.get(row, NUM_DATA_CHANGE_FLAGS)?,
                 num_data_change_files: num_data_change_files.get(row, NUM_DATA_CHANGE_FILES)?,
             };
-            self.rows.push((version, summary_row));
+            require!(
+                self.rows.insert(version, summary_row).is_none(),
+                KernelError::CommitRange(format!(
+                    "Commit summary result has more than one row for version {version}"
+                ))
+            );
         }
         Ok(())
     }
@@ -634,19 +642,24 @@ const CONTENT_ROOT_VERSION: &str = "contentRootVersion";
 const NUM_PROTOCOL_ACTIONS: &str = "numProtocolActions";
 const NUM_METADATA_ACTIONS: &str = "numMetadataActions";
 const NUM_COMMIT_INFO_ACTIONS: &str = "numCommitInfoActions";
-const NUM_ADDED_FILES: &str = "numAddedFiles";
-const NUM_REMOVED_FILES: &str = "numRemovedFiles";
+const NUM_ADD_ACTIONS: &str = "numAddActions";
+const NUM_REMOVE_ACTIONS: &str = "numRemoveActions";
+const NUM_ADD_PATHS: &str = "numAddPaths";
+const NUM_REMOVE_PATHS: &str = "numRemovePaths";
+const NUM_DATA_CHANGE_FLAGS: &str = "numDataChangeFlags";
 const NUM_DATA_CHANGE_FILES: &str = "numDataChangeFiles";
 const ADD_PATH: &str = "addPath";
 const REMOVE_PATH: &str = "removePath";
 const DATA_CHANGE: &str = "dataChange";
+const FILE_DATA_CHANGE: &str = "fileDataChange";
+const CHANGES_DATA_MARKER: &str = "changesDataMarker";
 
 /// The actions and fields the summary plan reads from each commit file, tagged with the file's
 /// version.
 static SCAN_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     (&PROTOCOL_FIELD),
     (&METADATA_FIELD),
-    (commit_info_field()),
+    (summary_commit_info_field()),
     nullable ADD_NAME: {
         nullable "path": STRING,
         nullable "dataChange": BOOLEAN,
@@ -664,10 +677,22 @@ static ACTION_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null VERSION: LONG,
     (&PROTOCOL_FIELD),
     (&METADATA_FIELD),
-    (commit_info_field()),
+    (summary_commit_info_field()),
+    nullable ADD_NAME: {
+        nullable "path": STRING,
+        nullable "dataChange": BOOLEAN,
+    },
+    nullable REMOVE_NAME: {
+        nullable "path": STRING,
+        nullable "dataChange": BOOLEAN,
+    },
     nullable ADD_PATH: STRING,
     nullable REMOVE_PATH: STRING,
-    nullable DATA_CHANGE: BOOLEAN,
+    // The `dataChange` of the row's add or remove action.
+    nullable FILE_DATA_CHANGE: BOOLEAN,
+    // True for a file action that changes data and null for every other row, never false, so
+    // that counting the column counts the files that change data.
+    nullable CHANGES_DATA_MARKER: BOOLEAN,
 };
 
 /// The output of the summary plan: one row per commit.
@@ -675,17 +700,21 @@ static SUMMARY_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null VERSION: LONG,
     (&PROTOCOL_FIELD),
     (&METADATA_FIELD),
-    (commit_info_field()),
+    (summary_commit_info_field()),
     not_null NUM_PROTOCOL_ACTIONS: LONG,
     not_null NUM_METADATA_ACTIONS: LONG,
     not_null NUM_COMMIT_INFO_ACTIONS: LONG,
-    not_null NUM_ADDED_FILES: LONG,
-    not_null NUM_REMOVED_FILES: LONG,
+    not_null NUM_ADD_ACTIONS: LONG,
+    not_null NUM_REMOVE_ACTIONS: LONG,
+    not_null NUM_ADD_PATHS: LONG,
+    not_null NUM_REMOVE_PATHS: LONG,
+    not_null NUM_DATA_CHANGE_FLAGS: LONG,
     not_null NUM_DATA_CHANGE_FILES: LONG,
 };
 
-/// The `commitInfo` fields a summary needs.
-fn commit_info_field() -> StructField {
+/// The `commitInfo` fields that a summary needs, which are fewer than those of
+/// [`COMMIT_INFO_FIELD`](crate::actions::COMMIT_INFO_FIELD).
+fn summary_commit_info_field() -> StructField {
     StructField::nullable(
         COMMIT_INFO_NAME,
         schema! {
@@ -704,17 +733,19 @@ fn commit_info_field() -> StructField {
 /// actions to one row per version with schema [`SUMMARY_SCHEMA`].
 fn summary_plan(files: Vec<ScanFile>) -> KernelResult<Plan> {
     // An action row holds either an add or a remove, so the present one decides.
-    let changes_data = Predicate::from_expr(Expression::coalesce([
-        col!("add.dataChange"),
-        col!("remove.dataChange"),
-    ]));
+    let file_data_change =
+        Expression::coalesce([col!("add.dataChange"), col!("remove.dataChange")]);
+    let changes_data = Predicate::from_expr(file_data_change.clone());
     let actions = Expression::struct_from([
         col!(VERSION),
         col!(PROTOCOL_NAME),
         col!(METADATA_NAME),
         col!(COMMIT_INFO_NAME),
+        col!(ADD_NAME),
+        col!(REMOVE_NAME),
         col!("add.path"),
         col!("remove.path"),
+        file_data_change,
         Expression::case_when([(changes_data, lit(true))], null_lit(DataType::BOOLEAN)),
     ]);
     PlanBuilder::scan_json(files, &[VERSION], SCAN_SCHEMA.clone())?
@@ -736,9 +767,20 @@ fn summary_plan(files: Vec<ScanFile>) -> KernelResult<Plan> {
                     Agg::count(column_name!(COMMIT_INFO_NAME)),
                     NUM_COMMIT_INFO_ACTIONS,
                 )
-                .aggregate_as(Agg::count(column_name!(ADD_PATH)), NUM_ADDED_FILES)
-                .aggregate_as(Agg::count(column_name!(REMOVE_PATH)), NUM_REMOVED_FILES)
-                .aggregate_as(Agg::count(column_name!(DATA_CHANGE)), NUM_DATA_CHANGE_FILES)
+                .aggregate_as(Agg::count(column_name!(ADD_NAME)), NUM_ADD_ACTIONS)
+                .aggregate_as(Agg::count(column_name!(REMOVE_NAME)), NUM_REMOVE_ACTIONS)
+                // The actions that lack a path or `dataChange` are those that these do not count.
+                .aggregate_as(Agg::count(column_name!(ADD_PATH)), NUM_ADD_PATHS)
+                .aggregate_as(Agg::count(column_name!(REMOVE_PATH)), NUM_REMOVE_PATHS)
+                .aggregate_as(
+                    Agg::count(column_name!(FILE_DATA_CHANGE)),
+                    NUM_DATA_CHANGE_FLAGS,
+                )
+                // The marker is never false, so this counts only the files that change data.
+                .aggregate_as(
+                    Agg::count(column_name!(CHANGES_DATA_MARKER)),
+                    NUM_DATA_CHANGE_FILES,
+                )
         })?
         .build()
 }

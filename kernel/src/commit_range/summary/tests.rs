@@ -5,14 +5,17 @@ use super::*;
 use crate::commit_range::tests::{
     COMMIT_INFO_NO_ICT, ICT_METADATA_ENABLED, ICT_PROTOCOL_LINE, UNSUPPORTED_PROTOCOL_LINE,
     VALID_METADATA_LINE, VALID_PROTOCOL_LINE, commit_info_with_ict, engine_with_commits,
-    mapped_int,
+    mapped_int, stored_as,
 };
 use crate::commit_range::{CommitOrdering, DeltaAction, SchemaChange};
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
+use crate::engine::sync::SyncEngine;
 use crate::expressions::ColumnName;
+use crate::object_store::memory::InMemory;
 use crate::schema::StructType;
+use crate::snapshot::SnapshotRef;
 use crate::unit_test_utils::MockTableConfigurationBuilder;
-use crate::{Engine, Operation, Snapshot};
+use crate::{Engine, Operation};
 
 /// Runs `summary_plan` on `engine` and returns its rows.
 fn execute_summary_plan(
@@ -29,14 +32,16 @@ fn execute_summary_plan(
         .collect()
 }
 
-/// Summarizes the commits of `range` by executing its summary plan on `engine`.
+/// Summarizes the commits of `range`, which apply to `base`, by executing the summary plan on
+/// `engine`.
 fn summarize(
     range: &CommitRange,
     engine: &dyn Engine,
-    start_snapshot: Option<SnapshotRef>,
+    base: RangeBase,
 ) -> Result<Vec<CommitSummary>> {
-    let summary_plan = range.get_commit_summary_plan(start_snapshot)?;
-    summary_plan.validate(execute_summary_plan(&summary_plan, engine))
+    let summary_plan = range.get_commit_summary_plan(base)?;
+    let rows = execute_summary_plan(&summary_plan, engine);
+    summary_plan.validate_and_get_commit_summaries(rows)
 }
 
 /// The range `[start_version, end_version]` of the table at `table_root`.
@@ -59,6 +64,19 @@ fn snapshot_at(engine: &dyn Engine, table_root: &str, version: Version) -> Snaps
         .unwrap()
 }
 
+fn state_at(engine: &dyn Engine, table_root: &str, version: Version) -> TableState {
+    TableState::from_snapshot(&snapshot_at(engine, table_root, version))
+}
+
+/// The base of a range that starts at `start_version`: the state before it, or the state at
+/// version 0 for a range that starts there.
+fn base_of(engine: &dyn Engine, table_root: &str, start_version: Version) -> RangeBase {
+    match start_version.checked_sub(1) {
+        Some(before_start) => RangeBase::BeforeStart(state_at(engine, table_root, before_start)),
+        None => RangeBase::AtFirstVersion(state_at(engine, table_root, 0)),
+    }
+}
+
 /// The version and timestamp of every commit of `range`, as [`CommitRange::commits`] reports
 /// them.
 fn imperative_commits(range: &CommitRange, engine: &Arc<dyn Engine>) -> Vec<(Version, i64)> {
@@ -70,8 +88,8 @@ fn imperative_commits(range: &CommitRange, engine: &Arc<dyn Engine>) -> Vec<(Ver
         .unwrap()
 }
 
-/// Builds the range `[start_version, end_version]` over `commits` and summarizes it without a
-/// start snapshot.
+/// Builds the range `[start_version, end_version]` over `commits` and summarizes it with
+/// [`base_of`] its start version.
 async fn summarize_commits(
     commits: &[(u64, &str)],
     start_version: Version,
@@ -81,7 +99,8 @@ async fn summarize_commits(
     let range = CommitRange::builder_for(table_root, start_version)
         .with_end_version(end_version)
         .build(engine.as_ref())?;
-    summarize(&range, engine.as_ref(), None)
+    let base = base_of(engine.as_ref(), table_root, start_version);
+    summarize(&range, engine.as_ref(), base)
 }
 
 fn add_line(path: &str, data_change: bool) -> String {
@@ -134,6 +153,19 @@ fn column_mapping_metadata_line(schema: &StructType) -> String {
     metadata_line(schema, &[], &[("delta.columnMapping.mode", "name")])
 }
 
+fn dropped(name: &str) -> SchemaChange {
+    SchemaChange::DropColumn {
+        column: ColumnName::new([name]),
+    }
+}
+
+fn added(field: StructField) -> SchemaChange {
+    SchemaChange::AddColumn {
+        parent: None,
+        field,
+    }
+}
+
 /// The file facts of a summary: data change, then added and removed files.
 type Facts = (Option<bool>, [Option<i64>; 2]);
 
@@ -154,12 +186,6 @@ fn operation(summary: &CommitSummary) -> (Option<&str>, Option<Metrics<'_>>) {
         metrics.sorted().collect()
     });
     (summary.operation(), metrics)
-}
-
-#[test]
-fn summary_plan_produces_the_schema_that_validation_reads() {
-    let plan = summary_plan(Vec::new()).unwrap();
-    assert_eq!(plan.schema, *SUMMARY_SCHEMA);
 }
 
 #[tokio::test]
@@ -198,7 +224,8 @@ async fn summarizes_every_commit_of_a_range() {
     let (engine, table_root) = engine_with_commits(&commits).await;
     let range = range_over(engine.as_ref(), table_root, 0, 3);
 
-    let summaries = summarize(&range, engine.as_ref(), None).unwrap();
+    let base = base_of(engine.as_ref(), table_root, 0);
+    let summaries = summarize(&range, engine.as_ref(), base).unwrap();
 
     let expected: [Facts; 4] = [
         (Some(true), [Some(2), Some(0)]),
@@ -227,15 +254,11 @@ async fn summarizes_every_commit_of_a_range() {
     let declarative = Vec::from_iter(summaries.iter().map(|s| (s.version(), s.timestamp())));
     assert_eq!(declarative, imperative_commits(&range, &engine));
 
-    // The first commit sets the schema, so the schema before it is unknown. Later commits leave
-    // it unchanged.
-    assert!(summaries[0].schema_changes().is_none());
+    // The first commit creates the table, and later commits leave its schema unchanged.
     for summary in &summaries {
-        assert_eq!(summary.schema().unwrap().as_ref(), &schema);
-        assert!(summary.partition_columns().unwrap().is_empty());
-    }
-    for summary in &summaries[1..] {
-        assert!(summary.schema_changes().unwrap().is_empty());
+        assert_eq!(summary.schema().as_ref(), &schema);
+        assert!(summary.partition_columns().is_empty());
+        assert!(summary.schema_changes().is_empty());
     }
 }
 
@@ -259,7 +282,8 @@ async fn validation_does_not_depend_on_row_order_or_batching(
         .with_ordering(ordering)
         .build(engine.as_ref())
         .unwrap();
-    let summary_plan = range.get_commit_summary_plan(None).unwrap();
+    let base = base_of(engine.as_ref(), table_root, 0);
+    let summary_plan = range.get_commit_summary_plan(base).unwrap();
 
     // One single-row batch per commit, in reverse order.
     let mut rows = Vec::new();
@@ -271,7 +295,9 @@ async fn validation_does_not_depend_on_row_order_or_batching(
         }
     }
     rows.reverse();
-    let summaries = summary_plan.validate(rows).unwrap();
+    let summaries = summary_plan
+        .validate_and_get_commit_summaries(rows)
+        .unwrap();
 
     let mut expected = vec![
         (0, [Some(1), Some(0)]),
@@ -317,64 +343,101 @@ async fn metrics_recorded_as_numbers_or_booleans_are_reported_as_their_json_text
 }
 
 #[tokio::test]
-async fn schema_is_unknown_until_a_commit_sets_the_metadata() {
+async fn every_commit_reports_the_schema_and_partition_columns_as_of_it() {
     let before = schema! { nullable "id": LONG };
     let after = schema! { nullable "id": LONG, nullable "part": STRING };
-    let sets_metadata = [VALID_PROTOCOL_LINE, &metadata_line(&before, &[], &[])].join("\n");
+    let create = [VALID_PROTOCOL_LINE, &metadata_line(&before, &[], &[])].join("\n");
     let changes_metadata = metadata_line(&after, &["part"], &[]);
     let commits = [
-        (0, COMMIT_INFO_NO_ICT),
-        (1, &*sets_metadata),
-        (2, &*add_line("a", true)),
-        (3, &*changes_metadata),
+        (0, &*create),
+        (1, &*add_line("a", true)),
+        (2, &*changes_metadata),
+    ];
+
+    let summaries = summarize_commits(&commits, 1, 2).await.unwrap();
+
+    // Version 1 does not set the metadata: its schema comes from the state before the range.
+    assert_eq!(summaries[0].schema().as_ref(), &before);
+    assert!(summaries[0].partition_columns().is_empty());
+    assert!(!summaries[0].partition_columns_changed());
+    assert!(summaries[0].schema_changes().is_empty());
+
+    assert_eq!(summaries[1].schema().as_ref(), &after);
+    assert_eq!(summaries[1].partition_columns(), ["part"]);
+    assert!(summaries[1].partition_columns_changed());
+    let part = StructField::nullable("part", DataType::STRING);
+    assert_eq!(summaries[1].schema_changes(), [added(part)]);
+}
+
+#[tokio::test]
+async fn every_commit_reports_whether_row_tracking_is_enabled_as_of_it() {
+    let schema = schema! { nullable "id": LONG };
+    let row_tracking_protocol = r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":7,"writerFeatures":["rowTracking","domainMetadata"]}}"#;
+    let enabled = metadata_line(&schema, &[], &[("delta.enableRowTracking", "true")]);
+    let create = [row_tracking_protocol, &enabled].join("\n");
+    let commits = [
+        (0, &*create),
+        (1, &*add_line("a", true)),
+        // The table still supports row tracking, but the property is gone.
+        (2, &*metadata_line(&schema, &[], &[])),
+        (3, &*enabled),
     ];
 
     let summaries = summarize_commits(&commits, 0, 3).await.unwrap();
 
-    assert!(summaries[0].schema().is_none());
-    assert!(summaries[0].partition_columns().is_none());
-    assert!(summaries[0].schema_changes().unwrap().is_empty());
-
-    assert_eq!(summaries[1].schema().unwrap().as_ref(), &before);
-    assert!(summaries[1].schema_changes().is_none());
-
-    assert_eq!(summaries[2].schema().unwrap().as_ref(), &before);
-    assert!(summaries[2].schema_changes().unwrap().is_empty());
-
-    assert_eq!(summaries[3].schema().unwrap().as_ref(), &after);
-    assert_eq!(summaries[3].partition_columns().unwrap(), ["part"]);
-    let added = SchemaChange::AddColumn {
-        parent: None,
-        field: StructField::nullable("part", DataType::STRING),
-    };
-    assert_eq!(summaries[3].schema_changes().unwrap(), [added]);
+    let row_tracking = Vec::from_iter(summaries.iter().map(CommitSummary::is_row_tracking_enabled));
+    assert_eq!(row_tracking, [true, true, false, true]);
 }
 
 #[tokio::test]
-async fn start_snapshot_provides_the_schema_of_commits_that_do_not_set_it() {
-    let schema = schema! { nullable "id": LONG };
-    let create = [VALID_PROTOCOL_LINE, &metadata_line(&schema, &[], &[])].join("\n");
+async fn range_base_must_be_the_state_of_the_table_at_the_version_it_requires() {
+    let create = [VALID_PROTOCOL_LINE, VALID_METADATA_LINE].join("\n");
     let commits = [
         (0, &*create),
         (1, &*add_line("a", true)),
         (2, &*add_line("b", true)),
     ];
     let (engine, table_root) = engine_with_commits(&commits).await;
+    let state = |version| state_at(engine.as_ref(), table_root, version);
     let range = range_over(engine.as_ref(), table_root, 1, 2);
-    let snapshot_at = |version| snapshot_at(engine.as_ref(), table_root, version);
 
-    let without_snapshot = summarize(&range, engine.as_ref(), None).unwrap();
-    assert!(without_snapshot.iter().all(|s| s.schema().is_none()));
-
-    let with_snapshot = summarize(&range, engine.as_ref(), Some(snapshot_at(1))).unwrap();
-    for summary in &with_snapshot {
-        assert_eq!(summary.schema().unwrap().as_ref(), &schema);
-        assert!(summary.schema_changes().unwrap().is_empty());
-    }
-
+    assert!(
+        range
+            .get_commit_summary_plan(RangeBase::BeforeStart(state(0)))
+            .is_ok()
+    );
+    assert!(
+        range
+            .get_commit_summary_plan(RangeBase::AtFirstVersion(state(1)))
+            .is_ok()
+    );
     assert_result_error_with_message(
-        range.get_commit_summary_plan(Some(snapshot_at(2))),
-        "snapshot version 2 does not match start_version (1)",
+        range.get_commit_summary_plan(RangeBase::BeforeStart(state(1))),
+        "table state version 1 does not match the version before start_version (0)",
+    );
+    assert_result_error_with_message(
+        range.get_commit_summary_plan(RangeBase::AtFirstVersion(state(0))),
+        "table state version 0 does not match start_version (1)",
+    );
+
+    // No version precedes version 0.
+    let from_creation = range_over(engine.as_ref(), table_root, 0, 2);
+    assert_result_error_with_message(
+        from_creation.get_commit_summary_plan(RangeBase::BeforeStart(state(0))),
+        "a commit range that starts at version 0 has no version before it",
+    );
+
+    // The state of another table, at the version that the range requires.
+    let other_root = "memory:///other/";
+    let other_store = Arc::new(InMemory::new());
+    test_utils::add_commit(other_root, other_store.as_ref(), 0, create.clone())
+        .await
+        .unwrap();
+    let other_engine = SyncEngine::new_with_store(other_store);
+    let other_state = state_at(&other_engine, other_root, 0);
+    assert_result_error_with_message(
+        range.get_commit_summary_plan(RangeBase::BeforeStart(other_state)),
+        "does not match commit range table root",
     );
 }
 
@@ -397,25 +460,17 @@ async fn column_mapping_reports_a_column_dropped_and_added_back_under_the_same_n
     let summaries = summarize_commits(&commits, 0, 2).await.unwrap();
 
     let names = |summary: &CommitSummary| {
-        Vec::from_iter(summary.schema().unwrap().fields().map(|f| f.name().clone()))
+        Vec::from_iter(summary.schema().fields().map(|f| f.name().clone()))
     };
     assert_eq!(names(&summaries[0]), names(&summaries[1]));
-    let dropped_and_added = [
-        SchemaChange::DropColumn {
-            column: ColumnName::new(["value"]),
-        },
-        SchemaChange::AddColumn {
-            parent: None,
-            field: mapped_int("value", 3),
-        },
-    ];
-    assert_eq!(summaries[1].schema_changes().unwrap(), dropped_and_added);
+    let dropped_and_added = [dropped("value"), added(mapped_int("value", 3))];
+    assert_eq!(summaries[1].schema_changes(), dropped_and_added);
 
     let renamed = SchemaChange::RenameColumn {
         column: ColumnName::new(["id"]),
         new_name: "key".to_string(),
     };
-    assert_eq!(summaries[2].schema_changes().unwrap(), [renamed]);
+    assert_eq!(summaries[2].schema_changes(), [renamed]);
 }
 
 #[tokio::test]
@@ -435,7 +490,8 @@ async fn in_commit_timestamps_apply_once_the_table_enables_them() {
     let (engine, table_root) = engine_with_commits(&commits).await;
     let range = range_over(engine.as_ref(), table_root, 0, 2);
 
-    let summaries = summarize(&range, engine.as_ref(), None).unwrap();
+    let base = base_of(engine.as_ref(), table_root, 0);
+    let summaries = summarize(&range, engine.as_ref(), base).unwrap();
 
     let declarative = Vec::from_iter(summaries.iter().map(|s| (s.version(), s.timestamp())));
     assert_eq!(declarative, imperative_commits(&range, &engine));
@@ -443,22 +499,62 @@ async fn in_commit_timestamps_apply_once_the_table_enables_them() {
     assert_eq!(timestamps[1..], [5000, 6000]);
 }
 
-#[tokio::test]
-async fn start_snapshot_does_not_reveal_what_the_first_commit_changed() {
-    let before = schema! { nullable "id": LONG };
-    let after = schema! { nullable "id": LONG, nullable "value": STRING };
-    let create = [VALID_PROTOCOL_LINE, &metadata_line(&before, &[], &[])].join("\n");
-    let alter = metadata_line(&after, &[], &[]);
-    let commits = [(0, &*create), (1, &*alter), (2, &*add_line("a", true))];
+/// A table whose version 1 adds the column `value` and partitions the table by `id`, and whose
+/// version 3 adds the column `more`, with the schemas after versions 1 and 3.
+async fn table_with_two_added_columns() -> (Arc<dyn Engine>, &'static str, [StructType; 2]) {
+    let created = schema! { nullable "id": LONG };
+    let altered = schema! { nullable "id": LONG, nullable "value": STRING };
+    let altered_again = schema! {
+        nullable "id": LONG, nullable "value": STRING, nullable "more": STRING,
+    };
+    let create = [VALID_PROTOCOL_LINE, &metadata_line(&created, &[], &[])].join("\n");
+    let commits = [
+        (0, &*create),
+        (1, &*metadata_line(&altered, &["id"], &[])),
+        (2, &*add_line("a", true)),
+        (3, &*metadata_line(&altered_again, &["id"], &[])),
+    ];
     let (engine, table_root) = engine_with_commits(&commits).await;
+    (engine, table_root, [altered, altered_again])
+}
+
+#[tokio::test]
+async fn state_before_the_range_tells_what_its_first_commit_changed() {
+    let (engine, table_root, [altered, _]) = table_with_two_added_columns().await;
     let range = range_over(engine.as_ref(), table_root, 1, 2);
-    let start_snapshot = snapshot_at(engine.as_ref(), table_root, 1);
+    let base = RangeBase::BeforeStart(state_at(engine.as_ref(), table_root, 0));
 
-    let summaries = summarize(&range, engine.as_ref(), Some(start_snapshot)).unwrap();
+    let summaries = summarize(&range, engine.as_ref(), base).unwrap();
 
-    assert_eq!(summaries[0].schema().unwrap().as_ref(), &after);
-    assert!(summaries[0].schema_changes().is_none());
-    assert!(summaries[1].schema_changes().unwrap().is_empty());
+    assert_eq!(summaries[0].schema().as_ref(), &altered);
+    let value = StructField::nullable("value", DataType::STRING);
+    assert_eq!(summaries[0].schema_changes(), [added(value)]);
+    assert!(summaries[0].partition_columns_changed());
+    assert!(summaries[1].schema_changes().is_empty());
+    assert!(!summaries[1].partition_columns_changed());
+}
+
+#[rstest]
+#[case::table_creation(0)]
+#[case::later_version_that_sets_the_metadata(1)]
+#[case::later_version_that_sets_nothing(2)]
+#[tokio::test]
+async fn first_commit_of_the_available_history_reports_no_changes(#[case] start_version: Version) {
+    let (engine, table_root, [_, altered_again]) = table_with_two_added_columns().await;
+    let range = range_over(engine.as_ref(), table_root, start_version, 3);
+    let base = RangeBase::AtFirstVersion(state_at(engine.as_ref(), table_root, start_version));
+
+    let summaries = summarize(&range, engine.as_ref(), base).unwrap();
+
+    // Version 1 adds a column and changes the partition columns, which a range that starts
+    // there does not report.
+    assert!(summaries[0].schema_changes().is_empty());
+    assert!(!summaries[0].partition_columns_changed());
+    // Every later commit reports what it changed.
+    let last = summaries.last().unwrap();
+    assert_eq!(last.schema().as_ref(), &altered_again);
+    let more = StructField::nullable("more", DataType::STRING);
+    assert_eq!(last.schema_changes(), [added(more)]);
 }
 
 #[tokio::test]
@@ -471,19 +567,16 @@ async fn protocol_change_without_metadata_keeps_the_schema() {
     let summaries = summarize_commits(&commits, 0, 2).await.unwrap();
 
     for summary in &summaries {
-        assert_eq!(summary.schema().unwrap().as_ref(), &schema);
+        assert_eq!(summary.schema().as_ref(), &schema);
     }
-    assert!(summaries[1].schema_changes().unwrap().is_empty());
-}
-
-fn mode_change(old_mode: ColumnMappingMode, new_mode: ColumnMappingMode) -> SchemaChange {
-    SchemaChange::ChangeColumnMappingMode { old_mode, new_mode }
+    assert!(summaries[1].schema_changes().is_empty());
 }
 
 #[tokio::test]
-async fn column_mapping_mode_change_is_reported_as_a_schema_change() {
+async fn turning_column_mapping_on_keeps_the_columns_and_turning_it_off_replaces_them() {
     let plain = schema! { nullable "id": INTEGER };
-    let mapped = StructType::try_new([mapped_int("id", 1)]).unwrap();
+    // Turning column mapping on keeps the name of every column as its physical name.
+    let mapped = StructType::try_new([stored_as("id", 1, "id")]).unwrap();
     // The table turns column mapping on in version 1 and off again in version 2. Its columns
     // keep their names and types throughout.
     let create = [
@@ -499,108 +592,26 @@ async fn column_mapping_mode_change_is_reported_as_a_schema_change() {
 
     let summaries = summarize_commits(&commits, 0, 2).await.unwrap();
 
-    assert_eq!(
-        summaries[1].schema_changes().unwrap(),
-        [mode_change(
-            ColumnMappingMode::None,
-            ColumnMappingMode::Name
-        )]
-    );
-    assert_eq!(
-        summaries[2].schema_changes().unwrap(),
-        [mode_change(
-            ColumnMappingMode::Name,
-            ColumnMappingMode::None
-        )]
-    );
+    assert!(summaries[1].schema_changes().is_empty());
+    let id = StructField::nullable("id", DataType::INTEGER);
+    assert_eq!(summaries[2].schema_changes(), [dropped("id"), added(id)]);
 }
 
 #[tokio::test]
-async fn protocol_change_can_put_the_column_mapping_mode_into_effect() {
+async fn protocol_change_that_puts_column_mapping_into_effect_reports_the_remapped_columns() {
     let schema = StructType::try_new([mapped_int("id", 1)]).unwrap();
     // Reader version 1 does not support column mapping, so the property takes effect only once
-    // version 1 raises the protocol, without setting the metadata again.
+    // version 1 raises the protocol, without setting the metadata again. From then on the
+    // table's data files store the column `id` under its physical name instead of its name.
     let create = [VALID_PROTOCOL_LINE, &column_mapping_metadata_line(&schema)].join("\n");
     let commits = [(0, &*create), (1, COLUMN_MAPPING_PROTOCOL_LINE)];
 
     let summaries = summarize_commits(&commits, 0, 1).await.unwrap();
 
     assert_eq!(
-        summaries[1].schema_changes().unwrap(),
-        [mode_change(
-            ColumnMappingMode::None,
-            ColumnMappingMode::Name
-        )]
+        summaries[1].schema_changes(),
+        [dropped("id"), added(mapped_int("id", 1))]
     );
-}
-
-#[tokio::test]
-async fn changes_are_unknown_for_the_commit_that_makes_the_column_mapping_mode_known() {
-    let schema = StructType::try_new([mapped_int("id", 1)]).unwrap();
-    // Without a start snapshot, version 0 shows the metadata but not the protocol, so whether
-    // column mapping is in effect is unknown until version 1 sets the protocol.
-    let commits = [
-        (0, &*column_mapping_metadata_line(&schema)),
-        (1, COLUMN_MAPPING_PROTOCOL_LINE),
-        (2, &*add_line("a", true)),
-    ];
-
-    let summaries = summarize_commits(&commits, 0, 2).await.unwrap();
-
-    assert!(summaries[1].schema_changes().is_none());
-    assert!(summaries[2].schema_changes().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn changes_are_unknown_while_the_column_mapping_mode_is_unknown() {
-    let before = StructType::try_new([mapped_int("id", 1)]).unwrap();
-    let after = StructType::try_new([mapped_int("id", 2)]).unwrap();
-    // Without a start snapshot, the range shows the metadata but never the protocol. Whether
-    // version 1 kept the column `id` or replaced it under the same name depends on whether column
-    // mapping is in effect.
-    let commits = [
-        (0, &*column_mapping_metadata_line(&before)),
-        (1, &*column_mapping_metadata_line(&after)),
-    ];
-
-    let summaries = summarize_commits(&commits, 0, 1).await.unwrap();
-
-    assert!(summaries[1].schema().is_some());
-    assert!(summaries[1].schema_changes().is_none());
-}
-
-#[tokio::test]
-async fn changes_are_unknown_for_a_first_commit_that_only_sets_the_protocol() {
-    let schema = StructType::try_new([mapped_int("id", 1)]).unwrap();
-    // Version 1 raises the protocol, which puts column mapping into effect. As the first commit
-    // of the range, it has no known state before it, not even with a start snapshot.
-    let create = [VALID_PROTOCOL_LINE, &column_mapping_metadata_line(&schema)].join("\n");
-    let commits = [(0, &*create), (1, COLUMN_MAPPING_PROTOCOL_LINE)];
-    let (engine, table_root) = engine_with_commits(&commits).await;
-    let range = range_over(engine.as_ref(), table_root, 1, 1);
-    let start_snapshot = snapshot_at(engine.as_ref(), table_root, 1);
-
-    let summaries = summarize(&range, engine.as_ref(), Some(start_snapshot)).unwrap();
-
-    assert!(summaries[0].schema_changes().is_none());
-}
-
-#[tokio::test]
-async fn column_mapping_property_without_protocol_support_matches_fields_by_name() {
-    let before = schema! { nullable "id": LONG };
-    let after = schema! { nullable "id": LONG, nullable "value": STRING };
-    // Reader version 1 does not support column mapping, so the property has no effect and the
-    // schema carries no column mapping IDs.
-    let create = [VALID_PROTOCOL_LINE, &column_mapping_metadata_line(&before)].join("\n");
-    let commits = [(0, &*create), (1, &*column_mapping_metadata_line(&after))];
-
-    let summaries = summarize_commits(&commits, 0, 1).await.unwrap();
-
-    let added = SchemaChange::AddColumn {
-        parent: None,
-        field: StructField::nullable("value", DataType::STRING),
-    };
-    assert_eq!(summaries[1].schema_changes().unwrap(), [added]);
 }
 
 #[rstest]
@@ -628,6 +639,22 @@ async fn column_mapping_property_without_protocol_support_matches_fields_by_name
     &[r#"{"protocol":{"minReaderVersion":3,"minWriterVersion":7}}"#],
     "commit v=1: Reader features must be present when minimum reader version = 3",
 )]
+#[case::add_without_path(
+    &[r#"{"add":{"partitionValues":{},"size":1,"modificationTime":1,"dataChange":true}}"#],
+    "commit v=1: found an add or remove action without a path",
+)]
+#[case::remove_without_path(
+    &[r#"{"remove":{"dataChange":true}}"#],
+    "commit v=1: found an add or remove action without a path",
+)]
+#[case::add_without_data_change(
+    &[r#"{"add":{"path":"a","partitionValues":{},"size":1,"modificationTime":1}}"#],
+    "commit v=1: found an add or remove action without dataChange",
+)]
+#[case::remove_without_data_change(
+    &[r#"{"remove":{"path":"a"}}"#],
+    "commit v=1: found an add or remove action without dataChange",
+)]
 #[tokio::test]
 async fn validation_rejects_commits_that_kernel_cannot_read(
     #[case] second_commit: &[&str],
@@ -648,21 +675,25 @@ async fn validation_rejects_rows_that_do_not_match_the_range() {
     let (engine, table_root) = engine_with_commits(&commits).await;
     let summary_plan_of = |start_version, end_version| {
         range_over(engine.as_ref(), table_root, start_version, end_version)
-            .get_commit_summary_plan(None)
+            .get_commit_summary_plan(base_of(engine.as_ref(), table_root, start_version))
             .unwrap()
     };
     let both = summary_plan_of(0, 1);
     let rows = || execute_summary_plan(&both, engine.as_ref());
+    let validate = |summary_plan: CommitSummaryPlan, rows| {
+        summary_plan.validate_and_get_commit_summaries(rows)
+    };
 
     assert_result_error_with_message(
-        summary_plan_of(0, 0).validate(rows()),
+        validate(summary_plan_of(0, 0), rows()),
         "row for version 1, which is not a commit of the range",
     );
+    let twice = Vec::from_iter(rows().into_iter().chain(rows()));
     assert_result_error_with_message(
-        both.validate(rows().into_iter().chain(rows())),
+        validate(both.clone(), twice),
         "more than one row for version",
     );
-    assert_result_error_with_message(both.validate([]), "no row for version 0");
+    assert_result_error_with_message(validate(both.clone(), vec![]), "no row for version 0");
 }
 
 #[tokio::test]
@@ -681,98 +712,92 @@ fn file_row(data_change: Option<bool>, num_data_change_files: i64) -> SummaryRow
     SummaryRow {
         data_change,
         num_commit_info_actions: 1,
-        num_added_files: num_data_change_files,
+        num_add_actions: num_data_change_files,
+        num_add_paths: num_data_change_files,
+        num_data_change_flags: num_data_change_files,
         num_data_change_files,
         ..Default::default()
     }
 }
 
-/// Whether the commit of `row` changes data on a table with `table_config`, if it is known.
-fn has_data_change(table_config: Option<&TableConfiguration>, row: SummaryRow) -> Option<bool> {
-    let table_root = Url::parse("memory:///").unwrap();
-    TableState::new(table_config)
-        .unwrap()
-        .advance(&table_root, 1, 0, row)
-        .unwrap()
-        .has_data_change()
+/// The summary of the commit of `row` at version 1 of a table with `table_config`.
+fn summary_of(table_config: &TableConfiguration, row: SummaryRow) -> CommitSummary {
+    let mut table_config = Arc::new(table_config.clone());
+    summarize_commit(&mut table_config, 1, 0, row, true).unwrap()
+}
+
+#[rstest]
+#[case::protocol(
+    SummaryRow { num_protocol_actions: 1, ..Default::default() },
+    "found a protocol action without a field that the Delta protocol requires",
+)]
+#[case::metadata(
+    SummaryRow { num_metadata_actions: 1, ..Default::default() },
+    "found a metaData action without a field that the Delta protocol requires",
+)]
+fn validation_rejects_an_action_that_was_read_without_the_field_that_identifies_it(
+    #[case] row: SummaryRow,
+    #[case] expected_error: &str,
+) {
+    // Kernel's own JSON reader fails on such an action. An engine whose reader does not enforce
+    // that a field is required returns the action without the field, and Kernel would then
+    // take the commit for one that does not set the protocol or the metadata.
+    let mut table_config = Arc::new(MockTableConfigurationBuilder::new().build());
+
+    let result = summarize_commit(&mut table_config, 1, 0, row, true);
+
+    assert_result_error_with_message(result, expected_error);
+}
+
+#[cfg(feature = "adaptive-metadata-in-dev")]
+fn adaptive_metadata_protocol() -> Protocol {
+    crate::unit_test_utils::MockProtocolBuilder::new()
+        .with_features([TableFeature::AdaptiveMetadataPreview])
+        .build()
 }
 
 #[cfg(feature = "adaptive-metadata-in-dev")]
 #[test]
 fn adaptive_metadata_commit_records_whether_it_changes_data() {
-    use crate::unit_test_utils::MockProtocolBuilder;
-
-    let protocol = MockProtocolBuilder::new()
-        .with_features([TableFeature::AdaptiveMetadataPreview])
-        .build();
     let adaptive = MockTableConfigurationBuilder::new()
-        .with_protocol(protocol)
+        .with_protocol(adaptive_metadata_protocol())
         .build();
     assert!(adaptive.is_feature_enabled(&TableFeature::AdaptiveMetadataPreview));
-    let adaptive = Some(&adaptive);
+    let has_data_change = |row| summary_of(&adaptive, row).has_data_change();
 
     // What the commit records wins over its files. If it records nothing, the answer is unknown.
-    assert_eq!(
-        has_data_change(adaptive, file_row(Some(false), 2)),
-        Some(false)
-    );
-    assert_eq!(
-        has_data_change(adaptive, file_row(Some(true), 0)),
-        Some(true)
-    );
-    assert_eq!(has_data_change(adaptive, file_row(None, 2)), None);
-}
+    assert_eq!(has_data_change(file_row(Some(false), 2)), Some(false));
+    assert_eq!(has_data_change(file_row(Some(true), 0)), Some(true));
+    assert_eq!(has_data_change(file_row(None, 2)), None);
 
-#[cfg(feature = "adaptive-metadata-in-dev")]
-#[test]
-fn protocol_alone_tells_that_a_table_has_adaptive_metadata() {
-    use crate::unit_test_utils::MockProtocolBuilder;
-
-    let protocol = MockProtocolBuilder::new()
-        .with_features([TableFeature::AdaptiveMetadataPreview])
-        .build();
-    // Without a start snapshot, the range shows the protocol but not the metadata.
-    let sets_protocol = SummaryRow {
-        protocol: Some(protocol),
-        num_protocol_actions: 1,
-        ..file_row(None, 2)
+    // A manifest commit whose content root is at its own version, which is 1 here, records its
+    // file changes only in the metadata tree.
+    let in_tree = SummaryRow {
+        content_root_version: Some(1),
+        ..file_row(Some(true), 0)
     };
-
-    assert_eq!(has_data_change(None, sets_protocol), None);
+    assert_eq!(
+        facts(&summary_of(&adaptive, in_tree)),
+        (Some(true), [None, None])
+    );
 }
 
 #[test]
 fn commit_without_adaptive_metadata_changes_data_if_its_files_do() {
     let plain = MockTableConfigurationBuilder::new().build();
-    let plain = Some(&plain);
+    let has_data_change = |row| summary_of(&plain, row).has_data_change();
 
-    assert_eq!(has_data_change(plain, file_row(Some(false), 2)), Some(true));
-    assert_eq!(has_data_change(plain, file_row(Some(true), 0)), Some(false));
-    assert_eq!(has_data_change(plain, file_row(None, 2)), Some(true));
+    assert_eq!(has_data_change(file_row(Some(false), 2)), Some(true));
+    assert_eq!(has_data_change(file_row(Some(true), 0)), Some(false));
+    assert_eq!(has_data_change(file_row(None, 2)), Some(true));
 }
 
 #[tokio::test]
-async fn commit_that_records_its_data_change_is_taken_at_its_word_while_features_are_unknown() {
-    // The range shows neither the protocol nor the metadata, so the table's features are unknown.
-    let rearranges = [
-        r#"{"commitInfo":{"timestamp":0,"operation":"OPTIMIZE","dataChange":false}}"#,
-        &add_line("a", true),
-    ]
-    .join("\n");
-    let appends = [COMMIT_INFO_NO_ICT, &add_line("b", true)].join("\n");
-    let commits = [(0, &*rearranges), (1, &*appends)];
-
-    let summaries = summarize_commits(&commits, 0, 1).await.unwrap();
-
-    assert_eq!(facts(&summaries[0]), (Some(false), [Some(1), Some(0)]));
-    assert_eq!(facts(&summaries[1]), (Some(true), [Some(1), Some(0)]));
-}
-
-#[tokio::test]
-async fn file_facts_are_unknown_for_a_commit_that_records_its_files_in_the_metadata_tree() {
+async fn file_counts_are_unknown_for_a_commit_that_records_its_files_in_the_metadata_tree() {
     // Versions 1 and 3 are manifest commits whose content root is at their own version, so
     // their file changes are in the metadata tree. Version 2 carries the pointer to version 1
     // forward, and its commit file holds its file changes.
+    let create = [VALID_PROTOCOL_LINE, VALID_METADATA_LINE].join("\n");
     let in_tree = r#"{"commitInfo":{"timestamp":0,"dataChange":true,"lastManifestCommit":{"version":1,"contentRootVersion":1}}}"#;
     let in_commit_file = [
         r#"{"commitInfo":{"timestamp":0,"lastManifestCommit":{"version":1,"contentRootVersion":1}}}"#,
@@ -781,7 +806,7 @@ async fn file_facts_are_unknown_for_a_commit_that_records_its_files_in_the_metad
     .join("\n");
     let in_tree_without_data_change = r#"{"commitInfo":{"timestamp":0,"lastManifestCommit":{"version":3,"contentRootVersion":3}}}"#;
     let commits = [
-        (0, COMMIT_INFO_NO_ICT),
+        (0, &*create),
         (1, in_tree),
         (2, &*in_commit_file),
         (3, in_tree_without_data_change),
@@ -789,33 +814,9 @@ async fn file_facts_are_unknown_for_a_commit_that_records_its_files_in_the_metad
 
     let summaries = summarize_commits(&commits, 0, 3).await.unwrap();
 
-    assert_eq!(facts(&summaries[1]), (Some(true), [None, None]));
+    // The protocol of this table does not list adaptive metadata, so whether a commit changes
+    // data follows from its files, which are unknown where the counts are.
+    assert_eq!(facts(&summaries[1]), (None, [None, None]));
     assert_eq!(facts(&summaries[2]), (Some(true), [Some(1), Some(0)]));
     assert_eq!(facts(&summaries[3]), (None, [None, None]));
-}
-
-#[test]
-fn version_context_keeps_schema_errors_as_schema_errors() {
-    let error = with_version_context(3, KernelError::schema("no column mapping ID"));
-
-    assert!(matches!(
-        error,
-        KernelError::Schema(message) if message == "commit v=3: no column mapping ID"
-    ));
-}
-
-#[test]
-fn version_context_keeps_the_kind_and_the_backtrace_of_a_backtraced_schema_error() {
-    let error = KernelError::Backtraced {
-        source: Box::new(KernelError::schema("no column mapping ID")),
-        backtrace: Box::new(std::backtrace::Backtrace::force_capture()),
-    };
-
-    let error = with_version_context(3, error);
-
-    assert!(matches!(error, KernelError::Backtraced { .. }));
-    assert!(matches!(
-        error.without_backtrace(),
-        KernelError::Schema(message) if message == "commit v=3: no column mapping ID"
-    ));
 }

@@ -3,11 +3,26 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::expressions::ColumnName;
-use crate::schema::{ColumnMetadataKey, DataType, MetadataValue, StructField, StructType};
+use crate::schema::{DataType, StructField, StructType};
 use crate::table_features::ColumnMappingMode;
 use crate::{KernelError, KernelResult};
 
 /// A change that a commit made to the schema of its table.
+///
+/// A column is the same column before and after a commit if the table's data files store it
+/// under the same name. Its name in the schema does not decide that: a column can be renamed
+/// without touching the data files, and a column that was dropped and added back under the same
+/// name is a new column that older data files do not hold. The first is reported as a
+/// [`SchemaChange::RenameColumn`], the second as a [`SchemaChange::DropColumn`] and a
+/// [`SchemaChange::AddColumn`], even though the schema names the same columns before and after.
+/// On a table that cannot rename columns, a field whose name changes, even if only in case, is
+/// reported as a [`SchemaChange::DropColumn`] and a [`SchemaChange::AddColumn`].
+///
+/// Some commits change how the table's data files store its columns. After such a commit, data
+/// files written before it may not be readable as the columns of the schema after it, and
+/// Kernel cannot tell from the commit whether they are. Such a commit reports every top-level
+/// column as a [`SchemaChange::DropColumn`] and a [`SchemaChange::AddColumn`], whether or not
+/// its name or type changed.
 ///
 /// Paths use the field names from before the commit, even if the commit also renamed the field
 /// or one of its ancestors: a change to `a.x` stays `a.x` when `a` is renamed to `b`. Array
@@ -48,75 +63,59 @@ pub enum SchemaChange {
     SetNullable { column: ColumnName },
     /// A column, nested field, array element, or map value changed from nullable to NOT NULL.
     SetNotNull { column: ColumnName },
-    /// The column mapping mode of the table changed from `old_mode` to `new_mode`. The mode
-    /// decides how the columns of the schema map to the columns of the table's data files, so
-    /// files written before and after the commit can name the same column differently even if
-    /// no column of the schema changed.
-    /// This is not a schema change in a strict sense (but a table's protocol change). Connectors
-    /// still need this information to determine if a range is valid.
-    ChangeColumnMappingMode {
-        old_mode: ColumnMappingMode,
-        new_mode: ColumnMappingMode,
-    },
 }
 
-/// Returns the changes between the schemas `before` and `after`.
+/// Returns the changes between the schema `before`, of a table with the column mapping mode
+/// `before_mode`, and the schema `after`, of the same table with the mode `after_mode`.
 ///
-/// Fields are matched within the struct that holds them: by their column mapping ID with
-/// `by_field_id`, otherwise by name. With `by_field_id`, a field dropped and added back under the
-/// same name is reported as a [`SchemaChange::DropColumn`] and a [`SchemaChange::AddColumn`], and
-/// a field without an ID or with the ID of another field of its struct is an error.
-///
-/// Names are matched exactly. Without column mapping IDs, a field whose name changes cannot be
-/// told from a field that was replaced, so the change is reported as the pair that asks more of
-/// a reader: a [`SchemaChange::DropColumn`] and a [`SchemaChange::AddColumn`]. That includes a
-/// name that only changes case, although Delta column names are case-insensitive.
+/// [`SchemaChange`] describes how fields are matched. In terms of column mapping, a field is
+/// matched within the struct that holds it by its physical name, which without column mapping is
+/// its name. Fields keep their identity within one mode and when column mapping is turned on in
+/// `name` mode. Across any other change of the mode, every top-level field is reported as a
+/// [`SchemaChange::DropColumn`] and a [`SchemaChange::AddColumn`].
 ///
 /// The order of the fields of a struct is not compared, and changes to field metadata are not
-/// reported. Column mapping mode changes are derived in `TableShape::changes_since`.
+/// reported.
 pub(super) fn diff_schemas(
     before: &StructType,
+    before_mode: ColumnMappingMode,
     after: &StructType,
-    by_field_id: bool,
+    after_mode: ColumnMappingMode,
 ) -> KernelResult<Vec<SchemaChange>> {
+    let keeps_field_identity = before_mode == after_mode
+        || (before_mode == ColumnMappingMode::None && after_mode == ColumnMappingMode::Name);
+    if !keeps_field_identity {
+        return Ok(replace_all_columns(before, after));
+    }
     let mut changes = Vec::new();
-    SchemaComparison { by_field_id }.compare_structs(
-        before,
-        after,
-        &ColumnName::default(),
-        &mut changes,
-    )?;
+    SchemaComparison {
+        before_mode,
+        after_mode,
+    }
+    .compare_structs(before, after, &ColumnName::default(), &mut changes)?;
     Ok(changes)
 }
 
-/// What identifies a field among the fields of its struct.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum FieldKey<'a> {
-    Id(i64),
-    Name(&'a str),
+/// Reports every top-level field of `before` as dropped and every top-level field of `after` as
+/// added.
+fn replace_all_columns(before: &StructType, after: &StructType) -> Vec<SchemaChange> {
+    let dropped = before.fields().map(|field| SchemaChange::DropColumn {
+        column: ColumnName::new([field.name()]),
+    });
+    let added = after.fields().map(|field| SchemaChange::AddColumn {
+        parent: None,
+        field: field.clone(),
+    });
+    dropped.chain(added).collect()
 }
 
+/// Compares two schemas of a table whose fields keep their identity between them.
 struct SchemaComparison {
-    by_field_id: bool,
+    before_mode: ColumnMappingMode,
+    after_mode: ColumnMappingMode,
 }
 
 impl SchemaComparison {
-    /// The key of `field`, a field of the struct at `parent`.
-    fn key<'a>(&self, parent: &ColumnName, field: &'a StructField) -> KernelResult<FieldKey<'a>> {
-        if !self.by_field_id {
-            return Ok(FieldKey::Name(field.name()));
-        }
-        let Some(MetadataValue::Number(id)) =
-            field.get_config_value(&ColumnMetadataKey::ColumnMappingId)
-        else {
-            return Err(KernelError::schema(format!(
-                "Column mapping is in effect but field '{}' has no column mapping ID",
-                field_path(parent, field)
-            )));
-        };
-        Ok(FieldKey::Id(*id))
-    }
-
     /// Appends the changes between the structs at `path` to `changes`.
     fn compare_structs(
         &self,
@@ -125,24 +124,24 @@ impl SchemaComparison {
         path: &ColumnName,
         changes: &mut Vec<SchemaChange>,
     ) -> KernelResult<()> {
-        let after_fields: Vec<_> = after
-            .fields()
-            .map(|field| Ok((self.key(path, field)?, field)))
-            .collect::<KernelResult<_>>()?;
-        let mut unmatched = HashMap::with_capacity(after_fields.len());
-        for &(key, field) in &after_fields {
-            if unmatched.insert(key, field).is_some() {
-                return Err(shared_key_error(path, field, key));
+        // Fields are matched by their physical name.
+        let mut unmatched = HashMap::with_capacity(after.num_fields());
+        for field in after.fields() {
+            if unmatched
+                .insert(field.physical_name(self.after_mode), field)
+                .is_some()
+            {
+                return Err(shared_physical_name_error(path, field));
             }
         }
         let mut seen = HashSet::new();
         for before_field in before.fields() {
-            let key = self.key(path, before_field)?;
-            if !seen.insert(key) {
-                return Err(shared_key_error(path, before_field, key));
+            let physical_name = before_field.physical_name(self.before_mode);
+            if !seen.insert(physical_name) {
+                return Err(shared_physical_name_error(path, before_field));
             }
             let column = field_path(path, before_field);
-            match unmatched.remove(&key) {
+            match unmatched.remove(physical_name) {
                 Some(after_field) => {
                     self.compare_fields(before_field, after_field, column, changes)?
                 }
@@ -150,8 +149,8 @@ impl SchemaComparison {
             }
         }
         let parent = (!path.is_empty()).then(|| path.clone());
-        for (key, field) in after_fields {
-            if unmatched.contains_key(&key) {
+        for field in after.fields() {
+            if unmatched.contains_key(field.physical_name(self.after_mode)) {
                 changes.push(SchemaChange::AddColumn {
                     parent: parent.clone(),
                     field: field.clone(),
@@ -187,7 +186,7 @@ impl SchemaComparison {
         path: &ColumnName,
         changes: &mut Vec<SchemaChange>,
     ) -> KernelResult<()> {
-        let nested = |segment: &str| path.join(&ColumnName::new([segment]));
+        let nested = |segment: &str| child_path(path, segment);
         match (before, after) {
             (DataType::Struct(before), DataType::Struct(after)) => {
                 self.compare_structs(before, after, path, changes)?
@@ -231,16 +230,17 @@ impl SchemaComparison {
 
 /// The path of `field`, a field of the struct at `parent`.
 fn field_path(parent: &ColumnName, field: &StructField) -> ColumnName {
-    parent.join(&ColumnName::new([field.name()]))
+    child_path(parent, field.name())
 }
 
-fn shared_key_error(parent: &ColumnName, field: &StructField, key: FieldKey<'_>) -> KernelError {
-    let shared = match key {
-        FieldKey::Id(_) => "its column mapping ID",
-        FieldKey::Name(_) => "its name",
-    };
+/// The path of the segment `name` below `parent`.
+fn child_path(parent: &ColumnName, name: &str) -> ColumnName {
+    ColumnName::new(parent.path().iter().map(String::as_str).chain([name]))
+}
+
+fn shared_physical_name_error(parent: &ColumnName, field: &StructField) -> KernelError {
     KernelError::schema(format!(
-        "Field '{}' shares {shared} with another field of its struct",
+        "Field '{}' shares its physical name with another field of its struct",
         field_path(parent, field)
     ))
 }
@@ -260,7 +260,7 @@ fn compare_nullability(
         (true, false) => changes.push(SchemaChange::SetNotNull {
             column: column.clone(),
         }),
-        _ => {}
+        (true, true) | (false, false) => {}
     }
 }
 
@@ -270,8 +270,12 @@ mod tests {
     use test_utils::assert_result_error_with_message;
 
     use super::*;
-    use crate::commit_range::tests::{mapped, mapped_int};
+    use crate::commit_range::tests::{mapped, mapped_int, stored_as};
     use crate::schema::{ArrayType, MapType, schema};
+
+    const NONE: ColumnMappingMode = ColumnMappingMode::None;
+    const NAME: ColumnMappingMode = ColumnMappingMode::Name;
+    const ID: ColumnMappingMode = ColumnMappingMode::Id;
 
     fn column(path: &[&str]) -> ColumnName {
         ColumnName::new(path.iter().copied())
@@ -431,12 +435,12 @@ mod tests {
         schema! { nullable "b": INTEGER, nullable "a": INTEGER },
         vec![],
     )]
-    fn changes_by_name(
+    fn changes_without_column_mapping(
         #[case] before: StructType,
         #[case] after: StructType,
         #[case] expected: Vec<SchemaChange>,
     ) {
-        assert_eq!(diff_schemas(&before, &after, false).unwrap(), expected);
+        assert_eq!(diff_schemas(&before, NONE, &after, NONE).unwrap(), expected);
     }
 
     #[rstest]
@@ -479,49 +483,82 @@ mod tests {
         vec![mapped_struct("s", 1, vec![]), mapped_struct("t", 2, vec![mapped_int("x", 3)])],
         vec![drop_column(&["s", "x"]), add(&["t"], mapped_int("x", 3))],
     )]
-    fn changes_by_field_id(
+    fn changes_with_column_mapping(
         #[case] before: Vec<StructField>,
         #[case] after: Vec<StructField>,
         #[case] expected: Vec<SchemaChange>,
+        #[values(NAME, ID)] mode: ColumnMappingMode,
     ) {
         let before = StructType::try_new(before).unwrap();
         let after = StructType::try_new(after).unwrap();
-        assert_eq!(diff_schemas(&before, &after, true).unwrap(), expected);
+        let changes = diff_schemas(&before, mode, &after, mode).unwrap();
+        assert_eq!(changes, expected);
     }
 
     #[rstest]
-    #[case::field_without_an_id_before(
-        vec![StructField::nullable("a", DataType::INTEGER)],
-        vec![mapped_int("a", 1)],
-        "field 'a' has no column mapping ID",
-    )]
-    #[case::field_without_an_id_after(
-        vec![mapped_int("a", 1)],
-        vec![StructField::nullable("a", DataType::INTEGER)],
-        "field 'a' has no column mapping ID",
-    )]
-    #[case::two_fields_share_an_id_before(
-        vec![mapped_int("a", 1), mapped_int("b", 1)],
-        vec![mapped_int("a", 1)],
-        "Field 'b' shares its column mapping ID",
-    )]
-    #[case::two_fields_share_an_id_after(
-        vec![mapped_int("a", 1)],
-        vec![mapped_int("a", 1), mapped_int("b", 1)],
-        "Field 'b' shares its column mapping ID",
-    )]
-    #[case::nested_field_without_an_id(
-        vec![mapped_struct("s", 1, vec![mapped_int("x", 2)])],
-        vec![mapped_struct("s", 1, vec![StructField::nullable("x", DataType::INTEGER)])],
-        "field 's.x' has no column mapping ID",
-    )]
-    fn changes_by_field_id_fail_without_unique_ids(
+    #[case::before(vec![mapped_int("a", 1), mapped_int("b", 1)], vec![mapped_int("a", 1)])]
+    #[case::after(vec![mapped_int("a", 1)], vec![mapped_int("a", 1), mapped_int("b", 1)])]
+    fn fields_of_a_struct_that_share_a_physical_name_are_an_error(
         #[case] before: Vec<StructField>,
         #[case] after: Vec<StructField>,
-        #[case] message: &str,
     ) {
         let before = StructType::try_new(before).unwrap();
         let after = StructType::try_new(after).unwrap();
-        assert_result_error_with_message(diff_schemas(&before, &after, true), message);
+        assert_result_error_with_message(
+            diff_schemas(&before, NAME, &after, NAME),
+            "Field 'b' shares its physical name with another field of its struct",
+        );
+    }
+
+    #[rstest]
+    #[case::columns_keep_their_names(
+        vec![stored_as("a", 1, "a"), stored_as("b", 2, "b")],
+        vec![],
+    )]
+    #[case::column_renamed_by_the_same_commit(
+        vec![stored_as("a", 1, "a"), stored_as("c", 2, "b")],
+        vec![rename(&["b"], "c")],
+    )]
+    #[case::column_added_by_the_same_commit(
+        vec![stored_as("a", 1, "a"), stored_as("b", 2, "b"), mapped_int("c", 3)],
+        vec![add(&[], mapped_int("c", 3))],
+    )]
+    #[case::column_replaced_under_its_name_by_the_same_commit(
+        vec![stored_as("a", 1, "a"), mapped_int("b", 2)],
+        vec![drop_column(&["b"]), add(&[], mapped_int("b", 2))],
+    )]
+    fn turning_column_mapping_on_in_name_mode_keeps_the_columns(
+        #[case] after: Vec<StructField>,
+        #[case] expected: Vec<SchemaChange>,
+    ) {
+        let before = schema! { nullable "a": INTEGER, nullable "b": INTEGER };
+        let after = StructType::try_new(after).unwrap();
+        let changes = diff_schemas(&before, NONE, &after, NAME).unwrap();
+        assert_eq!(changes, expected);
+    }
+
+    #[rstest]
+    #[case::turned_off_from_name_mode(NAME, NONE)]
+    #[case::turned_off_from_id_mode(ID, NONE)]
+    #[case::name_mode_to_id_mode(NAME, ID)]
+    #[case::id_mode_to_name_mode(ID, NAME)]
+    #[case::turned_on_in_id_mode(NONE, ID)]
+    fn other_column_mapping_mode_change_replaces_every_top_level_column(
+        #[case] before_mode: ColumnMappingMode,
+        #[case] after_mode: ColumnMappingMode,
+    ) {
+        // The columns keep their names, types, and physical names: only the mode changes.
+        let nested = mapped_struct("s", 2, vec![stored_as("x", 3, "x")]);
+        let schema = StructType::try_new([stored_as("a", 1, "a"), nested.clone()]).unwrap();
+
+        let changes = diff_schemas(&schema, before_mode, &schema, after_mode).unwrap();
+
+        let expected = vec![
+            drop_column(&["a"]),
+            drop_column(&["s"]),
+            add(&[], stored_as("a", 1, "a")),
+            add(&[], nested),
+        ];
+        assert_eq!(changes, expected);
     }
 }

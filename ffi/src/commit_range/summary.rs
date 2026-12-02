@@ -1,21 +1,22 @@
 //! Commit summaries of a commit range: build the summary plan, then validate its result.
 //!
 //! ```text
-//! commit_range_get_commit_summary_plan(range, engine)      // -> SharedCommitSummaryPlan
-//!     // or commit_range_get_commit_summary_plan_with_snapshot(range, engine, start_snapshot)
-//!   -> commit_summary_plan_get_plan(plan)                  // -> proto bytes; engine executes them
-//!   -> commit_summary_plan_validate(plan, engine, rows, n) // -> ExclusiveEngineData of summaries
-//!   -> free_commit_summary_plan(plan)
+//! commit_range_get_commit_summary_plan(range, engine, snapshot_before_start)
+//!     // or commit_range_get_commit_summary_plan_at_first_version(range, engine, start_snapshot)
+//!     // -> SharedCommitSummaryPlan
+//!   -> commit_summary_plan_get_plan(plan)  // -> proto bytes; engine executes them
+//!   -> commit_summary_plan_validate_and_get_commit_summaries(plan, engine, rows, n)
+//!     // consumes the plan -> ExclusiveEngineData of summaries
 //! ```
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
-use delta_kernel::commit_range::{CommitRange, CommitSummary, CommitSummaryPlan, SchemaChange};
+use delta_kernel::commit_range::{
+    CommitRange, CommitSummary, CommitSummaryPlan, RangeBase, SchemaChange, TableState,
+};
 use delta_kernel::expressions::{ArrayData, ColumnName, MapData, Scalar, StructData};
 use delta_kernel::schema::{ArrayType, DataType, MapType, SchemaRef, StructField, lazy_schema_ref};
-use delta_kernel::snapshot::SnapshotRef;
-use delta_kernel::table_features::ColumnMappingMode;
 use delta_kernel::{Engine, EngineData, KernelError, KernelResult, Operation, Result};
 use delta_kernel_ffi_macros::handle_descriptor;
 
@@ -28,13 +29,16 @@ use crate::{
 };
 
 /// An opaque, shared handle owning a [`CommitSummaryPlan`] produced by
-/// [`commit_range_get_commit_summary_plan`]. The caller owns the handle and must release it with
-/// [`free_commit_summary_plan`].
+/// [`commit_range_get_commit_summary_plan`] or
+/// [`commit_range_get_commit_summary_plan_at_first_version`]. The caller owns the handle and
+/// must pass it to [`commit_summary_plan_validate_and_get_commit_summaries`], which consumes it,
+/// or release it with [`free_commit_summary_plan`].
 #[handle_descriptor(target=CommitSummaryPlan, mutable=false, sized=true)]
 pub struct SharedCommitSummaryPlan;
 
-/// What a schema change in the batch returned by [`commit_summary_plan_validate`] changed. The
-/// `kind` field of each `schemaChanges` element holds the discriminant of one of these variants.
+/// What a schema change in the batch returned by
+/// [`commit_summary_plan_validate_and_get_commit_summaries`] changed. The `kind` field of each
+/// `schemaChanges` element holds the discriminant of one of these variants.
 ///
 /// cbindgen:prefix-with-name=true
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,51 +56,68 @@ pub enum FfiSchemaChangeKind {
     SetNullable = 4,
     /// A field became not nullable.
     SetNotNull = 5,
-    /// The table's column mapping mode changed.
-    ChangeColumnMappingMode = 6,
 }
 
-/// Builds the plan that summarizes the commits of `commit_range`, without a start snapshot.
+/// Builds the plan that summarizes the commits of `commit_range`, which apply to the state of
+/// the table in `snapshot_before_start`.
 ///
-/// The returned handle does not borrow from `commit_range`. Execute the plan returned by
-/// [`commit_summary_plan_get_plan`], then pass its rows to [`commit_summary_plan_validate`].
+/// `snapshot_before_start` must be the snapshot of the range's table at the version before the
+/// range's start version, whatever the range's ordering. Only its protocol and metadata are
+/// used. Every commit of the range then reports what it changed. For a range that starts at version
+/// 0, or whose preceding version can no longer be loaded, use
+/// [`commit_range_get_commit_summary_plan_at_first_version`].
 ///
-/// Returns a `CommitRangeError` if the range was built with commit range validation disabled.
+/// The returned handle borrows from neither `commit_range` nor `snapshot_before_start`. Execute
+/// the plan returned by [`commit_summary_plan_get_plan`], then pass its rows to
+/// [`commit_summary_plan_validate_and_get_commit_summaries`].
 ///
-/// # Safety
-///
-/// Caller is responsible for passing valid handles. Both are borrowed for this call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn commit_range_get_commit_summary_plan(
-    commit_range: Handle<SharedCommitRange>,
-    engine: Handle<SharedExternEngine>,
-) -> ExternResult<Handle<SharedCommitSummaryPlan>> {
-    let result = catch_panic(|| {
-        let commit_range = unsafe { commit_range.as_ref() };
-        get_commit_summary_plan_impl(commit_range, None)
-    });
-    unsafe { result.into_extern_result(&engine.as_ref()) }
-}
-
-/// Like [`commit_range_get_commit_summary_plan`], but validates the commits against the protocol
-/// and metadata of `start_snapshot` and reports the table's schema for every commit.
-///
-/// `start_snapshot` must be the snapshot of the range's table at the range's start version,
-/// whatever the range's ordering. Returns a `CommitRangeError` if it is not.
+/// Returns a `CommitRangeError` if the range was built with commit range validation disabled,
+/// if it starts at version 0, or if the snapshot belongs to another table or version.
 ///
 /// # Safety
 ///
 /// Caller is responsible for passing valid handles. All are borrowed for this call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn commit_range_get_commit_summary_plan_with_snapshot(
+pub unsafe extern "C" fn commit_range_get_commit_summary_plan(
+    commit_range: Handle<SharedCommitRange>,
+    engine: Handle<SharedExternEngine>,
+    snapshot_before_start: Handle<SharedSnapshot>,
+) -> ExternResult<Handle<SharedCommitSummaryPlan>> {
+    let result = catch_panic(|| {
+        let commit_range = unsafe { commit_range.as_ref() };
+        let state = TableState::from_snapshot(unsafe { snapshot_before_start.as_ref() });
+        get_commit_summary_plan_impl(commit_range, RangeBase::BeforeStart(state))
+    });
+    unsafe { result.into_extern_result(&engine.as_ref()) }
+}
+
+/// Like [`commit_range_get_commit_summary_plan`], for a range that starts at the first version
+/// of the table that can be loaded: version 0, or a version whose predecessor is no longer
+/// available.
+///
+/// `start_snapshot` must be the snapshot of the range's table at the range's start version,
+/// whatever the range's ordering. Only its protocol and metadata are used. The first commit of
+/// the range then reports no schema changes.
+/// For a start version other than 0 that is an assumption, which the documentation of
+/// `RangeBase::AtFirstVersion` in the kernel crate describes: call this only if the version
+/// before the start version cannot be loaded.
+///
+/// Returns a `CommitRangeError` if the range was built with commit range validation disabled,
+/// or if the snapshot belongs to another table or version.
+///
+/// # Safety
+///
+/// Caller is responsible for passing valid handles. All are borrowed for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn commit_range_get_commit_summary_plan_at_first_version(
     commit_range: Handle<SharedCommitRange>,
     engine: Handle<SharedExternEngine>,
     start_snapshot: Handle<SharedSnapshot>,
 ) -> ExternResult<Handle<SharedCommitSummaryPlan>> {
     let result = catch_panic(|| {
         let commit_range = unsafe { commit_range.as_ref() };
-        let start_snapshot = unsafe { start_snapshot.clone_as_arc() };
-        get_commit_summary_plan_impl(commit_range, Some(start_snapshot))
+        let state = TableState::from_snapshot(unsafe { start_snapshot.as_ref() });
+        get_commit_summary_plan_impl(commit_range, RangeBase::AtFirstVersion(state))
     });
     unsafe { result.into_extern_result(&engine.as_ref()) }
 }
@@ -112,6 +133,8 @@ pub unsafe extern "C" fn commit_range_get_commit_summary_plan_with_snapshot(
 pub unsafe extern "C" fn commit_summary_plan_get_plan(
     plan: Handle<SharedCommitSummaryPlan>,
 ) -> KernelOwnedBytes {
+    // Encoding a plan that Kernel built cannot fail, so this export returns no `ExternResult`
+    // and needs no `catch_panic`, like the other getters of this crate that cannot fail.
     let plan = unsafe { plan.as_ref() };
     Operation::QueryPlan(plan.plan().clone())
         .to_proto_bytes()
@@ -121,21 +144,32 @@ pub unsafe extern "C" fn commit_summary_plan_get_plan(
 /// Validates the rows that the plan of `plan` produced and returns one summary row per commit of
 /// the range, in the range's ordering, as a single batch of engine data.
 ///
+/// This call consumes `plan`, on success and on error: the caller must not use or free it
+/// afterwards. A plan is validated at most once.
+///
 /// `plan_result` points to `plan_result_len` batches that together hold every row of the plan, in
 /// any order. This call consumes every batch, on success and on error: the caller must not use or
 /// free them afterwards. `plan_result` may be null only if `plan_result_len` is zero; otherwise
 /// the call fails without touching it. The array itself stays owned by the caller; the pointer
 /// is `*mut` because the handles are moved out of it.
 ///
-/// The returned batch has these columns. A null value means that the fact is unknown:
+/// The returned batch has these columns. A null value means that the fact is unknown. The batch
+/// does not hold the table's schema as of each commit: a connector knows the schema that the
+/// range starts from, and the schema changes tell what each commit did to it.
+///
+/// One unknown has no null: for the first commit of a plan built with
+/// [`commit_range_get_commit_summary_plan_at_first_version`], an empty `schemaChanges` and a
+/// false `partitionColumnsChanged` do not say that the commit changed nothing, because the
+/// state of the table before that commit is unknown.
 ///
 /// | Column | Type | Meaning |
 /// | :---- | :---- | :---- |
 /// | `version` | long, not null | The commit's version. |
 /// | `timestamp` | long, not null | The commit's timestamp in milliseconds since the epoch. |
-/// | `schema` | string | The table's logical schema as of the commit, as Delta schema JSON. |
-/// | `partitionColumns` | array of string | The table's partition columns as of the commit. |
-/// | `schemaChanges` | array of struct | The commit's schema changes; see below. |
+/// | `partitionColumns` | array of string, not null | The table's partition columns as of the commit. |
+/// | `partitionColumnsChanged` | boolean, not null | Whether the commit changed the table's partition columns. |
+/// | `rowTrackingEnabled` | boolean, not null | Whether row tracking is enabled on the table as of the commit. |
+/// | `schemaChanges` | array of struct, not null | The commit's schema changes; see below. |
 /// | `hasDataChange` | boolean | Whether the commit changed the table's data. |
 /// | `numAddedFiles` | long | The number of files the commit added. |
 /// | `numRemovedFiles` | long | The number of files the commit removed. |
@@ -145,11 +179,11 @@ pub unsafe extern "C" fn commit_summary_plan_get_plan(
 /// Each `schemaChanges` element has a not-null integer `kind`, the discriminant of an
 /// [`FfiSchemaChangeKind`], and a not-null `column`: the path of the changed field in the
 /// schema before the commit, or of the struct that received the field for `AddColumn` (empty
-/// for the root, and for `ChangeColumnMappingMode`). The path segments `element`, `key`, and
-/// `value` address the element of an array and the key and value of a map. `newName` is set for
-/// `RenameColumn`, `oldDataType` and `newDataType` (Delta type JSON) for `ChangeColumnType`,
-/// `field` (Delta field JSON) for `AddColumn`, and `oldColumnMappingMode` and
-/// `newColumnMappingMode` (`none`, `id`, or `name`) for `ChangeColumnMappingMode`.
+/// for the root). The path segments `element`, `key`, and `value` address the element of an
+/// array and the key and value of a map. `newName` is set for `RenameColumn`, `oldDataType` and
+/// `newDataType` (Delta type JSON) for `ChangeColumnType`, and `field` (Delta field JSON) for
+/// `AddColumn`. A commit after which earlier data files may no longer be readable as the
+/// table's columns reports every top-level column as a `DropColumn` and an `AddColumn`.
 ///
 /// The caller owns the returned handle and must release it with
 /// [`free_engine_data`](crate::free_engine_data) or consume it with
@@ -157,22 +191,25 @@ pub unsafe extern "C" fn commit_summary_plan_get_plan(
 ///
 /// # Safety
 ///
-/// Caller is responsible for passing valid `plan` and `engine` handles, which are borrowed for
-/// this call, and a `plan_result` pointer that is null or addresses `plan_result_len` valid
-/// engine data handles that no other code uses.
+/// Caller is responsible for passing a valid `plan` handle that no other code uses, a valid
+/// `engine` handle, which is borrowed for this call, and a `plan_result` pointer that is null or
+/// addresses `plan_result_len` valid engine data handles that no other code uses.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn commit_summary_plan_validate(
+pub unsafe extern "C" fn commit_summary_plan_validate_and_get_commit_summaries(
     plan: Handle<SharedCommitSummaryPlan>,
     engine: Handle<SharedExternEngine>,
     plan_result: *mut Handle<ExclusiveEngineData>,
     plan_result_len: usize,
 ) -> ExternResult<Handle<ExclusiveEngineData>> {
     let result = catch_panic(|| {
-        // Take ownership of every batch before anything else can fail.
+        // Take ownership of the plan and of every batch before anything else can fail.
+        let plan = unsafe { plan.into_inner() };
         let batches = unsafe { take_batches(plan_result, plan_result_len) }?;
-        let plan = unsafe { plan.as_ref() };
         let engine = unsafe { engine.as_ref() };
-        validate_impl(plan, engine.engine().as_ref(), batches)
+        // The plan is cloned only if the caller holds another reference to it, which the
+        // contract of this call rules out.
+        let plan = Arc::unwrap_or_clone(plan);
+        validate_and_get_commit_summaries_impl(plan, engine.engine().as_ref(), batches)
     });
     unsafe { result.into_extern_result(&engine.as_ref()) }
 }
@@ -192,16 +229,18 @@ unsafe fn take_batches(
     len: usize,
 ) -> Result<Vec<Box<dyn EngineData>>> {
     if len > 0 && ptr.is_null() {
-        return Err(
-            KernelError::generic(format!("plan result pointer is null with length {len}")).into(),
-        );
+        return Err(KernelError::generic(format!(
+            "plan_result is null but plan_result_len is {len}"
+        ))
+        .into());
     }
     Ok((0..len)
         .map(|index| unsafe { ptr.add(index).read().into_inner() })
         .collect())
 }
 
-/// Releases a commit summary plan.
+/// Releases a commit summary plan that was not passed to
+/// [`commit_summary_plan_validate_and_get_commit_summaries`], which consumes its plan.
 ///
 /// # Safety
 ///
@@ -213,47 +252,26 @@ pub unsafe extern "C" fn free_commit_summary_plan(plan: Handle<SharedCommitSumma
 
 fn get_commit_summary_plan_impl(
     commit_range: &CommitRange,
-    start_snapshot: Option<SnapshotRef>,
+    base: RangeBase,
 ) -> Result<Handle<SharedCommitSummaryPlan>> {
-    let plan = commit_range.get_commit_summary_plan(start_snapshot)?;
+    let plan = commit_range.get_commit_summary_plan(base)?;
     Ok(Arc::new(plan).into())
 }
 
-fn validate_impl(
-    plan: &CommitSummaryPlan,
+fn validate_and_get_commit_summaries_impl(
+    plan: CommitSummaryPlan,
     engine: &dyn Engine,
     batches: Vec<Box<dyn EngineData>>,
 ) -> Result<Handle<ExclusiveEngineData>> {
-    let summaries = plan.validate(batches.into_iter().map(Ok))?;
-    let mut schema_json = SchemaJson::default();
+    let summaries = plan.validate_and_get_commit_summaries(batches.into_iter().map(Ok))?;
     let rows: Vec<_> = summaries
         .iter()
-        .map(|summary| summary_row(summary, &mut schema_json))
+        .map(summary_row)
         .collect::<KernelResult<_>>()?;
     let data = engine
         .evaluation_handler()
         .create_many(SUMMARY_BATCH_SCHEMA.clone(), rows)?;
     Ok(data.into())
-}
-
-/// The JSON of the schema that the previous summary reported. Commits that leave the schema as
-/// it is report the same schema object, so its JSON is serialized once for all of them.
-#[derive(Default)]
-struct SchemaJson {
-    last: Option<(SchemaRef, String)>,
-}
-
-impl SchemaJson {
-    fn of(&mut self, schema: &SchemaRef) -> KernelResult<String> {
-        match &self.last {
-            Some((last, json)) if Arc::ptr_eq(last, schema) => Ok(json.clone()),
-            _ => {
-                let json = serde_json::to_string(schema).map_err(json_error)?;
-                self.last = Some((schema.clone(), json.clone()));
-                Ok(json)
-            }
-        }
-    }
 }
 
 static STRING_ARRAY: LazyLock<ArrayType> =
@@ -267,19 +285,18 @@ static SCHEMA_CHANGE_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     nullable "oldDataType": STRING,
     nullable "newDataType": STRING,
     nullable "field": STRING,
-    nullable "oldColumnMappingMode": STRING,
-    nullable "newColumnMappingMode": STRING,
 };
 static SCHEMA_CHANGE_ARRAY: LazyLock<ArrayType> =
     LazyLock::new(|| ArrayType::new(SCHEMA_CHANGE_SCHEMA.clone(), false));
 
-/// The schema of the batch returned by [`commit_summary_plan_validate`].
+/// The schema of the batch returned by [`commit_summary_plan_validate_and_get_commit_summaries`].
 static SUMMARY_BATCH_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null "version": LONG,
     not_null "timestamp": LONG,
-    nullable "schema": STRING,
-    (StructField::nullable("partitionColumns", STRING_ARRAY.clone())),
-    (StructField::nullable("schemaChanges", SCHEMA_CHANGE_ARRAY.clone())),
+    (StructField::not_null("partitionColumns", STRING_ARRAY.clone())),
+    not_null "partitionColumnsChanged": BOOLEAN,
+    not_null "rowTrackingEnabled": BOOLEAN,
+    (StructField::not_null("schemaChanges", SCHEMA_CHANGE_ARRAY.clone())),
     nullable "hasDataChange": BOOLEAN,
     nullable "numAddedFiles": LONG,
     nullable "numRemovedFiles": LONG,
@@ -288,34 +305,28 @@ static SUMMARY_BATCH_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 };
 
 /// Converts `summary` to a row of [`SUMMARY_BATCH_SCHEMA`].
-fn summary_row(summary: &CommitSummary, schema_json: &mut SchemaJson) -> KernelResult<Vec<Scalar>> {
+fn summary_row(summary: &CommitSummary) -> KernelResult<Vec<Scalar>> {
     let version = i64::try_from(summary.version()).map_err(|_| {
-        KernelError::generic(format!("Commit version {} exceeds i64", summary.version()))
+        KernelError::generic(format!(
+            "Commit version {} exceeds i64::MAX",
+            summary.version()
+        ))
     })?;
-    let schema = summary
-        .schema()
-        .map(|schema| schema_json.of(schema))
-        .transpose()?;
-    let partition_columns = summary
-        .partition_columns()
-        .map(|columns| ArrayData::try_new(STRING_ARRAY.clone(), columns.iter().cloned()))
-        .transpose()?;
-    let schema_changes = summary
+    let partition_columns = summary.partition_columns().iter().cloned();
+    let partition_columns = ArrayData::try_new(STRING_ARRAY.clone(), partition_columns)?;
+    let schema_changes: Vec<_> = summary
         .schema_changes()
-        .map(|changes| {
-            let changes: Vec<_> = changes
-                .iter()
-                .map(schema_change_scalar)
-                .collect::<KernelResult<_>>()?;
-            ArrayData::try_new(SCHEMA_CHANGE_ARRAY.clone(), changes)
-        })
-        .transpose()?;
+        .iter()
+        .map(schema_change_scalar)
+        .collect::<KernelResult<_>>()?;
+    let schema_changes = ArrayData::try_new(SCHEMA_CHANGE_ARRAY.clone(), schema_changes)?;
     Ok(vec![
         version.into(),
         summary.timestamp().into(),
-        nullable(schema, &DataType::STRING),
-        nullable(partition_columns, &*STRING_ARRAY),
-        nullable(schema_changes, &*SCHEMA_CHANGE_ARRAY),
+        partition_columns.into(),
+        summary.partition_columns_changed().into(),
+        summary.is_row_tracking_enabled().into(),
+        schema_changes.into(),
         nullable(summary.has_data_change(), &DataType::BOOLEAN),
         nullable(summary.num_added_files(), &DataType::LONG),
         nullable(summary.num_removed_files(), &DataType::LONG),
@@ -324,73 +335,34 @@ fn summary_row(summary: &CommitSummary, schema_json: &mut SchemaJson) -> KernelR
     ])
 }
 
-/// The fields of a schema change row that only some kinds of change set.
-#[derive(Default)]
-struct ChangeDetails {
-    new_name: Option<String>,
-    old_type: Option<String>,
-    new_type: Option<String>,
-    field: Option<String>,
-    old_mode: Option<String>,
-    new_mode: Option<String>,
-}
-
 fn schema_change_scalar(change: &SchemaChange) -> KernelResult<Scalar> {
     let type_json = |data_type: &DataType| serde_json::to_string(data_type).map_err(json_error);
-    let (kind, column, details) = match change {
-        SchemaChange::AddColumn { parent, field } => (
-            FfiSchemaChangeKind::AddColumn,
-            parent.as_ref(),
-            ChangeDetails {
-                field: Some(serde_json::to_string(field).map_err(json_error)?),
-                ..Default::default()
-            },
-        ),
-        SchemaChange::DropColumn { column } => (
-            FfiSchemaChangeKind::DropColumn,
-            Some(column),
-            ChangeDetails::default(),
-        ),
-        SchemaChange::RenameColumn { column, new_name } => (
-            FfiSchemaChangeKind::RenameColumn,
-            Some(column),
-            ChangeDetails {
-                new_name: Some(new_name.clone()),
-                ..Default::default()
-            },
-        ),
+    // The values that only some kinds of change set.
+    let (mut new_name, mut old_type, mut new_type, mut added_field) = (None, None, None, None);
+    let (kind, column) = match change {
+        SchemaChange::AddColumn { parent, field } => {
+            added_field = Some(serde_json::to_string(field).map_err(json_error)?);
+            (FfiSchemaChangeKind::AddColumn, parent.as_ref())
+        }
+        SchemaChange::DropColumn { column } => (FfiSchemaChangeKind::DropColumn, Some(column)),
+        SchemaChange::RenameColumn {
+            column,
+            new_name: name,
+        } => {
+            new_name = Some(name.clone());
+            (FfiSchemaChangeKind::RenameColumn, Some(column))
+        }
         SchemaChange::ChangeColumnType {
             column,
-            old_type,
-            new_type,
-        } => (
-            FfiSchemaChangeKind::ChangeColumnType,
-            Some(column),
-            ChangeDetails {
-                old_type: Some(type_json(old_type)?),
-                new_type: Some(type_json(new_type)?),
-                ..Default::default()
-            },
-        ),
-        SchemaChange::SetNullable { column } => (
-            FfiSchemaChangeKind::SetNullable,
-            Some(column),
-            ChangeDetails::default(),
-        ),
-        SchemaChange::SetNotNull { column } => (
-            FfiSchemaChangeKind::SetNotNull,
-            Some(column),
-            ChangeDetails::default(),
-        ),
-        SchemaChange::ChangeColumnMappingMode { old_mode, new_mode } => (
-            FfiSchemaChangeKind::ChangeColumnMappingMode,
-            None,
-            ChangeDetails {
-                old_mode: Some(column_mapping_mode_name(*old_mode).to_string()),
-                new_mode: Some(column_mapping_mode_name(*new_mode).to_string()),
-                ..Default::default()
-            },
-        ),
+            old_type: old,
+            new_type: new,
+        } => {
+            old_type = Some(type_json(old)?);
+            new_type = Some(type_json(new)?);
+            (FfiSchemaChangeKind::ChangeColumnType, Some(column))
+        }
+        SchemaChange::SetNullable { column } => (FfiSchemaChangeKind::SetNullable, Some(column)),
+        SchemaChange::SetNotNull { column } => (FfiSchemaChangeKind::SetNotNull, Some(column)),
         other => {
             return Err(KernelError::internal_error(format!(
                 "Schema change {other:?} has no FFI representation"
@@ -402,24 +374,12 @@ fn schema_change_scalar(change: &SchemaChange) -> KernelResult<Scalar> {
     let values = vec![
         (kind as i32).into(),
         column.into(),
-        nullable(details.new_name, &DataType::STRING),
-        nullable(details.old_type, &DataType::STRING),
-        nullable(details.new_type, &DataType::STRING),
-        nullable(details.field, &DataType::STRING),
-        nullable(details.old_mode, &DataType::STRING),
-        nullable(details.new_mode, &DataType::STRING),
+        nullable(new_name, &DataType::STRING),
+        nullable(old_type, &DataType::STRING),
+        nullable(new_type, &DataType::STRING),
+        nullable(added_field, &DataType::STRING),
     ];
     Ok(StructData::try_new(SCHEMA_CHANGE_SCHEMA.clone(), values)?.into())
-}
-
-/// The name of a column mapping mode in the summary batch, which is the mode's name in the
-/// `delta.columnMapping.mode` table property.
-fn column_mapping_mode_name(mode: ColumnMappingMode) -> &'static str {
-    match mode {
-        ColumnMappingMode::None => "none",
-        ColumnMappingMode::Id => "id",
-        ColumnMappingMode::Name => "name",
-    }
 }
 
 fn string_map(map: Option<&HashMap<String, String>>) -> KernelResult<Option<MapData>> {
@@ -444,11 +404,13 @@ fn json_error(error: serde_json::Error) -> KernelError {
 
 #[cfg(test)]
 mod tests {
+    use delta_kernel::Snapshot;
     use delta_kernel::arrow::array::{Array, AsArray, RecordBatch};
     use delta_kernel::arrow::datatypes::{Int32Type, Int64Type};
     use delta_kernel::engine::arrow_data::EngineDataArrowExt as _;
     use delta_kernel::engine::sync::SyncEngine;
     use delta_kernel::object_store::memory::InMemory;
+    use rstest::rstest;
     use test_utils::add_commit;
 
     use super::*;
@@ -459,7 +421,7 @@ mod tests {
     use crate::error::FFIKernelError;
     use crate::ffi_test_utils::{
         TEST_ERROR_ALLOCATORS, assert_extern_result_error_contains,
-        assert_extern_result_error_with_message, build_snapshot, ok_or_panic,
+        assert_extern_result_error_with_message, ok_or_panic,
     };
     use crate::{engine_to_handle, free_engine, free_snapshot, kernel_string_slice};
 
@@ -478,9 +440,12 @@ mod tests {
         r#"{"add":{"path":"a","partitionValues":{},"size":1,"modificationTime":1,"dataChange":true}}"#,
     );
 
-    /// An engine with a plan executor over a table whose commits are `commits`, and the range of
-    /// all of them.
-    async fn setup(commits: &[&str]) -> (Handle<SharedExternEngine>, Handle<SharedCommitRange>) {
+    /// An engine with a plan executor over a table whose commits are `commits`, and the range
+    /// from `start_version` to the last of them.
+    async fn setup(
+        commits: &[&str],
+        start_version: u64,
+    ) -> (Handle<SharedExternEngine>, Handle<SharedCommitRange>) {
         let store = Arc::new(InMemory::new());
         for (version, commit) in commits.iter().enumerate() {
             add_commit(
@@ -499,13 +464,41 @@ mod tests {
         let range = unsafe {
             let builder = ok_or_panic(commit_range_builder_for(
                 kernel_string_slice!(TABLE_ROOT),
-                0,
+                start_version,
                 engine.shallow_copy(),
             ));
             let builder = commit_range_builder_with_end_version(builder, commits.len() as u64 - 1);
             ok_or_panic(commit_range_builder_build(builder))
         };
         (engine, range)
+    }
+
+    /// The snapshot of the test table at `version`.
+    fn snapshot_at(engine: &Handle<SharedExternEngine>, version: u64) -> Handle<SharedSnapshot> {
+        let engine = unsafe { engine.as_ref() }.engine();
+        let snapshot = Snapshot::builder_for(TABLE_ROOT)
+            .at_version(version)
+            .build(engine.as_ref())
+            .unwrap();
+        snapshot.into()
+    }
+
+    /// The summary plan of `range`, whose commits apply to the table at `version_before_start`.
+    fn plan_of(
+        range: &Handle<SharedCommitRange>,
+        engine: &Handle<SharedExternEngine>,
+        version_before_start: u64,
+    ) -> Handle<SharedCommitSummaryPlan> {
+        let snapshot = snapshot_at(engine, version_before_start);
+        unsafe {
+            let plan = ok_or_panic(commit_range_get_commit_summary_plan(
+                range.shallow_copy(),
+                engine.shallow_copy(),
+                snapshot.shallow_copy(),
+            ));
+            free_snapshot(snapshot);
+            plan
+        }
     }
 
     /// Executes the plan of `plan` on `engine` and returns its batches as engine data handles.
@@ -525,14 +518,15 @@ mod tests {
         batches.map(|batch| batch.unwrap().into()).collect()
     }
 
+    /// Validates `batches` as the result of `plan`, which this consumes.
     fn validate(
-        plan: &Handle<SharedCommitSummaryPlan>,
+        plan: Handle<SharedCommitSummaryPlan>,
         engine: &Handle<SharedExternEngine>,
         mut batches: Vec<Handle<ExclusiveEngineData>>,
     ) -> ExternResult<Handle<ExclusiveEngineData>> {
         unsafe {
-            commit_summary_plan_validate(
-                plan.shallow_copy(),
+            commit_summary_plan_validate_and_get_commit_summaries(
+                plan,
                 engine.shallow_copy(),
                 batches.as_mut_ptr(),
                 batches.len(),
@@ -549,47 +543,47 @@ mod tests {
 
     #[tokio::test]
     async fn validate_returns_one_summary_row_per_commit() {
-        let (engine, range) = setup(&[CREATE, ADD_COLUMN, WRITE]).await;
-        let plan = unsafe {
-            ok_or_panic(commit_range_get_commit_summary_plan(
-                range.shallow_copy(),
-                engine.shallow_copy(),
-            ))
-        };
+        let (engine, range) = setup(&[CREATE, ADD_COLUMN, WRITE], 1).await;
+        let plan = plan_of(&range, &engine, 0);
 
         let batches = execute(&plan, &engine);
-        let summaries = into_batch(ok_or_panic(validate(&plan, &engine, batches)));
+        let summaries = into_batch(ok_or_panic(validate(plan, &engine, batches)));
 
-        assert_eq!(
-            summaries.schema().fields().len(),
-            SUMMARY_BATCH_SCHEMA.fields().len()
-        );
+        // The table's partition columns and schema changes are known for every commit.
+        let schema = summaries.schema();
+        for name in [
+            "partitionColumns",
+            "partitionColumnsChanged",
+            "rowTrackingEnabled",
+            "schemaChanges",
+        ] {
+            assert!(!schema.field_with_name(name).unwrap().is_nullable());
+        }
         let column = |name: &str| summaries.column_by_name(name).unwrap().clone();
         assert_eq!(
             column("version").as_primitive::<Int64Type>().values(),
-            &[0, 1, 2]
+            &[1, 2]
         );
         assert_eq!(
             column("numAddedFiles").as_primitive::<Int64Type>().values(),
-            &[0, 0, 1]
+            &[0, 1]
         );
         let has_data_change = Vec::from_iter(column("hasDataChange").as_boolean().iter());
-        assert_eq!(has_data_change, [Some(false), Some(false), Some(true)]);
+        assert_eq!(has_data_change, [Some(false), Some(true)]);
+        // The table of this test has neither partition columns nor row tracking.
+        for name in ["partitionColumnsChanged", "rowTrackingEnabled"] {
+            let values = Vec::from_iter(column(name).as_boolean().iter());
+            assert_eq!(values, [Some(false), Some(false)], "{name}");
+        }
         let operation = column("operation");
         let operation = Vec::from_iter(operation.as_string::<i32>().iter());
-        assert_eq!(operation, [Some("CREATE TABLE"), None, Some("WRITE")]);
-        assert!(
-            column("schema")
-                .as_string::<i32>()
-                .value(1)
-                .contains("\"value\"")
-        );
+        assert_eq!(operation, [None, Some("WRITE")]);
 
-        // The first commit sets the schema, the second adds a column, the third changes nothing.
+        // The first commit of the range adds a column, which the snapshot before the range
+        // tells. The second changes nothing.
         let changes = column("schemaChanges");
         let changes = changes.as_list::<i32>();
-        assert!(changes.is_null(0));
-        let added = changes.value(1);
+        let added = changes.value(0);
         let added = added.as_struct();
         assert_eq!(
             added
@@ -605,15 +599,14 @@ mod tests {
             .as_string::<i32>()
             .value(0);
         assert!(field.contains("\"name\":\"value\""));
-        assert_eq!(changes.value(2).len(), 0);
+        assert_eq!(changes.value(1).len(), 0);
 
         // The metrics map holds what the commits recorded.
         let metrics = column("operationMetrics");
         assert!(metrics.is_null(0));
-        assert_eq!(metrics.as_map().value(2).len(), 1);
+        assert_eq!(metrics.as_map().value(1).len(), 1);
 
         unsafe {
-            free_commit_summary_plan(plan);
             free_commit_range(range);
             free_engine(engine);
         }
@@ -621,13 +614,8 @@ mod tests {
 
     #[tokio::test]
     async fn get_plan_returns_the_encoded_plan() {
-        let (engine, range) = setup(&[CREATE, WRITE]).await;
-        let plan = unsafe {
-            ok_or_panic(commit_range_get_commit_summary_plan(
-                range.shallow_copy(),
-                engine.shallow_copy(),
-            ))
-        };
+        let (engine, range) = setup(&[CREATE, WRITE], 1).await;
+        let plan = plan_of(&range, &engine, 0);
 
         let bytes = unsafe { commit_summary_plan_get_plan(plan.shallow_copy()).into_vec() };
 
@@ -642,26 +630,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plan_with_a_start_snapshot_validates_and_reports_the_schema() {
-        let (engine, range) = setup(&[CREATE]).await;
-        let snapshot =
-            unsafe { build_snapshot(kernel_string_slice!(TABLE_ROOT), engine.shallow_copy()) };
+    async fn plan_at_the_first_version_reports_no_schema_changes_for_its_first_commit() {
+        let (engine, range) = setup(&[CREATE, ADD_COLUMN], 0).await;
+        let snapshot = snapshot_at(&engine, 0);
+
+        // No version precedes version 0, so the snapshot at version 0 cannot be the one before
+        // the range.
+        let before_start = unsafe {
+            commit_range_get_commit_summary_plan(
+                range.shallow_copy(),
+                engine.shallow_copy(),
+                snapshot.shallow_copy(),
+            )
+        };
+        assert_extern_result_error_contains(
+            before_start,
+            FFIKernelError::CommitRangeError,
+            "a commit range that starts at version 0 has no version before it",
+        );
+
         let plan = unsafe {
-            ok_or_panic(commit_range_get_commit_summary_plan_with_snapshot(
+            ok_or_panic(commit_range_get_commit_summary_plan_at_first_version(
                 range.shallow_copy(),
                 engine.shallow_copy(),
                 snapshot.shallow_copy(),
             ))
         };
-
         let batches = execute(&plan, &engine);
-        let summaries = into_batch(ok_or_panic(validate(&plan, &engine, batches)));
+        let summaries = into_batch(ok_or_panic(validate(plan, &engine, batches)));
 
-        assert_eq!(summaries.num_rows(), 1);
-        assert!(!summaries.column_by_name("schema").unwrap().is_null(0));
+        assert_eq!(summaries.num_rows(), 2);
+        let changes = summaries.column_by_name("schemaChanges").unwrap();
+        let changes = changes.as_list::<i32>();
+        assert_eq!(changes.value(0).len(), 0);
+        assert_eq!(changes.value(1).len(), 1);
 
         unsafe {
-            free_commit_summary_plan(plan);
             free_snapshot(snapshot);
             free_commit_range(range);
             free_engine(engine);
@@ -670,17 +674,13 @@ mod tests {
 
     #[tokio::test]
     async fn validate_reports_missing_and_duplicate_rows_and_a_null_result() {
-        let (engine, range) = setup(&[CREATE, WRITE]).await;
-        let plan = unsafe {
-            ok_or_panic(commit_range_get_commit_summary_plan(
-                range.shallow_copy(),
-                engine.shallow_copy(),
-            ))
-        };
+        let (engine, range) = setup(&[CREATE, WRITE], 1).await;
+        let new_plan = || plan_of(&range, &engine, 0);
 
+        // A null result of length zero is a result without rows.
         let no_rows = unsafe {
-            commit_summary_plan_validate(
-                plan.shallow_copy(),
+            commit_summary_plan_validate_and_get_commit_summaries(
+                new_plan(),
                 engine.shallow_copy(),
                 std::ptr::null_mut(),
                 0,
@@ -689,20 +689,21 @@ mod tests {
         assert_extern_result_error_with_message(
             no_rows,
             FFIKernelError::CommitRangeError,
-            Some("Commit range error: Commit summary result has no row for version 0"),
+            Some("Commit range error: Commit summary result has no row for version 1"),
         );
 
+        let plan = new_plan();
         let mut batches = execute(&plan, &engine);
         batches.extend(execute(&plan, &engine));
         assert_extern_result_error_contains(
-            validate(&plan, &engine, batches),
+            validate(plan, &engine, batches),
             FFIKernelError::CommitRangeError,
-            "more than one row for version 0",
+            "more than one row for version 1",
         );
 
         let null_result = unsafe {
-            commit_summary_plan_validate(
-                plan.shallow_copy(),
+            commit_summary_plan_validate_and_get_commit_summaries(
+                new_plan(),
                 engine.shallow_copy(),
                 std::ptr::null_mut(),
                 1,
@@ -711,11 +712,43 @@ mod tests {
         assert_extern_result_error_contains(
             null_result,
             FFIKernelError::GenericError,
-            "plan result pointer is null with length 1",
+            "plan_result is null but plan_result_len is 1",
         );
 
         unsafe {
-            free_commit_summary_plan(plan);
+            free_commit_range(range);
+            free_engine(engine);
+        }
+    }
+
+    #[rstest]
+    #[case::on_success(true)]
+    #[case::on_error(false)]
+    #[tokio::test]
+    async fn validate_consumes_its_plan(#[case] valid_result: bool) {
+        let (engine, range) = setup(&[CREATE, WRITE], 1).await;
+        let plan = plan_of(&range, &engine, 0);
+        // A second reference to the plan, to observe whether the handle's reference is released.
+        let observer = unsafe { plan.clone_as_arc() };
+        assert_eq!(Arc::strong_count(&observer), 2);
+        let batches = if valid_result {
+            execute(&plan, &engine)
+        } else {
+            Vec::new()
+        };
+
+        let result = validate(plan, &engine, batches);
+
+        assert_eq!(Arc::strong_count(&observer), 1);
+        match result {
+            ExternResult::Ok(summaries) => {
+                assert!(valid_result);
+                assert_eq!(into_batch(summaries).num_rows(), 1);
+            }
+            ExternResult::Err(_) => assert!(!valid_result),
+        }
+
+        unsafe {
             free_commit_range(range);
             free_engine(engine);
         }
@@ -752,25 +785,5 @@ mod tests {
             panic!("a column path is an array");
         };
         assert_eq!(column.array_elements(), [string("list"), string("element")]);
-    }
-
-    #[test]
-    fn column_mapping_mode_change_reports_the_old_and_new_mode() {
-        let change = SchemaChange::ChangeColumnMappingMode {
-            old_mode: ColumnMappingMode::Name,
-            new_mode: ColumnMappingMode::None,
-        };
-        let Scalar::Struct(change) = schema_change_scalar(&change).unwrap() else {
-            panic!("a schema change is a struct");
-        };
-
-        let kind = Scalar::Integer(FfiSchemaChangeKind::ChangeColumnMappingMode as i32);
-        assert_eq!(field(&change, "kind"), &kind);
-        assert_eq!(field(&change, "oldColumnMappingMode"), &string("name"));
-        assert_eq!(field(&change, "newColumnMappingMode"), &string("none"));
-        let Scalar::Array(column) = field(&change, "column") else {
-            panic!("a column path is an array");
-        };
-        assert!(column.array_elements().is_empty());
     }
 }
