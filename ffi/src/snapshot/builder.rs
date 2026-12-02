@@ -25,6 +25,8 @@ use crate::{
 /// by [`get_snapshot_builder`] may instead receive a complete typed snapshot hint with
 /// [`hint::snapshot_builder_with_snapshot_hint`]. Use [`snapshot_builder_with_correlation_id`] to
 /// associate the build's metrics with a caller-supplied identifier.
+/// Missing-checkpoint recovery applies only to builders from [`get_snapshot_builder`]; incremental
+/// builders from [`get_snapshot_builder_from`] ignore that setting.
 /// Finally, call [`snapshot_builder_build`] to consume the builder and obtain the snapshot. If you
 /// need to discard the builder without building, call [`free_snapshot_builder`].
 pub struct FfiSnapshotBuilder {
@@ -153,6 +155,10 @@ pub unsafe extern "C" fn snapshot_builder_with_version(
 ///
 /// Enable recovery only when the storage location is dedicated to a single table history. Kernel
 /// cannot distinguish commits left by a former table at a reused location.
+///
+/// For a builder from [`get_snapshot_builder_from`], this function still consumes the input and
+/// returns its replacement, but the setting has no effect. Incremental builders update an existing
+/// snapshot and don't use the conventional checkpoint hint that this option recovers from.
 ///
 /// # Safety
 ///
@@ -461,6 +467,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn snapshot_builder_recovers_when_hinted_checkpoint_is_missing() {
+        // GIVEN a table whose checkpoint hint names a checkpoint that no longer exists.
         let table = TestTableBuilder::new()
             .with_log_state(LogState::with_latest_version(5).with_checkpoint_at([1]))
             .build()
@@ -478,6 +485,8 @@ mod tests {
         let engine_owner = unsafe { engine.clone_as_arc() };
         let baseline = Arc::strong_count(&engine_owner);
         let table_root = table.table_root();
+
+        // WHEN recovery is enabled on a pinned snapshot builder.
         let builder = unsafe {
             ok_or_panic(get_snapshot_builder(
                 kernel_string_slice!(table_root),
@@ -489,6 +498,7 @@ mod tests {
         let builder = unsafe { snapshot_builder_recover_missing_checkpoint(builder) };
         assert_eq!(Arc::strong_count(&engine_owner), baseline + 1);
 
+        // THEN the expected snapshot builds and each retained handle is released exactly once.
         let snapshot = unsafe { ok_or_panic(snapshot_builder_build(builder)) };
         assert_eq!(unsafe { snapshot.as_ref() }.version(), 4);
         assert_eq!(Arc::strong_count(&engine_owner), baseline);
