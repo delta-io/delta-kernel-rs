@@ -116,7 +116,8 @@ impl ColumnName {
         self.path
     }
 
-    /// Returns the parent of this column name, or `None` if this is a top-level column.
+    /// Returns the parent of this column name.
+    /// For a top-level column, returns `Some` containing an empty `ColumnName`.
     ///
     /// # Examples
     ///
