@@ -70,6 +70,23 @@ env:
 # exact key match, so a bad entry otherwise stays in use until its key changes.
 
 jobs:
+  ast-lint:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Install ast-grep
+        run: npm install --prefix "${{ runner.temp }}/kernel-ast-grep" --no-save --package-lock=false @ast-grep/cli@0.37.0
+      - name: Test structural Rust runner
+        env:
+          AST_GREP: ${{ runner.temp }}/kernel-ast-grep/node_modules/.bin/ast-grep
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python3 -m unittest discover -s tools/kernel-lint -p 'test_*.py'
+
   benchmark-scripts:
     runs-on: ubuntu-latest
     permissions:
