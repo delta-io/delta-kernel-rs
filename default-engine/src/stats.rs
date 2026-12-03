@@ -148,6 +148,42 @@ where
     Ok(result.map(|v| Arc::new(PrimitiveArray::<T>::from(vec![Some(v)])) as ArrayRef))
 }
 
+/// Reduces floats with every NaN ordered above non-NaN values, as required by Delta.
+fn agg_float<T>(column: &ArrayRef, agg: Agg) -> KernelResult<Option<ArrayRef>>
+where
+    T: ArrowPrimitiveType,
+    T::Native: Into<f64> + From<f32>,
+    PrimitiveArray<T>: From<Vec<Option<T::Native>>>,
+{
+    let array = column.as_primitive_opt::<T>().ok_or_else(|| {
+        KernelError::generic(format!(
+            "Failed to downcast column to PrimitiveArray<{}>",
+            std::any::type_name::<T>()
+        ))
+    })?;
+    // Arrow's total ordering places negative NaN below finite values. Normalize before
+    // comparing so serialization to the sign-independent "NaN" cannot invalidate the bounds.
+    let result = array
+        .iter()
+        .flatten()
+        .map(|value| {
+            if value.into().is_nan() {
+                T::Native::from(f32::NAN)
+            } else {
+                value
+            }
+        })
+        .reduce(|bound, value| {
+            let ordering = value.into().total_cmp(&bound.into());
+            let replace = match agg {
+                Agg::Min => ordering.is_lt(),
+                Agg::Max => ordering.is_gt(),
+            };
+            if replace { value } else { bound }
+        });
+    Ok(result.map(|value| Arc::new(PrimitiveArray::<T>::from(vec![Some(value)])) as ArrayRef))
+}
+
 /// Compute aggregation for a timestamp array, preserving timezone.
 fn agg_timestamp<T>(
     column: &ArrayRef,
@@ -256,8 +292,8 @@ fn compute_leaf_agg(column: &ArrayRef, agg: Agg) -> KernelResult<Option<ArrayRef
         DataType::UInt64 => agg_primitive::<UInt64Type>(column, agg),
 
         // Float types
-        DataType::Float32 => agg_primitive::<Float32Type>(column, agg),
-        DataType::Float64 => agg_primitive::<Float64Type>(column, agg),
+        DataType::Float32 => agg_float::<Float32Type>(column, agg),
+        DataType::Float64 => agg_float::<Float64Type>(column, agg),
 
         // Date types
         DataType::Date32 => agg_primitive::<Date32Type>(column, agg),
@@ -933,8 +969,8 @@ fn null_count_only_column_names(
 #[cfg(test)]
 mod tests {
     use delta_kernel::arrow::array::{
-        Array, AsArray, BinaryArray, Decimal128Array, DictionaryArray, Float64Array, Int32Array,
-        Int64Array, ListArray, MapArray, NullArray, RecordBatchOptions, StringArray,
+        Array, AsArray, BinaryArray, Decimal128Array, DictionaryArray, Float32Array, Float64Array,
+        Int32Array, Int64Array, ListArray, MapArray, NullArray, RecordBatchOptions, StringArray,
     };
     use delta_kernel::arrow::buffer::{NullBuffer, OffsetBuffer};
     use delta_kernel::arrow::compute::concat_batches;
@@ -1973,6 +2009,70 @@ mod tests {
         .unwrap();
         let acc = FileStatsAccumulator::new(&[column_name!("id")], &physical_schema);
         assert!(acc.finish().unwrap().is_none());
+    }
+
+    #[rstest::rstest]
+    #[case::finite_and_nan(
+        vec![Some(f64::from_bits(0xfff8_0000_0000_0000)), Some(1.0), None],
+        Some(1.0), Some(f64::NAN)
+    )]
+    #[case::all_nan(
+        vec![Some(f64::NAN), Some(f64::from_bits(0xfff8_0000_0000_0000))],
+        Some(f64::NAN), Some(f64::NAN)
+    )]
+    #[case::all_null(vec![None, None], None, None)]
+    fn float_statistics_use_delta_nan_ordering(
+        #[case] values: Vec<Option<f64>>,
+        #[case] expected_min: Option<f64>,
+        #[case] expected_max: Option<f64>,
+        #[values(false, true)] double: bool,
+        #[values(1, 4)] batch_size: usize,
+    ) {
+        // GIVEN: negative and positive NaNs, finite values, or a column containing only nulls.
+        let array: ArrayRef = if double {
+            Arc::new(Float64Array::from(values))
+        } else {
+            Arc::new(Float32Array::from(
+                values
+                    .into_iter()
+                    .map(|v| v.map(|v| v as f32))
+                    .collect::<Vec<_>>(),
+            ))
+        };
+        let whole = RecordBatch::try_from_iter([("x", array)]).unwrap();
+        let physical_schema = StructType::try_from_arrow(whole.schema().as_ref()).unwrap();
+        let columns = [column_name!("x")];
+
+        // WHEN: collecting the whole file or merging separately collected row groups.
+        let single = collect_stats(&whole, &columns).unwrap();
+        let mut accumulator = FileStatsAccumulator::new(&columns, &physical_schema);
+        for offset in (0..whole.num_rows()).step_by(batch_size) {
+            accumulator
+                .merge(&whole.slice(offset, batch_size.min(whole.num_rows() - offset)))
+                .unwrap();
+        }
+        let merged = accumulator.finish().unwrap().unwrap();
+
+        // THEN: all NaNs have one ordering above finite values, with nulls kept distinct.
+        for stats in [&single, &merged] {
+            for (section, expected) in [(MIN_VALUES, expected_min), (MAX_VALUES, expected_max)] {
+                let leaf = child_struct(stats, section).column_by_name("x").unwrap();
+                assert_eq!(leaf.is_null(0), expected.is_none());
+                if let Some(expected) = expected {
+                    let actual = if double {
+                        leaf.as_primitive::<Float64Type>().value(0)
+                    } else {
+                        f64::from(leaf.as_primitive::<Float32Type>().value(0))
+                    };
+                    if expected.is_nan() {
+                        assert!(actual.is_nan());
+                        assert!(actual.is_sign_positive());
+                    } else {
+                        assert_eq!(actual, expected);
+                    }
+                }
+            }
+        }
     }
 
     #[rstest::rstest]
