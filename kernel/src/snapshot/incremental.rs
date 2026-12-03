@@ -2305,7 +2305,7 @@ mod tests {
                 .iter()
                 .find_map(|event| match event {
                     MetricEvent::SnapshotBuildSuccess(build)
-                        if build.correlation_id.as_deref() == Some(request) =>
+                        if build.ctx.correlation_id.as_deref() == Some(request) =>
                     {
                         Some(build)
                     }
@@ -2315,7 +2315,7 @@ mod tests {
             assert!(events.iter().any(|event| matches!(
                 event,
                 MetricEvent::CrcReadSuccess(crc)
-                    if crc.operation_id == build.operation_id && crc.correlation_id == build.correlation_id
+                    if crc.ctx.operation_id == build.ctx.operation_id && crc.ctx.correlation_id == build.ctx.correlation_id
             )), "CRC read must have the build's IDs: {events:?}");
         }
         assert_eq!(snapshot, expected);
@@ -2545,9 +2545,9 @@ mod tests {
 
         // The operation_id and correlation_id survive the emit->decode round-trip and one
         // operation_id joins both events.
-        assert_eq!(seg.correlation_id.as_deref(), Some(corr));
-        assert_ne!(seg.operation_id, MetricId::nil());
-        assert_eq!(seg.operation_id, pm.operation_id);
+        assert_eq!(seg.ctx.correlation_id.as_deref(), Some(corr));
+        assert_ne!(seg.ctx.operation_id, MetricId::nil());
+        assert_eq!(seg.ctx.operation_id, pm.ctx.operation_id);
 
         // The CRC-advance replay cost is folded into the P&M duration on the advanced case.
         if expected_source == ProtocolMetadataSource::CrcAdvancedByReplay {

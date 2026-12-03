@@ -392,6 +392,8 @@ pub trait KernelPredicateEvaluator {
             Junction(JunctionPredicate { op, preds }) => {
                 self.eval_pred_junction(*op, preds, inverted)
             }
+            // Bitmap lookups never drive data skipping.
+            MumblingBitmapContains(_) => None,
             Opaque(OpaquePredicate { op, exprs }) => self.eval_pred_opaque(op, exprs, inverted),
             Unknown(_) => None, // not supported by definition
         }

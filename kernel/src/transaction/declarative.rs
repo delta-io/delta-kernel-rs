@@ -1,4 +1,5 @@
 mod precommit;
+mod prepare;
 #[cfg(test)]
 mod test_utils;
 
@@ -35,6 +36,9 @@ impl<S> Transaction<S, Declarative> {
     /// to add multiple relations.
     ///
     /// The expected schema for `add_metadata` is given by [`Transaction::add_files_schema`].
+    /// All add relations staged in a transaction must have identical schemas, including optional
+    /// columns and the structure of `stats`.
+    ///
     /// The relation must remain available in the executor passed to
     /// [`commit_declarative`](Self::commit_declarative) until commit completes. Staging does not
     /// execute the relation or validate its rows.
@@ -83,7 +87,11 @@ impl<S> Transaction<S, Declarative> {
             checks.push(Box::new(AppendOnlyCheck));
         }
 
-        if self.effective_table_config.requires_stats_num_records() {
+        if self.effective_table_config.requires_stats_num_records()
+            || self
+                .effective_table_config
+                .should_assign_fresh_row_tracking_metadata()
+        {
             checks.push(Box::new(NumRecordsCheck));
         }
 
@@ -173,11 +181,12 @@ mod tests {
         ("delta.columnMapping.mode", "name"),
     ], false)]
     #[case::v2_enabled(&[("delta.enableIcebergCompatV2", "true")], true)]
+    #[case::row_tracking(&[("delta.enableRowTracking", "true")], true)]
     #[case::v3_supported(&[
         ("delta.feature.icebergCompatV3", "supported"),
         ("delta.columnMapping.mode", "name"),
         ("delta.enableRowTracking", "true"),
-    ], false)]
+    ], true)]
     #[case::v3_enabled(&[("delta.enableIcebergCompatV3", "true")], true)]
     fn selects_checks_based_on_table_props(
         #[case] properties: &[(&str, &str)],
