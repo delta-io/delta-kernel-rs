@@ -490,10 +490,7 @@ impl StructField {
 
     /// Returns the metadata column spec if this is a metadata column, otherwise returns None.
     pub fn get_metadata_column_spec(&self) -> Option<MetadataColumnSpec> {
-        match self
-            .metadata
-            .get(ColumnMetadataKey::MetadataSpec.as_ref())?
-        {
+        match self.get_config_value(&ColumnMetadataKey::MetadataSpec)? {
             MetadataValue::String(s) => MetadataColumnSpec::from_str(s).ok(),
             _ => None,
         }
@@ -661,9 +658,8 @@ impl StructField {
     #[internal_api]
     pub(crate) fn physical_name(&self, column_mapping_mode: ColumnMappingMode) -> &str {
         if let ColumnMappingMode::Id | ColumnMappingMode::Name = column_mapping_mode
-            && let Some(MetadataValue::String(physical_name)) = self
-                .metadata
-                .get(ColumnMetadataKey::ColumnMappingPhysicalName.as_ref())
+            && let Some(MetadataValue::String(physical_name)) =
+                self.get_config_value(&ColumnMetadataKey::ColumnMappingPhysicalName)
         {
             physical_name
         } else {

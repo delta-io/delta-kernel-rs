@@ -165,6 +165,22 @@ jobs:
         run: |
           cargo dylint list --path tools/kernel-dylint --fail-on-no-libraries
 
+      - name: Check metadata fixture formatting
+        run: cargo fmt --manifest-path tools/kernel-dylint/tests/metadata_getter/Cargo.toml -- --check
+      - name: Test typed metadata diagnostics and ignores
+        run: python3 tools/kernel-dylint/tests/metadata_getter/check.py
+      - name: Test metadata lookup semantics in both API profiles
+        run: |
+          cargo test --manifest-path tools/kernel-dylint/tests/metadata_getter/Cargo.toml --locked
+          cargo test --manifest-path tools/kernel-dylint/tests/metadata_getter/Cargo.toml --locked --no-default-features
+      - name: Check native typed metadata lookups
+        env:
+          DYLINT_RUSTFLAGS: -Dkernel_struct_field_metadata_getter -Dunknown_lints
+        run: |
+          cargo dylint --path tools/kernel-dylint --fail-on-no-libraries -- --workspace --all-features --tests --benches --locked
+          cargo dylint --path tools/kernel-dylint --fail-on-no-libraries -p delta_kernel -- --lib --no-default-features --locked
+          cargo dylint --path tools/kernel-dylint --fail-on-no-libraries -p delta_kernel -- --lib --no-default-features --features internal-api --locked
+
   format:
     runs-on: ubuntu-latest
     steps:

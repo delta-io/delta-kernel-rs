@@ -214,12 +214,8 @@ pub(crate) fn validate_and_extract_column_mapping_annotations<'a>(
                 .chain([field.name().as_str()]),
         )
     };
-    let physical_name_meta = field
-        .metadata
-        .get(ColumnMetadataKey::ColumnMappingPhysicalName.as_ref());
-    let id_meta = field
-        .metadata
-        .get(ColumnMetadataKey::ColumnMappingId.as_ref());
+    let physical_name_meta = field.get_config_value(&ColumnMetadataKey::ColumnMappingPhysicalName);
+    let id_meta = field.get_config_value(&ColumnMetadataKey::ColumnMappingId);
 
     if field.is_metadata_column() {
         if physical_name_meta.is_some() || id_meta.is_some() {
@@ -761,10 +757,7 @@ fn assign_nested_cm_ids(schema: &StructType, max_id: &mut i64) -> KernelResult<S
 
 // Get the physical name for a field. Error if the field is missing the physical name annotation.
 fn expect_physical_name(field: &StructField) -> KernelResult<String> {
-    match field
-        .metadata
-        .get(ColumnMetadataKey::ColumnMappingPhysicalName.as_ref())
-    {
+    match field.get_config_value(&ColumnMetadataKey::ColumnMappingPhysicalName) {
         Some(MetadataValue::String(s)) => Ok(s.clone()),
         _ => Err(KernelError::internal_error(format!(
             "Expect field '{}' to have a physical name annotation",
