@@ -1295,6 +1295,66 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn api_generated_expression_schema_serializes_registered_result_types() {
+        // GIVEN: registered LONG/DECIMAL results on a table whose source column is STRING.
+        let directory = tempfile::tempdir().unwrap();
+        let table_url = url::Url::from_directory_path(directory.path()).unwrap();
+        let engine = SyncEngine::new();
+        let mut transaction = create_table(
+            table_url.as_str(),
+            schema_ref! { nullable "name": STRING },
+            "test",
+            true,
+        )
+        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .unwrap();
+        let results = schema_ref! {
+            nullable "9c41d2e07a35b816": LONG,
+            nullable "2be07f13c9d4a560": (DataType::decimal(19, 2).unwrap()),
+        };
+        let schema = transaction
+            .stats_schema_with_extensions(&["ICU.en_US.72".into()], &results)
+            .unwrap();
+        let input = r#"{
+            "numRecords": 2,
+            "statsWithCollation": {"ICU.en_US.72": {
+                "minValues": {"name": "Alice"}, "maxValues": {"name": "Zoe"}
+            }},
+            "expressionStats": {
+                "minValues": {
+                    "9c41d2e07a35b816": -9223372036854775808,
+                    "2be07f13c9d4a560": -12345678901234566.90
+                },
+                "maxValues": {
+                    "9c41d2e07a35b816": 9223372036854775807,
+                    "2be07f13c9d4a560": 12345678901234566.90
+                },
+                "nullCount": {"9c41d2e07a35b816": 0, "2be07f13c9d4a560": 0}
+            }
+        }"#;
+
+        // WHEN: the schema-generated Arrow metadata is committed through the normal typed API.
+        transaction.add_files(add_files_metadata_with_stats(&schema, input));
+        transaction.commit(&engine).unwrap().unwrap_committed();
+
+        // THEN: registration IDs retain exact result values alongside both collation bounds.
+        let adds = read_actions_from_commit(&table_url, 0, "add").unwrap();
+        let raw = adds[0]["stats"].as_str().unwrap();
+        assert!(
+            raw.contains(r#""2be07f13c9d4a560":12345678901234566.90"#),
+            "{raw}"
+        );
+        let stats: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let expressions = &stats["expressionStats"];
+        assert_eq!(expressions["minValues"]["9c41d2e07a35b816"], i64::MIN);
+        assert_eq!(expressions["maxValues"]["9c41d2e07a35b816"], i64::MAX);
+        assert_eq!(expressions["nullCount"]["9c41d2e07a35b816"], 0);
+        let collation = &stats["statsWithCollation"]["ICU.en_US.72"];
+        assert_eq!(collation["minValues"]["name"], "Alice");
+        assert_eq!(collation["maxValues"]["name"], "Zoe");
+    }
+
     #[rstest]
     #[case::append_only_disabled(
         false, /* append_only */
