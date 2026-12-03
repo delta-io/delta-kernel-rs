@@ -1657,13 +1657,12 @@ async fn missing_checkpoint_recovery_validates_the_original_tip_and_drops_the_hi
     }
     let mut storage = CountingStorageHandler::new(first);
     storage.subsequent = Some(create_storage(second).await.0);
-    let result = LogSegment::load_for_snapshot(
+    let result = LogSegment::for_snapshot(
         &storage,
         root,
         vec![],
         None,
         SnapshotLoadMetricContext::for_test(),
-        MissingCheckpointPolicy::Recover,
     );
     assert_eq!(storage.call_count(), 3);
     if tip_survives {
@@ -1696,23 +1695,25 @@ async fn missing_checkpoint_recovery_stops_at_the_nearest_complete_checkpoint(
     files.extend((checkpoint + 1..=tip).map(|i| (i, Commit, CommitSource::Filesystem)));
     let (storage, root) = create_storage(files).await;
     let counted = CountingStorageHandler::new(storage);
-    let LastCheckpointHintListing::Recovered { files, target } =
-        LogSegmentFiles::list_with_checkpoint_hint(
-            &LastCheckpointHint {
-                version: v,
-                ..Default::default()
-            },
-            &counted,
-            &root,
-            vec![],
-            None,
-            MissingCheckpointPolicy::Recover,
-        )
-        .unwrap()
+    let LastCheckpointHintListing::Recovered {
+        files,
+        target_version,
+    } = LogSegmentFiles::list_with_checkpoint_hint(
+        &LastCheckpointHint {
+            version: v,
+            ..Default::default()
+        },
+        &counted,
+        &root,
+        vec![],
+        None,
+        &SnapshotLoadMetricContext::for_test(),
+    )
+    .unwrap()
     else {
         panic!("expected an older checkpoint")
     };
-    assert_eq!(target, tip);
+    assert_eq!(target_version, tip);
     assert_eq!(files.checkpoint_parts[0].version, checkpoint);
     assert!(
         files
@@ -1746,24 +1747,26 @@ async fn missing_checkpoint_recovery_stops_at_the_nearest_complete_checkpoint(
 async fn missing_checkpoint_at_zero_recovers_without_a_backward_window() {
     let (storage, root) = create_storage(vec![(0, Commit, CommitSource::Filesystem)]).await;
     let counted = CountingStorageHandler::new(storage);
-    let LastCheckpointHintListing::Recovered { files, target } =
-        LogSegmentFiles::list_with_checkpoint_hint(
-            &LastCheckpointHint {
-                version: 0,
-                ..Default::default()
-            },
-            &counted,
-            &root,
-            vec![],
-            None,
-            MissingCheckpointPolicy::Recover,
-        )
-        .unwrap()
+    let LastCheckpointHintListing::Recovered {
+        files,
+        target_version,
+    } = LogSegmentFiles::list_with_checkpoint_hint(
+        &LastCheckpointHint {
+            version: 0,
+            ..Default::default()
+        },
+        &counted,
+        &root,
+        vec![],
+        None,
+        &SnapshotLoadMetricContext::for_test(),
+    )
+    .unwrap()
     else {
         panic!("expected replay from zero")
     };
     assert_eq!(counted.call_count(), 2);
-    assert_eq!(target, 0);
+    assert_eq!(target_version, 0);
     assert!(files.checkpoint_parts.is_empty());
     assert_eq!(
         files
@@ -1791,7 +1794,7 @@ async fn latest_recovery_fails_after_one_listing_without_a_commit_at_or_after_th
         &root,
         vec![],
         None,
-        MissingCheckpointPolicy::Recover,
+        &SnapshotLoadMetricContext::for_test(),
     );
     assert!(
         matches!(result, Err(e) if matches!(e.without_backtrace(), KernelError::InvalidCheckpoint(message)
@@ -1904,8 +1907,6 @@ async fn backward_scan_skips_old_history_across_catalog_only_windows(#[case] gap
 async fn last_checkpoint_hint_applies_iff_it_names_the_selected_checkpoint(
     #[case] hint: LastCheckpointHint,
     #[case] expect_hint_applies: bool,
-    #[values(MissingCheckpointPolicy::Reject, MissingCheckpointPolicy::Recover)]
-    policy: MissingCheckpointPolicy,
     #[values(None, Some(5))] end_version: Option<Version>,
 ) {
     let winner = "00000000000000000005.checkpoint.bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb.parquet";
@@ -1923,18 +1924,23 @@ async fn last_checkpoint_hint_applies_iff_it_names_the_selected_checkpoint(
     )
     .await;
 
-    let LastCheckpointHintListing::Listed(listed) = LogSegmentFiles::list_with_checkpoint_hint(
+    let LastCheckpointHintListing::Listed {
+        files: listed,
+        target_version,
+    } = LogSegmentFiles::list_with_checkpoint_hint(
         &hint,
         storage.as_ref(),
         &log_root,
         vec![],
         end_version,
-        policy,
+        &SnapshotLoadMetricContext::for_test(),
     )
-    .unwrap() else {
+    .unwrap()
+    else {
         panic!("complete checkpoint should be listed")
     };
 
+    assert_eq!(target_version, end_version.unwrap_or(6));
     // The winner is the same no matter what the hint names.
     assert_eq!(listed.checkpoint_parts.len(), 1);
     assert_eq!(listed.checkpoint_parts[0].filename, winner);

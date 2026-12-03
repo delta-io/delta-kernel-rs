@@ -52,6 +52,12 @@ The span records `outcome` explicitly. The error channel fills an unrecorded out
 without overwriting an explicit classification. Malformed outcome labels decode to `Unknown` and
 defer warnings until the extension lock is released.
 
+Snapshot build events report `checkpoint_hint_outcome` independently of that read. A conventional
+hint counts as `used_hint` only when the selected complete checkpoint matches its identity.
+A newer checkpoint or another checkpoint at the same version has its own outcome. If the initial
+listing finds no complete checkpoint, count `recovered` on build success or `recovery_failed` on
+build failure. Builds that never reach a conventional hint decision report `not_evaluated`.
+
 Use a flat outcome enum when every outcome has the same payload. When payloads differ, tagged
 variants can carry success-only statistics or a failure-only reason without optional fields.
 Existing success/failure event pairs also express that distinction; changing them requires an

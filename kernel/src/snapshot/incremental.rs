@@ -451,11 +451,7 @@ impl Snapshot {
             return Ok(NewSegment::Rebuild(segment));
         }
 
-        let new_end_version = validate_end_version(
-            &new_listed_files.ascending_commit_files,
-            &new_listed_files.checkpoint_parts,
-            requested_version,
-        )?;
+        let new_end_version = validate_end_version(&new_listed_files, requested_version)?;
         if new_end_version < existing_snapshot_version {
             return Err(KernelError::invalid_log_segment(format!(
                 "Unexpected state: the newest version in the log {new_end_version} is \
