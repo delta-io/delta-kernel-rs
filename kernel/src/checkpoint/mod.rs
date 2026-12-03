@@ -125,7 +125,7 @@ use crate::actions::{
     SIDECAR_FIELD,
 };
 use crate::engine_data::FilteredEngineData;
-use crate::expressions::Scalar;
+use crate::expressions::{ColumnName, Scalar};
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::log_replay::HasSelectionVector;
 use crate::path::{self, ParsedLogPath};
@@ -408,30 +408,9 @@ impl RetentionCalculator for CheckpointWriter {
 impl CheckpointWriter {
     /// Creates a new [`CheckpointWriter`] for the given snapshot.
     pub(crate) fn try_new(snapshot: SnapshotRef, engine: &dyn Engine) -> Result<Self> {
-        snapshot
-            .table_configuration()
-            .ensure_read_write_supported()?;
-
-        ensure_standalone_checkpoint_supported(snapshot.table_configuration())?;
-
-        // We disallow checkpointing if the Snapshot is not published. If we didn't, this could
-        // create gaps in the version history, thereby breaking old readers.
-        snapshot.log_segment().validate_published()?;
-
+        Self::validate_checkpoint_snapshot(&snapshot)?;
         let schema_context = Self::checkpoint_schema_context(&snapshot, engine)?;
-        let read_schema = build_checkpoint_read_schema(
-            &schema_context.checkpoint_base_schema,
-            &schema_context.stats_schema,
-            schema_context.partition_schema.as_deref(),
-        )?;
-        Ok(Self {
-            version: version_as_i64(snapshot.version())?,
-            snapshot,
-            schema_context,
-            read_schema,
-            #[cfg(feature = "declarative-plans")]
-            v2_checkpoint_config: V2CheckpointConfig::NoSidecar,
-        })
+        Ok(Self::from_schema_context(snapshot, schema_context)?)
     }
 
     /// Returns the URL where the checkpoint file should be written.
@@ -817,10 +796,55 @@ impl CheckpointWriter {
         })
     }
 
-    /// Helper for computing the checkpoint schema context from the snapshot and engine.
+    fn validate_checkpoint_snapshot(snapshot: &SnapshotRef) -> Result<()> {
+        snapshot
+            .table_configuration()
+            .ensure_read_write_supported()?;
+
+        ensure_standalone_checkpoint_supported(snapshot.table_configuration())?;
+
+        // We disallow checkpointing if the Snapshot is not published. If we didn't, this could
+        // create gaps in the version history, thereby breaking old readers.
+        snapshot.log_segment().validate_published()?;
+
+        Ok(())
+    }
+
+    fn from_schema_context(
+        snapshot: SnapshotRef,
+        schema_context: CheckpointSchemaContext,
+    ) -> KernelResult<Self> {
+        let read_schema = build_checkpoint_read_schema(
+            &schema_context.checkpoint_base_schema,
+            &schema_context.stats_schema,
+            schema_context.partition_schema.as_deref(),
+        )?;
+        Ok(Self {
+            version: version_as_i64(snapshot.version())?,
+            snapshot,
+            schema_context,
+            read_schema,
+            #[cfg(feature = "declarative-plans")]
+            v2_checkpoint_config: V2CheckpointConfig::NoSidecar,
+        })
+    }
+
     fn checkpoint_schema_context(
         snapshot: &SnapshotRef,
         engine: &dyn Engine,
+    ) -> KernelResult<CheckpointSchemaContext> {
+        let physical_clustering_columns =
+            snapshot.reader().get_physical_clustering_columns(engine)?;
+        Self::checkpoint_schema_context_with_clustering_columns(
+            snapshot,
+            physical_clustering_columns.as_deref(),
+        )
+    }
+
+    /// Assembles checkpoint schemas using already-resolved physical clustering paths.
+    fn checkpoint_schema_context_with_clustering_columns(
+        snapshot: &SnapshotRef,
+        physical_clustering_columns: Option<&[ColumnName]>,
     ) -> KernelResult<CheckpointSchemaContext> {
         let tc = snapshot.table_configuration();
         let config = StatsTransformConfig::from_table_properties(snapshot.table_properties());
@@ -833,15 +857,11 @@ impl CheckpointWriter {
             CHECKPOINT_ACTIONS_SCHEMA_V1.clone()
         };
 
-        // Get clustering columns so they are always included in stats per the Delta protocol.
-        let physical_clustering_columns =
-            snapshot.reader().get_physical_clustering_columns(engine)?;
-
         // Get stats schema from table configuration.
         // This already excludes partition columns and applies column mapping.
         let stats_schema = tc
             .stats_schema_builder()
-            .with_required_physical_columns(physical_clustering_columns.as_deref())
+            .with_required_physical_columns(physical_clustering_columns)
             .build()?;
         // Build partition schema for partitionValues_parsed (None for non-partitioned tables)
         let partition_schema = tc.build_partition_values_parsed_schema();

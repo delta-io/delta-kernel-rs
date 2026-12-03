@@ -4,19 +4,25 @@ use super::metrics::CheckpointMetrics;
 use super::{CheckpointWriter, LastCheckpointHintStats, V2CheckpointConfig, verify_written_file};
 use crate::action_reconciliation::RetentionCalculator as _;
 use crate::action_reconciliation::plan::action_set::ActionSet;
-use crate::action_reconciliation::plan::{MetadataPlanner, VERSION};
+use crate::action_reconciliation::plan::{CheckpointSource, MetadataPlanner, VERSION};
 use crate::actions::{
-    CHECKPOINT_METADATA_FIELD, CHECKPOINT_METADATA_NAME, CheckpointMetadata, Metadata, Protocol,
+    CHECKPOINT_METADATA_FIELD, CHECKPOINT_METADATA_NAME, CheckpointMetadata, DomainMetadata,
+    Metadata, Protocol,
 };
+use crate::clustering::{CLUSTERING_DOMAIN_NAME, parse_clustering_columns};
+use crate::crc::DomainMetadataState;
 use crate::expressions::{
-    Expression as Expr, Predicate, Scalar, TryFromStructRows, col, column_name, lit, null_lit,
+    ColumnName, Expression as Expr, Predicate, Scalar, TryFromStructRows, col, column_name, lit,
+    null_lit,
 };
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::plans::ir::nodes::{Agg, StatsAgg, WriteParquet};
-use crate::plans::{IoOperation, Operation, Plan, PlanBuilder, PlanResult};
+use crate::plans::{IoOperation, Operation, Plan, PlanBuilder, PlanExecutorExt, PlanResult};
 use crate::scan::{PartitionValuesOptions, StatsOptions};
 use crate::schema::{SchemaRef, ToSchema};
+use crate::snapshot::SnapshotRef;
 use crate::struct_patch::ProjectionStructPatchBuilder;
+use crate::table_features::TableFeature;
 use crate::{DeltaError, Engine, FileMeta, KernelError, KernelResult, Result};
 
 // Reference implementation default, measured in UTF-16 code units.
@@ -156,7 +162,10 @@ impl CheckpointWriter {
         }
         let content = self
             .metadata_planner(ActionSet::live_adds_with_tombstones())?
-            .with_checkpoint_info(self.snapshot.checkpoint_info(engine)?)
+            .with_checkpoint_source(CheckpointSource::resolve(
+                self.snapshot.log_segment(),
+                engine,
+            )?)
             .replay()?
             .filter(file_retention_predicate(
                 self.deleted_file_retention_timestamp()?,
@@ -179,6 +188,21 @@ impl CheckpointWriter {
         .project_patch(|patch| patch.drop(VERSION))?
         .build()?;
         Ok((content, non_content))
+    }
+
+    /// Prepares checkpoint schemas, querying missing clustering metadata through the plan executor.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn try_new_declarative(
+        snapshot: SnapshotRef,
+        engine: &dyn Engine,
+    ) -> crate::Result<Self> {
+        Self::validate_checkpoint_snapshot(&snapshot)?;
+        let physical_clustering_columns = declarative_clustering_columns(&snapshot, engine)?;
+        let schema_context = Self::checkpoint_schema_context_with_clustering_columns(
+            &snapshot,
+            physical_clustering_columns.as_deref(),
+        )?;
+        Ok(Self::from_schema_context(snapshot, schema_context)?)
     }
 
     /// Builds rows for a single-part V1 or inline V2 checkpoint, based on the table features.
@@ -220,7 +244,6 @@ impl CheckpointWriter {
             )
             .into());
         }
-        rows.statistics.validate(self.snapshot.version())?;
         let root = FileMeta::new(
             url::Url::parse(&rows.root.location).map_err(KernelError::from)?,
             rows.root.last_modified,
@@ -296,7 +319,10 @@ impl CheckpointWriter {
     fn checkpoint_actions(&self, engine: &dyn Engine) -> KernelResult<PlanBuilder> {
         let actions = self
             .metadata_planner(ActionSet::ALL)?
-            .with_checkpoint_info(self.snapshot.checkpoint_info(engine)?)
+            .with_checkpoint_source(CheckpointSource::resolve(
+                self.snapshot.log_segment(),
+                engine,
+            )?)
             .replay()?
             // Retention follows replay so expired removes and deleted domains still
             // suppress older state.
@@ -404,6 +430,49 @@ struct CheckpointResult {
     num_metadata: i64,
     checkpoint_metadata: Option<CheckpointMetadata>,
     num_checkpoint_metadata: i64,
+}
+
+fn declarative_clustering_columns(
+    snapshot: &SnapshotRef,
+    engine: &dyn Engine,
+) -> KernelResult<Option<Vec<ColumnName>>> {
+    if !snapshot
+        .table_configuration()
+        .protocol()
+        .has_table_feature(&TableFeature::ClusteredTable)
+    {
+        return Ok(None);
+    }
+    if let Some(crc) = snapshot.crc_at_version() {
+        let (domains, complete) = match &crc.domain_metadata_state {
+            DomainMetadataState::Complete(domains) => (domains, true),
+            DomainMetadataState::Partial(domains) => (domains, false),
+        };
+        let domain = domains.get(CLUSTERING_DOMAIN_NAME);
+        if complete || domain.is_some() {
+            return domain
+                .filter(|domain| !domain.is_removed())
+                .map(|domain| parse_clustering_columns(domain.configuration()))
+                .transpose();
+        }
+    }
+    let plan = MetadataPlanner::new(
+        snapshot.log_segment(),
+        ActionSet {
+            domain_metadata: true,
+            ..Default::default()
+        },
+        false,
+    )
+    .replay()?
+    .filter(col!("domainMetadata.domain").eq(lit(CLUSTERING_DOMAIN_NAME)))?
+    .project(col!("domainMetadata"), DomainMetadata::schema_ref().clone())?
+    .build()?;
+    let domain: Option<DomainMetadata> = engine.require_plan_executor()?.execute_plan_into(plan)?;
+    domain
+        .filter(|domain| !domain.is_removed())
+        .map(|domain| parse_clustering_columns(domain.configuration()))
+        .transpose()
 }
 
 // Checkpoint removes carry only tombstone metadata; sparse patches preserve null actions.

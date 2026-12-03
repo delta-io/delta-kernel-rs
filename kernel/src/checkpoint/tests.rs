@@ -832,12 +832,13 @@ fn create_add_action_with_stats(path: &str, num_records: i64) -> Action {
 }
 
 #[rstest::rstest]
-#[case::imperative_v1(false, false)]
-#[case::imperative_v2(true, false)]
-#[cfg_attr(feature = "declarative-plans", case::declarative_v1(false, true))]
-#[cfg_attr(feature = "declarative-plans", case::declarative_v2(true, true))]
+#[case::imperative(false)]
+#[cfg_attr(feature = "declarative-plans", case::declarative(true))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_snapshot_checkpoint(#[case] v2: bool, #[case] declarative: bool) -> Result<()> {
+async fn test_snapshot_checkpoint(
+    #[values(false, true)] v2: bool,
+    #[case] declarative: bool,
+) -> Result<()> {
     let (store, _) = new_in_memory_store();
     let engine = checkpoint_engine(SyncEngine::new_with_store(store.clone()), declarative);
     // Version 0: metadata & protocol
