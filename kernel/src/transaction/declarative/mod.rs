@@ -4,15 +4,24 @@ mod prepare;
 mod test_utils;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use precommit::{
     AddFileFieldsCheck, AppendOnlyCheck, CheckList, ClusteringStatsCheck, NumRecordsCheck,
     PartitionValuesCheck, RemoveFileFieldsCheck,
 };
+use prepare::CommitBatches;
+use tracing::instrument;
 
-use super::{CommitResult, Declarative, Transaction, UpdateTable, add_files_schema_with};
+use super::{
+    CommitResult, Declarative, NonfileCommitActions, PostCommitInputs, Transaction, UpdateTable,
+    add_files_schema_with,
+};
 #[cfg(doc)]
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
+use crate::committer::{CommitMetadata, CommitResponse};
+use crate::crc::FileStatsDelta;
+use crate::metrics::events::TRANSACTION_COMMIT_SPAN;
 use crate::plans::{PlanExecutorExt as _, RelationRef, ScopedPlanExecutor};
 use crate::scan::log_replay::{
     CLUSTERING_PROVIDER_NAME, PARTITION_VALUES_PARSED_NAME, STATS_NAME, STATS_PARSED_NAME,
@@ -22,20 +31,95 @@ use crate::scan::log_replay::{
 use crate::scan::scan_row_schema;
 use crate::schema::{DataType, SchemaRef, SchemaStructPatchBuilder, StructField, StructType};
 use crate::table_features::TableFeature;
-use crate::{KernelError, KernelResult};
+use crate::{Engine, KernelError, KernelResult, Result};
 
 impl<S> Transaction<S, Declarative> {
     /// Consume the transaction and commit it to the table.
     ///
     /// See [`Transaction::commit`] for result semantics and validation requirements.
     /// The executor runs plans against staged relations, which must remain available in its scope.
+    /// Keep that scope alive to reuse staged relations after a recoverable failure. `engine`
+    /// reads table metadata needed to prepare the commit.
+    ///
+    /// Declarative commits return no post-commit snapshot and do not update CRC statistics.
+    /// Load a new snapshot to read the committed table. Deletion-vector updates, adaptive metadata,
+    /// and connector-supplied `EngineData` commit info are unsupported.
+    #[instrument(
+        parent = &self.span,
+        name = TRANSACTION_COMMIT_SPAN,
+        skip_all,
+        fields(
+            operation_id = %self.operation_id,
+            is_catalog_managed = self.effective_table_config.is_catalog_managed(),
+            correlation_id = self.correlation_id.as_deref().unwrap_or(""),
+            commit_version = self.get_commit_version(),
+            num_add_files,
+            num_remove_files,
+            num_dv_updates,
+            add_files_bytes,
+            remove_files_bytes,
+            is_blind_append,
+            data_change,
+            operation,
+            prepare_duration_ns,
+            committer_duration_ns,
+            failure_reason,
+        ),
+        err
+    )]
     pub fn commit_declarative(
         self,
-        _executor: &dyn ScopedPlanExecutor,
-    ) -> KernelResult<CommitResult<S, Declarative>> {
-        Err(KernelError::unsupported(
-            "Declarative transaction commits are not implemented",
-        ))
+        engine: &dyn Engine,
+        executor: &dyn ScopedPlanExecutor,
+    ) -> Result<CommitResult<S, Declarative>> {
+        let commit_start = Instant::now();
+
+        // === Pre-commit validation ===
+        self.validate_operation_compatibility()?;
+        self.validate_commit()?;
+        self.validate_file_actions(executor)?;
+
+        // === Action generation ===
+        let nonfile = self.prepare_nonfile_actions(engine)?;
+        let CommitBatches {
+            actions,
+            domain_metadata_changes: dm_changes,
+        } = self.assemble_commit_batches(engine, executor, &nonfile)?;
+        let NonfileCommitActions {
+            commit_version,
+            kernel_commit_info,
+            protocol,
+            metadata,
+            ..
+        } = nonfile;
+
+        // === Commit ===
+        let commit_metadata = self.create_commit_metadata(
+            commit_version,
+            kernel_commit_info.in_commit_timestamp,
+            protocol,
+            metadata,
+            dm_changes.clone(),
+        )?;
+        let prepare_duration = commit_start.elapsed();
+        let (commit_response, committer_duration) =
+            self.perform_commit(executor, actions, commit_metadata);
+
+        // === Result translation ===
+        let post_commit_inputs = PostCommitInputs {
+            commit_info: kernel_commit_info,
+            dm_changes,
+            num_dv_updates: 0,
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            checkpoint_action: None,
+        };
+        self.translate_commit_result(
+            commit_response,
+            post_commit_inputs,
+            prepare_duration,
+            committer_duration,
+            |txn| txn.compute_file_stats(executor),
+        )
     }
 
     /// Add files to include in this transaction. This API generally enables the engine to
@@ -69,10 +153,34 @@ impl<S> Transaction<S, Declarative> {
         Ok(())
     }
 
+    /// Submits actions and returns the committer's response with its elapsed time.
+    fn perform_commit(
+        &self,
+        executor: &dyn ScopedPlanExecutor,
+        actions: Vec<RelationRef>,
+        commit_metadata: CommitMetadata,
+    ) -> (KernelResult<CommitResponse>, Duration) {
+        let committer_start = Instant::now();
+        let commit_response = self.committer.commit_declarative(
+            executor,
+            Box::new(actions.into_iter()),
+            commit_metadata,
+        );
+        (commit_response, committer_start.elapsed())
+    }
+
+    fn compute_file_stats(
+        &self,
+        _executor: &dyn ScopedPlanExecutor,
+    ) -> KernelResult<Option<FileStatsDelta>> {
+        // TODO: Compute declarative file statistics for CRC updates and enable the report field
+        // on the commit span. A post-commit snapshot requires these statistics.
+        Ok(None)
+    }
+
     /// Performs validation against this transaction's staged file actions by executing a
     /// declarative plan (containing the needed set of validations). See `precommit` module for
-    /// pla-based check logic.
-    #[allow(dead_code)]
+    /// plan-based check logic.
     fn validate_file_actions(&self, executor: &dyn ScopedPlanExecutor) -> KernelResult<()> {
         // TODO: DV updates is not yet supported
         if !self.staged_data_changes.dv_updates.is_empty() {
@@ -212,6 +320,7 @@ fn parsed_column_schema(schema: &StructType, name: &str) -> KernelResult<Option<
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
 
     use rstest::rstest;
     use serde_json::json;
@@ -219,9 +328,10 @@ mod tests {
     use super::*;
     use crate::Result;
     use crate::actions::deletion_vector::DeletionVectorDescriptor;
+    use crate::arrow::array::RecordBatch;
     use crate::committer::FileSystemCommitter;
-    use crate::engine::arrow_conversion::TryIntoKernel;
-    use crate::engine::arrow_data::EngineDataArrowExt;
+    use crate::engine::arrow_conversion::{TryIntoArrow, TryIntoKernel};
+    use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
     use crate::engine::sync::SyncEngine;
     use crate::engine::sync::plan::SyncPlanExecutor;
     use crate::scan::{PartitionValuesOptions, StatsOptions, scan_row_schema};
@@ -231,6 +341,7 @@ mod tests {
     use crate::transaction::data_layout::DataLayout;
     use crate::transaction::declarative::test_utils::stage_rows;
     use crate::transaction::exec_mode::StagedDataChanges;
+    use crate::transaction::test_utils::FailingCommitter;
     use crate::unit_test_utils::{assert_result_error_with_message, load_test_table};
 
     #[rstest]
@@ -689,17 +800,67 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn commit_returns_unsupported_error() -> Result<()> {
-        let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
-        let txn = snapshot
-            .update_table(UpdateTableOperation::Write, "test-engine", true)
-            .with_execution_mode::<Declarative>()
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+    #[rstest]
+    #[case::relation("relation", "relation")]
+    #[case::commit_info("commit_info", "EngineData commit info")]
+    fn preparation_errors_never_submit(
+        #[case] failure: &str,
+        #[case] expected: &str,
+    ) -> Result<()> {
+        // GIVEN: A transaction with an unavailable input relation or unsupported commit-info
+        // format.
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+        let engine = SyncEngine::new();
         let executor = SyncPlanExecutor::default().get_scoped();
-        let error = txn.commit_declarative(&executor).unwrap_err();
-        assert!(matches!(&error, KernelError::Unsupported(_)));
-        assert!(error.to_string().contains("not implemented"));
+        let committer = FailingCommitter::terminal();
+        let calls = committer.calls.clone();
+        let mut txn = create_table(
+            tempdir.path().to_string_lossy(),
+            schema_ref! { nullable "physical.id": LONG },
+            "test-engine",
+            true,
+        )
+        .with_execution_mode::<Declarative>()
+        .build(&engine, Box::new(committer))?;
+        let schema = schema_ref! {
+            ..(txn.add_files_schema().fields().filter(|field| field.name() != "stats")),
+            nullable "stats": (txn.stats_schema()?),
+        };
+        let row = json!({
+            "path": "a.parquet", "partitionValues": {},
+            "size": 10,
+            "modificationTime": 100, "stats": {"numRecords": 1},
+        });
+        match failure {
+            "relation" => {
+                let other_scope = SyncPlanExecutor::default().get_scoped();
+                txn.add_files_ref(stage_rows(&other_scope, schema, [row])?)?;
+            }
+            "commit_info" => {
+                let schema = schema_ref! { nullable "custom": STRING };
+                let data = RecordBatch::new_empty(Arc::new(
+                    schema
+                        .as_ref()
+                        .try_into_arrow()
+                        .map_err(KernelError::from)?,
+                ));
+                txn.engine_commit_info = Some((Box::new(ArrowEngineData::new(data)), schema));
+            }
+            _ => unreachable!(),
+        }
+
+        // WHEN: Commit preparation encounters the error.
+        let error = txn.commit_declarative(&engine, &executor).unwrap_err();
+
+        // THEN: The committer is never called and no commit file is created.
+        assert!(error.to_string().contains(expected), "{error}");
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(
+            !tempdir
+                .path()
+                .join("_delta_log/00000000000000000000.json")
+                .exists()
+        );
         Ok(())
     }
 }
