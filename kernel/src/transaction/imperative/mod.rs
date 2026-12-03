@@ -1209,13 +1209,14 @@ mod tests {
     fn add_files_metadata_with_stats(
         stats_schema: &StructType,
         input: &str,
-    ) -> KernelResult<Box<dyn EngineData>> {
-        let arrow_schema: ArrowSchema = stats_schema.try_into_arrow()?;
+    ) -> Box<dyn EngineData> {
+        let arrow_schema: ArrowSchema = stats_schema.try_into_arrow().unwrap();
         let mut reader = crate::arrow::json::ReaderBuilder::new(Arc::new(arrow_schema))
-            .build(input.as_bytes())?;
-        let stats = StructArray::from(reader.next().unwrap()?);
+            .build(input.as_bytes())
+            .unwrap();
+        let stats = StructArray::from(reader.next().unwrap().unwrap());
         let metadata = create_valid_add_file_batch(false);
-        let index = metadata.schema().index_of("stats")?;
+        let index = metadata.schema().index_of("stats").unwrap();
         let mut fields = metadata.schema().fields().to_vec();
         let mut columns = metadata.columns().to_vec();
         fields[index] = Arc::new(crate::arrow::datatypes::Field::new(
@@ -1224,10 +1225,8 @@ mod tests {
             true,
         ));
         columns[index] = Arc::new(stats);
-        Ok(Box::new(ArrowEngineData::new(RecordBatch::try_new(
-            Arc::new(ArrowSchema::new(fields)),
-            columns,
-        )?)))
+        let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap();
+        Box::new(ArrowEngineData::new(batch))
     }
 
     #[rstest]
@@ -1277,7 +1276,7 @@ mod tests {
         transaction.add_files(add_files_metadata_with_stats(
             &stats_schema,
             &input.to_string(),
-        )?);
+        ));
         transaction.commit(&engine)?.unwrap_committed();
 
         // THEN: both collation bounds survive under the mapped physical path.
