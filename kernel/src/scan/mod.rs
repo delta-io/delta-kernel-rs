@@ -167,9 +167,11 @@ pub use crate::parallel::parallel_scan_metadata::{
 ///   constructors, this is the only one that stops kernel from reading stats from parquet at all.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatsOptions {
-    /// Whether to emit JSON stats in declarative metadata plans, synthesizing them from compatible
-    /// structured stats when the source has no JSON. When false, declarative plans omit JSON stats
-    /// from every source.
+    /// Whether to emit JSON stats in declarative metadata plans. Source JSON is retained when its
+    /// field exists; otherwise compatible native stats containing `numRecords` are serialized.
+    /// Structured output independently prefers compatible native stats. Selection uses source
+    /// schemas; NULL rows do not fall back to another representation. When false, declarative
+    /// plans omit JSON stats from every source.
     ///
     /// Imperative scans use this flag only for synthesis from structured checkpoint stats;
     /// existing JSON from commits and checkpoints without compatible structured stats passes
