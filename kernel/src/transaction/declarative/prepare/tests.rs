@@ -12,7 +12,7 @@ use crate::engine::sync::plan::{ScopedSyncPlanExecutor, SyncPlanExecutor};
 use crate::expressions::Predicate;
 use crate::plans::{Operation, PlanExecutor};
 use crate::row_tracking::{ROW_TRACKING_DOMAIN_NAME, parse_row_tracking_high_water_mark};
-use crate::scan::scan_row_schema;
+use crate::scan::log_replay::scan_row_schema_with_parsed_columns;
 use crate::schema::{ColumnName, StructType};
 use crate::transaction::UpdateTableOperation;
 use crate::transaction::create_table::create_table;
@@ -58,14 +58,13 @@ fn action_batches(
     "+------+-------+------+-----------+-------------------------+",
 ])]
 #[case::zero_records(&[
-    add_with_stats("empty.parquet", Stats::with_num_records(0))
-        .with_stats_schema(schema_ref! { nullable NUM_RECORDS: LONG }),
+    add_with_stats("empty.parquet", Stats::with_num_records(0)),
 ], &[], -1, &[
-    "+---------------+------------------+--------------+-----------+-------------------------+",
-    "| path          | stats            | tags         | baseRowId | defaultRowCommitVersion |",
-    "+---------------+------------------+--------------+-----------+-------------------------+",
-    "| empty.parquet | {\"numRecords\":0} | {key: value} | 0         | 0                       |",
-    "+---------------+------------------+--------------+-----------+-------------------------+",
+    r#"+---------------+---------------------------------------------------------------+--------------+-----------+-------------------------+"#,
+    r#"| path          | stats                                                         | tags         | baseRowId | defaultRowCommitVersion |"#,
+    r#"+---------------+---------------------------------------------------------------+--------------+-----------+-------------------------+"#,
+    r#"| empty.parquet | {"numRecords":0,"nullCount":{},"minValues":{},"maxValues":{}} | {key: value} | 0         | 0                       |"#,
+    r#"+---------------+---------------------------------------------------------------+--------------+-----------+-------------------------+"#,
 ])]
 #[case::two_relations_with_column_stats(&[
     add_with_stats("a", Stats {
@@ -82,13 +81,13 @@ fn action_batches(
         ..Stats::with_num_records(4)
     }),
 ], 8, &[
-    "+------+-------------------------------------------------------------------------------------------------------------+--------------+-----------+-------------------------+",
-    "| path | stats                                                                                                       | tags         | baseRowId | defaultRowCommitVersion |",
-    "+------+-------------------------------------------------------------------------------------------------------------+--------------+-----------+-------------------------+",
-    "| a    | {\"numRecords\":3,\"nullCount\":{\"physical.id\":1},\"minValues\":{\"physical.id\":-2},\"maxValues\":{\"physical.id\":4}} | {key: value} | 0         | 0                       |",
-    "| b    | {\"numRecords\":2,\"nullCount\":{\"physical.id\":0},\"minValues\":{\"physical.id\":1},\"maxValues\":{\"physical.id\":2}}  | {key: value} | 3         | 0                       |",
-    "| c    | {\"numRecords\":4,\"nullCount\":{\"physical.id\":2},\"minValues\":{\"physical.id\":5},\"maxValues\":{\"physical.id\":6}}  | {key: value} | 5         | 0                       |",
-    "+------+-------------------------------------------------------------------------------------------------------------+--------------+-----------+-------------------------+",
+    r#"+------+-------------------------------------------------------------------------------------------------------------+--------------+-----------+-------------------------+"#,
+    r#"| path | stats                                                                                                       | tags         | baseRowId | defaultRowCommitVersion |"#,
+    r#"+------+-------------------------------------------------------------------------------------------------------------+--------------+-----------+-------------------------+"#,
+    r#"| a    | {"numRecords":3,"nullCount":{"physical.id":1},"minValues":{"physical.id":-2},"maxValues":{"physical.id":4}} | {key: value} | 0         | 0                       |"#,
+    r#"| b    | {"numRecords":2,"nullCount":{"physical.id":0},"minValues":{"physical.id":1},"maxValues":{"physical.id":2}}  | {key: value} | 3         | 0                       |"#,
+    r#"| c    | {"numRecords":4,"nullCount":{"physical.id":2},"minValues":{"physical.id":5},"maxValues":{"physical.id":6}}  | {key: value} | 5         | 0                       |"#,
+    r#"+------+-------------------------------------------------------------------------------------------------------------+--------------+-----------+-------------------------+"#,
 ])]
 fn assembles_create_actions_with_commit_info_first(
     #[case] first: &[StagedAction],
@@ -121,7 +120,7 @@ fn assembles_create_actions_with_commit_info_first(
                 .cloned()
                 .map(|action| action.with_tags(json!({"key": "value"})))
                 .collect::<Vec<_>>();
-            txn.add_files_ref(make_ref(&executor, &actions)?);
+            txn.add_files_ref(make_ref(&executor, &actions)?)?;
         }
     }
 
@@ -214,24 +213,16 @@ fn assembles_create_actions_with_commit_info_first(
 }
 
 #[rstest]
-#[case::different_stats(add_with_stats("b", Stats::with_num_records(2)).with_stats_schema(
-    schema_ref! { nullable NUM_RECORDS: LONG, nullable "tightBounds": BOOLEAN }
-))]
-#[case::different_optional_columns(add_with_stats("b", Stats::with_num_records(2))
-    .with_stats_schema(schema_ref! { nullable NUM_RECORDS: LONG })
-    .with_tags(json!({"key": "value"}))
-)]
-fn rejects_add_relations_with_different_schemas(
+fn rejects_add_relations_with_different_optional_columns(
     #[values(false, true)] row_tracking: bool,
-    #[case] second: StagedAction,
 ) -> Result<()> {
-    // GIVEN: Staged adds differ in their stats schema or optional columns.
+    // GIVEN: Staged adds differ in their optional columns.
     let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
     let engine = SyncEngine::new();
     let executor = SyncPlanExecutor::default().get_scoped();
     let mut txn = create_table(
         tempdir.path().to_string_lossy(),
-        schema_ref! { not_null "id": LONG },
+        schema_ref! { not_null "physical.id": LONG },
         "test-engine",
         true,
     )
@@ -240,10 +231,12 @@ fn rejects_add_relations_with_different_schemas(
     .build(&engine, Box::new(FileSystemCommitter::new()))?;
     txn.add_files_ref(make_ref(
         &executor,
-        &[add_with_stats("a", Stats::with_num_records(3))
-            .with_stats_schema(schema_ref! { nullable NUM_RECORDS: LONG })],
-    )?);
-    txn.add_files_ref(make_ref(&executor, &[second])?);
+        &[add_with_stats("a", Stats::with_num_records(3))],
+    )?)?;
+    txn.add_files_ref(make_ref(
+        &executor,
+        &[add_with_stats("b", Stats::with_num_records(2)).with_tags(json!({"key": "value"}))],
+    )?)?;
 
     // WHEN/THEN: The raw union rejects incompatible input schemas during action preparation.
     assert_result_error_with_message(
@@ -264,8 +257,8 @@ fn assembles_append_without_row_tracking_fields() -> Result<()> {
     txn.add_files_ref(make_ref(
         &executor,
         &[add_with_stats("new.parquet", Stats::with_num_records(3))
-            .with_stats_schema(schema_ref! { nullable NUM_RECORDS: LONG })],
-    )?);
+            .with_stats_schema(txn.stats_schema()?)],
+    )?)?;
 
     let batches = txn.assemble_commit_batches(
         engine.as_ref(),
@@ -275,11 +268,11 @@ fn assembles_append_without_row_tracking_fields() -> Result<()> {
     assert!(batches.domain_metadata_changes.is_empty());
     assert_batches_sorted_eq!(
         vec![
-            "+-------------+------+------------------+------------+------------------+",
-            "| path        | size | modificationTime | dataChange | stats            |",
-            "+-------------+------+------------------+------------+------------------+",
-            "| new.parquet | 10   | 100              | true       | {\"numRecords\":3} |",
-            "+-------------+------+------------------+------------+------------------+",
+            r#"+-------------+------+------------------+------------+---------------------------------------------------------------+"#,
+            r#"| path        | size | modificationTime | dataChange | stats                                                         |"#,
+            r#"+-------------+------+------------------+------------+---------------------------------------------------------------+"#,
+            r#"| new.parquet | 10   | 100              | true       | {"numRecords":3,"nullCount":{},"minValues":{},"maxValues":{}} |"#,
+            r#"+-------------+------+------------------+------------+---------------------------------------------------------------+"#,
         ],
         &action_batches(
             &executor,
@@ -332,7 +325,7 @@ fn rejects_invalid_num_records_when_assigning_row_ids(#[case] stats: Stats) -> R
                 .with_stats_schema(stats_schema.clone()),
             add_with_stats("invalid.parquet", stats).with_stats_schema(stats_schema),
         ],
-    )?);
+    )?)?;
 
     // WHEN/THEN: Pre-commit validation rejects the invalid row count before action preparation.
     assert_result_error_with_message(txn.validate_file_actions(&executor), "numRecords");
@@ -412,41 +405,37 @@ fn assembles_domain_tombstones_and_preserves_remove_metadata(
             &executor,
             &[add_with_stats("new", Stats::with_num_records(2))
                 .with_tags(json!({"key": "value"}))
-                .with_stats_schema(schema_ref! { nullable NUM_RECORDS: LONG })],
+                .with_stats_schema(txn.stats_schema()?)],
         )?;
         if add_file {
-            txn.add_files_ref(adds.clone());
+            txn.add_files_ref(adds.clone())?;
         }
         if empty_add_relation {
             let empty_adds = PlanBuilder::relation_source(adds)
                 .filter(Predicate::FALSE)?
                 .build()?;
-            txn.add_files_ref(executor.execute_and_retain("empty_adds", empty_adds)?);
+            txn.add_files_ref(executor.execute_and_retain("empty_adds", empty_adds)?)?;
         }
     }
-    let schema = if with_parsed_stats {
-        schema_ref! {
-            nullable "stats_parsed": { nullable NUM_RECORDS: LONG },
-            ..(scan_row_schema().fields().rev()),
-        }
-    } else {
-        scan_row_schema()
-    };
+    let schema = scan_row_schema_with_parsed_columns(
+        with_parsed_stats.then(|| schema_ref! { nullable NUM_RECORDS: LONG }),
+        None,
+    )?;
     let mut remove = json!({
         "path": "old",
         "size": 10,
         "modificationTime": 50,
+        "stats": "{\"numRecords\":5}",
         "fileConstantValues": {
             "partitionValues": {}, "baseRowId": 12, "defaultRowCommitVersion": 0,
             "tags": {"key": "value"},
         },
     });
     if with_parsed_stats {
+        remove["stats"] = json!(null);
         remove[STATS_PARSED_NAME] = json!({"numRecords": 5});
-    } else {
-        remove["stats"] = json!("{\"numRecords\":5}");
     }
-    txn.remove_files_ref(stage_rows(&executor, schema, [remove])?);
+    txn.remove_files_ref(stage_rows(&executor, schema, [remove])?)?;
 
     // WHEN: A remove, optional add, and optional empty add relation are prepared with domain
     // removals.
@@ -515,11 +504,11 @@ fn assembles_domain_tombstones_and_preserves_remove_metadata(
     );
     assert_batches_sorted_eq!(
         vec![
-            "+-----------------+------------------+--------------+-----------+-------------------------+",
-            "| partitionValues | stats            | tags         | baseRowId | defaultRowCommitVersion |",
-            "+-----------------+------------------+--------------+-----------+-------------------------+",
-            "| {}              | {\"numRecords\":5} | {key: value} | 12        | 0                       |",
-            "+-----------------+------------------+--------------+-----------+-------------------------+",
+            r#"+-----------------+------------------+--------------+-----------+-------------------------+"#,
+            r#"| partitionValues | stats            | tags         | baseRowId | defaultRowCommitVersion |"#,
+            r#"+-----------------+------------------+--------------+-----------+-------------------------+"#,
+            r#"| {}              | {"numRecords":5} | {key: value} | 12        | 0                       |"#,
+            r#"+-----------------+------------------+--------------+-----------+-------------------------+"#,
         ],
         &action_batches(
             &executor,
@@ -536,12 +525,12 @@ fn assembles_domain_tombstones_and_preserves_remove_metadata(
     );
     let expected_domains = if add_file {
         vec![
-            "+-------------------+---------------------------+---------+",
-            "| domain            | configuration             | removed |",
-            "+-------------------+---------------------------+---------+",
-            "| app.config        | previous                  | true    |",
-            "| delta.rowTracking | {\"rowIdHighWaterMark\":21} | false   |",
-            "+-------------------+---------------------------+---------+",
+            r#"+-------------------+---------------------------+---------+"#,
+            r#"| domain            | configuration             | removed |"#,
+            r#"+-------------------+---------------------------+---------+"#,
+            r#"| app.config        | previous                  | true    |"#,
+            r#"| delta.rowTracking | {"rowIdHighWaterMark":21} | false   |"#,
+            r#"+-------------------+---------------------------+---------+"#,
         ]
     } else {
         vec![

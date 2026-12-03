@@ -174,8 +174,8 @@ pub struct ModeSelectionRequiresDeclarativePlans;
 ///         .with_execution_mode::<Declarative>()
 ///         .with_transaction_id("app", 1)
 ///         .build(engine, Box::new(FileSystemCommitter::new()))?;
-///     txn.add_files_ref(adds);
-///     txn.remove_files_ref(removes);
+///     txn.add_files_ref(adds)?;
+///     txn.remove_files_ref(removes)?;
 ///     Ok(txn.commit_declarative(executor)?)
 /// }
 /// ```
@@ -202,7 +202,7 @@ pub struct DeclarativeCommit;
 ///         .with_execution_mode::<Declarative>()
 ///         .with_table_properties([("app.version", "1")])
 ///         .build(engine, Box::new(FileSystemCommitter::new()))?;
-///     txn.add_files_ref(adds);
+///     txn.add_files_ref(adds)?;
 ///     Ok(txn.commit_declarative(executor)?)
 /// }
 /// ```
