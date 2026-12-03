@@ -188,7 +188,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             .map(String::as_str)
             .collect();
         let existing_domains = self
-            .read_snapshot()?
+            .require_read_snapshot()?
             .reader()
             .get_domain_metadatas_internal(engine, Some(&domains))?;
 
@@ -228,7 +228,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
                 let calculated = match row_tracking_high_watermark {
                     Some(metadata) => metadata.high_water_mark(),
                     None => self
-                        .read_snapshot()?
+                        .require_read_snapshot()?
                         .reader()
                         .get_row_tracking_high_water_mark(engine)?
                         .unwrap_or(ROW_TRACKING_INITIAL_HIGH_WATER_MARK),

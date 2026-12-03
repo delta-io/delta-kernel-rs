@@ -882,7 +882,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         let (read_protocol, read_metadata, max_published_version) = if is_create {
             (None, None, None)
         } else {
-            let snap = self.read_snapshot()?;
+            let snap = self.require_read_snapshot()?;
             let read_config = snap.table_configuration();
             (
                 Some(read_config.protocol().clone()),
@@ -1204,7 +1204,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
 
     // Returns the read snapshot. Returns an error if this is a create-table transaction.
     // To get the `Option<SnapshotRef>` directly, use the `read_snapshot_opt` field.
-    fn read_snapshot(&self) -> KernelResult<&Snapshot> {
+    fn require_read_snapshot(&self) -> KernelResult<&Snapshot> {
         self.read_snapshot_opt.as_deref().ok_or_else(|| {
             KernelError::internal_error("read_snapshot() called on create-table transaction")
         })
@@ -1233,7 +1233,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         // - The time at which the writer attempted the commit
         // - One millisecond later than the previous commit's inCommitTimestamp
         Ok(self
-            .read_snapshot()?
+            .require_read_snapshot()?
             .reader()
             .get_in_commit_timestamp(engine)?
             .map(|prev_ict| self.commit_timestamp.max(prev_ict + 1)))
