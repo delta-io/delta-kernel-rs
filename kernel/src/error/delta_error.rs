@@ -425,7 +425,7 @@ impl DeltaError {
         )
     }
 
-    /// Reports reconstructed state that disagrees with the version checksum.
+    /// Reports reconstructed transaction-log state that fails integrity checks.
     ///
     /// `mismatch` supplies preformatted diagnostic details, inserted verbatim into the message.
     /// Pass an empty string when details are unavailable.
