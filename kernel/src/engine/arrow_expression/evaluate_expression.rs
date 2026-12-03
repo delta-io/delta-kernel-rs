@@ -1257,9 +1257,9 @@ mod tests {
     use super::super::expected_timestamp_micros;
     use super::*;
     use crate::arrow::array::{
-        ArrayData as ArrowArrayData, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array,
-        Float32Array, Float64Array, Int32Array, Int64Array, LargeStringArray, ListArray,
-        MapBuilder, StringArray, StringBuilder, StructArray, TimestampMicrosecondArray,
+        ArrayData as ArrowArrayData, ArrayRef, BinaryArray, BooleanArray, Date32Array,
+        Decimal128Array, Float32Array, Float64Array, Int32Array, Int64Array, LargeStringArray,
+        ListArray, MapBuilder, StringArray, StringBuilder, StructArray, TimestampMicrosecondArray,
     };
     use crate::arrow::buffer::{OffsetBuffer, ScalarBuffer};
     use crate::arrow::datatypes::{
