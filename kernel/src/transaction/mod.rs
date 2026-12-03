@@ -17,7 +17,9 @@ use crate::expressions::ColumnName;
 use crate::log_segment::LogSegment;
 use crate::metrics::MetricId;
 use crate::path::{LogRoot, ParsedLogPath};
-use crate::scan::data_skipping::stats_schema::collation_bounds_schema;
+use crate::scan::data_skipping::stats_schema::{
+    StatsConfig, collation_bounds_schema, expected_stats_schema,
+};
 use crate::scan::log_replay::STATS_NAME;
 pub use crate::scan::log_replay::{CLUSTERING_PROVIDER_NAME, TAGS_NAME};
 use crate::schema::collation_utils::{COLLATION_STATS, valid_versioned_collation_identifier};
@@ -31,6 +33,7 @@ use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
 #[cfg(feature = "check-constraints-in-dev")]
 use crate::table_properties::CheckConstraint;
+use crate::table_properties::DataSkippingNumIndexedCols;
 use crate::utils::{PhantomType, require};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::version_as_i64;
@@ -631,6 +634,77 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         Ok(Arc::new(
             SchemaStructPatchBuilder::new()
                 .append(StructField::nullable(COLLATION_STATS, collations))
+                .build(&schema)?,
+        ))
+    }
+
+    /// Returns a typed statistics schema with collation and registered expression statistics.
+    ///
+    /// `expression_result_types` declares a field for each expression registration ID, with its
+    /// registered result type. IDs are 16 lowercase hexadecimal characters. Following the
+    /// [Expression Statistics RFC], `expressionStats` contains `minValues`, `maxValues`, and
+    /// `nullCount`, each keyed by registration ID. Bounds retain the result type, independently of
+    /// the input columns; null counts are LONG. Types without min/max statistics, such as Boolean
+    /// and Binary, have only null counts. The table's indexed-column limit does not filter these
+    /// expression results.
+    ///
+    /// Collation identifiers follow [`Self::stats_schema_with_collations`]. Empty expression
+    /// results return that method's schema without an `expressionStats` field.
+    ///
+    /// This constructs a serialization schema only. The caller supplies currently valid
+    /// registration IDs and result types from the table's registry. It does not register
+    /// expressions, enable the proposed writer feature, compute statistics, or add expression-based
+    /// data skipping.
+    ///
+    /// [Expression Statistics RFC]: https://github.com/delta-io/delta/pull/8248
+    pub fn stats_schema_with_extensions(
+        &self,
+        collation_identifiers: &[String],
+        expression_result_types: &StructType,
+    ) -> KernelResult<SchemaRef> {
+        for field in expression_result_types.fields() {
+            require!(
+                field.name().len() == 16
+                    && field
+                        .name()
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                KernelError::stats_validation(format!(
+                    "Invalid expression statistics registration ID '{}'",
+                    field.name()
+                ))
+            );
+            require!(
+                matches!(
+                    field.data_type(),
+                    DataType::Primitive(_) | DataType::Variant(_)
+                ) && field.data_type() != &DataType::VOID,
+                KernelError::stats_validation(format!(
+                    "Expression statistics result '{}' must have a primitive or variant type",
+                    field.name()
+                ))
+            );
+        }
+        let schema = self.stats_schema_with_collations(collation_identifiers)?;
+        if expression_result_types.num_fields() == 0 {
+            return Ok(schema);
+        }
+        let config = StatsConfig {
+            data_skipping_num_indexed_cols: Some(DataSkippingNumIndexedCols::AllColumns),
+            ..Default::default()
+        };
+        let expression_stats = expected_stats_schema(expression_result_types, &config, None, None)?;
+        let expression_stats = StructType::try_new(
+            expression_stats
+                .fields()
+                .filter(|field| {
+                    matches!(field.name().as_str(), MIN_VALUES | MAX_VALUES | NULL_COUNT)
+                })
+                .cloned(),
+        )?;
+        Ok(Arc::new(
+            SchemaStructPatchBuilder::new()
+                .append(StructField::nullable("expressionStats", expression_stats))
                 .build(&schema)?,
         ))
     }
@@ -2225,6 +2299,208 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn test_expression_stats_schema_uses_registration_ids_and_result_types() {
+        // GIVEN: expression results whose types differ from the source string column.
+        let engine = SyncEngine::in_memory();
+        let txn = create_table(
+            "memory:///t",
+            schema_ref! { nullable "name": STRING },
+            "test",
+            true,
+        )
+        .with_table_properties([("delta.dataSkippingNumIndexedCols", "0")])
+        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .unwrap();
+        let result_types = schema! {
+            nullable "9c41d2e07a35b816": STRING,
+            nullable "2be07f13c9d4a560": (DataType::decimal(38, 18).unwrap()),
+            nullable "e5a3910c7d24bf68": LONG,
+            nullable "71c0e4b2a9d35f86": BOOLEAN,
+            nullable "7d0c5e91a2b4f836": BINARY,
+        };
+
+        // WHEN: the caller requests the typed representation of registered expression statistics.
+        let schema = txn
+            .stats_schema_with_extensions(&[], &result_types)
+            .unwrap();
+
+        // THEN: registration IDs retain result types, independently of indexed source columns.
+
+        let bounds = schema! {
+            nullable "9c41d2e07a35b816": STRING,
+            nullable "2be07f13c9d4a560": (DataType::decimal(38, 18).unwrap()),
+            nullable "e5a3910c7d24bf68": LONG,
+        };
+        let counts = StructType::try_new(
+            result_types
+                .fields()
+                .map(|field| StructField::nullable(field.name(), DataType::LONG)),
+        )
+        .unwrap();
+        let expected = schema! {
+            nullable NULL_COUNT: (counts),
+            nullable MIN_VALUES: (bounds.clone()),
+            nullable MAX_VALUES: (bounds),
+        };
+        assert_eq!(
+            schema.field("expressionStats").unwrap().data_type(),
+            &DataType::from(expected)
+        );
+        assert!(schema.field(MIN_VALUES).is_none());
+        assert_eq!(
+            txn.stats_schema_with_extensions(&[], &schema! {}).unwrap(),
+            txn.stats_schema().unwrap()
+        );
+    }
+
+    #[rstest]
+    #[case::variant(DataType::unshredded_variant(), false)]
+    #[case::binary(DataType::BINARY, false)]
+    #[case::boolean(DataType::BOOLEAN, false)]
+    #[case::date(DataType::DATE, true)]
+    #[case::timestamp(DataType::TIMESTAMP, true)]
+    fn expression_statistics_preserve_supported_result_types(
+        #[case] data_type: DataType,
+        #[case] has_bounds: bool,
+    ) {
+        let engine = SyncEngine::in_memory();
+        let txn = create_table(
+            "memory:///t",
+            schema_ref! { nullable "name": STRING },
+            "test",
+            true,
+        )
+        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .unwrap();
+        let results =
+            StructType::try_new([StructField::nullable("9c41d2e07a35b816", data_type.clone())])
+                .unwrap();
+        let schema = txn.stats_schema_with_extensions(&[], &results).unwrap();
+        let counts = schema! { nullable "9c41d2e07a35b816": LONG };
+        let expected = if has_bounds {
+            schema! {
+                nullable NULL_COUNT: (counts),
+                nullable MIN_VALUES: (results.clone()),
+                nullable MAX_VALUES: (results),
+            }
+        } else {
+            schema! { nullable NULL_COUNT: (counts) }
+        };
+        assert_eq!(
+            schema.field("expressionStats").unwrap().data_type(),
+            &DataType::from(expected)
+        );
+    }
+
+    #[rstest]
+    #[case("")]
+    #[case("9c41d2e07a35b81")]
+    #[case("9C41D2E07A35B816")]
+    #[case("9c41d2e07a35b81g")]
+    #[case("minValues")]
+    fn test_expression_stats_schema_rejects_malformed_registration_ids(#[case] id: &str) {
+        let engine = SyncEngine::in_memory();
+        let txn = create_table(
+            "memory:///t",
+            schema_ref! { nullable "name": STRING },
+            "test",
+            true,
+        )
+        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .unwrap();
+        let types = StructType::try_new([StructField::nullable(id, DataType::STRING)]).unwrap();
+        assert!(txn.stats_schema_with_extensions(&[], &types).is_err());
+    }
+
+    #[test]
+    fn test_expression_stats_schema_includes_all_registrations() {
+        // GIVEN: more expression registrations than the default indexed-column limit.
+        let engine = SyncEngine::in_memory();
+        let txn = create_table(
+            "memory:///t",
+            schema_ref! { nullable "name": STRING },
+            "test",
+            true,
+        )
+        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .unwrap();
+        let types = StructType::try_new(
+            (0..40).map(|id| StructField::nullable(format!("{id:016x}"), DataType::INTEGER)),
+        )
+        .unwrap();
+        // WHEN: expression statistics and collation statistics share one serialization schema.
+        let schema = txn
+            .stats_schema_with_extensions(&["ICU.en_US.72".into()], &types)
+            .unwrap();
+
+        // THEN: every registration is retained alongside the versioned collation.
+        let counts = StructType::try_new(
+            types
+                .fields()
+                .map(|field| StructField::nullable(field.name(), DataType::LONG)),
+        )
+        .unwrap();
+        let expected = schema! {
+            nullable NULL_COUNT: (counts),
+            nullable MIN_VALUES: (types.clone()),
+            nullable MAX_VALUES: (types),
+        };
+        assert!(schema.field("statsWithCollation").is_some());
+        assert_eq!(
+            schema.field("expressionStats").unwrap().data_type(),
+            &DataType::from(expected)
+        );
+    }
+
+    #[rstest]
+    #[case(DataType::VOID)]
+    #[case(DataType::from(ArrayType::new(DataType::STRING, true)))]
+    #[case(DataType::from(schema! { nullable "nested": STRING }))]
+    fn test_expression_stats_schema_rejects_non_result_types(#[case] data_type: DataType) {
+        let engine = SyncEngine::in_memory();
+        let txn = create_table(
+            "memory:///t",
+            schema_ref! { nullable "name": STRING },
+            "test",
+            true,
+        )
+        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .unwrap();
+        let types =
+            StructType::try_new([StructField::nullable("9c41d2e07a35b816", data_type)]).unwrap();
+        assert!(txn.stats_schema_with_extensions(&[], &types).is_err());
+    }
+
+    #[rstest]
+    #[case::malformed(&["ICU.en_US"], "Invalid statistics collation")]
+    #[case::duplicate(&["ICU.en_US.72", "icu.EN_us.72"], "Duplicate statistics collation")]
+    fn expression_statistics_propagate_collation_validation(
+        #[case] identifiers: &[&str],
+        #[case] expected_message: &str,
+        #[values(false, true)] registered: bool,
+    ) {
+        let engine = SyncEngine::in_memory();
+        let transaction = create_table(
+            "memory:///t",
+            schema_ref! { nullable "name": STRING },
+            "test",
+            true,
+        )
+        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .unwrap();
+        let results = if registered {
+            schema! { nullable "9c41d2e07a35b816": LONG }
+        } else {
+            schema! {}
+        };
+        let identifiers: Vec<_> = identifiers.iter().map(|id| (*id).to_owned()).collect();
+        let error = transaction
+            .stats_schema_with_extensions(&identifiers, &results)
+            .unwrap_err();
+        assert!(error.to_string().contains(expected_message), "{error}");
     }
 
     #[test]
