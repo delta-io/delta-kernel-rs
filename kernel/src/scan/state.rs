@@ -173,6 +173,9 @@ impl ScanMetadata {
             callback,
             transforms: &self.scan_file_transforms,
             context,
+            // Bound recursive typed deserialization; deeper unknown fields use serde_json's
+            // iterative ignore path in parse_stats.
+            stats_json_buffers: simd_json::Buffers::with_max_depth(128, 128),
         };
         visitor.visit_rows_of(&self.scan_files)?;
         Ok(visitor.context)
@@ -183,6 +186,7 @@ struct ScanFileVisitor<'a, T> {
     callback: ScanCallback<T>,
     transforms: &'a [Option<ExpressionRef>],
     context: T,
+    stats_json_buffers: simd_json::Buffers,
 }
 impl<T> FilteredRowVisitor for ScanFileVisitor<'_, T> {
     fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
@@ -208,14 +212,7 @@ impl<T> FilteredRowVisitor for ScanFileVisitor<'_, T> {
                 let size = getters[1].get(row_index, "scanFile.size")?;
                 let modification_time: i64 = getters[2].get(row_index, "add.modificationTime")?;
                 let stats: Option<String> = getters[3].get_opt(row_index, "scanFile.stats")?;
-                let stats: Option<Stats> =
-                    stats.and_then(|json| match serde_json::from_str(json.as_str()) {
-                        Ok(stats) => Some(stats),
-                        Err(e) => {
-                            warn!("Invalid stats string in Add file {json}: {}", e);
-                            None
-                        }
-                    });
+                let stats = parse_stats(stats, &mut self.stats_json_buffers);
 
                 let dv_index = SCAN_ROW_SCHEMA
                     .index_of("deletionVector")
@@ -240,6 +237,24 @@ impl<T> FilteredRowVisitor for ScanFileVisitor<'_, T> {
     }
 }
 
+fn parse_stats(json: Option<String>, buffers: &mut simd_json::Buffers) -> Option<Stats> {
+    json.and_then(|json| {
+        let mut bytes = json.as_bytes().to_vec();
+        match simd_json::serde::from_slice_with_buffers(&mut bytes, buffers) {
+            Ok(stats) => Some(stats),
+            // serde_json skips unknown fields iteratively, so retry it when bounded simd parsing
+            // rejects deep stats. It also preserves serde_json's diagnostic for invalid input.
+            Err(_) => match serde_json::from_str(json.as_str()) {
+                Ok(stats) => Some(stats),
+                Err(e) => {
+                    warn!("Invalid stats string in Add file {json}: {}", e);
+                    None
+                }
+            },
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
@@ -249,6 +264,51 @@ mod tests {
     use crate::scan::COMMIT_READ_SCHEMA;
     use crate::scan::state::{DvInfo, ScanFile};
     use crate::scan::test_utils::{add_batch_simple, run_with_validate_callback};
+
+    #[rstest]
+    #[case::escaped_and_nested(
+        r#"{"numRecords":10,"unknown":"quote \" slash \\ snowman \u2603","nested":{"values":[true,null,3.25]}}"#,
+        Some(10),
+    )]
+    #[case::oversized_unknown_integer(
+        r#"{"numRecords":10,"unknown":18446744073709551616}"#,
+        Some(10)
+    )]
+    #[case::maximum_num_records(r#"{"numRecords":18446744073709551615}"#, Some(u64::MAX))]
+    #[case::negative_num_records(r#"{"numRecords":-1}"#, None)]
+    #[case::fractional_num_records(r#"{"numRecords":10.0}"#, None)]
+    #[case::overflowed_num_records(r#"{"numRecords":18446744073709551616}"#, None)]
+    #[case::duplicate_num_records(r#"{"numRecords":1,"numRecords":2}"#, None)]
+    #[case::invalid_json(r#"{not json"#, None)]
+    fn parses_scan_stats_and_ignores_unknown_fields(
+        #[case] json: &str,
+        #[case] expected: Option<u64>,
+    ) {
+        let mut buffers = simd_json::Buffers::with_max_depth(128, 128);
+        let stats = super::parse_stats(Some(json.to_owned()), &mut buffers);
+        assert_eq!(stats.map(|stats| stats.num_records), expected);
+    }
+
+    #[test]
+    fn scan_stats_deep_unknown_fields_match_serde_json() {
+        let mut buffers = simd_json::Buffers::with_max_depth(128, 128);
+        for depth in [127, 128, 129, 256] {
+            // GIVEN: stats whose ignored fields can exceed the SIMD parser's nesting budget.
+            let json = format!(
+                "{{\"numRecords\":10,\"nested\":{}0{}}}",
+                "[".repeat(depth),
+                "]".repeat(depth)
+            );
+            let expected = serde_json::from_str::<super::Stats>(&json)
+                .ok()
+                .map(|stats| stats.num_records);
+            // WHEN: the bounded parser falls back to serde_json for deeper inputs.
+            let actual =
+                super::parse_stats(Some(json), &mut buffers).map(|stats| stats.num_records);
+            // THEN: the record count matches typed deserialization at every tested depth.
+            assert_eq!(actual, expected, "nesting depth {depth}");
+        }
+    }
 
     #[rstest]
     #[case::negative(-1)]
