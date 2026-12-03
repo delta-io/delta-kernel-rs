@@ -713,18 +713,11 @@ impl PlanBuilder {
     ///
     /// # Example
     /// ```
-    /// # use std::sync::Arc;
     /// # use delta_kernel::PlanBuilder;
     /// # use delta_kernel::expressions::column_name;
-    /// # use delta_kernel::schema::{DataType, StructField, StructType};
-    /// let files = Arc::new(StructType::try_new([
-    ///     StructField::not_null("path", DataType::STRING),
-    ///     StructField::not_null("size", DataType::LONG),
-    /// ])?);
-    /// let dvs = Arc::new(StructType::try_new([
-    ///     StructField::not_null("file", DataType::STRING),
-    ///     StructField::nullable("dv", DataType::STRING),
-    /// ])?);
+    /// # use delta_kernel::schema::schema_ref;
+    /// let files = schema_ref! { not_null "path": STRING, not_null "size": LONG };
+    /// let dvs = schema_ref! { not_null "file": STRING, nullable "dv": STRING };
     /// let files = PlanBuilder::values(files, vec![vec!["a".into(), 10i64.into()]])?;
     /// let dvs = PlanBuilder::values(dvs, vec![vec!["a".into(), "x".into()]])?;
     /// let plan = files

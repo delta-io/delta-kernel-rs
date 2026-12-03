@@ -6,15 +6,19 @@ use std::sync::Arc;
 use super::plan::encode_arrays_as_rows;
 use crate::arrow::array::{Array as _, ArrayRef, AsArray as _, RecordBatch, UInt32Array};
 use crate::arrow::buffer::NullBuffer;
-use crate::arrow::compute::{interleave_record_batch, take_record_batch};
+use crate::arrow::compute::{
+    CastOptions, cast_with_options, interleave_record_batch, take_record_batch,
+};
 use crate::arrow::datatypes::{
     DataType as ArrowDataType, Float32Type, Float64Type, Schema as ArrowSchema,
 };
 use crate::arrow::row::OwnedRow;
 use crate::engine::arrow_conversion::TryFromKernel as _;
 use crate::engine::arrow_expression::extract_column;
+use crate::engine::arrow_utils::coerce_columns_to_schema;
 use crate::expressions::ColumnName;
 use crate::plans::ir::nodes::InnerJoin;
+use crate::schema::StructType;
 use crate::{KernelError, KernelResult};
 
 /// Position of a row as `(batch index, row index)`.
@@ -29,7 +33,7 @@ pub(super) fn eval_inner_join(
     left: &[RecordBatch],
     right: &[RecordBatch],
 ) -> KernelResult<Vec<RecordBatch>> {
-    let right_rows = index_rows_by_key(right, &join.right_keys)?;
+    let right_index = index_rows_by_key(right, &join.right_keys, &join.schema)?;
     let right_batches = Vec::from_iter(right);
     let output_schema = Arc::new(ArrowSchema::try_from_kernel(&join.schema)?);
     let mut left_keys_seen = HashSet::new();
@@ -37,12 +41,12 @@ pub(super) fn eval_inner_join(
     for batch in left {
         let mut left_matches = Vec::new();
         let mut right_matches = Vec::new();
-        let keys = encode_non_null_keys(batch, &join.left_keys)?;
+        let keys = encode_non_null_keys(batch, &join.left_keys, &join.schema)?;
         for (row_idx, key) in keys.into_iter().enumerate() {
             let Some(key) = key else {
                 continue;
             };
-            if let Some(&right_row) = right_rows.get(&key) {
+            if let Some(&right_row) = right_index.get(&key) {
                 left_matches.push(u32::try_from(row_idx).map_err(KernelError::internal_error)?);
                 right_matches.push(right_row);
             }
@@ -55,7 +59,9 @@ pub(super) fn eval_inner_join(
         }
         let left_rows = take_record_batch(batch, &UInt32Array::from(left_matches))?;
         let right_rows = interleave_record_batch(&right_batches, &right_matches)?;
+        // Inputs may use another Arrow layout of a declared type, such as `Utf8View` for STRING.
         let columns = [left_rows.columns(), right_rows.columns()].concat();
+        let columns = coerce_columns_to_schema(columns, &output_schema)?;
         output.push(RecordBatch::try_new(Arc::clone(&output_schema), columns)?);
     }
     Ok(output)
@@ -66,10 +72,14 @@ pub(super) fn eval_inner_join(
 fn index_rows_by_key(
     input: &[RecordBatch],
     keys: &[ColumnName],
+    join_schema: &StructType,
 ) -> KernelResult<HashMap<OwnedRow, RowPosition>> {
     let mut rows = HashMap::new();
     for (batch_idx, batch) in input.iter().enumerate() {
-        for (row_idx, key) in encode_non_null_keys(batch, keys)?.into_iter().enumerate() {
+        for (row_idx, key) in encode_non_null_keys(batch, keys, join_schema)?
+            .into_iter()
+            .enumerate()
+        {
             let Some(key) = key else {
                 continue;
             };
@@ -84,11 +94,14 @@ fn index_rows_by_key(
 /// Encodes the `keys` of each row of `batch`, or `None` for a row with a NULL key part.
 ///
 /// A nested key is NULL when its leaf or any struct on its path is NULL. Arrow does not fold a
-/// parent struct's NULLs into its children, so every level of the path is checked. Float keys are
-/// normalized so that SQL-equal values encode equally.
+/// parent struct's NULLs into its children, so every level of the path is checked.
+///
+/// Each key is cast to its type in `join_schema`, so both inputs encode keys with the same Arrow
+/// layout. Float keys are then normalized so that SQL-equal values encode equally.
 fn encode_non_null_keys(
     batch: &RecordBatch,
     keys: &[ColumnName],
+    join_schema: &StructType,
 ) -> KernelResult<Vec<Option<OwnedRow>>> {
     let mut key_nulls: Option<NullBuffer> = None;
     let mut key_arrays = Vec::with_capacity(keys.len());
@@ -97,6 +110,13 @@ fn encode_non_null_keys(
             let array = extract_column(batch, &key.path()[..depth])?;
             key_nulls = NullBuffer::union(key_nulls.as_ref(), array.logical_nulls().as_ref());
             if depth == key.path().len() {
+                let key_type =
+                    ArrowDataType::try_from_kernel(join_schema.field_at(key)?.data_type())?;
+                let options = CastOptions {
+                    safe: false,
+                    ..Default::default()
+                };
+                let array = cast_with_options(&array, &key_type, &options)?;
                 key_arrays.push(normalize_floats(array));
             }
         }
@@ -113,8 +133,8 @@ fn encode_non_null_keys(
         .collect())
 }
 
-/// Maps `-0.0` to `0.0` and every NaN to one canonical NaN, so float keys follow SQL equality and
-/// match the way Spark normalizes join keys. Other arrays are returned unchanged.
+/// Maps `-0.0` to `0.0` and every NaN to one canonical NaN, the way Spark normalizes float join
+/// keys. Other arrays are returned unchanged.
 fn normalize_floats(array: ArrayRef) -> ArrayRef {
     // IEEE addition gives `-0.0 + 0.0 == +0.0` and leaves every other non-NaN value unchanged.
     match array.data_type() {
@@ -149,14 +169,15 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::arrow::array::{Float64Array, Int64Array, StringArray, StructArray};
+    use crate::arrow::array::{Float32Array, Float64Array, Int64Array, StringArray, StructArray};
     use crate::arrow::buffer::NullBuffer;
+    use crate::arrow::compute::cast;
     use crate::arrow::util::pretty::pretty_format_batches;
     use crate::engine::arrow_data::EngineDataArrowExt as _;
     use crate::engine::sync::plan::SyncPlanExecutor;
     use crate::expressions::column_name;
     use crate::plans::{Operation, PlanBuilder, PlanExecutor as _};
-    use crate::schema::{SchemaRef, schema, schema_ref};
+    use crate::schema::{DataType, SchemaRef, schema, schema_ref};
     use crate::unit_test_utils::assert_result_error_with_message;
 
     fn left_schema() -> SchemaRef {
@@ -334,17 +355,39 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn inner_join_matches_sql_equal_float_keys() -> KernelResult<()> {
-        // GIVEN: float keys where `-0.0` and `0.0`, and NaNs with different bits, are SQL-equal.
-        let left_schema = schema_ref! { not_null "x": DOUBLE };
-        let right_schema = schema_ref! { not_null "y": DOUBLE, not_null "tag": STRING };
+    /// Builds a FLOAT or DOUBLE array. A NaN other than `f64::NAN` maps to a FLOAT NaN with other
+    /// bits than `f32::NAN`.
+    fn float_array(data_type: &DataType, values: &[f64]) -> ArrayRef {
+        if data_type == &DataType::DOUBLE {
+            return Arc::new(Float64Array::from(values.to_vec()));
+        }
+        let to_f32 = |v: f64| match v {
+            v if v.is_nan() && v.to_bits() != f64::NAN.to_bits() => {
+                f32::from_bits(f32::NAN.to_bits() ^ 1)
+            }
+            v => v as f32,
+        };
+        Arc::new(Float32Array::from_iter_values(
+            values.iter().copied().map(to_f32),
+        ))
+    }
+
+    #[rstest]
+    fn inner_join_matches_sql_equal_float_keys(
+        #[values(DataType::FLOAT, DataType::DOUBLE)] data_type: DataType,
+    ) -> KernelResult<()> {
+        // GIVEN: float keys where `-0.0` and `0.0` are equal, and NaNs with different bits.
+        let left_schema = schema_ref! { not_null "x": (data_type.clone()) };
+        let right_schema =
+            schema_ref! { not_null "y": (data_type.clone()), not_null "tag": STRING };
         let other_nan = f64::from_bits(f64::NAN.to_bits() ^ 1);
-        let left_keys = Float64Array::from(vec![-0.0, other_nan]);
-        let left_batch = batch(&left_schema, vec![Arc::new(left_keys)]);
-        let right_keys = Float64Array::from(vec![0.0, f64::NAN]);
-        let tags = StringArray::from(vec!["zero", "nan"]);
-        let right_batch = batch(&right_schema, vec![Arc::new(right_keys), Arc::new(tags)]);
+        let left_batch = batch(
+            &left_schema,
+            vec![float_array(&data_type, &[-0.0, other_nan])],
+        );
+        let right_keys = float_array(&data_type, &[0.0, f64::NAN]);
+        let tags = Arc::new(StringArray::from(vec!["zero", "nan"]));
+        let right_batch = batch(&right_schema, vec![right_keys, tags]);
         let join = InnerJoin::try_new(
             &left_schema,
             &right_schema,
@@ -357,21 +400,21 @@ mod tests {
 
         // THEN: both left rows match, and the left key values are emitted unchanged.
         let tags = Vec::from_iter(output[0].column(2).as_string::<i32>().iter().flatten());
-        let left_values = output[0].column(0).as_primitive::<Float64Type>();
+        let left_values = cast(output[0].column(0), &ArrowDataType::Float64)?;
+        let left_values = left_values.as_primitive::<Float64Type>();
         assert_eq!(tags, ["zero", "nan"]);
         assert!(left_values.value(0).is_sign_negative());
         assert!(left_values.value(1).is_nan());
         Ok(())
     }
 
-    #[test]
-    fn inner_join_rejects_sql_equal_float_keys_as_duplicates() {
-        let left_schema = schema_ref! { not_null "x": DOUBLE };
-        let right_schema = schema_ref! { not_null "y": DOUBLE };
-        let left_batch = batch(
-            &left_schema,
-            vec![Arc::new(Float64Array::from(vec![0.0, -0.0]))],
-        );
+    #[rstest]
+    fn inner_join_rejects_sql_equal_float_keys_as_duplicates(
+        #[values(DataType::FLOAT, DataType::DOUBLE)] data_type: DataType,
+    ) {
+        let left_schema = schema_ref! { not_null "x": (data_type.clone()) };
+        let right_schema = schema_ref! { not_null "y": (data_type.clone()) };
+        let left_batch = batch(&left_schema, vec![float_array(&data_type, &[0.0, -0.0])]);
         let join = InnerJoin::try_new(
             &left_schema,
             &right_schema,
@@ -383,6 +426,56 @@ mod tests {
         let result = eval_inner_join(&join, &[left_batch], &[]);
 
         assert_result_error_with_message(result, "left input has a duplicate key");
+    }
+
+    /// Casts every `Utf8` column of `batch` to `Utf8View`.
+    fn with_string_views(batch: RecordBatch) -> RecordBatch {
+        let columns = Vec::from_iter(batch.columns().iter().map(
+            |column| match column.data_type() {
+                ArrowDataType::Utf8 => cast(column, &ArrowDataType::Utf8View).unwrap(),
+                _ => Arc::clone(column),
+            },
+        ));
+        let fields = Vec::from_iter(batch.schema().fields().iter().zip(&columns).map(
+            |(field, column)| {
+                field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(column.data_type().clone())
+            },
+        ));
+        RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap()
+    }
+
+    #[rstest]
+    fn inner_join_accepts_string_view_inputs(
+        #[values(false, true)] left_views: bool,
+        #[values(false, true)] right_views: bool,
+    ) -> KernelResult<()> {
+        // GIVEN: inputs whose STRING key and payload columns may use the `Utf8View` layout.
+        let mut left_batch = left(&[Some("a"), Some("b")], &[10, 20]);
+        let mut right_batch = right(&[Some("b"), Some("c")], &["x", "y"]);
+        if left_views {
+            left_batch = with_string_views(left_batch);
+        }
+        if right_views {
+            right_batch = with_string_views(right_batch);
+        }
+
+        // WHEN: the join runs.
+        let output = join_path_with_file(&[left_batch], &[right_batch])?;
+
+        // THEN: keys match across layouts and the output uses the declared `Utf8` layout.
+        let expected = "\
++------+------+------+----+
+| path | size | file | dv |
++------+------+------+----+
+| b    | 20   | b    | x  |
++------+------+------+----+";
+        assert_eq!(pretty(&output), expected);
+        assert_eq!(output[0].column(0).data_type(), &ArrowDataType::Utf8);
+        assert_eq!(output[0].column(3).data_type(), &ArrowDataType::Utf8);
+        Ok(())
     }
 
     #[rstest]

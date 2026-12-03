@@ -26,9 +26,9 @@ use crate::{FileMeta, KernelError, KernelResult};
 /// documenting that operator's semantics, invariants, and output shape.
 ///
 /// An operator that reshapes its rows carries a `schema` field holding its output schema. Sources,
-/// projections, aggregations, and file scans take it from the caller. Operators that add columns,
-/// such as joins and prefix sums, derive it from their inputs in `try_new`. File writes emit
-/// [`FILE_META_SCHEMA`] followed by any configured statistics; see [`WriteParquet`].
+/// projections, and file scans take it from the caller. Aggregations, inner joins, and prefix sums
+/// derive it from their inputs when they are built. File writes emit [`FILE_META_SCHEMA`] followed
+/// by any configured statistics; see [`WriteParquet`].
 /// The remaining operators inherit an input's schema; each payload's docs name which input.
 #[derive(Debug, Clone, Display, From)]
 #[strum(serialize_all = "snake_case")]
@@ -1395,8 +1395,10 @@ pub struct SemiJoin {
 ///   type.
 /// - Keys compare with SQL equality (`=`): a row whose key has a NULL part never matches, even a
 ///   NULL key on the other side. A nested key is NULL when its leaf or any struct on its path is
-///   NULL. Such rows are dropped from the output. Float keys follow SQL equality, so `0.0` matches
-///   `-0.0` and NaN matches NaN.
+///   NULL. Such rows are dropped from the output. To match keys with nullable parts, such as a
+///   deletion vector id that is NULL for files without one, project the NULLs to a non-NULL value
+///   first.
+/// - Float keys are normalized as in Spark: `0.0` matches `-0.0`, and all NaNs match each other.
 /// - Key columns from both sides stay in the output.
 ///
 /// # Implementation Contract
