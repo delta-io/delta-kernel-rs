@@ -22,7 +22,7 @@ use crate::expressions::{
 use crate::plans::ir::nodes::{
     Agg, Aggregate, DynamicScan, FileType, Filter, JoinKey, JoinKeyField, JoinKeyType, Operator,
     PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, Values, WriteJson,
-    WriteParquet,
+    WriteParquet, WriteParquetFiles,
 };
 use crate::plans::ir::plan::{Plan, PlanNode};
 use crate::plans::{IoOperation, Operation};
@@ -159,6 +159,7 @@ impl From<&Operator> for proto_plan::Operator {
             Operator::PrefixSum(n) => Op::PrefixSum(n.into()),
             Operator::WriteJson(n) => Op::WriteJson(n.into()),
             Operator::WriteParquet(n) => Op::WriteParquet(n.into()),
+            Operator::WriteParquetFiles(n) => Op::WriteParquetFiles(n.into()),
             Operator::SemiJoin(n) => Op::SemiJoin(n.into()),
             Operator::UnionAll(_) => Op::UnionAll(proto_plan::UnionAllNode {}),
         };
@@ -256,6 +257,16 @@ impl From<&WriteParquet> for proto_plan::WriteParquetNode {
                     agg: Some((&stats.agg).into()),
                 })
                 .collect(),
+        }
+    }
+}
+
+impl From<&WriteParquetFiles> for proto_plan::WriteParquetFilesNode {
+    fn from(node: &WriteParquetFiles) -> Self {
+        Self {
+            write_schema: Some(node.write_schema.as_ref().into()),
+            base_url: node.base_url.to_string(),
+            file_name_template: node.file_name_template.clone(),
         }
     }
 }
@@ -1180,7 +1191,7 @@ mod tests {
     use crate::plans::ir::nodes::{
         Agg, Aggregate, DynamicScan, FILE_META_SCHEMA, FileType, Filter, JoinKey, JoinKeyField,
         JoinKeyType, Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet,
-        SemiJoin, StatsAgg, UnionAll, Values, WriteJson, WriteParquet,
+        SemiJoin, StatsAgg, UnionAll, Values, WriteJson, WriteParquet, WriteParquetFiles,
     };
     use crate::plans::ir::plan::{Plan, PlanNode};
     use crate::plans::proto::expressions::expression::Kind as ExprKind;
@@ -1547,6 +1558,10 @@ mod tests {
     #[case(Operator::WriteParquet(WriteParquet::new(
         sample_schema(), Url::parse("memory:///out.parquet").unwrap(),
     )), "write_parquet")]
+    #[case(Operator::WriteParquetFiles(WriteParquetFiles {
+        write_schema: sample_schema(), base_url: Url::parse("memory:///files/").unwrap(),
+        file_name_template: "part-{uuid}.parquet".into(),
+    }), "write_parquet_files")]
     fn from_operator(#[case] op: Operator, #[case] expected: &str) {
         use proto_plan::operator::Op;
         let kind = match proto_plan::Operator::from(&op).op.unwrap() {
@@ -1563,6 +1578,12 @@ mod tests {
             Op::UnionAll(_) => "union_all",
             Op::WriteJson(_) => "write_json",
             Op::WriteParquet(_) => "write_parquet",
+            Op::WriteParquetFiles(node) => {
+                assert_eq!(node.write_schema, Some(sample_schema().as_ref().into()));
+                assert_eq!(node.base_url, "memory:///files/");
+                assert_eq!(node.file_name_template, "part-{uuid}.parquet");
+                "write_parquet_files"
+            }
         };
         assert_eq!(kind, expected);
     }
