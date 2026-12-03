@@ -2012,6 +2012,20 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn float_statistics_reject_mismatched_arrays(
+        #[values(false, true)] double: bool,
+        #[values(Agg::Min, Agg::Max)] agg: Agg,
+    ) {
+        let column: ArrayRef = Arc::new(Int32Array::from(vec![1]));
+        let result = if double {
+            agg_float::<Float64Type>(&column, agg)
+        } else {
+            agg_float::<Float32Type>(&column, agg)
+        };
+        assert_result_error_with_message(result, "Failed to downcast column to PrimitiveArray");
+    }
+
+    #[rstest::rstest]
     #[case::finite_and_nan(
         vec![Some(f64::from_bits(0xfff8_0000_0000_0000)), Some(1.0), None],
         Some(1.0), Some(f64::NAN)

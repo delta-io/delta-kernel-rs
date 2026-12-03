@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use delta_kernel::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT, NUM_RECORDS};
 use delta_kernel::arrow::array::{
-    ArrayRef, BinaryArray, Float32Array, Float64Array, Int64Array, ListArray, MapArray,
-    RecordBatch, StringArray, StructArray,
+    ArrayRef, BinaryArray, Decimal128Array, Float32Array, Float64Array, Int64Array, ListArray,
+    MapArray, RecordBatch, StringArray, StructArray,
 };
 use delta_kernel::arrow::buffer::{NullBuffer, OffsetBuffer};
 use delta_kernel::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
@@ -23,6 +23,48 @@ use test_utils::{
 use url::Url;
 
 use crate::common::write_utils::set_table_properties;
+
+#[tokio::test]
+async fn numeric_statistics_preserve_exact_values_in_commit()
+-> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: decimals and signed integer limits alongside both floating-point infinities.
+    let schema = schema_ref! {
+        nullable "amount": (DataType::decimal(19, 2)?),
+        nullable "reading": DOUBLE,
+        nullable "count": LONG,
+    };
+    let (_directory, table_path, engine) = test_table_setup()?;
+    let table_url = Url::from_directory_path(&table_path).unwrap();
+    let snapshot =
+        create_table_and_load_snapshot(&table_path, schema.clone(), engine.as_ref(), &[])?;
+    let arrow_schema: ArrowSchema = schema.as_ref().try_into_arrow()?;
+    let amount = 1_234_567_890_123_456_690i128;
+    let amounts = Decimal128Array::from(vec![-amount, amount]).with_precision_and_scale(19, 2)?;
+    let batch = RecordBatch::try_new(
+        Arc::new(arrow_schema),
+        vec![
+            Arc::new(amounts),
+            Arc::new(Float64Array::from(vec![f64::NEG_INFINITY, f64::INFINITY])),
+            Arc::new(Int64Array::from(vec![i64::MIN, i64::MAX])),
+        ],
+    )?;
+
+    // WHEN: the engine collects statistics and commits them through typed add-files metadata.
+    write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new()).await?;
+    let adds = read_actions_from_commit(&table_url, 1, "add")?;
+    let raw = adds[0]["stats"].as_str().unwrap();
+
+    // THEN: the commit retains exact decimal tokens, integer limits, and non-finite values.
+    assert!(raw.contains(r#""amount":12345678901234566.90"#), "{raw}");
+    assert!(raw.contains(r#""amount":-12345678901234566.90"#), "{raw}");
+    let stats: serde_json::Value = serde_json::from_str(raw)?;
+    assert_eq!(stats[MIN_VALUES]["reading"], "-Infinity");
+    assert_eq!(stats[MAX_VALUES]["reading"], "Infinity");
+    assert_eq!(stats[MIN_VALUES]["count"], i64::MIN);
+    assert_eq!(stats[MAX_VALUES]["count"], i64::MAX);
+    assert_eq!(stats[NUM_RECORDS], 2);
+    Ok(())
+}
 
 #[rstest::rstest]
 #[tokio::test]
