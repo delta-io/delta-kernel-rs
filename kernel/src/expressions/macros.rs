@@ -29,7 +29,8 @@ use delta_kernel_derive::pub_macro;
 /// Expression construction delegates to the existing builders without resolving types or
 /// evaluating rows. Other Rust expressions must appear inside `lit` or `path` arguments.
 /// AND/OR preserve [`Predicate::junction`](crate::expressions::Predicate::junction)
-/// normalization: empty AND is TRUE, empty OR is FALSE, and single-input junctions unwrap.
+/// normalization: empty AND is TRUE, empty OR is FALSE, single-input junctions unwrap, and
+/// nested junctions with the same operator recursively flatten.
 /// Invalid call shapes, unknown builders, unsupported operators, and unsupported literal types
 /// fail to compile. Chained comparisons require separate comparisons inside `and`.
 ///
@@ -240,8 +241,8 @@ mod tests {
     use rstest::rstest;
 
     use crate::expressions::{
-        BinaryPredicateOp, Expression, Predicate, Scalar, UnaryPredicateOp, col, expr, lit,
-        null_lit,
+        BinaryPredicateOp, Expression, JunctionPredicate, JunctionPredicateOp, Predicate, Scalar,
+        UnaryPredicateOp, col, expr, lit, null_lit,
     };
     use crate::schema::DataType;
 
@@ -352,6 +353,17 @@ mod tests {
         Expression::from_pred(Predicate::and_from([
             Predicate::column(["a"]), Predicate::column(["b"]), Predicate::column(["c"]),
         ])),
+    )]
+    #[case::nested_and(
+        expr!(and(and(col("a"), col("b")), col("c"))),
+        Expression::from_pred(Predicate::Junction(JunctionPredicate {
+            op: JunctionPredicateOp::And,
+            preds: vec![
+                Predicate::column(["a"]),
+                Predicate::column(["b"]),
+                Predicate::column(["c"]),
+            ],
+        })),
     )]
     #[case::or_empty(expr!(or()), Expression::from_pred(Predicate::FALSE))]
     #[case::or_single(expr!(or(col("a"))), col!("a"))]

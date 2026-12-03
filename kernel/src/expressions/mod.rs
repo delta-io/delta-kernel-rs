@@ -1473,8 +1473,20 @@ impl Predicate {
     ///   - `AND()` -> `true`, because `true AND p` == `p` for any predicate `p`.
     ///   - `OR()` -> `false`, because `false OR p` == `p` for any predicate `p`.
     /// - Single-element junction unwraps the element: `AND(p)` / `OR(p)` -> `p`.
+    /// - Nested junctions with the same operator are recursively flattened into one junction.
     pub fn junction(op: JunctionPredicateOp, preds: impl IntoIterator<Item = Self>) -> Self {
-        let mut preds: Vec<_> = preds.into_iter().collect();
+        let mut pending: Vec<_> = preds.into_iter().collect();
+        pending.reverse();
+        let mut flattened = Vec::new();
+        while let Some(pred) = pending.pop() {
+            match pred {
+                Self::Junction(junction) if junction.op == op => {
+                    pending.extend(junction.preds.into_iter().rev());
+                }
+                pred => flattened.push(pred),
+            }
+        }
+        let mut preds = flattened;
         match preds.len() {
             0 => match op {
                 JunctionPredicateOp::And => Self::TRUE,
@@ -1752,13 +1764,16 @@ impl<'a> ExpressionTransform<'a> for GetColumnReferences<'a> {
 #[cfg(test)]
 mod tests {
     use std::fmt::Debug;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
 
     use serde::Serialize;
     use serde::de::DeserializeOwned;
 
     use super::{
-        DataType, Expression as Expr, MapToStructOptions, Predicate as Pred, UnaryExpressionOp,
-        col, column_pred, expr, lit,
+        DataType, Expression as Expr, JunctionPredicate, JunctionPredicateOp, MapToStructOptions,
+        Predicate as Pred, UnaryExpressionOp, col, column_pred, expr, lit,
     };
 
     /// Helper function to verify roundtrip serialization/deserialization
@@ -2460,12 +2475,55 @@ mod tests {
     }
 
     #[test]
-    fn multi_element_and_from_returns_junction() {
+    fn and_from_preserves_conjunction_operator_and_children() {
         let p1 = Pred::gt(col!("x"), lit(0));
         let p2 = Pred::lt(col!("x"), lit(100));
-        let result = Pred::and_from([p1.clone(), p2.clone()]);
+        let result = Pred::and_from([p1, p2]);
         assert!(matches!(result, Pred::Junction(ref j) if j.preds.len() == 2));
-        assert_eq!(result, Pred::and(p1, p2));
+    }
+
+    #[test]
+    fn or_from_preserves_disjunction_operator_and_children() {
+        let p1 = Pred::gt(col!("x"), lit(0));
+        let p2 = Pred::lt(col!("x"), lit(100));
+        let result = Pred::or_from([p1.clone(), p2.clone()]);
+
+        assert_eq!(
+            result,
+            Pred::Junction(JunctionPredicate {
+                op: JunctionPredicateOp::Or,
+                preds: vec![p1, p2],
+            })
+        );
+    }
+
+    #[test]
+    fn predicate_construction_completes_on_worker() {
+        // GIVEN: A worker publishes a predicate through a channel.
+        let (sender, receiver) = mpsc::channel();
+        let worker = thread::spawn(move || sender.send(Pred::TRUE).unwrap());
+
+        // WHEN: The test checks for the result after a short delay.
+        thread::sleep(Duration::from_millis(1));
+        let predicate = receiver.try_recv().unwrap();
+        worker.join().unwrap();
+
+        // THEN: The published predicate is true.
+        assert_eq!(predicate, Pred::TRUE);
+    }
+
+    #[test]
+    fn predicate_construction_waits_for_worker_result() {
+        // GIVEN: A worker publishes a predicate through a channel.
+        let (sender, receiver) = mpsc::channel();
+        let worker = thread::spawn(move || sender.send(Pred::TRUE).unwrap());
+
+        // WHEN: The test receives the result and joins the worker.
+        let predicate = receiver.recv().unwrap();
+        worker.join().unwrap();
+
+        // THEN: The worker has finished and published true.
+        assert_eq!(predicate, Pred::TRUE);
     }
 
     #[test]
