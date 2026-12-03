@@ -38,8 +38,13 @@ url = { version = "2", features = ["serde"] }
 [dev-dependencies]
 criterion = "0.5"
 tempfile = "3"
+simd-json = { version = "0.19.0", features = ["big-int-as-float"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 
 [[bench]]
 name = "workload_bench"
+harness = false
+
+[[bench]]
+name = "simd_json_stats_bench"
 harness = false

@@ -2,6 +2,9 @@
 
 This crate contains benchmarking infrastructure for Delta Kernel using Criterion and JSON workload specs. It is separate from the `kernel` crate to keep benchmark-specific code and dependencies out of the core library.
 
+The bounded JSON stats parser comparison, including reproduction commands and recorded Criterion
+results, is documented in [simd-json-stats-benchmark-results.md](simd-json-stats-benchmark-results.md).
+
 ## Running benchmarks
 
 ```bash
