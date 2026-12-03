@@ -190,8 +190,8 @@ Reviewer or Checker subagent's completed report to the orchestrator.
 | --- | --- | --- |
 | Architecture | `architecture-reviewer` | APIs, abstractions and module boundaries. |
 | Delta protocol | `delta-protocol-reviewer` | Changed behavior against the Delta specification. |
-| Claude maintainer | `maintainer-claude-reviewer` | Rust/Delta behavior and project conventions. |
-| Codex maintainer | `maintainer-codex-reviewer` | The maintainer checklist using the configured Codex model. |
+| Claude maintainer | `maintainer-claude-reviewer` | Rust/Delta behavior, project conventions, and numbered maintainer rules. |
+| Codex maintainer | `maintainer-codex-reviewer` | Rust/Delta behavior, project conventions, and numbered maintainer rules. |
 | Test coverage | `test-coverage-reviewer` | Missing cases and meaningful assertions. |
 | Docs | `docs-reviewer` | PR title/description and documentation accuracy. |
 | Checker | `disprove-reviewer` | Evidence for or against supplied candidate findings. |
@@ -491,7 +491,7 @@ and a `REVIEW.md` names it with a placeholder line. The line `${review_rules}` s
 |---|---|---|
 | `${project_guidance}` | Where project rules live, which sources are untrusted, and the limits on convention-only findings | Every subagent |
 | `${review_rules}` | Finding scope, known issues and review history | All roles |
-| `${applying_rules}` | Rule interpretation and citations | Protocol |
+| `${applying_rules}` | Rule interpretation and citations | Roles with numbered rules |
 | `${pr_description}` | PR description accuracy | The orchestrator and `docs-reviewer` |
 | `${maintainer}` | The maintainer role and review criteria | Both maintainer reviewers |
 | `${ci_environment}` | CI restrictions | Every subagent except `disprove-reviewer` |
@@ -670,8 +670,8 @@ To change a version:
 
 ### Why are there two maintainer reviewers with identical `REVIEW.md` files?
 
-The maintainer criteria are one file, `shared/maintainer.md`. The two `REVIEW.md` files only name
-shared blocks, and `tests/test_prepare_reviewer.py` fails if they differ. Two directories remain
+Both maintainer reviewers include the same shared guidance and numbered rules.
+`tests/test_prepare_reviewer.py` checks that their `REVIEW.md` files match. Two directories remain
 for two reasons:
 
 - Omnigent ties a harness and a model to one agent directory's `config.yaml`. Reviewing with
