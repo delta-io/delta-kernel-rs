@@ -60,7 +60,7 @@ impl Snapshot {
     /// Cases 1 and 2 compare versions before listing. For cases 3 through 8, listing starts
     /// just after the existing checkpoint (at version 1 if there is none). When ignoring new
     /// checkpoints, listing starts at `S1 + 1`. The diagram shows the checkpoint-adopting path.
-    /// `====` marks the range read for protocol and metadata replay.
+    /// `====` marks the protocol and metadata replay range when no usable CRC is available.
     ///
     /// ```text
     /// Case  Positions                   Listed       Read       Outcome
@@ -1708,8 +1708,8 @@ mod tests {
     // Tests: stale-CRC resolution on the incremental path
     // ============================================================================
 
-    // `resolve_crc_file` when the new listing discovers a checkpoint *at or below* the existing
-    // snapshot version must correctly decide which CRC file the combined segment carries on disk.
+    // When the listing discovers a checkpoint at or below the snapshot version, an existing
+    // on-disk CRC can carry forward only if it is at least as recent as that checkpoint.
     // Each case below sets up commits 0-3, writes an existing CRC, builds snapshot_v3, writes
     // a checkpoint, optionally writes a new CRC, then runs the incremental update and checks
     // the segment's `latest_crc_file`. (The checkpoint-*ahead* path is covered separately by
@@ -1858,12 +1858,8 @@ mod tests {
         Ok(())
     }
 
-    // Stronger regression for the `resolve_crc_file` invariant filter: set up a metadata change
-    // at the checkpoint version so that a stale inherited CRC would produce wrong
-    // Metadata, not just wrong bookkeeping. Without the filter, the incremental update
-    // would inherit the below-checkpoint CRC and return Metadata from commit 0; the fresh
-    // rebuild would return Metadata from commit 2. `compare_snapshots` catches that on
-    // `table_configuration`.
+    // The v1 CRC predates the metadata change at v2. Refreshing with the v2 checkpoint
+    // must preserve the new table property, just as a fresh build does.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_incremental_snapshot_drops_stale_crc_preserves_correct_metadata() -> Result<()> {
         let ctx = setup_incremental_snapshot_test()?;
