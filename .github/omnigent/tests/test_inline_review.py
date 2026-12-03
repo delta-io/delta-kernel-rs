@@ -172,6 +172,10 @@ class InlineReviewTest(unittest.TestCase):
             self.assertIn(f'"{field}"', prompt)
         for heading in ("### Blocker 1", "### Should Fix 1", "### Nit 1"):
             self.assertIn(heading, prompt)
+        for section in ("Blocking issues", "Non-blocking notes", "Out of scope / existing issues"):
+            self.assertIn(f"## {section}", prompt)
+        self.assertIn("### OutOfScope 1", prompt)
+        self.assertIn("They must not appear\nin this JSON block", prompt)
         for finding_id in ("Blocker1", "ShouldFix1", "Nit1"):
             self.assertIn(finding_id, prompt)
         for side in self.inline_review.INLINE_FINDING_SIDES:
@@ -237,7 +241,8 @@ class InlineReviewTest(unittest.TestCase):
 
         for heading in ("### Blocker 1", "### Should Fix 1", "### Nit 1"):
             self.assertIn(heading, contract)
-        for section in ("Blocking issues", "Non-blocking notes", "Summary"):
+        for section in ("Blocking issues", "Non-blocking notes", "Out of scope / existing issues",
+                        "Summary"):
             self.assertIn(section, contract)
 
     def test_every_reviewer_config_sets_reasoning_effort_valid_for_its_harness(
@@ -285,7 +290,7 @@ class InlineReviewTest(unittest.TestCase):
         self.assertTrue(children)
 
         review_rules = (SHARED_DIR / "review_rules.md").read_text().strip()
-        for heading in ("## Known issue handling", "## Previous AI review handling"):
+        for heading in ("## Finding scope and known issues", "## Previous AI review handling"):
             self.assertIn(heading, review_rules)
         project_guidance = (SHARED_DIR / "project_guidance.md").read_text().strip()
         self.assertEqual(orchestrator.count(review_rules), 1)
@@ -331,13 +336,50 @@ class InlineReviewTest(unittest.TestCase):
         self.assertIn("from review_publish import extract_marked_review", workflow)
         self.assertIn("--trusted-bot-logins /tmp/trusted_bot_logins.json", workflow)
 
-    def test_automatic_reviews_default_to_inline(self) -> None:
-        workflow = (Path(__file__).parents[2] / "workflows" / "ai-review.yml").read_text()
-        automatic_trigger = workflow.partition("            pull_request_target)")[2].partition(
-            "            workflow_dispatch)"
-        )[0]
-
-        self.assertIn("mode=inline", automatic_trigger)
+    def test_review_trigger_accepts_plain_command_and_rejects_output_options(self) -> None:
+        path = Path(__file__).parents[2] / "workflows" / "ai-review.yml"
+        workflow_text = path.read_text()
+        workflow = yaml.safe_load(workflow_text)
+        trigger = next(
+            step for step in workflow["jobs"]["authorize"]["steps"]
+            if step.get("id") == "trigger"
+        )
+        self.assertNotIn("output_mode", workflow_text)
+        cases = [
+            ("issue_comment", "/review", False, "actor", "1"),
+            ("issue_comment", "  /review  \nThanks!", False, "actor", "1"),
+            ("issue_comment", "Please run /review", True, "actor", "1"),
+            ("issue_comment", "/reviewer", True, "actor", "1"),
+            ("pull_request_target", "", False, "author", "2"),
+            ("workflow_dispatch", "", False, "actor", "3"),
+        ]
+        cases.extend(
+            ("issue_comment", f"/review {option}", None, "actor", "1")
+            for option in ("artifact", "dark", "summary", "collapsed", "comment", "inline", "unknown")
+        )
+        for event, comment, skip, subject, number in cases:
+            with self.subTest(event=event, comment=comment), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "output"
+                result = subprocess.run(
+                    ["bash", "-c", trigger["run"]],
+                    env={
+                        **os.environ, "GITHUB_OUTPUT": str(output), "ACTOR": "actor",
+                        "COMMENT_BODY": comment, "DISPATCH_PR": "3", "EVENT_NAME": event,
+                        "ISSUE_NUMBER": "1", "PR_AUTHOR": "author", "PR_NUMBER": "2",
+                    },
+                    capture_output=True, text=True,
+                )
+                if skip is None:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("Use /review or /review full", result.stdout)
+                    self.assertFalse(output.exists())
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(
+                        output.read_text(),
+                        f"full_review=false\nskip={str(skip).lower()}\n"
+                        f"auth_subject={subject}\npr_number={number}\n",
+                    )
 
     def test_review_allowlist_uses_repository_variable_without_checkout(self) -> None:
         path = Path(__file__).parents[2] / "workflows" / "ai-review.yml"

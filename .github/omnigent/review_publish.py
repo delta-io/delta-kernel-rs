@@ -10,6 +10,9 @@ from markdown_utils import markdown_lines
 
 
 BOT_MARKER = "<!-- ai-review-bot -->"
+REVISION_MARKER = re.compile(
+    r"<!-- ai-review-revision base=([0-9a-f]{40}) head=([0-9a-f]{40}) -->"
+)
 AI_REVIEW_TITLE = "🤖 AI Review 🧐"
 FINDING_FEEDBACK_PROMPT = (
     "Feedback: react 👍 if helpful, 👎 if unhelpful or incorrect, "
@@ -71,7 +74,7 @@ def extract_marked_review(raw: str, marker: str) -> str:
 
 def strip_review_body(body: str) -> str:
     """Extract assessment text from main comments or wrapped review bodies."""
-    body = body.strip()
+    body = REVISION_MARKER.sub("", body).strip()
     if body.startswith(BOT_MARKER):
         body = body[len(BOT_MARKER) :].lstrip()
     body = re.sub(r"^<!-- ai-review-main \{[^\n]*\} -->\s*", "", body)
@@ -146,12 +149,16 @@ def format_review_summary(
     errors: list[str] | None = None,
     counts_available: bool = True,
     checks_url: str | None = None,
+    out_of_scope: str = "",
+    input_truncation_notice: str = "",
 ) -> str:
     """Build the main AI review Conversation comment from findings with confirmed comment URLs."""
     confirmed = [finding for finding in findings if finding.get("url")]
     counts = Counter(finding["severity"] for finding in confirmed)
     headline = f"**{_finding_counts(counts)}**" if counts_available else "Finding counts unavailable."
     parts = [BOT_MARKER, f"## {AI_REVIEW_TITLE}", headline]
+    if input_truncation_notice:
+        parts.append(f"⚠️ {input_truncation_notice} [Workflow log]({run_url})")
     if errors:
         parts.append("Publication incomplete: " + " ".join(dict.fromkeys(errors)))
     parts.append(
@@ -175,6 +182,8 @@ def format_review_summary(
             + "\n".join(rows)
             + "\n\n</details>"
         )
+    if out_of_scope:
+        parts.append(out_of_scope.strip())
     checks_url = checks_url or run_url
     parts.append(
         f"<sub>Reviewed `{head_sha[:8]}` · [Full AI review → Checks]({checks_url})"

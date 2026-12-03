@@ -195,6 +195,7 @@ jobs:
           prefix-key: v1-rust
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/cache-dat-workloads
       - name: build docs
         run: cargo doc --locked --workspace --all-features --no-deps
 
@@ -239,6 +240,7 @@ jobs:
           prefix-key: v1-rust
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/cache-dat-workloads
       - name: build and lint with clippy
         run: cargo clippy --locked --benches --tests --all-features -- -D warnings
       - name: lint without default features - packages which depend on kernel with features enabled
@@ -304,6 +306,9 @@ jobs:
           cache-bin: false
           key: ${{ matrix.config }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/cache-dat-workloads
+        with:
+          benchmarks: ${{ matrix.config == 'all-features' }}
       - uses: taiki-e/install-action@98ec31d284eb962f41c14065e9391a955aa810cf # nextest
         with:
           tool: cargo-nextest@0.9.132
@@ -414,6 +419,9 @@ jobs:
           prefix-key: v1-rust
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/cache-dat-workloads
+        with:
+          benchmarks: false
       - name: Set output on fail
         run: echo "CTEST_OUTPUT_ON_FAILURE=1" >> "$GITHUB_ENV"
       - name: Build kernel
@@ -575,6 +583,7 @@ jobs:
           prefix-key: v1-rust
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/cache-dat-workloads
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@2d15d02e710b40b6332201aba6af30d595b5cd96 # cargo-llvm-cov
         with:

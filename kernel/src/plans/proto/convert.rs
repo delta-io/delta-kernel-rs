@@ -401,7 +401,7 @@ impl From<&Expression> for proto_expr::Expression {
                 }))
             }
             // No proto cast node yet; serialize as an opaque unknown.
-            Expression::Cast(cast) => Kind::Unknown(format!("cast_to_{}", cast.target)),
+            Expression::Cast(cast) => Kind::Unknown(cast.unknown_name()),
         };
         proto_expr::Expression { kind: Some(kind) }
     }
@@ -441,6 +441,7 @@ impl From<&UnaryExpression> for proto_expr::UnaryExpression {
                     full_precision_timestamps,
                 } => full_precision_timestamps,
                 UnaryExpressionOp::UriEncodeFileLocation => false,
+                UnaryExpressionOp::MapLen => false,
             },
         }
     }
@@ -572,6 +573,7 @@ impl From<UnaryExpressionOp> for proto_expr::UnaryExpressionOp {
             UnaryExpressionOp::UriEncodeFileLocation => {
                 proto_expr::UnaryExpressionOp::UriEncodeFileLocation
             }
+            UnaryExpressionOp::MapLen => proto_expr::UnaryExpressionOp::MapLen,
         }
     }
 }
@@ -613,6 +615,7 @@ impl From<BinaryPredicateOp> for proto_expr::BinaryPredicateOp {
             BinaryPredicateOp::Equal => proto_expr::BinaryPredicateOp::Equal,
             BinaryPredicateOp::Distinct => proto_expr::BinaryPredicateOp::Distinct,
             BinaryPredicateOp::In => proto_expr::BinaryPredicateOp::In,
+            BinaryPredicateOp::MapHasKey => proto_expr::BinaryPredicateOp::MapHasKey,
         }
     }
 }
@@ -1136,6 +1139,7 @@ mod tests {
         Values, WriteJson, WriteParquet,
     };
     use crate::plans::ir::plan::{Plan, PlanNode};
+    use crate::plans::proto::expressions::expression::Kind as ExprKind;
     use crate::plans::proto::{
         expressions as proto_expr, operation as proto_op, plan as proto_plan,
         schema as proto_schema,
@@ -1887,6 +1891,22 @@ mod tests {
     }
 
     #[rstest]
+    #[case::safe(Expression::cast(col!("n"), DataType::INTEGER), "cast_to_integer")]
+    #[case::strict(
+        Expression::cast_strict(col!("n"), DataType::INTEGER),
+        "strict_cast_to_integer"
+    )]
+    fn from_cast_expression_keeps_mode_in_unknown_name(
+        #[case] expr: Expression,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(
+            proto_expr::Expression::from(&expr).kind,
+            Some(ExprKind::Unknown(expected.to_string()))
+        );
+    }
+
+    #[rstest]
     #[case(Predicate::TRUE, "boolean_expression")]
     #[case(Predicate::from_expr(expr!(not(true))), "not")]
     #[case(Predicate::from_expr(expr!(is_null(1))), "unary")]
@@ -1934,19 +1954,35 @@ mod tests {
     }
 
     #[rstest]
-    fn from_unary_expression(#[values(false, true)] full_precision_timestamps: bool) {
-        let op = UnaryExpressionOp::ToJson {
-            full_precision_timestamps,
-        };
+    #[case::to_json_millis(
+        UnaryExpressionOp::TO_JSON,
+        proto_expr::UnaryExpressionOp::ToJson,
+        false
+    )]
+    #[case::to_json_micros(
+        UnaryExpressionOp::ToJson { full_precision_timestamps: true },
+        proto_expr::UnaryExpressionOp::ToJson,
+        true
+    )]
+    #[case::map_len(
+        UnaryExpressionOp::MapLen,
+        proto_expr::UnaryExpressionOp::MapLen,
+        false
+    )]
+    fn from_unary_expression(
+        #[case] op: UnaryExpressionOp,
+        #[case] expected_op: proto_expr::UnaryExpressionOp,
+        #[case] expected_full_precision_timestamps: bool,
+    ) {
         let proto_expr::expression::Kind::Unary(unary) =
             expr_kind_of(Expression::unary(op, lit(1)))
         else {
             panic!("expected a unary expression");
         };
-        assert_eq!(unary.op, proto_expr::UnaryExpressionOp::ToJson as i32);
+        assert_eq!(unary.op, expected_op as i32);
         assert_eq!(
             unary.to_json_full_precision_timestamps,
-            full_precision_timestamps
+            expected_full_precision_timestamps
         );
         assert!(unary.expr.is_some());
     }
@@ -2106,6 +2142,7 @@ mod tests {
         UnaryExpressionOp::UriEncodeFileLocation,
         proto_expr::UnaryExpressionOp::UriEncodeFileLocation
     )]
+    #[case(UnaryExpressionOp::MapLen, proto_expr::UnaryExpressionOp::MapLen)]
     fn from_unary_expression_op(
         #[case] op: UnaryExpressionOp,
         #[case] expected: proto_expr::UnaryExpressionOp,
@@ -2172,6 +2209,7 @@ mod tests {
     #[case(BinaryPredicateOp::Equal, proto_expr::BinaryPredicateOp::Equal)]
     #[case(BinaryPredicateOp::Distinct, proto_expr::BinaryPredicateOp::Distinct)]
     #[case(BinaryPredicateOp::In, proto_expr::BinaryPredicateOp::In)]
+    #[case(BinaryPredicateOp::MapHasKey, proto_expr::BinaryPredicateOp::MapHasKey)]
     fn from_binary_predicate_op(
         #[case] op: BinaryPredicateOp,
         #[case] expected: proto_expr::BinaryPredicateOp,

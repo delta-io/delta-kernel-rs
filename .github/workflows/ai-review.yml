@@ -22,7 +22,7 @@
 #
 # Non-draft PRs from authors with write-or-higher permission or an allowlist entry are
 # reviewed on open, reopen, and ready-for-review transitions. Pushes do not trigger another
-# review. During iteration, an authorized actor can request any /review mode. Workflow
+# review. During iteration, an authorized actor can request another review with /review. Workflow
 # dispatch remains limited to actors with write-or-higher permission.
 # =============================================================================
 name: AI PR Review
@@ -38,17 +38,10 @@ on:
         description: PR number to review.
         required: true
         type: string
-      output_mode:
-        description: Where to put the review.
-        required: false
-        default: artifact
-        type: choice
-        options:
-          - artifact
-          - summary
-          - collapsed
-          - inline
-          - comment
+      full_review:
+        description: Force a full review after a redesign or substantial rework.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -102,16 +95,16 @@ jobs:
     outputs:
       allowed: ${{ steps.access.outputs.allowed }}
       auth_subject: ${{ steps.trigger.outputs.auth_subject }}
-      output_mode: ${{ steps.trigger.outputs.output_mode }}
       pr_number: ${{ steps.trigger.outputs.pr_number }}
       skip: ${{ steps.trigger.outputs.skip }}
+      full_review: ${{ steps.trigger.outputs.full_review }}
     steps:
       - name: Resolve trigger
         id: trigger
         env:
           ACTOR: ${{ github.actor }}
           COMMENT_BODY: ${{ github.event.comment.body }}
-          DISPATCH_MODE: ${{ inputs.output_mode }}
+          DISPATCH_FULL: ${{ inputs.full_review }}
           DISPATCH_PR: ${{ inputs.pr }}
           EVENT_NAME: ${{ github.event_name }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
@@ -120,8 +113,8 @@ jobs:
         run: |
           set -euo pipefail
 
+          full_review=false
           skip=false
-          mode=artifact
           auth_subject="$ACTOR"
           case "$EVENT_NAME" in
             issue_comment)
@@ -129,31 +122,21 @@ jobs:
               if [ -z "$command" ]; then
                 echo "::notice::Comment mentions '/review' but not as a command; skipping."
                 skip=true
+              elif [[ "$command" =~ ^[[:space:]]*/review[[:space:]]+full[[:space:]]*$ ]]; then
+                full_review=true
+              elif ! [[ "$command" =~ ^[[:space:]]*/review[[:space:]]*$ ]]; then
+                echo "::error::Use /review or /review full."
+                exit 1
               fi
               n="$ISSUE_NUMBER"
-              for word in $command; do
-                case "$word" in
-                  /review) ;;
-                  artifact|dark) mode=artifact ;;
-                  summary) mode=summary ;;
-                  collapsed) mode=collapsed ;;
-                  inline) mode=inline ;;
-                  comment) mode=comment ;;
-                  *)
-                    echo "::error::Unknown /review option '$word'. Use artifact, summary, collapsed, inline, or comment."
-                    exit 1
-                    ;;
-                esac
-              done
               ;;
             pull_request_target)
               n="$PR_NUMBER"
-              mode=inline
               auth_subject="$PR_AUTHOR"
               ;;
             workflow_dispatch)
+              full_review="${DISPATCH_FULL:-false}"
               n="$DISPATCH_PR"
-              mode="${DISPATCH_MODE:-artifact}"
               ;;
             *)
               echo "::error::Unexpected event '$EVENT_NAME'."
@@ -165,15 +148,11 @@ jobs:
             echo "::error::Resolved PR number '$n' is not numeric."
             exit 1
           fi
-          case "$mode" in
-            artifact|summary|collapsed|inline|comment) ;;
-            *) echo "::error::Invalid output mode '$mode'."; exit 1 ;;
-          esac
 
+          echo "full_review=$full_review" >> "$GITHUB_OUTPUT"
           echo "skip=$skip" >> "$GITHUB_OUTPUT"
           echo "auth_subject=$auth_subject" >> "$GITHUB_OUTPUT"
           echo "pr_number=$n" >> "$GITHUB_OUTPUT"
-          echo "output_mode=$mode" >> "$GITHUB_OUTPUT"
 
       - name: Check trigger subject has write access
         id: permission
@@ -887,9 +866,9 @@ jobs:
         if: steps.creds.outputs.available == 'true'
         id: context
         env:
+          FORCE_FULL_REVIEW: ${{ needs.authorize.outputs.full_review }}
           GH_TOKEN: ${{ github.token }}
           OMNIGENT_BOT_LOGIN: ${{ vars.OMNIGENT_BOT_LOGIN }}
-          OUTPUT_MODE: ${{ needs.authorize.outputs.output_mode }}
           PR_NUMBER: ${{ needs.authorize.outputs.pr_number }}
           REPO: ${{ github.repository }}
         run: |
@@ -967,7 +946,7 @@ jobs:
             -H "Accept: application/vnd.github.v3.diff" \
             > /tmp/pr_diff.txt
 
-          if [ "$OUTPUT_MODE" != "inline" ] || [ "$review_base_sha" = "$base_sha" ]; then
+          if [ "$review_base_sha" = "$base_sha" ]; then
             cp /tmp/pr_diff.txt /tmp/github_pr_diff.txt
           else
             gh api "repos/${REPO}/compare/${base_sha}...${head_sha}" \
@@ -989,6 +968,7 @@ jobs:
 
           sys.path.insert(0, ".github/omnigent")
           from inline_review import inline_prompt_instructions
+          from review_incremental import select_review_diff
           from review_history import (
               DEFAULT_TRUSTED_BOT_LOGINS,
               attach_inline_comment_sides,
@@ -1000,6 +980,7 @@ jobs:
               format_pr_diff,
               format_pr_metadata_and_description,
           )
+          from review_scope import strip_stack_navigation
 
           # Both task builders use this prefix of the fetched PR change patch. Count raw bytes
           # before decoding; the patch excerpt excludes assignment text and other PR data.
@@ -1031,18 +1012,52 @@ jobs:
               history_document, trusted_bot_logins
           )
           raw_pr_description = pr_metadata.get("body") or ""
-          pr_description_excerpt_text = raw_pr_description[:4096]
-          if len(raw_pr_description) > len(pr_description_excerpt_text):
+          pr_description = strip_stack_navigation(raw_pr_description)
+          pr_description_excerpt_text = pr_description[:4096]
+          description_truncation_notice = ""
+          print(
+              f"PR description excerpt: {len(pr_description_excerpt_text):,} of "
+              f"{len(pr_description):,} characters after GitStack navigation cleanup."
+          )
+          if len(pr_description) > len(pr_description_excerpt_text):
+              description_truncation_notice = (
+                  f"The AI review received the first 4,096 of {len(pr_description):,} characters "
+                  "of the PR description. It may miss context from the remaining text."
+              )
               pr_description_excerpt_text += (
                   "\n\n[PR description truncated at 4096 characters by the workflow.]"
               )
-          pr_change_patch_bytes = pathlib.Path("/tmp/pr_diff.txt").read_bytes()
+          full_diff = pathlib.Path("/tmp/pr_diff.txt").read_text(errors="replace")
+          review_diff, incremental_scope, incremental = select_review_diff(
+              metadata=pr_metadata, history=history_document, full_diff=full_diff,
+              review_base_sha=review_base_sha, trusted_bot_logins=trusted_bot_logins,
+              force_full=os.environ.get("FORCE_FULL_REVIEW") == "true",
+          )
+          print(f"Review scope: {incremental_scope}")
+          pathlib.Path("/tmp/review_diff.txt").write_text(review_diff)
+          # Reserve room for complete-patch context within the initial task's byte limit.
+          if incremental:
+              max_patch_excerpt_bytes -= 30_000
+          pr_change_patch_bytes = review_diff.encode("utf-8")
           truncated = len(pr_change_patch_bytes) > max_patch_excerpt_bytes
+          pathlib.Path("/tmp/review_scope.json").write_text(
+              json.dumps({"incremental": incremental, "truncated": truncated})
+          )
+          input_truncation_notice = (
+              f"Only {max_patch_excerpt_bytes:,} of {len(pr_change_patch_bytes):,} "
+              "patch bytes were included initially."
+              if truncated else ""
+          )
+          input_truncation_notice = " ".join(
+              notice for notice in (input_truncation_notice, description_truncation_notice) if notice
+          )
+          with pathlib.Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
+              output.write(f"input_truncation_notice={input_truncation_notice}\n")
           pr_change_patch_excerpt_text = pr_change_patch_bytes[:max_patch_excerpt_bytes].decode(
               "utf-8", errors="replace"
           )
           truncation_note = (
-              "\n\n[Diff truncated at 80000 bytes by the workflow. Use the "
+              f"\n\n[Diff truncated at {max_patch_excerpt_bytes} bytes by the workflow. Use the "
               "read-only PR source tools for additional context.]"
               if truncated
               else ""
@@ -1057,6 +1072,18 @@ jobs:
               if review_base_sha != pr_metadata["base"]["sha"]
               else ""
           )
+          review_scope += "## Repeat-review scope\n" + incremental_scope + "\n\n"
+          description_context = ""
+          if incremental:
+              complete_diff_excerpt = full_diff.encode("utf-8")[:30_000].decode(
+                  "utf-8", errors="replace"
+              )
+              description_context = (
+                  "\n## Complete PR diff for title and description verification only\n"
+                  f"```diff\n{complete_diff_excerpt}\n```\n"
+                  + ("[Complete PR diff truncated; do not infer omissions.]\n"
+                     if len(full_diff.encode("utf-8")) > 30_000 else "")
+              )
           # Child task body: the dispatch hook in child_task.py appends the PR data to the
           # assignment the orchestrator writes, preceded by root AGENTS.md for the reviewers
           # that reviewer/config.yaml lists under root_guidance_agents.
@@ -1072,7 +1099,7 @@ jobs:
                   meta=pr_metadata, review_base_sha=review_base_sha,
                   body=pr_description_excerpt_text, diff=pr_change_patch_excerpt_text,
                   review_history=prior_ai_review_text, truncation_note=truncation_note,
-              ),
+              ) + description_context,
               encoding="utf-8",
           )
 
@@ -1133,12 +1160,18 @@ jobs:
           Do not downgrade a finding to bypass a failed gate.
 
           {format_pr_diff(pr_change_patch_excerpt_text, truncation_note)}
+          {description_context}
           """
-          if (
-              len(orchestrator_initial_task_text.encode("utf-8"))
-              > max_orchestrator_initial_task_message_bytes
-          ):
-              raise SystemExit("Orchestrator task exceeds the 120000-byte execution limit.")
+          orchestrator_message_bytes = len(orchestrator_initial_task_text.encode("utf-8"))
+          if orchestrator_message_bytes > max_orchestrator_initial_task_message_bytes:
+              reason = (
+                  "AI review could not start: the initial orchestrator message was "
+                  f"{orchestrator_message_bytes:,} bytes, exceeding the "
+                  f"{max_orchestrator_initial_task_message_bytes:,}-byte limit. "
+                  "No AI review was performed."
+              )
+              pathlib.Path("/tmp/check-summary.txt").write_text(reason + "\n", encoding="utf-8")
+              raise SystemExit(reason)
           pathlib.Path("/tmp/orchestrator_task.md").write_text(
               orchestrator_initial_task_text, encoding="utf-8"
           )
@@ -1214,7 +1247,6 @@ jobs:
           steps.run_review.outcome == 'success'
         env:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
-          OUTPUT_MODE: ${{ needs.authorize.outputs.output_mode }}
           REVIEW_MARKER: ${{ steps.context.outputs.review_marker }}
           GITHUB_BASE_SHA: ${{ steps.context.outputs.base_sha }}
           REVIEW_BASE_SHA: ${{ steps.context.outputs.review_base_sha }}
@@ -1303,6 +1335,7 @@ jobs:
 
           sys.path.insert(0, ".github/omnigent")
           from inline_review import extract_inline_findings
+          from review_incremental import publication_findings, stamp_complete_review
           from review_publish import extract_marked_review
 
           raw = pathlib.Path("/tmp/review_raw_output.txt").read_text(errors="replace")
@@ -1375,6 +1408,8 @@ jobs:
           except ValueError as error:
               print(f"::error::AI finding metadata is invalid: {error}.")
               sys.exit(1)
+          scope = json.loads(pathlib.Path("/tmp/review_scope.json").read_text())
+          findings = publication_findings(findings, scope["incremental"])
           pathlib.Path("/tmp/inline_findings.json").write_text(json.dumps(findings))
 
           review_base = os.environ["REVIEW_BASE_SHA"]
@@ -1386,6 +1421,9 @@ jobs:
                   f"(https://github.com/{repository}/compare/{review_base}...{head}).\n\n"
                   + body
               )
+          body = stamp_complete_review(
+              body, review_base, head, truncated=scope["truncated"]
+          )
           pathlib.Path("/tmp/review_output.txt").write_text(body + "\n")
           PYEOF
 
@@ -1413,9 +1451,7 @@ jobs:
         if: steps.review.outputs.review_text != ''
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
-          OUTPUT_MODE: ${{ needs.authorize.outputs.output_mode }}
-          # Each retained finding gets a changed-line thread or its own Conversation comment.
-          FINDING_PLACEMENT: inline-or-conversation
+          INPUT_TRUNCATION_NOTICE: ${{ steps.context.outputs.input_truncation_notice }}
           HEAD_SHA: ${{ steps.context.outputs.head_sha }}
           PR_NUMBER: ${{ needs.authorize.outputs.pr_number }}
           REPO: ${{ github.repository }}
@@ -1427,48 +1463,14 @@ jobs:
             --findings /tmp/inline_findings.json \
             --github-pr-patch /tmp/github_pr_diff.txt \
             --pr-change-patch /tmp/pr_diff.txt \
+            --input-truncation-notice "$INPUT_TRUNCATION_NOTICE" \
             --head-sha "$HEAD_SHA" \
             --run-url "$RUN_URL" \
             --repository "$REPO" \
             --pr-number "$PR_NUMBER" \
-            --mode "$OUTPUT_MODE" \
-            --placement "$FINDING_PLACEMENT" \
             --trusted-bot-logins /tmp/trusted_bot_logins.json \
             --output /tmp/publication_record.json \
-            --check-output /tmp/check-summary.txt \
-            --full-review-output /tmp/review_output_complete.txt
-
-      - name: Publish review summary
-        if: >-
-          steps.review.outputs.review_text != '' &&
-          needs.authorize.outputs.output_mode == 'summary'
-        env:
-          PR_NUMBER: ${{ needs.authorize.outputs.pr_number }}
-        run: |
-          set -euo pipefail
-          {
-            echo "## AI Review for PR #${PR_NUMBER}"
-            echo ""
-            echo "_Draft - human review required._"
-            echo ""
-            cat /tmp/review_output_complete.txt
-          } >> "$GITHUB_STEP_SUMMARY"
-          echo "Published review to the workflow summary."
-
-      - name: Upload review artifact
-        if: >-
-          steps.review.outputs.review_text != '' &&
-          needs.authorize.outputs.output_mode == 'artifact'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
-        with:
-          name: ai-review-${{ needs.authorize.outputs.pr_number }}-${{ github.run_id }}
-          path: |
-            /tmp/review_output_complete.txt
-            /tmp/publication_record.json
-            /tmp/pr_diff.txt
-            /tmp/child_task_pr_data.md
-          retention-days: 7
-          if-no-files-found: error
+            --check-output /tmp/check-summary.txt
 
       - name: Publish non-blocking PR check
         continue-on-error: true
@@ -1483,6 +1485,7 @@ jobs:
           PR_NUMBER: ${{ needs.authorize.outputs.pr_number }}
           REPO: ${{ github.repository }}
           REVIEW_READY: ${{ steps.review.outputs.review_text != '' }}
+          JOB_CANCELLED: ${{ job.status == 'cancelled' }}
           RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
         run: |
           set -euo pipefail
@@ -1527,6 +1530,16 @@ jobs:
                 )
               }
             }' > /tmp/check-run.json
+
+          if [ "$REVIEW_READY" != "true" ] && [ "$JOB_CANCELLED" != "true" ]; then
+            jq '{body: ("<!-- ai-review-unavailable -->\n## AI review unavailable\n\n" +
+              "Commit: `" + .head_sha[:8] + "`\n\n" + .output.summary)}' \
+              /tmp/check-run.json > /tmp/review-unavailable-comment.json
+            if ! gh api --method POST "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+              --input /tmp/review-unavailable-comment.json --silent; then
+              echo "::warning::Could not publish the AI review failure comment."
+            fi
+          fi
 
           if [ -n "$BOT_TOKEN" ] && \
              GH_TOKEN="$BOT_TOKEN" gh api --method POST "repos/${REPO}/check-runs" \
