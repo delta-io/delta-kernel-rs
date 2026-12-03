@@ -21,7 +21,7 @@ use crate::{KernelResult, Version};
 /// [`StdError::source`], and [`fmt::Debug`] includes every field and the rendered message.
 /// Diagnostic values are not redacted. Connectors are responsible for redacting telemetry.
 ///
-/// Condition-specific constructors accept an optional diagnostic source. Passing `None` leaves
+/// Constructors may accept an optional diagnostic source. Passing `None` leaves
 /// the source chain empty; it does not affect the catalog condition or message parameters.
 pub struct DeltaError {
     condition: DeltaErrorCondition,
@@ -434,6 +434,18 @@ impl DeltaError {
         self
     }
 
+    /// Reports reconstructed state that disagrees with the version checksum.
+    pub fn txn_log_failed_integrity(version: crate::Version, mismatch: &str) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaTxnLogFailedIntegrity,
+            vec![
+                DeltaErrorParameter::new("version", version),
+                DeltaErrorParameter::new("mismatchStringOpt", mismatch),
+            ],
+            None,
+        )
+    }
+
     /// Creates an error with an optional diagnostic cause and captures its backtrace.
     ///
     /// `parameters` must contain exactly [`DeltaErrorCondition::parameter_names`], in that order.
@@ -780,6 +792,36 @@ mod tests {
             "none" => assert!(error.source().is_none()),
             _ => unreachable!(),
         }
+    }
+
+    #[rstest]
+    fn integrity_error_reports_catalog_metadata(
+        #[values(0, 42)] version: crate::Version,
+        #[values("", "Number of files - Expected: 2 Computed: 1")] mismatch: &str,
+    ) {
+        let error = DeltaError::txn_log_failed_integrity(version, mismatch);
+        let expected_version = version.to_string();
+        assert_eq!(error.name(), "DELTA_TXN_LOG_FAILED_INTEGRITY");
+        assert_eq!(error.sql_state(), Some("XXKDS"));
+        assert_eq!(
+            error
+                .parameters()
+                .iter()
+                .map(|parameter| (parameter.name(), parameter.value()))
+                .collect::<Vec<_>>(),
+            [
+                ("version", expected_version.as_str()),
+                ("mismatchStringOpt", mismatch)
+            ],
+        );
+        assert_eq!(
+            error.message(),
+            format!(
+                "The transaction log has failed integrity checks. Failed verification at version \
+                 {version} of:\n{mismatch}"
+            ),
+        );
+        assert!(error.source().is_none());
     }
 
     #[rstest]

@@ -17,9 +17,9 @@ use self::deletion_vector::DeletionVectorDescriptor;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::amt_path_util::amt_manifest_filemeta;
 #[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::expressions::Scalar;
-#[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::expressions::{ArrayData, StructData};
+use crate::expressions::ArrayData;
+use crate::expressions::{Scalar, StructData};
+use crate::schema::derive_macro_utils::StructDataFields;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::schema::{ArrayType, DataType, schema};
 use crate::schema::{
@@ -341,7 +341,16 @@ impl Default for Format {
 // downstream in `TableConfiguration::try_new` via `parse_schema()`. Caching the parsed schema
 // on `Metadata` would eliminate the round-trip.
 #[derive(
-    Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema, IntoStructData,
+    Debug,
+    Default,
+    Clone,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ToSchema,
+    IntoStructData,
+    TryFromStructData,
 )]
 #[serde(rename_all = "camelCase")]
 pub struct Metadata {
@@ -613,16 +622,31 @@ pub struct Protocol {
     writer_features: Option<Vec<TableFeature>>,
 }
 
-/// Raw, unvalidated form of [`Protocol`] that serde reads before validation. Deserialize-only
-/// (never serialized): `Protocol`'s `#[serde(try_from)]` converts it via [`Protocol::try_new`],
-/// so every deserialization is validated.
-#[derive(Deserialize)]
+/// Raw protocol fields decoded by serde and typed plan results before [`Protocol::try_new`]
+/// validates the feature and version requirements.
+#[derive(Deserialize, ToSchema, TryFromStructData)]
 #[serde(rename_all = "camelCase")]
 struct ProtocolRaw {
     min_reader_version: i32,
     min_writer_version: i32,
     reader_features: Option<Vec<TableFeature>>,
     writer_features: Option<Vec<TableFeature>>,
+}
+
+impl TryFrom<StructData> for Protocol {
+    type Error = KernelError;
+
+    fn try_from(data: StructData) -> KernelResult<Self> {
+        ProtocolRaw::try_from(data)?.try_into()
+    }
+}
+
+impl TryFrom<Scalar> for Protocol {
+    type Error = KernelError;
+
+    fn try_from(value: Scalar) -> KernelResult<Self> {
+        Self::try_from(StructData::try_from(value)?)
+    }
 }
 
 impl TryFrom<ProtocolRaw> for Protocol {
@@ -1363,7 +1387,7 @@ pub(crate) struct Cdc {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[internal_api]
-#[derive(Constructor, IntoStructData, ToSchema)]
+#[derive(Constructor, IntoStructData, ToSchema, TryFromStructData)]
 pub(crate) struct SetTransaction {
     /// A unique identifier for the application performing the transaction.
     pub(crate) app_id: String,
@@ -2001,6 +2025,36 @@ pub(crate) struct Sidecar {
     pub tags: Option<HashMap<String, String>>,
 }
 
+impl TryFrom<StructData> for Sidecar {
+    type Error = KernelError;
+
+    fn try_from(data: StructData) -> KernelResult<Self> {
+        let mut fields = StructDataFields::try_new(data, Self::schema_ref())?;
+        let value = Self {
+            path: fields.take_field("path")?,
+            size_in_bytes: fields.take_field("sizeInBytes")?,
+            modification_time: fields.take_field("modificationTime")?,
+            tags: fields
+                .take_field::<Option<HashMap<String, Option<String>>>>("tags")?
+                .map(|tags| {
+                    tags.into_iter()
+                        .filter_map(|(key, value)| value.map(|value| (key, value)))
+                        .collect()
+                }),
+        };
+        fields.finish()?;
+        Ok(value)
+    }
+}
+
+impl TryFrom<Scalar> for Sidecar {
+    type Error = KernelError;
+
+    fn try_from(value: Scalar) -> KernelResult<Self> {
+        Self::try_from(StructData::try_from(value)?)
+    }
+}
+
 impl Sidecar {
     /// Creates a sidecar action.
     #[internal_api]
@@ -2055,6 +2109,34 @@ pub(crate) struct CheckpointMetadata {
     pub(crate) tags: Option<HashMap<String, String>>,
 }
 
+impl TryFrom<StructData> for CheckpointMetadata {
+    type Error = KernelError;
+
+    fn try_from(data: StructData) -> KernelResult<Self> {
+        let mut fields = StructDataFields::try_new(data, Self::schema_ref())?;
+        let value = Self {
+            version: fields.take_field("version")?,
+            tags: fields
+                .take_field::<Option<HashMap<String, Option<String>>>>("tags")?
+                .map(|tags| {
+                    tags.into_iter()
+                        .filter_map(|(key, value)| value.map(|value| (key, value)))
+                        .collect()
+                }),
+        };
+        fields.finish()?;
+        Ok(value)
+    }
+}
+
+impl TryFrom<Scalar> for CheckpointMetadata {
+    type Error = KernelError;
+
+    fn try_from(value: Scalar) -> KernelResult<Self> {
+        Self::try_from(StructData::try_from(value)?)
+    }
+}
+
 impl CheckpointMetadata {
     /// Returns the checkpoint version.
     #[internal_api]
@@ -2078,7 +2160,9 @@ impl CheckpointMetadata {
 /// Note that the `delta.*` domain is reserved for internal use.
 ///
 /// [DomainMetadata]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#domain-metadata
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema, IntoStructData)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema, IntoStructData, TryFromStructData,
+)]
 pub struct DomainMetadata {
     domain: String,
     configuration: String,
