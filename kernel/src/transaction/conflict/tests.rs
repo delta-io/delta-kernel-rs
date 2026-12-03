@@ -9,7 +9,7 @@ use crate::committer::{
 };
 use crate::engine::sync::SyncEngine;
 use crate::engine_data::FilteredEngineData;
-use crate::transaction::{Transaction, UpdateTableOperation};
+use crate::transaction::{CommitResult, Transaction, UpdateTableOperation};
 use crate::unit_test_utils::copy_test_table;
 use crate::{
     Engine, KernelError, KernelResult, KernelResultIterator, Result, Snapshot, SnapshotRef, Version,
@@ -110,6 +110,16 @@ fn commit_winner(engine: &dyn Engine, url: &Url) -> Result<Version> {
     Ok(committed.commit_version())
 }
 
+/// Writes one raw commit file for each entry of `winners`, from version 1, with one action per
+/// line. `OWN` in an action is replaced with `txn_id`.
+fn write_raw_winners(url: &Url, winners: &[Vec<&str>], txn_id: &str) {
+    let log_dir = url.to_file_path().unwrap().join("_delta_log");
+    for (version, actions) in (1u64..).zip(winners) {
+        let body = actions.join("\n").replace("OWN", txn_id);
+        std::fs::write(log_dir.join(format!("{version:020}.json")), body).unwrap();
+    }
+}
+
 // === get_winning_commits ===
 
 #[test]
@@ -162,5 +172,134 @@ fn get_winning_commits_returns_the_committer_error_unchanged(
     let error = conflicted.get_winning_commits(engine).unwrap_err();
 
     assert!(is_expected(&error), "unexpected error: {error}");
+    Ok(())
+}
+
+// === find_landed_attempt ===
+
+const OTHER_TXN: &str = r#"{"commitInfo":{"txnId":"other"}}"#;
+const OWN_TXN: &str = r#"{"commitInfo":{"txnId":"OWN"}}"#;
+
+type ErrorCheck = fn(&KernelError) -> bool;
+
+#[rstest]
+#[case::own_txn_id_in_two_rows(vec![vec![OWN_TXN, OWN_TXN]], Ok(Some(1)))]
+#[case::unreadable_winner(
+    vec![vec!["{not json"]],
+    Err((|error: &KernelError| error.to_string().contains("Json error")) as ErrorCheck)
+)]
+#[case::other_txn_ids(
+    vec![vec![OTHER_TXN, r#"{"commitInfo":{"txnId":"third"}}"#]],
+    Ok(None)
+)]
+#[case::no_txn_id(
+    vec![vec![r#"{"txn":{"appId":"app","version":1}}"#, r#"{"commitInfo":{}}"#]],
+    Ok(None)
+)]
+#[case::own_and_other_txn_id_in_one_winner(
+    vec![vec![OTHER_TXN, OWN_TXN]],
+    Err((|error: &KernelError| matches!(
+        error,
+        KernelError::InvalidTransactionState(message) if message.contains("and another txnId")
+    )) as ErrorCheck)
+)]
+fn find_landed_winner_matches_the_txn_id_of_the_first_winner(
+    #[case] winners: Vec<Vec<&str>>,
+    #[case] expected: KernelResult<Option<Version>, ErrorCheck>,
+) -> Result<()> {
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    write_raw_winners(&url, &winners, "OWN");
+    let winners = FileSystemCommitter::new().get_winning_commits(engine, &url, 1)?;
+
+    let landed = super::find_landed_winner(engine, &winners, "OWN");
+
+    match expected {
+        Ok(version) => assert_eq!(landed?.map(|winner| winner.version), version),
+        Err(is_expected) => {
+            let error = landed.unwrap_err();
+            assert!(is_expected(&error), "unexpected error: {error}");
+        }
+    }
+    Ok(())
+}
+
+/// Writes the first commit with a [`FileSystemCommitter`], and then loses its response: it reports
+/// an IO error with `io_error`, and a conflict at the commit's version otherwise.
+struct LoseFirstCommitCommitter {
+    io_error: bool,
+    lost: std::cell::Cell<bool>,
+}
+
+impl Committer for LoseFirstCommitCommitter {
+    fn commit(
+        &self,
+        engine: &dyn Engine,
+        actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
+        commit_metadata: CommitMetadata,
+    ) -> KernelResult<CommitResponse> {
+        let version = commit_metadata.version();
+        let response = FileSystemCommitter::new().commit(engine, actions, commit_metadata)?;
+        if self.lost.replace(true) {
+            return Ok(response);
+        }
+        match self.io_error {
+            true => Err(KernelError::IOError(std::io::Error::other("lost response"))),
+            false => Ok(CommitResponse::Conflict { version }),
+        }
+    }
+
+    fn get_winning_commits(
+        &self,
+        engine: &dyn Engine,
+        table_root: &Url,
+        conflict_version: Version,
+    ) -> KernelResult<WinningCommits> {
+        FileSystemCommitter::new().get_winning_commits(engine, table_root, conflict_version)
+    }
+
+    fn is_catalog_committer(&self) -> bool {
+        false
+    }
+
+    fn publish(
+        &self,
+        _engine: &dyn Engine,
+        _publish_metadata: PublishMetadata,
+    ) -> KernelResult<()> {
+        Ok(())
+    }
+}
+
+/// An attempt lands at version 1, and its response is lost. With `staged_more`, the response is an
+/// IO error, and a `txn` ID is staged before the retry.
+#[rstest]
+fn get_winning_commits_refuses_a_landed_attempt(
+    #[values(false, true)] staged_more: bool,
+) -> Result<()> {
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let committer = Box::new(LoseFirstCommitCommitter {
+        io_error: staged_more,
+        lost: false.into(),
+    });
+    let mut txn = write_txn(engine, &latest_snapshot(engine, &url)?, committer)?;
+    if staged_more {
+        let CommitResult::Retryable(retryable) = txn.commit(engine)? else {
+            panic!("expected a retryable result");
+        };
+        txn = retryable
+            .transaction
+            .with_transaction_id("app".to_string(), 1);
+    }
+    let conflicted = txn.commit(engine)?.unwrap_conflicted();
+
+    let error = conflicted.get_winning_commits(engine).unwrap_err();
+
+    match (error, staged_more) {
+        (KernelError::AlreadyCommitted { version: 1 }, false) => {}
+        (KernelError::AmbiguousLandedAttempt { version: 1 }, true) => {}
+        (error, _) => panic!("unexpected error: {error}"),
+    }
     Ok(())
 }

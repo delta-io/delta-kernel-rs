@@ -234,13 +234,15 @@ mod tests {
 
     /// Helper: create a kernel `CommitInfo` that mirrors what `Transaction::commit` produces.
     fn make_kernel_commit_info() -> CommitInfo {
-        CommitInfo::new(
+        let mut commit_info = CommitInfo::new(
             1_700_000_000_000i64,
             Some(134_000_000i64),
             Some("WRITE".to_string()),
             Some("test_engine/1.0".to_string()),
             false,
-        )
+        );
+        commit_info.txn_id = Some(uuid::Uuid::new_v4().to_string());
+        commit_info
     }
 
     /// Helper: build an Arrow RecordBatch + kernel SchemaRef for use as engine_commit_info.

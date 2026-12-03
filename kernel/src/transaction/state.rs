@@ -59,6 +59,9 @@ impl TransactionState {
             skip_dedup_validation: common_state.skip_dedup_validation,
             set_transactions,
             commit_timestamp,
+            txn_id: uuid::Uuid::new_v4().to_string(),
+            staging_generation: 0,
+            first_attempt_generation: None,
             user_domain_metadata_additions: common_state.domain_metadata_additions,
             system_domain_metadata_additions: vec![],
             provided_row_tracking_high_water_mark: None,
@@ -323,6 +326,22 @@ impl TransactionState {
         })
     }
 
+    /// Whether changes were staged after the first commit call.
+    pub(super) fn staged_after_first_attempt(&self) -> bool {
+        self.first_attempt_generation
+            .is_some_and(|first| first != self.staging_generation)
+    }
+
+    /// The error for an earlier attempt of this transaction that landed at `version`. It is
+    /// [`KernelError::AlreadyCommitted`], or [`KernelError::AmbiguousLandedAttempt`] if changes
+    /// were staged after the first commit call.
+    pub(super) fn landed_attempt_error(&self, version: Version) -> KernelError {
+        match self.staged_after_first_attempt() {
+            false => KernelError::already_committed(version),
+            true => KernelError::ambiguous_landed_attempt(version),
+        }
+    }
+
     /// Computes the in-commit timestamp for this transaction if ICT is enabled.
     /// Returns `None` if ICT is not enabled on the table. A feature being in the protocol
     /// (`is_feature_supported`) is not sufficient -- the `delta.enableInCommitTimestamps`
@@ -377,6 +396,7 @@ impl TransactionState {
             Some(self.engine_info.clone()),
             self.is_blind_append,
         );
+        kernel_commit_info.txn_id = Some(self.txn_id.clone());
         if let Some(operation_parameters) = self.operation_parameters.clone() {
             kernel_commit_info.set_operation_parameters(operation_parameters);
         }

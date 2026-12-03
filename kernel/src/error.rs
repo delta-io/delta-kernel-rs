@@ -350,6 +350,28 @@ pub enum KernelError {
         earliest: Version,
     },
 
+    /// An earlier attempt of this transaction landed at `version`, so the transaction is committed
+    /// there. Load a snapshot at `version` for the post-commit state.
+    #[error(
+        "An earlier attempt of this transaction landed at version {version}: the transaction is \
+         committed at that version"
+    )]
+    AlreadyCommitted {
+        /// The version that holds the earlier attempt.
+        version: Version,
+    },
+
+    /// An earlier attempt of this transaction landed at `version`, and changes were staged after
+    /// the first commit call.
+    #[error(
+        "An earlier attempt of this transaction landed at version {version}, but changes were \
+         staged after the first commit call"
+    )]
+    AmbiguousLandedAttempt {
+        /// The version that holds the earlier attempt.
+        version: Version,
+    },
+
     /// A table version required by an operation has not been published to the Delta log.
     ///
     /// The payload is the first unpublished version.
@@ -611,6 +633,18 @@ impl KernelError {
 
     pub fn unsupported(msg: impl ToString) -> Self {
         Self::Unsupported(msg.to_string())
+    }
+    /// Creates a [`KernelError::AlreadyCommitted`] for the version of a landed earlier attempt.
+    pub fn already_committed(version: impl Into<Version>) -> Self {
+        Self::AlreadyCommitted {
+            version: version.into(),
+        }
+    }
+    /// Creates a [`KernelError::AmbiguousLandedAttempt`] for the version of a landed attempt.
+    pub fn ambiguous_landed_attempt(version: impl Into<Version>) -> Self {
+        Self::AmbiguousLandedAttempt {
+            version: version.into(),
+        }
     }
     pub fn change_data_feed_unsupported(version: impl Into<Version>) -> Self {
         Self::ChangeDataFeedUnsupported(version.into())

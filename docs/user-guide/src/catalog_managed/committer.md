@@ -80,9 +80,10 @@ the full list.
   creation or a write, and whether the table is catalog-managed.
 - `in_commit_timestamp()` returns the timestamp (milliseconds since the Unix epoch,
   UTC) Kernel will record in the `CommitInfo` action as `inCommitTimestamp`. Kernel
-  also writes a fresh `txnId` (UUID) on every `CommitInfo` it generates; the Delta
-  spec requires `txnId` on catalog-managed commits, and Kernel emits it
-  unconditionally.
+  also writes a `txnId` (UUID) on every `CommitInfo` it generates. Kernel generates
+  the `txnId` once for each transaction, so a retried commit of that
+  transaction carries the same value. The Delta spec requires `txnId` on
+  catalog-managed commits, and Kernel emits it unconditionally.
 - `max_published_version()` returns the highest version already published to the delta
   log, if any. Your catalog may need this to determine which commits still require
   publishing.

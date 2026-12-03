@@ -3,9 +3,16 @@
 //! Kernel runs no conflict check. The engine lists the winning commits, checks them against its
 //! transaction, and decides whether to retry.
 
+use std::slice;
+use std::sync::LazyLock;
+
 use super::{ConflictedTransaction, ExecutionMode};
-use crate::committer::WinningCommits;
-use crate::{Engine, KernelResult};
+use crate::actions::COMMIT_INFO_NAME;
+use crate::committer::{WinningCommit, WinningCommits};
+use crate::engine_data::{GetData, RowVisitor, TypedGetData as _};
+use crate::schema::{ColumnName, ColumnNamesAndTypes, DataType, SchemaRef, lazy_schema_ref};
+use crate::utils::require;
+use crate::{Engine, KernelError, KernelResult};
 
 #[cfg(test)]
 mod tests;
@@ -14,11 +21,23 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
     /// Lists the commits that won the conflict, from [`Self::conflict_version`] through the latest
     /// version that the committer observes.
     ///
-    /// The transaction's committer lists the commits on each call. Kernel reads no commit actions.
+    /// The transaction's committer lists the commits on each call. Kernel reads only the first
+    /// winner's `commitInfo.txnId`, to find an earlier attempt of this transaction.
+    ///
     /// This method borrows the transaction, so the engine can call it again after an error. The
-    /// engine can retry after [`KernelError::IOError`](crate::KernelError::IOError). Other errors,
-    /// such as `KernelError::ObjectStore`, are returned unchanged. A committer without winner
-    /// discovery returns [`KernelError::Unsupported`](crate::KernelError::Unsupported).
+    /// committer's errors are returned unchanged. The engine can retry after
+    /// [`KernelError::IOError`] or, with the `default-engine-base` feature,
+    /// `KernelError::ObjectStore`. A committer without winner discovery returns
+    /// [`KernelError::Unsupported`].
+    ///
+    /// # Errors
+    ///
+    /// If the first winner is an earlier attempt of this transaction:
+    /// - [`KernelError::AlreadyCommitted`], if no change was staged after the first commit call.
+    /// - [`KernelError::AmbiguousLandedAttempt`], if a change was staged after it.
+    ///
+    /// If the first winner holds this `txnId` and another `txnId`, the call returns
+    /// [`KernelError::InvalidTransactionState`].
     pub fn get_winning_commits(&self, engine: &dyn Engine) -> KernelResult<WinningCommits> {
         let state = &self.transaction.state;
         let table_root = state.effective_table_config.table_root();
@@ -27,6 +46,68 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
                 .committer
                 .get_winning_commits(engine, table_root, self.conflict_version)?;
         winners.validate_for_conflict(table_root, self.conflict_version)?;
+        if let Some(landed) = find_landed_winner(engine, &winners, &state.txn_id)? {
+            return Err(state.landed_attempt_error(landed.version));
+        }
         Ok(winners)
+    }
+}
+
+/// Returns the first winner if its `commitInfo.txnId` is `txn_id`.
+///
+/// Attempts that share a read snapshot target the same version, so only the first winner can be a
+/// landed attempt. Kernel reads only `commitInfo.txnId` from the winner's JSON. A winner that holds
+/// `txn_id` and another `txnId` is an error, because it may not be an attempt of the transaction.
+pub(crate) fn find_landed_winner<'a>(
+    engine: &dyn Engine,
+    winners: &'a WinningCommits,
+    txn_id: &str,
+) -> KernelResult<Option<&'a WinningCommit>> {
+    let Some(winner) = winners.first() else {
+        return Ok(None);
+    };
+    let files = slice::from_ref(winner.log_path.file_meta());
+    let mut txn_ids = TxnIdVisitor::default();
+    for actions in engine
+        .json_handler()
+        .read_json_files(files, TXN_ID_SCHEMA.clone(), None)?
+    {
+        txn_ids.visit_rows_of(actions?.as_ref())?;
+    }
+    if !txn_ids.0.iter().any(|id| id == txn_id) {
+        return Ok(None);
+    }
+    require!(
+        txn_ids.0.iter().all(|id| id == txn_id),
+        KernelError::invalid_transaction_state(format!(
+            "The winning commit at version {} holds this txnId and another txnId",
+            winner.version
+        ))
+    );
+    Ok(Some(winner))
+}
+
+static TXN_ID_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    nullable COMMIT_INFO_NAME: {
+        nullable "txnId": STRING,
+    },
+};
+
+/// Collects the `commitInfo.txnId` values of the visited actions.
+#[derive(Default)]
+struct TxnIdVisitor(Vec<String>);
+
+impl RowVisitor for TxnIdVisitor {
+    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+        static NAMES_AND_TYPES: LazyLock<ColumnNamesAndTypes> =
+            LazyLock::new(|| TXN_ID_SCHEMA.leaves(None));
+        NAMES_AND_TYPES.as_ref()
+    }
+
+    fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
+        for row in 0..row_count {
+            self.0.extend(getters[0].get_opt(row, "commitInfo.txnId")?);
+        }
+        Ok(())
     }
 }

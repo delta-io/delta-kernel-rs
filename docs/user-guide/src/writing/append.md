@@ -313,7 +313,7 @@ these fields in your custom commit info:
 | `kernelVersion` | The Kernel library version | Current Kernel version |
 | `isBlindAppend` | Whether the commit is a blind append | `true` after `with_blind_append()`. Omitted (`false`) otherwise |
 | `engineInfo` | The engine identifier | Always written using the connector name and version required by the transaction constructor |
-| `txnId` | A unique transaction identifier | A new UUID generated for the commit |
+| `txnId` | A unique transaction identifier | A UUID generated once for each transaction. Every commit attempt of the transaction writes the same value |
 
 Kernel ignores reserved fields in custom commit info. Use `with_operation_parameters()` and
 `with_operation_metrics()` to set those fields. Each setter replaces the complete map. A `None`

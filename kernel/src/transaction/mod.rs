@@ -320,6 +320,14 @@ struct TransactionState {
     // commit-wide timestamp (in milliseconds since epoch) - used in ICT, `txn` action, etc. to
     // keep all timestamps within the same commit consistent.
     commit_timestamp: i64,
+    // The `commitInfo.txnId` of every commit attempt of this transaction. One value for all
+    // attempts lets a retry find an earlier attempt that landed.
+    txn_id: String,
+    // Grows by one on each imperative staging call and each setter that changes what the commit
+    // writes.
+    staging_generation: u64,
+    // The staging generation at the first commit call.
+    first_attempt_generation: Option<u64>,
     // User-provided domain metadata additions (via with_domain_metadata API).
     user_domain_metadata_additions: Vec<DomainMetadata>,
     // System-generated domain metadata produced by create-table transforms, e.g. clustering.
@@ -469,6 +477,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         V: Into<String>,
     {
         self.state.operation_metrics = Some(collect_operation_metadata(metrics));
+        self.state.staging_generation += 1;
         self
     }
 
@@ -482,6 +491,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         let set_transaction =
             SetTransaction::new(app_id, version, Some(self.state.commit_timestamp));
         self.state.set_transactions.push(set_transaction);
+        self.state.staging_generation += 1;
         self
     }
 
@@ -495,6 +505,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         self.state
             .user_domain_metadata_additions
             .push(DomainMetadata::new(domain, configuration));
+        self.state.staging_generation += 1;
         self
     }
 
@@ -1009,8 +1020,6 @@ pub enum CommitResult<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     /// [ConflictedTransaction::conflict_version]). The transaction
     /// is returned so the caller can resolve the conflict (along with the version which
     /// conflicted).
-    // TODO(zach): in order to make the returning of a transaction useful, we need to add APIs to
-    // update the transaction to a new version etc.
     Conflicted(ConflictedTransaction<STATE, MODE>),
     /// An IO (retryable) error occurred during the commit.
     Retryable(RetryableTransaction<STATE, MODE>),
@@ -1024,16 +1033,6 @@ impl<STATE, MODE: ExecutionMode> CommitResult<STATE, MODE> {
 }
 
 impl<STATE: std::fmt::Debug, MODE: ExecutionMode> CommitResult<STATE, MODE> {
-    /// Unwraps the [`ConflictedTransaction`], panicking if the commit did not conflict.
-    #[cfg(test)]
-    #[allow(clippy::panic)]
-    pub fn unwrap_conflicted(self) -> ConflictedTransaction<STATE, MODE> {
-        match self {
-            CommitResult::Conflicted(c) => c,
-            other => panic!("Expected Conflicted, got: {other:?}"),
-        }
-    }
-
     /// Unwraps the [`CommittedTransaction`], panicking if the commit was not successful.
     #[cfg(any(test, feature = "test-utils"))]
     #[allow(clippy::panic)]
@@ -1041,6 +1040,16 @@ impl<STATE: std::fmt::Debug, MODE: ExecutionMode> CommitResult<STATE, MODE> {
         match self {
             CommitResult::Committed(c) => c,
             other => panic!("Expected Committed, got: {other:?}"),
+        }
+    }
+
+    /// Unwraps the [`ConflictedTransaction`], panicking if the commit did not conflict.
+    #[cfg(test)]
+    #[allow(clippy::panic)]
+    pub fn unwrap_conflicted(self) -> ConflictedTransaction<STATE, MODE> {
+        match self {
+            CommitResult::Conflicted(c) => c,
+            other => panic!("Expected Conflicted, got: {other:?}"),
         }
     }
 
@@ -1102,8 +1111,6 @@ impl CommittedTransaction {
 ///
 /// [conflict version]: Self::conflict_version
 /// [winning commits]: Self::get_winning_commits
-///
-/// [conflict version]: Self::conflict_version
 #[derive(Debug)]
 pub struct ConflictedTransaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     transaction: Transaction<STATE, MODE>,
@@ -1229,6 +1236,9 @@ mod tests {
                     skip_dedup_validation,
                     set_transactions,
                     commit_timestamp,
+                    txn_id,
+                    staging_generation,
+                    first_attempt_generation,
                     user_domain_metadata_additions,
                     system_domain_metadata_additions,
                     provided_row_tracking_high_water_mark,
@@ -1272,6 +1282,9 @@ mod tests {
         assert!(!skip_dedup_validation);
         assert!(set_transactions.is_empty());
         assert_eq!(commit_timestamp, expected_commit_timestamp);
+        assert!(uuid::Uuid::parse_str(&txn_id).is_ok());
+        assert_eq!(staging_generation, 0);
+        assert!(first_attempt_generation.is_none());
         assert!(user_domain_metadata_additions.is_empty());
         assert!(system_domain_metadata_additions.is_empty());
         assert!(provided_row_tracking_high_water_mark.is_none());

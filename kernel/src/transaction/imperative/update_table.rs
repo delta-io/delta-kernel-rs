@@ -86,6 +86,7 @@ impl Transaction<UpdateTable, Imperative> {
         self.staged_data_changes
             .remove_files_metadata
             .push(remove_metadata);
+        self.state.staging_generation += 1;
     }
 
     // -------------------------------------------------------------------------
@@ -242,6 +243,7 @@ impl Transaction<UpdateTable, Imperative> {
             .dv_matched_files
             .extend(matched_files);
         self.staged_data_changes.num_dv_updates += matched_dv_files;
+        self.state.staging_generation += 1;
         Ok(())
     }
 

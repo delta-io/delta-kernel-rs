@@ -35,6 +35,7 @@ impl<MODE: ExecutionMode> Transaction<UpdateTable, MODE> {
     /// Removing metadata for multiple distinct domains is allowed.
     pub fn with_domain_metadata_removed(mut self, domain: String) -> Self {
         self.state.user_domain_removals.push(domain);
+        self.state.staging_generation += 1;
         self
     }
 
@@ -82,6 +83,7 @@ impl<MODE: ExecutionMode> Transaction<UpdateTable, MODE> {
             ));
         }
         self.state.provided_row_tracking_high_water_mark = Some(high_water_mark);
+        self.state.staging_generation += 1;
         Ok(self)
     }
 
@@ -118,6 +120,7 @@ impl<MODE: ExecutionMode> Transaction<UpdateTable, MODE> {
             file,
             read_snapshot,
         )));
+        self.state.staging_generation += 1;
         Ok(self)
     }
 
@@ -163,6 +166,8 @@ impl<MODE: ExecutionMode> Transaction<UpdateTable, MODE> {
                 self.state.manifest_write = Some(ManifestWrite::Commit(state));
             }
         }
+        // The caller stages leaves through the returned state.
+        self.state.staging_generation += 1;
         match &mut self.state.manifest_write {
             Some(ManifestWrite::Commit(state)) => Ok(state),
             _ => Err(KernelError::internal_error(
