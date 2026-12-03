@@ -19,12 +19,14 @@ static DATA_CHANGE_COLUMN: LazyLock<StructField> =
 
 /// Builds the projection for converting add file metadata into commit-ready Add actions.
 ///
-/// Serializes `stats` as JSON and sets `dataChange`.
+/// Serializes `stats` as JSON and sets `dataChange`. When `modification_time` is set, it replaces
+/// the input `modificationTime`.
 pub(super) fn build_add_action_projection(
     input_schema: &StructType,
     data_change: bool,
+    modification_time: Option<i64>,
 ) -> KernelResult<(SchemaRef, ExpressionRef)> {
-    ProjectionStructPatchBuilder::new(input_schema)
+    let mut builder = ProjectionStructPatchBuilder::new(input_schema)
         .insert_after(
             "modificationTime",
             DATA_CHANGE_COLUMN.clone(),
@@ -34,8 +36,15 @@ pub(super) fn build_add_action_projection(
             "stats",
             StructField::nullable("stats", DataType::STRING),
             Expression::unary(UnaryExpressionOp::TO_JSON, col!("stats")),
-        )
-        .build()
+        );
+    if let Some(modification_time) = modification_time {
+        builder = builder.replace(
+            "modificationTime",
+            StructField::not_null("modificationTime", DataType::LONG),
+            lit(modification_time),
+        );
+    }
+    builder.build()
 }
 
 /// Builds the projection for converting scan row metadata into a Remove action.
