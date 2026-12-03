@@ -16,7 +16,9 @@ use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::path::ParsedLogPath;
 use crate::plans::{IoOperation, Operation, PlanResult};
 use crate::schema::{DataType, StructField, StructType, schema, schema_ref};
-use crate::{Engine, EngineData, FileMeta, KernelError, KernelResult, Snapshot, SnapshotRef};
+use crate::{
+    Engine, EngineData, Error, FileMeta, KernelError, KernelResult, Snapshot, SnapshotRef,
+};
 
 fn checkpoint_table(
     state: &str,
@@ -67,6 +69,7 @@ async fn checkpoint_plan_persists_statistics_and_reloads_without_older_commits(
     #[case] state: &str,
     #[case] oversized_schema: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: a table with the requested checkpoint history and physical schema.
     let (table, mut snapshot, engine) = checkpoint_table(state, oversized_schema)?;
     if state == "deletion_vector" {
         ::test_utils::add_commit(
@@ -101,10 +104,12 @@ async fn checkpoint_plan_persists_statistics_and_reloads_without_older_commits(
         _ => 1,
     };
     let executor = engine.require_plan_executor()?;
+    // WHEN: one plan writes the checkpoint and its complete result becomes hint bytes.
     let result = executor.execute_op(Operation::QueryPlan(
         writer.declarative_checkpoint_plan(&engine)?,
     ))?;
     let bytes = writer.last_checkpoint_bytes_from_result(result)?;
+    // THEN: the hint describes the stored file and its physical schema.
     let checkpoint_path = writer.checkpoint_path()?;
     let stored = storage
         .list_from(&log, None)?
@@ -153,6 +158,7 @@ async fn checkpoint_plan_persists_statistics_and_reloads_without_older_commits(
                 .all(|file| file.unwrap().location != hint_path)
         );
     }
+    // WHEN: the caller atomically publishes the completed hint.
     assert!(matches!(
         executor.execute_op(Operation::IoOperation(IoOperation::write_bytes(
             hint_path.clone(),
@@ -161,15 +167,17 @@ async fn checkpoint_plan_persists_statistics_and_reloads_without_older_commits(
         )))?,
         PlanResult::Unit
     ));
+    // THEN: readers observe the complete hint bytes.
     assert_eq!(file_bytes(&engine, &hint_path)?.as_ref(), bytes.as_slice());
 
-    // Retain the target commit for timestamp lookup; older history cannot mask the checkpoint.
+    // WHEN: older history is removed, retaining the target commit for timestamp lookup.
     for file in storage.list_from(&log, None)? {
         let file = file?;
         if ParsedLogPath::new(file.clone()).is_some_and(|path| path.version < snapshot.version()) {
             storage.delete(&file.location)?;
         }
     }
+    // THEN: a fresh snapshot loads the newly written checkpoint.
     let reloaded = Snapshot::builder_for(snapshot.table_root()).build(&engine)?;
     assert_eq!(reloaded.version(), snapshot.version());
     assert_eq!(
@@ -194,6 +202,7 @@ fn checkpoint_statistics_decoder_validates_counts_and_root(
     #[case] arms: &[&str],
     #[case] expected_error: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: a complete result whose counts or byte size may be inconsistent.
     let (_table, snapshot, engine) = checkpoint_table("empty", false)?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
     let statistics =
@@ -223,9 +232,25 @@ fn checkpoint_statistics_decoder_validates_counts_and_root(
         arms.contains(&"late")
             .then(|| Err(KernelError::generic("late checkpoint result error"))),
     );
+    // WHEN: the writer validates the complete result before returning hint bytes.
     let bytes = writer.last_checkpoint_bytes_from_result(PlanResult::Data(Box::new(batches)));
+    // THEN: integrity failures carry the Delta condition, while stream failures keep their type.
     if let Some(expected_error) = expected_error {
-        ::test_utils::assert_result_error_with_message(bytes, expected_error);
+        let error = bytes.unwrap_err();
+        assert!(error.to_string().contains(expected_error), "{error}");
+        if arms.contains(&"late") {
+            assert!(matches!(error, Error::Kernel(_)));
+        } else {
+            let Error::Delta(error) = error else {
+                panic!("expected a Delta integrity error, got {error:?}");
+            };
+            assert_eq!(error.name(), "DELTA_TXN_LOG_FAILED_INTEGRITY");
+            assert_eq!(error.sql_state(), Some("XXKDS"));
+            assert_eq!(
+                error.parameters()[0].value(),
+                writer.snapshot.version().to_string()
+            );
+        }
     } else {
         let hint: LastCheckpointHint = serde_json::from_slice(&bytes?)?;
         assert_eq!(hint.size, counts[0]);
@@ -247,11 +272,18 @@ fn checkpoint_statistics_decoder_validates_counts_and_root(
     "Checkpoint root does not match this writer"
 )]
 #[case::negative_size("00000000000000000000.checkpoint.parquet", -1, "Negative root size")]
+#[case::malformed_name("not-a-log-file.parquet", 17, "Invalid checkpoint root file")]
+#[case::commit_file(
+    "00000000000000000000.json",
+    17,
+    "Checkpoint root does not match this writer"
+)]
 fn checkpoint_statistics_decoder_rejects_invalid_root(
     #[case] path: &str,
     #[case] size: i64,
     #[case] expected_error: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: a result with a malformed or mismatched checkpoint descriptor.
     let (_table, snapshot, engine) = checkpoint_table("empty", false)?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
     let rows = [
@@ -265,9 +297,19 @@ fn checkpoint_statistics_decoder_rejects_invalid_root(
         &StringArray::from(rows.map(|row| row.to_string()).to_vec()),
         schema,
     )?;
-    ::test_utils::assert_result_error_with_message(
-        writer.last_checkpoint_bytes_from_result(data_result(vec![batch])),
-        expected_error,
+    // WHEN: the writer validates the descriptor before returning a hint.
+    let error = writer
+        .last_checkpoint_bytes_from_result(data_result(vec![batch]))
+        .unwrap_err();
+    // THEN: the failure identifies checkpoint integrity at this writer's version.
+    assert!(error.to_string().contains(expected_error), "{error}");
+    let Error::Delta(error) = error else {
+        panic!("expected a Delta integrity error, got {error:?}");
+    };
+    assert_eq!(error.name(), "DELTA_TXN_LOG_FAILED_INTEGRITY");
+    assert_eq!(
+        error.parameters()[0].value(),
+        writer.snapshot.version().to_string()
     );
     Ok(())
 }
@@ -281,6 +323,7 @@ fn checkpoint_schema_respects_length_limit(
     #[case] included: bool,
     #[values("", "雪😀")] prefix: &str,
 ) -> KernelResult<(), Box<dyn std::error::Error>> {
+    // GIVEN: a physical schema with exactly the requested UTF-16 JSON length.
     let empty = schema_ref! { nullable "": STRING };
     let overhead = serde_json::to_string(&empty)?.encode_utf16().count();
     let name = format!(
@@ -293,6 +336,7 @@ fn checkpoint_schema_respects_length_limit(
     )])?);
     let (_table, snapshot, engine) = checkpoint_table("empty", false)?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
+    // WHEN: the writer serializes the hint at this schema-size boundary.
     let bytes = writer.serialize_checkpoint_hint(
         &crate::checkpoint::LastCheckpointHintStats {
             num_actions: 2,
@@ -302,6 +346,7 @@ fn checkpoint_schema_respects_length_limit(
         &FileMeta::new(writer.checkpoint_path()?, 19, 17),
         schema.clone(),
     )?;
+    // THEN: schemas at the inclusive limit are retained, including non-ASCII field names.
     let hint: LastCheckpointHint = serde_json::from_slice(&bytes)?;
     assert_eq!(hint.checkpoint_schema, included.then_some(schema));
     Ok(())
