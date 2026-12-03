@@ -96,9 +96,64 @@ class PrepareReviewerTest(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             self.prepare_reviewer.prepare_bundle(destination, self.source)
 
+    def test_ci_and_skill_entrypoints_share_canonical_prompt_and_rule_files(self) -> None:
+        # GIVEN: The configured CI roster and the published skill share canonical sources.
+        repository = REVIEWER_DIR.parents[2]
+        skill = repository / ".agents/skills/delta-kernel-review"
+        references = skill / "references"
+        rules = repository / ".agents/rules"
+        configured_roles = sorted((REVIEWER_DIR / "agents").glob("*/config.yaml"))
+        self.assertTrue(configured_roles)
+        entrypoints = {REVIEWER_DIR / "REVIEW.md": references / "orchestrator.md"}
+        entrypoints.update({
+            config.with_name("REVIEW.md"): references / f"{config.parent.name}.md"
+            for config in configured_roles
+        })
+
+        # WHEN: Resolve each CI entrypoint and each link published by the skill.
+        for entrypoint, canonical in entrypoints.items():
+            with self.subTest(entrypoint=str(entrypoint)):
+                self.assertTrue(entrypoint.is_symlink())
+                self.assertEqual(entrypoint.resolve(strict=True), canonical.resolve(strict=True))
+        shared = REVIEWER_DIR / "shared"
+        self.assertTrue(shared.is_symlink())
+        self.assertEqual(shared.resolve(strict=True), (references / "shared").resolve(strict=True))
+        discovery = repository / ".claude/skills/delta-kernel-review"
+        self.assertTrue(discovery.is_symlink())
+        self.assertEqual(discovery.resolve(strict=True), skill.resolve(strict=True))
+        skill_links = re.findall(r"\]\((references/[^)]+\.md)\)", (skill / "SKILL.md").read_text())
+        linked_prompts = [(skill / link).resolve(strict=True) for link in skill_links]
+
+        # THEN: The skill roster matches CI exactly, and rule includes cannot become copies.
+        expected_prompts = {path.resolve(strict=True) for path in entrypoints.values()}
+        self.assertEqual(set(linked_prompts), expected_prompts)
+        self.assertEqual(len(linked_prompts), len(expected_prompts))
+        self.assertEqual(
+            {path.resolve(strict=True) for path in references.glob("*.md")}, expected_prompts
+        )
+        canonical_rules = sorted(path for path in rules.glob("*.md") if path.name != "README.md")
+        self.assertTrue(canonical_rules)
+        for rule in canonical_rules:
+            with self.subTest(rule=rule.name):
+                include = references / "shared" / rule.name
+                self.assertTrue(include.is_symlink())
+                self.assertEqual(include.resolve(strict=True), rule.resolve(strict=True))
+
     def test_every_checked_in_instruction_file_expands_completely(self) -> None:
+        # GIVEN: The checked-in CI paths link to canonical skill and rule files.
+        sources = {
+            path: path.read_bytes()
+            for path in [
+                *REVIEWER_DIR.rglob("REVIEW.md"), *(REVIEWER_DIR / "shared").glob("*.md")
+            ]
+        }
         destination = self.root / "prepared"
+        # WHEN: Prepare the real bundle, dereferencing links before expanding placeholders.
         self.prepare_reviewer.prepare_bundle(destination)
+        # THEN: The bundle contains independent files and leaves every source unchanged.
+        self.assertFalse(any(path.is_symlink() for path in destination.rglob("*")))
+        for path, original in sources.items():
+            self.assertEqual(path.read_bytes(), original, str(path))
         instruction_files = sorted(destination.rglob("REVIEW.md"))
         self.assertEqual(
             [path.relative_to(destination) for path in instruction_files],

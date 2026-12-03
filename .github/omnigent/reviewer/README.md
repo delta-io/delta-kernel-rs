@@ -346,7 +346,7 @@ preserved. Review-range selection uses the complete original description before 
 A **Blocker** is a supported correctness, protocol or safety defect, a materially inaccurate PR
 explanation, or an undisclosed breaking change that needs correction before approval. **Should
 Fix** is a concrete advisory improvement. A **Nit** is a smaller useful correction. The selection
-rules, including limits on convention findings, are in [`REVIEW.md`](REVIEW.md#consolidation).
+rules, including limits on convention findings, are in [the orchestrator prompt](../../../.agents/skills/delta-kernel-review/references/orchestrator.md#consolidation).
 
 Automatic reviews, `/review` comments and workflow dispatch all use inline publication.
 [`finding_publication.py`](../finding_publication.py) creates a main AI review comment, posts or
@@ -472,8 +472,18 @@ defect; independent findings can cite the same rule.
 
 ## Shared instruction blocks
 
+Role prompts and shared blocks are maintained in
+[`.agents/skills/delta-kernel-review/references/`](../../../.agents/skills/delta-kernel-review/references/),
+with review rules in [`.agents/rules/`](../../../.agents/rules/). The CI `REVIEW.md`,
+`agents/<role>/REVIEW.md` and `shared/` paths are relative symlinks to those sources;
+editing through either path changes the same instructions used by the skill.
+`prepare_reviewer.py` dereferences the links when copying the bundle, then expands only the copy.
+The workflow excludes `.agents/skills/delta-kernel-review`, `.agents/rules` and
+`.github/omnigent` from its project-guidance snapshot so review policy is not injected again
+as repository guidance.
+
 Each `REVIEW.md` contains that role's instructions in reading order, including placeholders for
-shared instruction blocks. Text that several roles share is stored once under [`shared/`](shared),
+shared instruction blocks. Text that several roles share is reached through [`shared/`](shared),
 and a `REVIEW.md` names it with a placeholder line. The line `${review_rules}` stands for
 `shared/review_rules.md`.
 
@@ -518,14 +528,16 @@ in place of the checked-out directory. To inspect a role's expanded instructions
 
 ### Numbered rules
 
-Files named `shared/rule_NN.md` contain focused review criteria with applicability, an evidence
-standard, legitimate cases, paired incorrect/correct examples, and links to public authority.
+Files named [`.agents/rules/rule_NN.md`](../../../.agents/rules/) contain focused review criteria
+with applicability, an evidence standard, legitimate cases, paired incorrect/correct examples,
+and links to public authority.
+The `shared/rule_NN.md` paths link to these files.
 Each rule uses the same `rule_` ID with at least two digits in its filename, heading, include,
 and any finding citation. IDs stay stable when a rule's title or owner changes.
 
 The owning role's `REVIEW.md` includes `${applying_rules}` before its numbered rules, then each rule
 once with a whole-line placeholder such as `${rule_01}`. The
-[Protocol reviewer](agents/delta-protocol-reviewer/REVIEW.md#rules) shows its
+[Protocol reviewer](../../../.agents/skills/delta-kernel-review/references/delta-protocol-reviewer.md#rules) shows its
 assigned rules in reading order. Rules use the existing shared-block expansion and remain
 alongside general expert review and reporting policy. Omnigent receives the expanded Markdown as
 role instructions; it does not parse the rule sections into executable checks.
