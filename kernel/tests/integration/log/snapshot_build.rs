@@ -4,7 +4,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use delta_kernel::arrow::array::{ArrayRef, Int32Array};
+use delta_kernel::arrow::util::pretty::pretty_format_batches;
 use delta_kernel::committer::{Committer, FileSystemCommitter};
+use delta_kernel::object_store::ObjectStoreExt;
+use delta_kernel::object_store::path::Path;
 use delta_kernel::schema::{DataType, schema, schema_ref};
 use delta_kernel::snapshot::{
     CheckpointWriteResult, ChecksumWriteResult, IncrementalReplay, SnapshotBuilder,
@@ -15,9 +18,10 @@ use rstest::rstest;
 use serde_json::json;
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::TaskExecutor;
+use test_utils::table_builder::{LogState, TestTableBuilder};
 use test_utils::{
     TestCatalogCommitter, add_commit, assert_result_error_with_message, engine_store_setup,
-    insert_data_with, test_table_setup_mt,
+    insert_data_with, read_scan, test_table_setup_mt,
 };
 
 /// The newest version of the table built by [`setup_multi_version_table`].
@@ -470,4 +474,114 @@ struct SnapshotLoadProtocolCase {
     reader_features: &'static [&'static str],
     writer_features: &'static [&'static str],
     expected_error: Option<&'static str>,
+}
+
+#[rstest]
+#[case::older_checkpoint(Some(1))]
+#[case::all_commits(None)]
+#[tokio::test(flavor = "multi_thread")]
+async fn recover_pinned_snapshot_after_hinted_checkpoint_disappears(
+    #[case] older_checkpoint: Option<Version>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let table = TestTableBuilder::new()
+        .with_log_state(
+            LogState::with_latest_version(5)
+                .with_checkpoint_at([3])
+                .maybe_with_checkpoint_at(older_checkpoint),
+        )
+        .with_schema(schema_ref! { nullable "id": INTEGER })
+        .with_data(1, 2)
+        .build()?;
+    let engine = Arc::new(table.engine());
+    let pinned = || Snapshot::builder_for(table.table_root()).at_version(4);
+    let before = pinned().build(engine.as_ref())?;
+    let expected = pretty_format_batches(&read_scan(
+        &before.clone().scan_builder().build()?,
+        engine.clone(),
+    )?)?
+    .to_string();
+    let mut expected: Vec<_> = expected.lines().collect();
+    sort_lines!(expected);
+    table
+        .store()
+        .delete(&test_utils::delta_path_for_version(3, "checkpoint.parquet"))
+        .await?;
+    if older_checkpoint.is_some() {
+        // Recovery must use the surviving checkpoint when retention has removed commit zero.
+        table
+            .store()
+            .delete(&test_utils::delta_path_for_version(0, "json"))
+            .await?;
+    }
+    assert_result_error_with_message(
+        pinned().reject_missing_checkpoint().build(engine.as_ref()),
+        "Had a _last_checkpoint hint but didn't find any checkpoints",
+    );
+    let recovered = pinned().build(engine.as_ref())?;
+    assert_eq!(recovered.version(), before.version());
+    assert_batches_sorted_eq!(
+        expected,
+        &read_scan(&recovered.scan_builder().build()?, engine)?
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::missing_origin(0)]
+#[case::missing_within_cached_history(2)]
+#[case::missing_first_new_commit(5)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_free_snapshot_requires_all_commits_after_its_base(
+    #[case] missing: Version,
+    #[values(false, true)] pinned: bool,
+    #[values(false, true)] stale_hint: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let table = TestTableBuilder::new()
+        .with_log_state(LogState::with_latest_version(6))
+        .build()?;
+    let engine = table.engine();
+    let base = Snapshot::builder_for(table.table_root())
+        .at_version(4)
+        .build(&engine)?;
+    table
+        .store()
+        .delete(&test_utils::delta_path_for_version(missing, "json"))
+        .await?;
+
+    let fresh = Snapshot::builder_for(table.table_root());
+    if stale_hint {
+        table
+            .store()
+            .put(
+                &Path::from("_delta_log/_last_checkpoint"),
+                json!({"version": 4, "size": 1}).to_string().into(),
+            )
+            .await?;
+    }
+    let refresh = Snapshot::builder_from(base);
+    let (fresh, refresh) = if pinned {
+        (fresh.at_version(6), refresh.at_version(6))
+    } else {
+        (fresh, refresh)
+    };
+    let assert_missing = |error: delta_kernel::Error| {
+        let source = match &error {
+            delta_kernel::Error::Kernel(kernel) => Some(kernel),
+            delta_kernel::Error::Delta(delta) => std::error::Error::source(delta)
+                .and_then(|cause| cause.downcast_ref::<KernelError>()),
+            _ => None,
+        };
+        assert!(
+            matches!(source.map(KernelError::without_backtrace), Some(KernelError::MissingVersion(v)) if *v == missing),
+            "{error:?}"
+        );
+    };
+    assert_missing(fresh.build(&engine).unwrap_err());
+    let updated = refresh.build(&engine);
+    if missing <= 4 {
+        assert_eq!(updated?.version(), 6);
+    } else {
+        assert_missing(updated.unwrap_err());
+    }
+    Ok(())
 }
