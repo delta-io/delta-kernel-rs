@@ -135,8 +135,8 @@ use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
 use crate::table_properties::TableProperties;
 use crate::{
-    Engine, EngineData, FileMeta, KernelError, KernelResult, KernelResultIterator, Result, Version,
-    version_as_i64,
+    DeltaError, Engine, EngineData, FileMeta, KernelError, KernelResult, KernelResultIterator,
+    Result, Version, version_as_i64,
 };
 
 pub(crate) mod collation_stats;
@@ -238,16 +238,18 @@ impl LastCheckpointHintStats {
         })
     }
 
-    fn validate(&self) -> KernelResult<()> {
+    fn validate(&self, version: Version) -> Result<()> {
         if self.num_actions < 0
             || self.size_in_bytes < 0
             || self.num_of_add_files < 0
             || self.num_of_add_files > self.num_actions
             || self.num_actions - self.num_of_add_files < 2
         {
-            return Err(KernelError::checkpoint_write(format!(
-                "Invalid checkpoint statistics: {self:?}"
-            )));
+            return Err(DeltaError::log_failed_integrity(
+                version,
+                &format!("Invalid checkpoint statistics: {self:?}"),
+            )
+            .into());
         }
         Ok(())
     }
@@ -571,7 +573,8 @@ impl CheckpointWriter {
 
     /// Finalizes checkpoint creation by saving metadata about the checkpoint.
     ///
-    /// Rejects negative statistics or counts that leave fewer than two non-Add actions.
+    /// Returns `DELTA_TXN_LOG_FAILED_INTEGRITY` for negative statistics or counts that leave
+    /// fewer than two non-Add actions.
     ///
     /// # Important
     /// This method **must** be called only after:
@@ -591,8 +594,8 @@ impl CheckpointWriter {
         self,
         engine: &dyn Engine,
         last_checkpoint_stats: &LastCheckpointHintStats,
-    ) -> KernelResult<()> {
-        last_checkpoint_stats.validate()?;
+    ) -> Result<()> {
+        last_checkpoint_stats.validate(self.snapshot.version())?;
 
         // Skip writing `_last_checkpoint` if the existing hint already points to a newer
         // checkpoint, to avoid regressing the hint.

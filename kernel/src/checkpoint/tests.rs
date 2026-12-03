@@ -354,7 +354,7 @@ fn try_finalize_checkpoint(
     engine: &dyn crate::Engine,
     metadata: &FileMeta,
     data_iter: ActionReconciliationIterator,
-) -> KernelResult<()> {
+) -> Result<()> {
     let state = data_iter.state();
     drop(data_iter);
     let state = Arc::into_inner(state).expect("no other Arc references");
@@ -481,16 +481,21 @@ async fn test_v1_checkpoint_latest_version_by_default(
                 num_of_add_files.into(),
             ],
         )?)?;
+        // WHEN: invalid statistics are finalized with an engine that rejects all I/O.
+        let expected_version = writer.snapshot.version().to_string();
         let error = writer.finalize(&PanicEngine, &stats).unwrap_err();
+        // THEN: the Delta integrity failure is returned before any handler is called.
         assert!(
             error
                 .to_string()
                 .contains(&format!("Invalid checkpoint statistics: {stats:?}"))
         );
-        assert!(matches!(
-            error.without_backtrace(),
-            KernelError::CheckpointWrite(_)
-        ));
+        let Error::Delta(error) = error else {
+            panic!("expected a Delta integrity error, got {error:?}");
+        };
+        assert_eq!(error.name(), "DELTA_TXN_LOG_FAILED_INTEGRITY");
+        assert_eq!(error.sql_state(), Some("XXKDS"));
+        assert_eq!(error.parameters()[0].value(), expected_version);
         return Ok(());
     }
     try_finalize_checkpoint(writer, &engine, &metadata, data_iter)?;

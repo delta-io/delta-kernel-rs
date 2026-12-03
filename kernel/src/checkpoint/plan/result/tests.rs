@@ -49,6 +49,7 @@ fn checkpoint_result_decodes_required_payloads(
     #[case] expected_error: Option<&str>,
     #[values(1, usize::MAX)] rows_per_batch: usize,
 ) -> KernelResult<()> {
+    // GIVEN: payloads with the requested shape, including malformed values and hidden children.
     let protocol = Protocol::try_new_modern(TableFeature::EMPTY_LIST, TableFeature::EMPTY_LIST)?;
     let metadata = serde_json::to_value(crate::checkpoint::tests::create_metadata_action())?;
     let location = "memory:///_delta_log/00000000000000000000.checkpoint.parquet";
@@ -164,7 +165,9 @@ fn checkpoint_result_decodes_required_payloads(
             arms.contains(&"late")
                 .then(|| Err(KernelError::generic("late checkpoint result error"))),
         );
+    // WHEN: typed collection consumes the payloads across batch boundaries.
     let result = CheckpointResult::collect_batches(batches);
+    // THEN: required payloads decode exactly once, or the malformed/late input is rejected.
     if let Some(expected_error) = expected_error {
         ::test_utils::assert_result_error_with_message(result, expected_error);
     } else {

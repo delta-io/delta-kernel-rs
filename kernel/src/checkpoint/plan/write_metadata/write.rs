@@ -4,12 +4,12 @@ use super::{
     CheckpointResult, NUM_ACTIONS, NUM_ADDS, RESULT_SCHEMA, ROOT_SCHEMA, STATISTICS_SCHEMA,
 };
 use crate::actions::{Metadata, Protocol};
-use crate::checkpoint::{CheckpointWriter, LastCheckpointHintStats};
+use crate::checkpoint::CheckpointWriter;
 use crate::expressions::{Expression as Expr, TryFromStructRows, col, column_name, lit, null_lit};
 use crate::plans::ir::nodes::{Agg, StatsAgg, WriteParquet};
 use crate::plans::{Plan, PlanBuilder, PlanResult};
 use crate::schema::ToSchema;
-use crate::{Engine, FileMeta, KernelError, KernelResult, Result};
+use crate::{Engine, KernelError, KernelResult, Result};
 
 impl CheckpointWriter {
     /// Builds one plan that writes a classic Parquet V1 checkpoint and computes its hint inputs.
@@ -87,20 +87,10 @@ impl CheckpointWriter {
     /// bytes are returned. File writes have already completed; publication of these bytes is the
     /// caller's final step.
     pub fn last_checkpoint_bytes_from_result(&self, result: PlanResult) -> Result<Vec<u8>> {
-        let (_, _, bytes) = self.checkpoint_info_from_result(result)?;
-        Ok(bytes)
-    }
-
-    pub(crate) fn checkpoint_info_from_result(
-        &self,
-        result: PlanResult,
-    ) -> Result<(FileMeta, LastCheckpointHintStats, Vec<u8>)> {
         let rows = CheckpointResult::collect_batches(result.into_data()?)?;
         let _ = (rows.protocol, rows.meta_data);
-        let statistics = rows.statistics;
-        statistics.validate()?;
-        let (root, schema) = rows.root.into_parts()?;
-        let bytes = self.serialize_checkpoint_hint(&statistics, &root, schema)?;
-        Ok((root, statistics, bytes))
+        rows.statistics.validate(self.snapshot.version())?;
+        let (root, schema) = rows.root.into_parts(self.snapshot.version())?;
+        self.serialize_checkpoint_hint(&rows.statistics, &root, schema)
     }
 }
