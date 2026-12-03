@@ -350,7 +350,9 @@ mod tests {
     use uuid::Uuid;
 
     use super::{LoggingMetricsReporter, MetricsReporter as _, ReportGeneratorLayer};
+    use crate::Snapshot;
     use crate::checkpoint::{CheckpointInfo, SelectedCheckpointType};
+    use crate::engine::sync::SyncEngine;
     use crate::metrics::events::{
         SNAPSHOT_COMPLETED_SPAN, SnapshotLoadMetricContext, emit_log_segment_load_failure,
         emit_protocol_metadata_load_failure,
@@ -383,131 +385,6 @@ mod tests {
         with_default(subscriber, f);
         let bytes = logs.lock().unwrap().clone();
         String::from_utf8(bytes).unwrap()
-    }
-
-    #[rstest::rstest]
-    fn logging_reporter_preserves_read_identity(
-        #[values(
-            tracing::Level::ERROR,
-            tracing::Level::WARN,
-            tracing::Level::INFO,
-            tracing::Level::DEBUG,
-            tracing::Level::TRACE
-        )]
-        level: tracing::Level,
-    ) {
-        // GIVEN: captured read events and synthetic failures with distinct attribution.
-        let capture = Arc::new(CapturingReporter::default());
-        {
-            let _guard = install_thread_local_metrics_reporter(capture.clone());
-            let engine = crate::engine::sync::SyncEngine::new();
-            crate::Snapshot::builder_for("tests/data/crc-full")
-                .with_correlation_id("request-1")
-                .build(&engine)
-                .unwrap();
-        }
-        let mut events = capture.events();
-        let (table_id, table_path) = events
-            .iter()
-            .find_map(|e| match e {
-                MetricEvent::SnapshotBuildSuccess(e) => Some((
-                    e.ctx.table_id.clone().unwrap(),
-                    e.ctx.table_path.clone().unwrap(),
-                )),
-                _ => None,
-            })
-            .unwrap();
-        let operation_id = events
-            .iter()
-            .find_map(|event| match event {
-                MetricEvent::SnapshotBuildSuccess(event) => Some(event.ctx.operation_id),
-                _ => None,
-            })
-            .expect("snapshot build metric");
-        let json_operation_id = MetricId::new();
-        events.extend([
-            MetricEvent::CrcReadFailure(CrcReadFailure {
-                ctx: MetricContext {
-                    correlation_id: Some("request-1".into()),
-                    table_id: Some(table_id.clone()),
-                    table_path: Some(table_path.clone()),
-                    ..MetricContext::new(operation_id)
-                },
-                reason: CrcReadFailureReason::Parsing,
-            }),
-            MetricEvent::DomainMetadataLoadFailure {
-                ctx: MetricContext {
-                    correlation_id: None,
-                    table_id: Some(table_id.clone()),
-                    table_path: None,
-                    ..MetricContext::new(MetricId::new())
-                },
-            },
-            MetricEvent::JsonReadCompleted(JsonReadCompleted {
-                ctx: MetricContext::new(json_operation_id),
-                num_files: 1,
-                bytes_read: 17,
-            }),
-        ]);
-        // WHEN: the events are replayed through the logging reporter.
-        let logs = capture_logs(|| {
-            let reporter = LoggingMetricsReporter::new(level);
-            for event in events {
-                reporter.report(event);
-            }
-        });
-        // THEN: each log retains only the identity supplied by its event.
-        for kind in [
-            "LastCheckpointReadCompleted",
-            "LogSegmentLoadSuccess",
-            "CrcReadSuccess",
-            "ProtocolMetadataLoadSuccess",
-            "SnapshotBuildSuccess",
-            "CrcReadFailure",
-        ] {
-            let line = logs
-                .lines()
-                .find(|line| line.contains(kind))
-                .unwrap_or_else(|| {
-                    panic!("missing {kind} metric in {logs}");
-                });
-            assert!(
-                line.contains(&format!("operation_id={operation_id}")),
-                "{line}"
-            );
-            assert!(line.contains("correlation_id=\"request-1\""), "{line}");
-            if kind == "LastCheckpointReadCompleted" || kind == "LogSegmentLoadSuccess" {
-                assert!(!line.contains("table_id="), "{line}");
-            } else {
-                assert!(line.contains(&format!("table_id={table_id:?}")), "{line}");
-            }
-            assert!(
-                line.contains(&format!("table_path={table_path:?}")),
-                "{line}"
-            );
-        }
-        let domain = logs
-            .lines()
-            .find(|line| line.contains("DomainMetadataLoadFailure"))
-            .expect("domain failure metric");
-        assert!(domain.contains("operation_id="), "{domain}");
-        assert!(
-            domain.contains(&format!("table_id={table_id:?}")),
-            "{domain}"
-        );
-        assert!(!domain.contains("correlation_id=\""), "{domain}");
-        assert!(!domain.contains("table_path="), "{domain}");
-        let json = logs
-            .lines()
-            .find(|line| line.contains("JsonReadCompleted"))
-            .unwrap();
-        assert!(
-            json.contains(&format!("operation_id={json_operation_id}")),
-            "{json}"
-        );
-        for field in ["correlation_id=", "table_id=", "table_path="] {
-            assert!(!json.contains(field), "{json}");
-        }
     }
 
     #[rstest::rstest]
@@ -814,6 +691,12 @@ mod tests {
     #[case::read(|id, n, b| crate::metrics::emit_storage_span(id, "read_completed", Duration::ZERO, n, b), false)]
     #[case::copy(|id, n, b| crate::metrics::emit_storage_span(id, "copy_completed", Duration::ZERO, n, b), false)]
     #[case::copy_with_context(|id, n, b| crate::metrics::emit_storage_span(id, "copy_completed", Duration::ZERO, n, b), true)]
+    #[case::snapshot_reads(|_, _, _| {
+        Snapshot::builder_for("tests/data/crc-full")
+            .with_correlation_id("request-1")
+            .build(&SyncEngine::new())
+            .unwrap();
+    }, false)]
     fn handler_events_and_logging_preserve_context(
         #[case] emit: fn(MetricId, u64, u64),
         #[case] with_context: bool,
@@ -826,14 +709,60 @@ mod tests {
         )]
         level: tracing::Level,
     ) {
-        // GIVEN: a handler emits a completion carrying the ID created when its call began.
+        // GIVEN: handler completions or snapshot reads with full, partial, and absent context.
         let reporter = Arc::new(CapturingReporter::default());
         let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let operation_id = MetricId::new();
         emit(operation_id, 2, 37);
         let mut events = reporter.events();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].context().operation_id, operation_id);
+        if let Some(ctx) = events.iter().find_map(|event| match event {
+            MetricEvent::SnapshotBuildSuccess(event) => Some(event.ctx.clone()),
+            _ => None,
+        }) {
+            assert!(ctx.table_id.is_some());
+            assert!(ctx.table_path.is_some());
+            for kind in [
+                "LastCheckpointReadCompleted",
+                "LogSegmentLoadSuccess",
+                "CrcReadSuccess",
+                "ProtocolMetadataLoadSuccess",
+                "SnapshotBuildSuccess",
+            ] {
+                let event = events
+                    .iter()
+                    .find(|event| event.to_string().starts_with(kind))
+                    .unwrap_or_else(|| panic!("missing {kind} metric: {events:?}"));
+                assert_eq!(event.context().operation_id, ctx.operation_id);
+                assert_eq!(event.context().correlation_id.as_deref(), Some("request-1"));
+                let early =
+                    kind == "LastCheckpointReadCompleted" || kind == "LogSegmentLoadSuccess";
+                assert_eq!(
+                    event.table_id(),
+                    if early { None } else { ctx.table_id.as_deref() }
+                );
+                assert_eq!(event.table_path(), ctx.table_path.as_deref());
+            }
+            events.extend([
+                MetricEvent::CrcReadFailure(CrcReadFailure {
+                    ctx: ctx.clone(),
+                    reason: CrcReadFailureReason::Parsing,
+                }),
+                MetricEvent::DomainMetadataLoadFailure {
+                    ctx: MetricContext {
+                        table_id: ctx.table_id,
+                        ..MetricContext::new(MetricId::new())
+                    },
+                },
+                MetricEvent::JsonReadCompleted(JsonReadCompleted {
+                    ctx: MetricContext::new(MetricId::new()),
+                    num_files: 1,
+                    bytes_read: 17,
+                }),
+            ]);
+        } else {
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].context().operation_id, operation_id);
+        }
         if with_context {
             // Copy events omit context from Display, so only structured fields can expose it.
             let MetricEvent::StorageCopyCompleted(event) = &mut events[0] else {
@@ -844,23 +773,41 @@ mod tests {
             event.ctx.table_path = Some("memory:///copy-table/".into());
         }
 
-        // WHEN: the reporter writes the metric at the configured level.
-        let logs = capture_logs(|| LoggingMetricsReporter::new(level).report(events[0].clone()));
+        // WHEN: one reporter writes the sequence at the configured level.
+        let logs = capture_logs(|| {
+            let reporter = LoggingMetricsReporter::new(level);
+            for event in &events {
+                reporter.report(event.clone());
+            }
+        });
 
-        // THEN: structured fields retain the operation ID and each optional context value.
-        assert!(
-            logs.contains(&format!("operation_id={operation_id}")),
-            "{logs}"
-        );
-        for (field, expected) in [
-            ("correlation_id", "copy-request"),
-            ("table_id", "copy-table-id"),
-            ("table_path", "memory:///copy-table/"),
-        ] {
-            if with_context {
-                assert!(logs.contains(&format!("{field}=\"{expected}\"")), "{logs}");
-            } else {
-                assert!(!logs.contains(&format!("{field}=")), "{logs}");
+        // THEN: each log carries its event's context without leaking fields between events.
+        for event in &events {
+            let ctx = event.context();
+            let message = event.to_string();
+            let operation_id = format!("operation_id={}", ctx.operation_id);
+            let line = logs
+                .lines()
+                .find(|line| line.contains(&message) && line.contains(&operation_id))
+                .unwrap_or_else(|| panic!("missing {message} with {operation_id} in {logs}"));
+            for (field, expected) in [
+                ("correlation_id", ctx.correlation_id.as_deref()),
+                ("table_id", ctx.table_id.as_deref()),
+                ("table_path", ctx.table_path.as_deref()),
+            ] {
+                if let Some(expected) = expected {
+                    assert!(line.contains(&format!("{field}={expected:?}")), "{line}");
+                } else {
+                    // Domain failure Display includes correlation_id=None in the message.
+                    let suffix = if field == "correlation_id"
+                        && matches!(event, MetricEvent::DomainMetadataLoadFailure { .. })
+                    {
+                        "=\""
+                    } else {
+                        "="
+                    };
+                    assert!(!line.contains(&format!("{field}{suffix}")), "{line}");
+                }
             }
         }
     }

@@ -165,55 +165,9 @@ fn reader_no_io_getters_can_succeed_after_cancellation() {
     );
 }
 
-#[test]
-fn domain_reads_use_the_current_request_and_table_labels() {
-    let reporter = Arc::new(CapturingReporter::default());
-    let _guard = install_thread_local_metrics_reporter(reporter.clone());
-    let engine = SyncEngine::new();
-    let snapshot = Snapshot::builder_for("tests/data/app-txn-no-checkpoint")
-        .with_correlation_id("initial-build")
-        .build(&engine)
-        .unwrap();
-    let inherited = Snapshot::builder_from(snapshot.clone())
-        .build(&engine)
-        .unwrap();
-    let original_labels = (
-        Some(snapshot.table_configuration().metadata().id()),
-        Some(snapshot.table_root().as_str()),
-    );
-    let reads_to_make = [
-        ("first", &snapshot, original_labels),
-        ("second", &snapshot, original_labels),
-        ("inherited", &inherited, original_labels),
-    ];
-    for (request, view, _) in reads_to_make {
-        view.reader()
-            .with_correlation_id(request)
-            .get_domain_metadata("missing", &engine)
-            .unwrap();
-    }
-    let reads: Vec<_> = reporter
-        .events()
-        .into_iter()
-        .filter_map(|event| match event {
-            MetricEvent::DomainMetadataLoadSuccess(read) => Some(read),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(reads.len(), reads_to_make.len());
-    assert_ne!(reads[0].ctx.operation_id, reads[1].ctx.operation_id);
-    for (read, (request, _, (table_id, table_path))) in reads.iter().zip(reads_to_make) {
-        assert_eq!(read.ctx.correlation_id.as_deref(), Some(request));
-        assert_eq!(read.ctx.table_id.as_deref(), table_id);
-        assert_eq!(read.ctx.table_path.as_deref(), table_path);
-    }
-}
-
 #[rstest]
-fn table_identity_survives_concurrent_builds_and_reader_handoffs(
-    #[values(false, true)] hinted: bool,
-) {
-    // GIVEN: two table roots with independent reporters and optional snapshot hints.
+fn domain_reads_use_the_current_request_on_a_shared_snapshot(#[values(false, true)] hinted: bool) {
+    // GIVEN: concurrent builds for two tables and readers with independent request contexts.
     let barrier = std::sync::Barrier::new(2);
     let identities = std::thread::scope(|scope| {
         let handles = ["tests/data/crc-full", "tests/data/app-txn-no-checkpoint"].map(|root| {
@@ -232,26 +186,39 @@ fn table_identity_survives_concurrent_builds_and_reader_handoffs(
                 let reporter = Arc::new(CapturingReporter::default());
                 let _guard = install_thread_local_metrics_reporter(reporter.clone());
                 barrier.wait();
+                let snapshot = builder
+                    .with_correlation_id("initial-build")
+                    .build(&engine)
+                    .unwrap();
+                let inherited = Snapshot::builder_from(snapshot.clone())
+                    .build(&engine)
+                    .unwrap();
+                let read = |request: &str, view: &Snapshot| {
+                    view.reader()
+                        .with_correlation_id(request)
+                        .get_domain_metadata("missing", &engine)
+                        .unwrap();
+                };
 
-                // WHEN: both snapshots build concurrently and each reader runs on another thread.
-                let snapshot = builder.with_correlation_id(root).build(&engine).unwrap();
+                // WHEN: requests share and inherit snapshots, then a reader changes threads.
+                for (request, view) in [
+                    ("first", &snapshot),
+                    ("second", &snapshot),
+                    ("inherited", &inherited),
+                ] {
+                    read(request, view);
+                }
                 let dispatch = tracing::dispatcher::get_default(Clone::clone);
                 std::thread::scope(|scope| {
                     scope
                         .spawn(|| {
-                            tracing::dispatcher::with_default(&dispatch, || {
-                                snapshot
-                                    .reader()
-                                    .with_correlation_id(root)
-                                    .get_domain_metadata("missing", &engine)
-                                    .unwrap();
-                            })
+                            tracing::dispatcher::with_default(&dispatch, || read(root, &snapshot))
                         })
                         .join()
                         .unwrap();
                 });
 
-                // THEN: each event retains the context of its own table.
+                // THEN: reads retain their own requests and every event stays with its table.
                 let events = reporter.events();
                 for event in &events {
                     if let Some(path) = event.table_path() {
@@ -261,17 +228,25 @@ fn table_identity_survives_concurrent_builds_and_reader_handoffs(
                         assert_eq!(id, expected_id);
                     }
                 }
-                assert!(events.iter().any(|e| matches!(
-                    e,
-                    MetricEvent::DomainMetadataLoadSuccess(_)
-                ) && e.table_id() == Some(expected_id.as_str())
-                    && e.table_path() == Some(expected_path.as_str())));
+                let reads = events
+                    .iter()
+                    .filter_map(|event| match event {
+                        MetricEvent::DomainMetadataLoadSuccess(read) => Some(read),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(reads.len(), 4);
+                assert_ne!(reads[0].ctx.operation_id, reads[1].ctx.operation_id);
+                for (read, request) in reads.iter().zip(["first", "second", "inherited", root]) {
+                    assert_eq!(read.ctx.correlation_id.as_deref(), Some(request));
+                    assert_eq!(read.ctx.table_id.as_deref(), Some(expected_id.as_str()));
+                    assert_eq!(read.ctx.table_path.as_deref(), Some(expected_path.as_str()));
+                }
                 (expected_id, expected_path)
             })
         });
         handles.map(|h| h.join().unwrap())
     });
-    // THEN: the concurrent builds retain distinct table IDs and roots.
     assert_ne!(identities[0].0, identities[1].0);
     assert_ne!(identities[0].1, identities[1].1);
 }
