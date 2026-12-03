@@ -1536,13 +1536,11 @@ impl LastManifestCommit {
         Ok(())
     }
 
-    /// Whether some commit after `version`, up to this manifest commit, may record its file
-    /// actions only in the metadata tree, leaving them out of its commit JSON.
+    /// Returns true if a manifest commit occurred after `version`.
     ///
-    /// Any manifest commit may do so, whatever its content root version: a tree rewrite can
-    /// rewrite data files and keep an older content root version. Only the latest pointer is
-    /// needed, because every commit from a manifest commit onward points to the newest manifest
-    /// commit before it.
+    /// Any manifest commit can put its file changes in the tree only, also when its content
+    /// root version is older than its own version. The latest pointer is enough: each later
+    /// commit points to the newest manifest commit.
     pub(crate) fn may_have_tree_only_file_actions_after(&self, version: Version) -> bool {
         u64::try_from(self.version).is_ok_and(|v| v > version)
     }
