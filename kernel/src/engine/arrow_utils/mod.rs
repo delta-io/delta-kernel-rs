@@ -1351,6 +1351,7 @@ pub(crate) fn parse_json_impl(
 /// # Errors
 ///
 /// Returns an error if the input is not a string array or the batch cannot be decoded.
+#[internal_api]
 pub(crate) fn parse_json_to_struct(
     json_strings: &dyn ArrowArray,
     schema: SchemaRef,
