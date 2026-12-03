@@ -3210,9 +3210,12 @@ mod tests {
         else {
             panic!("expected TransactionCommitFailure");
         };
+
+        // THEN: the failure retains every context field.
         assert_eq!(failure.ctx.correlation_id.as_deref(), Some("commit-req-2"));
         assert_eq!(failure.ctx, ctx);
-        // GIVEN: operation identity on lifecycle, lookup, and handler events.
+
+        // GIVEN: lifecycle, lookup, and handler events share the same context.
         let mut commit = commit_success(ctx.operation_id);
         commit.ctx = ctx.clone();
         let events = [

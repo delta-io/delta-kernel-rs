@@ -3714,6 +3714,7 @@ mod tests {
 
     #[test]
     fn test_post_commit_snapshot_retains_identity_through_writes() -> Result<()> {
+        // GIVEN: an existing table with a known metadata ID and root.
         let engine = SyncEngine::in_memory();
         let root = "memory:///orders/";
         let metadata = schema_ref! { nullable "id": INTEGER };
@@ -3725,6 +3726,8 @@ mod tests {
         let source = Snapshot::builder_for(root).build(&engine)?;
         let table_id = source.table_configuration().metadata().id().to_owned();
         let next_version = source.version() + 1;
+
+        // WHEN: a commit, checkpoint, and checksum each return a new snapshot that is scanned.
         let committed = source
             .update_table(UpdateTableOperation::Write, "test", false)
             .with_table_properties_added([("test.property", "value")])
@@ -3749,6 +3752,8 @@ mod tests {
                 .scan_metadata(&engine)?
                 .collect::<KernelResult<Vec<_>, _>>()?;
         }
+
+        // THEN: scan metrics from all three snapshots retain the table's context.
         let scans = reporter
             .events()
             .into_iter()

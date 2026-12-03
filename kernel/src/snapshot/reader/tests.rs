@@ -213,6 +213,7 @@ fn domain_reads_use_the_current_request_and_table_labels() {
 fn table_identity_survives_concurrent_builds_and_reader_handoffs(
     #[values(false, true)] hinted: bool,
 ) {
+    // GIVEN: two table roots with independent reporters and optional snapshot hints.
     let barrier = std::sync::Barrier::new(2);
     let identities = std::thread::scope(|scope| {
         let handles = ["tests/data/crc-full", "tests/data/app-txn-no-checkpoint"].map(|root| {
@@ -231,6 +232,8 @@ fn table_identity_survives_concurrent_builds_and_reader_handoffs(
                 let reporter = Arc::new(CapturingReporter::default());
                 let _guard = install_thread_local_metrics_reporter(reporter.clone());
                 barrier.wait();
+
+                // WHEN: both snapshots build concurrently and each reader runs on another thread.
                 let snapshot = builder.with_correlation_id(root).build(&engine).unwrap();
                 let dispatch = tracing::dispatcher::get_default(Clone::clone);
                 std::thread::scope(|scope| {
@@ -247,6 +250,8 @@ fn table_identity_survives_concurrent_builds_and_reader_handoffs(
                         .join()
                         .unwrap();
                 });
+
+                // THEN: each event retains the context of its own table.
                 let events = reporter.events();
                 for event in &events {
                     if let Some(path) = event.table_path() {
@@ -266,6 +271,7 @@ fn table_identity_survives_concurrent_builds_and_reader_handoffs(
         });
         handles.map(|h| h.join().unwrap())
     });
+    // THEN: the concurrent builds retain distinct table IDs and roots.
     assert_ne!(identities[0].0, identities[1].0);
     assert_ne!(identities[0].1, identities[1].1);
 }

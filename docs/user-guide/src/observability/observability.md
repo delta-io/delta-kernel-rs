@@ -137,14 +137,14 @@ events from the same snapshot load together.
 
 | Event | Fields | What it measures |
 |-------|--------|------------------|
-| `LogSegmentLoadSuccess` | `identity.operation_id`, `identity.correlation_id`, `identity.table_id`, `identity.table_path`, `duration`, `num_commit_files`, `num_checkpoint_files`, `num_compaction_files`, `crc_versions_behind` | Time to list and organize log files into a log segment. |
-| `LogSegmentLoadFailure` | `identity.operation_id`, `identity.correlation_id`, `identity.table_id`, `identity.table_path`, `duration` | Time spent before log segment loading failed. |
-| `ProtocolMetadataLoadSuccess` | `identity.operation_id`, `identity.correlation_id`, `identity.table_id`, `identity.table_path`, `duration` | Time to read protocol and metadata actions from the log. |
-| `ProtocolMetadataLoadFailure` | `identity.operation_id`, `identity.correlation_id`, `identity.table_id`, `identity.table_path`, `duration` | Time spent before protocol/metadata loading failed. |
-| `SnapshotBuildSuccess` | `identity.operation_id`, `identity.correlation_id`, `identity.table_id`, `identity.table_path`, `version`, `duration` | End-to-end snapshot creation, including the table version that was loaded. |
-| `SnapshotBuildFailure` | `identity.operation_id`, `identity.correlation_id`, `identity.table_id`, `identity.table_path`, `duration` | Time spent before snapshot creation failed. Use this to track error rates. |
+| `LogSegmentLoadSuccess` | `ctx.operation_id`, `ctx.correlation_id`, `ctx.table_id`, `ctx.table_path`, `duration`, `num_commit_files`, `num_checkpoint_files`, `num_compaction_files`, `crc_versions_behind` | Time to list and organize log files into a log segment. |
+| `LogSegmentLoadFailure` | `ctx.operation_id`, `ctx.correlation_id`, `ctx.table_id`, `ctx.table_path`, `duration` | Time spent before log segment loading failed. |
+| `ProtocolMetadataLoadSuccess` | `ctx.operation_id`, `ctx.correlation_id`, `ctx.table_id`, `ctx.table_path`, `duration` | Time to read protocol and metadata actions from the log. |
+| `ProtocolMetadataLoadFailure` | `ctx.operation_id`, `ctx.correlation_id`, `ctx.table_id`, `ctx.table_path`, `duration` | Time spent before protocol/metadata loading failed. |
+| `SnapshotBuildSuccess` | `ctx.operation_id`, `ctx.correlation_id`, `ctx.table_id`, `ctx.table_path`, `version`, `duration` | End-to-end snapshot creation, including the table version that was loaded. |
+| `SnapshotBuildFailure` | `ctx.operation_id`, `ctx.correlation_id`, `ctx.table_id`, `ctx.table_path`, `duration` | Time spent before snapshot creation failed. Use this to track error rates. |
 
-The table root identifies the table. `identity.table_id` is absent until metadata is resolved.
+The table root identifies the table. `ctx.table_id` is absent until metadata is resolved.
 
 ### Scan metadata events
 
@@ -153,9 +153,9 @@ parallel scan. It describes the corresponding log replay work:
 
 | Field | Meaning |
 |-------|---------|
-| `identity.operation_id` | Unique ID for this scan, useful for correlation. |
-| `identity.table_id` | Delta `Metadata.id` from the scan snapshot; absent in reconstructed worker state. |
-| `identity.table_path` | Table root from the scan snapshot; absent in reconstructed worker state. |
+| `ctx.operation_id` | Unique ID for this scan, useful for correlation. |
+| `ctx.table_id` | Delta `Metadata.id` from the scan snapshot; absent in reconstructed worker state. |
+| `ctx.table_path` | Table root from the scan snapshot; absent in reconstructed worker state. |
 | `scan_type` | Which scan path produced the event (see below). |
 | `duration` | Wall-clock time from scan start to iterator exhaustion. |
 | `num_add_files_seen` | Add actions in replay input before predicate filtering and deduplication. Includes checkpoint and delta files. |
@@ -201,8 +201,8 @@ snapshot build's operation and correlation IDs.
 | `StorageCopyCompleted` | `duration` | A storage copy/rename call. |
 | `JsonReadCompleted` | `num_files`, `bytes_read` | One `JsonHandler::read_json_files` call completed. `bytes_read` is the sum of on-disk file sizes. |
 | `ParquetReadCompleted` | `num_files`, `bytes_read` | One `ParquetHandler::read_parquet_files` call completed. `bytes_read` is the sum of on-disk file sizes. |
-| `CrcReadSuccess` | `identity.operation_id`, `identity.correlation_id`, `identity.table_id`, `identity.table_path`, `duration`, `bytes_read` | One CRC file read and parsed successfully. `bytes_read` is the raw byte count from storage. |
-| `CrcReadFailure` | `identity.operation_id`, `identity.correlation_id`, `identity.table_id`, `identity.table_path`, `reason` | An attempted CRC read failed. The reason distinguishes missing files, empty files, parsing or validation failures, storage errors, and cancellation. An unset or unrecognized reason reports `error`. Non-cancellation failures allow log replay. |
+| `CrcReadSuccess` | `ctx.operation_id`, `ctx.correlation_id`, `ctx.table_id`, `ctx.table_path`, `duration`, `bytes_read` | One CRC file read and parsed successfully. `bytes_read` is the raw byte count from storage. |
+| `CrcReadFailure` | `ctx.operation_id`, `ctx.correlation_id`, `ctx.table_id`, `ctx.table_path`, `reason` | An attempted CRC read failed. The reason distinguishes missing files, empty files, parsing or validation failures, storage errors, and cancellation. An unset or unrecognized reason reports `error`. Non-cancellation failures allow log replay. |
 
 > [!NOTE]
 > If you implement a custom `JsonHandler` or `ParquetHandler`, call
@@ -215,7 +215,7 @@ snapshot build's operation and correlation IDs.
 
 `DomainMetadataLoadSuccess` and `DomainMetadataLoadFailure` carry an operation ID, the
 optional correlation ID from the current [SnapshotReader](https://docs.rs/delta_kernel/latest/delta_kernel/snapshot/struct.SnapshotReader.html),
-and the optional `identity.table_id` and `identity.table_path`. Success also reports the duration, cache use,
+and the optional `ctx.table_id` and `ctx.table_path`. Success also reports the duration, cache use,
 and number of domains returned.
 
 ### Checkpoint hint reads
@@ -224,7 +224,7 @@ Use [LastCheckpointReadCompleted](https://docs.rs/delta_kernel/latest/delta_kern
 to count `_last_checkpoint` read attempts and record their duration by outcome. A missing or invalid
 hint normally leads to log listing. A missing hint reports `NotFound`. Use snapshot events to
 measure snapshot failures separately from hint availability. The hint event shares the snapshot
-build's `identity.operation_id`, optional `identity.correlation_id`, and optional table labels.
+build's `ctx.operation_id`, optional `ctx.correlation_id`, and optional `ctx.table_id` and `ctx.table_path`.
 
 ### Checksum write events
 
@@ -246,8 +246,8 @@ load share the same `MetricId`:
 3. `SnapshotBuildSuccess` or `SnapshotBuildFailure` (final outcome and total duration)
 
 Checkpoint hint and CRC reads use that same ID when they occur. Connectors can also supply
-an `identity.correlation_id` for their request. Kernel derives `identity.table_path` from the table root,
-excluding child log-file and partition paths, and `identity.table_id` from Delta `Metadata.id`.
+a `ctx.correlation_id` for their request. Kernel derives `ctx.table_path` from the table root,
+excluding child log-file and partition paths, and `ctx.table_id` from Delta `Metadata.id`.
 These fields describe dataset metadata and can contain sensitive names; your reporter
 controls where they are exported. Do not use them as labels in aggregate metrics.
 

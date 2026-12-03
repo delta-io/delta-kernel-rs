@@ -1472,7 +1472,7 @@ impl Scan {
         operation(engine)
     }
 
-    fn metric_identity(&self, operation_id: MetricId) -> MetricContext {
+    fn metric_context(&self, operation_id: MetricId) -> MetricContext {
         MetricContext {
             operation_id,
             correlation_id: self.correlation_id.clone(),
@@ -1490,7 +1490,7 @@ impl Scan {
         I: KernelResultIterator<ActionsBatch>,
     {
         let start = Instant::now();
-        let identity = self.metric_identity(MetricId::new());
+        let ctx = self.metric_context(MetricId::new());
         let is_catalog_managed = self.snapshot.table_configuration().is_catalog_managed();
 
         let (iter, metrics) = match self.state_info.physical_predicate {
@@ -1512,12 +1512,7 @@ impl Scan {
         };
 
         let on_complete = move || {
-            let event = metrics.to_event(
-                identity,
-                is_catalog_managed,
-                ScanType::Full,
-                start.elapsed(),
-            );
+            let event = metrics.to_event(ctx, is_catalog_managed, ScanType::Full, start.elapsed());
             info!(%event);
             emit_scan_metadata_completed(&event);
         };
@@ -1557,7 +1552,6 @@ impl Scan {
         engine: &dyn Engine,
     ) -> KernelResult<Option<Plan>> {
         let start = Instant::now();
-        let metadata = self.snapshot.table_configuration().metadata();
         let mut report = ScanPlanReport {
             metadata_planning: MetadataPlanningReport {
                 stats: self.stats.clone(),
@@ -1567,9 +1561,7 @@ impl Scan {
             },
             ..ScanPlanReport::new()
         };
-        report.ctx.table_id = Some(metadata.id().into());
-        report.ctx.table_path = Some(self.snapshot.table_root().as_str().into());
-        report.ctx.correlation_id = self.correlation_id.clone();
+        report.ctx = self.metric_context(report.ctx.operation_id);
         let result = self.declarative_metadata_scan_plan_inner(engine, &mut report);
         report.outcome = match &result {
             Ok(Some(plan)) => {
@@ -1875,7 +1867,7 @@ impl Scan {
 
         Ok(SequentialScanMetadata::new(
             sequential,
-            self.metric_identity(MetricId::new()),
+            self.metric_context(MetricId::new()),
         ))
     }
 

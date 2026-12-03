@@ -108,7 +108,7 @@ impl Iterator for SequentialScanMetadata {
 /// in Arc and shared across threads for local parallel processing.
 pub struct ParallelState {
     inner: ScanLogReplayProcessor,
-    // Inherited across local phases; identity serialization is tracked in #2736.
+    // Inherited across local phases; context serialization is tracked in #2736.
     ctx: MetricContext,
     /// Start time for the parallel phase, set when this state is created.
     parallel_start: Instant,

@@ -1000,27 +1000,51 @@ pub(super) mod tests {
     }
 
     #[rstest::rstest]
-    #[case::absent_local_path(absent_local_path, None, KernelError::invalid_table_location(""))]
+    #[case::absent_local_path(
+        absent_local_path,
+        None,
+        KernelError::invalid_table_location(""),
+        false
+    )]
     #[case::absent_local_path_at_version(
         absent_local_path,
         Some(0),
-        KernelError::invalid_table_location("")
+        KernelError::invalid_table_location(""),
+        false
     )]
-    #[case::absent_file_url(absent_file_url, None, KernelError::invalid_table_location(""))]
-    #[case::empty_local_directory(empty_local_directory, None, KernelError::EmptyLog)]
-    #[case::unparseable_last_checkpoint(unparseable_last_checkpoint, None, KernelError::EmptyLog)]
+    #[case::absent_file_url(absent_file_url, None, KernelError::invalid_table_location(""), false)]
+    #[case::empty_local_directory(empty_local_directory, None, KernelError::EmptyLog, true)]
+    #[case::unparseable_last_checkpoint(
+        unparseable_last_checkpoint,
+        None,
+        KernelError::EmptyLog,
+        true
+    )]
     fn build_reports_missing_table_as_path_does_not_exist(
         #[case] table_root: fn(&std::path::Path) -> String,
         #[case] version: Option<Version>,
         #[case] expected_source: KernelError,
+        #[case] expected_normalized: bool,
     ) {
+        // GIVEN: a missing table whose root either remains raw or normalizes before failure.
         let dir = tempfile::tempdir().unwrap();
         let table_root = table_root(dir.path());
+        let expected_path = if expected_normalized {
+            Url::from_directory_path(dir.path().canonicalize().unwrap())
+                .unwrap()
+                .to_string()
+        } else {
+            table_root.clone()
+        };
         let (reporter, _guard) = measuring_reporter();
+
+        // WHEN: building the snapshot fails.
         let error = SnapshotBuilder::new_for(&table_root)
             .fold_with(version, SnapshotBuilder::at_version)
             .build(&SyncEngine::new())
             .unwrap_err();
+
+        // THEN: the failure retains the expected raw or normalized root and no table ID.
         assert_path_does_not_exist(&error, &table_root, &expected_source);
         let events = reporter.events();
         let failure = events
@@ -1030,9 +1054,6 @@ pub(super) mod tests {
                 _ => None,
             })
             .unwrap();
-        let expected_path = crate::utils::try_parse_uri(&table_root)
-            .map(|url| url.to_string())
-            .unwrap_or(table_root);
         assert_eq!(
             failure.ctx.table_path.as_deref(),
             Some(expected_path.as_str())
@@ -1175,7 +1196,7 @@ pub(super) mod tests {
     async fn snapshot_update_from_existing_emits_metric(
         #[values(false, true)] replace_metadata: bool,
     ) -> KernelResult<(), Box<dyn std::error::Error>> {
-        // GIVEN: a cached snapshot and a later commit that may replace its metadata ctx.
+        // GIVEN: a cached snapshot and a later commit that may replace its metadata ID.
         let (engine, store, table_root) = setup_test();
         add_commit(
             &table_root,

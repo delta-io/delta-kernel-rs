@@ -597,7 +597,7 @@ mod tests {
                 span.record("failure_reason", "cancelled");
             }
         }
-        // THEN: the failure retains the final attribution and request ctx.
+        // THEN: the failure retains the final attribution and request context.
         let events = reporter.events();
         let [event] = events.as_slice() else {
             panic!("expected one failed read: {events:?}");
