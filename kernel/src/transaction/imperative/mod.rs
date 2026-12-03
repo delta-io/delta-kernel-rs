@@ -85,7 +85,7 @@ impl<STATE> Transaction<STATE, Imperative> {
             operation_id = %self.state.operation_id,
             is_catalog_managed = self.state.effective_table_config.is_catalog_managed(),
             correlation_id = self.state.correlation_id.as_deref().unwrap_or(""),
-            commit_version = self.get_commit_version(),
+            commit_version = self.state.get_commit_version(),
             num_add_files,
             num_remove_files,
             num_dv_updates,
@@ -131,11 +131,9 @@ impl<STATE> Transaction<STATE, Imperative> {
         )?;
 
         // === Commit ===
-        let commit_metadata = self.create_commit_metadata(
+        let commit_metadata = self.state.create_commit_metadata(
             commit_version,
             kernel_commit_info.in_commit_timestamp,
-            protocol,
-            metadata,
             dm_changes.clone(),
         )?;
         let prepare_duration = commit_start.elapsed();
@@ -249,14 +247,16 @@ impl<STATE> Transaction<STATE, Imperative> {
                     &self.staged_data_changes.remove_files_metadata,
                     bin_boundaries.as_deref(),
                 )?;
-                self.record_commit_success_metrics(
+                self.state.record_commit_success_metrics(
                     &file_stats,
                     self.staged_data_changes.num_dv_updates as u64,
                     prepare_duration,
                     committer_duration,
                 );
-                let crc_delta = self.build_crc_delta(file_stats, commit_info, dm_changes)?;
-                Ok(CommitResult::Committed(self.into_committed(
+                let crc_delta = self
+                    .state
+                    .build_crc_delta(file_stats, commit_info, dm_changes);
+                Ok(CommitResult::Committed(self.state.into_committed(
                     file_meta,
                     crc_delta,
                     #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -267,6 +267,11 @@ impl<STATE> Transaction<STATE, Imperative> {
                 tracing::Span::current()
                     .record("failure_reason", CommitFailureReason::Conflict.as_ref());
                 Ok(CommitResult::Conflicted(self.into_conflicted(version)))
+            }
+            Ok(CommitResponse::Retryable { error }) => {
+                tracing::Span::current()
+                    .record("failure_reason", CommitFailureReason::RetryableIo.as_ref());
+                Ok(CommitResult::Retryable(self.into_retryable(error)))
             }
             // TODO: we may want to be more or less selective about what is retryable (this is tied
             // to the idea of "what kind of Errors should write_json_file return?")
@@ -517,8 +522,9 @@ impl<STATE> Transaction<STATE, Imperative> {
             // high water mark domain metadata (rowIdHighWaterMark = -1) so subsequent writes
             // have a valid starting point. For all other empty commits (metadata-only, etc.),
             // nothing row-tracking-related needs to be written.
-            let row_tracking_dm = (assign_fresh_row_tracking_metadata && self.is_create_table())
-                .then(RowTrackingDomainMetadata::initial);
+            let row_tracking_dm = (assign_fresh_row_tracking_metadata
+                && self.state.is_create_table())
+            .then(RowTrackingDomainMetadata::initial);
             return Ok((Box::new(iter::empty()), row_tracking_dm));
         }
 
@@ -555,10 +561,11 @@ impl<STATE> Transaction<STATE, Imperative> {
         EngineDataResultIterator<'a>,
         Option<RowTrackingDomainMetadata>,
     )> {
-        let row_id_high_water_mark = if self.is_create_table() {
+        let row_id_high_water_mark = if self.state.is_create_table() {
             None
         } else {
-            self.read_snapshot()?
+            self.state
+                .read_snapshot()?
                 .reader()
                 .get_row_tracking_high_water_mark(engine)?
         };
@@ -635,7 +642,9 @@ impl<STATE> Transaction<STATE, Imperative> {
     {
         // Create-table transactions should not have any remove actions.
         // Only error if there are actually files queued for removal.
-        if self.is_create_table() && !self.staged_data_changes.remove_files_metadata.is_empty() {
+        if self.state.is_create_table()
+            && !self.staged_data_changes.remove_files_metadata.is_empty()
+        {
             return Err(KernelError::internal_error(
                 "CREATE TABLE transaction cannot have remove actions",
             ));
@@ -658,7 +667,7 @@ impl<STATE> Transaction<STATE, Imperative> {
 
         // adaptiveMetadata removes must carry a null deletionTimestamp and extendedFileMetadata =
         // true (see `Remove` and `build_remove_struct_patch`).
-        let adaptive_metadata_enabled = self.is_adaptive_metadata_enabled();
+        let adaptive_metadata_enabled = self.state.is_adaptive_metadata_enabled();
 
         let make_eval = |coalesce_stats_with_parsed: bool| {
             let columns_to_drop: Vec<_> = columns_to_drop.iter().map(String::as_str).collect();
@@ -706,7 +715,7 @@ static DATA_CHANGE_COLUMN: LazyLock<StructField> =
     LazyLock::new(|| StructField::not_null("dataChange", DataType::BOOLEAN));
 
 /// Builds the projection for converting add file metadata into commit-ready Add actions.
-fn build_add_action_projection(
+pub(super) fn build_add_action_projection(
     input_schema: &StructType,
     data_change: bool,
 ) -> KernelResult<(SchemaRef, Expression)> {
@@ -784,7 +793,7 @@ where
 /// When `adaptive_metadata_enabled` is set, the RFC requires `deletionTimestamp` to be null
 /// (cleanup uses tree reachability, not timestamp expiry), so it is emitted as a fixed literal
 /// rather than derived from the input.
-fn build_remove_struct_patch(
+pub(super) fn build_remove_struct_patch(
     commit_timestamp: i64,
     data_change: bool,
     columns_to_drop: &[&str],

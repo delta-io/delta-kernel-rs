@@ -184,7 +184,7 @@ impl Transaction<UpdateTable, Imperative> {
         new_dv_descriptors: HashMap<String, DeletionVectorDescriptor>,
         existing_data_files: impl KernelResultIterator<FilteredEngineData>,
     ) -> KernelResult<()> {
-        if self.is_create_table() {
+        if self.state.is_create_table() {
             return Err(KernelError::generic(
                 "Deletion vector operations require an existing table",
             ));
@@ -373,7 +373,7 @@ impl<STATE> Transaction<STATE, Imperative> {
         engine: &'a dyn Engine,
     ) -> KernelResult<impl KernelResultIterator<FilteredEngineData> + 'a> {
         // Create-table transactions should not have any DV update actions
-        if self.is_create_table() && !self.staged_data_changes.dv_matched_files.is_empty() {
+        if self.state.is_create_table() && !self.staged_data_changes.dv_matched_files.is_empty() {
             return Err(crate::error::KernelError::internal_error(
                 "CREATE TABLE transaction cannot have DV update actions",
             ));
