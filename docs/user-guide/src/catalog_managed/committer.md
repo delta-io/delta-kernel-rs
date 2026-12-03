@@ -81,7 +81,7 @@ the full list.
 - `in_commit_timestamp()` returns the timestamp (milliseconds since the Unix epoch,
   UTC) Kernel will record in the `CommitInfo` action as `inCommitTimestamp`. Kernel
   also writes a `txnId` (UUID) on every `CommitInfo` it generates. Kernel generates
-  the `txnId` once for each transaction, so a retried commit of that
+  the `txnId` once for each transaction, so a retried or rebased commit of that
   transaction carries the same value. The Delta spec requires `txnId` on
   catalog-managed commits, and Kernel emits it unconditionally.
 - `max_published_version()` returns the highest version already published to the delta

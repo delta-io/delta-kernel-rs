@@ -105,9 +105,10 @@ impl<STATE> Transaction<STATE, Imperative> {
     ///
     /// The conflict and the check use the target version, whatever version the committer reports.
     ///
-    /// Kernel keeps the `txnId` only in memory. A transaction built again, for example after a
-    /// restart, gets a new one and can't find its earlier attempts. A commit call that returns
-    /// `Err` may have landed, and it gives no transaction to retry.
+    /// Kernel keeps the `txnId` only in memory. A rebased transaction keeps it, but a transaction
+    /// built again, for example after a restart, gets a new one and can't find its earlier
+    /// attempts. A commit call that returns `Err` may have landed, and it gives no transaction to
+    /// retry.
     #[instrument(
         parent = &self.state.span,
         name = TRANSACTION_COMMIT_SPAN,

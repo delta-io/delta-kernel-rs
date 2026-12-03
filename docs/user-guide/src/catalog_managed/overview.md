@@ -80,8 +80,8 @@ describes what ends up in the commit, not steps you write by hand.
 The Delta spec also requires every `CommitInfo` action on a catalog-managed
 table to carry a unique `txnId` field. Kernel generates one `txnId` (UUID) for each
 transaction and writes it on every `CommitInfo` of that transaction, so this
-requirement is met automatically. A retried commit of the same transaction writes the
-same `txnId`.
+requirement is met automatically. A retried or rebased commit of the same transaction
+writes the same `txnId`.
 Custom committers **must** write the full iterator of actions Kernel supplies
 to the staged commit file. They do not pick and choose which actions to
 include, and they do not synthesize replacement `CommitInfo` actions.

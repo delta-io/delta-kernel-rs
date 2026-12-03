@@ -9,7 +9,7 @@ use super::state::TransactionBuilderState;
 use crate::committer::Committer;
 use crate::expressions::ColumnName;
 use crate::schema::StructField;
-use crate::snapshot::SnapshotRef;
+use crate::snapshot::{Snapshot, SnapshotRef};
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
     IcebergCompatValidationContext, Operation, TableFeature, V2_VALIDATOR, V3_VALIDATOR,
@@ -286,6 +286,33 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     }
 }
 
+/// Checks that Kernel can write to `snapshot`, and returns the table configuration that a write
+/// transaction on it starts from.
+pub(crate) fn write_table_config(snapshot: &Snapshot) -> KernelResult<TableConfiguration> {
+    // important! before writing to the table we must check it is supported
+    snapshot
+        .table_configuration()
+        .ensure_operation_supported(Operation::Write)?;
+    let table_config = snapshot.table_configuration().clone();
+    for validator in [&V2_VALIDATOR, &V3_VALIDATOR] {
+        validate_iceberg_compat_if_needed(
+            &table_config,
+            validator,
+            IcebergCompatValidationContext::Write,
+        )?;
+    }
+    Ok(table_config)
+}
+
+/// The tracing span of a transaction on `snapshot`.
+pub(crate) fn update_table_span(snapshot: &Snapshot) -> tracing::Span {
+    tracing::info_span!(
+        "txn",
+        path = %snapshot.table_root(),
+        read_version = snapshot.version(),
+    )
+}
+
 fn try_new_update_table<MODE: ExecutionMode>(
     builder: UpdateTableTransactionBuilder<MODE>,
     committer: Box<dyn Committer>,
@@ -304,10 +331,7 @@ fn try_new_update_table<MODE: ExecutionMode>(
         is_blind_append,
     } = local_state;
 
-    // important! before writing to the table we must check it is supported
-    read_snapshot
-        .table_configuration()
-        .ensure_operation_supported(Operation::Write)?;
+    let effective_table_config = write_table_config(&read_snapshot)?;
 
     // TODO(#3223): Strip generation expressions on metadata updates when the pre-update protocol
     // did not support generated columns, so a protocol upgrade cannot activate previously ignored
@@ -324,25 +348,7 @@ fn try_new_update_table<MODE: ExecutionMode>(
 
     let commit_timestamp = current_time_ms()?;
 
-    let span = tracing::info_span!(
-        "txn",
-        path = %read_snapshot.table_root(),
-        read_version = read_snapshot.version(),
-    );
-
-    let effective_table_config = read_snapshot.table_configuration().clone();
-
-    validate_iceberg_compat_if_needed(
-        &effective_table_config,
-        &V2_VALIDATOR,
-        IcebergCompatValidationContext::Write,
-    )?;
-
-    validate_iceberg_compat_if_needed(
-        &effective_table_config,
-        &V3_VALIDATOR,
-        IcebergCompatValidationContext::Write,
-    )?;
+    let span = update_table_span(&read_snapshot);
 
     let should_emit_metadata = schema_changes.is_some();
     let effective_table_config = match schema_changes {
