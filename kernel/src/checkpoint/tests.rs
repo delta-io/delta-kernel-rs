@@ -1187,6 +1187,10 @@ fn verify_checkpoint_schema_with_partitions(
 #[case::imperative_json(false, false)]
 #[case::imperative_structured(true, false)]
 #[cfg_attr(feature = "declarative-plans", case::declarative_json(false, true))]
+#[cfg_attr(
+    feature = "declarative-plans",
+    case::declarative_structured(true, true)
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_stats_config_round_trip(
     #[values(true, false)] json1: bool,
@@ -1245,6 +1249,10 @@ async fn test_stats_config_round_trip(
 #[case::imperative_json(false, false)]
 #[case::imperative_structured(true, false)]
 #[cfg_attr(feature = "declarative-plans", case::declarative_json(false, true))]
+#[cfg_attr(
+    feature = "declarative-plans",
+    case::declarative_structured(true, true)
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_stats_config_round_trip_partitioned(
     #[values(true, false)] json1: bool,

@@ -16,9 +16,8 @@ impl CheckpointWriter {
     ///
     /// The result contains `location`, `size`, `last_modified`, `numActions`, and
     /// `numOfAddFiles`, in that order. Counts cover the rows written; the byte size comes from
-    /// the completed file descriptor. Execute the plan once. The table property
-    /// `delta.checkpoint.writeStatsAsStruct` must be unset or false. This plan leaves
-    /// `_last_checkpoint` unchanged.
+    /// the completed file descriptor. Execute the plan once. Statistics and parsed partition
+    /// values follow the writer's configuration. This plan leaves `_last_checkpoint` unchanged.
     pub fn declarative_checkpoint_plan(&self, engine: &dyn Engine) -> KernelResult<Plan> {
         let actions = self.checkpoint_actions(engine)?;
         let write = WriteParquet::new(actions.schema().clone(), self.checkpoint_path()?)
@@ -32,9 +31,13 @@ impl CheckpointWriter {
     /// Builds the rows for a single-part V1 checkpoint.
     ///
     /// Shares source planning and typed metadata conversion with scans. File writing and
-    /// publication remain with the caller. Output statistics use the JSON representation.
-    /// The table property `delta.checkpoint.writeStatsAsStruct` must be unset or false.
-    pub fn declarative_checkpoint_data_plan(&self, engine: &dyn Engine) -> KernelResult<Plan> {
+    /// publication remain with the caller. Statistics and parsed partition values follow the
+    /// writer's configuration.
+    #[cfg(test)]
+    pub(crate) fn declarative_checkpoint_data_plan(
+        &self,
+        engine: &dyn Engine,
+    ) -> KernelResult<Plan> {
         self.checkpoint_actions(engine)?.build()
     }
 
@@ -57,27 +60,30 @@ impl CheckpointWriter {
     /// Configures metadata replay using this writer's output representations and schemas.
     fn metadata_planner(&self, actions: ActionSet) -> KernelResult<MetadataPlanner<'_>> {
         let context = &self.schema_context;
-        let write_stats_as_struct = self
-            .snapshot
-            .table_properties()
-            .checkpoint_write_stats_as_struct;
-        if !context.is_v2 && write_stats_as_struct == Some(true) {
-            return Err(KernelError::unsupported(
-                "V1 checkpoint plans require JSON-only statistics",
-            ));
-        }
         let config = self.snapshot.table_configuration();
         let segment = self.snapshot.log_segment();
-        let parsed_partitions = write_stats_as_struct.unwrap_or(true);
-        // JSON VARIANT bounds require Z85 encoding.
+        let parsed_partitions = context.stats_config.write_stats_as_struct;
+        // Omit VARIANT bounds from synthesized JSON: TO_JSON does not encode them as Z85.
         let stats = StatsOptions {
             synthesize_json: context.stats_config.write_stats_as_json,
             #[cfg(feature = "geo-type-in-dev")]
             geometry_min_max: true,
-            ..StatsOptions::json_only()
+            ..if context.stats_config.write_stats_as_struct {
+                StatsOptions::all_struct()
+            } else {
+                StatsOptions::none()
+            }
         };
+        let output_stats_schema = context
+            .stats_config
+            .write_stats_as_struct
+            .then(|| context.stats_schema.clone());
+        let read_stats_schema = stats
+            .json_synthesis_schema(config)?
+            .or_else(|| output_stats_schema.clone());
         Ok(MetadataPlanner::new(segment, actions, false)
-            .with_stats_schemas(stats.json_synthesis_schema(config)?, None)
+            .with_prefer_reading_json_over_structured_stats()
+            .with_stats_schemas(read_stats_schema, output_stats_schema)
             .with_read_collations(stats.synthesize_json && config.has_collations_feature())
             .with_stats(stats)
             .with_partition_values(
@@ -132,4 +138,4 @@ fn non_content_retention_predicate(txn_cutoff: Option<i64>) -> Predicate {
 mod tests;
 
 #[cfg(test)]
-mod physical_data_tests;
+mod write_tests;

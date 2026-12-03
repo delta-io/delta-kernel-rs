@@ -1,16 +1,20 @@
-use ::test_utils::add_commit;
 use ::test_utils::table_builder::{FeatureSet, TableConfig, TestTableBuilder};
+use ::test_utils::{add_commit, record_batch_to_bytes};
 use itertools::Itertools as _;
 use rstest::rstest;
 use serde_json::{Value, json};
 
 use crate::action_reconciliation::plan::action_set::ActionSet;
-use crate::actions::{Metadata, Protocol};
-use crate::arrow::array::AsArray as _;
+use crate::actions::{ADD_SCHEMA, METADATA_FIELD, Metadata, PROTOCOL_FIELD, Protocol};
+use crate::arrow::array::{AsArray as _, StringArray};
 use crate::arrow::compute::{filter, is_not_null};
 use crate::arrow::record_batch::RecordBatch;
 use crate::checkpoint::CheckpointSpec;
+use crate::engine::arrow_utils::parse_json_impl;
 use crate::engine::sync::SyncEngine;
+use crate::object_store::ObjectStoreExt as _;
+use crate::object_store::path::Path;
+use crate::schema::schema_ref;
 use crate::unit_test_utils::plans::{execute_plan as execute, json_rows};
 use crate::{KernelResult, Snapshot};
 
@@ -25,6 +29,93 @@ pub(super) fn add(path: &str, dv_offset: Option<i32>) -> Value {
 }
 
 #[rstest]
+#[case::conflicting_stats(Some(json!({"numRecords":2,"minValues":{"long_col":7}})))]
+#[case::null_json(Some(Value::Null))]
+#[case::native_only(None)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_plan_prefers_source_json_for_structured_stats(
+    #[case] source_json: Option<Value>,
+    #[values(false, true)] write_json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: a checkpoint whose native statistics differ from its optional JSON column.
+    let table = TestTableBuilder::new()
+        .with_table_config(
+            TableConfig::new()
+                .write_stats_as_struct(true)
+                .write_stats_as_json(write_json),
+        )
+        .build()?;
+    let engine = SyncEngine::new_with_store(table.store().clone());
+    let snapshot = Snapshot::builder_for(table.table_root()).build(&engine)?;
+    let native = json!({"numRecords":1,"minValues":{"long_col":99}});
+    let mut file = add("a.parquet", None);
+    file["add"]["stats"] = source_json
+        .as_ref()
+        .filter(|stats| !stats.is_null())
+        .map(|stats| json!(stats.to_string()))
+        .unwrap_or(Value::Null);
+    file["add"]["stats_parsed"] = native.clone();
+    let file_schema = schema_ref! {
+        nullable "add": {
+            ..(ADD_SCHEMA.fields().filter(|field| field.name() != "stats" || source_json.is_some())),
+            nullable "stats_parsed": {
+                nullable "numRecords": LONG,
+                nullable "minValues": { nullable "long_col": LONG },
+            },
+        },
+        (&METADATA_FIELD),
+        (&PROTOCOL_FIELD),
+    };
+    let config = snapshot.table_configuration();
+    let rows = StringArray::from(vec![
+        file.to_string(),
+        json!({"metaData":config.metadata()}).to_string(),
+        json!({"protocol":config.protocol()}).to_string(),
+    ]);
+    let batch = parse_json_impl(&rows, file_schema)?;
+    table
+        .store()
+        .put(
+            &Path::from("_delta_log/00000000000000000000.checkpoint.parquet"),
+            record_batch_to_bytes(&batch).into(),
+        )
+        .await?;
+    let snapshot = Snapshot::builder_for(table.table_root()).build(&engine)?;
+    assert_eq!(snapshot.log_segment().checkpoint_version, Some(0));
+
+    // WHEN: checkpoint replay requests structured output, with or without JSON output.
+    let writer = snapshot.create_checkpoint_writer(&engine)?;
+    let actual = json_rows(
+        &execute(&engine, writer.declarative_checkpoint_data_plan(&engine)?)?,
+        false,
+    )?;
+
+    // THEN: the JSON column wins even when NULL; native-only sources still retain their stats.
+    let add = &actual.iter().find(|row| row.get("add").is_some()).unwrap()["add"];
+    let expected = source_json.as_ref().unwrap_or(&native);
+    if expected.is_null() {
+        assert!(add["stats_parsed"].is_null());
+    } else {
+        assert_eq!(add["stats_parsed"]["numRecords"], expected["numRecords"]);
+        assert_eq!(
+            add["stats_parsed"]["minValues"]["long_col"],
+            expected["minValues"]["long_col"]
+        );
+    }
+    assert_eq!(
+        add.get("stats").is_some(),
+        write_json && !expected.is_null()
+    );
+    if write_json && !expected.is_null() {
+        assert_eq!(
+            serde_json::from_str::<Value>(add["stats"].as_str().unwrap())?,
+            *expected
+        );
+    }
+    Ok(())
+}
+
+#[rstest]
 #[case::v1(32, false)]
 #[case::no_indexed_columns(0, false)]
 #[case::clustering_not_indexed(0, true)]
@@ -34,6 +125,7 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
     #[case] clustered: bool,
     #[values(false, true)] transaction_retention: bool,
 ) -> KernelResult<(), Box<dyn std::error::Error>> {
+    // GIVEN: a checkpoint and newer commits with superseded files, transactions, and domains.
     let features = FeatureSet::new().deletion_vectors().domain_metadata();
     let builder = TestTableBuilder::new()
         .with_features(features)
@@ -134,9 +226,11 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
         .build(&engine)
         .unwrap();
     assert_eq!(snapshot.log_segment().checkpoint_version, Some(1));
+    // WHEN: replay reconstructs all actions and applies the configured retention.
     let writer = snapshot.clone().create_checkpoint_writer(&engine)?;
     let plan = writer.declarative_checkpoint_data_plan(&engine)?;
     let actual = execute(&engine, plan)?;
+    // THEN: current actions survive, while superseded and expired actions are omitted.
     #[rustfmt::skip]
     let domain_contents: &[&str] = if clustered { &[
             "+------------------+--------------------------------------+---------+",

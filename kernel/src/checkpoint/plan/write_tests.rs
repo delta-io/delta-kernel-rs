@@ -16,6 +16,7 @@ use crate::{Engine, FileMeta, KernelResult, Snapshot, SnapshotRef};
 
 fn checkpoint_table(
     state: &str,
+    structured_stats: Option<bool>,
 ) -> Result<(TestTable, SnapshotRef, SyncEngine), Box<dyn std::error::Error>> {
     let log_state = if state == "empty" {
         LogState::with_latest_version(0)
@@ -27,6 +28,16 @@ fn checkpoint_table(
         .with_features(FeatureSet::new().domain_metadata().deletion_vectors())
         .with_log_state(log_state)
         .with_data(1, 1);
+    let builder = if state == "partitioned" {
+        builder.with_partition_columns(["long_col"])
+    } else {
+        builder
+    };
+    let builder = if let Some(enabled) = structured_stats {
+        builder.with_table_config(TableConfig::new().write_stats_as_struct(enabled))
+    } else {
+        builder
+    };
     let table = builder.build()?;
     let engine = SyncEngine::new_with_store(table.store().clone());
     let mut snapshot = Snapshot::builder_for(table.table_root()).build(&engine)?;
@@ -61,11 +72,14 @@ fn file_bytes(engine: &dyn Engine, path: &Url) -> KernelResult<Bytes> {
 #[case::mixed("mixed")]
 #[case::predecessor("predecessor")]
 #[case::deletion_vector("deletion_vector")]
+#[case::partitioned("partitioned")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     #[case] state: &str,
+    #[values(None, Some(false), Some(true))] structured_stats: Option<bool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (table, mut snapshot, engine) = checkpoint_table(state)?;
+    // GIVEN: a V1 table with default or explicit statistics settings and optional partitioning.
+    let (table, mut snapshot, engine) = checkpoint_table(state, structured_stats)?;
     if state == "deletion_vector" {
         let action = super::tests::add("dv.parquet", Some(0));
         ::test_utils::add_commit(
@@ -106,6 +120,7 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
         .filter(|row| row.get("add").is_some())
         .count();
 
+    // WHEN: the checkpoint plan writes the retained actions without publishing a hint.
     let plan = writer.declarative_checkpoint_plan(&engine)?;
     assert_eq!(
         plan.schema,
@@ -136,14 +151,24 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
         .expect("the completed descriptor must describe a stored file")?;
     assert_eq!(descriptor, stored);
 
+    // THEN: persisted fields honor the writer's settings and preserve state after log cleanup.
     let disk_schema = engine
         .parquet_handler()
         .read_parquet_footer(&descriptor)?
         .schema;
-    assert!(
+    assert_eq!(
         disk_schema
             .field_at(&crate::expressions::column_name!("add.stats_parsed"))
-            .is_err()
+            .is_ok(),
+        structured_stats.unwrap_or(false),
+    );
+    assert_eq!(
+        disk_schema
+            .field_at(&crate::expressions::column_name!(
+                "add.partitionValues_parsed"
+            ))
+            .is_ok(),
+        state == "partitioned" && structured_stats.unwrap_or(false),
     );
     let DataType::Struct(remove) = disk_schema.field("remove").unwrap().data_type() else {
         panic!("remove must be a struct");
@@ -158,6 +183,14 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     let actual = json_rows(&persisted, false)?;
     assert_eq!(actual, expected);
     for row in &actual {
+        if structured_stats == Some(true)
+            && let Some(add) = row.get("add")
+        {
+            assert_eq!(
+                add["stats_parsed"]["numRecords"].as_u64(),
+                Some(if add["path"] == "dv.parquet" { 2 } else { 1 }),
+            );
+        }
         for name in ["add", "remove"] {
             if let Some(action) = row.get(name) {
                 assert_eq!(action["dataChange"], false);
@@ -219,22 +252,11 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     Ok(())
 }
 
-#[rstest]
-#[case::v2(true, false, "This plan requires a V1 checkpoint writer")]
-#[case::v1_structured_stats(false, true, "V1 checkpoint plans require JSON-only statistics")]
-fn checkpoint_rejects_unsupported_output_before_engine_access(
-    #[case] v2: bool,
-    #[case] structured_stats: bool,
-    #[case] expected_error: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let builder = TestTableBuilder::new()
-        .with_table_config(TableConfig::new().write_stats_as_struct(structured_stats));
-    let table = if v2 {
-        builder.with_features(FeatureSet::new().v2_checkpoint())
-    } else {
-        builder
-    }
-    .build()?;
+#[test]
+fn checkpoint_rejects_v2_output_before_engine_access() -> Result<(), Box<dyn std::error::Error>> {
+    let table = TestTableBuilder::new()
+        .with_features(FeatureSet::new().v2_checkpoint())
+        .build()?;
     let engine = SyncEngine::new_with_store(table.store().clone());
     let snapshot = Snapshot::builder_for(table.table_root()).build(&engine)?;
     let log = snapshot.log_segment().log_root.clone();
@@ -245,11 +267,11 @@ fn checkpoint_rejects_unsupported_output_before_engine_access(
     let writer = snapshot.create_checkpoint_writer(&engine)?;
     ::test_utils::assert_result_error_with_message(
         writer.declarative_checkpoint_data_plan(&PanicEngine),
-        expected_error,
+        "This plan requires a V1 checkpoint writer",
     );
     ::test_utils::assert_result_error_with_message(
         writer.declarative_checkpoint_plan(&PanicEngine),
-        expected_error,
+        "This plan requires a V1 checkpoint writer",
     );
     assert_eq!(
         engine

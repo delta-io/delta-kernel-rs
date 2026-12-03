@@ -40,6 +40,7 @@ const IS_ADD: &str = "is_add";
 pub(crate) struct MetadataPlanner<'a> {
     pub(crate) segment: &'a LogSegment,
     use_compactions: bool,
+    prefer_reading_json_over_structured_stats: bool,
     pub(crate) actions: ActionSet,
     pub(crate) checkpoint_info: Option<Arc<CheckpointInfo>>,
     pub(crate) stats: StatsOptions,
@@ -67,6 +68,7 @@ impl<'a> MetadataPlanner<'a> {
         Self {
             segment,
             use_compactions,
+            prefer_reading_json_over_structured_stats: false,
             actions,
             checkpoint_info: None,
             stats: StatsOptions::none(),
@@ -101,6 +103,12 @@ impl<'a> MetadataPlanner<'a> {
 
     pub(crate) fn with_stats(mut self, stats: StatsOptions) -> Self {
         self.stats = stats;
+        self
+    }
+
+    /// Prefers the source JSON column over structured stats, including rows where JSON is NULL.
+    pub(crate) fn with_prefer_reading_json_over_structured_stats(mut self) -> Self {
+        self.prefer_reading_json_over_structured_stats = true;
         self
     }
 
@@ -184,9 +192,10 @@ impl<'a> MetadataPlanner<'a> {
     /// FROM checkpoint_actions
     /// WHERE add.path IS NOT NULL OR remove.path IS NOT NULL
     ///
-    /// When the checkpoint lacks native parsed metadata, `FROM_JSON(add.stats, physical_stats)`
-    /// and `MAP_TO_STRUCT(add.partitionValues, physical_partitions)` replace the corresponding
-    /// fields above. Parsed fields are omitted when unrequested or their schema is absent.
+    /// When JSON stats are preferred or native parsed stats are absent, stats are parsed with
+    /// `FROM_JSON(add.stats, physical_stats)`. Missing native partition values are parsed with
+    /// `MAP_TO_STRUCT(add.partitionValues, physical_partitions)`. Parsed fields are omitted when
+    /// unrequested or their schema is absent.
     /// JSON stats are retained or synthesized only when requested.
     /// Without tombstones, remove fields are omitted from the read, filter, and key.
     pub(crate) fn checkpoint_actions(&mut self) -> KernelResult<PlanBuilder> {
@@ -327,10 +336,11 @@ impl<'a> MetadataPlanner<'a> {
 
         // Decide what kind of stats to read from the file by transforming `ADD_SCHEMA` based on the
         // `file_schema` and table-derived stats schema.
-        let prefer_json_stats = self.stats.synthesize_json
-            && self.output_stats_schema.is_none()
-            && self.stats_filter.is_none()
-            && get_type_of(STATS) == Some(&DataType::STRING);
+        let prefer_json_stats = get_type_of(STATS) == Some(&DataType::STRING)
+            && (self.prefer_reading_json_over_structured_stats
+                || (self.stats.synthesize_json
+                    && self.output_stats_schema.is_none()
+                    && self.stats_filter.is_none()));
         let (patch, stats_kind) = match (self.stats_schema.as_ref(), get_type_of(STATS_PARSED)) {
             // Parsed statistics are requested and present in the file
             (Some(required_stats), Some(DataType::Struct(file_parsed_stats)))
