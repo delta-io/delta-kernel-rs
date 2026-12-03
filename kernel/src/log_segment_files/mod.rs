@@ -118,47 +118,55 @@ fn group_checkpoint_parts(
         parts.is_sorted_by_key(|p| &p.filename),
         "checkpoint parts must arrive in ascending file name order"
     );
-    let mut checkpoints: HashMap<CheckpointInstance, Vec<ParsedLogPath>> = HashMap::new();
+    let mut checkpoints = HashMap::new();
     for part_file in parts {
-        match &part_file.file_type {
-            // A single-file checkpoint is complete on its own. Keying uuid-named ones on file name
-            // keeps two of them at the same version separate.
-            ClassicCheckpoint | UuidCheckpoint => {
-                if let Some(instance) = CheckpointInstance::of(&part_file) {
-                    checkpoints.insert(instance, vec![part_file]);
-                }
-            }
-            MultiPartCheckpoint {
-                part_num: 1,
-                num_parts,
-            } => {
-                // Start a new multi-part checkpoint
-                checkpoints.insert(
-                    CheckpointInstance::MultiPart {
-                        num_parts: *num_parts,
-                    },
-                    vec![part_file],
-                );
-            }
-            MultiPartCheckpoint {
-                part_num,
-                num_parts,
-            } => {
-                // Continue a multi-part checkpoint.
-                // Checkpoint parts are required to be in-order from log listing to build
-                // a multi-part checkpoint
-                if let Some(part_files) = checkpoints.get_mut(&CheckpointInstance::MultiPart {
-                    num_parts: *num_parts,
-                }) && *part_num as usize == 1 + part_files.len()
-                {
-                    // Safe to append because all previous parts exist
-                    part_files.push(part_file);
-                }
-            }
-            Commit | StagedCommit | CompactedCommit { .. } | Crc | Unknown => {}
-        }
+        insert_checkpoint_part(&mut checkpoints, part_file);
     }
     checkpoints
+}
+
+/// Adds a file to its checkpoint instance in log listing order.
+fn insert_checkpoint_part(
+    checkpoints: &mut HashMap<CheckpointInstance, Vec<ParsedLogPath>>,
+    part_file: ParsedLogPath,
+) {
+    match &part_file.file_type {
+        // A single-file checkpoint is complete on its own. Keying uuid-named ones on file name
+        // keeps two of them at the same version separate.
+        ClassicCheckpoint | UuidCheckpoint => {
+            if let Some(instance) = CheckpointInstance::of(&part_file) {
+                checkpoints.insert(instance, vec![part_file]);
+            }
+        }
+        MultiPartCheckpoint {
+            part_num: 1,
+            num_parts,
+        } => {
+            // Start a new multi-part checkpoint
+            checkpoints.insert(
+                CheckpointInstance::MultiPart {
+                    num_parts: *num_parts,
+                },
+                vec![part_file],
+            );
+        }
+        MultiPartCheckpoint {
+            part_num,
+            num_parts,
+        } => {
+            // Continue a multi-part checkpoint.
+            // Checkpoint parts are required to be in-order from log listing to build
+            // a multi-part checkpoint
+            if let Some(part_files) = checkpoints.get_mut(&CheckpointInstance::MultiPart {
+                num_parts: *num_parts,
+            }) && *part_num as usize == 1 + part_files.len()
+            {
+                // Safe to append because all previous parts exist
+                part_files.push(part_file);
+            }
+        }
+        Commit | StagedCommit | CompactedCommit { .. } | Crc | Unknown => {}
+    }
 }
 
 /// Returns the version of the latest complete checkpoint in `files`, or `None` if no complete
@@ -270,6 +278,30 @@ pub(crate) fn should_process_log_file(file: &ParsedLogPath) -> bool {
     false
 }
 
+/// What to do when listing from a conventional hint finds no complete checkpoint.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MissingCheckpointPolicy {
+    /// Return an invalid-checkpoint error.
+    Reject,
+    /// Look for an older complete checkpoint or replay from commit zero.
+    #[default]
+    Recover,
+}
+
+/// Files available to build a snapshot after consulting `_last_checkpoint`.
+pub(crate) enum LastCheckpointHintListing {
+    /// The listing that began at the hinted version. The hint can be used if it still applies.
+    Listed(LogSegmentFiles),
+    /// Recovery found the files to replay. Discard the stale hint even if a checkpoint
+    /// with the same name reappeared between listings.
+    Recovered {
+        /// Files to replay from a complete checkpoint or commit zero.
+        files: LogSegmentFiles,
+        /// Requested version, or the latest commit observed in the first listing.
+        target: Version,
+    },
+}
+
 /// Controls whether listing adopts discovered checkpoints as the replay base.
 ///
 /// See [`crate::snapshot::IncrementalSnapshotBuilder::skip_new_checkpoints`] for why `Ignore` is
@@ -297,9 +329,9 @@ pub(crate) enum CheckpointHandling {
 struct ListingAccumulator {
     /// The result being built up
     output: LogSegmentFiles,
-    /// Staging area for checkpoint parts at the current version group; always empty when iteration
-    /// ends
-    pending_checkpoint_parts: Vec<ParsedLogPath>,
+    /// Checkpoint parts for the current version. The final filesystem group can still be pending
+    /// when `from_storage` returns. `finish` flushes it while merging the catalog tail or at EOF.
+    pending_checkpoint_parts: HashMap<CheckpointInstance, Vec<ParsedLogPath>>,
     /// End-version bound used in process_file() to filter CompactedCommit files
     end_version: Option<Version>,
     /// The version of the current group being accumulated
@@ -308,6 +340,99 @@ struct ListingAccumulator {
 }
 
 impl ListingAccumulator {
+    /// Reads the filesystem portion of a listing and reserves overlapping commits for the catalog.
+    fn from_storage(
+        fs_files: impl KernelResultIterator<ParsedLogPath>,
+        log_tail: &[ParsedLogPath],
+        end_version: Option<Version>,
+        checkpoint_handling: CheckpointHandling,
+    ) -> KernelResult<Self> {
+        // `validate_catalog_managed_log_tail` enforces that log_tail is only commits, and
+        // LogSegment checks no gaps/duplicates, so we don't duplicate that here
+        debug_assert!(
+            log_tail.iter().all(|entry| entry.is_commit()),
+            "log_tail should only contain commits"
+        );
+
+        let log_tail_start_version = log_tail.first().map(|f| f.version);
+        let mut acc = ListingAccumulator {
+            end_version,
+            checkpoint_handling,
+            ..Default::default()
+        };
+
+        // Phase 1: Stream filesystem files lazily (no collect).
+        // We always list from the filesystem even when the log_tail covers the entire commit
+        // range, because non-commit files (CRC, checkpoints, compactions) only exist on the
+        // filesystem — the log_tail only provides commit files.
+        for file_result in fs_files {
+            let file = file_result?;
+
+            // Track max published commit version from ALL filesystem Commit files,
+            // including those that will be skipped because log_tail takes precedence.
+            if matches!(file.file_type, LogPathFileType::Commit) {
+                acc.output.max_published_version =
+                    acc.output.max_published_version.max(Some(file.version));
+            }
+
+            // Skip filesystem commits at versions covered by the log_tail (the log_tail
+            // is authoritative for commits). Non-commit files are always kept.
+            if file.is_commit()
+                && log_tail_start_version.is_some_and(|tail_start| file.version >= tail_start)
+            {
+                continue;
+            }
+
+            acc.maybe_flush_and_advance(file.version);
+            acc.process_file(file);
+        }
+
+        Ok(acc)
+    }
+
+    /// Consumes the catalog commits and flushes the last checkpoint group.
+    fn finish(mut self, log_tail: Vec<ParsedLogPath>, start_version: Version) -> LogSegmentFiles {
+        let end = self.end_version.unwrap_or(Version::MAX);
+        // Phase 2: Process log_tail entries. We do this after Phase 1 because log_tail commits
+        // start at log_tail_start_version and are in ascending version order — they always extend
+        // (or overlap with, but supersede) the filesystem-listed commits. Processing them after
+        // Phase 1 maintains ascending version order throughout, which is required by the checkpoint
+        // grouping logic. Note that Phase 1 already skipped filesystem commits at log_tail
+        // versions, so there's no duplication here.
+        //
+        // log_tail entries at versions before a checkpoint may still be included
+        // here - LogSegment::try_new is the safeguard that filters those out unconditionally
+        let filtered_log_tail = log_tail
+            .into_iter()
+            .filter(|entry| entry.version >= start_version && entry.version <= end);
+        for file in filtered_log_tail {
+            // Track max published version for published commits from the log_tail
+            if matches!(file.file_type, LogPathFileType::Commit) {
+                self.output.max_published_version =
+                    self.output.max_published_version.max(Some(file.version));
+            }
+
+            self.maybe_flush_and_advance(file.version);
+            self.process_file(file);
+        }
+
+        // Flush the final group
+        if let Some(gv) = self.group_version {
+            self.select_checkpoint_for_group(gv);
+        }
+
+        // Since ascending_commit_files is cleared when a checkpoint is adopted, a non-empty list
+        // contains only commits after the most recent adopted checkpoint. The last element is the
+        // highest version commit overall, so we update latest_commit_file to it. If it's empty,
+        // we keep the value set at the checkpoint (if a commit existed at the checkpoint version),
+        // or remains None.
+        if let Some(commit_file) = self.output.ascending_commit_files.last() {
+            self.output.latest_commit_file = Some(commit_file.clone());
+        }
+
+        self.output
+    }
+
     fn process_file(&mut self, file: ParsedLogPath) {
         if !should_process_log_file(&file) {
             return;
@@ -319,7 +444,7 @@ impl ListingAccumulator {
             }
             CompactedCommit { .. } => (), // Failed the bounds check above
             ClassicCheckpoint | UuidCheckpoint | MultiPartCheckpoint { .. } => {
-                self.pending_checkpoint_parts.push(file)
+                insert_checkpoint_part(&mut self.pending_checkpoint_parts, file);
             }
             Crc => {
                 self.output.latest_crc_file.replace(file);
@@ -360,9 +485,9 @@ impl ListingAccumulator {
     /// When a complete checkpoint exists we drop the commits/compactions collected so far, keeping
     /// only the latest commit.
     fn select_checkpoint_for_group(&mut self, version: Version) {
-        let pending_checkpoint_parts = std::mem::take(&mut self.pending_checkpoint_parts);
-        let Some((_, complete_checkpoint)) = group_checkpoint_parts(pending_checkpoint_parts)
-            .into_iter()
+        let Some((_, complete_checkpoint)) = self
+            .pending_checkpoint_parts
+            .drain()
             .filter(|(instance, part_files)| instance.is_complete(part_files))
             .max_by(|(a, _), (b, _)| a.cmp(b))
         else {
@@ -396,8 +521,7 @@ impl ListingAccumulator {
     }
 }
 
-/// Number of versions covered by each backward-scan window in
-/// `LogSegmentFiles::list_with_backward_checkpoint_scan`
+/// Number of versions covered by each backward checkpoint search window.
 const BACKWARD_SCAN_WINDOW_SIZE: u64 = 1000;
 
 impl LogSegmentFiles {
@@ -417,86 +541,13 @@ impl LogSegmentFiles {
         end_version: Option<Version>,
         checkpoint_handling: CheckpointHandling,
     ) -> KernelResult<Self> {
-        // `validate_catalog_managed_log_tail` enforces that log_tail is only commits, and
-        // LogSegment checks no gaps/duplicates, so we don't duplicate that here
-        debug_assert!(
-            log_tail.iter().all(|entry| entry.is_commit()),
-            "log_tail should only contain commits"
-        );
-
-        let log_tail_start_version = log_tail.first().map(|f| f.version);
-        let end = end_version.unwrap_or(Version::MAX);
-
-        let mut acc = ListingAccumulator {
+        let acc = ListingAccumulator::from_storage(
+            fs_files,
+            &log_tail,
             end_version,
             checkpoint_handling,
-            ..Default::default()
-        };
-
-        // Phase 1: Stream filesystem files lazily (no collect).
-        // We always list from the filesystem even when the log_tail covers the entire commit
-        // range, because non-commit files (CRC, checkpoints, compactions) only exist on the
-        // filesystem — the log_tail only provides commit files.
-        for file_result in fs_files {
-            let file = file_result?;
-
-            // Track max published commit version from ALL filesystem Commit files,
-            // including those that will be skipped because log_tail takes precedence.
-            if matches!(file.file_type, LogPathFileType::Commit) {
-                acc.output.max_published_version =
-                    acc.output.max_published_version.max(Some(file.version));
-            }
-
-            // Skip filesystem commits at versions covered by the log_tail (the log_tail
-            // is authoritative for commits). Non-commit files are always kept.
-            if file.is_commit()
-                && log_tail_start_version.is_some_and(|tail_start| file.version >= tail_start)
-            {
-                continue;
-            }
-
-            acc.maybe_flush_and_advance(file.version);
-            acc.process_file(file);
-        }
-
-        // Phase 2: Process log_tail entries. We do this after Phase 1 because log_tail commits
-        // start at log_tail_start_version and are in ascending version order — they always extend
-        // (or overlap with, but supersede) the filesystem-listed commits. Processing them after
-        // Phase 1 maintains ascending version order throughout, which is required by the checkpoint
-        // grouping logic. Note that Phase 1 already skipped filesystem commits at log_tail
-        // versions, so there's no duplication here.
-        //
-        // log_tail entries at versions before a checkpoint may still be included
-        // here - LogSegment::try_new is the safeguard that filters those out unconditionally
-        let filtered_log_tail = log_tail
-            .into_iter()
-            .filter(|entry| entry.version >= start_version && entry.version <= end);
-        for file in filtered_log_tail {
-            // Track max published version for published commits from the log_tail
-            if matches!(file.file_type, LogPathFileType::Commit) {
-                acc.output.max_published_version =
-                    acc.output.max_published_version.max(Some(file.version));
-            }
-
-            acc.maybe_flush_and_advance(file.version);
-            acc.process_file(file);
-        }
-
-        // Flush the final group
-        if let Some(gv) = acc.group_version {
-            acc.select_checkpoint_for_group(gv);
-        }
-
-        // Since ascending_commit_files is cleared when a checkpoint is adopted, a non-empty list
-        // contains only commits after the most recent adopted checkpoint. The last element is the
-        // highest version commit overall, so we update latest_commit_file to it. If it's empty,
-        // we keep the value set at the checkpoint (if a commit existed at the checkpoint version),
-        // or remains None.
-        if let Some(commit_file) = acc.output.ascending_commit_files.last() {
-            acc.output.latest_commit_file = Some(commit_file.clone());
-        }
-
-        Ok(acc.output)
+        )?;
+        Ok(acc.finish(log_tail, start_version))
     }
 
     pub(crate) fn ascending_commit_files(&self) -> &Vec<ParsedLogPath> {
@@ -516,10 +567,6 @@ impl LogSegmentFiles {
 
     pub(crate) fn checkpoint_parts(&self) -> &Vec<ParsedLogPath> {
         &self.checkpoint_parts
-    }
-
-    pub(crate) fn latest_commit_file(&self) -> &Option<ParsedLogPath> {
-        &self.latest_commit_file
     }
 
     /// Iterator over every listed log path across all fields.
@@ -655,48 +702,68 @@ impl LogSegmentFiles {
     /// The hint only tells us where to start listing; it never influences which checkpoint is
     /// selected at a version. A hint that turns out to describe a different checkpoint than the one
     /// selected is logged and ignored, not an error. An AMT hint has no checkpoint file, so its
-    /// listing is accepted without one as long as the hint's manifest commit is listed.
+    /// listing is accepted without one as long as the hint's manifest commit is listed. Recovery
+    /// can relist older history when a conventional hint has no complete checkpoint.
+    #[instrument(name = "log.list", skip_all, fields(enable_call_frame, start = ?Some(checkpoint_metadata.version), end = ?end_version), err)]
     pub(crate) fn list_with_checkpoint_hint(
         checkpoint_metadata: &LastCheckpointHint,
         storage: &dyn StorageHandler,
         log_root: &Url,
         log_tail: Vec<ParsedLogPath>,
         end_version: Option<Version>,
-    ) -> KernelResult<Self> {
-        let listed_files = Self::list(
-            storage,
-            log_root,
-            log_tail,
-            Some(checkpoint_metadata.version),
+        missing_checkpoint: MissingCheckpointPolicy,
+    ) -> KernelResult<LastCheckpointHintListing> {
+        let start = checkpoint_metadata.version;
+        let end = end_version.unwrap_or(Version::MAX);
+        let fs_files = list_delta_log_from_storage(storage, log_root, start, end)?;
+        let acc = ListingAccumulator::from_storage(
+            fs_files,
+            &log_tail,
             end_version,
+            CheckpointHandling::Adopt,
         )?;
-
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        let is_manifest = checkpoint_metadata.amt_manifest_commit_version().is_some();
+        #[cfg(not(feature = "adaptive-metadata-in-dev"))]
+        let is_manifest = false;
+        if missing_checkpoint == MissingCheckpointPolicy::Recover
+            && !is_manifest
+            && acc.output.checkpoint_parts.is_empty()
+            && !acc
+                .pending_checkpoint_parts
+                .iter()
+                .any(|(instance, parts)| instance.is_complete(parts))
+        {
+            // Without a version bound, pin the highest commit at or after the hint from this
+            // listing. From the first version in the catalog tail, only catalog commits count.
+            let target = end_version.or_else(|| {
+                log_tail
+                    .last()
+                    .filter(|f| f.version >= start)
+                    .or(acc.output.ascending_commit_files.last())
+                    .map(|f| f.version)
+            });
+            if let Some(target) = target {
+                drop(acc);
+                let files = Self::list_checkpoint_windows(
+                    storage,
+                    log_root,
+                    log_tail,
+                    target,
+                    Some(start),
+                )?;
+                return Ok(LastCheckpointHintListing::Recovered { files, target });
+            }
+        }
+        let listed_files = acc.finish(log_tail, start);
         let Some(latest_checkpoint) = listed_files.checkpoint_parts.last() else {
-            // The segment has no checkpoint version yet starts at the hinted version: the
-            // manifest commit's checkpoint action supplies the state before it.
+            // An AMT hint gets its checkpoint state from an action in the manifest commit.
             #[cfg(feature = "adaptive-metadata-in-dev")]
             if let Some(manifest_commit_version) = checkpoint_metadata.amt_manifest_commit_version()
             {
                 validate_amt_listing(&listed_files, checkpoint_metadata, manifest_commit_version)?;
-                return Ok(listed_files);
+                return Ok(LastCheckpointHintListing::Listed(listed_files));
             }
-            // The hint names a checkpoint that no longer exists, and because the listing started
-            // at the hinted version, no checkpoint exists at or after it either. The log was
-            // modified out of band: the checkpoint was deleted without clearing the hint, or the
-            // table was dropped and recreated at the same path.
-            //
-            // Kernel fails rather than retrying the listing from version 0, because that recovery
-            // is unsound. Listing only checks that the commits it finds are contiguous, not that
-            // they start at version 0, so two distinct kinds of damage survive as a plausible but
-            // wrong snapshot instead of an error:
-            //   - A deleted log prefix leaves a contiguous suffix with no checkpoint. If commits
-            //     0-40 and the checkpoint are removed but 41.. remain, listing from version 0
-            //     replays 41 as if it were the start of history, dropping every action before it.
-            //   - A recreated table yields a segment mixing files from two different tables. A
-            //     table with a checkpoint at commit 3 is dropped and recreated at the same path;
-            //     the drop leaves commits 0-2 behind, the new table writes its own 0, 1, 2, ...,
-            //     and listing from version 0 sees one contiguous sequence whose low versions belong
-            //     to two different tables and replays it as a single history.
             return Err(KernelError::invalid_checkpoint(
                 "Had a _last_checkpoint hint but didn't find any checkpoints",
             ));
@@ -719,15 +786,17 @@ impl LogSegmentFiles {
                  this version; using the checkpoint file's own fields"
             );
         }
-        Ok(listed_files)
+        Ok(LastCheckpointHintListing::Listed(listed_files))
     }
 
-    /// Returns a [`LogSegmentFiles`] ending at `end_version`, rooted at the most recent complete
-    /// checkpoint at or before `end_version`, or rooted at version 0 if no checkpoint is found.
+    /// Lists files through `end_version` back to the most recent complete checkpoint, version
+    /// zero, or an uncovered gap. Snapshot construction verifies the replay base of a suffix
+    /// above a gap, which can contain a checkpoint action in a manifest commit.
     ///
     /// To find the checkpoint without a full forward listing from version 0, this scans backward
-    /// from `end_version` in windows of size [`BACKWARD_SCAN_WINDOW_SIZE`], stopping as soon as
-    /// a complete checkpoint is found (or version 0 is reached).
+    /// from `end_version` in windows of [`BACKWARD_SCAN_WINDOW_SIZE`] versions, stopping at the
+    /// first complete checkpoint. An empty window can be crossed only if the catalog supplies
+    /// every commit in it.
     /// Then, all files from the windows that were scanned are combined with `log_tail` to produce a
     /// log segment rooted at the checkpoint version (or version 0 if no checkpoint) with all
     /// commits after the checkpoint version. A log_tail commit at exactly the checkpoint
@@ -738,51 +807,105 @@ impl LogSegmentFiles {
     /// - Window 2 [10501, 11501): no checkpoint -> continue
     /// - Window 3 [9501, 10501): no checkpoint -> continue
     /// - Window 4 [8501, 9501): checkpoint at v8900 found -> stop
+    ///
     /// All files from windows 1-4 are combined with `log_tail` to produce a log segment
     /// rooted at the checkpoint at v8900 with all commits from v8901 to v12500.
-    #[instrument(
-        name = "log.list_with_backward_checkpoint_scan",
-        skip_all,
-        fields(enable_call_frame, end = end_version),
-        err
-    )]
     pub(crate) fn list_with_backward_checkpoint_scan(
         storage: &dyn StorageHandler,
         log_root: &Url,
         log_tail: Vec<ParsedLogPath>,
         end_version: Version,
     ) -> KernelResult<Self> {
-        // Scan backward in 1000-version windows, collecting ALL file types, until a complete
-        // checkpoint is found or the log is exhausted.
-        let mut windows: Vec<Vec<ParsedLogPath>> = Vec::new();
-        let mut found_checkpoint_version: Option<Version> = None;
-        // upper is the exclusive upper bound of the next window; adding 1 includes end_version
-        // in the first window. The inclusive range passed to list_delta_log_from_storage is
-        // [lower, upper - 1].
-        // TODO(#3835): Handle the exclusive upper bound when end_version is Version::MAX.
-        let mut upper = end_version + 1;
-        while upper > 0 {
-            let lower = upper.saturating_sub(BACKWARD_SCAN_WINDOW_SIZE);
-            let window_files: Vec<_> =
-                list_delta_log_from_storage(storage, log_root, lower, upper - 1)?.try_collect()?;
+        Self::list_checkpoint_windows(storage, log_root, log_tail, end_version, None)
+    }
 
-            found_checkpoint_version = find_complete_checkpoint_version(&window_files);
-            windows.push(window_files);
-
-            if found_checkpoint_version.is_some() {
-                break;
+    /// Searches below a stale hint or through the target when there is no usable hint.
+    /// For example, if the hint names missing checkpoint 10 and the target is 12, the search
+    /// starts at 9. A checkpoint at 8 and commits 9 through 12 can reconstruct the snapshot.
+    #[instrument(
+        name = "log.list_with_backward_checkpoint_scan",
+        skip_all,
+        fields(enable_call_frame, end = end_version, hint = hint_version),
+        err
+    )]
+    fn list_checkpoint_windows(
+        storage: &dyn StorageHandler,
+        log_root: &Url,
+        log_tail: Vec<ParsedLogPath>,
+        end_version: Version,
+        hint_version: Option<Version>,
+    ) -> KernelResult<Self> {
+        let mut upper = match hint_version {
+            Some(hint) => hint.checked_sub(1),
+            None => Some(end_version),
+        };
+        let catalog_range = log_tail
+            .first()
+            .zip(log_tail.last())
+            .map(|(first, last)| first.version..=last.version);
+        let mut windows = Vec::new();
+        let mut start = 0;
+        let mut gap = None;
+        while let Some(end) = upper {
+            let lower = end.saturating_sub(BACKWARD_SCAN_WINDOW_SIZE - 1);
+            let files: Vec<_> =
+                list_delta_log_from_storage(storage, log_root, lower, end)?.try_collect()?;
+            if files.is_empty() {
+                // Catalog tails are contiguous. If either endpoint is uncovered, an older
+                // checkpoint cannot bridge the gap. At zero, normal segment validation applies.
+                if lower == 0 {
+                    break;
+                }
+                gap = match &catalog_range {
+                    Some(range) if range.contains(&lower) => {
+                        (*range.end() < end).then(|| *range.end() + 1)
+                    }
+                    _ => Some(lower),
+                };
+                if let Some(missing) = gap {
+                    // Only a checkpoint in the newer files can cover this gap.
+                    start = missing.saturating_add(1);
+                    break;
+                }
+            } else {
+                let checkpoint = find_complete_checkpoint_version(&files);
+                windows.push(files);
+                if let Some(version) = checkpoint {
+                    start = version;
+                    break;
+                }
             }
-            upper = lower;
+            upper = lower.checked_sub(1);
         }
-
-        let fs_iter = windows.into_iter().rev().flatten().map(Ok);
-        let start = found_checkpoint_version.unwrap_or(0);
-        Self::build_log_segment_files(
-            fs_iter,
+        // A checkpoint that reappeared at or above the hint can cover a gap below it.
+        // Rereading through the pinned target also detects a commit that disappeared.
+        let suffix = hint_version
+            .map(|hint| list_delta_log_from_storage(storage, log_root, hint, end_version))
+            .transpose()?;
+        let files = windows
+            .into_iter()
+            .rev()
+            .flatten()
+            .map(Ok)
+            .chain(suffix.into_iter().flatten());
+        let files = Self::build_log_segment_files(
+            files,
             log_tail,
             start,
             Some(end_version),
             CheckpointHandling::Adopt,
-        )
+        )?;
+        // A newer commit may itself contain a manifest checkpoint. The snapshot builder
+        // checks that it covers the prefix when no checkpoint file was found.
+        if files.checkpoint_parts.is_empty() && files.ascending_commit_files.is_empty() {
+            if let Some(missing) = gap {
+                return Err(KernelError::MissingVersion(missing));
+            }
+            if hint_version.is_some() {
+                // An empty recovery listing cannot reconstruct the table seen by the first list.
+                return Err(KernelError::MissingVersion(0));
+            }
+        }
+        Ok(files)
     }
 }
