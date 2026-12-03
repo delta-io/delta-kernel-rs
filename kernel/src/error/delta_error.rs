@@ -302,7 +302,7 @@ impl DeltaError {
     ///
     /// `mismatch` supplies preformatted diagnostic details, inserted verbatim into the message.
     /// Pass an empty string when details are unavailable.
-    pub fn txn_log_failed_integrity(version: Version, mismatch: &str) -> Self {
+    pub fn log_failed_integrity(version: Version, mismatch: &str) -> Self {
         Self::new(
             DeltaErrorCondition::DeltaTxnLogFailedIntegrity,
             vec![
@@ -621,7 +621,7 @@ mod tests {
         #[values(0, 42)] version: crate::Version,
         #[values("", "Number of files - Expected: 2 Computed: 1")] mismatch: &str,
     ) {
-        let error = DeltaError::txn_log_failed_integrity(version, mismatch);
+        let error = DeltaError::log_failed_integrity(version, mismatch);
         let expected_version = version.to_string();
         assert_eq!(error.name(), "DELTA_TXN_LOG_FAILED_INTEGRITY");
         assert_eq!(error.sql_state(), Some("XXKDS"));
