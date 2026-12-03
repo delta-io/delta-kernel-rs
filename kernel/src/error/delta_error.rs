@@ -104,6 +104,96 @@ impl DeltaError {
         &self.backtrace
     }
 
+    /// Reports an existing table at the requested create-table location.
+    pub fn table_already_exists(table_name: &str, source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaTableAlreadyExists,
+            vec![DeltaErrorParameter::new("tableName", table_name)],
+            source,
+        )
+    }
+
+    /// Reports a nested field rejected by an operation requiring top-level columns.
+    pub fn unsupported_nested_field_in_operation(
+        operation: &str,
+        field_name: &str,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaUnsupportedNestedFieldInOperation,
+            vec![
+                DeltaErrorParameter::new("operation", operation),
+                DeltaErrorParameter::new("fieldName", field_name),
+            ],
+            source,
+        )
+    }
+
+    /// Reports a schema type unsupported for a partition column.
+    pub fn invalid_partition_column_type(
+        name: &str,
+        data_type: &DataType,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaInvalidPartitionColumnType,
+            vec![
+                DeltaErrorParameter::new("name", name),
+                DeltaErrorParameter::new("dataType", data_type),
+            ],
+            source,
+        )
+    }
+
+    /// Reports a table-feature property whose status is not supported.
+    pub fn unsupported_feature_status(
+        feature: &str,
+        status: &str,
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaUnsupportedFeatureStatus,
+            vec![
+                DeltaErrorParameter::new("feature", feature),
+                DeltaErrorParameter::new("status", status),
+            ],
+            source,
+        )
+    }
+
+    /// Reports a null-equivalent value supplied for a NOT NULL column.
+    pub fn not_null_constraint_violated(column_name: &str, source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaNotNullConstraintViolated,
+            vec![DeltaErrorParameter::new("columnName", column_name)],
+            source,
+        )
+    }
+
+    /// Reports a data write attempted against an existing table with no columns.
+    pub fn cannot_write_table_without_columns(source: Option<BoxedError>) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaCannotWriteEmptySchemaTableNoColumns,
+            vec![],
+            source,
+        )
+    }
+
+    /// Reports staged domain metadata additions on a table without domainMetadata support.
+    pub fn domain_metadata_not_supported(
+        domain_names: &[&str],
+        source: Option<BoxedError>,
+    ) -> Self {
+        Self::new(
+            DeltaErrorCondition::DeltaDomainMetadataNotSupported,
+            vec![DeltaErrorParameter::new(
+                "domainNames",
+                domain_names.join(", "),
+            )],
+            source,
+        )
+    }
+
     /// Reports a scan of a table whose schema has no columns.
     pub fn read_table_without_columns(
         table_name: impl ToString,
@@ -366,7 +456,7 @@ impl DeltaError {
         )
     }
 
-    /// Reports the duplicate partition column `name` stored in table metadata.
+    /// Reports a duplicate name in partition declarations or supplied partition keys.
     pub fn duplicate_partition_column(name: &str, source: Option<BoxedError>) -> Self {
         Self::new(
             DeltaErrorCondition::DeltaDuplicateColumnsFoundPartitionColumns,

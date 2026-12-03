@@ -1799,7 +1799,19 @@ mod tests {
             .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
             .unwrap_err();
 
-        assert!(error.to_string().contains("domainMetadata"), "{error}");
+        let Error::Delta(error) = error else {
+            panic!("expected Delta error")
+        };
+        assert_eq!(error.name(), "DELTA_DOMAIN_METADATA_NOT_SUPPORTED");
+        assert_eq!(error.parameters()[0].value(), "app.config");
+        assert!(matches!(
+            std::error::Error::source(&error)
+                .unwrap()
+                .downcast_ref::<KernelError>()
+                .unwrap()
+                .without_backtrace(),
+            KernelError::Unsupported(_)
+        ));
         Ok(())
     }
 

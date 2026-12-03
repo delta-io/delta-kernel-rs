@@ -1546,9 +1546,9 @@ async fn test_partition_null_validation(
     )]
     cm_mode: ColumnMappingMode,
     #[values(
-        (Scalar::Null(DataType::STRING), Some("not nullable")),
+        (Scalar::Null(DataType::STRING), Some("NOT NULL constraint violated")),
         (Scalar::String("a".into()), None),
-        (Scalar::String(String::new()), Some("not nullable")),
+        (Scalar::String(String::new()), Some("NOT NULL constraint violated")),
     )]
     case: (Scalar, Option<&'static str>),
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1593,10 +1593,13 @@ async fn test_partition_null_validation(
                 .err()
                 .ok_or(
                     "expected write-context build to reject a null-equivalent value for a NOT NULL partition",
-                )?
-                .to_string();
-            assert!(err.contains(needle), "{err}");
-            assert!(err.contains("'p'"), "{err}");
+                )?;
+            let delta_kernel::Error::Delta(error) = err else {
+                panic!("expected Delta error")
+            };
+            assert_eq!(error.name(), "DELTA_NOT_NULL_CONSTRAINT_VIOLATED");
+            assert_eq!(error.parameters()[0].value(), "p");
+            assert!(error.message().contains(needle));
         }
         None => {
             result?;
@@ -1670,10 +1673,12 @@ async fn test_partition_null_validation_mixed_nullability(
             ("p_optional".to_string(), Scalar::String("b".into())),
         ]))
         .build()
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("not nullable"), "{err}");
-    assert!(err.contains("'p_required'"), "{err}");
+        .unwrap_err();
+    let delta_kernel::Error::Delta(error) = err else {
+        panic!("expected Delta error")
+    };
+    assert_eq!(error.name(), "DELTA_NOT_NULL_CONSTRAINT_VIOLATED");
+    assert_eq!(error.parameters()[0].value(), "p_required");
 
     Ok(())
 }

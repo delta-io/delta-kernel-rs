@@ -12,7 +12,7 @@ use crate::actions::{
 };
 use crate::committer::{CommitMetadata, CommitProtocolMetadata, CommitType, Committer};
 use crate::crc::{CrcDelta, FileStatsDelta};
-use crate::error::KernelError;
+use crate::error::{DeltaError, KernelError};
 use crate::expressions::ColumnName;
 use crate::log_segment::LogSegment;
 use crate::metrics::MetricId;
@@ -665,7 +665,10 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// Returns an error if the table has an empty or unsupported schema, or if the table declares
     /// column defaults, CHECK constraints, or generated columns that the connector has not
     /// acknowledged.
-    pub fn write_state(&self) -> KernelResult<Arc<WriteState>> {
+    ///
+    /// For an existing table with no columns, this returns
+    /// `DELTA_CANNOT_WRITE_EMPTY_SCHEMA.TABLE_NO_COLUMNS`.
+    pub fn write_state(&self) -> Result<Arc<WriteState>> {
         self.ensure_schema_non_empty_for_write_state()?;
         self.ensure_column_defaults_acknowledged()?;
         #[cfg(feature = "check-constraints-in-dev")]
@@ -989,7 +992,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
 
     /// Reject data file writes (add/remove/DV) against an empty-schema table.
     /// CREATE TABLE and metadata-only commits are exempt.
-    fn ensure_schema_non_empty_for_data_writes(&self) -> KernelResult<()> {
+    fn ensure_schema_non_empty_for_data_writes(&self) -> Result<()> {
         if self.is_create_table() {
             return Ok(());
         }
@@ -1001,16 +1004,20 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
 
     /// Reject write-state creation on empty-schema tables, so engines fail before staging any
     /// parquet. CREATE TABLE is exempt.
-    fn ensure_schema_non_empty_for_write_state(&self) -> KernelResult<()> {
+    fn ensure_schema_non_empty_for_write_state(&self) -> Result<()> {
         if self.is_create_table() {
             return Ok(());
         }
         if self.effective_table_config.logical_schema().num_fields() == 0 {
-            return Err(KernelError::generic(
+            // TODO(#3421): Remove the generic error following the migration.
+            let source = KernelError::generic(
                 "Cannot write data files to a Delta table with empty schema; \
                  use `snapshot.update_table(UpdateTableOperation::AlterTable, engine_info, false)` and \
                  `add_column(...)` to add at least one column before writing data",
-            ));
+            );
+            return Err(
+                DeltaError::cannot_write_table_without_columns(Some(Box::new(source))).into(),
+            );
         }
         Ok(())
     }
@@ -1192,7 +1199,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// Performs all pre-commit validations based on configured transaction settings.
     /// This method does not introspect into staged file-actions (see validate_file_actions
     /// instead).
-    fn validate_commit(&self) -> KernelResult<()> {
+    fn validate_commit(&self) -> Result<()> {
         // Kernel cannot distinguish Remove actions and DV updates that only delete rows from those
         // that accompany copied or updated rows, so both require the preservation acknowledgment.
         if self.staged_data_changes.has_removes() || self.staged_data_changes.has_dv_updates() {
@@ -1216,7 +1223,8 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             return Err(KernelError::generic(format!(
                 "app_id {} already exists in transaction",
                 dup.app_id
-            )));
+            ))
+            .into());
         }
 
         self.validate_blind_append_semantics()?;
@@ -1250,7 +1258,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
                     "Cannot add and remove data in the same transaction when Change Data Feed is enabled (delta.enableChangeDataFeed = true). \
                      This would require writing CDC files for DML operations, which is not yet supported. \
                      Consider using separate transactions: one to add files, another to remove files or update deletion vectors."
-                )
+                ).into()
             );
         }
 
@@ -2631,7 +2639,8 @@ mod tests {
         }
         let err = builder.build().unwrap_err();
         assert!(
-            matches!(err, KernelError::InvalidPartitionValues(_)),
+            matches!(&err, Error::Kernel(source)
+                if matches!(source.without_backtrace(), KernelError::InvalidPartitionValues(_))),
             "unexpected error: {err}"
         );
         let err = err.to_string();

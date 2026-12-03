@@ -14,6 +14,8 @@ use super::ConditionMetadata;
 pub enum DeltaErrorCondition {
     /// `DELTA_ADAPTIVE_METADATA_REQUIRES_COLUMN_MAPPING_ID_MODE` (SQLSTATE `42000`).
     DeltaAdaptiveMetadataRequiresColumnMappingIdMode,
+    /// `DELTA_CANNOT_WRITE_EMPTY_SCHEMA.TABLE_NO_COLUMNS` (SQLSTATE `428GU`).
+    DeltaCannotWriteEmptySchemaTableNoColumns,
     /// `DELTA_CHANGELOG_ROW_TRACKING_DISABLED_IN_RANGE` (SQLSTATE `0AKDE`).
     DeltaChangelogRowTrackingDisabledInRange,
     /// `DELTA_CHANGE_DATA_FEED_INCOMPATIBLE_SCHEMA_CHANGE` (SQLSTATE `0AKDC`).
@@ -26,6 +28,8 @@ pub enum DeltaErrorCondition {
     DeltaDeletionVectorChecksumMismatch,
     /// `DELTA_DELETION_VECTOR_SIZE_MISMATCH` (SQLSTATE `XXKDS`).
     DeltaDeletionVectorSizeMismatch,
+    /// `DELTA_DOMAIN_METADATA_NOT_SUPPORTED` (SQLSTATE `0A000`).
+    DeltaDomainMetadataNotSupported,
     /// `DELTA_DUPLICATE_COLUMNS_FOUND.EXISTING_SCHEMA` (SQLSTATE `42711`).
     DeltaDuplicateColumnsFoundExistingSchema,
     /// `DELTA_DUPLICATE_COLUMNS_FOUND.PARTITION_COLUMNS` (SQLSTATE `42711`).
@@ -34,8 +38,12 @@ pub enum DeltaErrorCondition {
     DeltaFailedCastPartitionValue,
     /// `DELTA_INVALID_CDC_RANGE` (SQLSTATE `22003`).
     DeltaInvalidCdcRange,
+    /// `DELTA_INVALID_PARTITION_COLUMN_TYPE` (SQLSTATE `42996`).
+    DeltaInvalidPartitionColumnType,
     /// `DELTA_LOG_FILE_NOT_FOUND` (SQLSTATE `42K03`).
     DeltaLogFileNotFound,
+    /// `DELTA_NOT_NULL_CONSTRAINT_VIOLATED` (SQLSTATE `23502`).
+    DeltaNotNullConstraintViolated,
     /// `DELTA_PARSING_UNSUPPORTED_DATA_TYPE` (SQLSTATE `KD009`).
     DeltaParsingUnsupportedDataType,
     /// `DELTA_PARTITION_COLUMN_NOT_FOUND` (SQLSTATE `42703`).
@@ -44,8 +52,14 @@ pub enum DeltaErrorCondition {
     DeltaPathDoesNotExist,
     /// `DELTA_READ_TABLE_WITHOUT_COLUMNS` (SQLSTATE `428GU`).
     DeltaReadTableWithoutColumns,
+    /// `DELTA_TABLE_ALREADY_EXISTS` (SQLSTATE `42P07`).
+    DeltaTableAlreadyExists,
     /// `DELTA_TRUNCATED_TRANSACTION_LOG` (SQLSTATE `42K03`).
     DeltaTruncatedTransactionLog,
+    /// `DELTA_UNSUPPORTED_FEATURE_STATUS` (SQLSTATE `0AKDE`).
+    DeltaUnsupportedFeatureStatus,
+    /// `DELTA_UNSUPPORTED_NESTED_FIELD_IN_OPERATION` (SQLSTATE `0AKDC`).
+    DeltaUnsupportedNestedFieldInOperation,
     /// `DELTA_VERSIONS_NOT_CONTIGUOUS` (SQLSTATE `KD00C`).
     DeltaVersionsNotContiguous,
     /// `DELTA_VERSION_INVALID` (SQLSTATE `42815`).
@@ -60,6 +74,12 @@ impl DeltaErrorCondition {
                 sql_state: Some("42000"),
                 parameter_names: &["feature", "prop", "mode"],
                 message_template: "The table feature '<feature>' requires column mapping mode 'id', but the table property '<prop>' is set to '<mode>'. Recreate the table with '<prop>' = 'id', or omit the property to have it set automatically.",
+            },
+            Self::DeltaCannotWriteEmptySchemaTableNoColumns => ConditionMetadata {
+                name: "DELTA_CANNOT_WRITE_EMPTY_SCHEMA.TABLE_NO_COLUMNS",
+                sql_state: Some("428GU"),
+                parameter_names: &[],
+                message_template: "The Delta table is not writable because parts of the schema are not supported.\nReason: The table schema has no columns defined.",
             },
             Self::DeltaChangelogRowTrackingDisabledInRange => ConditionMetadata {
                 name: "DELTA_CHANGELOG_ROW_TRACKING_DISABLED_IN_RANGE",
@@ -97,6 +117,12 @@ impl DeltaErrorCondition {
                 parameter_names: &[],
                 message_template: "Deletion vector integrity check failed. Encountered a size mismatch.",
             },
+            Self::DeltaDomainMetadataNotSupported => ConditionMetadata {
+                name: "DELTA_DOMAIN_METADATA_NOT_SUPPORTED",
+                sql_state: Some("0A000"),
+                parameter_names: &["domainNames"],
+                message_template: "Detected DomainMetadata action(s) for domains <domainNames>, but DomainMetadataTableFeature is not enabled.",
+            },
             Self::DeltaDuplicateColumnsFoundExistingSchema => ConditionMetadata {
                 name: "DELTA_DUPLICATE_COLUMNS_FOUND.EXISTING_SCHEMA",
                 sql_state: Some("42711"),
@@ -121,11 +147,23 @@ impl DeltaErrorCondition {
                 parameter_names: &["start", "end"],
                 message_template: "CDC range from start <start> to end <end> was invalid. End cannot be before start.",
             },
+            Self::DeltaInvalidPartitionColumnType => ConditionMetadata {
+                name: "DELTA_INVALID_PARTITION_COLUMN_TYPE",
+                sql_state: Some("42996"),
+                parameter_names: &["name", "dataType"],
+                message_template: "Using column <name> of type <dataType> as a partition column is not supported.",
+            },
             Self::DeltaLogFileNotFound => ConditionMetadata {
                 name: "DELTA_LOG_FILE_NOT_FOUND",
                 sql_state: Some("42K03"),
                 parameter_names: &["version", "checkpointVersion", "logPath"],
                 message_template: "Unable to retrieve the delta log files to construct table version <version> starting from checkpoint version <checkpointVersion> at <logPath>.",
+            },
+            Self::DeltaNotNullConstraintViolated => ConditionMetadata {
+                name: "DELTA_NOT_NULL_CONSTRAINT_VIOLATED",
+                sql_state: Some("23502"),
+                parameter_names: &["columnName"],
+                message_template: "NOT NULL constraint violated for column: <columnName>.\n",
             },
             Self::DeltaParsingUnsupportedDataType => ConditionMetadata {
                 name: "DELTA_PARSING_UNSUPPORTED_DATA_TYPE",
@@ -151,11 +189,29 @@ impl DeltaErrorCondition {
                 parameter_names: &["tableName"],
                 message_template: "You are trying to read a Delta table <tableName> that does not have any columns.\n\nWrite some new data with the option `mergeSchema = true` to be able to read the table.",
             },
+            Self::DeltaTableAlreadyExists => ConditionMetadata {
+                name: "DELTA_TABLE_ALREADY_EXISTS",
+                sql_state: Some("42P07"),
+                parameter_names: &["tableName"],
+                message_template: "Table <tableName> already exists.",
+            },
             Self::DeltaTruncatedTransactionLog => ConditionMetadata {
                 name: "DELTA_TRUNCATED_TRANSACTION_LOG",
                 sql_state: Some("42K03"),
                 parameter_names: &["path", "version", "logRetentionKey", "logRetention", "checkpointRetentionKey", "checkpointRetention"],
                 message_template: "<path>: Unable to reconstruct state at version <version> as the transaction log has been truncated due to manual deletion or the log retention policy (<logRetentionKey>=<logRetention>) and checkpoint retention policy (<checkpointRetentionKey>=<checkpointRetention>)",
+            },
+            Self::DeltaUnsupportedFeatureStatus => ConditionMetadata {
+                name: "DELTA_UNSUPPORTED_FEATURE_STATUS",
+                sql_state: Some("0AKDE"),
+                parameter_names: &["feature", "status"],
+                message_template: "Expecting the status for table feature <feature> to be \"supported\", but got \"<status>\".",
+            },
+            Self::DeltaUnsupportedNestedFieldInOperation => ConditionMetadata {
+                name: "DELTA_UNSUPPORTED_NESTED_FIELD_IN_OPERATION",
+                sql_state: Some("0AKDC"),
+                parameter_names: &["operation", "fieldName"],
+                message_template: "Nested field is not supported in the <operation> (field = <fieldName>).",
             },
             Self::DeltaVersionsNotContiguous => ConditionMetadata {
                 name: "DELTA_VERSIONS_NOT_CONTIGUOUS",
