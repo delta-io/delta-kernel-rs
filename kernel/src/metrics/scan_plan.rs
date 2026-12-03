@@ -3,9 +3,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use serde::Deserialize;
-#[cfg(any(feature = "declarative-plans", test))]
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use strum::{AsRefStr, Display as StrumDisplay, EnumString, IntoStaticStr};
 #[cfg(any(feature = "declarative-plans", test))]
 use tracing::field::Empty;
@@ -15,7 +13,9 @@ use tracing::info_span;
 use tracing::span::Attributes;
 use tracing::warn;
 
-use super::{MetricContext, MetricId};
+#[cfg(any(feature = "declarative-plans", test))]
+use super::MetricContext;
+use super::serialization;
 use crate::checkpoint::{CheckpointInfo, SelectedCheckpointType};
 use crate::expressions::ColumnName;
 use crate::last_checkpoint_hint::LastCheckpointHint;
@@ -61,13 +61,15 @@ pub enum CheckpointSource {
 }
 
 /// Checkpoint selection and work observed during one planning attempt.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct CheckpointMetrics {
     /// Selected checkpoint version, retained on failure.
     pub version: Version,
     /// Shared resolved information, absent if discovery failed.
+    #[serde(serialize_with = "serialization::serialize_checkpoint_info")]
     pub info: Option<Arc<CheckpointInfo>>,
     /// Discovery path reached by this attempt, absent until a source is reached.
+    #[serde(serialize_with = "serialization::serialize_optional_display")]
     pub source: Option<CheckpointSource>,
     /// Root-footer engine invocations in this attempt.
     pub root_footer_calls: u64,
@@ -80,17 +82,20 @@ pub struct CheckpointMetrics {
 }
 
 /// Metrics collected during metadata planning.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct MetadataPlanningReport {
     /// Requested statistics options.
+    #[serde(serialize_with = "serialization::serialize_stats_options")]
     pub stats: StatsOptions,
     /// Requested partition-value options, including the timestamp timezone.
+    #[serde(serialize_with = "serialization::serialize_partition_values_options")]
     pub partition_values: PartitionValuesOptions,
     /// Whether reading source collation statistics is enabled.
     pub read_collations: bool,
     /// Whether a statistics filter is configured.
     pub has_filter: bool,
     /// Starting state selected before replay, absent before source selection.
+    #[serde(serialize_with = "serialization::serialize_optional_display")]
     pub replay_base: Option<ReplayBase>,
     /// Selected checkpoint or CRC version, absent before selection or for an empty base.
     pub base_version: Option<Version>,
@@ -109,10 +114,10 @@ pub struct MetadataPlanningReport {
 }
 
 /// Metrics collected during declarative scan-plan generation, including partial state on error.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ScanPlanReport {
-    pub ctx: MetricContext,
     /// Terminal planning result.
+    #[serde(serialize_with = "serialization::serialize_display")]
     pub outcome: ScanPlanOutcome,
     /// Wall-clock planning duration.
     pub duration_ns: u64,
@@ -128,20 +133,8 @@ pub struct ScanPlanReport {
 impl ScanPlanReport {
     pub(crate) const SPAN_NAME: &str = "scan.plan_generation_completed";
 
-    #[cfg(feature = "declarative-plans")]
     pub(crate) fn new() -> Self {
-        Self::with_operation_id(MetricId::new())
-    }
-
-    pub(crate) fn from_attrs(attrs: &Attributes<'_>) -> Self {
-        let mut report = Self::with_operation_id(MetricId::from_attrs(attrs));
-        attrs.record(&mut report);
-        report
-    }
-
-    fn with_operation_id(operation_id: MetricId) -> Self {
         Self {
-            ctx: MetricContext::new(operation_id),
             outcome: ScanPlanOutcome::Error,
             duration_ns: 0,
             num_plan_nodes: 0,
@@ -149,11 +142,17 @@ impl ScanPlanReport {
             metadata_planning: MetadataPlanningReport::default(),
         }
     }
+
+    pub(crate) fn from_attrs(attrs: &Attributes<'_>) -> Self {
+        let mut report = Self::new();
+        attrs.record(&mut report);
+        report
+    }
 }
 
 /// Emits completed planning metrics through the same span-field path as other metrics.
 #[cfg(any(feature = "declarative-plans", test))]
-pub(crate) fn emit_scan_plan_completed(report: &ScanPlanReport) {
+pub(crate) fn emit_scan_plan_completed(ctx: &MetricContext, report: &ScanPlanReport) {
     let metadata = &report.metadata_planning;
     let checkpoint = report.checkpoint.as_ref();
     let (stats_mode, columns): (_, &[ColumnName]) = match &metadata.stats.struct_stats {
@@ -164,10 +163,10 @@ pub(crate) fn emit_scan_plan_completed(report: &ScanPlanReport) {
     let _span = info_span!(
         ScanPlanReport::SPAN_NAME,
         report = Empty,
-        operation_id = %report.ctx.operation_id,
-        table_id = report.ctx.table_id.as_deref(),
-        table_path = report.ctx.table_path.as_deref(),
-        correlation_id = report.ctx.correlation_id.as_deref(),
+        operation_id = %ctx.operation_id,
+        table_id = ctx.table_id.as_deref(),
+        table_path = ctx.table_path.as_deref(),
+        correlation_id = ctx.correlation_id.as_deref(),
         outcome = report.outcome.as_ref(),
         duration_ns = report.duration_ns,
         num_plan_nodes = report.num_plan_nodes,
@@ -259,9 +258,6 @@ impl ScanPlanReport {
     fn record_text(&mut self, name: &str, value: &str) -> Result<(), ()> {
         let metadata = &mut self.metadata_planning;
         match name {
-            "table_id" => self.ctx.table_id = Some(value.into()),
-            "table_path" => self.ctx.table_path = Some(value.into()),
-            "correlation_id" => self.ctx.correlation_id = Some(value.into()),
             "outcome" => self.outcome = value.parse().map_err(|_| ())?,
             "replay_base" => metadata.replay_base = Some(value.parse().map_err(|_| ())?),
             "partition_timezone" => {
@@ -366,17 +362,12 @@ impl fmt::Display for ScanPlanReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "ScanPlanReport(operation_id={}, table_id={:?}, table_path={:?}, \
-             correlation_id={:?}, outcome={:?}, \
+            "ScanPlanReport(outcome={:?}, \
              duration_ns={}, num_plan_nodes={}, \
              total_json_bytes={}, total_parquet_bytes={}, \
              replay_base={:?}, base_version={:?}, has_filter={}, read_collations={}, \
              commit_start_version={:?}, commit_end_version={:?}, \
              commit_total_size_bytes={}, compaction_file_count={}",
-            self.ctx.operation_id,
-            self.ctx.table_id,
-            self.ctx.table_path,
-            self.ctx.correlation_id,
             self.outcome,
             self.duration_ns,
             self.num_plan_nodes,

@@ -129,7 +129,7 @@ mod tests {
     use delta_kernel::engine::arrow_data::ArrowEngineData;
     use delta_kernel::engine_data::FilteredEngineData;
     use delta_kernel::expressions::ColumnName;
-    use delta_kernel::metrics::MetricEvent;
+    use delta_kernel::metrics::{KernelEvent, MetricEvent};
     use delta_kernel::object_store::path::Path;
     use delta_kernel::object_store::{DynObjectStore, ObjectStoreExt as _};
     use delta_kernel::parquet::arrow::arrow_writer::ArrowWriter;
@@ -2309,8 +2309,8 @@ mod tests {
         let metrics = reporter
             .events()
             .into_iter()
-            .find_map(|event| match event {
-                MetricEvent::TransactionCommitSuccess(metrics) => Some(metrics),
+            .find_map(|MetricEvent { event, .. }| match event {
+                KernelEvent::TransactionCommitSuccess(metrics) => Some(metrics),
                 _ => None,
             })
             .expect("create-table commit metrics");
@@ -3324,8 +3324,8 @@ mod tests {
         let metrics = reporter
             .events()
             .into_iter()
-            .find_map(|event| match event {
-                MetricEvent::TransactionCommitSuccess(metrics) => Some(metrics),
+            .find_map(|MetricEvent { event, .. }| match event {
+                KernelEvent::TransactionCommitSuccess(metrics) => Some(metrics),
                 _ => None,
             })
             .expect("update-table commit metrics");

@@ -120,7 +120,7 @@ mod tests {
     use url::Url;
 
     use super::*;
-    use crate::metrics::MetricEvent;
+    use crate::metrics::{KernelEvent, MetricEvent};
     use crate::schema::schema_ref;
     use crate::unit_test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
 
@@ -199,9 +199,13 @@ mod tests {
         let events = reporter.events();
         let read = events
             .iter()
-            .find(|e| matches!(e, MetricEvent::ParquetReadCompleted(_)))
+            .find(|e| matches!(&e.event, KernelEvent::ParquetReadCompleted(_)))
             .expect("expected ParquetReadCompleted event");
-        let MetricEvent::ParquetReadCompleted(e) = read else {
+        let MetricEvent {
+            event: KernelEvent::ParquetReadCompleted(e),
+            ..
+        } = read
+        else {
             unreachable!();
         };
         assert_eq!(e.num_files, 2);
@@ -249,7 +253,11 @@ mod tests {
         for event in events {
             assert_ne!(event.context().operation_id.as_bytes(), [0; 16]);
             assert!(event.context().correlation_id.is_none());
-            let MetricEvent::ParquetReadCompleted(event) = event else {
+            let MetricEvent {
+                event: KernelEvent::ParquetReadCompleted(event),
+                ..
+            } = event
+            else {
                 panic!("expected ParquetReadCompleted");
             };
             assert_eq!(event.num_files, 2);
@@ -280,7 +288,7 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|e| matches!(e, MetricEvent::ParquetReadCompleted(_))),
+                .any(|e| matches!(&e.event, KernelEvent::ParquetReadCompleted(_))),
             "cancellation-aware read must still emit ParquetReadCompleted"
         );
     }
@@ -299,9 +307,13 @@ mod tests {
         let events = reporter.events();
         let read = events
             .iter()
-            .find(|e| matches!(e, MetricEvent::ParquetReadCompleted(_)))
+            .find(|e| matches!(&e.event, KernelEvent::ParquetReadCompleted(_)))
             .expect("expected zero-valued ParquetReadCompleted");
-        let MetricEvent::ParquetReadCompleted(e) = read else {
+        let MetricEvent {
+            event: KernelEvent::ParquetReadCompleted(e),
+            ..
+        } = read
+        else {
             unreachable!();
         };
         assert_eq!(e.num_files, 0);

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use delta_kernel::arrow::array::Int32Array;
 use delta_kernel::committer::{Committer, FileSystemCommitter};
-use delta_kernel::metrics::{MetricEvent, TableType};
+use delta_kernel::metrics::{KernelEvent, MetricEvent, TableType};
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::{Engine, Snapshot};
 use rstest::rstest;
@@ -214,18 +214,18 @@ pub(super) fn create_simple_table(
 fn table_types(events: &[MetricEvent]) -> Vec<(&'static str, TableType)> {
     events
         .iter()
-        .filter_map(|e| match e {
-            MetricEvent::LogSegmentLoadSuccess(e) => Some(("LogSegmentLoadSuccess", e.table_type)),
-            MetricEvent::LogSegmentLoadFailure(e) => Some(("LogSegmentLoadFailure", e.table_type)),
-            MetricEvent::ProtocolMetadataLoadSuccess(e) => {
+        .filter_map(|MetricEvent { event: e, .. }| match e {
+            KernelEvent::LogSegmentLoadSuccess(e) => Some(("LogSegmentLoadSuccess", e.table_type)),
+            KernelEvent::LogSegmentLoadFailure(e) => Some(("LogSegmentLoadFailure", e.table_type)),
+            KernelEvent::ProtocolMetadataLoadSuccess(e) => {
                 Some(("ProtocolMetadataLoadSuccess", e.table_type))
             }
-            MetricEvent::ProtocolMetadataLoadFailure(e) => {
+            KernelEvent::ProtocolMetadataLoadFailure(e) => {
                 Some(("ProtocolMetadataLoadFailure", e.table_type))
             }
-            MetricEvent::SnapshotBuildSuccess(e) => Some(("SnapshotBuildSuccess", e.table_type)),
-            MetricEvent::SnapshotBuildFailure(e) => Some(("SnapshotBuildFailure", e.table_type)),
-            MetricEvent::ScanMetadataCompleted(e) => Some(("ScanMetadataCompleted", e.table_type)),
+            KernelEvent::SnapshotBuildSuccess(e) => Some(("SnapshotBuildSuccess", e.table_type)),
+            KernelEvent::SnapshotBuildFailure(e) => Some(("SnapshotBuildFailure", e.table_type)),
+            KernelEvent::ScanMetadataCompleted(e) => Some(("ScanMetadataCompleted", e.table_type)),
             _ => None,
         })
         .collect()

@@ -1233,7 +1233,7 @@ mod scan_builder_tests {
     use std::ffi::{c_char, c_void};
     use std::sync::Arc;
 
-    use delta_kernel::metrics::MetricEvent;
+    use delta_kernel::metrics::{KernelEvent, MetricEvent};
     use rstest::rstest;
     use test_utils::{CapturingReporter, TestAction, actions_to_string};
     #[cfg(feature = "geo-type-in-dev")]
@@ -1339,13 +1339,16 @@ mod scan_builder_tests {
                 .events()
                 .into_iter()
                 .filter_map(|event| match event {
-                    MetricEvent::ScanMetadataCompleted(event) => Some(event),
+                    MetricEvent {
+                        ctx,
+                        event: KernelEvent::ScanMetadataCompleted(_),
+                    } => Some(ctx),
                     _ => None,
                 })
                 .collect();
             assert_eq!(completions.len(), 1);
             assert_eq!(
-                completions[0].ctx.correlation_id.as_deref(),
+                completions[0].correlation_id.as_deref(),
                 if clear { None } else { Some("scan-request") },
             );
             unsafe { free_scan(scan) };

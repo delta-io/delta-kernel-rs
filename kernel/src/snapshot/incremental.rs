@@ -674,8 +674,8 @@ mod tests {
     use crate::engine::arrow_data::ArrowEngineData;
     use crate::engine::sync::SyncEngine;
     use crate::metrics::{
-        LogSegmentLoadSuccess, LogSegmentLoadType, MetricEvent, MetricId,
-        ProtocolMetadataLoadSuccess, ProtocolMetadataSource,
+        KernelEvent, LogSegmentLoadSuccess, LogSegmentLoadType, MetricContext, MetricEvent,
+        MetricId, ProtocolMetadataLoadSuccess, ProtocolMetadataSource,
     };
     use crate::object_store::ObjectStoreExt as _;
     use crate::object_store::memory::InMemory;
@@ -2303,18 +2303,17 @@ mod tests {
             let build = events
                 .iter()
                 .find_map(|event| match event {
-                    MetricEvent::SnapshotBuildSuccess(build)
-                        if build.ctx.correlation_id.as_deref() == Some(request) =>
-                    {
-                        Some(build)
-                    }
+                    MetricEvent {
+                        ctx: build_ctx,
+                        event: KernelEvent::SnapshotBuildSuccess(_),
+                    } if build_ctx.correlation_id.as_deref() == Some(request) => Some(build_ctx),
                     _ => None,
                 })
                 .expect("snapshot build metric with caller correlation ID");
             assert!(events.iter().any(|event| matches!(
                 event,
-                MetricEvent::CrcReadSuccess(crc)
-                    if crc.ctx.operation_id == build.ctx.operation_id && crc.ctx.correlation_id == build.ctx.correlation_id
+                MetricEvent { ctx: crc_ctx, event: KernelEvent::CrcReadSuccess(crc) }
+                    if crc_ctx.operation_id == build.operation_id && crc_ctx.correlation_id == build.correlation_id
             )), "CRC read must have the build's IDs: {events:?}");
         }
         assert_eq!(snapshot, expected);
@@ -2458,26 +2457,31 @@ mod tests {
     // ============================================================================
 
     /// Return a clone of the one event `extract` matches, asserting exactly one matches.
-    fn single_event<T: Clone>(
-        events: &[MetricEvent],
-        extract: impl Fn(&MetricEvent) -> Option<&T>,
-    ) -> T {
+    fn single_event<T>(events: &[MetricEvent], extract: impl Fn(&MetricEvent) -> Option<T>) -> T {
         let mut it = events.iter().filter_map(&extract);
         let found = it.next().expect("expected an event of this type");
         assert!(it.next().is_none(), "expected exactly one matching event");
-        found.clone()
+        found
     }
 
-    fn protocol_metadata_load(events: &[MetricEvent]) -> ProtocolMetadataLoadSuccess {
+    fn protocol_metadata_load(
+        events: &[MetricEvent],
+    ) -> (MetricContext, ProtocolMetadataLoadSuccess) {
         single_event(events, |e| match e {
-            MetricEvent::ProtocolMetadataLoadSuccess(s) => Some(s),
+            MetricEvent {
+                ctx,
+                event: KernelEvent::ProtocolMetadataLoadSuccess(s),
+            } => Some((ctx.clone(), s.clone())),
             _ => None,
         })
     }
 
-    fn log_segment_load(events: &[MetricEvent]) -> LogSegmentLoadSuccess {
+    fn log_segment_load(events: &[MetricEvent]) -> (MetricContext, LogSegmentLoadSuccess) {
         single_event(events, |e| match e {
-            MetricEvent::LogSegmentLoadSuccess(s) => Some(s),
+            MetricEvent {
+                ctx,
+                event: KernelEvent::LogSegmentLoadSuccess(s),
+            } => Some((ctx.clone(), s.clone())),
             _ => None,
         })
     }
@@ -2528,11 +2532,11 @@ mod tests {
             .build(ctx.engine.as_ref())?;
 
         let events = reporter.events();
-        let pm = protocol_metadata_load(&events);
+        let (pm_ctx, pm) = protocol_metadata_load(&events);
         assert_eq!(pm.source, expected_source);
         assert_eq!(pm.load_type, LogSegmentLoadType::Full);
 
-        let seg = log_segment_load(&events);
+        let (seg_ctx, seg) = log_segment_load(&events);
         assert_eq!(seg.load_type, LogSegmentLoadType::Full);
         // The v0-v3 table has 4 commits, no checkpoint or compaction.
         assert_eq!(seg.num_commit_files, 4);
@@ -2544,9 +2548,9 @@ mod tests {
 
         // The operation_id and correlation_id survive the emit->decode round-trip and one
         // operation_id joins both events.
-        assert_eq!(seg.ctx.correlation_id.as_deref(), Some(corr));
-        assert_ne!(seg.ctx.operation_id, MetricId::nil());
-        assert_eq!(seg.ctx.operation_id, pm.ctx.operation_id);
+        assert_eq!(seg_ctx.correlation_id.as_deref(), Some(corr));
+        assert_ne!(seg_ctx.operation_id, MetricId::nil());
+        assert_eq!(seg_ctx.operation_id, pm_ctx.operation_id);
 
         // The CRC-advance replay cost is folded into the P&M duration on the advanced case.
         if expected_source == ProtocolMetadataSource::CrcAdvancedByReplay {
@@ -2605,10 +2609,10 @@ mod tests {
         assert_eq!(updated.version(), 5);
 
         let events = reporter.events();
-        let pm = protocol_metadata_load(&events);
+        let (_, pm) = protocol_metadata_load(&events);
         assert_eq!(pm.source, expected_source);
         assert_eq!(pm.load_type, LogSegmentLoadType::Incremental);
-        let seg = log_segment_load(&events);
+        let (_, seg) = log_segment_load(&events);
         assert_eq!(seg.load_type, LogSegmentLoadType::Incremental);
         Ok(())
     }
@@ -2630,7 +2634,7 @@ mod tests {
 
         // No P&M change in the new commits, no newer CRC: the replay finds nothing above the
         // existing snapshot, so the source is the not-CRC-rooted `FullReplay`.
-        let pm = protocol_metadata_load(&reporter.events());
+        let (_, pm) = protocol_metadata_load(&reporter.events());
         assert_eq!(pm.source, ProtocolMetadataSource::FullReplay);
         Ok(())
     }
@@ -2657,7 +2661,7 @@ mod tests {
         assert_eq!(
             events
                 .iter()
-                .filter(|e| matches!(e, MetricEvent::ProtocolMetadataLoadFailure(_)))
+                .filter(|e| matches!(&e.event, KernelEvent::ProtocolMetadataLoadFailure(_)))
                 .count(),
             1,
             "expected exactly one ProtocolMetadataLoadFailure"
@@ -2665,7 +2669,7 @@ mod tests {
         assert!(
             !events
                 .iter()
-                .any(|e| matches!(e, MetricEvent::ProtocolMetadataLoadSuccess(_))),
+                .any(|e| matches!(&e.event, KernelEvent::ProtocolMetadataLoadSuccess(_))),
             "no success event should fire on the failure path"
         );
         Ok(())
@@ -2697,7 +2701,7 @@ mod tests {
         assert_eq!(
             events
                 .iter()
-                .filter(|e| matches!(e, MetricEvent::ProtocolMetadataLoadFailure(_)))
+                .filter(|e| matches!(&e.event, KernelEvent::ProtocolMetadataLoadFailure(_)))
                 .count(),
             1,
             "expected exactly one ProtocolMetadataLoadFailure"
@@ -2705,7 +2709,7 @@ mod tests {
         assert!(
             !events
                 .iter()
-                .any(|e| matches!(e, MetricEvent::ProtocolMetadataLoadSuccess(_))),
+                .any(|e| matches!(&e.event, KernelEvent::ProtocolMetadataLoadSuccess(_))),
             "no success event should fire on the failure path"
         );
         Ok(())
@@ -2742,8 +2746,8 @@ mod tests {
         let events = reporter.events();
         let failure = events
             .iter()
-            .find_map(|e| match e {
-                MetricEvent::LogSegmentLoadFailure(f) => Some(f),
+            .find_map(|MetricEvent { event: e, .. }| match e {
+                KernelEvent::LogSegmentLoadFailure(f) => Some(f),
                 _ => None,
             })
             .expect("expected a LogSegmentLoadFailure");
@@ -2751,7 +2755,7 @@ mod tests {
         assert!(
             !events
                 .iter()
-                .any(|e| matches!(e, MetricEvent::LogSegmentLoadSuccess(_))),
+                .any(|e| matches!(&e.event, KernelEvent::LogSegmentLoadSuccess(_))),
             "no success event should fire on the failure path"
         );
         Ok(())
@@ -2782,8 +2786,8 @@ mod tests {
         let events = reporter.events();
         let failure = events
             .iter()
-            .find_map(|e| match e {
-                MetricEvent::LogSegmentLoadFailure(f) => Some(f),
+            .find_map(|MetricEvent { event: e, .. }| match e {
+                KernelEvent::LogSegmentLoadFailure(f) => Some(f),
                 _ => None,
             })
             .expect("expected a LogSegmentLoadFailure");
@@ -2791,7 +2795,7 @@ mod tests {
         assert!(
             !events
                 .iter()
-                .any(|e| matches!(e, MetricEvent::LogSegmentLoadSuccess(_))),
+                .any(|e| matches!(&e.event, KernelEvent::LogSegmentLoadSuccess(_))),
             "no success event should fire on the failure path"
         );
         Ok(())
@@ -2824,11 +2828,11 @@ mod tests {
 
         let events = reporter.events();
         assert_eq!(
-            log_segment_load(&events).load_type,
+            log_segment_load(&events).1.load_type,
             LogSegmentLoadType::Incremental
         );
         assert_eq!(
-            protocol_metadata_load(&events).load_type,
+            protocol_metadata_load(&events).1.load_type,
             LogSegmentLoadType::Incremental
         );
         Ok(())

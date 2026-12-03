@@ -103,7 +103,7 @@ mod tests {
     use crate::actions::{Format, Metadata, Protocol};
     use crate::engine::sync::SyncEngine;
     use crate::engine::{CancellableEngine, DelegatingEngine};
-    use crate::metrics::{MetricEvent, MetricId};
+    use crate::metrics::{KernelEvent, MetricEvent, MetricId};
     use crate::path::ParsedLogPath;
     use crate::table_features::TableFeature;
     use crate::unit_test_utils::recording_reads::RecordingReads;
@@ -153,7 +153,10 @@ mod tests {
         } else {
             assert!(matches!(
                 reporter.events().as_slice(),
-                [MetricEvent::CrcReadSuccess(_)]
+                [MetricEvent {
+                    event: KernelEvent::CrcReadSuccess(_),
+                    ..
+                }]
             ));
         }
     }
@@ -280,16 +283,16 @@ mod tests {
         assert!(
             !events
                 .iter()
-                .any(|e| matches!(e, MetricEvent::CrcReadFailure(_))),
+                .any(|e| matches!(&e.event, KernelEvent::CrcReadFailure(_))),
             "a valid CRC must not emit a failure"
         );
         let crc_events: Vec<_> = events
             .iter()
-            .filter(|e| matches!(e, MetricEvent::CrcReadSuccess(_)))
+            .filter(|e| matches!(&e.event, KernelEvent::CrcReadSuccess(_)))
             .collect();
         assert_eq!(crc_events.len(), 1);
         assert!(
-            matches!(&crc_events[0], MetricEvent::CrcReadSuccess(e) if e.bytes_read > 0 && e.ctx.operation_id == context.operation_id && e.ctx.correlation_id == context.correlation_id)
+            matches!(&crc_events[0], MetricEvent { ctx: e_ctx, event: KernelEvent::CrcReadSuccess(e) } if e.bytes_read > 0 && e_ctx.operation_id == context.operation_id && e_ctx.correlation_id == context.correlation_id)
         );
     }
 
@@ -374,9 +377,9 @@ mod tests {
     ) {
         let events = reporter.events();
         assert!(
-            matches!(events.as_slice(), [MetricEvent::CrcReadFailure(event)] if event.reason == expected
-                && event.ctx.operation_id == context.operation_id
-                && event.ctx.correlation_id == context.correlation_id),
+            matches!(events.as_slice(), [MetricEvent { ctx: event_ctx, event: KernelEvent::CrcReadFailure(event) }] if event.reason == expected
+                && event_ctx.operation_id == context.operation_id
+                && event_ctx.correlation_id == context.correlation_id),
             "expected one CRC failure with reason {expected}: {events:?}"
         );
     }

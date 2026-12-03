@@ -11,7 +11,7 @@ use crate::committer::FileSystemCommitter;
 use crate::crc::FileStatsState;
 use crate::engine::DelegatingEngine;
 use crate::engine::sync::SyncEngine;
-use crate::metrics::{ChecksumWriteOutcome, ChecksumWriteResolutionMode, MetricEvent};
+use crate::metrics::{ChecksumWriteOutcome, ChecksumWriteResolutionMode, KernelEvent, MetricEvent};
 use crate::path::ParsedLogPath;
 use crate::schema::{DataType, StructField, StructType};
 use crate::transaction::UpdateTableOperation;
@@ -68,8 +68,8 @@ fn write_events(reporter: &CapturingReporter) -> Vec<MetricEvent> {
         .into_iter()
         .filter(|event| {
             matches!(
-                event,
-                MetricEvent::ChecksumWriteSuccess(_) | MetricEvent::ChecksumWriteFailure(_)
+                &event.event,
+                KernelEvent::ChecksumWriteSuccess(_) | KernelEvent::ChecksumWriteFailure(_)
             )
         })
         .collect()
@@ -97,10 +97,14 @@ fn crc_write_reports_utf8_bytes_and_completes_while_snapshot_is_alive(
 
     let events = write_events(&reporter);
     assert_eq!(events.len(), initial_write_count + 1);
-    let MetricEvent::ChecksumWriteSuccess(event) = &events[initial_write_count] else {
+    let MetricEvent {
+        ctx: event_ctx,
+        event: KernelEvent::ChecksumWriteSuccess(event),
+    } = &events[initial_write_count]
+    else {
         panic!("expected ChecksumWriteSuccess");
     };
-    assert_ne!(event.ctx.operation_id.as_bytes(), [0; 16]);
+    assert_ne!(event_ctx.operation_id.as_bytes(), [0; 16]);
     assert_eq!(event.resolution_mode, expected_mode);
     assert!(event.duration > Duration::ZERO);
     assert!(event.duration <= elapsed);
@@ -154,11 +158,15 @@ fn crc_write_already_exists_reports_no_bytes(
         events[0].context().operation_id,
         events[1].context().operation_id
     );
-    let MetricEvent::ChecksumWriteSuccess(event) = &events[1] else {
+    let MetricEvent {
+        ctx: event_ctx,
+        event: KernelEvent::ChecksumWriteSuccess(event),
+    } = &events[1]
+    else {
         panic!("expected ChecksumWriteSuccess");
     };
     assert_eq!(event.outcome, ChecksumWriteOutcome::AlreadyExists);
-    assert_ne!(event.ctx.operation_id.as_bytes(), [0; 16]);
+    assert_ne!(event_ctx.operation_id.as_bytes(), [0; 16]);
     assert_eq!(event.resolution_mode, expected_mode);
     assert!(event.duration > Duration::ZERO);
     assert!(event.duration <= elapsed);
@@ -201,10 +209,14 @@ fn crc_write_resolution_or_validation_error_retains_mode_and_duration(
     let elapsed = start.elapsed();
     let events = write_events(&reporter);
     assert_eq!(events.len(), initial_write_count + 1);
-    let MetricEvent::ChecksumWriteFailure(event) = &events[initial_write_count] else {
+    let MetricEvent {
+        ctx: event_ctx,
+        event: KernelEvent::ChecksumWriteFailure(event),
+    } = &events[initial_write_count]
+    else {
         panic!("expected ChecksumWriteFailure");
     };
-    assert_ne!(event.ctx.operation_id.as_bytes(), [0; 16]);
+    assert_ne!(event_ctx.operation_id.as_bytes(), [0; 16]);
     assert_eq!(event.resolution_mode, expected_mode);
     assert!(event.duration > Duration::ZERO);
     assert!(event.duration <= elapsed);
@@ -225,7 +237,11 @@ fn crc_write_snapshot_update_error_reports_failure_after_successful_put() -> Res
     assert!(engine.storage_handler().head(&path.location).is_ok());
     let events = write_events(&reporter);
     assert_eq!(events.len(), 1);
-    let MetricEvent::ChecksumWriteFailure(event) = &events[0] else {
+    let MetricEvent {
+        event: KernelEvent::ChecksumWriteFailure(event),
+        ..
+    } = &events[0]
+    else {
         panic!("expected ChecksumWriteFailure");
     };
     assert_eq!(event.resolution_mode, ChecksumWriteResolutionMode::Cached);
@@ -304,14 +320,26 @@ fn crc_write_duration_includes_storage_even_on_error(
     let events = write_events(&reporter);
     assert_eq!(events.len(), initial_write_count + 1);
     let (resolution_mode, duration) = match (&events[initial_write_count], fail) {
-        (MetricEvent::ChecksumWriteSuccess(event), false) => {
+        (
+            MetricEvent {
+                event: KernelEvent::ChecksumWriteSuccess(event),
+                ..
+            },
+            false,
+        ) => {
             assert!(matches!(
                 event.outcome,
                 ChecksumWriteOutcome::Written { .. }
             ));
             (event.resolution_mode, event.duration)
         }
-        (MetricEvent::ChecksumWriteFailure(event), true) => (event.resolution_mode, event.duration),
+        (
+            MetricEvent {
+                event: KernelEvent::ChecksumWriteFailure(event),
+                ..
+            },
+            true,
+        ) => (event.resolution_mode, event.duration),
         (event, _) => panic!("unexpected checksum write event: {event:?}"),
     };
     assert_eq!(resolution_mode, expected_mode);

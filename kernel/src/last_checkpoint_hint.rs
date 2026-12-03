@@ -594,7 +594,7 @@ mod tests {
     use super::*;
     use crate::engine::sync::SyncEngine;
     use crate::engine::{CancellableEngine, DelegatingEngine};
-    use crate::metrics::MetricEvent;
+    use crate::metrics::{KernelEvent, MetricEvent};
     use crate::schema::schema;
     use crate::table_features::TableFeature;
     use crate::unit_test_utils::{
@@ -606,8 +606,8 @@ mod tests {
         let reads: Vec<_> = reporter
             .events()
             .into_iter()
-            .filter_map(|event| match event {
-                MetricEvent::LastCheckpointReadCompleted(event) => Some(event.outcome),
+            .filter_map(|MetricEvent { event, .. }| match event {
+                KernelEvent::LastCheckpointReadCompleted(event) => Some(event.outcome),
                 _ => None,
             })
             .collect();

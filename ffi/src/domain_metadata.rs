@@ -451,9 +451,10 @@ mod tests {
             .events()
             .into_iter()
             .filter_map(|event| match event {
-                delta_kernel::metrics::MetricEvent::DomainMetadataLoadSuccess(read) => {
-                    Some(read.ctx.correlation_id)
-                }
+                delta_kernel::metrics::MetricEvent {
+                    ctx: read_ctx,
+                    event: delta_kernel::metrics::KernelEvent::DomainMetadataLoadSuccess(_),
+                } => Some(read_ctx.correlation_id),
                 _ => None,
             })
             .collect();

@@ -34,7 +34,7 @@ use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_conversion::{TryIntoArrow as _, parquet_field_id_metadata};
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::sync::SyncEngine;
-use crate::metrics::{MetricEvent, MetricsReporter, WithMetricsReporterLayer as _};
+use crate::metrics::{KernelEvent, MetricEvent, MetricsReporter, WithMetricsReporterLayer as _};
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::local::LocalFileSystem;
 use crate::object_store::memory::InMemory;
@@ -96,7 +96,7 @@ impl CapturingReporter {
 #[cfg(feature = "declarative-plans")]
 pub(crate) fn assert_scan_plan_metrics<T>(
     generate: impl FnOnce() -> T,
-    check: impl FnOnce(&crate::metrics::ScanPlanReport),
+    check: impl FnOnce(&crate::metrics::MetricContext, &crate::metrics::ScanPlanReport),
 ) -> T {
     let reporter = Arc::new(CapturingReporter::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
@@ -105,47 +105,50 @@ pub(crate) fn assert_scan_plan_metrics<T>(
     let reports: Vec<_> = events
         .iter()
         .filter_map(|event| match event {
-            MetricEvent::ScanPlanGenerationCompleted(event) => Some(event),
+            MetricEvent {
+                ctx: event_ctx,
+                event: KernelEvent::ScanPlanGenerationCompleted(event),
+            } => Some((event_ctx, event)),
             _ => None,
         })
         .collect();
-    let [event] = reports.as_slice() else {
+    let [(ctx, event)] = reports.as_slice() else {
         panic!("expected one scan-plan report: {events:?}")
     };
-    assert_ne!(event.ctx.operation_id, crate::metrics::MetricId::nil());
-    check(event);
+    assert_ne!(ctx.operation_id, crate::metrics::MetricId::nil());
+    check(ctx, event);
     result
 }
 
 /// Whether an event reports storage listing, copying, or a storage, JSON, or Parquet read.
 pub(crate) fn is_io_event(event: &MetricEvent) -> bool {
-    match event {
-        MetricEvent::StorageListCompleted(_)
-        | MetricEvent::StorageReadCompleted(_)
-        | MetricEvent::StorageCopyCompleted(_)
-        | MetricEvent::JsonReadCompleted(_)
-        | MetricEvent::ParquetReadCompleted(_) => true,
-        MetricEvent::LogSegmentLoadSuccess(_)
-        | MetricEvent::LogSegmentLoadFailure(_)
-        | MetricEvent::ProtocolMetadataLoadSuccess(_)
-        | MetricEvent::ProtocolMetadataLoadFailure(_)
-        | MetricEvent::SnapshotBuildSuccess(_)
-        | MetricEvent::SnapshotBuildFailure(_)
-        | MetricEvent::TransactionCommitSuccess(_)
-        | MetricEvent::TransactionCommitFailure(_)
-        | MetricEvent::CheckpointWriteSuccess(_)
-        | MetricEvent::CheckpointWriteFailure(_)
-        | MetricEvent::DomainMetadataLoadSuccess(_)
-        | MetricEvent::DomainMetadataLoadFailure { .. }
-        | MetricEvent::SetTransactionLoadSuccess(_)
-        | MetricEvent::SetTransactionLoadFailure { .. }
-        | MetricEvent::CrcReadSuccess(_)
-        | MetricEvent::CrcReadFailure(_)
-        | MetricEvent::LastCheckpointReadCompleted(_)
-        | MetricEvent::ChecksumWriteSuccess(_)
-        | MetricEvent::ChecksumWriteFailure(_)
-        | MetricEvent::ScanPlanGenerationCompleted(_)
-        | MetricEvent::ScanMetadataCompleted(_) => false,
+    match &event.event {
+        KernelEvent::StorageListCompleted(_)
+        | KernelEvent::StorageReadCompleted(_)
+        | KernelEvent::StorageCopyCompleted(_)
+        | KernelEvent::JsonReadCompleted(_)
+        | KernelEvent::ParquetReadCompleted(_) => true,
+        KernelEvent::LogSegmentLoadSuccess(_)
+        | KernelEvent::LogSegmentLoadFailure(_)
+        | KernelEvent::ProtocolMetadataLoadSuccess(_)
+        | KernelEvent::ProtocolMetadataLoadFailure(_)
+        | KernelEvent::SnapshotBuildSuccess(_)
+        | KernelEvent::SnapshotBuildFailure(_)
+        | KernelEvent::TransactionCommitSuccess(_)
+        | KernelEvent::TransactionCommitFailure(_)
+        | KernelEvent::CheckpointWriteSuccess(_)
+        | KernelEvent::CheckpointWriteFailure(_)
+        | KernelEvent::DomainMetadataLoadSuccess(_)
+        | KernelEvent::DomainMetadataLoadFailure
+        | KernelEvent::SetTransactionLoadSuccess(_)
+        | KernelEvent::SetTransactionLoadFailure
+        | KernelEvent::CrcReadSuccess(_)
+        | KernelEvent::CrcReadFailure(_)
+        | KernelEvent::LastCheckpointReadCompleted(_)
+        | KernelEvent::ChecksumWriteSuccess(_)
+        | KernelEvent::ChecksumWriteFailure(_)
+        | KernelEvent::ScanPlanGenerationCompleted(_)
+        | KernelEvent::ScanMetadataCompleted(_) => false,
     }
 }
 

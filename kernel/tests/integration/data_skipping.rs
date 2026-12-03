@@ -23,7 +23,7 @@ use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::expressions::{
     Expression as Expr, Predicate as Pred, PredicateRef, Scalar, col, column_name, expr, lit,
 };
-use delta_kernel::metrics::{MetricEvent, ScanType};
+use delta_kernel::metrics::{KernelEvent, MetricEvent, ScanType};
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::scan::{AfterSequentialScanMetadata, ParallelScanMetadata, Scan, StatsOptions};
 use delta_kernel::schema::{
@@ -1087,8 +1087,8 @@ async fn scan_with_replace_table_schema_change(
     let scan_events = reporter
         .events()
         .into_iter()
-        .filter_map(|event| match event {
-            MetricEvent::ScanMetadataCompleted(event) => Some(event),
+        .filter_map(|MetricEvent { event, .. }| match event {
+            KernelEvent::ScanMetadataCompleted(event) => Some(event),
             _ => None,
         })
         .collect::<Vec<_>>();

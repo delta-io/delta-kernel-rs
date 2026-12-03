@@ -135,7 +135,7 @@ mod tests {
     use crate::expressions::{Predicate, expr};
     use crate::log_replay::FileActionKey;
     use crate::log_segment::CheckpointReadInfo;
-    use crate::metrics::{MetricEvent, ScanType, WithMetricsReporterLayer};
+    use crate::metrics::{KernelEvent, MetricEvent, ScanType, WithMetricsReporterLayer};
     use crate::object_store::ObjectStoreExt as _;
     use crate::object_store::memory::InMemory;
     use crate::object_store::path::Path;
@@ -542,9 +542,10 @@ mod tests {
 
         let correlation_for = |phase: ScanType| {
             reporter.events().into_iter().find_map(|e| match e {
-                MetricEvent::ScanMetadataCompleted(s) if s.scan_type == phase => {
-                    Some(s.ctx.correlation_id)
-                }
+                MetricEvent {
+                    ctx: s_ctx,
+                    event: KernelEvent::ScanMetadataCompleted(s),
+                } if s.scan_type == phase => Some(s_ctx.correlation_id),
                 _ => None,
             })
         };
@@ -1107,7 +1108,10 @@ mod tests {
         let scan_events: Vec<&ScanType> = events
             .iter()
             .filter_map(|e| match e {
-                MetricEvent::ScanMetadataCompleted(s) => Some(&s.scan_type),
+                MetricEvent {
+                    ctx: s_ctx,
+                    event: KernelEvent::ScanMetadataCompleted(s),
+                } => Some(&s.scan_type),
                 _ => None,
             })
             .collect();
@@ -1144,11 +1148,10 @@ mod tests {
             .events()
             .into_iter()
             .find_map(|e| match e {
-                MetricEvent::ScanMetadataCompleted(s)
-                    if s.scan_type == ScanType::SequentialPhase =>
-                {
-                    Some(s.ctx.operation_id)
-                }
+                MetricEvent {
+                    ctx: s_ctx,
+                    event: KernelEvent::ScanMetadataCompleted(s),
+                } if s.scan_type == ScanType::SequentialPhase => Some(s_ctx.operation_id),
                 _ => None,
             })
             .expect("expected SequentialPhase ScanMetadataCompleted event after finish()");
@@ -1164,9 +1167,10 @@ mod tests {
             .events()
             .into_iter()
             .find_map(|e| match e {
-                MetricEvent::ScanMetadataCompleted(s) if s.scan_type == ScanType::ParallelPhase => {
-                    Some(s.ctx.operation_id)
-                }
+                MetricEvent {
+                    ctx: s_ctx,
+                    event: KernelEvent::ScanMetadataCompleted(s),
+                } if s.scan_type == ScanType::ParallelPhase => Some(s_ctx.operation_id),
                 _ => None,
             })
             .expect("expected ParallelPhase ScanMetadataCompleted event after log_metrics()");

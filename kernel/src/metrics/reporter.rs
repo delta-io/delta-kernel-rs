@@ -12,10 +12,10 @@ use tracing_subscriber::layer::Context;
 use super::ScanPlanReport;
 use super::events::{
     CheckpointWriteSuccess, ChecksumWriteSuccess, CrcReadSuccess, DomainMetadataLoadSuccess,
-    JsonReadCompleted, LastCheckpointReadCompleted, LogSegmentLoadSuccess, MetricEvent,
-    ParquetReadCompleted, ProtocolMetadataLoadSuccess, STORAGE_SPAN, ScanMetadataCompleted,
-    SetTransactionLoadSuccess, SnapshotBuildSuccess, TransactionCommitSuccess,
-    storage_metric_from_attrs,
+    JsonReadCompleted, KernelEvent, LastCheckpointReadCompleted, LogSegmentLoadSuccess,
+    MetricContext, MetricEvent, ParquetReadCompleted, ProtocolMetadataLoadSuccess, STORAGE_SPAN,
+    ScanMetadataCompleted, SetTransactionLoadSuccess, SnapshotBuildSuccess,
+    TransactionCommitSuccess, storage_metric_from_attrs,
 };
 
 // ====================================================================
@@ -45,6 +45,7 @@ impl LoggingMetricsReporter {
 impl MetricsReporter for LoggingMetricsReporter {
     fn report(&self, metric: MetricEvent) {
         let ctx = metric.context();
+        let payload = &metric.event;
         // event! needs a constant level. Detach from the parent span so the log line carries the
         // event payload alone, not the span context that produced it.
         macro_rules! log_metric {
@@ -56,7 +57,7 @@ impl MetricsReporter for LoggingMetricsReporter {
                     correlation_id = ctx.correlation_id.as_deref(),
                     table_id = ctx.table_id.as_deref(),
                     table_path = ctx.table_path.as_deref(),
-                    "{metric}"
+                    "{payload}"
                 )
             };
         }
@@ -122,55 +123,59 @@ where
             return;
         };
         let event = match metadata.name() {
-            ScanPlanReport::SPAN_NAME => Some(MetricEvent::ScanPlanGenerationCompleted(
+            ScanPlanReport::SPAN_NAME => Some(KernelEvent::ScanPlanGenerationCompleted(
                 ScanPlanReport::from_attrs(attrs),
             )),
-            CheckpointWriteSuccess::SPAN_NAME => Some(MetricEvent::CheckpointWriteSuccess(
+            CheckpointWriteSuccess::SPAN_NAME => Some(KernelEvent::CheckpointWriteSuccess(
                 CheckpointWriteSuccess::from_attrs(attrs),
             )),
-            LogSegmentLoadSuccess::SPAN_NAME => Some(MetricEvent::LogSegmentLoadSuccess(
+            LogSegmentLoadSuccess::SPAN_NAME => Some(KernelEvent::LogSegmentLoadSuccess(
                 LogSegmentLoadSuccess::from_attrs(attrs),
             )),
             ProtocolMetadataLoadSuccess::SPAN_NAME => {
-                Some(MetricEvent::ProtocolMetadataLoadSuccess(
+                Some(KernelEvent::ProtocolMetadataLoadSuccess(
                     ProtocolMetadataLoadSuccess::from_attrs(attrs),
                 ))
             }
-            SnapshotBuildSuccess::SPAN_NAME => Some(MetricEvent::SnapshotBuildSuccess(
+            SnapshotBuildSuccess::SPAN_NAME => Some(KernelEvent::SnapshotBuildSuccess(
                 SnapshotBuildSuccess::from_attrs(attrs),
             )),
-            TransactionCommitSuccess::SPAN_NAME => Some(MetricEvent::TransactionCommitSuccess(
+            TransactionCommitSuccess::SPAN_NAME => Some(KernelEvent::TransactionCommitSuccess(
                 TransactionCommitSuccess::from_attrs(attrs),
             )),
-            DomainMetadataLoadSuccess::SPAN_NAME => Some(MetricEvent::DomainMetadataLoadSuccess(
+            DomainMetadataLoadSuccess::SPAN_NAME => Some(KernelEvent::DomainMetadataLoadSuccess(
                 DomainMetadataLoadSuccess::from_attrs(attrs),
             )),
-            SetTransactionLoadSuccess::SPAN_NAME => Some(MetricEvent::SetTransactionLoadSuccess(
+            SetTransactionLoadSuccess::SPAN_NAME => Some(KernelEvent::SetTransactionLoadSuccess(
                 SetTransactionLoadSuccess::from_attrs(attrs),
             )),
-            CrcReadSuccess::SPAN_NAME => Some(MetricEvent::CrcReadSuccess(
+            CrcReadSuccess::SPAN_NAME => Some(KernelEvent::CrcReadSuccess(
                 CrcReadSuccess::from_attrs(attrs),
             )),
             LastCheckpointReadCompleted::SPAN_NAME => {
-                Some(MetricEvent::LastCheckpointReadCompleted(
+                Some(KernelEvent::LastCheckpointReadCompleted(
                     LastCheckpointReadCompleted::from_attrs(attrs),
                 ))
             }
-            ChecksumWriteSuccess::SPAN_NAME => Some(MetricEvent::ChecksumWriteSuccess(
+            ChecksumWriteSuccess::SPAN_NAME => Some(KernelEvent::ChecksumWriteSuccess(
                 ChecksumWriteSuccess::from_attrs(attrs),
             )),
-            JsonReadCompleted::SPAN_NAME => Some(MetricEvent::JsonReadCompleted(
+            JsonReadCompleted::SPAN_NAME => Some(KernelEvent::JsonReadCompleted(
                 JsonReadCompleted::from_attrs(attrs),
             )),
-            ParquetReadCompleted::SPAN_NAME => Some(MetricEvent::ParquetReadCompleted(
+            ParquetReadCompleted::SPAN_NAME => Some(KernelEvent::ParquetReadCompleted(
                 ParquetReadCompleted::from_attrs(attrs),
             )),
-            ScanMetadataCompleted::SPAN_NAME => Some(MetricEvent::ScanMetadataCompleted(
+            ScanMetadataCompleted::SPAN_NAME => Some(KernelEvent::ScanMetadataCompleted(
                 ScanMetadataCompleted::from_attrs(attrs),
             )),
             STORAGE_SPAN => storage_metric_from_attrs(attrs),
             _ => None,
-        };
+        }
+        .map(|event| MetricEvent {
+            ctx: MetricContext::from_attrs(attrs),
+            event,
+        });
 
         if let Some(span) = ctx.span(id) {
             let mut extensions = span.extensions_mut();
@@ -225,7 +230,7 @@ where
             if !visitor.duration_recorded
                 && let (Some(d), Some(event)) = (duration, visitor.event.as_mut())
             {
-                event.set_duration_if_applicable(d);
+                event.event.set_duration_if_applicable(d);
             }
             visitor.event.take()
         }; // unlock the extensions before reporting; the reporter is free to warn!() etc.
@@ -236,7 +241,7 @@ where
 }
 
 // ====================================================================
-// EventVisitor: dispatches field updates to the inner MetricEvent struct
+// EventVisitor: dispatches field updates to metric context and payload
 // ====================================================================
 
 /// Per-span visitor stashed in the span's extensions. Responsible for:
@@ -274,7 +279,7 @@ impl Visit for EventVisitor {
         let Some(event) = self.event.as_mut() else {
             return;
         };
-        match event.record_u64(field.name(), value) {
+        match event.event.record_u64(field.name(), value) {
             Ok(()) if field.name() == "duration_ns" => {
                 self.duration_recorded = true;
             }
@@ -287,7 +292,7 @@ impl Visit for EventVisitor {
         let Some(event) = self.event.as_mut() else {
             return;
         };
-        if let Err(span_name) = event.record_bool(field.name(), value) {
+        if let Err(span_name) = event.event.record_bool(field.name(), value) {
             self.warn_invalid(field, span_name);
         }
     }
@@ -337,6 +342,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use serde_json::json;
     use test_utils::{LogWriter, ensure_metrics_compatible_global_subscriber};
     use tracing::field::Empty;
     use tracing::span::{Attributes, Id, Record};
@@ -356,12 +362,13 @@ mod tests {
         emit_protocol_metadata_load_failure,
     };
     use crate::metrics::{
-        CheckpointOutputStats, CheckpointProcessingStats, CheckpointWriteMode,
-        CheckpointWriteOutcome, CheckpointWriteStats, CrcReadFailureReason,
-        LastCheckpointReadOutcome, MetricContext, MetricEvent, MetricId, ScanPlanOutcome,
-        ScanPlanReport, WithMetricsReporterLayer as _, emit_scan_plan_completed,
+        CheckpointMetrics, CheckpointOutputStats, CheckpointProcessingStats, CheckpointSource,
+        CheckpointWriteMode, CheckpointWriteOutcome, CheckpointWriteStats, CrcReadFailureReason,
+        KernelEvent, LastCheckpointReadOutcome, MetadataPlanningReport, MetricContext, MetricEvent,
+        MetricId, ReplayBase, ScanPlanOutcome, ScanPlanReport, WithMetricsReporterLayer as _,
+        emit_scan_plan_completed,
     };
-    use crate::scan::{PartitionValuesOptions, StatsOptions};
+    use crate::scan::{PartitionValuesOptions, StatsOptions, StructStats};
     use crate::schema::schema_ref;
     use crate::unit_test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
 
@@ -419,17 +426,92 @@ mod tests {
             span.record("failure_reason", false);
         }
         let events = reporter.events();
-        let [MetricEvent::CrcReadFailure(event)] = events.as_slice() else {
+        let [
+            MetricEvent {
+                event: KernelEvent::CrcReadFailure(event),
+                ..
+            },
+        ] = events.as_slice()
+        else {
             panic!("expected one CRC failure metric: {events:?}");
         };
         assert_eq!(event.reason, expected);
         assert_eq!(
-            events[0].to_string(),
-            format!(
-                "CrcReadFailure(operation_id={}, correlation_id=None, reason={expected})",
-                MetricId::nil()
-            )
+            serde_json::from_str::<serde_json::Value>(&events[0].to_string()).unwrap(),
+            json!({
+                "operation_id": MetricId::nil().to_string(),
+                "correlation_id": null,
+                "table_id": null,
+                "table_path": null,
+                "event_type": "crc_read_failure",
+                "reason": expected.as_ref(),
+            })
         );
+    }
+
+    #[rstest::rstest]
+    fn read_failure_retains_late_identity_updates(
+        #[values(false, true)] snapshot: bool,
+        #[values(false, true)] clear_identity: bool,
+    ) {
+        // GIVEN: a read span whose identity is populated before failure.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        let operation_id = MetricId::new();
+        {
+            let span = if snapshot {
+                info_span!("snap.build", report = Empty, operation_id = %operation_id,
+                    correlation_id = "read-request", table_id = Empty, table_path = Empty)
+            } else {
+                info_span!("crc_read_completed", report = Empty, operation_id = %operation_id,
+                    correlation_id = "read-request", table_id = Empty, table_path = Empty,
+                    failure_reason = Empty)
+            };
+            let _entered = span.enter();
+            span.record("table_id", "initial-table");
+            span.record("table_path", "memory:///initial/");
+            info!(error = %"injected failure");
+            // WHEN: attribution is updated or cleared after the span has failed.
+            span.record(
+                "table_id",
+                if clear_identity { "" } else { "resolved-table" },
+            );
+            span.record(
+                "table_path",
+                if clear_identity {
+                    ""
+                } else {
+                    "memory:///resolved/"
+                },
+            );
+            if !snapshot {
+                span.record("failure_reason", "cancelled");
+            }
+        }
+        // THEN: the failure retains the final attribution and request ctx.
+        let events = reporter.events();
+        let [event] = events.as_slice() else {
+            panic!("expected one failed read: {events:?}");
+        };
+        if snapshot {
+            assert!(matches!(&event.event, KernelEvent::SnapshotBuildFailure(_)));
+        } else {
+            assert!(
+                matches!(event, MetricEvent { ctx: e_ctx, event: KernelEvent::CrcReadFailure(e) }
+                if e.reason == CrcReadFailureReason::Cancelled)
+            );
+        }
+        assert_eq!(
+            event.table_id(),
+            (!clear_identity).then_some("resolved-table")
+        );
+        assert_eq!(
+            event.table_path(),
+            (!clear_identity).then_some("memory:///resolved/")
+        );
+        let ctx = event.context();
+        assert_eq!(ctx.operation_id, operation_id);
+        assert_eq!(ctx.correlation_id.as_deref(), Some("read-request"));
     }
 
     #[test]
@@ -457,6 +539,8 @@ mod tests {
         )]
         stats: StatsOptions,
     ) {
+        // GIVEN: a filtered metrics layer and a scan plan with optional, deeply nested checkpoint
+        // data.
         ensure_metrics_compatible_global_subscriber();
         let reporter = Arc::new(CapturingReporter::default());
         let reporting = ReportGeneratorLayer::new(reporter.clone());
@@ -490,17 +574,17 @@ mod tests {
                 .unwrap(),
             )
         });
+        let expected_ctx = MetricContext {
+            table_id: Some("table-test".into()),
+            table_path: Some("s3://bucket/table%20path/".into()),
+            correlation_id: with_checkpoint.then(|| Arc::from("")),
+            ..MetricContext::new(MetricId::new())
+        };
         let report = ScanPlanReport {
-            ctx: MetricContext {
-                table_id: Some("table-test".into()),
-                table_path: Some("s3://bucket/table%20path/".into()),
-                correlation_id: with_checkpoint.then(|| Arc::from("")),
-                ..MetricContext::new(MetricId::new())
-            },
             outcome: ScanPlanOutcome::Plan,
             duration_ns: 17,
             num_plan_nodes: 3,
-            checkpoint: with_checkpoint.then(|| crate::metrics::CheckpointMetrics {
+            checkpoint: with_checkpoint.then(|| CheckpointMetrics {
                 version: 0,
                 info: Some(Arc::new(CheckpointInfo {
                     checkpoint_type: SelectedCheckpointType::V2,
@@ -519,19 +603,19 @@ mod tests {
                         .unwrap(),
                     ),
                 })),
-                source: Some(crate::metrics::CheckpointSource::Resolved),
+                source: Some(CheckpointSource::Resolved),
                 root_footer_calls: 2,
                 sidecar_footer_calls: 3,
                 metadata_query_calls: 4,
                 duration_ns: 5,
             }),
-            metadata_planning: crate::metrics::MetadataPlanningReport {
+            metadata_planning: MetadataPlanningReport {
                 stats,
                 partition_values: PartitionValuesOptions::with_struct()
                     .with_timestamp_timezone("UTC"),
                 read_collations: true,
                 has_filter: true,
-                replay_base: Some(crate::metrics::ReplayBase::Checkpoint),
+                replay_base: Some(ReplayBase::Checkpoint),
                 base_version: Some(0),
                 commit_start_version: Some(1),
                 commit_end_version: Some(2),
@@ -541,15 +625,113 @@ mod tests {
                 total_parquet_bytes: 30,
             },
         };
+        // WHEN: the completed plan passes through the subscriber and its filter.
         with_default(LookupOnlySubscriber(subscriber), || {
-            emit_scan_plan_completed(&report)
+            emit_scan_plan_completed(&expected_ctx, &report)
         });
         let events = reporter.events();
         match (accepted, events.as_slice()) {
             (false, []) => {}
-            (true, [MetricEvent::ScanPlanGenerationCompleted(actual)]) => {
-                assert_eq!(events[0].context(), &report.ctx);
+            (
+                true,
+                [
+                    event @ MetricEvent {
+                        event: KernelEvent::ScanPlanGenerationCompleted(actual),
+                        ..
+                    },
+                ],
+            ) => {
+                // THEN: the typed report and serialized observation retain context and nested
+                // fields.
+                assert_eq!(event.context(), &expected_ctx);
                 assert_eq!(format!("{actual:?}"), format!("{report:?}"));
+                assert_eq!(event.table_id(), expected_ctx.table_id.as_deref());
+                assert_eq!(event.table_path(), expected_ctx.table_path.as_deref());
+                let ctx = event.context();
+                assert_eq!(ctx.operation_id, expected_ctx.operation_id);
+                assert_eq!(
+                    ctx.correlation_id.as_deref(),
+                    expected_ctx.correlation_id.as_deref()
+                );
+                let observation = serde_json::to_value(event).unwrap();
+                assert_eq!(observation["event_type"], "scan_plan_generation_completed");
+                assert_eq!(
+                    observation["operation_id"],
+                    expected_ctx.operation_id.to_string()
+                );
+                assert_eq!(
+                    observation["correlation_id"],
+                    json!(expected_ctx.correlation_id)
+                );
+                assert_eq!(observation["table_id"], "table-test");
+                assert_eq!(observation["table_path"], "s3://bucket/table%20path/");
+                assert_eq!(observation["outcome"], "plan");
+                assert_eq!(observation["duration_ns"], 17);
+                assert_eq!(observation["num_plan_nodes"], 3);
+
+                let metadata = &observation["metadata_planning"];
+                let expected_struct_stats = match &report.metadata_planning.stats.struct_stats {
+                    StructStats::None => json!({"type": "none"}),
+                    StructStats::AllIndexed { .. } => json!({
+                        "type": "all_indexed",
+                        "extra_indexed": [{"path": ["nested", "a", "b"]}],
+                    }),
+                    StructStats::Columns { .. } => json!({
+                        "type": "columns",
+                        "requested": [{"path": ["nested", "a", "b"]}],
+                    }),
+                };
+                let mut expected_metadata = json!({
+                    "stats": {
+                        "synthesize_json": false,
+                        "struct_stats": expected_struct_stats,
+                        "variant_min_max": true,
+                    },
+                    "partition_values": {"parsed_struct": true, "timestamp_timezone": "UTC"},
+                    "read_collations": true,
+                    "has_filter": true,
+                    "replay_base": "checkpoint",
+                    "base_version": 0,
+                    "commit_start_version": 1,
+                    "commit_end_version": 2,
+                    "commit_total_size_bytes": 11,
+                    "compaction_file_count": 1,
+                    "total_json_bytes": 19,
+                    "total_parquet_bytes": 30,
+                });
+                if cfg!(feature = "geo-type-in-dev") {
+                    expected_metadata["stats"]["geometry_min_max"] = json!(true);
+                }
+                assert_eq!(*metadata, expected_metadata);
+
+                if with_checkpoint {
+                    let checkpoint = &observation["checkpoint"];
+                    assert_eq!(checkpoint["version"], 0);
+                    assert_eq!(checkpoint["source"], "resolved");
+                    assert_eq!(checkpoint["root_footer_calls"], 2);
+                    assert_eq!(checkpoint["sidecar_footer_calls"], 3);
+                    assert_eq!(checkpoint["metadata_query_calls"], 4);
+                    assert_eq!(checkpoint["duration_ns"], 5);
+                    let info = &checkpoint["info"];
+                    assert_eq!(info["checkpoint_type"], "v2");
+                    assert_eq!(info["size_in_bytes"], 30);
+                    assert_eq!(info["last_checkpoint"]["version"], 0);
+                    assert_eq!(info["last_checkpoint"]["size"], 2);
+                    assert_eq!(
+                        info["sidecars"],
+                        json!([{
+                            "location": "memory:///sidecar.parquet", "last_modified": 23, "size": 13,
+                        }])
+                    );
+                    let mut schema = &info["leaf_checkpoint_schema"];
+                    for _ in 0..schema_depth {
+                        assert_eq!(schema["fields"][0]["name"], "nested");
+                        schema = &schema["fields"][0]["type"];
+                    }
+                    assert_eq!(*schema, json!({"type": "struct", "fields": []}));
+                } else {
+                    assert_eq!(observation["checkpoint"], json!(null));
+                }
             }
             _ => panic!("unexpected scan-plan completions: {events:?}"),
         }
@@ -638,13 +820,17 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].context().operation_id, operation_id);
         if with_context {
-            // Copy events omit context from Display, so only structured fields can expose it.
-            let MetricEvent::StorageCopyCompleted(event) = &mut events[0] else {
+            // Copy payloads have no context, so the log's structured fields must retain it.
+            let MetricEvent {
+                ctx: event_ctx,
+                event: KernelEvent::StorageCopyCompleted(_),
+            } = &mut events[0]
+            else {
                 panic!("expected StorageCopyCompleted");
             };
-            event.ctx.correlation_id = Some("copy-request".into());
-            event.ctx.table_id = Some("copy-table-id".into());
-            event.ctx.table_path = Some("memory:///copy-table/".into());
+            event_ctx.correlation_id = Some("copy-request".into());
+            event_ctx.table_id = Some("copy-table-id".into());
+            event_ctx.table_path = Some("memory:///copy-table/".into());
         }
 
         // WHEN: the reporter writes the metric at the configured level.
@@ -699,7 +885,13 @@ mod tests {
             }
         }
         let events = reporter.events();
-        let [MetricEvent::LastCheckpointReadCompleted(event)] = events.as_slice() else {
+        let [
+            MetricEvent {
+                event: KernelEvent::LastCheckpointReadCompleted(event),
+                ..
+            },
+        ] = events.as_slice()
+        else {
             panic!("expected one last checkpoint metric: {events:?}");
         };
         let expected = if error_event && expected == LastCheckpointReadOutcome::Unknown {
@@ -763,6 +955,7 @@ mod tests {
         #[values(0u64, 17)] duration_ns: u64,
         #[values(false, true)] fail: bool,
     ) {
+        // GIVEN: a checkpoint attempt whose nested timing and output fields are recorded.
         let operation_id = MetricId::new();
         let reporter = Arc::new(CapturingReporter::default());
         let _guard = install_thread_local_metrics_reporter(reporter.clone());
@@ -815,6 +1008,7 @@ mod tests {
             ] {
                 span.record(name, value);
             }
+            // WHEN: the attempt completes successfully or fails after recording its work.
             if fail {
                 info!(error = %"injected error");
             }
@@ -822,15 +1016,27 @@ mod tests {
         let events = reporter.events();
         assert_eq!(events.len(), 1);
         let (mode, duration, id, version, processing, output) = match (&events[0], fail) {
-            (MetricEvent::CheckpointWriteFailure(event), true) => (
+            (
+                MetricEvent {
+                    ctx: event_ctx,
+                    event: KernelEvent::CheckpointWriteFailure(event),
+                },
+                true,
+            ) => (
                 event.mode,
                 event.duration,
-                event.ctx.operation_id,
+                event_ctx.operation_id,
                 event.version,
                 event.processing_stats,
                 event.output_stats,
             ),
-            (MetricEvent::CheckpointWriteSuccess(event), false) => {
+            (
+                MetricEvent {
+                    ctx: event_ctx,
+                    event: KernelEvent::CheckpointWriteSuccess(event),
+                },
+                false,
+            ) => {
                 assert_eq!(
                     event.outcome,
                     CheckpointWriteOutcome::Written {
@@ -846,7 +1052,7 @@ mod tests {
                 (
                     event.mode,
                     event.duration,
-                    event.ctx.operation_id,
+                    event_ctx.operation_id,
                     event.version,
                     event.processing_stats,
                     event.output_stats,
@@ -879,6 +1085,45 @@ mod tests {
                 num_sidecars_written: 11,
             }
         );
+        // THEN: serialization preserves the timing units and keeps per-stage statistics nested.
+        let mut expected = json!({
+            "operation_id": operation_id.to_string(),
+            "correlation_id": null,
+            "table_id": null,
+            "table_path": null,
+            "event_type": if fail { "checkpoint_write_failure" } else { "checkpoint_write_success" },
+            "version": 42,
+            "mode": "v2_with_sidecars",
+            "duration_ns": duration_ns,
+            "processing_stats": {
+                "log_tail_input_duration_ns": 1,
+                "checkpoint_input_duration_ns": 7,
+                "reconciliation_duration_ns": 2,
+                "stats_transform_duration_ns": 3,
+                "output_preparation_duration_ns": 4,
+                "num_actions_from_log_tail": 5,
+                "num_actions_from_checkpoint": 6,
+            },
+            "output_stats": {
+                "parquet_write_duration_ns": 8,
+                "verification_duration_ns": 9,
+                "bytes_written": 10,
+                "num_sidecars_written": 11,
+            },
+        });
+        if !fail {
+            expected["outcome"] = json!({
+                "type": "written",
+                "stats": {
+                    "size_in_bytes": 50,
+                    "num_add_files": 1,
+                    "num_remove_files": 0,
+                    "num_actions": 5,
+                    "num_sidecars": 1,
+                },
+            });
+        }
+        assert_eq!(serde_json::to_value(&events[0]).unwrap(), expected);
     }
 
     #[test]
@@ -918,9 +1163,12 @@ mod tests {
             info!(version = 999u64, "noise"); // log line reusing the metric field name (on_event)
         } // span close -> report
         let events = reporter.events();
-        let Some(MetricEvent::SnapshotBuildSuccess(success)) = events
+        let Some(MetricEvent {
+            event: KernelEvent::SnapshotBuildSuccess(success),
+            ..
+        }) = events
             .iter()
-            .find(|e| matches!(e, MetricEvent::SnapshotBuildSuccess(_)))
+            .find(|e| matches!(&e.event, KernelEvent::SnapshotBuildSuccess(_)))
         else {
             panic!("expected a snapshot build success event; got: {events:?}");
         };
@@ -949,7 +1197,7 @@ mod tests {
         let _ = failing_build(delay);
         let events = reporter.events();
         assert!(
-            matches!(events.as_slice(), [MetricEvent::SnapshotBuildFailure(event)] if event.duration >= delay),
+            matches!(events.as_slice(), [MetricEvent { ctx: event_ctx, event: KernelEvent::SnapshotBuildFailure(event) }] if event.duration >= delay),
             "expected one snapshot build failure with duration >= {delay:?}; got: {events:?}"
         );
     }
@@ -966,8 +1214,14 @@ mod tests {
 
         let events = reporter.events();
         let [
-            MetricEvent::LogSegmentLoadFailure(segment),
-            MetricEvent::ProtocolMetadataLoadFailure(pm),
+            MetricEvent {
+                event: KernelEvent::LogSegmentLoadFailure(segment),
+                ..
+            },
+            MetricEvent {
+                event: KernelEvent::ProtocolMetadataLoadFailure(pm),
+                ..
+            },
         ] = events.as_slice()
         else {
             panic!("expected log-segment and protocol/metadata failures; got: {events:?}");
@@ -990,13 +1244,13 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|e| matches!(e, MetricEvent::SnapshotBuildSuccess(_))),
+                .any(|e| matches!(&e.event, KernelEvent::SnapshotBuildSuccess(_))),
             "#[instrument(ret)]'s `return` field must NOT flip success to failure; got: {events:?}"
         );
         assert!(
             !events
                 .iter()
-                .any(|e| matches!(e, MetricEvent::SnapshotBuildFailure(_))),
+                .any(|e| matches!(&e.event, KernelEvent::SnapshotBuildFailure(_))),
             "a successful #[instrument(ret)] must not emit a failure event; got: {events:?}"
         );
     }

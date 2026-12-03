@@ -2964,7 +2964,7 @@ mod scan_metadata_completed_tests {
     use crate::Snapshot;
     use crate::engine::sync::SyncEngine;
     use crate::expressions::{Predicate as Pred, expr};
-    use crate::metrics::MetricEvent;
+    use crate::metrics::{KernelEvent, MetricEvent};
     use crate::unit_test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
     use crate::utils::FoldWithOption as _;
 
@@ -3001,7 +3001,7 @@ mod scan_metadata_completed_tests {
         reporter
             .events()
             .into_iter()
-            .find(|e| matches!(e, MetricEvent::ScanMetadataCompleted(_)))
+            .find(|e| matches!(&e.event, KernelEvent::ScanMetadataCompleted(_)))
             .expect("expected ScanMetadataCompleted event")
     }
 
@@ -3037,7 +3037,11 @@ mod scan_metadata_completed_tests {
             expected_filtered,
         ) = expected;
         let (reporter, _guard, _) = run_scan(table, predicate, None);
-        let MetricEvent::ScanMetadataCompleted(e) = get_scan_event(&reporter) else {
+        let MetricEvent {
+            event: KernelEvent::ScanMetadataCompleted(e),
+            ..
+        } = get_scan_event(&reporter)
+        else {
             panic!("expected ScanMetadataCompleted");
         };
         assert!(e.duration > Duration::ZERO);
@@ -3066,10 +3070,14 @@ mod scan_metadata_completed_tests {
     #[case::without_id(None)]
     fn scan_metadata_completed_carries_correlation_id(#[case] correlation_id: Option<&str>) {
         let (reporter, _guard, _) = run_scan("./tests/data/parsed-stats/", None, correlation_id);
-        let MetricEvent::ScanMetadataCompleted(e) = get_scan_event(&reporter) else {
+        let MetricEvent {
+            ctx: e_ctx,
+            event: KernelEvent::ScanMetadataCompleted(_),
+        } = get_scan_event(&reporter)
+        else {
             panic!("expected ScanMetadataCompleted");
         };
-        assert_eq!(e.ctx.correlation_id.as_deref(), correlation_id);
+        assert_eq!(e_ctx.correlation_id.as_deref(), correlation_id);
     }
 
     #[test]
@@ -3090,7 +3098,7 @@ mod scan_metadata_completed_tests {
             reporter
                 .events()
                 .iter()
-                .all(|e| !matches!(e, MetricEvent::ScanMetadataCompleted(_)))
+                .all(|e| !matches!(&e.event, KernelEvent::ScanMetadataCompleted(_)))
         );
     }
 }

@@ -12,7 +12,7 @@ use delta_kernel::engine::DelegatingEngine;
 use delta_kernel::expressions::PredicateRef;
 use delta_kernel::metrics::{
     CheckpointOutputStats, CheckpointProcessingStats, CheckpointWriteMode, CheckpointWriteOutcome,
-    MetricEvent,
+    KernelEvent, MetricEvent,
 };
 use delta_kernel::object_store::ObjectStoreExt;
 use delta_kernel::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -97,11 +97,15 @@ async fn checkpoint_reports_reconciled_counts_and_stored_bytes(
     assert_eq!(checkpointed.version(), snapshot.version());
     let events = checkpoint_events(&reporter);
     assert_eq!(events.len(), 1);
-    let MetricEvent::CheckpointWriteSuccess(event) = &events[0] else {
+    let MetricEvent {
+        ctx: event_ctx,
+        event: KernelEvent::CheckpointWriteSuccess(event),
+    } = &events[0]
+    else {
         panic!("expected CheckpointWriteSuccess");
     };
     assert_eq!(event.mode, mode);
-    let operation_id = event.ctx.operation_id;
+    let operation_id = event_ctx.operation_id;
     assert_ne!(operation_id.as_bytes(), [0; 16]);
     assert_eq!(event.version, snapshot.version());
     let processing = &event.processing_stats;
@@ -180,12 +184,16 @@ async fn checkpoint_reports_reconciled_counts_and_stored_bytes(
     assert!(Arc::ptr_eq(&unchanged, &checkpointed));
     let events = checkpoint_events(&reporter);
     assert_eq!(events.len(), 2);
-    let MetricEvent::CheckpointWriteSuccess(event) = &events[1] else {
+    let MetricEvent {
+        ctx: event_ctx,
+        event: KernelEvent::CheckpointWriteSuccess(event),
+    } = &events[1]
+    else {
         panic!("expected CheckpointWriteSuccess");
     };
     assert_eq!(event.outcome, CheckpointWriteOutcome::AlreadyExists);
     assert_eq!(event.mode, CheckpointWriteMode::NotAttempted);
-    assert_ne!(event.ctx.operation_id, operation_id);
+    assert_ne!(event_ctx.operation_id, operation_id);
     assert_eq!(event.version, snapshot.version());
     assert_eq!(event.processing_stats, CheckpointProcessingStats::default());
     assert_eq!(event.output_stats, CheckpointOutputStats::default());
@@ -210,7 +218,11 @@ async fn sidecar_mode_with_no_file_actions_reports_zero_sidecars() -> delta_kern
     assert_eq!(result, CheckpointWriteResult::Written);
     let events = checkpoint_events(&reporter);
     assert_eq!(events.len(), 1);
-    let MetricEvent::CheckpointWriteSuccess(event) = &events[0] else {
+    let MetricEvent {
+        event: KernelEvent::CheckpointWriteSuccess(event),
+        ..
+    } = &events[0]
+    else {
         panic!("expected CheckpointWriteSuccess");
     };
     assert_eq!(event.mode, CheckpointWriteMode::V2WithSidecars);
@@ -257,11 +269,15 @@ async fn invalid_checkpoint_spec_reports_error_without_selecting_mode(
 
     let events = checkpoint_events(&reporter);
     assert_eq!(events.len(), 1);
-    let MetricEvent::CheckpointWriteFailure(event) = &events[0] else {
+    let MetricEvent {
+        ctx: event_ctx,
+        event: KernelEvent::CheckpointWriteFailure(event),
+    } = &events[0]
+    else {
         panic!("expected CheckpointWriteFailure");
     };
     assert_eq!(event.mode, CheckpointWriteMode::NotAttempted);
-    assert_ne!(event.ctx.operation_id.as_bytes(), [0; 16]);
+    assert_ne!(event_ctx.operation_id.as_bytes(), [0; 16]);
     assert_eq!(event.version, snapshot.version());
     assert_eq!(event.processing_stats, CheckpointProcessingStats::default());
     assert_eq!(event.output_stats, CheckpointOutputStats::default());
@@ -296,7 +312,11 @@ async fn checkpoint_duration_includes_data_writes_and_excludes_hint_writes(
     assert_eq!(events.len(), 1);
     let (mode, duration, processing, output) = if fail_hint {
         assert!(result.is_err());
-        let MetricEvent::CheckpointWriteFailure(event) = &events[0] else {
+        let MetricEvent {
+            event: KernelEvent::CheckpointWriteFailure(event),
+            ..
+        } = &events[0]
+        else {
             panic!("expected CheckpointWriteFailure");
         };
         (
@@ -307,7 +327,11 @@ async fn checkpoint_duration_includes_data_writes_and_excludes_hint_writes(
         )
     } else {
         assert_eq!(result?.0, CheckpointWriteResult::Written);
-        let MetricEvent::CheckpointWriteSuccess(event) = &events[0] else {
+        let MetricEvent {
+            event: KernelEvent::CheckpointWriteSuccess(event),
+            ..
+        } = &events[0]
+        else {
             panic!("expected CheckpointWriteSuccess");
         };
         let CheckpointWriteOutcome::Written { stats } = event.outcome else {
@@ -374,17 +398,23 @@ async fn checkpoint_input_timing_includes_setup_sidecar_peek_and_failing_pulls(
     let events = checkpoint_events(&reporter);
     assert_eq!(events.len(), 1);
     let (processing, output, duration, operation_id) = match &events[0] {
-        MetricEvent::CheckpointWriteSuccess(event) if !fail_setup && fail_after.is_none() => {
+        MetricEvent {
+            ctx: event_ctx,
+            event: KernelEvent::CheckpointWriteSuccess(event),
+        } if !fail_setup && fail_after.is_none() => {
             assert_eq!(result?.0, CheckpointWriteResult::Written);
             assert_eq!(event.processing_stats.num_actions_from_log_tail, 5);
             (
                 &event.processing_stats,
                 &event.output_stats,
                 event.duration,
-                event.ctx.operation_id,
+                event_ctx.operation_id,
             )
         }
-        MetricEvent::CheckpointWriteFailure(event) if fail_setup || fail_after.is_some() => {
+        MetricEvent {
+            ctx: event_ctx,
+            event: KernelEvent::CheckpointWriteFailure(event),
+        } if fail_setup || fail_after.is_some() => {
             assert!(result.unwrap_err().to_string().contains(if fail_setup {
                 "injected input setup failure"
             } else {
@@ -396,7 +426,7 @@ async fn checkpoint_input_timing_includes_setup_sidecar_peek_and_failing_pulls(
                 &event.processing_stats,
                 &event.output_stats,
                 event.duration,
-                event.ctx.operation_id,
+                event_ctx.operation_id,
             )
         }
         event => panic!("unexpected checkpoint event: {event:?}"),
@@ -414,10 +444,14 @@ async fn checkpoint_input_timing_includes_setup_sidecar_peek_and_failing_pulls(
     assert_eq!(result, CheckpointWriteResult::Written);
     let events = checkpoint_events(&reporter);
     assert_eq!(events.len(), 2);
-    let MetricEvent::CheckpointWriteSuccess(event) = &events[1] else {
+    let MetricEvent {
+        ctx: event_ctx,
+        event: KernelEvent::CheckpointWriteSuccess(event),
+    } = &events[1]
+    else {
         panic!("expected successful retry");
     };
-    assert_ne!(event.ctx.operation_id, operation_id);
+    assert_ne!(event_ctx.operation_id, operation_id);
     assert_eq!(event.processing_stats.num_actions_from_log_tail, 5);
     assert_eq!(event.processing_stats.num_actions_from_checkpoint, 0);
     Ok(())
@@ -450,14 +484,22 @@ async fn checkpoint_write_errors_preserve_mode_and_duration(
     let (mode, duration) = match error {
         InjectedWriteError::Generic => {
             assert!(result.is_err());
-            let MetricEvent::CheckpointWriteFailure(event) = &events[0] else {
+            let MetricEvent {
+                event: KernelEvent::CheckpointWriteFailure(event),
+                ..
+            } = &events[0]
+            else {
                 panic!("expected CheckpointWriteFailure");
             };
             (event.mode, event.duration)
         }
         InjectedWriteError::AlreadyExists => {
             assert_eq!(result?.0, CheckpointWriteResult::AlreadyExists);
-            let MetricEvent::CheckpointWriteSuccess(event) = &events[0] else {
+            let MetricEvent {
+                event: KernelEvent::CheckpointWriteSuccess(event),
+                ..
+            } = &events[0]
+            else {
                 panic!("expected CheckpointWriteSuccess");
             };
             assert_eq!(event.outcome, CheckpointWriteOutcome::AlreadyExists);
@@ -495,7 +537,11 @@ async fn checkpoint_with_newer_hint_reports_written_without_publishing_hint()
     assert!(engine.json.hint_duration.lock().unwrap().is_none());
     let events = checkpoint_events(&reporter);
     assert_eq!(events.len(), 1);
-    let MetricEvent::CheckpointWriteSuccess(event) = &events[0] else {
+    let MetricEvent {
+        event: KernelEvent::CheckpointWriteSuccess(event),
+        ..
+    } = &events[0]
+    else {
         panic!("expected CheckpointWriteSuccess");
     };
     assert_eq!(event.mode, CheckpointWriteMode::V1);
@@ -549,7 +595,10 @@ async fn previous_checkpoint_input_timing_includes_setup_and_pulls(
     let events = checkpoint_events(&reporter);
     assert_eq!(events.len(), 1);
     let (processing, output, duration) = match &events[0] {
-        MetricEvent::CheckpointWriteSuccess(event) => {
+        MetricEvent {
+            event: KernelEvent::CheckpointWriteSuccess(event),
+            ..
+        } => {
             assert!(!fail_setup && fail_after.is_none());
             assert_eq!(result?.0, CheckpointWriteResult::Written);
             assert_eq!(event.processing_stats.num_actions_from_log_tail, 2);
@@ -559,7 +608,10 @@ async fn previous_checkpoint_input_timing_includes_setup_and_pulls(
             );
             (&event.processing_stats, &event.output_stats, event.duration)
         }
-        MetricEvent::CheckpointWriteFailure(event) => {
+        MetricEvent {
+            event: KernelEvent::CheckpointWriteFailure(event),
+            ..
+        } => {
             assert!(fail_setup || fail_after.is_some());
             assert!(result.unwrap_err().to_string().contains("injected input"));
             assert_eq!(event.output_stats.bytes_written, 0);
@@ -613,7 +665,13 @@ async fn checkpoint_retains_successful_sidecar_output_after_write_failure(
     let events = checkpoint_events(&reporter);
     assert_eq!(events.len(), 1);
     let (processing, output, duration) = match (&events[0], error) {
-        (MetricEvent::CheckpointWriteFailure(event), InjectedWriteError::Generic) => {
+        (
+            MetricEvent {
+                event: KernelEvent::CheckpointWriteFailure(event),
+                ..
+            },
+            InjectedWriteError::Generic,
+        ) => {
             assert!(
                 result
                     .unwrap_err()
@@ -622,7 +680,13 @@ async fn checkpoint_retains_successful_sidecar_output_after_write_failure(
             );
             (&event.processing_stats, &event.output_stats, event.duration)
         }
-        (MetricEvent::CheckpointWriteSuccess(event), InjectedWriteError::AlreadyExists) => {
+        (
+            MetricEvent {
+                event: KernelEvent::CheckpointWriteSuccess(event),
+                ..
+            },
+            InjectedWriteError::AlreadyExists,
+        ) => {
             assert_eq!(result?.0, CheckpointWriteResult::AlreadyExists);
             assert_eq!(event.outcome, CheckpointWriteOutcome::AlreadyExists);
             (&event.processing_stats, &event.output_stats, event.duration)
@@ -699,7 +763,10 @@ async fn checkpoint_output_includes_writes_before_verification_failure(
     let events = checkpoint_events(&reporter);
     assert_eq!(events.len(), 1);
     let (processing, output, duration) = match &events[0] {
-        MetricEvent::CheckpointWriteFailure(event) => {
+        MetricEvent {
+            event: KernelEvent::CheckpointWriteFailure(event),
+            ..
+        } => {
             assert!(error.is_some());
             let message = result.unwrap_err().to_string();
             assert!(
@@ -708,7 +775,10 @@ async fn checkpoint_output_includes_writes_before_verification_failure(
             );
             (&event.processing_stats, &event.output_stats, event.duration)
         }
-        MetricEvent::CheckpointWriteSuccess(event) => {
+        MetricEvent {
+            event: KernelEvent::CheckpointWriteSuccess(event),
+            ..
+        } => {
             assert!(error.is_none());
             assert_eq!(result?.0, CheckpointWriteResult::Written);
             (&event.processing_stats, &event.output_stats, event.duration)
@@ -772,14 +842,20 @@ async fn json_checkpoint_input_is_accounted_by_source_role(
     let events = checkpoint_events(&reporter);
     assert_eq!(events.len(), 1);
     let (processing, output, duration) = match &events[0] {
-        MetricEvent::CheckpointWriteSuccess(event) => {
+        MetricEvent {
+            event: KernelEvent::CheckpointWriteSuccess(event),
+            ..
+        } => {
             assert!(!fail_setup);
             assert_eq!(result?.0, CheckpointWriteResult::Written);
             assert!(event.processing_stats.num_actions_from_log_tail > 0);
             assert!(event.processing_stats.num_actions_from_checkpoint > 0);
             (&event.processing_stats, &event.output_stats, event.duration)
         }
-        MetricEvent::CheckpointWriteFailure(event) => {
+        MetricEvent {
+            event: KernelEvent::CheckpointWriteFailure(event),
+            ..
+        } => {
             assert!(fail_setup);
             assert!(
                 result
@@ -819,8 +895,8 @@ fn checkpoint_events(reporter: &CapturingReporter) -> Vec<MetricEvent> {
         .into_iter()
         .filter(|event| {
             matches!(
-                event,
-                MetricEvent::CheckpointWriteSuccess(_) | MetricEvent::CheckpointWriteFailure(_)
+                &event.event,
+                KernelEvent::CheckpointWriteSuccess(_) | KernelEvent::CheckpointWriteFailure(_)
             )
         })
         .collect()

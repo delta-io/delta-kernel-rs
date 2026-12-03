@@ -190,7 +190,7 @@ mod tests {
     use crate::arrow::array::RecordBatch;
     use crate::arrow::datatypes::Schema;
     use crate::engine::arrow_data::ArrowEngineData;
-    use crate::metrics::MetricEvent;
+    use crate::metrics::{KernelEvent, MetricEvent};
     use crate::schema::schema_ref;
     use crate::unit_test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
 
@@ -358,12 +358,16 @@ mod tests {
         let events = reporter.events();
         let read = events
             .iter()
-            .find(|e| matches!(e, MetricEvent::JsonReadCompleted(_)))
+            .find(|e| matches!(&e.event, KernelEvent::JsonReadCompleted(_)))
             .expect("expected JsonReadCompleted event");
-        let MetricEvent::JsonReadCompleted(e) = read else {
+        let MetricEvent {
+            ctx: e_ctx,
+            event: KernelEvent::JsonReadCompleted(e),
+        } = read
+        else {
             unreachable!();
         };
-        assert_ne!(e.ctx.operation_id.as_bytes(), [0; 16]);
+        assert_ne!(e_ctx.operation_id.as_bytes(), [0; 16]);
         assert_eq!(e.num_files, 2);
         assert_eq!(e.bytes_read, 150);
     }
@@ -384,12 +388,16 @@ mod tests {
         let events = reporter.events();
         let read = events
             .iter()
-            .find(|e| matches!(e, MetricEvent::JsonReadCompleted(_)))
+            .find(|e| matches!(&e.event, KernelEvent::JsonReadCompleted(_)))
             .expect("expected JsonReadCompleted event on drop");
-        let MetricEvent::JsonReadCompleted(e) = read else {
+        let MetricEvent {
+            ctx: e_ctx,
+            event: KernelEvent::JsonReadCompleted(e),
+        } = read
+        else {
             unreachable!();
         };
-        assert_ne!(e.ctx.operation_id.as_bytes(), [0; 16]);
+        assert_ne!(e_ctx.operation_id.as_bytes(), [0; 16]);
         assert_eq!(e.num_files, 2);
         assert_eq!(e.bytes_read, 150);
     }
@@ -417,7 +425,7 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|e| matches!(e, MetricEvent::JsonReadCompleted(_))),
+                .any(|e| matches!(&e.event, KernelEvent::JsonReadCompleted(_))),
             "cancellation-aware read must still emit JsonReadCompleted"
         );
     }
@@ -434,9 +442,13 @@ mod tests {
         let events = reporter.events();
         let read = events
             .iter()
-            .find(|e| matches!(e, MetricEvent::JsonReadCompleted(_)))
+            .find(|e| matches!(&e.event, KernelEvent::JsonReadCompleted(_)))
             .expect("expected zero-valued JsonReadCompleted");
-        let MetricEvent::JsonReadCompleted(e) = read else {
+        let MetricEvent {
+            event: KernelEvent::JsonReadCompleted(e),
+            ..
+        } = read
+        else {
             unreachable!();
         };
         assert_eq!(e.num_files, 0);
