@@ -13,7 +13,8 @@ rustdoc, and Miri.
    It retrieves the PR build's recorded step names through GitHub's Jobs API.
    The latest build for that PR must have passed on its first attempt and tested the exact base
    and PR head. The tested files must match the queue candidate, and the `.github` directory must
-   match the base across all revisions. If those checks pass, the verifier gives the queue jobs
+   match the base across all revisions. Every path named `build.rs` must also match the base in
+   path, mode, object type, and SHA. If those checks pass, the verifier gives the queue jobs
    the PR run ID and the fingerprints indexed by job name. If verification fails or the queue
    run is a rerun, all jobs run normally.
 3. **Each queue job compares its own inputs.** The job looks up its name in the verified PR build
@@ -21,6 +22,11 @@ rustdoc, and Miri.
    is still successful on its first attempt, then logs `would_reuse`. In observe mode, the workflow
    runs the workload anyway. In enforce mode, it skips the matching workload. A job with missing
    or different inputs runs normally in either mode.
+
+The `build.rs` check covers additions, changes, removals, renames, and mode/type changes.
+Custom Cargo build-script paths, imported code, and other event-dependent workload code remain
+outside this check. An unchanged symlink named `build.rs` also does not detect changes to its
+target file. Incomplete or unavailable Git-tree evidence causes fresh validation.
 
 Here, `X` is the PR build's base, `H` its PR head, `M` its tested merge commit, and `F` a job's
 runtime fingerprint. GitHub retains the identity step name and the build/job conclusions:

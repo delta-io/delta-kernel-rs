@@ -83,7 +83,7 @@ jobs:
     outputs:
       source: ${{ steps.proof.outputs.source }}
     steps:
-      # The queue candidate cannot supply the code that authorizes skipping its tests.
+      # Run the verifier from the queue base so PR changes cannot authorize skipping tests.
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           ref: ${{ github.event.merge_group.base_sha }}

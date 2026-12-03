@@ -268,20 +268,39 @@ def prepare(event: dict, env: dict, api: GitHub, workflow_file: str, details: di
     # A workflow can publish its own step names. Check the CI policy against the trusted base
     # on the API-reported PR head as well as the commits named in the evidence.
     policy_trees = []
+    build_scripts = []
     root_trees = {}
     for sha in (base, head, checkout, candidate):
         root = commit(sha)["tree"]["sha"]
         if root not in root_trees:
-            root_trees[root] = api.get(prefix + "/git/trees/" + root)
+            root_trees[root] = api.get(prefix + "/git/trees/" + root, {"recursive": "1"})
         tree = root_trees[root]
         require(tree.get("sha") == root, "GitHub returned another Git tree")
-        require(not tree.get("truncated", False) and isinstance(tree.get("tree"), list),
+        require(tree.get("truncated") is False and isinstance(tree.get("tree"), list),
                 "GitHub returned an incomplete Git tree")
+        paths = set()
+        scripts = []
+        for entry in tree["tree"]:
+            require(isinstance(entry, dict) and isinstance(entry.get("path"), str)
+                    and bool(entry["path"]), "Git tree entry has no valid path")
+            path = entry["path"]
+            require(path not in paths, "Git tree contains duplicate paths")
+            paths.add(path)
+            if path.split("/")[-1] == "build.rs":
+                require((entry.get("mode"), entry.get("type")) in (
+                    ("100644", "blob"), ("100755", "blob"), ("120000", "blob"),
+                    ("040000", "tree"), ("160000", "commit")),
+                    "build script has an invalid Git mode or type")
+                scripts.append((path, entry["mode"], entry["type"],
+                                checked_sha(entry.get("sha"), "build script")))
+        build_scripts.append(sorted(scripts))
         policies = [entry for entry in tree["tree"]
                     if entry.get("path") == ".github" and entry.get("type") == "tree"]
         require(len(policies) == 1, "CI policy tree is missing or ambiguous")
         policy_trees.append(checked_sha(policies[0].get("sha"), "CI policy tree"))
     require(len(set(policy_trees)) == 1, "CI workflow or helper policy changed", "policy_changed")
+    require(all(scripts == build_scripts[0] for scripts in build_scripts),
+            "repository build scripts changed", "build_script_changed")
     current = api.get(prefix + f"/actions/runs/{run['id']}")
     validate_run(current, repository, workflow, head, fork)
     require(current.get("id") == run["id"], "source run identity changed")
@@ -427,7 +446,7 @@ def write_outputs(outputs: dict, env: dict) -> None:
 
 
 def main(argv=None, env=None, api=None, probe=read_command) -> int:
-    """Write only complete proofs; every expected evidence failure requests normal CI."""
+    """Write verified reuse outputs, or request fresh CI when evidence is unavailable."""
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
     prepare_parser = subparsers.add_parser("prepare")

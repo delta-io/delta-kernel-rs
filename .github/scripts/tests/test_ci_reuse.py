@@ -94,7 +94,9 @@ class FakeGitHub(ci.GitHub):
         for tree in (TREE, BASE_TREE, HEAD_TREE):
             self.responses[PREFIX + "/git/trees/" + tree] = {
                 "sha": tree, "truncated": False,
-                "tree": [{"path": ".github", "type": "tree", "sha": POLICY}]}
+                "tree": [{"path": ".github", "type": "tree", "sha": POLICY},
+                         {"path": "kernel/build.rs", "mode": "100644", "type": "blob",
+                          "sha": OTHER}]}
 
     def get(self, path, params=None):
         self.calls.append((path, params))
@@ -178,6 +180,69 @@ class PrepareTest(FixtureTest):
             with self.subTest(changes=changes, reason=reason), patch.dict(record, changes):
                 with self.assertRaisesRegex(ci.ReuseUnavailable, reason):
                     self.prepare()
+
+    def test_build_script_changes_request_fresh_validation(self):
+        # GIVEN: Matching tested/queued files can contain a build-script change from the base.
+        cases = [
+            ("edit", [{"sha": HEAD}]),
+            ("addition", [{}, {"path": "new/build.rs"}]),
+            ("deletion", []),
+            ("rename", [{"path": "renamed/build.rs"}]),
+            ("executable", [{"mode": "100755"}]),
+            ("symlink", [{"mode": "120000"}]),
+            ("directory", [{"mode": "040000", "type": "tree"}]),
+        ]
+        for root in (HEAD_TREE, TREE):
+            tree = self.api.responses[PREFIX + "/git/trees/" + root]
+            original = tree["tree"]
+            for name, changes in cases:
+                entries = [original[0], *({**original[1], **change} for change in changes)]
+                with self.subTest(root=root, change=name), patch.dict(tree, tree=entries):
+                    # WHEN: Preflight compares each revision's build-script inventory with base.
+                    outputs, log = self.invoke(["prepare"])
+                    # THEN: No reusable source escapes the CLI on any inventory difference.
+                    self.assertEqual(outputs, {"source": ""})
+                    self.assertEqual(log["reason"], "build_script_changed")
+
+    def test_unchanged_scripts_allow_unrelated_files_and_entry_reordering(self):
+        # GIVEN: Every revision contains the same nested and root build scripts.
+        for root in (BASE_TREE, HEAD_TREE, TREE):
+            self.api.responses[PREFIX + "/git/trees/" + root]["tree"].append(
+                {"path": "build.rs", "mode": "100644", "type": "blob", "sha": HEAD})
+        tree = self.api.responses[PREFIX + "/git/trees/" + HEAD_TREE]
+        tree["tree"] = [*reversed(tree["tree"]),
+                        {"path": "kernel/src/lib.rs", "mode": "100644",
+                         "type": "blob", "sha": HEAD}]
+        # WHEN: Only unrelated files and API entry order differ.
+        self.assertEqual(self.prepare()["run_id"], RUN)
+        # THEN: Preflight allows reuse and reads each distinct recursive tree once.
+        calls = [(path, params) for path, params in self.api.calls if "/git/trees/" in path]
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(all(params == {"recursive": "1"} for _, params in calls))
+
+    def test_incomplete_or_malformed_tree_evidence_requests_fresh_validation(self):
+        # GIVEN: A recursive tree must be explicitly complete with unambiguous script entries.
+        tree = self.api.responses[PREFIX + "/git/trees/" + HEAD_TREE]
+        policy, script = tree["tree"]
+        cases = [
+            {"truncated": True}, {"truncated": None}, {"tree": None},
+            {"tree": [policy, None]}, {"tree": [policy, {}]},
+            {"tree": [policy, {**script, "path": ""}]},
+            {"tree": [policy, script, script]},
+            *({"tree": [policy, {**script, key: value}]} for key, value in (
+                ("mode", None), ("type", None), ("mode", "invalid"),
+                ("type", "tree"), ("sha", None), ("sha", "invalid"))),
+        ]
+        for changes in cases:
+            with self.subTest(changes=changes), patch.dict(tree, changes):
+                # WHEN: The CLI receives incomplete or malformed Git-tree evidence.
+                outputs, log = self.invoke(["prepare"])
+                # THEN: It clears the source instead of authorizing reuse.
+                self.assertEqual(outputs, {"source": ""})
+                self.assertEqual(log["decision"], "run_fresh")
+        with patch.dict(tree):
+            del tree["truncated"]
+            self.assertEqual(self.invoke(["prepare"])[0], {"source": ""})
 
     def test_rejects_unrelated_rerun_or_unsuccessful_source_builds(self):
         cases = [dict(event="push"), dict(repository={"full_name": FORK}),
