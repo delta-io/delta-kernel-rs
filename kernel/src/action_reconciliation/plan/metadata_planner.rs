@@ -7,10 +7,11 @@ use crate::action_reconciliation::file_metadata::{
     PARTITION_VALUES_PARSED_FIELD as PARTITION_VALUES_PARSED, STATS_FIELD as STATS,
 };
 use crate::actions::{
-    ADD_FIELD, ADD_NAME, ADD_SCHEMA, Add, REMOVE_NAME, STATS_PARSED, get_all_actions_schema,
+    ADD_FIELD, ADD_NAME, ADD_SCHEMA, Add, NUM_RECORDS, REMOVE_NAME, STATS_PARSED,
+    get_all_actions_schema,
 };
 use crate::checkpoint::CheckpointInfo;
-use crate::checkpoint::collation_stats::source_collation_stats;
+use crate::checkpoint::collation_stats::{COLLATION_STATS, source_collation_stats};
 use crate::expressions::{
     ColumnName, Expression as Expr, Predicate, UnaryExpressionOp, col, column_name, expr,
 };
@@ -39,6 +40,7 @@ const IS_ADD: &str = "is_add";
 pub(crate) struct MetadataPlanner<'a> {
     pub(crate) segment: &'a LogSegment,
     use_compactions: bool,
+    prefer_reading_json_over_structured_stats: bool,
     pub(crate) actions: ActionSet,
     pub(crate) checkpoint_info: Option<Arc<CheckpointInfo>>,
     pub(crate) stats: StatsOptions,
@@ -66,6 +68,7 @@ impl<'a> MetadataPlanner<'a> {
         Self {
             segment,
             use_compactions,
+            prefer_reading_json_over_structured_stats: false,
             actions,
             checkpoint_info: None,
             stats: StatsOptions::none(),
@@ -100,6 +103,12 @@ impl<'a> MetadataPlanner<'a> {
 
     pub(crate) fn with_stats(mut self, stats: StatsOptions) -> Self {
         self.stats = stats;
+        self
+    }
+
+    /// Prefers the source JSON column over structured stats, including rows where JSON is NULL.
+    pub(crate) fn with_prefer_reading_json_over_structured_stats(mut self) -> Self {
+        self.prefer_reading_json_over_structured_stats = true;
         self
     }
 
@@ -183,9 +192,10 @@ impl<'a> MetadataPlanner<'a> {
     /// FROM checkpoint_actions
     /// WHERE add.path IS NOT NULL OR remove.path IS NOT NULL
     ///
-    /// When the checkpoint lacks native parsed metadata, `FROM_JSON(add.stats, physical_stats)`
-    /// and `MAP_TO_STRUCT(add.partitionValues, physical_partitions)` replace the corresponding
-    /// fields above. Parsed fields are omitted when unrequested or their schema is absent.
+    /// When JSON stats are preferred or native parsed stats are absent, stats are parsed with
+    /// `FROM_JSON(add.stats, physical_stats)`. Missing native partition values are parsed with
+    /// `MAP_TO_STRUCT(add.partitionValues, physical_partitions)`. Parsed fields are omitted when
+    /// unrequested or their schema is absent.
     /// JSON stats are retained or synthesized only when requested.
     /// Without tombstones, remove fields are omitted from the read, filter, and key.
     pub(crate) fn checkpoint_actions(&mut self) -> KernelResult<PlanBuilder> {
@@ -326,11 +336,32 @@ impl<'a> MetadataPlanner<'a> {
 
         // Decide what kind of stats to read from the file by transforming `ADD_SCHEMA` based on the
         // `file_schema` and table-derived stats schema.
-        let prefer_json_stats = self.stats.synthesize_json && file_add_schema.contains(STATS);
-        let (patch, stats_kind) = match (self.stats_schema.as_ref(), get_type_of(STATS_PARSED)) {
+        // Source collation identifiers and bound types can differ from the sampled output schema.
+        let stats_schema = self
+            .stats_schema
+            .as_ref()
+            .map(|stats| {
+                if self.read_collations && stats.contains(COLLATION_STATS) {
+                    SchemaStructPatchBuilder::new()
+                        .drop(COLLATION_STATS)
+                        .build(stats)
+                        .map(Arc::new)
+                } else {
+                    Ok(stats.clone())
+                }
+            })
+            .transpose()?;
+        let has_json_stats = get_type_of(STATS) == Some(&DataType::STRING);
+        let needs_only_json_stats = self.stats.synthesize_json
+            && self.output_stats_schema.is_none()
+            && self.stats_filter.is_none();
+        let read_json_stats = has_json_stats
+            && (self.prefer_reading_json_over_structured_stats || needs_only_json_stats);
+        let (patch, stats_kind) = match (stats_schema.as_ref(), get_type_of(STATS_PARSED)) {
             // Parsed statistics are requested and present in the file
             (Some(required_stats), Some(DataType::Struct(file_parsed_stats)))
-                if !prefer_json_stats
+                if !read_json_stats
+                    && file_parsed_stats.contains(NUM_RECORDS)
                     && LogSegment::structs_have_compatible_types(
                         file_parsed_stats,
                         required_stats,
@@ -348,8 +379,12 @@ impl<'a> MetadataPlanner<'a> {
                     },
                 )?;
                 let stats_parsed_field = StructField::nullable(STATS_PARSED, stats_schema);
-                let patch = patch.drop(STATS).insert_after(STATS, stats_parsed_field);
-                (patch, StatsKind::Struct)
+                let patch = patch.insert_after(STATS, stats_parsed_field);
+                if self.stats.synthesize_json && has_json_stats {
+                    (patch, StatsKind::Both)
+                } else {
+                    (patch.drop(STATS), StatsKind::Struct)
+                }
             }
             // Json stats are used either by the dataskipping filter or are requested by the user
             _ if self.stats.synthesize_json || self.stats_schema.is_some() => {
@@ -519,8 +554,22 @@ impl<'a> MetadataPlanner<'a> {
                     match (read_stats, output_stats_schema) {
                         (_, None) => patch.drop_at([ADD_NAME], STATS_PARSED),
                         (Some(read), Some(output)) if read != output.as_ref() => {
-                            let mut parent = vec![ADD_NAME.into(), STATS_PARSED.into()];
-                            Self::project_filter_only_stats(patch, read, output, &mut parent)
+                            if self.read_collations && output.contains(COLLATION_STATS) {
+                                // Parse to the sampled shape without relabeling source identifiers.
+                                let json = Expr::unary(
+                                    UnaryExpressionOp::TO_JSON,
+                                    col!(ADD_NAME, STATS_PARSED),
+                                );
+                                patch.replace_at(
+                                    [ADD_NAME],
+                                    STATS_PARSED,
+                                    StructField::nullable(STATS_PARSED, output.clone()),
+                                    Expr::parse_json(json, output.clone()),
+                                )
+                            } else {
+                                let mut parent = vec![ADD_NAME.into(), STATS_PARSED.into()];
+                                Self::project_filter_only_stats(patch, read, output, &mut parent)
+                            }
                         }
                         _ => patch,
                     }

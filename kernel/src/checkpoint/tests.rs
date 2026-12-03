@@ -27,11 +27,15 @@ use crate::checkpoint::{CheckpointSpec, V2CheckpointConfig};
 use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::sync::SyncEngine;
+use crate::engine::{DelegatingEngine, PanicEngine};
+use crate::expressions::StructData;
 use crate::log_replay::HasSelectionVector;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 use crate::object_store::path::Path;
-use crate::schema::{DataType as KernelDataType, StructField, schema_ref};
+#[cfg(feature = "declarative-plans")]
+use crate::plans::{IoOperation, Operation};
+use crate::schema::{DataType as KernelDataType, StructField, ToSchema as _, schema_ref};
 use crate::table_features::TableFeature;
 use crate::transaction::UpdateTableOperation;
 use crate::transaction::create_table::create_table;
@@ -41,7 +45,68 @@ use crate::unit_test_utils::{
     adaptive_metadata_table_configuration, test_schema_flat_with_column_mapping,
 };
 pub(super) use crate::unit_test_utils::{create_add_action, create_remove_action};
-use crate::{Error, FileMeta, KernelError, KernelResult, LogPath, Result, Snapshot};
+use crate::{Engine, Error, FileMeta, KernelError, KernelResult, LogPath, Result, Snapshot};
+
+fn checkpoint_engine(engine: SyncEngine, declarative: bool) -> DelegatingEngine {
+    let engine = DelegatingEngine::new(Arc::new(engine));
+    if declarative {
+        engine
+    } else {
+        engine.without_plan_executor()
+    }
+}
+
+fn checkpoint_batches(
+    writer: &CheckpointWriter,
+    engine: &SyncEngine,
+    declarative: bool,
+) -> KernelResult<Vec<RecordBatch>> {
+    #[cfg(feature = "declarative-plans")]
+    if declarative {
+        return crate::unit_test_utils::plans::execute_plan(
+            engine,
+            writer.declarative_checkpoint_data_plan(engine)?,
+        );
+    }
+    #[cfg(not(feature = "declarative-plans"))]
+    let _ = declarative;
+    writer
+        .checkpoint_data(engine)?
+        .map(|batch| batch?.apply_selection_vector()?.try_into_record_batch())
+        .collect()
+}
+
+fn write_single_part_checkpoint(
+    snapshot: &Arc<Snapshot>,
+    engine: &dyn Engine,
+    declarative: bool,
+) -> Result<()> {
+    #[cfg(feature = "declarative-plans")]
+    if declarative {
+        let writer = snapshot.clone().create_checkpoint_writer(engine)?;
+        let executor = engine.require_plan_executor()?;
+        let result = executor.execute_op(Operation::QueryPlan(
+            writer.declarative_checkpoint_plan(engine)?,
+        ))?;
+        let bytes = writer.last_checkpoint_bytes_from_result(result)?;
+        executor
+            .execute_op(Operation::IoOperation(IoOperation::write_bytes(
+                snapshot
+                    .log_segment()
+                    .log_root
+                    .join("_last_checkpoint")
+                    .map_err(KernelError::from)?,
+                bytes.into(),
+                true,
+            )))?
+            .into_unit()?;
+        return Ok(());
+    }
+    #[cfg(not(feature = "declarative-plans"))]
+    let _ = declarative;
+    snapshot.checkpoint(engine, None)?;
+    Ok(())
+}
 
 #[rstest::rstest]
 #[case::default_retention(
@@ -310,13 +375,14 @@ async fn assert_last_checkpoint_contents(
     expected_size_in_bytes: u64,
 ) -> KernelResult<()> {
     let last_checkpoint_data = read_last_checkpoint_file(store).await?;
-    let expected_data = json!({
-        "version": expected_version,
-        "size": expected_size,
-        "sizeInBytes": expected_size_in_bytes,
-        "numOfAddFiles": expected_num_add_files,
-    });
-    assert_eq!(last_checkpoint_data, expected_data);
+    for (name, expected) in [
+        ("version", expected_version),
+        ("size", expected_size),
+        ("sizeInBytes", expected_size_in_bytes),
+        ("numOfAddFiles", expected_num_add_files),
+    ] {
+        assert_eq!(last_checkpoint_data[name], json!(expected), "{name}");
+    }
     Ok(())
 }
 
@@ -331,8 +397,18 @@ async fn read_last_checkpoint_file(store: &Arc<InMemory>) -> KernelResult<Value>
 /// Tests the `checkpoint()` API with:
 /// - A table that does not support v2Checkpoint
 /// - No version specified (latest version is used)
+#[rstest::rstest]
+#[case::valid(None)]
+#[case::negative_actions(Some((-1, 10, 0)))]
+#[case::negative_size(Some((4, -1, 1)))]
+#[case::negative_adds(Some((4, 10, -1)))]
+#[case::adds_exceed_actions(Some((4, 10, 5)))]
+#[case::too_few_non_adds(Some((2, 17, 1)))]
+#[case::empty_boundary(Some((0, 0, 0)))]
 #[tokio::test]
-async fn test_v1_checkpoint_latest_version_by_default() -> Result<()> {
+async fn test_v1_checkpoint_latest_version_by_default(
+    #[case] invalid_statistics: Option<(i64, i64, i64)>,
+) -> Result<()> {
     let (store, _) = new_in_memory_store();
     let engine = SyncEngine::new_with_store(store.clone());
 
@@ -396,6 +472,27 @@ async fn test_v1_checkpoint_latest_version_by_default() -> Result<()> {
         last_modified: 0,
         size: size_in_bytes,
     };
+    if let Some((num_actions, size_in_bytes, num_of_add_files)) = invalid_statistics {
+        let stats = LastCheckpointHintStats::try_from(StructData::try_new(
+            LastCheckpointHintStats::schema_ref().clone(),
+            vec![
+                num_actions.into(),
+                size_in_bytes.into(),
+                num_of_add_files.into(),
+            ],
+        )?)?;
+        let error = writer.finalize(&PanicEngine, &stats).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("Invalid checkpoint statistics: {stats:?}"))
+        );
+        assert!(matches!(
+            error.without_backtrace(),
+            KernelError::CheckpointWrite(_)
+        ));
+        return Ok(());
+    }
     try_finalize_checkpoint(writer, &engine, &metadata, data_iter)?;
     // Asserts the checkpoint file contents:
     // - version: latest version (2)
@@ -741,15 +838,27 @@ fn create_add_action_with_stats(path: &str, num_records: i64) -> Action {
     })
 }
 
+#[rstest::rstest]
+#[case::imperative_v1(false, false)]
+#[case::imperative_v2(true, false)]
+#[cfg_attr(feature = "declarative-plans", case::declarative_v1(false, true))]
+#[cfg_attr(feature = "declarative-plans", case::declarative_v2(true, true))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_snapshot_checkpoint() -> Result<()> {
+async fn test_snapshot_checkpoint(#[case] v2: bool, #[case] declarative: bool) -> Result<()> {
     let (store, _) = new_in_memory_store();
-    let engine = SyncEngine::new_with_store(store.clone());
+    let engine = checkpoint_engine(SyncEngine::new_with_store(store.clone()), declarative);
 
     // Version 0: metadata & protocol
     write_commit_to_store(
         &store,
-        vec![create_metadata_action(), create_basic_protocol_action()],
+        vec![
+            create_metadata_action(),
+            if v2 {
+                create_v2_checkpoint_protocol_action()
+            } else {
+                create_basic_protocol_action()
+            },
+        ],
         0,
     )
     .await?;
@@ -804,16 +913,16 @@ async fn test_snapshot_checkpoint() -> Result<()> {
     let table_root = Url::parse("memory:///").map_err(KernelError::from)?;
     let snapshot = Snapshot::builder_for(table_root.clone()).build(&engine)?;
 
-    snapshot.checkpoint(&engine, None)?;
+    write_single_part_checkpoint(&snapshot, &engine, declarative)?;
 
-    // First checkpoint: 1 metadata + 1 protocol + 5 add + 3 remove = 10, numOfAddFiles = 5
+    // First checkpoint: 1 metadata + 1 protocol + 5 adds + 3 removes, plus V2 metadata.
     let checkpoint_path = Path::from("_delta_log/00000000000000000004.checkpoint.parquet");
     let checkpoint_size = store
         .head(&checkpoint_path)
         .await
         .map_err(KernelError::from)?
         .size;
-    assert_last_checkpoint_contents(&store, 4, 10, 5, checkpoint_size).await?;
+    assert_last_checkpoint_contents(&store, 4, 10 + u64::from(v2), 5, checkpoint_size).await?;
 
     // Version 5: add 2 files, remove 1
     write_commit_to_store(
@@ -832,16 +941,16 @@ async fn test_snapshot_checkpoint() -> Result<()> {
 
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
 
-    snapshot.checkpoint(&engine, None)?;
+    write_single_part_checkpoint(&snapshot, &engine, declarative)?;
 
-    // Second checkpoint: 1 metadata + 1 protocol + 7 add + 4 remove = 13, numOfAddFiles = 7
+    // Second checkpoint: 1 metadata + 1 protocol + 7 adds + 4 removes, plus V2 metadata.
     let checkpoint_path = Path::from("_delta_log/00000000000000000006.checkpoint.parquet");
     let checkpoint_size = store
         .head(&checkpoint_path)
         .await
         .map_err(KernelError::from)?
         .size;
-    assert_last_checkpoint_contents(&store, 6, 13, 7, checkpoint_size).await?;
+    assert_last_checkpoint_contents(&store, 6, 13 + u64::from(v2), 7, checkpoint_size).await?;
 
     Ok(())
 }
@@ -1152,22 +1261,21 @@ fn verify_checkpoint_schema_with_partitions(
     Ok(())
 }
 
-/// Tests all 16 combinations of writeStatsAsJson and writeStatsAsStruct settings with a
-/// full round-trip through parquet.
-///
-/// For each combination (json1, struct1, json2, struct2):
-/// 1. Writes checkpoint 1 to parquet with (json1, struct1) settings
-/// 2. Changes config to (json2, struct2)
-/// 3. Reads from checkpoint 1 to produce checkpoint 2 data, exercising COALESCE paths (e.g.,
-///    recovering stats from stats_parsed via ToJson, or vice versa)
-/// 4. Verifies checkpoint 2 schema matches (json2, struct2)
 #[rstest::rstest]
+#[case::imperative_json(false, false)]
+#[case::imperative_structured(true, false)]
+#[cfg_attr(feature = "declarative-plans", case::declarative_json(false, true))]
+#[cfg_attr(
+    feature = "declarative-plans",
+    case::declarative_structured(true, true)
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_stats_config_round_trip(
     #[values(true, false)] json1: bool,
     #[values(true, false)] struct1: bool,
     #[values(true, false)] json2: bool,
-    #[values(true, false)] struct2: bool,
+    #[case] struct2: bool,
+    #[case] declarative: bool,
 ) -> Result<()> {
     let (store, _) = new_in_memory_store();
     let engine = SyncEngine::new_with_store(store.clone());
@@ -1204,23 +1312,10 @@ async fn test_stats_config_round_trip(
     )
     .await?;
 
-    // Build snapshot that reads from checkpoint 1 + commit 2.
-    // The add action for file1.parquet comes from checkpoint 1, so the COALESCE
-    // expressions must recover stats across format changes.
     let snapshot2 = Snapshot::builder_for(table_root).build(&engine)?;
     let writer2 = snapshot2.create_checkpoint_writer(&engine)?;
-    let mut result2 = writer2.checkpoint_data(&engine)?;
-
-    // Verify checkpoint 2 schema matches new settings
-    let first_batch = result2.next().expect("should have at least one batch")?;
-    let data = first_batch.apply_selection_vector()?;
-    let record_batch = data.try_into_record_batch()?;
-    verify_checkpoint_schema(&record_batch.schema(), json2, struct2)?;
-
-    // Consume remaining batches (verifies COALESCE doesn't error)
-    for batch in result2 {
-        let _ = batch?;
-    }
+    let batches = checkpoint_batches(&writer2, &engine, declarative)?;
+    verify_checkpoint_schema(&batches[0].schema(), json2, struct2)?;
 
     Ok(())
 }
@@ -1229,12 +1324,20 @@ async fn test_stats_config_round_trip(
 /// Verifies that `partitionValues_parsed` is included in the checkpoint schema when
 /// `writeStatsAsStruct` is true, and omitted when false.
 #[rstest::rstest]
+#[case::imperative_json(false, false)]
+#[case::imperative_structured(true, false)]
+#[cfg_attr(feature = "declarative-plans", case::declarative_json(false, true))]
+#[cfg_attr(
+    feature = "declarative-plans",
+    case::declarative_structured(true, true)
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_stats_config_round_trip_partitioned(
     #[values(true, false)] json1: bool,
     #[values(true, false)] struct1: bool,
     #[values(true, false)] json2: bool,
-    #[values(true, false)] struct2: bool,
+    #[case] struct2: bool,
+    #[case] declarative: bool,
 ) -> Result<()> {
     let (store, _) = new_in_memory_store();
     let engine = SyncEngine::new_with_store(store.clone());
@@ -1287,15 +1390,7 @@ async fn test_stats_config_round_trip_partitioned(
     // Build snapshot that reads from checkpoint 1 + commit 2
     let snapshot2 = Snapshot::builder_for(table_root).build(&engine)?;
     let writer2 = snapshot2.create_checkpoint_writer(&engine)?;
-    let result2 = writer2.checkpoint_data(&engine)?;
-
-    // Collect all checkpoint batches
-    let mut all_batches = Vec::new();
-    for batch_result in result2 {
-        let batch = batch_result?;
-        let data = batch.apply_selection_vector()?;
-        all_batches.push(data.try_into_record_batch()?);
-    }
+    let all_batches = checkpoint_batches(&writer2, &engine, declarative)?;
 
     // Verify checkpoint schema matches new settings
     verify_checkpoint_schema_with_partitions(

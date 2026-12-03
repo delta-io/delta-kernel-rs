@@ -908,6 +908,7 @@ impl_try_from_scalar!(
     (Double, f64),
     (Boolean, bool),
     (String, String),
+    (String, Arc<String>),
     (Binary, bytes::Bytes),
     (Decimal, DecimalData),
     (IntervalYearMonth, IntervalYearMonthData),

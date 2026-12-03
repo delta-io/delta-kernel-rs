@@ -142,6 +142,8 @@ use crate::{
 pub(crate) mod collation_stats;
 mod info;
 pub(crate) mod metrics;
+#[cfg(feature = "declarative-plans")]
+mod plan;
 mod sidecar;
 #[cfg(all(test, feature = "declarative-plans"))]
 mod spec_tests;
@@ -164,6 +166,9 @@ pub(crate) mod tests;
 /// more details.
 ///
 /// Construct via [`LastCheckpointHintStats::from_reconciliation_state`].
+/// Conversions from [`StructData`](crate::expressions::StructData) or [`Scalar::Struct`]
+/// require non-null `LONG` fields named `numActions`, `sizeInBytes`, and `numOfAddFiles`.
+/// [`CheckpointWriter::finalize`] checks numeric consistency.
 ///
 /// # Note
 /// This is intended for sophisticated connectors that customize how checkpoints are
@@ -172,7 +177,7 @@ pub(crate) mod tests;
 /// checkpoint writing end-to-end.
 ///
 /// [Last Checkpoint File Schema]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#last-checkpoint-file-schema
-#[derive(Debug)]
+#[derive(Debug, delta_kernel_derive::ToSchema, delta_kernel_derive::TryFromStructData)]
 pub struct LastCheckpointHintStats {
     /// The total number of actions stored in the checkpoint (including actions created
     /// outside the reconciliation iterator, e.g. sidecar actions).
@@ -232,6 +237,20 @@ impl LastCheckpointHintStats {
             num_of_add_files: state.add_actions_count(),
         })
     }
+
+    fn validate(&self) -> KernelResult<()> {
+        if self.num_actions < 0
+            || self.size_in_bytes < 0
+            || self.num_of_add_files < 0
+            || self.num_of_add_files > self.num_actions
+            || self.num_actions - self.num_of_add_files < 2
+        {
+            return Err(KernelError::checkpoint_write(format!(
+                "Invalid checkpoint statistics: {self:?}"
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -283,7 +302,7 @@ pub enum CheckpointSpec {
 ///
 /// Note: "File actions" here means `add` and `remove` actions. "Non-file actions" means
 /// the rest (`protocol`, `metaData`, `txn`, etc.).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum V2CheckpointConfig {
     /// Write a V2 checkpoint without sidecar files.
     NoSidecar,
@@ -372,6 +391,8 @@ pub struct CheckpointWriter {
 
     schema_context: CheckpointSchemaContext,
     read_schema: SchemaRef,
+    #[cfg(feature = "declarative-plans")]
+    v2_checkpoint_config: V2CheckpointConfig,
 }
 
 impl RetentionCalculator for CheckpointWriter {
@@ -404,6 +425,8 @@ impl CheckpointWriter {
             snapshot,
             schema_context,
             read_schema,
+            #[cfg(feature = "declarative-plans")]
+            v2_checkpoint_config: V2CheckpointConfig::NoSidecar,
         })
     }
 
@@ -552,6 +575,8 @@ impl CheckpointWriter {
 
     /// Finalizes checkpoint creation by saving metadata about the checkpoint.
     ///
+    /// Rejects negative statistics or counts that leave fewer than two non-Add actions.
+    ///
     /// # Important
     /// This method **must** be called only after:
     /// 1. The checkpoint data iterator has been fully exhausted
@@ -571,6 +596,8 @@ impl CheckpointWriter {
         engine: &dyn Engine,
         last_checkpoint_stats: &LastCheckpointHintStats,
     ) -> KernelResult<()> {
+        last_checkpoint_stats.validate()?;
+
         // Skip writing `_last_checkpoint` if the existing hint already points to a newer
         // checkpoint, to avoid regressing the hint.
         let checkpoint_version = self.snapshot.version();
