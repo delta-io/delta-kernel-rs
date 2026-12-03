@@ -34,6 +34,24 @@ pub enum ColumnMappingMode {
     Name,
 }
 
+#[derive(Debug, Display, EnumString, Copy, Clone, PartialEq, Eq)]
+#[strum(serialize_all = "camelCase")]
+enum PropertyColumnMappingMode {
+    None,
+    Id,
+    Name,
+}
+
+impl From<PropertyColumnMappingMode> for ColumnMappingMode {
+    fn from(mode: PropertyColumnMappingMode) -> Self {
+        match mode {
+            PropertyColumnMappingMode::None => Self::None,
+            PropertyColumnMappingMode::Id => Self::Id,
+            PropertyColumnMappingMode::Name => Self::Name,
+        }
+    }
+}
+
 /// Maximum legal `delta.columnMapping.id` value per the Delta protocol, which restricts the id
 /// to a 32-bit non-negative integer
 /// (see <https://github.com/delta-io/delta/blob/master/PROTOCOL.md#column-mapping>). Kernel
@@ -359,11 +377,14 @@ pub(crate) fn get_column_mapping_mode_from_properties(
     properties: &HashMap<String, String>,
 ) -> KernelResult<ColumnMappingMode> {
     match properties.get(COLUMN_MAPPING_MODE) {
-        Some(mode_str) => mode_str.parse::<ColumnMappingMode>().map_err(|_| {
-            KernelError::generic(format!(
-                "Invalid column mapping mode '{mode_str}'. Must be one of: none, name, id"
-            ))
-        }),
+        Some(mode_str) => mode_str
+            .parse::<PropertyColumnMappingMode>()
+            .map(ColumnMappingMode::from)
+            .map_err(|_| {
+                KernelError::generic(format!(
+                    "Invalid column mapping mode '{mode_str}'. Must be one of: none, name, id"
+                ))
+            }),
         None => Ok(ColumnMappingMode::None),
     }
 }
