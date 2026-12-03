@@ -1,12 +1,11 @@
 //! Metrics for scan log replay operations.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tracing::info;
 
-use crate::metrics::{MetricContext, MetricId, ScanMetadataCompleted, ScanType, TableType};
+use crate::metrics::{MetricContext, ScanMetadataCompleted, ScanType, TableType};
 
 /// Metrics collected during scan log replay. Metrics are updated and read using relaxed ordering
 /// to keep updates fast across parallel executing threads.
@@ -130,17 +129,13 @@ impl ScanMetrics {
     /// a phase of parallel scan metadata replay.
     pub(crate) fn to_event(
         &self,
-        operation_id: MetricId,
+        ctx: MetricContext,
         is_catalog_managed: bool,
-        correlation_id: Option<Arc<str>>,
         scan_type: ScanType,
         duration: Duration,
     ) -> ScanMetadataCompleted {
         ScanMetadataCompleted {
-            ctx: MetricContext {
-                correlation_id,
-                ..MetricContext::new(operation_id)
-            },
+            ctx,
             table_type: TableType::from_catalog_managed(is_catalog_managed),
             scan_type,
             duration,
@@ -206,6 +201,7 @@ impl ScanMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metrics::MetricId;
 
     #[test]
     fn reset_counters_clears_phase_metrics_and_preserves_peak() {
@@ -222,7 +218,12 @@ mod tests {
 
         metrics.reset_counters();
 
-        let event = metrics.to_event(MetricId::new(), false, None, ScanType::Full, Duration::ZERO);
+        let event = metrics.to_event(
+            MetricContext::new(MetricId::new()),
+            false,
+            ScanType::Full,
+            Duration::ZERO,
+        );
         assert_eq!(event.num_add_files_seen, 0);
         assert_eq!(event.num_add_files_seen_from_delta_files, 0);
         assert_eq!(event.num_selected_add_files, 0);

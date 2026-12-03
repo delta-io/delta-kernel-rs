@@ -523,6 +523,7 @@ mod tests {
         let (engine, snapshot, _tempdir) = load_test_table("v2-checkpoints-json-with-sidecars")?;
 
         let scan = snapshot
+            .clone()
             .scan_builder()
             .with_correlation_id("scan-corr-xyz")
             .build()?;
@@ -550,6 +551,22 @@ mod tests {
         let correlation_for = |phase: ScanType| {
             reporter.events().into_iter().find_map(|e| match e {
                 MetricEvent::ScanMetadataCompleted(s) if s.scan_type == phase => {
+                    assert_eq!(
+                        s.ctx.table_id.as_deref(),
+                        if with_serde && phase == ScanType::ParallelPhase {
+                            None
+                        } else {
+                            Some(snapshot.table_configuration().metadata().id())
+                        }
+                    );
+                    assert_eq!(
+                        s.ctx.table_path.as_deref(),
+                        if with_serde && phase == ScanType::ParallelPhase {
+                            None
+                        } else {
+                            Some(snapshot.table_root().as_str())
+                        }
+                    );
                     Some(s.ctx.correlation_id)
                 }
                 _ => None,

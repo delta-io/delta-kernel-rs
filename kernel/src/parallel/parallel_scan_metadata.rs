@@ -6,7 +6,7 @@ use tracing::{Span, info_span};
 
 use crate::log_replay::{ActionsBatch, ParallelLogReplayProcessor};
 use crate::metrics::events::emit_scan_metadata_completed;
-use crate::metrics::{MetricId, ScanType};
+use crate::metrics::{MetricContext, MetricId, ScanType};
 use crate::parallel::parallel_phase::ParallelPhase;
 use crate::parallel::sequential_phase::{AfterSequential, SequentialPhase};
 use crate::scan::ScanMetadata;
@@ -34,20 +34,16 @@ pub enum AfterSequentialScanMetadata {
 /// a distributed phase is needed.
 pub struct SequentialScanMetadata {
     pub(crate) sequential: SequentialPhase,
-    operation_id: MetricId,
-    /// Opaque, caller-supplied correlation id propagated to both phases' metric events.
-    correlation_id: Option<Arc<str>>,
+    ctx: MetricContext,
     start: Instant,
     span: Span,
 }
 
 impl SequentialScanMetadata {
-    pub(crate) fn new(sequential: SequentialPhase, correlation_id: Option<Arc<str>>) -> Self {
-        let operation_id = MetricId::new();
+    pub(crate) fn new(sequential: SequentialPhase, ctx: MetricContext) -> Self {
         Self {
             sequential,
-            operation_id,
-            correlation_id,
+            ctx,
             start: Instant::now(),
             // TODO: Associate a unique scan ID with this span to correlate sequential and parallel
             // phases
@@ -60,9 +56,8 @@ impl SequentialScanMetadata {
         match self.sequential.finish()? {
             AfterSequential::Done(processor) => {
                 let event = processor.get_metrics().to_event(
-                    self.operation_id,
+                    self.ctx,
                     processor.is_catalog_managed(),
-                    self.correlation_id,
                     ScanType::SequentialPhase,
                     self.start.elapsed(),
                 );
@@ -74,9 +69,8 @@ impl SequentialScanMetadata {
             }
             AfterSequential::Parallel { processor, files } => {
                 let event = processor.get_metrics().to_event(
-                    self.operation_id,
+                    self.ctx.clone(),
                     processor.is_catalog_managed(),
-                    self.correlation_id.clone(),
                     ScanType::SequentialPhase,
                     self.start.elapsed(),
                 );
@@ -89,8 +83,7 @@ impl SequentialScanMetadata {
                 Ok(AfterSequentialScanMetadata::Parallel {
                     state: Box::new(ParallelState {
                         inner: processor,
-                        operation_id: self.operation_id,
-                        correlation_id: self.correlation_id,
+                        ctx: self.ctx,
                         parallel_start: Instant::now(),
                     }),
                     files,
@@ -115,12 +108,8 @@ impl Iterator for SequentialScanMetadata {
 /// in Arc and shared across threads for local parallel processing.
 pub struct ParallelState {
     inner: ScanLogReplayProcessor,
-    /// Operation ID inherited from the sequential phase for event correlation.
-    operation_id: MetricId,
-    /// Opaque, caller-supplied correlation id inherited from the sequential phase. Does not
-    /// survive the serialization boundary; a reconstructed state carries `None` (tracked in
-    /// #2736).
-    correlation_id: Option<Arc<str>>,
+    // Inherited across local phases; identity serialization is tracked in #2736.
+    ctx: MetricContext,
     /// Start time for the parallel phase, set when this state is created.
     parallel_start: Instant,
 }
@@ -156,9 +145,8 @@ impl ParallelState {
     /// ```
     pub fn log_metrics(&self) {
         let event = self.inner.get_metrics().to_event(
-            self.operation_id,
+            self.ctx.clone(),
             self.inner.is_catalog_managed(),
-            self.correlation_id.clone(),
             ScanType::ParallelPhase,
             self.parallel_start.elapsed(),
         );
@@ -203,10 +191,9 @@ impl ParallelState {
         let inner = ScanLogReplayProcessor::from_serializable_state(engine, state)?;
         Ok(Self {
             inner,
-            // Neither operation_id nor correlation_id survive the serialization boundary today; a
-            // reconstructed state starts a fresh operation_id and has no correlation_id (#2736).
-            operation_id: MetricId::new(),
-            correlation_id: None,
+            // Reconstruction starts a fresh operation_id without correlation_id, table_id, or
+            // table_path; their serialization is tracked in #2736.
+            ctx: MetricContext::new(MetricId::new()),
             parallel_start: Instant::now(),
         })
     }
@@ -231,6 +218,8 @@ impl ParallelState {
     ///
     /// This is a convenience method that combines JSON deserialization with
     /// `from_serializable_state()`. The bytes must have been produced by `into_bytes()`.
+    /// Scan metric events from the reconstructed state have no `table_id` or `table_path`;
+    /// table identity is not serialized.
     ///
     /// # Parameters
     /// - `engine`: Engine for creating evaluators and filters

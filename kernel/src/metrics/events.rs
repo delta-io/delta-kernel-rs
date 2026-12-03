@@ -15,7 +15,7 @@
 
 use std::fmt;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use delta_kernel_derive::internal_api;
@@ -107,6 +107,9 @@ pub struct MetricContext {
     pub table_path: Option<Arc<str>>,
 }
 
+const TABLE_ID_FIELD: &str = "table_id";
+const TABLE_PATH_FIELD: &str = "table_path";
+
 impl MetricContext {
     /// Create a context for an operation, without caller or table identifiers.
     pub fn new(operation_id: MetricId) -> Self {
@@ -118,15 +121,37 @@ impl MetricContext {
         }
     }
 
+    fn record_str(&mut self, name: &str, value: &str) -> bool {
+        let field = match name {
+            TABLE_ID_FIELD => &mut self.table_id,
+            TABLE_PATH_FIELD => &mut self.table_path,
+            _ => return false,
+        };
+        *field = (!value.is_empty()).then(|| value.into());
+        true
+    }
+
     pub(crate) fn from_attrs(attrs: &Attributes<'_>) -> Self {
         Self {
             correlation_id: correlation_id_from_attrs(attrs),
+            table_id: table_id_from_attrs(attrs),
+            table_path: optional_id_from_attrs(attrs, TABLE_PATH_FIELD),
             ..Self::new(MetricId::from_attrs(attrs))
         }
     }
 }
 
 /// Metric events emitted during Delta Kernel operations.
+///
+/// Table-attributed read events use the table root as `table_path` and Delta `Metadata.id` as
+/// `table_id`. The ID is absent until metadata is available. Events emitted before resolution
+/// are not backfilled. Incremental loads can report their input snapshot's ID; a successful CRC
+/// read reports the ID from that CRC. A root that fails URI parsing is retained as supplied on
+/// the snapshot failure event. Reporters receive these values without redaction.
+///
+/// Scan events from a [`ParallelState`](crate::scan::ParallelState) reconstructed with
+/// [`from_bytes`](crate::scan::ParallelState::from_bytes) have neither `table_id` nor
+/// `table_path`; table identity is not serialized.
 #[derive(Debug, Clone)]
 pub enum MetricEvent {
     LogSegmentLoadSuccess(LogSegmentLoadSuccess),
@@ -164,6 +189,16 @@ pub enum MetricEvent {
 }
 
 impl MetricEvent {
+    /// The Delta metadata ID, when available at emission.
+    pub fn table_id(&self) -> Option<&str> {
+        self.context().table_id.as_deref()
+    }
+
+    /// The table root, excluding log-file and partition paths.
+    pub fn table_path(&self) -> Option<&str> {
+        self.context().table_path.as_deref()
+    }
+
     /// Return the context carried by this event, including failure outcomes.
     pub fn context(&self) -> &MetricContext {
         match self {
@@ -191,6 +226,39 @@ impl MetricEvent {
             Self::StorageListCompleted(event) => &event.ctx,
             Self::StorageReadCompleted(event) => &event.ctx,
             Self::StorageCopyCompleted(event) => &event.ctx,
+            Self::DomainMetadataLoadFailure { ctx } | Self::SetTransactionLoadFailure { ctx } => {
+                ctx
+            }
+        }
+    }
+
+    // Late span records can resolve table identity after the event is constructed.
+    fn context_mut(&mut self) -> &mut MetricContext {
+        match self {
+            Self::LogSegmentLoadSuccess(event) => &mut event.ctx,
+            Self::LogSegmentLoadFailure(event) => &mut event.ctx,
+            Self::ProtocolMetadataLoadSuccess(event) => &mut event.ctx,
+            Self::ProtocolMetadataLoadFailure(event) => &mut event.ctx,
+            Self::SnapshotBuildSuccess(event) => &mut event.ctx,
+            Self::SnapshotBuildFailure(event) => &mut event.ctx,
+            Self::TransactionCommitSuccess(event) => &mut event.ctx,
+            Self::TransactionCommitFailure(event) => &mut event.ctx,
+            Self::DomainMetadataLoadSuccess(event) => &mut event.ctx,
+            Self::SetTransactionLoadSuccess(event) => &mut event.ctx,
+            Self::CrcReadSuccess(event) => &mut event.ctx,
+            Self::CrcReadFailure(event) => &mut event.ctx,
+            Self::LastCheckpointReadCompleted(event) => &mut event.ctx,
+            Self::CheckpointWriteSuccess(event) => &mut event.ctx,
+            Self::CheckpointWriteFailure(event) => &mut event.ctx,
+            Self::ChecksumWriteSuccess(event) => &mut event.ctx,
+            Self::ChecksumWriteFailure(event) => &mut event.ctx,
+            Self::JsonReadCompleted(event) => &mut event.ctx,
+            Self::ParquetReadCompleted(event) => &mut event.ctx,
+            Self::ScanMetadataCompleted(event) => &mut event.ctx,
+            Self::ScanPlanGenerationCompleted(event) => &mut event.ctx,
+            Self::StorageListCompleted(event) => &mut event.ctx,
+            Self::StorageReadCompleted(event) => &mut event.ctx,
+            Self::StorageCopyCompleted(event) => &mut event.ctx,
             Self::DomainMetadataLoadFailure { ctx } | Self::SetTransactionLoadFailure { ctx } => {
                 ctx
             }
@@ -308,6 +376,9 @@ impl MetricEvent {
     }
 
     pub(crate) fn record_str(&mut self, name: &str, value: &str) -> Result<(), &'static str> {
+        if self.context_mut().record_str(name, value) {
+            return Ok(());
+        }
         if let Self::LastCheckpointReadCompleted(e) = self {
             return e.record_str(name, value);
         }
@@ -910,6 +981,9 @@ impl Visit for LogSegmentLoadSuccess {
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
+        if self.ctx.record_str(field.name(), value) {
+            return;
+        }
         match field.name() {
             CORRELATION_ID_FIELD if !value.is_empty() => {
                 self.ctx.correlation_id = Some(value.into())
@@ -1078,6 +1152,9 @@ impl Visit for ProtocolMetadataLoadSuccess {
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
+        if self.ctx.record_str(field.name(), value) {
+            return;
+        }
         match field.name() {
             CORRELATION_ID_FIELD if !value.is_empty() => {
                 self.ctx.correlation_id = Some(value.into())
@@ -2079,8 +2156,41 @@ impl fmt::Display for TableType {
 pub struct SnapshotLoadMetricContext {
     pub(crate) operation_id: MetricId,
     pub(crate) correlation_id: Option<Arc<str>>,
+    pub(crate) input_table_id: Option<Arc<str>>,
+    // Clones share only this build's resolution; already-emitted events keep their own values.
+    pub(crate) resolved_table_id: Arc<OnceLock<Arc<str>>>,
+    pub(crate) table_path: Option<Arc<str>>,
     pub(crate) is_catalog_managed: bool,
     pub(crate) load_type: SnapshotLoadType,
+}
+
+impl SnapshotLoadMetricContext {
+    pub(crate) fn new(
+        ctx: MetricContext,
+        is_catalog_managed: bool,
+        load_type: SnapshotLoadType,
+    ) -> Self {
+        Self {
+            operation_id: ctx.operation_id,
+            correlation_id: ctx.correlation_id,
+            input_table_id: ctx.table_id,
+            resolved_table_id: Default::default(),
+            table_path: ctx.table_path,
+            is_catalog_managed,
+            load_type,
+        }
+    }
+
+    pub(crate) fn table_id(&self) -> Option<&str> {
+        self.resolved_table_id
+            .get()
+            .map(AsRef::as_ref)
+            .or(self.input_table_id.as_deref())
+    }
+
+    pub(crate) fn resolve_table_id(&self, table_id: &str) {
+        let _ = self.resolved_table_id.set(table_id.into());
+    }
 }
 
 #[cfg(test)]
@@ -2088,12 +2198,11 @@ impl SnapshotLoadMetricContext {
     /// A context seeded with a nil `operation_id` for tests that exercise the load chain without
     /// asserting on the id.
     pub(crate) fn for_test() -> Self {
-        Self {
-            operation_id: MetricId::nil(),
-            correlation_id: None,
-            is_catalog_managed: false,
-            load_type: SnapshotLoadType::default(),
-        }
+        Self::new(
+            MetricContext::new(MetricId::nil()),
+            false,
+            SnapshotLoadType::default(),
+        )
     }
 }
 
@@ -2137,19 +2246,29 @@ pub(crate) const CORRELATION_ID_FIELD: &str = "correlation_id";
 /// Extract the optional caller-supplied correlation id from span attributes; empty or absent
 /// yields `None`.
 pub(crate) fn correlation_id_from_attrs(attrs: &Attributes<'_>) -> Option<Arc<str>> {
-    #[derive(Default)]
-    struct CorrelationIdVisitor(Option<Arc<str>>);
-    impl Visit for CorrelationIdVisitor {
+    optional_id_from_attrs(attrs, CORRELATION_ID_FIELD)
+}
+
+fn table_id_from_attrs(attrs: &Attributes<'_>) -> Option<Arc<str>> {
+    optional_id_from_attrs(attrs, TABLE_ID_FIELD)
+}
+
+fn optional_id_from_attrs(attrs: &Attributes<'_>, name: &'static str) -> Option<Arc<str>> {
+    struct IdVisitor {
+        name: &'static str,
+        value: Option<Arc<str>>,
+    }
+    impl Visit for IdVisitor {
         fn record_str(&mut self, field: &Field, value: &str) {
-            if field.name() == CORRELATION_ID_FIELD && !value.is_empty() {
-                self.0 = Some(value.into());
+            if field.name() == self.name && !value.is_empty() {
+                self.value = Some(value.into());
             }
         }
         fn record_debug(&mut self, _field: &Field, _value: &dyn fmt::Debug) {}
     }
-    let mut v = CorrelationIdVisitor::default();
-    attrs.record(&mut v);
-    v.0
+    let mut visitor = IdVisitor { name, value: None };
+    attrs.record(&mut visitor);
+    visitor.value
 }
 
 pub(crate) fn load_type_from_attrs(attrs: &Attributes<'_>) -> SnapshotLoadType {
@@ -2222,6 +2341,8 @@ impl ScanMetadataCompleted {
         Self {
             ctx: MetricContext {
                 correlation_id: v.correlation_id,
+                table_id: table_id_from_attrs(attrs),
+                table_path: optional_id_from_attrs(attrs, TABLE_PATH_FIELD),
                 ..MetricContext::new(MetricId(v.operation_id))
             },
             table_type: TableType::from_catalog_managed(v.is_catalog_managed),
@@ -2566,6 +2687,8 @@ pub(crate) fn emit_scan_metadata_completed(e: &ScanMetadataCompleted) {
         operation_id = %e.ctx.operation_id,
         is_catalog_managed = e.table_type.is_catalog_managed(),
         correlation_id = e.ctx.correlation_id.as_deref().unwrap_or(""),
+        table_id = e.ctx.table_id.as_deref().unwrap_or(""),
+        table_path = e.ctx.table_path.as_deref().unwrap_or(""),
         scan_type = %e.scan_type,
         duration_ns = e.duration.as_nanos() as u64,
         num_add_files_seen = e.num_add_files_seen,
@@ -2597,6 +2720,8 @@ pub(crate) fn emit_log_segment_load(
         operation_id = %ctx.operation_id,
         is_catalog_managed = ctx.is_catalog_managed,
         correlation_id = ctx.correlation_id.as_deref().unwrap_or(""),
+        table_id = ctx.table_id().unwrap_or(""),
+        table_path = ctx.table_path.as_deref().unwrap_or(""),
         load_type = ctx.load_type.as_ref(),
         num_commit_files = segment.listed.ascending_commit_files.len() as u64,
         num_checkpoint_files = segment.listed.checkpoint_parts.len() as u64,
@@ -2618,6 +2743,8 @@ pub(crate) fn emit_log_segment_load_failure(ctx: &SnapshotLoadMetricContext, dur
         operation_id = %ctx.operation_id,
         is_catalog_managed = ctx.is_catalog_managed,
         correlation_id = ctx.correlation_id.as_deref().unwrap_or(""),
+        table_id = ctx.table_id().unwrap_or(""),
+        table_path = ctx.table_path.as_deref().unwrap_or(""),
         load_type = ctx.load_type.as_ref(),
         duration_ns = duration.as_nanos() as u64,
     );
@@ -2639,6 +2766,8 @@ pub(crate) fn emit_protocol_metadata_load(
         operation_id = %ctx.operation_id,
         is_catalog_managed = ctx.is_catalog_managed,
         correlation_id = ctx.correlation_id.as_deref().unwrap_or(""),
+        table_id = ctx.table_id().unwrap_or(""),
+        table_path = ctx.table_path.as_deref().unwrap_or(""),
         load_type = ctx.load_type.as_ref(),
         pm_source = source.as_ref(),
         duration_ns = duration.as_nanos() as u64,
@@ -2660,6 +2789,8 @@ pub(crate) fn emit_protocol_metadata_load_failure(
         operation_id = %ctx.operation_id,
         is_catalog_managed = ctx.is_catalog_managed,
         correlation_id = ctx.correlation_id.as_deref().unwrap_or(""),
+        table_id = ctx.table_id().unwrap_or(""),
+        table_path = ctx.table_path.as_deref().unwrap_or(""),
         load_type = ctx.load_type.as_ref(),
         duration_ns = duration.as_nanos() as u64,
     );
@@ -3079,13 +3210,50 @@ mod tests {
         else {
             panic!("expected TransactionCommitFailure");
         };
-
-        // THEN: the failure retains every context field.
         assert_eq!(failure.ctx.correlation_id.as_deref(), Some("commit-req-2"));
         assert_eq!(failure.ctx, ctx);
-
-        // GIVEN: the other success variants carry the same context.
+        // GIVEN: operation identity on lifecycle, lookup, and handler events.
+        let mut commit = commit_success(ctx.operation_id);
+        commit.ctx = ctx.clone();
         let events = [
+            MetricEvent::TransactionCommitSuccess(commit),
+            MetricEvent::SnapshotBuildSuccess(SnapshotBuildSuccess {
+                ctx: ctx.clone(),
+                table_type: TableType::PathBased,
+                load_type: SnapshotLoadType::Full,
+                version: 3,
+                duration: Duration::ZERO,
+            }),
+            MetricEvent::LastCheckpointReadCompleted(LastCheckpointReadCompleted {
+                ctx: ctx.clone(),
+                outcome: LastCheckpointReadOutcome::Success,
+                duration: Duration::ZERO,
+            }),
+            MetricEvent::JsonReadCompleted(JsonReadCompleted {
+                ctx: ctx.clone(),
+                num_files: 2,
+                bytes_read: 37,
+            }),
+            MetricEvent::ParquetReadCompleted(ParquetReadCompleted {
+                ctx: ctx.clone(),
+                num_files: 2,
+                bytes_read: 37,
+            }),
+            MetricEvent::StorageListCompleted(StorageListCompleted {
+                ctx: ctx.clone(),
+                duration: Duration::ZERO,
+                num_files: 2,
+            }),
+            MetricEvent::StorageReadCompleted(StorageReadCompleted {
+                ctx: ctx.clone(),
+                duration: Duration::ZERO,
+                num_files: 2,
+                bytes_read: 37,
+            }),
+            MetricEvent::StorageCopyCompleted(StorageCopyCompleted {
+                ctx: ctx.clone(),
+                duration: Duration::ZERO,
+            }),
             MetricEvent::LogSegmentLoadSuccess(LogSegmentLoadSuccess {
                 ctx: ctx.clone(),
                 ..LogSegmentLoadSuccess::empty()
@@ -3127,14 +3295,31 @@ mod tests {
                 duration: Duration::ZERO,
             }),
         ];
-        for event in events {
+        // WHEN: table identity is updated and cleared, then the event reports failure.
+        for mut event in events {
             assert_eq!(event.context(), &ctx);
-
-            // WHEN: each event is converted to a failure.
+            for field in [TABLE_ID_FIELD, TABLE_PATH_FIELD] {
+                event.record_str(field, "updated").unwrap();
+                assert_eq!(event.context().operation_id, ctx.operation_id);
+                assert_eq!(event.context().correlation_id, ctx.correlation_id);
+                event.record_str(field, "").unwrap();
+                if field == TABLE_ID_FIELD {
+                    assert_eq!(event.table_id(), None);
+                } else {
+                    assert_eq!(event.table_path(), None);
+                }
+            }
+            *event.context_mut() = ctx.clone();
             let mut failure = event.into_failure();
-
-            // THEN: both the conversion and a repeated conversion preserve the context.
             assert_eq!(failure.context(), &ctx);
+            failure.record_str(TABLE_ID_FIELD, "late-failure").unwrap();
+            assert_eq!(failure.table_id(), Some("late-failure"));
+            failure
+                .record_str(TABLE_PATH_FIELD, "memory:///late/")
+                .unwrap();
+            assert_eq!(failure.table_path(), Some("memory:///late/"));
+            *failure.context_mut() = ctx.clone();
+            // THEN: request and operation identity survive late updates and repeated failure.
             assert_eq!(failure.clone().into_failure().context(), &ctx);
             if let MetricEvent::CrcReadFailure(_) = failure {
                 // WHEN: the CRC failure is reclassified.

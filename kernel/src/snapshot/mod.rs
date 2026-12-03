@@ -632,6 +632,10 @@ impl Snapshot {
                 })?,
         };
 
+        if let Some(metadata) = &metadata {
+            metric_context.resolve_table_id(metadata.id());
+        }
+
         // Fresh snapshot creation requires both Protocol and Metadata to be present.
         let fail = |e| {
             emit_protocol_metadata_load_failure(metric_context, pm_start.elapsed());
@@ -1269,7 +1273,7 @@ impl Snapshot {
         name = DOMAIN_METADATA_LOADED_SPAN,
         skip_all,
         err,
-        fields(report, operation_id = %MetricId::new(), correlation_id = correlation_id.unwrap_or(""), from_cache, num_domains_returned)
+        fields(report, operation_id = %MetricId::new(), correlation_id = correlation_id.unwrap_or(""), from_cache, num_domains_returned, table_id = self.table_configuration().metadata().id(), table_path = self.table_root().as_str())
     )]
     fn get_domain_metadatas_internal(
         &self,
@@ -1770,8 +1774,10 @@ impl Snapshot {
     /// its log segment. On [`ChecksumWriteResult::AlreadyExists`], the original snapshot is
     /// returned unchanged.
     ///
-    /// Reports one [`crate::metrics::MetricEvent::ChecksumWriteSuccess`] or
-    /// [`crate::metrics::MetricEvent::ChecksumWriteFailure`] event when the call returns.
+    /// Reports one
+    /// [`MetricEvent::ChecksumWriteSuccess`](crate::metrics::MetricEvent::ChecksumWriteSuccess) or
+    /// [`MetricEvent::ChecksumWriteFailure`](crate::metrics::MetricEvent::ChecksumWriteFailure)
+    /// event when the call returns.
     ///
     /// # Errors
     ///
@@ -1817,13 +1823,14 @@ impl Snapshot {
             Ok(bytes_written) => {
                 info!("Wrote CRC file at {}", crc_path.location);
                 let new_log_segment = self.log_segment.try_new_with_crc_file(crc_path)?;
-                let new_snapshot = Arc::new(Snapshot::new_with_crc(
+                let new_snapshot = Snapshot::new_with_crc(
                     new_log_segment,
                     self.table_configuration().clone(),
                     Some(crc),
                     self.built_as_latest,
                     self.skipped_new_checkpoints,
-                )?);
+                )?;
+                let new_snapshot = Arc::new(new_snapshot);
                 tracing::Span::current().record("bytes_written", bytes_written);
                 Ok((ChecksumWriteResult::Written, new_snapshot))
             }
@@ -2250,13 +2257,14 @@ impl Snapshot {
             return Ok(Arc::clone(self));
         };
 
-        Ok(Arc::new(Snapshot::new_with_crc(
+        let snapshot = Snapshot::new_with_crc(
             log_segment,
             self.table_configuration().clone(),
             self.base_crc().cloned(),
             self.built_as_latest,
             self.skipped_new_checkpoints,
-        )?))
+        )?;
+        Ok(Arc::new(snapshot))
     }
 }
 
@@ -2303,6 +2311,7 @@ mod tests {
     use crate::last_checkpoint_hint::LastCheckpointHint;
     use crate::log_segment::LogSegment;
     use crate::log_segment_files::LogSegmentFiles;
+    use crate::metrics::MetricEvent;
     use crate::object_store::ObjectStoreExt as _;
     use crate::object_store::memory::InMemory;
     use crate::object_store::path::Path;
@@ -2315,9 +2324,9 @@ mod tests {
     use crate::table_properties::ENABLE_IN_COMMIT_TIMESTAMPS;
     use crate::transaction::create_table::create_table;
     use crate::unit_test_utils::{
-        Action, MockProtocolBuilder, MockTableConfigurationBuilder,
-        assert_result_error_with_message, create_log_path, metadata_action, serialize_actions,
-        string_array_to_engine_data,
+        Action, CapturingReporter, MockProtocolBuilder, MockTableConfigurationBuilder,
+        assert_result_error_with_message, create_log_path, install_thread_local_metrics_reporter,
+        metadata_action, serialize_actions, string_array_to_engine_data,
     };
     use crate::utils::FoldWithOption as _;
     use crate::{FilteredEngineData, KernelError, Result};
@@ -3704,28 +3713,56 @@ mod tests {
     }
 
     #[test]
-    fn test_new_post_commit_simple() {
-        // GIVEN
-        let path = std::fs::canonicalize(PathBuf::from("./tests/data/basic_partitioned/")).unwrap();
-        let url = url::Url::from_directory_path(path).unwrap();
-        let engine = SyncEngine::new();
-        let base_snapshot = Snapshot::builder_for(url.clone()).build(&engine).unwrap();
-        let next_version = base_snapshot.version() + 1;
+    fn test_post_commit_snapshot_retains_identity_through_writes() -> Result<()> {
+        let engine = SyncEngine::in_memory();
+        let root = "memory:///orders/";
+        let metadata = schema_ref! { nullable "id": INTEGER };
+        create_table(root, metadata, "test", true)
+            .build(&engine, Box::new(FileSystemCommitter::new()))?
+            .commit(&engine)?
+            .unwrap_committed();
 
-        // WHEN
-        let fake_new_commit = ParsedLogPath::create_parsed_published_commit(&url, next_version);
-        let post_commit_snapshot = base_snapshot
-            .new_post_commit(
-                fake_new_commit,
-                CrcDelta::default(),
-                #[cfg(feature = "adaptive-metadata-in-dev")]
-                None,
-            )
-            .unwrap();
+        let source = Snapshot::builder_for(root).build(&engine)?;
+        let table_id = source.table_configuration().metadata().id().to_owned();
+        let next_version = source.version() + 1;
+        let committed = source
+            .update_table(UpdateTableOperation::Write, "test", false)
+            .with_table_properties_added([("test.property", "value")])
+            .build(&engine, Box::new(FileSystemCommitter::new()))?
+            .commit(&engine)?
+            .unwrap_post_commit_snapshot();
+        assert_eq!(committed.version(), next_version);
+        assert_eq!(committed.log_segment().end_version, next_version);
 
-        // THEN
-        assert_eq!(post_commit_snapshot.version(), next_version);
-        assert_eq!(post_commit_snapshot.log_segment().end_version, next_version);
+        let (checkpoint_result, checkpointed) = committed.checkpoint(&engine, None)?;
+        assert!(matches!(checkpoint_result, CheckpointWriteResult::Written));
+        let (checksum_result, checksummed) = checkpointed.write_checksum(&engine)?;
+        assert!(matches!(checksum_result, ChecksumWriteResult::Written));
+
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        for snapshot in [committed, checkpointed, checksummed] {
+            assert_eq!(snapshot.table_root().as_str(), root);
+            snapshot
+                .scan_builder()
+                .build()?
+                .scan_metadata(&engine)?
+                .collect::<KernelResult<Vec<_>, _>>()?;
+        }
+        let scans = reporter
+            .events()
+            .into_iter()
+            .filter(|event| matches!(event, MetricEvent::ScanMetadataCompleted(_)))
+            .collect::<Vec<_>>();
+        assert_eq!(scans.len(), 3);
+        assert!(
+            scans
+                .iter()
+                .all(|event| event.table_id() == Some(table_id.as_str())
+                    && event.table_path() == Some(root))
+        );
+
+        Ok(())
     }
 
     // A post-commit snapshot built from a parent holding a stale base (not an at-version CRC)

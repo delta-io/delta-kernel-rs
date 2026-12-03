@@ -449,7 +449,9 @@ impl LastCheckpointHint {
             outcome,
             enable_call_frame,
             operation_id = %metric_context.operation_id,
-            correlation_id = metric_context.correlation_id.as_deref().unwrap_or("")
+            correlation_id = metric_context.correlation_id.as_deref().unwrap_or(""),
+            table_id = metric_context.table_id().unwrap_or(""),
+            table_path = metric_context.table_path.as_deref().unwrap_or("")
         ),
         err
     )]

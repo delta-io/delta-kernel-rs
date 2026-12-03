@@ -11,7 +11,7 @@ use crate::log_path::LogPath;
 use crate::log_segment::{LogSegment, validate_catalog_managed_log_tail};
 use crate::log_segment_files::CheckpointHandling;
 use crate::metrics::events::SNAPSHOT_COMPLETED_SPAN;
-use crate::metrics::{MetricId, SnapshotLoadMetricContext, SnapshotLoadType};
+use crate::metrics::{MetricContext, MetricId, SnapshotLoadMetricContext, SnapshotLoadType};
 use crate::path::DELTA_LOG_DIR_WITH_SLASH;
 use crate::snapshot::{SnapshotHint, SnapshotRef};
 use crate::utils::{PhantomType, is_absent_local_path, require, try_parse_uri};
@@ -330,9 +330,11 @@ impl<Mode> SnapshotBuilder<Mode> {
     /// returning a reference to an existing snapshot if the request to build a new snapshot
     /// matches the version of an existing snapshot.
     ///
-    /// Reports metrics: [`MetricEvent::SnapshotBuildSuccess`] or
-    /// [`MetricEvent::SnapshotBuildFailure`]. Events include `load_type`; hinted builds use
-    /// `snapshot_hint` and emit no child log-load events because they perform no engine I/O.
+    /// Reports metrics:
+    /// [`MetricEvent::SnapshotBuildSuccess`](crate::metrics::MetricEvent::SnapshotBuildSuccess) or
+    /// [`MetricEvent::SnapshotBuildFailure`](crate::metrics::MetricEvent::SnapshotBuildFailure).
+    /// Events include `load_type`; hinted builds use `snapshot_hint` and emit no child log-load
+    /// events because they perform no engine I/O.
     ///
     /// # Parameters
     ///
@@ -360,7 +362,7 @@ impl<Mode> SnapshotBuilder<Mode> {
     #[instrument(
         name = SNAPSHOT_COMPLETED_SPAN,
         skip_all,
-        fields(path = %self.table_path(), report, enable_call_frame, version = tracing::field::Empty, operation_id = %self.operation_id, is_catalog_managed = self.max_catalog_version.is_some(), correlation_id = self.correlation_id.as_deref().unwrap_or(""), load_type = self.load_type().as_ref()),
+        fields(path = %self.table_path(), report, enable_call_frame, version = tracing::field::Empty, table_id = tracing::field::Empty, table_path = self.table_path(), operation_id = %self.operation_id, is_catalog_managed = self.max_catalog_version.is_some(), correlation_id = self.correlation_id.as_deref().unwrap_or(""), load_type = self.load_type().as_ref()),
         err
     )]
     pub fn build(self, engine: &dyn Engine) -> Result<SnapshotRef> {
@@ -377,8 +379,34 @@ impl<Mode> SnapshotBuilder<Mode> {
             self.max_catalog_version
         );
 
-        let load_type = self.load_type();
+        let metric_context = SnapshotLoadMetricContext::new(
+            MetricContext {
+                operation_id: self.operation_id,
+                correlation_id: self.correlation_id.clone(),
+                table_id: self
+                    .existing_snapshot
+                    .as_ref()
+                    .map(|s| s.table_configuration().metadata().id().into()),
+                table_path: Some(self.table_path().into()),
+            },
+            self.max_catalog_version.is_some(),
+            self.load_type(),
+        );
+        let result = self.build_inner(engine, metric_context.clone());
+        if let Some(table_id) = metric_context.table_id() {
+            tracing::Span::current().record("table_id", table_id);
+        }
+        if let Ok(snapshot) = &result {
+            tracing::Span::current().record("table_path", snapshot.table_root().as_str());
+        }
+        result
+    }
 
+    fn build_inner(
+        self,
+        engine: &dyn Engine,
+        mut metric_context: SnapshotLoadMetricContext,
+    ) -> Result<SnapshotRef> {
         // Destructure self so fields can be moved independently
         let Self {
             table_root,
@@ -389,18 +417,11 @@ impl<Mode> SnapshotBuilder<Mode> {
             incremental_replay,
             checkpoint_handling,
             snapshot_hint,
-            operation_id,
-            correlation_id,
+            operation_id: _,
+            correlation_id: _,
             cancellation_token,
             mode: _,
         } = self;
-
-        let metric_context = SnapshotLoadMetricContext {
-            operation_id,
-            is_catalog_managed: max_catalog_version.is_some(),
-            correlation_id,
-            load_type,
-        };
 
         let snapshot = if let Some(snapshot_hint) = snapshot_hint {
             debug!(
@@ -444,6 +465,8 @@ impl<Mode> SnapshotBuilder<Mode> {
                 );
                 let table_url = try_parse_uri(&table_root)
                     .map_err(|error| classify_table_root_error(&table_root, error))?;
+                metric_context.table_path = Some(table_url.as_str().into());
+                tracing::Span::current().record("table_path", table_url.as_str());
                 let log_segment = LogSegment::for_snapshot(
                     engine.storage_handler().as_ref(),
                     table_url
@@ -460,7 +483,7 @@ impl<Mode> SnapshotBuilder<Mode> {
                     table_url,
                     log_segment,
                     engine,
-                    metric_context,
+                    metric_context.clone(),
                     incremental_replay,
                     built_as_latest,
                 )
@@ -485,13 +508,15 @@ impl<Mode> SnapshotBuilder<Mode> {
                     engine,
                     effective_version,
                     max_catalog_version,
-                    metric_context,
+                    metric_context.clone(),
                     incremental_replay,
                     checkpoint_handling,
                     built_as_latest,
                 )?
             }
         };
+
+        metric_context.resolve_table_id(snapshot.table_configuration().metadata().id());
 
         // Post-build validations for catalog-managed tables
         Self::validate_catalog_managed_build_result(&snapshot, version, max_catalog_version)?;
@@ -991,11 +1016,28 @@ pub(super) mod tests {
     ) {
         let dir = tempfile::tempdir().unwrap();
         let table_root = table_root(dir.path());
+        let (reporter, _guard) = measuring_reporter();
         let error = SnapshotBuilder::new_for(&table_root)
             .fold_with(version, SnapshotBuilder::at_version)
             .build(&SyncEngine::new())
             .unwrap_err();
         assert_path_does_not_exist(&error, &table_root, &expected_source);
+        let events = reporter.events();
+        let failure = events
+            .iter()
+            .find_map(|e| match e {
+                MetricEvent::SnapshotBuildFailure(e) => Some(e),
+                _ => None,
+            })
+            .unwrap();
+        let expected_path = crate::utils::try_parse_uri(&table_root)
+            .map(|url| url.to_string())
+            .unwrap_or(table_root);
+        assert_eq!(
+            failure.ctx.table_path.as_deref(),
+            Some(expected_path.as_str())
+        );
+        assert!(failure.ctx.table_id.is_none());
     }
 
     #[rstest::rstest]
@@ -1071,27 +1113,48 @@ pub(super) mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::no_metadata(false)]
+    #[case::metadata_without_protocol(true)]
     #[test_log::test(tokio::test)]
-    async fn protocol_metadata_load_failure_emits_metric_when_actions_absent()
-    -> KernelResult<(), Box<dyn std::error::Error>> {
+    async fn protocol_metadata_load_failure_emits_metric_when_actions_absent(
+        #[case] with_metadata: bool,
+    ) -> KernelResult<(), Box<dyn std::error::Error>> {
         let (engine, store, table_root) = setup_test();
-        // A commit with no protocol/metadata: the segment lists fine, then the read fails.
-        add_commit(
-            &table_root,
-            store.as_ref(),
-            0,
-            actions_to_string(vec![TestAction::Add("part-00000-test.parquet".into())]),
-        )
-        .await?;
+        let actions = if with_metadata {
+            actions_to_string(vec![TestAction::Metadata])
+                .lines()
+                .filter(|line| line.contains("metaData"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            actions_to_string(vec![TestAction::Add("part-00000-test.parquet".into())])
+        };
+        let expected_id = if with_metadata {
+            let action: serde_json::Value = serde_json::from_str(&actions)?;
+            Some(action["metaData"]["id"].as_str().unwrap().to_owned())
+        } else {
+            None
+        };
+        add_commit(&table_root, store.as_ref(), 0, actions).await?;
         let (reporter, _guard) = measuring_reporter();
 
         assert!(
-            SnapshotBuilder::new_for(table_root)
+            SnapshotBuilder::new_for(&table_root)
                 .build(engine.as_ref())
                 .is_err()
         );
 
         let events = reporter.events();
+        for event in events.iter().filter(|e| {
+            matches!(
+                e,
+                MetricEvent::ProtocolMetadataLoadFailure(_) | MetricEvent::SnapshotBuildFailure(_)
+            )
+        }) {
+            assert_eq!(event.table_id(), expected_id.as_deref());
+            assert_eq!(event.table_path(), Some(table_root.as_str()));
+        }
         assert!(
             events
                 .iter()
@@ -1107,24 +1170,80 @@ pub(super) mod tests {
         Ok(())
     }
 
+    #[rstest::rstest]
     #[test_log::test(tokio::test)]
-    async fn snapshot_update_from_existing_emits_metric()
-    -> KernelResult<(), Box<dyn std::error::Error>> {
+    async fn snapshot_update_from_existing_emits_metric(
+        #[values(false, true)] replace_metadata: bool,
+    ) -> KernelResult<(), Box<dyn std::error::Error>> {
+        // GIVEN: a cached snapshot and a later commit that may replace its metadata ctx.
         let (engine, store, table_root) = setup_test();
-        create_table(&store, &table_root).await?;
+        add_commit(
+            &table_root,
+            store.as_ref(),
+            0,
+            actions_to_string(vec![TestAction::Metadata]),
+        )
+        .await?;
 
         // Build v0 snapshot before installing the reporter so only the update is measured
-        let snap_v0 = SnapshotBuilder::new_for(table_root)
+        let snap_v0 = SnapshotBuilder::new_for(&table_root)
             .at_version(0)
             .build(engine.as_ref())?;
         assert_eq!(snap_v0.version(), 0);
 
+        let original_id = snap_v0.table_configuration().metadata().id().to_owned();
+        let mut metadata = serde_json::to_value(snap_v0.table_configuration().metadata())?;
+        let expected_id = if replace_metadata {
+            "e58de37b-9f37-4918-bbd7-a843fdc47228"
+        } else {
+            original_id.as_str()
+        };
+        metadata["id"] = json!(expected_id);
+        let actions = if replace_metadata {
+            json!({"metaData": metadata}).to_string()
+        } else {
+            actions_to_string(vec![TestAction::Add("part-00000-test.parquet".into())])
+        };
+        add_commit(&table_root, store.as_ref(), 1, actions).await?;
         let (reporter, _guard) = measuring_reporter();
 
+        // WHEN: the snapshot is refreshed and used for metadata and scan reads.
         let snap_v1 = SnapshotBuilder::new_from(snap_v0).build(engine.as_ref())?;
         assert_eq!(snap_v1.version(), 1);
 
+        snap_v1
+            .reader()
+            .get_domain_metadata("missing", engine.as_ref())?;
+        snap_v1
+            .scan_builder()
+            .build()?
+            .scan_metadata(engine.as_ref())?
+            .collect::<KernelResult<Vec<_>, _>>()?;
+        // THEN: early events retain the input ID and later events use the resolved metadata ID.
         let events = reporter.events();
+        let attributed = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    MetricEvent::LogSegmentLoadSuccess(_)
+                        | MetricEvent::ProtocolMetadataLoadSuccess(_)
+                        | MetricEvent::SnapshotBuildSuccess(_)
+                        | MetricEvent::DomainMetadataLoadSuccess(_)
+                        | MetricEvent::ScanMetadataCompleted(_)
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(attributed.len(), 5);
+        for event in attributed {
+            assert_eq!(event.table_path(), Some(table_root.as_str()));
+            let expected = if matches!(event, MetricEvent::LogSegmentLoadSuccess(_)) {
+                original_id.as_str()
+            } else {
+                expected_id
+            };
+            assert_eq!(event.table_id(), Some(expected));
+        }
         let (version, duration) = events
             .iter()
             .find_map(|e| match e {
@@ -1220,7 +1339,7 @@ pub(super) mod tests {
         create_table(&store, &table_root).await?;
 
         let (reporter, _guard) = measuring_reporter();
-        let _ = SnapshotBuilder::new_for(table_root)
+        let snapshot = SnapshotBuilder::new_for(table_root.clone())
             .fold_with(correlation_id, SnapshotBuilder::with_correlation_id)
             .build(engine.as_ref())?;
 
@@ -1241,6 +1360,44 @@ pub(super) mod tests {
                 _ => None,
             })
             .unwrap();
+        assert_eq!(
+            build.ctx.table_id.as_deref(),
+            Some(snapshot.table_configuration().metadata().id())
+        );
+        assert_eq!(
+            build.ctx.table_path.as_deref(),
+            Some(snapshot.table_root().as_str())
+        );
+        assert_eq!(hint.ctx.table_path, build.ctx.table_path);
+        assert_eq!(hint.ctx.table_id, None);
+        let pm = events
+            .iter()
+            .find(|e| matches!(e, MetricEvent::ProtocolMetadataLoadSuccess(_)))
+            .unwrap();
+        assert_eq!(pm.table_id(), build.ctx.table_id.as_deref());
+        assert_eq!(pm.table_path(), build.ctx.table_path.as_deref());
+        for rebuilt in [
+            SnapshotBuilder::new_for(table_root)
+                .with_snapshot_hint(snapshot.to_snapshot_hint()?)
+                .build(engine.as_ref())?,
+            Snapshot::builder_from(snapshot.clone()).build(engine.as_ref())?,
+        ] {
+            assert_eq!(
+                rebuilt.table_configuration().metadata().id(),
+                snapshot.table_configuration().metadata().id()
+            );
+        }
+        let builds = reporter
+            .events()
+            .into_iter()
+            .filter(|e| matches!(e, MetricEvent::SnapshotBuildSuccess(_)))
+            .collect::<Vec<_>>();
+        assert_eq!(builds.len(), 3);
+        for event in builds {
+            assert_eq!(event.table_id(), build.ctx.table_id.as_deref());
+            assert_eq!(event.table_path(), build.ctx.table_path.as_deref());
+        }
+
         assert_eq!(hint.ctx.operation_id, build.ctx.operation_id);
         assert_eq!(hint.ctx.correlation_id.as_deref(), correlation_id);
         let id_of = |pick: fn(&MetricEvent) -> Option<&Option<Arc<str>>>| {

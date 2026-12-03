@@ -339,6 +339,7 @@ impl SnapshotHint {
             )
         })?;
         let table_url = try_parse_uri(table_root)?;
+        tracing::Span::current().record("table_path", table_url.as_str());
         let log_root = table_url
             .join(DELTA_LOG_DIR_WITH_SLASH)
             .map_err(KernelError::from)?;
@@ -1527,20 +1528,29 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
     #[test_log::test(tokio::test)]
-    async fn snapshot_hint_build_rejects_a_log_path_outside_the_table_log_root()
-    -> KernelResult<(), Box<dyn std::error::Error>> {
-        let (engine, table_root, _snapshot, mut hint) =
+    async fn snapshot_hint_build_rejects_a_log_path_outside_the_table_log_root(
+        #[values(false, true)] different_table: bool,
+    ) -> KernelResult<(), Box<dyn std::error::Error>> {
+        let (engine, mut table_root, _snapshot, mut hint) =
             snapshot_and_hint(SnapshotHintFreshness::Unverified).await?;
         let path = hint
             .log_segment_files
             .ascending_commit_files
             .first_mut()
             .unwrap();
-        let supplied = format!("memory:///other/_delta_log/{}", path.filename);
-        path.location.location = url::Url::parse(&supplied)?;
+        let supplied = if different_table {
+            table_root = "memory:///other/".into();
+            path.location.location.to_string()
+        } else {
+            let supplied = format!("memory:///other/_delta_log/{}", path.filename);
+            path.location.location = url::Url::parse(&supplied)?;
+            supplied
+        };
         let expected_log_root = format!("{table_root}_delta_log/");
 
+        let (reporter, _guard) = measuring_reporter();
         let result = SnapshotBuilder::new_for(&table_root)
             .with_snapshot_hint(hint)
             .build(engine.as_ref());
@@ -1555,6 +1565,12 @@ mod tests {
                         if path == &supplied && log_root == &expected_log_root
                 )
         ));
+        let events = reporter.events();
+        let [MetricEvent::SnapshotBuildFailure(failure)] = events.as_slice() else {
+            panic!("expected one snapshot build failure: {events:?}");
+        };
+        assert_eq!(failure.ctx.table_id, None);
+        assert_eq!(failure.ctx.table_path.as_deref(), Some(table_root.as_str()));
         Ok(())
     }
 
@@ -2019,12 +2035,33 @@ mod tests {
             .build(engine.as_ref())?;
         let hint = hint_from_snapshot(&snapshot, SnapshotHintFreshness::Unverified);
 
-        assert_result_error_with_message(
-            SnapshotBuilder::new_for(&table_root)
-                .with_snapshot_hint(hint.clone())
-                .build(engine.as_ref()),
-            "Max catalog version is required",
-        );
+        let non_canonical_root = format!("{table_root}./");
+        let (reporter, _guard) = measuring_reporter();
+        for hinted in [false, true] {
+            let builder = SnapshotBuilder::new_for(&non_canonical_root);
+            let builder = if hinted {
+                builder.with_snapshot_hint(hint.clone())
+            } else {
+                builder
+            };
+            assert_result_error_with_message(
+                builder.build(engine.as_ref()),
+                "Max catalog version is required",
+            );
+        }
+        let failures = reporter
+            .events()
+            .into_iter()
+            .filter(|event| matches!(event, MetricEvent::SnapshotBuildFailure(_)))
+            .collect::<Vec<_>>();
+        assert_eq!(failures.len(), 2);
+        for failure in failures {
+            assert_eq!(failure.table_path(), Some(snapshot.table_root().as_str()));
+            assert_eq!(
+                failure.table_id(),
+                Some(snapshot.table_configuration().metadata().id())
+            );
+        }
         assert_hint_error(
             SnapshotBuilder::new_for(&table_root).with_max_catalog_version(2),
             hint.clone(),

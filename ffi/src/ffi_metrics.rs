@@ -1196,11 +1196,16 @@ mod tests {
     fn last_checkpoint_read_conversion_preserves_outcome_and_duration(
         #[case] outcome: kernel::LastCheckpointReadOutcome,
         #[case] expected: LastCheckpointReadOutcome,
+        #[values(None, Some("table-17"))] table_id: Option<&str>,
+        #[values(None, Some("/tables/example"))] table_path: Option<&str>,
     ) {
         let operation_id = kernel::MetricId::new();
         let event =
             kernel::MetricEvent::LastCheckpointReadCompleted(kernel::LastCheckpointReadCompleted {
                 ctx: kernel::MetricContext {
+                    table_id: table_id.map(Into::into),
+                    table_path: table_path.map(Into::into),
+
                     correlation_id: Some("lookup".into()),
                     ..kernel::MetricContext::new(operation_id)
                 },
@@ -1212,6 +1217,14 @@ mod tests {
             let MetricEvent::LastCheckpointReadCompleted(event) = event else {
                 panic!("expected LastCheckpointReadCompleted");
             };
+            for (slice, expected) in [
+                (&event.ctx.table_id, table_id),
+                (&event.ctx.table_path, table_path),
+            ] {
+                let actual: Option<&str> = Option::from(slice)
+                    .map(|slice| unsafe { TryFromStringSlice::try_from_slice(slice).unwrap() });
+                assert_eq!(actual, expected);
+            }
             assert_eq!(event.outcome, expected);
             assert_eq!(event.duration_ns, 17);
             assert_eq!(event.ctx.operation_id.bytes, operation_id.as_bytes());
@@ -1237,10 +1250,14 @@ mod tests {
 
         let operation_id = kernel::MetricId::new();
         let correlation_id = request.map(Into::into);
+        let expected_table_id = request.map(|_| "table-17");
+        let expected_table_path = request.map(|_| "/tables/example");
         let event = match (kind, failed) {
             ("crc", false) => K::CrcReadSuccess(kernel::CrcReadSuccess {
                 ctx: kernel::MetricContext {
                     correlation_id,
+                    table_id: expected_table_id.map(Into::into),
+                    table_path: expected_table_path.map(Into::into),
                     ..kernel::MetricContext::new(operation_id)
                 },
                 bytes_read: 42,
@@ -1249,6 +1266,8 @@ mod tests {
             ("crc", true) => K::CrcReadFailure(kernel::CrcReadFailure {
                 ctx: kernel::MetricContext {
                     correlation_id,
+                    table_id: expected_table_id.map(Into::into),
+                    table_path: expected_table_path.map(Into::into),
                     ..kernel::MetricContext::new(operation_id)
                 },
                 reason: kernel::CrcReadFailureReason::Parsing,
@@ -1256,6 +1275,8 @@ mod tests {
             ("domain", false) => K::DomainMetadataLoadSuccess(kernel::DomainMetadataLoadSuccess {
                 ctx: kernel::MetricContext {
                     correlation_id,
+                    table_id: expected_table_id.map(Into::into),
+                    table_path: expected_table_path.map(Into::into),
                     ..kernel::MetricContext::new(operation_id)
                 },
                 from_cache: false,
@@ -1265,6 +1286,8 @@ mod tests {
             ("domain", true) => K::DomainMetadataLoadFailure {
                 ctx: kernel::MetricContext {
                     correlation_id,
+                    table_id: expected_table_id.map(Into::into),
+                    table_path: expected_table_path.map(Into::into),
                     ..kernel::MetricContext::new(operation_id)
                 },
             },
@@ -1272,6 +1295,8 @@ mod tests {
                 K::SetTransactionLoadSuccess(kernel::SetTransactionLoadSuccess {
                     ctx: kernel::MetricContext {
                         correlation_id,
+                        table_id: expected_table_id.map(Into::into),
+                        table_path: expected_table_path.map(Into::into),
                         ..kernel::MetricContext::new(operation_id)
                     },
                     from_cache: false,
@@ -1282,37 +1307,63 @@ mod tests {
             ("set_transaction", true) => K::SetTransactionLoadFailure {
                 ctx: kernel::MetricContext {
                     correlation_id,
+                    table_id: expected_table_id.map(Into::into),
+                    table_path: expected_table_path.map(Into::into),
                     ..kernel::MetricContext::new(operation_id)
                 },
             },
             _ => panic!("unknown read kind"),
         };
         with_ffi_event(&event, |event| {
-            let (id, correlation) = match (kind, failed, event) {
-                ("crc", false, MetricEvent::CrcReadSuccess(read)) => {
-                    (read.ctx.operation_id, read.ctx.correlation_id)
-                }
-                ("domain", false, MetricEvent::DomainMetadataLoadSuccess(read)) => {
-                    (read.ctx.operation_id, read.ctx.correlation_id)
-                }
-                ("crc", true, MetricEvent::CrcReadFailure(read)) => {
-                    (read.ctx.operation_id, read.ctx.correlation_id)
-                }
-                ("domain", true, MetricEvent::DomainMetadataLoadFailure(read)) => {
-                    (read.ctx.operation_id, read.ctx.correlation_id)
-                }
-                ("set_transaction", false, MetricEvent::SetTransactionLoadSuccess(read)) => {
-                    (read.ctx.operation_id, read.ctx.correlation_id)
-                }
-                ("set_transaction", true, MetricEvent::SetTransactionLoadFailure(read)) => {
-                    (read.ctx.operation_id, read.ctx.correlation_id)
-                }
+            let (id, correlation, table_id, table_path) = match (kind, failed, event) {
+                ("crc", false, MetricEvent::CrcReadSuccess(read)) => (
+                    read.ctx.operation_id,
+                    read.ctx.correlation_id,
+                    read.ctx.table_id,
+                    read.ctx.table_path,
+                ),
+                ("domain", false, MetricEvent::DomainMetadataLoadSuccess(read)) => (
+                    read.ctx.operation_id,
+                    read.ctx.correlation_id,
+                    read.ctx.table_id,
+                    read.ctx.table_path,
+                ),
+                ("crc", true, MetricEvent::CrcReadFailure(read)) => (
+                    read.ctx.operation_id,
+                    read.ctx.correlation_id,
+                    read.ctx.table_id,
+                    read.ctx.table_path,
+                ),
+                ("domain", true, MetricEvent::DomainMetadataLoadFailure(read)) => (
+                    read.ctx.operation_id,
+                    read.ctx.correlation_id,
+                    read.ctx.table_id,
+                    read.ctx.table_path,
+                ),
+                ("set_transaction", false, MetricEvent::SetTransactionLoadSuccess(read)) => (
+                    read.ctx.operation_id,
+                    read.ctx.correlation_id,
+                    read.ctx.table_id,
+                    read.ctx.table_path,
+                ),
+                ("set_transaction", true, MetricEvent::SetTransactionLoadFailure(read)) => (
+                    read.ctx.operation_id,
+                    read.ctx.correlation_id,
+                    read.ctx.table_id,
+                    read.ctx.table_path,
+                ),
                 _ => panic!("unexpected read metric"),
             };
             let correlation = Option::from(&correlation)
                 .map(|slice| unsafe { String::try_from_slice(slice).unwrap() });
             assert_eq!(id.bytes, operation_id.as_bytes());
             assert_eq!(correlation.as_deref(), request);
+            let table_id = Option::from(&table_id)
+                .map(|slice| unsafe { String::try_from_slice(slice).unwrap() });
+            let table_path = Option::from(&table_path)
+                .map(|slice| unsafe { String::try_from_slice(slice).unwrap() });
+            assert_eq!(table_id.as_deref(), expected_table_id);
+            assert_eq!(table_path.as_deref(), expected_table_path);
         });
     }
 
@@ -1654,7 +1705,7 @@ mod tests {
         let (mode, expected_mode) = modes;
         let (duration, expected_duration_ns) = durations;
         let event = kernel::MetricEvent::ChecksumWriteSuccess(kernel::ChecksumWriteSuccess {
-            ctx: kernel::MetricContext::new(delta_kernel::metrics::MetricId::new()),
+            ctx: kernel::MetricContext::new(kernel::MetricId::new()),
             outcome,
             resolution_mode: mode,
             duration,
@@ -1697,7 +1748,7 @@ mod tests {
         let (mode, expected_mode) = modes;
         let (duration, expected_duration_ns) = durations;
         let event = kernel::MetricEvent::ChecksumWriteFailure(kernel::ChecksumWriteFailure {
-            ctx: kernel::MetricContext::new(delta_kernel::metrics::MetricId::new()),
+            ctx: kernel::MetricContext::new(kernel::MetricId::new()),
             resolution_mode: mode,
             duration,
         });
@@ -1710,11 +1761,17 @@ mod tests {
         });
     }
 
-    #[test]
-    fn from_kernel_scan_metadata_completed_maps_all_fields() {
+    #[rstest]
+    fn from_kernel_scan_metadata_completed_maps_all_fields(
+        #[values(None, Some("table-17"))] table_id: Option<&str>,
+        #[values(None, Some("/tables/example"))] table_path: Option<&str>,
+    ) {
         let id = kernel::MetricId::new();
         let event = kernel::MetricEvent::ScanMetadataCompleted(kernel::ScanMetadataCompleted {
             ctx: kernel::MetricContext {
+                table_id: table_id.map(Into::into),
+                table_path: table_path.map(Into::into),
+
                 correlation_id: Some("scan-req".into()),
                 ..kernel::MetricContext::new(id)
             },
@@ -1737,6 +1794,12 @@ mod tests {
             let MetricEvent::ScanMetadataCompleted(e) = ffi else {
                 panic!("expected ScanMetadataCompleted");
             };
+            for (slice, expected) in [(&e.ctx.table_id, table_id), (&e.ctx.table_path, table_path)]
+            {
+                let actual: Option<&str> = Option::from(slice)
+                    .map(|slice| unsafe { TryFromStringSlice::try_from_slice(slice).unwrap() });
+                assert_eq!(actual, expected);
+            }
             assert_eq!(e.ctx.operation_id.bytes, id.as_bytes());
             assert!(matches!(e.table_type, TableType::CatalogManaged));
             let cid = Option::from(&e.ctx.correlation_id)
@@ -1761,12 +1824,18 @@ mod tests {
         });
     }
 
-    #[test]
-    fn from_kernel_protocol_metadata_load_success_maps_source() {
+    #[rstest]
+    fn from_kernel_protocol_metadata_load_success_maps_source(
+        #[values(None, Some("table-17"))] table_id: Option<&str>,
+        #[values(None, Some("/tables/example"))] table_path: Option<&str>,
+    ) {
         let id = kernel::MetricId::new();
         let event =
             kernel::MetricEvent::ProtocolMetadataLoadSuccess(kernel::ProtocolMetadataLoadSuccess {
                 ctx: kernel::MetricContext {
+                    table_id: table_id.map(Into::into),
+                    table_path: table_path.map(Into::into),
+
                     correlation_id: Some("pm-req".into()),
                     ..kernel::MetricContext::new(id)
                 },
@@ -1775,10 +1844,17 @@ mod tests {
                 source: kernel::ProtocolMetadataSource::CrcAdvancedByReplay,
                 duration: Duration::from_nanos(53),
             });
+        assert_eq!(event.table_id(), table_id);
         with_ffi_event(&event, |ffi| {
             let MetricEvent::ProtocolMetadataLoadSuccess(e) = ffi else {
                 panic!("expected ProtocolMetadataLoadSuccess");
             };
+            for (slice, expected) in [(&e.ctx.table_id, table_id), (&e.ctx.table_path, table_path)]
+            {
+                let actual: Option<&str> = Option::from(slice)
+                    .map(|slice| unsafe { TryFromStringSlice::try_from_slice(slice).unwrap() });
+                assert_eq!(actual, expected);
+            }
             assert_eq!(e.ctx.operation_id.bytes, id.as_bytes());
             assert_eq!(e.table_type, TableType::CatalogManaged);
             assert_eq!(e.load_type, LogSegmentLoadType::Incremental);
@@ -1793,11 +1869,17 @@ mod tests {
         });
     }
 
-    #[test]
-    fn from_kernel_log_segment_load_success_carries_correlation_id_and_table_type() {
+    #[rstest]
+    fn from_kernel_log_segment_load_success_carries_correlation_id_and_table_type(
+        #[values(None, Some("table-17"))] table_id: Option<&str>,
+        #[values(None, Some("/tables/example"))] table_path: Option<&str>,
+    ) {
         let id = kernel::MetricId::new();
         let event = kernel::MetricEvent::LogSegmentLoadSuccess(kernel::LogSegmentLoadSuccess {
             ctx: kernel::MetricContext {
+                table_id: table_id.map(Into::into),
+                table_path: table_path.map(Into::into),
+
                 correlation_id: Some("req-42".into()),
                 ..kernel::MetricContext::new(id)
             },
@@ -1813,6 +1895,12 @@ mod tests {
             let MetricEvent::LogSegmentLoadSuccess(e) = ffi else {
                 panic!("expected LogSegmentLoadSuccess");
             };
+            for (slice, expected) in [(&e.ctx.table_id, table_id), (&e.ctx.table_path, table_path)]
+            {
+                let actual: Option<&str> = Option::from(slice)
+                    .map(|slice| unsafe { TryFromStringSlice::try_from_slice(slice).unwrap() });
+                assert_eq!(actual, expected);
+            }
             assert_eq!(e.ctx.operation_id.bytes, id.as_bytes());
             assert_eq!(e.table_type, TableType::CatalogManaged);
             assert_eq!(e.duration_ns, 61);
@@ -1828,10 +1916,16 @@ mod tests {
         });
     }
 
-    #[test]
-    fn from_kernel_snapshot_hint_load_type_maps_to_appended_ffi_variant() {
+    #[rstest]
+    fn from_kernel_snapshot_hint_load_type_maps_to_appended_ffi_variant(
+        #[values(None, Some("table-17"))] table_id: Option<&str>,
+        #[values(None, Some("/tables/example"))] table_path: Option<&str>,
+    ) {
         let event = kernel::MetricEvent::SnapshotBuildSuccess(kernel::SnapshotBuildSuccess {
             ctx: kernel::MetricContext {
+                table_id: table_id.map(Into::into),
+                table_path: table_path.map(Into::into),
+
                 correlation_id: None,
                 ..kernel::MetricContext::new(kernel::MetricId::new())
             },
@@ -1844,6 +1938,12 @@ mod tests {
             let MetricEvent::SnapshotBuildSuccess(e) = ffi else {
                 panic!("expected SnapshotBuildSuccess");
             };
+            for (slice, expected) in [(&e.ctx.table_id, table_id), (&e.ctx.table_path, table_path)]
+            {
+                let actual: Option<&str> = Option::from(slice)
+                    .map(|slice| unsafe { TryFromStringSlice::try_from_slice(slice).unwrap() });
+                assert_eq!(actual, expected);
+            }
             assert_eq!(e.load_type, SnapshotLoadType::SnapshotHint);
             assert_eq!(e.version, 7);
         });
@@ -1852,11 +1952,16 @@ mod tests {
     #[rstest]
     fn from_kernel_snapshot_lifecycle_failures_preserve_duration(
         #[values(0u64, 53, u64::MAX)] duration_ns: u64,
+        #[values(None, Some("table-17"))] table_id: Option<&str>,
+        #[values(None, Some("/tables/example"))] table_path: Option<&str>,
     ) {
         let id = kernel::MetricId::new();
         let duration = Duration::from_nanos(duration_ns);
         let snapshot = kernel::MetricEvent::SnapshotBuildFailure(kernel::SnapshotBuildFailure {
             ctx: kernel::MetricContext {
+                table_id: table_id.map(Into::into),
+                table_path: table_path.map(Into::into),
+
                 correlation_id: None,
                 ..kernel::MetricContext::new(id)
             },
@@ -1865,16 +1970,25 @@ mod tests {
             duration,
         });
         with_ffi_event(&snapshot, |ffi| {
-            assert!(matches!(
-                ffi,
-                MetricEvent::SnapshotBuildFailure(e)
-                    if e.load_type == SnapshotLoadType::SnapshotHint && e.duration_ns == duration_ns
-            ));
+            let MetricEvent::SnapshotBuildFailure(e) = ffi else {
+                panic!("expected SnapshotBuildFailure");
+            };
+            for (slice, expected) in [(&e.ctx.table_id, table_id), (&e.ctx.table_path, table_path)]
+            {
+                let actual: Option<&str> = Option::from(slice)
+                    .map(|slice| unsafe { TryFromStringSlice::try_from_slice(slice).unwrap() });
+                assert_eq!(actual, expected);
+            }
+            assert_eq!(e.duration_ns, duration_ns);
+            assert_eq!(e.load_type, SnapshotLoadType::SnapshotHint);
         });
 
         let log_segment =
             kernel::MetricEvent::LogSegmentLoadFailure(kernel::LogSegmentLoadFailure {
                 ctx: kernel::MetricContext {
+                    table_id: table_id.map(Into::into),
+                    table_path: table_path.map(Into::into),
+
                     correlation_id: None,
                     ..kernel::MetricContext::new(id)
                 },
@@ -1883,15 +1997,24 @@ mod tests {
                 duration,
             });
         with_ffi_event(&log_segment, |ffi| {
-            assert!(matches!(
-                ffi,
-                MetricEvent::LogSegmentLoadFailure(e) if e.duration_ns == duration_ns
-            ));
+            let MetricEvent::LogSegmentLoadFailure(e) = ffi else {
+                panic!("expected LogSegmentLoadFailure");
+            };
+            for (slice, expected) in [(&e.ctx.table_id, table_id), (&e.ctx.table_path, table_path)]
+            {
+                let actual: Option<&str> = Option::from(slice)
+                    .map(|slice| unsafe { TryFromStringSlice::try_from_slice(slice).unwrap() });
+                assert_eq!(actual, expected);
+            }
+            assert_eq!(e.duration_ns, duration_ns);
         });
 
         let protocol_metadata =
             kernel::MetricEvent::ProtocolMetadataLoadFailure(kernel::ProtocolMetadataLoadFailure {
                 ctx: kernel::MetricContext {
+                    table_id: table_id.map(Into::into),
+                    table_path: table_path.map(Into::into),
+
                     correlation_id: None,
                     ..kernel::MetricContext::new(id)
                 },
@@ -1900,10 +2023,16 @@ mod tests {
                 duration,
             });
         with_ffi_event(&protocol_metadata, |ffi| {
-            assert!(matches!(
-                ffi,
-                MetricEvent::ProtocolMetadataLoadFailure(e) if e.duration_ns == duration_ns
-            ));
+            let MetricEvent::ProtocolMetadataLoadFailure(e) = ffi else {
+                panic!("expected ProtocolMetadataLoadFailure");
+            };
+            for (slice, expected) in [(&e.ctx.table_id, table_id), (&e.ctx.table_path, table_path)]
+            {
+                let actual: Option<&str> = Option::from(slice)
+                    .map(|slice| unsafe { TryFromStringSlice::try_from_slice(slice).unwrap() });
+                assert_eq!(actual, expected);
+            }
+            assert_eq!(e.duration_ns, duration_ns);
         });
     }
 
@@ -1931,6 +2060,9 @@ mod tests {
     fn from_kernel_log_segment_load_success_unset_correlation_id_is_none() {
         let event = kernel::MetricEvent::LogSegmentLoadSuccess(kernel::LogSegmentLoadSuccess {
             ctx: kernel::MetricContext {
+                table_id: None,
+                table_path: None,
+
                 correlation_id: None,
                 ..kernel::MetricContext::new(kernel::MetricId::new())
             },
@@ -1957,7 +2089,7 @@ mod tests {
         // from_cache and found are adjacent bools that are trivial to swap; assert distinct values.
         let event =
             kernel::MetricEvent::SetTransactionLoadSuccess(kernel::SetTransactionLoadSuccess {
-                ctx: kernel::MetricContext::new(delta_kernel::metrics::MetricId::new()),
+                ctx: kernel::MetricContext::new(kernel::MetricId::new()),
                 from_cache: true,
                 found: false,
                 duration: Duration::from_nanos(53),

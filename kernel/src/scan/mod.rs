@@ -69,7 +69,7 @@ use crate::metrics::events::emit_scan_metadata_completed;
 use crate::metrics::{
     MetadataPlanningReport, ScanPlanOutcome, ScanPlanReport, emit_scan_plan_completed,
 };
-use crate::metrics::{MetricId, ScanType};
+use crate::metrics::{MetricContext, MetricId, ScanType};
 use crate::parallel::sequential_phase::SequentialPhase;
 #[cfg(feature = "declarative-plans")]
 use crate::plans::ir::plan::Plan;
@@ -555,8 +555,9 @@ impl std::fmt::Debug for ScanBuilder {
 impl ScanBuilder {
     /// Create a new [`ScanBuilder`] instance.
     pub fn new(snapshot: impl Into<SnapshotRef>) -> Self {
+        let snapshot = snapshot.into();
         Self {
-            snapshot: snapshot.into(),
+            snapshot,
             logical_read_schema: None,
             predicate: None,
             stats: StatsOptions::default(),
@@ -1211,8 +1212,9 @@ impl Scan {
     /// Get an iterator of [`ScanMetadata`]s that should be used to facilitate a scan. This handles
     /// log-replay, reconciling Add and Remove actions, and applying data skipping (if possible).
     ///
-    /// Reports metrics: [`MetricEvent::ScanMetadataCompleted`] when the returned iterator is
-    /// fully exhausted.
+    /// Reports metrics:
+    /// [`MetricEvent::ScanMetadataCompleted`](crate::metrics::MetricEvent::ScanMetadataCompleted)
+    /// when the returned iterator is fully exhausted.
     ///
     /// [`MetricEvent::ScanMetadataCompleted`]: crate::metrics::MetricEvent::ScanMetadataCompleted
     ///
@@ -1470,6 +1472,15 @@ impl Scan {
         operation(engine)
     }
 
+    fn metric_identity(&self, operation_id: MetricId) -> MetricContext {
+        MetricContext {
+            operation_id,
+            correlation_id: self.correlation_id.clone(),
+            table_id: Some(self.snapshot.table_configuration().metadata().id().into()),
+            table_path: Some(self.snapshot.table_root().as_str().into()),
+        }
+    }
+
     fn scan_metadata_inner<I>(
         &self,
         engine: &dyn Engine,
@@ -1479,9 +1490,8 @@ impl Scan {
         I: KernelResultIterator<ActionsBatch>,
     {
         let start = Instant::now();
-        let operation_id = MetricId::new();
+        let identity = self.metric_identity(MetricId::new());
         let is_catalog_managed = self.snapshot.table_configuration().is_catalog_managed();
-        let correlation_id = self.correlation_id.clone();
 
         let (iter, metrics) = match self.state_info.physical_predicate {
             PhysicalPredicate::StaticSkipAll => {
@@ -1503,9 +1513,8 @@ impl Scan {
 
         let on_complete = move || {
             let event = metrics.to_event(
-                operation_id,
+                identity,
                 is_catalog_managed,
-                correlation_id,
                 ScanType::Full,
                 start.elapsed(),
             );
@@ -1866,7 +1875,7 @@ impl Scan {
 
         Ok(SequentialScanMetadata::new(
             sequential,
-            self.correlation_id.clone(),
+            self.metric_identity(MetricId::new()),
         ))
     }
 
