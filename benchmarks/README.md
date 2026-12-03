@@ -7,7 +7,7 @@ This crate contains benchmarking infrastructure for Delta Kernel using Criterion
 The registry can also select `imperativeSync`, `declarativeSync`, or `declarativePlan`
 through `metadataExecution`. These local-only configurations compare the imperative
 API with the eager synchronous test executor and isolate plan construction. See the
-[mini design and prototype guide](DECLARATIVE_BENCHMARKS.md) for timing boundaries,
+[declarative benchmark design](DECLARATIVE_BENCHMARKS.md) for timing boundaries,
 CI behavior, and the DAT artifact requirements.
 
 ## Running benchmarks

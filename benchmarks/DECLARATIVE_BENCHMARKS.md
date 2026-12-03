@@ -18,8 +18,8 @@ benchmarks are selected by the default PR benchmark run.
 
 | Existing benchmark cases | Imperative performance coverage | Declarative equivalent |
 |---|---|---|
-| `v1Checkpoint/readMetadataLatest` | Replay 10,000 adds from a v1 checkpoint. | **Prototype:** matched sync imperative, plan construction, and plan-plus-execution. |
-| `v2Checkpoint/readMetadataLatest` | Replay 10,000 adds with four sidecars; serial and `parallel2` configurations. | **Prototype:** the same sync comparisons. Matching query concurrency needs executor support. |
+| `v1Checkpoint/readMetadataLatest` | Replay 10,000 adds from a v1 checkpoint. | **Implemented:** matched sync imperative, plan construction, and plan-plus-execution. |
+| `v2Checkpoint/readMetadataLatest` | Replay 10,000 adds with four sidecars; serial and `parallel2` configurations. | **Implemented:** the same sync comparisons. Matching query concurrency needs executor support. |
 | `partitioned/readMetadataLatestPredicate` | `part = 3` on 20,000 adds across ten partitions, with a checkpoint and later commits. | **Registry extension:** reuse the same table and predicate for partition-pruning plans. |
 | `clustered/readMetadataLatestPredicate` | `id < 500` on a liquid-clustered, ten-column table with 20,000 adds. | **Registry extension:** reuse the predicate to measure declarative statistics-based skipping. |
 | `wideSchemaJsonStats/readMetadataLatestPredicate`, `wideSchemaStructStats/readMetadataLatestPredicate` | `id < 1000000` over 400 adds; 200 nested struct columns plus `id`. Compare JSON versus structured checkpoint stats. | **Registry extension:** use the same scan stats options to compare parsing, projection, and planning/execution costs. |
@@ -78,7 +78,7 @@ commit-deduplication and CRC cases in [`scan_plan.rs`](../kernel/src/scan/scan_p
 The generated imperative sweep is in
 [`kernel/tests/integration/cross_product/mod.rs`](../kernel/tests/integration/cross_product/mod.rs).
 These comparisons are different from running the complete DAT acceptance corpus through
-a declarative connector. The prototype's own parity test is narrower still: selected
+a declarative connector. The benchmark runner's parity test is narrower still: selected
 file paths for full scans, partition predicates, data skipping, empty scans, and a
 historical version.
 
@@ -137,7 +137,7 @@ Published DAT benchmark archive, pinned by SHA-256
   -> Criterion samples + existing PR comparison
 ```
 
-The prototype adds a defaulted `metadataExecution` field to `ReadConfig`. Omitted fields
+The harness uses a defaulted `metadataExecution` field to `ReadConfig`. Omitted fields
 keep existing behavior and benchmark names. Configurations are explicit registry entries:
 
 | Configuration | Timed operation | Execution engine |
@@ -154,7 +154,7 @@ Output representations also differ: imperative results include selection vectors
 file constants, while declarative results contain live `add` structs. Consumer-side
 normalization is excluded from all timings.
 
-The prototype registers these configurations for the published `v1Checkpoint` and
+The registry selects these configurations for the published `v1Checkpoint` and
 `v2Checkpoint` cases, including the latter's sidecars. Other workloads retain their
 existing configurations. Both tables already have the `base` tag, so the current CI
 script discovers the additional benchmarks without workflow changes.
@@ -207,33 +207,34 @@ should have a separate benchmark when it becomes relevant.
 - 🔴 Requires ownership of an executor, dependencies, and support for the required IR.
 - 🔴 Adds an implementation project beyond wiring up benchmark coverage.
 
-The reference executor is sufficient to prototype the harness and measure planner
-regressions. Add a production executor as another configuration once one has an owner;
+The reference executor provides executable metadata coverage and planner regression
+measurements. Add a production executor as another configuration once one has an owner;
 keep connector-specific performance coverage in the connector's environment.
 
-### Design Decision 3: When should these numbers block PRs?
+### Design Decision 3: Which measurements use the PR regression gate?
 
-**[PREFERRED] Option 1: Evaluate a draft PR, then select stable gating cases.**
+**[PREFERRED] Option 1: Gate the registered v1/v2 checkpoint configurations.**
 
-- 🟢 Allows inspection of runtime, noise, and report presentation before adoption.
-- 🟡 The prototype uses the existing benchmark job and its 15% threshold. New names
+- 🟢 Reuses the existing PR benchmark job and comparison report.
+- 🟡 Registered configurations use the existing 15% threshold. New names
   have no base measurement on the introducing PR, so their initial ratios are unavailable.
-- 🔴 After merging the harness, matching names become subject to that existing gate.
-  A separately advisory rollout would need an explicit gate policy change.
+- 🟡 After the harness is merged, matching names are compared across commits.
+- 🔴 Reference-executor costs and runner noise can affect the gate; an advisory-only
+  policy would require an explicit workflow change.
 
-**Option 2: Gate all declarative workloads immediately.**
+**Option 2: Register and gate every available declarative workload.**
 
 - 🟢 Broad coverage from the first subsequent PR.
 - 🔴 Risks making reference-executor costs and runner noise merge blockers before calibration.
 
-Use the draft to decide which configurations should join the required benchmark set.
+The registered checkpoint configurations establish the initial comparison set.
 CI compares the same name across commits. Comparing `imperativeSync` with
 `declarativeSync` within one commit answers a different question and requires reading
 their absolute timings or a separate comparison view.
 
 ## Artifacts and workload expansion
 
-**No DAT upload is needed for this prototype.** `benchmarks/build.rs` already pins
+**No DAT upload is needed for these configurations.** `benchmarks/build.rs` already pins
 `v0.0.5-preview/v0.0.5_benchmark_workloads.tar.gz`, SHA-256
 `ddac5359eca42e7ec65b4a7cfc6f4bc1d629d9c204ba714ec15e4ae830c37ba2`.
 A fresh verified download contains v1/v2 checkpoints, CRC freshness cases, partitioned
@@ -255,7 +256,7 @@ local synthetic benchmark fixtures for iteration before a release.
 
 ## Validation and follow-up work
 
-The prototype checks live-file identity against imperative scans for full scans,
+The runner tests check live-file identity against imperative scans for full scans,
 partition predicates, data skipping, empty predicates, and time travel. It rejects
 cloud tables for sync configurations before credential lookup and rejects combining
 these configurations with imperative scan parallelism. Existing Kernel declarative
@@ -263,7 +264,7 @@ parity tests cover normalized metadata fields, statistics, and checkpoint varian
 
 Next steps, in order:
 
-1. Smoke-run every registered configuration and inspect Criterion output on a draft PR.
+1. Inspect benchmark runtime and noise before expanding the registered configuration set.
 2. Add configurations for the existing partitioned, clustered, and wide-statistics cases.
 3. Expand declarative acceptance validation against DAT expectations, including removes,
    re-adds, DVs, column mapping, and structured-statistics edge cases, outside timed loops.
@@ -280,7 +281,7 @@ cargo bench --locked -p delta_kernel_benchmarks --bench workload_bench \
 ```
 
 For an optimized local measurement, omit `--profile dev --test` and pass the same filter.
-On a draft PR, the existing `/bench --tags base --archive` command runs the benchmark
-workflow and preserves raw Criterion output. The initial comparison has no base values
+The `/bench --tags base --archive` command runs the benchmark workflow and preserves
+raw Criterion output. The initial comparison has no base values
 for the newly introduced configurations; their PR timings are displayed with Base and
-Change marked unavailable. The prototype fixes the formatter to preserve that distinction.
+Change marked unavailable. The formatter preserves that distinction.
