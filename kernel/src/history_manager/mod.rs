@@ -30,7 +30,7 @@ use tracing::{info, trace, warn};
 use url::Url;
 
 use crate::log_segment::LogSegment;
-use crate::log_segment_files::{list_delta_log_from_storage, should_process_log_file};
+use crate::log_segment_files::{list_delta_log_from_storage_checked, should_process_log_file};
 use crate::path::{LogPathFileType, ParsedLogPath};
 use crate::snapshot::Snapshot;
 use crate::table_configuration::InCommitTimestampEnablement;
@@ -730,22 +730,27 @@ fn get_earliest_published_commit_version(
 ) -> KernelResult<Version> {
     // Listing inherits any token bound to the engine's storage handler.
     // TODO(#3188): accept cancellation tokens on the history-manager entry points.
-    list_delta_log_from_storage(engine.storage_handler().as_ref(), log_root, 0, Version::MAX)?
-        .filter_ok(|f| f.file_type == LogPathFileType::Commit)
-        .next()
-        .transpose()?
-        .map(|f| f.version)
-        .ok_or_else(|| {
-            if earliest_ratified_commit_version == Some(0) {
-                return DeltaError::generic(format!(
-                    "expected a published v0 commit for catalog-managed table {log_root}, \
+    list_delta_log_from_storage_checked(
+        engine.storage_handler().as_ref(),
+        log_root,
+        0,
+        Version::MAX,
+    )?
+    .filter_ok(|f| f.file_type == LogPathFileType::Commit)
+    .next()
+    .transpose()?
+    .map(|f| f.version)
+    .ok_or_else(|| {
+        if earliest_ratified_commit_version == Some(0) {
+            return DeltaError::generic(format!(
+                "expected a published v0 commit for catalog-managed table {log_root}, \
                        but the log listing returned no commits"
-                ));
-            }
-            DeltaError::from(LogHistoryError::NoCommitsFound {
-                log_root: log_root.clone(),
-            })
+            ));
+        }
+        DeltaError::from(LogHistoryError::NoCommitsFound {
+            log_root: log_root.clone(),
         })
+    })
 }
 
 /// Returns the earliest table version that can be fully reconstructed, and from which we can replay
@@ -782,8 +787,12 @@ fn get_earliest_recreatable_commit(
 
     // Listing inherits any token bound to the engine's storage handler.
     // TODO(#3188): accept cancellation tokens on the history-manager entry points.
-    let listing =
-        list_delta_log_from_storage(engine.storage_handler().as_ref(), log_root, 0, Version::MAX)?;
+    let listing = list_delta_log_from_storage_checked(
+        engine.storage_handler().as_ref(),
+        log_root,
+        0,
+        Version::MAX,
+    )?;
     for parsed_result in listing {
         let parsed_log_path = parsed_result?;
         if !should_process_log_file(&parsed_log_path) {
@@ -927,6 +936,7 @@ mod tests {
     use crate::schema::{SchemaRef, schema_ref};
     use crate::snapshot::{Snapshot, SnapshotBuilder};
     use crate::table_features::TableFeature;
+    use crate::unit_test_utils::recording_reads::{Read, RecordingReads};
     use crate::unit_test_utils::{Action, LocalMockTable, TestCancellationToken};
     use crate::utils::FoldWithOption as _;
     use crate::{
@@ -2466,5 +2476,24 @@ mod tests {
 
         let res = get_earliest_published_commit_version(&engine, &log_root, None);
         assert_eq!(res.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_earliest_commit_lists_with_a_checked_listing() {
+        let table = mock_table_with_timestamps(&[(50, None), (150, None)], None).await;
+        let log_root = Url::from_directory_path(table.table_root())
+            .unwrap()
+            .join("_delta_log/")
+            .unwrap();
+        let mut reads = RecordingReads::new(None);
+        Arc::get_mut(&mut reads).unwrap().expected_token = None;
+        let engine = reads.engine();
+        for commit_type in [HistoryCommitType::Published, HistoryCommitType::Recreatable] {
+            let earliest = get_earliest_commit(&engine, &log_root, None, commit_type).unwrap();
+            assert_eq!(earliest, 0);
+        }
+        // Each search lists the log directory once, only through the checked listing.
+        let events = reads.events.lock().unwrap();
+        assert_eq!(*events, vec![Read::ListChecked, Read::ListChecked]);
     }
 }

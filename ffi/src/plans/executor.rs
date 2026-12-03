@@ -356,6 +356,7 @@ mod tests {
             };
             assert_eq!(file_listing.url, "memory:///table/");
             assert!(file_listing.end.is_none());
+            assert!(file_listing.require_directory.is_none());
             unsafe { out.write(EngineExecResult::Success(CPlanResult::Unit)) };
         }
 

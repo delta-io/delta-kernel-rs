@@ -72,10 +72,36 @@ pub(crate) fn list_delta_log_from_storage(
     start_version: Version,
     end_version: Version,
 ) -> KernelResult<impl KernelResultIterator<ParsedLogPath> + use<>> {
+    list_delta_log(storage, log_root, start_version, end_version, false)
+}
+
+/// [`list_delta_log_from_storage`] through [`StorageHandler::list_from_checked`]: the log
+/// directory must exist. For the history searches, so that an engine which can tell a missing
+/// `_delta_log/` from an empty one reports the missing directory.
+pub(crate) fn list_delta_log_from_storage_checked(
+    storage: &dyn StorageHandler,
+    log_root: &Url,
+    start_version: Version,
+    end_version: Version,
+) -> KernelResult<impl KernelResultIterator<ParsedLogPath> + use<>> {
+    list_delta_log(storage, log_root, start_version, end_version, true)
+}
+
+fn list_delta_log(
+    storage: &dyn StorageHandler,
+    log_root: &Url,
+    start_version: Version,
+    end_version: Version,
+    require_directory: bool,
+) -> KernelResult<impl KernelResultIterator<ParsedLogPath> + use<>> {
     let start_from = log_root.join(&format!("{start_version:020}"))?;
     let end_at = delta_log_listing_end(log_root, end_version)?;
-    let files = storage
-        .list_from(&start_from, Some(&end_at))?
+    let listing = if require_directory {
+        storage.list_from_checked(&start_from, Some(&end_at))?
+    } else {
+        storage.list_from(&start_from, Some(&end_at))?
+    };
+    let files = listing
         .map_ok(ParsedLogPath::new)
         // NOTE: this filters out .crc files etc which start with "." - some engines
         // produce `.something.parquet.crc` corresponding to `something.parquet`. Kernel

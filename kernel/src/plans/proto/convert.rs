@@ -66,9 +66,15 @@ impl From<&IoOperation> for proto_op::IoOperation {
     fn from(io: &IoOperation) -> Self {
         use proto_op::io_operation::Op;
         let op = match io {
-            IoOperation::FileListing { url, end } => Op::FileListing(proto_op::FileListing {
+            IoOperation::FileListing {
+                url,
+                end,
+                require_directory,
+            } => Op::FileListing(proto_op::FileListing {
                 url: url.to_string(),
                 end: end.as_ref().map(ToString::to_string),
+                // Absent when false, so the wire form of an unchecked listing does not change.
+                require_directory: require_directory.then_some(true),
             }),
             IoOperation::ReadBytes { files } => Op::ReadBytes(proto_op::ReadBytes {
                 files: convert_vec(files),
@@ -1274,6 +1280,17 @@ mod tests {
         };
         assert_eq!(file_listing.url, url);
         assert_eq!(file_listing.end.as_deref(), Some(end));
+        assert_eq!(file_listing.require_directory, None);
+    }
+
+    #[test]
+    fn from_io_operation_file_listing_checked() {
+        let url = Url::parse("memory:///table/").unwrap();
+        let op = Operation::IoOperation(IoOperation::file_listing_checked(url, None));
+        let proto_op::io_operation::Op::FileListing(file_listing) = io_op(&op) else {
+            panic!("expected FileListing");
+        };
+        assert_eq!(file_listing.require_directory, Some(true));
     }
 
     #[test]

@@ -23,6 +23,21 @@ impl PlanBasedStorageHandler {
     fn execute_io(&self, op: IoOperation) -> KernelResult<PlanResult> {
         self.executor.execute_op(Operation::IoOperation(op))
     }
+
+    fn list(
+        &self,
+        op: IoOperation,
+        end: Option<&Url>,
+    ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
+        // `end` is in the plan so conforming executors can stop early. Keep the local
+        // predicate so older executors that ignore the field still honor the bound.
+        let end = end.cloned();
+        let iter = self
+            .execute_io(op)?
+            .into_file_meta()?
+            .take_while(move |item| keep_listing(item, end.as_ref()));
+        Ok(Box::new(iter))
+    }
 }
 
 impl StorageHandler for PlanBasedStorageHandler {
@@ -31,14 +46,18 @@ impl StorageHandler for PlanBasedStorageHandler {
         path: &Url,
         end: Option<&Url>,
     ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
-        // Pass `end` into the plan so conforming executors can stop early. Keep the local
-        // predicate so older executors that ignore the field still honor the bound.
-        let end = end.cloned();
-        let iter = self
-            .execute_io(IoOperation::file_listing(path.clone(), end.clone()))?
-            .into_file_meta()?
-            .take_while(move |item| keep_listing(item, end.as_ref()));
-        Ok(Box::new(iter))
+        self.list(IoOperation::file_listing(path.clone(), end.cloned()), end)
+    }
+
+    fn list_from_checked(
+        &self,
+        path: &Url,
+        end: Option<&Url>,
+    ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
+        self.list(
+            IoOperation::file_listing_checked(path.clone(), end.cloned()),
+            end,
+        )
     }
 
     fn read_files(
@@ -82,7 +101,7 @@ mod tests {
 
     use std::fs::File;
     use std::io::Write as _;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use itertools::Itertools as _;
     use tempfile::tempdir;
@@ -90,10 +109,47 @@ mod tests {
 
     use super::PlanBasedStorageHandler;
     use crate::engine::sync::plan::SyncPlanExecutor;
-    use crate::{KernelError, StorageHandler as _};
+    use crate::plans::{IoOperation, Operation, PlanExecutor, PlanResult};
+    use crate::{KernelError, KernelResult, StorageHandler as _};
 
     fn make_handler() -> PlanBasedStorageHandler {
         PlanBasedStorageHandler::new(Arc::new(SyncPlanExecutor::default()))
+    }
+
+    /// Records the `require_directory` flag of each listing operation and lists nothing.
+    #[derive(Default)]
+    struct RecordingExecutor {
+        listings: Mutex<Vec<bool>>,
+    }
+
+    impl PlanExecutor for RecordingExecutor {
+        fn execute_op(&self, op: Operation) -> KernelResult<PlanResult> {
+            let Operation::IoOperation(IoOperation::FileListing {
+                require_directory, ..
+            }) = op
+            else {
+                panic!("expected a FileListing, got {op:?}");
+            };
+            self.listings.lock().unwrap().push(require_directory);
+            Ok(PlanResult::FileMeta(Box::new(std::iter::empty())))
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::unchecked(false)]
+    #[case::checked(true)]
+    fn test_listing_sends_require_directory(#[case] require_directory: bool) {
+        let executor = Arc::new(RecordingExecutor::default());
+        let storage = PlanBasedStorageHandler::new(executor.clone());
+        let dir = Url::parse("memory:///table/_delta_log/").unwrap();
+        let listing = if require_directory {
+            storage.list_from_checked(&dir, None)
+        } else {
+            storage.list_from(&dir, None)
+        };
+        let files: Vec<_> = listing.unwrap().try_collect().unwrap();
+        assert!(files.is_empty());
+        assert_eq!(*executor.listings.lock().unwrap(), vec![require_directory]);
     }
 
     #[test]

@@ -19,6 +19,7 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Read {
     List,
+    ListChecked,
     Hint,
     Crc,
     Json,
@@ -118,6 +119,15 @@ impl StorageHandler for RecordingReads {
         /// Records an unscoped byte-range read.
         fn read_files, read_files_with_cancellation(files: Vec<FileSlice>)
             -> KernelResult<Box<dyn KernelResultIterator<Bytes>>>;
+    }
+
+    fn list_from_checked(
+        &self,
+        path: &Url,
+        end: Option<&Url>,
+    ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
+        self.record(Read::ListChecked, &None)?;
+        self.inner.storage_handler().list_from_checked(path, end)
     }
 
     fn list_from_with_cancellation(

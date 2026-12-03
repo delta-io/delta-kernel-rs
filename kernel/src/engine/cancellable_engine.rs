@@ -11,7 +11,7 @@ use bytes::Bytes;
 use derive_more::Constructor;
 use url::Url;
 
-use crate::cancellation::check_cancelled;
+use crate::cancellation::{CancellableIterator, check_cancelled};
 #[cfg(feature = "declarative-plans")]
 use crate::plans::PlanExecutor;
 use crate::{
@@ -169,6 +169,24 @@ impl StorageHandler for ReadHandler<dyn StorageHandler> {
     fn head(&self, path: &Url) -> KernelResult<FileMeta> {
         check_cancelled(Some(&self.cancellation_token))?;
         self.inner.head(path)
+    }
+
+    /// Lists a directory that must exist, after checking the default token for cancellation.
+    ///
+    /// `StorageHandler::list_from_checked` accepts no cancellation token, so this wrapper cannot
+    /// interrupt an in-flight listing. Forwarding keeps the checked listing on the inner handler
+    /// instead of falling back to the provided implementation, which would call `list_from`.
+    fn list_from_checked(
+        &self,
+        path: &Url,
+        end: Option<&Url>,
+    ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
+        check_cancelled(Some(&self.cancellation_token))?;
+        let iter = self.inner.list_from_checked(path, end)?;
+        Ok(Box::new(CancellableIterator::new(
+            iter,
+            Some(self.cancellation_token.clone()),
+        )))
     }
 
     forward_methods! {

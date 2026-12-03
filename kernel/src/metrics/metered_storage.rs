@@ -58,6 +58,20 @@ impl StorageHandler for MeteredStorageHandler {
         )))
     }
 
+    fn list_from_checked(
+        &self,
+        path: &Url,
+        end: Option<&Url>,
+    ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
+        let start = Instant::now();
+        let inner = self.inner.list_from_checked(path, end)?;
+        Ok(Box::new(MetricsIterator::<_, FileMeta>::new(
+            inner,
+            StorageListCompleted::NAME,
+            start,
+        )))
+    }
+
     // Forward the token by identity so a caller can still downcast it to recover their own.
     fn list_from_with_cancellation(
         &self,

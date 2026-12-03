@@ -43,8 +43,16 @@ pub enum IoOperation {
     /// per file. When `end` is set, every yielded location must sort strictly before it. See
     /// [`StorageHandler::list_from`] for the ordering and bound contract.
     ///
+    /// When `require_directory` is set, the listed directory must exist: the executor fails the
+    /// listing instead of returning an empty result. See [`StorageHandler::list_from_checked`].
+    ///
     /// [`StorageHandler::list_from`]: crate::StorageHandler::list_from
-    FileListing { url: Url, end: Option<Url> },
+    /// [`StorageHandler::list_from_checked`]: crate::StorageHandler::list_from_checked
+    FileListing {
+        url: Url,
+        end: Option<Url>,
+        require_directory: bool,
+    },
     /// Read raw bytes from one or more files (or byte ranges within files).
     ///
     /// Each [`FileSlice`] specifies a file URL and an optional byte range. Results are returned
@@ -88,7 +96,20 @@ pub enum IoOperation {
 impl IoOperation {
     /// Constructs an [`IoOperation::FileListing`] for the given URL and optional exclusive end.
     pub fn file_listing(url: Url, end: Option<Url>) -> Self {
-        Self::FileListing { url, end }
+        Self::FileListing {
+            url,
+            end,
+            require_directory: false,
+        }
+    }
+
+    /// Constructs an [`IoOperation::FileListing`] whose directory must exist.
+    pub fn file_listing_checked(url: Url, end: Option<Url>) -> Self {
+        Self::FileListing {
+            url,
+            end,
+            require_directory: true,
+        }
     }
 
     /// Constructs an [`IoOperation::ReadBytes`] for the given file slices.

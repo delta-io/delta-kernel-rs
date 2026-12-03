@@ -44,7 +44,7 @@ fn start_read(
 ) -> KernelResult<Box<dyn KernelResultIterator<()>>> {
     let log = try_parse_uri("tests/data/parquet_row_group_skipping")?.join("_delta_log/")?;
     let file_name = match read {
-        Read::List => "00000000000000000000",
+        Read::List | Read::ListChecked => "00000000000000000000",
         Read::Hint => "_last_checkpoint",
         Read::Crc => "00000000000000000000.crc",
         Read::Json => "00000000000000000000.json",
@@ -68,6 +68,9 @@ fn start_read(
                 .storage_handler()
                 .list_from_with_cancellation(&path, None, token),
         ),
+        (Read::ListChecked, _) => {
+            discard_read_values(engine.storage_handler().list_from_checked(&path, None))
+        }
         (Read::Hint | Read::Crc, ReadApi::Default) => discard_read_values(
             engine
                 .storage_handler()
@@ -171,6 +174,30 @@ fn engine_reads_inherit_scope_and_explicit_tokens_override_it(
     .unwrap()
     .unwrap();
     assert_eq!(*explicit.events.lock().unwrap(), [read]);
+}
+
+/// A checked listing has no token parameter: it inherits the engine's token and reaches the inner
+/// handler as a checked listing, not through the provided `list_from` fallback.
+#[rstest]
+fn checked_listing_inherits_scope_and_stays_checked(#[values(false, true)] cancelled: bool) {
+    let mut reads = RecordingReads::new(None);
+    Arc::get_mut(&mut reads).unwrap().expected_token = None;
+    if cancelled {
+        reads.token.cancel();
+    }
+    let engine = CancellableEngine::new(&reads.engine(), reads.token.clone());
+    let log = try_parse_uri("tests/data/parquet_row_group_skipping")
+        .unwrap()
+        .join("_delta_log/")
+        .unwrap();
+    let result = engine.storage_handler().list_from_checked(&log, None);
+    if cancelled {
+        assert!(matches!(result, Err(KernelError::Cancelled)));
+        assert!(reads.events.lock().unwrap().is_empty());
+    } else {
+        assert!(result.unwrap().next().is_some());
+        assert_eq!(*reads.events.lock().unwrap(), [Read::ListChecked]);
+    }
 }
 
 /// Keeps lazy reads usable and cancellable after their engine wrapper is dropped.

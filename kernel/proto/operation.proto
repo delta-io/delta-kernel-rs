@@ -47,6 +47,10 @@ message FileListing {
   string url = 1;
   // Exclusive upper bound; omit for an unbounded listing. Older executors may ignore this field.
   optional string end = 2;
+  // When true, the listed directory must exist: the executor fails the listing instead of
+  // returning an empty result when the directory is missing. Only callers that need that error,
+  // such as the history searches, set it. Older executors may ignore this field.
+  optional bool require_directory = 3;
 }
 
 message ReadBytes {

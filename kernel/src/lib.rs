@@ -625,6 +625,23 @@ pub trait StorageHandler: AsAny {
         Ok(Box::new(CancellableIterator::new(iter, cancellation_token)))
     }
 
+    /// Variant of [`list_from`] for a caller that needs the listed directory to exist.
+    ///
+    /// [`list_from`] may list a missing directory as empty: object stores have no directories.
+    /// An engine whose storage checks the directory with an extra request can skip that check in
+    /// [`list_from`] and keep it here, so that a caller which must tell a missing directory from
+    /// an empty one gets the error. The provided implementation delegates to [`list_from`], which
+    /// is right for every engine that does not check the directory.
+    ///
+    /// [`list_from`]: Self::list_from
+    fn list_from_checked(
+        &self,
+        path: &Url,
+        end: Option<&Url>,
+    ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
+        self.list_from(path, end)
+    }
+
     /// Read data specified by the start and end offset from the file.
     fn read_files(
         &self,

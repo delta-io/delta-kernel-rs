@@ -156,7 +156,7 @@ impl SyncPlanExecutor {
 
     fn execute_io(&self, op: IoOperation) -> KernelResult<PlanResult> {
         match op {
-            IoOperation::FileListing { url, end } => {
+            IoOperation::FileListing { url, end, .. } => {
                 // `StorageHandler::list_from` returns a non-`Send` iterator, so we collect into
                 // a `Vec` first to convert into a `Send` iterator.
                 // TODO(#2619): Evaluate whether StorageHandler should just return `Send` iterators
