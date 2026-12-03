@@ -18,8 +18,8 @@ use crate::action_reconciliation::file_metadata::PARTITION_VALUES_PARSED_FIELD a
 #[cfg(test)]
 use crate::action_reconciliation::file_metadata::STATS_FIELD as STATS;
 pub(super) use crate::action_reconciliation::plan::MetadataPlanner;
-use crate::action_reconciliation::plan::VERSION;
 use crate::action_reconciliation::plan::action_set::ActionSet;
+use crate::action_reconciliation::plan::{CompactionReadMode, VERSION};
 use crate::actions::{ADD_NAME, STATS_PARSED};
 #[cfg(test)]
 use crate::actions::{ADD_SCHEMA, REMOVE_NAME};
@@ -62,7 +62,11 @@ impl<'a> MetadataPlanner<'a> {
         Ok(Self::new(
             scan.snapshot.log_segment(),
             adds_actions,
-            !scan.snapshot.has_adaptive_metadata(),
+            if scan.snapshot.has_adaptive_metadata() {
+                CompactionReadMode::Ignore
+            } else {
+                CompactionReadMode::Use
+            },
         )
         .with_stats(scan.stats.clone())
         .with_stats_schemas(

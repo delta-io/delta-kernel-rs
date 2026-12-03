@@ -9,7 +9,7 @@
 pub(crate) mod action_set;
 mod metadata_planner;
 pub(crate) mod sources;
-pub(crate) use metadata_planner::MetadataPlanner;
+pub(crate) use metadata_planner::{CompactionReadMode, MetadataPlanner};
 
 pub(crate) const VERSION: &str = "version";
 

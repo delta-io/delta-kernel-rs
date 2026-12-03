@@ -26,6 +26,15 @@ use crate::{KernelError, KernelResult, PlanBuilder, Version};
 
 const IS_ADD: &str = "is_add";
 
+/// Selects whether log compaction files may replace the commits they cover during replay.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompactionReadMode {
+    /// Use eligible compaction files in the commit cover, tagged with their range's start version.
+    Use,
+    /// Read original commits to preserve each action's original commit version.
+    Ignore,
+}
+
 /// This planner centralizes schema and projection decisions shared by commits and checkpoints.
 /// For each source, it constructs a plan that:
 ///
@@ -38,7 +47,7 @@ const IS_ADD: &str = "is_add";
 #[derive(Clone)]
 pub(crate) struct MetadataPlanner<'a> {
     pub(crate) segment: &'a LogSegment,
-    use_compactions: bool,
+    compaction_read_mode: CompactionReadMode,
     pub(crate) actions: ActionSet,
     pub(crate) checkpoint_info: Option<Arc<CheckpointInfo>>,
     pub(crate) stats: StatsOptions,
@@ -62,10 +71,14 @@ enum StatsKind {
 
 impl<'a> MetadataPlanner<'a> {
     /// Binds the source context for one metadata plan. Callers supply resolved metadata schemas.
-    pub(crate) fn new(segment: &'a LogSegment, actions: ActionSet, use_compactions: bool) -> Self {
+    pub(crate) fn new(
+        segment: &'a LogSegment,
+        actions: ActionSet,
+        compaction_read_mode: CompactionReadMode,
+    ) -> Self {
         Self {
             segment,
-            use_compactions,
+            compaction_read_mode,
             actions,
             checkpoint_info: None,
             stats: StatsOptions::none(),
@@ -242,7 +255,7 @@ impl<'a> MetadataPlanner<'a> {
                 self.segment,
                 base_version,
                 schema,
-                self.use_compactions,
+                self.compaction_read_mode,
                 &mut report,
             )
         });

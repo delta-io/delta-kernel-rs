@@ -1,7 +1,7 @@
 //! Physical action reads using the caller's requested schema.
 
-use super::VERSION;
 use super::action_set::{ActionSet, ActionSource};
+use super::{CompactionReadMode, VERSION};
 use crate::action_reconciliation::file_metadata::STATS_FIELD as STATS;
 use crate::actions::{ADD_NAME, Add, LOG_ADD_SCHEMA};
 use crate::checkpoint::{CheckpointInfo, CheckpointKind};
@@ -100,14 +100,15 @@ pub(crate) fn crc_arm(
 /// When `base_version` is set, only commits newer than that base are read.
 ///
 /// Compaction actions carry the range's start version, not their original commit versions.
-/// Callers that need original commit versions must set `use_compactions` to false.
+/// Callers that need original commit versions must use [`CompactionReadMode::Ignore`].
 pub(crate) fn commit_arm(
     log_segment: &LogSegment,
     base_version: Option<Version>,
     schema: SchemaRef,
-    use_compactions: bool,
+    compaction_read_mode: CompactionReadMode,
     report: &mut MetadataPlanningReport,
 ) -> KernelResult<PlanBuilder> {
+    let use_compactions = compaction_read_mode == CompactionReadMode::Use;
     let commit_files = match base_version {
         Some(version) => log_segment
             .segment_after_version(version)?
@@ -315,7 +316,11 @@ mod tests {
         let plan = MetadataPlanner::new(
             snapshot.log_segment(),
             actions,
-            !snapshot.has_adaptive_metadata(),
+            if snapshot.has_adaptive_metadata() {
+                CompactionReadMode::Ignore
+            } else {
+                CompactionReadMode::Use
+            },
         )
         .with_stats(StatsOptions::json_only())
         .with_checkpoint_info(checkpoint_info)
