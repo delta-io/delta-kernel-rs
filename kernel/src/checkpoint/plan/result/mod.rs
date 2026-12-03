@@ -23,6 +23,10 @@ pub(super) struct CheckpointResult {
     pub(super) meta_data: Metadata,
 }
 
+pub(super) static STATISTICS_SCHEMA: LazyLock<SchemaRef> =
+    LazyLock::new(|| LastCheckpointHintStats::schema_ref().clone());
+pub(super) static ROOT_SCHEMA: LazyLock<SchemaRef> =
+    LazyLock::new(|| CheckpointRoot::schema_ref().clone());
 pub(super) static RESULT_SCHEMA: LazyLock<SchemaRef> =
     LazyLock::new(|| <CheckpointResult as TryFromStructRows>::Row::schema_ref().clone());
 

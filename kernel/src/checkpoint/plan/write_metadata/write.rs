@@ -5,7 +5,7 @@ use super::{
 };
 use crate::actions::{Metadata, Protocol};
 use crate::checkpoint::{CheckpointWriter, LastCheckpointHintStats};
-use crate::expressions::{Expression as Expr, col, column_name, lit, null_lit};
+use crate::expressions::{Expression as Expr, TryFromStructRows, col, column_name, lit, null_lit};
 use crate::plans::ir::nodes::{Agg, StatsAgg, WriteParquet};
 use crate::plans::{Plan, PlanBuilder, PlanResult};
 use crate::schema::ToSchema;
@@ -95,8 +95,7 @@ impl CheckpointWriter {
         &self,
         result: PlanResult,
     ) -> Result<(FileMeta, LastCheckpointHintStats, Vec<u8>)> {
-        let batches = result.into_data()?.collect::<KernelResult<Vec<_>>>()?;
-        let rows = CheckpointResult::collect_batches(batches.into_iter().map(Ok))?;
+        let rows = CheckpointResult::collect_batches(result.into_data()?)?;
         let _ = (rows.protocol, rows.meta_data);
         let statistics = rows.statistics;
         statistics.validate()?;

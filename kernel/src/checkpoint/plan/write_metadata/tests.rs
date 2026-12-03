@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use ::test_utils::table_builder::{FeatureSet, LogState, TestTable, TestTableBuilder};
+use ::test_utils::table_builder::{FeatureSet, LogState, TableConfig, TestTable, TestTableBuilder};
 use bytes::Bytes;
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -23,7 +23,7 @@ fn checkpoint_table(
     oversized_schema: bool,
 ) -> Result<(TestTable, SnapshotRef, SyncEngine), Box<dyn std::error::Error>> {
     if !oversized_schema {
-        return super::super::physical_data_tests::checkpoint_table(state);
+        return super::super::write_tests::checkpoint_table(state, None);
     }
     let name = "x".repeat(CHECKPOINT_SCHEMA_THRESHOLD);
     let schema = ::test_utils::table_builder::partitioned_schema();
@@ -32,6 +32,7 @@ fn checkpoint_table(
     let table = TestTableBuilder::new()
         .with_features(FeatureSet::new().domain_metadata())
         .with_log_state(LogState::with_latest_version(0))
+        .with_table_config(TableConfig::new().write_stats_as_struct(true))
         .with_schema(schema)
         .with_partition_columns([name])
         .with_data(1, 1)
