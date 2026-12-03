@@ -264,8 +264,8 @@ fn collect_checkpoint_metadata(
 ) -> KernelResult<(Vec<Sidecar>, Option<CheckpointMetadata>)> {
     let schema = schema_ref! { (&SIDECAR_FIELD), (&CHECKPOINT_METADATA_FIELD) };
     let predicate = Predicate::or(
-        col!(SIDECAR_NAME, "path").is_not_null(),
-        col!(CHECKPOINT_METADATA_NAME, "version").is_not_null(),
+        col!(SIDECAR_NAME).is_not_null(),
+        col!(CHECKPOINT_METADATA_NAME).is_not_null(),
     );
     let plan = match file_type {
         FileType::Parquet => PlanBuilder::scan_parquet([file.clone()], &[], schema),
@@ -282,7 +282,7 @@ fn collect_checkpoint_metadata(
     let mut rows: CheckpointRows = exec.execute_plan_into(plan)?;
     if rows.checkpoint_metadata.len() > 1 {
         return Err(KernelError::invalid_checkpoint(
-            "Duplicate checkpointMetadata",
+            "Duplicate checkpointMetadata action",
         ));
     }
     Ok((rows.sidecar, rows.checkpoint_metadata.pop()))
@@ -314,7 +314,7 @@ mod tests {
     use crate::path::LogPathFileType;
     use crate::plans::ir::nodes::Operator;
     use crate::plans::{IoOperation, Operation, PlanResult};
-    use crate::schema::{schema, schema_ref};
+    use crate::schema::{DataType, SchemaStructPatchBuilder, StructField, schema, schema_ref};
     use crate::unit_test_utils::{
         copy_test_table, create_log_path, create_log_path_with_size, load_test_table,
     };
@@ -328,6 +328,7 @@ mod tests {
         footer_reads: RelaxedCounter,
         batches_read: Arc<RelaxedCounter>,
         rows_in_batch: Option<usize>,
+        allow_null_required_fields: bool,
         fail_query_once: AtomicBool,
         panic_once: AtomicBool,
         footer_pause: Option<(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>)>,
@@ -341,6 +342,7 @@ mod tests {
                 footer_reads: RelaxedCounter::default(),
                 batches_read: Arc::new(RelaxedCounter::default()),
                 rows_in_batch: Some(1),
+                allow_null_required_fields: false,
                 fail_query_once: AtomicBool::new(false),
                 panic_once: AtomicBool::new(false),
                 footer_pause: None,
@@ -354,8 +356,8 @@ mod tests {
     }
 
     impl PlanExecutor for CountingExecutor {
-        fn execute_op(&self, op: Operation) -> KernelResult<PlanResult> {
-            match &op {
+        fn execute_op(&self, mut op: Operation) -> KernelResult<PlanResult> {
+            match &mut op {
                 Operation::QueryPlan(plan) => {
                     let predicate = plan.nodes.iter().find_map(|node| match &node.op {
                         Operator::Filter(filter) => Some(filter.predicate.as_ref()),
@@ -364,10 +366,31 @@ mod tests {
                     assert_eq!(
                         predicate,
                         Some(&Predicate::or(
-                            col!(SIDECAR_NAME, "path").is_not_null(),
-                            col!(CHECKPOINT_METADATA_NAME, "version").is_not_null(),
+                            col!(SIDECAR_NAME).is_not_null(),
+                            col!(CHECKPOINT_METADATA_NAME).is_not_null(),
                         ))
                     );
+                    if self.allow_null_required_fields {
+                        for node in &mut plan.nodes {
+                            if let Operator::ScanJson(scan) = &mut node.op {
+                                // Model readers that leave required-value validation to kernel.
+                                scan.schema = Arc::new(
+                                    SchemaStructPatchBuilder::new()
+                                        .replace_at(
+                                            [SIDECAR_NAME],
+                                            "path",
+                                            StructField::nullable("path", DataType::STRING),
+                                        )
+                                        .replace_at(
+                                            [CHECKPOINT_METADATA_NAME],
+                                            "version",
+                                            StructField::nullable("version", DataType::LONG),
+                                        )
+                                        .build(&scan.schema)?,
+                                );
+                            }
+                        }
+                    }
                     self.query_scans.inc();
                 }
                 Operation::IoOperation(IoOperation::ParquetFooter { .. }) => {
@@ -1370,15 +1393,23 @@ mod tests {
     }
 
     #[rstest]
-    #[case::duplicate("duplicate", "Duplicate checkpointMetadata")]
+    #[case::duplicate("duplicate", "Duplicate checkpointMetadata action")]
     #[case::version_mismatch("version_mismatch", "Checkpoint metadata version mismatch")]
     #[case::multiple_actions("multiple_actions", "exactly one non-null variant")]
+    #[case::null_metadata_version(
+        "null_metadata_version",
+        "Value for non-nullable field \"version\" cannot be null"
+    )]
+    #[case::null_sidecar_path(
+        "null_sidecar_path",
+        "Value for non-nullable field \"path\" cannot be null"
+    )]
     fn invalid_checkpoint_metadata_is_rejected(
         #[case] scenario: &str,
         #[case] expected_error: &str,
         #[values(None, Some(1))] rows_in_batch: Option<usize>,
     ) {
-        // Given: an unhinted root with invalid checkpoint metadata actions.
+        // GIVEN: an unhinted root with invalid actions and a reader allowing null required fields.
         let (table_root, _tempdir) = copy_test_table("v2-checkpoints-json-with-sidecars").unwrap();
         let snapshot = Snapshot::builder_for(table_root)
             .build(&SyncEngine::new())
@@ -1398,6 +1429,14 @@ mod tests {
                 lines.push(duplicate);
             }
             "version_mismatch" => metadata["version"] = serde_json::json!(root.version + 1),
+            "null_metadata_version" => metadata["version"] = serde_json::Value::Null,
+            "null_sidecar_path" => {
+                let sidecar = lines
+                    .iter_mut()
+                    .find_map(|action| action.get_mut(SIDECAR_NAME))
+                    .unwrap();
+                sidecar["path"] = serde_json::Value::Null;
+            }
             "multiple_actions" => {
                 let metadata = metadata.clone();
                 let sidecar = lines
@@ -1411,11 +1450,14 @@ mod tests {
         write_checkpoint_actions(&path, &lines);
         let exec = CountingExecutor {
             rows_in_batch,
+            allow_null_required_fields: true,
             ..CountingExecutor::new()
         };
 
-        // When: discovery reads the malformed metadata.
+        // WHEN: discovery reads the malformed checkpoint actions.
         let resolved = CheckpointInfo::resolve(&exec, &segment).unwrap();
+
+        // THEN: resolution rejects the actions before reading sidecar footers and retains metrics.
         let metrics = resolved.metrics;
         let error = resolved.result.unwrap_err();
         assert_eq!(metrics.version, root.version);
@@ -1425,7 +1467,6 @@ mod tests {
         assert_eq!(metrics.sidecar_footer_calls, 0);
         assert_eq!(metrics.metadata_query_calls, 1);
 
-        // Then: resolution reports the specific metadata error.
         assert!(error.to_string().contains(expected_error), "{error}");
         assert_eq!(exec.query_scans.get(), 1);
     }

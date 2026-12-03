@@ -392,6 +392,7 @@ fn summary_stream_cardinality_and_errors(
     #[case] expected_error: Option<&str>,
     #[values(false, true)] invalid_size: bool,
 ) -> KernelResult<()> {
+    // GIVEN: a valid or failing summary split into batches, with an optional later stream error.
     let checks: CheckList = vec![Box::new(AddFileFieldsCheck)];
     let executor = SyncPlanExecutor::default().get_scoped();
     let source = executor.execute_and_retain(
@@ -423,9 +424,11 @@ fn summary_stream_cardinality_and_errors(
     let executor = StreamPlanExecutor(std::sync::Mutex::new(Some(PlanResult::Data(Box::new(
         stream.into_iter(),
     )))));
+    // WHEN: typed collection consumes the stream before domain checks inspect the summary.
     let result = executor
         .execute_plan_into::<CheckResults>(plan)
         .and_then(|summary| validate_result(summary, &checks));
+    // THEN: stream and cardinality errors take precedence over the summary's domain failure.
     let expected_error = expected_error.or(invalid_size.then_some("negative size -1"));
     if let Some(message) = expected_error {
         let error = result.unwrap_err();
@@ -454,8 +457,8 @@ fn check_priority_follows_check_list(
         run_checks(
             checks,
             &[
-                Add(Some("added"), Some(-1), Some(1)),
-                Remove(Some("removed"), Some(-1)),
+                add(Some("added"), Some(-1), Some(1)),
+                remove(Some("removed"), Some(-1)),
             ],
         ),
         Some(expected_error),
