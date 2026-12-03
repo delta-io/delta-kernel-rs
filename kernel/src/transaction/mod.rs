@@ -83,6 +83,11 @@ mod write_state;
 pub use bound_write_context::BoundWriteContext;
 #[internal_api]
 #[cfg_attr(not(feature = "internal-api"), allow(unused_imports))]
+pub(crate) use conflict::changes::{
+    DomainChange, FileChange, FileChangeKind, FileEntry, WinnerChanges,
+};
+#[internal_api]
+#[cfg_attr(not(feature = "internal-api"), allow(unused_imports))]
 pub(crate) use conflict::facts::TxnFacts;
 #[cfg(feature = "declarative-plans")]
 pub use exec_mode::Declarative;
@@ -1135,7 +1140,8 @@ impl CommittedTransaction {
 /// Kernel runs no conflict check, so the engine decides whether the transaction can retry. To
 /// retry an imperative update-table transaction, the engine:
 /// 1. Lists the winning commits.
-/// 2. Runs its own conflict checks against the winners' changes.
+/// 2. Runs its own conflict checks against the winners' changes. With the `internal-api` feature,
+///    `winner_changes` lists them.
 /// 3. Gets [a rebased transaction], stages its changes again, and commits it.
 ///
 /// If an earlier attempt of this transaction landed, the engine must not retry it. See

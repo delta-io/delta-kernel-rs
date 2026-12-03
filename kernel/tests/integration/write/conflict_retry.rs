@@ -1,9 +1,9 @@
 //! An engine-run OCC retry loop on a real table, through the conflict APIs of
 //! `ConflictedTransaction`.
 //!
-//! Kernel runs no conflict check. The loop below lists the winners and retries on a rebased
-//! transaction with its rows staged again. A landed earlier attempt gives `Committed` from `commit`
-//! itself.
+//! Kernel runs no conflict check. The loop below lists the winners, runs its own conflict check,
+//! and retries on a rebased transaction with its rows staged again. A landed earlier attempt gives
+//! `Committed` from `commit` itself.
 
 use std::sync::Arc;
 
@@ -98,6 +98,13 @@ async fn commit_append_with_retries(
             CommitResult::Conflicted(conflicted) => conflicted,
         };
         let winners = conflicted.get_winning_commits(engine.as_ref())?;
+        // The engine's own check: a blind append conflicts with a metadata or protocol change.
+        for changes in conflicted.winner_changes(engine.as_ref(), &winners)? {
+            let changes = changes?;
+            if changes.changes_metadata || changes.changes_protocol {
+                return Err("a winner conflicts with the append".into());
+            }
+        }
         txn = conflicted.get_rebaseable(engine.as_ref(), &winners)?;
         stage_rows(engine, &mut txn, rows).await?;
     }
@@ -181,6 +188,28 @@ async fn engine_loop_commits_an_append_once(
 
     assert_eq!(outcome, expected_outcome);
     assert_eq!(sorted_rows(&engine, &url)?, expected_rows);
+    Ok(())
+}
+
+#[tokio::test]
+async fn engine_loop_stops_at_a_winning_metadata_change() -> TestResult {
+    let (_tempdir, table_path, engine) = test_table_setup()?;
+    let snapshot =
+        create_table_and_load_snapshot(&table_path, get_simple_int_schema(), engine.as_ref(), &[])?;
+    let url = snapshot.table_root().clone();
+    let txn = blind_append(&engine, &snapshot, Box::new(FileSystemCommitter::new()))?;
+    snapshot
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .add_column(StructField::nullable("extra", DataType::INTEGER))
+        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
+        .commit(engine.as_ref())?
+        .unwrap_committed();
+
+    let result = commit_append_with_retries(&engine, txn, &[1, 2]).await;
+
+    let message = result.unwrap_err().to_string();
+    assert_eq!(message, "a winner conflicts with the append");
+    assert!(sorted_rows(&engine, &url)?.is_empty());
     Ok(())
 }
 
