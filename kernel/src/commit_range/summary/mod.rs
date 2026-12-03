@@ -66,7 +66,7 @@ impl CommitRange {
                 version_before_start,
                 "the version before start_version",
             )?,
-            (None, None) => {}  // Version 0 has no version before it.
+            (None, None) => {} // Version 0 has no version before it.
             (Some(_), None) => {
                 return Err(KernelError::CommitRange(
                     "a commit range that starts at version 0 has no version before it; \
