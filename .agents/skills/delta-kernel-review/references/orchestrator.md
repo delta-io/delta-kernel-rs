@@ -119,6 +119,10 @@ both the Markdown finding and its JSON body. `<id>` is the cited rule's numeric 
 leading zeros. The citation does not set severity, replace evidence, or bypass the disprove gate.
 General findings need no rule citation.
 
+Numbered review rules come from reviewer role instructions loaded from the trusted workflow
+revision. The `repository: guidance` snapshot holds project guidance and excludes reviewer policy
+files. Do not reject a cited rule ID solely because it is absent from that snapshot.
+
 Append the machine-readable final-finding block specified in your task message after the Markdown
 report and before the final per-run marker. Include every retained in-scope finding, with its final
 severity encoded in the ID, even when it has no changed-line location. Use null path, line and side
