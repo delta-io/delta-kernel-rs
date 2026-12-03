@@ -20,10 +20,11 @@ use crate::path::{LogRoot, ParsedLogPath};
 use crate::scan::data_skipping::stats_schema::collation_bounds_schema;
 use crate::scan::log_replay::STATS_NAME;
 pub use crate::scan::log_replay::{CLUSTERING_PROVIDER_NAME, TAGS_NAME};
+use crate::schema::collation_utils::{COLLATION_STATS, valid_versioned_collation_identifier};
 use crate::schema::void_utils::validate_schema_for_write;
 use crate::schema::{
     ColumnDefault, GeneratedColumn, MapType, SchemaRef, SchemaStructPatchBuilder, StructField,
-    StructType, lazy_schema_ref,
+    StructType, lazy_schema_ref, schema,
 };
 use crate::snapshot::{Snapshot, SnapshotRef};
 use crate::table_configuration::TableConfiguration;
@@ -574,11 +575,15 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
 
     /// Returns the file statistics schema with bounds for the requested collation versions.
     ///
-    /// Each identifier must have the form `Provider.Name.Version`, with nonempty parts.
-    /// The version may contain dots. Binary collation uses the ordinary bounds and must not be
-    /// requested here. Collation bounds contain only indexed physical STRING columns, including
-    /// nested struct fields. The connector computes these bounds using the named collation;
-    /// kernel transports and serializes them but does not use them for data skipping.
+    /// Each identifier must have the form `Provider.Name.Version`, with nonempty parts, and be
+    /// unique ignoring case. The version may contain dots. Binary collation uses the ordinary
+    /// bounds and must not be requested here. Collation bounds contain only indexed physical
+    /// STRING columns, including nested struct fields; arrays, maps, and file columns are excluded.
+    /// The connector computes these bounds using the named collation; kernel transports and
+    /// serializes them but does not use them for data skipping.
+    ///
+    /// Supplemental collation statistics may be supplied without the `collations` writer feature.
+    /// This method does not enable table features or change schema collation annotations.
     ///
     /// An empty identifier list, or no indexed STRING columns, returns [`Self::stats_schema`]. See
     /// the [collated-string RFC](https://github.com/delta-io/delta/blob/master/protocol_rfcs/collated-string-type.md).
@@ -586,15 +591,18 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         &self,
         collation_identifiers: &[String],
     ) -> KernelResult<SchemaRef> {
+        let mut seen = HashSet::new();
         for identifier in collation_identifiers {
-            let parts: Vec<_> = identifier.splitn(3, '.').collect();
             require!(
-                parts.len() == 3
-                    && parts.iter().all(|part| !part.is_empty())
-                    && !format!("{}.{}", parts[0], parts[1])
-                        .eq_ignore_ascii_case("SPARK.UTF8_BINARY"),
+                valid_versioned_collation_identifier(identifier),
                 KernelError::stats_validation(format!(
                     "Invalid statistics collation '{identifier}': expected non-binary Provider.Name.Version"
+                ))
+            );
+            require!(
+                seen.insert(identifier.to_lowercase()),
+                KernelError::stats_validation(format!(
+                    "Duplicate statistics collation '{identifier}'"
                 ))
             );
         }
@@ -602,16 +610,19 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         if collation_identifiers.is_empty() {
             return Ok(schema);
         }
-        let Some(bounds) = (match schema.field(MIN_VALUES).map(StructField::data_type) {
-            Some(DataType::Struct(bounds)) => collation_bounds_schema(bounds),
-            _ => None,
-        }) else {
+        let data_schema = self
+            .effective_table_config
+            .physical_data_schema_without_partition_columns();
+        let indexed_columns = self
+            .effective_table_config
+            .physical_stats_column_names(self.physical_clustering_columns.as_deref());
+        let Some(bounds) = collation_bounds_schema(&data_schema, Some(&indexed_columns)) else {
             return Ok(schema);
         };
-        let bounds = StructType::try_new([
-            StructField::nullable(MIN_VALUES, bounds.clone()),
-            StructField::nullable(MAX_VALUES, bounds),
-        ])?;
+        let bounds = schema! {
+            nullable MIN_VALUES: (bounds.clone()),
+            nullable MAX_VALUES: (bounds),
+        };
         let collations = StructType::try_new(
             collation_identifiers
                 .iter()
@@ -619,7 +630,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         )?;
         Ok(Arc::new(
             SchemaStructPatchBuilder::new()
-                .append(StructField::nullable("statsWithCollation", collations))
+                .append(StructField::nullable(COLLATION_STATS, collations))
                 .build(&schema)?,
         ))
     }
@@ -2127,6 +2138,34 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
+    #[case::exact("ICU.en_US.72")]
+    #[case::different_case("icu.EN_us.72")]
+    fn duplicate_collations_are_rejected_independently_of_indexed_columns(
+        #[case] second: &str,
+        #[values(DataType::STRING, DataType::LONG)] data_type: DataType,
+        #[values(0, 1)] indexed_columns: i32,
+    ) -> Result<()> {
+        let engine = SyncEngine::in_memory();
+        let indexed_columns = indexed_columns.to_string();
+        let txn = create_table(
+            "memory:///t",
+            schema_ref! { nullable "name": (data_type) },
+            "test",
+            true,
+        )
+        .with_table_properties([("delta.dataSkippingNumIndexedCols", indexed_columns.as_str())])
+        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+        let error = txn
+            .stats_schema_with_collations(&["ICU.en_US.72".into(), second.into()])
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("Duplicate statistics collation"),
+            "{error}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn test_collation_stats_omit_strings_outside_indexed_columns() -> Result<()> {
         let engine = SyncEngine::in_memory();
@@ -2145,6 +2184,49 @@ mod tests {
             txn.stats_schema_with_collations(&["ICU.en_US.72".into()])?,
             txn.stats_schema()?,
         );
+        Ok(())
+    }
+
+    #[rstest]
+    fn collation_stats_exclude_file_fields_before_applying_the_indexed_projection(
+        #[values(6, 7, 8)] indexed_columns: i32,
+    ) -> Result<()> {
+        // GIVEN: a file's six subfields followed by ordinary strings with the same names.
+        let engine = SyncEngine::in_memory();
+        let limit = indexed_columns.to_string();
+        let txn = create_table(
+            "memory:///t",
+            schema_ref! {
+                nullable "asset": (DataType::file_type()),
+                nullable "ordinary": { nullable "uri": STRING, nullable "content_type": STRING },
+            },
+            "test",
+            true,
+        )
+        .with_table_properties([("delta.dataSkippingNumIndexedCols", limit.as_str())])
+        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+
+        // WHEN: requesting a schema with collation bounds at each indexed-column boundary.
+        let actual = txn.stats_schema_with_collations(&["ICU.en_US.72".into()])?;
+
+        // THEN: file fields consume their slots but never become collation bounds.
+        if indexed_columns == 6 {
+            assert_eq!(actual, txn.stats_schema()?);
+        } else {
+            let strings = if indexed_columns == 7 {
+                schema! { nullable "ordinary": { nullable "uri": STRING } }
+            } else {
+                schema! { nullable "ordinary": { nullable "uri": STRING, nullable "content_type": STRING } }
+            };
+            let expected = schema! { nullable "ICU.en_US.72": {
+                nullable MIN_VALUES: (strings.clone()),
+                nullable MAX_VALUES: (strings),
+            } };
+            assert_eq!(
+                actual.field(COLLATION_STATS).unwrap().data_type(),
+                &DataType::from(expected)
+            );
+        }
         Ok(())
     }
 

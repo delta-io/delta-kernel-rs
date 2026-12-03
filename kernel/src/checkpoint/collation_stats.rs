@@ -15,13 +15,12 @@ use crate::expressions::{
     ColumnName, Expression, ExpressionRef, UnaryExpressionOp, col, column_name,
 };
 use crate::scan::data_skipping::stats_schema::collation_bounds_schema;
+use crate::schema::collation_utils::COLLATION_STATS;
 use crate::schema::{
     DataType, SchemaRef, SchemaStructPatchBuilder, StructField, StructType, schema,
 };
 use crate::struct_patch::ProjectionStructPatchBuilder;
 use crate::{KernelError, KernelResult, Snapshot};
-
-const COLLATION_STATS: &str = "statsWithCollation";
 
 /// Returns the source collation stats field, if present in parsed checkpoint stats.
 pub(crate) fn source_collation_stats(schema: &StructType) -> Option<&StructField> {
@@ -120,7 +119,7 @@ pub(super) fn checkpoint_stats_schema(
     let data_schema = snapshot
         .table_configuration()
         .physical_data_schema_without_partition_columns();
-    let Some(bound_schema) = collation_bounds_schema(&data_schema) else {
+    let Some(bound_schema) = collation_bounds_schema(&data_schema, None) else {
         return Ok((binary_stats, Vec::new()));
     };
     let mut visitor = CollationStatsVisitor::default();
@@ -281,7 +280,7 @@ mod tests {
         #[case] source: StructType,
         #[case] expected: Option<StructType>,
     ) {
-        assert_eq!(collation_bounds_schema(&source), expected,);
+        assert_eq!(collation_bounds_schema(&source, None), expected,);
     }
 
     #[rstest]

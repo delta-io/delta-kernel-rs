@@ -195,26 +195,23 @@ pub(crate) fn expected_stats_schema(
     StructType::try_new(fields)
 }
 
-/// Selects nullable physical STRING fields for collation bounds, excluding containers.
-pub(crate) fn collation_bounds_schema(schema: &StructType) -> Option<StructType> {
-    StringBoundsTransform
-        .transform_struct(schema)
+/// Selects nullable physical STRING fields outside arrays, maps, and file columns.
+/// `indexed_columns`, when supplied, filters the projection without changing column counting.
+pub(crate) fn collation_bounds_schema(
+    schema: &StructType,
+    indexed_columns: Option<&[ColumnName]>,
+) -> Option<StructType> {
+    let strings = StringBoundsTransform.transform_struct(schema)?.into_owned();
+    let Some(indexed_columns) = indexed_columns else {
+        return Some(strings);
+    };
+    let config = StatsConfig {
+        data_skipping_stats_columns: Some(indexed_columns),
+        ..Default::default()
+    };
+    BaseStatsTransform::new(&config, None, None)
+        .transform_struct(&strings)
         .map(Cow::into_owned)
-}
-
-struct StringBoundsTransform;
-
-impl<'a> SchemaTransform<'a> for StringBoundsTransform {
-    transform_output_type!(|'a, T| Option<Cow<'a, T>>);
-
-    fn transform_struct_field(&mut self, field: &'a StructField) -> Option<Cow<'a, StructField>> {
-        let data_type = match field.data_type() {
-            DataType::Struct(child) => DataType::from(self.transform_struct(child)?.into_owned()),
-            data_type if data_type == &DataType::STRING => DataType::STRING,
-            _ => return None,
-        };
-        Some(Cow::Owned(StructField::nullable(field.name(), data_type)))
-    }
 }
 
 /// Returns the column names that should have statistics collected.
@@ -474,6 +471,21 @@ pub(crate) fn is_skipping_eligible_datatype(data_type: &PrimitiveType) -> bool {
             | &PrimitiveType::String
             | PrimitiveType::Decimal(_)
     )
+}
+
+struct StringBoundsTransform;
+
+impl<'a> SchemaTransform<'a> for StringBoundsTransform {
+    transform_output_type!(|'a, T| Option<Cow<'a, T>>);
+
+    fn transform_struct_field(&mut self, field: &'a StructField) -> Option<Cow<'a, StructField>> {
+        let data_type = match field.data_type() {
+            DataType::Struct(child) => DataType::from(self.transform_struct(child)?.into_owned()),
+            data_type if data_type == &DataType::STRING => DataType::STRING,
+            _ => return None,
+        };
+        Some(Cow::Owned(StructField::nullable(field.name(), data_type)))
+    }
 }
 
 #[cfg(test)]
@@ -1655,5 +1667,34 @@ mod tests {
         let expected = expected_stats(expected_null, expected_nested);
 
         assert_eq!(&expected, &stats_schema);
+    }
+
+    #[test]
+    fn collation_bounds_exclude_file_fields_and_preserve_ordinary_structs() {
+        // GIVEN: a file column and ordinary STRING fields with matching subfield names.
+        let source = schema! {
+            nullable "asset": (DataType::file_type()),
+            nullable "ordinary": { nullable "uri": STRING, nullable "content_type": STRING },
+            nullable "items": [nullable STRING],
+        };
+        let expected = schema! {
+            nullable "ordinary": { nullable "uri": STRING, nullable "content_type": STRING },
+        };
+
+        // WHEN: checkpoint writing requests all bounds and transactions request indexed bounds.
+        assert_eq!(
+            collation_bounds_schema(&source, None),
+            Some(expected.clone())
+        );
+        let indexed = [column_name!("asset.uri"), column_name!("ordinary.uri")];
+        let selected = collation_bounds_schema(&source, Some(&indexed));
+
+        // THEN: source file fields are excluded while an ordinary same-named STRING is retained.
+        assert_eq!(
+            selected,
+            Some(schema! { nullable "ordinary": { nullable "uri": STRING } })
+        );
+        assert_eq!(collation_bounds_schema(&source, Some(&indexed[..1])), None);
+        assert_eq!(collation_bounds_schema(&source, Some(&[])), None);
     }
 }
