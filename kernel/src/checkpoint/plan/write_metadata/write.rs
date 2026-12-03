@@ -20,7 +20,6 @@ impl CheckpointWriter {
     /// Counts cover the rows written, and the completed file descriptor supplies the byte size.
     /// Execute once and pass the complete result to [`Self::last_checkpoint_bytes_from_result`],
     /// then atomically publish the returned `_last_checkpoint` bytes.
-    /// For V1 tables, `delta.checkpoint.writeStatsAsStruct` must be unset or false.
     pub fn declarative_checkpoint_plan(&self, engine: &dyn Engine) -> KernelResult<Plan> {
         let actions = self.checkpoint_actions(engine)?;
         let checkpoint_schema = serde_json::to_string(actions.schema())?;
