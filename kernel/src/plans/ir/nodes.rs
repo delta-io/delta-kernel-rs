@@ -15,6 +15,7 @@ use crate::expressions::{ColumnName, ExpressionRef, PredicateRef, Scalar, Struct
 use crate::schema::{
     DataType, PrimitiveType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref,
 };
+use crate::table_properties::ParquetCompressionCodec;
 use crate::utils::CollectInto;
 use crate::{FileMeta, KernelError, KernelResult};
 
@@ -131,7 +132,8 @@ pub struct WriteJson {
 ///
 /// `write_schema` covers every input column and supplies file metadata, including Parquet field
 /// IDs. Field order, names, types (including nested fields), and nullability must match. The
-/// engine chooses compression and row-group sizing.
+/// engine must honor explicit compression and data-page choices; it chooses unspecified physical
+/// options, compression levels and row-group sizing.
 /// The output is [`FILE_META_SCHEMA`] followed by the named `stats_agg` results in list order.
 /// Statistics cover all input rows using the usual [`Agg`] null semantics. Inputs must bind
 /// identical statistics schemas, including metadata.
@@ -157,10 +159,17 @@ pub struct WriteParquet {
     pub overwrite: bool,
     /// Whether all rows from each input must precede rows from the next input.
     pub ordered: bool,
+    /// Compression codec, or `None` for engine policy. Explicit uncompressed output is distinct
+    /// from leaving the codec unspecified. Compression levels remain engine policy.
+    pub compression_codec: Option<ParquetCompressionCodec>,
+    /// Data-page format, or `None` for engine policy. This describes pages rather than the Parquet
+    /// footer version.
+    pub data_page_format: Option<ParquetDataPageFormat>,
 }
 
 impl WriteParquet {
     /// Configures a single-file write with no statistics, overwrite, or input ordering.
+    /// Compression and data-page format default to engine policy.
     pub fn new(write_schema: SchemaRef, file_path: Url) -> Self {
         Self {
             output_schema: FILE_META_SCHEMA.clone(),
@@ -169,6 +178,8 @@ impl WriteParquet {
             file_path,
             overwrite: false,
             ordered: false,
+            compression_codec: None,
+            data_page_format: None,
         }
     }
 
@@ -190,6 +201,18 @@ impl WriteParquet {
         self
     }
 
+    /// Sets the compression codec, leaving compression levels to the engine.
+    pub fn with_compression_codec(mut self, codec: ParquetCompressionCodec) -> Self {
+        self.compression_codec = Some(codec);
+        self
+    }
+
+    /// Sets the format of data pages.
+    pub fn with_data_page_format(mut self, format: ParquetDataPageFormat) -> Self {
+        self.data_page_format = Some(format);
+        self
+    }
+
     /// Builds an ungrouped aggregate from the statistics and resolved output schema.
     pub fn to_aggregate(&self) -> KernelResult<Aggregate> {
         let (names, aggs): (Vec<_>, Vec<_>) = self
@@ -203,6 +226,16 @@ impl WriteParquet {
             schema: self.output_schema.project(&names)?,
         })
     }
+}
+
+/// Format of Parquet data pages emitted by a write. This describes pages rather than Delta's
+/// writer protocol version or the Parquet footer version.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum ParquetDataPageFormat {
+    /// DataPageV1 pages, compatible with Parquet format `1.0.0`.
+    DataPageV1,
+    /// DataPageV2 pages, compatible with Parquet format `2.MINOR.PATCH`.
+    DataPageV2,
 }
 
 /// A named aggregate statistic produced by [`WriteParquet`].
@@ -226,8 +259,8 @@ impl StatsAgg {
 
 /// Writes input rows to engine-sized Parquet files and returns [`FILES_META_SCHEMA`] per file.
 ///
-/// Every input column is written, with schema and metadata as in [`WriteParquet`]. Empty input
-/// produces no files or rows.
+/// Every input column is written, with schema and metadata as in [`WriteParquet`]. Globally empty
+/// input produces no files or rows unless [`Self::emit_empty_file`] is enabled.
 /// Each file is atomically created without overwriting. Engines choose file boundaries and replace
 /// the template's single `{uuid}` with a fresh UUID per file. Shared consumers of this node must
 /// observe the same files; they must not execute the write independently.
@@ -244,9 +277,49 @@ pub struct WriteParquetFiles {
     /// File name containing one `{uuid}`; other characters must be ASCII letters, digits, `-`,
     /// `_`, or `.`, for example `part-{uuid}.parquet`.
     pub file_name_template: String,
+    /// Whether globally empty input produces exactly one valid zero-row file and descriptor.
+    /// Defaults to false. The decision covers all inputs and execution partitions, including
+    /// absent inputs. Empty batches or relations do not produce additional files when any input
+    /// contains rows.
+    pub emit_empty_file: bool,
+    /// Compression codec, with the same semantics as [`WriteParquet::compression_codec`].
+    pub compression_codec: Option<ParquetCompressionCodec>,
+    /// Data-page format, with the same semantics as [`WriteParquet::data_page_format`].
+    pub data_page_format: Option<ParquetDataPageFormat>,
 }
 
 impl WriteParquetFiles {
+    /// Configures a multi-file write that produces no files for globally empty input.
+    /// Compression and data-page format default to engine policy.
+    pub fn new(write_schema: SchemaRef, base_url: Url, file_name_template: String) -> Self {
+        Self {
+            write_schema,
+            base_url,
+            file_name_template,
+            emit_empty_file: false,
+            compression_codec: None,
+            data_page_format: None,
+        }
+    }
+
+    /// Sets whether globally empty input produces one zero-row file and descriptor.
+    pub fn with_emit_empty_file(mut self, emit_empty_file: bool) -> Self {
+        self.emit_empty_file = emit_empty_file;
+        self
+    }
+
+    /// Sets the compression codec, leaving compression levels to the engine.
+    pub fn with_compression_codec(mut self, codec: ParquetCompressionCodec) -> Self {
+        self.compression_codec = Some(codec);
+        self
+    }
+
+    /// Sets the format of data pages.
+    pub fn with_data_page_format(mut self, format: ParquetDataPageFormat) -> Self {
+        self.data_page_format = Some(format);
+        self
+    }
+
     pub(crate) fn validate_destination(&self) -> KernelResult<()> {
         if self.base_url.cannot_be_a_base()
             || !self.base_url.path().ends_with('/')

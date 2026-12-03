@@ -373,24 +373,18 @@ impl PlanBuilder {
         Ok(Self::present(write.output_schema.clone(), write, present))
     }
 
-    /// Writes engine-sized Parquet files with names such as `part-{uuid}.parquet` beneath
-    /// `base_url`, returning [`FILES_META_SCHEMA`]. Empty inputs produce no files or rows.
+    /// Writes engine-sized Parquet files with the supplied configuration, returning
+    /// [`FILES_META_SCHEMA`]. Globally empty inputs produce no files or rows unless
+    /// [`WriteParquetFiles::emit_empty_file`] is enabled.
     /// The write schema must match every input column, with metadata as in [`Self::write_parquet`].
     /// See [`WriteParquetFiles`] for naming and execution requirements.
     pub fn write_parquet_files(
         inputs: impl IntoIterator<Item = PlanBuilder>,
-        write_schema: SchemaRef,
-        base_url: Url,
-        file_name_template: String,
+        write: WriteParquetFiles,
     ) -> KernelResult<Self> {
-        let write = WriteParquetFiles {
-            write_schema,
-            base_url,
-            file_name_template,
-        };
         write.validate_destination()?;
         let inputs = parquet_inputs(inputs, &write.write_schema)?;
-        Ok(if inputs.is_empty() {
+        Ok(if inputs.is_empty() && !write.emit_empty_file {
             Self(PlanBuilderRoot::Absent(FILES_META_SCHEMA.clone()))
         } else {
             Self::present(FILES_META_SCHEMA.clone(), write, inputs)
@@ -1219,9 +1213,11 @@ mod tests {
             "parquet" => PlanBuilder::write_parquet(inputs, WriteParquet::new(id_schema(), path)),
             "parquet_files" => PlanBuilder::write_parquet_files(
                 inputs,
-                id_schema(),
-                Url::parse("memory:///files/")?,
-                "{uuid}.parquet".into(),
+                WriteParquetFiles::new(
+                    id_schema(),
+                    Url::parse("memory:///files/")?,
+                    "{uuid}.parquet".into(),
+                ),
             ),
             _ => panic!("unexpected writer {writer}"),
         };
@@ -1273,9 +1269,7 @@ mod tests {
         let result = if multiple_files {
             PlanBuilder::write_parquet_files(
                 [vals(source)],
-                target,
-                Url::parse("memory:///")?,
-                "{uuid}.parquet".into(),
+                WriteParquetFiles::new(target, Url::parse("memory:///")?, "{uuid}.parquet".into()),
             )
         } else {
             PlanBuilder::write_parquet(
@@ -1305,9 +1299,7 @@ mod tests {
     ) -> KernelResult<()> {
         let result = PlanBuilder::write_parquet_files(
             [],
-            id_schema(),
-            Url::parse(base_url)?,
-            template.into(),
+            WriteParquetFiles::new(id_schema(), Url::parse(base_url)?, template.into()),
         );
         assert_eq!(result.is_ok(), valid);
         if valid {
