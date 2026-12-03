@@ -626,6 +626,8 @@ pub trait StorageHandler: AsAny {
     }
 
     /// Read data specified by the start and end offset from the file.
+    ///
+    /// If a file does not exist, its result must be an `Err` with [`KernelError::FileNotFound`].
     fn read_files(
         &self,
         files: Vec<FileSlice>,
