@@ -97,19 +97,11 @@ between them. Every ORCHESTRATOR box below represents the same model session at 
              | Protocol instructions include its assigned rules.                 |
              +-------------------------------------------------------------------+
                                                | task message for each selected role
-        (4) AVAILABLE REVIEWER SUBAGENTS: DOCS + OTHER SELECTED RELEVANT ROLES
-                                               |
-       +---------------+---------------+-------+-------+---------------+---------------+
-       |               |               |               |               |               |
-       v               v               v               v               v               v
-+-------------+ +-------------+ +-------------+ +-------------+ +-------------+ +-------------+
-| ARCHITECTURE| | DELTA       | | CLAUDE      | | CODEX       | | TEST        | | DOCS        |
-|             | | PROTOCOL    | | MAINTAINER  | | MAINTAINER  | | COVERAGE    | | (required)  |
-| Reviewer    | | Reviewer    | | Reviewer    | | Reviewer    | | Reviewer    | | Reviewer    |
-| subagent    | | subagent    | | subagent    | | subagent    | | subagent    | | subagent    |
-+-------------+ +-------------+ +-------------+ +-------------+ +-------------+ +-------------+
-       |               |               |               |               |               |
-       +---------------+---------------+-------+-------+---------------+---------------+
+             +-------------------------------------------------------------------+
+             | (4) REVIEWER SUBAGENTS                                             |
+             | Docs is required; select other roles from the Reviewer roles table.|
+             | Dispatch in batches within the configured per-turn limit.          |
+             +-------------------------------------------------------------------+
                                                | candidate findings (optional Rule: rule_NN) or none
                                                v
 +-----------------------------------------------------+     +---------------------------------+
@@ -500,6 +492,7 @@ and a `REVIEW.md` names it with a placeholder line. The line `${review_rules}` s
 | `${pr_description}` | PR description accuracy | The orchestrator and `docs-reviewer` |
 | `${maintainer}` | The maintainer role and review criteria | Both maintainer reviewers |
 | `${ci_environment}` | CI restrictions | Every subagent except `disprove-reviewer` |
+| `${finding_format}` | Severity sections and finding fields | Bug hunter, prose quality, refactoring |
 
 For example, `agents/docs-reviewer/REVIEW.md` reads:
 

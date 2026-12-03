@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -357,11 +358,25 @@ class InlineReviewTest(unittest.TestCase):
                 prompt = _configured_prompt(reviewer_dir / "agents" / name / "config.yaml")
                 # THEN: Each supplies source evidence, correction advice, and attribution.
                 self.assertEqual(prompt.count(finding_format), 1)
-                for field in ("**File and line**", "**Explanation**", "**Suggested fix**", "**Raised by**"):
+                for field in (
+                    "**File and line**", "**Explanation**", "**Suggested fix**", "**Raised by**"
+                ):
                     self.assertIn(field, prompt)
                 self.assertIn("Do not open PRs, edit or execute files", prompt)
         prose = _configured_prompt(reviewer_dir / "agents/ai-slop-reviewer/config.yaml")
         self.assertIn("all non-blocking", prose)
+        contract = (reviewer_dir / "REVIEW.md").read_text()
+        cap = configured["guardrails"]["policies"]["spawn_bounds"]["function"]["arguments"][
+            "max_dispatches_per_turn"
+        ]
+        self.assertIn(f"Emit at most {cap} `sys_session_send` dispatch calls per turn", contract)
+        workflow = (reviewer_dir.parents[1] / "workflows/ai-review.yml").read_text()
+        diagnostic_roster = re.search(r"known_agents = \((.*?)\)", workflow, re.DOTALL)
+        self.assertIsNotNone(diagnostic_roster)
+        names = re.findall(r'"([a-z-]+)"', diagnostic_roster.group(1))
+        roles = {path.parent.name for path in (reviewer_dir / "agents").glob("*/config.yaml")}
+        self.assertEqual(set(names), roles)
+        self.assertEqual(names, sorted(names))
 
     def test_review_trigger_accepts_plain_command_and_rejects_output_options(self) -> None:
         path = Path(__file__).parents[2] / "workflows" / "ai-review.yml"

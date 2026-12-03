@@ -37,9 +37,12 @@ surrounding PR or Delta files. They do not open PRs, post comments, edit or exec
 commands, read environment variables, or make network calls. Always dispatch `docs-reviewer`. Ask it
 to check the PR title, the PR description, and any documentation this change affects, including
 rustdoc the diff does not touch. Select the other relevant reviewers using the routing below.
-Dispatch reviewers concurrently in batches within the configured dispatch cap. If another batch
+Emit at most 6 `sys_session_send` dispatch calls per turn. Dispatch reviewers concurrently within
+that cap. If another batch
 is needed, wait for the current batch to finish before starting it. Supervise via the inbox,
-never busy-poll. Report completed passes and skipped roles or bug classes in the Summary.
+never busy-poll. If a dispatch is rejected solely by the cap, defer it until after in-flight
+results arrive and dispatch it in a later turn; this is not a failed reviewer run or a retry.
+Report completed passes and skipped roles or bug classes in the Summary.
 
 ### Additional reviewer routing
 

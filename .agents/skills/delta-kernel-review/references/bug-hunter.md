@@ -9,7 +9,7 @@ change that triggered it. Investigate that hypothesis without assuming a defect 
 
 - `protocol-ordering`: action precedence, newest-wins reconciliation, and checkpoint/commit order.
 - `error-path`: fallible operations, early returns, partial state updates, and discarded errors.
-- `boundary`: parsing, indexing, slicing, version arithmetic, and batch or row counts.
+- `boundary`: parsing, indexing, slicing, version arithmetic, counts, or dispatch limits.
 - `api-contract`: public behavior that may contradict the caller-facing contract.
 
 ## Investigation

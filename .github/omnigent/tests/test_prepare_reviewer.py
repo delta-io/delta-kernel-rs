@@ -135,7 +135,9 @@ class PrepareReviewerTest(unittest.TestCase):
         self.assertTrue(canonical_rules)
         rule_includes = {
             path.name for path in (references / "shared").glob("*.md")
-            if path.name.startswith("rule_") or path.name in {"applying_rules.md", "review_rules.md"}
+            if path.name.startswith("rule_") or path.name in {
+                "applying_rules.md", "review_rules.md"
+            }
         }
         self.assertEqual(rule_includes, {path.name for path in canonical_rules})
         for rule in canonical_rules:
