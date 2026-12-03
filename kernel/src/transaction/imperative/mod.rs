@@ -5,7 +5,7 @@ use std::ops::Deref;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use tracing::instrument;
+use tracing::{debug, instrument};
 use update_table::{intermediate_dv_schema, new_dv_column_schema};
 use write_validation::RowTrackingEnablement;
 
@@ -46,6 +46,7 @@ use crate::schema::ToSchema;
 use crate::schema::{ArrayType, SchemaRef, StructField, StructType, schema_ref};
 use crate::struct_patch::ProjectionStructPatchBuilder;
 use crate::table_features::TableFeature;
+use crate::transaction::conflict::find_landed_winner;
 use crate::utils::require;
 use crate::{
     DataType, Engine, EngineData, Expression, ExpressionEvaluator, KernelResult,
@@ -76,6 +77,37 @@ impl<STATE> Transaction<STATE, Imperative> {
     ///
     /// `ALTER TABLE` returns a validation error if any data-file batches or manifest writes are
     /// staged. Empty or fully unselected data-file batches are also rejected.
+    ///
+    /// # Earlier attempts
+    ///
+    /// Every commit call of a transaction writes the same `commitInfo.txnId`, and an attempt can
+    /// land although its call failed. On a conflict, `commit` lists the winning commits and checks
+    /// the first one:
+    /// - If it holds only this transaction's `txnId`, an earlier attempt landed, and `commit`
+    ///   returns [`CommitResult::Committed`] for it.
+    /// - If changes were also staged after the first commit call, `commit` returns
+    ///   [`KernelError::AmbiguousLandedAttempt`]. Kernel can't tell which staged changes the landed
+    ///   commit holds. Report a failure, and don't rebuild the rows.
+    /// - If it doesn't hold this transaction's `txnId`, `commit` returns
+    ///   [`CommitResult::Conflicted`].
+    /// - If the check fails, `commit` returns [`CommitResult::Retryable`] with its error: an IO
+    ///   error as it is, and another error wrapped in a [`KernelError::IOError`]. The retry checks
+    ///   again. Bound the retries. After the bound, the outcome is unknown: report a failure, and
+    ///   don't rebuild the rows. A first winner that holds this `txnId` and another `txnId` is a
+    ///   check error. A cancelled check returns the error.
+    /// - With a committer without winner discovery, `commit` returns [`CommitResult::Conflicted`].
+    ///   An earlier attempt may have landed: check the table before you write again.
+    ///
+    /// With a committer that can list the winning commits,
+    /// [`get_winning_commits`](super::ConflictedTransaction::get_winning_commits) checks again and
+    /// returns [`KernelError::AlreadyCommitted`] or [`KernelError::AmbiguousLandedAttempt`] for a
+    /// landed attempt.
+    ///
+    /// The conflict and the check use the target version, whatever version the committer reports.
+    ///
+    /// Kernel keeps the `txnId` only in memory. A transaction built again, for example after a
+    /// restart, gets a new one and can't find its earlier attempts. A commit call that returns
+    /// `Err` may have landed, and it gives no transaction to retry.
     #[instrument(
         parent = &self.state.span,
         name = TRANSACTION_COMMIT_SPAN,
@@ -144,6 +176,12 @@ impl<STATE> Transaction<STATE, Imperative> {
         let prepare_duration = commit_start.elapsed();
         let (commit_response, committer_duration) =
             self.perform_commit(engine, actions, commit_metadata);
+        let commit_response = match commit_response {
+            Ok(CommitResponse::Conflict { .. }) => {
+                self.check_landed_attempt(engine, commit_version)
+            }
+            response => response,
+        };
 
         // === Result translation ===
         let post_commit_inputs = PostCommitInputs {
@@ -223,6 +261,48 @@ impl<STATE> Transaction<STATE, Imperative> {
         (commit_response, committer_start.elapsed())
     }
 
+    /// Returns [`CommitResponse::Committed`] if the commit at `version` is an earlier attempt of
+    /// this transaction, and the conflict at `version` otherwise. See [`Self::commit`] for the
+    /// errors.
+    fn check_landed_attempt(
+        &self,
+        engine: &dyn Engine,
+        version: Version,
+    ) -> KernelResult<CommitResponse> {
+        let table_root = self.state.effective_table_config.table_root();
+        let committer = &self.state.committer;
+        let winners = committer.get_winning_commits(engine, table_root, version);
+        if let Err(error) = &winners
+            && let KernelError::Unsupported(_) = error.without_backtrace()
+        {
+            debug!("Kept the conflict at {version}: the committer can't list the winners: {error}");
+            return Ok(CommitResponse::Conflict { version });
+        }
+        let landed = winners.and_then(|winners| {
+            winners.validate_for_conflict(table_root, version)?;
+            let landed = find_landed_winner(engine, &winners, &self.state.txn_id)?;
+            Ok(landed.map(|winner| winner.log_path.file_meta().clone()))
+        });
+        let file_meta = match landed {
+            Ok(Some(file_meta)) => file_meta,
+            Ok(None) => return Ok(CommitResponse::Conflict { version }),
+            Err(error)
+                if matches!(
+                    error.without_backtrace(),
+                    KernelError::Cancelled | KernelError::IOError(_)
+                ) =>
+            {
+                return Err(error);
+            }
+            Err(error) => return Err(KernelError::IOError(std::io::Error::other(error))),
+        };
+        require!(
+            !self.state.staged_after_first_attempt(),
+            KernelError::ambiguous_landed_attempt(version)
+        );
+        Ok(CommitResponse::Committed { file_meta })
+    }
+
     /// Translates a commit response, retaining the transaction on recoverable failures.
     /// File statistics are computed only when the committer reports success.
     fn translate_commit_result(
@@ -277,7 +357,7 @@ impl<STATE> Transaction<STATE, Imperative> {
             }
             // TODO: we may want to be more or less selective about what is retryable (this is tied
             // to the idea of "what kind of Errors should write_json_file return?")
-            Err(e @ KernelError::IOError(_)) => {
+            Err(e) if matches!(e.without_backtrace(), KernelError::IOError(_)) => {
                 tracing::Span::current()
                     .record("failure_reason", CommitFailureReason::RetryableIo.as_ref());
                 Ok(CommitResult::Retryable(self.into_retryable(e)))

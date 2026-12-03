@@ -305,15 +305,18 @@ match txn.commit(&engine)? {
         // Another writer created the table concurrently
     }
     CommitResult::Retryable(retry) => {
-        // Transient I/O error. Safe to retry.
+        // An IO error or a failed check. Retry a bounded number of times.
         println!("Retryable error: {}", retry.error);
     }
 }
 ```
 
-For table creation, `CommitResult::Committed` is the expected result (version 0).  `Conflicted`
-means another process created the table between your existence check and commit. `Retryable`
-indicates a transient error.
+For table creation, `CommitResult::Committed` is the expected result (version 0). `Conflicted` means
+another writer created the table first. An earlier attempt of this transaction can also give it: see
+the [`Transaction::commit` rustdoc]. `Retryable` means that you can retry the same transaction a
+bounded number of times.
+
+[`Transaction::commit` rustdoc]: https://docs.rs/delta_kernel/latest/delta_kernel/transaction/struct.Transaction.html#method.commit
 
 ## Validations
 

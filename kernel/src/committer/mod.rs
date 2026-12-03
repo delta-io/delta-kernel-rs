@@ -105,6 +105,11 @@ pub trait Committer: Send {
     /// commits, excluding unratified proposals. Missing history is an error, including history
     /// covered only by a checkpoint. This call does not submit or retry a commit.
     ///
+    /// [`Transaction::commit`](crate::transaction::Transaction::commit) also calls this on a
+    /// conflict. A commit at the conflict version that holds the transaction's `commitInfo.txnId`
+    /// counts as that transaction's commit, so a returned proposal that the catalog didn't ratify
+    /// causes a false success.
+    ///
     /// The default implementation returns [`KernelError::Unsupported`].
     fn get_winning_commits(
         &self,

@@ -351,7 +351,8 @@ pub enum KernelError {
     },
 
     /// An earlier attempt of this transaction landed at `version`, so the transaction is committed
-    /// there. Load a snapshot at `version` for the post-commit state.
+    /// there. Load a snapshot at `version` for the post-commit state. See
+    /// [`Transaction::commit`](crate::transaction::Transaction::commit).
     #[error(
         "An earlier attempt of this transaction landed at version {version}: the transaction is \
          committed at that version"
@@ -362,7 +363,7 @@ pub enum KernelError {
     },
 
     /// An earlier attempt of this transaction landed at `version`, and changes were staged after
-    /// the first commit call.
+    /// the first commit call. See [`Transaction::commit`](crate::transaction::Transaction::commit).
     #[error(
         "An earlier attempt of this transaction landed at version {version}, but changes were \
          staged after the first commit call"

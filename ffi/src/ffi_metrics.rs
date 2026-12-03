@@ -355,7 +355,7 @@ pub struct TransactionCommitSuccess {
     pub total_duration_ns: u64,
 }
 
-/// A transaction commit did not succeed; `reason` distinguishes conflict, retryable IO, and
+/// A transaction commit did not succeed; `reason` distinguishes conflict, retryable, and
 /// terminal errors.
 #[repr(C)]
 pub struct TransactionCommitFailure {

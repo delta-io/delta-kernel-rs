@@ -1104,13 +1104,13 @@ impl fmt::Display for TransactionCommitSuccess {
 pub enum CommitFailureReason {
     /// The commit conflicted with a concurrently committed version.
     Conflict,
-    /// A retryable IO error occurred during the commit.
+    /// A retryable IO error occurred during the commit, or the check for an earlier attempt failed.
     RetryableIo,
     /// A terminal (non-retryable) error occurred.
     Error,
 }
 
-/// A transaction commit did not succeed; `reason` distinguishes conflict, retryable IO, and
+/// A transaction commit did not succeed; `reason` distinguishes conflict, retryable, and
 /// terminal errors.
 #[derive(Debug, Clone)]
 pub struct TransactionCommitFailure {
