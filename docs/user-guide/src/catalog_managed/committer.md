@@ -168,9 +168,11 @@ shape:
 
 Map your catalog's "another writer won this version" error to `CommitResponse::Conflict { version:
 commit_metadata.version() }` rather than propagating it as an `Err`. Return other errors as
-`Err(...)`. Kernel classifies only `KernelError::IOError` as retryable (surfaced as
-`CommitResult::Retryable`); return `IOError` for transient storage failures and other variants for
-everything else. Do not disguise non-I/O errors as `IOError` to opt into retry semantics.
+`Err(...)`. From your committer's errors, Kernel classifies only `KernelError::IOError` as retryable
+(surfaced as `CommitResult::Retryable`). A failed check for an earlier attempt also gives
+`Retryable`: see the [`Transaction::commit` rustdoc](https://docs.rs/delta_kernel/latest/delta_kernel/transaction/struct.Transaction.html#method.commit).
+Return `IOError` for transient storage failures and other variants for everything else. Do not
+disguise non-I/O errors as `IOError` to opt into retry semantics.
 
 ### Step 3: Mark as catalog committer
 

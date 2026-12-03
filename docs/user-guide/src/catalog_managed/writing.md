@@ -22,7 +22,7 @@ A catalog-managed write has four phases:
 3. HANDLE RESULT
    Committed: get post-commit snapshot, proceed to publish.
    Conflict: rebase and retry.
-   Retryable: transient I/O error, retry.
+   Retryable: IO error, or a failed check for an earlier attempt. Retry, with a bound.
 
 4. PUBLISH
    Copy staged commits from _staged_commits/ to _delta_log/ as published delta files.
@@ -85,9 +85,10 @@ let commit_result = txn.commit(&engine)?;
 ```
 
 The `?` on `txn.commit(&engine)?` only propagates non-recoverable errors. Successful
-commits, conflicts, and retryable I/O errors arrive as the three variants of
-`CommitResult` in the match below. Everything else (auth errors, catalog protocol
-errors, etc.) bubbles out directly.
+commits, conflicts, and retryable errors arrive as the three variants of `CommitResult`
+in the match below. A retryable error is an IO error, or a failed check for an earlier
+attempt: see the [`Transaction::commit` rustdoc](https://docs.rs/delta_kernel/latest/delta_kernel/transaction/struct.Transaction.html#method.commit).
+Everything else (auth errors, catalog protocol errors, etc.) bubbles out directly.
 
 When `txn.commit()` runs, Kernel:
 
@@ -140,11 +141,13 @@ match commit_result {
         // attempted. Rebase onto the new table state and retry.
     }
     CommitResult::Retryable(retryable) => {
-        // Transient I/O error. `retryable.error` gives the underlying cause;
-        // `retryable.transaction` is the original transaction you can retry
-        // without rebasing. Kernel reaches this arm only for `KernelError::IOError`
-        // variants; return other error kinds as-is rather than disguising
-        // them as IOError to force retry.
+        // An IO error, or a failed check for an earlier attempt. `retryable.error` gives
+        // the cause, and `retryable.transaction` is the original transaction, which you can
+        // retry without rebasing. The outcomes of a retry are in the `Transaction::commit`
+        // rustdoc:
+        // https://docs.rs/delta_kernel/latest/delta_kernel/transaction/struct.Transaction.html#method.commit
+        // Return other error kinds as they are, rather than disguising them as `IOError` to
+        // force a retry.
     }
 }
 ```

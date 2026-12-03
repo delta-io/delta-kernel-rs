@@ -200,7 +200,7 @@ transaction needs. `add_files` registers that metadata with the transaction.
 match txn.commit(&engine)? {
     CommitResult::Committed(committed) => { /* success */ }
     CommitResult::Conflicted(_) => { /* another writer won */ }
-    CommitResult::Retryable(retry) => { /* transient error, retry */ }
+    CommitResult::Retryable(retry) => { /* IO error or failed check: retry, with a bound */ }
 }
 ```
 

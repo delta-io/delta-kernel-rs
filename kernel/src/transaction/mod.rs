@@ -19,6 +19,7 @@ use crate::expressions::ColumnName;
 use crate::log_segment::LogSegment;
 use crate::metrics::{CommitFailureReason, MetricId};
 use crate::path::{LogRoot, ParsedLogPath};
+use crate::transaction::conflict::find_landed_winner;
 use crate::scan::log_replay::STATS_NAME;
 pub use crate::scan::log_replay::{CLUSTERING_PROVIDER_NAME, TAGS_NAME};
 use crate::schema::void_utils::validate_schema_for_write;
@@ -35,7 +36,8 @@ use crate::utils::{PhantomType, require};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::version_as_i64;
 use crate::{
-    DataType, Engine, EngineData, FileMeta, KernelResult, KernelResultIterator, Result, Version,
+    DataType, Engine, EngineData, Error, FileMeta, KernelResult, KernelResultIterator, Result,
+    Version,
 };
 
 #[cfg(feature = "internal-api")]
@@ -1367,17 +1369,70 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         })
     }
 
+    /// Returns [`CommitResponse::Committed`] if the commit at `version` is an earlier attempt of
+    /// this transaction, and the conflict at `version` otherwise. See [`Self::commit`] for the
+    /// errors.
+    fn check_landed_attempt(&self, engine: &dyn Engine, version: Version) -> Result<CommitResponse> {
+        let table_root = self.effective_table_config.table_root();
+        let winners = self
+            .committer
+            .get_winning_commits(engine, table_root, version);
+        if let Err(Error::Kernel(error)) = &winners
+            && let KernelError::Unsupported(_) = error.without_backtrace()
+        {
+            tracing::debug!(
+                "Kept the conflict at {version}: the committer can't list the winners: {error}"
+            );
+            return Ok(CommitResponse::Conflict { version });
+        }
+        let landed = winners.and_then(|winners| -> Result<Option<FileMeta>> {
+            winners.validate_table_and_start_version(table_root, version)?;
+            let landed = find_landed_winner(engine, &winners, self.commit_attempts.txn_id())?;
+            Ok(landed.map(|winner| {
+                let parsed: ParsedLogPath = winner.log_path.clone().into();
+                parsed.location
+            }))
+        });
+        let file_meta = match landed {
+            Ok(Some(file_meta)) => file_meta,
+            Ok(None) => return Ok(CommitResponse::Conflict { version }),
+            Err(Error::Kernel(error))
+                if matches!(
+                    error.without_backtrace(),
+                    KernelError::Cancelled | KernelError::IOError(_)
+                ) =>
+            {
+                return Err(error.into());
+            }
+            Err(error) => {
+                return Err(KernelError::IOError(std::io::Error::other(error)).into());
+            }
+        };
+        if self.commit_attempts.staged_after_first_attempt() {
+            return Err(KernelError::ambiguous_landed_attempt(version).into());
+        }
+        Ok(CommitResponse::Committed { file_meta })
+    }
+
     /// Translates a commit response, retaining the transaction on recoverable failures.
+    /// A conflict first checks whether an earlier attempt of this transaction landed.
     /// File statistics are computed only when the committer reports success. Without statistics,
     /// the result contains maintenance counts but no post-commit snapshot.
     fn translate_commit_result(
         self,
+        engine: &dyn Engine,
         commit_response: KernelResult<CommitResponse>,
         post_commit_inputs: PostCommitInputs,
         prepare_duration: Duration,
         committer_duration: Duration,
         compute_file_stats: impl FnOnce(&Self) -> KernelResult<Option<FileStatsDelta>>,
     ) -> Result<CommitResult<STATE, MODE>> {
+        let commit_response = match commit_response {
+            Ok(CommitResponse::Conflict { .. }) => {
+                self.check_landed_attempt(engine, self.get_commit_version())
+            }
+            response => response.map_err(Error::from),
+        };
         match commit_response {
             Ok(CommitResponse::Committed { file_meta }) => {
                 let PostCommitInputs {
@@ -1413,12 +1468,12 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             }
             // TODO: we may want to be more or less selective about what is retryable (this is tied
             // to the idea of "what kind of Errors should write_json_file return?")
-            Err(e) if matches!(e.without_backtrace(), KernelError::IOError(_)) => {
+            Err(Error::Kernel(e)) if matches!(e.without_backtrace(), KernelError::IOError(_)) => {
                 tracing::Span::current()
                     .record("failure_reason", CommitFailureReason::RetryableIo.as_ref());
                 Ok(CommitResult::Retryable(self.into_retryable(e)))
             }
-            Err(e) => Err(e.into()),
+            Err(e) => Err(e),
         }
     }
 
@@ -1594,13 +1649,17 @@ pub struct PostCommitStats {
 /// error occurred, the result is Err(KernelError).
 ///
 /// The commit result can be one of the following:
-/// - [`CommitResult::Committed`]: the transaction was successfully committed. [PostCommitStats] and
-///   in the future a post-commit snapshot can be obtained from the committed transaction.
+/// - [`CommitResult::Committed`]: the transaction was successfully committed. It is also the result
+///   for an earlier attempt that landed, if the committer can list the winning commits and nothing
+///   was staged after the first commit call. See [`Transaction::commit`]. [PostCommitStats] and in
+///   the future a post-commit snapshot can be obtained from the committed transaction.
 /// - [`CommitResult::Conflicted`]: the transaction conflicted with an existing version. This
 ///   transcation must be rebased before retrying. (currently no rebase APIs exist, caller must
-///   create new txn)
-/// - [`CommitResult::Retryable`]: an IO (retryable) error occurred during the commit. This
-///   transaction can be retried without rebasing.
+///   create new txn) If an earlier attempt of it landed, don't retry it at all. See
+///   [`Transaction::commit`].
+/// - [`CommitResult::Retryable`]: an IO (retryable) error occurred during the commit, or the check
+///   for an earlier attempt failed. This transaction can be retried without rebasing, a bounded
+///   number of times. See [`Transaction::commit`].
 #[derive(Debug)]
 #[must_use]
 pub enum CommitResult<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
@@ -1611,7 +1670,8 @@ pub enum CommitResult<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     /// is returned so the caller can resolve the conflict (along with the version which
     /// conflicted).
     Conflicted(ConflictedTransaction<STATE, MODE>),
-    /// An IO (retryable) error occurred during the commit.
+    /// A retryable error occurred: an IO error during the commit, or a failed check for an earlier
+    /// attempt.
     Retryable(RetryableTransaction<STATE, MODE>),
 }
 
@@ -1699,6 +1759,9 @@ impl CommittedTransaction {
 ///
 /// Kernel runs no conflict check, so the engine decides whether the transaction can retry.
 ///
+/// If an earlier attempt of this transaction landed, the engine must not retry it. See
+/// [`Transaction::commit`].
+///
 /// [conflict version]: Self::conflict_version
 /// [winning commits]: Self::get_winning_commits
 #[derive(Debug)]
@@ -1717,11 +1780,16 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
 /// A transaction that failed to commit due to a retryable error (e.g. IO error). The transaction
 /// can be recovered with `RetryableTransaction::transaction` and retried without rebasing. The
 /// associated error can be inspected via `RetryableTransaction::error`.
+///
+/// Don't stage more changes before the retry. See [`Transaction::commit`] for a retry after an
+/// attempt that landed.
 #[derive(Debug)]
 pub struct RetryableTransaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     /// The transaction that failed to commit due to a retryable error.
     pub transaction: Transaction<STATE, MODE>,
-    /// Transient error that caused the commit to fail.
+    /// The error that caused the retryable result: an IO error from the commit or from the check
+    /// for an earlier attempt, or another check error wrapped in an IO error. An IO error can be
+    /// in [`KernelError::Backtraced`], so match it through [`KernelError::without_backtrace`].
     pub error: KernelError,
 }
 
@@ -3878,6 +3946,7 @@ mod tests {
 
         // WHEN: The response is translated with a file-statistics computation available.
         let result = txn.translate_commit_result(
+            engine.as_ref(),
             response,
             post_commit_inputs,
             Duration::ZERO,

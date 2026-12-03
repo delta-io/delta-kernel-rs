@@ -65,6 +65,37 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
     ///
     /// `ALTER TABLE` returns a validation error if any data-file batches or manifest writes are
     /// staged. Empty or fully unselected data-file batches are also rejected.
+    ///
+    /// # Earlier attempts
+    ///
+    /// Every commit call of a transaction writes the same `commitInfo.txnId`, and an attempt can
+    /// land although its call failed. On a conflict, `commit` lists the winning commits and checks
+    /// the first one:
+    /// - If it holds only this transaction's `txnId`, an earlier attempt landed, and `commit`
+    ///   returns [`CommitResult::Committed`] for it.
+    /// - If changes were also staged after the first commit call, `commit` returns
+    ///   [`KernelError::AmbiguousLandedAttempt`]. Kernel can't tell which staged changes the landed
+    ///   commit holds. Report a failure, and don't rebuild the rows.
+    /// - If it doesn't hold this transaction's `txnId`, `commit` returns
+    ///   [`CommitResult::Conflicted`].
+    /// - If the check fails, `commit` returns [`CommitResult::Retryable`] with its error: an IO
+    ///   error as it is, and another error wrapped in a [`KernelError::IOError`]. The retry checks
+    ///   again. Bound the retries. After the bound, the outcome is unknown: report a failure, and
+    ///   don't rebuild the rows. A first winner that holds this `txnId` and another `txnId` is a
+    ///   check error. A cancelled check returns the error.
+    /// - With a committer without winner discovery, `commit` returns [`CommitResult::Conflicted`].
+    ///   An earlier attempt may have landed: check the table before you write again.
+    ///
+    /// With a committer that can list the winning commits,
+    /// [`get_winning_commits`](super::ConflictedTransaction::get_winning_commits) checks again and
+    /// returns [`KernelError::AlreadyCommitted`] or [`KernelError::AmbiguousLandedAttempt`] for a
+    /// landed attempt.
+    ///
+    /// The conflict and the check use the target version, whatever version the committer reports.
+    ///
+    /// Kernel keeps the `txnId` only in memory. A transaction built again, for example after a
+    /// restart, gets a new one and can't find its earlier attempts. A commit call that returns
+    /// `Err` may have landed, and it gives no transaction to retry.
     #[instrument(
         parent = &self.span,
         name = TRANSACTION_COMMIT_SPAN,
@@ -141,6 +172,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
             checkpoint_action,
         };
         self.translate_commit_result(
+            engine,
             commit_response,
             post_commit_inputs,
             prepare_duration,

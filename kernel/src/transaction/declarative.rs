@@ -70,11 +70,12 @@ impl<S> Transaction<S, Declarative> {
         err
     )]
     pub(crate) fn commit_declarative(
-        self,
+        mut self,
         engine: &dyn Engine,
         executor: &dyn ScopedPlanExecutor,
     ) -> Result<CommitResult<S, Declarative>> {
         let commit_start = Instant::now();
+        self.commit_attempts.start_attempt();
 
         // === Pre-commit validation ===
         self.validate_operation_compatibility()?;
@@ -116,6 +117,7 @@ impl<S> Transaction<S, Declarative> {
             checkpoint_action: None,
         };
         self.translate_commit_result(
+            engine,
             commit_response,
             post_commit_inputs,
             prepare_duration,
@@ -150,6 +152,7 @@ impl<S> Transaction<S, Declarative> {
             ))?;
         validate_staged_schema(actual, &expected)?;
         self.staged_data_changes.add_files.push(add_metadata);
+        self.commit_attempts.record_staging();
         Ok(())
     }
 
@@ -265,6 +268,7 @@ impl Transaction<UpdateTable, Declarative> {
         )?;
         validate_staged_schema(actual, &expected)?;
         self.staged_data_changes.remove_files.push(remove_metadata);
+        self.commit_attempts.record_staging();
         Ok(())
     }
 
@@ -292,6 +296,7 @@ impl Transaction<UpdateTable, Declarative> {
         self.staged_data_changes
             .dv_updates
             .push((new_dv_descriptors, existing_data_files));
+        self.commit_attempts.record_staging();
     }
 }
 
