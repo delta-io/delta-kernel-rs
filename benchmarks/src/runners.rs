@@ -14,6 +14,7 @@ use std::sync::Arc;
 use delta_kernel::engine::sync::SyncEngine;
 use delta_kernel::expressions::PredicateRef;
 use delta_kernel::object_store::local::LocalFileSystem;
+#[cfg(feature = "declarative")]
 use delta_kernel::plans::Operation as PlanOperation;
 use delta_kernel::scan::{AfterSequentialScanMetadata, ParallelScanMetadata, StatsOptions};
 use delta_kernel::{Engine, Snapshot};
@@ -308,6 +309,7 @@ impl ReadMetadataRunner {
         Ok(())
     }
 
+    #[cfg(feature = "declarative")]
     fn execute_declarative(&self) -> Result<(), Box<dyn std::error::Error>> {
         let scan = self
             .snapshot
@@ -395,7 +397,10 @@ impl WorkloadRunner for ReadMetadataRunner {
             self.config.metadata_execution,
             MetadataExecution::DeclarativeSync | MetadataExecution::DeclarativePlan
         ) {
+            #[cfg(feature = "declarative")]
             return self.execute_declarative();
+            #[cfg(not(feature = "declarative"))]
+            return Err("declarative metadata execution requires the declarative feature".into());
         }
         match &self.config.parallel_scan {
             ParallelScan::Disabled => self.execute_serial(),
@@ -480,9 +485,21 @@ mod tests {
     use std::slice;
     use std::sync::LazyLock;
 
+    #[cfg(feature = "declarative")]
     use delta_kernel::arrow::array::{Array, StringArray, StructArray};
+    #[cfg(feature = "declarative")]
+    use delta_kernel::engine::DelegatingEngine;
+    #[cfg(feature = "declarative")]
     use delta_kernel::engine::arrow_data::EngineDataArrowExt as _;
-    use delta_kernel_workloads::models::{ReadSpec, Spec, TableInfo, TimeTravel, Workload};
+    #[cfg(feature = "declarative")]
+    use delta_kernel::engine::sync::plan::SyncPlanExecutor;
+    #[cfg(feature = "declarative")]
+    use delta_kernel::plans::{PlanExecutor, PlanResult};
+    #[cfg(feature = "declarative")]
+    use delta_kernel::{KernelError, KernelResult};
+    use delta_kernel_workloads::models::{
+        CatalogInfo, ReadSpec, Spec, TableInfo, TimeTravel, Workload,
+    };
     use rstest::rstest;
 
     use super::*;
@@ -578,6 +595,7 @@ mod tests {
         )
         .expect("setup should succeed");
         assert_eq!(runner.name(), "basic_partitioned/testCase/serial");
+        assert!(runner.supports_io_profile());
         assert!(runner.execute().is_ok());
     }
 
@@ -595,6 +613,7 @@ mod tests {
         assert!(runner.execute().is_ok());
     }
 
+    #[cfg(feature = "declarative")]
     #[rstest]
     #[case(None, None)]
     #[case(Some("letter = 'a'"), None)]
@@ -605,6 +624,7 @@ mod tests {
         #[case] predicate: Option<&str>,
         #[case] version: Option<i64>,
     ) {
+        // GIVEN: the same table version, predicate, and stats options for both metadata APIs.
         let spec = ReadSpec {
             predicate: predicate.map(str::to_owned),
             time_travel: version.map(|version| TimeTravel::Version { version }),
@@ -629,6 +649,7 @@ mod tests {
             .with_stats(StatsOptions::all_struct())
             .build()
             .unwrap();
+        // WHEN: both APIs enumerate live files, applying the imperative selection vector.
         let mut imperative_paths = vec![];
         for metadata in scan.scan_metadata(runner.engine.as_ref()).unwrap() {
             let batch = metadata
@@ -669,6 +690,7 @@ mod tests {
                 declarative_paths.extend(paths.iter().map(|path| path.unwrap().to_owned()));
             }
         }
+        // THEN: the selected file multisets agree, including empty and historical scans.
         imperative_paths.sort();
         declarative_paths.sort();
         assert_eq!(declarative_paths, imperative_paths);
@@ -677,6 +699,7 @@ mod tests {
         } else {
             assert!(!declarative_paths.is_empty());
         }
+        // WHEN: each configuration executes repeatedly against its preloaded snapshot.
         for execution in [
             MetadataExecution::ImperativeSync,
             MetadataExecution::DeclarativeSync,
@@ -693,20 +716,64 @@ mod tests {
                 test_runtime(),
             )
             .unwrap();
+            // THEN: repeated runs succeed and do not claim unavailable I/O metrics.
+            assert!(!runner.supports_io_profile());
             runner.execute().unwrap();
             runner.execute().unwrap();
         }
     }
 
-    #[test]
-    fn synchronous_metadata_rejects_cloud_before_resolving_credentials() {
+    #[cfg(not(feature = "declarative"))]
+    #[rstest]
+    fn declarative_metadata_execution_requires_feature(
+        #[values(MetadataExecution::DeclarativeSync, MetadataExecution::DeclarativePlan)]
+        execution: MetadataExecution,
+    ) {
+        // GIVEN: a declarative configuration supplied directly to a runner without plan support.
+        let runner = ReadMetadataRunner::setup(
+            "disabledDeclarative".into(),
+            &test_read_spec(),
+            ReadConfig {
+                metadata_execution: execution,
+                ..serial_config()
+            },
+            &test_table_info(),
+            test_runtime(),
+        )
+        .unwrap();
+        // WHEN: the caller bypasses registry filtering and tries to execute it.
+        let error = runner.execute().unwrap_err().to_string();
+        // THEN: both modes report the missing feature rather than executing an imperative scan.
+        assert!(
+            error.contains("declarative metadata execution requires the declarative feature"),
+            "{error}"
+        );
+    }
+
+    #[rstest]
+    fn synchronous_metadata_rejects_remote_tables_before_resolving_credentials(
+        #[values(
+            MetadataExecution::ImperativeSync,
+            MetadataExecution::DeclarativeSync,
+            MetadataExecution::DeclarativePlan
+        )]
+        execution: MetadataExecution,
+        #[values(false, true)] catalog_managed: bool,
+    ) {
         let mut table_info = test_table_info();
-        table_info.table_path = Some(Url::parse("s3://bucket/table").unwrap());
+        if catalog_managed {
+            table_info.table_path = None;
+            table_info.catalog_info = Some(CatalogInfo {
+                table_name: "catalog.schema.table".into(),
+            });
+        } else {
+            table_info.table_path = Some(Url::parse("s3://bucket/table").unwrap());
+        }
         let result = ReadMetadataRunner::setup(
             "remote".into(),
             &test_read_spec(),
             ReadConfig {
-                metadata_execution: MetadataExecution::DeclarativeSync,
+                metadata_execution: execution,
                 ..serial_config()
             },
             &table_info,
@@ -714,9 +781,100 @@ mod tests {
         );
         let error = result
             .err()
-            .expect("cloud tables must be rejected")
+            .expect("remote tables must be rejected")
             .to_string();
         assert!(error.contains("require a local file:// table"), "{error}");
+    }
+
+    #[rstest]
+    fn synchronous_metadata_rejects_imperative_parallel_scan(
+        #[values(
+            MetadataExecution::ImperativeSync,
+            MetadataExecution::DeclarativeSync,
+            MetadataExecution::DeclarativePlan
+        )]
+        execution: MetadataExecution,
+    ) {
+        let result = ReadMetadataRunner::setup(
+            "invalidParallelism".into(),
+            &test_read_spec(),
+            ReadConfig {
+                metadata_execution: execution,
+                ..parallel_config()
+            },
+            &test_table_info(),
+            test_runtime(),
+        );
+        let error = result
+            .err()
+            .expect("parallel scan must be rejected")
+            .to_string();
+        assert!(error.contains("require parallelScan disabled"), "{error}");
+    }
+
+    #[cfg(feature = "declarative")]
+    struct FailingQueryExecutor {
+        fail_during_iteration: bool,
+    }
+
+    #[cfg(feature = "declarative")]
+    impl PlanExecutor for FailingQueryExecutor {
+        fn execute_op(&self, op: PlanOperation) -> KernelResult<PlanResult> {
+            if !matches!(&op, PlanOperation::QueryPlan(_)) {
+                return SyncPlanExecutor::default().execute_op(op);
+            }
+            let error = KernelError::generic("injected metadata execution failure");
+            if self.fail_during_iteration {
+                let batches = SyncPlanExecutor::default().execute_op(op)?.into_data()?;
+                Ok(PlanResult::Data(Box::new(
+                    batches.chain(std::iter::once(Err(error))),
+                )))
+            } else {
+                Err(error)
+            }
+        }
+    }
+
+    #[cfg(feature = "declarative")]
+    #[rstest]
+    #[case::query_submission_error(MetadataExecution::DeclarativeSync, false)]
+    #[case::terminal_stream_error(MetadataExecution::DeclarativeSync, true)]
+    #[case::planning_does_not_submit_query(MetadataExecution::DeclarativePlan, false)]
+    fn declarative_metadata_submits_queries_only_in_execution_mode(
+        #[case] execution: MetadataExecution,
+        #[case] fail_during_iteration: bool,
+    ) {
+        // GIVEN: an executor that fails during query submission or after yielding valid batches.
+        let mut runner = ReadMetadataRunner::setup(
+            "executionFailure".into(),
+            &test_read_spec(),
+            ReadConfig {
+                metadata_execution: execution,
+                ..serial_config()
+            },
+            &test_table_info(),
+            test_runtime(),
+        )
+        .unwrap();
+        runner.engine = Arc::new(
+            DelegatingEngine::new(runner.engine.clone()).with_plan_executor(Arc::new(
+                FailingQueryExecutor {
+                    fail_during_iteration,
+                },
+            )),
+        );
+        // WHEN: the configured benchmark builds its plan and optionally executes it.
+        let result = runner.execute();
+        // THEN: planning submits no query; execution surfaces either executor failure stage.
+        if execution == MetadataExecution::DeclarativePlan {
+            result.expect("planning must not submit the query to the failing executor");
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("injected metadata execution failure"),
+                "{error}"
+            );
+        }
     }
 
     fn test_snapshot_spec() -> SnapshotConstructionSpec {
@@ -758,36 +916,52 @@ mod tests {
             test_runtime(),
         )
         .expect("setup should succeed");
+        assert!(runner.supports_io_profile());
         assert!(runner.execute().is_ok());
     }
 
     /// Guards the checked-in `bench-registry.json` so a malformed edit or a duplicate config name
     /// fails fast in `cargo test` rather than only when the harness runs.
-    #[test]
-    fn checked_in_registry_loads_and_validates() {
+    #[rstest]
+    #[case::v1("10kAdds0CommitsSinceChkpt1Chkpt", false)]
+    #[case::v2("10kAdds0CommitsSinceChkpt1V2Chkpt", true)]
+    fn checked_in_registry_loads_and_validates(
+        #[case] table_key: &str,
+        #[case] has_parallel_config: bool,
+    ) {
+        // GIVEN: a checkpoint workload referenced by the checked-in registry.
         let path = format!("{}/bench-registry.json", env!("CARGO_MANIFEST_DIR"));
         let registry = BenchRegistry::load_from_path(Path::new(&path))
             .expect("checked-in bench-registry.json must load");
         let mut table_info = test_table_info();
-        table_info.table_info_dir = PathBuf::from("10kAdds0CommitsSinceChkpt1V2Chkpt");
+        table_info.table_info_dir = PathBuf::from(table_key);
         let workload = Workload {
             table_info,
             case_name: "readMetadataLatest".to_string(),
             spec: Spec::Read(test_read_spec()),
         };
+        // WHEN: the registry validates and expands the workload's enabled configurations.
         registry
             .validate(slice::from_ref(&workload))
             .expect("checked-in bench-registry.json must validate");
         let read = registry.read_configs(&workload).unwrap();
+        // THEN: each benchmark name selects its intended API, including the sync baseline.
+        let mut expected = vec![("serial", MetadataExecution::Imperative)];
+        if has_parallel_config {
+            expected.push(("parallel2", MetadataExecution::Imperative));
+        }
+        expected.push(("imperativeSync", MetadataExecution::ImperativeSync));
+        if cfg!(feature = "declarative") {
+            expected.extend([
+                ("declarativeSync", MetadataExecution::DeclarativeSync),
+                ("declarativePlan", MetadataExecution::DeclarativePlan),
+            ]);
+        }
         assert_eq!(
-            read.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
-            vec![
-                "serial",
-                "parallel2",
-                "imperativeSync",
-                "declarativeSync",
-                "declarativePlan"
-            ]
+            read.iter()
+                .map(|c| (c.name.as_str(), c.metadata_execution))
+                .collect::<Vec<_>>(),
+            expected
         );
     }
 

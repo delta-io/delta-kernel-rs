@@ -6,11 +6,16 @@ This crate contains benchmarking infrastructure for Delta Kernel using Criterion
 
 The registry can also select `imperativeSync`, `declarativeSync`, or `declarativePlan`
 through `metadataExecution`. These local-only configurations compare the imperative
-API with the eager synchronous test executor and isolate plan construction. See the
-[declarative benchmark design](DECLARATIVE_BENCHMARKS.md) for timing boundaries,
-CI behavior, and the DAT artifact requirements.
+API with the eager synchronous test executor and isolate plan construction.
 
 ## Running benchmarks
+
+The default `declarative` feature enables metadata plan benchmarks. Supply `protoc` on
+`PATH` or set `PROTOC` to your compiler. To use the prebuilt compiler, add
+`--features delta_kernel/vendored-protoc` to the commands below; CI selects it explicitly.
+For imperative benchmarks without plan IR or protobuf generation, use
+`--no-default-features --features arrow`. Configurations requiring declarative support
+are omitted when that feature is disabled.
 
 ```bash
 # run all benchmarks
@@ -31,9 +36,10 @@ samply record cargo bench -p delta_kernel_benchmarks --bench workload_bench "som
 
 Metrics collection is enabled during the timed iterations, including on worker threads, so the
 benchmarks measure metrics-enabled execution and can detect performance regressions in reporting.
-After each selected benchmark finishes timing, the harness resets the counters and runs one extra,
-untimed iteration to print its `[io]` summary. The summary excludes runner setup and timed iterations;
-filtered-out benchmarks are not profiled.
+For engines that report storage metrics, the harness resets the counters after timing and runs one
+extra, untimed iteration to print its `[io]` summary. The summary excludes runner setup and timed
+iterations; filtered-out benchmarks are not profiled. Synchronous and planning configurations skip
+the profiling iteration and print an `[io]` unavailable line instead.
 
 ### Filtering benchmarks
 
@@ -87,24 +93,22 @@ Set the `BENCH_TAGS` environment variable to a comma-separated list of tags to r
 BENCH_TAGS=base cargo bench -p delta_kernel_benchmarks
 ```
 
-Built-in tags (with current table assignments - for the most up-to-date table assignments, run benchmarks locally and inspect `benchmarks/workloads/benchmarks/<any-existing-table-name>/tableInfo.json` to learn about the existing tables):
-- **`base`** — a base set of tables run in CI
-  - Tables: `101kAdds1kCommitsSinceChkpt1Chkpt`
-- **`commit-size-scaling`** — tables for comparing how log replay time scales with the number of actions in the log; all are single-commit tables with varying action counts (100, 1k, 10k, 100k, 1M)
-  - Tables: `100Adds0Chkpts`, `1kAdds0Chkpts`, `10kAdds0Chkpts`, `100kAdds0Chkpts`, `1MAddsNoData0Chkpts`
-- **`checkpoint-reads-by-type`** — tables for comparing checkpoint reading performance for different kinds of checkpointing
-  - Tables: `10kAdds0CommitsSinceChkpt1Chkpt`, `10kAdds0CommitsSinceChkpt1V2Chkpt`
-- **`v2-checkpoint`** — tables with v2 checkpoints
-  - Tables: `10kAdds0CommitsSinceChkpt1V2Chkpt`
-- **`crc-optimization`** — tables for comparing how CRC files affect log replay timing; designed to isolate the effect of CRC files at different versions relative to the checkpoint and latest version
-  - Tables: `101kAdds1kCommitsSinceChkpt1Chkpt`, `20kAdds100CommitsSinceChkpt1Chkpt0CommitsSinceCrc`, `20kAdds100CommitsSinceChkpt1Chkpt50CommitsSinceCrc`, `20kAdds100CommitsSinceChkpt1ChkptNoCrc`
-- **`time-travel-optimization`** — tables with multiple specs or specs not at the latest version, useful for benchmarking snapshot construction at historical versions
-  - Tables: `101kAdds1kCommitsSinceChkpt1Chkpt`, `200kAdds0CommitsSinceChkpt2Chkpts0CommitsSinceCrc`
-- **`listing-optimization`** — table for benchmarking log listing efficiency (e.g. `list_from()` call patterns); useful for features that optimize how the delta log directory is scanned
-  - Tables: `200kAdds0CommitsSinceChkpt2Chkpts0CommitsSinceCrc`
-- **`metadata-only`** — tables with no actual data files, useful for isolating log metadata processing overhead
-  - Tables: `1MAddsNoData0Chkpts`
+Tags in the archive pinned by [`build.rs`](build.rs) are listed below. Table labels match
+Criterion output; registry keys use the directory names from `tableInfo.json`'s location.
+A table can have multiple tags.
 
+| Tag | Table labels |
+|---|---|
+| `base` | `v1Checkpoint`, `v2Checkpoint`, `clustered`, `partitioned`, `crcVeryStale`, `crcSlightlyStale`, `crcLatest`, `crcMissing`, `wideSchemaJsonStats`, `wideSchemaStructStats` |
+| `checkpoint-reads-by-type` | `v1Checkpoint`, `v2Checkpoint` |
+| `v2-checkpoint` | `v2Checkpoint` |
+| `crc-optimization` | `crcVeryStale`, `crcSlightlyStale`, `crcLatest`, `crcMissing` |
+| `clustering` | `clustered` |
+| `partitioning` | `partitioned` |
+| `wide-stats`, `scan-stats-regression` | `wideSchemaJsonStats`, `wideSchemaStructStats` |
+
+Inspect `benchmarks/workloads/benchmarks/<table>/tableInfo.json` for the downloaded
+archive's authoritative tags.
 
 You can also add custom tags to the `tags` field of any local `tableInfo.json` to group tables relevant to your work, then pass that tag via `BENCH_TAGS` without modifying any code:
 
@@ -140,7 +144,8 @@ and HTML/SVG reports. Output is isolated from build caches. Benchmark or compari
 available partial output; canceled runs do so when cancellation allows the upload step to finish.
 Artifacts are retained for 7 days and ZIP-compressed by the upload action at its default zlib level 6.
 
-The job logs include the measured commit SHAs, runner details, and per-benchmark `[io]` summaries.
+The job logs include the measured commit SHAs, runner details, and `[io]` summaries where supported.
+Synchronous configurations report their I/O profile as unavailable.
 Retrieve source/configuration from those commits; the workload release tag, asset name, and checksum
 are pinned in `benchmarks/build.rs`. These are available through GitHub and are not duplicated in the
 artifact. To download and reproduce the comparison using the same critcmp version as CI:

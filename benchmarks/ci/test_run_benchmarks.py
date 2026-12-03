@@ -219,7 +219,8 @@ class BenchmarkScriptTests(unittest.TestCase):
                     self.assertEqual(
                         call["arguments"],
                         [
-                            "bench", "--locked", "--bench", "workload_bench", "--",
+                            "bench", "--locked", "--features", "delta_kernel/vendored-protoc",
+                            "--bench", "workload_bench", "--",
                             "--save-baseline", phase, "snapshotLatest|readMetadata",
                         ],
                     )

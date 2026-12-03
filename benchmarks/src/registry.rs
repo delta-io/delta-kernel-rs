@@ -38,6 +38,15 @@ pub enum MetadataExecution {
     DeclarativePlan,
 }
 
+impl MetadataExecution {
+    pub(crate) fn is_enabled(self) -> bool {
+        match self {
+            Self::DeclarativeSync | Self::DeclarativePlan => cfg!(feature = "declarative"),
+            Self::Imperative | Self::ImperativeSync => true,
+        }
+    }
+}
+
 /// The built-in default read configs (a single serial config).
 pub fn default_read_configs() -> Vec<ReadConfig> {
     vec![ReadConfig {
@@ -102,7 +111,9 @@ impl BenchRegistry {
     /// Returns the registry configs for a read workload, or the built-in serial config when the
     /// workload is not registered.
     ///
-    /// Returns an error when the workload's table directory has no valid registry key.
+    /// Declarative configurations are omitted when the `declarative` feature is disabled.
+    /// Returns an error when the workload's table directory has no valid registry key or none of
+    /// its configurations are enabled.
     pub fn read_configs(&self, workload: &Workload) -> RegistryResult<Vec<ReadConfig>> {
         let table = workload.table_info.registry_table_key().ok_or_else(|| {
             format!(
@@ -110,9 +121,20 @@ impl BenchRegistry {
                 workload.case_name
             )
         })?;
-        Ok(self
+        let configs: Vec<_> = self
             .lookup(table, &workload.case_name)
-            .map_or_else(default_read_configs, ToOwned::to_owned))
+            .map_or_else(default_read_configs, ToOwned::to_owned)
+            .into_iter()
+            .filter(|config| config.metadata_execution.is_enabled())
+            .collect();
+        if configs.is_empty() {
+            return Err(format!(
+                "no enabled benchmark configurations for '{table}/{}'; enable the declarative feature",
+                workload.case_name
+            )
+            .into());
+        }
+        Ok(configs)
     }
 
     /// Validates the registry structure and its relationship to `workloads`.
@@ -266,6 +288,18 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("requires parallelScan disabled")
+        );
+    }
+
+    #[test]
+    fn exclusively_declarative_configuration_requires_feature() {
+        let registry = registry_from_str(
+            r#"{"t":{"read":[{"name":"plan","parallelScan":"disabled",
+                "metadataExecution":"declarativePlan"}]}}"#,
+        );
+        assert_eq!(
+            registry.read_configs(&read_workload("t", "read")).is_ok(),
+            cfg!(feature = "declarative")
         );
     }
 
