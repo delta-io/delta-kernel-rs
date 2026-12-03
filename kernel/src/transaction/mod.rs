@@ -60,6 +60,7 @@ use commit_info::collect_operation_metadata;
 mod actions;
 mod bound_write_context;
 mod commit_info;
+mod conflict;
 #[cfg(feature = "declarative-plans")]
 mod declarative;
 mod domain_metadata;
@@ -1565,6 +1566,16 @@ impl<STATE, MODE: ExecutionMode> CommitResult<STATE, MODE> {
 }
 
 impl<STATE: std::fmt::Debug, MODE: ExecutionMode> CommitResult<STATE, MODE> {
+    /// Unwraps the [`ConflictedTransaction`], panicking if the commit did not conflict.
+    #[cfg(test)]
+    #[allow(clippy::panic)]
+    pub fn unwrap_conflicted(self) -> ConflictedTransaction<STATE, MODE> {
+        match self {
+            CommitResult::Conflicted(c) => c,
+            other => panic!("Expected Conflicted, got: {other:?}"),
+        }
+    }
+
     /// Unwraps the [`CommittedTransaction`], panicking if the commit was not successful.
     #[cfg(any(test, feature = "test-utils"))]
     #[allow(clippy::panic)]
@@ -1625,14 +1636,18 @@ impl CommittedTransaction {
     }
 }
 
-/// This is the result of a conflicted [Transaction]. One can retrieve the [conflict version] from
-/// this struct. In the future a rebase API will be provided (issue #1389).
+/// This is the result of a conflicted [Transaction]. One can read the [conflict version] from
+/// this struct, and list the [winning commits] with
+/// [`get_winning_commits`](Self::get_winning_commits).
+///
+/// Kernel runs no conflict check, so the engine decides whether the transaction can retry.
+///
+/// [conflict version]: Self::conflict_version
+/// [winning commits]: Self::get_winning_commits
 ///
 /// [conflict version]: Self::conflict_version
 #[derive(Debug)]
 pub struct ConflictedTransaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
-    // TODO: remove after rebase APIs
-    #[allow(dead_code)]
     transaction: Transaction<STATE, MODE>,
     conflict_version: Version,
 }
