@@ -4,7 +4,7 @@ mod test_utils;
 
 use precommit::{
     AddFileFieldsCheck, AppendOnlyCheck, CheckList, ClusteringStatsCheck, NumRecordsCheck,
-    RemoveFileFieldsCheck,
+    PartitionValuesCheck, RemoveFileFieldsCheck,
 };
 
 use super::{CommitResult, Declarative, Transaction, UpdateTable};
@@ -34,7 +34,8 @@ impl<S> Transaction<S, Declarative> {
     /// add/append/insert data (files) to the table. Note that this API can be called multiple times
     /// to add multiple relations.
     ///
-    /// The expected schema for `add_metadata` is given by [`Transaction::add_files_schema`].
+    /// The expected schema for `add_metadata` is given by [`Transaction::add_files_schema`]. The
+    /// `partitionValues` keys of each row must be the table's physical partition column names.
     /// The relation must remain available in the executor passed to
     /// [`commit_declarative`](Self::commit_declarative) until commit completes. Staging does not
     /// execute the relation or validate its rows.
@@ -73,6 +74,9 @@ impl<S> Transaction<S, Declarative> {
         let mut checks: CheckList = vec![
             Box::new(AddFileFieldsCheck),
             Box::new(RemoveFileFieldsCheck),
+            Box::new(PartitionValuesCheck::new(
+                self.effective_table_config.physical_partition_columns(),
+            )?),
         ];
 
         if self.data_change
@@ -161,6 +165,7 @@ mod tests {
     use crate::transaction::UpdateTableOperation;
     use crate::transaction::create_table::create_table;
     use crate::transaction::data_layout::DataLayout;
+    use crate::transaction::declarative::test_utils::add_input;
     use crate::transaction::exec_mode::StagedDataChanges;
     use crate::unit_test_utils::load_test_table;
 
@@ -197,7 +202,7 @@ mod tests {
         .with_execution_mode::<Declarative>()
         .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))?;
         let checks = txn.file_action_checks()?;
-        let mut expected = vec!["add_fields", "remove_fields"];
+        let mut expected = vec!["add_fields", "remove_fields", "add_partition_values"];
         if append_only && data_change {
             expected.push("append_only_no_removes");
         }
@@ -237,7 +242,7 @@ mod tests {
         .with_data_layout(layout)
         .with_execution_mode::<Declarative>()
         .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))?;
-        let mut expected = vec!["add_fields", "remove_fields"];
+        let mut expected = vec!["add_fields", "remove_fields", "add_partition_values"];
         if !columns.is_empty() {
             expected.push("add_clustering_stats");
         }
@@ -257,6 +262,67 @@ mod tests {
             &checks,
             txn.stats_schema()?.as_ref(),
         )?;
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::no_mapping_logical_key("none", false, true)]
+    #[case::name_mapping_physical_key("name", true, true)]
+    #[case::name_mapping_logical_key("name", false, false)]
+    #[case::id_mapping_physical_key("id", true, true)]
+    #[case::id_mapping_logical_key("id", false, false)]
+    fn partition_values_check_uses_physical_partition_columns(
+        #[case] column_mapping: &str,
+        #[case] use_physical_key: bool,
+        #[case] is_valid: bool,
+    ) -> Result<()> {
+        // GIVEN: a table partitioned by `part` and a staged add keyed by its logical or physical
+        // partition column name.
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+        let mut txn = create_table(
+            tempdir.path().to_string_lossy(),
+            schema_ref! { nullable "id": LONG, nullable "part": STRING },
+            "test-engine",
+            true,
+        )
+        .with_table_properties([("delta.columnMapping.mode", column_mapping)])
+        .with_data_layout(DataLayout::partitioned(["part"]))
+        .with_execution_mode::<Declarative>()
+        .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))?;
+        let physical_columns: Vec<String> = txn
+            .effective_table_config
+            .physical_partition_columns()
+            .collect();
+        let key = if use_physical_key {
+            physical_columns[0].clone()
+        } else {
+            "part".to_owned()
+        };
+        let adds = add_input(
+            txn.stats_schema()?,
+            Some("part"),
+            Some(1),
+            Some(1),
+            Some(&[(key.as_str(), Some("a"))]),
+        )?
+        .build()?;
+        let executor = SyncPlanExecutor::default().get_scoped();
+        txn.add_files_ref(executor.execute_and_retain("adds", adds)?);
+
+        // WHEN: the transaction validates its staged file actions.
+        let result = txn.validate_file_actions(&executor);
+
+        // THEN: the add passes only when its key is the physical partition column name.
+        if is_valid {
+            result?;
+        } else {
+            let error = result.unwrap_err();
+            let is_partition_values_error = matches!(
+                error.without_backtrace(),
+                KernelError::InvalidPartitionValues(_)
+            );
+            assert!(is_partition_values_error, "{error}");
+        }
         Ok(())
     }
 

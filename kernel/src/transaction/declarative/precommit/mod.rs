@@ -35,7 +35,7 @@ use std::sync::Arc;
 
 pub(super) use checks::{
     AddFileFieldsCheck, AppendOnlyCheck, ClusteringStatsCheck, NumRecordsCheck,
-    RemoveFileFieldsCheck,
+    PartitionValuesCheck, RemoveFileFieldsCheck,
 };
 use schemas::{
     ERROR_SCHEMA, ERROR_SUFFIX, INPUT_SCHEMA, IS_VALID_SUFFIX, RESULT_COLUMNS, RESULT_SCHEMA,
@@ -45,6 +45,7 @@ use crate::engine_data::{GetData, RowVisitor};
 use crate::expressions::{ColumnName, Expression, Predicate, Scalar, StructData, col, null_lit};
 use crate::plans::ir::nodes::{Agg, Aggregate};
 use crate::plans::{Plan, PlanBuilder, RelationRef};
+use crate::schema::compare::SchemaComparison;
 use crate::schema::{DataType, SchemaRef, StructField, StructType, ToSchema};
 use crate::struct_patch::StructPatchBuilder;
 use crate::{EngineData, KernelError, KernelResult, KernelResultIterator};
@@ -206,6 +207,7 @@ fn build_input(
     let add_row = Expression::struct_from([
         Expression::struct_from([
             col!("path"),
+            col!("partitionValues"),
             col!("size"),
             col!("modificationTime"),
             col!("stats"),
@@ -229,7 +231,9 @@ fn build_input(
         for relation in relations {
             for (column, expected) in columns.iter().zip(types) {
                 let actual = relation.schema().field_at(column)?.data_type();
-                if actual != expected {
+                // Reading without widening also accepts a map whose values are declared
+                // non-nullable where the input schema expects nullable values.
+                if actual.can_read_as_without_type_widening(expected).is_err() {
                     return Err(KernelError::schema(format!(
                         "Unexpected input type at {column}; expected {expected}, got {actual}"
                     )));
