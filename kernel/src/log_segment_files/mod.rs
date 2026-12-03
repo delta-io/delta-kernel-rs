@@ -280,33 +280,30 @@ pub(crate) fn should_process_log_file(file: &ParsedLogPath) -> bool {
 }
 
 /// Files available to build a snapshot after consulting `_last_checkpoint`.
-pub(crate) enum LastCheckpointHintListing {
-    /// The listing that began at the hinted version. The hint can be used if it still applies.
-    Listed {
-        /// Files from the initial listing.
-        files: LogSegmentFiles,
-        /// Requested bound, or the last original commit or checkpoint in the listing.
-        target_version: Version,
-    },
-    /// Recovery found the files to replay. Discard the stale hint even if a checkpoint
-    /// with the same name reappeared between listings.
-    Recovered {
-        /// Files to replay from a complete checkpoint or commit zero.
-        files: LogSegmentFiles,
-        /// Requested version, or the latest commit observed in the first listing.
-        target_version: Version,
-    },
+pub(crate) struct LastCheckpointHintListing {
+    /// Files selected for replay through the target version.
+    pub(crate) files: LogSegmentFiles,
+    /// Requested bound or the version established by the first listing, even after recovery.
+    pub(crate) target_version: Version,
+    /// Original hint from an ordinary listing. Recovery discards it even if the same checkpoint
+    /// filename reappears.
+    pub(crate) retained_hint: Option<LastCheckpointHint>,
 }
 
 impl LastCheckpointHintListing {
     /// Resolve an unbounded latest read from original commits or the selected checkpoint.
-    fn listed(files: LogSegmentFiles, end_version: Option<Version>) -> KernelResult<Self> {
+    fn listed(
+        files: LogSegmentFiles,
+        end_version: Option<Version>,
+        hint: LastCheckpointHint,
+    ) -> KernelResult<Self> {
         let target_version = end_version
             .or_else(|| files.latest_snapshot_version())
             .ok_or(KernelError::EmptyLog)?;
-        Ok(Self::Listed {
+        Ok(Self {
             files,
             target_version,
+            retained_hint: Some(hint),
         })
     }
 }
@@ -723,7 +720,7 @@ impl LogSegmentFiles {
     /// can relist older history when a conventional hint has no complete checkpoint.
     #[instrument(name = "log.list", skip_all, fields(enable_call_frame, start = ?Some(checkpoint_metadata.version), end = ?end_version), err)]
     pub(crate) fn list_with_checkpoint_hint(
-        checkpoint_metadata: &LastCheckpointHint,
+        checkpoint_metadata: LastCheckpointHint,
         storage: &dyn StorageHandler,
         log_root: &Url,
         log_tail: Vec<ParsedLogPath>,
@@ -771,9 +768,10 @@ impl LogSegmentFiles {
                     target,
                     Some(start),
                 )?;
-                return Ok(LastCheckpointHintListing::Recovered {
+                return Ok(LastCheckpointHintListing {
                     files,
                     target_version: target,
+                    retained_hint: None,
                 });
             }
         }
@@ -783,8 +781,12 @@ impl LogSegmentFiles {
             #[cfg(feature = "adaptive-metadata-in-dev")]
             if let Some(manifest_commit_version) = checkpoint_metadata.amt_manifest_commit_version()
             {
-                validate_amt_listing(&listed_files, checkpoint_metadata, manifest_commit_version)?;
-                return LastCheckpointHintListing::listed(listed_files, end_version);
+                validate_amt_listing(&listed_files, &checkpoint_metadata, manifest_commit_version)?;
+                return LastCheckpointHintListing::listed(
+                    listed_files,
+                    end_version,
+                    checkpoint_metadata,
+                );
             }
             return Err(KernelError::invalid_checkpoint(
                 "Had a _last_checkpoint hint but didn't find any checkpoints",
@@ -815,7 +817,7 @@ impl LogSegmentFiles {
         if !is_manifest {
             metric_context.record_checkpoint_hint_outcome(outcome);
         }
-        LastCheckpointHintListing::listed(listed_files, end_version)
+        LastCheckpointHintListing::listed(listed_files, end_version, checkpoint_metadata)
     }
 
     /// Lists files through `end_version` back to the most recent complete checkpoint, version

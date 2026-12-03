@@ -32,7 +32,6 @@ use crate::content_tree::{AmtStatsRequest, read_checkpoint_action};
 use crate::expressions::ColumnName;
 use crate::last_checkpoint_hint::{HintAction, LastCheckpointHint};
 use crate::log_replay::ActionsBatch;
-use crate::log_segment_files::LastCheckpointHintListing;
 #[internal_api]
 use crate::log_segment_files::LogSegmentFiles;
 use crate::metrics::{
@@ -582,55 +581,36 @@ impl LogSegment {
         end_version: Option<Version>,
         metric_context: &SnapshotLoadMetricContext,
     ) -> Result<Self> {
-        // Keep the hint only if it points at or before end_version, or if there is no end_version
-        // bound
-        let usable_hint = checkpoint_hint
-            .as_ref()
-            .filter(|cp| end_version.is_none_or(|v| cp.version <= v));
-
-        // Cases:
-        //
-        // 1. usable_hint present, end_version is Some  --> list_with_checkpoint_hint from
-        //    hint.version TO end_version
-        // 2. usable_hint present, end_version is None  --> list_with_checkpoint_hint from
-        //    hint.version unbounded
-        // 3. no usable_hint,      end_version is Some  --> backward-scan for checkpoint before
-        //    end_version, list from that checkpoint TO end_version (falls back to v0 if no
-        //    checkpoint found)
-        // 4. no usable_hint,      end_version is None  --> list from v0 unbounded
-
-        let (listed_files, target_version, checkpoint_hint) = match (usable_hint, end_version) {
-            // Cases 1 and 2
-            (Some(cp), end_version) => match LogSegmentFiles::list_with_checkpoint_hint(
-                cp,
-                storage,
-                &log_root,
-                log_tail,
-                end_version,
-                metric_context,
-            )? {
-                LastCheckpointHintListing::Listed {
-                    files,
-                    target_version,
-                } => (files, Some(target_version), checkpoint_hint),
-                LastCheckpointHintListing::Recovered {
-                    files,
-                    target_version,
-                } => (files, Some(target_version), None),
-            },
-            // Case 3
-            (None, Some(end)) => (
+        let (listed_files, target_version, checkpoint_hint) = match (checkpoint_hint, end_version) {
+            // Cases 1 and 2: list from the hint through the requested version, or to the tip.
+            (Some(hint), bound) if bound.is_none_or(|v| hint.version <= v) => {
+                let listing = LogSegmentFiles::list_with_checkpoint_hint(
+                    hint,
+                    storage,
+                    &log_root,
+                    log_tail,
+                    bound,
+                    metric_context,
+                )?;
+                (
+                    listing.files,
+                    Some(listing.target_version),
+                    listing.retained_hint,
+                )
+            }
+            // Case 3: no usable hint and a requested version. Search backward for a checkpoint.
+            (hint, Some(end)) => (
                 LogSegmentFiles::list_with_backward_checkpoint_scan(
                     storage, &log_root, log_tail, end,
                 )?,
                 Some(end),
-                checkpoint_hint,
+                hint,
             ),
-            // Case 4
-            (None, None) => (
+            // Case 4: no hint and no version bound. List the log from version zero.
+            (hint, None) => (
                 LogSegmentFiles::list(storage, &log_root, log_tail, None, None)?,
                 None,
-                checkpoint_hint,
+                hint,
             ),
         };
 
