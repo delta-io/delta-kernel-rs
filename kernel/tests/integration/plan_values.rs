@@ -416,9 +416,6 @@ fn string_map(entries: &[(&str, Option<&str>)]) -> KernelResult<ArrayRef> {
 
 #[rstest]
 #[case::required(|attrs| StringMap { attrs })]
-#[case::nullable(|attrs: HashMap<String, String>| NullableMap {
-    value: attrs.into_iter().map(|(key, value)| (key, Some(value))).collect(),
-})]
 fn maps_ignore_null_values<T>(
     #[case] expected_row: fn(HashMap<String, String>) -> T,
     #[values(vec![], vec![("key", Some("value"))], vec![("null", None)],
@@ -436,6 +433,27 @@ where
         .filter_map(|(key, value)| value.map(|value| (key.to_owned(), value.to_owned())))
         .collect();
     assert_eq!(rows, vec![expected_row(attrs)]);
+    Ok(())
+}
+
+#[rstest]
+#[case::empty(vec![], HashMap::new())]
+#[case::all_null(vec![("null", None)], HashMap::from([("null".into(), None)]))]
+#[case::mixed(
+    vec![("key", Some("value")), ("empty", Some("")), ("null", None)],
+    HashMap::from([
+        ("key".into(), Some("value".into())),
+        ("empty".into(), Some("".into())),
+        ("null".into(), None),
+    ])
+)]
+fn nullable_maps_preserve_null_values(
+    #[case] entries: Vec<(&str, Option<&str>)>,
+    #[case] expected: HashMap<String, Option<String>>,
+) -> KernelResult<()> {
+    let batch = generate_batch([("value", string_map(&entries)?)])?;
+    let rows: Vec<NullableMap> = execute_rows(vec![Ok(batch)])?;
+    assert_eq!(rows, vec![NullableMap { value: expected }]);
     Ok(())
 }
 

@@ -5,11 +5,11 @@ use rstest::rstest;
 
 use super::deletion_vector::DeletionVectorDescriptor;
 use super::deletion_vector::DeletionVectorStorageType::Inline;
-use super::{Add, Remove};
+use super::{Add, CheckpointMetadata, Remove, Sidecar};
 use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::expressions::{MapData, Scalar, StructData};
 use crate::plans::{PlanBuilder, PlanExecutorExt};
-use crate::schema::ToSchema;
+use crate::schema::{DataType, ToSchema};
 use crate::{KernelError, KernelResult};
 
 fn add(detailed: bool) -> Add {
@@ -20,7 +20,12 @@ fn add(detailed: bool) -> Add {
         modification_time: 456,
         data_change: true,
         stats: detailed.then(|| r#"{"numRecords":10}"#.to_owned()),
-        tags: detailed.then(|| HashMap::from([("tag".to_owned(), Some("value".to_owned()))])),
+        tags: detailed.then(|| {
+            HashMap::from([
+                ("tag".to_owned(), Some("value".to_owned())),
+                ("nullTag".to_owned(), None),
+            ])
+        }),
         deletion_vector: detailed
             .then(|| DeletionVectorDescriptor::try_new(Inline, "inline", None, 5, 2).unwrap()),
         base_row_id: detailed.then_some(10),
@@ -53,11 +58,30 @@ fn remove(detailed: bool) -> Remove {
     }
 }
 
+fn sidecar(detailed: bool) -> Sidecar {
+    Sidecar::new(
+        "sidecar%20file.parquet".to_owned(),
+        123,
+        456,
+        detailed.then(|| HashMap::from([("tag".to_owned(), "value".to_owned())])),
+    )
+}
+
+fn checkpoint_metadata(detailed: bool) -> CheckpointMetadata {
+    CheckpointMetadata::new(
+        42,
+        detailed.then(|| HashMap::from([("tag".to_owned(), "value".to_owned())])),
+    )
+}
+
 #[rstest]
-#[case::add(add)]
-#[case::remove(remove)]
-fn actual_actions_round_trip_and_ignore_null_map_entries<T>(
+#[case::add(add, false)]
+#[case::remove(remove, true)]
+#[case::sidecar(sidecar, true)]
+#[case::checkpoint_metadata(checkpoint_metadata, true)]
+fn actual_actions_round_trip_and_preserve_map_contracts<T>(
     #[case] action: fn(bool) -> T,
+    #[case] drop_null_tags: bool,
     #[values(false, true)] detailed: bool,
 ) -> KernelResult<()>
 where
@@ -72,15 +96,47 @@ where
     let data: StructData = expected.clone().into();
     let (schema, mut row) = data.into_parts();
     for (field, value) in schema.fields().zip(&mut row) {
-        if field.name() == "partitionValues" && !value.is_null() {
-            *value = Scalar::Map(MapData::from_pairs::<String, String>(
-                [
-                    ("partition", Some("value".to_owned())),
-                    ("nullPartition", None),
-                ],
-                true,
-            ));
+        if (field.name() == "partitionValues" || (drop_null_tags && field.name() == "tags"))
+            && let Scalar::Map(map) = value
+        {
+            let mut pairs = map.clone().into_pairs();
+            pairs.push(("nullEntry".into(), Scalar::Null(DataType::STRING)));
+            *value = Scalar::Map(MapData::from_pairs::<String, String>(pairs, true));
         }
+    }
+    let plan = PlanBuilder::values(schema, vec![row])?.build()?;
+    let actual: Vec<T> = SyncPlanExecutor::default().execute_plan_into(plan)?;
+    assert_eq!(actual, vec![expected]);
+    Ok(())
+}
+
+#[rstest]
+#[case::add_partition(Add { partition_values: HashMap::new(), ..add(false) }, "partitionValues")]
+#[case::remove_partition(Remove { partition_values: Some(HashMap::new()), ..remove(false) }, "partitionValues")]
+#[case::remove_tags(Remove { tags: Some(HashMap::new()), ..remove(false) }, "tags")]
+#[case::sidecar_tags(Sidecar { tags: Some(HashMap::new()), ..sidecar(false) }, "tags")]
+#[case::checkpoint_tags(CheckpointMetadata { tags: Some(HashMap::new()), ..checkpoint_metadata(false) }, "tags")]
+fn action_maps_preserve_empty_after_dropping_null_entries<T>(
+    #[case] expected: T,
+    #[case] field_name: &str,
+    #[values(false, true)] null_entry: bool,
+) -> KernelResult<()>
+where
+    T: ToSchema
+        + TryFrom<StructData, Error = KernelError>
+        + Into<StructData>
+        + Clone
+        + Debug
+        + PartialEq,
+{
+    let data: StructData = expected.clone().into();
+    let (schema, mut row) = data.into_parts();
+    if null_entry {
+        let (index, _) = schema.field_with_index(field_name).unwrap();
+        row[index] = Scalar::Map(MapData::from_pairs::<String, String>(
+            [("null", None::<String>)],
+            true,
+        ));
     }
     let plan = PlanBuilder::values(schema, vec![row])?.build()?;
     let actual: Vec<T> = SyncPlanExecutor::default().execute_plan_into(plan)?;
@@ -94,7 +150,21 @@ where
 #[case::negative_offset("p", "file:///dv.bin", Some(-1), 1, 1)]
 #[case::inline_offset("i", "inline", Some(0), 1, 1)]
 #[case::short_relative_path("u", "short", None, 1, 1)]
+#[case::invalid_relative_encoding("u", "____________________", None, 1, 1)]
+#[case::non_ascii_relative_encoding("u", "a\u{20ac}aaaaaaaaaaaaaaaaaa", None, 1, 1)]
 #[case::invalid_absolute_path("p", "relative", None, 1, 1)]
+#[cfg_attr(
+    feature = "adaptive-metadata-in-dev",
+    case::empty_unencoded_relative("r", "", None, 1, 1)
+)]
+#[cfg_attr(
+    feature = "adaptive-metadata-in-dev",
+    case::absolute_unencoded_relative("r", "/dv.bin", None, 1, 1)
+)]
+#[cfg_attr(
+    feature = "adaptive-metadata-in-dev",
+    case::url_unencoded_relative("r", "file:///dv.bin", None, 1, 1)
+)]
 fn deletion_vector_scalar_decoding_retains_constructor_validation(
     #[case] storage: &str,
     #[case] path: &str,

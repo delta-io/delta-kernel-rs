@@ -1,5 +1,6 @@
 //! Decodes engine batches one struct row at a time through existing leaf getters.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::TryFromStructRows;
@@ -190,10 +191,18 @@ fn read_scalar<'a>(
             })
             .transpose()?,
         DataType::Map(map_type) => getter.get_map(row, name)?.map(|map| {
-            Scalar::Map(MapData::from_pairs::<String, String>(
-                map.entries(),
-                map_type.value_contains_null(),
-            ))
+            if map_type.value_contains_null() {
+                let mut entries: HashMap<_, _> = map
+                    .entries()
+                    .map(|(key, value)| (key, Some(value.to_owned())))
+                    .collect();
+                for key in map.keys() {
+                    entries.entry(key).or_default();
+                }
+                Scalar::Map(MapData::from_pairs::<String, String>(entries, true))
+            } else {
+                Scalar::Map(MapData::from_pairs::<String, String>(map.entries(), false))
+            }
         }),
         _ => {
             return Err(KernelError::internal_error(format!(
