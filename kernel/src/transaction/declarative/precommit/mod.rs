@@ -1,9 +1,7 @@
-//! Validates staged file actions with a shared plan.
+//! Validates staged file actions for a declarative transaction.
 //!
-//! The plan unions staged adds and removes, projects nullable error structs, then aggregates the
-//! first failure for each check. [`CheckResults`] supplies the schema and typed decoder. A present
-//! error struct remains a failure even when all its fields are null. Validation returns the first
-//! failing check in selection order.
+//! The plan aggregates each check's first failure into [`CheckResults`]. A present error struct
+//! remains a failure even if its fields are null. Validation follows the selected check order.
 
 mod checks;
 
@@ -19,7 +17,7 @@ use checks::{
 };
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
-use crate::expressions::{ColumnName, Expression, StructData, col, null_lit};
+use crate::expressions::{ColumnName, Expression, col, null_lit};
 use crate::plans::ir::nodes::{Agg, Aggregate};
 use crate::plans::{Plan, PlanBuilder, RelationRef};
 use crate::schema::{DataType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref};
@@ -27,7 +25,7 @@ use crate::struct_patch::StructPatchBuilder;
 use crate::{KernelError, KernelResult};
 
 /// Checks selected from the transaction's effective configuration, in validation order.
-pub(super) type CheckList = Vec<Box<dyn DynStagedDataCheck>>;
+pub(super) type CheckList = Vec<Box<dyn StagedDataCheck>>;
 
 /// One optional failure per check; several checks may fail in the same summary.
 #[derive(ToSchema, TryFromStructData)]
@@ -44,61 +42,13 @@ pub(super) struct CheckResults {
 /// Each check projects a null error struct if the check passed, or a present error struct if the
 /// check failed, even when all error fields are null.
 pub(super) trait StagedDataCheck {
-    /// Typed details from a failing row, with conversion and schema derived from its fields.
-    type ErrorInfo: TryFrom<StructData, Error = KernelError> + ToSchema;
-
-    /// The fixed name used to prefix this check's result columns.
-    const NAME: &'static str;
-    /// Returns an expression which projects a null error struct if the check passed, or a present
-    /// error struct if the check failed, matching the schema of `ErrorInfo`.
-    fn project_error(&self) -> Expression;
-    /// Constructs an error from the typed details of a failing row.
-    fn build_error(&self, sample: Self::ErrorInfo) -> KernelResult<KernelError>;
-}
-
-/// Wrapper around [`StagedDataCheck`] which provides a dyn compatible interface.
-pub(super) trait DynStagedDataCheck {
-    /// Returns the fixed name used to prefix this check's result columns.
+    /// Returns this check's field name in [`CheckResults`].
     fn name(&self) -> &'static str;
-    /// Returns the check's error projection.
+    /// Returns an expression which projects a null error struct if the check passed, or a present
+    /// error struct if the check failed.
     fn project_error(&self) -> Expression;
     /// Constructs an error from this check's optional summary payload.
     fn decode_error(&self, result: &mut CheckResults) -> KernelResult<Option<KernelError>>;
-}
-
-macro_rules! impl_dyn_check {
-    ($($check:ty => $field:ident: $name:literal),* $(,)?) => {
-        fn result_field_name(name: &str) -> Option<&'static str> {
-            match name {
-                $(<$check as StagedDataCheck>::NAME => Some($name),)*
-                _ => None,
-            }
-        }
-
-        $(
-        impl DynStagedDataCheck for $check {
-            fn name(&self) -> &'static str {
-                Self::NAME
-            }
-
-            fn project_error(&self) -> Expression {
-                StagedDataCheck::project_error(self)
-            }
-
-            fn decode_error(&self, result: &mut CheckResults) -> KernelResult<Option<KernelError>> {
-                result.$field.take().map(|sample| self.build_error(sample)).transpose()
-            }
-        }
-        )*
-    };
-}
-
-impl_dyn_check! {
-    AddFileFieldsCheck => add_fields: "addFields",
-    RemoveFileFieldsCheck => remove_fields: "removeFields",
-    AppendOnlyCheck => append_only: "appendOnly",
-    NumRecordsCheck => num_records: "numRecords",
-    ClusteringStatsCheck => clustering_stats: "clusteringStats",
 }
 
 /// Builds a declarative plan that resolves down to a single-row summary containing results from the
@@ -107,7 +57,7 @@ impl_dyn_check! {
 pub(super) fn build_plan(
     adds: &[RelationRef],
     removes: &[RelationRef],
-    checks: &[Box<dyn DynStagedDataCheck>],
+    checks: &[Box<dyn StagedDataCheck>],
     stats_schema: &StructType,
 ) -> KernelResult<Plan> {
     if checks.is_empty() {
@@ -121,7 +71,7 @@ pub(super) fn build_plan(
     let expressions = schema.fields().map(|field| {
         checks
             .iter()
-            .find(|check| result_field_name(check.name()) == Some(field.name().as_str()))
+            .find(|check| check.name() == field.name())
             .map(|check| check.project_error())
             .unwrap_or_else(|| null_lit(field.data_type().clone()))
     });
@@ -138,7 +88,7 @@ pub(super) fn build_plan(
 /// Returns the first failing check in selection order.
 pub(super) fn validate_result(
     mut result: CheckResults,
-    checks: &[Box<dyn DynStagedDataCheck>],
+    checks: &[Box<dyn StagedDataCheck>],
 ) -> KernelResult<()> {
     for check in checks {
         if let Some(error) = check.decode_error(&mut result)? {

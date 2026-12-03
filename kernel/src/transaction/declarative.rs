@@ -514,12 +514,12 @@ mod tests {
         .with_execution_mode::<Declarative>()
         .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))?;
         let checks = txn.file_action_checks()?;
-        let mut expected = vec!["add_fields", "remove_fields"];
+        let mut expected = vec!["addFields", "removeFields"];
         if append_only && data_change {
-            expected.push("append_only_no_removes");
+            expected.push("appendOnly");
         }
         if requires_num_records {
-            expected.push("add_num_records_present");
+            expected.push("numRecords");
         }
         assert_eq!(
             checks.iter().map(|check| check.name()).collect::<Vec<_>>(),
@@ -554,9 +554,9 @@ mod tests {
         .with_data_layout(layout)
         .with_execution_mode::<Declarative>()
         .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))?;
-        let mut expected = vec!["add_fields", "remove_fields"];
+        let mut expected = vec!["addFields", "removeFields"];
         if !columns.is_empty() {
-            expected.push("add_clustering_stats");
+            expected.push("clusteringStats");
         }
         let checks = txn.file_action_checks()?;
         assert_eq!(

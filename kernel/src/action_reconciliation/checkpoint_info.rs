@@ -276,16 +276,11 @@ fn collect_checkpoint_metadata(
     #[derive(delta_kernel_derive::TryFromStructRows)]
     struct CheckpointRows {
         sidecar: Vec<Sidecar>,
-        checkpoint_metadata: Vec<CheckpointMetadata>,
+        checkpoint_metadata: Option<CheckpointMetadata>,
     }
     metrics.metadata_query_calls += 1;
-    let mut rows: CheckpointRows = exec.execute_plan_into(plan)?;
-    if rows.checkpoint_metadata.len() > 1 {
-        return Err(KernelError::invalid_checkpoint(
-            "Duplicate checkpointMetadata action",
-        ));
-    }
-    Ok((rows.sidecar, rows.checkpoint_metadata.pop()))
+    let rows: CheckpointRows = exec.execute_plan_into(plan)?;
+    Ok((rows.sidecar, rows.checkpoint_metadata))
 }
 
 #[cfg(test)]
@@ -1393,7 +1388,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::duplicate("duplicate", "Duplicate checkpointMetadata action")]
+    #[case::duplicate("duplicate", "at most one row")]
     #[case::version_mismatch("version_mismatch", "Checkpoint metadata version mismatch")]
     #[case::multiple_actions("multiple_actions", "exactly one non-null variant")]
     #[case::null_metadata_version(

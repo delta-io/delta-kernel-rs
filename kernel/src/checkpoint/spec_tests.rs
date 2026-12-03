@@ -19,7 +19,7 @@ use crate::object_store::path::Path;
 use crate::parquet::arrow::ArrowWriter;
 use crate::snapshot::SnapshotRef;
 use crate::unit_test_utils::string_array_to_engine_data;
-use crate::{JsonHandler as _, KernelError, Snapshot};
+use crate::{JsonHandler as _, Snapshot};
 
 const ROOT: &str = "memory:///";
 const UUID: &str = "550e8400-e29b-41d4-a716-446655440000";
@@ -304,7 +304,7 @@ fn checkpoint_breaking_a_writer_rule_is_read_without_error(
 
 #[rstest]
 #[case::metadata_version_mismatch(Contents::MetadataVersionMismatch, "version mismatch")]
-#[case::duplicate_metadata(Contents::DuplicateMetadata, "Duplicate checkpointMetadata")]
+#[case::duplicate_metadata(Contents::DuplicateMetadata, "at most one row")]
 fn checkpoint_kernel_cannot_read_correctly_fails_discovery(
     #[case] contents: Contents,
     #[case] message: &str,
@@ -316,7 +316,7 @@ fn checkpoint_kernel_cannot_read_correctly_fails_discovery(
     let error = snapshot.reader().get_checkpoint_info(&engine).unwrap_err();
     // Then discovery reports the error, and the snapshot caches nothing.
     assert!(
-        matches!(error.without_backtrace(), KernelError::InvalidCheckpoint(m) if m.contains(message)),
+        error.to_string().contains(message),
         "expected {message:?} in {error}"
     );
     assert!(snapshot.cached_checkpoint_info().is_none());

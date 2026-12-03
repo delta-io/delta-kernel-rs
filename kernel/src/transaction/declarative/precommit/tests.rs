@@ -171,7 +171,7 @@ fn clustering_statistics(
 ) -> KernelResult<()> {
     let column = ColumnName::new(["physical.id"]);
     let check = ClusteringStatsCheck::new([(column, DataType::LONG)])?;
-    assert_eq!(check.name(), "add_clustering_stats");
+    assert_eq!(check.name(), "clusteringStats");
     assert_result(run_checks(vec![Box::new(check)], actions), error)
 }
 
@@ -297,7 +297,7 @@ fn common_input_schema_keeps_table_statistics_independently_of_checks() -> Kerne
         &DataType::from(stats_schema.clone()),
     );
     for check in [
-        Box::new(AddFileFieldsCheck) as Box<dyn DynStagedDataCheck>,
+        Box::new(AddFileFieldsCheck) as Box<dyn StagedDataCheck>,
         Box::new(AppendOnlyCheck),
     ] {
         let plan = build_plan(&[], &[], &[check], &stats_schema)?;
