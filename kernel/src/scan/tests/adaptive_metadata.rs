@@ -19,9 +19,11 @@ use crate::content_tree::test_utils::{
 use crate::content_tree::{ContentTreeNodeEntry, TrackingInfo, TrackingStatus};
 use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::sync::SyncEngine;
-use crate::expressions::{Predicate as Pred, Scalar, col, lit};
+use crate::expressions::{Expression, Predicate as Pred, Scalar, col, lit};
 use crate::scan::{Scan, ScanMetadata};
-use crate::schema::{SchemaRef, StructType, schema_ref};
+use crate::schema::{
+    ColumnMetadataKey, DataType, MetadataValue, SchemaRef, StructField, StructType, schema_ref,
+};
 use crate::table_features::ColumnMappingMode;
 use crate::transaction::BASE_ADD_FILES_SCHEMA;
 use crate::unit_test_utils::adaptive_metadata_fixtures::{
@@ -320,12 +322,28 @@ fn data_skipping_prunes_commit_files_but_keeps_tree_files_without_stats() {
     assert_eq!(paths, strings(&["high.parquet", "tree.parquet"]));
 }
 
+/// How the table schema changes after the checkpoint action whose tree records the stats.
+#[derive(Debug, Clone, Copy)]
+enum SchemaChange {
+    Unchanged,
+    /// Adds `added` (field ID 3), which the tree records no stats for.
+    AddColumn,
+    /// Drops `name`, keeping `id` and its field ID.
+    DropColumn,
+    /// Renames `id` to `renamed_id`, keeping its field ID and physical name.
+    RenameColumn,
+}
+
 /// Tree files are pruned by their `content_stats`, which are matched to the table's columns by
 /// field ID, so a schema change after the checkpoint action still prunes them.
 #[rstest]
-#[case::checkpoint_schema(false)]
-#[case::schema_changed_after_checkpoint(true)]
-fn data_skipping_prunes_tree_files_by_content_stats(#[case] change_schema: bool) {
+#[case::checkpoint_schema(SchemaChange::Unchanged)]
+#[case::column_added_after_checkpoint(SchemaChange::AddColumn)]
+#[case::column_dropped_after_checkpoint(SchemaChange::DropColumn)]
+#[case::column_renamed_after_checkpoint(SchemaChange::RenameColumn)]
+fn data_skipping_prunes_tree_files_by_content_stats(#[case] schema_change: SchemaChange) {
+    // GIVEN: a checkpoint whose root manifest records `content_stats` for `low.parquet` and
+    // `high.parquet` under the checkpoint's schema.
     let (engine, _) = setup_adaptive_metadata_table();
     let entries = [
         added_data_entry("low.parquet", 1, 1, 0, 0),
@@ -339,20 +357,47 @@ fn data_skipping_prunes_tree_files_by_content_stats(#[case] change_schema: bool)
     let location = table_root().join("metadata/root.parquet").unwrap();
     let root = write_manifest_with_stats(&engine, location, &entries, &x_full_stats(), stats);
     let mut version = commit_root_manifest_file(&engine, &table_root(), root);
-    if change_schema {
-        // Drops `name`, keeping `id` and its field ID.
-        let id = test_schema_flat_with_column_mapping()
-            .field("id")
-            .unwrap()
-            .clone();
-        let lines = protocol_and_metadata_lines(Arc::new(StructType::new_unchecked([id])), &[]);
+    // GIVEN: a later commit applies `schema_change`, keeping `id`'s field ID, so the stats still
+    // match it. `column` is the logical name `id` has afterwards.
+    let table_schema = test_schema_flat_with_column_mapping();
+    let id = table_schema.field("id").unwrap();
+    let (schema, column) = match schema_change {
+        SchemaChange::Unchanged => (None, "id"),
+        SchemaChange::AddColumn => {
+            let added = StructField::nullable("added", DataType::LONG).with_metadata([
+                (
+                    ColumnMetadataKey::ColumnMappingId.as_ref(),
+                    MetadataValue::Number(3),
+                ),
+                (
+                    ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
+                    MetadataValue::String("phys_added".to_string()),
+                ),
+            ]);
+            let fields = table_schema.fields().cloned().chain([added]);
+            (Some(StructType::new_unchecked(fields)), "id")
+        }
+        SchemaChange::DropColumn => (Some(StructType::new_unchecked([id.clone()])), "id"),
+        SchemaChange::RenameColumn => {
+            let fields = table_schema
+                .fields()
+                .map(|field| match field.name().as_str() {
+                    "id" => field.with_name("renamed_id"),
+                    _ => field.clone(),
+                });
+            (Some(StructType::new_unchecked(fields)), "renamed_id")
+        }
+    };
+    if let Some(schema) = schema {
+        let lines = protocol_and_metadata_lines(Arc::new(schema), &[]);
         let data = parse_json_batch(lines.lines().collect::<Vec<_>>().into());
         write_commit_after_manifest_commit(&engine, &table_root(), version + 1, version, data)
             .unwrap();
         version += 1;
     }
 
-    let predicate = Arc::new(Pred::gt(col!("id"), lit(100i64)));
+    // WHEN: scanning the latest version for `id > 100`, by `id`'s current name.
+    let predicate = Arc::new(Pred::gt(Expression::column([column]), lit(100i64)));
     let scan = snapshot_at(&engine, version)
         .scan_builder()
         .with_predicate(predicate)
@@ -363,6 +408,8 @@ fn data_skipping_prunes_tree_files_by_content_stats(#[case] change_schema: bool)
         .into_iter()
         .sorted()
         .collect();
+
+    // THEN: `low.parquet`, whose `id` stats max out at 9, is pruned by its `content_stats`.
     assert_eq!(paths, strings(&["high.parquet"]));
 }
 
@@ -377,6 +424,7 @@ enum LeafScan {
 
 /// Leaf manifests are skipped by their root entries' `content_stats`. The leaf ruled out by the
 /// predicate does not exist, so reading it fails the scan: without a predicate, no leaf is skipped.
+/// The files of a leaf that is read are pruned by their own `content_stats`.
 #[rstest]
 #[case::predicate(
     Some(Pred::gt(col!("id"), lit(100i64))),
@@ -387,26 +435,40 @@ fn data_skipping_skips_leaf_manifests_by_root_content_stats(
     #[case] predicate: Option<Pred>,
     #[case] expected: LeafScan,
 ) {
+    // GIVEN: a root of two leaves: `low`, which does not exist, and `high`. `id` (field ID 1) is
+    // never null, and is in `[1, 9]` under `low`. `high` holds `mid.parquet` with `id` in
+    // `[50, 99]` and `high.parquet` with `id` in `[200, 300]`, so its root entry is `[50, 300]`.
     let (engine, _) = setup_adaptive_metadata_table();
     let mut low = data_manifest_entry("metadata/missing.parquet", 1, TrackingStatus::Added);
     low.tracking.first_row_id = Some(0);
     let high_path = "metadata/high.parquet";
-    let high_leaf = write_manifest(
+    let high_leaf = write_manifest_with_stats(
         &engine,
         table_root().join(high_path).unwrap(),
-        &[added_data_entry("high.parquet", 1, 1, 0, 0)],
+        &[
+            added_data_entry("mid.parquet", 1, 1, 0, 0),
+            added_data_entry("high.parquet", 1, 1, 1, 0),
+        ],
+        &x_full_stats(),
+        vec![
+            x_stats(&x_full_stats(), &[50, 99, 1, 0]),
+            x_stats(&x_full_stats(), &[200, 300, 1, 0]),
+        ],
     );
     let mut high = data_manifest_entry(high_path, high_leaf.size as i64, TrackingStatus::Added);
     high.tracking.first_row_id = Some(10);
-    // `id` (field ID 1) is in `[1, 9]` under `low` and `[200, 300]` under `high`, never null.
     let stats = vec![
         x_stats(&x_full_stats(), &[1, 9, 1, 0]),
-        x_stats(&x_full_stats(), &[200, 300, 1, 0]),
+        x_stats(&x_full_stats(), &[50, 300, 2, 0]),
     ];
     let location = table_root().join("metadata/root.parquet").unwrap();
     let root = write_manifest_with_stats(&engine, location, &[low, high], &x_full_stats(), stats);
     let version = commit_root_manifest_file(&engine, &table_root(), root);
 
+    // WHEN: scanning with `predicate`.
+    // THEN: `id > 100` skips `low` by its root entry's stats, reads `high` since its range
+    // reaches 300, and prunes `mid.parquet` by its own stats. Without a predicate, the missing
+    // `low` is read.
     let scan = snapshot_at(&engine, version)
         .scan_builder()
         .with_predicate(predicate.map(Arc::new))

@@ -285,7 +285,6 @@ mod tests {
                 commit_schema,
                 checkpoint_schema,
                 None,
-                None,
             )?
             .actions
             .map(|batch| {
