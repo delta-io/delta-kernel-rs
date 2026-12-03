@@ -648,16 +648,20 @@ pub trait StorageHandler: AsAny {
         Ok(Box::new(CancellableIterator::new(iter, cancellation_token)))
     }
 
-    /// Reads one complete file or byte range, returning `None` for an existing but empty file.
+    /// Reads one complete file or byte range.
     ///
     /// If the file does not exist, this must fail with [`KernelError::FileNotFound`].
     ///
-    /// The default implementation delegates to [`read_files`](Self::read_files), and fails if that
-    /// call returns more than one byte range.
-    fn read_small_file(&self, file: FileSlice) -> KernelResult<Option<Bytes>> {
+    /// The default implementation delegates to [`read_files`](Self::read_files). It fails unless
+    /// that call yields exactly one result.
+    fn read_small_file(&self, file: FileSlice) -> KernelResult<Bytes> {
         let mut reads = self.read_files(vec![file])?.fuse();
-        let data = reads.next().transpose()?;
-        if reads.next().transpose()?.is_some() {
+        let Some(data) = reads.next().transpose()? else {
+            return Err(KernelError::internal_error(
+                "single-file read returned no result",
+            ));
+        };
+        if reads.next().is_some() {
             return Err(KernelError::internal_error(
                 "single-file read returned more than one result",
             ));
@@ -677,7 +681,7 @@ pub trait StorageHandler: AsAny {
         &self,
         file: FileSlice,
         cancellation_token: Option<CancellationTokenRef>,
-    ) -> KernelResult<Option<Bytes>> {
+    ) -> KernelResult<Bytes> {
         check_cancelled(cancellation_token.as_ref())?;
         self.read_small_file(file)
     }

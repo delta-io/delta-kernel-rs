@@ -204,8 +204,7 @@ storage call may serve multiple higher-level operations.
 
 Use [LastCheckpointReadCompleted](https://docs.rs/delta_kernel/latest/delta_kernel/metrics/struct.LastCheckpointReadCompleted.html)
 to count `_last_checkpoint` read attempts and record their duration by outcome. A missing or invalid
-hint normally leads to log listing. A file-not-found error returned directly by storage propagates
-instead of falling back, but still reports `NotFound`. Use snapshot events to measure snapshot
+hint normally leads to log listing. A missing hint reports `NotFound`. Use snapshot events to measure snapshot
 failures separately from hint availability. The event has no `operation_id`; see its rustdoc for
 outcome and timing semantics.
 

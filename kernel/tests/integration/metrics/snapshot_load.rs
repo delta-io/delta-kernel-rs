@@ -402,7 +402,7 @@ async fn snapshot_with_crc_at_target_version_skips_json_replay() -> delta_kernel
     assert_eq!(reporter.json_read_calls.get(), 0);
     assert_eq!(reporter.parquet_read_calls.get(), 0);
     // Two storage reads: (1) _last_checkpoint hint attempt (file absent for this table),
-    // (2) the CRC file itself. Both go through StorageHandler::read_files.
+    // (2) the CRC file itself. Both go through StorageHandler::read_small_file.
     assert_eq!(reporter.storage_read_calls.get(), 2);
     // Listing sees both the commit file and the CRC file
     assert_eq!(reporter.list_calls.get(), 1);

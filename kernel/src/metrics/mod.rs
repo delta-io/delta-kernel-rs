@@ -60,8 +60,9 @@
 //!
 //! # Handler Metrics
 //!
-//! Storage, JSON, and Parquet handler operations emit one event per read or copy
-//! operation, fired when the returned iterator is exhausted or dropped:
+//! Storage, JSON, and Parquet handler operations emit one event per read or copy operation.
+//! An operation that returns an iterator fires its event when the iterator is exhausted or
+//! dropped. An operation that returns no iterator fires when the call returns. The events are
 //! `StorageListCompleted` / `StorageReadCompleted` / `StorageCopyCompleted` for storage,
 //! `JsonReadCompleted` for `JsonHandler::read_json_files`, and `ParquetReadCompleted`
 //! for `ParquetHandler::read_parquet_files`. `DefaultEngine` wraps its three handlers

@@ -43,6 +43,21 @@ impl std::fmt::Debug for MeteredStorageHandler {
     }
 }
 
+/// Emits one `StorageReadCompleted` span for a single-file read. Like `copy_atomic`, it emits for
+/// every call, including failed ones. A failed call counts as zero files and zero bytes.
+fn emit_small_read_span(start: Instant, result: &KernelResult<Bytes>) {
+    let (num_files, bytes_read) = match result {
+        Ok(bytes) => (1, bytes.len() as u64),
+        Err(_) => (0, 0),
+    };
+    emit_storage_span(
+        StorageReadCompleted::NAME,
+        start.elapsed(),
+        num_files,
+        bytes_read,
+    );
+}
+
 impl StorageHandler for MeteredStorageHandler {
     fn list_from(
         &self,
@@ -105,42 +120,24 @@ impl StorageHandler for MeteredStorageHandler {
         )))
     }
 
-    fn read_small_file(&self, file: FileSlice) -> KernelResult<Option<Bytes>> {
+    fn read_small_file(&self, file: FileSlice) -> KernelResult<Bytes> {
         let start = Instant::now();
-        let data = self.inner.read_small_file(file)?;
-        let (num_files, bytes_read) = match &data {
-            Some(bytes) => (1, bytes.len() as u64),
-            None => (0, 0),
-        };
-        emit_storage_span(
-            StorageReadCompleted::NAME,
-            start.elapsed(),
-            num_files,
-            bytes_read,
-        );
-        Ok(data)
+        let result = self.inner.read_small_file(file);
+        emit_small_read_span(start, &result);
+        result
     }
 
     fn read_small_file_with_cancellation(
         &self,
         file: FileSlice,
         cancellation_token: Option<CancellationTokenRef>,
-    ) -> KernelResult<Option<Bytes>> {
+    ) -> KernelResult<Bytes> {
         let start = Instant::now();
-        let data = self
+        let result = self
             .inner
-            .read_small_file_with_cancellation(file, cancellation_token)?;
-        let (num_files, bytes_read) = match &data {
-            Some(bytes) => (1, bytes.len() as u64),
-            None => (0, 0),
-        };
-        emit_storage_span(
-            StorageReadCompleted::NAME,
-            start.elapsed(),
-            num_files,
-            bytes_read,
-        );
-        Ok(data)
+            .read_small_file_with_cancellation(file, cancellation_token);
+        emit_small_read_span(start, &result);
+        result
     }
 
     fn copy_atomic(&self, src: &Url, dest: &Url) -> KernelResult<()> {

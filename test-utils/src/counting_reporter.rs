@@ -139,12 +139,12 @@ pub struct CountingReporter {
     pub list_calls: RelaxedCounter,
     /// Total files returned across all list calls.
     pub list_files_seen: RelaxedCounter,
-    /// Number of `StorageHandler::read_files` calls (one per
-    /// [`MetricEvent::StorageReadCompleted`]).
+    /// Number of storage byte-read calls (one per [`MetricEvent::StorageReadCompleted`]),
+    /// covering `StorageHandler::read_files` and `StorageHandler::read_small_file`.
     pub storage_read_calls: RelaxedCounter,
-    /// Total individual files read via `StorageHandler::read_files`.
+    /// Total individual files counted on storage byte-read completions.
     pub storage_read_files: RelaxedCounter,
-    /// Total bytes consumed via `StorageHandler::read_files`.
+    /// Total bytes counted on storage byte-read completions.
     pub storage_bytes_read: RelaxedCounter,
     /// Number of `copy_atomic` calls (one per [`MetricEvent::StorageCopyCompleted`]).
     pub copy_calls: RelaxedCounter,

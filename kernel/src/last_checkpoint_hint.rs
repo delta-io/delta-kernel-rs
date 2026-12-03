@@ -452,8 +452,8 @@ impl LastCheckpointHint {
         log_root: &Url,
     ) -> KernelResult<Option<LastCheckpointHint>> {
         let file_path = Self::path(log_root)?;
-        match storage.read_small_file((file_path, None)).transpose() {
-            Some(Ok(data)) => {
+        match storage.read_small_file((file_path, None)) {
+            Ok(data) => {
                 let result = Self::from_bytes_with_oversized_fields_dropped(&data)
                     .inspect_err(|e| warn!("invalid _last_checkpoint JSON: {e}"))
                     .ok()
@@ -479,17 +479,12 @@ impl LastCheckpointHint {
                 info!(hint = result.as_ref().map(|h| h.summary()));
                 Ok(result)
             }
-            Some(Err(KernelError::FileNotFound(_))) => {
+            Err(KernelError::FileNotFound(_)) => {
                 record_read_outcome(LastCheckpointReadOutcome::NotFound);
                 info!("_last_checkpoint file not found");
                 Ok(None)
             }
-            Some(Err(err)) => Err(err),
-            None => {
-                record_read_outcome(LastCheckpointReadOutcome::Invalid);
-                warn!("empty _last_checkpoint file");
-                Ok(None)
-            }
+            Err(err) => Err(err),
         }
     }
 
@@ -633,7 +628,7 @@ mod tests {
         false
     )]
     #[case::iterator_error(ReadBehavior::IteratorError, LastCheckpointReadOutcome::Error, true)]
-    #[case::empty_iterator(ReadBehavior::EmptyIterator, LastCheckpointReadOutcome::Invalid, false)]
+    #[case::empty_iterator(ReadBehavior::EmptyIterator, LastCheckpointReadOutcome::Error, true)]
     fn try_read_reports_one_outcome_and_preserves_result(
         #[case] behavior: ReadBehavior,
         #[case] expected: LastCheckpointReadOutcome,

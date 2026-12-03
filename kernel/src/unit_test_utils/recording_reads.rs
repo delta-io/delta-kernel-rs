@@ -114,7 +114,7 @@ impl StorageHandler for RecordingReads {
 
         /// Records a single-file read.
         fn read_small_file, read_small_file_with_cancellation(file: FileSlice)
-            -> KernelResult<Option<Bytes>>;
+            -> KernelResult<Bytes>;
     }
 
     fn list_from_with_cancellation(
@@ -149,7 +149,7 @@ impl StorageHandler for RecordingReads {
         &self,
         file: FileSlice,
         token: Option<CancellationTokenRef>,
-    ) -> KernelResult<Option<Bytes>> {
+    ) -> KernelResult<Bytes> {
         let read = if file.0.path().ends_with(".crc") {
             Read::Crc
         } else {
