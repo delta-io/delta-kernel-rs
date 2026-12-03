@@ -120,7 +120,11 @@ async fn replay_selects_latest_action_without_retention(
     let mut planner = MetadataPlanner::new(
         snapshot.log_segment(),
         actions,
-        !snapshot.has_adaptive_metadata(),
+        if snapshot.has_adaptive_metadata() {
+            CompactionReadMode::Ignore
+        } else {
+            CompactionReadMode::Use
+        },
     )
     .with_stats(StatsOptions::json_only())
     .with_checkpoint_info(checkpoint_info);
@@ -301,7 +305,12 @@ fn report_retains_selected_inputs(
     } else {
         ActionSet::live_adds()
     };
-    let mut planner = MetadataPlanner::new(&segment, actions, compaction)
+    let compaction_read_mode = if compaction {
+        CompactionReadMode::Use
+    } else {
+        CompactionReadMode::Ignore
+    };
+    let mut planner = MetadataPlanner::new(&segment, actions, compaction_read_mode)
         .with_stats_filter(fail.then(|| col!("missing").eq(lit(0))));
     let result = if base == ReplayBase::Crc {
         let _ = planner.crc_adds(3, vec![]).unwrap();

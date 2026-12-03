@@ -21,7 +21,7 @@ use crate::action_reconciliation::checkpoint_info::CheckpointResolveResult;
 #[cfg(feature = "declarative-plans")]
 use crate::action_reconciliation::plan::action_set::ActionSet;
 #[cfg(feature = "declarative-plans")]
-use crate::action_reconciliation::plan::{MetadataPlanner, VERSION};
+use crate::action_reconciliation::plan::{CompactionReadMode, MetadataPlanner, VERSION};
 use crate::actions::set_transaction::SetTransactionScanner;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::visitors::SetTransactionMap;
@@ -1692,7 +1692,7 @@ impl Snapshot {
             .into());
         }
         let segment = self.log_compaction_segment(start_version, end_version)?;
-        let actions = MetadataPlanner::new(&segment, ActionSet::ALL, true)
+        let actions = MetadataPlanner::new(&segment, ActionSet::ALL, CompactionReadMode::Use)
             .with_stats(StatsOptions::json_only())
             .replay()?
             .project_patch(|patch| {
