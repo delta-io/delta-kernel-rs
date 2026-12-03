@@ -16,6 +16,7 @@ automatically.
 |---|---|
 | Any change under `ffi/` | `ffi/AGENTS.md` |
 | Any change under `.github/` | `.github/CLAUDE.md` |
+| Writing or updating a PR description | `.github/PULL_REQUEST_TEMPLATE.md` |
 | Any user-guide edit | `docs/user-guide/CLAUDE.md` |
 | Writing or changing a test, test helper, or test table | `AGENTS/testing.md` |
 | Adding test data under `kernel/tests/data/` | `kernel/tests/README.md` |
@@ -157,6 +158,12 @@ Use `cargo metadata --no-deps` to discover current workspace package names. Read
 - **EngineData is opaque:** inspect rows through the visitor APIs. NEVER downcast to
   `ArrowEngineData` or any concrete type in production code (ok in tests). NEVER assume one batch
   per file: ALWAYS iterate.
+- **Plan nullability:** Kernel plan authors should not assume executors enforce schema nullability.
+  Treat fields as potentially NULL even when declared non-nullable. If correctness requires a
+  non-NULL value, express the requirement in the plan with a predicate or explicit validation;
+  filter rows only when dropping them preserves the operation's semantics. When kernel consumes
+  a required value, use checked access such as `TypedGetData::get`. See the
+  [plans module](kernel/src/plans/mod.rs) for the executor's nullability recommendations.
 - **Column mapping:** Physical column names can differ from logical names. ALWAYS use
   the schema from `Snapshot::schema()` for user data columns. Metadata/system schema
   column names (defined by the protocol) are not subject to column mapping.
@@ -280,8 +287,9 @@ A separate "Returns an `Option<ColumnName>`" section would add nothing to the si
 ### Code comments
 
 - Code comments state intent and explain "why": don't restate what the code self-documents.
-- Comments earn their place only for hidden invariants, real-bug workarounds, or
-  constraints the reader can't see from the code itself.
+- Comments earn their place only for hidden invariants, real-bug workarounds, constraints the
+  reader can't see from the code itself, or
+  [test phase descriptions](AGENTS/testing.md#test-readability).
 - Don't enumerate what grep can answer. Lists like `// Used by a, b, c` rot the
   moment `d` lands. Describe the shape; let the reader grep.
 - Use `==` as a visual section divider in comments (e.g. `// === Helpers ===` or
@@ -315,9 +323,7 @@ Examples: `feat: add checkpoint stream support`, `fix: handle empty log segment`
 Breaking change examples: `feat!: make_physical takes column mapping and sets parquet field ids`,
 `chore!: remove the arrow-55 feature`
 
-**Description:** follow the template in `.github/PULL_REQUEST_TEMPLATE.md`. Err on the
-side of simplicity: don't list every change. Focus on key API changes, functionality,
-and data flow. Keep it concise.
+**Description:** follow `.github/PULL_REQUEST_TEMPLATE.md`.
 
 ## Deep Context
 

@@ -5,17 +5,19 @@
 
 use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
+use std::time::Instant;
 
 use crate::actions::visitors::SidecarVisitor;
 use crate::actions::{
     CHECKPOINT_METADATA_FIELD, CHECKPOINT_METADATA_NAME, CHECKPOINT_NUM_ADD_FILES_TAG,
     CheckpointMetadata, SIDECAR_FIELD, SIDECAR_FILE_SCHEMA_TAG, SIDECAR_NAME, Sidecar,
 };
-use crate::checkpoint::{CHECKPOINT_ACTIONS_SCHEMA_V2, CheckpointShape};
+use crate::checkpoint::{CHECKPOINT_ACTIONS_SCHEMA_V2, CheckpointInfo, SelectedCheckpointType};
 use crate::engine_data::{GetData, RowVisitor, TypedGetData as _};
 use crate::expressions::{ColumnName, Predicate, col};
 use crate::last_checkpoint_hint::{HintAction, LastCheckpointHint, LastCheckpointV2};
 use crate::log_segment::LogSegment;
+use crate::metrics::{CheckpointMetrics, CheckpointSource};
 use crate::path::{LogPathFileType, ParsedLogPath};
 use crate::plans::ir::nodes::FileType;
 use crate::plans::{Operation, PlanBuilder, PlanExecutor};
@@ -24,21 +26,54 @@ use crate::schema::{
 };
 use crate::{FileMeta, KernelError, KernelResult};
 
-impl CheckpointShape {
-    /// Resolves the selected checkpoint's complete layout, leaf schema, and portable hint.
+/// Checkpoint discovery result and metrics, including work performed before an error.
+pub(crate) struct CheckpointResolveResult {
+    pub(crate) result: KernelResult<Arc<CheckpointInfo>>,
+    pub(crate) metrics: CheckpointMetrics,
+}
+
+impl CheckpointInfo {
+    /// Resolves the selected checkpoint and retains work performed before an error.
     #[tracing::instrument(
-        name = "checkpoint_shape.resolve",
+        name = "checkpoint_info.resolve",
         skip_all,
-        fields(enable_call_frame),
-        err
+        fields(enable_call_frame, metrics = tracing::field::Empty)
     )]
     pub(crate) fn resolve(
         exec: &dyn PlanExecutor,
         segment: &LogSegment,
-    ) -> KernelResult<Option<Self>> {
-        let Some(root) = segment.listed.checkpoint_parts.first() else {
-            return Ok(None);
+    ) -> Option<CheckpointResolveResult> {
+        let root = segment.listed.checkpoint_parts.first()?;
+        let start = Instant::now();
+        let mut metrics = CheckpointMetrics {
+            version: root.version,
+            ..Default::default()
         };
+        let result = Self::resolve_inner(exec, segment, root, &mut metrics);
+        metrics.source = if metrics.root_footer_calls != 0
+            || metrics.sidecar_footer_calls != 0
+            || metrics.metadata_query_calls != 0
+        {
+            Some(CheckpointSource::Resolved)
+        } else if segment.checkpoint_hint().is_some() {
+            Some(CheckpointSource::LastCheckpoint)
+        } else {
+            None
+        };
+        metrics.duration_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        tracing::Span::current().record("metrics", tracing::field::debug(&metrics));
+        if let Err(error) = &result {
+            tracing::error!(error = %error);
+        }
+        Some(CheckpointResolveResult { result, metrics })
+    }
+
+    fn resolve_inner(
+        exec: &dyn PlanExecutor,
+        segment: &LogSegment,
+        root: &ParsedLogPath,
+        metrics: &mut CheckpointMetrics,
+    ) -> KernelResult<Arc<Self>> {
         let file_type = if root.is_json() {
             FileType::Json
         } else {
@@ -54,11 +89,15 @@ impl CheckpointShape {
                     _ => None,
                 })
             });
+        // TODO(#4048): `_last_checkpoint`'s schema can describe an earlier classic-named file that
+        // another writer replaced. Without a `sidecar` column it hides the new file's sidecars and
+        // makes it classify as V1.
         let mut root_schema = segment.checkpoint_hint_schema();
         let (sidecars, metadata) = match segment.checkpoint_hint_sidecars() {
             Some(sidecars) => (Cow::Borrowed(sidecars.as_slice()), hint_metadata),
             None => {
                 if file_type == FileType::Parquet && root_schema.is_none() {
+                    metrics.root_footer_calls += 1;
                     root_schema = Some(read_parquet_footer_schema(exec, root.location.clone())?);
                 }
                 let needs_root_read = root_schema.as_ref().is_none_or(|schema| {
@@ -66,7 +105,7 @@ impl CheckpointShape {
                 });
                 if needs_root_read {
                     let (sidecars, metadata) =
-                        collect_checkpoint_metadata(exec, &root.location, file_type)?;
+                        collect_checkpoint_metadata(exec, &root.location, file_type, metrics)?;
                     (Cow::Owned(sidecars), metadata.map(Cow::Owned))
                 } else {
                     (Cow::Borrowed([].as_slice()), None)
@@ -80,6 +119,7 @@ impl CheckpointShape {
                 "Checkpoint metadata version mismatch",
             ));
         }
+        let checkpoint_type = SelectedCheckpointType::from_contents(root, metadata.is_some());
         let files = sidecars
             .iter()
             .map(|sidecar| sidecar.to_filemeta(&segment.log_root))
@@ -94,14 +134,20 @@ impl CheckpointShape {
             });
             match tagged {
                 Some(schema) => Arc::new(schema),
-                None => read_parquet_footer_schema(exec, first.clone())?,
+                None => {
+                    metrics.sidecar_footer_calls += 1;
+                    read_parquet_footer_schema(exec, first.clone())?
+                }
             }
         } else if file_type == FileType::Json {
             CHECKPOINT_ACTIONS_SCHEMA_V2.clone()
         } else {
             let schema = match root_schema {
                 Some(ref schema) => schema.clone(),
-                None => read_parquet_footer_schema(exec, root.location.clone())?,
+                None => {
+                    metrics.root_footer_calls += 1;
+                    read_parquet_footer_schema(exec, root.location.clone())?
+                }
             };
             root_schema = Some(schema.clone());
             schema
@@ -124,7 +170,8 @@ impl CheckpointShape {
             root_schema.as_ref(),
             size_in_bytes,
         )?);
-        Ok(Some(Self {
+        Ok(Arc::new(Self {
+            checkpoint_type,
             leaf_checkpoint_schema,
             sidecars: files,
             size_in_bytes,
@@ -198,7 +245,7 @@ fn derived_last_checkpoint(
 }
 
 #[tracing::instrument(
-    name = "checkpoint_shape.read_parquet_footer_schema",
+    name = "checkpoint_info.read_parquet_footer_schema",
     skip_all,
     fields(enable_call_frame),
     err
@@ -208,7 +255,7 @@ fn read_parquet_footer_schema(exec: &dyn PlanExecutor, file: FileMeta) -> Kernel
 }
 
 #[tracing::instrument(
-    name = "checkpoint_shape.collect_checkpoint_metadata",
+    name = "checkpoint_info.collect_checkpoint_metadata",
     skip_all,
     fields(enable_call_frame),
     err
@@ -217,6 +264,7 @@ fn collect_checkpoint_metadata(
     exec: &dyn PlanExecutor,
     file: &FileMeta,
     file_type: FileType,
+    metrics: &mut CheckpointMetrics,
 ) -> KernelResult<(Vec<Sidecar>, Option<CheckpointMetadata>)> {
     let schema = schema_ref! { (&SIDECAR_FIELD), (&CHECKPOINT_METADATA_FIELD) };
     let predicate = Predicate::or(
@@ -229,6 +277,7 @@ fn collect_checkpoint_metadata(
     }?
     .filter(predicate)?
     .build()?;
+    metrics.metadata_query_calls += 1;
     let data = exec.execute_op(Operation::QueryPlan(plan))?.into_data()?;
     let mut sidecars = SidecarVisitor::default();
     let mut metadata = CheckpointMetadataVisitor::default();
@@ -292,7 +341,7 @@ mod tests {
     use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
     use crate::engine::sync::SyncEngine;
     use crate::engine::sync::plan::SyncPlanExecutor;
-    use crate::engine::{DelegatingEngine, RelaxedCounter};
+    use crate::engine::{DelegatingEngine, PanicEngine, RelaxedCounter};
     use crate::expressions::Predicate;
     use crate::last_checkpoint_hint::{HintAction, LastCheckpointHint, LastCheckpointV2};
     use crate::log_segment_files::LogSegmentFiles;
@@ -407,28 +456,32 @@ mod tests {
     }
 
     #[rstest]
-    #[case::no_checkpoint("app-txn-no-checkpoint", None, false, 0)]
+    #[case::no_checkpoint("app-txn-no-checkpoint", None, None, false, 0)]
     #[case::leaf_parquet(
         "with_checkpoint_no_last_checkpoint",
         Some(CheckpointKind::Inline),
+        Some(SelectedCheckpointType::V1),
         false,
         0
     )]
     #[case::manifest_parquet(
         "v2-checkpoints-parquet-with-sidecars",
         Some(CheckpointKind::Manifest),
+        Some(SelectedCheckpointType::V2),
         false,
         1
     )]
     #[case::manifest_json(
         "v2-checkpoints-json-with-sidecars",
         Some(CheckpointKind::Manifest),
+        Some(SelectedCheckpointType::V2),
         false,
         1
     )]
     #[case::leaf_json_inline(
         "v2-checkpoints-json-without-sidecars",
         Some(CheckpointKind::Inline),
+        Some(SelectedCheckpointType::V2),
         false,
         1
     )]
@@ -436,42 +489,49 @@ mod tests {
     #[case::leaf_parquet_inline(
         "v2-checkpoints-parquet-without-sidecars",
         Some(CheckpointKind::Inline),
+        Some(SelectedCheckpointType::V2),
         false,
         1
     )]
     #[case::leaf_multipart(
         "v1-multi-part-struct-stats-only",
         Some(CheckpointKind::Inline),
+        Some(SelectedCheckpointType::V1),
         true,
         0
     )]
     #[case::json_stats_classic(
         "v2-classic-checkpoint-parquet",
         Some(CheckpointKind::Manifest),
+        Some(SelectedCheckpointType::V2),
         false,
         1
     )]
     #[case::struct_stats_leaf(
         "v2-classic-parquet-struct-stats-only",
         Some(CheckpointKind::Inline),
+        Some(SelectedCheckpointType::V1),
         true,
         0
     )]
     #[case::struct_stats_json_manifest(
         "v2-json-sidecars-struct-stats-only",
         Some(CheckpointKind::Manifest),
+        Some(SelectedCheckpointType::V2),
         true,
         1
     )]
     #[case::struct_stats_parquet_manifest(
         "v2-parquet-sidecars-struct-stats-only",
         Some(CheckpointKind::Manifest),
+        Some(SelectedCheckpointType::V2),
         true,
         1
     )]
     fn resolve_checkpoint_and_stats(
         #[case] table: &str,
         #[case] expected_checkpoint: Option<CheckpointKind>,
+        #[case] expected_type: Option<SelectedCheckpointType>,
         #[case] expect_parsed: bool,
         #[case] unhinted_query_scans: u64,
         #[values(false, true)] omit_hint: bool,
@@ -485,15 +545,33 @@ mod tests {
         let exec = CountingExecutor::new();
 
         // When: the shared resolver discovers the complete checkpoint.
-        let resolved = CheckpointShape::resolve(&exec, &segment).unwrap();
+        let resolved = CheckpointInfo::resolve(&exec, &segment);
+        assert_eq!(resolved.is_some(), expected_checkpoint.is_some());
+        if let Some(resolved) = &resolved {
+            let metrics = &resolved.metrics;
+            assert_eq!(Some(metrics.version), segment.checkpoint_version);
+            assert_eq!(
+                (
+                    metrics.metadata_query_calls,
+                    metrics.root_footer_calls + metrics.sidecar_footer_calls
+                ),
+                exec.io_counts()
+            );
+        }
+
+        let resolved = resolved.map(|resolved| resolved.result.unwrap());
 
         // Then: absence stays explicit; selected checkpoints always include their leaf schema.
         assert_eq!(
-            resolved.as_ref().map(CheckpointShape::kind),
+            resolved.as_deref().map(CheckpointInfo::kind),
             expected_checkpoint
         );
-        if let Some(shape) = resolved {
-            let schema = shape.leaf_schema();
+        assert_eq!(
+            resolved.as_deref().map(CheckpointInfo::checkpoint_type),
+            expected_type
+        );
+        if let Some(checkpoint_info) = resolved {
+            let schema = checkpoint_info.leaf_schema();
             assert!(schema.contains("add"), "{table}: retained add action");
             assert!(schema.contains("remove"), "{table}: retained remove action");
             assert_eq!(
@@ -523,7 +601,25 @@ mod tests {
     }
 
     #[test]
-    fn classic_named_manifest_keeps_layout_without_v2_hint() {
+    fn classic_named_checkpoint_without_checkpoint_metadata_is_v1() {
+        // Given: a classic-named checkpoint without a checkpointMetadata action.
+        let (engine, snapshot, _tempdir) =
+            load_test_table("v2-classic-parquet-struct-stats-only").unwrap();
+
+        // When: discovery reads the checkpoint.
+        let result = snapshot.reader().get_checkpoint_info(engine.as_ref());
+
+        // Then: it follows the V1 spec, and the type is cached for later lookups.
+        let info = result.unwrap().unwrap();
+        assert_eq!(info.checkpoint_type(), SelectedCheckpointType::V1);
+        assert_eq!(
+            snapshot.reader().get_checkpoint_type(&PanicEngine).unwrap(),
+            Some(SelectedCheckpointType::V1)
+        );
+    }
+
+    #[test]
+    fn classic_named_manifest_retains_layout_and_type() {
         // Given: a classic-named Parquet checkpoint referencing one sidecar.
         let (engine, snapshot, _tempdir) =
             load_test_table("v2-classic-checkpoint-parquet").unwrap();
@@ -531,19 +627,25 @@ mod tests {
         assert_eq!(root.file_type, LogPathFileType::ClassicCheckpoint);
 
         // When: the public getter resolves the selected checkpoint.
-        let info = resolve_checkpoint_info(&snapshot, engine.as_ref());
+        let info = snapshot
+            .reader()
+            .get_checkpoint_info(engine.as_ref())
+            .unwrap()
+            .unwrap();
 
-        // Then: its manifest layout is explicit even though the portable hint has no V2 entry.
+        // Then: it follows the V2 spec, and its manifest layout is explicit even though the
+        // portable hint has no V2 entry.
+        assert_eq!(info.checkpoint_type(), SelectedCheckpointType::V2);
         assert_eq!(info.kind(), CheckpointKind::Manifest);
         assert_eq!(info.leaf_file_count(), 1);
         assert_eq!(info.size_in_bytes(), 18_768 + 9_363);
         assert_eq!(info.last_checkpoint().version(), 1);
         assert!(info.last_checkpoint().v2_checkpoint().is_none());
         assert!(info.last_checkpoint().parts().is_none());
-        let shape = snapshot.checkpoint_info(engine.as_ref()).unwrap().unwrap();
+        let checkpoint_info = snapshot.checkpoint_info(engine.as_ref()).unwrap().unwrap();
         let sidecar_schema = read_parquet_footer_schema(
             &SyncPlanExecutor::default(),
-            shape.sidecars.as_ref()[0].clone(),
+            checkpoint_info.sidecars.as_ref()[0].clone(),
         )
         .unwrap();
         assert_eq!(info.leaf_schema(), &sidecar_schema);
@@ -562,13 +664,15 @@ mod tests {
         };
 
         // When: the checkpoint schema is resolved.
-        let shape = CheckpointShape::resolve(&SyncPlanExecutor::default(), snapshot.log_segment())
-            .unwrap()
-            .unwrap();
+        let checkpoint_info =
+            CheckpointInfo::resolve(&SyncPlanExecutor::default(), snapshot.log_segment())
+                .unwrap()
+                .result
+                .unwrap();
 
         // Then: incompatible parsed statistics are unavailable.
         assert!(!LogSegment::schema_has_compatible_stats_parsed(
-            shape.leaf_checkpoint_schema.as_ref(),
+            checkpoint_info.leaf_checkpoint_schema.as_ref(),
             &incompatible,
         ));
     }
@@ -588,14 +692,16 @@ mod tests {
         let (_engine, snapshot, _tempdir) =
             load_test_table("v1-multi-part-partitioned-struct-stats-only").unwrap();
         // When: its parsed partition schema is resolved.
-        let shape = CheckpointShape::resolve(&SyncPlanExecutor::default(), snapshot.log_segment())
-            .unwrap()
-            .unwrap();
+        let checkpoint_info =
+            CheckpointInfo::resolve(&SyncPlanExecutor::default(), snapshot.log_segment())
+                .unwrap()
+                .result
+                .unwrap();
 
         // Then: missing columns are allowed, but incompatible column types are rejected.
         assert_eq!(
             LogSegment::schema_has_compatible_partition_values_parsed(
-                shape.leaf_checkpoint_schema.as_ref(),
+                checkpoint_info.leaf_checkpoint_schema.as_ref(),
                 &partition_schema,
             ),
             expected_compatible
@@ -625,13 +731,23 @@ mod tests {
         let exec = CountingExecutor::new();
 
         // When: checkpoint metadata is resolved from the hint.
-        let shape = CheckpointShape::resolve(&exec, &segment).unwrap().unwrap();
+        let resolved = CheckpointInfo::resolve(&exec, &segment).unwrap();
+        let metrics = resolved.metrics;
+        let checkpoint_info = resolved.result.unwrap();
+        assert_eq!(metrics.source, Some(CheckpointSource::Resolved));
+        assert_eq!(metrics.root_footer_calls, 0);
+        assert_eq!(metrics.sidecar_footer_calls, 1);
+        assert_eq!(metrics.metadata_query_calls, 0);
 
         // Then: only the missing sidecar schema requires I/O.
-        assert_eq!(shape.kind(), CheckpointKind::Manifest);
+        assert_eq!(checkpoint_info.kind(), CheckpointKind::Manifest);
+        assert_eq!(
+            checkpoint_info.checkpoint_type(),
+            SelectedCheckpointType::V2
+        );
         assert_eq!(exec.query_scans.get(), 0);
         assert_eq!(exec.footer_reads.get(), 1);
-        assert!(!shape.sidecars.is_empty());
+        assert!(!checkpoint_info.sidecars.is_empty());
     }
 
     #[rstest]
@@ -698,7 +814,11 @@ mod tests {
         let batches = exec.batches_read.get();
         assert!(batches > 1);
 
-        // When: the getter and another scan request the same checkpoint metadata.
+        // When: the getters and another scan request the same checkpoint metadata.
+        assert_eq!(
+            snapshot.reader().get_checkpoint_type(&counted).unwrap(),
+            Some(SelectedCheckpointType::V2)
+        );
         let info = resolve_checkpoint_info(&snapshot, &counted);
         scan.declarative_metadata_scan_plan(&counted).unwrap();
 
@@ -708,77 +828,65 @@ mod tests {
         assert_eq!(exec.batches_read.get(), batches);
     }
 
-    /// Builds a `LogSegment` whose applicable hint carries `v2Checkpoint.sidecarFiles == Some([])`
-    /// (empty, not absent) for a checkpoint with the given extension. No real fixture carries an
-    /// empty sidecar list, so this synthetic segment is the only way to exercise the leaf fast
-    /// path.
-    fn segment_with_empty_sidecars_hint(extension: &str, include_metadata: bool) -> LogSegment {
-        let (_store, log_root) = crate::checkpoint::tests::new_in_memory_store();
-        let selected = format!(
-            "00000000000000000001.checkpoint.11111111-1111-1111-1111-111111111111.{extension}"
-        );
-        let checkpoint_file = log_root.join(&selected).unwrap().to_string();
-        let commit = create_log_path(log_root.join("00000000000000000002.json").unwrap().as_str());
-        LogSegment::try_new(
-            LogSegmentFiles {
-                checkpoint_parts: vec![create_log_path_with_size(&checkpoint_file, 1)],
-                ascending_commit_files: vec![commit.clone()],
-                latest_commit_file: Some(commit),
-                ..Default::default()
-            },
-            log_root,
-            None,
-            Some(LastCheckpointHint {
-                version: 1,
-                checkpoint_schema: Some(CHECKPOINT_ACTIONS_SCHEMA_V2.clone()),
-                v2_checkpoint: Some(LastCheckpointV2 {
-                    path: selected,
-                    sidecar_files: Some(vec![]),
-                    non_file_actions: include_metadata.then(|| {
-                        vec![HintAction::CheckpointMetadata(CheckpointMetadata {
-                            version: 1,
-                            tags: None,
-                        })]
-                    }),
-                    ..Default::default()
+    #[rstest]
+    #[case::json(
+        "v2-checkpoints-json-without-sidecars",
+        0,
+        CheckpointSource::LastCheckpoint
+    )]
+    #[case::parquet(
+        "v2-checkpoints-parquet-without-sidecars",
+        1,
+        CheckpointSource::Resolved
+    )]
+    fn empty_sidecars_hint_classifies_leaf_without_drain(
+        #[case] table: &str,
+        #[case] footer_reads: u64,
+        #[case] source: CheckpointSource,
+        #[values(false, true)] include_metadata: bool,
+    ) {
+        // Given: a UUID-named checkpoint whose `_last_checkpoint` lists no sidecars.
+        let (_engine, snapshot, _tempdir) = load_test_table(table).unwrap();
+        let mut segment = snapshot.log_segment().clone();
+        let root = segment.listed.checkpoint_parts[0].clone();
+        assert_eq!(root.file_type, LogPathFileType::UuidCheckpoint);
+        segment.last_checkpoint_metadata = Some(LastCheckpointHint {
+            version: root.version,
+            v2_checkpoint: Some(LastCheckpointV2 {
+                path: root.filename.clone(),
+                sidecar_files: Some(vec![]),
+                non_file_actions: include_metadata.then(|| {
+                    vec![HintAction::CheckpointMetadata(CheckpointMetadata {
+                        version: root.version_as_i64().unwrap(),
+                        tags: None,
+                    })]
                 }),
                 ..Default::default()
             }),
-        )
-        .unwrap()
-    }
-
-    #[rstest]
-    #[case::json("json")]
-    #[case::parquet("parquet")]
-    fn empty_sidecars_hint_classifies_leaf_without_drain(
-        #[case] extension: &str,
-        #[values(false, true)] include_metadata: bool,
-        #[values(false, true)] omit_sidecar_list: bool,
-    ) {
-        // Given: an empty sidecar list, or a root schema proving that no sidecars exist.
-        let mut segment = segment_with_empty_sidecars_hint(extension, include_metadata);
-        if omit_sidecar_list {
-            let hint = segment.last_checkpoint_metadata.as_mut().unwrap();
-            hint.v2_checkpoint.as_mut().unwrap().sidecar_files = None;
-            hint.checkpoint_schema = Some(schema_ref! { nullable ADD_NAME: STRING });
-        }
-        let expected_schema = if extension == "json" {
-            CHECKPOINT_ACTIONS_SCHEMA_V2.clone()
-        } else {
-            segment.checkpoint_hint_schema().unwrap()
-        };
+            ..Default::default()
+        });
         let exec = CountingExecutor::new();
 
         // When: full metadata is resolved.
-        let shape = CheckpointShape::resolve(&exec, &segment).unwrap().unwrap();
+        let resolved = CheckpointInfo::resolve(&exec, &segment).unwrap();
+        let checkpoint_info = resolved.result.unwrap();
+        let metrics = resolved.metrics;
+        assert_eq!(metrics.version, root.version);
+        assert_eq!(metrics.source, Some(source));
+        assert_eq!(metrics.root_footer_calls, footer_reads);
+        assert_eq!(metrics.sidecar_footer_calls, 0);
+        assert_eq!(metrics.metadata_query_calls, 0);
 
-        // Then: the checkpoint is a leaf and neither its root nor a footer is read.
-        assert_eq!(shape.kind(), CheckpointKind::Inline);
-        assert_eq!(shape.leaf_schema(), &expected_schema);
-        assert_eq!(shape.leaf_file_count(), 1);
+        // Then: the checkpoint is a leaf without draining its root. A Parquet root's footer is
+        // read for the leaf schema because the hint carries no checkpoint schema.
+        assert_eq!(checkpoint_info.kind(), CheckpointKind::Inline);
         assert_eq!(
-            shape
+            checkpoint_info.checkpoint_type(),
+            SelectedCheckpointType::V2
+        );
+        assert_eq!(checkpoint_info.leaf_file_count(), 1);
+        assert_eq!(
+            checkpoint_info
                 .last_checkpoint()
                 .v2_checkpoint()
                 .unwrap()
@@ -786,7 +894,7 @@ mod tests {
             Some([].as_slice())
         );
         assert_eq!(exec.query_scans.get(), 0);
-        assert_eq!(exec.footer_reads.get(), 0);
+        assert_eq!(exec.footer_reads.get(), footer_reads);
     }
 
     #[test]
@@ -897,10 +1005,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case::parquet("parquet")]
-    #[case::json("json")]
+    #[case::parquet("parquet", CheckpointSource::LastCheckpoint, (0, 0, 0))]
+    #[case::json("json", CheckpointSource::LastCheckpoint, (0, 0, 0))]
     fn manifest_hint_sidecar_file_schema_skips_footer_read(
         #[case] extension: &str,
+        #[case] source: CheckpointSource,
+        #[case] counters: (u64, u64, u64),
         #[values(false, true)] compatible: bool,
     ) {
         // Given: a complete manifest hint with a compatible or incompatible sidecar schema.
@@ -909,12 +1019,27 @@ mod tests {
         let exec = CountingExecutor::new();
 
         // When: metadata is resolved using that hint.
-        let shape = CheckpointShape::resolve(&exec, &segment).unwrap().unwrap();
+        let resolved = CheckpointInfo::resolve(&exec, &segment).unwrap();
+        let checkpoint_info = resolved.result.unwrap();
+        let metrics = resolved.metrics;
+        assert_eq!(Some(metrics.version), segment.checkpoint_version);
+        assert_eq!(metrics.source, Some(source));
+        assert_eq!(
+            (
+                metrics.root_footer_calls,
+                metrics.sidecar_footer_calls,
+                metrics.metadata_query_calls
+            ),
+            counters
+        );
 
         // Then: stats compatibility follows the hinted schema without any I/O.
-        assert_eq!(shape.kind(), CheckpointKind::Manifest);
+        assert_eq!(checkpoint_info.kind(), CheckpointKind::Manifest);
         assert_eq!(
-            LogSegment::schema_has_compatible_stats_parsed(shape.leaf_schema(), &stats_schema,),
+            LogSegment::schema_has_compatible_stats_parsed(
+                checkpoint_info.leaf_schema(),
+                &stats_schema,
+            ),
             compatible
         );
         assert_eq!(
@@ -986,8 +1111,9 @@ mod tests {
                 .insert(CHECKPOINT_NUM_ADD_FILES_TAG.to_owned(), tag.to_owned());
         }
         // When: selected-checkpoint metadata is derived.
-        let resolved = CheckpointShape::resolve(&CountingExecutor::new(), &segment)
+        let resolved = CheckpointInfo::resolve(&CountingExecutor::new(), &segment)
             .unwrap()
+            .result
             .unwrap();
         let derived = resolved.last_checkpoint();
 
@@ -1074,6 +1200,14 @@ mod tests {
         // When: a getter initializes metadata, followed by another reader.
         let info = resolve_checkpoint_info(&snapshot, &counted);
         let cached = resolve_checkpoint_info(&snapshot, &counted);
+        let resolved = snapshot.checkpoint_info_with_metrics(&counted).unwrap();
+        let metrics = resolved.metrics;
+        assert_eq!(metrics.source, Some(CheckpointSource::SnapshotCache));
+        assert_eq!(metrics.root_footer_calls, 0);
+        assert_eq!(metrics.sidecar_footer_calls, 0);
+        assert_eq!(metrics.metadata_query_calls, 0);
+        assert!(Arc::ptr_eq(&resolved.result.unwrap(), &cached));
+        assert!(Arc::ptr_eq(metrics.info.as_ref().unwrap(), &cached));
 
         // Then: readers share one complete result, whose allocations count toward snapshot size.
         assert!(Arc::ptr_eq(&info, &cached));
@@ -1129,16 +1263,40 @@ mod tests {
         assert_eq!(exec.io_counts(), calls);
     }
 
-    #[test]
-    fn failed_resolution_can_retry_and_new_snapshots_resolve_independently() {
-        // Given: a snapshot whose first getter has no executor available.
+    #[rstest]
+    fn failed_resolution_can_retry_and_new_snapshots_resolve_independently(
+        #[values(false, true)] type_getter: bool,
+    ) {
+        // Given: an unresolved classic-named checkpoint and a getter without an executor.
         let (engine, snapshot, _tempdir) =
-            load_test_table("v2-checkpoints-parquet-with-sidecars").unwrap();
+            load_test_table("v2-classic-checkpoint-parquet").unwrap();
         let missing = DelegatingEngine::new(engine.clone()).without_plan_executor();
-        assert!(snapshot.reader().get_checkpoint_info(&missing).is_err());
+        let read = |snapshot: &Snapshot, engine: &dyn Engine| {
+            if type_getter {
+                snapshot.reader().get_checkpoint_type(engine).map(|_| ())
+            } else {
+                snapshot.reader().get_checkpoint_info(engine).map(|_| ())
+            }
+        };
+        assert!(snapshot.known_checkpoint_type().is_none());
+        assert!(read(&snapshot, &missing).is_err());
+        let resolved = snapshot.checkpoint_info_with_metrics(&missing).unwrap();
+        assert!(resolved.result.is_err());
+        let metrics = resolved.metrics;
+        assert_eq!(
+            Some(metrics.version),
+            snapshot.log_segment().checkpoint_version
+        );
+        assert!(metrics.info.is_none());
+        assert!(metrics.source.is_none());
+        assert_eq!(metrics.root_footer_calls, 0);
+        assert_eq!(metrics.sidecar_footer_calls, 0);
+        assert_eq!(metrics.metadata_query_calls, 0);
+        assert!(snapshot.cached_checkpoint_info().is_none());
 
-        // When: a working executor retries the getter.
-        let first = resolve_checkpoint_info(&snapshot, engine.as_ref());
+        // When: a working executor retries the same getter.
+        read(&snapshot, engine.as_ref()).unwrap();
+        let first = resolve_checkpoint_info(&snapshot, &missing);
 
         // Then: readers and scans can reuse the cache even without an executor.
         let cached = resolve_checkpoint_info(&snapshot, &missing);
@@ -1158,7 +1316,7 @@ mod tests {
         .unwrap();
 
         // Then: neither its getter nor its scan inherits the original cache.
-        assert!(new_snapshot.reader().get_checkpoint_info(&missing).is_err());
+        assert!(read(&new_snapshot, &missing).is_err());
         let scan = Arc::new(new_snapshot).scan_builder().build().unwrap();
         let error = scan.declarative_metadata_scan_plan(&missing).unwrap_err();
         assert!(
@@ -1275,7 +1433,15 @@ mod tests {
         let exec = CountingExecutor::new();
 
         // When: discovery reads the malformed metadata.
-        let error = CheckpointShape::resolve(&exec, &segment).unwrap_err();
+        let resolved = CheckpointInfo::resolve(&exec, &segment).unwrap();
+        let metrics = resolved.metrics;
+        let error = resolved.result.unwrap_err();
+        assert_eq!(metrics.version, root.version);
+        assert!(metrics.info.is_none());
+        assert_eq!(metrics.source, Some(CheckpointSource::Resolved));
+        assert_eq!(metrics.root_footer_calls, 0);
+        assert_eq!(metrics.sidecar_footer_calls, 0);
+        assert_eq!(metrics.metadata_query_calls, 1);
 
         // Then: resolution reports the specific metadata error.
         assert!(error.to_string().contains(expected_error), "{error}");
@@ -1352,8 +1518,13 @@ mod tests {
                 .is_some()
         );
         assert!(matches!(snapshot.cached_checkpoint_info(), Some(None)));
+        assert!(snapshot.checkpoint_info_with_metrics(&engine).is_none());
 
-        // Then: the getter shares the cached absence without requiring an executor.
+        // Then: the getters share the cached absence without requiring an executor.
+        assert_eq!(
+            snapshot.reader().get_checkpoint_type(&engine).unwrap(),
+            None
+        );
         assert!(
             snapshot
                 .reader()
@@ -1434,7 +1605,7 @@ mod tests {
 
         // When: the getter drains the root and derives its summary from checkpoint actions.
         let info = resolve_checkpoint_info(&snapshot, &counted);
-        let shape = snapshot.cached_checkpoint_info().unwrap().as_ref().unwrap();
+        let checkpoint_info = snapshot.cached_checkpoint_info().unwrap().as_ref().unwrap();
 
         // Then: valid tags supply counts and schema; malformed tags fall back to the footer.
         assert_eq!(
@@ -1454,7 +1625,7 @@ mod tests {
         if malformed_tags {
             let footer = read_parquet_footer_schema(
                 &SyncPlanExecutor::default(),
-                shape.sidecars.as_ref()[0].clone(),
+                checkpoint_info.sidecars.as_ref()[0].clone(),
             )
             .unwrap();
             assert_eq!(info.leaf_schema(), &footer);
@@ -1475,7 +1646,7 @@ mod tests {
         );
         assert_eq!(info.leaf_file_count(), expected_sidecars);
         assert_eq!(info.kind(), CheckpointKind::Manifest);
-        assert_eq!(shape.sidecars.as_ref().len(), expected_sidecars);
+        assert_eq!(checkpoint_info.sidecars.as_ref().len(), expected_sidecars);
         assert!(expected_sidecars > 30);
         assert!(
             info.last_checkpoint()
@@ -1525,7 +1696,7 @@ mod tests {
             .collect();
         assert_eq!(
             planned_files,
-            shape.sidecars.as_ref().iter().collect::<Vec<_>>()
+            checkpoint_info.sidecars.as_ref().iter().collect::<Vec<_>>()
         );
         assert!(
             plan.nodes
@@ -1573,7 +1744,18 @@ mod tests {
                 .declarative_metadata_scan_plan(&engine)
                 .unwrap_err()
         } else {
-            snapshot.reader().get_checkpoint_info(&engine).unwrap_err()
+            let resolved = snapshot.checkpoint_info_with_metrics(&engine).unwrap();
+            let metrics = resolved.metrics;
+            assert_eq!(
+                Some(metrics.version),
+                snapshot.log_segment().checkpoint_version
+            );
+            assert!(metrics.info.is_none());
+            assert_eq!(metrics.source, Some(CheckpointSource::Resolved));
+            assert_eq!(metrics.root_footer_calls, 0);
+            assert_eq!(metrics.sidecar_footer_calls, 0);
+            assert_eq!(metrics.metadata_query_calls, 1);
+            resolved.result.unwrap_err()
         };
 
         // Then: the partial result is discarded, so the getter can retry the complete read.
@@ -1598,7 +1780,7 @@ mod tests {
         assert_eq!(exec.query_scans.get(), 2);
     }
 
-    fn resolve_checkpoint_info(snapshot: &Snapshot, engine: &dyn Engine) -> Arc<CheckpointShape> {
+    fn resolve_checkpoint_info(snapshot: &Snapshot, engine: &dyn Engine) -> Arc<CheckpointInfo> {
         snapshot
             .reader()
             .get_checkpoint_info(engine)

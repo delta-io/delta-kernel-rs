@@ -37,9 +37,11 @@ Snapshot builder API (`ffi/src/snapshot/builder.rs` and `ffi/src/snapshot/hint/m
 - `snapshot_builder_with_max_catalog_version(builder, version)` -- optional: set max catalog version (for catalog-managed tables)
 - `snapshot_builder_with_snapshot_hint(builder, hint)` -- optional: validate and copy a complete
   typed snapshot hint into the builder. Log paths may name published or staged commits, checkpoint
-  files, or CRC files; log compaction paths are rejected. Kernel validates every supplied path beneath
-  the builder's `_delta_log` root before grouping and checkpoint selection, preserving supplied
-  locations. The connector must canonicalize paths into the same URL form as the table root.
+  files, CRC files, or compaction commits. See the `snapshot_builder_with_snapshot_hint` rustdoc for
+  replay coverage requirements and the limits of hints missing original commits. Kernel validates
+  every supplied path beneath the builder's `_delta_log` root before grouping and checkpoint
+  selection, preserving supplied locations. The connector must canonicalize paths into the same URL
+  form as the table root.
   A failed call consumes and drops the builder
 - `snapshot_builder_build(builder)` -- consume the builder and produce a `SharedSnapshot`
 - `free_snapshot_builder(builder)` -- discard without building (e.g. on error paths)
@@ -57,7 +59,13 @@ borrowed. The callback runs once on success and is not invoked on error. All nes
 when the callback returns; copy retained values during the callback. No hint handle is returned.
 Supply the copied values through `snapshot_builder_with_snapshot_hint` when rebuilding a snapshot.
 The hint preserves build-time freshness, not current freshness, and includes only a matching
-checkpoint hint and an at-version CRC. Compaction files are unsupported.
+checkpoint hint, an at-version CRC, the selected checkpoint's type when known, and retained compaction
+commits.
+
+`FfiSnapshotHint.checkpoint_type` is an `OptionalValue<FfiSelectedCheckpointType>` for the
+checkpoint selected from the hint's log paths. `None` means unknown, not that no checkpoint was
+selected. C callers must set its tag explicitly, using `NoneFfiSelectedCheckpointType` when absent;
+a zero-initialized field is an invalid `Some` payload.
 
 Export includes an explicit publication watermark,
 preserving absence even when published commits are not represented by the retained paths.
@@ -76,6 +84,12 @@ checkpoint files, optional latest commit/CRC metadata, checkpoint version, and t
 watermark. It preserves staged paths independently of that watermark. The snapshot is borrowed;
 copy all retained values before the callback returns. It does not implement snapshot equivalence
 or establish freshness.
+
+`snapshot_checkpoint_type(snapshot, engine)` returns the selected checkpoint's V1/V2 specification,
+or absent when no checkpoint was selected, under `declarative-plans`. It returns without I/O when
+the type is known from the checkpoint's naming, the table protocol, the snapshot hint, or completed
+discovery. Otherwise it resolves the type through the same snapshot cache as
+`snapshot_checkpoint_info` and declarative scan planning.
 
 Snapshot accessors (`ffi/src/lib.rs`) include no-I/O reads such as `version` and
 `snapshot_file_stats`, which returns `OptionalValue<FfiFileStats>` (scalar

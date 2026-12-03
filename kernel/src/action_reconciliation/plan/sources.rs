@@ -4,9 +4,11 @@ use super::VERSION;
 use super::action_set::{ActionSet, ActionSource};
 use crate::action_reconciliation::file_metadata::STATS_FIELD as STATS;
 use crate::actions::{ADD_NAME, Add, LOG_ADD_SCHEMA};
-use crate::checkpoint::{CheckpointKind, CheckpointShape};
+use crate::checkpoint::{CheckpointInfo, CheckpointKind};
 use crate::expressions::{column_name, lit};
 use crate::log_segment::LogSegment;
+use crate::metrics::MetadataPlanningReport;
+use crate::path::{LogPathFileType, ParsedLogPath};
 use crate::plans::ir::nodes::{FileType, ScanFile};
 use crate::schema::{DataType, SchemaRef, StructField};
 use crate::{KernelError, KernelResult, PlanBuilder, Version};
@@ -16,45 +18,55 @@ use crate::{KernelError, KernelResult, PlanBuilder, Version};
 /// Supplies `version`; absent checkpoints and empty selections return an empty relation.
 pub(crate) fn checkpoint_actions(
     segment: &LogSegment,
-    checkpoint_shape: Option<&CheckpointShape>,
+    checkpoint_info: Option<&CheckpointInfo>,
     actions: ActionSet,
     schema: SchemaRef,
+    report: &mut MetadataPlanningReport,
 ) -> KernelResult<PlanBuilder> {
     let Some((file_type, parts)) = segment.checkpoint_version_tagged_scan_files()? else {
         // The plan builder eliminates this empty relation from replay unions.
         return PlanBuilder::values(schema, vec![]);
     };
-    let scan = match file_type {
-        FileType::Json => PlanBuilder::scan_json,
-        FileType::Parquet => PlanBuilder::scan_parquet,
+    let mut scan = |files: Vec<ScanFile>, file_type, schema| {
+        let total = match file_type {
+            FileType::Json => &mut report.total_json_bytes,
+            FileType::Parquet => &mut report.total_parquet_bytes,
+        };
+        for file in &files {
+            *total = total.saturating_add(file.meta.size);
+        }
+        match file_type {
+            FileType::Json => PlanBuilder::scan_json(files, &[VERSION], schema),
+            FileType::Parquet => PlanBuilder::scan_parquet(files, &[VERSION], schema),
+        }
     };
     if !actions.contains_content_actions() {
         return if actions.contains_non_content_actions() {
-            scan(parts, &[VERSION], schema)
+            scan(parts, file_type, schema)
         } else {
             PlanBuilder::values(schema, vec![])
         };
     }
-    let shape = checkpoint_shape
-        .ok_or_else(|| KernelError::schema("File reads require a checkpoint shape"))?;
-    if shape.kind() == CheckpointKind::Inline {
-        return scan(parts, &[VERSION], schema);
+    let info = checkpoint_info
+        .ok_or_else(|| KernelError::schema("File reads require checkpoint information"))?;
+    if info.kind() == CheckpointKind::Inline {
+        return scan(parts, file_type, schema);
     }
     let constants = parts
         .first()
         .map(|part| part.file_constants.clone())
         .unwrap_or_default();
-    let sidecars = shape.sidecars.iter().map(|file| ScanFile {
+    let sidecars = info.sidecars.iter().map(|file| ScanFile {
         meta: file.clone(),
         file_constants: constants.clone(),
     });
-    let sidecar_files = PlanBuilder::scan_parquet(sidecars, &[VERSION], schema.clone())?;
+    let sidecar_files = scan(sidecars.collect(), FileType::Parquet, schema.clone())?;
     if !actions.contains_non_content_actions() {
         return Ok(sidecar_files);
     }
     PlanBuilder::union_all([
         sidecar_files.filter(actions.content_predicate(ActionSource::Checkpoint))?,
-        scan(parts, &[VERSION], schema)?.filter(actions.non_content_predicate())?,
+        scan(parts, file_type, schema)?.filter(actions.non_content_predicate())?,
     ])
 }
 
@@ -94,13 +106,33 @@ pub(crate) fn commit_arm(
     base_version: Option<Version>,
     schema: SchemaRef,
     use_compactions: bool,
+    report: &mut MetadataPlanningReport,
 ) -> KernelResult<PlanBuilder> {
     let commit_files = match base_version {
         Some(version) => log_segment
-            .segment_after_version(version)
+            .segment_after_version(version)?
             .commit_cover_version_tagged_scan_files(use_compactions)?,
         None => log_segment.commit_cover_version_tagged_scan_files(use_compactions)?,
     };
+    // The selected commit cover is newest first.
+    for file in &commit_files {
+        report.total_json_bytes = report.total_json_bytes.saturating_add(file.meta.size);
+        let Some(path) = ParsedLogPath::new(file.meta.location.clone()) else {
+            continue;
+        };
+        let end = match path.file_type {
+            LogPathFileType::CompactedCommit { hi } => {
+                report.compaction_file_count += 1;
+                hi
+            }
+            _ => path.version,
+        };
+        report.commit_start_version = Some(path.version);
+        report.commit_end_version.get_or_insert(end);
+        report.commit_total_size_bytes = report
+            .commit_total_size_bytes
+            .saturating_add(file.meta.size);
+    }
     PlanBuilder::scan_json(commit_files, &[VERSION], schema)
 }
 
@@ -237,10 +269,7 @@ mod tests {
             )?
             .location;
             let storage = engine.storage_handler();
-            let data = storage
-                .read_files(vec![(checkpoint.location.location.clone(), None)])?
-                .next()
-                .unwrap()?;
+            let data = storage.read_small_file((checkpoint.location.location.clone(), None))?;
             storage.put(&path, data, false)?;
             *checkpoint = ParsedLogPath::new(storage.head(&path)?).unwrap();
         }
@@ -272,20 +301,21 @@ mod tests {
             use_sidecar_hint
         );
         let snapshot = Snapshot::new(segment, snapshot.table_configuration().clone())?;
-        let checkpoint_shape = actions
+        let checkpoint_info = actions
             .contains_content_actions()
             .then(|| snapshot.checkpoint_info(&engine))
             .transpose()?
             .flatten();
 
-        // When: selected checkpoint actions are planned from the same resolved shape.
+        // When: selected checkpoint actions are planned from the same resolved checkpoint
+        // information.
         let plan = MetadataPlanner::new(
             snapshot.log_segment(),
             actions,
             !snapshot.has_adaptive_metadata(),
         )
         .with_stats(StatsOptions::json_only())
-        .with_checkpoint_shape(checkpoint_shape)
+        .with_checkpoint_info(checkpoint_info)
         .checkpoint_actions()?
         .project_patch(|patch| patch.drop(ACTION_KEY))?
         .build()?;

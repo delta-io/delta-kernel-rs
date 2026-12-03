@@ -5,6 +5,8 @@ use std::convert::Infallible;
 use std::num::ParseIntError;
 use std::str::Utf8Error;
 
+use delta_kernel_derive::internal_api;
+
 use crate::Version;
 #[cfg(feature = "default-engine-base")]
 use crate::arrow::error::ArrowError;
@@ -91,6 +93,7 @@ impl std::error::Error for ScalarConversionError {}
 ///
 /// Other error variants are returned unchanged: a field's `TryFrom<Scalar>` implementation may
 /// report a failure unrelated to scalar shape, and this helper must not reclassify it.
+#[internal_api]
 pub(crate) fn add_scalar_path_context(
     error: KernelError,
     element: impl Into<String>,
@@ -111,6 +114,26 @@ pub type BoxedError = Box<dyn std::error::Error + Send + Sync + 'static>;
 /// APIs that can fail with a [`DeltaError`] return this type. Other kernel APIs return
 /// [`KernelResult`]; `?` converts their errors into [`Error::Kernel`].
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// A `Send` iterator of [`Result<T>`] items.
+///
+/// Use `impl ResultIterator<T>` for unboxed streams. At `dyn` and stored-iterator
+/// boundaries, erase with `Box<dyn ResultIterator<T>>` (`'static`) or
+/// `Box<dyn ResultIterator<T> + '_>` (borrowed).
+///
+/// ```
+/// use delta_kernel::{Result, ResultIterator};
+///
+/// fn values() -> impl ResultIterator<i32> {
+///     [Ok(1), Ok(2)].into_iter()
+/// }
+///
+/// assert_eq!(values().collect::<Result<Vec<_>>>()?, vec![1, 2]);
+/// # Ok::<(), delta_kernel::Error>(())
+/// ```
+pub trait ResultIterator<T>: Iterator<Item = Result<T>> + Send {}
+
+impl<T, I> ResultIterator<T> for I where I: Iterator<Item = Result<T>> + Send {}
 
 /// A result whose error defaults to [`KernelError`].
 pub type KernelResult<T, E = KernelError> = std::result::Result<T, E>;
@@ -184,7 +207,7 @@ pub enum SnapshotHintError {
         /// The version described by the snapshot hint.
         hint: Version,
     },
-    /// The hint has neither a complete checkpoint nor commit version zero.
+    /// The hint has neither a complete checkpoint nor replay coverage starting at version zero.
     #[error("Invalid snapshot hint: snapshot history does not start at version 0")]
     MissingHistoryAnchor,
     /// The supplied CRC describes a different table version.
@@ -222,10 +245,7 @@ impl From<SnapshotHintError> for KernelError {
 #[non_exhaustive]
 #[derive(thiserror::Error, Debug)]
 pub enum KernelError {
-    /// This is an error that includes a backtrace. To have a particular type of error include such
-    /// backtrace (when RUST_BACKTRACE=1), annotate the error with `#[error(transparent)]` and then
-    /// add the error type and enum variant to the `from_with_backtrace!` macro invocation
-    /// below. See IOError for an example.
+    /// An error paired with a backtrace captured by [`KernelError::with_backtrace`].
     #[error("{source}\n{backtrace}")]
     Backtraced {
         source: Box<Self>,
@@ -340,6 +360,20 @@ pub enum KernelError {
     #[error("Table version {0} is missing or unavailable for this log operation.")]
     MissingVersion(Version),
 
+    /// Original commit metadata is not retained for every version in the required inclusive range.
+    ///
+    /// This does not establish that the files are absent from storage. A connector can discover
+    /// original commits and retry at the same snapshot version, preserving catalog visibility
+    /// bounds.
+    #[error("original commit metadata is unavailable for versions {start_version}..={end_version}")]
+    OriginalCommitsUnavailable {
+        /// First version required by the operation, not necessarily the first missing original
+        /// commit.
+        start_version: Version,
+        /// Last version required by the operation.
+        end_version: Version,
+    },
+
     /// The requested start version is unavailable from the queried log segment, though later
     /// versions remain.
     #[error(
@@ -432,6 +466,15 @@ pub enum KernelError {
     /// [`resolve_file_uri`](crate::resolve_file_uri).
     #[error("Unsupported file uri: {0}")]
     UnsupportedFileUri(String),
+
+    /// Kernel cannot create a location for a new file that a `file` value references, because the
+    /// table's write location or the requested extension is unsupported; see
+    /// [`BoundWriteContext::new_referenced_file_path`].
+    ///
+    /// [`BoundWriteContext::new_referenced_file_path`]:
+    ///     crate::transaction::BoundWriteContext::new_referenced_file_path
+    #[error("Cannot create a referenced file path: {0}")]
+    UnsupportedReferencedFilePath(String),
 
     /// Invalid CRS or other parameter for a Geometry / Geography type
     #[error("Invalid geo parameters: {0}")]
@@ -594,6 +637,11 @@ impl KernelError {
     pub fn unsupported_file_uri(msg: impl ToString) -> Self {
         Self::UnsupportedFileUri(msg.to_string())
     }
+    /// Creates an UnsupportedReferencedFilePath error. The message says whether the write location
+    /// or the extension is invalid or unsupported, and why.
+    pub fn unsupported_referenced_file_path(msg: impl ToString) -> Self {
+        Self::UnsupportedReferencedFilePath(msg.to_string())
+    }
     #[cfg(feature = "geo-type-in-dev")]
     pub fn invalid_geo_params(msg: impl ToString) -> Self {
         Self::InvalidGeoParams(msg.to_string())
@@ -682,7 +730,9 @@ impl KernelError {
         }
     }
 
-    // Capture a backtrace when the error is constructed.
+    /// Captures a backtrace when enabled by Rust's backtrace environment settings.
+    ///
+    /// See [`Backtrace::capture`] for configuration and platform support.
     #[must_use]
     pub fn with_backtrace(self) -> Self {
         let backtrace = Backtrace::capture();
@@ -737,5 +787,18 @@ impl From<object_store::Error> for KernelError {
 impl From<Infallible> for KernelError {
     fn from(value: Infallible) -> Self {
         match value {}
+    }
+}
+
+/// Classifies a partition parse failure after obsolete file actions have been removed.
+pub(crate) fn partition_value_error(error: KernelError) -> Error {
+    if let KernelError::ParseError(value, data_type) = error.without_backtrace() {
+        Error::Delta(DeltaError::failed_cast_partition_value(
+            &value.clone(),
+            &data_type.clone(),
+            Some(Box::new(error)),
+        ))
+    } else {
+        Error::Kernel(error)
     }
 }

@@ -9,12 +9,13 @@ use crate::action_reconciliation::file_metadata::{
 use crate::actions::{
     ADD_FIELD, ADD_NAME, ADD_SCHEMA, Add, REMOVE_NAME, STATS_PARSED, get_all_actions_schema,
 };
-use crate::checkpoint::CheckpointShape;
+use crate::checkpoint::CheckpointInfo;
 use crate::checkpoint::collation_stats::source_collation_stats;
 use crate::expressions::{
     ColumnName, Expression as Expr, Predicate, UnaryExpressionOp, col, column_name, expr,
 };
 use crate::log_segment::LogSegment;
+use crate::metrics::{MetadataPlanningReport, ReplayBase};
 use crate::scan::{PartitionValuesOptions, StatsOptions, map_to_struct_options};
 use crate::schema::{
     CheckpointFieldKind, DataType, SchemaRef, SchemaStructPatchBuilder, StructField, StructType,
@@ -39,7 +40,7 @@ pub(crate) struct MetadataPlanner<'a> {
     pub(crate) segment: &'a LogSegment,
     use_compactions: bool,
     pub(crate) actions: ActionSet,
-    pub(crate) checkpoint_shape: Option<Arc<CheckpointShape>>,
+    pub(crate) checkpoint_info: Option<Arc<CheckpointInfo>>,
     pub(crate) stats: StatsOptions,
     pub(crate) partitions: PartitionValuesOptions,
     pub(crate) stats_schema: Option<SchemaRef>,
@@ -47,6 +48,7 @@ pub(crate) struct MetadataPlanner<'a> {
     pub(crate) parsed_partition_schema: Option<SchemaRef>,
     pub(crate) read_collations: bool,
     pub(crate) stats_filter: Option<Predicate>,
+    report: MetadataPlanningReport,
 }
 
 /// The statistics representation present in a metadata plan.
@@ -65,7 +67,7 @@ impl<'a> MetadataPlanner<'a> {
             segment,
             use_compactions,
             actions,
-            checkpoint_shape: None,
+            checkpoint_info: None,
             stats: StatsOptions::none(),
             partitions: PartitionValuesOptions::default(),
             stats_schema: None,
@@ -73,14 +75,26 @@ impl<'a> MetadataPlanner<'a> {
             parsed_partition_schema: None,
             read_collations: false,
             stats_filter: None,
+            report: MetadataPlanningReport::default(),
         }
     }
 
-    pub(crate) fn with_checkpoint_shape(
+    /// Returns metadata planning metrics, including partial state on error.
+    pub(crate) fn report(&self) -> MetadataPlanningReport {
+        MetadataPlanningReport {
+            stats: self.stats.clone(),
+            partition_values: self.partitions.clone(),
+            read_collations: self.read_collations,
+            has_filter: self.stats_filter.is_some(),
+            ..self.report.clone()
+        }
+    }
+
+    pub(crate) fn with_checkpoint_info(
         mut self,
-        checkpoint_shape: impl Into<Option<Arc<CheckpointShape>>>,
+        checkpoint_info: impl Into<Option<Arc<CheckpointInfo>>>,
     ) -> Self {
-        self.checkpoint_shape = checkpoint_shape.into();
+        self.checkpoint_info = checkpoint_info.into();
         self
     }
 
@@ -121,10 +135,17 @@ impl<'a> MetadataPlanner<'a> {
         self
     }
 
+    // TODO(#4107): Consume the configured planner in replay instead of mutating source builders.
     /// Reconstructs requested actions with the configured stats and partition representations.
     /// Uses the caller's resolved schemas and options; sources supply `version`.
     /// Checkpoint file actions require a resolved shape. Winning domain deletions are retained.
-    pub(crate) fn replay(&self) -> KernelResult<PlanBuilder> {
+    pub(crate) fn replay(&mut self) -> KernelResult<PlanBuilder> {
+        self.report.replay_base = Some(if self.segment.checkpoint_version.is_some() {
+            ReplayBase::Checkpoint
+        } else {
+            ReplayBase::Empty
+        });
+        self.report.base_version = self.segment.checkpoint_version;
         let commits = self.commit_actions(self.segment.checkpoint_version)?;
         let checkpoint = self.checkpoint_actions()?;
         self.replay_actions(commits, checkpoint)
@@ -132,7 +153,13 @@ impl<'a> MetadataPlanner<'a> {
 
     /// Builds normalized live adds from a CRC with the supplied version and action key.
     /// Requires [`ActionSet::live_adds`].
-    pub(crate) fn crc_adds(&self, version: Version, files: Vec<Add>) -> KernelResult<PlanBuilder> {
+    pub(crate) fn crc_adds(
+        &mut self,
+        version: Version,
+        files: Vec<Add>,
+    ) -> KernelResult<PlanBuilder> {
+        self.report.replay_base = Some(ReplayBase::Crc);
+        self.report.base_version = Some(version);
         self.build_metadata_plan(ActionSource::Crc, None, |schema| {
             sources::crc_arm(files, version, self.actions, schema)
         })
@@ -161,11 +188,27 @@ impl<'a> MetadataPlanner<'a> {
     /// fields above. Parsed fields are omitted when unrequested or their schema is absent.
     /// JSON stats are retained or synthesized only when requested.
     /// Without tombstones, remove fields are omitted from the read, filter, and key.
-    pub(crate) fn checkpoint_actions(&self) -> KernelResult<PlanBuilder> {
-        let checkpoint_shape = self.checkpoint_shape.as_deref();
-        self.build_metadata_plan(ActionSource::Checkpoint, checkpoint_shape, |schema| {
-            sources::checkpoint_actions(self.segment, checkpoint_shape, self.actions, schema)
-        })
+    pub(crate) fn checkpoint_actions(&mut self) -> KernelResult<PlanBuilder> {
+        self.report.replay_base = Some(if self.segment.checkpoint_version.is_some() {
+            ReplayBase::Checkpoint
+        } else {
+            ReplayBase::Empty
+        });
+        self.report.base_version = self.segment.checkpoint_version;
+        let checkpoint_info = self.checkpoint_info.as_deref();
+        let mut report = std::mem::take(&mut self.report);
+        let result =
+            self.build_metadata_plan(ActionSource::Checkpoint, checkpoint_info, |schema| {
+                sources::checkpoint_actions(
+                    self.segment,
+                    checkpoint_info,
+                    self.actions,
+                    schema,
+                    &mut report,
+                )
+            });
+        self.report = report;
+        result
     }
 
     /// Builds commit actions and identity keys needed to reconstruct the requested state.
@@ -190,12 +233,21 @@ impl<'a> MetadataPlanner<'a> {
     /// JSON stats are retained or synthesized only when requested.
     /// Unrequested tombstones retain their rows and keys for replay without the remove payload.
     pub(crate) fn commit_actions(
-        &self,
+        &mut self,
         base_version: Option<Version>,
     ) -> KernelResult<PlanBuilder> {
-        self.build_metadata_plan(ActionSource::Commit, None, |schema| {
-            sources::commit_arm(self.segment, base_version, schema, self.use_compactions)
-        })
+        let mut report = std::mem::take(&mut self.report);
+        let result = self.build_metadata_plan(ActionSource::Commit, None, |schema| {
+            sources::commit_arm(
+                self.segment,
+                base_version,
+                schema,
+                self.use_compactions,
+                &mut report,
+            )
+        });
+        self.report = report;
+        result
     }
 
     /// Reads and filters selected actions, attaches their identity key, then prepares metadata.
@@ -203,11 +255,11 @@ impl<'a> MetadataPlanner<'a> {
     fn build_metadata_plan(
         &self,
         source: ActionSource,
-        checkpoint_shape: Option<&CheckpointShape>,
+        checkpoint_info: Option<&CheckpointInfo>,
         read_source: impl FnOnce(SchemaRef) -> KernelResult<PlanBuilder>,
     ) -> KernelResult<PlanBuilder> {
         let (read_schema, current_stats_kind, has_struct_partitions) =
-            self.read_schema(source, checkpoint_shape)?;
+            self.read_schema(source, checkpoint_info)?;
         let (key_field, key_expr) = self.actions.key(source)?;
         let plan = read_source(read_schema)?
             .filter(self.actions.predicate_from_source(source))?
@@ -240,12 +292,12 @@ impl<'a> MetadataPlanner<'a> {
     fn read_schema(
         &self,
         source: ActionSource,
-        checkpoint_shape: Option<&CheckpointShape>,
+        checkpoint_info: Option<&CheckpointInfo>,
     ) -> KernelResult<(SchemaRef, StatsKind, bool)> {
         let selected = self.actions.schema(source)?;
         let action_patch =
             SchemaStructPatchBuilder::new().append(StructField::nullable(VERSION, DataType::LONG));
-        // Only file actions require resolving the checkpoint shape and statistics.
+        // Only file actions require resolving checkpoint information and statistics.
         // If there are no file actions, exit early.
         if !self.actions.live_adds {
             return Ok((
@@ -254,8 +306,8 @@ impl<'a> MetadataPlanner<'a> {
                 false,
             ));
         }
-        let file_schema = checkpoint_shape
-            .map(|checkpoint_shape| checkpoint_shape.leaf_checkpoint_schema.as_ref())
+        let file_schema = checkpoint_info
+            .map(|checkpoint_info| checkpoint_info.leaf_checkpoint_schema.as_ref())
             .unwrap_or(get_all_actions_schema());
         let add_field = file_schema.field(ADD_NAME).unwrap_or(&ADD_FIELD);
         let file_add_schema = match add_field.data_type() {

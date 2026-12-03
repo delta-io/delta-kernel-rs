@@ -22,16 +22,21 @@ use crate::committer::FileSystemCommitter;
 use crate::crc::{Crc, FileStats, FileStatsState};
 #[cfg(feature = "declarative-plans")]
 use crate::engine::DelegatingEngine;
+#[cfg(feature = "declarative-plans")]
+use crate::engine::plans::PlanBasedEngine;
 use crate::engine::sync::SyncEngine;
 #[cfg(feature = "declarative-plans")]
+use crate::engine::sync::plan::SyncPlanExecutor;
+#[cfg(feature = "declarative-plans")]
 use crate::expressions::Scalar;
+#[cfg(feature = "declarative-plans")]
+use crate::metrics::SnapshotLoadMetricContext;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
-use crate::path::ParsedLogPath;
 #[cfg(feature = "declarative-plans")]
 use crate::plans::ir::nodes::Operator;
 #[cfg(feature = "declarative-plans")]
-use crate::plans::{Operation, PlanExecutor, PlanResult};
+use crate::plans::{Operation, PlanExecutor, PlanExecutorCapabilities, PlanResult};
 use crate::schema::SchemaRef;
 use crate::table_features::TableFeature;
 use crate::transaction::UpdateTableOperation;
@@ -39,10 +44,12 @@ use crate::unit_test_utils::adaptive_metadata_fixtures::{
     checkpoint_line, commit_info_line, last_manifest_commit_info, pointer,
     protocol_and_metadata_lines, txn_line,
 };
+#[cfg(feature = "declarative-plans")]
+use crate::unit_test_utils::plans::IOOnlyPlanExecutor;
 use crate::unit_test_utils::{
     adaptive_metadata_table_configuration, parse_json_batch, test_schema_flat_with_column_mapping,
 };
-use crate::{Engine, FileMeta, KernelError, KernelResult, Snapshot};
+use crate::{Engine, Error, FileMeta, KernelError, KernelResult, Snapshot};
 
 fn one_column_schema() -> SchemaRef {
     test_schema_flat_with_column_mapping()
@@ -174,8 +181,7 @@ async fn commit_table(commits: &[String]) -> (Arc<InMemory>, Url) {
 }
 
 // The log a replay test reads: `commits` at versions 0.., plus an optional P&M checkpoint and an
-// optional log compaction, which is added to the listing by hand since compaction listing is
-// disabled.
+// optional log compaction.
 #[derive(Default)]
 struct ReplayLog {
     commits: Vec<String>,
@@ -294,6 +300,14 @@ fn non_plan_engine(store: Arc<InMemory>) -> impl Engine {
     engine
 }
 
+#[cfg(feature = "declarative-plans")]
+fn io_only_engine(store: Arc<InMemory>) -> PlanBasedEngine {
+    PlanBasedEngine::new(
+        None,
+        Arc::new(IOOnlyPlanExecutor(SyncPlanExecutor::new(Some(store)))),
+    )
+}
+
 // SyncEngine with its plan executor, so replay takes the plan path.
 #[cfg(feature = "declarative-plans")]
 fn plan_engine(store: Arc<InMemory>) -> impl Engine {
@@ -314,6 +328,8 @@ macro_rules! on_both_paths {
 #[tokio::test]
 async fn test_load_resolves_pm_from_manifest_commit_checkpoint_action() {
     on_both_paths!(check_manifest_commit_checkpoint());
+    #[cfg(feature = "declarative-plans")]
+    check_manifest_commit_checkpoint(io_only_engine).await;
 }
 
 // A single commit whose only P&M is a checkpoint action. The build succeeds only if P&M came from
@@ -805,18 +821,17 @@ async fn plan_replay_bounded_by_crc_or_checkpoint_runs_one_plan(
     } else {
         latest_log_segment(&table_root, &engine)
     };
-    let crc = log_segment.read_latest_crc(&engine).unwrap();
+    let crc = log_segment
+        .read_latest_crc(&engine, &SnapshotLoadMetricContext::for_test())
+        .unwrap();
 
     let resolution = log_segment
         .read_protocol_metadata_opt(&engine, crc.as_ref())
         .unwrap();
     assert!(resolution.protocol.is_some() && resolution.metadata.is_some());
     assert!(resolution.captured_checkpoint_action.is_none());
-    let expected = if newest_has_commit_info {
-        resolved_pointer(0, 0)
-    } else {
-        LastManifestCommitResolution::Unresolved
-    };
+    let expected =
+        LastManifestCommitResolution::Resolved(newest_has_commit_info.then(|| pointer(0, 0)));
     assert_eq!(resolution.last_manifest_commit, expected);
     assert_eq!(plans.lock().unwrap().len(), 1);
 }
@@ -1011,7 +1026,29 @@ struct RecordingPlanExecutor {
 }
 
 #[cfg(feature = "declarative-plans")]
+#[rstest]
+#[case::full(Arc::new(SyncPlanExecutor::default()), PlanExecutorCapabilities::Full)]
+#[case::io_only(
+    Arc::new(IOOnlyPlanExecutor(SyncPlanExecutor::default())),
+    PlanExecutorCapabilities::IoOnly
+)]
+fn recording_executor_preserves_capabilities(
+    #[case] inner: Arc<dyn PlanExecutor>,
+    #[case] expected: PlanExecutorCapabilities,
+) {
+    let executor = RecordingPlanExecutor {
+        inner,
+        plans: Arc::default(),
+    };
+    assert_eq!(executor.capabilities(), expected);
+}
+
+#[cfg(feature = "declarative-plans")]
 impl PlanExecutor for RecordingPlanExecutor {
+    fn capabilities(&self) -> PlanExecutorCapabilities {
+        self.inner.capabilities()
+    }
+
     fn execute_op(&self, op: Operation) -> KernelResult<PlanResult> {
         if let Operation::QueryPlan(plan) = &op {
             let versions = plan
@@ -1079,6 +1116,8 @@ async fn check_standalone_checkpoint_above_pointed_commit<E: Engine>(
 #[tokio::test]
 async fn segment_ending_on_checkpoint_ignores_its_checkpoint_action_rows() {
     on_both_paths!(check_segment_ending_on_checkpoint());
+    #[cfg(feature = "declarative-plans")]
+    check_segment_ending_on_checkpoint(io_only_engine).await;
 }
 
 async fn check_segment_ending_on_checkpoint<E: Engine>(
@@ -1127,6 +1166,8 @@ async fn incremental_update_resolves_latest_checkpoint_action(
         &new_commit,
         expected_version
     ));
+    #[cfg(feature = "declarative-plans")]
+    assert_incremental_update_action(&new_commit, expected_version, io_only_engine).await;
 }
 
 async fn assert_incremental_update_action<E: Engine>(
@@ -1289,14 +1330,19 @@ async fn latest_checkpoint_action_follows_commit_info_pointer(
 async fn read_last_checkpoint_action_from_pointer_rejects_commit_outside_segment(
     #[case] pointer_version: i64,
 ) {
+    // Given a segment retaining only version 1.
     let (store, table_root) =
         manifest_commit_table(&[checkpoint_commit(1, &[], one_column_schema())]).await;
 
     let engine = non_plan_engine(store);
-    let log_segment = latest_log_segment(&table_root, &engine).segment_after_version(0);
+    let log_segment = latest_log_segment(&table_root, &engine)
+        .segment_after_version(0)
+        .unwrap();
 
+    // When a checkpoint pointer names a commit outside the segment.
     let pointer = pointer(pointer_version, pointer_version);
     let result = log_segment.read_last_checkpoint_action_from_pointer(&engine, &pointer);
+    // Then the pointer is rejected rather than resolved through another commit.
     assert_result_error_with_message(result, "this log segment does not list that commit");
 }
 
@@ -1347,7 +1393,8 @@ async fn post_commit_snapshot_resolves_latest_checkpoint_action(
 
 // Replay takes `lastManifestCommit` from the newest commit only: a manifest commit records itself,
 // a later log commit carries it forward, and a newest commit without one is not back-filled from an
-// older commit, so that miss stays `Unresolved`. The same holds when a CRC at v0 seeds the replay.
+// older commit. The newest commit has no P&M, so replay reads its `commitInfo` and resolves that
+// miss as `Resolved(None)`. The same holds when a CRC at v0 seeds the replay.
 #[rstest]
 #[case::manifest_commit_records_itself(vec![], false, Some(pointer(0, 0)))]
 #[case::log_commit_carries_it_forward(vec![commit_info(Some(pointer(0, 0)))], false, Some(pointer(0, 0)))]
@@ -1360,14 +1407,11 @@ async fn replay_resolves_last_manifest_commit_from_newest_commit(
     #[case] crc_seeded: bool,
     #[case] expected: Option<LastManifestCommit>,
 ) {
-    let expected = match expected {
-        Some(pointer) => LastManifestCommitResolution::Resolved(Some(pointer)),
-        None => LastManifestCommitResolution::Unresolved,
-    };
     let crc = crc_seeded.then(|| Arc::new(Crc::default()));
     let crc = crc.as_ref();
     let log = ReplayLog::after_manifest_commit(later_commits);
-    let expected = ReplayExpectation::default().last_manifest_commit(expected);
+    let expected = ReplayExpectation::default()
+        .last_manifest_commit(LastManifestCommitResolution::Resolved(expected));
     on_both_paths!(assert_replay(&log, crc, &expected));
 }
 
@@ -1413,7 +1457,7 @@ async fn check_pointer_after_newest_commit<E: Engine>(
     ReplayExpectation::default()
         .captured(None)
         .schema(one_column_schema())
-        .last_manifest_commit(LastManifestCommitResolution::Unresolved)
+        .last_manifest_commit(LastManifestCommitResolution::Resolved(None))
 )]
 #[case::newest_commit_has_no_commit_info(
     ReplayLog::after_manifest_commit(vec![pointerless_pm_commit(), commit_info(None), txn_commit()])
@@ -1421,7 +1465,7 @@ async fn check_pointer_after_newest_commit<E: Engine>(
     ReplayExpectation::default()
         .captured(None)
         .schema(one_column_schema())
-        .last_manifest_commit(LastManifestCommitResolution::Unresolved)
+        .last_manifest_commit(LastManifestCommitResolution::Resolved(None))
 )]
 #[case::follows_pointer(
     ReplayLog::after_manifest_commit(vec![
@@ -1448,6 +1492,21 @@ async fn check_pointer_after_newest_commit<E: Engine>(
         .captured(Some(1))
         .schema(test_schema_flat_with_column_mapping())
         .last_manifest_commit(resolved_pointer(2, 1))
+)]
+// A checkpoint file bounds this replay and supplies P&M, so replay needs no checkpoint action.
+// When a compaction hides the pointed manifest commit, replay keeps no action, ignoring older
+// manifest commits' actions, and the snapshot follows the pointer.
+#[case::bounded_replay_drops_older_action(
+    ReplayLog::after_manifest_commit(vec![
+        checkpoint_commit(1, &[], one_column_schema()),
+        checkpoint_commit(2, &[], one_column_schema()),
+        commit_info(Some(pointer(2, 2))),
+    ])
+    .with_checkpoint_at(0)
+    .with_compaction((2, 3), txn_commit()),
+    ReplayExpectation::default()
+        .captured(None)
+        .last_manifest_commit(resolved_pointer(2, 2))
 )]
 // Replay stops at the pointed manifest commit v1 without reading older commits; the unparseable v0
 // fails the build if replay reads it.
@@ -1478,6 +1537,18 @@ async fn check_pointer_after_newest_commit<E: Engine>(
         .schema(test_schema_flat_with_column_mapping())
         .last_manifest_commit(resolved_pointer(1, 1))
 )]
+// A checkpoint file bounds these replays, so they read the whole cover: the compaction of v1..=3
+// holds v3's Metadata and spans v2, where the newest commit's checkpoint action lags. Ranked at its
+// start version, the compaction would lose to the action's older nested Metadata. Padding puts the
+// Metadata in a later JSON read batch than the compaction's first.
+#[case::ranks_compaction_at_its_last_version(
+    ranked_compaction_log(txn_commit()),
+    ReplayExpectation::default().schema(test_schema_flat_with_column_mapping())
+)]
+#[case::ranks_multi_batch_compaction_at_its_last_version(
+    ranked_compaction_log(json_batch_padding()),
+    ReplayExpectation::default().schema(test_schema_flat_with_column_mapping())
+)]
 #[tokio::test]
 async fn replay_reads_the_files_a_compaction_hides(
     #[case] log: ReplayLog,
@@ -1486,8 +1557,43 @@ async fn replay_reads_the_files_a_compaction_hides(
     on_both_paths!(assert_replay(&log, None, &expected));
 }
 
-// Writes `contents` as a log compaction over versions `lo..=hi` and returns a segment that uses it.
-// Compaction listing is disabled, so the compaction is added to the segment by hand.
+// A table whose newest commit carries a checkpoint action lagging at v2, a P&M checkpoint at v0,
+// and a compaction of v1..=3 holding `leading_lines` and then v3's newer Metadata.
+fn ranked_compaction_log(leading_lines: String) -> ReplayLog {
+    let newer_metadata = metadata_commit(test_schema_flat_with_column_mapping());
+    let compaction = [leading_lines, txn_commit(), newer_metadata.clone()].join("\n");
+    ReplayLog::new(vec![
+        protocol_and_metadata_lines(one_column_schema(), &[]),
+        txn_commit(),
+        txn_commit(),
+        newer_metadata,
+        carrying_pointer(
+            pointer(4, 2),
+            checkpoint_action(2, &[], one_column_schema()),
+        ),
+    ])
+    .with_checkpoint_at(0)
+    .with_compaction((1, 3), compaction)
+}
+
+// The newest commit's Metadata and the compaction's Protocol are final together, so non-plan replay
+// of the older commits stops after the compaction and never reads the unparseable v0. A plan reads
+// every file it lists, so this is non-plan only.
+#[tokio::test]
+async fn non_plan_replay_of_older_commits_stops_once_newest_commit_completes_pm() {
+    let log = ReplayLog::new(vec![
+        "not json".to_string(),
+        txn_commit(),
+        txn_commit(),
+        metadata_commit(one_column_schema()),
+    ])
+    .with_compaction((1, 2), protocol_commit(1, 2));
+    let expected = ReplayExpectation::default().schema(one_column_schema());
+    assert_replay(&log, None, &expected, non_plan_engine).await;
+}
+
+// Writes `contents` as a log compaction over versions `lo..=hi` and returns a segment that lists
+// it.
 async fn segment_with_compaction(
     store: &InMemory,
     table_root: &Url,
@@ -1501,42 +1607,56 @@ async fn segment_with_compaction(
         .await
         .unwrap();
 
-    let mut log_segment = latest_log_segment(table_root, engine);
-    let compaction_location = table_root.join(compaction.as_ref()).unwrap();
-    let compaction = ParsedLogPath::new(FileMeta::new(compaction_location, 0, 100)).unwrap();
-    log_segment
-        .listed
-        .ascending_compaction_files
-        .push(compaction);
+    let log_segment = latest_log_segment(table_root, engine);
+    assert_eq!(log_segment.listed.ascending_compaction_files.len(), 1);
     log_segment
 }
 
-// A replayed snapshot serves `lastManifestCommit` from build-time state: it still resolves after
-// the newest commit file is deleted.
+// Without In-Commit Timestamps, replay can stop at the P&M before the `commitInfo` after them.
 #[rstest]
-#[case::carried_pointer(commit_info(Some(pointer(0, 0))), Some(pointer(0, 0)))]
+#[case::in_commit_timestamps(pointerless_pm_commit(), LastManifestCommitResolution::Resolved(None))]
+#[case::no_in_commit_timestamps(
+    [protocol_commit(1, 2), metadata_commit(one_column_schema()), commit_info(None)].join("\n"),
+    LastManifestCommitResolution::Unresolved
+)]
+#[tokio::test]
+async fn replay_resolves_missing_pointer_in_newest_commit_with_pm(
+    #[case] newest_commit: String,
+    #[case] expected: LastManifestCommitResolution,
+) {
+    let log = ReplayLog::after_manifest_commit(vec![newest_commit]);
+    let expected = ReplayExpectation::default().last_manifest_commit(expected);
+    on_both_paths!(assert_replay(&log, None, &expected));
+}
+
+// A replayed snapshot serves `lastManifestCommit` from build-time state: it still resolves after
+// the newest commit file is deleted, including a missing pointer. The newest commit has no P&M, so
+// replay reads all of it.
+#[rstest]
+#[case::carried_pointer(vec![commit_info(Some(pointer(0, 0)))], Some(pointer(0, 0)))]
+#[case::no_pointer(vec![pointerless_pm_commit(), commit_info(None)], None)]
 #[tokio::test]
 async fn replayed_snapshot_serves_last_manifest_commit_without_reading_the_log(
-    #[case] newest_commit: String,
+    #[case] later_commits: Vec<String>,
     #[case] expected: Option<LastManifestCommit>,
 ) {
     on_both_paths!(assert_snapshot_serves_last_manifest_commit(
-        &newest_commit,
+        &later_commits,
         expected.clone()
     ));
 }
 
 async fn assert_snapshot_serves_last_manifest_commit<E: Engine>(
-    newest_commit: &str,
+    later_commits: &[String],
     expected: Option<LastManifestCommit>,
     make_engine: impl FnOnce(Arc<InMemory>) -> E,
 ) {
-    let (store, table_root) = manifest_commit_table(&[newest_commit.to_string()]).await;
+    let (store, table_root) = manifest_commit_table(later_commits).await;
     let engine = make_engine(store.clone());
     let snapshot = Snapshot::builder_for(table_root).build(&engine).unwrap();
 
     store
-        .delete(&delta_path_for_version(1, "json"))
+        .delete(&delta_path_for_version(later_commits.len() as u64, "json"))
         .await
         .unwrap();
     assert_eq!(snapshot.last_manifest_commit(&engine).unwrap(), expected);
@@ -1674,4 +1794,55 @@ async fn put_crc_with_pointer(store: &InMemory, version: u64, pointer: LastManif
         )
         .await
         .unwrap();
+}
+
+// A log with no checkpoint that starts above version 0 has no CRC to write. An adaptiveMetadata
+// log is rooted at a content tree, whose file stats kernel cannot read yet, so writing is
+// unsupported; any other such log is truncated.
+#[rstest]
+#[case::adaptive_metadata(
+    checkpoint_commit(2, &[], one_column_schema()),
+    true,
+    "Compacted logs are not yet supported with AdaptiveMetadataPreview enabled. The log starts at \
+     version 2."
+)]
+#[case::classic(
+    format!("{}\n{}", protocol_commit(1, 2), classic_metadata_commit()),
+    false,
+    "Table version 0 is missing"
+)]
+#[tokio::test]
+async fn write_checksum_on_log_starting_above_zero(
+    #[case] commit_2: String,
+    #[case] expect_unsupported: bool,
+    #[case] expected_error: &str,
+) {
+    let store = Arc::new(InMemory::new());
+    let table_root = url::Url::parse("memory:///").unwrap();
+    add_commit(table_root.as_str(), store.as_ref(), 2, commit_2)
+        .await
+        .unwrap();
+    let engine = non_plan_engine(store);
+    let snapshot = Snapshot::builder_for(table_root).build(&engine).unwrap();
+    let result = snapshot.write_checksum(&engine);
+    let unsupported = matches!(
+        &result,
+        Err(Error::Kernel(error))
+            if matches!(error.without_backtrace(), KernelError::ChecksumWriteUnsupported(_))
+    );
+    assert_eq!(unsupported, expect_unsupported, "{result:?}");
+    assert_result_error_with_message(result, expected_error);
+}
+
+// Builds a top-level `metaData` commit line for a table with no adaptiveMetadata feature.
+fn classic_metadata_commit() -> String {
+    serde_json::json!({ "metaData": {
+        "id": "classic",
+        "format": { "provider": "parquet", "options": {} },
+        "schemaString": r#"{"type":"struct","fields":[{"name":"id","type":"integer","nullable":true,"metadata":{}}]}"#,
+        "partitionColumns": [],
+        "configuration": {},
+        "createdTime": 0,
+    } })
+    .to_string()
 }

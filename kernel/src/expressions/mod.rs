@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::fmt::{Display, Formatter};
 use std::sync::Arc;
 
+use delta_kernel_derive::internal_api;
 use derive_more::From;
 use itertools::Itertools;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
@@ -33,6 +34,10 @@ use crate::{DataType, DynPartialEq, KernelError, KernelResult};
 mod column_names;
 mod macros;
 mod scalars;
+#[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+pub(crate) mod struct_rows;
+#[cfg(feature = "internal-api")]
+pub use struct_rows::TryFromStructRows;
 mod sql;
 pub(crate) use self::sql::parse_sql;
 
@@ -85,13 +90,28 @@ pub enum UnaryPredicateOp {
     /// SQL `expr IS NULL`: `true` when the input is null and `false` otherwise, never null itself.
     /// A wrapping `NOT` inverts it to `IS NOT NULL`.
     IsNull,
+    /// `true` when a STRING URI reference begins with a scheme followed by `:`, per
+    /// [RFC 3986 section 3.1]: `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"`. Equivalent to
+    /// `regexp_like(expr, '^[A-Za-z][A-Za-z0-9+.\-]*:')`. A reference without a scheme is
+    /// relative. A NULL input yields NULL, and so does its `NOT`. Other input types are an error.
+    ///
+    /// ```text
+    /// HAS_URI_SCHEME('s3://bucket/a b.parquet')  -- true
+    /// HAS_URI_SCHEME('C:/data')                  -- true
+    /// HAS_URI_SCHEME('data/a:b.parquet')         -- false
+    /// HAS_URI_SCHEME('1abc:/a')                  -- false
+    /// ```
+    ///
+    /// [RFC 3986 section 3.1]: https://datatracker.ietf.org/doc/html/rfc3986#section-3.1
+    HasUriScheme,
 }
 
 /// A binary predicate operator.
 ///
 /// The ordering and equality comparisons follow SQL three-valued logic, so a NULL operand yields
-/// NULL rather than `false`. [`Distinct`](Self::Distinct) and [`In`](Self::In) instead tolerate
-/// NULL and always answer `true` or `false`.
+/// NULL rather than `false`. [`MapHasKey`](Self::MapHasKey) also yields NULL for a NULL operand.
+/// [`Distinct`](Self::Distinct) and [`In`](Self::In) instead tolerate NULL and always answer
+/// `true` or `false`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BinaryPredicateOp {
     /// `left < right`.
@@ -120,6 +140,13 @@ pub enum BinaryPredicateOp {
     /// reason the operands sit this way around rather than the more familiar
     /// column-on-the-left form.
     In,
+    /// `MAP_HAS_KEY(map, key)`: `true` when the map contains `key` and `false` otherwise. The
+    /// left operand is a map and the right operand is a value of the map's key type. A NULL map or
+    /// a NULL key yields NULL. An entry whose value is NULL still counts as present.
+    ///
+    /// Map keys must have a non-nested type. Keys compare with the same equality as
+    /// [`Equal`](Self::Equal). A non-map left operand or a key of a different type is an error.
+    MapHasKey,
 }
 
 /// A unary expression operator.
@@ -155,6 +182,32 @@ pub enum UnaryExpressionOp {
         /// Encode timestamps with all six microsecond digits instead of three.
         full_precision_timestamps: bool,
     },
+    /// Percent-encodes the path of a raw (unencoded) STRING URI reference per [RFC 3986]. Each
+    /// character that may not appear literally in a path ([section 3.3]), such as space, `#`, `%`
+    /// and `?`, becomes `%XX` ([section 2.1]), and a non-ASCII character becomes one `%XX` per
+    /// byte of its UTF-8 encoding. All other characters, including `/`, `.`, `:` and `@`, are kept.
+    ///
+    /// When the reference begins with a scheme (see [`UnaryPredicateOp::HasUriScheme`]), its
+    /// `scheme:` and any `//authority` (up to the next `/`) are kept verbatim. Existing `%XX`
+    /// escapes are not recognized, so an already-encoded input is encoded again. The output is
+    /// STRING, a NULL input yields NULL, and other input types are an error.
+    ///
+    /// ```text
+    /// URI_ENCODE_FILE_LOCATION('data/a b.parquet')         -- 'data/a%20b.parquet'
+    /// URI_ENCODE_FILE_LOCATION('s3://bucket/a#1.parquet')  -- 's3://bucket/a%231.parquet'
+    /// URI_ENCODE_FILE_LOCATION('data/München')             -- 'data/M%C3%BCnchen'
+    /// URI_ENCODE_FILE_LOCATION('data/a%20b.parquet')       -- 'data/a%2520b.parquet'
+    /// ```
+    ///
+    /// [RFC 3986]: https://datatracker.ietf.org/doc/html/rfc3986
+    /// [section 2.1]: https://datatracker.ietf.org/doc/html/rfc3986#section-2.1
+    /// [section 3.3]: https://datatracker.ietf.org/doc/html/rfc3986#section-3.3
+    // TODO(#2423): decide whether this keeps percent-encoding non-ASCII if `add.path` stops doing
+    // so.
+    UriEncodeFileLocation,
+    /// `MAP_LEN(map)`: the number of entries in a map, as an INTEGER. A NULL map yields NULL. An
+    /// empty map yields `0`. A non-map input is an error.
+    MapLen,
 }
 
 impl UnaryExpressionOp {
@@ -405,10 +458,22 @@ pub struct CaseWhenExpression {
 /// inverse of [`UnaryExpressionOp::ToJson`] except for the sub-millisecond timestamp precision
 /// that operator discards unless `full_precision_timestamps` is set.
 ///
+/// A SQL NULL input or the JSON literal `null` produces a NULL struct. Required fields are
+/// checked only for present objects.
+///
+/// For `p = ParseJson(input)` with a nullable `a: BIGINT` and successful batch decoding:
+///
+/// | Input          | `p`         | `p IS NULL` | `COALESCE(p, {a: 42})` |
+/// | -------------- | ----------- | ----------- | ---------------------- |
+/// | SQL `NULL`     | `NULL`      | `true`      | `{a: 42}`              |
+/// | `'{}'`         | `{a: NULL}` | `false`     | `{a: NULL}`            |
+/// | `'{"a":null}'` | `{a: NULL}` | `false`     | `{a: NULL}`            |
+/// | `'{"a":1}'`    | `{a: 1}`    | `false`     | `{a: 1}`               |
+///
 /// Unparseable input must degrade to NULL rather than fail the query, because kernel parses
 /// `add.stats` with this operator and data skipping reads null stats as "include the file". The
-/// required part is that it does not error; whether a given row comes back as a null struct or as a
-/// struct of null fields is unspecified, since data skipping treats the two alike.
+/// required part is that it does not error; whether an unparseable row comes back as a null struct
+/// or as a struct of null fields is unspecified, since data skipping treats the two alike.
 ///
 /// An empty string is not valid JSON here, so it is unparseable. This operator does not share
 /// [`MapToStructExpression`]'s empty-string-to-NULL behavior. It is SQL `from_json(json_expr,
@@ -421,8 +486,7 @@ pub struct CaseWhenExpression {
 /// decoding them as strings and safe-casting back, so a bad value in one of those degrades to a
 /// NULL for that field alone. Anything the workaround does not cover, namely structurally invalid
 /// JSON and a type mismatch on any other leaf, falls back to nulling the entire batch rather than
-/// the offending row. A NULL input decodes as `{}`, leaving every field NULL without disturbing the
-/// rest of the batch.
+/// the offending row.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ParseJsonExpression {
     /// The expression that evaluates to a STRING column containing JSON objects.
@@ -431,14 +495,38 @@ pub struct ParseJsonExpression {
     pub output_schema: SchemaRef,
 }
 
-/// An expression that casts a child expression to a target type, following SQL `CAST` semantics: a
-/// value that cannot be represented in the target type evaluates to NULL rather than erroring.
+/// An expression that casts a child expression to a target type.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CastExpression {
     /// The expression whose value is cast.
     pub expr: Box<Expression>,
     /// The type the value is cast to.
     pub target: DataType,
+    /// How the cast behaves; see [`CastOptions`].
+    // Omitted when default so readers without `options` still accept safe casts.
+    #[serde(default, skip_serializing_if = "CastOptions::is_default")]
+    pub options: CastOptions,
+}
+
+/// Options that control how a [`CastExpression`] casts its input.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CastOptions {
+    #[serde(default, skip_serializing_if = "CastMode::is_safe")]
+    mode: CastMode,
+}
+
+/// How a [`CastExpression`] handles a value that cannot be represented in the target type, such as
+/// an integer that overflows or a string that does not parse.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CastMode {
+    /// The value becomes NULL, like SQL `TRY_CAST`.
+    #[default]
+    Safe,
+    /// Evaluation fails, like ANSI SQL `CAST`. A type pair the evaluator cannot cast also fails.
+    /// Nested and dictionary-encoded inputs are checked value by value as stored, so a value under
+    /// a NULL struct or list entry, outside an array slice, or unreferenced in a dictionary can
+    /// also fail the cast.
+    Strict,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -646,11 +734,11 @@ pub enum Predicate {
 ////////////////////////////////////////////////////////////////////////
 
 impl BinaryPredicateOp {
-    /// True if this is a comparison for which NULL input always produces NULL output
+    /// True if this operator always produces NULL output for NULL input.
     pub(crate) fn is_null_intolerant(&self) -> bool {
         use BinaryPredicateOp::*;
         match self {
-            LessThan | GreaterThan | Equal => true,
+            LessThan | GreaterThan | Equal | MapHasKey => true,
             Distinct | In => false, // tolerates NULL input
         }
     }
@@ -862,11 +950,48 @@ impl MapToStructExpression {
 }
 
 impl CastExpression {
-    pub(crate) fn new(expr: impl Into<Expression>, target: DataType) -> Self {
+    pub(crate) fn new(expr: impl Into<Expression>, target: DataType, mode: CastMode) -> Self {
         Self {
             expr: Box::new(expr.into()),
             target,
+            options: CastOptions::default().with_mode(mode),
         }
+    }
+
+    /// The name a cast is lowered to where a boundary has no cast node and must pass it as
+    /// [`Expression::Unknown`].
+    #[internal_api]
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    pub(crate) fn unknown_name(&self) -> String {
+        let prefix = match self.options.mode() {
+            CastMode::Safe => "cast_to",
+            CastMode::Strict => "strict_cast_to",
+        };
+        format!("{prefix}_{}", self.target)
+    }
+}
+
+impl CastOptions {
+    /// Sets how the cast handles a value it cannot represent.
+    pub fn with_mode(mut self, mode: CastMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Returns how the cast handles a value it cannot represent.
+    pub fn mode(&self) -> CastMode {
+        self.mode
+    }
+
+    /// Returns whether no cast options are configured.
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+impl CastMode {
+    fn is_safe(&self) -> bool {
+        *self == CastMode::Safe
     }
 }
 
@@ -988,6 +1113,12 @@ impl Expression {
         Predicate::distinct(self, other)
     }
 
+    /// Create a new expression `MAP_LEN(self)`, the number of entries in a map.
+    /// See [`UnaryExpressionOp::MapLen`].
+    pub fn map_len(self) -> Self {
+        Self::unary(UnaryExpressionOp::MapLen, self)
+    }
+
     /// Creates a new unary expression
     pub fn unary(op: UnaryExpressionOp, expr: impl Into<Expression>) -> Self {
         Self::Unary(UnaryExpression::new(op, expr))
@@ -1069,10 +1200,16 @@ impl Expression {
         Self::MapToStruct(MapToStructExpression::new(map_expr, options))
     }
 
-    /// Creates a new cast of `expr` to `target`, following SQL `CAST` semantics (unrepresentable
-    /// values become NULL). See [`CastExpression`].
+    /// Creates a new cast of `expr` to `target` in which unrepresentable values become NULL. See
+    /// [`CastMode::Safe`].
     pub fn cast(expr: impl Into<Expression>, target: DataType) -> Self {
-        Self::Cast(CastExpression::new(expr, target))
+        Self::Cast(CastExpression::new(expr, target, CastMode::Safe))
+    }
+
+    /// Creates a new cast of `expr` to `target` that fails evaluation on an unrepresentable value.
+    /// See [`CastMode::Strict`].
+    pub fn cast_strict(expr: impl Into<Expression>, target: DataType) -> Self {
+        Self::Cast(CastExpression::new(expr, target, CastMode::Strict))
     }
 }
 
@@ -1127,6 +1264,11 @@ impl Predicate {
         Self::not(Self::is_null(expr))
     }
 
+    /// Create a new predicate `HAS_URI_SCHEME(expr)`; see [`UnaryPredicateOp::HasUriScheme`].
+    pub fn has_uri_scheme(expr: impl Into<Expression>) -> Self {
+        Self::unary(UnaryPredicateOp::HasUriScheme, expr)
+    }
+
     /// Create a new predicate `self == other`
     pub fn eq(a: impl Into<Expression>, b: impl Into<Expression>) -> Self {
         Self::binary(BinaryPredicateOp::Equal, a, b)
@@ -1160,6 +1302,12 @@ impl Predicate {
     /// Create a new predicate `DISTINCT(self, other)`
     pub fn distinct(a: impl Into<Expression>, b: impl Into<Expression>) -> Self {
         Self::binary(BinaryPredicateOp::Distinct, a, b)
+    }
+
+    /// Create a new predicate `MAP_HAS_KEY(map, key)`, true when `map` contains `key`.
+    /// See [`BinaryPredicateOp::MapHasKey`].
+    pub fn map_has_key(map: impl Into<Expression>, key: impl Into<Expression>) -> Self {
+        Self::binary(BinaryPredicateOp::MapHasKey, map, key)
     }
 
     /// Create a new predicate `self AND other`
@@ -1255,6 +1403,8 @@ impl Display for UnaryExpressionOp {
         use UnaryExpressionOp::*;
         match self {
             ToJson { .. } => write!(f, "TO_JSON"),
+            UriEncodeFileLocation => write!(f, "URI_ENCODE_FILE_LOCATION"),
+            MapLen => write!(f, "MAP_LEN"),
         }
     }
 }
@@ -1293,6 +1443,7 @@ impl Display for BinaryPredicateOp {
             // in our code we take care of this, but theirs might not ...
             Distinct => write!(f, "DISTINCT"),
             In => write!(f, "IN"),
+            MapHasKey => write!(f, "MAP_HAS_KEY"),
         }
     }
 }
@@ -1384,7 +1535,10 @@ impl Display for Expression {
                 }
                 None => write!(f, "MAP_TO_STRUCT({})", m.map_expr),
             },
-            Cast(c) => write!(f, "CAST({} AS {})", c.expr, c.target),
+            Cast(c) => match c.options.mode() {
+                CastMode::Safe => write!(f, "CAST({} AS {})", c.expr, c.target),
+                CastMode::Strict => write!(f, "STRICT_CAST({} AS {})", c.expr, c.target),
+            },
         }
     }
 }
@@ -1396,13 +1550,14 @@ impl Display for Predicate {
             BooleanExpression(expr) => write!(f, "{expr}"),
             Not(pred) => write!(f, "NOT({pred})"),
             Binary(BinaryPredicate {
-                op: BinaryPredicateOp::Distinct,
+                op: op @ (BinaryPredicateOp::Distinct | BinaryPredicateOp::MapHasKey),
                 left,
                 right,
-            }) => write!(f, "DISTINCT({left}, {right})"),
+            }) => write!(f, "{op}({left}, {right})"),
             Binary(BinaryPredicate { op, left, right }) => write!(f, "{left} {op} {right}"),
             Unary(UnaryPredicate { op, expr }) => match op {
                 UnaryPredicateOp::IsNull => write!(f, "{expr} IS NULL"),
+                UnaryPredicateOp::HasUriScheme => write!(f, "HAS_URI_SCHEME({expr})"),
             },
             Junction(JunctionPredicate { op, preds }) => {
                 let op = match op {
@@ -1527,6 +1682,15 @@ mod tests {
                 ),
                 "TO_JSON(Column(x), full_precision_timestamps)",
             ),
+            (Expr::map_len(col!("m")), "MAP_LEN(Column(m))"),
+            (
+                Expr::unary(UnaryExpressionOp::UriEncodeFileLocation, col!("x")),
+                "URI_ENCODE_FILE_LOCATION(Column(x))",
+            ),
+            (
+                Expr::cast_strict(col!("x"), DataType::INTEGER),
+                "STRICT_CAST(Column(x) AS integer)",
+            ),
             (
                 Expr::case_when([(col!("x").is_null(), lit(0))], col!("x")),
                 "CASE WHEN Column(x) IS NULL THEN 0 ELSE Column(x) END",
@@ -1606,6 +1770,18 @@ mod tests {
                 Pred::from_expr(expr!(col("x") == "foo")),
                 "Column(x) = 'foo'",
             ),
+            (
+                Pred::not(Pred::has_uri_scheme(col!("x"))),
+                "NOT(HAS_URI_SCHEME(Column(x)))",
+            ),
+            (
+                Pred::map_has_key(col!("m"), lit("a")),
+                "MAP_HAS_KEY(Column(m), 'a')",
+            ),
+            (
+                Pred::not(Pred::map_has_key(col!("m"), lit("a"))),
+                "NOT(MAP_HAS_KEY(Column(m), 'a'))",
+            ),
         ];
 
         for (pred, expected) in cases {
@@ -1626,7 +1802,7 @@ mod tests {
             ExpressionStructPatchBuilder, MapToStructOptions, Predicate, Scalar, UnaryExpressionOp,
             col, column_name, expr, lit, null_lit,
         };
-        use crate::schema::{ArrayType, DataType, DecimalType, MapType, StructField};
+        use crate::schema::{ArrayType, DataType, DecimalType, MapType, schema_ref};
         use crate::unit_test_utils::assert_result_error_with_message;
 
         // ==================== Expression::Literal Tests ====================
@@ -1693,10 +1869,7 @@ mod tests {
                 // Struct
                 Expression::Literal(Scalar::Struct(
                     StructData::try_new(
-                        vec![
-                            StructField::nullable("x", DataType::INTEGER),
-                            StructField::nullable("y", DataType::STRING),
-                        ],
+                        schema_ref! { nullable "x": INTEGER, nullable "y": STRING },
                         vec![Scalar::Integer(42), Scalar::String("hello".to_string())],
                     )
                     .unwrap(),
@@ -1736,12 +1909,15 @@ mod tests {
         // ==================== Expression Operations Tests ====================
 
         #[rstest::rstest]
-        fn test_unary_expression_roundtrip(#[values(false, true)] full_precision_timestamps: bool) {
-            let op = UnaryExpressionOp::ToJson {
-                full_precision_timestamps,
-            };
-            let expr = Expression::unary(op, col!("data"));
-            assert_roundtrip(&expr);
+        fn test_unary_expression_roundtrip(
+            #[values(
+                UnaryExpressionOp::TO_JSON,
+                UnaryExpressionOp::ToJson { full_precision_timestamps: true },
+                UnaryExpressionOp::UriEncodeFileLocation
+            )]
+            op: UnaryExpressionOp,
+        ) {
+            assert_roundtrip(&Expression::unary(op, col!("data")));
         }
 
         #[test]
@@ -1772,8 +1948,16 @@ mod tests {
             Expression::cast(col!("part"), DataType::STRING),
             DataType::INTEGER,
         ))]
+        #[case::strict(Expression::cast_strict(col!("n"), DataType::INTEGER))]
         fn test_cast_expression_roundtrip(#[case] expr: Expression) {
             assert_roundtrip(&expr);
+        }
+
+        #[test]
+        fn test_safe_cast_serializes_without_options() {
+            let json =
+                serde_json::to_value(Expression::cast(col!("n"), DataType::INTEGER)).unwrap();
+            assert_eq!(json["Cast"].get("options"), None);
         }
 
         #[rstest::rstest]
@@ -1934,6 +2118,7 @@ mod tests {
                 // Unary predicates
                 Predicate::from_expr(expr!(is_null(col("nullable_col")))),
                 Predicate::from_expr(expr!(is_not_null(col("nullable_col")))),
+                Predicate::has_uri_scheme(col!("location")),
             ];
 
             for pred in &cases {

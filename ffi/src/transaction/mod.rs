@@ -3504,6 +3504,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn update_table_builder_removes_table_properties_via_ffi() -> KernelResult<()> {
+        let (table_url, _store, engine) =
+            setup_domain_metadata_table("test_update_builder_remove_property", false).await?;
+        let snapshot =
+            unsafe { build_snapshot(ffi_str(table_url.as_str()), engine.shallow_copy()) };
+        let builder = unsafe {
+            ok_or_panic(new_update_table_txn_builder(
+                snapshot.shallow_copy(),
+                KernelUpdateTableOperation::AlterTable,
+                ffi_str("test-engine/1.0"),
+                false,
+                engine.shallow_copy(),
+            ))
+        };
+        let owner_key = "app.owner";
+        let owner_value = "kernel";
+        let properties = [FfiStringMapEntry {
+            key: kernel_string_slice!(owner_key),
+            value: kernel_string_slice!(owner_value),
+        }];
+        let properties = unsafe { FfiStringMap::new_unsafe(&properties) };
+        let builder = ok_or_panic(unsafe {
+            update_table_txn_builder_with_table_properties_added(
+                builder,
+                &properties,
+                engine.shallow_copy(),
+            )
+        });
+        let txn =
+            ok_or_panic(unsafe { update_table_txn_builder_build(builder, engine.shallow_copy()) });
+        let committed = ok_or_panic(unsafe { update_table_txn_commit(txn, engine.shallow_copy()) });
+        assert_eq!(unsafe { version_and_free(committed) }, 1);
+        unsafe { free_snapshot(snapshot) };
+
+        let snapshot =
+            unsafe { build_snapshot(ffi_str(table_url.as_str()), engine.shallow_copy()) };
+        let builder = unsafe {
+            ok_or_panic(new_update_table_txn_builder(
+                snapshot.shallow_copy(),
+                KernelUpdateTableOperation::AlterTable,
+                ffi_str("test-engine/1.0"),
+                false,
+                engine.shallow_copy(),
+            ))
+        };
+        let keys = [kernel_string_slice!(owner_key)];
+        let keys = unsafe { FfiStringArray::new_unsafe(&keys) };
+        let builder = ok_or_panic(unsafe {
+            update_table_txn_builder_with_table_properties_removed(
+                builder,
+                keys,
+                engine.shallow_copy(),
+            )
+        });
+        let txn =
+            ok_or_panic(unsafe { update_table_txn_builder_build(builder, engine.shallow_copy()) });
+        let committed = ok_or_panic(unsafe { update_table_txn_commit(txn, engine.shallow_copy()) });
+        assert_eq!(unsafe { version_and_free(committed) }, 2);
+
+        let reloaded =
+            unsafe { build_snapshot(ffi_str(table_url.as_str()), engine.shallow_copy()) };
+        let props = unsafe { reloaded.as_ref() }.table_properties();
+        assert!(!props.unknown_properties.contains_key("app.owner"));
+        unsafe {
+            free_snapshot(reloaded);
+            free_snapshot(snapshot);
+            free_engine(engine);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn update_table_commit_conflict_is_reported_through_ffi() -> KernelResult<()> {
         let (table_url, _store, engine) =
             setup_domain_metadata_table("test_update_commit_conflict", false).await?;
@@ -4694,7 +4766,7 @@ mod tests {
         let scan = snapshot.scan_builder().build()?;
         let scan_meta: Vec<_> = scan
             .scan_metadata(kernel_engine.as_ref())?
-            .collect::<KernelResult<_>>()?;
+            .collect::<Result<_, _>>()?;
         let total_selected: usize = scan_meta
             .iter()
             .map(|m| {
@@ -4738,7 +4810,7 @@ mod tests {
         let scan = snapshot.scan_builder().build()?;
         let scan_meta_items: Vec<_> = scan
             .scan_metadata(kernel_engine.as_ref())?
-            .collect::<KernelResult<_>>()?;
+            .collect::<Result<_, _>>()?;
         assert_eq!(scan_meta_items.len(), 1);
 
         let scan_meta = scan_meta_items.into_iter().next().unwrap();
@@ -4965,8 +5037,8 @@ mod tests {
         let scan_after = snapshot.scan_builder().build()?;
         let total: usize = scan_after
             .execute(kernel_engine.clone())?
-            .map(|r| Ok::<_, delta_kernel::KernelError>(r?.len()))
-            .sum::<KernelResult<_>>()?;
+            .map(|r| r.map(|data| data.len()))
+            .sum::<delta_kernel::Result<_>>()?;
         assert_eq!(total, 2, "expected 2 surviving rows");
 
         unsafe {
