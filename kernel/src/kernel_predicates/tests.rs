@@ -1,13 +1,12 @@
 use std::collections::HashMap;
 
 use super::*;
-#[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::content_tree::mumbling::tests::encode_positions;
 use crate::expressions::{
     ArrayData, Expression as Expr, OpaqueExpressionOp, OpaquePredicateOp, Predicate as Pred,
     ScalarExpressionEvaluator, StructData, col, column_name, column_pred, expr, lit, null_lit,
 };
 use crate::kernel_predicates::parquet_stats_skipping::ParquetStatsProvider;
+use crate::mumbling::tests::encode_positions;
 use crate::scan::data_skipping::as_data_skipping_predicate;
 use crate::schema::{ArrayType, schema_ref};
 use crate::{DataType, KernelResult};
@@ -769,7 +768,6 @@ fn test_eval_map_has_key_operand_shapes(
     assert_eq!(result, None);
 }
 
-#[cfg(feature = "adaptive-metadata-in-dev")]
 #[test]
 fn test_mumbling_bitmap_contains_is_never_evaluated_for_skipping() {
     let filter = DefaultKernelPredicateEvaluator::from(Scalar::Long(1));

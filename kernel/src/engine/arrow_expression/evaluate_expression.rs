@@ -42,13 +42,12 @@ use crate::engine::arrow_expression::opaque::{
 use crate::engine::arrow_utils::{list_type_with_element, parse_json_to_struct, prim_array_cmp};
 use crate::engine::ensure_data_types::{ValidationMode, ensure_data_types};
 use crate::error::{KernelError, KernelResult};
-#[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::expressions::MumblingBitmapContainsPredicate;
 use crate::expressions::{
     BinaryExpression, BinaryExpressionOp, BinaryPredicate, BinaryPredicateOp, CaseWhenExpression,
     CastExpression, CastMode, Expression, ExpressionRef, ExpressionStructPatch, JunctionPredicate,
-    JunctionPredicateOp, OpaqueExpression, OpaquePredicate, Predicate, Scalar, UnaryExpression,
-    UnaryExpressionOp, UnaryPredicate, UnaryPredicateOp, VariadicExpression, VariadicExpressionOp,
+    JunctionPredicateOp, MumblingBitmapContainsPredicate, OpaqueExpression, OpaquePredicate,
+    Predicate, Scalar, UnaryExpression, UnaryExpressionOp, UnaryPredicate, UnaryPredicateOp,
+    VariadicExpression, VariadicExpressionOp,
 };
 use crate::schema::{DataType, PrimitiveType, StructField, StructType};
 use crate::uri_reference::{scheme_len, uri_encode_location};
@@ -1006,7 +1005,6 @@ pub fn evaluate_predicate(
                 .reduce(|l, r| Ok(reducer(&l?, &r?)?))
                 .unwrap_or_else(|| Ok(BooleanArray::from(vec![default; batch.num_rows()])))
         }
-        #[cfg(feature = "adaptive-metadata-in-dev")]
         MumblingBitmapContains(pred) => {
             let contains = evaluate_mumbling_bitmap_contains(pred, batch)?;
             Ok(if inverted { not(&contains)? } else { contains })
@@ -1115,7 +1113,6 @@ fn map_string_rows<'a, T>(
 }
 
 /// Evaluates [`MumblingBitmapContainsPredicate`] for each row of `batch`.
-#[cfg(feature = "adaptive-metadata-in-dev")]
 fn evaluate_mumbling_bitmap_contains(
     pred: &MumblingBitmapContainsPredicate,
     batch: &RecordBatch,
@@ -1507,14 +1504,13 @@ mod tests {
         DataType as ArrowDataType, Field as ArrowField, Fields, Schema as ArrowSchema,
         TimestampMicrosecondType,
     };
-    #[cfg(feature = "adaptive-metadata-in-dev")]
-    use crate::content_tree::mumbling::tests::encode_positions;
     use crate::engine::arrow_conversion::TryIntoKernel;
     use crate::expressions::{
         ArrayData, BinaryExpressionOp, BinaryPredicateOp, Expression as Expr,
         ExpressionStructPatchBuilder, JunctionPredicateOp, MapData, MapToStructOptions,
         Predicate as Pred, StructData, col, column_expr_ref, column_pred, expr, lit, null_lit,
     };
+    use crate::mumbling::tests::encode_positions;
     use crate::schema::{
         ArrayType, DataType, MapType, SchemaRef, StructField, StructType, schema, schema_ref,
     };
@@ -2560,7 +2556,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "adaptive-metadata-in-dev")]
     fn bitmap_values_batch() -> RecordBatch {
         let positions = Int64Array::from(vec![
             Some(0),
@@ -2573,13 +2568,11 @@ mod tests {
         RecordBatch::try_from_iter([("pos", Arc::new(positions) as ArrayRef)]).unwrap()
     }
 
-    #[cfg(feature = "adaptive-metadata-in-dev")]
     fn bitmap_lookup(positions: &[u32], value: Expr) -> Pred {
         Pred::try_mumbling_bitmap_contains(encode_positions(positions), value).unwrap()
     }
 
     /// NULL values stay NULL; values no bitmap can hold are never contained.
-    #[cfg(feature = "adaptive-metadata-in-dev")]
     #[rstest]
     #[case::contains_one(
         false,
@@ -2593,7 +2586,6 @@ mod tests {
     }
 
     /// The largest position a bitmap can hold is found; positions beyond it are never contained.
-    #[cfg(feature = "adaptive-metadata-in-dev")]
     #[rstest]
     #[case::max_position_set(&[2_097_151], &[Some(true), Some(false), Some(false)])]
     #[case::empty_bitmap(&[], &[Some(false); 3])]
@@ -2608,7 +2600,6 @@ mod tests {
         assert_eq!(result, BooleanArray::from(expected.to_vec()));
     }
 
-    #[cfg(feature = "adaptive-metadata-in-dev")]
     #[test]
     fn test_mumbling_bitmap_contains_rejects_non_long_value() {
         assert_result_error_with_message(

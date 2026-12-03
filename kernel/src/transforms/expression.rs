@@ -1,13 +1,11 @@
 use std::borrow::{Cow, ToOwned};
 use std::sync::Arc;
 
-#[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::expressions::MumblingBitmapContainsPredicate;
 use crate::expressions::{
     BinaryExpression, BinaryPredicate, CaseWhenExpression, CastExpression, ColumnName, Expression,
     ExpressionRef, ExpressionStructPatch, JunctionPredicate, MapToStructExpression,
-    OpaqueExpression, OpaquePredicate, ParseJsonExpression, Predicate, Scalar, UnaryExpression,
-    UnaryPredicate, VariadicExpression,
+    MumblingBitmapContainsPredicate, OpaqueExpression, OpaquePredicate, ParseJsonExpression,
+    Predicate, Scalar, UnaryExpression, UnaryPredicate, VariadicExpression,
 };
 use crate::transforms::{
     Carrier, carrier_into_inner_opt, carrier_try_none, map_owned_children_or_else,
@@ -222,7 +220,6 @@ pub trait ExpressionTransform<'a> {
     /// Called for each Mumbling bitmap lookup encountered during the traversal. The
     /// provided implementation just forwards to
     /// [`Self::recurse_into_pred_mumbling_bitmap_contains`].
-    #[cfg(feature = "adaptive-metadata-in-dev")]
     fn transform_pred_mumbling_bitmap_contains(
         &mut self,
         pred: &'a MumblingBitmapContainsPredicate,
@@ -336,7 +333,6 @@ pub trait ExpressionTransform<'a> {
                 let child = self.transform_pred_junction(j);
                 map_owned_or_else(pred, child, |j| Predicate::junction(j.op, j.preds))
             }
-            #[cfg(feature = "adaptive-metadata-in-dev")]
             Predicate::MumblingBitmapContains(m) => {
                 let child = self.transform_pred_mumbling_bitmap_contains(m);
                 map_owned_or_else(pred, child, Predicate::MumblingBitmapContains)
@@ -430,7 +426,6 @@ pub trait ExpressionTransform<'a> {
     }
 
     /// Recursively transforms the looked-up value of a Mumbling bitmap lookup (unary).
-    #[cfg(feature = "adaptive-metadata-in-dev")]
     fn recurse_into_pred_mumbling_bitmap_contains(
         &mut self,
         m: &'a MumblingBitmapContainsPredicate,
@@ -625,7 +620,6 @@ impl<'a> ExpressionTransform<'a> for ExpressionDepthChecker {
         self.depth_limited(Self::recurse_into_pred_binary, pred)
     }
 
-    #[cfg(feature = "adaptive-metadata-in-dev")]
     fn transform_pred_mumbling_bitmap_contains(
         &mut self,
         pred: &'a MumblingBitmapContainsPredicate,
@@ -659,8 +653,6 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    #[cfg(feature = "adaptive-metadata-in-dev")]
-    use crate::content_tree::mumbling::tests::encode_positions;
     use crate::expressions::VariadicExpressionOp::Coalesce;
     use crate::expressions::{
         Expression, Expression as Expr, MapToStructOptions, OpaqueExpressionOp, OpaquePredicateOp,
@@ -671,6 +663,7 @@ mod tests {
         DirectDataSkippingPredicateEvaluator, DirectPredicateEvaluator,
         IndirectDataSkippingPredicateEvaluator,
     };
+    use crate::mumbling::tests::encode_positions;
     use crate::schema::{DataType, StructType, schema_ref};
 
     #[derive(Debug, PartialEq)]
@@ -851,7 +844,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "adaptive-metadata-in-dev")]
     #[rstest::rstest]
     fn test_transform_pred_mumbling_bitmap_contains_keeps_bitmap(
         #[values(Some("new_col"), None)] replacement: Option<&'static str>,

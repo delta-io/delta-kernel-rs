@@ -2,15 +2,13 @@
 //! [`Expression`] or [`Predicate`] to an engine's native expression format.
 use std::ffi::c_void;
 
-#[cfg(feature = "adaptive-metadata-in-dev")]
-use delta_kernel::expressions::MUMBLING_BITMAP_CONTAINS_NAME;
 use delta_kernel::expressions::{
     ArrayData, BinaryExpression, BinaryExpressionOp, BinaryPredicate, BinaryPredicateOp,
     CaseWhenExpression, ColumnName, Expression, ExpressionRef, ExpressionStructPatch,
-    JunctionPredicate, JunctionPredicateOp, MapData, MapToStructExpression, OpaqueExpression,
-    OpaqueExpressionOpRef, OpaquePredicate, OpaquePredicateOpRef, ParseJsonExpression, Predicate,
-    Scalar, StructData, UnaryExpression, UnaryExpressionOp, UnaryPredicate, UnaryPredicateOp,
-    VariadicExpression, VariadicExpressionOp,
+    JunctionPredicate, JunctionPredicateOp, MUMBLING_BITMAP_CONTAINS_NAME, MapData,
+    MapToStructExpression, OpaqueExpression, OpaqueExpressionOpRef, OpaquePredicate,
+    OpaquePredicateOpRef, ParseJsonExpression, Predicate, Scalar, StructData, UnaryExpression,
+    UnaryExpressionOp, UnaryPredicate, UnaryPredicateOp, VariadicExpression, VariadicExpressionOp,
 };
 
 use super::kernel_visitor::NullTypeTag;
@@ -837,7 +835,6 @@ fn visit_predicate_impl(
         Predicate::Opaque(OpaquePredicate { op, exprs }) => {
             visit_predicate_opaque(visitor, op, exprs, sibling_list_id)
         }
-        #[cfg(feature = "adaptive-metadata-in-dev")]
         Predicate::MumblingBitmapContains(_) => {
             visit_unknown(visitor, sibling_list_id, MUMBLING_BITMAP_CONTAINS_NAME)
         }
@@ -862,9 +859,7 @@ fn visit_predicate_internal(predicate: &Predicate, visitor: &mut EngineExpressio
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "adaptive-metadata-in-dev")]
-    use delta_kernel::expressions::col;
-    use delta_kernel::expressions::{Expression, MapToStructOptions, Scalar, lit};
+    use delta_kernel::expressions::{Expression, MapToStructOptions, Scalar, col, lit};
     use delta_kernel::schema::{IntervalDayToSecondType, IntervalYearToMonthType};
     use rstest::rstest;
 
@@ -1070,7 +1065,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "adaptive-metadata-in-dev")]
     #[test]
     fn visit_predicate_lowers_mumbling_bitmap_contains_to_unknown() {
         let mut builder = TestExpressionBuilder::default();

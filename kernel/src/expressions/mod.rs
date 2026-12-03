@@ -1,12 +1,9 @@
 //! Definitions and functions to create and manipulate kernel expressions
 
 use std::collections::HashSet;
-#[cfg(feature = "adaptive-metadata-in-dev")]
-use std::fmt::Debug;
-use std::fmt::{Display, Formatter};
+use std::fmt::{Debug, Display, Formatter};
 use std::sync::Arc;
 
-#[cfg(feature = "adaptive-metadata-in-dev")]
 use bytes::Bytes;
 use delta_kernel_derive::internal_api;
 use derive_more::From;
@@ -25,12 +22,11 @@ pub(crate) use self::scalars::MONTHS_PER_YEAR;
 pub use self::scalars::{
     ArrayData, DecimalData, IntervalDayTimeData, IntervalYearMonthData, MapData, Scalar, StructData,
 };
-#[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::content_tree::mumbling::MumblingBitmap;
 use crate::kernel_predicates::{
     DirectDataSkippingPredicateEvaluator, DirectPredicateEvaluator,
     IndirectDataSkippingPredicateEvaluator,
 };
+use crate::mumbling::MumblingBitmap;
 use crate::schema::SchemaRef;
 pub use crate::struct_patch::{ExpressionFieldPatch, ExpressionStructPatch};
 use crate::transforms::{ExpressionTransform, transform_output_type};
@@ -540,7 +536,6 @@ pub enum CastMode {
 /// The bitmap (for example an adaptiveMetadata manifest deletion vector) is parsed when the
 /// predicate is built. The predicate is NULL when `value` is NULL, and FALSE for a `value` outside
 /// 0 to 2,097,151, the values a Mumbling bitmap can hold.
-#[cfg(feature = "adaptive-metadata-in-dev")]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MumblingBitmapContainsPredicate {
     bitmap: ParsedMumblingBitmap,
@@ -549,11 +544,11 @@ pub struct MumblingBitmapContainsPredicate {
 
 /// A serialized Mumbling bitmap and its parse. Serializes as its bytes and parses them again on
 /// deserialization.
-#[cfg(feature = "adaptive-metadata-in-dev")]
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(try_from = "Vec<u8>", into = "Vec<u8>")]
 struct ParsedMumblingBitmap {
     bytes: Bytes,
+    #[cfg_attr(not(feature = "default-engine-base"), allow(dead_code))]
     parsed: Arc<MumblingBitmap>,
 }
 
@@ -743,7 +738,6 @@ pub enum Predicate {
     Junction(JunctionPredicate),
     /// Whether a serialized Mumbling bitmap contains a value. See
     /// [`MumblingBitmapContainsPredicate`].
-    #[cfg(feature = "adaptive-metadata-in-dev")]
     MumblingBitmapContains(MumblingBitmapContainsPredicate),
     /// A predicate that the engine defines and implements. Kernel interacts with the predicate
     /// only through methods provided by the [`OpaquePredicateOp`] trait.
@@ -1027,7 +1021,6 @@ impl CastMode {
     }
 }
 
-#[cfg(feature = "adaptive-metadata-in-dev")]
 impl MumblingBitmapContainsPredicate {
     pub(crate) fn try_new(
         bitmap: impl Into<Bytes>,
@@ -1040,6 +1033,7 @@ impl MumblingBitmapContainsPredicate {
     }
 
     /// The parsed bitmap.
+    #[cfg_attr(not(feature = "default-engine-base"), allow(dead_code))]
     pub(crate) fn bitmap(&self) -> &MumblingBitmap {
         &self.bitmap.parsed
     }
@@ -1058,7 +1052,6 @@ impl MumblingBitmapContainsPredicate {
     }
 }
 
-#[cfg(feature = "adaptive-metadata-in-dev")]
 impl ParsedMumblingBitmap {
     fn try_new(bytes: Bytes) -> KernelResult<Self> {
         let parsed = MumblingBitmap::deserialize(bytes.clone()).map_err(|e| {
@@ -1073,7 +1066,6 @@ impl ParsedMumblingBitmap {
     }
 }
 
-#[cfg(feature = "adaptive-metadata-in-dev")]
 impl TryFrom<Vec<u8>> for ParsedMumblingBitmap {
     type Error = KernelError;
 
@@ -1082,21 +1074,18 @@ impl TryFrom<Vec<u8>> for ParsedMumblingBitmap {
     }
 }
 
-#[cfg(feature = "adaptive-metadata-in-dev")]
 impl From<ParsedMumblingBitmap> for Vec<u8> {
     fn from(bitmap: ParsedMumblingBitmap) -> Self {
         bitmap.bytes.to_vec()
     }
 }
 
-#[cfg(feature = "adaptive-metadata-in-dev")]
 impl PartialEq for ParsedMumblingBitmap {
     fn eq(&self, other: &Self) -> bool {
         self.bytes == other.bytes
     }
 }
 
-#[cfg(feature = "adaptive-metadata-in-dev")]
 impl Debug for ParsedMumblingBitmap {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "MumblingBitmap({} bytes)", self.bytes.len())
@@ -1105,8 +1094,8 @@ impl Debug for ParsedMumblingBitmap {
 
 /// The name a [`Predicate::MumblingBitmapContains`] is lowered to where a boundary has no node for
 /// it and must pass it as [`Predicate::Unknown`].
-#[cfg(feature = "adaptive-metadata-in-dev")]
 #[internal_api]
+#[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
 pub(crate) const MUMBLING_BITMAP_CONTAINS_NAME: &str = "mumbling_bitmap_contains";
 
 impl JunctionPredicate {
@@ -1426,7 +1415,6 @@ impl Predicate {
 
     /// Creates a predicate that is TRUE when the serialized Mumbling bitmap `bitmap` contains
     /// `value`, failing if `bitmap` does not parse. See [`MumblingBitmapContainsPredicate`].
-    #[cfg(feature = "adaptive-metadata-in-dev")]
     #[internal_api]
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     pub(crate) fn try_mumbling_bitmap_contains(
@@ -1693,7 +1681,6 @@ impl Display for Predicate {
                 };
                 write!(f, "{op}({})", format_child_list(preds))
             }
-            #[cfg(feature = "adaptive-metadata-in-dev")]
             MumblingBitmapContains(MumblingBitmapContainsPredicate { bitmap, value }) => {
                 let len = bitmap.bytes.len();
                 write!(f, "MUMBLING_BITMAP_CONTAINS(<{len} bytes>, {value})")
@@ -1928,14 +1915,13 @@ mod tests {
         use std::sync::Arc;
 
         use super::assert_roundtrip;
-        #[cfg(feature = "adaptive-metadata-in-dev")]
-        use crate::content_tree::mumbling::tests::encode_positions;
         use crate::expressions::scalars::{ArrayData, DecimalData, MapData, StructData};
         use crate::expressions::{
             BinaryExpressionOp, BinaryPredicateOp, ColumnName, Expression,
             ExpressionStructPatchBuilder, MapToStructOptions, Predicate, Scalar, UnaryExpressionOp,
             col, column_name, expr, lit, null_lit,
         };
+        use crate::mumbling::tests::encode_positions;
         use crate::schema::{ArrayType, DataType, DecimalType, MapType, schema_ref};
         use crate::unit_test_utils::assert_result_error_with_message;
 
@@ -2069,7 +2055,6 @@ mod tests {
             }
         }
 
-        #[cfg(feature = "adaptive-metadata-in-dev")]
         #[test]
         fn test_mumbling_bitmap_contains_roundtrip_and_display() {
             let bitmap = encode_positions(&[1]);
@@ -2085,7 +2070,6 @@ mod tests {
             );
         }
 
-        #[cfg(feature = "adaptive-metadata-in-dev")]
         #[test]
         fn test_mumbling_bitmap_contains_rejects_unparseable_bitmap() {
             assert_result_error_with_message(
