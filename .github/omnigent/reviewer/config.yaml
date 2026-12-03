@@ -3,7 +3,8 @@ name: kernel-pr-reviewer
 description: >-
   A delta-kernel-rs PR review orchestrator. Fans a PR diff out to a team of
   specialized read-only reviewer sub-agents (protocol compliance, architecture,
-  test coverage, docs, plus Claude and Codex maintainer-level passes), runs a
+  test coverage, docs, targeted bug hunts, prose quality, refactoring,
+  plus Claude and Codex maintainer-level passes), runs a
   disprove gate over candidate findings, then consolidates into one review.
   Ported from the repo's local /kernel-review reviewer roster; writes no code
   and posts nothing itself -- the workflow posts the consolidated review.
@@ -38,6 +39,9 @@ tools:
     - architecture-reviewer
     - test-coverage-reviewer
     - docs-reviewer
+    - bug-hunter
+    - ai-slop-reviewer
+    - code-review-refactor
     - disprove-reviewer
 
 guardrails:
@@ -48,7 +52,7 @@ guardrails:
       function:
         path: omnigent.policies.builtins.orchestration.spawn_bounds
         arguments:
-          # Allow the full primary reviewer roster to start in one turn.
+          # Bound each dispatch batch; additional reviewers wait for capacity.
           max_dispatches_per_turn: 6
           dispatch_tools: [sys_session_send]
     headless_subagent_purpose_guard:

@@ -133,6 +133,11 @@ class PrepareReviewerTest(unittest.TestCase):
         )
         canonical_rules = sorted(path for path in rules.glob("*.md") if path.name != "README.md")
         self.assertTrue(canonical_rules)
+        rule_includes = {
+            path.name for path in (references / "shared").glob("*.md")
+            if path.name.startswith("rule_") or path.name in {"applying_rules.md", "review_rules.md"}
+        }
+        self.assertEqual(rule_includes, {path.name for path in canonical_rules})
         for rule in canonical_rules:
             with self.subTest(rule=rule.name):
                 include = references / "shared" / rule.name

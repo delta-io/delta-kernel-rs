@@ -1,0 +1,1 @@
+../../../../../.agents/skills/delta-kernel-review/references/ai-slop-reviewer.md
