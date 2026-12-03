@@ -745,7 +745,7 @@ fn get_rebaseable_commits_at_the_version_after_the_last_winner() -> Result<()> {
 
     let rebased = conflicted.get_rebaseable(engine, &winners)?;
 
-    assert_eq!(rebased.state.read_snapshot()?.version(), 2);
+    assert_eq!(rebased.read_snapshot()?.version(), 2);
     let committed = rebased.commit(engine)?.unwrap_committed();
     assert_eq!(committed.commit_version(), 3);
     assert_eq!(commits.load(Ordering::SeqCst), 2);

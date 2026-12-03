@@ -17,7 +17,7 @@ impl ConflictedTransaction<UpdateTable, Imperative> {
     /// transaction on any error, including the error for an earlier attempt that landed.
     /// `winners` must start at the conflict version, as those of [`Self::get_winning_commits`] do.
     /// The new transaction reads the snapshot at [`WinningCommits::end_version`], so its commit
-    /// tries the next version.
+    /// tries the next version. [`Transaction::read_snapshot`] returns that snapshot.
     ///
     /// The new transaction keeps the operation and its parameters, the engine info,
     /// `data_change`, the blind-append flag, the `txnId`, the committer, the dedup-validation

@@ -7,7 +7,6 @@ use super::{ExecutionMode, Transaction, UpdateTable};
 use super::{
     ManifestWrite, manifest_commit_state::ManifestCommitState, root_manifest_file::RootManifestFile,
 };
-use crate::KernelResult;
 use crate::error::KernelError;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::table_features::TableFeature;
@@ -15,6 +14,7 @@ use crate::table_features::TableFeature;
 use crate::utils::require;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::{Engine, FileMeta};
+use crate::{KernelResult, SnapshotRef};
 
 // =============================================================================
 // Update table transactions only
@@ -23,6 +23,18 @@ impl<MODE: ExecutionMode> Transaction<UpdateTable, MODE> {
     // -------------------------------------------------------------------------
     // Public API
     // -------------------------------------------------------------------------
+
+    /// The snapshot that this transaction reads. Its commit tries the version after it.
+    ///
+    /// # Errors
+    ///
+    /// An internal error if the transaction has no read snapshot. Every update-table transaction
+    /// has one.
+    pub fn read_snapshot(&self) -> KernelResult<&SnapshotRef> {
+        self.state.read_snapshot_opt.as_ref().ok_or_else(|| {
+            KernelError::internal_error("An update-table transaction has no read snapshot")
+        })
+    }
 
     /// Remove domain metadata from the Delta log.
     /// If the domain exists in the Delta log, this creates a tombstone to logically delete
