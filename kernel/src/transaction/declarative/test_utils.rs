@@ -1,11 +1,16 @@
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
+
+use serde_json::{Value, json};
 
 use crate::KernelResult;
 use crate::arrow::array::RecordBatch;
+use crate::arrow::compute::concat_batches;
+use crate::engine::arrow_conversion::TryIntoArrow;
 use crate::engine::arrow_data::{EngineDataArrowExt, fix_nested_null_masks};
 use crate::engine::sync::plan::ScopedSyncPlanExecutor;
-use crate::expressions::{Expression, Scalar, StructData, col, lit};
-use crate::plans::{Operation, PlanBuilder, PlanExecutor, RelationRef};
+use crate::expressions::{Expression, Scalar, col};
+use crate::plans::{Operation, PlanBuilder, PlanExecutor, RelationRef, ScopedPlanExecutor};
+use crate::scan::log_replay::TAGS_NAME;
 use crate::schema::{DataType, SchemaRef, lazy_schema_ref, schema_ref};
 
 /// Table-specific statistics schema used by the staged-action fixtures.
@@ -17,15 +22,69 @@ pub(super) static STATS_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 };
 
 /// Metadata actions accepted by the shared staged-relation fixtures.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) enum StagedAction {
-    Add(Option<&'static str>, Option<i64>, Option<i64>),
-    Remove(Option<&'static str>, Option<i64>),
-    AddWithStats(&'static str, Stats),
+    Add {
+        path: Option<&'static str>,
+        size: Option<i64>,
+        modified: Option<i64>,
+        stats: Option<Stats>,
+        tags: Option<Value>,
+        stats_schema: Option<SchemaRef>,
+    },
+    Remove {
+        path: Option<&'static str>,
+        size: Option<i64>,
+    },
+}
+
+impl StagedAction {
+    /// Includes tags in this add's metadata and schema.
+    pub(super) fn with_tags(mut self, value: Value) -> Self {
+        let Self::Add { tags, .. } = &mut self else {
+            panic!("Tags are only supported on staged adds");
+        };
+        *tags = Some(value);
+        self
+    }
+
+    /// Overrides the statistics schema for this add.
+    pub(super) fn with_stats_schema(mut self, schema: SchemaRef) -> Self {
+        let Self::Add { stats_schema, .. } = &mut self else {
+            panic!("Statistics are only supported on staged adds");
+        };
+        *stats_schema = Some(schema);
+        self
+    }
+
+    fn schema(&self) -> SchemaRef {
+        match self {
+            Self::Add {
+                tags, stats_schema, ..
+            } => {
+                let schema = schema_ref! {
+                    nullable "stats": (stats_schema.as_ref().unwrap_or(&STATS_SCHEMA).clone()),
+                    nullable "path": STRING,
+                    not_null "partitionValues": { STRING => nullable STRING },
+                    nullable "size": LONG,
+                    nullable "modificationTime": LONG,
+                };
+                if tags.is_some() {
+                    schema_ref! {
+                        ..(schema.fields()),
+                        nullable TAGS_NAME: { STRING => nullable STRING },
+                    }
+                } else {
+                    schema
+                }
+            }
+            Self::Remove { .. } => schema_ref! { nullable "path": STRING, nullable "size": LONG },
+        }
+    }
 }
 
 /// Statistics for the physical column named `physical.id`; `null_parent` masks the stats struct.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct Stats {
     pub num_records: Option<i64>,
     pub null_count: Option<i64>,
@@ -34,77 +93,129 @@ pub(super) struct Stats {
     pub null_parent: bool,
 }
 
-/// Materializes `action` in `executor` and returns its retained relation.
+impl Stats {
+    /// Constructs statistics with only the physical row count populated.
+    pub(super) fn with_num_records(num_records: i64) -> Self {
+        Self {
+            num_records: Some(num_records),
+            ..Self::default()
+        }
+    }
+}
+
+/// Constructs an add with no optional metadata.
+pub(super) fn add(
+    path: Option<&'static str>,
+    size: Option<i64>,
+    modified: Option<i64>,
+) -> StagedAction {
+    StagedAction::Add {
+        path,
+        size,
+        modified,
+        stats: None,
+        tags: None,
+        stats_schema: None,
+    }
+}
+
+/// Constructs an add with statistics and default file metadata.
+pub(super) fn add_with_stats(path: &'static str, stats: Stats) -> StagedAction {
+    StagedAction::Add {
+        path: Some(path),
+        size: Some(10),
+        modified: Some(100),
+        stats: Some(stats),
+        tags: None,
+        stats_schema: None,
+    }
+}
+
+/// Constructs a remove with the supplied optional field values.
+pub(super) fn remove(path: Option<&'static str>, size: Option<i64>) -> StagedAction {
+    StagedAction::Remove { path, size }
+}
+
+/// Materializes a nonempty batch of actions with matching schemas as one retained relation.
 pub(super) fn make_ref(
     executor: &ScopedSyncPlanExecutor,
-    action: &StagedAction,
+    actions: &[StagedAction],
 ) -> KernelResult<RelationRef> {
-    let (name, input) = match action {
-        StagedAction::Add(path, size, modified) => ("adds", fields_input(*path, *size, *modified)?),
-        StagedAction::Remove(path, size) => (
-            "removes",
-            PlanBuilder::values(
-                schema_ref! { nullable "path": STRING, nullable "size": LONG },
-                vec![vec![string(*path), long(*size)]],
-            )?,
-        ),
-        StagedAction::AddWithStats(path, stats) => {
-            let stats_schema = STATS_SCHEMA.clone();
-            let leaf = |v| -> KernelResult<Scalar> {
-                Ok(Scalar::Struct(StructData::try_new(
-                    schema_ref! { nullable "physical.id": LONG },
-                    vec![long(v)],
-                )?))
-            };
-            let values = Scalar::Struct(StructData::try_new(
-                stats_schema.clone(),
-                vec![
-                    long(stats.num_records),
-                    leaf(stats.null_count)?,
-                    leaf(stats.min)?,
-                    leaf(stats.max)?,
-                ],
-            )?);
-            let schema = schema_ref! {
-                nullable "path": STRING, nullable "size": LONG, nullable "modificationTime": LONG,
-                nullable "stats": (stats_schema),
-            };
-            let mut input = PlanBuilder::values(
-                schema.clone(),
-                vec![vec![(*path).into(), 1i64.into(), 1i64.into(), values]],
-            )?;
-            if stats.null_parent {
-                // Exercise populated child buffers under a null parent.
-                input = input.project(
-                    Expression::struct_from([
-                        col!("path"),
-                        col!("size"),
-                        col!("modificationTime"),
-                        Expression::struct_with_nullability_from(
-                            [
-                                col!("stats.numRecords"),
-                                col!("stats.nullCount"),
-                                col!("stats.minValues"),
-                                col!("stats.maxValues"),
-                            ],
-                            lit(false),
-                        ),
-                    ]),
-                    schema,
-                )?;
+    let first = actions
+        .first()
+        .expect("A staged relation needs at least one action");
+    let schema = first.schema();
+    for action in actions.iter().skip(1) {
+        assert_eq!(
+            action.schema(),
+            schema,
+            "Staged actions must have matching schemas"
+        );
+    }
+    let rows = actions.iter().map(|action| match action {
+        StagedAction::Add {
+            path,
+            size,
+            modified,
+            stats,
+            tags,
+            ..
+        } => json!({
+            "path": path, "size": size, "modificationTime": modified,
+            "partitionValues": {}, "tags": tags,
+            "stats": stats.as_ref().map(|stats| json!({
+                "numRecords": stats.num_records,
+                "nullCount": {"physical.id": stats.null_count},
+                "minValues": {"physical.id": stats.min},
+                "maxValues": {"physical.id": stats.max},
+            })),
+            "statsValid": stats.as_ref().is_some_and(|stats| !stats.null_parent),
+        }),
+        StagedAction::Remove { path, size } => json!({"path": path, "size": size}),
+    });
+    let mask_stats = actions
+        .iter()
+        .any(|action| matches!(action, StagedAction::Add { stats: Some(stats), .. } if stats.null_parent));
+    let mut input = rows_input(
+        if mask_stats {
+            schema_ref! { ..(schema.fields()), not_null "statsValid": BOOLEAN }
+        } else {
+            schema.clone()
+        },
+        rows,
+    )?;
+    if mask_stats {
+        let StagedAction::Add { stats_schema, .. } = first else {
+            panic!("Only staged adds have statistics");
+        };
+        let stats_schema = stats_schema.as_ref().unwrap_or(&STATS_SCHEMA);
+        // Exercise populated child buffers under a null parent.
+        let fields = schema.fields().map(|field| {
+            if field.name() == "stats" {
+                Expression::struct_with_nullability_from(
+                    stats_schema
+                        .fields()
+                        .map(|field| Expression::column(["stats", field.name()])),
+                    col!("statsValid"),
+                )
+            } else {
+                Expression::column([field.name()])
             }
-            ("adds", input)
-        }
-    };
-    let plan = input.build()?;
-    let schema = plan.schema.clone();
-    let mut batches = executor
-        .execute_op(Operation::QueryPlan(plan))?
-        .into_data()?;
-    let batch = batches.next().unwrap()?;
-    assert!(batches.next().is_none());
+        });
+        input = input.project(Expression::struct_from(fields), schema.clone())?;
+    }
+    let batches = executor
+        .execute_op(Operation::QueryPlan(input.build()?))?
+        .into_data()?
+        .map(|batch| batch?.try_into_record_batch())
+        .collect::<KernelResult<Vec<_>>>()?;
+    let batch = concat_batches(&Arc::new(schema.as_ref().try_into_arrow()?), &batches)?;
     // Arrow leaf visitors require parent validity to be propagated to child buffers.
-    let batch = RecordBatch::from(fix_nested_null_masks(batch.try_into_record_batch()?.into()));
+    let batch = RecordBatch::from(fix_nested_null_masks(batch.into()));
+    let name = match first {
+        StagedAction::Add { .. } => "adds",
+        StagedAction::Remove { .. } => "removes",
+    };
     executor.create_ref(name, schema, batch)
 }
 
@@ -126,6 +237,27 @@ pub(super) fn fields_input(
             Scalar::Null(DataType::from(STATS_SCHEMA.clone())),
         ]],
     )
+}
+
+/// Parses JSON rows into a retained relation with the supplied action schema.
+pub(super) fn stage_rows(
+    executor: &ScopedSyncPlanExecutor,
+    schema: SchemaRef,
+    rows: impl IntoIterator<Item = Value>,
+) -> KernelResult<RelationRef> {
+    executor.execute_and_retain("staged", rows_input(schema, rows)?.build()?)
+}
+
+fn rows_input(
+    schema: SchemaRef,
+    rows: impl IntoIterator<Item = Value>,
+) -> KernelResult<PlanBuilder> {
+    let rows = rows
+        .into_iter()
+        .map(|row| vec![row.to_string().into()])
+        .collect();
+    PlanBuilder::values(schema_ref! { not_null "json": STRING }, rows)?
+        .project(Expression::parse_json(col!("json"), schema.clone()), schema)
 }
 
 fn string(value: Option<&str>) -> Scalar {
