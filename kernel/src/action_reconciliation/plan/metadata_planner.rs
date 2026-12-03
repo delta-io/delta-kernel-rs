@@ -336,15 +336,16 @@ impl<'a> MetadataPlanner<'a> {
 
         // Decide what kind of stats to read from the file by transforming `ADD_SCHEMA` based on the
         // `file_schema` and table-derived stats schema.
-        let prefer_json_stats = get_type_of(STATS) == Some(&DataType::STRING)
-            && (self.prefer_reading_json_over_structured_stats
-                || (self.stats.synthesize_json
-                    && self.output_stats_schema.is_none()
-                    && self.stats_filter.is_none()));
+        let has_json_stats = get_type_of(STATS) == Some(&DataType::STRING);
+        let needs_only_json_stats = self.stats.synthesize_json
+            && self.output_stats_schema.is_none()
+            && self.stats_filter.is_none();
+        let read_json_stats = has_json_stats
+            && (self.prefer_reading_json_over_structured_stats || needs_only_json_stats);
         let (patch, stats_kind) = match (self.stats_schema.as_ref(), get_type_of(STATS_PARSED)) {
             // Parsed statistics are requested and present in the file
             (Some(required_stats), Some(DataType::Struct(file_parsed_stats)))
-                if !prefer_json_stats
+                if !read_json_stats
                     && file_parsed_stats.contains(NUM_RECORDS)
                     && LogSegment::structs_have_compatible_types(
                         file_parsed_stats,
