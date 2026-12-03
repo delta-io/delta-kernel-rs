@@ -9,6 +9,7 @@ mod clustered;
 mod column_defaults;
 mod column_mapping;
 mod commit_info;
+mod conflict_retry;
 mod domain_metadata;
 #[cfg(feature = "arrow-60")]
 mod file;
