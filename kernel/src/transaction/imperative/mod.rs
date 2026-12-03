@@ -843,14 +843,14 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use ::test_utils::get_column;
+    use ::test_utils::{get_column, read_actions_from_commit};
     use rstest::rstest;
 
     use super::*;
     use crate::actions::{ADD_SCHEMA, MAX_VALUES, MIN_VALUES, NULL_COUNT, NUM_RECORDS};
     use crate::arrow::array::builder::{MapBuilder, MapFieldNames, StringBuilder};
     use crate::arrow::array::{
-        ArrayRef, BooleanArray, Int64Array, StringArray, StructArray, new_null_array,
+        Array, ArrayRef, BooleanArray, Int64Array, StringArray, StructArray, new_null_array,
     };
     use crate::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
     use crate::arrow::record_batch::RecordBatch;
@@ -864,6 +864,7 @@ mod tests {
     use crate::scan::log_replay::PATH_NAME;
     use crate::schema::{MapType, column_name, schema};
     use crate::table_configuration::TableConfiguration;
+    use crate::table_features::ColumnMappingMode;
     use crate::table_properties::APPEND_ONLY;
     use crate::transaction::create_table::create_table;
     use crate::transaction::operation::UpdateTableOperation;
@@ -1202,6 +1203,95 @@ mod tests {
             data_change
         );
         assert!(adds.next().is_none());
+        Ok(())
+    }
+
+    fn add_files_metadata_with_stats(
+        stats_schema: &StructType,
+        input: &str,
+    ) -> Box<dyn EngineData> {
+        let arrow_schema: ArrowSchema = stats_schema.try_into_arrow().unwrap();
+        let mut reader = crate::arrow::json::ReaderBuilder::new(Arc::new(arrow_schema))
+            .build(input.as_bytes())
+            .unwrap();
+        let stats = StructArray::from(reader.next().unwrap().unwrap());
+        let metadata = create_valid_add_file_batch(false);
+        let index = metadata.schema().index_of("stats").unwrap();
+        let mut fields = metadata.schema().fields().to_vec();
+        let mut columns = metadata.columns().to_vec();
+        fields[index] = Arc::new(crate::arrow::datatypes::Field::new(
+            "stats",
+            stats.data_type().clone(),
+            true,
+        ));
+        columns[index] = Arc::new(stats);
+        let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap();
+        Box::new(ArrowEngineData::new(batch))
+    }
+
+    #[rstest]
+    #[case::unmapped(ColumnMappingMode::None, "none")]
+    #[case::mapped(ColumnMappingMode::Name, "name")]
+    fn api_generated_collation_schema_serializes_both_bounds_with_physical_names(
+        #[case] mapping_mode: ColumnMappingMode,
+        #[case] mapping_property: &str,
+    ) -> Result<()> {
+        // GIVEN: an API-generated stats schema for a nested string, with optional column mapping.
+        let directory = tempfile::tempdir().map_err(KernelError::from)?;
+        let table_url = url::Url::from_directory_path(directory.path()).unwrap();
+        let engine = SyncEngine::new();
+        let mut transaction = create_table(
+            table_url.as_str(),
+            schema_ref! { nullable "logical.with.dot": { nullable "name": STRING } },
+            "test",
+            true,
+        )
+        .with_table_properties([("delta.columnMapping.mode", mapping_property)])
+        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+        assert!(!transaction.effective_table_config.has_collations_feature());
+        let logical_schema = transaction.effective_table_config.logical_schema_ref();
+        let parent = logical_schema.field("logical.with.dot").unwrap();
+        let DataType::Struct(children) = parent.data_type() else {
+            panic!("expected struct");
+        };
+        let physical_parent = parent.physical_name(mapping_mode).to_owned();
+        let physical_child = children
+            .field("name")
+            .unwrap()
+            .physical_name(mapping_mode)
+            .to_owned();
+        if mapping_mode == ColumnMappingMode::Name {
+            assert_ne!(physical_parent, "logical.with.dot");
+            assert_ne!(physical_child, "name");
+        }
+        let stats_schema = transaction.stats_schema_with_collations(&["ICU.en_US.72".into()])?;
+        let input = serde_json::json!({
+            "numRecords": 2,
+            "statsWithCollation": {"ICU.en_US.72": {
+                "minValues": {(physical_parent.as_str()): {(physical_child.as_str()): "Alice"}},
+                "maxValues": {(physical_parent.as_str()): {(physical_child.as_str()): "Zoe"}}
+            }}
+        });
+        // WHEN: typed add-files metadata uses the exact schema returned by the new API.
+        transaction.add_files(add_files_metadata_with_stats(
+            &stats_schema,
+            &input.to_string(),
+        ));
+        transaction.commit(&engine)?.unwrap_committed();
+
+        // THEN: both collation bounds survive under the mapped physical path.
+        let adds = read_actions_from_commit(&table_url, 0, "add").unwrap();
+        let stats: serde_json::Value =
+            serde_json::from_str(adds[0]["stats"].as_str().unwrap()).map_err(KernelError::from)?;
+        let collation = &stats["statsWithCollation"]["ICU.en_US.72"];
+        assert_eq!(
+            collation["minValues"][&physical_parent][&physical_child],
+            "Alice"
+        );
+        assert_eq!(
+            collation["maxValues"][&physical_parent][&physical_child],
+            "Zoe"
+        );
         Ok(())
     }
 
