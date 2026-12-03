@@ -30,9 +30,8 @@ impl CheckpointWriter {
 
     /// Builds the rows for a single-part V1 checkpoint.
     ///
-    /// Shares source planning and typed metadata conversion with scans. File writing and
-    /// publication remain with the caller. Statistics and parsed partition values follow the
-    /// writer's configuration.
+    /// Shares source planning and typed metadata conversion with scans. File writing remains
+    /// with the caller. Statistics and parsed partition values follow the writer's configuration.
     #[cfg(test)]
     pub(crate) fn declarative_checkpoint_data_plan(
         &self,
@@ -50,6 +49,8 @@ impl CheckpointWriter {
         self.metadata_planner(ActionSet::ALL)?
             .with_checkpoint_info(self.snapshot.checkpoint_info(engine)?)
             .replay()?
+            // Retention follows replay so expired removes and deleted domains still
+            // suppress older state.
             .filter(Predicate::and(
                 file_retention_predicate(self.deleted_file_retention_timestamp()?),
                 non_content_retention_predicate(self.get_transaction_expiration_timestamp()?),
@@ -63,7 +64,7 @@ impl CheckpointWriter {
         let config = self.snapshot.table_configuration();
         let segment = self.snapshot.log_segment();
         let parsed_partitions = context.stats_config.write_stats_as_struct;
-        // Omit VARIANT bounds from synthesized JSON: TO_JSON does not encode them as Z85.
+        // TODO(#4276): Support Z85-encoded VARIANT bounds in synthesized JSON stats.
         let stats = StatsOptions {
             synthesize_json: context.stats_config.write_stats_as_json,
             #[cfg(feature = "geo-type-in-dev")]
@@ -81,21 +82,23 @@ impl CheckpointWriter {
         let read_stats_schema = stats
             .json_synthesis_schema(config)?
             .or_else(|| output_stats_schema.clone());
-        Ok(MetadataPlanner::new(segment, actions, false)
-            .with_prefer_reading_json_over_structured_stats()
-            .with_stats_schemas(read_stats_schema, output_stats_schema)
-            .with_read_collations(stats.synthesize_json && config.has_collations_feature())
-            .with_stats(stats)
-            .with_partition_values(
-                PartitionValuesOptions {
-                    parsed_struct: parsed_partitions,
-                    ..Default::default()
-                },
-                context
-                    .partition_schema
-                    .clone()
-                    .filter(|_| parsed_partitions),
-            ))
+        Ok(
+            MetadataPlanner::new(segment, actions, /* use_compactions */ false)
+                .with_prefer_reading_json_over_structured_stats()
+                .with_stats_schemas(read_stats_schema, output_stats_schema)
+                .with_read_collations(stats.synthesize_json && config.has_collations_feature())
+                .with_stats(stats)
+                .with_partition_values(
+                    PartitionValuesOptions {
+                        parsed_struct: parsed_partitions,
+                        ..Default::default()
+                    },
+                    context
+                        .partition_schema
+                        .clone()
+                        .filter(|_| parsed_partitions),
+                ),
+        )
     }
 }
 
@@ -111,7 +114,6 @@ fn checkpoint_file_projection(
         .drop(VERSION)
 }
 
-// Retention follows replay so expired removes and deleted domains still suppress older state.
 fn file_retention_predicate(file_cutoff: i64) -> Predicate {
     Predicate::or(
         col!("remove.path").is_null(),
