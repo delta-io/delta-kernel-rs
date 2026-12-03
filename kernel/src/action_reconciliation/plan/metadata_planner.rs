@@ -365,7 +365,7 @@ impl<'a> MetadataPlanner<'a> {
                 )?;
                 let stats_parsed_field = StructField::nullable(STATS_PARSED, stats_schema);
                 let patch = patch.insert_after(STATS, stats_parsed_field);
-                if self.stats.synthesize_json && get_type_of(STATS) == Some(&DataType::STRING) {
+                if self.stats.synthesize_json && has_json_stats {
                     (patch, StatsKind::Both)
                 } else {
                     (patch.drop(STATS), StatsKind::Struct)
