@@ -192,7 +192,7 @@ async fn commit_success_carries_correlation_id() -> delta_kernel::Result<()> {
 
     let success = reporter.take_success();
     assert_eq!(success.commit_version, 0);
-    assert_eq!(success.correlation_id.as_deref(), Some("commit-req-1"));
+    assert_eq!(success.ctx.correlation_id.as_deref(), Some("commit-req-1"));
     Ok(())
 }
 
@@ -223,7 +223,7 @@ async fn create_table_builder_carries_correlation_id(
 
     let success = reporter.take_success();
     assert_eq!(success.commit_version, 0);
-    assert_eq!(success.correlation_id.as_deref(), expected);
+    assert_eq!(success.ctx.correlation_id.as_deref(), expected);
     Ok(())
 }
 
@@ -262,7 +262,7 @@ async fn alter_table_builder_carries_correlation_id(
 
     let success = reporter.take_success();
     assert_eq!(success.commit_version, 1);
-    assert_eq!(success.correlation_id.as_deref(), expected);
+    assert_eq!(success.ctx.correlation_id.as_deref(), expected);
     assert!(!success.data_change);
     Ok(())
 }

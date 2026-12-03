@@ -1165,8 +1165,16 @@ mod tests {
         METRIC_EVENTS.with(|events| *events.borrow_mut() = Some(vec![]));
         let dispatch = create_metrics_dispatch(capture_metric_event);
         tracing_core::dispatcher::with_default(&dispatch, || {
-            delta_kernel::metrics::emit_json_read_completed(3, 100);
-            delta_kernel::metrics::emit_parquet_read_completed(2, 50);
+            delta_kernel::metrics::emit_json_read_completed(
+                delta_kernel::metrics::MetricId::new(),
+                3,
+                100,
+            );
+            delta_kernel::metrics::emit_parquet_read_completed(
+                delta_kernel::metrics::MetricId::new(),
+                2,
+                50,
+            );
         });
         with_metric_events(|events| {
             assert_eq!(
@@ -1279,7 +1287,11 @@ mod tests {
             assert!(!frames[1].is_open);
             assert_eq!(frames[0].span_id, frames[1].span_id);
             METRIC_EVENTS.with(|events| *events.borrow_mut() = Some(vec![]));
-            delta_kernel::metrics::emit_json_read_completed(3, 100);
+            delta_kernel::metrics::emit_json_read_completed(
+                delta_kernel::metrics::MetricId::new(),
+                3,
+                100,
+            );
             with_metric_events(|events| assert_eq!(events.unwrap(), ["json:3:100"]));
         }
     }

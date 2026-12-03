@@ -14,10 +14,10 @@ use super::{
 use crate::expressions::{
     ArrayData, BinaryExpression, BinaryExpressionOp, BinaryPredicate, BinaryPredicateOp,
     ColumnName, DecimalData, Expression, ExpressionFieldPatch, ExpressionStructPatch,
-    JunctionPredicate, JunctionPredicateOp, MapData, MapToStructExpression, MapToStructOptions,
-    OpaqueExpression, OpaquePredicate, ParseJsonExpression, Predicate, Scalar, StructData,
-    UnaryExpression, UnaryExpressionOp, UnaryPredicate, UnaryPredicateOp, VariadicExpression,
-    VariadicExpressionOp,
+    JunctionPredicate, JunctionPredicateOp, MUMBLING_BITMAP_CONTAINS_NAME, MapData,
+    MapToStructExpression, MapToStructOptions, OpaqueExpression, OpaquePredicate,
+    ParseJsonExpression, Predicate, Scalar, StructData, UnaryExpression, UnaryExpressionOp,
+    UnaryPredicate, UnaryPredicateOp, VariadicExpression, VariadicExpressionOp,
 };
 use crate::plans::ir::nodes::{
     Agg, Aggregate, DynamicScan, FileType, Filter, JoinKey, JoinKeyField, JoinKeyType, Operator,
@@ -455,6 +455,10 @@ impl From<&Predicate> for proto_expr::Predicate {
             Predicate::Binary(binary) => Kind::Binary(Box::new(binary.into())),
             Predicate::Junction(junction) => Kind::Junction(junction.into()),
             Predicate::Opaque(opaque) => Kind::Opaque(opaque.into()),
+            // No proto node for Mumbling bitmap lookups; serialize as an opaque unknown.
+            Predicate::MumblingBitmapContains(_) => {
+                Kind::Unknown(MUMBLING_BITMAP_CONTAINS_NAME.to_string())
+            }
             Predicate::Unknown(name) => Kind::Unknown(name.clone()),
         };
         proto_expr::Predicate { kind: Some(kind) }
@@ -1172,6 +1176,7 @@ mod tests {
         DirectDataSkippingPredicateEvaluator, DirectPredicateEvaluator,
         IndirectDataSkippingPredicateEvaluator,
     };
+    use crate::mumbling::tests::encode_positions;
     use crate::plans::ir::nodes::{
         Agg, Aggregate, DynamicScan, FILE_META_SCHEMA, FileType, Filter, JoinKey, JoinKeyField,
         JoinKeyType, Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet,
@@ -1179,6 +1184,7 @@ mod tests {
     };
     use crate::plans::ir::plan::{Plan, PlanNode};
     use crate::plans::proto::expressions::expression::Kind as ExprKind;
+    use crate::plans::proto::expressions::predicate::Kind as PredKind;
     use crate::plans::proto::{
         expressions as proto_expr, operation as proto_op, plan as proto_plan,
         schema as proto_schema,
@@ -2027,6 +2033,16 @@ mod tests {
             Kind::Unknown(_) => "unknown",
         };
         assert_eq!(kind, expected);
+    }
+
+    #[test]
+    fn from_mumbling_bitmap_contains_lowers_to_unknown() {
+        let pred =
+            Predicate::try_mumbling_bitmap_contains(encode_positions(&[1]), col!("value")).unwrap();
+        assert_eq!(
+            proto_expr::Predicate::from(&pred).kind,
+            Some(PredKind::Unknown("mumbling_bitmap_contains".to_string()))
+        );
     }
 
     #[test]

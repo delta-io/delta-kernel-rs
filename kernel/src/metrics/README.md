@@ -71,8 +71,9 @@ warning-eligible work, so it may run under the lock directly.) See
 
 ## Adding an event
 
-1. Define the struct + `SPAN_NAME` in `events.rs`; add a `MetricEvent` variant and its
-   `into_failure` arm.
+1. Define the struct with a `MetricContext` and `SPAN_NAME` in `events.rs`; add a `MetricEvent`
+   variant, its `context()` arm, and its `into_failure` arm. Preserve the complete context when
+   converting to failure.
 2. For emit, add an `emit_*` helper and a `from_attrs`; register the span name in `on_new_span`
    (`reporter.rs`).
 3. Make each label a strum enum (`serialize_all = "snake_case"`).

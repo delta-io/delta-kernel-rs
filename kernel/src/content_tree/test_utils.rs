@@ -7,8 +7,6 @@ use url::Url;
 
 use crate::actions::MAX_VALUES;
 use crate::arrow::array::{AsArray as _, RecordBatch};
-/// Encodes manifest deletion vector positions as a Mumbling bitmap.
-pub(crate) use crate::content_tree::mumbling::tests::encode_positions as mumbling_bitmap;
 use crate::content_tree::stats::{field_with_id, projected_stats_schema, stats_schema};
 use crate::content_tree::{
     AMT_FORMAT_VERSION, CONTENT_STATS_FIELD_NAME, ContentTreeNodeEntry, DataContentType,
@@ -16,6 +14,8 @@ use crate::content_tree::{
 };
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
 use crate::expressions::{ArrayData, Scalar, StructData};
+/// Encodes manifest deletion vector positions as a Mumbling bitmap.
+pub(crate) use crate::mumbling::tests::encode_positions as mumbling_bitmap;
 use crate::schema::{ArrayType, DataType, StructField, StructType, ToSchema as _, schema_ref};
 use crate::{Engine, EngineData, FileMeta};
 

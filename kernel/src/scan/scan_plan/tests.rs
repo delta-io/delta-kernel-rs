@@ -976,14 +976,17 @@ fn assert_metadata_output_options(
         |event| {
             assert_eq!(event.outcome, ScanPlanOutcome::Plan);
             assert_eq!(
-                event.table_id,
-                scan.snapshot.table_configuration().metadata().id()
+                event.ctx.table_id.as_deref(),
+                Some(scan.snapshot.table_configuration().metadata().id())
             );
-            assert_eq!(event.table_path, scan.snapshot.table_root().as_str());
+            assert_eq!(
+                event.ctx.table_path.as_deref(),
+                Some(scan.snapshot.table_root().as_str())
+            );
             let report = &event.metadata_planning;
             assert_eq!(report.stats, scan.stats);
             assert_eq!(report.partition_values, scan.partition_values_options);
-            assert_eq!(event.correlation_id.as_deref(), Some("scan-plan-test"));
+            assert_eq!(event.ctx.correlation_id.as_deref(), Some("scan-plan-test"));
             let replay_base =
                 checkpoint_version.map_or(ReplayBase::Empty, |_| ReplayBase::Checkpoint);
             assert_eq!(report.replay_base, Some(replay_base));
@@ -1542,10 +1545,13 @@ fn test_declarative_metadata_scan_plan_no_executor_returns_unsupported() -> Resu
         |event| {
             assert_eq!(event.outcome, ScanPlanOutcome::Error);
             assert_eq!(
-                event.table_id,
-                scan.snapshot.table_configuration().metadata().id()
+                event.ctx.table_id.as_deref(),
+                Some(scan.snapshot.table_configuration().metadata().id())
             );
-            assert_eq!(event.table_path, scan.snapshot.table_root().as_str());
+            assert_eq!(
+                event.ctx.table_path.as_deref(),
+                Some(scan.snapshot.table_root().as_str())
+            );
             let report = &event.metadata_planning;
             assert_eq!(report.stats, scan.stats);
             assert_eq!(report.partition_values, scan.partition_values_options);
@@ -1572,10 +1578,13 @@ fn test_declarative_metadata_scan_plan_no_executor_returns_unsupported() -> Resu
             |event| {
                 assert_eq!(event.outcome, ScanPlanOutcome::Empty);
                 assert_eq!(
-                    event.table_id,
-                    scan.snapshot.table_configuration().metadata().id()
+                    event.ctx.table_id.as_deref(),
+                    Some(scan.snapshot.table_configuration().metadata().id())
                 );
-                assert_eq!(event.table_path, scan.snapshot.table_root().as_str());
+                assert_eq!(
+                    event.ctx.table_path.as_deref(),
+                    Some(scan.snapshot.table_root().as_str())
+                );
                 assert!(event.metadata_planning.replay_base.is_none());
                 assert!(event.checkpoint.is_none());
             },
