@@ -102,7 +102,8 @@ BENCH_COMPARISON_DIR=$(mktemp -d "$RUNNER_TEMP/bench-comparison.XXXXXX")
 MERGE_SHA=$(git rev-parse HEAD)
 printf 'Benchmark phase: changes, commit: %s\n' "$MERGE_SHA"
 (cd benchmarks && CRITERION_HOME="$BENCH_RESULTS_DIR/changes/criterion" \
-  cargo bench --locked --bench workload_bench -- --save-baseline changes "$FILTER")
+  cargo bench --locked --features delta_kernel/vendored-protoc \
+    --bench workload_bench -- --save-baseline changes "$FILTER")
 
 # ---------------------------------------------------------------------------
 # 4. Switch to the base branch and benchmark it
@@ -112,7 +113,8 @@ git fetch origin -- "$BASE_REF"
 git checkout FETCH_HEAD
 printf 'Benchmark phase: base, commit: %s\n' "$(git rev-parse HEAD)"
 (cd benchmarks && CRITERION_HOME="$BENCH_RESULTS_DIR/base/criterion" \
-  cargo bench --locked --bench workload_bench -- --save-baseline base "$FILTER")
+  cargo bench --locked --features delta_kernel/vendored-protoc \
+    --bench workload_bench -- --save-baseline base "$FILTER")
 
 # ---------------------------------------------------------------------------
 # 5. Compare baselines with critcmp and format as a markdown comment

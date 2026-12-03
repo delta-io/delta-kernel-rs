@@ -137,8 +137,14 @@ Published DAT benchmark archive, pinned by SHA-256
   -> Criterion samples + existing PR comparison
 ```
 
-The harness uses a defaulted `metadataExecution` field to `ReadConfig`. Omitted fields
-keep existing behavior and benchmark names. Configurations are explicit registry entries:
+The harness uses a defaulted `metadataExecution` field in `ReadConfig`. Omitted fields
+keep existing behavior and benchmark names. The benchmark crate's default `declarative`
+feature enables plan APIs; disabling default features preserves imperative-only builds.
+The registry omits declarative configurations when that feature is disabled and rejects
+workloads with no enabled configuration. `vendored-protoc` is selected explicitly by
+CI or the caller; a supplied `PROTOC` compiler remains supported.
+
+Configurations are explicit registry entries:
 
 | Configuration | Timed operation | Execution engine |
 |---|---|---|
@@ -157,7 +163,8 @@ normalization is excluded from all timings.
 The registry selects these configurations for the published `v1Checkpoint` and
 `v2Checkpoint` cases, including the latter's sidecars. Other workloads retain their
 existing configurations. Both tables already have the `base` tag, so the current CI
-script discovers the additional benchmarks without workflow changes.
+script discovers the additional benchmarks. CI explicitly enables the kernel
+`vendored-protoc` feature to provide the compiler for plan IR generation.
 
 Each runner owns a separate preloaded snapshot. Criterion warm-up makes this a warm
 snapshot/cache measurement, including repeated scan construction, planning, query
@@ -257,10 +264,12 @@ local synthetic benchmark fixtures for iteration before a release.
 ## Validation and follow-up work
 
 The runner tests check live-file identity against imperative scans for full scans,
-partition predicates, data skipping, empty predicates, and time travel. It rejects
-cloud tables for sync configurations before credential lookup and rejects combining
-these configurations with imperative scan parallelism. Existing Kernel declarative
-parity tests cover normalized metadata fields, statistics, and checkpoint variants.
+partition predicates, data skipping, empty predicates, and time travel. They verify
+that synchronous configurations reject cloud and catalog-managed tables before
+credential lookup, reject imperative scan parallelism, and report I/O profiles as
+unavailable. Query submission failures and terminal stream errors fail the benchmark.
+Existing Kernel declarative parity tests cover normalized metadata fields, statistics,
+and checkpoint variants.
 
 Next steps, in order:
 
