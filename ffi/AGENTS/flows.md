@@ -188,6 +188,11 @@ constructors likewise require engine info and `data_change`, with the operation 
 
 `update_table_txn_commit()` and `create_table_txn_commit()` return a `Handle<ExclusiveCommittedTransaction>` that the caller can read via `committed_transaction_version` and `committed_transaction_post_commit_snapshot`, then must release with `free_committed_transaction`. The post-commit snapshot, when present, is a separate `SharedSnapshot` handle that must be freed with `free_snapshot`.
 
+After a commit, `snapshot_write_checksum(post_commit_snapshot, engine)` writes the version checksum
+(CRC) file, mirroring kernel `Snapshot::write_checksum`. It borrows both handles and returns
+`FfiChecksumWriteResult::Written` or `AlreadyExists`, each with an owned snapshot handle to free.
+A table whose CRC cannot be computed fails with `FFIKernelError::ChecksumWriteUnsupported`.
+
 Transaction identifiers can be added before build with the `*_txn_builder_with_transaction_id`
 setters, or after build with `update_table_txn_with_transaction_id` /
 `create_table_txn_with_transaction_id`. The post-build setters consume the transaction on success

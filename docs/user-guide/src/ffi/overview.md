@@ -362,11 +362,12 @@ module is gated behind the `default-engine-base` feature.
 > upgrading across that boundary need to update both the type and the
 > cleanup path.
 
-**Checkpointing**
+**Checkpoints and version checksums**
 
 | Function | Purpose |
 |----------|---------|
 | `checkpoint_snapshot` | Write a checkpoint for the given snapshot |
+| `snapshot_write_checksum` | Write the version checksum (CRC) file for the given snapshot; call it on the post-commit snapshot after every commit |
 
 **Unity Catalog integration**
 

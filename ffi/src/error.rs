@@ -92,6 +92,7 @@ pub enum FFIKernelError {
     UnsupportedFileUriError = 57,
     UnsupportedReferencedFilePathError = 58,
     OriginalCommitsUnavailable = 59,
+    ChecksumWriteUnsupported = 60,
 }
 
 impl From<KernelError> for FFIKernelError {
@@ -171,6 +172,7 @@ impl From<&KernelError> for FFIKernelError {
             KernelError::FileAlreadyExists(_) => FFIKernelError::FileAlreadyExists,
             KernelError::TableAlreadyExistsAtPath(_) => FFIKernelError::TableAlreadyExistsAtPath,
             KernelError::Unsupported(_) => FFIKernelError::UnsupportedError,
+            KernelError::ChecksumWriteUnsupported(_) => FFIKernelError::ChecksumWriteUnsupported,
             KernelError::ParseIntervalError(_) => FFIKernelError::ParseIntervalError,
             KernelError::ChangeDataFeedUnsupported(_) => FFIKernelError::ChangeDataFeedUnsupported,
             KernelError::RowTrackingChangeFeedUnsupported(_) => {
@@ -373,6 +375,9 @@ impl From<EngineExecError> for KernelError {
                 KernelError::TableAlreadyExistsAtPath(message)
             }
             FFIKernelError::UnsupportedError => KernelError::Unsupported(message),
+            FFIKernelError::ChecksumWriteUnsupported => {
+                KernelError::ChecksumWriteUnsupported(message)
+            }
             FFIKernelError::InvalidCheckpoint => KernelError::InvalidCheckpoint(message),
             FFIKernelError::SchemaError => KernelError::Schema(message),
             FFIKernelError::InvalidTransactionStateError => {
@@ -465,6 +470,23 @@ mod error_code_tests {
         assert!(matches!(
             error,
             KernelError::CommitRange(message) if message == "invalid builder mode"
+        ));
+    }
+
+    #[test]
+    fn checksum_write_unsupported_error_has_stable_ffi_mapping() {
+        let error = KernelError::ChecksumWriteUnsupported("indeterminate".to_string());
+        assert_eq!(
+            FFIKernelError::from(error),
+            FFIKernelError::ChecksumWriteUnsupported
+        );
+        assert_eq!(FFIKernelError::ChecksumWriteUnsupported as i32, 60);
+
+        let error: KernelError =
+            exec_error(FFIKernelError::ChecksumWriteUnsupported, "indeterminate").into();
+        assert!(matches!(
+            error,
+            KernelError::ChecksumWriteUnsupported(message) if message == "indeterminate"
         ));
     }
 
