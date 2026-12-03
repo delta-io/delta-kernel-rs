@@ -88,6 +88,7 @@ impl Transaction<UpdateTable, Imperative> {
         self.staged_data_changes
             .remove_files_metadata
             .push(remove_metadata.into());
+        self.commit_attempts.record_staging();
     }
 
     // -------------------------------------------------------------------------
@@ -244,6 +245,7 @@ impl Transaction<UpdateTable, Imperative> {
             .dv_matched_files
             .extend(matched_files.into_iter().map(Arc::new));
         self.staged_data_changes.num_dv_updates += matched_dv_files;
+        self.commit_attempts.record_staging();
         Ok(())
     }
 

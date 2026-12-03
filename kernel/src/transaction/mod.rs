@@ -321,6 +321,8 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     // commit-wide timestamp (in milliseconds since epoch) - used in ICT, `txn` action, etc. to
     // keep all timestamps within the same commit consistent.
     commit_timestamp: i64,
+    // Identifies the commit attempts of this transaction and detects an earlier attempt that landed.
+    commit_attempts: CommitAttempts,
     // User-provided domain metadata additions (via with_domain_metadata API).
     user_domain_metadata_additions: Vec<DomainMetadata>,
     // System-generated domain metadata produced by create-table transforms, e.g. clustering.
@@ -359,6 +361,58 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     // PhantomType marker for transaction state (UpdateTable or CreateTable).
     // Zero-sized; only affects the type system.
     _state: PhantomType<STATE>,
+}
+
+/// Commit-attempt bookkeeping for one transaction.
+///
+/// Every attempt writes the same `commitInfo.txnId`. A conflict retry reads the first winner's
+/// `txnId` and checks whether it is an attempt of this transaction. That check needs to know
+/// whether anything was staged after the first commit call.
+#[derive(Debug)]
+struct CommitAttempts {
+    // The `commitInfo.txnId` of every commit attempt.
+    txn_id: String,
+    // Grows by one on each staging call and on each setter that changes what the commit writes.
+    staging_generation: u64,
+    // The staging generation at the first commit call.
+    first_attempt_generation: Option<u64>,
+}
+
+impl CommitAttempts {
+    fn new() -> Self {
+        Self {
+            txn_id: uuid::Uuid::new_v4().to_string(),
+            staging_generation: 0,
+            first_attempt_generation: None,
+        }
+    }
+
+    fn txn_id(&self) -> &str {
+        &self.txn_id
+    }
+
+    fn record_staging(&mut self) {
+        self.staging_generation += 1;
+    }
+
+    fn start_attempt(&mut self) {
+        self.first_attempt_generation
+            .get_or_insert(self.staging_generation);
+    }
+
+    /// Whether changes were staged after the first commit call.
+    fn staged_after_first_attempt(&self) -> bool {
+        self.first_attempt_generation
+            .is_some_and(|first| first != self.staging_generation)
+    }
+
+    /// The error for an earlier attempt of this transaction that landed at `version`.
+    fn landed_attempt_error(&self, version: Version) -> KernelError {
+        match self.staged_after_first_attempt() {
+            false => KernelError::already_committed(version),
+            true => KernelError::ambiguous_landed_attempt(version),
+        }
+    }
 }
 
 /// The manifest a transaction will write. Root-file and content-tree commits are mutually
@@ -472,6 +526,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         V: Into<String>,
     {
         self.operation_metrics = Some(collect_operation_metadata(metrics));
+        self.commit_attempts.record_staging();
         self
     }
 
@@ -484,6 +539,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     pub fn with_transaction_id(mut self, app_id: String, version: i64) -> Self {
         let set_transaction = SetTransaction::new(app_id, version, Some(self.commit_timestamp));
         self.set_transactions.push(set_transaction);
+        self.commit_attempts.record_staging();
         self
     }
 
@@ -496,6 +552,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     pub fn with_domain_metadata(mut self, domain: String, configuration: String) -> Self {
         self.user_domain_metadata_additions
             .push(DomainMetadata::new(domain, configuration));
+        self.commit_attempts.record_staging();
         self
     }
 
@@ -743,6 +800,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             skip_dedup_validation: common_state.skip_dedup_validation,
             set_transactions,
             commit_timestamp,
+            commit_attempts: CommitAttempts::new(),
             user_domain_metadata_additions: common_state.domain_metadata_additions,
             system_domain_metadata_additions: vec![],
             provided_row_tracking_high_water_mark: None,
@@ -1275,6 +1333,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             Some(self.engine_info.clone()),
             self.is_blind_append,
         );
+        kernel_commit_info.txn_id = Some(self.commit_attempts.txn_id().to_string());
         if let Some(operation_parameters) = self.operation_parameters.clone() {
             kernel_commit_info.set_operation_parameters(operation_parameters);
         }
@@ -1551,8 +1610,6 @@ pub enum CommitResult<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     /// [ConflictedTransaction::conflict_version]). The transaction
     /// is returned so the caller can resolve the conflict (along with the version which
     /// conflicted).
-    // TODO(zach): in order to make the returning of a transaction useful, we need to add APIs to
-    // update the transaction to a new version etc.
     Conflicted(ConflictedTransaction<STATE, MODE>),
     /// An IO (retryable) error occurred during the commit.
     Retryable(RetryableTransaction<STATE, MODE>),
@@ -1566,16 +1623,6 @@ impl<STATE, MODE: ExecutionMode> CommitResult<STATE, MODE> {
 }
 
 impl<STATE: std::fmt::Debug, MODE: ExecutionMode> CommitResult<STATE, MODE> {
-    /// Unwraps the [`ConflictedTransaction`], panicking if the commit did not conflict.
-    #[cfg(test)]
-    #[allow(clippy::panic)]
-    pub fn unwrap_conflicted(self) -> ConflictedTransaction<STATE, MODE> {
-        match self {
-            CommitResult::Conflicted(c) => c,
-            other => panic!("Expected Conflicted, got: {other:?}"),
-        }
-    }
-
     /// Unwraps the [`CommittedTransaction`], panicking if the commit was not successful.
     #[cfg(any(test, feature = "test-utils"))]
     #[allow(clippy::panic)]
@@ -1583,6 +1630,16 @@ impl<STATE: std::fmt::Debug, MODE: ExecutionMode> CommitResult<STATE, MODE> {
         match self {
             CommitResult::Committed(c) => c,
             other => panic!("Expected Committed, got: {other:?}"),
+        }
+    }
+
+    /// Unwraps the [`ConflictedTransaction`], panicking if the commit did not conflict.
+    #[cfg(test)]
+    #[allow(clippy::panic)]
+    pub fn unwrap_conflicted(self) -> ConflictedTransaction<STATE, MODE> {
+        match self {
+            CommitResult::Conflicted(c) => c,
+            other => panic!("Expected Conflicted, got: {other:?}"),
         }
     }
 
@@ -1644,8 +1701,6 @@ impl CommittedTransaction {
 ///
 /// [conflict version]: Self::conflict_version
 /// [winning commits]: Self::get_winning_commits
-///
-/// [conflict version]: Self::conflict_version
 #[derive(Debug)]
 pub struct ConflictedTransaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     transaction: Transaction<STATE, MODE>,
@@ -1786,6 +1841,7 @@ mod tests {
             skip_dedup_validation,
             set_transactions,
             commit_timestamp,
+            commit_attempts,
             user_domain_metadata_additions,
             system_domain_metadata_additions,
             provided_row_tracking_high_water_mark,
@@ -1821,6 +1877,9 @@ mod tests {
         assert!(!skip_dedup_validation);
         assert!(set_transactions.is_empty());
         assert_eq!(commit_timestamp, expected_commit_timestamp);
+        assert!(uuid::Uuid::parse_str(commit_attempts.txn_id()).is_ok());
+        assert_eq!(commit_attempts.staging_generation, 0);
+        assert!(commit_attempts.first_attempt_generation.is_none());
         assert!(user_domain_metadata_additions.is_empty());
         assert!(system_domain_metadata_additions.is_empty());
         assert!(provided_row_tracking_high_water_mark.is_none());

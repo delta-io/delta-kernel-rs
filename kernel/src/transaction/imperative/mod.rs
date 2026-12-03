@@ -89,8 +89,9 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
         ),
         err
     )]
-    pub fn commit(self, engine: &dyn Engine) -> Result<CommitResult<STATE>> {
+    pub fn commit(mut self, engine: &dyn Engine) -> Result<CommitResult<STATE>> {
         let commit_start = Instant::now();
+        self.commit_attempts.start_attempt();
 
         // === Pre-commit validation ===
         self.validate_operation_compatibility()?;
@@ -174,6 +175,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
         commit_info_schema: SchemaRef,
     ) -> Self {
         self.engine_commit_info = Some((engine_commit_info.into(), commit_info_schema));
+        self.commit_attempts.record_staging();
         self
     }
 
@@ -187,6 +189,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
         self.staged_data_changes
             .add_files_metadata
             .push(add_metadata.into());
+        self.commit_attempts.record_staging();
     }
 }
 
