@@ -63,6 +63,9 @@ use crate::transforms::{SchemaTransform, transform_output_type};
 ///   column contains only null values, there are no non-null values to aggregate, so the column has
 ///   no entry in `minValues`/`maxValues`. The `nullCount` entry is still present and equals
 ///   `numRecords`.
+/// - FLOAT and DOUBLE bounds use Delta ordering: all NaNs compare equal and above every non-NaN
+///   value, regardless of sign or payload. Apply this ordering before reducing values;
+///   serialization canonicalizes every NaN to the JSON string `"NaN"`.
 /// - Geometry `minValues`/`maxValues`: the lower-left `(min_x, min_y)` and upper-right `(max_x,
 ///   max_y)` corner points, respectively, of the column's axis-aligned 2D bounding rectangle for
 ///   the file, expressed in the column's CRS. These coordinate bounds do not define scalar ordering
