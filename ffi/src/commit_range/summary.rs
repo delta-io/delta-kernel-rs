@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! commit_range_get_commit_summary_plan(range, engine, snapshot_before_start)
-//!     // or commit_range_get_commit_summary_plan_at_first_version(range, engine, start_snapshot)
+//!     // or commit_range_get_commit_summary_plan_from_version_zero(range, engine)
 //!     // -> SharedCommitSummaryPlan
 //!   -> commit_summary_plan_get_plan(plan)  // -> proto bytes; engine executes them
 //!   -> commit_summary_plan_validate_and_get_commit_summaries(plan, engine, rows, n)
@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 use delta_kernel::commit_range::{
-    CommitRange, CommitSummary, CommitSummaryPlan, RangeBase, SchemaChange, TableState,
+    CommitRange, CommitSummary, CommitSummaryPlan, SchemaChange, TableState,
 };
 use delta_kernel::expressions::{ArrayData, MapData, Scalar, StructData};
 use delta_kernel::schema::{ArrayType, DataType, MapType, SchemaRef, StructField, lazy_schema_ref};
@@ -30,7 +30,7 @@ use crate::{
 
 /// An opaque, shared handle owning a [`CommitSummaryPlan`] produced by
 /// [`commit_range_get_commit_summary_plan`] or
-/// [`commit_range_get_commit_summary_plan_at_first_version`]. The caller owns the handle and
+/// [`commit_range_get_commit_summary_plan_from_version_zero`]. The caller owns the handle and
 /// must pass it to [`commit_summary_plan_validate_and_get_commit_summaries`], which consumes it,
 /// or release it with [`free_commit_summary_plan`].
 #[handle_descriptor(target=CommitSummaryPlan, mutable=false, sized=true)]
@@ -63,10 +63,10 @@ pub enum FfiSchemaChangeKind {
 ///
 /// `snapshot_before_start` must be the snapshot of the range's table at the version before the
 /// range's start version, whatever the range's ordering. Kernel takes the state of the table
-/// from it and does not keep the snapshot. Every commit of the range then reports what it
-/// changed. For a range that starts at version
-/// 0, or whose preceding version can no longer be loaded, use
-/// [`commit_range_get_commit_summary_plan_at_first_version`].
+/// from it and does not keep the snapshot. A range cannot be summarized without it: what its
+/// first commit changed depends on the state before it. For a range that starts at version 0,
+/// which has no version before it, use
+/// [`commit_range_get_commit_summary_plan_from_version_zero`].
 ///
 /// The returned handle borrows from neither `commit_range` nor `snapshot_before_start`. Execute
 /// the plan returned by [`commit_summary_plan_get_plan`], then pass its rows to
@@ -87,38 +87,31 @@ pub unsafe extern "C" fn commit_range_get_commit_summary_plan(
     let result = catch_panic(|| {
         let commit_range = unsafe { commit_range.as_ref() };
         let state = TableState::from_snapshot(unsafe { snapshot_before_start.as_ref() });
-        get_commit_summary_plan_impl(commit_range, RangeBase::BeforeStart(state))
+        get_commit_summary_plan_impl(commit_range, Some(state))
     });
     unsafe { result.into_extern_result(&engine.as_ref()) }
 }
 
-/// Like [`commit_range_get_commit_summary_plan`], for a range that starts at the first version
-/// of the table that can be loaded: version 0, or a version whose predecessor is no longer
-/// available.
+/// Like [`commit_range_get_commit_summary_plan`], for a range that starts at version 0, the
+/// first commit of its table.
 ///
-/// `start_snapshot` must be the snapshot of the range's table at the range's start version,
-/// whatever the range's ordering. Kernel takes the state of the table from it and does not keep
-/// the snapshot. The first commit of the range then reports no schema changes.
-/// For a start version other than 0 that is an assumption, which the documentation of
-/// `RangeBase::AtFirstVersion` in the kernel crate describes: call this only if the version
-/// before the start version cannot be loaded.
+/// No version precedes that commit, so there is no snapshot to pass. The commit creates the
+/// table and reports every top-level column of its schema as added.
 ///
 /// Returns a `CommitRangeError` if the range was built with commit range validation disabled,
-/// or if the snapshot belongs to another table or version.
+/// or if it does not start at version 0.
 ///
 /// # Safety
 ///
 /// Caller is responsible for passing valid handles. All are borrowed for this call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn commit_range_get_commit_summary_plan_at_first_version(
+pub unsafe extern "C" fn commit_range_get_commit_summary_plan_from_version_zero(
     commit_range: Handle<SharedCommitRange>,
     engine: Handle<SharedExternEngine>,
-    start_snapshot: Handle<SharedSnapshot>,
 ) -> ExternResult<Handle<SharedCommitSummaryPlan>> {
     let result = catch_panic(|| {
         let commit_range = unsafe { commit_range.as_ref() };
-        let state = TableState::from_snapshot(unsafe { start_snapshot.as_ref() });
-        get_commit_summary_plan_impl(commit_range, RangeBase::AtFirstVersion(state))
+        get_commit_summary_plan_impl(commit_range, None)
     });
     unsafe { result.into_extern_result(&engine.as_ref()) }
 }
@@ -158,10 +151,9 @@ pub unsafe extern "C" fn commit_summary_plan_get_plan(
 /// does not hold the table's schema as of each commit: a connector knows the schema that the
 /// range starts from, and the schema changes tell what each commit did to it.
 ///
-/// One unknown has no null: for the first commit of a plan built with
-/// [`commit_range_get_commit_summary_plan_at_first_version`], an empty `schemaChanges` and a
-/// false `partitionColumnsChanged` do not say that the commit changed nothing, because the
-/// state of the table before that commit is unknown.
+/// Every commit reports what it changed relative to the table before it. For version 0 that is
+/// an empty table: `schemaChanges` adds every top-level column, and `partitionColumnsChanged` is
+/// true if the table is partitioned. No data file is older than that commit.
 ///
 /// | Column | Type | Meaning |
 /// | :---- | :---- | :---- |
@@ -255,9 +247,9 @@ pub unsafe extern "C" fn free_commit_summary_plan(plan: Handle<SharedCommitSumma
 
 fn get_commit_summary_plan_impl(
     commit_range: &CommitRange,
-    base: RangeBase,
+    before_start: Option<TableState>,
 ) -> Result<Handle<SharedCommitSummaryPlan>> {
-    let plan = commit_range.get_commit_summary_plan(base)?;
+    let plan = commit_range.get_commit_summary_plan(before_start)?;
     Ok(Arc::new(plan).into())
 }
 
@@ -640,7 +632,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plan_at_the_first_version_reports_no_schema_changes_for_its_first_commit() {
+    async fn plan_from_version_zero_reports_the_columns_that_the_first_commit_creates() {
         let (engine, range) = setup(&[CREATE, ADD_COLUMN], 0).await;
         let snapshot = snapshot_at(&engine, 0);
 
@@ -660,23 +652,46 @@ mod tests {
         );
 
         let plan = unsafe {
-            ok_or_panic(commit_range_get_commit_summary_plan_at_first_version(
+            ok_or_panic(commit_range_get_commit_summary_plan_from_version_zero(
                 range.shallow_copy(),
                 engine.shallow_copy(),
-                snapshot.shallow_copy(),
             ))
         };
         let batches = execute(&plan, &engine);
         let summaries = into_batch(ok_or_panic(validate(plan, &engine, batches)));
 
+        // The first commit adds the column that it creates the table with, and the second
+        // commit adds one more.
         assert_eq!(summaries.num_rows(), 2);
         let changes = summaries.column_by_name("schemaChanges").unwrap();
         let changes = changes.as_list::<i32>();
-        assert_eq!(changes.value(0).len(), 0);
+        assert_eq!(changes.value(0).len(), 1);
         assert_eq!(changes.value(1).len(), 1);
 
         unsafe {
             free_snapshot(snapshot);
+            free_commit_range(range);
+            free_engine(engine);
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_for_a_later_start_version_needs_the_snapshot_before_it() {
+        let (engine, range) = setup(&[CREATE, WRITE], 1).await;
+
+        let without_state = unsafe {
+            commit_range_get_commit_summary_plan_from_version_zero(
+                range.shallow_copy(),
+                engine.shallow_copy(),
+            )
+        };
+
+        assert_extern_result_error_contains(
+            without_state,
+            FFIKernelError::CommitRangeError,
+            "a commit range that starts at version 1 needs the table state at version 0",
+        );
+        unsafe {
             free_commit_range(range);
             free_engine(engine);
         }

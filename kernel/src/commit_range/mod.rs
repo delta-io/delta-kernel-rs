@@ -82,7 +82,7 @@ use delta_kernel_derive::internal_api;
 #[cfg(feature = "declarative-cdf-in-dev")]
 pub use schema_changes::SchemaChange;
 #[cfg(feature = "declarative-cdf-in-dev")]
-pub use summary::{CommitSummary, CommitSummaryPlan, RangeBase, TableState};
+pub use summary::{CommitSummary, CommitSummaryPlan, TableState};
 use url::Url;
 
 use crate::actions::{

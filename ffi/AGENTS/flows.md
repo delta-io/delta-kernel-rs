@@ -140,15 +140,16 @@ hands the result back for validation:
 
 ```
 commit_range_get_commit_summary_plan(range, engine, snapshot_before_start)  // -> SharedCommitSummaryPlan
-     // or commit_range_get_commit_summary_plan_at_first_version(range, engine, start_snapshot)
+     // or commit_range_get_commit_summary_plan_from_version_zero(range, engine)
   -> commit_summary_plan_get_plan(plan)  // -> proto bytes of the plan to execute
   -> commit_summary_plan_validate_and_get_commit_summaries(plan, engine, batches, n)
      // consumes the plan -> ExclusiveEngineData: one row per commit
 ```
 
 The commits of the range apply to the table as of the snapshot at the version before the range.
-Use the `_at_first_version` variant, with the snapshot at the range's start version, only for a
-range that starts at version 0 or whose preceding version can no longer be loaded.
+A range that starts at version 0 has no version before it: use the `_from_version_zero` variant,
+which takes no snapshot. A range that starts above version 0 cannot be summarized without the
+snapshot before it.
 
 `commit_summary_plan_validate_and_get_commit_summaries` consumes the plan and every engine data
 handle it is given, on success and on error. Free the plan bytes with `free_kernel_bytes`. Free

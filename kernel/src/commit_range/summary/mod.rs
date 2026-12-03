@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 use itertools::Itertools as _;
+use url::Url;
 
 use super::actions::{ensure_commit_readable, resolve_commit_timestamp};
 use super::schema_changes::{SchemaChange, diff_schemas};
@@ -27,7 +28,7 @@ use crate::expressions::{
 use crate::plans::ir::nodes::{Agg, ScanFile};
 use crate::plans::{Plan, PlanBuilder};
 use crate::schema::{
-    ColumnNamesAndTypes, DataType, SchemaRef, StructField, lazy_schema_ref, schema,
+    ColumnNamesAndTypes, DataType, SchemaRef, StructField, StructType, lazy_schema_ref, schema,
 };
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
@@ -41,41 +42,48 @@ impl CommitRange {
     /// Returns the plan that summarizes the commits of this range, together with the state that
     /// validates the plan's result. See [`CommitSummaryPlan`] for how to use it.
     ///
-    /// Kernel reads no commit to build the plan. `base` tells Kernel the state of the table that
-    /// the commits of the range apply to; see [`RangeBase`] for which one to pass. Every commit
-    /// is validated against the table's full protocol and metadata, and every summary reports
-    /// the table's schema and partition columns.
-    ///
-    /// The versions that `base` requires are relative to this range's start version, its lowest
-    /// version, whatever the range's [`CommitOrdering`].
+    /// Kernel reads no commit to build the plan. `before_start` is the state of the table at the
+    /// version before this range's start version, which is the range's lowest version whatever
+    /// its [`CommitOrdering`]. The commits of the range apply to that state. Pass `None` for a
+    /// range that starts at version 0: the table's first commit has no version before it.
     ///
     /// # Errors
     ///
     /// Returns [`KernelError::CommitRange`] if the range was built with commit range validation
-    /// disabled, or if the state of `base` belongs to a different table or to a version other
-    /// than the one its [`RangeBase`] variant requires. Returns an error if Kernel cannot read
+    /// disabled, if `before_start` is missing for a range that starts above version 0 or given
+    /// for one that starts at version 0, or if it belongs to a different table or to another
+    /// version than the one before the start version. Returns an error if Kernel cannot read
     /// the table in that state.
-    pub fn get_commit_summary_plan(&self, base: RangeBase) -> Result<CommitSummaryPlan> {
+    pub fn get_commit_summary_plan(
+        &self,
+        before_start: Option<TableState>,
+    ) -> Result<CommitSummaryPlan> {
         self.require_commit_actions_supported("A commit summary plan")?;
-        let (state, anchor_version, anchor_name) = match &base {
-            RangeBase::BeforeStart(state) => {
-                let before_start = self.start_version.checked_sub(1).ok_or_else(|| {
-                    KernelError::CommitRange(
-                        "a commit range that starts at version 0 has no version before it; \
-                         summarize it with RangeBase::AtFirstVersion"
-                            .to_string(),
-                    )
-                })?;
-                (state, before_start, "the version before start_version")
+        match (&before_start, self.start_version.checked_sub(1)) {
+            (Some(state), Some(version_before_start)) => self.ensure_table_at(
+                &state.table_config,
+                "table state",
+                version_before_start,
+                "the version before start_version",
+            )?,
+            (None, None) => {}  // Version 0 has no version before it.
+            (Some(_), None) => {
+                return Err(KernelError::CommitRange(
+                    "a commit range that starts at version 0 has no version before it; \
+                     summarize it without a table state"
+                        .to_string(),
+                )
+                .into());
             }
-            RangeBase::AtFirstVersion(state) => (state, self.start_version, "start_version"),
-        };
-        self.ensure_table_at(
-            &state.table_config,
-            "table state",
-            anchor_version,
-            anchor_name,
-        )?;
+            (None, Some(version_before_start)) => {
+                return Err(KernelError::CommitRange(format!(
+                    "a commit range that starts at version {} needs the table state at version \
+                     {version_before_start}",
+                    self.start_version
+                ))
+                .into());
+            }
+        }
 
         let (files, commits): (Vec<_>, Vec<_>) = self
             .commit_files
@@ -93,7 +101,8 @@ impl CommitRange {
             plan: summary_plan(files)?,
             commits,
             commit_ordering: self.commit_ordering,
-            base,
+            before_start,
+            table_root: self.table_root.clone(),
         })
     }
 }
@@ -102,7 +111,7 @@ impl CommitRange {
 /// that follow: an opaque value that a connector obtains from Kernel and passes back to it.
 ///
 /// A connector gets one from a snapshot with [`TableState::from_snapshot`] and passes it to
-/// [`CommitRange::get_commit_summary_plan`] in a [`RangeBase`].
+/// [`CommitRange::get_commit_summary_plan`] as the state before the range.
 #[derive(Debug, Clone)]
 pub struct TableState {
     /// The table's protocol and metadata.
@@ -118,40 +127,6 @@ impl TableState {
     }
 }
 
-/// The state of the table that the commits of a [`CommitRange`] apply to, for
-/// [`CommitRange::get_commit_summary_plan`].
-///
-/// Pass [`RangeBase::BeforeStart`] whenever the version before the range can be loaded. Only
-/// with it does Kernel know what the first commit of the range changed.
-#[derive(Debug, Clone)]
-pub enum RangeBase {
-    /// The state of the table at the version before the range's start version. Every commit of
-    /// the range reports what it changed.
-    BeforeStart(TableState),
-    /// The state of the table at the range's start version, for a range that starts at the first
-    /// version of the table that can be loaded: version 0, or a version whose predecessor is no
-    /// longer available, for example after the table's log was cleaned up.
-    ///
-    /// The first commit of the range is then the start of the table's available history and
-    /// reports no schema changes. Every later commit reports what it changed.
-    ///
-    /// For version 0 this is exact: no data precedes the table's first commit. For a later
-    /// version it is an assumption, and Kernel cannot check it. It is wrong only if all of the
-    /// following hold:
-    ///
-    /// - The version before the range's start version cannot be loaded, which means that the table
-    ///   has a checkpoint at the start version.
-    /// - The commit at the start version changes the table's schema or partition columns in a way
-    ///   that data written with the schema before it cannot be read with the schema after it, for
-    ///   example by replacing the table.
-    /// - The same commit removes data files, which were written with the schema before it.
-    ///
-    /// A connector that then reads the removed files with the table's later schema, for example
-    /// to produce the rows that the commit deleted, reads them with a schema that does not
-    /// match them.
-    AtFirstVersion(TableState),
-}
-
 /// A plan that summarizes the commits of a [`CommitRange`], and the state Kernel needs to turn
 /// the plan's result into [`CommitSummary`] values.
 ///
@@ -162,7 +137,7 @@ pub enum RangeBase {
 ///
 /// ```no_run
 /// # use std::sync::Arc;
-/// # use delta_kernel::commit_range::{CommitRange, RangeBase, TableState};
+/// # use delta_kernel::commit_range::{CommitRange, TableState};
 /// # use delta_kernel::{Engine, Operation, Snapshot};
 /// # fn summarize(engine: Arc<dyn Engine>) -> delta_kernel::Result<()> {
 /// let before_start = Snapshot::builder_for("file:///data/T")
@@ -172,8 +147,8 @@ pub enum RangeBase {
 ///     .with_end_version(7)
 ///     .build(engine.as_ref())?;
 ///
-/// let base = RangeBase::BeforeStart(TableState::from_snapshot(&before_start));
-/// let summary_plan = range.get_commit_summary_plan(base)?;
+/// let before_start = TableState::from_snapshot(&before_start);
+/// let summary_plan = range.get_commit_summary_plan(Some(before_start))?;
 /// // Any query engine can run the plan. Here the engine's own plan executor does.
 /// let rows = engine
 ///     .require_plan_executor()?
@@ -192,8 +167,11 @@ pub struct CommitSummaryPlan {
     /// The version and file modification time of every commit, in ascending version order.
     commits: Vec<(Version, i64)>,
     commit_ordering: CommitOrdering,
-    /// The state of the table that the commits apply to.
-    base: RangeBase,
+    /// The state of the table that the commits apply to, or `None` if the range starts at the
+    /// table's first commit.
+    before_start: Option<TableState>,
+    /// The root of the table, for the configuration that the table's first commit creates.
+    table_root: Url,
 }
 
 impl CommitSummaryPlan {
@@ -228,24 +206,18 @@ impl CommitSummaryPlan {
         plan_result: impl IntoIterator<Item = KernelResult<Box<dyn EngineData>>>,
     ) -> Result<Vec<CommitSummary>> {
         let rows = self.read_rows(plan_result)?;
-        // The state before the first commit of the table's available history is unknown, so
-        // that commit reports no changes to the schema and the partition columns.
-        let (state, first_commit_reports_changes) = match self.base {
-            RangeBase::BeforeStart(state) => (state, true),
-            RangeBase::AtFirstVersion(state) => (state, false),
-        };
-        let mut table_config = state.table_config;
+        let mut table_config = self.before_start.map(|state| state.table_config);
         let mut summaries = Vec::with_capacity(self.commits.len());
-        for (index, (&(version, last_modified), row)) in self.commits.iter().zip(rows).enumerate() {
-            let reports_changes = index > 0 || first_commit_reports_changes;
+        for (&(version, last_modified), row) in self.commits.iter().zip(rows) {
             let summary = summarize_commit(
-                &mut table_config,
+                table_config.as_ref(),
+                &self.table_root,
                 version,
                 last_modified,
                 row,
-                reports_changes,
             )
             .map_err(|error| add_version_context(version, error))?;
+            table_config = Some(Arc::clone(&summary.table_config));
             summaries.push(summary);
         }
         if self.commit_ordering == CommitOrdering::DescendingOrder {
@@ -295,10 +267,9 @@ impl CommitSummaryPlan {
 /// means zero or false: a connector that needs a value it did not get must assume the least
 /// convenient one.
 ///
-/// Two facts have no `None`. The first commit of a range that was summarized with
-/// [`RangeBase::AtFirstVersion`] reports no [`schema_changes`](Self::schema_changes) and no
-/// [change of the partition columns](Self::partition_columns_changed), although Kernel does
-/// not know the table before it.
+/// Every commit reports what it changed relative to the table before it. For the table's first
+/// commit, version 0, that is an empty table: the commit reports its whole schema and its
+/// partition columns as changes.
 #[derive(Debug, Clone)]
 pub struct CommitSummary {
     version: Version,
@@ -341,8 +312,7 @@ impl CommitSummary {
     /// Data files written before such a commit are laid out by other columns than
     /// [`partition_columns`](Self::partition_columns) names.
     ///
-    /// The first commit of a range that was summarized with [`RangeBase::AtFirstVersion`]
-    /// reports no change, like its [`schema_changes`](Self::schema_changes).
+    /// The table's first commit, version 0, reports a change if the table is partitioned.
     pub fn partition_columns_changed(&self) -> bool {
         self.partition_columns_changed
     }
@@ -357,8 +327,8 @@ impl CommitSummary {
     /// the schema unchanged. See [`SchemaChange`] for how columns are matched and for the
     /// commits that report every column as dropped and added.
     ///
-    /// The first commit of a range that was summarized with [`RangeBase::AtFirstVersion`]
-    /// reports no changes; see there for when that is an assumption.
+    /// The table's first commit, version 0, reports every top-level column of its schema as a
+    /// [`SchemaChange::AddColumn`].
     pub fn schema_changes(&self) -> &[SchemaChange] {
         &self.schema_changes
     }
@@ -406,15 +376,14 @@ impl CommitSummary {
     }
 }
 
-/// Applies the commit that `row` describes to `table_config`, the configuration of the table
-/// before the commit, and returns the summary of the commit. A commit that does not report
-/// changes reports that it left the schema and the partition columns as they were.
+/// Returns the summary of the commit that `row` describes. `before` is the configuration of the
+/// table before the commit, or `None` if the commit is the first of the table at `table_root`.
 fn summarize_commit(
-    table_config: &mut Arc<TableConfiguration>,
+    before: Option<&Arc<TableConfiguration>>,
+    table_root: &Url,
     version: Version,
     last_modified: i64,
     row: SummaryRow,
-    reports_changes: bool,
 ) -> Result<CommitSummary> {
     for (action, count, is_read) in [
         (
@@ -462,24 +431,47 @@ fn summarize_commit(
         .into()
     );
 
-    let mut schema_changes = Vec::new();
-    let mut partition_columns_changed = false;
-    if row.protocol.is_some() || row.metadata.is_some() {
-        let after =
-            TableConfiguration::try_new_from(table_config, row.metadata, row.protocol, version)?;
-        ensure_commit_readable(Some(&after), None)?;
-        if reports_changes {
-            schema_changes = diff_schemas(
-                table_config.logical_schema_ref(),
-                table_config.column_mapping_mode(),
+    let (table_config, schema_changes, partition_columns_changed) = match before {
+        // The commit left the protocol and the metadata as they were.
+        Some(before) if row.protocol.is_none() && row.metadata.is_none() => {
+            (Arc::clone(before), Vec::new(), false)
+        }
+        Some(before) => {
+            let after =
+                TableConfiguration::try_new_from(before, row.metadata, row.protocol, version)?;
+            ensure_commit_readable(Some(&after), None)?;
+            let schema_changes = diff_schemas(
+                before.logical_schema_ref(),
+                before.column_mapping_mode(),
                 after.logical_schema_ref(),
                 after.column_mapping_mode(),
             )?;
-            partition_columns_changed =
-                after.metadata().partition_columns() != table_config.metadata().partition_columns();
+            let partition_columns_changed =
+                after.metadata().partition_columns() != before.metadata().partition_columns();
+            (Arc::new(after), schema_changes, partition_columns_changed)
         }
-        *table_config = Arc::new(after);
-    }
+        // The first commit of a table creates it, so it adds every column of its schema.
+        None => {
+            let (Some(metadata), Some(protocol)) = (row.metadata, row.protocol) else {
+                return Err(KernelError::InvalidProtocol(
+                    "the first commit of a table must hold a protocol and a metaData action"
+                        .to_string(),
+                )
+                .into());
+            };
+            let after =
+                TableConfiguration::try_new(metadata, protocol, table_root.clone(), version)?;
+            ensure_commit_readable(Some(&after), None)?;
+            let schema_changes = diff_schemas(
+                &StructType::new_unchecked([]),
+                after.column_mapping_mode(),
+                after.logical_schema_ref(),
+                after.column_mapping_mode(),
+            )?;
+            let partition_columns_changed = !after.metadata().partition_columns().is_empty();
+            (Arc::new(after), schema_changes, partition_columns_changed)
+        }
+    };
 
     let timestamp = resolve_commit_timestamp(
         version,
@@ -506,7 +498,7 @@ fn summarize_commit(
     Ok(CommitSummary {
         version,
         timestamp,
-        table_config: Arc::clone(table_config),
+        table_config,
         schema_changes,
         partition_columns_changed,
         has_data_change,
