@@ -2131,58 +2131,55 @@ mod tests {
             &DataType::from(expected)
         );
         assert_eq!(txn.stats_schema_with_collations(&[])?, txn.stats_schema()?);
-        assert!(
-            txn.stats_schema_with_collations(&["ICU.en_US.72".into(), "ICU.en_US.72".into()])
-                .is_err()
-        );
         Ok(())
     }
 
     #[rstest]
-    #[case::exact("ICU.en_US.72")]
-    #[case::different_case("icu.EN_us.72")]
-    fn duplicate_collations_are_rejected_independently_of_indexed_columns(
-        #[case] second: &str,
+    #[case::empty(&[""], "Invalid statistics collation")]
+    #[case::unversioned(&["ICU.en_US"], "Invalid statistics collation")]
+    #[case::empty_provider(&[".en_US.72"], "Invalid statistics collation")]
+    #[case::empty_name(&["ICU..72"], "Invalid statistics collation")]
+    #[case::empty_version(&["ICU.en_US."], "Invalid statistics collation")]
+    #[case::binary(&["SPARK.UTF8_BINARY.1"], "Invalid statistics collation")]
+    #[case::duplicate(&["ICU.en_US.72", "ICU.en_US.72"], "Duplicate statistics collation")]
+    #[case::case_insensitive_duplicate(&["ICU.en_US.72", "icu.EN_us.72"], "Duplicate statistics collation")]
+    fn invalid_collations_are_rejected_independently_of_indexed_columns(
+        #[case] identifiers: &[&str],
+        #[case] message: &str,
         #[values(DataType::STRING, DataType::LONG)] data_type: DataType,
         #[values(0, 1)] indexed_columns: i32,
     ) -> Result<()> {
         let engine = SyncEngine::in_memory();
-        let indexed_columns = indexed_columns.to_string();
+        let limit = indexed_columns.to_string();
         let txn = create_table(
             "memory:///t",
             schema_ref! { nullable "name": (data_type) },
             "test",
             true,
         )
-        .with_table_properties([("delta.dataSkippingNumIndexedCols", indexed_columns.as_str())])
+        .with_table_properties([("delta.dataSkippingNumIndexedCols", limit.as_str())])
         .build(&engine, Box::new(FileSystemCommitter::new()))?;
-        let error = txn
-            .stats_schema_with_collations(&["ICU.en_US.72".into(), second.into()])
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("Duplicate statistics collation"),
-            "{error}"
-        );
+        let identifiers: Vec<_> = identifiers.iter().map(|id| (*id).to_owned()).collect();
+        let error = txn.stats_schema_with_collations(&identifiers).unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
         Ok(())
     }
 
-    #[test]
-    fn test_collation_stats_omit_strings_outside_indexed_columns() -> Result<()> {
+    #[rstest]
+    #[case::no_string_columns(schema_ref! { nullable "id": LONG }, "-1")]
+    #[case::string_outside_limit(schema_ref! { nullable "id": LONG, nullable "name": STRING }, "1")]
+    #[case::no_indexed_columns(schema_ref! { nullable "name": STRING }, "0")]
+    fn collation_stats_omit_unindexed_strings(
+        #[case] data_schema: SchemaRef,
+        #[case] indexed_columns: &str,
+    ) -> Result<()> {
         let engine = SyncEngine::in_memory();
-        let txn = create_table(
-            "memory:///t",
-            schema_ref! {
-                nullable "id": LONG,
-                nullable "name": STRING,
-            },
-            "test",
-            true,
-        )
-        .with_table_properties([("delta.dataSkippingNumIndexedCols", "1")])
-        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+        let txn = create_table("memory:///t", data_schema, "test", true)
+            .with_table_properties([("delta.dataSkippingNumIndexedCols", indexed_columns)])
+            .build(&engine, Box::new(FileSystemCommitter::new()))?;
         assert_eq!(
             txn.stats_schema_with_collations(&["ICU.en_US.72".into()])?,
-            txn.stats_schema()?,
+            txn.stats_schema()?
         );
         Ok(())
     }
@@ -2227,31 +2224,6 @@ mod tests {
                 &DataType::from(expected)
             );
         }
-        Ok(())
-    }
-
-    #[rstest]
-    #[case("")]
-    #[case("ICU.en_US")]
-    #[case(".en_US.72")]
-    #[case("ICU..72")]
-    #[case("ICU.en_US.")]
-    #[case("SPARK.UTF8_BINARY.1")]
-    fn test_stats_schema_rejects_invalid_collation_identifiers(
-        #[case] identifier: &str,
-    ) -> Result<()> {
-        let engine = SyncEngine::in_memory();
-        let txn = create_table(
-            "memory:///t",
-            schema_ref! { nullable "name": STRING },
-            "test",
-            true,
-        )
-        .build(&engine, Box::new(FileSystemCommitter::new()))?;
-        assert!(
-            txn.stats_schema_with_collations(&[identifier.into()])
-                .is_err()
-        );
         Ok(())
     }
 

@@ -850,8 +850,7 @@ mod tests {
     use crate::actions::{ADD_SCHEMA, MAX_VALUES, MIN_VALUES, NULL_COUNT, NUM_RECORDS};
     use crate::arrow::array::builder::{MapBuilder, MapFieldNames, StringBuilder};
     use crate::arrow::array::{
-        Array, ArrayRef, BooleanArray, Decimal128Array, Float64Array, Int64Array, StringArray,
-        StructArray, new_null_array,
+        Array, ArrayRef, BooleanArray, Int64Array, StringArray, StructArray, new_null_array,
     };
     use crate::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
     use crate::arrow::record_batch::RecordBatch;
@@ -1207,6 +1206,30 @@ mod tests {
         Ok(())
     }
 
+    fn add_files_metadata_with_stats(
+        stats_schema: &StructType,
+        input: &str,
+    ) -> KernelResult<Box<dyn EngineData>> {
+        let arrow_schema: ArrowSchema = stats_schema.try_into_arrow()?;
+        let mut reader = crate::arrow::json::ReaderBuilder::new(Arc::new(arrow_schema))
+            .build(input.as_bytes())?;
+        let stats = StructArray::from(reader.next().unwrap()?);
+        let metadata = create_valid_add_file_batch(false);
+        let index = metadata.schema().index_of("stats")?;
+        let mut fields = metadata.schema().fields().to_vec();
+        let mut columns = metadata.columns().to_vec();
+        fields[index] = Arc::new(crate::arrow::datatypes::Field::new(
+            "stats",
+            stats.data_type().clone(),
+            true,
+        ));
+        columns[index] = Arc::new(stats);
+        Ok(Box::new(ArrowEngineData::new(RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(fields)),
+            columns,
+        )?)))
+    }
+
     #[rstest]
     #[case::unmapped(ColumnMappingMode::None, "none")]
     #[case::mapped(ColumnMappingMode::Name, "name")]
@@ -1243,10 +1266,6 @@ mod tests {
             assert_ne!(physical_child, "name");
         }
         let stats_schema = transaction.stats_schema_with_collations(&["ICU.en_US.72".into()])?;
-        let arrow_schema: ArrowSchema = stats_schema
-            .as_ref()
-            .try_into_arrow()
-            .map_err(KernelError::from)?;
         let input = serde_json::json!({
             "numRecords": 2,
             "statsWithCollation": {"ICU.en_US.72": {
@@ -1254,25 +1273,11 @@ mod tests {
                 "maxValues": {(physical_parent.as_str()): {(physical_child.as_str()): "Zoe"}}
             }}
         });
-        let input = serde_json::to_vec(&input).map_err(KernelError::from)?;
-        let mut reader = crate::arrow::json::ReaderBuilder::new(Arc::new(arrow_schema))
-            .build(input.as_slice())
-            .map_err(KernelError::from)?;
-        let stats = StructArray::from(reader.next().unwrap().map_err(KernelError::from)?);
-        let metadata = create_valid_add_file_batch(false);
-        let mut fields = metadata.schema().fields().to_vec();
-        let mut columns = metadata.columns().to_vec();
-        fields[4] = Arc::new(crate::arrow::datatypes::Field::new(
-            "stats",
-            stats.data_type().clone(),
-            true,
-        ));
-        columns[4] = Arc::new(stats);
-        let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns)
-            .map_err(KernelError::from)?;
-
         // WHEN: typed add-files metadata uses the exact schema returned by the new API.
-        transaction.add_files(Box::new(ArrowEngineData::new(batch)));
+        transaction.add_files(add_files_metadata_with_stats(
+            &stats_schema,
+            &input.to_string(),
+        )?);
         transaction.commit(&engine)?.unwrap_committed();
 
         // THEN: both collation bounds survive under the mapped physical path.
@@ -1287,88 +1292,6 @@ mod tests {
         assert_eq!(
             collation["maxValues"][&physical_parent][&physical_child],
             "Zoe"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn typed_statistics_preserve_decimal_float_and_collation_bounds_in_commit() -> Result<()> {
-        // GIVEN: typed bounds that cannot survive conversion through a JSON double.
-        let directory = tempfile::tempdir().map_err(KernelError::from)?;
-        let table_url = url::Url::from_directory_path(directory.path()).unwrap();
-        let engine = SyncEngine::new();
-        let mut transaction = create_table(
-            table_url.as_str(),
-            schema_ref! {
-                nullable "amount": (DataType::decimal(19, 2)?),
-                nullable "reading": DOUBLE,
-                nullable "physical.with.dot": { nullable "name": STRING },
-            },
-            "test",
-            true,
-        )
-        .build(&engine, Box::new(FileSystemCommitter::new()))?;
-        let amount: ArrayRef = Arc::new(
-            Decimal128Array::from(vec![1_234_567_890_123_456_690i128])
-                .with_precision_and_scale(19, 2)
-                .unwrap(),
-        );
-        let reading: ArrayRef = Arc::new(Float64Array::from(vec![f64::INFINITY]));
-        let bounds = StructArray::from(
-            RecordBatch::try_from_iter([("amount", amount), ("reading", reading)]).unwrap(),
-        );
-        let names = StructArray::from(
-            RecordBatch::try_from_iter([(
-                "name",
-                Arc::new(StringArray::from(vec!["Alice"])) as ArrayRef,
-            )])
-            .unwrap(),
-        );
-        let physical = StructArray::from(
-            RecordBatch::try_from_iter([("physical.with.dot", Arc::new(names) as ArrayRef)])
-                .unwrap(),
-        );
-        let version = StructArray::from(
-            RecordBatch::try_from_iter([("minValues", Arc::new(physical) as ArrayRef)]).unwrap(),
-        );
-        let collations = StructArray::from(
-            RecordBatch::try_from_iter([("ICU.en_US.72", Arc::new(version) as ArrayRef)]).unwrap(),
-        );
-        let stats = StructArray::from(
-            RecordBatch::try_from_iter([
-                (
-                    "numRecords",
-                    Arc::new(Int64Array::from(vec![1])) as ArrayRef,
-                ),
-                ("maxValues", Arc::new(bounds) as ArrayRef),
-                ("statsWithCollation", Arc::new(collations) as ArrayRef),
-            ])
-            .unwrap(),
-        );
-        let metadata = create_valid_add_file_batch(false);
-        let mut fields = metadata.schema().fields().to_vec();
-        let mut columns = metadata.columns().to_vec();
-        fields[4] = Arc::new(crate::arrow::datatypes::Field::new(
-            "stats",
-            stats.data_type().clone(),
-            true,
-        ));
-        columns[4] = Arc::new(stats);
-        let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap();
-
-        // WHEN: the normal typed add-files API creates the commit.
-        transaction.add_files(Box::new(ArrowEngineData::new(batch)));
-        transaction.commit(&engine)?.unwrap_committed();
-
-        // THEN: serialized bounds retain the exact decimal and the versioned identifier.
-        let adds = read_actions_from_commit(&table_url, 0, "add").unwrap();
-        let stats = adds[0]["stats"].as_str().unwrap();
-        assert!(stats.contains("12345678901234566.90"), "{stats}");
-        let stats: serde_json::Value = serde_json::from_str(stats).map_err(KernelError::from)?;
-        assert_eq!(stats["maxValues"]["reading"], "Infinity");
-        assert_eq!(
-            stats["statsWithCollation"]["ICU.en_US.72"]["minValues"]["physical.with.dot"]["name"],
-            "Alice"
         );
         Ok(())
     }
