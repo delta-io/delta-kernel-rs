@@ -237,9 +237,22 @@ match txn.commit(&engine)? {
 
 > [!NOTE]
 > `commit()` returns a `CommitResult` with three variants: `Committed` on success, `Conflicted` if
-> another writer committed first, and `Retryable` for transient IO errors. Automatic conflict
-> resolution is not yet supported. A blind append to a table with no concurrent writers always
-> succeeds.
+> another writer committed first, and `Retryable` after an IO error or a failed check for an earlier
+> attempt. Kernel doesn't resolve conflicts automatically. `ConflictedTransaction` lists the winning
+> commits and gives you a rebased transaction. Your connector runs its own conflict checks.
+>
+> A `Retryable` result may already have written the commit. The [`Transaction::commit` rustdoc]
+> gives the outcomes of a retry. Bound your retries. After the bound, report a failure, and don't
+> rebuild the rows. Don't stage more rows before a retry.
+>
+> After a restart, Kernel can't find an earlier attempt, because a new transaction gets a new
+> transaction ID (`txnId`). To make a retry after a restart safe, stage a `txn` application ID with
+> `with_transaction_id` before the first commit call. Before you write again, check it with
+> `snapshot.reader().get_app_id_version(app_id, &engine)`. See
+> [Idempotent writes](./idempotent_writes.md). A blind append succeeds when no other writer commits
+> first.
+
+[`Transaction::commit` rustdoc]: https://docs.rs/delta_kernel/latest/delta_kernel/transaction/struct.Transaction.html#method.commit
 
 ## Blind appends
 
@@ -313,7 +326,7 @@ these fields in your custom commit info:
 | `kernelVersion` | The Kernel library version | Current Kernel version |
 | `isBlindAppend` | Whether the commit is a blind append | `true` after `with_blind_append()`. Omitted (`false`) otherwise |
 | `engineInfo` | The engine identifier | Always written using the connector name and version required by the transaction constructor |
-| `txnId` | A unique transaction identifier | A UUID generated once for each transaction. Every commit attempt of the transaction writes the same value |
+| `txnId` | A unique transaction identifier | A UUID generated once for each transaction. Every commit attempt of the transaction, a rebased one included, writes the same value |
 
 Kernel ignores reserved fields in custom commit info. Use `with_operation_parameters()` and
 `with_operation_metrics()` to set those fields. Each setter replaces the complete map. A `None`

@@ -13,8 +13,9 @@ use crate::engine_data::{GetData, RowVisitor, TypedGetData as _};
 use crate::path::ParsedLogPath;
 use crate::schema::{ColumnName, ColumnNamesAndTypes, DataType, SchemaRef, lazy_schema_ref};
 use crate::utils::require;
-use crate::{Engine, KernelError, KernelResult, Result};
+use crate::{Engine, KernelError, KernelResult, Result, Version};
 
+mod rebase;
 #[cfg(test)]
 mod tests;
 
@@ -56,6 +57,22 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
                 .into());
         }
         Ok(winners)
+    }
+
+    /// Returns the version of the first winner if it is an earlier attempt of this transaction. See
+    /// [`commit`](super::Transaction::commit).
+    ///
+    /// `winners` must start at the conflict version, as those of [`Self::get_winning_commits`] do.
+    /// A read error is returned unchanged.
+    pub(crate) fn find_landed_attempt(
+        &self,
+        engine: &dyn Engine,
+        winners: &WinningCommits,
+    ) -> KernelResult<Option<Version>> {
+        let table_root = self.transaction.effective_table_config.table_root();
+        winners.validate_table_and_start_version(table_root, self.conflict_version)?;
+        let landed = find_landed_winner(engine, winners, self.transaction.commit_attempts.txn_id())?;
+        Ok(landed.map(|winner| winner.version))
     }
 }
 
