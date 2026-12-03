@@ -443,9 +443,8 @@ async fn missing_commit_file_surfaces_error_during_iteration()
     let item = stream
         .next()
         .expect("stream should yield an error item before exhausting");
-    let err = match item {
-        Ok(_) => panic!("expected FileNotFound from the stream, got an Ok batch"),
-        Err(e) => e,
+    let Err(err) = item else {
+        panic!("expected FileNotFound from the stream, got an Ok batch")
     };
     assert!(
         matches!(err, delta_kernel::KernelError::FileNotFound(_)),

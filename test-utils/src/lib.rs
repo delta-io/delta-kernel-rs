@@ -2046,14 +2046,13 @@ pub fn read_add_infos(snapshot: &Snapshot, engine: &impl Engine) -> KernelResult
         let actions_batch = batch_result?;
         let engine_data = ArrowEngineData::try_from_engine_data(actions_batch.actions)?;
         let record_batch = engine_data.record_batch();
-        let add_struct = match record_batch.schema().index_of("add").ok().and_then(|idx| {
+        let Some(add_struct) = record_batch.schema().index_of("add").ok().and_then(|idx| {
             record_batch
                 .column(idx)
                 .as_any()
                 .downcast_ref::<StructArray>()
-        }) {
-            Some(s) => s,
-            None => continue,
+        }) else {
+            continue;
         };
         let path_arr = add_struct
             .column_by_name("path")
@@ -2265,9 +2264,8 @@ pub fn remove_all_and_get_remove_actions(
     for sm in all_scan_metadata {
         txn.remove_files(sm.scan_files);
     }
-    let committed = match txn.commit(engine)? {
-        CommitResult::Committed(c) => c,
-        _ => panic!("Transaction should be committed"),
+    let CommitResult::Committed(committed) = txn.commit(engine)? else {
+        panic!("Transaction should be committed")
     };
     Ok(read_actions_from_commit(
         table_url,

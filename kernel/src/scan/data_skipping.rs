@@ -477,7 +477,7 @@ fn collect_junction_preds(
     }
     let mut keep_null = true;
     let preds: Vec<_> = preds
-        .flat_map(|p| match p {
+        .filter_map(|p| match p {
             Some(pred) => Some(pred),
             None => keep_null.then(|| {
                 keep_null = false;

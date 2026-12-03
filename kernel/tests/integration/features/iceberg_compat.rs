@@ -749,9 +749,8 @@ fn build_all_null_variant_array(rows: usize) -> ArrayRef {
     let value_arr: ArrayRef = Arc::new(BinaryArray::from(value_bytes));
     let arrow_variant: ArrowDataType =
         ArrowDataType::try_from_kernel(&DataType::unshredded_variant()).unwrap();
-    let fields = match arrow_variant {
-        ArrowDataType::Struct(fields) => fields,
-        _ => panic!("variant arrow type must be struct"),
+    let ArrowDataType::Struct(fields) = arrow_variant else {
+        panic!("variant arrow type must be struct")
     };
     Arc::new(
         StructArray::try_new(fields, vec![metadata_arr, value_arr], Some(null_bitmap)).unwrap(),
