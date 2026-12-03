@@ -24,6 +24,7 @@ fn result_rows() -> KernelResult<Vec<Value>> {
         },
         "protocol": Protocol::try_new_modern(TableFeature::EMPTY_LIST, TableFeature::EMPTY_LIST)?,
         "metaData": metadata["metaData"], "numProtocols": 1, "numMetadata": 1,
+        "numCheckpointMetadata": 0,
     })])
 }
 
@@ -77,6 +78,8 @@ fn result_batches(
 #[case::missing_metadata(|rows: &mut Vec<Value>| rows[0]["metaData"] = Value::Null, "cannot be null")]
 #[case::missing_protocol_count(|rows: &mut Vec<Value>| rows[0]["numProtocols"] = Value::Null, "cannot be null")]
 #[case::missing_metadata_count(|rows: &mut Vec<Value>| rows[0]["numMetadata"] = Value::Null, "cannot be null")]
+#[case::missing_checkpoint_metadata_count(|rows: &mut Vec<Value>| rows[0]["numCheckpointMetadata"] = Value::Null, "cannot be null")]
+#[case::missing_checkpoint_metadata_version(|rows: &mut Vec<Value>| rows[0]["checkpointMetadata"] = json!({"version":null}), "cannot be null")]
 fn checkpoint_result_rejects_invalid_payloads(
     #[case] edit: fn(&mut Vec<Value>),
     #[case] expected_error: &str,
@@ -93,12 +96,17 @@ fn checkpoint_result_rejects_invalid_payloads(
 #[case::complete(1, None)]
 #[case::duplicate(2, Some("at least 2 rows"))]
 fn checkpoint_result_requires_one_complete_row(
+    #[values(false, true)] v2: bool,
     #[case] count: usize,
     #[case] expected_error: Option<&str>,
     #[values(1, usize::MAX)] rows_per_batch: usize,
 ) -> KernelResult<()> {
     // GIVEN: zero, one or two complete write descriptors, possibly in separate batches.
-    let row = result_rows()?.remove(0);
+    let mut row = result_rows()?.remove(0);
+    if v2 {
+        row["checkpointMetadata"] = json!({"version":0});
+        row["numCheckpointMetadata"] = json!(1);
+    }
     let rows = vec![row; count];
     // WHEN: the complete result stream is collected.
     let result =
@@ -117,6 +125,11 @@ fn checkpoint_result_requires_one_complete_row(
         );
         assert_eq!(result.root.size, 17);
         assert_eq!(result.root.last_modified, 19);
+        assert_eq!(
+            result.checkpoint_metadata.map(|metadata| metadata.version),
+            v2.then_some(0)
+        );
+        assert_eq!(result.num_checkpoint_metadata, i64::from(v2));
         assert_eq!(serde_json::to_value(result.protocol)?, rows[0]["protocol"]);
         assert_eq!(serde_json::to_value(result.meta_data)?, rows[0]["metaData"]);
     }

@@ -1,12 +1,16 @@
-//! Single-part checkpoint reconstruction using shared metadata planning and action replay.
+//! Checkpoint reconstruction using shared metadata planning and action replay.
 
 use super::metrics::CheckpointMetrics;
-use super::{CheckpointWriter, LastCheckpointHintStats, verify_written_file};
+use super::{CheckpointWriter, LastCheckpointHintStats, V2CheckpointConfig, verify_written_file};
 use crate::action_reconciliation::RetentionCalculator as _;
 use crate::action_reconciliation::plan::action_set::ActionSet;
 use crate::action_reconciliation::plan::{MetadataPlanner, VERSION};
-use crate::actions::{Metadata, Protocol};
-use crate::expressions::{Expression as Expr, Predicate, TryFromStructRows, col, column_name, lit};
+use crate::actions::{
+    CHECKPOINT_METADATA_FIELD, CHECKPOINT_METADATA_NAME, CheckpointMetadata, Metadata, Protocol,
+};
+use crate::expressions::{
+    Expression as Expr, Predicate, Scalar, TryFromStructRows, col, column_name, lit, null_lit,
+};
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::plans::ir::nodes::{Agg, StatsAgg, WriteParquet};
 use crate::plans::{IoOperation, Operation, Plan, PlanBuilder, PlanResult};
@@ -22,8 +26,9 @@ const NUM_ACTIONS: &str = "numActions";
 const NUM_ADDS: &str = "numOfAddFiles";
 const NUM_PROTOCOLS: &str = "numProtocols";
 const NUM_METADATA: &str = "numMetadata";
+const NUM_CHECKPOINT_METADATA: &str = "numCheckpointMetadata";
 
-/// An executable V1 checkpoint write, including `_last_checkpoint` publication.
+/// An executable V1 or inline V2 checkpoint write, including `_last_checkpoint` publication.
 ///
 /// Construct with [`CheckpointWriter::declarative_checkpoint_plan`] and run with [`Self::execute`].
 pub struct CheckpointPlan<'a> {
@@ -72,25 +77,38 @@ impl CheckpointPlan<'_> {
 }
 
 impl CheckpointWriter {
-    /// Plans a V1 checkpoint write and its `_last_checkpoint` publication as one operation.
+    /// Plans a V1 or inline V2 checkpoint write and its `_last_checkpoint` publication.
     ///
     /// Execute the returned [`CheckpointPlan`] once. Statistics and parsed partition values follow
-    /// this writer's configuration. V2 writers are rejected before planning reads.
+    /// this writer's configuration. Table features select V1 or inline V2 content.
     pub fn declarative_checkpoint_plan(
         &self,
         engine: &dyn Engine,
     ) -> KernelResult<CheckpointPlan<'_>> {
         let actions = self.checkpoint_actions(engine)?;
         let checkpoint_schema = actions.schema().clone();
-        let write = WriteParquet::new(checkpoint_schema.clone(), self.checkpoint_path()?)
-            .with_stats_agg([
-                StatsAgg::new(NUM_ACTIONS, Agg::count_star()),
-                StatsAgg::new(NUM_ADDS, Agg::count(column_name!("add"))),
-                StatsAgg::new("protocol", Agg::first_non_null(column_name!("protocol"))),
-                StatsAgg::new("metaData", Agg::first_non_null(column_name!("metaData"))),
-                StatsAgg::new(NUM_PROTOCOLS, Agg::count(column_name!("protocol"))),
-                StatsAgg::new(NUM_METADATA, Agg::count(column_name!("metaData"))),
+        let mut statistics = vec![
+            StatsAgg::new(NUM_ACTIONS, Agg::count_star()),
+            StatsAgg::new(NUM_ADDS, Agg::count(column_name!("add"))),
+            StatsAgg::new("protocol", Agg::first_non_null(column_name!("protocol"))),
+            StatsAgg::new("metaData", Agg::first_non_null(column_name!("metaData"))),
+            StatsAgg::new(NUM_PROTOCOLS, Agg::count(column_name!("protocol"))),
+            StatsAgg::new(NUM_METADATA, Agg::count(column_name!("metaData"))),
+        ];
+        if self.schema_context.is_v2 {
+            statistics.extend([
+                StatsAgg::new(
+                    CHECKPOINT_METADATA_NAME,
+                    Agg::first_non_null(column_name!(CHECKPOINT_METADATA_NAME)),
+                ),
+                StatsAgg::new(
+                    NUM_CHECKPOINT_METADATA,
+                    Agg::count(column_name!(CHECKPOINT_METADATA_NAME)),
+                ),
             ]);
+        }
+        let write = WriteParquet::new(checkpoint_schema.clone(), self.checkpoint_path()?)
+            .with_stats_agg(statistics);
         let written = PlanBuilder::write_parquet([actions], write)?;
         let plan = written
             .project(
@@ -101,6 +119,16 @@ impl CheckpointWriter {
                     col!("metaData"),
                     col!(NUM_PROTOCOLS),
                     col!(NUM_METADATA),
+                    if self.schema_context.is_v2 {
+                        col!(CHECKPOINT_METADATA_NAME)
+                    } else {
+                        null_lit(CheckpointMetadata::schema_ref().clone())
+                    },
+                    if self.schema_context.is_v2 {
+                        col!(NUM_CHECKPOINT_METADATA)
+                    } else {
+                        lit(0i64)
+                    },
                 ]),
                 CheckpointResult::schema_ref().clone(),
             )?
@@ -112,7 +140,48 @@ impl CheckpointWriter {
         })
     }
 
-    /// Builds the rows for a single-part V1 checkpoint.
+    /// Builds separate content and non-content reconstruction plans for a V2 checkpoint.
+    /// Returns `(content, non_content)` for sidecar and manifest writes, respectively.
+    ///
+    /// The non-content plan reads the checkpoint root without resolving sidecars. Sidecar
+    /// references, checkpointMetadata, and publication are supplied by the write orchestration.
+    pub fn declarative_v2_checkpoint_data_plans(
+        &self,
+        engine: &dyn Engine,
+    ) -> KernelResult<(Plan, Plan)> {
+        if !self.schema_context.is_v2 {
+            return Err(KernelError::unsupported(
+                "V2 checkpoint plans require the v2Checkpoint feature",
+            ));
+        }
+        let content = self
+            .metadata_planner(ActionSet::live_adds_with_tombstones())?
+            .with_checkpoint_info(self.snapshot.checkpoint_info(engine)?)
+            .replay()?
+            .filter(file_retention_predicate(
+                self.deleted_file_retention_timestamp()?,
+            ))?
+            .project_patch(checkpoint_file_projection)?
+            .build()?;
+        let non_content = MetadataPlanner::new(
+            self.snapshot.log_segment(),
+            ActionSet {
+                live_adds: false,
+                include_tombstones: false,
+                ..ActionSet::ALL
+            },
+            false,
+        )
+        .replay()?
+        .filter(non_content_retention_predicate(
+            self.get_transaction_expiration_timestamp()?,
+        ))?
+        .project_patch(|patch| patch.drop(VERSION))?
+        .build()?;
+        Ok((content, non_content))
+    }
+
+    /// Builds rows for a single-part V1 or inline V2 checkpoint, based on the table features.
     ///
     /// Shares source planning and typed metadata conversion with scans. File writing remains
     /// with the caller. Statistics and parsed partition values follow the writer's configuration.
@@ -138,6 +207,19 @@ impl CheckpointWriter {
             )
             .into());
         }
+        if rows.num_checkpoint_metadata != i64::from(self.schema_context.is_v2)
+            || rows.checkpoint_metadata.is_some() != self.schema_context.is_v2
+            || rows
+                .checkpoint_metadata
+                .as_ref()
+                .is_some_and(|metadata| metadata.version != self.version)
+        {
+            return Err(DeltaError::log_failed_integrity(
+                self.snapshot.version(),
+                "Checkpoint metadata does not match this writer",
+            )
+            .into());
+        }
         rows.statistics.validate(self.snapshot.version())?;
         let root = FileMeta::new(
             url::Url::parse(&rows.root.location).map_err(KernelError::from)?,
@@ -156,6 +238,15 @@ impl CheckpointWriter {
         root_file: &FileMeta,
         checkpoint_schema: SchemaRef,
     ) -> Result<Vec<u8>> {
+        stats.validate(self.snapshot.version())?;
+        let min_non_adds = if self.schema_context.is_v2 { 3 } else { 2 };
+        if stats.num_actions - stats.num_of_add_files < min_non_adds {
+            return Err(DeltaError::log_failed_integrity(
+                self.snapshot.version(),
+                "Invalid checkpoint statistics",
+            )
+            .into());
+        }
         if root_file.location != self.checkpoint_path()? {
             return Err(DeltaError::log_failed_integrity(
                 self.snapshot.version(),
@@ -169,7 +260,12 @@ impl CheckpointWriter {
                 "Checkpoint root size exceeds i64",
             )
         })?;
-        if stats.size_in_bytes != root_size {
+        let has_sidecars = self.schema_context.is_v2
+            && matches!(
+                &self.v2_checkpoint_config,
+                V2CheckpointConfig::WithSidecar { .. }
+            );
+        if stats.size_in_bytes < root_size || (!has_sidecars && stats.size_in_bytes != root_size) {
             return Err(DeltaError::log_failed_integrity(
                 self.snapshot.version(),
                 "Checkpoint byte count does not match root file",
@@ -198,12 +294,8 @@ impl CheckpointWriter {
     }
 
     fn checkpoint_actions(&self, engine: &dyn Engine) -> KernelResult<PlanBuilder> {
-        if self.schema_context.is_v2 {
-            return Err(KernelError::unsupported(
-                "This plan requires a V1 checkpoint writer",
-            ));
-        }
-        self.metadata_planner(ActionSet::ALL)?
+        let actions = self
+            .metadata_planner(ActionSet::ALL)?
             .with_checkpoint_info(self.snapshot.checkpoint_info(engine)?)
             .replay()?
             // Retention follows replay so expired removes and deleted domains still
@@ -212,7 +304,38 @@ impl CheckpointWriter {
                 file_retention_predicate(self.deleted_file_retention_timestamp()?),
                 non_content_retention_predicate(self.get_transaction_expiration_timestamp()?),
             ))?
-            .project_patch(checkpoint_file_projection)
+            .project_patch(|patch| {
+                let patch = checkpoint_file_projection(patch);
+                if self.schema_context.is_v2 {
+                    patch.append(
+                        CHECKPOINT_METADATA_FIELD.clone(),
+                        null_lit(CHECKPOINT_METADATA_FIELD.data_type().clone()),
+                    )
+                } else {
+                    patch
+                }
+            })?;
+        if !self.schema_context.is_v2 {
+            return Ok(actions);
+        }
+        let checkpoint_metadata: Scalar = CheckpointMetadata {
+            version: self.version,
+            tags: None,
+        }
+        .into();
+        let row = actions
+            .schema()
+            .fields()
+            .map(|field| {
+                if field.name() == CHECKPOINT_METADATA_NAME {
+                    checkpoint_metadata.clone()
+                } else {
+                    Scalar::null(field.data_type().clone())
+                }
+            })
+            .collect();
+        let metadata = PlanBuilder::values(actions.schema().clone(), vec![row])?;
+        PlanBuilder::union_all([actions, metadata])
     }
 
     /// Configures metadata replay using this writer's output representations and schemas.
@@ -222,6 +345,11 @@ impl CheckpointWriter {
         let segment = self.snapshot.log_segment();
         let parsed_partitions = context.stats_config.write_stats_as_struct;
         // TODO(#4276): Support Z85-encoded VARIANT bounds in synthesized JSON stats.
+        if context.is_v2 && parsed_partitions && config.has_collations_feature() {
+            return Err(KernelError::unsupported(
+                "Declarative checkpoint prototype does not implement collation-stat sampling",
+            ));
+        }
         let stats = StatsOptions {
             synthesize_json: context.stats_config.write_stats_as_json,
             #[cfg(feature = "geo-type-in-dev")]
@@ -274,6 +402,8 @@ struct CheckpointResult {
     meta_data: Metadata,
     num_protocols: i64,
     num_metadata: i64,
+    checkpoint_metadata: Option<CheckpointMetadata>,
+    num_checkpoint_metadata: i64,
 }
 
 // Checkpoint removes carry only tombstone metadata; sparse patches preserve null actions.

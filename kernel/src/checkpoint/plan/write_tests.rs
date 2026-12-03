@@ -8,9 +8,9 @@ use url::Url;
 
 use super::CHECKPOINT_SCHEMA_THRESHOLD;
 use crate::committer::FileSystemCommitter;
+use crate::engine::DelegatingEngine;
 use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::sync::SyncEngine;
-use crate::engine::{DelegatingEngine, PanicEngine};
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::path::ParsedLogPath;
 use crate::plans::{IoOperation, Operation, PlanExecutor, PlanResult};
@@ -20,6 +20,7 @@ use crate::unit_test_utils::plans::{execute_plan as execute, json_rows};
 use crate::{Engine, Error, KernelError, KernelResult, Snapshot, SnapshotRef};
 
 pub(super) fn checkpoint_table(
+    v2: bool,
     state: &str,
     structured_stats: Option<bool>,
 ) -> Result<(TestTable, SnapshotRef, SyncEngine), Box<dyn std::error::Error>> {
@@ -31,7 +32,14 @@ pub(super) fn checkpoint_table(
             .maybe_with_checkpoint_at((state == "predecessor").then_some(1))
     };
     let builder = TestTableBuilder::new()
-        .with_features(FeatureSet::new().domain_metadata().deletion_vectors())
+        .with_features(if v2 {
+            FeatureSet::new()
+                .domain_metadata()
+                .deletion_vectors()
+                .v2_checkpoint()
+        } else {
+            FeatureSet::new().domain_metadata().deletion_vectors()
+        })
         .with_log_state(log_state)
         .with_data(1, 1);
     let builder = if state == "oversized_schema" {
@@ -89,11 +97,12 @@ fn file_bytes(engine: &dyn Engine, path: &Url) -> KernelResult<Bytes> {
 #[case::oversized_schema("oversized_schema")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkpoint_plan_writes_actions_and_hint_then_reloads(
+    #[values(false, true)] v2: bool,
     #[case] state: &str,
     #[values(None, Some(false), Some(true))] structured_stats: Option<bool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // GIVEN: a V1 table with default or explicit statistics settings and optional partitioning.
-    let (table, mut snapshot, engine) = checkpoint_table(state, structured_stats)?;
+    // GIVEN: a V1 or V2 table with configured statistics and optional partitioning.
+    let (table, mut snapshot, engine) = checkpoint_table(v2, state, structured_stats)?;
     if state == "deletion_vector" {
         let action = super::tests::add("dv.parquet", Some(0));
         ::test_utils::add_commit(
@@ -115,11 +124,11 @@ async fn checkpoint_plan_writes_actions_and_hint_then_reloads(
     )?;
     assert_eq!(
         expected.len(),
-        match state {
+        (match state {
             "empty" | "oversized_schema" => 2,
             "deletion_vector" => 7,
             _ => 6,
-        }
+        }) + usize::from(v2)
     );
     let expected_adds = expected
         .iter()
@@ -163,6 +172,15 @@ async fn checkpoint_plan_writes_actions_and_hint_then_reloads(
         .collect::<KernelResult<Vec<_>>>()?;
     let actual = json_rows(&persisted, false)?;
     assert_eq!(actual, expected);
+    let checkpoint_metadata = actual
+        .iter()
+        .filter_map(|row| row.get("checkpointMetadata"))
+        .collect::<Vec<_>>();
+    assert_eq!(checkpoint_metadata.len(), usize::from(v2));
+    if let Some(metadata) = checkpoint_metadata.first() {
+        assert_eq!(metadata["version"], snapshot.version());
+    }
+    assert!(actual.iter().all(|row| row.get("sidecar").is_none()));
     if state == "deletion_vector" {
         let file = actual
             .iter()
@@ -282,10 +300,11 @@ impl PlanExecutor for FailHintWrite {
 #[case::existing_hint("predecessor")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
+    #[values(false, true)] v2: bool,
     #[case] state: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN: a checkpoint executor that fails the first hint write, after writing the data.
-    let (_table, snapshot, inner) = checkpoint_table(state, None)?;
+    let (_table, snapshot, inner) = checkpoint_table(v2, state, None)?;
     let hint_path = LastCheckpointHint::path(&snapshot.log_segment().log_root)?;
     let previous = (state == "predecessor")
         .then(|| file_bytes(&inner, &hint_path))
@@ -319,36 +338,5 @@ async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
         assert!(engine.storage_handler().head(&hint_path).is_err());
     }
 
-    Ok(())
-}
-
-#[test]
-fn checkpoint_rejects_v2_output_before_engine_access() -> Result<(), Box<dyn std::error::Error>> {
-    let table = TestTableBuilder::new()
-        .with_features(FeatureSet::new().v2_checkpoint())
-        .build()?;
-    let engine = SyncEngine::new_with_store(table.store().clone());
-    let snapshot = Snapshot::builder_for(table.table_root()).build(&engine)?;
-    let log = snapshot.log_segment().log_root.clone();
-    let before = engine
-        .storage_handler()
-        .list_from(&log, None)?
-        .collect::<KernelResult<Vec<_>>>()?;
-    let writer = snapshot.create_checkpoint_writer(&engine)?;
-    ::test_utils::assert_result_error_with_message(
-        writer.declarative_checkpoint_data_plan(&PanicEngine),
-        "This plan requires a V1 checkpoint writer",
-    );
-    ::test_utils::assert_result_error_with_message(
-        writer.declarative_checkpoint_plan(&PanicEngine),
-        "This plan requires a V1 checkpoint writer",
-    );
-    assert_eq!(
-        engine
-            .storage_handler()
-            .list_from(&log, None)?
-            .collect::<KernelResult<Vec<_>>>()?,
-        before
-    );
     Ok(())
 }
