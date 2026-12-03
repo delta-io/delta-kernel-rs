@@ -341,6 +341,28 @@ class InlineReviewTest(unittest.TestCase):
         self.assertIn("from review_publish import extract_marked_review", workflow)
         self.assertIn("--trusted-bot-logins /tmp/trusted_bot_logins.json", workflow)
 
+    def test_specialist_reviewers_use_the_common_finding_contract(self) -> None:
+        # GIVEN: The specialist roles share the maintainer severity vocabulary and source policy.
+        reviewer_dir = Path(__file__).parents[1] / "reviewer"
+        configured = yaml.safe_load((reviewer_dir / "config.yaml").read_text())
+        finding_format = (SHARED_DIR / "finding_format.md").read_text().strip()
+        self.assertIn("**Blockers**", finding_format)
+        self.assertIn("**Should Fix**", finding_format)
+        self.assertIn("**Nits**", finding_format)
+
+        # WHEN: Load the specialist prompts through their actual CI configuration.
+        for name in ("bug-hunter", "ai-slop-reviewer", "code-review-refactor"):
+            with self.subTest(reviewer=name):
+                self.assertIn(name, configured["tools"]["agents"])
+                prompt = _configured_prompt(reviewer_dir / "agents" / name / "config.yaml")
+                # THEN: Each supplies source evidence, correction advice, and attribution.
+                self.assertEqual(prompt.count(finding_format), 1)
+                for field in ("**File and line**", "**Explanation**", "**Suggested fix**", "**Raised by**"):
+                    self.assertIn(field, prompt)
+                self.assertIn("Do not open PRs, edit or execute files", prompt)
+        prose = _configured_prompt(reviewer_dir / "agents/ai-slop-reviewer/config.yaml")
+        self.assertIn("all non-blocking", prose)
+
     def test_review_trigger_accepts_plain_command_and_rejects_output_options(self) -> None:
         path = Path(__file__).parents[2] / "workflows" / "ai-review.yml"
         workflow_text = path.read_text()

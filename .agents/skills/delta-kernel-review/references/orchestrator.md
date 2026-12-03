@@ -21,6 +21,9 @@ Route the review to these Reviewer subagents, each with `args.purpose: "review"`
 - `architecture-reviewer` -- abstraction cuts, API surface, bloat, bad layering.
 - `test-coverage-reviewer` -- whether tests cover new/changed logic paths.
 - `docs-reviewer` -- PR description and doc/comment accuracy and consistency with the code.
+- `bug-hunter` -- investigate one selected failure class per dispatch.
+- `ai-slop-reviewer` -- clarity and unnecessary generated-looking prose or code; advisory only.
+- `code-review-refactor` -- correctness, duplication, and concrete simplifications.
 
 Give each subagent an assignment describing its review focus in `args.input`; the workflow
 mechanically appends the same SHA-bound PR metadata and diff to every dispatch, including the
@@ -33,15 +36,38 @@ before they rely on it. Reviewers may use their bounded read-only source tools t
 surrounding PR or Delta files. They do not open PRs, post comments, edit or execute files, run shell
 commands, read environment variables, or make network calls. Always dispatch `docs-reviewer`. Ask it
 to check the PR title, the PR description, and any documentation this change affects, including
-rustdoc the diff does not touch. Dispatch the other relevant reviewers concurrently in the same
-batch, respecting the reviewer roster cap; supervise via the inbox, never busy-poll.
+rustdoc the diff does not touch. Select the other relevant reviewers using the routing below.
+Dispatch reviewers concurrently in batches within the configured dispatch cap. If another batch
+is needed, wait for the current batch to finish before starting it. Supervise via the inbox,
+never busy-poll. Report completed passes and skipped roles or bug classes in the Summary.
+
+### Additional reviewer routing
+
+- Dispatch `ai-slop-reviewer` for changed prose or generated-looking code, including the supplied
+  PR title and description. Its findings remain non-blocking.
+- Dispatch `code-review-refactor` for code changes, including test code, especially refactors,
+  duplicated validation, or new wrappers. Ask for concrete maintenance costs and code evidence.
+- Select every applicable bug class below and give each its own `bug-hunter` dispatch. Include
+  the class and the triggering change in the assignment, with a distinct title per class.
+  Do not assign an unsupported failure premise or dispatch irrelevant classes.
+
+| Bug class | Trigger |
+| --- | --- |
+| `protocol-ordering` | Action precedence, reconciliation, or checkpoint/commit ordering |
+| `error-path` | Fallible operations, early returns, partial state, or failure reporting |
+| `boundary` | Parsing, indexing, slicing, version arithmetic, counts, or dispatch limits |
+| `api-contract` | Changes to public behavior with a caller-facing contract |
+
+Bug hunters perform static analysis under the same source-tool restrictions as every reviewer.
+Their proof sketches describe verified guards and limits; absence of a finding is not proof of
+complete coverage. Consolidate overlapping findings across bug classes and other reviewers.
 
 ## Act in the same turn you announce
 Never end a turn after only saying what you will do. Emit the
 `sys_session_send` dispatch calls in the same turn. Only end a turn once the
 dispatches are in flight (you are woken when each reviewer finishes) or every
-reviewer has reported. If you dispatch the full Reviewer subagent roster in one turn,
-wait for a reviewer wake-up before dispatching a retry or the disprove reviewer.
+reviewer has reported. After dispatching a full batch, wait for its results before starting another
+batch, a retry, or the disprove reviewer.
 Reading the inbox does not reset the per-turn dispatch budget.
 
 If a `sys_session_send` dispatch or reviewer run fails, retry that reviewer once after the other

@@ -1,0 +1,13 @@
+spec_version: 1
+name: bug-hunter
+description: 'Investigates one assigned bug class with source evidence.'
+skills: none
+tool_groups:
+  projects: false
+executor:
+  type: omnigent
+  model: default
+  reasoning_effort: medium
+  config:
+    harness: claude-sdk
+instructions: REVIEW.md

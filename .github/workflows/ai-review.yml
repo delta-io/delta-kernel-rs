@@ -1309,6 +1309,9 @@ jobs:
                   reason = raw.rsplit(incomplete, 1)[-1].lower()
                   known_agents = (
                       "architecture-reviewer",
+                      "bug-hunter",
+                      "ai-slop-reviewer",
+                      "code-review-refactor",
                       "delta-protocol-reviewer",
                       "disprove-reviewer",
                       "docs-reviewer",

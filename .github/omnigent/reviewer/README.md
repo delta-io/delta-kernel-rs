@@ -24,7 +24,7 @@ options fail the run.
 | GitHub Actions workflow | Shell commands fetch PR inputs and call GitHub; Python builds task messages, validates model output and prepares requests/reports. |
 | Omnigent | Start model sessions, supply tools and carry assignments/results between sessions. |
 | Orchestrator | Select Reviewer subagents, assign their work, request checking and write the orchestrator report. |
-| Reviewer subagent | A separate model session reviewing architecture, protocol, maintainer concerns, tests or docs. |
+| Reviewer subagent | A separate model session reviewing architecture, protocol, maintainer concerns, tests, docs, bug hypotheses, prose or refactoring. |
 | Checker subagent | The separate `disprove-reviewer` model session that challenges supplied candidate findings. |
 
 ## Message glossary
@@ -154,7 +154,9 @@ checker task before publishing any Blocker or Should Fix, and prohibit separate 
 reviewer or per finding. The checker runs in its own model session, separately from the Reviewer
 subagents. Separate sessions can use the same underlying model.
 
-The orchestrator must select Docs and the other relevant reviewers.
+The orchestrator must select Docs and the other relevant reviewers. It routes prose to the prose
+reviewer, code changes to the refactoring reviewer, and selected failure classes to separate bug
+hunts. Additional batches wait for dispatch capacity; the checker runs after review batches finish.
 Before returning an orchestrator report for publication, it must receive completed
 results from at least one maintainer and one other Reviewer subagent.
 A failed reviewer gets one retry after the other in-flight reviewers finish.
@@ -194,6 +196,9 @@ Reviewer or Checker subagent's completed report to the orchestrator.
 | Codex maintainer | `maintainer-codex-reviewer` | The maintainer checklist using the configured Codex model. |
 | Test coverage | `test-coverage-reviewer` | Missing cases and meaningful assertions. |
 | Docs | `docs-reviewer` | PR title/description and documentation accuracy. |
+| Bug hunter | `bug-hunter` | One source-backed failure hypothesis per selected bug class. |
+| Prose quality | `ai-slop-reviewer` | Unnecessary generated-looking prose and code; advisory findings. |
+| Refactoring | `code-review-refactor` | Correctness, duplication and concrete simplifications. |
 | Checker | `disprove-reviewer` | Evidence for or against supplied candidate findings. |
 
 ## Where each message comes from
