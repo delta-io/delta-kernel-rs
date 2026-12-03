@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use delta_kernel::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT, NUM_RECORDS};
 use delta_kernel::arrow::array::{
-    ArrayRef, BinaryArray, Int64Array, ListArray, MapArray, RecordBatch, StringArray, StructArray,
+    ArrayRef, BinaryArray, Float32Array, Float64Array, Int64Array, ListArray, MapArray,
+    RecordBatch, StringArray, StructArray,
 };
 use delta_kernel::arrow::buffer::{NullBuffer, OffsetBuffer};
 use delta_kernel::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
@@ -22,6 +23,67 @@ use test_utils::{
 use url::Url;
 
 use crate::common::write_utils::set_table_properties;
+
+#[rstest::rstest]
+#[tokio::test]
+async fn negative_nan_statistics_do_not_skip_finite_matches(
+    #[values(false, true)] double: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: a file containing a negative NaN and a finite value that matches both predicates.
+    let data_type = if double {
+        DataType::DOUBLE
+    } else {
+        DataType::FLOAT
+    };
+    let schema = schema_ref! { nullable "x": (data_type) };
+    let (_directory, table_path, engine) = test_table_setup()?;
+    let table_url = Url::from_directory_path(&table_path).unwrap();
+    let snapshot =
+        create_table_and_load_snapshot(&table_path, schema.clone(), engine.as_ref(), &[])?;
+    let values: ArrayRef = if double {
+        Arc::new(Float64Array::from(vec![
+            f64::from_bits(0xfff8_0000_0000_0000),
+            1.0,
+        ]))
+    } else {
+        Arc::new(Float32Array::from(vec![f32::from_bits(0xffc0_0000), 1.0]))
+    };
+    let arrow_schema: ArrowSchema = schema.as_ref().try_into_arrow()?;
+    let batch = RecordBatch::try_new(Arc::new(arrow_schema), vec![values])?;
+    let snapshot = write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new()).await?;
+    let adds = read_actions_from_commit(&table_url, 1, "add")?;
+    let stats: serde_json::Value = serde_json::from_str(adds[0]["stats"].as_str().unwrap())?;
+
+    // WHEN: data skipping uses the collected and serialized bounds for finite predicates.
+    let predicates = if double {
+        [
+            Pred::from_expr(expr!(col("x") == 1.0_f64)),
+            Pred::from_expr(expr!(col("x") < 5.0_f64)),
+        ]
+    } else {
+        [
+            Pred::from_expr(expr!(col("x") == 1.0_f32)),
+            Pred::from_expr(expr!(col("x") < 5.0_f32)),
+        ]
+    };
+    for predicate in predicates {
+        let scan = snapshot
+            .clone()
+            .scan_builder()
+            .with_predicate(Arc::new(predicate))
+            .build()?;
+        let mut selected = 0;
+        for metadata in scan.scan_metadata(engine.as_ref())? {
+            selected = metadata?.visit_scan_files(selected, |count, _| *count += 1)?;
+        }
+
+        // THEN: the finite match's file remains eligible for reading.
+        assert_eq!(selected, 1, "finite match skipped with stats {stats}");
+    }
+    assert_eq!(stats[MIN_VALUES]["x"], 1.0);
+    assert_eq!(stats[MAX_VALUES]["x"], "NaN");
+    Ok(())
+}
 
 /// Builds a RecordBatch with schema (id: long, tags: array<string>, props: map<string, long>,
 /// v: variant). Each row gets one entry in tags, one entry in props, and a simple integer variant.

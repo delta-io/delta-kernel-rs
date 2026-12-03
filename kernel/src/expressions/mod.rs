@@ -167,7 +167,7 @@ pub enum UnaryExpressionOp {
     /// ```
     ///
     /// Non-finite FLOAT and DOUBLE values encode as the strings `"NaN"`, `"Infinity"`, and
-    /// `"-Infinity"`. Finite values and decimal bounds retain their numeric representation.
+    /// `"-Infinity"`. Finite floating-point and DECIMAL values encode as JSON numbers.
     ///
     /// Timestamps must encode with exactly three fractional digits, truncated toward negative
     /// infinity, because kernel writes `add.stats` with this operator and [Per-file Statistics]

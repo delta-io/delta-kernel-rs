@@ -3075,6 +3075,7 @@ mod tests {
             Some(f64::NEG_INFINITY),
             Some(-0.0),
             Some(1.25),
+            Some(f64::from_bits(0xfff8_0000_0000_0000)),
             None,
         ];
         let values: ArrayRef = if double {
@@ -3115,6 +3116,7 @@ mod tests {
             r#""-Infinity""#,
             "-0.0",
             "1.25",
+            r#""NaN""#,
         ];
         for (row, value) in expected.iter().enumerate() {
             assert_eq!(
@@ -3122,7 +3124,7 @@ mod tests {
                 format!(r#"{{"maxValues":{{"value":{value}}}}}"#)
             );
         }
-        assert_eq!(result.value(5), r#"{"maxValues":{}}"#);
+        assert_eq!(result.value(6), r#"{"maxValues":{}}"#);
 
         // WHEN: the statistics reader parses the serialized bounds.
         let encoded =
@@ -3148,7 +3150,9 @@ mod tests {
         assert_eq!(values.value(2), f64::NEG_INFINITY);
         assert_eq!(values.value(3).to_bits(), (-0.0f64).to_bits());
         assert_eq!(values.value(4), 1.25);
-        assert!(values.is_null(5));
+        assert!(values.value(5).is_nan());
+        assert!(!values.is_null(5));
+        assert!(values.is_null(6));
     }
 
     /// Base64 would render `0xABCD` as `q80=`.

@@ -1596,9 +1596,7 @@ pub(crate) fn filter_to_record_batch(
 // we want to keep nulls in our partition map, so we end up with data in the log like:
 // {partitionValues:{"foo": null}}, which is what is generally expected. Without this we would
 // get: {partitionValues:{}}
-/// This is a special encoder factory that will use the default encoder for all array types except
-/// MapArrays. For MapArrays, it uses Arrow's map encoder with options preserving
-/// keys that have null values.
+/// Preserves null-valued map entries and delegates floats to [`NonFiniteFloatEncoderFactory`].
 #[derive(Debug)]
 struct NullValueMapEncoderFactory;
 
@@ -1639,7 +1637,8 @@ impl EncoderFactory for NullValueMapEncoderFactory {
     }
 }
 
-/// Preserves floating-point bounds that Arrow's default JSON encoder replaces with null.
+/// Encodes non-finite floats as "NaN", "Infinity", or "-Infinity" JSON strings.
+/// Finite values use Arrow's default numeric encoding.
 #[derive(Debug)]
 pub(crate) struct NonFiniteFloatEncoderFactory;
 
@@ -1811,10 +1810,10 @@ mod tests {
 
     use super::*;
     use crate::arrow::array::{
-        Array, ArrayRef as ArrowArrayRef, AsArray, BooleanArray, GenericListArray,
-        GenericListViewArray, Int32Array, Int32Builder, Int64Array, LargeStringArray, ListArray,
-        MapArray, MapBuilder, MapFieldNames, NullArray, OffsetSizeTrait, StringArray,
-        StringBuilder, StringViewArray, StructArray, StructBuilder,
+        Array, ArrayRef as ArrowArrayRef, AsArray, BooleanArray, Float32Array, Float64Array,
+        GenericListArray, GenericListViewArray, Int32Array, Int32Builder, Int64Array,
+        LargeStringArray, ListArray, MapArray, MapBuilder, MapFieldNames, NullArray,
+        OffsetSizeTrait, StringArray, StringBuilder, StringViewArray, StructArray, StructBuilder,
     };
     use crate::arrow::buffer::{OffsetBuffer, ScalarBuffer};
     use crate::arrow::datatypes::{
@@ -4182,6 +4181,95 @@ mod tests {
             json,
             "{\"string\":\"string1\"}\n{\"string\":\"string2\"}\n".as_bytes()
         );
+        Ok(())
+    }
+
+    #[rstest]
+    fn json_writer_preserves_non_finite_floats_in_structs_and_maps(
+        #[values(false, true)] double: bool,
+    ) -> KernelResult<()> {
+        // GIVEN: top-level, nested, and map floats, including both NaN signs and real nulls.
+        let values = vec![
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+            Some(f64::from_bits(0xfff8_0000_0000_0000)),
+            Some(-0.0),
+            Some(1.25),
+            None,
+        ];
+        let map_values: Vec<_> = values.iter().flat_map(|value| [*value, None]).collect();
+        let as_array = |values: Vec<Option<f64>>| -> ArrowArrayRef {
+            if double {
+                Arc::new(Float64Array::from(values))
+            } else {
+                Arc::new(Float32Array::from(
+                    values
+                        .into_iter()
+                        .map(|v| v.map(|v| v as f32))
+                        .collect::<Vec<_>>(),
+                ))
+            }
+        };
+        let top = as_array(values.clone());
+        let nested = StructArray::from(vec![(
+            Arc::new(ArrowField::new("v", top.data_type().clone(), true)),
+            top.clone(),
+        )]);
+        let entries = StructArray::from(vec![
+            (
+                Arc::new(ArrowField::new("key", ArrowDataType::Utf8, false)),
+                Arc::new(StringArray::from(["k", "n"].repeat(values.len()))) as ArrowArrayRef,
+            ),
+            (
+                Arc::new(ArrowField::new("value", top.data_type().clone(), true)),
+                as_array(map_values),
+            ),
+        ]);
+        let offsets = OffsetBuffer::new(
+            (0..=values.len())
+                .map(|row| (row * 2) as i32)
+                .collect::<Vec<_>>()
+                .into(),
+        );
+        let map = MapArray::new(
+            Arc::new(ArrowField::new(
+                "entries",
+                entries.data_type().clone(),
+                false,
+            )),
+            offsets,
+            entries,
+            None,
+            false,
+        );
+        let batch = RecordBatch::try_from_iter([
+            ("top", top),
+            ("nested", Arc::new(nested) as ArrowArrayRef),
+            ("m", Arc::new(map) as ArrowArrayRef),
+        ])?;
+        let data =
+            FilteredEngineData::with_all_rows_selected(Box::new(ArrowEngineData::new(batch)));
+
+        // WHEN: the JSON file writer uses its map-preserving encoder factory.
+        let encoded = to_json_bytes(std::iter::once(Ok(data)))?;
+
+        // THEN: non-finite values remain strings and null-valued map entries remain present.
+        let mut expected = String::new();
+        for value in [
+            r#""NaN""#,
+            r#""Infinity""#,
+            r#""-Infinity""#,
+            r#""NaN""#,
+            "-0.0",
+            "1.25",
+        ] {
+            expected.push_str(&format!(
+                "{{\"top\":{value},\"nested\":{{\"v\":{value}}},\"m\":{{\"k\":{value},\"n\":null}}}}\n"
+            ));
+        }
+        expected.push_str("{\"nested\":{},\"m\":{\"k\":null,\"n\":null}}\n");
+        assert_eq!(encoded, expected.as_bytes());
         Ok(())
     }
 
