@@ -12,7 +12,7 @@ use crate::engine::sync::plan::{ScopedSyncPlanExecutor, SyncPlanExecutor};
 use crate::expressions::Predicate;
 use crate::plans::{Operation, PlanExecutor};
 use crate::row_tracking::{ROW_TRACKING_DOMAIN_NAME, parse_row_tracking_high_water_mark};
-use crate::scan::scan_row_schema;
+use crate::scan::log_replay::scan_row_schema_with_parsed_columns;
 use crate::schema::{ColumnName, StructType};
 use crate::transaction::UpdateTableOperation;
 use crate::transaction::create_table::create_table;
@@ -369,6 +369,7 @@ fn assembles_only_one_relation_for_a_commit_with_no_other_actions() -> Result<()
 #[rstest]
 fn assembles_domain_tombstones_and_preserves_remove_metadata(
     #[values(false, true)] add_file: bool,
+    #[values(false, true)] with_parsed_stats: bool,
     #[values(false, true)] empty_add_relation: bool,
 ) -> Result<()> {
     // GIVEN: A table has a reserved row ID range and user domain metadata to remove.
@@ -416,7 +417,11 @@ fn assembles_domain_tombstones_and_preserves_remove_metadata(
             txn.add_files_ref(executor.execute_and_retain("empty_adds", empty_adds)?)?;
         }
     }
-    let remove = json!({
+    let schema = scan_row_schema_with_parsed_columns(
+        with_parsed_stats.then(|| schema_ref! { nullable NUM_RECORDS: LONG }),
+        None,
+    )?;
+    let mut remove = json!({
         "path": "old",
         "size": 10,
         "modificationTime": 50,
@@ -426,7 +431,11 @@ fn assembles_domain_tombstones_and_preserves_remove_metadata(
             "tags": {"key": "value"},
         },
     });
-    txn.remove_files_ref(stage_rows(&executor, scan_row_schema(), [remove])?)?;
+    if with_parsed_stats {
+        remove["stats"] = json!(null);
+        remove[STATS_PARSED_NAME] = json!({"numRecords": 5});
+    }
+    txn.remove_files_ref(stage_rows(&executor, schema, [remove])?)?;
 
     // WHEN: A remove, optional add, and optional empty add relation are prepared with domain
     // removals.
