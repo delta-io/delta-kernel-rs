@@ -94,7 +94,7 @@ mod tests {
     use super::*;
     use crate::engine::DelegatingEngine;
     use crate::engine::sync::SyncEngine;
-    use crate::metrics::{KernelEvent, MetricEvent};
+    use crate::metrics::MetricEvent;
     use crate::unit_test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
     use crate::{FileMeta, FileSlice, KernelResult, KernelResultIterator};
 
@@ -167,14 +167,10 @@ mod tests {
         let listed = reporter
             .events()
             .iter()
-            .find(|e| matches!(&e.event, KernelEvent::StorageListCompleted(_)))
+            .find(|e| matches!(e, MetricEvent::StorageListCompleted(_)))
             .cloned()
             .expect("expected StorageListCompleted via metering wrapper");
-        let MetricEvent {
-            event: KernelEvent::StorageListCompleted(e),
-            ..
-        } = listed
-        else {
+        let MetricEvent::StorageListCompleted(e) = listed else {
             unreachable!();
         };
         assert_eq!(e.num_files, 2);

@@ -10,7 +10,7 @@ use delta_kernel::engine::DelegatingEngine;
 use delta_kernel::engine::sync::plan::SyncPlanExecutor;
 use delta_kernel::expressions::{Predicate, PredicateRef, expr};
 #[cfg(feature = "declarative-plans")]
-use delta_kernel::metrics::{KernelEvent, MetricEvent, ReplayBase, ScanPlanOutcome};
+use delta_kernel::metrics::{MetricEvent, ReplayBase, ScanPlanOutcome};
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::object_store::path::Path;
 use delta_kernel::object_store::{DynObjectStore, ObjectStoreExt};
@@ -116,17 +116,9 @@ async fn snapshot_replay_and_non_amt_scans_use_compactions(
                 let events: Vec<_> = reporter
                     .events()
                     .into_iter()
-                    .filter(|event| {
-                        matches!(&event.event, KernelEvent::ScanPlanGenerationCompleted(_))
-                    })
+                    .filter(|event| matches!(event, MetricEvent::ScanPlanGenerationCompleted(_)))
                     .collect();
-                let [
-                    MetricEvent {
-                        event: KernelEvent::ScanPlanGenerationCompleted(event),
-                        ..
-                    },
-                ] = events.as_slice()
-                else {
+                let [MetricEvent::ScanPlanGenerationCompleted(event)] = events.as_slice() else {
                     panic!("expected one scan-plan completion: {events:?}");
                 };
                 assert_eq!(event.outcome, ScanPlanOutcome::Plan);

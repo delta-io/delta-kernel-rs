@@ -69,7 +69,7 @@ use crate::metrics::events::emit_scan_metadata_completed;
 use crate::metrics::{
     MetadataPlanningReport, ScanPlanOutcome, ScanPlanReport, emit_scan_plan_completed,
 };
-use crate::metrics::{MetricContext, MetricId, ScanType};
+use crate::metrics::{MetricId, ScanType};
 use crate::parallel::sequential_phase::SequentialPhase;
 #[cfg(feature = "declarative-plans")]
 use crate::plans::ir::plan::Plan;
@@ -553,9 +553,8 @@ impl std::fmt::Debug for ScanBuilder {
 impl ScanBuilder {
     /// Create a new [`ScanBuilder`] instance.
     pub fn new(snapshot: impl Into<SnapshotRef>) -> Self {
-        let snapshot = snapshot.into();
         Self {
-            snapshot,
+            snapshot: snapshot.into(),
             logical_read_schema: None,
             predicate: None,
             stats: StatsOptions::default(),
@@ -1203,11 +1202,10 @@ impl Scan {
     /// Get an iterator of [`ScanMetadata`]s that should be used to facilitate a scan. This handles
     /// log-replay, reconciling Add and Remove actions, and applying data skipping (if possible).
     ///
-    /// Reports metrics:
-    /// [`KernelEvent::ScanMetadataCompleted`](crate::metrics::KernelEvent::ScanMetadataCompleted)
-    /// when the returned iterator is fully exhausted.
+    /// Reports metrics: [`MetricEvent::ScanMetadataCompleted`] when the returned iterator is
+    /// fully exhausted.
     ///
-    /// [`KernelEvent::ScanMetadataCompleted`]: crate::metrics::KernelEvent::ScanMetadataCompleted
+    /// [`MetricEvent::ScanMetadataCompleted`]: crate::metrics::MetricEvent::ScanMetadataCompleted
     ///
     /// Each item in the returned iterator is a struct of:
     /// - `Box<dyn EngineData>`: Data in engine format, where each row represents a file to be
@@ -1458,13 +1456,6 @@ impl Scan {
         operation(engine)
     }
 
-    fn metric_identity(&self, operation_id: MetricId) -> MetricContext {
-        MetricContext {
-            correlation_id: self.correlation_id.clone(),
-            ..MetricContext::new(operation_id)
-        }
-    }
-
     fn scan_metadata_inner<I>(
         &self,
         engine: &dyn Engine,
@@ -1474,8 +1465,9 @@ impl Scan {
         I: KernelResultIterator<ActionsBatch>,
     {
         let start = Instant::now();
-        let identity = self.metric_identity(MetricId::new());
+        let operation_id = MetricId::new();
         let is_catalog_managed = self.snapshot.table_configuration().is_catalog_managed();
+        let correlation_id = self.correlation_id.clone();
 
         let (iter, metrics) = match self.state_info.physical_predicate {
             PhysicalPredicate::StaticSkipAll => {
@@ -1496,15 +1488,15 @@ impl Scan {
         };
 
         let on_complete = move || {
-            let event = metrics.to_event(is_catalog_managed, ScanType::Full, start.elapsed());
-            info!(
-                operation_id = %identity.operation_id,
-                correlation_id = identity.correlation_id.as_deref(),
-                table_id = identity.table_id.as_deref(),
-                table_path = identity.table_path.as_deref(),
-                %event,
+            let event = metrics.to_event(
+                operation_id,
+                is_catalog_managed,
+                correlation_id,
+                ScanType::Full,
+                start.elapsed(),
             );
-            emit_scan_metadata_completed(&identity, &event);
+            info!(%event);
+            emit_scan_metadata_completed(&event);
         };
         Ok(iter.into_iter().flatten().on_complete(on_complete))
     }
@@ -1552,12 +1544,9 @@ impl Scan {
             },
             ..ScanPlanReport::new()
         };
-        let ctx = MetricContext {
-            table_id: Some(metadata.id().into()),
-            table_path: Some(self.snapshot.table_root().as_str().into()),
-            correlation_id: self.correlation_id.clone(),
-            ..MetricContext::new(MetricId::new())
-        };
+        report.ctx.table_id = Some(metadata.id().into());
+        report.ctx.table_path = Some(self.snapshot.table_root().as_str().into());
+        report.ctx.correlation_id = self.correlation_id.clone();
         let result = self.declarative_metadata_scan_plan_inner(engine, &mut report);
         report.outcome = match &result {
             Ok(Some(plan)) => {
@@ -1568,7 +1557,7 @@ impl Scan {
             Err(_) => ScanPlanOutcome::Error,
         };
         report.duration_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        emit_scan_plan_completed(&ctx, &report);
+        emit_scan_plan_completed(&report);
         result
     }
 
@@ -1863,7 +1852,7 @@ impl Scan {
 
         Ok(SequentialScanMetadata::new(
             sequential,
-            self.metric_identity(MetricId::new()),
+            self.correlation_id.clone(),
         ))
     }
 

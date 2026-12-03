@@ -185,7 +185,7 @@ mod tests {
                     &DelegatingEngine::new(engine.clone()).without_plan_executor(),
                 )
             },
-            |_, event| {
+            |event| {
                 num_plan_nodes = event.num_plan_nodes;
                 let report = &event.metadata_planning;
                 assert_eq!(report.replay_base, Some(ReplayBase::Crc));

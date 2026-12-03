@@ -1744,10 +1744,8 @@ impl Snapshot {
     /// its log segment. On [`ChecksumWriteResult::AlreadyExists`], the original snapshot is
     /// returned unchanged.
     ///
-    /// Reports one
-    /// [`KernelEvent::ChecksumWriteSuccess`](crate::metrics::KernelEvent::ChecksumWriteSuccess) or
-    /// [`KernelEvent::ChecksumWriteFailure`](crate::metrics::KernelEvent::ChecksumWriteFailure)
-    /// event when the call returns.
+    /// Reports one [`crate::metrics::MetricEvent::ChecksumWriteSuccess`] or
+    /// [`crate::metrics::MetricEvent::ChecksumWriteFailure`] event when the call returns.
     ///
     /// # Errors
     ///

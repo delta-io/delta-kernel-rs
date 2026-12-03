@@ -145,7 +145,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::metrics::{KernelEvent, MetricEvent};
+    use crate::metrics::MetricEvent;
     use crate::unit_test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
 
     /// Storage handler that returns N preconfigured FileMeta / byte slices.
@@ -226,16 +226,12 @@ mod tests {
         let events = reporter.events();
         let listed = events
             .iter()
-            .find(|e| matches!(&e.event, KernelEvent::StorageListCompleted(_)))
+            .find(|e| matches!(e, MetricEvent::StorageListCompleted(_)))
             .expect("expected StorageListCompleted event");
-        let MetricEvent {
-            ctx: e_ctx,
-            event: KernelEvent::StorageListCompleted(e),
-        } = listed
-        else {
+        let MetricEvent::StorageListCompleted(e) = listed else {
             unreachable!();
         };
-        assert_ne!(e_ctx.operation_id.as_bytes(), [0; 16]);
+        assert_ne!(e.ctx.operation_id.as_bytes(), [0; 16]);
         assert_eq!(e.num_files, 2);
     }
 
@@ -254,16 +250,12 @@ mod tests {
         let events = reporter.events();
         let read = events
             .iter()
-            .find(|e| matches!(&e.event, KernelEvent::StorageReadCompleted(_)))
+            .find(|e| matches!(e, MetricEvent::StorageReadCompleted(_)))
             .expect("expected StorageReadCompleted event");
-        let MetricEvent {
-            ctx: e_ctx,
-            event: KernelEvent::StorageReadCompleted(e),
-        } = read
-        else {
+        let MetricEvent::StorageReadCompleted(e) = read else {
             unreachable!();
         };
-        assert_ne!(e_ctx.operation_id.as_bytes(), [0; 16]);
+        assert_ne!(e.ctx.operation_id.as_bytes(), [0; 16]);
         assert_eq!(e.num_files, 2);
         assert_eq!(e.bytes_read, 40);
     }
@@ -283,7 +275,7 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|e| matches!(&e.event, KernelEvent::StorageCopyCompleted(_)))
+                .any(|e| matches!(e, MetricEvent::StorageCopyCompleted(_)))
         );
     }
 
@@ -414,12 +406,12 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|e| matches!(&e.event, KernelEvent::StorageListCompleted(_)))
+                .any(|e| matches!(e, MetricEvent::StorageListCompleted(_)))
         );
         assert!(
             events
                 .iter()
-                .any(|e| matches!(&e.event, KernelEvent::StorageReadCompleted(_)))
+                .any(|e| matches!(e, MetricEvent::StorageReadCompleted(_)))
         );
     }
 }

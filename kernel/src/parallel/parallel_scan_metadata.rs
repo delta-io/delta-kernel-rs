@@ -6,7 +6,7 @@ use tracing::{Span, info_span};
 
 use crate::log_replay::{ActionsBatch, ParallelLogReplayProcessor};
 use crate::metrics::events::emit_scan_metadata_completed;
-use crate::metrics::{MetricContext, MetricId, ScanType};
+use crate::metrics::{MetricId, ScanType};
 use crate::parallel::parallel_phase::ParallelPhase;
 use crate::parallel::sequential_phase::{AfterSequential, SequentialPhase};
 use crate::scan::ScanMetadata;
@@ -34,16 +34,20 @@ pub enum AfterSequentialScanMetadata {
 /// a distributed phase is needed.
 pub struct SequentialScanMetadata {
     pub(crate) sequential: SequentialPhase,
-    ctx: MetricContext,
+    operation_id: MetricId,
+    /// Opaque, caller-supplied correlation id propagated to both phases' metric events.
+    correlation_id: Option<Arc<str>>,
     start: Instant,
     span: Span,
 }
 
 impl SequentialScanMetadata {
-    pub(crate) fn new(sequential: SequentialPhase, ctx: MetricContext) -> Self {
+    pub(crate) fn new(sequential: SequentialPhase, correlation_id: Option<Arc<str>>) -> Self {
+        let operation_id = MetricId::new();
         Self {
             sequential,
-            ctx,
+            operation_id,
+            correlation_id,
             start: Instant::now(),
             // TODO: Associate a unique scan ID with this span to correlate sequential and parallel
             // phases
@@ -56,32 +60,37 @@ impl SequentialScanMetadata {
         match self.sequential.finish()? {
             AfterSequential::Done(processor) => {
                 let event = processor.get_metrics().to_event(
+                    self.operation_id,
                     processor.is_catalog_managed(),
+                    self.correlation_id,
                     ScanType::SequentialPhase,
                     self.start.elapsed(),
                 );
                 processor
                     .get_metrics()
                     .log("Sequential scan metadata completed");
-                emit_scan_metadata_completed(&self.ctx, &event);
+                emit_scan_metadata_completed(&event);
                 Ok(AfterSequentialScanMetadata::Done)
             }
             AfterSequential::Parallel { processor, files } => {
                 let event = processor.get_metrics().to_event(
+                    self.operation_id,
                     processor.is_catalog_managed(),
+                    self.correlation_id.clone(),
                     ScanType::SequentialPhase,
                     self.start.elapsed(),
                 );
                 processor
                     .get_metrics()
                     .log("Sequential scan metadata completed");
-                emit_scan_metadata_completed(&self.ctx, &event);
+                emit_scan_metadata_completed(&event);
                 processor.get_metrics().reset_counters();
 
                 Ok(AfterSequentialScanMetadata::Parallel {
                     state: Box::new(ParallelState {
                         inner: processor,
-                        ctx: self.ctx,
+                        operation_id: self.operation_id,
+                        correlation_id: self.correlation_id,
                         parallel_start: Instant::now(),
                     }),
                     files,
@@ -106,8 +115,12 @@ impl Iterator for SequentialScanMetadata {
 /// in Arc and shared across threads for local parallel processing.
 pub struct ParallelState {
     inner: ScanLogReplayProcessor,
-    // Inherited across local phases; identity serialization is tracked in #2736.
-    ctx: MetricContext,
+    /// Operation ID inherited from the sequential phase for event correlation.
+    operation_id: MetricId,
+    /// Opaque, caller-supplied correlation id inherited from the sequential phase. Does not
+    /// survive the serialization boundary; a reconstructed state carries `None` (tracked in
+    /// #2736).
+    correlation_id: Option<Arc<str>>,
     /// Start time for the parallel phase, set when this state is created.
     parallel_start: Instant,
 }
@@ -146,14 +159,16 @@ impl ParallelState {
     /// ```
     pub fn log_metrics(&self) {
         let event = self.inner.get_metrics().to_event(
+            self.operation_id,
             self.inner.is_catalog_managed(),
+            self.correlation_id.clone(),
             ScanType::ParallelPhase,
             self.parallel_start.elapsed(),
         );
         self.inner
             .get_metrics()
             .log("Parallel scan metadata completed");
-        emit_scan_metadata_completed(&self.ctx, &event);
+        emit_scan_metadata_completed(&event);
     }
 
     /// Get the schema to use for reading checkpoint files.
@@ -191,9 +206,10 @@ impl ParallelState {
         let inner = ScanLogReplayProcessor::from_serializable_state(engine, state)?;
         Ok(Self {
             inner,
-            // Reconstruction starts a fresh operation_id without correlation_id, table_id, or
-            // table_path; their serialization is tracked in #2736.
-            ctx: MetricContext::new(MetricId::new()),
+            // Neither operation_id nor correlation_id survive the serialization boundary today; a
+            // reconstructed state starts a fresh operation_id and has no correlation_id (#2736).
+            operation_id: MetricId::new(),
+            correlation_id: None,
             parallel_start: Instant::now(),
         })
     }
@@ -218,8 +234,6 @@ impl ParallelState {
     ///
     /// This is a convenience method that combines JSON deserialization with
     /// `from_serializable_state()`. The bytes must have been produced by `into_bytes()`.
-    /// Scan metric events from the reconstructed state have no `table_id` or `table_path`;
-    /// table identity is not serialized.
     ///
     /// # Parameters
     /// - `engine`: Engine for creating evaluators and filters
@@ -280,7 +294,7 @@ mod tests {
     use super::ParallelState;
     use crate::engine::sync::SyncEngine;
     use crate::log_segment::CheckpointReadInfo;
-    use crate::metrics::{KernelEvent, MetricEvent, ScanType, TableType};
+    use crate::metrics::{MetricEvent, ScanType, TableType};
     use crate::scan::PhysicalPredicate;
     use crate::scan::log_replay::{
         ScanLogReplayProcessor, ScanPartitionValuesOptions, ScanStatsOptions,
@@ -328,8 +342,8 @@ mod tests {
         let event = reporter
             .events()
             .into_iter()
-            .find_map(|MetricEvent { event: e, .. }| match e {
-                KernelEvent::ScanMetadataCompleted(c) => Some(c),
+            .find_map(|e| match e {
+                MetricEvent::ScanMetadataCompleted(c) => Some(c),
                 _ => None,
             })
             .expect("ScanMetadataCompleted emitted");

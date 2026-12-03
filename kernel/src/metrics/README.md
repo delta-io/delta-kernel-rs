@@ -14,16 +14,9 @@ The difference is *when a metric's values are known*:
 - **Emit-based** (an `emit_*` helper): all values are known at once, so the helper fires a single
   `span!` carrying every field (including `duration_ns`) and drops it. Nothing arrives later.
 
-`ReportGeneratorLayer` decodes `MetricContext` once per metric span and stores it in
-`MetricEvent { ctx, event }`. The `event` field is a `KernelEvent` containing only measurements
-and outcomes. Its `from_attrs` reads event-specific fields with a `Visit` (the trait whose
-`record_*` methods receive one field at a time). Runtime context updates go to the envelope;
-measurement updates dispatch to the payload.
-
-`MetricEvent` implements Serde `Serialize`; its `Display` writes the same flattened record as
-compact JSON. The field encodings are defined in the type's rustdoc. `serialization.rs` contains
-the field adapters, including borrowed views of types outside the metrics module.
-`LoggingMetricsReporter` records context as tracing fields and formats the inner payload as text.
+`from_attrs` builds the event from a span's fields. It reads them with a `Visit` (the trait whose
+`record_*` methods receive one field at a time). Emit events run one `Visit` over the whole struct;
+span-based events reuse small per-field helpers like `MetricId::from_attrs`, each a `Visit` inside.
 
 Scan planning records its completed report on a short `scan.plan_generation_completed` span.
 The layer reconstructs the report through `from_attrs` and delivers it through normal `on_close`
@@ -35,7 +28,7 @@ string fields. The planning duration is recorded explicitly and preserved at spa
 Operations with separate success and failure variants emit the success span, then fire `error`
 on it (`#[instrument(err)]` does this on `Err`; an emit helper calls
 `tracing::info!(error = ...)`). The layer sees `error` and flips the event via
-`MetricEvent::into_failure`. Only the `KernelEvent` payload changes; its context is retained.
+`MetricEvent::into_failure`.
 
 Snapshot-build failures receive elapsed time when the lifecycle span closes. Log-segment and
 protocol/metadata failures preserve the operation duration passed to their emit helper; timing the
@@ -78,11 +71,9 @@ warning-eligible work, so it may run under the lock directly.) See
 
 ## Adding an event
 
-1. Define the measurement struct and `SPAN_NAME` in `events.rs`; add a `KernelEvent` variant and
-   its `into_failure` arm. A failure without measurements can be a unit variant. Shared context
-   belongs only to `MetricEvent`. Derive `Serialize` on the payload and use the field adapters
-   for durations and labels. Keep payload names distinct from context fields and `event_type`,
-   since they share the serialized object.
+1. Define the struct with a `MetricContext` and `SPAN_NAME` in `events.rs`; add a `MetricEvent`
+   variant, its `context()` arm, and its `into_failure` arm. Preserve the complete context when
+   converting to failure.
 2. For emit, add an `emit_*` helper and a `from_attrs`; register the span name in `on_new_span`
    (`reporter.rs`).
 3. Make each label a strum enum (`serialize_all = "snake_case"`).

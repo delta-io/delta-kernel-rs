@@ -8,9 +8,7 @@ use std::sync::{Arc, Mutex};
 use delta_kernel::Snapshot;
 use delta_kernel::arrow::array::Int32Array;
 use delta_kernel::committer::FileSystemCommitter;
-use delta_kernel::metrics::{
-    KernelEvent, MetricEvent, MetricsReporter, TableType, TransactionCommitSuccess,
-};
+use delta_kernel::metrics::{MetricEvent, MetricsReporter, TableType, TransactionCommitSuccess};
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::schema::{DataType, StructField, schema_ref};
 use delta_kernel::transaction::create_table::create_table;
@@ -31,35 +29,19 @@ use crate::common::write_utils::{
 
 /// Reporter that keeps the last `TransactionCommitSuccess` for field-level assertions.
 #[derive(Debug, Default)]
-struct LastCommitSuccess(
-    Mutex<
-        Option<(
-            delta_kernel::metrics::MetricContext,
-            TransactionCommitSuccess,
-        )>,
-    >,
-);
+struct LastCommitSuccess(Mutex<Option<TransactionCommitSuccess>>);
 
 impl MetricsReporter for LastCommitSuccess {
     fn report(&self, event: MetricEvent) {
-        if let MetricEvent {
-            ctx: success_ctx,
-            event: KernelEvent::TransactionCommitSuccess(success),
-        } = event
-        {
-            *self.0.lock().unwrap() = Some((success_ctx, success));
+        if let MetricEvent::TransactionCommitSuccess(success) = event {
+            *self.0.lock().unwrap() = Some(success);
         }
     }
 }
 
 impl LastCommitSuccess {
     /// Returns the last captured commit-success event, panicking if none was recorded.
-    fn take_success(
-        &self,
-    ) -> (
-        delta_kernel::metrics::MetricContext,
-        TransactionCommitSuccess,
-    ) {
+    fn take_success(&self) -> TransactionCommitSuccess {
         self.0
             .lock()
             .unwrap()
@@ -107,7 +89,7 @@ async fn commit_append_emits_success_metrics(
     .await?
     .unwrap_committed();
 
-    let (_, success) = reporter.take_success();
+    let success = reporter.take_success();
     assert_eq!(success.table_type, TableType::PathBased);
     assert_eq!(success.commit_version, 1);
     assert_eq!(success.num_add_files, 1);
@@ -142,7 +124,7 @@ async fn empty_update_commit_preserves_explicit_data_change(
         .commit(engine.as_ref())?
         .unwrap_committed();
 
-    let (_, success) = reporter.take_success();
+    let success = reporter.take_success();
     assert_eq!(success.data_change, data_change);
     assert_eq!(success.operation.as_deref(), Some("WRITE"));
     assert_eq!(success.commit_version, 1);
@@ -190,7 +172,7 @@ async fn commit_reports_added_file_count_not_batch_count() -> delta_kernel::Resu
     }
     txn.commit(engine.as_ref())?.unwrap_committed();
 
-    let (_, success) = reporter.take_success();
+    let success = reporter.take_success();
     assert_eq!(success.num_add_files, 4);
     Ok(())
 }
@@ -208,9 +190,9 @@ async fn commit_success_carries_correlation_id() -> delta_kernel::Result<()> {
         .commit(setup_engine.as_ref())?
         .unwrap_committed();
 
-    let (success_ctx, success) = reporter.take_success();
+    let success = reporter.take_success();
     assert_eq!(success.commit_version, 0);
-    assert_eq!(success_ctx.correlation_id.as_deref(), Some("commit-req-1"));
+    assert_eq!(success.ctx.correlation_id.as_deref(), Some("commit-req-1"));
     Ok(())
 }
 
@@ -239,9 +221,9 @@ async fn create_table_builder_carries_correlation_id(
         .commit(engine.as_ref())?
         .unwrap_committed();
 
-    let (success_ctx, success) = reporter.take_success();
+    let success = reporter.take_success();
     assert_eq!(success.commit_version, 0);
-    assert_eq!(success_ctx.correlation_id.as_deref(), expected);
+    assert_eq!(success.ctx.correlation_id.as_deref(), expected);
     Ok(())
 }
 
@@ -278,9 +260,9 @@ async fn alter_table_builder_carries_correlation_id(
         .commit(engine.as_ref())?
         .unwrap_committed();
 
-    let (success_ctx, success) = reporter.take_success();
+    let success = reporter.take_success();
     assert_eq!(success.commit_version, 1);
-    assert_eq!(success_ctx.correlation_id.as_deref(), expected);
+    assert_eq!(success.ctx.correlation_id.as_deref(), expected);
     assert!(!success.data_change);
     Ok(())
 }
@@ -346,7 +328,7 @@ async fn commit_success_carries_table_type(
     .await?
     .unwrap_committed();
 
-    let (_, success) = reporter.take_success();
+    let success = reporter.take_success();
     assert_eq!(
         success.table_type,
         TableType::from_catalog_managed(catalog_managed)
@@ -397,7 +379,7 @@ async fn commit_dv_update_reports_updated_file_count_not_batch_count() -> delta_
     txn.update_deletion_vectors(dv_map, scan_files.drain(..).map(Ok))?;
     txn.commit(engine.as_ref())?.unwrap_committed();
 
-    let (_, success) = reporter.take_success();
+    let success = reporter.take_success();
     assert_eq!(success.num_dv_updates, 3);
     Ok(())
 }
@@ -437,7 +419,7 @@ async fn commit_dv_update_accumulates_file_count_across_calls() -> delta_kernel:
     }
     txn.commit(engine.as_ref())?.unwrap_committed();
 
-    let (_, success) = reporter.take_success();
+    let success = reporter.take_success();
     assert_eq!(success.num_dv_updates, 2);
     Ok(())
 }

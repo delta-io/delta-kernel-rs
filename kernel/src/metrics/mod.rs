@@ -7,30 +7,29 @@
 //! [`FrameReporterLayer`] separately reports dynamic enter/exit notifications for tracing spans
 //! that opt in with [`ENABLE_CALL_FRAME_FIELD`]. It does not create or modify [`MetricEvent`]s.
 //!
-//! Every [`MetricEvent`] owns a [`MetricContext`] in `ctx` and a [`KernelEvent`] in `event`.
-//! Operation IDs identify Kernel operations; optional
+//! Every event owns a [`MetricContext`]. Operation IDs identify Kernel operations; optional
 //! correlation IDs identify caller requests. Handler operations have independent operation IDs
 //! and no caller correlation unless their API supplies it.
 //!
 //! # Example: Implementing a Custom MetricsReporter
 //!
 //! ```
-//! use delta_kernel::metrics::{KernelEvent, MetricEvent, MetricsReporter};
+//! use delta_kernel::metrics::{MetricsReporter, MetricEvent};
 //!
 //! #[derive(Debug)]
 //! struct LoggingReporter;
 //!
 //! impl MetricsReporter for LoggingReporter {
 //!     fn report(&self, event: MetricEvent) {
-//!         match event.event {
-//!             KernelEvent::LogSegmentLoadSuccess(e) => {
+//!         match event {
+//!             MetricEvent::LogSegmentLoadSuccess(e) => {
 //!                 println!("Log segment loaded in {:?}: {} commits", e.duration, e.num_commit_files);
 //!             }
-//!             KernelEvent::SnapshotBuildSuccess(e) => {
+//!             MetricEvent::SnapshotBuildSuccess(e) => {
 //!                 println!("Snapshot completed: v{} in {:?}", e.version, e.duration);
 //!             }
-//!             KernelEvent::SnapshotBuildFailure(e) => {
-//!                 println!("Snapshot {} failed after {:?}", event.ctx.operation_id, e.duration);
+//!             MetricEvent::SnapshotBuildFailure(e) => {
+//!                 println!("Snapshot {} failed after {:?}", e.ctx.operation_id, e.duration);
 //!             }
 //!             _ => {}
 //!         }
@@ -44,7 +43,7 @@
 //!
 //! ```
 //! use std::sync::Arc;
-//! use delta_kernel::metrics::{MetricEvent, MetricsReporter};
+//! use delta_kernel::metrics::{MetricsReporter, MetricEvent};
 //!
 //! #[derive(Debug)]
 //! struct CompositeReporter {
@@ -78,7 +77,6 @@
 
 pub(crate) mod events;
 mod scan_plan;
-mod serialization;
 #[cfg(any(feature = "declarative-plans", test))]
 pub(crate) use scan_plan::emit_scan_plan_completed;
 pub use scan_plan::{
@@ -101,7 +99,7 @@ pub use events::{
     CheckpointWriteOutcome, CheckpointWriteStats, CheckpointWriteSuccess, ChecksumWriteFailure,
     ChecksumWriteOutcome, ChecksumWriteResolutionMode, ChecksumWriteSuccess, CommitFailureReason,
     CrcReadFailure, CrcReadFailureReason, CrcReadSuccess, DomainMetadataLoadSuccess,
-    JsonReadCompleted, KernelEvent, LastCheckpointReadCompleted, LastCheckpointReadOutcome,
+    JsonReadCompleted, LastCheckpointReadCompleted, LastCheckpointReadOutcome,
     LogSegmentLoadFailure, LogSegmentLoadSuccess, LogSegmentLoadType, MetricContext, MetricEvent,
     MetricId, ParquetReadCompleted, ProtocolMetadataLoadFailure, ProtocolMetadataLoadSuccess,
     ProtocolMetadataSource, ScanMetadataCompleted, ScanType, SetTransactionLoadSuccess,

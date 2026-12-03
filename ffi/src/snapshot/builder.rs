@@ -419,7 +419,7 @@ fn snapshot_builder_build_impl(
 mod tests {
     use std::ffi::c_char;
 
-    use delta_kernel::metrics::{KernelEvent, MetricEvent};
+    use delta_kernel::metrics::MetricEvent;
     use rstest::rstest;
     use test_utils::{CapturingReporter, TestAction, actions_to_string};
 
@@ -537,38 +537,20 @@ mod tests {
         let mut completions = 0;
         for event in reporter.events() {
             let correlation_id = match event {
-                MetricEvent {
-                    ctx: event_ctx,
-                    event: KernelEvent::SnapshotBuildSuccess(_),
-                } => {
+                MetricEvent::SnapshotBuildSuccess(event) => {
                     completions += 1;
                     assert!(!fail);
-                    event_ctx.correlation_id
+                    event.ctx.correlation_id
                 }
-                MetricEvent {
-                    ctx: event_ctx,
-                    event: KernelEvent::SnapshotBuildFailure(_),
-                } => {
+                MetricEvent::SnapshotBuildFailure(event) => {
                     completions += 1;
                     assert!(fail);
-                    event_ctx.correlation_id
+                    event.ctx.correlation_id
                 }
-                MetricEvent {
-                    ctx: event_ctx,
-                    event: KernelEvent::LogSegmentLoadSuccess(_),
-                } => event_ctx.correlation_id,
-                MetricEvent {
-                    ctx: event_ctx,
-                    event: KernelEvent::LogSegmentLoadFailure(_),
-                } => event_ctx.correlation_id,
-                MetricEvent {
-                    ctx: event_ctx,
-                    event: KernelEvent::ProtocolMetadataLoadSuccess(_),
-                } => event_ctx.correlation_id,
-                MetricEvent {
-                    ctx: event_ctx,
-                    event: KernelEvent::ProtocolMetadataLoadFailure(_),
-                } => event_ctx.correlation_id,
+                MetricEvent::LogSegmentLoadSuccess(event) => event.ctx.correlation_id,
+                MetricEvent::LogSegmentLoadFailure(event) => event.ctx.correlation_id,
+                MetricEvent::ProtocolMetadataLoadSuccess(event) => event.ctx.correlation_id,
+                MetricEvent::ProtocolMetadataLoadFailure(event) => event.ctx.correlation_id,
                 _ => continue,
             };
             assert_eq!(correlation_id.as_deref(), Some("snapshot-request"));

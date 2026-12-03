@@ -1627,9 +1627,7 @@ mod tests {
     use crate::expressions::{
         ArrayData, ExpressionStructPatchBuilder, MapData, Scalar, StructData,
     };
-    use crate::metrics::{
-        CommitFailureReason, KernelEvent, MetricEvent, TableType, TransactionCommitFailure,
-    };
+    use crate::metrics::{CommitFailureReason, MetricEvent, TableType, TransactionCommitFailure};
     use crate::object_store::ObjectStoreExt as _;
     use crate::object_store::memory::InMemory;
     use crate::object_store::path::Path;
@@ -3606,13 +3604,10 @@ mod tests {
     // ===== Commit failure-metric tests =====
 
     fn commit_failure_event(reporter: &CapturingReporter) -> Option<TransactionCommitFailure> {
-        reporter
-            .events()
-            .into_iter()
-            .find_map(|MetricEvent { event, .. }| match event {
-                KernelEvent::TransactionCommitFailure(f) => Some(f),
-                _ => None,
-            })
+        reporter.events().into_iter().find_map(|event| match event {
+            MetricEvent::TransactionCommitFailure(f) => Some(f),
+            _ => None,
+        })
     }
 
     #[rstest]

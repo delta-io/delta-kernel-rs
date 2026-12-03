@@ -8,7 +8,7 @@ use super::super::snapshot_crc::SnapshotCrc;
 use crate::crc::{DomainMetadataState, SetTransactionState};
 use crate::engine::CancellableEngine;
 use crate::engine::sync::SyncEngine;
-use crate::metrics::{KernelEvent, MetricEvent};
+use crate::metrics::MetricEvent;
 use crate::unit_test_utils::{
     CapturingReporter, TestCancellationToken, install_thread_local_metrics_reporter,
 };
@@ -69,10 +69,9 @@ fn reader_scopes_are_independent_and_release_their_tokens() {
     let events = reporter.events();
     let ids: Vec<_> = events
         .iter()
-        .filter_map(|MetricEvent { ctx, event }| match event {
-            KernelEvent::SetTransactionLoadSuccess(_) | KernelEvent::SetTransactionLoadFailure => {
-                Some(ctx.operation_id)
-            }
+        .filter_map(|event| match event {
+            MetricEvent::SetTransactionLoadSuccess(_)
+            | MetricEvent::SetTransactionLoadFailure { .. } => Some(event.context().operation_id),
             _ => None,
         })
         .collect();
@@ -186,10 +185,9 @@ fn domain_reads_use_the_current_request_on_a_shared_snapshot() {
         .events()
         .into_iter()
         .filter_map(|event| match event {
-            MetricEvent {
-                ctx: read_ctx,
-                event: KernelEvent::DomainMetadataLoadSuccess(_),
-            } => Some((read_ctx.operation_id, read_ctx.correlation_id)),
+            MetricEvent::DomainMetadataLoadSuccess(read) => {
+                Some((read.ctx.operation_id, read.ctx.correlation_id))
+            }
             _ => None,
         })
         .collect();
@@ -229,27 +227,18 @@ fn reader_preserves_metadata_metrics_and_errors(#[values(false, true)] cancelled
     let mut metadata_events = 0;
     for event in &events {
         let failed = match event {
-            MetricEvent {
-                event: KernelEvent::DomainMetadataLoadSuccess(e),
-                ..
-            } => {
+            MetricEvent::DomainMetadataLoadSuccess(e) => {
                 assert!(!e.from_cache);
                 assert_eq!(e.num_domains_returned, 0);
                 false
             }
-            MetricEvent {
-                event: KernelEvent::SetTransactionLoadSuccess(e),
-                ..
-            } => {
+            MetricEvent::SetTransactionLoadSuccess(e) => {
                 assert!(!e.from_cache);
                 assert!(e.found);
                 false
             }
-            MetricEvent {
-                event:
-                    KernelEvent::DomainMetadataLoadFailure | KernelEvent::SetTransactionLoadFailure,
-                ..
-            } => true,
+            MetricEvent::DomainMetadataLoadFailure { .. }
+            | MetricEvent::SetTransactionLoadFailure { .. } => true,
             _ => continue,
         };
         assert_ne!(event.context().operation_id.as_bytes(), [0; 16]);

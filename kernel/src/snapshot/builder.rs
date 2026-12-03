@@ -328,11 +328,9 @@ impl<Mode> SnapshotBuilder<Mode> {
     /// returning a reference to an existing snapshot if the request to build a new snapshot
     /// matches the version of an existing snapshot.
     ///
-    /// Reports metrics:
-    /// [`KernelEvent::SnapshotBuildSuccess`](crate::metrics::KernelEvent::SnapshotBuildSuccess) or
-    /// [`KernelEvent::SnapshotBuildFailure`](crate::metrics::KernelEvent::SnapshotBuildFailure).
-    /// Events include `load_type`; hinted builds use `snapshot_hint` and emit no child log-load
-    /// events because they perform no engine I/O.
+    /// Reports metrics: [`MetricEvent::SnapshotBuildSuccess`] or
+    /// [`MetricEvent::SnapshotBuildFailure`]. Events include `load_type`; hinted builds use
+    /// `snapshot_hint` and emit no child log-load events because they perform no engine I/O.
     ///
     /// # Parameters
     ///
@@ -353,8 +351,8 @@ impl<Mode> SnapshotBuilder<Mode> {
     /// table whose earlier history was removed also has no log files up to that version.
     ///
     /// [`DeltaPathDoesNotExist`]: crate::DeltaErrorCondition::DeltaPathDoesNotExist
-    /// [`KernelEvent::SnapshotBuildSuccess`]: crate::metrics::KernelEvent::SnapshotBuildSuccess
-    /// [`KernelEvent::SnapshotBuildFailure`]: crate::metrics::KernelEvent::SnapshotBuildFailure
+    /// [`MetricEvent::SnapshotBuildSuccess`]: crate::metrics::MetricEvent::SnapshotBuildSuccess
+    /// [`MetricEvent::SnapshotBuildFailure`]: crate::metrics::MetricEvent::SnapshotBuildFailure
     // `is_catalog_managed` is the requested load mode, not the confirmed protocol
     // (see `IS_CATALOG_MANAGED_FIELD`).
     #[instrument(
@@ -652,7 +650,7 @@ pub(super) mod tests {
 
     use super::*;
     use crate::engine::sync::SyncEngine;
-    use crate::metrics::{KernelEvent, LogSegmentLoadType, MetricEvent};
+    use crate::metrics::{LogSegmentLoadType, MetricEvent};
     use crate::object_store::memory::InMemory;
     use crate::object_store::path::Path;
     use crate::object_store::{DynObjectStore, ObjectStoreExt as _};
@@ -884,13 +882,13 @@ pub(super) mod tests {
         assert!(
             events
                 .iter()
-                .any(|e| matches!(&e.event, KernelEvent::SnapshotBuildFailure(_))),
+                .any(|e| matches!(e, MetricEvent::SnapshotBuildFailure(_))),
             "expected SnapshotBuildFailure event on build failure"
         );
         assert!(
             !events
                 .iter()
-                .any(|e| matches!(&e.event, KernelEvent::SnapshotBuildSuccess(_))),
+                .any(|e| matches!(e, MetricEvent::SnapshotBuildSuccess(_))),
             "should not emit SnapshotBuildSuccess on failure"
         );
         Ok(())
@@ -909,8 +907,8 @@ pub(super) mod tests {
         let events = reporter.events();
         let failure = events
             .iter()
-            .find_map(|MetricEvent { event: e, .. }| match e {
-                KernelEvent::LogSegmentLoadFailure(f) => Some(f),
+            .find_map(|e| match e {
+                MetricEvent::LogSegmentLoadFailure(f) => Some(f),
                 _ => None,
             })
             .expect("expected LogSegmentLoadFailure when the log has no commits");
@@ -918,7 +916,7 @@ pub(super) mod tests {
         assert!(
             events
                 .iter()
-                .any(|e| matches!(&e.event, KernelEvent::SnapshotBuildFailure(_))),
+                .any(|e| matches!(e, MetricEvent::SnapshotBuildFailure(_))),
             "a Delta error must still report SnapshotBuildFailure"
         );
         Ok(())
@@ -1095,13 +1093,13 @@ pub(super) mod tests {
         assert!(
             events
                 .iter()
-                .any(|e| matches!(&e.event, KernelEvent::ProtocolMetadataLoadFailure(_))),
+                .any(|e| matches!(e, MetricEvent::ProtocolMetadataLoadFailure(_))),
             "expected ProtocolMetadataLoadFailure when protocol/metadata are absent"
         );
         assert!(
             !events
                 .iter()
-                .any(|e| matches!(&e.event, KernelEvent::ProtocolMetadataLoadSuccess(_))),
+                .any(|e| matches!(e, MetricEvent::ProtocolMetadataLoadSuccess(_))),
             "must not emit ProtocolMetadataLoadSuccess when the load fails"
         );
         Ok(())
@@ -1127,8 +1125,8 @@ pub(super) mod tests {
         let events = reporter.events();
         let (version, duration) = events
             .iter()
-            .find_map(|MetricEvent { event: e, .. }| match e {
-                KernelEvent::SnapshotBuildSuccess(s) => Some((s.version, s.duration)),
+            .find_map(|e| match e {
+                MetricEvent::SnapshotBuildSuccess(s) => Some((s.version, s.duration)),
                 _ => None,
             })
             .expect("expected SnapshotBuildSuccess event");
@@ -1161,13 +1159,13 @@ pub(super) mod tests {
         assert!(
             events
                 .iter()
-                .any(|e| matches!(&e.event, KernelEvent::SnapshotBuildFailure(_))),
+                .any(|e| matches!(e, MetricEvent::SnapshotBuildFailure(_))),
             "expected SnapshotBuildFailure when version update goes backwards"
         );
         assert!(
             !events
                 .iter()
-                .any(|e| matches!(&e.event, KernelEvent::SnapshotBuildSuccess(_))),
+                .any(|e| matches!(e, MetricEvent::SnapshotBuildSuccess(_))),
             "should not emit SnapshotBuildSuccess when version update fails"
         );
         Ok(())
@@ -1185,15 +1183,15 @@ pub(super) mod tests {
         let events = reporter.events();
         let snap_duration = events
             .iter()
-            .find_map(|MetricEvent { event: e, .. }| match e {
-                KernelEvent::SnapshotBuildSuccess(s) => Some(s.duration),
+            .find_map(|e| match e {
+                MetricEvent::SnapshotBuildSuccess(s) => Some(s.duration),
                 _ => None,
             })
             .expect("expected SnapshotBuildSuccess event");
         let segment_duration = events
             .iter()
-            .find_map(|MetricEvent { event: e, .. }| match e {
-                KernelEvent::LogSegmentLoadSuccess(s) => Some(s.duration),
+            .find_map(|e| match e {
+                MetricEvent::LogSegmentLoadSuccess(s) => Some(s.duration),
                 _ => None,
             })
             .expect("expected LogSegmentLoadSuccess event");
@@ -1230,25 +1228,19 @@ pub(super) mod tests {
         let build = events
             .iter()
             .find_map(|e| match e {
-                MetricEvent {
-                    ctx,
-                    event: KernelEvent::SnapshotBuildSuccess(_),
-                } => Some(ctx),
+                MetricEvent::SnapshotBuildSuccess(s) => Some(s),
                 _ => None,
             })
             .unwrap();
         let hint = events
             .iter()
             .find_map(|e| match e {
-                MetricEvent {
-                    ctx,
-                    event: KernelEvent::LastCheckpointReadCompleted(_),
-                } => Some(ctx),
+                MetricEvent::LastCheckpointReadCompleted(h) => Some(h),
                 _ => None,
             })
             .unwrap();
-        assert_eq!(hint.operation_id, build.operation_id);
-        assert_eq!(hint.correlation_id.as_deref(), correlation_id);
+        assert_eq!(hint.ctx.operation_id, build.ctx.operation_id);
+        assert_eq!(hint.ctx.correlation_id.as_deref(), correlation_id);
         let id_of = |pick: fn(&MetricEvent) -> Option<&Option<Arc<str>>>| {
             events
                 .iter()
@@ -1258,24 +1250,15 @@ pub(super) mod tests {
                 .map(str::to_string)
         };
         let build_id = id_of(|e| match e {
-            MetricEvent {
-                ctx: s_ctx,
-                event: KernelEvent::SnapshotBuildSuccess(_),
-            } => Some(&s_ctx.correlation_id),
+            MetricEvent::SnapshotBuildSuccess(s) => Some(&s.ctx.correlation_id),
             _ => None,
         });
         let segment_id = id_of(|e| match e {
-            MetricEvent {
-                ctx: s_ctx,
-                event: KernelEvent::LogSegmentLoadSuccess(_),
-            } => Some(&s_ctx.correlation_id),
+            MetricEvent::LogSegmentLoadSuccess(s) => Some(&s.ctx.correlation_id),
             _ => None,
         });
         let metadata_id = id_of(|e| match e {
-            MetricEvent {
-                ctx: s_ctx,
-                event: KernelEvent::ProtocolMetadataLoadSuccess(_),
-            } => Some(&s_ctx.correlation_id),
+            MetricEvent::ProtocolMetadataLoadSuccess(s) => Some(&s.ctx.correlation_id),
             _ => None,
         });
         let expected = correlation_id.map(str::to_string);
@@ -1577,12 +1560,12 @@ pub(super) mod tests {
                 reporter
                     .events()
                     .iter()
-                    .filter(|event| matches!(&event.event, KernelEvent::StorageListCompleted(_)))
+                    .filter(|event| matches!(event, MetricEvent::StorageListCompleted(_)))
                     .count(),
                 reporter
                     .events()
                     .iter()
-                    .filter(|event| matches!(&event.event, KernelEvent::JsonReadCompleted(_)))
+                    .filter(|event| matches!(event, MetricEvent::JsonReadCompleted(_)))
                     .count(),
             ] {
                 assert_eq!(count, usize::from(base_version != Some(expected_version)));
@@ -1705,7 +1688,7 @@ pub(super) mod tests {
                 reporter
                     .events()
                     .iter()
-                    .filter(|event| matches!(&event.event, KernelEvent::JsonReadCompleted(_)))
+                    .filter(|event| matches!(event, MetricEvent::JsonReadCompleted(_)))
                     .count(),
                 1
             );
@@ -1713,7 +1696,7 @@ pub(super) mod tests {
                 reporter
                     .events()
                     .iter()
-                    .filter(|event| matches!(&event.event, KernelEvent::ParquetReadCompleted(_)))
+                    .filter(|event| matches!(event, MetricEvent::ParquetReadCompleted(_)))
                     .count(),
                 usize::from(checkpointed && !incremental)
             );
@@ -1721,7 +1704,7 @@ pub(super) mod tests {
                 reporter
                     .events()
                     .iter()
-                    .filter(|event| matches!(&event.event, KernelEvent::StorageListCompleted(_)))
+                    .filter(|event| matches!(event, MetricEvent::StorageListCompleted(_)))
                     .count(),
                 1
             );
@@ -1843,10 +1826,10 @@ pub(super) mod tests {
                     if refresh == DowngradeRefresh::Published {
                         assert!(Arc::ptr_eq(&updated, &source));
                         assert!(!reporter.events().iter().any(|event| matches!(
-                            &event.event,
-                            KernelEvent::StorageReadCompleted(_)
-                                | KernelEvent::JsonReadCompleted(_)
-                                | KernelEvent::ParquetReadCompleted(_)
+                            event,
+                            MetricEvent::StorageReadCompleted(_)
+                                | MetricEvent::JsonReadCompleted(_)
+                                | MetricEvent::ParquetReadCompleted(_)
                         )));
                     }
                     if matches!(
@@ -1871,7 +1854,7 @@ pub(super) mod tests {
                 reporter
                     .events()
                     .iter()
-                    .filter(|event| matches!(&event.event, KernelEvent::StorageListCompleted(_)))
+                    .filter(|event| matches!(event, MetricEvent::StorageListCompleted(_)))
                     .count(),
                 1
             );
@@ -2037,11 +2020,11 @@ pub(super) mod tests {
             // Then: reuse the immutable snapshot without rereading the commit.
             assert!(Arc::ptr_eq(&snapshot, &result));
             assert!(!reporter.events().iter().any(|event| matches!(
-                &event.event,
-                KernelEvent::StorageListCompleted(_)
-                    | KernelEvent::StorageReadCompleted(_)
-                    | KernelEvent::JsonReadCompleted(_)
-                    | KernelEvent::ParquetReadCompleted(_)
+                event,
+                MetricEvent::StorageListCompleted(_)
+                    | MetricEvent::StorageReadCompleted(_)
+                    | MetricEvent::JsonReadCompleted(_)
+                    | MetricEvent::ParquetReadCompleted(_)
             )));
             Ok(())
         }
@@ -2166,11 +2149,11 @@ pub(super) mod tests {
                 assert_eq!(hinted.log_segment.listed, snapshot.log_segment.listed);
                 assert_eq!(hinted.crc_at_version(), snapshot.crc_at_version());
                 assert!(!reporter.events().iter().any(|event| matches!(
-                    &event.event,
-                    KernelEvent::StorageListCompleted(_)
-                        | KernelEvent::StorageReadCompleted(_)
-                        | KernelEvent::JsonReadCompleted(_)
-                        | KernelEvent::ParquetReadCompleted(_)
+                    event,
+                    MetricEvent::StorageListCompleted(_)
+                        | MetricEvent::StorageReadCompleted(_)
+                        | MetricEvent::JsonReadCompleted(_)
+                        | MetricEvent::ParquetReadCompleted(_)
                 )));
                 let fresh = SnapshotBuilder::new_for(&table_root)
                     .with_log_tail(log_tail.clone())
@@ -2182,7 +2165,7 @@ pub(super) mod tests {
                     reporter
                         .events()
                         .iter()
-                        .filter(|event| matches!(&event.event, KernelEvent::JsonReadCompleted(_)))
+                        .filter(|event| matches!(event, MetricEvent::JsonReadCompleted(_)))
                         .count(),
                     usize::from(!with_checksum)
                 );
@@ -2190,10 +2173,7 @@ pub(super) mod tests {
                     reporter
                         .events()
                         .iter()
-                        .filter(|event| matches!(
-                            &event.event,
-                            KernelEvent::StorageListCompleted(_)
-                        ))
+                        .filter(|event| matches!(event, MetricEvent::StorageListCompleted(_)))
                         .count(),
                     1
                 );
@@ -2486,15 +2466,15 @@ pub(super) mod tests {
                 reporter
                     .events()
                     .iter()
-                    .filter(|event| matches!(&event.event, KernelEvent::StorageListCompleted(_)))
+                    .filter(|event| matches!(event, MetricEvent::StorageListCompleted(_)))
                     .count(),
                 usize::from(requested_version.is_none() && max_catalog_version.is_none())
             );
             assert!(!reporter.events().iter().any(|event| matches!(
-                &event.event,
-                KernelEvent::StorageReadCompleted(_)
-                    | KernelEvent::JsonReadCompleted(_)
-                    | KernelEvent::ParquetReadCompleted(_)
+                event,
+                MetricEvent::StorageReadCompleted(_)
+                    | MetricEvent::JsonReadCompleted(_)
+                    | MetricEvent::ParquetReadCompleted(_)
             )));
             Ok(())
         }

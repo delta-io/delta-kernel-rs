@@ -128,7 +128,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::metrics::{KernelEvent, MetricEvent, StorageListCompleted, StorageReadCompleted};
+    use crate::metrics::{MetricEvent, StorageListCompleted, StorageReadCompleted};
     use crate::unit_test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
     use crate::{KernelError, KernelResult};
 
@@ -199,14 +199,8 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].context().operation_id, operation_id);
         match &events[0] {
-            MetricEvent {
-                event: KernelEvent::StorageReadCompleted(e),
-                ..
-            } => assert_eq!((e.num_files, e.bytes_read), (1, 8)),
-            MetricEvent {
-                event: KernelEvent::StorageListCompleted(e),
-                ..
-            } => assert_eq!(e.num_files, 1),
+            MetricEvent::StorageReadCompleted(e) => assert_eq!((e.num_files, e.bytes_read), (1, 8)),
+            MetricEvent::StorageListCompleted(e) => assert_eq!(e.num_files, 1),
             e => panic!("unexpected storage event: {e:?}"),
         }
     }

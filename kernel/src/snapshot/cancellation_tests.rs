@@ -9,7 +9,7 @@ use url::Url;
 
 use super::IncrementalReplay;
 use crate::engine::sync::SyncEngine;
-use crate::metrics::{KernelEvent, LogSegmentLoadType, MetricEvent, SnapshotLoadType};
+use crate::metrics::{LogSegmentLoadType, MetricEvent, SnapshotLoadType};
 use crate::unit_test_utils::recording_reads::{Read, RecordingReads};
 use crate::unit_test_utils::{
     CapturingReporter, copy_test_table, install_thread_local_metrics_reporter,
@@ -156,37 +156,31 @@ fn only_cancelled_crc_read_blocks_incremental_snapshot_build(
         .iter()
         .filter(|event| {
             matches!(
-                &event.event,
-                KernelEvent::ProtocolMetadataLoadFailure(_) | KernelEvent::SnapshotBuildFailure(_)
+                event,
+                MetricEvent::ProtocolMetadataLoadFailure(_) | MetricEvent::SnapshotBuildFailure(_)
             )
         })
         .collect();
     let [
-        MetricEvent {
-            ctx: pm_ctx,
-            event: KernelEvent::ProtocolMetadataLoadFailure(pm),
-        },
-        MetricEvent {
-            ctx: build_ctx,
-            event: KernelEvent::SnapshotBuildFailure(build),
-        },
+        MetricEvent::ProtocolMetadataLoadFailure(pm),
+        MetricEvent::SnapshotBuildFailure(build),
     ] = failures.as_slice()
     else {
         panic!("expected one protocol/metadata and snapshot failure: {events:?}");
     };
-    assert_eq!(pm_ctx.operation_id, build_ctx.operation_id);
+    assert_eq!(pm.ctx.operation_id, build.ctx.operation_id);
     assert_eq!(
-        pm_ctx.correlation_id.as_deref(),
+        pm.ctx.correlation_id.as_deref(),
         Some("incremental-crc-failure")
     );
-    assert_eq!(pm_ctx.correlation_id, build_ctx.correlation_id);
+    assert_eq!(pm.ctx.correlation_id, build.ctx.correlation_id);
     assert_eq!(pm.load_type, LogSegmentLoadType::Incremental);
     assert_eq!(build.load_type, SnapshotLoadType::Incremental);
     assert!(pm.duration >= delay);
     assert!(build.duration >= pm.duration);
     assert!(!events.iter().any(|event| matches!(
-        &event.event,
-        KernelEvent::ProtocolMetadataLoadSuccess(_) | KernelEvent::SnapshotBuildSuccess(_)
+        event,
+        MetricEvent::ProtocolMetadataLoadSuccess(_) | MetricEvent::SnapshotBuildSuccess(_)
     )));
 }
 
@@ -223,20 +217,12 @@ fn engine_reported_cancellation_without_token_preserves_failure_duration(
     let (duration, load_type) = events
         .iter()
         .find_map(|event| match (failed_read, event) {
-            (
-                Read::List,
-                MetricEvent {
-                    event: KernelEvent::LogSegmentLoadFailure(event),
-                    ..
-                },
-            ) => Some((event.duration, event.load_type)),
-            (
-                Read::Crc,
-                MetricEvent {
-                    event: KernelEvent::ProtocolMetadataLoadFailure(event),
-                    ..
-                },
-            ) => Some((event.duration, event.load_type)),
+            (Read::List, MetricEvent::LogSegmentLoadFailure(event)) => {
+                Some((event.duration, event.load_type))
+            }
+            (Read::Crc, MetricEvent::ProtocolMetadataLoadFailure(event)) => {
+                Some((event.duration, event.load_type))
+            }
             _ => None,
         })
         .expect("expected a metric for the failed operation");
@@ -251,7 +237,7 @@ fn engine_reported_cancellation_without_token_preserves_failure_duration(
     );
     assert!(matches!(
         events.last(),
-        Some(MetricEvent { event: KernelEvent::SnapshotBuildFailure(event), .. }) if event.duration >= duration
+        Some(MetricEvent::SnapshotBuildFailure(event)) if event.duration >= duration
     ));
 }
 

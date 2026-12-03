@@ -14,7 +14,7 @@ use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::expressions::{ColumnName, Expression, Predicate, Scalar, expr};
 #[cfg(feature = "declarative-plans")]
-use delta_kernel::metrics::{KernelEvent, MetricEvent, ReplayBase, ScanPlanOutcome};
+use delta_kernel::metrics::{MetricEvent, ReplayBase, ScanPlanOutcome};
 use delta_kernel::object_store::DynObjectStore;
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::parquet::arrow::ArrowWriter;
@@ -1002,15 +1002,9 @@ fn different_scans_require_timezone_support_only_for_timestamp_partitions(
         let events: Vec<_> = reporter
             .events()
             .into_iter()
-            .filter(|event| matches!(&event.event, KernelEvent::ScanPlanGenerationCompleted(_)))
+            .filter(|event| matches!(event, MetricEvent::ScanPlanGenerationCompleted(_)))
             .collect();
-        let [
-            MetricEvent {
-                event: KernelEvent::ScanPlanGenerationCompleted(event),
-                ..
-            },
-        ] = events.as_slice()
-        else {
+        let [MetricEvent::ScanPlanGenerationCompleted(event)] = events.as_slice() else {
             panic!("expected one scan-plan failure: {events:?}");
         };
         assert_eq!(event.outcome, ScanPlanOutcome::Error);

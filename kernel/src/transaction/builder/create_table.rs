@@ -1262,7 +1262,7 @@ mod tests {
     use crate::engine::arrow_data::ArrowEngineData;
     use crate::engine::sync::SyncEngine;
     use crate::expressions::{ColumnName, column_name};
-    use crate::metrics::{KernelEvent, MetricEvent};
+    use crate::metrics::MetricEvent;
     use crate::scan::data_skipping::stats_schema::StripFieldMetadataTransform;
     use crate::schema::{
         ColumnMetadataKey, DataType, MetadataValue, StructField, schema, schema_ref, try_schema,
@@ -1346,8 +1346,8 @@ mod tests {
         let metrics = reporter
             .events()
             .into_iter()
-            .find_map(|MetricEvent { event, .. }| match event {
-                KernelEvent::TransactionCommitSuccess(metrics) => Some(metrics),
+            .find_map(|event| match event {
+                MetricEvent::TransactionCommitSuccess(metrics) => Some(metrics),
                 _ => None,
             })
             .expect("create-table commit metrics");

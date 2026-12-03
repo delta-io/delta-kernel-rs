@@ -119,16 +119,10 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].context().operation_id, operation_id);
         match &events[0] {
-            crate::metrics::MetricEvent {
-                event: crate::metrics::KernelEvent::JsonReadCompleted(e),
-                ..
-            } => {
+            crate::metrics::MetricEvent::JsonReadCompleted(e) => {
                 assert_eq!((e.num_files, e.bytes_read), (2, 37))
             }
-            crate::metrics::MetricEvent {
-                event: crate::metrics::KernelEvent::ParquetReadCompleted(e),
-                ..
-            } => {
+            crate::metrics::MetricEvent::ParquetReadCompleted(e) => {
                 assert_eq!((e.num_files, e.bytes_read), (2, 37))
             }
             e => panic!("unexpected read event: {e:?}"),

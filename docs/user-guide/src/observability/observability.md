@@ -78,19 +78,14 @@ pub trait MetricsReporter: Send + Sync + std::fmt::Debug {
 }
 ```
 
-Your reporter must be `Send + Sync` because the layer can call `report` from any thread
+Your reported must be `Send + Sync` because the layer can call `report` from any thread
 that produces a span. Keep `report` cheap. If your destination is slow, push
 the event onto a channel and drain it from a worker.
 
-Filename: src/main.rs
+Filename: src/reporter.rs
 
-```rust,no_run
-# extern crate delta_kernel;
-# extern crate tracing_subscriber;
-use std::sync::Arc;
-use delta_kernel::metrics::{MetricEvent, MetricsReporter, WithMetricsReporterLayer};
-use tracing_subscriber::layer::SubscriberExt as _;
-use tracing_subscriber::util::SubscriberInitExt as _;
+```rust,ignore
+use delta_kernel::metrics::{MetricEvent, MetricsReporter};
 
 #[derive(Debug)]
 struct StdoutReporter;
@@ -100,36 +95,37 @@ impl MetricsReporter for StdoutReporter {
         println!("[kernel-metrics] {event}");
     }
 }
-
-fn main() {
-    tracing_subscriber::registry()
-        .with(tracing_subscriber::fmt::layer())
-        .with_metrics_reporter_layer(Arc::new(StdoutReporter))
-        .init();
-}
 ```
 
-`MetricEvent` formats as compact JSON with context and measurements in the same object.
-For example, a successful snapshot build prints a record like:
+Wire it in the same way as `LoggingMetricsReporter`:
+
+```rust,ignore
+use std::sync::Arc;
+use delta_kernel::metrics::WithMetricsReporterLayer;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
+
+tracing_subscriber::registry()
+    .with(tracing_subscriber::fmt::layer())
+    .with_metrics_reporter_layer(Arc::new(StdoutReporter))
+    .init();
+```
+
+When a snapshot loads, you'll see output like:
 
 ```text
-[kernel-metrics] {"operation_id":"8adbe8be-b05d-48c0-a91f-5af180b959df","correlation_id":null,"table_id":null,"table_path":null,"event_type":"snapshot_build_success","table_type":"path_based","load_type":"full","version":5,"duration_ns":15550000}
+[kernel-metrics] LogSegmentLoadSuccess(id=a1b2c3d4-..., duration=12.34ms, commits=5, checkpoints=1, compactions=0, has_latest_crc=true)
+[kernel-metrics] ProtocolMetadataLoadSuccess(id=a1b2c3d4-..., duration=3.21ms)
+[kernel-metrics] SnapshotBuildSuccess(id=a1b2c3d4-..., version=5, duration=15.55ms)
 ```
-
-To write structured events directly to a sink, add `serde_json` to your connector's dependencies
-and call `serde_json::to_writer(writer, &event)` in your reporter. The
-[`MetricEvent` serialization contract](https://docs.rs/delta_kernel/latest/delta_kernel/metrics/struct.MetricEvent.html#serialization)
-defines field names and encodings. The built-in `LoggingMetricsReporter` records context as
-tracing fields and the payload as text.
 
 ## Metric events
 
-Every callback receives a `MetricEvent { ctx, event }` value. Match `event.event` against
-`KernelEvent` variants to handle each outcome. Events fall into three
+Every callback receives a `MetricEvent` enum value. Events fall into three
 categories: snapshot lifecycle, scan metadata, and storage/file I/O.
 
-Every metric event owns its `MetricContext` in `ctx`, also accessible through
-`MetricEvent::context()`. It contains an operation ID and optional correlation ID, table metadata ID, and
+Every metric event exposes its owned `MetricContext` through `MetricEvent::context()`. Event payloads
+store it in `ctx`, with an operation ID and optional correlation ID, table metadata ID, and
 table-root URL. The optional fields remain unset when the emitting operation lacks that context.
 Table identity is available on scan-plan reports; other events leave it unset.
 
@@ -141,7 +137,7 @@ events from the same snapshot load together.
 
 | Event | Fields | What it measures |
 |-------|--------|------------------|
-| `LogSegmentLoadSuccess` | `ctx.operation_id`, `duration`, `num_commit_files`, `num_checkpoint_files`, `num_compaction_files`, `crc_versions_behind` | Time to list and organize log files into a log segment. |
+| `LogSegmentLoadSuccess` | `ctx.operation_id`, `duration`, `num_commit_files`, `num_checkpoint_files`, `num_compaction_files`, `has_latest_crc_file` | Time to list and organize log files into a log segment. |
 | `LogSegmentLoadFailure` | `ctx.operation_id`, `duration` | Time spent before log segment loading failed. |
 | `ProtocolMetadataLoadSuccess` | `ctx.operation_id`, `duration` | Time to read protocol and metadata actions from the log. |
 | `ProtocolMetadataLoadFailure` | `ctx.operation_id`, `duration` | Time spent before protocol/metadata loading failed. |
@@ -264,7 +260,7 @@ Filename: src/correlating_reporter.rs
 ```rust,ignore
 use std::collections::HashMap;
 use std::sync::Mutex;
-use delta_kernel::metrics::{KernelEvent, MetricEvent, MetricId, MetricsReporter};
+use delta_kernel::metrics::{MetricEvent, MetricId, MetricsReporter};
 
 #[derive(Debug)]
 struct CorrelatingReporter {
@@ -289,18 +285,18 @@ impl CorrelatingReporter {
 
 impl MetricsReporter for CorrelatingReporter {
     fn report(&self, event: MetricEvent) {
-        let operation_id = event.ctx.operation_id;
-        match &event.event {
-            // 1. Buffer intermediate steps under the operation's ID.
-            KernelEvent::LogSegmentLoadSuccess(_)
-            | KernelEvent::LogSegmentLoadFailure(_)
-            | KernelEvent::ProtocolMetadataLoadSuccess(_)
-            | KernelEvent::ProtocolMetadataLoadFailure(_) => self.buffer(operation_id, event),
+        match event {
+            // 1. Buffer each intermediate step, success OR failure, under its operation_id.
+            //    `ref e` borrows the id so `event` can still move into the buffer.
+            MetricEvent::LogSegmentLoadSuccess(ref e) => self.buffer(e.ctx.operation_id, event),
+            MetricEvent::LogSegmentLoadFailure(ref e) => self.buffer(e.ctx.operation_id, event),
+            MetricEvent::ProtocolMetadataLoadSuccess(ref e) => self.buffer(e.ctx.operation_id, event),
+            MetricEvent::ProtocolMetadataLoadFailure(ref e) => self.buffer(e.ctx.operation_id, event),
 
             // 2. The terminal event drains the group. The buffered steps reconstruct the
             //    timeline; on failure, the last step shows where the build broke.
-            KernelEvent::SnapshotBuildSuccess(e) => {
-                let steps = self.drain(operation_id);
+            MetricEvent::SnapshotBuildSuccess(e) => {
+                let steps = self.drain(e.ctx.operation_id);
                 println!(
                     "Snapshot v{} completed in {:?} ({} sub-events)",
                     e.version,
@@ -308,11 +304,11 @@ impl MetricsReporter for CorrelatingReporter {
                     steps.len()
                 );
             }
-            KernelEvent::SnapshotBuildFailure(e) => {
-                let steps = self.drain(operation_id);
+            MetricEvent::SnapshotBuildFailure(e) => {
+                let steps = self.drain(e.ctx.operation_id);
                 println!(
                     "Snapshot {} failed after {:?} ({} sub-events); last step: {:?}",
-                    operation_id,
+                    e.ctx.operation_id,
                     e.duration,
                     steps.len(),
                     steps.last()

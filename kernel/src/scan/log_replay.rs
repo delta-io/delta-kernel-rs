@@ -1355,7 +1355,7 @@ mod tests {
     };
     use crate::log_replay::ActionsBatch;
     use crate::log_segment::CheckpointReadInfo;
-    use crate::metrics::ScanType;
+    use crate::metrics::{MetricId, ScanType};
     use crate::scan::state::ScanFile;
     use crate::scan::state_info::StateInfo;
     use crate::scan::state_info::tests::{
@@ -1587,9 +1587,13 @@ mod tests {
 
         // Confirm both attempts ran and their deterministic delays were accumulated in the event.
         assert_eq!(calls.load(Ordering::Relaxed), 2);
-        let event = processor
-            .get_metrics()
-            .to_event(false, ScanType::Full, Duration::ZERO);
+        let event = processor.get_metrics().to_event(
+            MetricId::new(),
+            false,
+            None,
+            ScanType::Full,
+            Duration::ZERO,
+        );
         assert!(event.action_transform_time >= delay * 2);
     }
 

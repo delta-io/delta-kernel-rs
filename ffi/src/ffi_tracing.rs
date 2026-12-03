@@ -755,7 +755,6 @@ mod tests {
 
     use super::*;
     use crate::TryFromStringSlice;
-    use crate::ffi_metrics::KernelEvent;
 
     // The process-global subscriber may invoke callbacks from any test thread. Thread-local
     // storage keeps unrelated log events out of this test's expected messages.
@@ -1148,14 +1147,8 @@ mod tests {
 
     extern "C" fn capture_metric_event(event: MetricEvent) {
         let desc = match event {
-            MetricEvent {
-                event: KernelEvent::JsonReadCompleted(e),
-                ..
-            } => format!("json:{}:{}", e.num_files, e.bytes_read),
-            MetricEvent {
-                event: KernelEvent::ParquetReadCompleted(e),
-                ..
-            } => {
+            MetricEvent::JsonReadCompleted(e) => format!("json:{}:{}", e.num_files, e.bytes_read),
+            MetricEvent::ParquetReadCompleted(e) => {
                 format!("parquet:{}:{}", e.num_files, e.bytes_read)
             }
             _ => "other".to_string(),

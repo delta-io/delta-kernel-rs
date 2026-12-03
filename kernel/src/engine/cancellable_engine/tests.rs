@@ -13,7 +13,7 @@ use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_data::EngineDataArrowExt;
 use crate::engine::sync::SyncEngine;
 use crate::engine::{CancellableEngine, DelegatingEngine};
-use crate::metrics::{KernelEvent, MeteredDeltaEngine, MetricEvent};
+use crate::metrics::{MeteredDeltaEngine, MetricEvent};
 use crate::schema::{ColumnName, schema_ref};
 use crate::transaction::create_table::create_table;
 use crate::transaction::data_layout::DataLayout;
@@ -262,42 +262,33 @@ fn cancelled_snapshot_reports_correlated_failure_with_metered_handlers(
     let failure = events
         .iter()
         .filter_map(|event| match event {
-            MetricEvent {
-                ctx: failure_ctx,
-                event: KernelEvent::SnapshotBuildFailure(_),
-            } => Some(failure_ctx),
+            MetricEvent::SnapshotBuildFailure(failure) => Some(failure),
             _ => None,
         })
         .exactly_one()
         .unwrap();
     assert_eq!(
-        failure.correlation_id.as_deref(),
+        failure.ctx.correlation_id.as_deref(),
         Some("cancelled-snapshot")
     );
     let stage_failure = events.iter().find_map(|event| match event {
-        MetricEvent {
-            ctx: event_ctx,
-            event: KernelEvent::LogSegmentLoadFailure(event),
-        } if read == Read::List => {
-            Some((event_ctx.operation_id, event_ctx.correlation_id.as_deref()))
+        MetricEvent::LogSegmentLoadFailure(event) if read == Read::List => {
+            Some((event.ctx.operation_id, event.ctx.correlation_id.as_deref()))
         }
-        MetricEvent {
-            ctx: event_ctx,
-            event: KernelEvent::ProtocolMetadataLoadFailure(event),
-        } if read != Read::List => {
-            Some((event_ctx.operation_id, event_ctx.correlation_id.as_deref()))
+        MetricEvent::ProtocolMetadataLoadFailure(event) if read != Read::List => {
+            Some((event.ctx.operation_id, event.ctx.correlation_id.as_deref()))
         }
         _ => None,
     });
     assert_eq!(
         stage_failure,
-        Some((failure.operation_id, Some("cancelled-snapshot"))),
+        Some((failure.ctx.operation_id, Some("cancelled-snapshot"))),
         "{events:?}"
     );
     assert!(
         !events
             .iter()
-            .any(|event| matches!(&event.event, KernelEvent::SnapshotBuildSuccess(_)))
+            .any(|event| matches!(event, MetricEvent::SnapshotBuildSuccess(_)))
     );
 }
 
