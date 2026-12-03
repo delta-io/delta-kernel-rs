@@ -65,7 +65,7 @@ use crate::{
 };
 
 impl LogSegment {
-    /// Builds a test segment with an explicit hint and the default recovery policy.
+    /// Builds a test segment with an explicit hint.
     pub(super) fn for_snapshot_impl(
         storage: &dyn StorageHandler,
         log_root: Url,
@@ -79,7 +79,7 @@ impl LogSegment {
             log_tail,
             checkpoint_hint,
             time_travel_version,
-            MissingCheckpointPolicy::default(),
+            &SnapshotLoadMetricContext::for_test(),
         )
     }
 }
@@ -791,15 +791,10 @@ async fn build_snapshot_with_correct_last_multipart_checkpoint() {
 }
 
 #[rstest]
-#[case::strict_latest(MissingCheckpointPolicy::Reject, None)]
-#[case::strict_at_incomplete_checkpoint(MissingCheckpointPolicy::Reject, Some(5))]
-#[case::recover_at_incomplete_checkpoint(MissingCheckpointPolicy::Recover, Some(5))]
-#[case::recover_latest(MissingCheckpointPolicy::Recover, None)]
+#[case::at_incomplete_checkpoint(Some(5))]
+#[case::latest(None)]
 #[tokio::test]
-async fn build_snapshot_with_missing_checkpoint_part_from_hint(
-    #[case] policy: MissingCheckpointPolicy,
-    #[case] target: Option<Version>,
-) {
+async fn build_snapshot_with_missing_checkpoint_part_from_hint(#[case] target: Option<Version>) {
     let checkpoint_metadata = LastCheckpointHint {
         version: 5,
         size: 10,
@@ -834,23 +829,15 @@ async fn build_snapshot_with_missing_checkpoint_part_from_hint(
         vec![], // log_tail
         Some(checkpoint_metadata),
         target,
-        policy,
+        &SnapshotLoadMetricContext::for_test(),
     );
-    match policy {
-        MissingCheckpointPolicy::Reject => assert_result_error_with_message(
-            log_segment,
-            "Invalid Checkpoint: Had a _last_checkpoint hint but didn't find any checkpoints",
-        ),
-        MissingCheckpointPolicy::Recover => {
-            let segment = log_segment.unwrap();
-            assert_eq!(segment.checkpoint_version, Some(3));
-            assert_eq!(
-                extract_commit_versions(&segment),
-                (4..=target.unwrap_or(7)).collect_vec()
-            );
-            assert_eq!(segment.last_checkpoint_version(), None);
-        }
-    }
+    let segment = log_segment.unwrap();
+    assert_eq!(segment.checkpoint_version, Some(3));
+    assert_eq!(
+        extract_commit_versions(&segment),
+        (4..=target.unwrap_or(7)).collect_vec()
+    );
+    assert_eq!(segment.last_checkpoint_version(), None);
 }
 
 #[rstest]
@@ -881,7 +868,7 @@ async fn missing_checkpoint_recovery_rejects_incomplete_history(
             ..Default::default()
         }),
         Some(4),
-        MissingCheckpointPolicy::Recover,
+        &SnapshotLoadMetricContext::for_test(),
     );
     match (result.unwrap_err(), condition) {
         (Error::Delta(error), Some(condition)) => {
@@ -927,7 +914,7 @@ async fn missing_checkpoint_recovery_pins_latest_to_catalog_tail(
             ..Default::default()
         }),
         None,
-        MissingCheckpointPolicy::Recover,
+        &SnapshotLoadMetricContext::for_test(),
     )
     .unwrap();
     assert_eq!(segment.end_version, target);
@@ -6541,8 +6528,6 @@ async fn amt_last_checkpoint_hint_bounds_listing(
     #[case] missing_commits: &[Version],
     #[case] end_version: Option<Version>,
     #[case] expected: KernelResult<(Option<Version>, Vec<Version>), &str>,
-    #[values(MissingCheckpointPolicy::Reject, MissingCheckpointPolicy::Recover)]
-    policy: MissingCheckpointPolicy,
 ) {
     let hint = LastCheckpointHint {
         version: 5,
@@ -6567,7 +6552,7 @@ async fn amt_last_checkpoint_hint_bounds_listing(
         vec![], // log_tail
         Some(hint),
         end_version,
-        policy,
+        &SnapshotLoadMetricContext::for_test(),
     );
     match expected {
         Ok((checkpoint_version, commits)) => {

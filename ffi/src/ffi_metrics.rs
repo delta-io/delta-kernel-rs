@@ -340,6 +340,35 @@ pub struct ProtocolMetadataLoadFailure {
     pub duration_ns: u64,
 }
 
+/// How the snapshot build used a conventional checkpoint hint.
+///
+/// cbindgen:prefix-with-name=true
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub enum CheckpointHintOutcome {
+    NotEvaluated,
+    UsedHint,
+    UsedNewerCheckpoint,
+    UsedDifferentCheckpoint,
+    Recovered,
+    RecoveryFailed,
+    Unknown,
+}
+
+impl From<kernel::CheckpointHintOutcome> for CheckpointHintOutcome {
+    fn from(outcome: kernel::CheckpointHintOutcome) -> Self {
+        match outcome {
+            kernel::CheckpointHintOutcome::NotEvaluated => Self::NotEvaluated,
+            kernel::CheckpointHintOutcome::UsedHint => Self::UsedHint,
+            kernel::CheckpointHintOutcome::UsedNewerCheckpoint => Self::UsedNewerCheckpoint,
+            kernel::CheckpointHintOutcome::UsedDifferentCheckpoint => Self::UsedDifferentCheckpoint,
+            kernel::CheckpointHintOutcome::Recovered => Self::Recovered,
+            kernel::CheckpointHintOutcome::RecoveryFailed => Self::RecoveryFailed,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 /// A snapshot was built successfully.
 #[repr(C)]
 pub struct SnapshotBuildSuccess {
@@ -348,6 +377,8 @@ pub struct SnapshotBuildSuccess {
     pub load_type: SnapshotLoadType,
     pub version: u64,
     pub duration_ns: u64,
+    /// Outcome of checkpoint hint discovery for this build.
+    pub checkpoint_hint_outcome: CheckpointHintOutcome,
 }
 
 /// Building a snapshot failed.
@@ -358,6 +389,8 @@ pub struct SnapshotBuildFailure {
     pub load_type: SnapshotLoadType,
     /// Elapsed wall-clock time before failure, in nanoseconds.
     pub duration_ns: u64,
+    /// Outcome of checkpoint hint discovery for this build.
+    pub checkpoint_hint_outcome: CheckpointHintOutcome,
 }
 
 /// A transaction was committed successfully. `operation` is a slice into engine-supplied data
@@ -849,23 +882,27 @@ impl MetricEvent {
                 load_type,
                 version,
                 duration,
+                checkpoint_hint_outcome,
             }) => Self::SnapshotBuildSuccess(SnapshotBuildSuccess {
                 ctx: ctx.into(),
                 table_type: (*table_type).into(),
                 load_type: (*load_type).into(),
                 version: *version,
                 duration_ns: duration_ns(*duration),
+                checkpoint_hint_outcome: (*checkpoint_hint_outcome).into(),
             }),
             K::SnapshotBuildFailure(kernel::SnapshotBuildFailure {
                 ctx,
                 table_type,
                 load_type,
                 duration,
+                checkpoint_hint_outcome,
             }) => Self::SnapshotBuildFailure(SnapshotBuildFailure {
                 ctx: ctx.into(),
                 table_type: (*table_type).into(),
                 load_type: (*load_type).into(),
                 duration_ns: duration_ns(*duration),
+                checkpoint_hint_outcome: (*checkpoint_hint_outcome).into(),
             }),
             K::TransactionCommitSuccess(kernel::TransactionCommitSuccess {
                 ctx,
@@ -1835,6 +1872,7 @@ mod tests {
                 correlation_id: None,
                 ..kernel::MetricContext::new(kernel::MetricId::new())
             },
+            checkpoint_hint_outcome: kernel::CheckpointHintOutcome::Recovered,
             table_type: kernel::TableType::PathBased,
             load_type: kernel::SnapshotLoadType::SnapshotHint,
             version: 7,
@@ -1846,6 +1884,7 @@ mod tests {
             };
             assert_eq!(e.load_type, SnapshotLoadType::SnapshotHint);
             assert_eq!(e.version, 7);
+            assert_eq!(e.checkpoint_hint_outcome, CheckpointHintOutcome::Recovered);
         });
     }
 
@@ -1860,6 +1899,7 @@ mod tests {
                 correlation_id: None,
                 ..kernel::MetricContext::new(id)
             },
+            checkpoint_hint_outcome: kernel::CheckpointHintOutcome::RecoveryFailed,
             table_type: kernel::TableType::PathBased,
             load_type: kernel::SnapshotLoadType::SnapshotHint,
             duration,
@@ -1868,7 +1908,9 @@ mod tests {
             assert!(matches!(
                 ffi,
                 MetricEvent::SnapshotBuildFailure(e)
-                    if e.load_type == SnapshotLoadType::SnapshotHint && e.duration_ns == duration_ns
+                    if e.load_type == SnapshotLoadType::SnapshotHint
+                        && e.checkpoint_hint_outcome == CheckpointHintOutcome::RecoveryFailed
+                        && e.duration_ns == duration_ns
             ));
         });
 

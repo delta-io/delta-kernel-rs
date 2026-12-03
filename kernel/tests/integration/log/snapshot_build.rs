@@ -513,10 +513,6 @@ async fn recover_pinned_snapshot_after_hinted_checkpoint_disappears(
             .delete(&test_utils::delta_path_for_version(0, "json"))
             .await?;
     }
-    assert_result_error_with_message(
-        pinned().reject_missing_checkpoint().build(engine.as_ref()),
-        "Had a _last_checkpoint hint but didn't find any checkpoints",
-    );
     let recovered = pinned().build(engine.as_ref())?;
     assert_eq!(recovered.version(), before.version());
     assert_batches_sorted_eq!(

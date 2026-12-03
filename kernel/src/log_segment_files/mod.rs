@@ -19,6 +19,7 @@ use tracing::{debug, info, instrument, warn};
 use url::Url;
 
 use crate::last_checkpoint_hint::LastCheckpointHint;
+use crate::metrics::{CheckpointHintOutcome, SnapshotLoadMetricContext};
 use crate::path::LogPathFileType::*;
 use crate::path::{CheckpointInstance, LogPathFileType, ParsedLogPath};
 use crate::{KernelError, KernelResult, KernelResultIterator, StorageHandler, Version};
@@ -278,28 +279,36 @@ pub(crate) fn should_process_log_file(file: &ParsedLogPath) -> bool {
     false
 }
 
-/// What to do when listing from a conventional hint finds no complete checkpoint.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum MissingCheckpointPolicy {
-    /// Return an invalid-checkpoint error.
-    Reject,
-    /// Look for an older complete checkpoint or replay from commit zero.
-    #[default]
-    Recover,
-}
-
 /// Files available to build a snapshot after consulting `_last_checkpoint`.
 pub(crate) enum LastCheckpointHintListing {
     /// The listing that began at the hinted version. The hint can be used if it still applies.
-    Listed(LogSegmentFiles),
+    Listed {
+        /// Files from the initial listing.
+        files: LogSegmentFiles,
+        /// Requested bound, or the last original commit or checkpoint in the listing.
+        target_version: Version,
+    },
     /// Recovery found the files to replay. Discard the stale hint even if a checkpoint
     /// with the same name reappeared between listings.
     Recovered {
         /// Files to replay from a complete checkpoint or commit zero.
         files: LogSegmentFiles,
         /// Requested version, or the latest commit observed in the first listing.
-        target: Version,
+        target_version: Version,
     },
+}
+
+impl LastCheckpointHintListing {
+    /// Resolve an unbounded latest read from original commits or the selected checkpoint.
+    fn listed(files: LogSegmentFiles, end_version: Option<Version>) -> KernelResult<Self> {
+        let target_version = end_version
+            .or_else(|| files.latest_snapshot_version())
+            .ok_or(KernelError::EmptyLog)?;
+        Ok(Self::Listed {
+            files,
+            target_version,
+        })
+    }
 }
 
 /// Controls whether listing adopts discovered checkpoints as the replay base.
@@ -525,6 +534,14 @@ impl ListingAccumulator {
 const BACKWARD_SCAN_WINDOW_SIZE: u64 = 1000;
 
 impl LogSegmentFiles {
+    /// Latest version represented by an original commit or a complete checkpoint.
+    pub(crate) fn latest_snapshot_version(&self) -> Option<Version> {
+        self.ascending_commit_files
+            .last()
+            .map(|f| f.version)
+            .max(self.checkpoint_parts.first().map(|f| f.version))
+    }
+
     /// Assembles a `LogSegmentFiles` from `fs_files` (an iterator of files
     /// listed from storage) and `log_tail` (catalog-provided commits).
     ///
@@ -711,7 +728,7 @@ impl LogSegmentFiles {
         log_root: &Url,
         log_tail: Vec<ParsedLogPath>,
         end_version: Option<Version>,
-        missing_checkpoint: MissingCheckpointPolicy,
+        metric_context: &SnapshotLoadMetricContext,
     ) -> KernelResult<LastCheckpointHintListing> {
         let start = checkpoint_metadata.version;
         let end = end_version.unwrap_or(Version::MAX);
@@ -726,14 +743,16 @@ impl LogSegmentFiles {
         let is_manifest = checkpoint_metadata.amt_manifest_commit_version().is_some();
         #[cfg(not(feature = "adaptive-metadata-in-dev"))]
         let is_manifest = false;
-        if missing_checkpoint == MissingCheckpointPolicy::Recover
-            && !is_manifest
+        if !is_manifest
             && acc.output.checkpoint_parts.is_empty()
             && !acc
                 .pending_checkpoint_parts
                 .iter()
                 .any(|(instance, parts)| instance.is_complete(parts))
         {
+            // The enclosing build reports RecoveryFailed if listing, replay, or final validation
+            // fails.
+            metric_context.record_checkpoint_hint_outcome(CheckpointHintOutcome::Recovered);
             // Without a version bound, pin the highest commit at or after the hint from this
             // listing. From the first version in the catalog tail, only catalog commits count.
             let target = end_version.or_else(|| {
@@ -752,7 +771,10 @@ impl LogSegmentFiles {
                     target,
                     Some(start),
                 )?;
-                return Ok(LastCheckpointHintListing::Recovered { files, target });
+                return Ok(LastCheckpointHintListing::Recovered {
+                    files,
+                    target_version: target,
+                });
             }
         }
         let listed_files = acc.finish(log_tail, start);
@@ -762,17 +784,18 @@ impl LogSegmentFiles {
             if let Some(manifest_commit_version) = checkpoint_metadata.amt_manifest_commit_version()
             {
                 validate_amt_listing(&listed_files, checkpoint_metadata, manifest_commit_version)?;
-                return Ok(LastCheckpointHintListing::Listed(listed_files));
+                return LastCheckpointHintListing::listed(listed_files, end_version);
             }
             return Err(KernelError::invalid_checkpoint(
                 "Had a _last_checkpoint hint but didn't find any checkpoints",
             ));
         };
-        if latest_checkpoint.version != checkpoint_metadata.version {
+        let outcome = if latest_checkpoint.version != checkpoint_metadata.version {
             info!(
                 "_last_checkpoint hint is out of date. _last_checkpoint version: {}. Using actual most recent: {}",
                 checkpoint_metadata.version, latest_checkpoint.version
             );
+            CheckpointHintOutcome::UsedNewerCheckpoint
         } else if !checkpoint_metadata.applies_to(&listed_files.checkpoint_parts) {
             // Expected whenever a writer checkpoints a version another writer already checkpointed
             // and leaves the hint alone. `applies_to` also makes `LogSegment::checkpoint_hint`
@@ -785,8 +808,14 @@ impl LogSegmentFiles {
                 "_last_checkpoint hint describes a different checkpoint than the one selected at \
                  this version; using the checkpoint file's own fields"
             );
+            CheckpointHintOutcome::UsedDifferentCheckpoint
+        } else {
+            CheckpointHintOutcome::UsedHint
+        };
+        if !is_manifest {
+            metric_context.record_checkpoint_hint_outcome(outcome);
         }
-        Ok(LastCheckpointHintListing::Listed(listed_files))
+        LastCheckpointHintListing::listed(listed_files, end_version)
     }
 
     /// Lists files through `end_version` back to the most recent complete checkpoint, version
@@ -846,6 +875,8 @@ impl LogSegmentFiles {
         let mut windows = Vec::new();
         let mut start = 0;
         let mut gap = None;
+        // Keep the files from each window for replay. Stop at the first complete checkpoint,
+        // version zero, or an empty window whose commits the catalog cannot supply in full.
         while let Some(end) = upper {
             let lower = end.saturating_sub(BACKWARD_SCAN_WINDOW_SIZE - 1);
             let files: Vec<_> =
