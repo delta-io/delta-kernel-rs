@@ -298,17 +298,11 @@ impl DeltaError {
         )
     }
 
-    /// Adds diagnostic context ahead of the original source without changing catalog metadata.
-    pub(crate) fn with_context(mut self, context: String) -> Self {
-        self.source = Some(Box::new(DeltaErrorContext {
-            context,
-            source: self.source.take(),
-        }));
-        self
-    }
-
     /// Reports reconstructed state that disagrees with the version checksum.
-    pub fn txn_log_failed_integrity(version: crate::Version, mismatch: &str) -> Self {
+    ///
+    /// `mismatch` supplies preformatted diagnostic details, inserted verbatim into the message.
+    /// Pass an empty string when details are unavailable.
+    pub fn txn_log_failed_integrity(version: Version, mismatch: &str) -> Self {
         Self::new(
             DeltaErrorCondition::DeltaTxnLogFailedIntegrity,
             vec![
@@ -317,6 +311,15 @@ impl DeltaError {
             ],
             None,
         )
+    }
+
+    /// Adds diagnostic context ahead of the original source without changing catalog metadata.
+    pub(crate) fn with_context(mut self, context: String) -> Self {
+        self.source = Some(Box::new(DeltaErrorContext {
+            context,
+            source: self.source.take(),
+        }));
+        self
     }
 
     /// Creates an error with an optional diagnostic cause and captures its backtrace.
