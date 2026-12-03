@@ -86,7 +86,7 @@ pub fn serialize_partition_value(value: &Scalar) -> KernelResult<Option<String>>
         Scalar::Null(_) => Ok(None),
         Scalar::String(s) if s.is_empty() => Ok(None),
         Scalar::String(s) => Ok(Some(s.clone())),
-        Scalar::Boolean(v) => Ok(Some(v.to_string())),
+        Scalar::Boolean(v) => Ok(Some(v.to_string().to_uppercase())),
         Scalar::Byte(v) => Ok(Some(v.to_string())),
         Scalar::Short(v) => Ok(Some(v.to_string())),
         Scalar::Integer(v) => Ok(Some(v.to_string())),
