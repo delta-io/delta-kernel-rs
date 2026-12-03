@@ -485,7 +485,7 @@ async fn test_checkpoint_partition_values_parsed_with_column_mapping(
             "writerFeatures": ["columnMapping"]
         }
     });
-    let mut metadata = json!({
+    let metadata = json!({
         "metaData": {
             "id": "test-table",
             "format": { "provider": "parquet", "options": {} },
@@ -500,12 +500,6 @@ async fn test_checkpoint_partition_values_parsed_with_column_mapping(
             "createdTime": 1587968585495i64
         }
     });
-    if declarative {
-        metadata["metaData"]["configuration"]
-            .as_object_mut()
-            .unwrap()
-            .remove("delta.checkpoint.writeStatsAsStruct");
-    }
     write_commit(&store, &format!("{protocol}\n{metadata}"), 0).await?;
 
     // Version 1: write data for partition category=books

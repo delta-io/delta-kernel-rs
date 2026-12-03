@@ -521,7 +521,9 @@ impl<'a> MetadataPlanner<'a> {
             .schema()
             .field_at(&column_name!(ADD_NAME, PARTITION_VALUES_PARSED))?;
         let DataType::Struct(native) = native.data_type() else {
-            unreachable!("resolved partition schema")
+            return Err(KernelError::internal_error(
+                "Resolved partition values must be a struct",
+            ));
         };
         let missing = StructType::try_new(
             required

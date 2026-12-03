@@ -822,23 +822,6 @@ async fn checkpoint_repeatedly_preserves_multiple_identifiers_and_sparse_bounds(
         .into_iter()
         .map(|add| (add.path, add.stats.unwrap()))
         .collect();
-    #[cfg(feature = "declarative-plans")]
-    if declarative && !v2 && write_struct {
-        let error = snapshot
-            .clone()
-            .create_checkpoint_writer(engine.as_ref())?
-            .declarative_checkpoint_plan(&delta_kernel::engine::PanicEngine)
-            .unwrap_err();
-        assert!(
-            matches!(
-                error.without_backtrace(),
-                delta_kernel::KernelError::Unsupported(message)
-                    if message == "V1 checkpoint plans require JSON-only statistics"
-            ),
-            "{error}"
-        );
-        return Ok(());
-    }
     let checkpoint_engine = checkpoint_engine(engine.clone(), None, declarative);
     for round in 0..3 {
         assert_eq!(

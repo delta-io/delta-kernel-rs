@@ -133,4 +133,92 @@ impl CheckpointWriter {
         let segment = self.snapshot.log_segment();
         let write_struct = context.stats_config.write_stats_as_struct;
         let shape = self.snapshot.checkpoint_info(engine)?;
+        // Versioned collation keys need dynamic field names. Keep them in JSON, while ordinary
+        // structured stats use the writer's fixed schema without a planning-time replay.
+        let output_stats_schema = write_struct.then(|| context.stats_schema.clone());
+        // Omit VARIANT bounds from synthesized JSON: TO_JSON does not encode them as Z85.
+        let stats = StatsOptions {
+            synthesize_json: context.stats_config.write_stats_as_json
+                || (write_struct && config.has_collations_feature()),
+            #[cfg(feature = "geo-type-in-dev")]
+            geometry_min_max: true,
+            ..if write_struct {
+                StatsOptions::all_struct()
+            } else {
+                StatsOptions::none()
+            }
+        };
+        let read_collations = stats.synthesize_json && config.has_collations_feature();
+        let read_stats_schema = stats
+            .json_synthesis_schema(config)?
+            .or_else(|| output_stats_schema.clone());
+        // Obsolete values may parse to null before replay, even for NOT NULL table columns.
+        let partition_schema = context
+            .partition_schema
+            .as_ref()
+            .filter(|_| write_struct)
+            .map(|schema| {
+                Arc::new(StructType::new_unchecked(schema.fields().cloned().map(
+                    |mut field| {
+                        field.nullable = true;
+                        field
+                    },
+                )))
+            });
+        Ok(MetadataPlanner::new(segment, actions, false)
+            .with_checkpoint_info(shape)
+            .with_prefer_reading_json_over_structured_stats()
+            .with_permissive_partition_parsing()
+            .with_stats_schemas(read_stats_schema, output_stats_schema)
             .with_read_collations(read_collations)
+            .with_stats(stats)
+            .with_partition_values(
+                PartitionValuesOptions {
+                    parsed_struct: write_struct,
+                    ..Default::default()
+                },
+                partition_schema,
+            ))
+    }
+}
+
+// Checkpoint removes carry only tombstone metadata; sparse patches preserve null actions.
+fn checkpoint_file_projection(
+    patch: ProjectionStructPatchBuilder<'_>,
+) -> ProjectionStructPatchBuilder<'_> {
+    patch
+        .drop_at(["remove"], "stats")
+        .drop_at(["remove"], "tags")
+        .replace_expr_at(["add"], "dataChange", lit(false))
+        .replace_expr_at(["remove"], "dataChange", lit(false))
+        .drop(VERSION)
+}
+
+// Retention follows replay so expired removes and deleted domains still suppress older state.
+fn file_retention_predicate(file_cutoff: i64) -> Predicate {
+    Predicate::or(
+        col!("remove.path").is_null(),
+        Expr::coalesce([col!("remove.deletionTimestamp"), lit(0i64)]).gt(lit(file_cutoff)),
+    )
+}
+
+fn non_content_retention_predicate(txn_cutoff: Option<i64>) -> Predicate {
+    let txn_retained = match txn_cutoff {
+        // Replay suppresses older versions; missing lastUpdated expires with retention.
+        Some(cutoff) => Predicate::or(
+            col!("txn.appId").is_null(),
+            col!("txn.lastUpdated").gt(lit(cutoff)),
+        ),
+        None => Predicate::TRUE,
+    };
+    Predicate::and(
+        txn_retained,
+        Expr::coalesce([col!("domainMetadata.removed"), lit(false)]).eq(lit(false)),
+    )
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod write_tests;

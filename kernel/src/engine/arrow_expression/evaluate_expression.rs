@@ -1515,7 +1515,10 @@ fn evaluate_map_to_struct(
                 match parse_partition_scalar(target_types[i], raw, timestamp_timezone) {
                     Ok(Some(scalar)) => scalar.append_to(builder, 1)?,
                     Ok(None) => Scalar::append_null(builder, field.data_type(), 1)?,
-                    Err(KernelError::ParseError(..)) if null_on_invalid => {
+                    Err(error)
+                        if null_on_invalid
+                            && matches!(error.without_backtrace(), KernelError::ParseError(..)) =>
+                    {
                         Scalar::append_null(builder, field.data_type(), 1)?;
                     }
                     Err(error) => return Err(error),

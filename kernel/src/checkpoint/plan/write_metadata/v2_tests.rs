@@ -1,4 +1,4 @@
-use ::test_utils::table_builder::{FeatureSet, TestTableBuilder, partitioned_schema};
+use ::test_utils::table_builder::{FeatureSet, TableConfig, TestTableBuilder, partitioned_schema};
 use rstest::rstest;
 use serde_json::{Value, json};
 use url::Url;
@@ -166,6 +166,7 @@ async fn checkpoint_preserves_native_timestamp_partitions(
                 .unwrap(),
         )
         .with_partition_columns(["part_ts", "part_long"])
+        .with_table_config(TableConfig::new().write_stats_as_struct(true))
         .with_features(if v2 {
             FeatureSet::new().v2_checkpoint()
         } else {

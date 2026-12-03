@@ -342,7 +342,6 @@ fn parallel_scan_metadata_reports_derived_partition_values_source() {
 async fn write_foreign_partition_table(
     table_path: &std::path::Path,
     add_actions: &[String],
-    declarative: bool,
 ) -> Url {
     std::fs::create_dir_all(table_path).unwrap();
     let url = Url::from_directory_path(table_path).unwrap();
@@ -360,7 +359,7 @@ async fn write_foreign_partition_table(
     })
     .to_string();
     let protocol = r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}"#;
-    let mut metadata = serde_json::json!({
+    let metadata = serde_json::json!({
         "metaData": {
             "id": "00000000-0000-0000-0000-000000000000",
             "format": {"provider": "parquet", "options": {}},
@@ -370,12 +369,6 @@ async fn write_foreign_partition_table(
             "createdTime": 1700000000000_i64,
         },
     });
-    if declarative {
-        metadata["metaData"]["configuration"]
-            .as_object_mut()
-            .unwrap()
-            .remove("delta.checkpoint.writeStatsAsStruct");
-    }
     let metadata = metadata.to_string();
 
     add_commit(
@@ -431,7 +424,6 @@ async fn parsed_partition_values_read_foreign_empty_string(
             "",
             "",
         )],
-        declarative,
     )
     .await;
     let engine = create_default_engine_mt_executor(&url).unwrap();
@@ -519,7 +511,6 @@ async fn empty_string_partition_pruning(
             add_action("p_str=/empty.parquet", "", "", ""),
             add_action("p_str=other/other.parquet", "other", "other", "7"),
         ],
-        declarative,
     )
     .await;
     let engine = create_default_engine_mt_executor(&url).unwrap();
@@ -654,7 +645,6 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
         engine.as_ref(),
         cm_mode,
         write_parsed_partition,
-        declarative,
     );
 
     insert_raw_timestamp_partitions(
@@ -879,7 +869,6 @@ async fn offset_less_timestamp_partition_predicates_with_json_and_checkpoint(
         engine.as_ref(),
         cm_mode,
         write_parsed_partition,
-        declarative,
     );
 
     insert_raw_timestamp_partitions(
@@ -1207,10 +1196,7 @@ fn create_timestamp_partition_table(
     engine: &dyn Engine,
     cm_mode: &str,
 ) -> SnapshotRef {
-    create_timestamp_partition_table_with_parsed_partition(
-        table_path, engine, cm_mode, true,
-        /* write_parsed_partition */ false, /* declarative */
-    )
+    create_timestamp_partition_table_with_parsed_partition(table_path, engine, cm_mode, true)
 }
 
 fn create_timestamp_partition_table_with_parsed_partition(
@@ -1218,7 +1204,6 @@ fn create_timestamp_partition_table_with_parsed_partition(
     engine: &dyn Engine,
     cm_mode: &str,
     write_parsed_partition: bool,
-    declarative: bool,
 ) -> SnapshotRef {
     let schema = schema_ref! {
         nullable "p_ts": TIMESTAMP,
@@ -1228,24 +1213,17 @@ fn create_timestamp_partition_table_with_parsed_partition(
     };
     create_table(table_path, schema, "Test/1.0", true)
         .with_data_layout(DataLayout::partitioned(["p_ts", "p_ntz", "p_int"]))
-        .with_table_properties(
-            [
-                ("delta.columnMapping.mode", cm_mode),
-                (
-                    "delta.checkpoint.writeStatsAsStruct",
-                    if write_parsed_partition {
-                        "true"
-                    } else {
-                        "false"
-                    },
-                ),
-            ]
-            .into_iter()
-            // Declarative V1 defaults to parsed partitions without requesting structured stats.
-            .filter(|(key, value)| {
-                !(declarative && *key == "delta.checkpoint.writeStatsAsStruct" && *value == "true")
-            }),
-        )
+        .with_table_properties([
+            ("delta.columnMapping.mode", cm_mode),
+            (
+                "delta.checkpoint.writeStatsAsStruct",
+                if write_parsed_partition {
+                    "true"
+                } else {
+                    "false"
+                },
+            ),
+        ])
         .build(engine, Box::new(FileSystemCommitter::new()))
         .unwrap()
         .commit(engine)
