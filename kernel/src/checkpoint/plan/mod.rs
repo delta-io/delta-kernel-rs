@@ -8,7 +8,9 @@ use crate::action_reconciliation::RetentionCalculator as _;
 use crate::action_reconciliation::plan::action_set::ActionSet;
 use crate::action_reconciliation::plan::{MetadataPlanner, VERSION};
 use crate::expressions::{Expression as Expr, Predicate, col, lit};
-use crate::plans::{Plan, PlanBuilder};
+#[cfg(test)]
+use crate::plans::Plan;
+use crate::plans::PlanBuilder;
 use crate::scan::{PartitionValuesOptions, StatsOptions};
 use crate::struct_patch::ProjectionStructPatchBuilder;
 use crate::{Engine, KernelError, KernelResult};
