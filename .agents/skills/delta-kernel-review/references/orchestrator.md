@@ -23,7 +23,6 @@ Route the review to these Reviewer subagents, each with `args.purpose: "review"`
 - `docs-reviewer` -- PR description and doc/comment accuracy and consistency with the code.
 - `bug-hunter` -- investigate one selected failure class per dispatch.
 - `ai-slop-reviewer` -- clarity and unnecessary generated-looking prose or code; advisory only.
-- `code-review-refactor` -- correctness, duplication, and concrete simplifications.
 
 Give each subagent an assignment describing its review focus in `args.input`; the workflow
 mechanically appends the same SHA-bound PR metadata and diff to every dispatch, including the
@@ -48,8 +47,6 @@ Report completed passes and skipped roles or bug classes in the Summary.
 
 - Dispatch `ai-slop-reviewer` for changed prose or generated-looking code, including the supplied
   PR title and description. Its findings remain non-blocking.
-- Dispatch `code-review-refactor` for code changes, including test code, especially refactors,
-  duplicated validation, or new wrappers. Ask for concrete maintenance costs and code evidence.
 - Select every applicable bug class below and give each its own `bug-hunter` dispatch. Include
   the class and the triggering change in the assignment, with a distinct title per class.
   Do not assign an unsupported failure premise or dispatch irrelevant classes.

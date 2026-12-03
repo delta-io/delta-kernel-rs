@@ -3,7 +3,7 @@ name: kernel-pr-reviewer
 description: >-
   A delta-kernel-rs PR review orchestrator. Fans a PR diff out to a team of
   specialized read-only reviewer sub-agents (protocol compliance, architecture,
-  test coverage, docs, targeted bug hunts, prose quality, refactoring,
+  test coverage, docs, targeted bug hunts, prose quality,
   plus Claude and Codex maintainer-level passes), runs a
   disprove gate over candidate findings, then consolidates into one review.
   Ported from the repo's local /kernel-review reviewer roster; writes no code
@@ -41,7 +41,6 @@ tools:
     - docs-reviewer
     - bug-hunter
     - ai-slop-reviewer
-    - code-review-refactor
     - disprove-reviewer
 
 guardrails:

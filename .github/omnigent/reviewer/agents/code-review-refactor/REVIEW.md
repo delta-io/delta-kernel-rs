@@ -1,1 +1,0 @@
-../../../../../.agents/skills/delta-kernel-review/references/code-review-refactor.md

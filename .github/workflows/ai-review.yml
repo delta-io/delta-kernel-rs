@@ -1311,7 +1311,6 @@ jobs:
                       "ai-slop-reviewer",
                       "architecture-reviewer",
                       "bug-hunter",
-                      "code-review-refactor",
                       "delta-protocol-reviewer",
                       "disprove-reviewer",
                       "docs-reviewer",

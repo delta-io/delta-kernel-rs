@@ -18,7 +18,6 @@ when dispatching reviewers:
 - [Documentation reviewer](references/docs-reviewer.md)
 - [Bug hunter](references/bug-hunter.md)
 - [Prose quality reviewer](references/ai-slop-reviewer.md)
-- [Code and refactoring reviewer](references/code-review-refactor.md)
 - [Disprove reviewer](references/disprove-reviewer.md)
 
 `${name}` placeholders refer to the matching files in [shared](references/shared/),

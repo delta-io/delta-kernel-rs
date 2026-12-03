@@ -352,7 +352,7 @@ class InlineReviewTest(unittest.TestCase):
         self.assertIn("**Nits**", finding_format)
 
         # WHEN: Load the specialist prompts through their actual CI configuration.
-        for name in ("bug-hunter", "ai-slop-reviewer", "code-review-refactor"):
+        for name in ("bug-hunter", "ai-slop-reviewer"):
             with self.subTest(reviewer=name):
                 self.assertIn(name, configured["tools"]["agents"])
                 prompt = _configured_prompt(reviewer_dir / "agents" / name / "config.yaml")
