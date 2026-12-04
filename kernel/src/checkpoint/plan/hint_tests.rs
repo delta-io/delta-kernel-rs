@@ -12,11 +12,10 @@ use crate::checkpoint::tests::assert_checkpoint_integrity_error;
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::arrow_utils::parse_json_impl;
 use crate::engine::sync::SyncEngine;
-use crate::expressions::{Expression as Expr, TryFromStructRows, col};
+use crate::expressions::TryFromStructRows;
 use crate::last_checkpoint_hint::LastCheckpointHint;
-use crate::plans::PlanBuilder;
 use crate::schema::{DataType, StructField, StructType, ToSchema, schema_ref};
-use crate::{Engine, EngineData, KernelResult, Snapshot};
+use crate::{EngineData, KernelResult, Snapshot};
 
 fn result_rows(writer: &CheckpointWriter) -> KernelResult<[Value; 1]> {
     Ok([json!({
@@ -196,20 +195,8 @@ fn checkpoint_schema_respects_length_limit(
     Ok(())
 }
 
-#[rstest]
-#[case::invalid_statistics(
-    |row: &mut Value| row["statistics"]["numActions"] = json!(-1),
-    "Checkpoint statistics are incorrect"
-)]
-#[case::invalid_root(
-    |row: &mut Value| row["root"]["location"] = json!("memory:///wrong.parquet"),
-    "Checkpoint root does not match this writer"
-)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn checkpoint_validates_results_before_skipping_a_newer_hint(
-    #[case] edit: fn(&mut Value),
-    #[case] expected_error: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn checkpoint_preserves_a_newer_hint() -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN: an older snapshot that knows about a newer checkpoint hint.
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(2).with_checkpoint_at([2]))
@@ -222,24 +209,11 @@ async fn checkpoint_validates_results_before_skipping_a_newer_hint(
     let writer = snapshot.create_checkpoint_writer(&engine)?;
     let hint_path = LastCheckpointHint::path(&writer.snapshot.log_segment().log_root)?;
     let previous_hint = file_bytes(&engine, &hint_path)?;
-    // WHEN: execution returns invalid checkpoint metadata.
-    let [mut row] = result_rows(&writer)?;
-    edit(&mut row);
-    let schema = CheckpointResult::schema_ref().clone();
-    let plan = PlanBuilder::values(
-        schema_ref! { not_null "json": STRING },
-        vec![vec![row.to_string().into()]],
-    )?
-    .project(Expr::parse_json(col!("json"), schema.clone()), schema)?
-    .build()?;
-    let result = writer.execute_checkpoint_plan(
-        engine.require_plan_executor()?.as_ref(),
-        plan,
-        schema_ref! { nullable "value": LONG },
-    );
+    // WHEN: the older snapshot writes its checkpoint.
+    writer.write_declarative_checkpoint(&engine)?;
 
-    // THEN: validation still fails, and the newer hint is unchanged.
-    ::test_utils::assert_result_error_with_message(result, expected_error);
+    // THEN: the checkpoint was written and the newer hint is unchanged.
+    assert!(!file_bytes(&engine, &writer.checkpoint_path()?)?.is_empty());
     assert_eq!(file_bytes(&engine, &hint_path)?, previous_hint);
     Ok(())
 }

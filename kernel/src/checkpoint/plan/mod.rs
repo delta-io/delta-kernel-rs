@@ -32,6 +32,25 @@ impl CheckpointWriter {
     /// The executor must write hints atomically. If the hint write fails, the checkpoint remains.
     pub fn write_declarative_checkpoint(&self, engine: &dyn Engine) -> Result<()> {
         let executor = engine.require_plan_executor()?;
+        let (plan, checkpoint_schema) = self.checkpoint_plan(engine)?;
+        let checkpoint_result: CheckpointResult = executor.execute_plan_into(plan)?;
+        checkpoint_result.validate(self.snapshot.version(), &self.checkpoint_path()?)?;
+        self.write_checkpoint_hint(executor.as_ref(), checkpoint_result, checkpoint_schema)
+    }
+
+    /// Builds the rows for a single-part V1 checkpoint.
+    ///
+    /// Shares source planning and typed metadata conversion with scans. File writing remains
+    /// with the caller. Statistics and parsed partition values follow the writer's configuration.
+    #[cfg(test)]
+    pub(crate) fn declarative_checkpoint_data_plan(
+        &self,
+        engine: &dyn Engine,
+    ) -> KernelResult<Plan> {
+        self.checkpoint_actions(engine)?.build()
+    }
+
+    fn checkpoint_plan(&self, engine: &dyn Engine) -> KernelResult<(Plan, SchemaRef)> {
         let actions = self.checkpoint_actions(engine)?;
         let checkpoint_schema = actions.schema().clone();
         let write = WriteParquet::new(checkpoint_schema.clone(), self.checkpoint_path()?)
@@ -57,29 +76,15 @@ impl CheckpointWriter {
                 CheckpointResult::schema_ref().clone(),
             )?
             .build()?;
-        self.execute_checkpoint_plan(executor.as_ref(), plan, checkpoint_schema)
+        Ok((plan, checkpoint_schema))
     }
 
-    /// Builds the rows for a single-part V1 checkpoint.
-    ///
-    /// Shares source planning and typed metadata conversion with scans. File writing remains
-    /// with the caller. Statistics and parsed partition values follow the writer's configuration.
-    #[cfg(test)]
-    pub(crate) fn declarative_checkpoint_data_plan(
-        &self,
-        engine: &dyn Engine,
-    ) -> KernelResult<Plan> {
-        self.checkpoint_actions(engine)?.build()
-    }
-
-    fn execute_checkpoint_plan(
+    fn write_checkpoint_hint(
         &self,
         executor: &dyn PlanExecutor,
-        plan: Plan,
+        result: CheckpointResult,
         checkpoint_schema: SchemaRef,
     ) -> Result<()> {
-        let result: CheckpointResult = executor.execute_plan_into(plan)?;
-        result.validate(self.snapshot.version(), &self.checkpoint_path()?)?;
         if self
             .snapshot
             .log_segment()
@@ -163,7 +168,7 @@ impl CheckpointWriter {
 }
 
 #[derive(delta_kernel_derive::ToSchema, delta_kernel_derive::TryFromStructData)]
-struct CheckpointRoot {
+struct FileMetaRaw {
     location: String,
     size: i64,
     last_modified: i64,
@@ -172,7 +177,7 @@ struct CheckpointRoot {
 #[derive(delta_kernel_derive::ToSchema, delta_kernel_derive::TryFromStructData)]
 struct CheckpointResult {
     statistics: LastCheckpointHintStats,
-    root: CheckpointRoot,
+    root: FileMetaRaw,
     protocol: Protocol,
     meta_data: Metadata,
     num_protocols: i64,
