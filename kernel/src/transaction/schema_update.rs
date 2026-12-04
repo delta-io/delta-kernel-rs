@@ -653,6 +653,80 @@ mod tests {
         );
     }
 
+    fn validation_context(
+        stats_columns: &[ColumnName],
+        has_check_constraints: bool,
+    ) -> ValidationContext<'_> {
+        ValidationContext {
+            column_mapping_mode: ColumnMappingMode::Name,
+            partition_columns: HashSet::new(),
+            clustering_columns: Vec::new(),
+            stats_columns,
+            has_check_constraints,
+            column_defaults_supported: false,
+            current_max_column_id: 1,
+            current_physical_names: HashSet::new(),
+        }
+    }
+
+    #[rstest]
+    #[case::stats_column(true, false, "delta.dataSkippingStatsColumns")]
+    #[case::check_constraints(false, true, "CHECK constraints")]
+    fn dropping_a_protected_column_is_rejected(
+        #[case] in_stats_columns: bool,
+        #[case] has_check_constraints: bool,
+        #[case] error_contains: &str,
+    ) {
+        // GIVEN a table that names column `c` in its stats columns, or has CHECK constraints
+        let stats_columns = if in_stats_columns {
+            vec![ColumnName::new(["c"])]
+        } else {
+            Vec::new()
+        };
+        let context = validation_context(&stats_columns, has_check_constraints);
+        let removed = FieldChange {
+            field: field_with_id(1, &[]),
+            path: ColumnName::new(["c"]),
+        };
+
+        // WHEN the column is dropped
+        let result = validate_removed_field(&context, &removed);
+
+        // THEN the drop is rejected
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(error_contains), "{error}");
+    }
+
+    #[rstest]
+    #[case::stats_column(true, false, "delta.dataSkippingStatsColumns")]
+    #[case::check_constraints(false, true, "CHECK constraints")]
+    fn renaming_a_protected_column_is_rejected(
+        #[case] in_stats_columns: bool,
+        #[case] has_check_constraints: bool,
+        #[case] error_contains: &str,
+    ) {
+        // GIVEN a table that names column `c` in its stats columns, or has CHECK constraints
+        let stats_columns = if in_stats_columns {
+            vec![ColumnName::new(["c"])]
+        } else {
+            Vec::new()
+        };
+        let context = validation_context(&stats_columns, has_check_constraints);
+        let update = FieldUpdate {
+            before: field_with_id(1, &[]),
+            after: field_with_id(1, &[]).with_name("d"),
+            path: ColumnName::new(["d"]),
+            change_types: vec![FieldChangeType::Renamed],
+        };
+
+        // WHEN the column is renamed
+        let result = validate_rename(&context, &update);
+
+        // THEN the rename is rejected
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(error_contains), "{error}");
+    }
+
     fn collated_field(name: &str, collations: serde_json::Value) -> StructField {
         field_with_id(1, &[]).with_name(name).add_metadata([(
             ColumnMetadataKey::Collations.as_ref(),
