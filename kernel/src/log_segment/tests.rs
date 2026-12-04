@@ -2282,8 +2282,9 @@ fn try_new_selects_complete_cover_and_preserves_original_guards(
     if originals.len() == (end + 1) as usize {
         segment.require_original_commits().unwrap();
     } else {
+        let no_io = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
         assert!(matches!(
-            segment.read_commit_actions(&PanicEngine, LOG_METADATA_SCHEMA.clone()),
+            segment.read_commit_actions(&no_io, LOG_METADATA_SCHEMA.clone()),
             Err(KernelError::OriginalCommitsUnavailable { .. }),
         ));
     }

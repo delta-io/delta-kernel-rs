@@ -463,9 +463,9 @@ mod tests {
 
     use super::*;
     use crate::cancellation::CancellationTokenRef;
+    use crate::engine::CountingEngine;
     #[cfg(feature = "declarative-plans")]
     use crate::engine::DelegatingEngine;
-    use crate::engine::PanicEngine;
     use crate::engine::sync::SyncEngine;
     #[cfg(feature = "declarative-plans")]
     use crate::metrics::ProtocolMetadataSource;
@@ -850,20 +850,21 @@ mod tests {
             None,
         )?;
         // When constructing the snapshot without I/O, with or without a catalog bound.
+        let no_io = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
         let result = Snapshot::builder_for(root)
             .fold_with(
                 with_catalog_bound.then_some(version),
                 SnapshotBuilder::with_max_catalog_version,
             )
             .with_snapshot_hint(hint.clone())
-            .build(&PanicEngine);
+            .build(&no_io);
         // Then only complete replay coverage is accepted and survives export/rebuild.
         assert_eq!(result.is_ok(), valid, "{result:?}");
         if let Ok(snapshot) = result {
             assert_eq!(snapshot.version(), version);
             let rebuilt = Snapshot::builder_for(root)
                 .with_snapshot_hint(snapshot.to_snapshot_hint()?)
-                .build(&PanicEngine)?;
+                .build(&no_io)?;
             assert_eq!(rebuilt.log_segment(), snapshot.log_segment());
 
             // When an explicit target or a different bound is supplied, then catalog limits hold.
@@ -873,7 +874,7 @@ mod tests {
                         .at_version(version)
                         .with_max_catalog_version(bound)
                         .with_snapshot_hint(hint.clone())
-                        .build(&PanicEngine)?;
+                        .build(&no_io)?;
                     assert_eq!(bounded.log_segment(), snapshot.log_segment());
                 }
                 assert_result_error_with_message(
@@ -881,14 +882,14 @@ mod tests {
                         .at_version(version)
                         .with_max_catalog_version(version - 1)
                         .with_snapshot_hint(hint.clone())
-                        .build(&PanicEngine),
+                        .build(&no_io),
                     "exceeds max catalog version",
                 );
                 for bound in [version - 1, version + 1] {
                     assert_hint_error(
                         Snapshot::builder_for(root).with_max_catalog_version(bound),
                         hint.clone(),
-                        &PanicEngine,
+                        &no_io,
                         "does not match snapshot hint version",
                     );
                 }
@@ -935,9 +936,10 @@ mod tests {
         )
         .unwrap();
         // When the hint is built without I/O.
+        let no_io = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
         let result = Snapshot::builder_for(root)
             .with_snapshot_hint(hint)
-            .build(&PanicEngine);
+            .build(&no_io);
         // Then AMT requires the complete original-commit inventory.
         if originals {
             assert!(result.is_ok(), "{result:?}");
@@ -1015,6 +1017,7 @@ mod tests {
             Arc::new(DelegatingEngine::new(inner).without_plan_executor())
         };
         let engine = engine.as_ref();
+        let no_io = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
         let original = Snapshot::builder_for(root).build(engine)?;
         let config = original.table_configuration();
         let mut hint = original.to_snapshot_hint()?;
@@ -1032,13 +1035,13 @@ mod tests {
         // When covered original commits are omitted from the hint and it is built without I/O.
         let hinted = Snapshot::builder_for(root)
             .with_snapshot_hint(hint)
-            .build(&PanicEngine)?;
+            .build(&no_io)?;
         // Then the snapshot and its exported hint retain the supplied version and configuration.
         assert_eq!(hinted.version(), 3);
         assert_eq!(hinted.table_configuration(), config);
         let restored = Snapshot::builder_for(root)
             .with_snapshot_hint(hinted.to_snapshot_hint()?)
-            .build(&PanicEngine)?;
+            .build(&no_io)?;
         assert_eq!(restored.table_configuration(), config);
 
         // Given an optional CRC base, including stale CRCs injected through the internal API.
@@ -1114,17 +1117,17 @@ mod tests {
         let reader = hinted.reader();
         let crc = hinted.base_crc();
         if crc_version == Some(3) {
-            let pm = segment.read_protocol_metadata_opt(&PanicEngine, crc)?;
+            let pm = segment.read_protocol_metadata_opt(&no_io, crc)?;
             assert_eq!(pm.protocol.as_ref(), Some(config.protocol()));
             assert_eq!(pm.metadata.as_ref(), Some(config.metadata()));
-            assert_eq!(reader.get_app_id_version("probe", &PanicEngine)?, Some(3));
+            assert_eq!(reader.get_app_id_version("probe", &no_io)?, Some(3));
             assert_eq!(
-                reader.get_domain_metadata("probe", &PanicEngine)?,
+                reader.get_domain_metadata("probe", &no_io)?,
                 Some("3".to_owned())
             );
         } else {
             assert_result_error_with_message(
-                segment.read_protocol_metadata_opt(&PanicEngine, crc),
+                segment.read_protocol_metadata_opt(&no_io, crc),
                 missing_originals,
             );
         }
@@ -1183,14 +1186,14 @@ mod tests {
         // When rebuilding from this snapshot, then only explicit same-version reuse succeeds.
         let reused = Snapshot::builder_from(hinted.clone())
             .at_version(3)
-            .build(&PanicEngine)?;
+            .build(&no_io)?;
         assert_eq!(reused.table_configuration(), config);
         let (reporter, _guard) = measuring_reporter();
         for (index, version) in [None, Some(4)].into_iter().enumerate() {
             assert_result_error_with_message(
                 Snapshot::builder_from(hinted.clone())
                     .fold_with(version, |builder, version| builder.at_version(version))
-                    .build(&PanicEngine),
+                    .build(&no_io),
                 missing_originals,
             );
             assert_eq!(

@@ -224,9 +224,13 @@ forward_counting_handler! {
 
 forward_counting_handler! {
     StorageHandler {
-        fn list_from(path: &Url) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>>;
+        fn list_from(
+            path: &Url,
+            end: Option<&Url>,
+        ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>>;
         fn list_from_with_cancellation(
             path: &Url,
+            end: Option<&Url>,
             cancellation_token: Option<CancellationTokenRef>,
         ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>>;
         fn read_files(files: Vec<FileSlice>) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>>;
