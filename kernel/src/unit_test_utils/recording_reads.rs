@@ -161,6 +161,22 @@ impl StorageHandler for RecordingReads {
             .read_files_with_cancellation(files, token)
     }
 
+    fn read_small_file_with_cancellation(
+        &self,
+        file: FileSlice,
+        token: Option<CancellationTokenRef>,
+    ) -> KernelResult<Bytes> {
+        let read = if file.0.path().ends_with(".crc") {
+            Read::Crc
+        } else {
+            Read::Hint
+        };
+        self.record(read, &token)?;
+        self.inner
+            .storage_handler()
+            .read_small_file_with_cancellation(file, token)
+    }
+
     fn put(&self, path: &Url, data: Bytes, overwrite: bool) -> KernelResult<()> {
         self.inner.storage_handler().put(path, data, overwrite)
     }
