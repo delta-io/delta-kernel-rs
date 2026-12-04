@@ -175,7 +175,6 @@ impl Snapshot {
             tracing::Span::current().record("version", existing_snapshot_version);
         }
 
-        let existing_log_segment = &existing_snapshot.log_segment;
         let skipped_new_checkpoints = checkpoint_handling == CheckpointHandling::Ignore;
 
         // Assemble the new segment as one fallible unit so a load failure emits exactly once, via
@@ -183,8 +182,7 @@ impl Snapshot {
         let segment_load_start = std::time::Instant::now();
         let (combined_log_segment, new_end_version) = match Self::build_new_segment(
             engine,
-            existing_log_segment,
-            existing_snapshot_version,
+            &existing_snapshot,
             log_tail,
             requested_version,
             checkpoint_handling,
@@ -367,12 +365,13 @@ impl Snapshot {
     /// List the log and select the [`NewSegment`] for an incremental update (cases 3 through 8).
     fn build_new_segment(
         engine: &dyn Engine,
-        existing_log_segment: &LogSegment,
-        existing_snapshot_version: Version,
+        existing_snapshot: &Snapshot,
         log_tail: Vec<ParsedLogPath>,
         requested_version: Option<Version>,
         checkpoint_handling: CheckpointHandling,
     ) -> Result<NewSegment> {
+        let existing_log_segment = existing_snapshot.log_segment();
+        let existing_snapshot_version = existing_snapshot.version();
         existing_log_segment.require_original_commits()?;
         let log_root = existing_log_segment.log_root.clone();
         let storage = engine.storage_handler();
@@ -428,7 +427,7 @@ impl Snapshot {
                 new_listed_files,
                 log_root,
                 requested_version,
-                None,
+                existing_snapshot.last_checkpoint_hint().cloned(),
             )?;
             return Ok(NewSegment::Rebuild(segment));
         }
@@ -481,11 +480,14 @@ impl Snapshot {
                 .cloned()
         });
         let (new_checkpoint_parts, new_checkpoint_hint) = if new_checkpoint_version.is_some() {
-            (new_listed_files.checkpoint_parts, None)
+            (
+                new_listed_files.checkpoint_parts,
+                existing_snapshot.last_checkpoint_hint().cloned(),
+            )
         } else {
             (
                 existing_log_segment.listed.checkpoint_parts.clone(),
-                existing_log_segment.last_checkpoint_metadata.clone(),
+                existing_snapshot.last_checkpoint_hint().cloned(),
             )
         };
         let combined_log_segment = LogSegment::try_new_for_snapshot(
@@ -529,6 +531,7 @@ impl Snapshot {
             built_as_latest,
             skipped_new_checkpoints,
             retained_checkpoint_type: existing.retained_checkpoint_type,
+            published_checkpoint_hint: existing.published_checkpoint_hint.clone(),
             #[cfg(feature = "declarative-plans")]
             checkpoint_info: existing.checkpoint_info.clone(),
             #[cfg(feature = "declarative-plans")]
