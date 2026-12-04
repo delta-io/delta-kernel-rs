@@ -1,7 +1,26 @@
 # Testing reference
 
-Test setup guidance and a catalog of shared test helpers. The testing rules are in the root
-`AGENTS.md`. Read this file before building a test table or writing a helper.
+Test readability conventions, setup guidance, and shared helpers. Read this file before writing or
+changing tests or test helpers.
+
+## Test readability
+
+New or substantially changed nontrivial tests must describe each phase with a comment immediately
+before the corresponding code:
+
+```rust
+// GIVEN: <the starting state and conditions relevant to the behavior being tested>
+// WHEN: <the operation or state transition being tested>
+// THEN: <the expected observable result or invariant the assertions verify>
+```
+
+A test is nontrivial when understanding its behavior requires following unusual setup, branching,
+multiple state transitions, or non-obvious assertions. Short tests whose phases and purpose are
+obvious may omit these comments. Lifecycle tests may repeat `WHEN`/`THEN` pairs.
+
+Write enough detail that the comments alone explain the scenario. For example,
+`// THEN: the payload and optional backtrace retain their original allocations.` explains an
+ownership contract; `// THEN: check the result.` does not.
 
 ## Building the table under test
 

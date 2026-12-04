@@ -22,6 +22,8 @@ use crate::crc::{
 };
 use crate::engine::CancellableEngine;
 use crate::engine::sync::SyncEngine;
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::metrics::SnapshotLoadMetricContext;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 use crate::path::ParsedLogPath;
@@ -511,7 +513,11 @@ impl BuiltCrcTest {
         let log_segment =
             LogSegment::for_snapshot_impl(storage.as_ref(), log_root, vec![], None, None).unwrap();
         Ok(log_segment
-            .pick_latest_base_crc(engine, in_memory_base)?
+            .pick_latest_base_crc(
+                engine,
+                in_memory_base,
+                &crate::metrics::SnapshotLoadMetricContext::for_test(),
+            )?
             .map(|c| c.version))
     }
 
@@ -520,6 +526,7 @@ impl BuiltCrcTest {
         try_read_crc_file(
             &self.engine,
             &ParsedLogPath::create_parsed_crc(&self.url, version),
+            &crate::metrics::SnapshotLoadMetricContext::for_test(),
         )
     }
 
@@ -606,7 +613,9 @@ impl BuiltCrcTest {
         let log_root = self.url.join("_delta_log/").unwrap();
         let log_segment =
             LogSegment::for_snapshot_impl(storage.as_ref(), log_root, vec![], None, None).unwrap();
-        let crc = log_segment.read_latest_crc(&self.engine).unwrap();
+        let crc = log_segment
+            .read_latest_crc(&self.engine, &SnapshotLoadMetricContext::for_test())
+            .unwrap();
         log_segment
             .read_protocol_metadata_opt(&self.engine, crc.as_ref())
             .unwrap()
@@ -867,8 +876,9 @@ async fn test_lagging_checkpoint_action_defers_to_crc_pm() {
         .assert_p_m(None, crc_config.protocol(), crc_config.metadata());
 }
 
-// A CRC bounds P&M replay. A checkpoint action outside that replay, or omitted by its projection,
-// is resolved by following the newest commit's pointer.
+// A CRC-seeded pruned replay captures the latest checkpoint action only when it reads the pointed
+// manifest commit, which must be after the CRC. Otherwise the snapshot follows the newest commit's
+// pointer.
 #[cfg(feature = "adaptive-metadata-in-dev")]
 #[rstest]
 #[case::pointed_commit_after_crc(pm_commit_actions(), self_pointing_manifest_commit(1), 1)]
@@ -896,10 +906,8 @@ async fn test_crc_seeded_replay_follows_pointer_to_checkpoint_action(
         .build()
         .await;
     test.assert_p_m(None, config.protocol(), config.metadata());
-    // Imperative replay projects checkpoint actions from commits after the CRC; the declarative
-    // P&M plan only projects the top-level P&M actions.
-    let expected_captured_version =
-        (pointed_version > 0 && !cfg!(feature = "declarative-plans")).then_some(pointed_version);
+    // Replay projects checkpoint actions only from the commits after the CRC.
+    let expected_captured_version = (pointed_version > 0).then_some(pointed_version);
     assert_eq!(
         test.captured_checkpoint_action()
             .map(|action| action.version),

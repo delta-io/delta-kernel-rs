@@ -61,12 +61,12 @@ fn start_read(
     let schema = LOG_METADATA_SCHEMA.clone();
     match (read, api) {
         (Read::List, ReadApi::Default) => {
-            discard_read_values(engine.storage_handler().list_from(&path))
+            discard_read_values(engine.storage_handler().list_from(&path, None))
         }
         (Read::List, ReadApi::WithCancellation) => discard_read_values(
             engine
                 .storage_handler()
-                .list_from_with_cancellation(&path, token),
+                .list_from_with_cancellation(&path, None, token),
         ),
         (Read::Hint | Read::Crc, ReadApi::Default) => discard_read_values(
             engine
@@ -268,21 +268,21 @@ fn cancelled_snapshot_reports_correlated_failure_with_metered_handlers(
         .exactly_one()
         .unwrap();
     assert_eq!(
-        failure.correlation_id.as_deref(),
+        failure.ctx.correlation_id.as_deref(),
         Some("cancelled-snapshot")
     );
     let stage_failure = events.iter().find_map(|event| match event {
         MetricEvent::LogSegmentLoadFailure(event) if read == Read::List => {
-            Some((event.operation_id, event.correlation_id.as_deref()))
+            Some((event.ctx.operation_id, event.ctx.correlation_id.as_deref()))
         }
         MetricEvent::ProtocolMetadataLoadFailure(event) if read != Read::List => {
-            Some((event.operation_id, event.correlation_id.as_deref()))
+            Some((event.ctx.operation_id, event.ctx.correlation_id.as_deref()))
         }
         _ => None,
     });
     assert_eq!(
         stage_failure,
-        Some((failure.operation_id, Some("cancelled-snapshot"))),
+        Some((failure.ctx.operation_id, Some("cancelled-snapshot"))),
         "{events:?}"
     );
     assert!(
@@ -384,7 +384,8 @@ struct RecordingCopy {
 
 impl StorageHandler for RecordingCopy {
     forward_methods! {
-        fn list_from(path: &Url) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>>;
+        fn list_from(path: &Url, end: Option<&Url>)
+            -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>>;
         fn read_files(files: Vec<FileSlice>) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>>;
         fn put(path: &Url, data: Bytes, overwrite: bool) -> KernelResult<()>;
         fn head(path: &Url) -> KernelResult<FileMeta>;

@@ -18,6 +18,7 @@ use url::Url;
 
 use crate::actions::{Metadata, NULL_COUNT, Protocol};
 use crate::expressions::ColumnName;
+use crate::scan::column_lookup_error;
 use crate::scan::data_skipping::stats_schema::{
     StatsConfig, StripFieldMetadataTransform, expected_stats_schema, is_skipping_eligible_datatype,
     stats_column_names,
@@ -620,7 +621,7 @@ impl TableConfiguration {
         logical_columns: &[ColumnName],
         variant_min_max: bool,
         #[cfg(feature = "geo-type-in-dev")] geometry_min_max: bool,
-    ) -> KernelResult<Option<StatsOutputSchemas>> {
+    ) -> Result<Option<StatsOutputSchemas>> {
         if logical_columns.is_empty() {
             return Ok(None);
         }
@@ -636,16 +637,17 @@ impl TableConfiguration {
                     logical_column,
                     column_mapping_mode,
                 )
+                .map_err(|error| column_lookup_error(error, &logical_schema, logical_column, false))
             })
-            .collect::<KernelResult<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>()?;
 
-        self.build_stats_output_schemas_for_resolved_columns(
+        Ok(self.build_stats_output_schemas_for_resolved_columns(
             logical_columns,
             &physical_columns,
             variant_min_max,
             #[cfg(feature = "geo-type-in-dev")]
             geometry_min_max,
-        )
+        )?)
     }
 
     fn build_stats_output_schemas_for_resolved_columns(
@@ -3032,7 +3034,7 @@ mod test {
     }
 
     #[rstest]
-    fn checkpoint_protection_gates_writes_but_allows_reads(
+    fn checkpoint_protection_allows_reads_and_writes(
         #[values(1, 2, 3)] reader_version: i32,
         #[values(
             Operation::SnapshotLoad,
@@ -3051,15 +3053,7 @@ mod test {
             )
             .build();
 
-        let result = config.ensure_operation_supported(operation);
-        if operation == Operation::Write && !cfg!(feature = "checkpoint-protection") {
-            assert_result_error_with_message(
-                result,
-                "Feature 'checkpointProtection' is not supported",
-            );
-        } else {
-            result.unwrap();
-        }
+        config.ensure_operation_supported(operation).unwrap();
     }
 
     #[cfg(not(feature = "geo-type-in-dev"))]

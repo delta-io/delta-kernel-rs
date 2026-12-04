@@ -13,6 +13,8 @@ use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::expressions::{ColumnName, Expression, Predicate, Scalar, expr};
+#[cfg(feature = "declarative-plans")]
+use delta_kernel::metrics::{MetricEvent, ReplayBase, ScanPlanOutcome};
 use delta_kernel::object_store::DynObjectStore;
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::parquet::arrow::ArrowWriter;
@@ -27,6 +29,8 @@ use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::{Engine, Snapshot, SnapshotRef};
 use rstest::rstest;
+#[cfg(feature = "declarative-plans")]
+use test_utils::CapturingReporter;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
 use test_utils::table_builder::{
     DataLayoutConfig, FeatureSet, LogState, TableConfig, TestTableBuilder, partitioned,
@@ -601,6 +605,16 @@ async fn empty_string_partition_pruning(#[values(false, true)] native_checkpoint
     "2024-03-10 02:30:00",
     "2024-03-10T10:30:00Z"
 )]
+#[case::hst_historical(Some("HST"), "1940-01-01 00:00:00", "1940-01-01T10:00:00Z")]
+#[case::mst_historical(Some("MST"), "1943-07-01 00:00:00", "1943-07-01T07:00:00Z")]
+#[case::est_historical(Some("EST"), "1900-01-01 00:00:00", "1900-01-01T05:00:00Z")]
+#[case::honolulu_historical(
+    Some("Pacific/Honolulu"),
+    "1940-01-01 00:00:00",
+    "1940-01-01T10:30:00Z"
+)]
+#[case::phoenix_historical(Some("America/Phoenix"), "1943-07-01 00:00:00", "1943-07-01T06:00:00Z")]
+#[case::panama_historical(Some("America/Panama"), "1900-01-01 00:00:00", "1900-01-01T05:19:36Z")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
     #[case] tz: Option<&str>,
@@ -734,6 +748,7 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
         col("p_ts") < lit(Scalar::Timestamp(timestamp_micros("2024-01-15T16:00:00Z")))
     )),
     None,
+    ("2024-01-15 12:30:45.123456", "2024-01-15T18:30:45.123456Z"),
     &[
         ("offset-less-in-checkpoint.parquet", "2024-01-15T12:30:45.123456Z"),
         ("offset-less-in-json.parquet", "2024-01-15T12:30:45.123456Z"),
@@ -745,6 +760,7 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
         col("p_ts") > lit(Scalar::Timestamp(timestamp_micros("2024-01-15T16:00:00Z")))
     )),
     None,
+    ("2024-01-15 12:30:45.123456", "2024-01-15T18:30:45.123456Z"),
     &[
         ("utc-in-checkpoint.parquet", "2024-01-15T18:30:45.123456Z"),
         ("utc-in-json.parquet", "2024-01-15T18:30:45.123456Z"),
@@ -756,6 +772,7 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
         col("p_ts") < lit(Scalar::Timestamp(timestamp_micros("2024-01-15T16:00:00Z")))
     )),
     Some("America/Los_Angeles"),
+    ("2024-01-15 12:30:45.123456", "2024-01-15T18:30:45.123456Z"),
     &[("offset-less-in-checkpoint.parquet", "2024-01-15T12:30:45.123456Z")],
     true /* write_parsed_partition */
 )]
@@ -764,6 +781,7 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
         col("p_ts") > lit(Scalar::Timestamp(timestamp_micros("2024-01-15T16:00:00Z")))
     )),
     Some("America/Los_Angeles"),
+    ("2024-01-15 12:30:45.123456", "2024-01-15T18:30:45.123456Z"),
     &[
         ("offset-less-in-json.parquet", "2024-01-15T20:30:45.123456Z"),
         ("utc-in-checkpoint.parquet", "2024-01-15T18:30:45.123456Z"),
@@ -776,13 +794,51 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
         col("p_ts") < lit(Scalar::Timestamp(timestamp_micros("2024-01-15T16:00:00Z")))
     )),
     Some("America/Los_Angeles"),
+    ("2024-01-15 12:30:45.123456", "2024-01-15T18:30:45.123456Z"),
     &[],
+    false /* write_parsed_partition */
+)]
+#[case::hst_historical(
+    Predicate::from_expr(expr!(
+        col("p_ts") == lit(Scalar::Timestamp(timestamp_micros("1940-01-01T10:00:00Z")))
+    )),
+    Some("HST"),
+    ("1940-01-01 00:00:00", "1940-01-01T10:30:00Z"),
+    &[
+        ("offset-less-in-checkpoint.parquet", "1940-01-01T10:00:00Z"),
+        ("offset-less-in-json.parquet", "1940-01-01T10:00:00Z"),
+    ],
+    false /* write_parsed_partition */
+)]
+#[case::mst_historical(
+    Predicate::from_expr(expr!(
+        col("p_ts") == lit(Scalar::Timestamp(timestamp_micros("1943-07-01T07:00:00Z")))
+    )),
+    Some("MST"),
+    ("1943-07-01 00:00:00", "1943-07-01T06:00:00Z"),
+    &[
+        ("offset-less-in-checkpoint.parquet", "1943-07-01T07:00:00Z"),
+        ("offset-less-in-json.parquet", "1943-07-01T07:00:00Z"),
+    ],
+    false /* write_parsed_partition */
+)]
+#[case::est_historical(
+    Predicate::from_expr(expr!(
+        col("p_ts") == lit(Scalar::Timestamp(timestamp_micros("1900-01-01T05:00:00Z")))
+    )),
+    Some("EST"),
+    ("1900-01-01 00:00:00", "1900-01-01T05:19:36Z"),
+    &[
+        ("offset-less-in-checkpoint.parquet", "1900-01-01T05:00:00Z"),
+        ("offset-less-in-json.parquet", "1900-01-01T05:00:00Z"),
+    ],
     false /* write_parsed_partition */
 )]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offset_less_timestamp_partition_predicates_with_json_and_checkpoint(
     #[case] predicate: Predicate,
     #[case] tz: Option<&str>,
+    #[case] timestamps: (&str, &str),
     #[case] expected_files_and_timestamps: &[(&str, &str)],
     #[case] write_parsed_partition: bool,
     #[values(false, true)] parsed_struct_on_scan: bool,
@@ -801,11 +857,11 @@ async fn offset_less_timestamp_partition_predicates_with_json_and_checkpoint(
         &[
             TimestampPartitionFile {
                 filename: "offset-less-in-checkpoint.parquet",
-                timestamp: "2024-01-15 12:30:45.123456",
+                timestamp: timestamps.0,
             },
             TimestampPartitionFile {
                 filename: "utc-in-checkpoint.parquet",
-                timestamp: "2024-01-15T18:30:45.123456Z",
+                timestamp: timestamps.1,
             },
         ],
     )
@@ -820,11 +876,11 @@ async fn offset_less_timestamp_partition_predicates_with_json_and_checkpoint(
         &[
             TimestampPartitionFile {
                 filename: "offset-less-in-json.parquet",
-                timestamp: "2024-01-15 12:30:45.123456",
+                timestamp: timestamps.0,
             },
             TimestampPartitionFile {
                 filename: "utc-in-json.parquet",
-                timestamp: "2024-01-15T18:30:45.123456Z",
+                timestamp: timestamps.1,
             },
         ],
     )
@@ -930,14 +986,46 @@ fn different_scans_require_timezone_support_only_for_timestamp_partitions(
         .unwrap();
 
     #[cfg(feature = "declarative-plans")]
-    assert_result_error_with_message(
-        scan.declarative_metadata_scan_plan(engine.as_ref()),
-        if timestamp_partitioned {
-            "with_timestamp_timezone in declarative_metadata_scan_plan"
-        } else {
-            "this engine does not provide a PlanExecutor"
-        },
-    );
+    {
+        let reporter = Arc::new(CapturingReporter::default());
+        let guard = install_thread_local_metrics_reporter(reporter.clone());
+        let result = scan.declarative_metadata_scan_plan(engine.as_ref());
+        drop(guard);
+        assert_result_error_with_message(
+            result,
+            if timestamp_partitioned {
+                "with_timestamp_timezone in declarative_metadata_scan_plan"
+            } else {
+                "this engine does not provide a PlanExecutor"
+            },
+        );
+        let events: Vec<_> = reporter
+            .events()
+            .into_iter()
+            .filter(|event| matches!(event, MetricEvent::ScanPlanGenerationCompleted(_)))
+            .collect();
+        let [MetricEvent::ScanPlanGenerationCompleted(event)] = events.as_slice() else {
+            panic!("expected one scan-plan failure: {events:?}");
+        };
+        assert_eq!(event.outcome, ScanPlanOutcome::Error);
+        let report = &event.metadata_planning;
+        assert_eq!(report.stats, StatsOptions::default());
+        assert_eq!(report.partition_values.parsed_struct(), parsed_struct);
+        assert_eq!(report.partition_values.timestamp_timezone(), Some(tz));
+        assert!(!report.has_filter);
+        assert_eq!(
+            report.replay_base,
+            (!timestamp_partitioned).then_some(ReplayBase::Checkpoint)
+        );
+        assert_eq!(report.base_version, (!timestamp_partitioned).then_some(1));
+        assert_eq!(event.checkpoint.is_some(), !timestamp_partitioned);
+        if let Some(checkpoint) = &event.checkpoint {
+            assert!(checkpoint.duration_ns <= event.duration_ns);
+            assert_eq!(checkpoint.version, 1);
+            assert!(checkpoint.info.is_none());
+            assert!(checkpoint.source.is_none());
+        }
+    }
     let parallel_result = scan.parallel_scan_metadata(engine.clone());
     let execute_result = scan.execute(engine);
     if timestamp_partitioned {
@@ -1067,7 +1155,7 @@ async fn timezone_aware_parsed_partition_values_report_invalid_input(
         .build();
     let error = match scan {
         Err(error) => error,
-        Ok(scan) => delta_kernel::Error::Kernel(match scan.scan_metadata(engine.as_ref()) {
+        Ok(scan) => match scan.scan_metadata(engine.as_ref()) {
             Err(error) => error,
             Ok(mut metadata) => {
                 let result = metadata.next().expect("one metadata result");
@@ -1076,7 +1164,7 @@ async fn timezone_aware_parsed_partition_values_report_invalid_input(
                 };
                 error
             }
-        }),
+        },
     };
     assert!(error.to_string().contains(expected_error), "{error}");
 }

@@ -55,6 +55,7 @@ use builder::TransactionBuilderState;
 pub use builder::update_table::UpdateTableTransactionBuilder;
 pub use builder::{TransactionBuilder, TransactionType};
 use commit_info::collect_operation_metadata;
+mod actions;
 mod bound_write_context;
 mod commit_info;
 #[cfg(feature = "declarative-plans")]
@@ -1599,6 +1600,7 @@ mod tests {
     #[cfg(feature = "adaptive-metadata-in-dev")]
     mod manifest_commit_tests;
 
+    use std::backtrace::Backtrace;
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::Mutex;
@@ -1833,7 +1835,9 @@ mod tests {
     }
 
     /// A mock committer that always returns an IOError, used to test the retryable error path.
-    struct IoErrorCommitter;
+    struct IoErrorCommitter {
+        with_backtrace: bool,
+    }
 
     impl Committer for IoErrorCommitter {
         fn commit(
@@ -1842,9 +1846,15 @@ mod tests {
             _actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
             _commit_metadata: CommitMetadata,
         ) -> KernelResult<CommitResponse> {
-            Err(KernelError::IOError(std::io::Error::other(
-                "simulated IO error",
-            )))
+            let error = KernelError::IOError(std::io::Error::other("simulated IO error"));
+            Err(if self.with_backtrace {
+                KernelError::Backtraced {
+                    source: Box::new(error),
+                    backtrace: Box::new(Backtrace::force_capture()),
+                }
+            } else {
+                error
+            })
         }
         fn is_catalog_committer(&self) -> bool {
             false
@@ -2668,7 +2678,7 @@ mod tests {
             .expect_err("DV updates should require delta.enableDeletionVectors=true");
 
         assert!(
-            matches!(err, KernelError::Unsupported(_)),
+            matches!(err, Error::Kernel(KernelError::Unsupported(_))),
             "unexpected error: {err}"
         );
         assert!(
@@ -2709,9 +2719,7 @@ mod tests {
         let (engine, snapshot) = setup_dv_enabled_table();
         let mut txn = create_dv_transaction(snapshot.clone(), &engine)?;
         let scan = snapshot.scan_builder().build()?;
-        let scan_metadata = scan
-            .scan_metadata(&engine)?
-            .collect::<KernelResult<Vec<_>>>()?;
+        let scan_metadata = scan.scan_metadata(&engine)?.collect::<Result<Vec<_>>>()?;
 
         let mut paths = Vec::new();
         for metadata in &scan_metadata {
@@ -2759,9 +2767,7 @@ mod tests {
             ));
         let staged_len_before = txn.staged_data_changes.dv_matched_files.len();
         let scan = snapshot.scan_builder().build()?;
-        let scan_metadata = scan
-            .scan_metadata(&engine)?
-            .collect::<KernelResult<Vec<_>>>()?;
+        let scan_metadata = scan.scan_metadata(&engine)?.collect::<Result<Vec<_>>>()?;
 
         let mut paths = Vec::new();
         for metadata in &scan_metadata {
@@ -2781,9 +2787,9 @@ mod tests {
             scan_metadata
                 .into_iter()
                 .map(|metadata| Ok(metadata.scan_files))
-                .chain(std::iter::once(Err(KernelError::generic(
+                .chain(std::iter::once(Err(Error::Kernel(KernelError::generic(
                     "simulated scan metadata failure",
-                )))),
+                ))))),
         );
 
         assert!(result.is_err(), "iterator error should propagate");
@@ -3124,12 +3130,17 @@ mod tests {
     // kernel/tests/features/dv.rs and kernel/tests/write/remove_dv.rs, which exercise
     // the full deletion vector write workflow including the DvMatchVisitor logic.
 
-    #[test]
-    fn test_commit_io_error_returns_retryable_transaction() -> Result<()> {
+    #[rstest]
+    fn test_commit_io_error_returns_retryable_transaction(
+        #[values(false, true)] with_backtrace: bool,
+    ) -> Result<()> {
         let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
         let mut txn = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
-            .build(engine.as_ref(), Box::new(IoErrorCommitter))?;
+            .build(
+                engine.as_ref(),
+                Box::new(IoErrorCommitter { with_backtrace }),
+            )?;
         add_dummy_file(&mut txn);
         let result = txn.commit(engine.as_ref())?;
         assert!(
@@ -3137,11 +3148,17 @@ mod tests {
             "Expected Retryable, got: {result:?}"
         );
         if let CommitResult::Retryable(retryable) = result {
+            assert_eq!(
+                matches!(retryable.error, KernelError::Backtraced { .. }),
+                with_backtrace
+            );
             assert!(
                 retryable.error.to_string().contains("simulated IO error"),
                 "Unexpected error: {}",
                 retryable.error
             );
+            let result = retryable.transaction.commit(engine.as_ref())?;
+            assert!(matches!(result, CommitResult::Retryable(_)));
         }
         Ok(())
     }
@@ -3198,14 +3215,14 @@ mod tests {
         let schema = test_schema_nested();
         let tag_type = MapType::new(DataType::STRING, DataType::STRING, true);
         let score_type = ArrayType::new(DataType::INTEGER, true);
-        let info_fields = vec![
-            StructField::nullable("name", DataType::STRING),
-            StructField::nullable("age", DataType::INTEGER),
-            StructField::nullable("tags", tag_type.clone()),
-            StructField::nullable("scores", score_type.clone()),
-        ];
+        let info_schema = schema_ref! {
+            nullable "name": STRING,
+            nullable "age": INTEGER,
+            nullable "tags": (tag_type.clone()),
+            nullable "scores": (score_type.clone()),
+        };
         let info1 = Scalar::Struct(StructData::try_new(
-            info_fields.clone(),
+            Arc::clone(&info_schema),
             vec![
                 "alice".into(),
                 30i32.into(),
@@ -3214,7 +3231,7 @@ mod tests {
             ],
         )?);
         let info2 = Scalar::Struct(StructData::try_new(
-            info_fields,
+            info_schema,
             vec![
                 "bob".into(),
                 25i32.into(),
@@ -3590,14 +3607,19 @@ mod tests {
         })
     }
 
-    #[test]
-    fn test_commit_io_error_emits_retryable_io_failure_metric() -> Result<()> {
+    #[rstest]
+    fn test_commit_io_error_emits_retryable_io_failure_metric(
+        #[values(false, true)] with_backtrace: bool,
+    ) -> Result<()> {
         let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
         let reporter = Arc::new(CapturingReporter::default());
         let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let mut txn = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
-            .build(engine.as_ref(), Box::new(IoErrorCommitter))?;
+            .build(
+                engine.as_ref(),
+                Box::new(IoErrorCommitter { with_backtrace }),
+            )?;
         add_dummy_file(&mut txn);
         let result = txn.commit(engine.as_ref())?;
         assert!(matches!(result, CommitResult::Retryable(_)));

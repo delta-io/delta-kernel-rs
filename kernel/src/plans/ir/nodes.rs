@@ -7,14 +7,14 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 use derive_more::From;
-use itertools::Itertools;
 use strum::Display;
 use url::Url;
 
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
-use crate::error::add_scalar_path_context;
 use crate::expressions::{ColumnName, ExpressionRef, PredicateRef, Scalar, StructData};
-use crate::schema::{DataType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref};
+use crate::schema::{
+    DataType, PrimitiveType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref,
+};
 use crate::utils::CollectInto;
 use crate::{FileMeta, KernelError, KernelResult};
 
@@ -26,7 +26,8 @@ use crate::{FileMeta, KernelError, KernelResult};
 /// documenting that operator's semantics, invariants, and output shape.
 ///
 /// An operator that reshapes its rows (a source, projection, aggregation, or file scan) carries a
-/// caller-declared `schema` field holding its output schema. File writes emit [`FILE_META_SCHEMA`].
+/// caller-declared `schema` field holding its output schema. File writes emit [`FILE_META_SCHEMA`]
+/// followed by any configured statistics; see [`WriteParquet`].
 /// The remaining operators inherit an input's schema; each payload's docs name which input.
 #[derive(Debug, Clone, Display, From)]
 #[strum(serialize_all = "snake_case")]
@@ -53,9 +54,10 @@ pub enum Operator {
     // === N-ary operators (variable inputs) ===================================
     UnionAll(UnionAll),
     WriteJson(WriteJson),
+    WriteParquet(WriteParquet),
 }
 
-/// Output schema of [`WriteJson`]: the file's fully qualified `location`,
+/// File metadata returned by [`WriteJson`] and [`WriteParquet`]: the fully qualified `location`,
 /// `size` in bytes, and `last_modified` in milliseconds since the Unix epoch.
 pub static FILE_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null "location": STRING,
@@ -116,6 +118,103 @@ pub struct WriteJson {
     /// unspecified. For example, Delta uses this to write the `commitInfo` action before other
     /// actions in a commit.
     pub ordered: bool,
+}
+
+/// Writes all input rows to one Parquet file and returns file metadata and aggregate statistics.
+///
+/// `write_schema` covers every input column and supplies file metadata, including Parquet field
+/// IDs. Field order, names, types (including nested fields), and nullability must match. The
+/// engine chooses compression and row-group sizing.
+/// The output is [`FILE_META_SCHEMA`] followed by the named `stats_agg` results in list order.
+/// Statistics cover all input rows using the usual [`Agg`] null semantics. Inputs must bind
+/// identical statistics schemas, including metadata.
+///
+/// The atomic-create, overwrite, input ordering, nonempty input, and duplicate-destination
+/// contracts of [`WriteJson`] also apply.
+/// [`PlanBuilder::write_parquet`](crate::PlanBuilder::write_parquet) validates input schemas and
+/// resolves the output schema. Executors must reject invalid `FILE` values before creating or
+/// replacing the destination.
+#[derive(Debug, Clone)]
+pub struct WriteParquet {
+    /// Output schema of the relation containing file descriptors (`location`, `size`,
+    /// `last_modified`) and configured aggregate statistics, resolved by
+    /// [`PlanBuilder::write_parquet`](crate::PlanBuilder::write_parquet).
+    pub output_schema: SchemaRef,
+    /// Named aggregate statistics over all input rows, in output-column order.
+    pub stats_agg: Vec<StatsAgg>,
+    /// Schema of the rows written to Parquet, including Parquet field metadata.
+    pub write_schema: SchemaRef,
+    /// Fully qualified URL of the destination file.
+    pub file_path: Url,
+    /// Whether an existing destination may be replaced.
+    pub overwrite: bool,
+    /// Whether all rows from each input must precede rows from the next input.
+    pub ordered: bool,
+}
+
+impl WriteParquet {
+    /// Configures a single-file write with no statistics, overwrite, or input ordering.
+    pub fn new(write_schema: SchemaRef, file_path: Url) -> Self {
+        Self {
+            output_schema: FILE_META_SCHEMA.clone(),
+            stats_agg: Vec::new(),
+            write_schema,
+            file_path,
+            overwrite: false,
+            ordered: false,
+        }
+    }
+
+    /// Sets the aggregate statistics returned after the file metadata.
+    pub fn with_stats_agg(mut self, stats_agg: impl CollectInto<Vec<StatsAgg>>) -> Self {
+        self.stats_agg = stats_agg.collect_into();
+        self
+    }
+
+    /// Sets whether an existing destination may be replaced.
+    pub fn with_overwrite(mut self, overwrite: bool) -> Self {
+        self.overwrite = overwrite;
+        self
+    }
+
+    /// Sets whether inputs must be written in their declared order.
+    pub fn with_ordered(mut self, ordered: bool) -> Self {
+        self.ordered = ordered;
+        self
+    }
+
+    /// Builds an ungrouped aggregate from the statistics and resolved output schema.
+    pub fn to_aggregate(&self) -> KernelResult<Aggregate> {
+        let (names, aggs): (Vec<_>, Vec<_>) = self
+            .stats_agg
+            .iter()
+            .map(|stats| (stats.name.as_str(), stats.agg.clone()))
+            .unzip();
+        Ok(Aggregate {
+            group_by: vec![],
+            aggs,
+            schema: self.output_schema.project(&names)?,
+        })
+    }
+}
+
+/// A named aggregate statistic produced by [`WriteParquet`].
+#[derive(Debug, Clone)]
+pub struct StatsAgg {
+    /// Output column name.
+    pub name: String,
+    /// Aggregate over all input rows.
+    pub agg: Agg,
+}
+
+impl StatsAgg {
+    /// Names an aggregate statistic.
+    pub fn new(name: impl Into<String>, agg: Agg) -> Self {
+        Self {
+            name: name.into(),
+            agg,
+        }
+    }
 }
 
 /// An engine-assigned identifier for a relation retained by a
@@ -209,11 +308,13 @@ impl From<FileMeta> for ScanFile {
 ///      the same field id.
 ///    - **Field name**: otherwise, or if no Parquet column has the requested field id, match by
 ///      column name.
-///    - **No match**: the output column is filled with NULLs when the field is nullable, or an
-///      error is returned when it is non-nullable.
+///    - **No match**: the output column is filled with NULLs when the field is nullable. When the
+///      field is non-nullable, the executor should make a best effort to return an error; see
+///      [Nullability].
 ///
 /// Parquet columns not referenced by any `schema` field are ignored.
 ///
+/// [Nullability]: crate::plans#nullability
 /// [Metadata columns]: #metadata-columns
 /// [File-constant columns]: #file-constant-columns
 /// [`StructField::create_metadata_column`]: crate::schema::StructField::create_metadata_column
@@ -277,8 +378,11 @@ pub struct ScanParquet {
 ///
 /// Column resolution matches [`ScanParquet`]: metadata columns, then file-constant columns
 /// (see [`Self::file_constant_columns`] and [`ScanFile::file_constants`]), then fields read from
-/// each JSON line. Missing JSON fields produce NULL for nullable `schema` fields and an error for
-/// non-nullable fields.
+/// each JSON line. Missing JSON fields produce NULL for nullable `schema` fields. For a missing or
+/// NULL non-nullable field, the executor should make a best effort to return an error; see
+/// [Nullability].
+///
+/// [Nullability]: crate::plans#nullability
 ///
 /// Output row order is unspecified: the engine is free to read `files` in any order, in
 /// parallel, and to interleave rows from different files.
@@ -373,7 +477,7 @@ impl Values {
 impl<T: Into<StructData> + ToSchema> FromIterator<T> for Values {
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
         let rows = iter.into_iter().map(|row| row.into().into_parts().1);
-        Self::new(Arc::new(T::to_schema()), rows.collect())
+        Self::new(T::schema_ref().clone(), rows.collect())
     }
 }
 
@@ -381,19 +485,15 @@ impl<T: Into<StructData> + ToSchema> FromIterator<T> for Values {
 /// [`TryFrom`].
 impl<T> TryFrom<Values> for Vec<T>
 where
-    T: TryFrom<StructData, Error = KernelError> + ToSchema,
+    T: TryFrom<StructData, Error = KernelError>,
 {
     type Error = KernelError;
 
     fn try_from(Values { schema, rows }: Values) -> KernelResult<Self> {
-        rows.into_iter()
-            .enumerate()
-            .map(|(index, row)| {
-                let schema = schema.as_ref().clone();
-                T::try_from(StructData::from_values_unchecked(schema, row))
-                    .map_err(|error| add_scalar_path_context(error, format!("[{index}]")))
-            })
-            .try_collect()
+        let rows = rows
+            .into_iter()
+            .map(|row| Ok(StructData::from_values_unchecked(Arc::clone(&schema), row)));
+        crate::expressions::struct_rows::decode_rows::<T>(rows).collect()
     }
 }
 
@@ -980,7 +1080,7 @@ impl Agg {
 
     /// Derives this aggregate's output [`StructField`] over `input_schema`, validating that every
     /// operand column resolves.
-    fn output_field(
+    pub(crate) fn output_field(
         &self,
         input_schema: &StructType,
         alias: Option<String>,
@@ -1005,7 +1105,12 @@ impl Agg {
             Agg::Min(value) | Agg::Max(value) | Agg::FirstNonNull(value) => {
                 resolve(value, None, true)
             }
-            Agg::Sum(value) => resolve(value, Some(DataType::LONG), true),
+            Agg::Sum(value) => {
+                if input_schema.field_at(value)?.data_type() != &DataType::LONG {
+                    return Err(KernelError::schema("SUM requires a LONG operand"));
+                }
+                resolve(value, Some(DataType::LONG), true)
+            }
             Agg::Count(value) => resolve(value, Some(DataType::LONG), false),
             Agg::CountStar => Ok(StructField::not_null(
                 alias.unwrap_or_else(|| "count".to_string()),
@@ -1107,7 +1212,8 @@ impl AggregateBuilder {
     /// # Errors
     ///
     /// Returns an error if a group key or an aggregate's operand column is not found in the input
-    /// schema, or if two output columns would share a name (case-insensitive).
+    /// schema, if a sum operand is not LONG, or if two output columns would share a name
+    /// (case-insensitive).
     pub fn build(self) -> KernelResult<Aggregate> {
         let mut fields = Vec::with_capacity(self.group_by.len() + self.aggs.len());
         for key in &self.group_by {
@@ -1240,10 +1346,12 @@ impl PrefixSum {
 ///
 /// The output schema is the same as the probe input's schema.
 ///
+/// A probe row matches a build row when the two columns of every [`JoinKey`] are equal.
+///
 /// # Example
 ///
 /// ```text
-/// SemiJoin { probe_keys: ["path"], build_keys: ["path"] }
+/// SemiJoin { keys: [JoinKey { probe: "path", build: "path", key_type: String }] }
 ///
 /// probe               build
 /// path | version      path
@@ -1266,8 +1374,118 @@ impl PrefixSum {
 #[derive(Debug, Clone)]
 pub struct SemiJoin {
     pub inverted: bool,
-    pub probe_keys: Vec<ColumnName>,
-    pub build_keys: Vec<ColumnName>,
+    pub keys: Vec<JoinKey>,
+}
+
+/// A probe column and a build column of a [`SemiJoin`] that are compared for equality. Both
+/// columns have the same [`JoinKeyType`], which [`JoinKey::try_new`] checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinKey {
+    probe: ColumnName,
+    build: ColumnName,
+    key_type: JoinKeyType,
+}
+
+impl JoinKey {
+    /// Pairs the `probe` column of `probe_schema` with the `build` column of `build_schema`.
+    ///
+    /// Produces an error when either column is absent from its schema, has a type with no
+    /// [`JoinKeyType`], or has a key type that differs from the other column's.
+    pub fn try_new(
+        probe: ColumnName,
+        build: ColumnName,
+        probe_schema: &StructType,
+        build_schema: &StructType,
+    ) -> KernelResult<Self> {
+        let probe_type = probe_schema.field_at(&probe)?.data_type();
+        let build_type = build_schema.field_at(&build)?.data_type();
+        let key_type_of = |column: &ColumnName, data_type: &DataType| {
+            JoinKeyType::from_data_type(data_type).map_err(|unsupported| {
+                KernelError::generic(format!(
+                    "join: key `{column}` has type {data_type}; {unsupported} is not a supported \
+                     join key type"
+                ))
+            })
+        };
+        let key_type = key_type_of(&probe, probe_type)?;
+        if key_type_of(&build, build_type)? != key_type {
+            return Err(KernelError::generic(format!(
+                "join: probe key `{probe}` has type {probe_type} but build key `{build}` has type \
+                 {build_type}; key types must match exactly",
+            )));
+        }
+        Ok(Self {
+            probe,
+            build,
+            key_type,
+        })
+    }
+
+    /// The probe-side column.
+    pub fn probe(&self) -> &ColumnName {
+        &self.probe
+    }
+
+    /// The build-side column.
+    pub fn build(&self) -> &ColumnName {
+        &self.build
+    }
+
+    /// The type shared by both columns.
+    pub fn key_type(&self) -> &JoinKeyType {
+        &self.key_type
+    }
+}
+
+/// The type of a [`JoinKey`]: a boolean, integer, or string, or a struct of join key types. Every
+/// executor compares these the same way; other types, such as floating-point types with their NaN
+/// and signed zeros, cannot be join keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JoinKeyType {
+    Boolean,
+    Byte,
+    Short,
+    Integer,
+    Long,
+    String,
+    /// A struct compared field by field. Two struct key types match only with the same field
+    /// names and types in the same order; field nullability is not part of a join key type.
+    Struct(Vec<JoinKeyField>),
+}
+
+/// A field of a [`JoinKeyType::Struct`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinKeyField {
+    pub name: String,
+    pub key_type: JoinKeyType,
+}
+
+impl JoinKeyType {
+    /// The join key type of `data_type`, or the first type within `data_type` that has none.
+    fn from_data_type(data_type: &DataType) -> Result<Self, &DataType> {
+        let key_type = match data_type {
+            DataType::Primitive(PrimitiveType::Boolean) => Self::Boolean,
+            DataType::Primitive(PrimitiveType::Byte) => Self::Byte,
+            DataType::Primitive(PrimitiveType::Short) => Self::Short,
+            DataType::Primitive(PrimitiveType::Integer) => Self::Integer,
+            DataType::Primitive(PrimitiveType::Long) => Self::Long,
+            DataType::Primitive(PrimitiveType::String) => Self::String,
+            DataType::Struct(fields) => Self::Struct(
+                fields
+                    .fields()
+                    .map(|field| {
+                        let key_type = Self::from_data_type(field.data_type())?;
+                        Ok(JoinKeyField {
+                            name: field.name().clone(),
+                            key_type,
+                        })
+                    })
+                    .collect::<Result<_, &DataType>>()?,
+            ),
+            unsupported => return Err(unsupported),
+        };
+        Ok(key_type)
+    }
 }
 
 /// The unordered bag union of N input relations. All rows of all inputs appear in the

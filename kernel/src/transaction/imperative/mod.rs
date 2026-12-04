@@ -2,20 +2,21 @@
 
 use std::iter;
 use std::ops::Deref;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tracing::instrument;
-use update_table::{intermediate_dv_schema, new_dv_column_schema};
+use update_table::intermediate_dv_schema;
 use write_validation::RowTrackingEnablement;
 
+use super::actions::{build_add_action_projection, build_remove_action_projection};
 use super::stats_verifier::StatsColumnVerifier;
 use super::{
     CommitResult, EngineDataResultIterator, Imperative, NonfileCommitActions, PostCommitInputs,
     Transaction, UpdateTable, add_files_schema_with, stats_verifier, with_row_tracking_cols,
 };
 #[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::actions::{BackReference, CheckpointAction};
+use crate::actions::CheckpointAction;
 use crate::actions::{
     CommitInfo, DomainMetadata, LOG_DOMAIN_METADATA_SCHEMA, LOG_METADATA_SCHEMA,
     LOG_PROTOCOL_SCHEMA, LOG_REMOVE_SCHEMA, LOG_TXN_SCHEMA, Metadata, Protocol, SetTransaction,
@@ -25,26 +26,15 @@ use crate::committer::{CommitMetadata, CommitResponse};
 use crate::crc::FileStatsDelta;
 use crate::engine_data::FilteredEngineData;
 use crate::error::KernelError;
-use crate::expressions::UnaryExpressionOp::ToJson;
-use crate::expressions::{
-    ArrayData, ColumnName, ExpressionStructPatch, ExpressionStructPatchBuilder, Predicate, col,
-    column_name, lit, null_lit,
-};
+use crate::expressions::{ArrayData, ColumnName, column_name};
 use crate::log_replay::HasSelectionVector;
 use crate::metrics::CommitFailureReason;
 use crate::metrics::events::TRANSACTION_COMMIT_SPAN;
 use crate::row_tracking::{RowTrackingDomainMetadata, RowTrackingVisitor};
 use crate::scan::data_skipping::stats_schema::schema_with_all_fields_nullable;
-use crate::scan::log_replay::{
-    BASE_ROW_ID_NAME, CLUSTERING_PROVIDER_NAME, DEFAULT_ROW_COMMIT_VERSION_NAME,
-    FILE_CONSTANT_VALUES_NAME, PARTITION_VALUES_NAME, PARTITION_VALUES_PARSED_NAME, SIZE_NAME,
-    STATS_PARSED_NAME, TAGS_NAME,
-};
+use crate::scan::log_replay::{CLUSTERING_PROVIDER_NAME, STATS_PARSED_NAME, TAGS_NAME};
 use crate::scan::scan_row_schema;
-#[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::schema::ToSchema;
-use crate::schema::{ArrayType, SchemaRef, StructField, StructType, schema_ref};
-use crate::struct_patch::ProjectionStructPatchBuilder;
+use crate::schema::{ArrayType, SchemaRef, schema_ref};
 use crate::table_features::TableFeature;
 use crate::utils::require;
 use crate::{
@@ -266,7 +256,7 @@ impl<STATE> Transaction<STATE, Imperative> {
             }
             // TODO: we may want to be more or less selective about what is retryable (this is tied
             // to the idea of "what kind of Errors should write_json_file return?")
-            Err(e @ KernelError::IOError(_)) => {
+            Err(e) if matches!(e.without_backtrace(), KernelError::IOError(_)) => {
                 tracing::Span::current()
                     .record("failure_reason", CommitFailureReason::RetryableIo.as_ref());
                 Ok(CommitResult::Retryable(self.into_retryable(e)))
@@ -539,13 +529,7 @@ impl<STATE> Transaction<STATE, Imperative> {
         EngineDataResultIterator<'a>,
         Option<RowTrackingDomainMetadata>,
     )> {
-        let row_id_high_water_mark = if self.is_create_table() {
-            None
-        } else {
-            self.read_snapshot()?
-                .reader()
-                .get_row_tracking_high_water_mark(engine)?
-        };
+        let row_id_high_water_mark = self.read_row_tracking_high_water_mark(engine)?;
 
         // Assign base row IDs starting from the current high water mark.
         let mut row_tracking_visitor = RowTrackingVisitor::new(row_id_high_water_mark);
@@ -634,29 +618,17 @@ impl<STATE> Transaction<STATE, Imperative> {
         } else {
             scan_row_schema()
         };
-        let columns_to_drop: Vec<_> = has_dv_update_columns
-            .then(new_dv_column_schema)
-            .into_iter()
-            .flat_map(|schema| schema.fields().map(|field| field.name().to_owned()))
-            .collect();
-
-        // adaptiveMetadata removes must carry a null deletionTimestamp and extendedFileMetadata =
-        // true (see `Remove` and `build_remove_struct_patch`).
         let adaptive_metadata_enabled = self.is_adaptive_metadata_enabled();
-
-        let make_eval = |coalesce_stats_with_parsed: bool| {
-            let columns_to_drop: Vec<_> = columns_to_drop.iter().map(String::as_str).collect();
-            let patch = build_remove_struct_patch(
+        let make_eval = |has_parsed_stats| {
+            let remove = build_remove_action_projection(
                 self.commit_timestamp,
                 self.data_change,
-                &columns_to_drop,
-                coalesce_stats_with_parsed,
+                has_parsed_stats,
                 adaptive_metadata_enabled,
-            )?;
-            let expr = Arc::new(Expression::struct_from([Expression::struct_patch(patch)?]));
+            );
             evaluation_handler.new_expression_evaluator(
                 input_schema.clone(),
-                expr,
+                Arc::new(Expression::struct_from([remove])),
                 target_schema.clone().into(),
             )
         };
@@ -664,10 +636,9 @@ impl<STATE> Transaction<STATE, Imperative> {
         // Build two evaluators: one for the common case where scan files do not include a
         // stats_parsed column, and one for predicate-based scans that include stats_parsed.
         // The stats_parsed evaluator coalesces stats with ToJson(stats_parsed) to handle the
-        // case where stats is null (e.g., on V2 checkpoints with writeStatsAsJson=false) and
-        // then drops the stats_parsed column.
-        let base_eval = make_eval(false /* coalesce_stats_with_parsed */)?;
-        let stats_parsed_eval = make_eval(true /* coalesce_stats_with_parsed */)?;
+        // case where stats is null (e.g., on V2 checkpoints with writeStatsAsJson=false).
+        let base_eval = make_eval(false /* has_parsed_stats */)?;
+        let stats_parsed_eval = make_eval(true /* has_parsed_stats */)?;
         let stats_parsed_col = column_name!(STATS_PARSED_NAME);
 
         Ok(remove_files_metadata.map(move |file_metadata_batch| {
@@ -684,30 +655,6 @@ impl<STATE> Transaction<STATE, Imperative> {
             )
         }))
     }
-}
-
-static DATA_CHANGE_COLUMN: LazyLock<StructField> =
-    LazyLock::new(|| StructField::not_null("dataChange", DataType::BOOLEAN));
-
-/// Builds the projection for converting add file metadata into commit-ready Add actions.
-fn build_add_action_projection(
-    input_schema: &StructType,
-    data_change: bool,
-) -> KernelResult<(SchemaRef, Expression)> {
-    let (output_schema, patch) = ProjectionStructPatchBuilder::new(input_schema)
-        .insert_after(
-            "modificationTime",
-            DATA_CHANGE_COLUMN.clone(),
-            lit(data_change),
-        )
-        .replace(
-            "stats",
-            StructField::nullable("stats", DataType::STRING),
-            Expression::unary(ToJson, col!("stats")),
-        )
-        .build()?;
-    let patch = Expression::struct_from([patch]);
-    Ok((output_schema, patch))
 }
 
 /// Transforms add file metadata into commit-ready add actions by converting stats to JSON and
@@ -744,99 +691,13 @@ where
         let (output_schema, adds_expr) = build_add_action_projection(&input_schema, data_change)?;
         let adds_evaluator = evaluation_handler.new_expression_evaluator(
             input_schema,
-            Arc::new(adds_expr),
+            Arc::new(Expression::struct_from([adds_expr])),
             as_log_add_schema(output_schema).into(),
         )?;
         let result = adds_evaluator.evaluate(add_files_batch.deref());
         last_evaluator = Some((optional_columns, adds_evaluator));
         result
     }))
-}
-
-/// Builds the struct patch for converting scan row metadata into a Remove action.
-///
-/// Handles two "parsed" columns that predicate-based scans add to scan metadata:
-///
-/// - `stats_parsed`: when `coalesce_stats_with_parsed` is true, the `stats` field is replaced with
-///   `COALESCE(stats, TO_JSON(stats_parsed))` and `stats_parsed` is dropped. The coalesce handles
-///   cases where `stats` is null (e.g., V2 checkpoints with `writeStatsAsJson=false`) by
-///   reconstructing the JSON from the parsed representation.
-/// - `partitionValues_parsed`: dropped if present. Unlike stats, no reconstruction is needed: the
-///   Remove action's `partitionValues` is sourced from `fileConstantValues.partitionValues`, which
-///   scans always populate from `add.partitionValues`.
-///
-/// When `adaptive_metadata_enabled` is set, the RFC requires `deletionTimestamp` to be null
-/// (cleanup uses tree reachability, not timestamp expiry), so it is emitted as a fixed literal
-/// rather than derived from the input.
-fn build_remove_struct_patch(
-    commit_timestamp: i64,
-    data_change: bool,
-    columns_to_drop: &[&str],
-    coalesce_stats_with_parsed: bool,
-    adaptive_metadata_enabled: bool,
-) -> KernelResult<ExpressionStructPatch> {
-    let deletion_timestamp = if adaptive_metadata_enabled {
-        null_lit(DataType::LONG)
-    } else {
-        lit(commit_timestamp)
-    };
-    // Note: The Delta protocol requires `partitionValues`, `size`, and `tags` when
-    // `extendedFileMetadata` is true. We require only `partitionValues` and `size` to match Spark.
-    // Under adaptiveMetadata both are guaranteed present
-    let extended_file_metadata = Expression::from_pred(Predicate::and(
-        col!(SIZE_NAME).is_not_null(),
-        col!(FILE_CONSTANT_VALUES_NAME, PARTITION_VALUES_NAME).is_not_null(),
-    ));
-    let mut patch = ExpressionStructPatchBuilder::new()
-        // deletionTimestamp
-        .insert_after("path", deletion_timestamp)
-        // dataChange
-        .insert_after("path", lit(data_change))
-        // extended_file_metadata
-        .insert_after("path", extended_file_metadata)
-        .insert_after(
-            "path",
-            col!(FILE_CONSTANT_VALUES_NAME, PARTITION_VALUES_NAME),
-        );
-
-    if coalesce_stats_with_parsed {
-        // Replace stats with COALESCE(stats, TO_JSON(stats_parsed)) and drop stats_parsed.
-        let coalesce_stats = Expression::coalesce([
-            col!("stats"),
-            Expression::unary(ToJson, col!(STATS_PARSED_NAME)),
-        ]);
-        patch = patch
-            .replace("stats", coalesce_stats)
-            .drop(STATS_PARSED_NAME);
-    }
-
-    patch = patch
-        .insert_after("stats", col!(FILE_CONSTANT_VALUES_NAME, TAGS_NAME))
-        .insert_after(
-            "deletionVector",
-            col!(FILE_CONSTANT_VALUES_NAME, BASE_ROW_ID_NAME),
-        )
-        .insert_after(
-            "deletionVector",
-            col!(FILE_CONSTANT_VALUES_NAME, DEFAULT_ROW_COMMIT_VERSION_NAME),
-        )
-        .drop(FILE_CONSTANT_VALUES_NAME)
-        .drop("modificationTime")
-        // Added to scan output when the predicate touches a partition column.
-        .drop_if_exists(PARTITION_VALUES_PARSED_NAME);
-
-    // Kernel does not populate adaptive-metadata-tree back references on writes, so emit a null to
-    // keep the produced struct aligned with the `backReference` field of LOG_REMOVE_SCHEMA.
-    #[cfg(feature = "adaptive-metadata-in-dev")]
-    {
-        patch = patch.append(null_lit(BackReference::to_schema()));
-    }
-
-    for column_to_drop in columns_to_drop {
-        patch = patch.drop(*column_to_drop);
-    }
-
-    patch.build()
 }
 
 #[cfg(test)]
@@ -848,7 +709,9 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::actions::{ADD_SCHEMA, MAX_VALUES, MIN_VALUES, NULL_COUNT, NUM_RECORDS};
+    use crate::actions::{
+        ADD_SCHEMA, MAX_VALUES, MIN_VALUES, NULL_COUNT, NUM_RECORDS, REMOVE_SCHEMA,
+    };
     use crate::arrow::array::builder::{MapBuilder, MapFieldNames, StringBuilder};
     use crate::arrow::array::{
         ArrayRef, BooleanArray, Int64Array, StringArray, StructArray, new_null_array,
@@ -861,9 +724,13 @@ mod tests {
     use crate::engine::arrow_expression::ArrowEvaluationHandler;
     use crate::engine::sync::SyncEngine;
     use crate::engine::{DelegatingEngine, RelaxedCounter};
-    use crate::expressions::{ExpressionRef, MapData, PredicateRef, Scalar, StructData};
-    use crate::scan::log_replay::PATH_NAME;
-    use crate::schema::{MapType, column_name, schema};
+    use crate::expressions::{
+        ExpressionRef, MapData, Predicate, PredicateRef, Scalar, StructData, col, lit, null_lit,
+    };
+    use crate::scan::log_replay::{
+        FILE_CONSTANT_VALUES_NAME, PARTITION_VALUES_NAME, PATH_NAME, SIZE_NAME,
+    };
+    use crate::schema::{MapType, StructField, column_name};
     use crate::table_configuration::TableConfiguration;
     use crate::table_properties::APPEND_ONLY;
     use crate::transaction::create_table::create_table;
@@ -894,7 +761,7 @@ mod tests {
         } else {
             add_files_schema.clone()
         };
-        let (schema, _) = build_add_action_projection(input_schema.as_ref(), true)?;
+        let (schema, _) = build_add_action_projection(&input_schema, true)?;
         let field_names: Vec<_> = schema.fields().map(|f| f.name().as_str()).collect();
         let mut expected_field_names = vec![
             "path",
@@ -914,7 +781,10 @@ mod tests {
             expected_field_names.extend(["baseRowId", "defaultRowCommitVersion"]);
         }
         assert_eq!(field_names, expected_field_names);
-        assert_eq!(schema.field("dataChange"), Some(&*DATA_CHANGE_COLUMN));
+        assert_eq!(
+            schema.field("dataChange"),
+            Some(&StructField::not_null("dataChange", DataType::BOOLEAN))
+        );
         assert_eq!(
             schema.field("stats").unwrap().data_type(),
             &DataType::STRING
@@ -1032,27 +902,18 @@ mod tests {
         #[case] adaptive_metadata_enabled: bool,
     ) -> KernelResult<()> {
         let commit_timestamp = 123;
-        let patch = build_remove_struct_patch(
+        let remove = build_remove_action_projection(
             commit_timestamp,
             true,  /* data_change */
-            &[],   /* columns_to_drop */
-            false, /* coalesce_stats_with_parsed */
+            false, /* has_parsed_stats */
             adaptive_metadata_enabled,
-        )?;
-        let path_patch = patch
-            .field_patches
-            .get("path")
-            .expect("path should have inserted fields");
-        // Insertions preserve `insert_after` call order: deletionTimestamp, dataChange,
-        // extendedFileMetadata, partitionValues.
-        let deletion_timestamp = path_patch
-            .insertions
-            .first()
-            .expect("deletionTimestamp should be the first inserted field");
-        let extended_file_metadata = path_patch
-            .insertions
-            .get(2)
-            .expect("extendedFileMetadata should follow deletionTimestamp and dataChange");
+        );
+        let Expression::Struct(fields, _) = remove else {
+            panic!("Expected a Remove struct projection");
+        };
+        let deletion_timestamp = &fields[REMOVE_SCHEMA.index_of("deletionTimestamp").unwrap()];
+        let extended_file_metadata =
+            &fields[REMOVE_SCHEMA.index_of("extendedFileMetadata").unwrap()];
 
         let expected_deletion_timestamp = if adaptive_metadata_enabled {
             null_lit(DataType::LONG)
@@ -1284,17 +1145,15 @@ mod tests {
 
     /// Creates test add file metadata with configurable stats for the "value" column.
     fn create_test_add_files(paths: Vec<&str>, stats: Vec<TestFileStats>) -> Box<dyn EngineData> {
-        let value_schema = schema! { nullable "value": LONG };
-        let value_fields = value_schema.fields().cloned().collect::<Vec<_>>();
-        let value_struct_type = DataType::from(value_schema);
-        let stats_schema = schema! {
+        let value_schema = schema_ref! { nullable "value": LONG };
+        let value_struct_type = DataType::from(value_schema.clone());
+        let stats_schema = schema_ref! {
             nullable NUM_RECORDS: LONG,
             nullable NULL_COUNT: (value_struct_type.clone()),
             nullable MIN_VALUES: (value_struct_type.clone()),
             nullable MAX_VALUES: (value_struct_type.clone()),
         };
-        let stats_fields = stats_schema.fields().cloned().collect::<Vec<_>>();
-        let stats_type = DataType::from(stats_schema);
+        let stats_type = DataType::from(stats_schema.clone());
         let schema = schema_ref! {
             not_null "path": STRING,
             not_null "partitionValues": { STRING => nullable STRING },
@@ -1321,7 +1180,7 @@ mod tests {
                         let value_struct = |v: Option<i64>| {
                             let scalar = v.map_or(Scalar::Null(DataType::LONG), |n| n.into());
                             Scalar::Struct(
-                                StructData::try_new(value_fields.clone(), vec![scalar]).unwrap(),
+                                StructData::try_new(value_schema.clone(), vec![scalar]).unwrap(),
                             )
                         };
                         let (null_count, min, max) = match stat {
@@ -1338,7 +1197,7 @@ mod tests {
                         };
                         Scalar::Struct(
                             StructData::try_new(
-                                stats_fields.clone(),
+                                stats_schema.clone(),
                                 vec![100i64.into(), null_count, min, max],
                             )
                             .unwrap(),

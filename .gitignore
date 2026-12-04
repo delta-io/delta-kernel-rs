@@ -2,11 +2,14 @@
 .DS_Store
 
 # IDE
-# .claude — keep private by default, allowlist published slash commands
+# .claude — keep private by default, allowlist published commands and skills
 .claude/*
 !.claude/commands/
 .claude/commands/*
 !.claude/commands/update-user-guide.md
+!.claude/skills/
+.claude/skills/*
+!.claude/skills/delta-kernel-review
 /.codex/
 .cursor/
 .dir-locals.el

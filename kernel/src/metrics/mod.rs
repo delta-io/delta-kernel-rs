@@ -7,8 +7,9 @@
 //! [`FrameReporterLayer`] separately reports dynamic enter/exit notifications for tracing spans
 //! that opt in with [`ENABLE_CALL_FRAME_FIELD`]. It does not create or modify [`MetricEvent`]s.
 //!
-//! Events with an `operation_id` use [`MetricId`] for correlation. Handler and file-read events,
-//! including `_last_checkpoint` reads, do not carry an operation ID.
+//! Every event owns a [`MetricContext`]. Operation IDs identify Kernel operations; optional
+//! correlation IDs identify caller requests. Handler operations have independent operation IDs
+//! and no caller correlation unless their API supplies it.
 //!
 //! # Example: Implementing a Custom MetricsReporter
 //!
@@ -28,7 +29,7 @@
 //!                 println!("Snapshot completed: v{} in {:?}", e.version, e.duration);
 //!             }
 //!             MetricEvent::SnapshotBuildFailure(e) => {
-//!                 println!("Snapshot {} failed after {:?}", e.operation_id, e.duration);
+//!                 println!("Snapshot {} failed after {:?}", e.ctx.operation_id, e.duration);
 //!             }
 //!             _ => {}
 //!         }
@@ -75,6 +76,13 @@
 //! [`Engine`]: crate::Engine
 
 pub(crate) mod events;
+mod scan_plan;
+#[cfg(any(feature = "declarative-plans", test))]
+pub(crate) use scan_plan::emit_scan_plan_completed;
+pub use scan_plan::{
+    CheckpointMetrics, CheckpointSource, MetadataPlanningReport, ReplayBase, ScanPlanOutcome,
+    ScanPlanReport,
+};
 mod frame_reporter;
 mod metered_engine;
 mod metered_json;
@@ -90,14 +98,15 @@ pub use events::{
     CheckpointOutputStats, CheckpointProcessingStats, CheckpointWriteFailure, CheckpointWriteMode,
     CheckpointWriteOutcome, CheckpointWriteStats, CheckpointWriteSuccess, ChecksumWriteFailure,
     ChecksumWriteOutcome, ChecksumWriteResolutionMode, ChecksumWriteSuccess, CommitFailureReason,
-    CrcReadSuccess, DomainMetadataLoadSuccess, JsonReadCompleted, LastCheckpointReadCompleted,
-    LastCheckpointReadOutcome, LogSegmentLoadFailure, LogSegmentLoadSuccess, LogSegmentLoadType,
-    MetricEvent, MetricId, ParquetReadCompleted, ProtocolMetadataLoadFailure,
-    ProtocolMetadataLoadSuccess, ProtocolMetadataSource, ScanMetadataCompleted, ScanType,
-    SetTransactionLoadSuccess, SnapshotBuildFailure, SnapshotBuildSuccess,
-    SnapshotLoadMetricContext, SnapshotLoadType, StorageCopyCompleted, StorageListCompleted,
-    StorageReadCompleted, TableType, TransactionCommitFailure, TransactionCommitSuccess,
-    emit_json_read_completed, emit_parquet_read_completed,
+    CrcReadFailure, CrcReadFailureReason, CrcReadSuccess, DomainMetadataLoadSuccess,
+    JsonReadCompleted, LastCheckpointReadCompleted, LastCheckpointReadOutcome,
+    LogSegmentLoadFailure, LogSegmentLoadSuccess, LogSegmentLoadType, MetricContext, MetricEvent,
+    MetricId, ParquetReadCompleted, ProtocolMetadataLoadFailure, ProtocolMetadataLoadSuccess,
+    ProtocolMetadataSource, ScanMetadataCompleted, ScanType, SetTransactionLoadSuccess,
+    SnapshotBuildFailure, SnapshotBuildSuccess, SnapshotLoadMetricContext, SnapshotLoadType,
+    StorageCopyCompleted, StorageListCompleted, StorageReadCompleted, TableType,
+    TransactionCommitFailure, TransactionCommitSuccess, emit_json_read_completed,
+    emit_parquet_read_completed,
 };
 pub(crate) use events::{
     emit_log_segment_load, emit_log_segment_load_failure, emit_protocol_metadata_load,

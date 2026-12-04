@@ -12,19 +12,17 @@ use delta_kernel::crc::Crc;
 use delta_kernel::engine::DelegatingEngine;
 use delta_kernel::engine::sync::SyncEngine;
 use delta_kernel::last_checkpoint_hint::{LastCheckpointHint, LastCheckpointV2};
-use delta_kernel::log_segment::LogSegment;
 use delta_kernel::metrics::{MetricEvent, SnapshotLoadType};
 use delta_kernel::path::{LogPathFileType, ParsedLogPath};
 use delta_kernel::snapshot::{IncrementalReplay, PublicationWatermark, Snapshot};
 use delta_kernel::{FileMeta, FileSlice, KernelResult, KernelResultIterator, StorageHandler};
 use test_utils::table_builder::{LogState, TestTableBuilder};
-use test_utils::{
-    CapturingReporter, CountingEngine, TestCatalogCommitter, compacted_log_path_for_versions,
-    create_log_path,
-};
+use test_utils::{CapturingReporter, CountingEngine, TestCatalogCommitter};
 use url::Url;
 
 use super::*;
+#[cfg(feature = "declarative-plans")]
+use crate::checkpoint::{FfiSelectedCheckpointType, snapshot_checkpoint_type};
 use crate::delta_types::*;
 use crate::error::FFIKernelError;
 use crate::ffi_test_utils::{
@@ -38,7 +36,7 @@ use crate::{
     get_snapshot_builder, get_snapshot_builder_from, snapshot_builder_build,
     snapshot_builder_with_correlation_id, snapshot_builder_with_incremental_crc_replay,
     snapshot_builder_with_max_catalog_version, snapshot_builder_with_version,
-    snapshot_log_segment_stats,
+    snapshot_log_segment_stats, snapshot_timestamp,
 };
 
 fn slice(value: &'static str) -> KernelStringSlice {
@@ -167,7 +165,11 @@ impl StorageHandler for SingleHeadStorage {
         Ok(metadata)
     }
 
-    fn list_from(&self, _: &Url) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
+    fn list_from(
+        &self,
+        _: &Url,
+        _: Option<&Url>,
+    ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
         panic!("unexpected list_from")
     }
 
@@ -252,6 +254,94 @@ fn log_segment_stats_borrows_handles_and_propagates_errors_without_io(
     }
 }
 
+#[rstest::rstest]
+#[case::complete_originals(true, true)]
+#[case::latest_original_only(false, true)]
+#[case::compaction_only(false, false)]
+fn compacted_hint_reports_missing_originals_without_io(
+    #[case] all_originals: bool,
+    #[case] latest_original: bool,
+) {
+    // Given compaction coverage with all, some, or no original commits.
+    let engine = test_engine();
+    let mut paths = vec![FfiLogPath::new(
+        slice(
+            "memory:///hinted-table/_delta_log/00000000000000000000.00000000000000000001.compacted.json",
+        ),
+        99,
+        9,
+    )];
+    if all_originals {
+        paths.push(FfiLogPath::new(
+            slice("memory:///hinted-table/_delta_log/00000000000000000000.json"),
+            41,
+            17,
+        ));
+    }
+    if latest_original {
+        paths.push(FfiLogPath::new(
+            slice("memory:///hinted-table/_delta_log/00000000000000000001.json"),
+            42,
+            23,
+        ));
+    }
+    let hint = test_snapshot_hint(&paths, 1, FfiSnapshotHintFreshness::Latest);
+    // When the hint is built with an engine that rejects I/O.
+    let builder = unsafe {
+        ok_or_panic(snapshot_builder_with_snapshot_hint(
+            test_builder(&engine),
+            &hint,
+        ))
+    };
+    let snapshot = unsafe { ok_or_panic(snapshot_builder_build(builder)) };
+    // Then getters require the relevant original commits and preserve borrowed handles.
+    for _ in 0..2 {
+        let originals =
+            unsafe { snapshot_log_segment_stats(snapshot.shallow_copy(), engine.shallow_copy()) };
+        if all_originals {
+            assert_eq!(
+                ok_or_panic(originals),
+                FfiLogSegmentStats {
+                    num_commit_files: 2,
+                    total_commit_file_bytes: 40
+                }
+            );
+        } else {
+            assert_extern_result_error_contains(
+                originals,
+                FFIKernelError::OriginalCommitsUnavailable,
+                "versions 0..=1",
+            );
+            let domain = unsafe {
+                crate::domain_metadata::snapshot_row_tracking_high_water_mark(
+                    snapshot.shallow_copy(),
+                    engine.shallow_copy(),
+                )
+            };
+            assert_extern_result_error_contains(
+                domain,
+                FFIKernelError::OriginalCommitsUnavailable,
+                "versions 0..=1",
+            );
+        }
+        let timestamp =
+            unsafe { snapshot_timestamp(snapshot.shallow_copy(), engine.shallow_copy()) };
+        if latest_original {
+            assert_eq!(ok_or_panic(timestamp), 42);
+        } else {
+            assert_extern_result_error_contains(
+                timestamp,
+                FFIKernelError::OriginalCommitsUnavailable,
+                "versions 1..=1",
+            );
+        }
+    }
+    unsafe {
+        free_snapshot(snapshot);
+        free_engine(engine);
+    }
+}
+
 fn test_builder(engine: &Handle<SharedExternEngine>) -> Handle<ExclusiveSnapshotBuilder> {
     unsafe {
         ok_or_panic(get_snapshot_builder(
@@ -278,6 +368,7 @@ fn test_snapshot_hint(
         last_checkpoint: std::ptr::null(),
         crc: std::ptr::null(),
         publication_watermark: FfiPublicationWatermark::InferFromLogPaths,
+        checkpoint_type: OptionalValue::None,
     }
 }
 
@@ -320,7 +411,7 @@ fn snapshot_hint_build_preserves_correlation_id() {
     assert_eq!(completions.len(), 1);
     assert_eq!(completions[0].load_type, SnapshotLoadType::SnapshotHint);
     assert_eq!(
-        completions[0].correlation_id.as_deref(),
+        completions[0].ctx.correlation_id.as_deref(),
         Some("hint-request")
     );
     unsafe {
@@ -389,13 +480,18 @@ fn exported_hint_copy_outlives_snapshot_and_preserves_state(
     #[case] freshness: FfiSnapshotHintFreshness,
     #[case] expected_latest: bool,
     #[values(false, true)] with_crc: bool,
+    #[values(false, true)] with_checkpoint: bool,
 ) {
+    // Given a typed hint with an optional CRC and an optional classic-named checkpoint.
+    #[cfg(feature = "declarative-plans")]
+    let expected_checkpoint_type = with_checkpoint.then_some(FfiSelectedCheckpointType::V1);
     let engine = test_engine();
-    let log_path = FfiLogPath::new(
-        slice("memory:///hinted-table/_delta_log/00000000000000000000.json"),
-        123,
-        456,
-    );
+    let location = if with_checkpoint {
+        "memory:///hinted-table/_delta_log/00000000000000000000.checkpoint.parquet"
+    } else {
+        "memory:///hinted-table/_delta_log/00000000000000000000.json"
+    };
+    let log_path = FfiLogPath::new(slice(location), 123, 456);
     let crc = empty_crc();
     let mut hint = test_snapshot_hint(std::slice::from_ref(&log_path), 0, freshness);
     if with_crc {
@@ -408,6 +504,13 @@ fn exported_hint_copy_outlives_snapshot_and_preserves_state(
         ))
     };
     let snapshot = unsafe { ok_or_panic(snapshot_builder_build(builder)) };
+    // The protocol lacks v2Checkpoint, so the type is known without I/O.
+    #[cfg(feature = "declarative-plans")]
+    assert_eq!(
+        checkpoint_type_of(&snapshot, &engine),
+        expected_checkpoint_type
+    );
+    // When the exported hint is copied and its source snapshot is freed.
     let expected_segment = unsafe { snapshot.as_ref() }.log_segment().clone();
     let expected_crc = unsafe { snapshot.as_ref() }.crc_at_version().cloned();
     let builder = ok_or_panic(install_through_visitor(
@@ -418,11 +521,87 @@ fn exported_hint_copy_outlives_snapshot_and_preserves_state(
     unsafe { free_snapshot(snapshot) };
     let rebuilt = unsafe { ok_or_panic(snapshot_builder_build(builder)) };
     let rebuilt_ref = unsafe { rebuilt.as_ref() };
+    // Then the rebuilt snapshot re-infers the checkpoint type without I/O.
+    #[cfg(feature = "declarative-plans")]
+    assert_eq!(
+        checkpoint_type_of(&rebuilt, &engine),
+        expected_checkpoint_type
+    );
     assert_eq!(rebuilt_ref.version(), 0);
     assert_eq!(rebuilt_ref.is_built_as_latest(), expected_latest);
     assert_eq!(rebuilt_ref.log_segment(), &expected_segment);
     assert_eq!(rebuilt_ref.crc_at_version(), expected_crc.as_ref());
     unsafe {
+        free_snapshot(rebuilt);
+        free_engine(engine);
+    }
+}
+
+/// Returns the snapshot's checkpoint type through the FFI getter.
+#[cfg(feature = "declarative-plans")]
+fn checkpoint_type_of(
+    snapshot: &Handle<SharedSnapshot>,
+    engine: &Handle<SharedExternEngine>,
+) -> Option<FfiSelectedCheckpointType> {
+    let result = unsafe {
+        ok_or_panic(snapshot_checkpoint_type(
+            snapshot.shallow_copy(),
+            engine.shallow_copy(),
+        ))
+    };
+    Option::<&FfiSelectedCheckpointType>::from(&result).copied()
+}
+
+#[cfg(feature = "declarative-plans")]
+#[rstest::rstest]
+#[case::v1(FfiSelectedCheckpointType::V1)]
+#[case::v2(FfiSelectedCheckpointType::V2)]
+fn hint_checkpoint_type_round_trips_without_io(#[case] checkpoint_type: FfiSelectedCheckpointType) {
+    // Given a hint for a classic-named checkpoint on a v2Checkpoint table, where neither naming
+    // nor protocol decides the type, carrying that type.
+    let engine = test_engine();
+    let features = [slice("v2Checkpoint")];
+    let feature_list = || {
+        OptionalValue::Some(FfiStringArray {
+            ptr: features.as_ptr(),
+            len: features.len(),
+        })
+    };
+    let log_path = FfiLogPath::new(
+        slice("memory:///hinted-table/_delta_log/00000000000000000000.checkpoint.parquet"),
+        123,
+        456,
+    );
+    let mut hint = test_snapshot_hint(
+        std::slice::from_ref(&log_path),
+        0,
+        FfiSnapshotHintFreshness::Unverified,
+    );
+    hint.protocol = FfiProtocol {
+        min_reader_version: 3,
+        min_writer_version: 7,
+        reader_features: feature_list(),
+        writer_features: feature_list(),
+    };
+    hint.checkpoint_type = OptionalValue::Some(checkpoint_type);
+    let builder = unsafe {
+        ok_or_panic(snapshot_builder_with_snapshot_hint(
+            test_builder(&engine),
+            &hint,
+        ))
+    };
+    let snapshot = unsafe { ok_or_panic(snapshot_builder_build(builder)) };
+    // When the type is requested, the hint supplies it: the engine panics on any I/O.
+    assert_eq!(
+        checkpoint_type_of(&snapshot, &engine),
+        Some(checkpoint_type)
+    );
+    // When the snapshot is exported to a hint and rebuilt from it.
+    let rebuilt = rebuild_through_visitor(&snapshot, &engine);
+    // Then the exported hint carried the type, still without I/O.
+    assert_eq!(checkpoint_type_of(&rebuilt, &engine), Some(checkpoint_type));
+    unsafe {
+        free_snapshot(snapshot);
         free_snapshot(rebuilt);
         free_engine(engine);
     }
@@ -455,56 +634,6 @@ fn snapshot_hint_export_borrows_inputs_and_calls_visitor_once() {
 extern "C" fn count_hint_visits(context: NullableCvoid, _hint: *const FfiSnapshotHint) {
     let visits = unsafe { &mut *context.unwrap().as_ptr().cast::<usize>() };
     *visits += 1;
-}
-
-#[test]
-fn snapshot_hint_export_round_trips_compaction_paths() {
-    let engine = test_engine();
-    let paths = [
-        FfiLogPath::new(
-            slice("memory:///hinted-table/_delta_log/00000000000000000000.json"),
-            1,
-            1,
-        ),
-        FfiLogPath::new(
-            slice("memory:///hinted-table/_delta_log/00000000000000000001.json"),
-            2,
-            2,
-        ),
-    ];
-    let hint = test_snapshot_hint(&paths, 1, FfiSnapshotHintFreshness::Unverified);
-    let builder = unsafe {
-        ok_or_panic(snapshot_builder_with_snapshot_hint(
-            test_builder(&engine),
-            &hint,
-        ))
-    };
-    let source = unsafe { ok_or_panic(snapshot_builder_build(builder)) };
-    let source_ref = unsafe { source.as_ref() };
-    let mut files = source_ref.log_segment().listed.clone();
-    files.ascending_compaction_files.push(
-        create_log_path(
-            source_ref.table_root(),
-            compacted_log_path_for_versions(0, 1, "json"),
-        )
-        .into(),
-    );
-    let snapshot = Snapshot::new(
-        LogSegment::try_new(
-            files,
-            source_ref.log_segment().log_root.clone(),
-            Some(1),
-            None,
-        )
-        .unwrap(),
-        source_ref.table_configuration().clone(),
-    )
-    .unwrap();
-    let snapshot: Handle<SharedSnapshot> = Arc::new(snapshot).into();
-    unsafe { free_snapshot(source) };
-
-    assert_exported_paths_and_round_trip(snapshot);
-    unsafe { free_engine(engine) };
 }
 
 struct CopiedHintPaths {
@@ -1202,6 +1331,7 @@ fn typed_export_rejects_adaptive_crc_without_visiting_or_consuming_snapshot(
         None,
         Some(Arc::new(expected_crc.clone())),
         SnapshotHintFreshness::Unverified,
+        None,
     )
     .unwrap();
     let kernel_engine = unsafe { engine.as_ref() }.engine();
@@ -1540,6 +1670,7 @@ fn aggregate_with_rejects_null_nonempty_log_path_array() {
         last_checkpoint: std::ptr::null(),
         crc: std::ptr::null(),
         publication_watermark: FfiPublicationWatermark::InferFromLogPaths,
+        checkpoint_type: OptionalValue::None,
     };
     let result = unsafe { snapshot_builder_with_snapshot_hint(builder, &hint) };
     assert_extern_result_error_contains(
@@ -1554,9 +1685,15 @@ fn aggregate_with_rejects_null_nonempty_log_path_array() {
 }
 
 #[rstest::rstest]
-#[case::complete(true)]
-#[case::missing_commit(false)]
-fn aggregate_with_log_compaction_requires_individual_commits(#[case] complete: bool) {
+#[case::all_originals(2, 1)]
+#[case::latest_original_only(1, 1)]
+#[case::compaction_only(0, 1)]
+#[case::incomplete_coverage(0, 2)]
+fn aggregate_with_log_compaction_validates_replay_coverage(
+    #[case] original_commits: usize,
+    #[case] version: Version,
+) {
+    // Given compaction [0,1] with all, some, or no original commits.
     let engine = test_engine();
     let builder = test_builder(&engine);
     let log_path = FfiLogPath::new(
@@ -1570,20 +1707,26 @@ fn aggregate_with_log_compaction_requires_individual_commits(#[case] complete: b
     let paths = [
         log_path,
         FfiLogPath::new(
-            slice("memory:///hinted-table/_delta_log/00000000000000000000.json"),
-            0,
-            0,
-        ),
-        FfiLogPath::new(
             slice("memory:///hinted-table/_delta_log/00000000000000000001.json"),
             1234,
             0,
         ),
+        FfiLogPath::new(
+            slice("memory:///hinted-table/_delta_log/00000000000000000000.json"),
+            0,
+            0,
+        ),
     ];
-    let supplied_paths = if complete { &paths[..] } else { &paths[..1] };
-    let hint = test_snapshot_hint(supplied_paths, 1, FfiSnapshotHintFreshness::Unverified);
+    let supplied_paths = &paths[..=original_commits];
+    let hint = test_snapshot_hint(
+        supplied_paths,
+        version,
+        FfiSnapshotHintFreshness::Unverified,
+    );
+    // When building at the requested version.
     let builder = unsafe { ok_or_panic(snapshot_builder_with_snapshot_hint(builder, &hint)) };
-    if !complete {
+    // Then uncovered versions fail; covered hints preserve their inventory and round-trip.
+    if version > 1 {
         assert_extern_result_error_contains(
             unsafe { snapshot_builder_build(builder) },
             FFIKernelError::InvalidSnapshotHint,
@@ -1594,26 +1737,29 @@ fn aggregate_with_log_compaction_requires_individual_commits(#[case] complete: b
     }
     let snapshot = unsafe { ok_or_panic(snapshot_builder_build(builder)) };
     let source = unsafe { snapshot.as_ref() };
-    assert_eq!(source.version(), 1);
-    assert_eq!(source.log_segment().listed.ascending_commit_files.len(), 2);
+    assert_eq!(source.version(), version);
+    assert_eq!(
+        source.log_segment().listed.ascending_commit_files.len(),
+        original_commits
+    );
     assert_eq!(
         source.log_segment().listed.ascending_compaction_files.len(),
         1
     );
-    assert_eq!(
-        unsafe {
-            ok_or_panic(crate::snapshot_timestamp(
-                snapshot.shallow_copy(),
-                engine.shallow_copy(),
-            ))
-        },
-        1234
-    );
-
-    unsafe {
-        free_snapshot(snapshot);
-        free_engine(engine);
+    let timestamp =
+        unsafe { crate::snapshot_timestamp(snapshot.shallow_copy(), engine.shallow_copy()) };
+    if original_commits > 0 {
+        assert_eq!(ok_or_panic(timestamp), 1234);
+    } else {
+        assert_extern_result_error_with_message(
+            timestamp,
+            FFIKernelError::OriginalCommitsUnavailable,
+            None,
+        );
     }
+
+    assert_exported_paths_and_round_trip(snapshot);
+    unsafe { free_engine(engine) };
 }
 
 #[test]
