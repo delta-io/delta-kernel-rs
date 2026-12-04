@@ -102,7 +102,7 @@ impl CheckpointWriter {
                 true,
             )))?
             .into_unit()?;
-        // TODO: Update Snapshot's cached last-checkpoint hint after successful publication.
+        // TODO(#4354): Update Snapshot's cached last-checkpoint hint after successful publication.
         Ok(())
     }
 
