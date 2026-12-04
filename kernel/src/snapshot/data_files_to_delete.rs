@@ -31,6 +31,7 @@ const RELATIVE_PATH: &str = "relative_path";
 const LAST_MODIFIED: &str = "last_modified";
 const VERSION: &str = "version";
 const DELETION_VECTOR: &str = "deletionVector";
+const DELETION_TIMESTAMP: &str = "deletionTimestamp";
 const DELTA_LOG_PREFIX: &str = "_delta_log/";
 const DELTA_LOG_PREFIX_END: &str = "_delta_log0";
 
@@ -95,12 +96,18 @@ impl Snapshot {
     /// Builds a plan of absolute file URLs that Delta-level VACUUM may delete.
     ///
     /// FULL lists the table root and protects recent or reachable files. LITE derives candidates
-    /// from Remove, deletion-vector, and CDC actions after the supplied anchor version. The caller
-    /// supplies the clock; Kernel never deletes files or tracks live transactions. FULL's mtime
-    /// cutoff protects uncommitted files under the assumption that transactions do not outlive the
-    /// retention period. `V_cut` is the latest snapshot-visible version at or before the cutoff;
-    /// catalog-ratified staged commits in the snapshot's log tail count as visible. The caller must
-    /// build a fresh latest snapshot before planning; this method
+    /// from Remove, deletion-vector, and CDC actions in the raw commit range after the supplied
+    /// anchor version; it keeps Removes only when `deletionTimestamp < cutoff`, where a missing
+    /// timestamp counts as 0. Anchored LITE assumes that timestamp does not exceed its commit time;
+    /// otherwise, a Remove deferred as recent could fall behind the next anchor. Reachability
+    /// protects live files, checkpoint tombstones with
+    /// `deletionTimestamp >= cutoff`, and Removes from available commits newer than `V_cut` even
+    /// when their timestamp is absent or old. The caller supplies the clock; Kernel never deletes
+    /// files or tracks live transactions.
+    /// FULL's mtime cutoff protects uncommitted files under the assumption that transactions do
+    /// not outlive the retention period. `V_cut` is the latest snapshot-visible version at or
+    /// before the cutoff; catalog-ratified staged commits in the snapshot's log tail count as
+    /// visible. The caller must build a fresh latest snapshot before planning; this method
     /// rejects explicitly version-pinned snapshots but cannot detect later commits after the
     /// snapshot was built. For catalog-managed tables, use the latest catalog-ratified log tail.
     /// LITE may return absolute paths outside the table root; it does not classify shallow-clone
@@ -112,8 +119,8 @@ impl Snapshot {
     ///
     /// Returns an error if the engine cannot plan the required metadata scans, if the table has an
     /// unsupported writer feature, if adaptive metadata prevents a complete reachable-file set, or
-    /// if required log history is unavailable. Kernel fails closed rather than treating unknown
-    /// paths as unreachable.
+    /// if required post-checkpoint or LITE candidate history is unavailable. For Add-DV and CDC
+    /// protection before a checkpoint, only commit JSON files still present are scanned.
     #[tracing::instrument(
         name = "snapshot.get_data_files_to_delete",
         skip_all,
@@ -144,10 +151,10 @@ impl Snapshot {
         let candidates = match options.mode {
             DataFilesToDeleteMode::Full => full_candidates(self.table_root().clone(), cutoff_ms)?,
             DataFilesToDeleteMode::Lite { anchor_version } => {
-                lite_candidates(self, engine, anchor_version, cut_version)?
+                lite_candidates(self, engine, anchor_version, cut_version, cutoff_ms)?
             }
         };
-        let reachable = self.get_reachable_data_files(engine, cut_version)?;
+        let reachable = self.get_reachable_data_files(engine, cut_version, cutoff_ms)?;
         let table_relative = candidates
             .clone()
             .filter(Expr::column([RELATIVE_PATH]).is_not_null())?
@@ -182,9 +189,16 @@ impl Snapshot {
     /// Builds this snapshot's reachable-file paths as a composable plan relation.
     ///
     /// The plan emits `absolute_path` and nullable `relative_path` columns. Relative paths use
-    /// Kernel URI encoding, including percent-encoded non-ASCII bytes. This helper accepts
-    /// one snapshot at a time and has no shallow-clone semantics; connectors can combine
-    /// its result with other protected-path sets.
+    /// Kernel URI encoding, including percent-encoded non-ASCII bytes. Reachable paths are the
+    /// live Adds and their deletion vectors, plus Remove paths and deletion vectors whose
+    /// `deletionTimestamp >= cutoff_ms` (a missing timestamp counts as 0). Available Remove actions
+    /// after the cut are protected by version even when timestamps are old or missing. Checkpoint
+    /// tombstones present in the selected checkpoint are filtered by timestamp; without a
+    /// checkpoint, all commits are replayed.
+    /// Add DVs from available commits at or after
+    /// `cut_version` and CDC from available commits strictly after it are also protected, including
+    /// commits between the cut and checkpoint. Connectors can combine paths from this snapshot with
+    /// other protected-path sets; clone discovery remains connector-owned.
     #[internal_api]
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     #[tracing::instrument(
@@ -197,6 +211,7 @@ impl Snapshot {
         self: &SnapshotRef,
         engine: &dyn Engine,
         cut_version: Option<Version>,
+        cutoff_ms: i64,
     ) -> Result<PlanBuilder> {
         ensure_cleanup_supported(self)?;
         if !self.built_as_latest {
@@ -217,34 +232,60 @@ impl Snapshot {
             .scan_builder()
             .with_stats(StatsOptions::none())
             .build()?;
-        let live_paths = match scan.declarative_metadata_scan_plan_builder(engine)? {
-            Some(live_adds) => PlanBuilder::union_all([
-                file_paths_from_action(live_adds.clone(), table_root, ADD_NAME, PATH)?,
-                deletion_vector_paths_from_action(live_adds, table_root, ADD_NAME)?,
-            ])?,
+        let live_actions = scan.declarative_metadata_scan_plan_builder_with_tombstones(engine)?;
+        let live_paths = match live_actions {
+            Some(actions) => {
+                let mut path_plans = vec![
+                    file_paths_from_action(actions.clone(), table_root, ADD_NAME, PATH)?,
+                    deletion_vector_paths_from_action(actions.clone(), table_root, ADD_NAME)?,
+                ];
+                let deletion_timestamp =
+                    Expr::coalesce([Expr::column([REMOVE_NAME, DELETION_TIMESTAMP]), lit(0_i64)]);
+                let retained_removes = actions.filter(deletion_timestamp.ge(lit(cutoff_ms)))?;
+                path_plans.push(file_paths_from_action(
+                    retained_removes.clone(),
+                    table_root,
+                    REMOVE_NAME,
+                    PATH,
+                )?);
+                path_plans.push(deletion_vector_paths_from_action(
+                    retained_removes,
+                    table_root,
+                    REMOVE_NAME,
+                )?);
+                PlanBuilder::union_all(path_plans)?
+            }
             None => empty_reachable_plan()?,
         };
 
-        let first_commit = cut_version.unwrap_or(0);
-        let commit_actions = commit_actions_plan(self, engine, first_commit, self.version())?;
+        // Checkpoint replay supplies retained tombstones, while commits carry exact action
+        // versions. Best-effort scan available commits from V_cut through the checkpoint for
+        // Removes, Add DVs, and CDC; missing pre-checkpoint files are skipped.
+        let checkpoint_version = self.log_segment().checkpoint_version;
+        let pre_checkpoint_actions = match (cut_version, checkpoint_version) {
+            (cut_version, Some(checkpoint)) if cut_version.is_none_or(|cut| cut <= checkpoint) => {
+                commit_actions_plan_best_effort(self, engine, cut_version.unwrap_or(0), checkpoint)?
+            }
+            _ => empty_commit_actions_plan()?,
+        };
+        let first_tail_commit = match checkpoint_version {
+            Some(checkpoint) => cut_version.unwrap_or(0).max(checkpoint.saturating_add(1)),
+            None => cut_version.unwrap_or(0),
+        };
+        let tail_actions = commit_actions_plan(self, engine, first_tail_commit, self.version())?;
+        let commit_actions =
+            PlanBuilder::union_all([pre_checkpoint_actions, tail_actions.clone()])?;
         let add_dvs = filter_commit_actions_from_version(commit_actions.clone(), cut_version)?
             .filter(Expr::column([ADD_NAME, DELETION_VECTOR]).is_not_null())?;
-        let cdc_actions = filter_commit_actions_after_version(commit_actions.clone(), cut_version)?;
-        let remove_actions = match cut_version {
-            Some(cut_version) => match cut_version.checked_add(1) {
-                Some(first_remove) => {
-                    filter_commit_actions_from_version(commit_actions, Some(first_remove))?
-                }
-                None => empty_commit_actions_plan()?,
-            },
-            None => commit_actions,
-        };
+        let post_cut_removes =
+            filter_commit_actions_after_version(commit_actions.clone(), cut_version)?;
+        let cdc_actions = filter_commit_actions_after_version(commit_actions, cut_version)?;
 
         PlanBuilder::union_all([
             live_paths,
             deletion_vector_paths_from_action(add_dvs, table_root, ADD_NAME)?,
-            file_paths_from_action(remove_actions.clone(), table_root, REMOVE_NAME, PATH)?,
-            deletion_vector_paths_from_action(remove_actions, table_root, REMOVE_NAME)?,
+            file_paths_from_action(post_cut_removes.clone(), table_root, REMOVE_NAME, PATH)?,
+            deletion_vector_paths_from_action(post_cut_removes, table_root, REMOVE_NAME)?,
             file_paths_from_action(cdc_actions, table_root, CDC_NAME, PATH)?,
         ])
         .map_err(Into::into)
@@ -304,6 +345,7 @@ fn lite_candidates(
     engine: &dyn Engine,
     anchor_version: Option<Version>,
     cut_version: Option<Version>,
+    cutoff_ms: i64,
 ) -> Result<PlanBuilder> {
     let Some(cut_version) = cut_version else {
         return empty_candidate_plan().map_err(Into::into);
@@ -322,8 +364,13 @@ fn lite_candidates(
 
     let commits = commit_actions_plan(snapshot, engine, start_version, cut_version)?;
     let root = snapshot.table_root();
-    let remove_paths = file_paths_from_action(commits.clone(), root, REMOVE_NAME, PATH)?;
-    let remove_dvs = deletion_vector_paths_from_action(commits.clone(), root, REMOVE_NAME)?;
+    let deletion_timestamp =
+        Expr::coalesce([Expr::column([REMOVE_NAME, DELETION_TIMESTAMP]), lit(0_i64)]);
+    let expired_removes = commits
+        .clone()
+        .filter(deletion_timestamp.lt(lit(cutoff_ms)))?;
+    let remove_paths = file_paths_from_action(expired_removes.clone(), root, REMOVE_NAME, PATH)?;
+    let remove_dvs = deletion_vector_paths_from_action(expired_removes, root, REMOVE_NAME)?;
     let cdc_paths = file_paths_from_action(commits, root, CDC_NAME, PATH)?;
     let relative_path = Expr::column([RELATIVE_PATH]);
     let in_delta_log = Predicate::and(
@@ -363,7 +410,7 @@ fn project_action_field(field: &StructField, names: &[&str]) -> KernelResult<Str
 fn commit_read_schema() -> KernelResult<SchemaRef> {
     Ok(Arc::new(StructType::try_new([
         project_action_field(&ADD_FIELD, &[PATH, DELETION_VECTOR])?,
-        project_action_field(&REMOVE_FIELD, &[PATH, DELETION_VECTOR])?,
+        project_action_field(&REMOVE_FIELD, &[PATH, DELETION_VECTOR, DELETION_TIMESTAMP])?,
         project_action_field(&CDC_FIELD, &[PATH])?,
         StructField::not_null(VERSION, DataType::LONG),
     ])?))
@@ -404,6 +451,50 @@ fn commit_actions_plan(
         })
         .collect::<KernelResult<Vec<_>>>()?;
     Ok(PlanBuilder::scan_json(files, &[VERSION], schema)?)
+}
+
+fn commit_actions_plan_best_effort(
+    snapshot: &SnapshotRef,
+    engine: &dyn Engine,
+    start_version: Version,
+    end_version: Version,
+) -> KernelResult<PlanBuilder> {
+    let schema = commit_read_schema()?;
+    if start_version > end_version {
+        return PlanBuilder::values(schema, vec![]);
+    }
+    let mut builder = CommitRange::builder_for(snapshot.table_root().as_str(), start_version)
+        .with_end_version(end_version)
+        .with_commit_range_validation(false)
+        .with_fail_on_data_loss(false);
+    if snapshot.table_configuration().is_catalog_managed() {
+        let log_tail = snapshot
+            .log_segment()
+            .listed
+            .staged_commits()
+            .filter(|path| path.version <= snapshot.version())
+            .map(|path| LogPath::try_new(path.location.clone()))
+            .collect::<KernelResult<Vec<_>>>()?;
+        builder = builder.with_log_tail(log_tail, snapshot.version());
+    }
+    let commit_range = match builder.build(engine) {
+        Ok(range) => range,
+        Err(error) if matches!(error.without_backtrace(), KernelError::EmptyLog) => {
+            return PlanBuilder::values(schema, vec![]);
+        }
+        Err(error) => return Err(error),
+    };
+    let files = commit_range
+        .commit_files()?
+        .map(|path| {
+            let path = path?;
+            Ok(ScanFile {
+                meta: path.location.clone(),
+                file_constants: vec![Scalar::Long(path.version_as_i64()?)],
+            })
+        })
+        .collect::<KernelResult<Vec<_>>>()?;
+    PlanBuilder::scan_json(files, &[VERSION], schema)
 }
 
 fn filter_commit_actions_from_version(
@@ -509,8 +600,11 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use bytes::Bytes;
+    use rstest::rstest;
     use test_utils::table_builder::{FeatureSet, LogState, TestTableBuilder};
-    use test_utils::{CATALOG_MANAGED_METADATA, add_commit, add_staged_commit};
+    use test_utils::{
+        CATALOG_MANAGED_METADATA, add_commit, add_staged_commit, delta_path_for_version,
+    };
 
     use super::*;
     use crate::arrow::array::{Array as _, StringArray};
@@ -593,6 +687,362 @@ mod tests {
             historical
                 .get_data_files_to_delete(&engine, &after_cutoff)
                 .is_err()
+        );
+        Ok(())
+    }
+
+    fn remove_action(path: &str, deletion_timestamp: Option<i64>) -> String {
+        let mut remove = serde_json::json!({
+            "path": path,
+            "partitionValues": {},
+            "size": 1,
+            "modificationTime": 0,
+            "dataChange": true
+        });
+        if let Some(timestamp) = deletion_timestamp {
+            remove["deletionTimestamp"] = timestamp.into();
+        }
+        serde_json::json!({ "remove": remove }).to_string()
+    }
+
+    fn sorted(mut paths: Vec<String>) -> Vec<String> {
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
+    fn delete_commit(engine: &SyncEngine, table_root: &str, version: Version) -> crate::Result<()> {
+        let root = Url::parse(table_root).expect("table root should be valid");
+        let commit = root
+            .join(delta_path_for_version(version, "json").as_ref())
+            .expect("commit URL should be valid");
+        engine.storage_handler().delete(&commit)?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn checkpoint_reachability_reads_pre_checkpoint_add_dvs_and_cdc() -> crate::Result<()> {
+        let table = TestTableBuilder::new()
+            .with_features(
+                FeatureSet::new()
+                    .deletion_vectors()
+                    .change_data_feed()
+                    .ict(),
+            )
+            .build()
+            .expect("test table build should succeed");
+        let store = table.store().clone();
+        let engine = SyncEngine::new_with_store(store.clone());
+        let cutoff_ms = future_now_ms();
+        let dv = serde_json::json!({
+            "storageType": "u",
+            "pathOrInlineDv": "ab^-aqEH.-t@S}K{vb[*k^",
+            "offset": 0,
+            "sizeInBytes": 4,
+            "cardinality": 1
+        });
+        let first_commit = [
+            serde_json::json!({
+                "commitInfo": {
+                    "timestamp": cutoff_ms.saturating_sub(1_000),
+                    "inCommitTimestamp": cutoff_ms.saturating_sub(1_000)
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "add": {
+                    "path": "replaced.parquet",
+                    "partitionValues": {},
+                    "size": 1,
+                    "modificationTime": 0,
+                    "dataChange": true,
+                    "deletionVector": dv
+                }
+            })
+            .to_string(),
+            serde_json::json!({"cdc": {"path": "cdc-before-checkpoint.parquet"}}).to_string(),
+        ]
+        .join("\n");
+        add_commit(table.table_root(), store.as_ref(), 1, first_commit)
+            .await
+            .expect("first action commit should be written");
+        let second_commit = [
+            serde_json::json!({
+                "commitInfo": {
+                    "timestamp": cutoff_ms.saturating_sub(500),
+                    "inCommitTimestamp": cutoff_ms.saturating_sub(500)
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "remove": {
+                    "path": "replaced.parquet",
+                    "partitionValues": {},
+                    "size": 1,
+                    "modificationTime": 0,
+                    "dataChange": true,
+                    "deletionTimestamp": cutoff_ms.saturating_sub(1_000),
+                    "deletionVector": dv
+                }
+            })
+            .to_string(),
+            serde_json::json!({"cdc": {"path": "cdc-at-checkpoint.parquet"}}).to_string(),
+        ]
+        .join("\n");
+        add_commit(table.table_root(), store.as_ref(), 2, second_commit)
+            .await
+            .expect("second action commit should be written");
+
+        let snapshot = Snapshot::builder_for(table.table_root()).build(&engine)?;
+        let (_, snapshot) = snapshot.checkpoint(&engine, None)?;
+        assert_eq!(snapshot.version(), 2);
+        let plan = snapshot
+            .get_reachable_data_files(&engine, Some(0), cutoff_ms)?
+            .build()?;
+        let mut actual = execute_paths(&engine, Some(plan))?;
+        actual.sort();
+        actual.dedup();
+        assert_eq!(
+            actual,
+            sorted(vec![
+                "memory:///ab/deletion_vector_d2c639aa-8816-431a-aaf6-d3fe2512ff61.bin".to_owned(),
+                "memory:///cdc-before-checkpoint.parquet".to_owned(),
+                "memory:///cdc-at-checkpoint.parquet".to_owned(),
+                "memory:///replaced.parquet".to_owned(),
+            ])
+        );
+
+        let at_cut_plan = snapshot
+            .get_reachable_data_files(&engine, Some(2), cutoff_ms)?
+            .build()?;
+        let checkpoint_commit = delta_path_for_version(2, "json");
+        assert!(at_cut_plan.nodes.iter().any(|node| match &node.op {
+            Operator::ScanJson(scan) => scan.files.iter().any(|file| {
+                file.meta
+                    .location
+                    .path()
+                    .ends_with(checkpoint_commit.as_ref())
+            }),
+            _ => false,
+        }));
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::retained_at_cutoff(Some(0), true)]
+    #[case::expired_before_cutoff(Some(-1), false)]
+    #[case::missing_timestamp(None, false)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn checkpoint_tombstones_protect_removes_without_commit_json(
+        #[case] timestamp_offset: Option<i64>,
+        #[case] protected: bool,
+    ) -> crate::Result<()> {
+        let table = TestTableBuilder::new()
+            .build()
+            .expect("test table build should succeed");
+        let store = table.store().clone();
+        let cutoff_ms = future_now_ms();
+        let remove = remove_action("removed.parquet", timestamp_offset.map(|o| cutoff_ms + o));
+        add_commit(table.table_root(), store.as_ref(), 1, remove)
+            .await
+            .expect("Remove commit should be written");
+        let engine = SyncEngine::new_with_store(store);
+        let snapshot = Snapshot::builder_for(table.table_root()).build(&engine)?;
+        let _ = snapshot.checkpoint(&engine, None)?;
+        delete_commit(&engine, table.table_root(), 1)?;
+        let snapshot = Snapshot::builder_for(table.table_root()).build(&engine)?;
+        assert_eq!(snapshot.log_segment().checkpoint_version, Some(1));
+
+        let plan = snapshot
+            .get_reachable_data_files(&engine, Some(0), cutoff_ms)?
+            .build()?;
+        let expected = if protected {
+            vec!["memory:///removed.parquet".to_owned()]
+        } else {
+            vec![]
+        };
+        assert_eq!(execute_paths(&engine, Some(plan))?, expected);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::no_cut(None)]
+    #[case::cut_before_removes(Some(0))]
+    #[case::cut_at_removes(Some(1))]
+    #[tokio::test]
+    async fn without_checkpoint_protects_post_cut_removes_by_version(
+        #[case] cut_version: Option<Version>,
+    ) -> crate::Result<()> {
+        let table = TestTableBuilder::new()
+            .build()
+            .expect("test table build should succeed");
+        let store = table.store().clone();
+        let cutoff_ms = future_now_ms();
+        let commit = [
+            remove_action("retained.parquet", Some(cutoff_ms)),
+            remove_action("expired.parquet", Some(cutoff_ms - 1)),
+            remove_action("missing-timestamp.parquet", None),
+        ]
+        .join("\n");
+        add_commit(table.table_root(), store.as_ref(), 1, commit)
+            .await
+            .expect("Remove commit should be written");
+        let engine = SyncEngine::new_with_store(store);
+        let snapshot = Snapshot::builder_for(table.table_root()).build(&engine)?;
+        assert_eq!(snapshot.log_segment().checkpoint_version, None);
+
+        let plan = snapshot
+            .get_reachable_data_files(&engine, cut_version, cutoff_ms)?
+            .build()?;
+        let expected = match cut_version {
+            Some(1) => vec!["memory:///retained.parquet".to_owned()],
+            _ => vec![
+                "memory:///retained.parquet".to_owned(),
+                "memory:///expired.parquet".to_owned(),
+                "memory:///missing-timestamp.parquet".to_owned(),
+            ],
+        };
+        assert_eq!(
+            sorted(execute_paths(&engine, Some(plan))?),
+            sorted(expected)
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reachable_combines_checkpoint_tombstones_with_commit_tail() -> crate::Result<()> {
+        let table = TestTableBuilder::new()
+            .with_features(FeatureSet::new().deletion_vectors())
+            .build()
+            .expect("test table build should succeed");
+        let store = table.store().clone();
+        let cutoff_ms = future_now_ms();
+        add_commit(
+            table.table_root(),
+            store.as_ref(),
+            1,
+            remove_action("checkpointed.parquet", Some(cutoff_ms)),
+        )
+        .await
+        .expect("checkpointed Remove commit should be written");
+        let engine = SyncEngine::new_with_store(store.clone());
+        let snapshot = Snapshot::builder_for(table.table_root()).build(&engine)?;
+        let _ = snapshot.checkpoint(&engine, None)?;
+        delete_commit(&engine, table.table_root(), 1)?;
+
+        let dv = serde_json::json!({
+            "storageType": "u",
+            "pathOrInlineDv": "ab^-aqEH.-t@S}K{vb[*k^",
+            "offset": 0,
+            "sizeInBytes": 4,
+            "cardinality": 1
+        });
+        let tail_add = serde_json::json!({
+            "add": {
+                "path": "tail-dv.parquet",
+                "partitionValues": {},
+                "size": 1,
+                "modificationTime": 0,
+                "dataChange": true,
+                "deletionVector": dv
+            }
+        })
+        .to_string();
+        let tail_commit = [
+            tail_add,
+            remove_action("tail-retained.parquet", Some(cutoff_ms)),
+            remove_action("tail-expired.parquet", Some(cutoff_ms - 1)),
+        ]
+        .join("\n");
+        add_commit(table.table_root(), store.as_ref(), 2, tail_commit)
+            .await
+            .expect("tail commit should be written");
+        // The Add's DV stays protected after its expired Remove cancels the file.
+        let tail_remove = serde_json::json!({
+            "remove": {
+                "path": "tail-dv.parquet",
+                "partitionValues": {},
+                "size": 1,
+                "modificationTime": 0,
+                "dataChange": true,
+                "deletionTimestamp": cutoff_ms - 1,
+                "deletionVector": dv
+            }
+        })
+        .to_string();
+        add_commit(table.table_root(), store.as_ref(), 3, tail_remove)
+            .await
+            .expect("tail DV Remove commit should be written");
+        let snapshot = Snapshot::builder_for(table.table_root()).build(&engine)?;
+        assert_eq!(snapshot.log_segment().checkpoint_version, Some(1));
+
+        let plan = snapshot
+            .get_reachable_data_files(&engine, Some(0), cutoff_ms)?
+            .build()?;
+        let mut actual = execute_paths(&engine, Some(plan))?;
+        actual.sort();
+        actual.dedup();
+        assert_eq!(
+            actual,
+            sorted(vec![
+                "memory:///ab/deletion_vector_d2c639aa-8816-431a-aaf6-d3fe2512ff61.bin".to_owned(),
+                "memory:///checkpointed.parquet".to_owned(),
+                "memory:///tail-dv.parquet".to_owned(),
+                "memory:///tail-expired.parquet".to_owned(),
+                "memory:///tail-retained.parquet".to_owned(),
+            ])
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::without_checkpoint(false)]
+    #[case::with_checkpoint(true)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lite_candidates_age_filter_removes_from_raw_commits(
+        #[case] with_checkpoint: bool,
+    ) -> crate::Result<()> {
+        let table = TestTableBuilder::new()
+            .build()
+            .expect("test table build should succeed");
+        let store = table.store().clone();
+        let cutoff_ms = future_now_ms();
+        let commit = [
+            remove_action("retained.parquet", Some(cutoff_ms)),
+            remove_action("expired.parquet", Some(cutoff_ms - 1)),
+            remove_action("missing-timestamp.parquet", None),
+        ]
+        .join("\n");
+        add_commit(table.table_root(), store.as_ref(), 1, commit)
+            .await
+            .expect("Remove commit should be written");
+        let engine = SyncEngine::new_with_store(store);
+        if with_checkpoint {
+            let snapshot = Snapshot::builder_for(table.table_root()).build(&engine)?;
+            let _ = snapshot.checkpoint(&engine, None)?;
+        }
+        let snapshot = Snapshot::builder_for(table.table_root()).build(&engine)?;
+        assert_eq!(
+            snapshot.log_segment().checkpoint_version,
+            with_checkpoint.then_some(1)
+        );
+        let options = DataFilesToDeleteOptions::new(
+            cutoff_ms,
+            DataFilesToDeleteMode::Lite {
+                anchor_version: None,
+            },
+        )
+        .with_deleted_file_retention(Duration::ZERO);
+
+        assert_eq!(
+            sorted(execute_paths(
+                &engine,
+                snapshot.get_data_files_to_delete(&engine, &options)?,
+            )?),
+            sorted(vec![
+                "memory:///expired.parquet".to_owned(),
+                "memory:///missing-timestamp.parquet".to_owned(),
+            ])
         );
         Ok(())
     }

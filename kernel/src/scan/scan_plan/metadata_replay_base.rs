@@ -41,6 +41,20 @@ impl MetadataReplayBase {
         })
     }
 
+    /// Select the checkpoint base, or an empty base when the log has no checkpoint.
+    ///
+    /// Unlike [`Self::try_new`], this never selects a CRC, because a CRC carries no Remove
+    /// tombstones.
+    pub(in crate::scan) fn try_new_checkpoint(
+        snapshot: &Snapshot,
+        engine: &dyn Engine,
+    ) -> KernelResult<Self> {
+        Ok(Self::Checkpoint {
+            version: snapshot.log_segment().checkpoint_version,
+            info: snapshot.checkpoint_info(engine)?,
+        })
+    }
+
     /// Exclusive lower bound for commit replay; `None` replays all available commits.
     pub(super) fn version(&self) -> Option<Version> {
         match self {
