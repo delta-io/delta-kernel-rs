@@ -82,29 +82,33 @@ impl<'a> MetadataPlanner<'a> {
 }
 
 impl Scan {
-    /// Build the live-add metadata relation for composition into another kernel plan.
+    /// Build live-add and retained-tombstone metadata for composition into another plan.
     ///
-    /// This internal path is used by snapshot-level operations that need to combine the current
-    /// live adds with additional action-derived relations.
+    /// Replay starts from the selected checkpoint, whose Remove tombstones are retained, and
+    /// continues through the commit tail. Without a checkpoint it replays all commits. A CRC is
+    /// never used as the base because it has no tombstones.
     #[tracing::instrument(
-        name = "scan.declarative_metadata_scan_plan_builder",
+        name = "scan.declarative_metadata_scan_plan_builder_with_tombstones",
         skip_all,
         fields(enable_call_frame),
         err
     )]
-    pub(crate) fn declarative_metadata_scan_plan_builder(
+    pub(crate) fn declarative_metadata_scan_plan_builder_with_tombstones(
         &self,
         engine: &dyn crate::Engine,
     ) -> KernelResult<Option<PlanBuilder>> {
         #[cfg(feature = "adaptive-metadata-in-dev")]
-        self.require_no_checkpoint_action(engine, "declarative_metadata_scan_plan_builder")?;
+        self.require_no_checkpoint_action(
+            engine,
+            "declarative_metadata_scan_plan_builder_with_tombstones",
+        )?;
 
         if self.state_info.physical_predicate == PhysicalPredicate::StaticSkipAll {
             return Ok(None);
         }
 
-        let planner = MetadataPlanner::try_from_scan(self)?;
-        let base = MetadataReplayBase::try_new(&self.snapshot, engine)?;
+        let planner = MetadataPlanner::try_from_scan(self)?.with_tombstones();
+        let base = MetadataReplayBase::try_new_checkpoint(&self.snapshot, engine)?;
         self.build_metadata_scan_plan_builder_with(base, planner)
     }
 

@@ -28,9 +28,13 @@ pub enum FfiDataFilesToDeleteMode {
 /// Pass a fresh latest snapshot. Explicitly version-pinned snapshots are rejected, but Kernel
 /// cannot detect commits or catalog updates after the snapshot was built. For catalog-managed
 /// tables, use the latest catalog-ratified log tail. Returned paths are absolute URLs. Kernel does
-/// not delete files; the caller applies connector-specific protection and path filters. `Lite`
-/// anchors are exclusive and the candidate range includes `V_cut`. `None` means a statically empty
-/// LITE range; a present plan may still yield zero rows.
+/// not delete files; the caller applies connector-specific protection and path filters. Remove
+/// protection uses retained checkpoint tombstones plus available commit actions newer than
+/// `V_cut`. LITE anchors are exclusive and the candidate range includes `V_cut`; its candidate
+/// Removes come from commit JSON and are kept only when `deletionTimestamp` is before the
+/// retention cutoff. Anchored LITE assumes that timestamp does not exceed the commit time, or a
+/// deferred Remove may fall behind the next anchor. A `None` result means a statically empty LITE
+/// range; a present plan may still yield zero rows.
 /// Free returned bytes with [`crate::free_kernel_bytes`].
 ///
 /// # Safety
@@ -98,10 +102,16 @@ fn snapshot_data_files_to_delete_plan_impl(
 /// Build one snapshot's reachable-path relation as serialized QueryPlan bytes.
 ///
 /// Connectors can compose this plan with their own candidate relation, including file inventory,
-/// then apply connector-specific protections and deletion. `cut_version` is the retention boundary:
-/// live Adds are replayed from the selected checkpoint/CRC, Add DVs at or after the cut are
-/// protected; CDC and Remove paths/DVs are protected only after the cut. `None` scans from version
-/// 0. The plan has non-null `absolute_path` and nullable `relative_path` columns.
+/// then apply connector-specific protections and deletion. Live Adds and their DVs come from
+/// snapshot replay. Checkpoint tombstones are protected when `deletionTimestamp >= cutoff_ms`
+/// (missing counts as 0); available Remove actions newer than `cut_version` are protected by
+/// version even with stale or missing timestamps. `cut_version` is the latest commit at or before
+/// the retention cutoff:
+/// Add DVs at or after it and CDC strictly after it are collected from available commits, including
+/// pre-checkpoint files where present. Missing pre-checkpoint JSON files are skipped. `None` starts
+/// at version 0. LITE candidate discovery
+/// separately reads commit JSON over its anchored range. The plan has non-null `absolute_path` and
+/// nullable `relative_path` columns.
 ///
 /// # Safety
 ///
@@ -114,6 +124,7 @@ pub unsafe extern "C" fn snapshot_reachable_data_files_plan(
     snapshot: Handle<SharedSnapshot>,
     engine: Handle<SharedExternEngine>,
     cut_version: OptionalValue<u64>,
+    cutoff_ms: i64,
 ) -> ExternResult<KernelOwnedBytes> {
     let snapshot = unsafe { snapshot.clone_as_arc() };
     let extern_engine = unsafe { engine.as_ref() };
@@ -122,6 +133,7 @@ pub unsafe extern "C" fn snapshot_reachable_data_files_plan(
         &snapshot,
         inner_engine.as_ref(),
         cut_version.into(),
+        cutoff_ms,
     );
     unsafe { result.into_extern_result(&extern_engine) }
 }
@@ -131,9 +143,10 @@ fn snapshot_reachable_data_files_plan_impl(
     snapshot: &SnapshotRef,
     engine: &dyn Engine,
     cut_version: Option<Version>,
+    cutoff_ms: i64,
 ) -> delta_kernel::Result<KernelOwnedBytes> {
     let plan = snapshot
-        .get_reachable_data_files(engine, cut_version)?
+        .get_reachable_data_files(engine, cut_version, cutoff_ms)?
         .build()?;
     Ok(Operation::QueryPlan(plan).to_proto_bytes().into())
 }
@@ -201,6 +214,7 @@ mod tests {
                 snapshot.shallow_copy(),
                 engine.shallow_copy(),
                 OptionalValue::None,
+                i64::MAX,
             )
         };
         let bytes = unsafe { ok_or_panic(result).into_vec() };
