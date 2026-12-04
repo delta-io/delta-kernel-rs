@@ -134,27 +134,30 @@ success; on error, it drops the builder. The caller must pass the final returned
 `free_commit_range` and the commits iterator with `free_commit_actions_iter`. Each
 `SharedCommitAction` handed to the visitor must be released with `free_commit_action`.
 
-With the `declarative-cdf-in-dev` feature, a range can also summarize its commits through a
-declarative plan (`ffi/src/commit_range/summary.rs`). The engine executes the plan itself and
-hands the result back for validation:
+With the `declarative-cdf-in-dev` feature, a range can also summarize its commits
+(`ffi/src/commit_range/summary.rs`). Kernel reads the commits through a declarative plan, which
+the engine's plan executor runs, and validates the result itself:
 
 ```
-commit_range_get_commit_summary_plan(range, engine, snapshot_before_start)  // -> SharedCommitSummaryPlan
-     // or commit_range_get_commit_summary_plan_from_version_zero(range, engine)
-  -> commit_summary_plan_get_plan(plan)  // -> proto bytes of the plan to execute
-  -> commit_summary_plan_validate_and_get_commit_summaries(plan, engine, batches, n)
-     // consumes the plan -> ExclusiveEngineData: one row per commit
+snapshot_table_state(snapshot)                           // -> SharedTableState
+commit_range_get_commit_summaries(range, engine, state)  // -> SharedCommitSummaries
+     // or commit_range_get_commit_summaries_from_version_zero(range, engine)
+  -> visit_commit_summaries(summaries, engine, context, visitor)  // one call, every summary
+  -> commit_summaries_table_state(summaries, index)      // -> SharedTableState after a commit
 ```
 
-The commits of the range apply to the table as of the snapshot at the version before the range.
-A range that starts at version 0 has no version before it: use the `_from_version_zero` variant,
-which takes no snapshot. A range that starts above version 0 cannot be summarized without the
-snapshot before it.
+The commits of the range apply to the state of the table at the version before the range. A
+range that starts at version 0 has no version before it: use the `_from_version_zero` variant,
+which takes no state. A range that starts above version 0 cannot be summarized without the state
+before it. That state comes from a snapshot, or from the summaries of the range before: the state
+after a commit is the state before the next one, so consecutive ranges need a snapshot only for
+the first of them.
 
-`commit_summary_plan_validate_and_get_commit_summaries` consumes the plan and every engine data
-handle it is given, on success and on error. Free the plan bytes with `free_kernel_bytes`. Free
-the plan with `free_commit_summary_plan` only if it was never passed to validation. The columns
-of the returned batch are documented on `commit_summary_plan_validate_and_get_commit_summaries`.
+`visit_commit_summaries` calls the visitor once with a slice of `FfiCommitSummary` records, in
+the range's ordering. The records and everything that they address are borrowed until the
+visitor returns. Release the summaries with `free_commit_summaries` and every table state with
+`free_table_state`. A table state borrows from neither the snapshot nor the summaries that it
+comes from.
 
 ## Incremental Scan Flow
 

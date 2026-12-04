@@ -2,46 +2,45 @@ use rstest::rstest;
 use test_utils::assert_result_error_with_message;
 
 use super::*;
+use crate::EngineData;
+use crate::arrow::array::RecordBatch;
 use crate::commit_range::tests::{
     COMMIT_INFO_NO_ICT, ICT_METADATA_ENABLED, ICT_PROTOCOL_LINE, UNSUPPORTED_PROTOCOL_LINE,
     VALID_METADATA_LINE, VALID_PROTOCOL_LINE, commit_info_with_ict, engine_with_commits,
     mapped_int, stored_as,
 };
 use crate::commit_range::{CommitOrdering, DeltaAction, SchemaChange};
-use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
+use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::sync::SyncEngine;
 use crate::expressions::ColumnName;
 use crate::object_store::memory::InMemory;
-use crate::schema::StructType;
+use crate::schema::{StructType, schema};
 use crate::snapshot::SnapshotRef;
 use crate::unit_test_utils::MockTableConfigurationBuilder;
-use crate::{Engine, Operation};
+use crate::unit_test_utils::plans::execute_plan;
 
-/// Runs `summary_plan` on `engine` and returns its rows.
-fn execute_summary_plan(
-    summary_plan: &CommitSummaryPlan,
-    engine: &dyn Engine,
-) -> Vec<KernelResult<Box<dyn EngineData>>> {
-    engine
-        .require_plan_executor()
-        .unwrap()
-        .execute_op(Operation::QueryPlan(summary_plan.plan().clone()))
-        .unwrap()
-        .into_data()
-        .unwrap()
-        .collect()
+/// The batches that the summary plan of `range` produces on `engine`.
+fn summary_plan_batches(range: &CommitRange, engine: &dyn Engine) -> Vec<RecordBatch> {
+    execute_plan(engine, range.summary_plan().unwrap()).unwrap()
 }
 
-/// Summarizes the commits of `range`, which apply to `before_start`, by executing the summary
-/// plan on `engine`.
+/// Summarizes `range`, which starts at version 0, from `batches` as the result of its summary
+/// plan.
+fn summarize_batches(range: &CommitRange, batches: Vec<RecordBatch>) -> Result<Vec<CommitSummary>> {
+    let batches = batches.into_iter().map(|batch| {
+        let batch: Box<dyn EngineData> = Box::new(ArrowEngineData::new(batch));
+        Ok(batch)
+    });
+    range.summarize_rows(SummaryRows::collect_batches(batches)?, None)
+}
+
+/// Summarizes the commits of `range`, which apply to `before_start`.
 fn summarize(
     range: &CommitRange,
     engine: &dyn Engine,
     before_start: Option<TableState>,
 ) -> Result<Vec<CommitSummary>> {
-    let summary_plan = range.get_commit_summary_plan(before_start)?;
-    let rows = execute_summary_plan(&summary_plan, engine);
-    summary_plan.validate_and_get_commit_summaries(rows)
+    range.commit_summaries(engine, before_start.as_ref())
 }
 
 /// The range `[start_version, end_version]` of the table at `table_root`.
@@ -65,7 +64,7 @@ fn snapshot_at(engine: &dyn Engine, table_root: &str, version: Version) -> Snaps
 }
 
 fn state_at(engine: &dyn Engine, table_root: &str, version: Version) -> TableState {
-    TableState::from_snapshot(&snapshot_at(engine, table_root, version))
+    snapshot_at(engine, table_root, version).table_state()
 }
 
 /// The state before a range that starts at `start_version`, or `None` for a range that starts
@@ -258,8 +257,8 @@ async fn summarizes_every_commit_of_a_range() {
 
     // The first commit creates the table, and later commits leave its schema unchanged.
     for summary in &summaries {
-        assert_eq!(summary.schema().as_ref(), &schema);
-        assert!(summary.partition_columns().is_empty());
+        assert_eq!(summary.table_state().schema().as_ref(), &schema);
+        assert!(summary.table_state().partition_columns().is_empty());
     }
     let id = StructField::nullable("id", DataType::LONG);
     assert_eq!(summaries[0].schema_changes(), [added(id)]);
@@ -270,7 +269,7 @@ async fn summarizes_every_commit_of_a_range() {
 
 #[rstest]
 #[tokio::test]
-async fn validation_does_not_depend_on_row_order_or_batching(
+async fn summaries_do_not_depend_on_row_order_or_batching(
     #[values(CommitOrdering::AscendingOrder, CommitOrdering::DescendingOrder)]
     ordering: CommitOrdering,
 ) {
@@ -288,22 +287,13 @@ async fn validation_does_not_depend_on_row_order_or_batching(
         .with_ordering(ordering)
         .build(engine.as_ref())
         .unwrap();
-    let before_start = state_before(engine.as_ref(), table_root, 0);
-    let summary_plan = range.get_commit_summary_plan(before_start).unwrap();
-
     // One single-row batch per commit, in reverse order.
-    let mut rows = Vec::new();
-    for batch in execute_summary_plan(&summary_plan, engine.as_ref()) {
-        let batch = batch.unwrap().try_into_record_batch().unwrap();
-        for row in 0..batch.num_rows() {
-            let row: Box<dyn EngineData> = Box::new(ArrowEngineData::new(batch.slice(row, 1)));
-            rows.push(Ok(row));
-        }
-    }
-    rows.reverse();
-    let summaries = summary_plan
-        .validate_and_get_commit_summaries(rows)
-        .unwrap();
+    let batches = summary_plan_batches(&range, engine.as_ref());
+    let rows = batches
+        .iter()
+        .flat_map(|batch| (0..batch.num_rows()).map(|row| batch.slice(row, 1)));
+    let rows = Vec::from_iter(rows).into_iter().rev().collect();
+    let summaries = summarize_batches(&range, rows).unwrap();
 
     let mut expected = vec![
         (0, [Some(1), Some(0)]),
@@ -372,7 +362,7 @@ async fn null_metric_is_omitted_and_empty_metrics_are_reported_as_empty() {
 }
 
 #[tokio::test]
-async fn range_without_commit_range_validation_has_no_summary_plan() {
+async fn range_without_commit_range_validation_cannot_be_summarized() {
     let create = [VALID_PROTOCOL_LINE, VALID_METADATA_LINE].join("\n");
     let (engine, table_root) = engine_with_commits(&[(0, &create)]).await;
     let range = CommitRange::builder_for(table_root, 0)
@@ -382,8 +372,8 @@ async fn range_without_commit_range_validation_has_no_summary_plan() {
 
     let before_start = state_before(engine.as_ref(), table_root, 0);
     assert_result_error_with_message(
-        range.get_commit_summary_plan(before_start),
-        "A commit summary plan is not supported for this range",
+        summarize(&range, engine.as_ref(), before_start),
+        "Summarizing commits is not supported for this range",
     );
 }
 
@@ -402,13 +392,13 @@ async fn every_commit_reports_the_schema_and_partition_columns_as_of_it() {
     let summaries = summarize_commits(&commits, 1, 2).await.unwrap();
 
     // Version 1 does not set the metadata: its schema comes from the state before the range.
-    assert_eq!(summaries[0].schema().as_ref(), &before);
-    assert!(summaries[0].partition_columns().is_empty());
+    assert_eq!(summaries[0].table_state().schema().as_ref(), &before);
+    assert!(summaries[0].table_state().partition_columns().is_empty());
     assert!(!summaries[0].partition_columns_changed());
     assert!(summaries[0].schema_changes().is_empty());
 
-    assert_eq!(summaries[1].schema().as_ref(), &after);
-    assert_eq!(summaries[1].partition_columns(), ["part"]);
+    assert_eq!(summaries[1].table_state().schema().as_ref(), &after);
+    assert_eq!(summaries[1].table_state().partition_columns(), ["part"]);
     assert!(summaries[1].partition_columns_changed());
     let part = StructField::nullable("part", DataType::STRING);
     assert_eq!(summaries[1].schema_changes(), [added(part)]);
@@ -430,8 +420,24 @@ async fn every_commit_reports_whether_row_tracking_is_enabled_as_of_it() {
 
     let summaries = summarize_commits(&commits, 0, 3).await.unwrap();
 
-    let row_tracking = Vec::from_iter(summaries.iter().map(CommitSummary::is_row_tracking_enabled));
+    let row_tracking = Vec::from_iter(
+        summaries
+            .iter()
+            .map(|summary| summary.table_state().is_row_tracking_enabled()),
+    );
     assert_eq!(row_tracking, [true, true, false, true]);
+}
+
+#[tokio::test]
+async fn metadata_without_format_options_or_configuration_is_read_with_empty_ones() {
+    // `CommitRange::commits` reads such an action, so a summary does too.
+    let metadata = r#"{"metaData":{"id":"id","format":{"provider":"parquet"},"schemaString":"{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}}]}","partitionColumns":[]}}"#;
+    let create = [VALID_PROTOCOL_LINE, metadata].join("\n");
+
+    let summaries = summarize_commits(&[(0, &create)], 0, 0).await.unwrap();
+
+    let id = StructField::nullable("id", DataType::LONG);
+    assert_eq!(summaries[0].schema_changes(), [added(id)]);
 }
 
 #[tokio::test]
@@ -445,23 +451,24 @@ async fn range_applies_to_the_state_of_its_table_at_the_version_before_it() {
     let (engine, table_root) = engine_with_commits(&commits).await;
     let state = |version| state_at(engine.as_ref(), table_root, version);
     let range = range_over(engine.as_ref(), table_root, 1, 2);
+    let summarize = |range, before_start| summarize(range, engine.as_ref(), before_start);
 
-    assert!(range.get_commit_summary_plan(Some(state(0))).is_ok());
+    assert!(summarize(&range, Some(state(0))).is_ok());
     assert_result_error_with_message(
-        range.get_commit_summary_plan(Some(state(1))),
+        summarize(&range, Some(state(1))),
         "table state version 1 does not match the version before start_version (0)",
     );
     // What the first commit of the range changed depends on the state before it.
     assert_result_error_with_message(
-        range.get_commit_summary_plan(None),
+        summarize(&range, None),
         "a commit range that starts at version 1 needs the table state at version 0",
     );
 
     // No version precedes version 0.
     let from_creation = range_over(engine.as_ref(), table_root, 0, 2);
-    assert!(from_creation.get_commit_summary_plan(None).is_ok());
+    assert!(summarize(&from_creation, None).is_ok());
     assert_result_error_with_message(
-        from_creation.get_commit_summary_plan(Some(state(0))),
+        summarize(&from_creation, Some(state(0))),
         "a commit range that starts at version 0 has no version before it",
     );
 
@@ -474,9 +481,57 @@ async fn range_applies_to_the_state_of_its_table_at_the_version_before_it() {
     let other_engine = SyncEngine::new_with_store(other_store);
     let other_state = state_at(&other_engine, other_root, 0);
     assert_result_error_with_message(
-        range.get_commit_summary_plan(Some(other_state)),
+        summarize(&range, Some(other_state)),
         "does not match commit range table root",
     );
+}
+
+#[tokio::test]
+async fn state_after_a_commit_is_the_state_before_the_next_range() {
+    let before = schema! { nullable "id": LONG };
+    let after = schema! { nullable "id": LONG, nullable "part": STRING };
+    let create = [VALID_PROTOCOL_LINE, &metadata_line(&before, &[], &[])].join("\n");
+    let changes_metadata = metadata_line(&after, &["part"], &[]);
+    let commits = [
+        (0, &*create),
+        (1, &*add_line("a", true)),
+        (2, &*changes_metadata),
+        (3, &*add_line("b", true)),
+    ];
+    let (engine, table_root) = engine_with_commits(&commits).await;
+    let summaries_of = |start_version, end_version, before_start: Option<&TableState>| {
+        range_over(engine.as_ref(), table_root, start_version, end_version)
+            .commit_summaries(engine.as_ref(), before_start)
+            .unwrap()
+    };
+
+    // Version 1 leaves the protocol and the metadata of version 0 as they are. Its state is
+    // still the state of version 1, which the next range requires.
+    let first = summaries_of(0, 1, None);
+    let state = first[1].table_state();
+    assert_eq!(state.version(), 1);
+    let second = summaries_of(2, 3, Some(state));
+
+    // The second range reports what it reports for the state of the snapshot before it.
+    let from_snapshot = state_at(engine.as_ref(), table_root, 1);
+    let expected = summaries_of(2, 3, Some(&from_snapshot));
+    let reported = |summaries: &[CommitSummary]| {
+        Vec::from_iter(summaries.iter().map(|summary| {
+            let state = summary.table_state();
+            (
+                state.version(),
+                state.schema().clone(),
+                state.partition_columns().to_vec(),
+                summary.schema_changes().to_vec(),
+                summary.partition_columns_changed(),
+            )
+        }))
+    };
+    assert_eq!(reported(&second), reported(&expected));
+    let part = StructField::nullable("part", DataType::STRING);
+    assert_eq!(second[0].schema_changes(), [added(part)]);
+    assert_eq!(second[1].table_state().version(), 3);
+    assert_eq!(second[1].table_state().schema().as_ref(), &after);
 }
 
 #[tokio::test]
@@ -498,7 +553,13 @@ async fn column_mapping_reports_a_column_dropped_and_added_back_under_the_same_n
     let summaries = summarize_commits(&commits, 0, 2).await.unwrap();
 
     let names = |summary: &CommitSummary| {
-        Vec::from_iter(summary.schema().fields().map(|f| f.name().clone()))
+        Vec::from_iter(
+            summary
+                .table_state()
+                .schema()
+                .fields()
+                .map(|f| f.name().clone()),
+        )
     };
     assert_eq!(names(&summaries[0]), names(&summaries[1]));
     let dropped_and_added = [dropped("value"), added(mapped_int("value", 3))];
@@ -564,7 +625,7 @@ async fn first_commit_of_a_range_reports_what_it_changed_in_the_state_before_it(
 
     let summaries = summarize(&range, engine.as_ref(), Some(before_start)).unwrap();
 
-    assert_eq!(summaries[0].schema().as_ref(), &altered);
+    assert_eq!(summaries[0].table_state().schema().as_ref(), &altered);
     let value = StructField::nullable("value", DataType::STRING);
     assert_eq!(summaries[0].schema_changes(), [added(value)]);
     assert!(summaries[0].partition_columns_changed());
@@ -582,12 +643,12 @@ async fn first_commit_of_a_table_reports_its_whole_schema_and_its_partition_colu
 
     // No table precedes version 0, so the commit adds every column of its schema.
     let summaries = summarize_commits(&[(0, &partitioned)], 0, 0).await.unwrap();
-    assert_eq!(summaries[0].schema().as_ref(), &schema);
+    assert_eq!(summaries[0].table_state().schema().as_ref(), &schema);
     assert_eq!(
         summaries[0].schema_changes(),
         [added(id.clone()), added(part.clone())]
     );
-    assert_eq!(summaries[0].partition_columns(), ["part"]);
+    assert_eq!(summaries[0].table_state().partition_columns(), ["part"]);
     assert!(summaries[0].partition_columns_changed());
 
     let summaries = summarize_commits(&[(0, &unpartitioned)], 0, 0)
@@ -598,13 +659,13 @@ async fn first_commit_of_a_table_reports_its_whole_schema_and_its_partition_colu
 }
 
 #[rstest]
-#[case::no_protocol(SummaryRow { num_metadata_actions: 1, ..Default::default() })]
-#[case::no_metadata(SummaryRow { num_protocol_actions: 1, ..Default::default() })]
-#[case::neither(SummaryRow::default())]
-fn validation_rejects_a_first_commit_that_does_not_create_the_table(#[case] mut row: SummaryRow) {
+#[case::no_protocol(SummaryPlanRow { num_metadata_actions: 1, ..Default::default() })]
+#[case::no_metadata(SummaryPlanRow { num_protocol_actions: 1, ..Default::default() })]
+#[case::neither(SummaryPlanRow::default())]
+fn first_commit_that_does_not_create_the_table_is_rejected(#[case] mut row: SummaryPlanRow) {
     let table_config = MockTableConfigurationBuilder::new().build();
     if row.num_metadata_actions == 1 {
-        row.metadata = Some(table_config.metadata().clone());
+        row.meta_data = Some(MetadataRaw::default());
     }
     if row.num_protocol_actions == 1 {
         row.protocol = Some(table_config.protocol().clone());
@@ -628,7 +689,7 @@ async fn protocol_change_without_metadata_keeps_the_schema() {
     let summaries = summarize_commits(&commits, 0, 2).await.unwrap();
 
     for summary in &summaries {
-        assert_eq!(summary.schema().as_ref(), &schema);
+        assert_eq!(summary.table_state().schema().as_ref(), &schema);
     }
     assert!(summaries[1].schema_changes().is_empty());
 }
@@ -717,7 +778,7 @@ async fn protocol_change_that_puts_column_mapping_into_effect_reports_the_remapp
     "commit v=1: found an add or remove action without dataChange",
 )]
 #[tokio::test]
-async fn validation_rejects_commits_that_kernel_cannot_read(
+async fn commits_that_kernel_cannot_read_are_rejected(
     #[case] second_commit: &[&str],
     #[case] expected_error: &str,
 ) {
@@ -730,35 +791,29 @@ async fn validation_rejects_commits_that_kernel_cannot_read(
 }
 
 #[tokio::test]
-async fn validation_rejects_rows_that_do_not_match_the_range() {
+async fn plan_result_that_does_not_match_the_range_is_rejected() {
     let create = [VALID_PROTOCOL_LINE, VALID_METADATA_LINE].join("\n");
     let commits = [(0, &*create), (1, &*add_line("a", true))];
     let (engine, table_root) = engine_with_commits(&commits).await;
-    let summary_plan_of = |start_version, end_version| {
-        range_over(engine.as_ref(), table_root, start_version, end_version)
-            .get_commit_summary_plan(state_before(engine.as_ref(), table_root, start_version))
-            .unwrap()
-    };
-    let both = summary_plan_of(0, 1);
-    let rows = || execute_summary_plan(&both, engine.as_ref());
-    let validate = |summary_plan: CommitSummaryPlan, rows| {
-        summary_plan.validate_and_get_commit_summaries(rows)
-    };
+    let both = range_over(engine.as_ref(), table_root, 0, 1);
+    let rows_of_both = summary_plan_batches(&both, engine.as_ref());
 
+    let twice = [rows_of_both.clone(), rows_of_both.clone()].concat();
     assert_result_error_with_message(
-        validate(summary_plan_of(0, 0), rows()),
-        "row for version 1, which is not a commit of the range",
-    );
-    let twice = Vec::from_iter(rows().into_iter().chain(rows()));
-    assert_result_error_with_message(
-        validate(both.clone(), twice),
+        summarize_batches(&both, twice),
         "more than one row for version",
     );
-    assert_result_error_with_message(validate(both.clone(), vec![]), "no row for version 0");
+    assert_result_error_with_message(summarize_batches(&both, Vec::new()), "no row for version 0");
+    // The rows of both commits for a range that holds only the first one.
+    let first = range_over(engine.as_ref(), table_root, 0, 0);
+    assert_result_error_with_message(
+        summarize_batches(&first, rows_of_both),
+        "row for version 1, which is not a commit of the range",
+    );
 }
 
 #[tokio::test]
-async fn validation_rejects_a_commit_file_without_actions() {
+async fn commit_file_without_actions_is_rejected() {
     let create = [VALID_PROTOCOL_LINE, VALID_METADATA_LINE].join("\n");
     let commits = [(0, &*create), (1, "")];
 
@@ -769,9 +824,12 @@ async fn validation_rejects_a_commit_file_without_actions() {
 
 /// The row of a commit that sets neither the protocol nor the metadata, adds
 /// `num_data_change_files` files that change data, and records `data_change` in its commit info.
-fn file_row(data_change: Option<bool>, num_data_change_files: i64) -> SummaryRow {
-    SummaryRow {
-        data_change,
+fn file_row(data_change: Option<bool>, num_data_change_files: i64) -> SummaryPlanRow {
+    SummaryPlanRow {
+        commit_info: Some(SummaryCommitInfo {
+            data_change,
+            ..Default::default()
+        }),
         num_commit_info_actions: 1,
         num_add_actions: num_data_change_files,
         num_add_paths: num_data_change_files,
@@ -782,32 +840,37 @@ fn file_row(data_change: Option<bool>, num_data_change_files: i64) -> SummaryRow
 }
 
 /// The summary of the commit of `row` at version 1 of a table with `table_config`.
-fn summary_of(table_config: &TableConfiguration, row: SummaryRow) -> CommitSummary {
-    let before = Arc::new(table_config.clone());
-    summarize_commit(Some(&before), before.table_root(), 1, 0, row).unwrap()
+fn summary_of(table_config: &TableConfiguration, row: SummaryPlanRow) -> CommitSummary {
+    let before = TableState {
+        version: 0,
+        table_config: Arc::new(table_config.clone()),
+    };
+    summarize_commit(Some(&before), table_config.table_root(), 1, 0, row).unwrap()
 }
 
 #[rstest]
-#[case::protocol(
-    SummaryRow { num_protocol_actions: 1, ..Default::default() },
-    "found a protocol action without a field that the Delta protocol requires",
+#[case::protocol(SummaryPlanRow { num_protocol_actions: 1, ..Default::default() }, "protocol")]
+#[case::metadata(SummaryPlanRow { num_metadata_actions: 1, ..Default::default() }, "metaData")]
+#[case::commit_info(
+    SummaryPlanRow { commit_info: Some(Default::default()), ..Default::default() },
+    "commitInfo"
 )]
-#[case::metadata(
-    SummaryRow { num_metadata_actions: 1, ..Default::default() },
-    "found a metaData action without a field that the Delta protocol requires",
-)]
-fn validation_rejects_an_action_that_was_read_without_the_field_that_identifies_it(
-    #[case] row: SummaryRow,
-    #[case] expected_error: &str,
+fn row_that_counts_an_action_differently_than_it_holds_it_is_rejected(
+    #[case] row: SummaryPlanRow,
+    #[case] action: &str,
 ) {
-    // Kernel's own JSON reader fails on such an action. An engine whose reader does not enforce
-    // that a field is required returns the action without the field, and Kernel would then
-    // take the commit for one that does not set the protocol or the metadata.
-    let before = Arc::new(MockTableConfigurationBuilder::new().build());
+    // Such a row comes from an executor whose aggregates disagree. Kernel would otherwise take
+    // the commit for one that does not set the protocol or the metadata.
+    let before = TableState {
+        version: 0,
+        table_config: Arc::new(MockTableConfigurationBuilder::new().build()),
+    };
+    let table_root = before.table_config.table_root().clone();
 
-    let result = summarize_commit(Some(&before), before.table_root(), 1, 0, row);
+    let result = summarize_commit(Some(&before), &table_root, 1, 0, row);
 
-    assert_result_error_with_message(result, expected_error);
+    let expected = format!("{action} actions, which does not match the action that it holds");
+    assert_result_error_with_message(result, &expected);
 }
 
 #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -833,10 +896,14 @@ fn adaptive_metadata_commit_records_whether_it_changes_data() {
 
     // A manifest commit whose content root is at its own version, which is 1 here, records its
     // file changes only in the metadata tree.
-    let in_tree = SummaryRow {
-        content_root_version: Some(1),
-        ..file_row(Some(true), 0)
-    };
+    let mut in_tree = file_row(Some(true), 0);
+    in_tree.commit_info = Some(SummaryCommitInfo {
+        data_change: Some(true),
+        last_manifest_commit: Some(SummaryManifestCommit {
+            content_root_version: Some(1),
+        }),
+        ..Default::default()
+    });
     assert_eq!(
         facts(&summary_of(&adaptive, in_tree)),
         (Some(true), [None, None])

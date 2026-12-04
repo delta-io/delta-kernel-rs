@@ -65,6 +65,20 @@ pub enum SchemaChange {
     SetNotNull { column: ColumnName },
 }
 
+impl SchemaChange {
+    /// The path of the field that this change is about.
+    pub fn column(&self) -> &ColumnName {
+        match self {
+            Self::AddColumn { column, .. }
+            | Self::DropColumn { column }
+            | Self::RenameColumn { column, .. }
+            | Self::ChangeColumnType { column, .. }
+            | Self::SetNullable { column }
+            | Self::SetNotNull { column } => column,
+        }
+    }
+}
+
 /// Returns the changes between the schema `before`, of a table with the column mapping mode
 /// `before_mode`, and the schema `after`, of the same table with the mode `after_mode`.
 ///

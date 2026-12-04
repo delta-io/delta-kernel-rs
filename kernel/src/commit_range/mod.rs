@@ -22,20 +22,20 @@
 //!
 //! # Commit summaries
 //!
-//! With the experimental `declarative-cdf-in-dev` feature, `CommitRange::get_commit_summary_plan`
+//! With the experimental `declarative-cdf-in-dev` feature, `CommitRange::commit_summaries`
 //! describes each commit of the range without exposing its actions: its version and timestamp,
 //! the table's schema and partition columns, the schema changes it made, whether it changed data,
 //! how many files it added and removed, and the operation and metrics its writer recorded. Prefer
-//! it to [`CommitRange::commits`] when a connector needs these facts for many commits and can
-//! execute a declarative plan: the plan can read the commit files in parallel, where the iterator
-//! reads them one at a time.
+//! it to [`CommitRange::commits`] when a connector needs these facts for many commits and its
+//! engine provides a [`PlanExecutor`](crate::plans::PlanExecutor): the executor can read the
+//! commit files in parallel, where the iterator reads them one at a time.
 //!
-//! Summarizing takes two steps. The connector executes the returned plan with its own query
-//! engine, then hands the rows back to kernel, which validates every commit in ascending version
-//! order and returns the summaries in the range's [`CommitOrdering`]. Kernel checks what the Delta
-//! protocol defines, namely that it can read each commit's protocol and metadata and which
-//! timestamp a commit has. Connector policy stays with the connector: whether a schema change is
-//! compatible with a read, and which change data feed processing a range of commits needs.
+//! Kernel builds a declarative plan over the commit files, has the engine's plan executor run
+//! it, validates every commit in ascending version order, and returns the summaries in the
+//! range's [`CommitOrdering`]. Kernel checks what the Delta protocol defines, namely that it can
+//! read each commit's protocol and metadata and which timestamp a commit has. Connector policy
+//! stays with the connector: whether a schema change is compatible with a read, and which change
+//! data feed processing a range of commits needs.
 //!
 //! # Example
 //! ```no_run
@@ -82,7 +82,7 @@ use delta_kernel_derive::internal_api;
 #[cfg(feature = "declarative-cdf-in-dev")]
 pub use schema_changes::SchemaChange;
 #[cfg(feature = "declarative-cdf-in-dev")]
-pub use summary::{CommitSummary, CommitSummaryPlan, TableState};
+pub use summary::{CommitSummary, TableState};
 use url::Url;
 
 use crate::actions::{
@@ -234,7 +234,13 @@ impl CommitRange {
                     CommitOrdering::DescendingOrder => (self.end_version, "end_version"),
                 };
                 let table_config = snapshot.table_configuration();
-                self.ensure_table_at(table_config, "snapshot", anchor_version, anchor_name)?;
+                self.ensure_table_at(
+                    table_config,
+                    snapshot.version(),
+                    "snapshot",
+                    anchor_version,
+                    anchor_name,
+                )?;
                 (
                     Some(table_config.protocol().clone()),
                     Some(table_config.metadata().clone()),
@@ -266,12 +272,13 @@ impl CommitRange {
         Ok(())
     }
 
-    /// Checks that `table_config` is the configuration of this range's table at `anchor_version`
-    /// and that kernel can scan the table. In errors, `state_name` names where the configuration
-    /// comes from and `anchor_name` names the anchor.
+    /// Checks that `table_config` is the configuration of this range's table at `version`, that
+    /// `version` is `anchor_version`, and that kernel can scan the table. In errors, `state_name`
+    /// names where the configuration comes from and `anchor_name` names the anchor.
     fn ensure_table_at(
         &self,
         table_config: &TableConfiguration,
+        version: Version,
         state_name: &str,
         anchor_version: Version,
         anchor_name: &str,
@@ -283,10 +290,9 @@ impl CommitRange {
                 self.table_root,
             ))));
         }
-        if table_config.version() != anchor_version {
+        if version != anchor_version {
             return Err(Error::Kernel(KernelError::CommitRange(format!(
-                "{state_name} version {} does not match {anchor_name} ({anchor_version})",
-                table_config.version(),
+                "{state_name} version {version} does not match {anchor_name} ({anchor_version})",
             ))));
         }
         table_config.ensure_operation_supported(Operation::Scan)
