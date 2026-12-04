@@ -466,6 +466,67 @@ async fn with_schema_rejects_widening_a_partition_column() -> Result<()> {
 }
 
 #[tokio::test]
+async fn with_schema_assigns_ids_only_to_new_fields_without_annotations() -> Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let v0 = cm_table(&table_path, engine.as_ref(), "name", &[])?;
+    let old_max = max_column_id(&v0);
+    let supplied_id = old_max + 5;
+
+    // `c` and `e.f` have no annotations. `d` has its own ID and physical name.
+    let bare_struct = StructField::nullable(
+        "e",
+        StructType::try_new([StructField::nullable("f", DataType::STRING)])?,
+    );
+    let target = [
+        StructField::nullable("c", DataType::STRING),
+        new_field("d", DataType::STRING, true, supplied_id),
+        bare_struct,
+    ]
+    .into_iter()
+    .fold(v0.schema().as_ref().clone(), |schema, field| {
+        with_field_appended(&schema, field)
+    });
+    let v1 = alter_to(&v0, target, engine.as_ref())?;
+
+    let schema = v1.schema();
+    let d = schema.field("d").expect("supplied field");
+    assert_eq!(d.column_mapping_id(), Some(supplied_id));
+    assert_eq!(
+        d.get_config_value(&ColumnMetadataKey::ColumnMappingPhysicalName),
+        Some(&MetadataValue::String(format!("col-new-{supplied_id}")))
+    );
+
+    let DataType::Struct(e) = schema.field("e").expect("added struct").data_type() else {
+        panic!("e is a struct")
+    };
+    let assigned = [
+        schema.field("c").expect("added field"),
+        schema.field("e").expect("added struct"),
+        e.field("f").expect("added nested field"),
+    ];
+    let mut assigned_ids: Vec<i64> = assigned
+        .iter()
+        .map(|field| field.column_mapping_id().expect("assigned ID"))
+        .collect();
+    for field in assigned {
+        let physical_name = field
+            .get_config_value(&ColumnMetadataKey::ColumnMappingPhysicalName)
+            .expect("assigned physical name");
+        assert!(
+            matches!(physical_name, MetadataValue::String(name) if name.starts_with("col-")
+                && !name.starts_with("col-new-"))
+        );
+    }
+    // New IDs start after the largest supplied ID, so they are not equal to it.
+    assert!(assigned_ids.iter().all(|id| *id > supplied_id));
+    assigned_ids.sort();
+    assigned_ids.dedup();
+    assert_eq!(assigned_ids.len(), 3);
+    assert_eq!(max_column_id(&v1), *assigned_ids.last().unwrap());
+    Ok(())
+}
+
+#[tokio::test]
 async fn with_schema_widens_clustering_column() -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     create_table(&table_path, base_schema(), "Test/1.0", true)
@@ -522,8 +583,21 @@ fn add_with_default(schema: &StructType, max_id: i64) -> StructType {
     with_field_appended(schema, field)
 }
 
-fn add_without_id(schema: &StructType, _max_id: i64) -> StructType {
-    with_field_appended(schema, StructField::nullable("c", DataType::STRING))
+fn add_with_only_id(schema: &StructType, max_id: i64) -> StructType {
+    let field = StructField::nullable("c", DataType::STRING).add_metadata([(
+        ColumnMetadataKey::ColumnMappingId.as_ref(),
+        MetadataValue::Number(max_id + 1),
+    )]);
+    with_field_appended(schema, field)
+}
+
+fn add_bare_struct_with_partial_child(schema: &StructType, max_id: i64) -> StructType {
+    let child = StructField::nullable("x", DataType::STRING).add_metadata([(
+        ColumnMetadataKey::ColumnMappingId.as_ref(),
+        MetadataValue::Number(max_id + 1),
+    )]);
+    let parent = StructField::nullable("c", StructType::try_new([child]).unwrap());
+    with_field_appended(schema, parent)
 }
 
 /// Makes an array column with its own ID and the nested ID `element_id` for the element.
@@ -608,7 +682,11 @@ fn change_physical_name(schema: &StructType, _max_id: i64) -> StructType {
 #[case::add_id_not_above_max(add_id_not_above_max, "must be greater than")]
 #[case::add_reusing_physical_name(add_reusing_physical_name, "already used")]
 #[case::add_with_default(add_with_default, "CURRENT_DEFAULT")]
-#[case::add_without_id(add_without_id, "missing column mapping ID")]
+#[case::add_with_only_id(add_with_only_id, "both a column mapping ID and a physical name")]
+#[case::add_bare_struct_with_partial_child(
+    add_bare_struct_with_partial_child,
+    "both a column mapping ID and a physical name"
+)]
 #[case::add_with_nested_ids(add_with_nested_ids, "delta.columnMapping.nested.ids")]
 #[case::tighten_nullability(tighten_nullability, "nullable to non-nullable")]
 #[case::change_string_to_int(change_string_to_int, "does not allow this type change")]
