@@ -17,11 +17,13 @@ use crate::expressions::joined_column_name;
 /// Represents the difference between two schemas
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SchemaDiff {
-    /// Fields that were added in the new schema. A common field that moved into the subtree of an
-    /// added field is in `updated_fields`.
+    /// Fields that were added in the new schema. A common field whose parent changed to a new
+    /// field is in `updated_fields`. A field added inside that common field is not listed,
+    /// because it is in the subtree of the added field.
     pub(crate) added_fields: Vec<FieldChange>,
-    /// Fields that were removed from the original schema. A common field that moved out of the
-    /// subtree of a removed field is in `updated_fields`.
+    /// Fields that were removed from the original schema. A common field whose parent was a
+    /// removed field is in `updated_fields`. A field removed from that common field is not listed,
+    /// because it was in the subtree of the removed field.
     pub(crate) removed_fields: Vec<FieldChange>,
     /// Fields that were modified between schemas
     pub(crate) updated_fields: Vec<FieldUpdate>,
@@ -118,8 +120,8 @@ impl SchemaDiff {
         self.added_fields.len() + self.removed_fields.len() + self.updated_fields.len()
     }
 
-    /// Returns true if the diff has an added non-nullable field, or an update that is a type
-    /// change, a metadata change, a move, or tightened nullability.
+    /// Returns true if the diff has an added non-nullable field, or an update with a breaking
+    /// change type (see `is_breaking_change_type`).
     pub(crate) fn has_breaking_changes(&self) -> bool {
         self.breaking_changes
     }
@@ -2847,6 +2849,7 @@ mod tests {
 
     #[test]
     fn test_field_moved_between_parents_is_reported() {
+        // GIVEN: two fields swap parents
         let before = schema! {
             (create_field_with_id("s1", schema! {
                 (create_field_with_id("x", DataType::INTEGER, true, 3)),
@@ -2864,18 +2867,25 @@ mod tests {
             }, true, 2)),
         };
 
+        // WHEN: the schemas are compared
         let diff = SchemaDiff::new(&before, &after).unwrap();
+
+        // THEN: only the expected changes are reported
         assert!(diff.added_fields.is_empty());
         assert!(diff.removed_fields.is_empty());
-        assert_eq!(diff.updated_fields.len(), 2);
-        for update in &diff.updated_fields {
-            assert_eq!(update.change_types, vec![FieldChangeType::ParentChanged]);
-        }
+        assert_eq!(
+            updates_by_path(&diff),
+            HashMap::from([
+                (column_name!("s1.y"), vec![FieldChangeType::ParentChanged]),
+                (column_name!("s2.x"), vec![FieldChangeType::ParentChanged]),
+            ])
+        );
         assert!(diff.has_breaking_changes());
     }
 
     #[test]
     fn test_field_moved_into_added_struct_is_reported() {
+        // GIVEN: a field that moves into a new struct
         let before = schema! {
             (create_field_with_id("x", DataType::INTEGER, true, 1)),
         };
@@ -2885,7 +2895,10 @@ mod tests {
             }, true, 2)),
         };
 
+        // WHEN: the schemas are compared
         let diff = SchemaDiff::new(&before, &after).unwrap();
+
+        // THEN: only the expected changes are reported
         assert_eq!(diff.added_fields.len(), 1);
         assert_eq!(diff.added_fields[0].path, column_name!("s"));
         assert_eq!(diff.updated_fields.len(), 1);
@@ -2905,6 +2918,7 @@ mod tests {
 
     #[test]
     fn test_fields_swapped_between_map_key_and_value_are_reported() {
+        // GIVEN: two structs that swap places between a map key and a map value
         let key_struct =
             |name, id| schema! { (create_field_with_id(name, DataType::INTEGER, true, id)) };
         let before = schema! {
@@ -2924,7 +2938,10 @@ mod tests {
             )),
         };
 
+        // WHEN: the schemas are compared
         let diff = SchemaDiff::new(&before, &after).unwrap();
+
+        // THEN: only the expected changes are reported
         assert!(diff.added_fields.is_empty());
         assert!(diff.removed_fields.is_empty());
         assert_eq!(
@@ -2944,6 +2961,7 @@ mod tests {
 
     #[test]
     fn test_field_moved_out_of_removed_struct_is_reported() {
+        // GIVEN: a field that moves out of a struct that is removed
         let before = schema! {
             (create_field_with_id("s", schema! {
                 (create_field_with_id("x", DataType::INTEGER, true, 2)),
@@ -2953,7 +2971,10 @@ mod tests {
             (create_field_with_id("x", DataType::INTEGER, true, 2)),
         };
 
+        // WHEN: the schemas are compared
         let diff = SchemaDiff::new(&before, &after).unwrap();
+
+        // THEN: only the expected changes are reported
         assert!(diff.added_fields.is_empty());
         assert_eq!(diff.removed_fields.len(), 1);
         assert_eq!(diff.removed_fields[0].path, column_name!("s"));
@@ -2965,13 +2986,17 @@ mod tests {
 
     #[test]
     fn test_field_moved_into_array_element_is_reported() {
+        // GIVEN: a struct that becomes the element type of an array field
         let inner = schema! { (create_field_with_id("x", DataType::INTEGER, true, 2)) };
         let before = schema! { (create_field_with_id("c", inner.clone(), true, 1)) };
         let after = schema! {
             (create_field_with_id("c", ArrayType::new(inner, true), true, 1)),
         };
 
+        // WHEN: the schemas are compared
         let diff = SchemaDiff::new(&before, &after).unwrap();
+
+        // THEN: only the expected changes are reported
         assert!(diff.added_fields.is_empty());
         assert!(diff.removed_fields.is_empty());
         assert_eq!(
@@ -2988,7 +3013,8 @@ mod tests {
 
     #[test]
     fn test_only_the_moved_field_is_reported_in_an_added_struct() {
-        // `x` moves into the added struct `s`. `y` stays under `x`, and `z` is added under `x`.
+        // GIVEN: `x` moves into the added struct `s`. `y` stays under `x`, and `z` is added under
+        // `x`.
         let before = schema! {
             (create_field_with_id("x", schema! {
                 (create_field_with_id("y", DataType::INTEGER, true, 5)),
@@ -3003,7 +3029,10 @@ mod tests {
             }, true, 2)),
         };
 
+        // WHEN: the schemas are compared
         let diff = SchemaDiff::new(&before, &after).unwrap();
+
+        // THEN: only the expected changes are reported
         // `z` is in the subtree of the added `s`, so it is not reported separately.
         assert_eq!(diff.added_fields.len(), 1);
         assert_eq!(diff.added_fields[0].path, column_name!("s"));
@@ -3011,6 +3040,37 @@ mod tests {
         assert_eq!(
             updates_by_path(&diff),
             HashMap::from([(column_name!("s.x"), vec![FieldChangeType::ParentChanged])])
+        );
+    }
+
+    #[test]
+    fn test_only_the_reparented_field_is_reported_from_a_removed_struct() {
+        // `x` moves out of the removed struct `s`. `y` stays under `x`, and `z` is removed from
+        // `x`.
+        let before = schema! {
+            (create_field_with_id("s", schema! {
+                (create_field_with_id("x", schema! {
+                    (create_field_with_id("y", DataType::INTEGER, true, 5)),
+                    (create_field_with_id("z", DataType::INTEGER, true, 4)),
+                }, true, 2)),
+            }, true, 1)),
+        };
+        let after = schema! {
+            (create_field_with_id("x", schema! {
+                (create_field_with_id("y", DataType::INTEGER, true, 5)),
+            }, true, 2)),
+        };
+
+        // WHEN: the schemas are compared
+        let diff = SchemaDiff::new(&before, &after).unwrap();
+
+        // THEN: `z` is in the subtree of the removed `s`, so it is not reported separately
+        assert!(diff.added_fields.is_empty());
+        assert_eq!(diff.removed_fields.len(), 1);
+        assert_eq!(diff.removed_fields[0].path, column_name!("s"));
+        assert_eq!(
+            updates_by_path(&diff),
+            HashMap::from([(column_name!("x"), vec![FieldChangeType::ParentChanged])])
         );
     }
 
@@ -3057,18 +3117,26 @@ mod tests {
         #[case] before: StructType,
         #[case] after: StructType,
     ) {
+        // GIVEN: two schemas with the same fields in a different order
+        // WHEN: the schemas are compared
         let diff = SchemaDiff::new(&before, &after).unwrap();
+
+        // THEN: the diff is empty
         assert!(diff.is_empty(), "unexpected changes: {diff:?}");
     }
 
     #[test]
     fn test_renaming_a_parent_does_not_move_its_fields() {
+        // GIVEN: a parent that is renamed and has unchanged children
         let before =
             schema! { (create_field_with_id("s", xy_struct(("x", 2), ("y", 3)), true, 1)) };
         let after =
             schema! { (create_field_with_id("renamed", xy_struct(("x", 2), ("y", 3)), true, 1)) };
 
+        // WHEN: the schemas are compared
         let diff = SchemaDiff::new(&before, &after).unwrap();
+
+        // THEN: only the expected changes are reported
         assert!(diff.added_fields.is_empty());
         assert!(diff.removed_fields.is_empty());
         assert_eq!(
