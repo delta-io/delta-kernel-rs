@@ -502,22 +502,29 @@ fn try_new_update_table<MODE: ExecutionMode>(
     )?;
 
     let is_alter = operation == UpdateTableOperation::AlterTable;
-    let has_schema_changes = schema_changes.is_some() || target_schema.is_some();
+    let has_incremental_schema_changes = schema_changes.is_some();
     let effective_table_config = match schema_changes {
         Some(changes) => apply_schema_changes(effective_table_config, changes)?,
         None => effective_table_config,
     };
+    // ALTER TABLE always emits Metadata. A data operation emits it only if the schema or the
+    // configuration changes.
+    let mut has_target_schema_changes = false;
     let effective_table_config = match target_schema {
         Some(schema) => {
             validate_schema_change_supported(&effective_table_config)?;
-            evolve_table_config_to_schema(
+            let evolved = evolve_table_config_to_schema(
                 &effective_table_config,
                 &schema,
                 clustering_columns.as_deref(),
-            )?
+            )?;
+            has_target_schema_changes =
+                is_alter || has_schema_changes_since(&evolved, read_snapshot.table_configuration());
+            evolved
         }
         None => effective_table_config,
     };
+    let has_schema_changes = has_incremental_schema_changes || has_target_schema_changes;
     let properties_added = if properties_added.is_empty() {
         HashMap::new()
     } else {
@@ -569,6 +576,16 @@ fn try_new_update_table<MODE: ExecutionMode>(
             commit_timestamp,
         )
     })
+}
+
+/// Returns `true` if the schema, including the field order, or the configuration differs. The
+/// comparison does not use the schema string, because its key order is not stable.
+fn has_schema_changes_since(evolved: &TableConfiguration, read: &TableConfiguration) -> bool {
+    evolved
+        .logical_schema()
+        .fields()
+        .ne(read.logical_schema().fields())
+        || evolved.metadata().configuration() != read.metadata().configuration()
 }
 
 fn apply_schema_changes(

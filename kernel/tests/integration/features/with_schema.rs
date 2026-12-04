@@ -21,8 +21,8 @@ use serde_json::json;
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
 use test_utils::{
-    assert_result_error_with_message, create_table_and_load_snapshot, test_table_setup,
-    write_batch_to_table,
+    assert_result_error_with_message, create_table_and_load_snapshot, read_actions_from_commit,
+    test_table_setup, write_batch_to_table,
 };
 
 type TestEngine = Arc<DefaultEngine<TokioBackgroundExecutor>>;
@@ -164,14 +164,14 @@ fn cm_table(
 async fn with_schema_adds_drops_renames_and_relaxes_in_one_commit(
     #[values("name", "id")] cm_mode: &str,
 ) -> Result<()> {
+    // GIVEN: a table with data. The data file has null values in `extra` and `s`.
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let v0 = cm_table(&table_path, engine.as_ref(), cm_mode, &[])?;
-    // The data file has null values in `extra` and `s`.
     let v1 = write_ids(&v0, &engine, vec![1, 2]).await?;
     let old_max = max_column_id(&v1);
 
-    // Rename `name` to `full_name`, drop `extra`, add a top-level and a nested column, and add a
-    // comment.
+    // WHEN: one commit renames `name` to `full_name`, drops `extra`, adds a top-level and a nested
+    // column, and adds a comment
     let target = map_fields(&v1.schema(), |field| match field.name().as_str() {
         "extra" => None,
         "name" => Some(field.with_name("full_name")),
@@ -192,6 +192,9 @@ async fn with_schema_adds_drops_renames_and_relaxes_in_one_commit(
     );
 
     let v2 = alter_to(&v1, target.clone(), engine.as_ref())?;
+
+    // THEN: the new schema is in the commit and in a fresh snapshot, and `maxColumnId` covers the
+    // new IDs
     let fresh: SnapshotRef = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     for snapshot in [&v2, &fresh] {
         assert_eq!(snapshot.version(), 2);
@@ -199,7 +202,7 @@ async fn with_schema_adds_drops_renames_and_relaxes_in_one_commit(
         assert_eq!(max_column_id(snapshot), old_max + 2);
     }
 
-    // The renamed column keeps its data because its physical name does not change.
+    // AND: the renamed column keeps its data because its physical name does not change
     let batches = read_all(&fresh, &engine)?;
     let mut full_names = Vec::new();
     for batch in &batches {
@@ -237,6 +240,133 @@ async fn with_schema_during_write_exposes_new_schema_to_write_state() -> Result<
     assert!(write_context.logical_data_schema().contains("country"));
     let post = txn.commit(engine.as_ref())?.unwrap_post_commit_snapshot();
     assert!(post.schema().contains("country"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn with_schema_relaxes_nullability_and_rejects_tightening() -> Result<()> {
+    // GIVEN: a table with a required column and an array that cannot hold null elements
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let schema = Arc::new(StructType::try_new([
+        StructField::not_null("id", DataType::INTEGER),
+        StructField::nullable("arr", ArrayType::new(DataType::INTEGER, false)),
+    ])?);
+    let v0 = create_table_and_load_snapshot(
+        &table_path,
+        schema,
+        engine.as_ref(),
+        &[("delta.columnMapping.mode", "name")],
+    )?;
+
+    // WHEN: both become nullable
+    let target = map_fields(&v0.schema(), |field| {
+        Some(match field.name().as_str() {
+            "id" => StructField {
+                nullable: true,
+                ..field.clone()
+            },
+            _ => with_data_type(field, ArrayType::new(DataType::INTEGER, true)),
+        })
+    });
+    let v1 = alter_to(&v0, target, engine.as_ref())?;
+
+    // THEN: the commit and a fresh snapshot have the nullable types
+    let fresh: SnapshotRef = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    for snapshot in [&v1, &fresh] {
+        let schema = snapshot.schema();
+        assert!(schema.field("id").unwrap().is_nullable());
+        assert_eq!(
+            schema.field("arr").map(StructField::data_type),
+            Some(&DataType::from(ArrayType::new(DataType::INTEGER, true)))
+        );
+    }
+
+    // AND: making the array elements non-nullable again is rejected
+    let tightened = map_field(&v1.schema(), "arr", |field| {
+        with_data_type(field, ArrayType::new(DataType::INTEGER, false))
+    });
+    assert_result_error_with_message(build_alter(&v1, tightened, engine.as_ref()), "non-nullable");
+    Ok(())
+}
+
+#[tokio::test]
+async fn with_schema_keeps_file_column_and_adds_a_field() -> Result<()> {
+    // GIVEN: a table with a file column
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let schema = Arc::new(StructType::try_new([
+        StructField::nullable("id", DataType::INTEGER),
+        StructField::nullable("f", DataType::file_type()),
+    ])?);
+    let v0 = create_table_and_load_snapshot(
+        &table_path,
+        schema,
+        engine.as_ref(),
+        &[("delta.columnMapping.mode", "name")],
+    )?;
+
+    // WHEN: the target schema has the same file column and a new field
+    let target = with_field_appended(
+        &v0.schema(),
+        new_field("c", DataType::STRING, true, max_column_id(&v0) + 1),
+    );
+    let v1 = alter_to(&v0, target, engine.as_ref())?;
+
+    // THEN: the file column does not change and the new field exists
+    assert_eq!(v1.schema().field("f"), v0.schema().field("f"));
+    assert!(v1.schema().contains("c"));
+    Ok(())
+}
+
+#[rstest]
+#[case::alter_table(UpdateTableOperation::AlterTable, false, true)]
+#[case::write(UpdateTableOperation::Write, true, false)]
+#[tokio::test]
+async fn with_schema_with_the_current_schema_writes_metadata_only_for_alter_table(
+    #[case] operation: UpdateTableOperation,
+    #[case] data_change: bool,
+    #[case] expect_metadata: bool,
+) -> Result<()> {
+    // GIVEN: a table
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let v0 = cm_table(&table_path, engine.as_ref(), "name", &[])?;
+
+    // WHEN: a transaction sets the schema that the table already has
+    let post = v0
+        .clone()
+        .update_table(operation, "test-engine", data_change)
+        .with_schema(v0.schema())
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_post_commit_snapshot();
+
+    // THEN: only ALTER TABLE writes a Metadata action
+    let metadata = read_actions_from_commit(post.table_root(), 1, "metaData")?;
+    assert_eq!(metadata.len(), usize::from(expect_metadata));
+    Ok(())
+}
+
+#[tokio::test]
+async fn with_schema_reordering_fields_writes_metadata_in_a_data_operation() -> Result<()> {
+    // GIVEN: a table
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let v0 = cm_table(&table_path, engine.as_ref(), "name", &[])?;
+
+    // WHEN: a data operation sets the same fields in a different order
+    let reordered = StructType::try_new(v0.schema().fields().cloned().rev())?;
+    let post = v0
+        .clone()
+        .update_table(UpdateTableOperation::Write, "test-engine", true)
+        .with_schema(Arc::new(reordered.clone()))
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_post_commit_snapshot();
+
+    // THEN: the commit has a Metadata action with the new order
+    assert_eq!(
+        read_actions_from_commit(post.table_root(), 1, "metaData")?.len(),
+        1
+    );
+    assert_eq!(post.schema().as_ref(), &reordered);
     Ok(())
 }
 
@@ -316,6 +446,26 @@ fn move_nested_field_to_root(schema: &StructType, max_id: i64) -> StructType {
     with_field_appended(&schema, moved.with_name("a"))
 }
 
+fn wrap_existing_column_in_new_struct(schema: &StructType, max_id: i64) -> StructType {
+    let wrapped = schema.field("id").unwrap().clone();
+    let wrapper = new_field(
+        "w",
+        StructType::try_new([wrapped]).unwrap(),
+        true,
+        max_id + 1,
+    );
+    let without_id = map_fields(schema, |field| {
+        (field.name() != "id").then(|| field.clone())
+    });
+    with_field_appended(&without_id, wrapper)
+}
+
+fn add_current_default(schema: &StructType, _max_id: i64) -> StructType {
+    map_field(schema, "id", |field| {
+        field.clone().add_metadata([("CURRENT_DEFAULT", "1")])
+    })
+}
+
 fn add_identity_annotation(schema: &StructType, _max_id: i64) -> StructType {
     map_field(schema, "id", |field| {
         field
@@ -344,6 +494,8 @@ fn change_physical_name(schema: &StructType, _max_id: i64) -> StructType {
 #[case::change_string_to_int(change_string_to_int, "type changes are not supported")]
 #[case::widen_int_to_long(widen_int_to_long, "type changes are not supported")]
 #[case::move_nested_field_to_root(move_nested_field_to_root, "different parent")]
+#[case::wrap_existing_column_in_new_struct(wrap_existing_column_in_new_struct, "different parent")]
+#[case::add_current_default(add_current_default, "does not support allowColumnDefaults")]
 #[case::add_identity_annotation(add_identity_annotation, "delta.identity.start")]
 #[case::change_physical_name(change_physical_name, "inconsistent physical names")]
 #[tokio::test]
