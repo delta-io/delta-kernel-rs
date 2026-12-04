@@ -43,6 +43,22 @@ impl std::fmt::Debug for MeteredStorageHandler {
     }
 }
 
+/// Emits one `StorageReadCompleted` span for a single-file read. Like `copy_atomic`, it emits for
+/// every call, including failed ones. A failed call counts as zero files and zero bytes.
+fn emit_small_read_span(operation_id: MetricId, start: Instant, result: &KernelResult<Bytes>) {
+    let (num_files, bytes_read) = match result {
+        Ok(bytes) => (1, bytes.len() as u64),
+        Err(_) => (0, 0),
+    };
+    emit_storage_span(
+        operation_id,
+        StorageReadCompleted::NAME,
+        start.elapsed(),
+        num_files,
+        bytes_read,
+    );
+}
+
 impl StorageHandler for MeteredStorageHandler {
     fn list_from(
         &self,
@@ -111,6 +127,28 @@ impl StorageHandler for MeteredStorageHandler {
             StorageReadCompleted::NAME,
             start,
         )))
+    }
+
+    fn read_small_file(&self, file: FileSlice) -> KernelResult<Bytes> {
+        let operation_id = MetricId::new();
+        let start = Instant::now();
+        let result = self.inner.read_small_file(file);
+        emit_small_read_span(operation_id, start, &result);
+        result
+    }
+
+    fn read_small_file_with_cancellation(
+        &self,
+        file: FileSlice,
+        cancellation_token: Option<CancellationTokenRef>,
+    ) -> KernelResult<Bytes> {
+        let operation_id = MetricId::new();
+        let start = Instant::now();
+        let result = self
+            .inner
+            .read_small_file_with_cancellation(file, cancellation_token);
+        emit_small_read_span(operation_id, start, &result);
+        result
     }
 
     fn copy_atomic(&self, src: &Url, dest: &Url) -> KernelResult<()> {

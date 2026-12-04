@@ -41,13 +41,7 @@ pub(crate) fn try_read_crc_file(
     let storage = engine.storage_handler();
     let url = crc_path.location.as_url().clone();
     let data = storage
-        .read_files(vec![(url, None)])
-        .inspect_err(record_storage_failure)?
-        .next()
-        .ok_or_else(|| {
-            record_failure_reason(CrcReadFailureReason::Empty);
-            KernelError::generic("CRC file read returned no data")
-        })?
+        .read_small_file((url, None))
         .inspect_err(record_storage_failure)?;
     tracing::Span::current().record("bytes_read", data.len() as u64);
     Crc::try_from_json_bytes(&data, crc_path.version).inspect_err(|_| {
@@ -295,7 +289,7 @@ mod tests {
 
     #[rstest]
     #[case::empty_file(ReadBehavior::Data(b""), CrcReadFailureReason::Empty)]
-    #[case::empty_iterator(ReadBehavior::EmptyIterator, CrcReadFailureReason::Empty)]
+    #[case::empty_iterator(ReadBehavior::EmptyIterator, CrcReadFailureReason::Error)]
     #[case::whitespace(ReadBehavior::Data(b" \n"), CrcReadFailureReason::Parsing)]
     #[case::malformed(ReadBehavior::Data(b"invalid"), CrcReadFailureReason::Parsing)]
     #[case::missing_fields(ReadBehavior::Data(b"{}"), CrcReadFailureReason::Parsing)]

@@ -571,9 +571,9 @@ pub struct CrcReadSuccess {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub enum CrcReadFailureReason {
-    /// Storage reported that the CRC file was absent.
+    /// The read failed with FileNotFoundError.
     NotFound,
-    /// Storage returned no data or a zero-byte file.
+    /// The file was empty.
     Empty,
     /// The CRC contents could not be parsed or validated.
     Parsing,

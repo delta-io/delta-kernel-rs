@@ -108,9 +108,7 @@ fn crc_write_reports_utf8_bytes_and_completes_while_snapshot_is_alive(
     let path = ParsedLogPath::new_crc(updated.table_root(), updated.version())?;
     let data = engine
         .storage_handler()
-        .read_files(vec![(path.location, None)])?
-        .next()
-        .unwrap()?;
+        .read_small_file((path.location, None))?;
     let text = std::str::from_utf8(&data).unwrap();
     assert!(text.contains("café"));
     assert!(text.len() > text.chars().count());

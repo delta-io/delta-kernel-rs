@@ -1634,9 +1634,9 @@ impl fmt::Display for CrcReadSuccess {
 #[strum(serialize_all = "snake_case")]
 #[non_exhaustive]
 pub enum CrcReadFailureReason {
-    /// Storage reported that the requested CRC file was absent.
+    /// The read failed with [`crate::KernelError::FileNotFound`].
     NotFound,
-    /// Storage returned no data or a zero-byte file.
+    /// The file was empty.
     Empty,
     /// The file could not be decoded or failed CRC validation.
     Parsing,
@@ -1692,8 +1692,6 @@ pub enum LastCheckpointReadOutcome {
     /// The hint was parsed and retained. It may still name a checkpoint the caller cannot use.
     Success,
     /// Storage reported that the hint file was absent.
-    ///
-    /// An iterator-level file-not-found returns no hint; a top-level storage error propagates.
     NotFound,
     /// The hint was empty, malformed, or discarded by hint validation.
     Invalid,

@@ -198,7 +198,7 @@ snapshot build's operation and correlation IDs.
 | `JsonReadCompleted` | `num_files`, `bytes_read` | One `JsonHandler::read_json_files` call completed. `bytes_read` is the sum of on-disk file sizes. |
 | `ParquetReadCompleted` | `num_files`, `bytes_read` | One `ParquetHandler::read_parquet_files` call completed. `bytes_read` is the sum of on-disk file sizes. |
 | `CrcReadSuccess` | `ctx.operation_id`, `ctx.correlation_id`, `duration`, `bytes_read` | One CRC file read and parsed successfully. `bytes_read` is the raw byte count from storage. |
-| `CrcReadFailure` | `ctx.operation_id`, `ctx.correlation_id`, `reason` | An attempted CRC read failed. The reason distinguishes missing files, empty reads, parsing or validation failures, storage errors, and cancellation. An unset or unrecognized reason reports `error`. Non-cancellation failures allow log replay. |
+| `CrcReadFailure` | `ctx.operation_id`, `ctx.correlation_id`, `reason` | An attempted CRC read failed. The reason distinguishes missing files, empty files, parsing or validation failures, storage errors, and cancellation. An unset or unrecognized reason reports `error`. Non-cancellation failures allow log replay. |
 
 > [!NOTE]
 > If you implement a custom `JsonHandler` or `ParquetHandler`, call
@@ -218,10 +218,9 @@ and number of domains returned.
 
 Use [LastCheckpointReadCompleted](https://docs.rs/delta_kernel/latest/delta_kernel/metrics/struct.LastCheckpointReadCompleted.html)
 to count `_last_checkpoint` read attempts and record their duration by outcome. A missing or invalid
-hint normally leads to log listing. A file-not-found error returned directly by storage propagates
-instead of falling back, but still reports `NotFound`. Use snapshot events to measure snapshot
-failures separately from hint availability. The hint event shares the snapshot build's
-`ctx.operation_id` and optional `ctx.correlation_id`.
+hint normally leads to log listing. A missing hint reports `NotFound`. Use snapshot events to
+measure snapshot failures separately from hint availability. The hint event shares the snapshot
+build's `ctx.operation_id` and optional `ctx.correlation_id`.
 
 ### Checksum write events
 

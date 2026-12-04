@@ -46,8 +46,8 @@ mod update_table;
 mod write_validation;
 
 /// The encoded commit actions, plus the state the post-commit CRC and snapshot are built from.
-struct CommitBatches<'a> {
-    actions: Box<dyn KernelResultIterator<FilteredEngineData> + 'a>,
+struct CommitBatches {
+    actions: Box<dyn KernelResultIterator<FilteredEngineData>>,
     dm_changes: Vec<DomainMetadata>,
     /// The `checkpoint` action this commit writes, if any (adaptiveMetadata).
     #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -57,7 +57,7 @@ struct CommitBatches<'a> {
 // =============================================================================
 // Imperative commit APIs
 // =============================================================================
-impl<STATE> Transaction<STATE, Imperative> {
+impl<STATE: 'static> Transaction<STATE, Imperative> {
     /// Consume the transaction and commit it to the table. The result is a result of
     /// [CommitResult] with the following semantics:
     /// - Ok(CommitResult) for either success or a recoverable error (includes the failed
@@ -172,7 +172,7 @@ impl<STATE> Transaction<STATE, Imperative> {
         engine_commit_info: Box<dyn EngineData>,
         commit_info_schema: SchemaRef,
     ) -> Self {
-        self.engine_commit_info = Some((engine_commit_info, commit_info_schema));
+        self.engine_commit_info = Some((engine_commit_info.into(), commit_info_schema));
         self
     }
 
@@ -185,14 +185,14 @@ impl<STATE> Transaction<STATE, Imperative> {
     pub fn add_files(&mut self, add_metadata: Box<dyn EngineData>) {
         self.staged_data_changes
             .add_files_metadata
-            .push(add_metadata);
+            .push(add_metadata.into());
     }
 }
 
 // =============================================================================
 // Imperative action processing
 // =============================================================================
-impl<STATE> Transaction<STATE, Imperative> {
+impl<STATE: 'static> Transaction<STATE, Imperative> {
     /// Submits actions and returns the committer's response with its elapsed time.
     fn perform_commit(
         &self,
@@ -280,7 +280,7 @@ impl<STATE> Transaction<STATE, Imperative> {
             .remove_files_metadata
             .iter()
             .chain(&self.staged_data_changes.dv_matched_files)
-            .any(HasSelectionVector::has_selected_rows);
+            .any(|batch| batch.has_selected_rows());
         require!(
             !removes_data,
             KernelError::invalid_transaction_state(
@@ -346,15 +346,15 @@ impl<STATE> Transaction<STATE, Imperative> {
     /// Encodes actions (both non-file and file) into a committable iterator of EngineData,
     /// retaining per-action errors in the commit iterator. Returns the action iterator with the
     /// domain changes and checkpoint action used by the post-commit CRC and snapshot logic.
-    fn assemble_commit_batches<'a>(
-        &'a self,
-        engine: &'a dyn Engine,
+    fn assemble_commit_batches(
+        &self,
+        engine: &dyn Engine,
         commit_version: Version,
         kernel_commit_info: CommitInfo,
         protocol: Option<&Protocol>,
         metadata: Option<&Metadata>,
         set_transactions: Vec<SetTransaction>,
-    ) -> KernelResult<CommitBatches<'a>> {
+    ) -> KernelResult<CommitBatches> {
         let set_transaction_actions = (!set_transactions.is_empty()).then(|| {
             let rows = set_transactions.into_iter().map(|txn| vec![txn.into()]);
             engine
@@ -383,9 +383,10 @@ impl<STATE> Transaction<STATE, Imperative> {
 
         let dv_update_actions = self.generate_dv_update_actions(engine)?;
 
+        let remove_files_metadata = self.staged_data_changes.remove_files_metadata.clone();
         let remove_actions = self.generate_remove_actions(
             engine,
-            self.staged_data_changes.remove_files_metadata.iter(),
+            remove_files_metadata.into_iter(),
             false, /* has_dv_update_columns */
         )?;
 
@@ -435,7 +436,10 @@ impl<STATE> Transaction<STATE, Imperative> {
     /// Only add files are validated(remove files do not carry statistics).
     ///
     /// [`requires_stats_num_records`]: crate::table_configuration::TableConfiguration::requires_stats_num_records
-    fn validate_add_files_stats(&self, add_files: &[Box<dyn EngineData>]) -> KernelResult<()> {
+    fn validate_add_files_stats(
+        &self,
+        add_files: &[impl AsRef<dyn EngineData>],
+    ) -> KernelResult<()> {
         if add_files.is_empty() {
             return Ok(());
         }
@@ -472,14 +476,11 @@ impl<STATE> Transaction<STATE, Imperative> {
 
     /// Generates add actions and row tracking domain metadata for a commit.
     #[instrument(name = "txn.gen_adds", skip_all, err)]
-    fn generate_adds<'a>(
-        &'a self,
+    fn generate_adds(
+        &self,
         engine: &dyn Engine,
         commit_version: u64,
-    ) -> KernelResult<(
-        EngineDataResultIterator<'a>,
-        Option<RowTrackingDomainMetadata>,
-    )> {
+    ) -> KernelResult<(EngineDataResultIterator, Option<RowTrackingDomainMetadata>)> {
         // Note: this does not require delta.enableRowTracking=true. "supported" is sufficient
         // for writers to assign row IDs.
         let assign_fresh_row_tracking_metadata = self
@@ -501,12 +502,10 @@ impl<STATE> Transaction<STATE, Imperative> {
         if assign_fresh_row_tracking_metadata {
             self.generate_adds_with_row_tracking(engine, commit_version)
         } else {
+            let add_files_metadata = self.staged_data_changes.add_files_metadata.clone();
             let add_actions = build_add_actions(
                 engine,
-                self.staged_data_changes
-                    .add_files_metadata
-                    .iter()
-                    .map(|a| Ok(a.deref())),
+                add_files_metadata.into_iter().map(Ok),
                 false, // no row tracking
                 self.data_change,
             )?;
@@ -521,24 +520,23 @@ impl<STATE> Transaction<STATE, Imperative> {
     /// non-overlapping `baseRowId` ranges in a second pass. The initial high water mark is read
     /// from the snapshot for existing tables, or defaults to -1 for create-table (no prior log
     /// to read from).
-    fn generate_adds_with_row_tracking<'a>(
-        &'a self,
+    fn generate_adds_with_row_tracking(
+        &self,
         engine: &dyn Engine,
         commit_version: i64,
-    ) -> KernelResult<(
-        EngineDataResultIterator<'a>,
-        Option<RowTrackingDomainMetadata>,
-    )> {
+    ) -> KernelResult<(EngineDataResultIterator, Option<RowTrackingDomainMetadata>)> {
         let row_id_high_water_mark = self.read_row_tracking_high_water_mark(engine)?;
 
         // Assign base row IDs starting from the current high water mark.
         let mut row_tracking_visitor = RowTrackingVisitor::new(row_id_high_water_mark);
         let extended_add_files =
+            // Own Arc clones so commit actions do not borrow retryable transaction state.
             self.staged_data_changes
                 .add_files_metadata
-                .iter()
+                .clone()
+                .into_iter()
                 .map(move |add_files_batch| {
-                    row_tracking_visitor.visit_rows_of(add_files_batch.deref())?;
+                    row_tracking_visitor.visit_rows_of(add_files_batch.as_ref())?;
                     let base_row_ids = row_tracking_visitor.take_base_row_ids();
                     let commit_versions = vec![commit_version; base_row_ids.len()];
                     let base_row_ids_array =
@@ -592,14 +590,14 @@ impl<STATE> Transaction<STATE, Imperative> {
     /// [`remove_files`]: Transaction::remove_files
     /// [`update_deletion_vectors`]: Transaction::update_deletion_vectors
     #[instrument(name = "txn.gen_removes", skip_all, err)]
-    fn generate_remove_actions<'a, T>(
-        &'a self,
+    fn generate_remove_actions<T>(
+        &self,
         engine: &dyn Engine,
         remove_files_metadata: T,
         has_dv_update_columns: bool,
-    ) -> KernelResult<impl KernelResultIterator<FilteredEngineData> + use<'a, STATE, T>>
+    ) -> KernelResult<impl KernelResultIterator<FilteredEngineData> + use<STATE, T>>
     where
-        T: Iterator<Item = &'a FilteredEngineData> + Send + 'a,
+        T: Iterator<Item = Arc<FilteredEngineData>> + Send + 'static,
     {
         // Create-table transactions should not have any remove actions.
         // Only error if there are actually files queued for removal.
@@ -659,15 +657,15 @@ impl<STATE> Transaction<STATE, Imperative> {
 
 /// Transforms add file metadata into commit-ready add actions by converting stats to JSON and
 /// setting the `dataChange` field.
-fn build_add_actions<'a, I, T>(
+fn build_add_actions<I, T>(
     engine: &dyn Engine,
     add_files_metadata: I,
     row_tracking: bool,
     data_change: bool,
-) -> KernelResult<impl KernelResultIterator<Box<dyn EngineData>> + use<'a, I, T>>
+) -> KernelResult<impl KernelResultIterator<Box<dyn EngineData>> + use<I, T>>
 where
-    I: KernelResultIterator<T> + 'a,
-    T: Deref<Target = dyn EngineData> + Send + 'a,
+    I: KernelResultIterator<T> + 'static,
+    T: Deref<Target = dyn EngineData> + Send + 'static,
 {
     let evaluation_handler = engine.evaluation_handler();
     let mut last_evaluator: Option<((bool, bool), Arc<dyn ExpressionEvaluator>)> = None;
@@ -1034,6 +1032,7 @@ mod tests {
         match removal {
             DataRemoval::RemoveFile => txn.remove_files(data),
             DataRemoval::DeletionVectorUpdate => {
+                let data = data.into();
                 txn.staged_data_changes.dv_matched_files.push(data)
             }
         }
