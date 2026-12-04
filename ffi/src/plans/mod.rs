@@ -8,10 +8,13 @@ use delta_kernel::plans::PlanExecutorCapabilities;
 use delta_kernel::{Engine, PlanExecutor};
 
 use crate::handle::Handle;
-use crate::plans::executor::{CExecuteOpFn, FfiPlanExecutor, SharedPlanExecutor};
+use crate::plans::executor::{
+    CExecuteOpFn, CExecuteScopedOpFn, FfiPlanExecutor, SharedPlanExecutor,
+};
 use crate::{ErrorAllocators, NullableCvoid, OptionalValue, SharedExternEngine, engine_to_handle};
 
 pub mod executor;
+pub mod file_namer;
 pub mod iter;
 pub mod result;
 
@@ -45,6 +48,8 @@ impl From<FfiPlanExecutorCapabilities> for PlanExecutorCapabilities {
 ///
 /// The returned handle can be consumed by [`get_plan_based_engine`] or released with
 /// [`free_plan_executor`].
+/// Operations with filename callbacks return an unsupported error before invoking this callback;
+/// use [`get_scoped_plan_executor`] to execute them.
 ///
 /// # Safety
 /// The `context` pointer MUST be thread-safe (Send + Sync) and MUST remain valid for as long as the
@@ -62,14 +67,43 @@ pub unsafe extern "C" fn get_plan_executor(
     executor.into()
 }
 
-/// Free an executor obtained from [`get_plan_executor`].
+/// Builds an executor that supplies execution-scoped filename bindings alongside plan bytes.
+///
+/// Unlike [`get_plan_executor`], this supports plans containing `FileNamer` markers. The engine
+/// resolves a marker through the borrowed scope and the writer's original plan node index.
+/// Kernel retains that scope through result iterator cleanup. Engines must clone the scope for
+/// asynchronous work that outlives the result; see [`CExecuteScopedOpFn`].
+///
+/// Consume the returned handle with [`get_plan_based_engine`] or release it with
+/// [`free_plan_executor`].
+///
+/// # Safety
+/// `context` may be null; otherwise it must remain valid for every callback and result iterator
+/// that uses it. The callback must remain callable and its state must be Send + Sync, supporting
+/// concurrent execution and filename evaluation. The callback must honor the borrowed scope and
+/// output ownership contracts of [`CExecuteScopedOpFn`]. `capabilities` must be a valid enum value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn get_scoped_plan_executor(
+    context: NullableCvoid,
+    callback: CExecuteScopedOpFn,
+    capabilities: FfiPlanExecutorCapabilities,
+) -> Handle<SharedPlanExecutor> {
+    let executor: Arc<dyn PlanExecutor> = Arc::new(FfiPlanExecutor::new_scoped(
+        context,
+        callback,
+        capabilities.into(),
+    ));
+    executor.into()
+}
+
+/// Frees an executor obtained from [`get_plan_executor`] or [`get_scoped_plan_executor`].
 ///
 /// Normally the handle is consumed by [`get_plan_based_engine`] and need not be explicitly freed by
 /// the caller. Use this only when discarding the executor without wrapping it in PlanBasedEngine.
 ///
 /// # Safety
 ///
-/// Caller must pass a valid handle obtained from [`get_plan_executor`] and must not use it
+/// Caller must pass a valid handle obtained from either constructor and must not use it
 /// again afterwards.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn free_plan_executor(executor: Handle<SharedPlanExecutor>) {
@@ -92,7 +126,8 @@ pub unsafe extern "C" fn free_plan_executor(executor: Handle<SharedPlanExecutor>
 /// and callbacks must remain valid for every use and support concurrent calls if shared across
 /// threads.
 ///
-/// Caller must pass a valid [`SharedPlanExecutor`] handle obtained from [`get_plan_executor`]
+/// Caller must pass a valid [`SharedPlanExecutor`] handle obtained from [`get_plan_executor`] or
+/// [`get_scoped_plan_executor`]
 /// and a valid [`ErrorAllocators`]. When `fallback_engine` is [`OptionalValue::Some`], it must
 /// contain a valid [`SharedExternEngine`] handle.
 #[unsafe(no_mangle)]

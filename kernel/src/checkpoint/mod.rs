@@ -125,7 +125,7 @@ use crate::actions::{
     SIDECAR_FIELD,
 };
 use crate::engine_data::FilteredEngineData;
-use crate::expressions::Scalar;
+use crate::expressions::{ColumnName, Scalar};
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::log_replay::HasSelectionVector;
 use crate::path::{self, ParsedLogPath};
@@ -135,8 +135,8 @@ use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
 use crate::table_properties::TableProperties;
 use crate::{
-    Engine, EngineData, FileMeta, KernelError, KernelResult, KernelResultIterator, Result, Version,
-    version_as_i64,
+    DeltaError, Engine, EngineData, FileMeta, KernelError, KernelResult, KernelResultIterator,
+    Result, Version, version_as_i64,
 };
 
 pub(crate) mod collation_stats;
@@ -151,6 +151,8 @@ mod types;
 
 pub use info::{CheckpointInfo, CheckpointKind};
 use metrics::{CheckpointMetrics, CheckpointPhase};
+#[cfg(feature = "declarative-plans")]
+pub use plan::CheckpointPlan;
 use sidecar::{SidecarSplitter, SingleSidecarDataIterator, create_sidecar_action_batch};
 pub use types::SelectedCheckpointType;
 #[cfg(test)]
@@ -166,6 +168,9 @@ pub(crate) mod tests;
 /// more details.
 ///
 /// Construct via [`LastCheckpointHintStats::from_reconciliation_state`].
+/// Conversions from [`StructData`](crate::expressions::StructData) or [`Scalar::Struct`]
+/// require non-null `LONG` fields named `numActions`, `sizeInBytes`, and `numOfAddFiles`.
+/// [`CheckpointWriter::finalize`] checks numeric consistency.
 ///
 /// # Note
 /// This is intended for sophisticated connectors that customize how checkpoints are
@@ -174,7 +179,7 @@ pub(crate) mod tests;
 /// checkpoint writing end-to-end.
 ///
 /// [Last Checkpoint File Schema]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#last-checkpoint-file-schema
-#[derive(Debug)]
+#[derive(Debug, delta_kernel_derive::ToSchema, delta_kernel_derive::TryFromStructData)]
 pub struct LastCheckpointHintStats {
     /// The total number of actions stored in the checkpoint (including actions created
     /// outside the reconciliation iterator, e.g. sidecar actions).
@@ -234,6 +239,22 @@ impl LastCheckpointHintStats {
             num_of_add_files: state.add_actions_count(),
         })
     }
+
+    fn validate(&self, version: Version) -> Result<()> {
+        if self.num_actions < 0
+            || self.size_in_bytes < 0
+            || self.num_of_add_files < 0
+            || self.num_of_add_files > self.num_actions
+            || self.num_actions - self.num_of_add_files < 2
+        {
+            return Err(DeltaError::log_failed_integrity(
+                version,
+                &format!("Invalid checkpoint statistics: {self:?}"),
+            )
+            .into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -285,7 +306,7 @@ pub enum CheckpointSpec {
 ///
 /// Note: "File actions" here means `add` and `remove` actions. "Non-file actions" means
 /// the rest (`protocol`, `metaData`, `txn`, etc.).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum V2CheckpointConfig {
     /// Write a V2 checkpoint without sidecar files.
     NoSidecar,
@@ -374,6 +395,8 @@ pub struct CheckpointWriter {
 
     schema_context: CheckpointSchemaContext,
     read_schema: SchemaRef,
+    #[cfg(feature = "declarative-plans")]
+    v2_checkpoint_config: V2CheckpointConfig,
 }
 
 impl RetentionCalculator for CheckpointWriter {
@@ -385,28 +408,9 @@ impl RetentionCalculator for CheckpointWriter {
 impl CheckpointWriter {
     /// Creates a new [`CheckpointWriter`] for the given snapshot.
     pub(crate) fn try_new(snapshot: SnapshotRef, engine: &dyn Engine) -> Result<Self> {
-        snapshot
-            .table_configuration()
-            .ensure_read_write_supported()?;
-
-        ensure_standalone_checkpoint_supported(snapshot.table_configuration())?;
-
-        // We disallow checkpointing if the Snapshot is not published. If we didn't, this could
-        // create gaps in the version history, thereby breaking old readers.
-        snapshot.log_segment().validate_published()?;
-
+        Self::validate_checkpoint_snapshot(&snapshot)?;
         let schema_context = Self::checkpoint_schema_context(&snapshot, engine)?;
-        let read_schema = build_checkpoint_read_schema(
-            &schema_context.checkpoint_base_schema,
-            &schema_context.stats_schema,
-            schema_context.partition_schema.as_deref(),
-        )?;
-        Ok(Self {
-            version: version_as_i64(snapshot.version())?,
-            snapshot,
-            schema_context,
-            read_schema,
-        })
+        Ok(Self::from_schema_context(snapshot, schema_context)?)
     }
 
     /// Returns the URL where the checkpoint file should be written.
@@ -554,6 +558,9 @@ impl CheckpointWriter {
 
     /// Finalizes checkpoint creation by saving metadata about the checkpoint.
     ///
+    /// Returns `DELTA_TXN_LOG_FAILED_INTEGRITY` for negative statistics or counts that leave
+    /// fewer than two non-Add actions.
+    ///
     /// # Important
     /// This method **must** be called only after:
     /// 1. The checkpoint data iterator has been fully exhausted
@@ -572,7 +579,9 @@ impl CheckpointWriter {
         self,
         engine: &dyn Engine,
         last_checkpoint_stats: &LastCheckpointHintStats,
-    ) -> KernelResult<()> {
+    ) -> Result<()> {
+        last_checkpoint_stats.validate(self.snapshot.version())?;
+
         // Skip writing `_last_checkpoint` if the existing hint already points to a newer
         // checkpoint, to avoid regressing the hint.
         let checkpoint_version = self.snapshot.version();
@@ -787,10 +796,55 @@ impl CheckpointWriter {
         })
     }
 
-    /// Helper for computing the checkpoint schema context from the snapshot and engine.
+    fn validate_checkpoint_snapshot(snapshot: &SnapshotRef) -> Result<()> {
+        snapshot
+            .table_configuration()
+            .ensure_read_write_supported()?;
+
+        ensure_standalone_checkpoint_supported(snapshot.table_configuration())?;
+
+        // We disallow checkpointing if the Snapshot is not published. If we didn't, this could
+        // create gaps in the version history, thereby breaking old readers.
+        snapshot.log_segment().validate_published()?;
+
+        Ok(())
+    }
+
+    fn from_schema_context(
+        snapshot: SnapshotRef,
+        schema_context: CheckpointSchemaContext,
+    ) -> KernelResult<Self> {
+        let read_schema = build_checkpoint_read_schema(
+            &schema_context.checkpoint_base_schema,
+            &schema_context.stats_schema,
+            schema_context.partition_schema.as_deref(),
+        )?;
+        Ok(Self {
+            version: version_as_i64(snapshot.version())?,
+            snapshot,
+            schema_context,
+            read_schema,
+            #[cfg(feature = "declarative-plans")]
+            v2_checkpoint_config: V2CheckpointConfig::NoSidecar,
+        })
+    }
+
     fn checkpoint_schema_context(
         snapshot: &SnapshotRef,
         engine: &dyn Engine,
+    ) -> KernelResult<CheckpointSchemaContext> {
+        let physical_clustering_columns =
+            snapshot.reader().get_physical_clustering_columns(engine)?;
+        Self::checkpoint_schema_context_with_clustering_columns(
+            snapshot,
+            physical_clustering_columns.as_deref(),
+        )
+    }
+
+    /// Assembles checkpoint schemas using already-resolved physical clustering paths.
+    fn checkpoint_schema_context_with_clustering_columns(
+        snapshot: &SnapshotRef,
+        physical_clustering_columns: Option<&[ColumnName]>,
     ) -> KernelResult<CheckpointSchemaContext> {
         let tc = snapshot.table_configuration();
         let config = StatsTransformConfig::from_table_properties(snapshot.table_properties());
@@ -803,15 +857,11 @@ impl CheckpointWriter {
             CHECKPOINT_ACTIONS_SCHEMA_V1.clone()
         };
 
-        // Get clustering columns so they are always included in stats per the Delta protocol.
-        let physical_clustering_columns =
-            snapshot.reader().get_physical_clustering_columns(engine)?;
-
         // Get stats schema from table configuration.
         // This already excludes partition columns and applies column mapping.
         let stats_schema = tc
             .stats_schema_builder()
-            .with_required_physical_columns(physical_clustering_columns.as_deref())
+            .with_required_physical_columns(physical_clustering_columns)
             .build()?;
         // Build partition schema for partitionValues_parsed (None for non-partitioned tables)
         let partition_schema = tc.build_partition_values_parsed_schema();

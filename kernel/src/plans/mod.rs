@@ -117,11 +117,13 @@ use std::sync::LazyLock;
 use url::Url;
 
 mod builder;
+mod file_namer;
 pub mod ir;
 pub mod proto;
 
 pub use builder::PlanBuilder;
 use bytes::Bytes;
+pub use file_namer::FileNamer;
 pub use ir::nodes::{RelationId, RelationRef};
 pub use ir::plan::Plan;
 pub use ir::{IoOperation, Operation};
@@ -195,7 +197,7 @@ pub trait PlanExecutorExt: PlanExecutor {
     ///
     /// Supports numbers, booleans, strings, binary, dates, string lists, string maps, and nested
     /// structs with fields. Null structs mask their children, including required fields.
-    /// List elements and map values must be non-nullable in the schema, even for empty streams.
+    /// List elements must be non-nullable in the schema; string-map values may be nullable.
     /// String-list source schemas must declare non-null elements; batches are also checked.
     /// Required nulls and null string-list elements return errors. Null map entries are dropped;
     /// duplicate-key results are unspecified. Other collections, decimals, and timestamps are

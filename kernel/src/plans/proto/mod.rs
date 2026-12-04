@@ -12,6 +12,18 @@
 //!   per-variant payload messages).
 //! - [`operation`] -- mirror of `kernel/src/plans/ir/operation.rs` (`Operation`, `IoOperation`, and
 //!   the I/O payload messages).
+//!
+//! # File namer bindings
+//!
+//! A multi-file writer's `FileNamer` message identifies behavior supplied by Kernel; it does not
+//! contain executable code. Resolve it using the writer's original index in `Plan.nodes` and the
+//! owning operation's resource scope. Preserve that binding when optimizing or cloning the engine
+//! plan. Keep the scope alive while execution or result cleanup can invoke the namer, including
+//! from concurrent tasks. A missing marker or resource is unsupported; do not substitute a name.
+//!
+//! Rust executors access the callable directly on the writer. FFI executors use the scoped
+//! plan-execution callback and its shared namer handle. Protobuf bytes alone cannot carry a Rust
+//! callable, so the bytes-only FFI executor rejects operations that require namer bindings.
 
 pub mod schema {
     include!(concat!(env!("OUT_DIR"), "/delta.kernel.schema.rs"));
