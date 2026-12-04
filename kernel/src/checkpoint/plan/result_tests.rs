@@ -12,7 +12,7 @@ use crate::engine::arrow_utils::parse_json_impl;
 use crate::expressions::TryFromStructRows;
 use crate::schema::{DataType, StructField, StructType, ToSchema};
 use crate::table_features::TableFeature;
-use crate::{EngineData, KernelResult, KernelResultIterator};
+use crate::{EngineData, KernelError, KernelResult, KernelResultIterator};
 
 fn result_rows() -> KernelResult<Vec<Value>> {
     let metadata = serde_json::to_value(crate::checkpoint::tests::create_metadata_action())?;
@@ -89,20 +89,23 @@ fn checkpoint_result_rejects_invalid_payloads(
 }
 
 #[rstest]
-#[case::empty(0, Some("0 rows"))]
-#[case::complete(1, None)]
-#[case::duplicate(2, Some("at least 2 rows"))]
+#[case::empty(0, false, Some("0 rows"))]
+#[case::complete(1, false, None)]
+#[case::duplicate(2, false, Some("at least 2 rows"))]
+#[case::late_error(1, true, Some("late checkpoint result error"))]
 fn checkpoint_result_requires_one_complete_row(
     #[case] count: usize,
+    #[case] late_error: bool,
     #[case] expected_error: Option<&str>,
     #[values(1, usize::MAX)] rows_per_batch: usize,
 ) -> KernelResult<()> {
-    // GIVEN: zero, one or two complete write descriptors, possibly in separate batches.
+    // GIVEN: zero, one or two complete write descriptors, with optional batch splits or late errors.
     let row = result_rows()?.remove(0);
     let rows = vec![row; count];
     // WHEN: the complete result stream is collected.
-    let result =
-        CheckpointResult::collect_batches(result_batches(result_batch(&rows)?, rows_per_batch));
+    let batches = result_batches(result_batch(&rows)?, rows_per_batch)
+        .chain(late_error.then(|| Err(KernelError::generic("late checkpoint result error"))));
+    let result = CheckpointResult::collect_batches(batches);
     // THEN: exactly one complete descriptor is required and its payload values are retained.
     if let Some(message) = expected_error {
         ::test_utils::assert_result_error_with_message(result, message);
