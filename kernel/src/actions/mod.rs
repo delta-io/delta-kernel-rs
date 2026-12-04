@@ -17,9 +17,9 @@ use self::deletion_vector::DeletionVectorDescriptor;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::amt_path_util::amt_manifest_filemeta;
 #[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::expressions::Scalar;
-#[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::expressions::{ArrayData, StructData};
+use crate::expressions::ArrayData;
+use crate::expressions::{Scalar, StructData};
+use crate::schema::derive_macro_utils::StructDataFields;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::schema::{ArrayType, DataType, schema};
 use crate::schema::{
@@ -587,6 +587,51 @@ impl Metadata {
     }
 }
 
+/// Raw form of [`Metadata`] that a typed plan result decodes from a commit's `metaData` action.
+/// Unlike the schema of [`Metadata`], its schema lets `format.options` and `configuration` be
+/// null. Both read as empty, like in [`visitors::visit_metadata_at`].
+#[derive(Debug, ToSchema, TryFromStructData)]
+#[cfg_attr(test, derive(Default))]
+#[internal_api]
+#[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+pub(crate) struct MetadataRaw {
+    id: String,
+    name: Option<String>,
+    description: Option<String>,
+    format: FormatRaw,
+    schema_string: String,
+    partition_columns: Vec<String>,
+    created_time: Option<i64>,
+    configuration: Option<HashMap<String, String>>,
+}
+
+/// Raw form of [`Format`] within a [`MetadataRaw`].
+#[derive(Debug, ToSchema, TryFromStructData)]
+#[cfg_attr(test, derive(Default))]
+struct FormatRaw {
+    provider: String,
+    options: Option<HashMap<String, String>>,
+}
+
+/// Like [`Metadata::try_new_from_data`], this does not validate the result as table state.
+impl From<MetadataRaw> for Metadata {
+    fn from(metadata: MetadataRaw) -> Self {
+        Self {
+            id: metadata.id,
+            name: metadata.name,
+            description: metadata.description,
+            format: Format {
+                provider: metadata.format.provider,
+                options: metadata.format.options.unwrap_or_default(),
+            },
+            schema_string: Arc::new(metadata.schema_string),
+            partition_columns: metadata.partition_columns,
+            created_time: metadata.created_time,
+            configuration: metadata.configuration.unwrap_or_default(),
+        }
+    }
+}
+
 #[derive(
     Default, Debug, Clone, PartialEq, Eq, ToSchema, IntoStructData, Serialize, Deserialize,
 )]
@@ -893,6 +938,35 @@ impl Protocol {
     }
 }
 
+/// Decodes a `protocol` action from a struct row with the schema of [`Protocol`] and validates
+/// it with [`Protocol::try_new`], like the JSON-replay path.
+impl TryFrom<StructData> for Protocol {
+    type Error = KernelError;
+
+    fn try_from(value: StructData) -> KernelResult<Self> {
+        let mut fields = StructDataFields::try_new(value, Self::schema_ref())?;
+        let min_reader_version = fields.take_field("minReaderVersion")?;
+        let min_writer_version = fields.take_field("minWriterVersion")?;
+        let reader_features: Option<Vec<String>> = fields.take_field("readerFeatures")?;
+        let writer_features: Option<Vec<String>> = fields.take_field("writerFeatures")?;
+        fields.finish()?;
+        Self::try_new(
+            min_reader_version,
+            min_writer_version,
+            reader_features,
+            writer_features,
+        )
+    }
+}
+
+impl TryFrom<Scalar> for Protocol {
+    type Error = KernelError;
+
+    fn try_from(value: Scalar) -> KernelResult<Self> {
+        StructData::try_from(value)?.try_into()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, ToSchema, IntoStructData)]
 #[internal_api]
 #[cfg_attr(test, derive(Serialize, Default), serde(rename_all = "camelCase"))]
@@ -1023,7 +1097,7 @@ impl CommitInfo {
 ///
 /// [Iceberg V4 metadata RFC]: https://github.com/delta-io/delta/blob/master/protocol_rfcs/iceberg-v4-metadata.md#backreferences
 #[cfg(feature = "adaptive-metadata-in-dev")]
-#[derive(Debug, Clone, PartialEq, Eq, ToSchema, IntoStructData, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, ToSchema, IntoStructData, TryFromStructData, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 #[internal_api]
@@ -1036,7 +1110,7 @@ pub(crate) struct BackReference {
     pub(crate) pos: i32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, ToSchema, IntoStructData, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, ToSchema, IntoStructData, TryFromStructData, Deserialize)]
 #[cfg_attr(test, derive(Serialize, Default))]
 #[serde(rename_all = "camelCase")]
 #[internal_api]
@@ -1245,7 +1319,7 @@ impl Add {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, ToSchema, IntoStructData, TryFromStructData)]
 #[internal_api]
 #[cfg_attr(test, derive(Serialize, Default), serde(rename_all = "camelCase"))]
 pub(crate) struct Remove {
@@ -1977,7 +2051,9 @@ impl CheckpointAction {
 /// file actions. This action is only allowed in checkpoints following the V2 spec.
 ///
 /// [More info]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#sidecar-file-information
-#[derive(ToSchema, IntoStructData, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    ToSchema, IntoStructData, Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TryFromStructData,
+)]
 #[serde(rename_all = "camelCase")]
 #[internal_api]
 pub(crate) struct Sidecar {
@@ -2039,7 +2115,7 @@ impl Sidecar {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[internal_api]
-#[derive(Constructor, IntoStructData, ToSchema)]
+#[derive(Constructor, IntoStructData, ToSchema, TryFromStructData)]
 pub(crate) struct CheckpointMetadata {
     /// The version of the V2 spec checkpoint.
     ///
@@ -2206,6 +2282,9 @@ mod tests {
     use crate::schema::{DataType, MapType, StructField, schema, schema_ref};
     use crate::unit_test_utils::assert_result_error_with_message;
     use crate::{DeltaErrorCondition, Error, create_row};
+
+    #[cfg(all(feature = "declarative-plans", feature = "arrow-expression"))]
+    mod plan_results;
 
     #[rstest]
     #[case::add(ADD_NAME, Some("path"))]
