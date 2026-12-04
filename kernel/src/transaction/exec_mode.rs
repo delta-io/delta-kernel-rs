@@ -4,6 +4,7 @@ use std::sync::Arc;
 use super::Transaction;
 use crate::EngineData;
 use crate::engine_data::FilteredEngineData;
+use crate::log_replay::HasSelectionVector;
 #[cfg(feature = "declarative-plans")]
 use crate::plans::RelationRef;
 
@@ -25,6 +26,10 @@ pub(crate) trait StagedDataChanges {
     fn has_removes(&self) -> bool;
     /// Whether any DV-update inputs are staged, including batches with no matched rows.
     fn has_dv_inputs(&self) -> bool;
+    /// Whether any add batch has a row. An add batch has no selection vector.
+    fn has_selected_adds(&self) -> bool;
+    /// Whether any remove batch has a selected row.
+    fn has_selected_removes(&self) -> bool;
     /// Whether any DV updates may affect files and require validation.
     fn has_dv_updates(&self) -> bool;
 }
@@ -69,6 +74,18 @@ impl StagedDataChanges for Imperative {
         !self.dv_matched_files.is_empty()
     }
 
+    fn has_selected_adds(&self) -> bool {
+        self.add_files_metadata
+            .iter()
+            .any(|batch| !batch.is_empty())
+    }
+
+    fn has_selected_removes(&self) -> bool {
+        self.remove_files_metadata
+            .iter()
+            .any(|batch| batch.has_selected_rows())
+    }
+
     fn has_dv_updates(&self) -> bool {
         self.num_dv_updates > 0
     }
@@ -86,6 +103,16 @@ impl StagedDataChanges for Declarative {
 
     fn has_dv_inputs(&self) -> bool {
         !self.dv_updates.is_empty()
+    }
+
+    fn has_selected_adds(&self) -> bool {
+        // Relation row counts are unknown until execution, so this matches `has_adds`.
+        self.has_adds()
+    }
+
+    fn has_selected_removes(&self) -> bool {
+        // Relation row counts are unknown until execution, so this matches `has_removes`.
+        self.has_removes()
     }
 
     fn has_dv_updates(&self) -> bool {
