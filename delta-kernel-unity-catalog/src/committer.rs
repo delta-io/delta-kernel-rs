@@ -14,8 +14,8 @@ use delta_kernel::{
 };
 use tracing::{debug, info};
 use unity_catalog_delta_client_api::{
-    Commit, DeltaTableRequirement, DeltaTableUpdate, LoadTableClient, TableIdentifier,
-    UpdateTableClient, UpdateTableRequest,
+    Commit, DeltaTableRequirement, DeltaTableUpdate, Error as ClientError, LoadTableClient,
+    TableIdentifier, UpdateTableClient, UpdateTableRequest,
 };
 
 use crate::constants::{
@@ -238,8 +238,13 @@ impl<C: LoadTableClient + UpdateTableClient> UCCommitter<C> {
             Ok(_) => Ok(CommitResponse::Committed {
                 file_meta: committed,
             }),
-            // TODO(#2970): classify version conflicts as CommitResponse::Conflict so the
-            // transaction layer can rebase/retry, instead of collapsing every error to Generic.
+            Err(ClientError::CommitVersionAlreadyExists { version })
+                if u64::try_from(version).ok() == Some(commit_metadata.version()) =>
+            {
+                Ok(CommitResponse::Conflict {
+                    version: commit_metadata.version(),
+                })
+            }
             Err(e) => Err(DeltaError::Generic(format!("UC update_table error: {e}"))),
         }
     }
@@ -360,6 +365,7 @@ mod tests {
     #[derive(Default)]
     struct MockUpdateTableClient {
         requests: Mutex<Vec<UpdateTableRequest>>,
+        error: Mutex<Option<ClientError>>,
     }
 
     impl LoadTableClient for MockUpdateTableClient {
@@ -381,7 +387,7 @@ mod tests {
             request: UpdateTableRequest,
         ) -> Result<()> {
             self.requests.lock().unwrap().push(request);
-            Ok(())
+            self.error.lock().unwrap().take().map_or(Ok(()), Err)
         }
     }
 
@@ -474,6 +480,48 @@ mod tests {
                 )
             }
         }
+    }
+
+    #[rstest]
+    #[case::imperative(CommitStyle::Imperative)]
+    #[cfg_attr(
+        feature = "declarative-plans",
+        case::declarative(CommitStyle::Declarative)
+    )]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_matching_catalog_version_rejections_become_conflicts(
+        #[case] style: CommitStyle,
+        #[values(Some(1), Some(2), Some(-1), None)] rejected_version: Option<i64>,
+    ) {
+        // GIVEN: the catalog rejects a proposal at version 1 with a typed or opaque error.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let table_root = url::Url::from_directory_path(tmp_dir.path()).unwrap();
+        fs::create_dir_all(tmp_dir.path().join("_delta_log/_staged_commits")).unwrap();
+        let committer = test_committer();
+        *committer.table_client.error.lock().unwrap() = Some(match rejected_version {
+            Some(version) => ClientError::CommitVersionAlreadyExists { version },
+            None => ClientError::Generic("Unknown acceptance".to_string()),
+        });
+        let engine = DefaultEngine::builder(Arc::new(LocalFileSystem::new())).build();
+
+        // WHEN: the committer submits one attempt without fetching catalog history.
+        let result = commit_with_style(
+            &committer,
+            &engine,
+            style,
+            catalog_managed_commit_metadata(table_root, 1),
+        );
+
+        // THEN: only a confirmed rejection at the submitted version permits conflict recovery.
+        if rejected_version == Some(1) {
+            assert!(matches!(
+                result,
+                Ok(CommitResponse::Conflict { version: 1 })
+            ));
+        } else {
+            assert!(result.is_err());
+        }
+        assert_eq!(committer.table_client.requests.lock().unwrap().len(), 1);
     }
 
     #[rstest]

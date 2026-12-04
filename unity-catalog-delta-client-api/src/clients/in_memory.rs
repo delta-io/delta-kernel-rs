@@ -43,6 +43,18 @@ impl TableData {
             Error::UnsupportedOperation("add-commit update is required".to_string())
         })?;
 
+        if let Some(accepted) = self
+            .catalog_commits
+            .iter()
+            .find(|entry| entry.version == commit.version)
+        {
+            if accepted.file_name == commit.file_name {
+                return Ok(());
+            }
+            return Err(Error::CommitVersionAlreadyExists {
+                version: commit.version,
+            });
+        }
         let expected_version = self.max_ratified_version + 1;
         if commit.version != expected_version {
             return Err(Error::UnsupportedOperation(format!(
@@ -198,6 +210,44 @@ mod tests {
     use crate::models::{DeltaTableRequirement, DeltaTableUpdate};
 
     const TABLE_ID: &str = "test-table-id";
+
+    #[rstest]
+    #[tokio::test]
+    async fn occupied_version_distinguishes_replay_from_another_commit(
+        #[values(false, true)] replay: bool,
+    ) {
+        // GIVEN: version 1 is already accepted and retained by the catalog.
+        let client = InMemoryUpdateTableClient::new();
+        client.create_table(TABLE_ID).unwrap();
+        client
+            .update_table(&target(), commit_request(1, None))
+            .await
+            .unwrap();
+        let before = client.load_table(&target(), TABLE_ID).await.unwrap();
+        let mut request = commit_request(1, Some(1));
+        if !replay {
+            let DeltaTableUpdate::AddCommit { commit } = &mut request.updates[0] else {
+                panic!("add commit expected")
+            };
+            commit.file_name = "different-proposal.json".to_string();
+        }
+
+        // WHEN: a request proposes the occupied version again.
+        let result = client.update_table(&target(), request).await;
+
+        // THEN: replay succeeds, a different proposal conflicts, and neither changes history.
+        if replay {
+            result.unwrap();
+        } else {
+            assert!(matches!(
+                result,
+                Err(Error::CommitVersionAlreadyExists { version: 1 })
+            ));
+        }
+        let after = client.load_table(&target(), TABLE_ID).await.unwrap();
+        assert_eq!(after.latest_table_version, before.latest_table_version);
+        assert_eq!(after.commits, before.commits);
+    }
 
     #[rstest]
     #[case::empty(0, vec![])]
