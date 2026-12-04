@@ -8,6 +8,10 @@
 #[cfg(test)]
 mod winner_check_plan;
 
+// Only the tests use these plans until `detect_conflicts` exists.
+#[cfg(test)]
+mod occ_plan;
+
 #[cfg(test)]
 mod tests;
 
@@ -28,7 +32,13 @@ use delta_kernel::plans::{PlanBuilder, PlanResult};
 #[cfg(test)]
 use delta_kernel::schema::SchemaRef;
 #[cfg(test)]
+use delta_kernel::table_properties::IsolationLevel;
+#[cfg(test)]
+use delta_kernel::transaction::ReadScope;
+#[cfg(test)]
 use delta_kernel::{KernelError, KernelResult, ROW_TRACKING_DOMAIN_NAME, Version};
+#[cfg(test)]
+pub use occ_plan::OccCheck;
 #[cfg(test)]
 pub use winner_check_plan::WinnerRule;
 #[cfg(test)]
@@ -56,6 +66,8 @@ pub struct Conflict {
 pub enum ConflictKind {
     /// The winner breaks a winner rule.
     Winner(WinnerRule),
+    /// The winner's file actions break an OCC check.
+    Occ(OccCheck),
 }
 
 /// Returns the conflict at `version`, with the operation of that winner from `summaries`.
@@ -72,12 +84,21 @@ fn conflict_at(summaries: &[WinnerSummary], version: Version, kind: ConflictKind
     }
 }
 
-/// The facts about T that the winner check plan reads.
+/// The facts about T that the plans read.
 #[cfg(test)]
 #[derive(Debug)]
-struct LoserFacts {
+struct LoserFacts<'a> {
+    /// The table's `delta.isolationLevel`, or Serializable when the property is unset.
+    isolation_level: IsolationLevel,
+    /// At least one of T's file actions has `dataChange=true`.
+    has_data_change: bool,
+    /// T's operation changes data, like Delta Spark's `DeltaOperations.Operation.changesData`.
+    operation_changes_data: bool,
     /// T writes a `metaData` action.
     changes_metadata: bool,
+    /// T writes an action other than a file action, `metaData`, `domainMetadata` or `commitInfo`,
+    /// such as `protocol` or `txn`.
+    has_other_actions: bool,
     /// T removes a file or updates a deletion vector.
     rewrites_files: bool,
     /// The domains that T writes, including the domains of its removal tombstones.
@@ -85,10 +106,12 @@ struct LoserFacts {
     /// The app IDs whose `txn` version T read, plus every app ID that T writes in a `txn` action,
     /// because a writer reads the version first.
     read_app_ids: Vec<String>,
+    /// The reads of T, borrowed from T.
+    read_scope: &'a ReadScope,
 }
 
 #[cfg(test)]
-impl LoserFacts {
+impl LoserFacts<'_> {
     fn written_domains_except_row_tracking(&self) -> impl Iterator<Item = &str> {
         self.written_domains
             .iter()
@@ -170,6 +193,9 @@ fn ensure_no_row_tracking_removal(summaries: &[WinnerSummary]) -> KernelResult<(
     }
     Ok(())
 }
+
+#[cfg(test)]
+const PARTITION_VALUES_FIELD: &str = "partitionValues";
 
 /// The top-level action that a manifest commit writes.
 #[cfg(test)]

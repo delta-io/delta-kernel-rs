@@ -1,15 +1,17 @@
 //! Shared action builders and fixtures.
 
+mod occ_plan;
 mod winner_check_plan;
 
 use std::sync::Arc;
 
 use delta_kernel::committer::{Committer as _, FileSystemCommitter, WinningCommit, WinningCommits};
 use delta_kernel::engine::sync::plan::SyncPlanExecutor;
-use delta_kernel::expressions::Scalar;
+use delta_kernel::expressions::{Expression, PredicateRef, Scalar, lit};
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::plans::{Operation, PlanExecutor as _};
-use delta_kernel::schema::schema;
+use delta_kernel::schema::{PrimitiveType, SchemaRef, schema, schema_ref};
+use delta_kernel::transaction::ReadFiles;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_utils::{
@@ -30,6 +32,9 @@ fn test_engine() -> TestEngine {
 }
 
 const READ_VERSION: Version = 6;
+const DELETED_DATE: &str = "2026-10-01";
+const OTHER_DATE: &str = "2026-10-02";
+const DELETED_FILE: &str = "date=2026-10-01/part-a.parquet";
 
 // === Actions ===
 
@@ -39,6 +44,20 @@ fn commit_info(operation: &str) -> Value {
 
 fn remove(path: &str, data_change: bool) -> Value {
     json!({"remove": {"path": path, "deletionTimestamp": 0, "dataChange": data_change}})
+}
+
+fn add_with_partition_values(path: &str, partition_values: Value) -> Value {
+    json!({"add": {
+        "path": path,
+        "partitionValues": partition_values,
+        "size": 1,
+        "modificationTime": 0,
+        "dataChange": true,
+    }})
+}
+
+fn add(path: &str, date: &str) -> Value {
+    add_with_partition_values(path, json!({"date": date}))
 }
 
 fn protocol() -> Value {
@@ -118,14 +137,56 @@ fn fake_summary(version: Version, operation: &str, is_blind_append: bool) -> Win
     }
 }
 
-/// The facts of a DELETE that writes no metadata, domain or app ID.
-fn default_facts() -> LoserFacts {
+/// A `Files` read scope of `read_files`, under `partition_schema` and `partition_predicate`.
+fn files_scope(
+    read_files: Vec<String>,
+    partition_schema: SchemaRef,
+    partition_predicate: Option<PredicateRef>,
+) -> ReadScope {
+    let table_root = Url::parse("memory:///").unwrap();
+    let mut files = ReadFiles::new(read_files, partition_schema, READ_VERSION, table_root);
+    if let Some(predicate) = partition_predicate {
+        files = files.with_partition_predicate(predicate);
+    }
+    ReadScope::Files(files)
+}
+
+/// The `Files` read scope of a DELETE of partition `DELETED_DATE` that read `read_files`.
+fn deleted_date_scope(read_files: &[&str]) -> ReadScope {
+    files_scope(
+        read_files.iter().map(|path| path.to_string()).collect(),
+        schema_ref! { nullable "date": DATE },
+        Some(equals("date", date(DELETED_DATE))),
+    )
+}
+
+/// The facts of a DELETE under WriteSerializable that reads and rewrites files, with `read_scope`.
+fn partitioned_delete_facts(read_scope: &ReadScope) -> LoserFacts<'_> {
     LoserFacts {
+        isolation_level: IsolationLevel::WriteSerializable,
+        has_data_change: true,
+        operation_changes_data: true,
         changes_metadata: false,
-        rewrites_files: false,
+        has_other_actions: false,
+        rewrites_files: true,
         written_domains: vec![],
         read_app_ids: vec![],
+        read_scope,
     }
+}
+
+/// Makes `facts` an OPTIMIZE, which drops to SnapshotIsolation under WriteSerializable.
+fn make_optimize(facts: &mut LoserFacts<'_>) {
+    facts.has_data_change = false;
+    facts.operation_changes_data = false;
+}
+
+fn equals(column: &str, value: impl Into<Scalar>) -> PredicateRef {
+    Arc::new(Expression::column([column]).eq(lit(value)))
+}
+
+fn date(value: &str) -> Scalar {
+    PrimitiveType::Date.parse_scalar(value).unwrap()
 }
 
 /// Runs the winner check plan on `winners` and reads its summaries.

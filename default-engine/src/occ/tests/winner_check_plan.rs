@@ -32,7 +32,8 @@ fn summaries_with(
     commits: &[(Version, Vec<Value>)],
 ) -> Vec<WinnerSummary> {
     let (_table, winners) = table_winners(READ_VERSION, commits);
-    let mut facts = default_facts();
+    let scope = deleted_date_scope(&[]);
+    let mut facts = partitioned_delete_facts(&scope);
     adjust(&mut facts);
     winner_summaries(&facts, &winners)
 }
@@ -138,7 +139,10 @@ fn empty_winner_commit_fails_winner_summary_check() {
         ],
     );
     assert_result_error_with_message(
-        try_winner_summaries(&default_facts(), &winners),
+        try_winner_summaries(
+            &partitioned_delete_facts(&deleted_date_scope(&[])),
+            &winners,
+        ),
         "Unsupported: Conflict detection read no action from the commit file of \
          version 8",
     );
@@ -160,7 +164,10 @@ fn winner_with_several_commit_infos_fails_winner_summary_check() {
         ],
     );
     assert_result_error_with_message(
-        try_winner_summaries(&default_facts(), &winners),
+        try_winner_summaries(
+            &partitioned_delete_facts(&deleted_date_scope(&[])),
+            &winners,
+        ),
         "Unsupported: Conflict detection can't check the winning commits at \
          versions [8], because each has more than one `commitInfo` action",
     );
