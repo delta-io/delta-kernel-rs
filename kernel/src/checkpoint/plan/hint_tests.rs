@@ -1,19 +1,22 @@
 use std::sync::Arc;
 
+use ::test_utils::table_builder::{LogState, TestTableBuilder};
 use rstest::rstest;
 use serde_json::{Value, json};
 
-use super::write_tests::checkpoint_table;
+use super::write_tests::{checkpoint_table, file_bytes};
 use super::{CHECKPOINT_SCHEMA_THRESHOLD, CheckpointResult};
 use crate::arrow::array::StringArray;
 use crate::checkpoint::CheckpointWriter;
 use crate::checkpoint::tests::assert_checkpoint_integrity_error;
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::arrow_utils::parse_json_impl;
-use crate::expressions::TryFromStructRows;
+use crate::engine::sync::SyncEngine;
+use crate::expressions::{Expression as Expr, TryFromStructRows, col};
 use crate::last_checkpoint_hint::LastCheckpointHint;
+use crate::plans::PlanBuilder;
 use crate::schema::{DataType, StructField, StructType, ToSchema, schema_ref};
-use crate::{EngineData, FileMeta, KernelResult};
+use crate::{Engine, EngineData, KernelResult, Snapshot};
 
 fn result_rows(writer: &CheckpointWriter) -> KernelResult<[Value; 1]> {
     Ok([json!({
@@ -36,12 +39,34 @@ fn checkpoint_result(rows: [Value; 1]) -> KernelResult<CheckpointResult> {
 }
 
 #[rstest]
-#[case::negative_actions([-1, 0, 17], Some("Invalid checkpoint statistics"))]
-#[case::negative_adds([1, -1, 17], Some("Invalid checkpoint statistics"))]
-#[case::too_many_adds([1, 2, 17], Some("Invalid checkpoint statistics"))]
-#[case::too_few_non_adds([2, 1, 17], Some("Invalid checkpoint statistics"))]
+#[case::negative_actions([-1, 0, 17], Some("numActions must be non-negative, got -1"))]
+#[case::minimum_actions(
+    [i64::MIN, i64::MAX, 17],
+    Some(concat!(
+        "got -18446744073709551615 (numActions=-9223372036854775808, ",
+        "numOfAddFiles=9223372036854775807)"
+    ))
+)]
+#[case::negative_adds([1, -1, 17], Some("numOfAddFiles must be non-negative, got -1"))]
+#[case::minimum_adds(
+    [i64::MAX, i64::MIN, 17],
+    Some("numOfAddFiles must be non-negative, got -9223372036854775808")
+)]
+#[case::too_many_adds([1, 2, 17], Some("numOfAddFiles (2) exceeds numActions (1)"))]
+#[case::too_few_non_adds([2, 1, 17], Some("got 1 (numActions=2, numOfAddFiles=1)"))]
 #[case::empty_boundary([2, 0, 17], None)]
-#[case::negative_bytes([1, 0, -1], Some("Invalid checkpoint statistics"))]
+#[case::maximum_actions_boundary([i64::MAX, i64::MAX - 2, 17], None)]
+#[case::negative_bytes([1, 0, -1], Some("sizeInBytes must be non-negative, got -1"))]
+#[case::multiple_failures(
+    [1, 2, -1],
+    Some(concat!(
+        "Checkpoint statistics are incorrect:\n",
+        "\tsizeInBytes must be non-negative, got -1\n",
+        "\tnumOfAddFiles (2) exceeds numActions (1)\n",
+        "\tAt least 2 non-Add actions are required for protocol and metadata; ",
+        "got -1 (numActions=1, numOfAddFiles=2)"
+    ))
+)]
 #[case::short_bytes([2, 0, 16], Some("Checkpoint byte count does not match root file"))]
 #[case::long_bytes([2, 0, 18], Some("Checkpoint byte count does not match root file"))]
 fn checkpoint_statistics_decoder_validates_counts_and_root(
@@ -54,21 +79,22 @@ fn checkpoint_statistics_decoder_validates_counts_and_root(
     let mut rows = result_rows(&writer)?;
     rows[0]["statistics"] =
         json!({"numActions": counts[0], "numOfAddFiles": counts[1], "sizeInBytes": counts[2]});
-    // WHEN: the writer validates the complete result before returning hint bytes.
-    let bytes = writer
-        .checkpoint_hint_from_result(
-            checkpoint_result(rows)?,
-            schema_ref! { nullable "value": LONG },
-        )
-        .map(|(_, bytes)| bytes);
-    // THEN: inconsistent inputs fail with a Delta integrity error; valid inputs describe the hint.
+    // WHEN: the writer validates the complete result.
+    let result = checkpoint_result(rows)?;
+    let validation = result.validate(writer.snapshot.version(), &writer.checkpoint_path()?);
+    // THEN: invalid inputs report integrity failures; valid statistics retain their values.
     if let Some(message) = expected_error {
-        assert_checkpoint_integrity_error(bytes.unwrap_err(), writer.snapshot.version(), message);
+        assert_checkpoint_integrity_error(
+            validation.unwrap_err(),
+            writer.snapshot.version(),
+            message,
+        );
     } else {
-        let hint: LastCheckpointHint = serde_json::from_slice(&bytes?)?;
-        assert_eq!(hint.size, counts[0]);
-        assert_eq!(hint.num_of_add_files, Some(counts[1]));
-        assert_eq!(hint.size_in_bytes, Some(counts[2]));
+        validation?;
+        let stats = result.statistics;
+        assert_eq!(stats.num_actions, counts[0]);
+        assert_eq!(stats.num_of_add_files, counts[1]);
+        assert_eq!(stats.size_in_bytes, counts[2]);
     }
     Ok(())
 }
@@ -107,11 +133,8 @@ fn checkpoint_statistics_decoder_rejects_invalid_root(
     rows[0]["root"]["location"] = json!(writer.snapshot.log_segment().log_root.join(path)?);
     rows[0]["root"]["size"] = json!(size);
     // WHEN: the writer validates the descriptor before returning a hint.
-    let error = writer
-        .checkpoint_hint_from_result(
-            checkpoint_result(rows)?,
-            schema_ref! { nullable "value": LONG },
-        )
+    let error = checkpoint_result(rows)?
+        .validate(writer.snapshot.version(), &writer.checkpoint_path()?)
         .unwrap_err();
     // THEN: the failure identifies checkpoint integrity at this writer's version.
     assert_checkpoint_integrity_error(error, writer.snapshot.version(), expected_error);
@@ -132,16 +155,13 @@ fn checkpoint_result_requires_one_protocol_and_metadata(
     let mut rows = result_rows(&writer)?;
     rows[0]["numProtocols"] = json!(num_protocols);
     rows[0]["numMetadata"] = json!(num_metadata);
-    let error = writer
-        .checkpoint_hint_from_result(
-            checkpoint_result(rows)?,
-            schema_ref! { nullable "value": LONG },
-        )
+    let error = checkpoint_result(rows)?
+        .validate(writer.snapshot.version(), &writer.checkpoint_path()?)
         .unwrap_err();
     assert_checkpoint_integrity_error(
         error,
         writer.snapshot.version(),
-        "Expected one protocol and metadata action",
+        &format!("received protocol={num_protocols}, metadata={num_metadata}"),
     );
     Ok(())
 }
@@ -168,18 +188,67 @@ fn checkpoint_schema_respects_length_limit(
     )])?);
     let (_table, snapshot, engine) = checkpoint_table("empty", None)?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
-    // WHEN: the writer serializes the hint at this schema-size boundary.
-    let bytes = writer.serialize_checkpoint_hint(
-        &crate::checkpoint::LastCheckpointHintStats {
-            num_actions: 2,
-            num_of_add_files: 0,
-            size_in_bytes: 17,
-        },
-        &FileMeta::new(writer.checkpoint_path()?, 19, 17),
-        schema.clone(),
-    )?;
+    // WHEN: the result becomes a hint at this schema-size boundary.
+    let hint = checkpoint_result(result_rows(&writer)?)?
+        .into_last_checkpoint_hint(writer.snapshot.version(), schema.clone())?;
     // THEN: schemas at the inclusive limit are retained, including non-ASCII field names.
-    let hint: LastCheckpointHint = serde_json::from_slice(&bytes)?;
     assert_eq!(hint.checkpoint_schema, included.then_some(schema));
+    Ok(())
+}
+
+#[rstest]
+#[case::invalid_statistics(
+    |row: &mut Value| row["statistics"]["numActions"] = json!(-1),
+    "Checkpoint statistics are incorrect"
+)]
+#[case::invalid_root(
+    |row: &mut Value| row["root"]["location"] = json!("memory:///wrong.parquet"),
+    "Checkpoint root does not match this writer"
+)]
+#[case::missing_file(|_: &mut Value| {}, "not found")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_validates_results_before_skipping_a_newer_hint(
+    #[case] edit: fn(&mut Value),
+    #[case] expected_error: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: an older snapshot that knows about a newer checkpoint hint.
+    let table = TestTableBuilder::new()
+        .with_log_state(LogState::with_latest_version(2).with_checkpoint_at([2]))
+        .build()?;
+    let engine = SyncEngine::new_with_store(table.store().clone());
+    let snapshot = Snapshot::builder_for(table.table_root())
+        .at_version(1)
+        .build(&engine)?;
+    assert_eq!(snapshot.log_segment().last_checkpoint_version(), Some(2));
+    let writer = snapshot.create_checkpoint_writer(&engine)?;
+    let hint_path = LastCheckpointHint::path(&writer.snapshot.log_segment().log_root)?;
+    let previous_hint = file_bytes(&engine, &hint_path)?;
+    assert!(
+        engine
+            .storage_handler()
+            .head(&writer.checkpoint_path()?)
+            .is_err()
+    );
+
+    // WHEN: execution returns invalid metadata or describes a missing checkpoint.
+    let [mut row] = result_rows(&writer)?;
+    edit(&mut row);
+    let schema = CheckpointResult::schema_ref().clone();
+    let plan = PlanBuilder::values(
+        schema_ref! { not_null "json": STRING },
+        vec![vec![row.to_string().into()]],
+    )?
+    .project(Expr::parse_json(col!("json"), schema.clone()), schema)?
+    .build()?;
+    let result = writer.execute_checkpoint_plan(
+        &engine,
+        engine.require_plan_executor()?.as_ref(),
+        plan,
+        schema_ref! { nullable "value": LONG },
+    );
+
+    // THEN: validation still fails, and the newer hint is unchanged.
+    ::test_utils::assert_result_error_with_message(result, expected_error);
+    assert_eq!(file_bytes(&engine, &hint_path)?, previous_hint);
     Ok(())
 }
