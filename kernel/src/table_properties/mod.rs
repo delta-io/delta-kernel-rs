@@ -341,7 +341,7 @@ impl TryFrom<&str> for DataSkippingNumIndexedCols {
 
 /// The isolation level applied during transaction
 #[derive(Debug, EnumString, Default, Copy, Clone, PartialEq, Eq)]
-#[strum(serialize_all = "camelCase")]
+#[strum(serialize_all = "camelCase", ascii_case_insensitive)]
 pub enum IsolationLevel {
     /// The strongest isolation level. It ensures that committed write operations
     /// and all reads are Serializable. Operations are allowed as long as there
@@ -353,8 +353,8 @@ pub enum IsolationLevel {
 
     /// A weaker isolation level than Serializable. It ensures only that the write
     /// operations (that is, not reads) are serializable. However, this is still stronger
-    /// than Snapshot isolation. WriteSerializable is the default isolation level because
-    /// it provides great balance of data consistency and availability for most common operations.
+    /// than Snapshot isolation. It balances data consistency and availability for most common
+    /// operations.
     WriteSerializable,
 
     /// SnapshotIsolation is a guarantee that all reads made in a transaction will see a consistent
@@ -600,6 +600,39 @@ mod tests {
                     .contains_key(COLUMN_MAPPING_MAX_COLUMN_ID)
             );
         }
+    }
+
+    #[rstest]
+    #[case::camel_case_serializable("serializable", Some(IsolationLevel::Serializable))]
+    #[case::pascal_case_serializable("Serializable", Some(IsolationLevel::Serializable))]
+    #[case::pascal_case_write_serializable(
+        "WriteSerializable",
+        Some(IsolationLevel::WriteSerializable)
+    )]
+    #[case::camel_case_write_serializable(
+        "writeSerializable",
+        Some(IsolationLevel::WriteSerializable)
+    )]
+    #[case::pascal_case_snapshot_isolation(
+        "SnapshotIsolation",
+        Some(IsolationLevel::SnapshotIsolation)
+    )]
+    #[case::camel_case_snapshot_isolation(
+        "snapshotIsolation",
+        Some(IsolationLevel::SnapshotIsolation)
+    )]
+    #[case::upper_case_snapshot_isolation(
+        "SNAPSHOTISOLATION",
+        Some(IsolationLevel::SnapshotIsolation)
+    )]
+    #[case::unknown_value_is_unset("ReadCommitted", None)]
+    fn isolation_level_parses_case_insensitively(
+        #[case] value: &str,
+        #[case] expected: Option<IsolationLevel>,
+    ) {
+        let properties = HashMap::from([(ISOLATION_LEVEL.to_string(), value.to_string())]);
+        let parsed = TableProperties::from(properties.iter());
+        assert_eq!(parsed.isolation_level, expected);
     }
 
     #[test]
