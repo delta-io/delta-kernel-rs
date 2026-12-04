@@ -478,6 +478,8 @@ impl SyncPlanExecutor {
                         meta.location, list_files.base_url
                     )));
                 }
+                // The storage handler's list_from contract returns files, not directories.
+                let is_dir = false;
                 // Match Delta action-path encoding so listing and log paths join consistently.
                 let relative_path = uri_encode_path(&raw_relative_path).into_owned();
                 let absolute_path = list_files
@@ -490,6 +492,7 @@ impl SyncPlanExecutor {
                     absolute_path.to_string().into(),
                     relative_path.into(),
                     size.into(),
+                    is_dir.into(),
                     meta.last_modified.into(),
                 ])
             })
@@ -1011,6 +1014,20 @@ mod tests {
                 "part=one/a%20b%25.parquet",
             ]
         );
+        let actual_is_dir: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| {
+                let is_dir = batch
+                    .column(3)
+                    .as_any()
+                    .downcast_ref::<BooleanArray>()
+                    .expect("is_dir is BOOLEAN");
+                (0..is_dir.len())
+                    .map(|row| is_dir.value(row))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(actual_is_dir, vec![false, false, false]);
         Ok(())
     }
 

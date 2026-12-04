@@ -29,6 +29,7 @@ const PATH: &str = "path";
 const ABSOLUTE_PATH: &str = "absolute_path";
 const RELATIVE_PATH: &str = "relative_path";
 const LAST_MODIFIED: &str = "last_modified";
+const IS_DIR: &str = "is_dir";
 const VERSION: &str = "version";
 const DELETION_VECTOR: &str = "deletionVector";
 const DELETION_TIMESTAMP: &str = "deletionTimestamp";
@@ -303,7 +304,10 @@ fn full_candidates(base_url: Url, cutoff_ms: i64) -> KernelResult<PlanBuilder> {
     PlanBuilder::list_files(base_url)?
         .filter(Predicate::and(
             Expr::column([LAST_MODIFIED]).lt(lit(cutoff_ms)),
-            Predicate::not(in_delta_log),
+            Predicate::and(
+                Expr::column([IS_DIR]).eq(lit(false)),
+                Predicate::not(in_delta_log),
+            ),
         ))?
         .project(
             Expr::struct_from([Expr::column([ABSOLUTE_PATH]), Expr::column([RELATIVE_PATH])]),
