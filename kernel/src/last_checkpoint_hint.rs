@@ -60,8 +60,19 @@ pub(crate) struct LastCheckpointHint {
     /// file the hint describes. Absent for V1 / classic checkpoints.
     pub(crate) v2_checkpoint: Option<LastCheckpointV2>,
 
-    /// Format declared by the writer. An absent tag denotes a conventional checkpoint.
-    /// A reader drops hints for formats it cannot interpret.
+    /// The checkpoint format the writer recorded in `_last_checkpoint`.
+    ///
+    /// - An absent `checkpointType` identifies a classic, multi-part, or V2 checkpoint.
+    ///   [`Self::applies_to`] checks whether the hint describes the selected checkpoint.
+    /// - `AdaptiveMetadataTree` identifies a manifest checkpoint. With `adaptive-metadata-in-dev`,
+    ///   `amtCheckpoint` carries the manifest commit version and optional prefetched state.
+    ///   Without that feature, [`Self::try_read`] drops the hint.
+    /// - An unrecognized value, for example from a newer writer, parses as
+    ///   [`CheckpointType::Unknown`]. [`Self::try_read`] drops the whole hint so the reader can
+    ///   discover the snapshot from the log.
+    ///
+    /// Writers omit this field when it is `None`, preserving the conventional hint's JSON format
+    /// with or without manifest support.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) checkpoint_type: Option<CheckpointType>,
 
