@@ -23,12 +23,12 @@ use crate::schema::{DataType, SchemaRef, StructField, schema_ref};
 use crate::table_properties::{COLUMN_MAPPING_MODE, ISOLATION_LEVEL, IsolationLevel};
 #[cfg(feature = "declarative-plans")]
 use crate::transaction::Declarative;
+use crate::transaction::conflict::facts::TxnFacts;
 use crate::transaction::create_table::create_table;
 use crate::transaction::data_layout::DataLayout;
 use crate::transaction::exec_mode::StagedDataChanges as _;
 #[cfg(feature = "declarative-plans")]
 use crate::transaction::test_utils::{TransactionTestHelper, add_dummy_file};
-use crate::transaction::conflict::facts::TxnFacts;
 use crate::transaction::{
     CommitResult, ConflictedTransaction, ReadFiles, ReadScope, Reads, SchemaOperation, Transaction,
     UpdateTableOperation,

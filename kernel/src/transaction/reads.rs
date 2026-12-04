@@ -117,6 +117,8 @@ pub enum ReadScope {
     /// The transaction read only the files of a partition-filtered scan.
     Files(ReadFiles),
     /// The transaction read no files, for example a blind append. Its app IDs still apply.
+    /// Commit records a transaction with this scope that only adds files as a blind append. See
+    /// [`Transaction::set_reads`](super::Transaction::set_reads) for the conditions.
     Nothing,
 }
 

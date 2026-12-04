@@ -1349,8 +1349,13 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     }
 
     /// Generate non-file commit actions as in-memory structs, that can then be encoded into the
-    /// committable format (e.g EngineData)
-    fn prepare_nonfile_actions(&self, engine: &dyn Engine) -> KernelResult<NonfileCommitActions> {
+    /// committable format (e.g EngineData). `is_blind_append` is the effective flag of the commit,
+    /// see [`Self::commit_is_blind_append`].
+    fn prepare_nonfile_actions(
+        &self,
+        engine: &dyn Engine,
+        is_blind_append: bool,
+    ) -> KernelResult<NonfileCommitActions> {
         let set_transactions = self.set_transactions.clone();
         let in_commit_timestamp = self.get_in_commit_timestamp(engine)?;
         let mut kernel_commit_info = CommitInfo::new(
@@ -1358,7 +1363,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             in_commit_timestamp,
             Some(self.operation.to_string()),
             Some(self.engine_info.clone()),
-            self.is_blind_append,
+            is_blind_append,
         );
         kernel_commit_info.txn_id = Some(self.commit_attempts.txn_id().to_string());
         if let Some(operation_parameters) = self.operation_parameters.clone() {
@@ -1392,6 +1397,22 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
                 .then(|| self.effective_table_config.metadata().clone()),
             set_transactions,
         })
+    }
+
+    /// Whether the commit records `commitInfo.isBlindAppend`. The builder's `with_blind_append`
+    /// sets it. Otherwise T must declare `ReadScope::Nothing`, stage only added files with
+    /// `dataChange` true, and change no metadata or protocol. Any other transaction leaves it
+    /// unset, because other writers skip their checks against a blind append. `txn` actions and
+    /// domain metadata don't matter, as in Delta Spark, which decides from the file actions only.
+    pub(super) fn commit_is_blind_append(&self) -> bool {
+        self.is_blind_append
+            || (self.reads.scope() == &ReadScope::Nothing
+                && self.data_change
+                && self.staged_data_changes.has_selected_adds()
+                && !self.staged_data_changes.has_removes()
+                && !self.staged_data_changes.has_dv_inputs()
+                && !self.should_emit_metadata
+                && !self.should_emit_protocol)
     }
 
     /// Returns [`CommitResponse::Committed`] if the commit at `version` is an earlier attempt of
@@ -1477,6 +1498,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
                 self.record_commit_success_metrics(
                     file_stats.as_ref(),
                     num_dv_updates,
+                    self.commit_is_blind_append(),
                     prepare_duration,
                     committer_duration,
                 );
@@ -1510,6 +1532,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         &self,
         file_stats: Option<&FileStatsDelta>,
         num_dv_updates: u64,
+        is_blind_append: bool,
         prepare_duration: Duration,
         committer_duration: Duration,
     ) {
@@ -1521,7 +1544,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             span.record("remove_files_bytes", file_stats.gross_remove_bytes);
         }
         span.record("num_dv_updates", num_dv_updates);
-        span.record("is_blind_append", self.is_blind_append);
+        span.record("is_blind_append", is_blind_append);
         span.record("data_change", self.data_change);
         span.record("operation", self.operation.as_str());
         span.record("prepare_duration_ns", prepare_duration.as_nanos() as u64);
@@ -3446,6 +3469,110 @@ mod tests {
         Ok(())
     }
 
+    // ============================================================================
+    // commit_is_blind_append tests
+    // ============================================================================
+    fn nothing_reads_txn_with_add(
+        data_change: bool,
+    ) -> Result<(Arc<dyn Engine>, Transaction, tempfile::TempDir)> {
+        let (engine, mut txn, tempdir) = create_existing_table_txn_with(data_change, |b| b)?;
+        txn.set_reads(Reads::new(ReadScope::Nothing))?;
+        add_dummy_file(&mut txn);
+        Ok((engine, txn, tempdir))
+    }
+
+    #[test]
+    fn test_commit_is_blind_append_set_for_nothing_reads_with_only_adds() -> Result<()> {
+        let (_engine, txn, _tempdir) = nothing_reads_txn_with_add(true)?;
+        assert!(txn.commit_is_blind_append());
+        Ok(())
+    }
+
+    #[test]
+    fn test_commit_is_blind_append_unset_for_default_whole_table_reads() -> Result<()> {
+        let (_engine, mut txn, _tempdir) = create_existing_table_txn_with(true, |b| b)?;
+        add_dummy_file(&mut txn);
+        assert!(!txn.commit_is_blind_append());
+        Ok(())
+    }
+
+    #[test]
+    fn test_commit_is_blind_append_unset_for_files_scope() -> Result<()> {
+        let (_engine, mut txn, _tempdir) = create_existing_table_txn_with(true, |b| b)?;
+        let snapshot = txn.read_snapshot()?;
+        let files = ReadFiles::new(
+            vec![],
+            schema_ref! {},
+            snapshot.version(),
+            snapshot.table_root().clone(),
+        );
+        txn.set_reads(Reads::new(ReadScope::Files(files)))?;
+        add_dummy_file(&mut txn);
+        assert!(!txn.commit_is_blind_append());
+        Ok(())
+    }
+
+    #[test]
+    fn test_commit_is_blind_append_unset_with_remove() -> Result<()> {
+        let (_engine, mut txn, _tempdir) = nothing_reads_txn_with_add(true)?;
+        let remove_data = FilteredEngineData::with_all_rows_selected(string_array_to_engine_data(
+            StringArray::from(vec!["remove"]),
+        ));
+        txn.remove_files(remove_data);
+        assert!(!txn.commit_is_blind_append());
+        Ok(())
+    }
+
+    #[test]
+    fn test_commit_is_blind_append_unset_with_dv_update() -> Result<()> {
+        let (_engine, mut txn, _tempdir) = nothing_reads_txn_with_add(true)?;
+        let dv_data = FilteredEngineData::with_all_rows_selected(string_array_to_engine_data(
+            StringArray::from(vec!["dv"]),
+        ));
+        txn.staged_data_changes
+            .dv_matched_files
+            .push(dv_data.into());
+        assert!(!txn.commit_is_blind_append());
+        Ok(())
+    }
+
+    #[test]
+    fn test_commit_is_blind_append_unset_without_adds() -> Result<()> {
+        let (_engine, mut txn, _tempdir) = create_existing_table_txn_with(true, |b| b)?;
+        txn.set_reads(Reads::new(ReadScope::Nothing))?;
+        assert!(!txn.commit_is_blind_append());
+        Ok(())
+    }
+
+    #[test]
+    fn test_commit_is_blind_append_unset_without_data_change() -> Result<()> {
+        let (_engine, txn, _tempdir) = nothing_reads_txn_with_add(false)?;
+        assert!(!txn.commit_is_blind_append());
+        Ok(())
+    }
+
+    #[test]
+    fn test_commit_is_blind_append_unset_with_metadata_change() -> Result<()> {
+        let (_engine, mut txn, _tempdir) = create_existing_table_txn_with(true, |b| {
+            b.add_column(crate::schema::StructField::nullable(
+                "new_column",
+                crate::schema::DataType::STRING,
+            ))
+        })?;
+        txn.set_reads(Reads::new(ReadScope::Nothing))?;
+        add_dummy_file(&mut txn);
+        assert!(!txn.commit_is_blind_append());
+        Ok(())
+    }
+
+    #[test]
+    fn test_commit_is_blind_append_kept_for_builder_flag() -> Result<()> {
+        let (_engine, txn, _tempdir) =
+            create_existing_table_txn_with(true, UpdateTableTransactionBuilder::with_blind_append)?;
+        assert!(txn.commit_is_blind_append());
+        Ok(())
+    }
+
     #[test]
     fn test_blind_append_sets_commit_info_flag() -> KernelResult<()> {
         let commit_info = CommitInfo::new(1, None, None, None, true);
@@ -4004,7 +4131,7 @@ mod tests {
         // GIVEN: A transaction with a submission that did not report success.
         let (engine, txn, _tempdir) =
             create_existing_table_txn_in_mode(&helper, true, |builder| builder)?;
-        let nonfile = txn.prepare_nonfile_actions(engine.as_ref())?;
+        let nonfile = txn.prepare_nonfile_actions(engine.as_ref(), txn.commit_is_blind_append())?;
         let post_commit_inputs = PostCommitInputs {
             commit_info: nonfile.kernel_commit_info,
             dm_changes: vec![],

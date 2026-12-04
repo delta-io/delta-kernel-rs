@@ -83,7 +83,7 @@ impl<S> Transaction<S, Declarative> {
         self.validate_file_actions(executor)?;
 
         // === Action generation ===
-        let nonfile = self.prepare_nonfile_actions(engine)?;
+        let nonfile = self.prepare_nonfile_actions(engine, self.commit_is_blind_append())?;
         let CommitBatches {
             actions,
             domain_metadata_changes: dm_changes,

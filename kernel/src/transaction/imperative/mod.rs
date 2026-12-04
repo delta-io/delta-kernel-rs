@@ -140,7 +140,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
             protocol,
             metadata,
             set_transactions,
-        } = self.prepare_nonfile_actions(engine)?;
+        } = self.prepare_nonfile_actions(engine, self.commit_is_blind_append())?;
         let CommitBatches {
             actions,
             dm_changes,

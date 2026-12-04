@@ -14,10 +14,10 @@ use crate::actions::{
     PROTOCOL_NAME, REMOVE_NAME, SET_TRANSACTION_NAME,
 };
 use crate::committer::{WinningCommit, WinningCommits};
-use crate::path::ParsedLogPath;
 use crate::expressions::{
     Expression, MapToStructOptions, Predicate, Scalar, col, column_name, lit, null_lit,
 };
+use crate::path::ParsedLogPath;
 use crate::plans::PlanBuilder;
 use crate::plans::ir::nodes::ScanFile;
 use crate::schema::{DataType, SchemaRef, StructField, StructType, lazy_schema_ref};
