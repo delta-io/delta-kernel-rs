@@ -19,15 +19,15 @@ use crate::expressions::{Expression, MapToStructOptions, Predicate, PredicateRef
 use crate::path::ParsedLogPath;
 use crate::scan::PartitionValuesOptions;
 use crate::scan::state::ScanFile;
-use crate::schema::{DataType, StructField, schema_ref};
+use crate::schema::{DataType, SchemaRef, StructField, schema_ref};
+use crate::table_properties::{COLUMN_MAPPING_MODE, ISOLATION_LEVEL, IsolationLevel};
 #[cfg(feature = "declarative-plans")]
 use crate::transaction::Declarative;
-#[cfg(feature = "declarative-plans")]
-use crate::transaction::test_utils::{TransactionTestHelper, add_dummy_file};
-use crate::table_properties::{COLUMN_MAPPING_MODE, ISOLATION_LEVEL, IsolationLevel};
 use crate::transaction::create_table::create_table;
 use crate::transaction::data_layout::DataLayout;
 use crate::transaction::exec_mode::StagedDataChanges as _;
+#[cfg(feature = "declarative-plans")]
+use crate::transaction::test_utils::{TransactionTestHelper, add_dummy_file};
 use crate::transaction::{
     CommitResult, ConflictedTransaction, ReadFiles, ReadScope, Reads, SchemaOperation, Transaction,
     TxnFacts, UpdateTableOperation,
@@ -667,7 +667,10 @@ fn get_winning_commits_refuses_a_landed_create_table_attempt() -> Result<()> {
     let result = conflicted.get_winning_commits(&engine);
 
     assert!(
-        matches!(&result, Err(Error::Kernel(KernelError::AlreadyCommitted { version: 0 }))),
+        matches!(
+            &result,
+            Err(Error::Kernel(KernelError::AlreadyCommitted { version: 0 }))
+        ),
         "unexpected result: {result:?}"
     );
     Ok(())
@@ -775,7 +778,9 @@ fn commit_fails_for_a_landed_attempt_after_more_changes_were_staged(
     assert!(
         matches!(
             &result,
-            Err(Error::Kernel(KernelError::AmbiguousLandedAttempt { version: 1 }))
+            Err(Error::Kernel(KernelError::AmbiguousLandedAttempt {
+                version: 1
+            }))
         ),
         "unexpected result: {result:?}"
     );
@@ -1062,7 +1067,11 @@ fn declarative_commit_fails_for_a_landed_attempt_after_more_changes_were_staged(
     let helper = Declarative::default();
     let state = helper.new_state(None);
     let txn = helper.build_txn(
-        latest_snapshot(engine, &url)?.update_table(UpdateTableOperation::Write, "test-engine", true),
+        latest_snapshot(engine, &url)?.update_table(
+            UpdateTableOperation::Write,
+            "test-engine",
+            true,
+        ),
         engine,
         Box::new(LandThenFailCommitter),
     )?;
@@ -1077,7 +1086,9 @@ fn declarative_commit_fails_for_a_landed_attempt_after_more_changes_were_staged(
     assert!(
         matches!(
             &result,
-            Err(Error::Kernel(KernelError::AmbiguousLandedAttempt { version: 1 }))
+            Err(Error::Kernel(KernelError::AmbiguousLandedAttempt {
+                version: 1
+            }))
         ),
         "unexpected result: {result:?}"
     );
@@ -1475,6 +1486,257 @@ fn get_rebaseable_resets_the_reads_to_the_default() -> Result<()> {
     Ok(())
 }
 
+// === reads at commit ===
+
+/// Reads the files of a scan of `snapshot` that uses `predicate`, with no returned paths.
+fn read_files_of_scan(
+    snapshot: &SnapshotRef,
+    predicate: Option<PredicateRef>,
+) -> Result<ReadFiles> {
+    let scan = snapshot
+        .clone()
+        .scan_builder()
+        .with_predicate(predicate)
+        .build()?;
+    Ok(ReadFiles::from_scan(&scan, vec![])?)
+}
+
+#[test]
+fn commit_accepts_files_read_from_a_scan_of_the_read_snapshot() -> Result<()> {
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let snapshot = latest_snapshot(engine, &url)?;
+    let files = read_files_of_scan(&snapshot, None)?;
+    let mut txn = write_txn(engine, &snapshot, Box::new(FileSystemCommitter::new()))?;
+    txn.set_reads(Reads::new(ReadScope::Files(files)))?;
+    txn.commit(engine)?.unwrap_committed();
+    Ok(())
+}
+
+#[test]
+fn set_reads_rejects_files_read_from_a_scan_of_another_snapshot() -> Result<()> {
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let files = read_files_of_scan(&latest_snapshot(engine, &url)?, None)?;
+    commit_winner(engine, &url)?;
+    let mut txn = write_txn(
+        engine,
+        &latest_snapshot(engine, &url)?,
+        Box::new(FileSystemCommitter::new()),
+    )?;
+    assert_result_error_with_message(
+        txn.set_reads(Reads::new(ReadScope::Files(files))),
+        "a scan of version 0",
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::schema_of_the_table(
+    schema_ref! { nullable "id": INTEGER, nullable "name": STRING },
+    Ok(())
+)]
+#[case::read_schema_lacks_a_table_column(
+    schema_ref! { nullable "id": INTEGER },
+    Err("partition columns of the read files do not match")
+)]
+#[case::column_of_another_type(
+    schema_ref! { nullable "id": STRING, nullable "name": STRING },
+    Err("partition columns of the read files do not match")
+)]
+fn set_reads_checks_the_partition_schema_of_the_read_files(
+    #[case] schema: SchemaRef,
+    #[case] expected: std::result::Result<(), &str>,
+) -> Result<()> {
+    let engine = SyncEngine::new();
+    let (_url, _tempdir, snapshot) = create_partitioned_table(&engine, "none")?;
+    let mut txn = write_txn(&engine, &snapshot, Box::new(FileSystemCommitter::new()))?;
+    let files = ReadFiles::new(
+        vec![],
+        schema,
+        snapshot.version(),
+        snapshot.table_root().clone(),
+    );
+    let result = txn.set_reads(Reads::new(ReadScope::Files(files)));
+    match expected {
+        Ok(()) => {
+            result?;
+            txn.commit(&engine)?.unwrap_committed();
+        }
+        Err(message) => assert_result_error_with_message(result, message),
+    }
+    Ok(())
+}
+
+/// The `path` of each file that a scan of `snapshot` returns.
+fn scan_paths(engine: &dyn Engine, snapshot: &SnapshotRef) -> Result<Vec<String>> {
+    let mut paths = Vec::new();
+    for metadata in snapshot
+        .clone()
+        .scan_builder()
+        .build()?
+        .scan_metadata(engine)?
+    {
+        paths = metadata?.visit_scan_files(paths, |paths: &mut Vec<String>, file: ScanFile| {
+            paths.push(file.path)
+        })?;
+    }
+    Ok(paths)
+}
+
+#[rstest]
+#[case::empty_read_list(false, Some("don't include it"))]
+#[case::read_list_holds_the_scan_paths(true, None)]
+fn commit_checks_that_each_removed_file_is_in_the_read_files(
+    #[case] declare_scan_paths: bool,
+    #[case] expected_error: Option<&str>,
+) -> Result<()> {
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let snapshot = latest_snapshot(engine, &url)?;
+    let read_paths = if declare_scan_paths {
+        scan_paths(engine, &snapshot)?
+    } else {
+        vec![]
+    };
+    let scan = snapshot.clone().scan_builder().build()?;
+    let files = ReadFiles::from_scan(&scan, read_paths)?;
+    let mut txn = write_txn(engine, &snapshot, Box::new(FileSystemCommitter::new()))?;
+    remove_all_files(engine, &mut txn)?;
+    txn.set_reads(Reads::new(ReadScope::Files(files)))?;
+    let result = txn.commit(engine);
+    match expected_error {
+        None => {
+            result?.unwrap_committed();
+        }
+        Some(message) => assert_result_error_with_message(result, message),
+    }
+    Ok(())
+}
+
+#[rstest]
+#[case::empty_read_list(false, Some("don't include it"))]
+#[case::read_list_holds_the_scan_paths(true, None)]
+fn commit_checks_that_each_dv_updated_file_is_in_the_read_files(
+    #[case] declare_scan_paths: bool,
+    #[case] expected_error: Option<&str>,
+) -> Result<()> {
+    let (url, _tempdir) = copy_test_table("table-with-dv-small")?;
+    let engine = SyncEngine::new();
+    let snapshot = latest_snapshot(&engine, &url)?;
+    let read_paths = if declare_scan_paths {
+        scan_paths(&engine, &snapshot)?
+    } else {
+        vec![]
+    };
+    let scan = snapshot.clone().scan_builder().build()?;
+    let files = ReadFiles::from_scan(&scan, read_paths)?;
+    let scan_files = scan
+        .scan_metadata(&engine)?
+        .map(|metadata| metadata.map(|metadata| metadata.scan_files))
+        .collect::<Result<Vec<_>>>()?;
+    let path = scan_paths(&engine, &snapshot)?[0].clone();
+    let descriptor = DeletionVectorDescriptor {
+        storage_type: DeletionVectorStorageType::PersistedRelative,
+        path_or_inline_dv: "dv-new.bin".into(),
+        offset: Some(0),
+        size_in_bytes: 1,
+        cardinality: 1,
+    };
+    let mut txn = write_txn(&engine, &snapshot, Box::new(FileSystemCommitter::new()))?;
+    txn.update_deletion_vectors(
+        HashMap::from([(path, descriptor)]),
+        scan_files.into_iter().map(Ok),
+    )?;
+    txn.set_reads(Reads::new(ReadScope::Files(files)))?;
+    let result = txn.commit(&engine);
+    match expected_error {
+        None => {
+            result?.unwrap_committed();
+        }
+        Some(message) => assert_result_error_with_message(result, message),
+    }
+    Ok(())
+}
+
+#[test]
+fn commit_ignores_the_unselected_rows_of_a_remove_batch() -> Result<()> {
+    let (url, _tempdir) = copy_test_table("basic_partitioned")?;
+    let engine = SyncEngine::new();
+    let snapshot = latest_snapshot(&engine, &url)?;
+    let paths = scan_paths(&engine, &snapshot)?;
+    let scan = snapshot.clone().scan_builder().build()?;
+    let mut metadata = scan.scan_metadata(&engine)?;
+    let (data, _) = metadata.next().unwrap()?.scan_files.into_parts();
+    assert!(data.len() >= 2, "the first batch needs an unselected row");
+    // Only the first file is removed. Its path is the only read path, so the other rows of the
+    // batch must be skipped by the check.
+    let selection = (0..data.len()).map(|row| row == 0).collect();
+    let mut txn = write_txn(&engine, &snapshot, Box::new(FileSystemCommitter::new()))?;
+    txn.ack_row_tracking_preservation();
+    txn.remove_files(FilteredEngineData::try_new(data, selection)?);
+    let files = ReadFiles::from_scan(&scan, vec![paths[0].clone()])?;
+    txn.set_reads(Reads::new(ReadScope::Files(files)))?;
+    txn.commit(&engine)?.unwrap_committed();
+    Ok(())
+}
+
+#[rstest]
+#[case::removes_files(false)]
+#[case::updates_a_deletion_vector(true)]
+fn commit_rejects_a_nothing_scope_on_a_transaction_that_rewrites_files(
+    #[case] update_deletion_vector: bool,
+) -> Result<()> {
+    let (url, _tempdir) = copy_test_table("table-with-dv-small")?;
+    let engine = SyncEngine::new();
+    let snapshot = latest_snapshot(&engine, &url)?;
+    let mut txn = write_txn(&engine, &snapshot, Box::new(FileSystemCommitter::new()))?;
+    if update_deletion_vector {
+        let scan_files = snapshot
+            .clone()
+            .scan_builder()
+            .build()?
+            .scan_metadata(&engine)?
+            .map(|metadata| metadata.map(|metadata| metadata.scan_files))
+            .collect::<Result<Vec<_>>>()?;
+        let path = scan_paths(&engine, &snapshot)?[0].clone();
+        let descriptor = DeletionVectorDescriptor {
+            storage_type: DeletionVectorStorageType::PersistedRelative,
+            path_or_inline_dv: "dv-new.bin".into(),
+            offset: Some(0),
+            size_in_bytes: 1,
+            cardinality: 1,
+        };
+        txn.update_deletion_vectors(
+            HashMap::from([(path, descriptor)]),
+            scan_files.into_iter().map(Ok),
+        )?;
+    } else {
+        remove_all_files(&engine, &mut txn)?;
+    }
+    txn.set_reads(Reads::new(ReadScope::Nothing))?;
+    assert_result_error_with_message(txn.commit(&engine), "must declare the files that it read");
+    Ok(())
+}
+
+#[test]
+fn set_reads_rejects_files_read_from_a_scan_of_another_table() -> Result<()> {
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let (_other_engine, other_url, _other_tempdir) = setup_table()?;
+    let files = read_files_of_scan(&latest_snapshot(engine, &other_url)?, None)?;
+    let mut txn = write_txn(
+        engine,
+        &latest_snapshot(engine, &url)?,
+        Box::new(FileSystemCommitter::new()),
+    )?;
+    assert_result_error_with_message(
+        txn.set_reads(Reads::new(ReadScope::Files(files))),
+        "a scan of version 0",
+    );
+    Ok(())
+}
+
 /// Reports a conflict one version after the attempted version, and writes nothing.
 struct ReportsVersionAfterAttempt;
 
@@ -1518,19 +1780,6 @@ fn reported_version_after_the_attempt_does_not_move_the_conflict_version() -> Re
 }
 
 // === ReadFiles::from_scan ===
-
-/// Reads the files of a scan of `snapshot` that uses `predicate`, with no returned paths.
-fn read_files_of_scan(
-    snapshot: &SnapshotRef,
-    predicate: Option<PredicateRef>,
-) -> Result<ReadFiles> {
-    let scan = snapshot
-        .clone()
-        .scan_builder()
-        .with_predicate(predicate)
-        .build()?;
-    Ok(ReadFiles::from_scan(&scan, vec![])?)
-}
 
 fn id_eq() -> Predicate {
     Expression::column(["id"]).eq(lit(1))

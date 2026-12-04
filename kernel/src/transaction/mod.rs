@@ -19,7 +19,6 @@ use crate::expressions::ColumnName;
 use crate::log_segment::LogSegment;
 use crate::metrics::{CommitFailureReason, MetricId};
 use crate::path::{LogRoot, ParsedLogPath};
-use crate::transaction::conflict::find_landed_winner;
 use crate::scan::log_replay::STATS_NAME;
 pub use crate::scan::log_replay::{CLUSTERING_PROVIDER_NAME, TAGS_NAME};
 use crate::schema::void_utils::validate_schema_for_write;
@@ -32,6 +31,7 @@ use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
 #[cfg(feature = "check-constraints-in-dev")]
 use crate::table_properties::CheckConstraint;
+use crate::transaction::conflict::find_landed_winner;
 use crate::utils::{PhantomType, require};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::version_as_i64;
@@ -328,7 +328,8 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     // commit-wide timestamp (in milliseconds since epoch) - used in ICT, `txn` action, etc. to
     // keep all timestamps within the same commit consistent.
     commit_timestamp: i64,
-    // Identifies the commit attempts of this transaction and detects an earlier attempt that landed.
+    // Identifies the commit attempts of this transaction and detects an earlier attempt that
+    // landed.
     commit_attempts: CommitAttempts,
     // User-provided domain metadata additions (via with_domain_metadata API).
     user_domain_metadata_additions: Vec<DomainMetadata>,
@@ -953,9 +954,16 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         Ok(())
     }
 
-    /// Checks the declared reads against the blind-append flag.
+    /// Checks the declared reads against the read snapshot, the blind-append flag and the staged
+    /// file changes.
     fn validate_reads(&self) -> KernelResult<()> {
-        self.reads.validate_declaration(self.is_blind_append)
+        let rewrites_files = self.staged_data_changes.has_selected_removes()
+            || self.staged_data_changes.has_dv_updates();
+        self.reads.validate_for_commit(
+            self.read_snapshot_opt.as_deref(),
+            self.is_blind_append,
+            rewrites_files,
+        )
     }
 
     /// Validate the staged manifest write, if any. A root-manifest-file commit must carry no data
@@ -1387,7 +1395,11 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// Returns [`CommitResponse::Committed`] if the commit at `version` is an earlier attempt of
     /// this transaction, and the conflict at `version` otherwise. See [`Self::commit`] for the
     /// errors.
-    fn check_landed_attempt(&self, engine: &dyn Engine, version: Version) -> Result<CommitResponse> {
+    fn check_landed_attempt(
+        &self,
+        engine: &dyn Engine,
+        version: Version,
+    ) -> Result<CommitResponse> {
         let table_root = self.effective_table_config.table_root();
         let winners = self
             .committer

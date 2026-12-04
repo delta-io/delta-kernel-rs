@@ -74,7 +74,8 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
     ) -> KernelResult<Option<Version>> {
         let table_root = self.transaction.effective_table_config.table_root();
         winners.validate_table_and_start_version(table_root, self.conflict_version)?;
-        let landed = find_landed_winner(engine, winners, self.transaction.commit_attempts.txn_id())?;
+        let landed =
+            find_landed_winner(engine, winners, self.transaction.commit_attempts.txn_id())?;
         Ok(landed.map(|winner| winner.version))
     }
 }

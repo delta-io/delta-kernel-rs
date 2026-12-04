@@ -1,5 +1,6 @@
 //! Imperative transaction staging, action generation, and commit execution.
 
+use std::collections::HashSet;
 use std::iter;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -13,7 +14,8 @@ use super::actions::{build_add_action_projection, build_remove_action_projection
 use super::stats_verifier::StatsColumnVerifier;
 use super::{
     CommitResult, EngineDataResultIterator, Imperative, NonfileCommitActions, PostCommitInputs,
-    Transaction, UpdateTable, add_files_schema_with, stats_verifier, with_row_tracking_cols,
+    ReadScope, Transaction, UpdateTable, add_files_schema_with, stats_verifier,
+    with_row_tracking_cols,
 };
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::CheckpointAction;
@@ -35,6 +37,7 @@ use crate::scan::log_replay::{CLUSTERING_PROVIDER_NAME, STATS_PARSED_NAME, TAGS_
 use crate::scan::scan_row_schema;
 use crate::schema::{ArrayType, SchemaRef, schema_ref};
 use crate::table_features::TableFeature;
+use crate::transaction::exec_mode::StagedDataChanges;
 use crate::utils::require;
 use crate::{
     DataType, Engine, EngineData, Expression, ExpressionEvaluator, KernelResult,
@@ -286,6 +289,20 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
     /// Validates the rows and required fields in staged addFile, removeFile, and dv updates.
     fn validate_file_actions(&self) -> KernelResult<()> {
         self.validate_append_only_semantics()?;
+
+        // A `Files` scope must name every file that T removes or updates. Only this mode stages
+        // file paths, so the check runs here. The read-path set is built only when T rewrites
+        // files.
+        let rewrites_files = self.staged_data_changes.has_selected_removes()
+            || self.staged_data_changes.has_dv_updates();
+        if let (ReadScope::Files(files), true) = (self.reads.scope(), rewrites_files) {
+            let read_files: HashSet<&str> = files.read_files().iter().map(String::as_str).collect();
+            write_validation::validate_removed_paths_are_read(
+                &self.staged_data_changes.remove_files_metadata,
+                &self.staged_data_changes.dv_matched_files,
+                &read_files,
+            )?;
+        }
 
         // Validate protocol-required add-file statistics.
         // Note: Stats validation cannot use `StagedDataValidator` because its columns and types

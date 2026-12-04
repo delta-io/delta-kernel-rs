@@ -31,11 +31,22 @@ impl<MODE: ExecutionMode> Transaction<UpdateTable, MODE> {
     /// [`get_rebaseable`](crate::transaction::ConflictedTransaction::get_rebaseable) call resets
     /// the reads, so declare them again on the rebased transaction.
     ///
+    /// Commit checks the reads against the read snapshot. A `Files` scope must come from a scan of
+    /// that snapshot. Its list covers every file that the scans returned, and it must include each
+    /// file that the transaction removes or updates, see
+    /// [`ReadFiles::from_scan`](crate::transaction::ReadFiles::from_scan). A blind append must
+    /// declare [`ReadScope::Nothing`](crate::transaction::ReadScope::Nothing), and a transaction
+    /// that removes files or updates deletion vectors can't declare it. A transaction with more
+    /// than one scan of the table declares
+    /// [`ReadScope::WholeTable`](crate::transaction::ReadScope::WholeTable), see
+    /// [`ReadFiles`](crate::transaction::ReadFiles).
+    ///
     /// # Errors
     ///
-    /// Returns an error when a blind append declares a scope other than `ReadScope::Nothing`.
+    /// Returns an error when the scope of `reads` doesn't match this transaction, such as a
+    /// `Files` scope from a scan of another snapshot. Commit checks the rest.
     pub fn set_reads(&mut self, reads: Reads) -> KernelResult<()> {
-        reads.validate_declaration(self.is_blind_append)?;
+        reads.validate_declaration(self.read_snapshot_opt.as_deref(), self.is_blind_append)?;
         self.reads = reads;
         Ok(())
     }

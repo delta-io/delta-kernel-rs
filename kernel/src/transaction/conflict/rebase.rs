@@ -55,7 +55,11 @@ impl ConflictedTransaction<UpdateTable, Imperative> {
         winners: &WinningCommits,
     ) -> Result<Transaction<UpdateTable, Imperative>> {
         if let Some(version) = self.find_landed_attempt(engine, winners)? {
-            return Err(self.transaction.commit_attempts.landed_attempt_error(version).into());
+            return Err(self
+                .transaction
+                .commit_attempts
+                .landed_attempt_error(version)
+                .into());
         }
         rebase_state(engine, self.transaction, winners)
     }
