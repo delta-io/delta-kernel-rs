@@ -13,10 +13,17 @@ use crate::table_features::TableFeature;
 use crate::{Engine, KernelResult};
 
 impl<MODE: ExecutionMode> Transaction<CreateTable, MODE> {
-    /// Transforms the clustering-domain configuration staged for table creation.
+    /// Transforms the clustering configuration staged for table creation to add or update
+    /// connector-specific fields.
     ///
-    /// The callback must return a JSON object with the same physical clustering column paths.
-    /// If the callback or validation fails, the configuration is unchanged.
+    /// Requires `DataLayout::Clustered`, whose column list may be empty. The callback receives
+    /// the serialized JSON configuration, including changes from prior successful calls. It must
+    /// return a JSON object preserving the physical clustering column paths and their order.
+    /// A successful transform replaces the staged configuration in place. If the callback or
+    /// validation fails, the staged configuration is unchanged.
+    ///
+    /// For example, a connector can transform `{"clusteringColumns":[]}` into
+    /// `{"clusteringColumns":[],"connectorVersion":1}` before committing the transaction.
     ///
     /// Extension fields are opaque to Kernel. Other writers may drop them when rewriting the
     /// domain; the Delta protocol does not guarantee their preservation.
@@ -33,20 +40,21 @@ impl<MODE: ExecutionMode> Transaction<CreateTable, MODE> {
             .ok_or_else(|| {
                 KernelError::generic("Clustering domain metadata is not staged by Kernel")
             })?;
-        let configuration = transform(metadata.configuration())?;
-        if !serde_json::from_str::<serde_json::Value>(&configuration)?.is_object() {
+        let pre_transform_config = metadata.configuration();
+        let post_transform_config = transform(pre_transform_config)?;
+        if !serde_json::from_str::<serde_json::Value>(&post_transform_config)?.is_object() {
             return Err(KernelError::generic(
                 "Clustering metadata configuration must be a JSON object",
             ));
         }
-        if parse_clustering_columns(&configuration)?
-            != parse_clustering_columns(metadata.configuration())?
+        if parse_clustering_columns(&post_transform_config)?
+            != parse_clustering_columns(pre_transform_config)?
         {
             return Err(KernelError::generic(
                 "Clustering metadata transform cannot change clustering columns",
             ));
         }
-        *metadata = DomainMetadata::new(CLUSTERING_DOMAIN_NAME.to_owned(), configuration);
+        *metadata = DomainMetadata::new(CLUSTERING_DOMAIN_NAME.to_owned(), post_transform_config);
         Ok(())
     }
 }
