@@ -768,6 +768,8 @@ fn has_metadata_changes(before: &StructField, after: &StructField) -> bool {
 mod tests {
     use std::collections::HashSet;
 
+    use rstest::rstest;
+
     use super::*;
     use crate::expressions::column_name;
     use crate::schema::{ArrayType, DataType, MapType, StructField, schema};
@@ -3003,55 +3005,66 @@ mod tests {
         );
     }
 
+    fn xy_struct(first: (&str, i64), second: (&str, i64)) -> StructType {
+        schema! {
+            (create_field_with_id(first.0, DataType::INTEGER, true, first.1)),
+            (create_field_with_id(second.0, DataType::INTEGER, true, second.1)),
+        }
+    }
+
+    #[rstest]
+    #[case::top_level(xy_struct(("x", 1), ("y", 2)), xy_struct(("y", 2), ("x", 1)))]
+    #[case::nested_struct(
+        schema! { (create_field_with_id("s", xy_struct(("x", 2), ("y", 3)), true, 1)) },
+        schema! { (create_field_with_id("s", xy_struct(("y", 3), ("x", 2)), true, 1)) }
+    )]
+    #[case::array_element(
+        schema! {
+            (create_field_with_id("a", ArrayType::new(xy_struct(("x", 2), ("y", 3)), true), true, 1)),
+        },
+        schema! {
+            (create_field_with_id("a", ArrayType::new(xy_struct(("y", 3), ("x", 2)), true), true, 1)),
+        }
+    )]
+    #[case::map_value(
+        schema! {
+            (create_field_with_id(
+                "m",
+                MapType::new(DataType::STRING, xy_struct(("x", 2), ("y", 3)), true),
+                true,
+                1,
+            )),
+        },
+        schema! {
+            (create_field_with_id(
+                "m",
+                MapType::new(DataType::STRING, xy_struct(("y", 3), ("x", 2)), true),
+                true,
+                1,
+            )),
+        }
+    )]
+    fn test_reordering_fields_in_the_same_struct_is_not_a_move(
+        #[case] before: StructType,
+        #[case] after: StructType,
+    ) {
+        let diff = SchemaDiff::new(&before, &after).unwrap();
+        assert!(diff.is_empty(), "unexpected changes: {diff:?}");
+    }
+
     #[test]
-    fn test_changes_that_keep_the_field_location_are_not_moves() {
-        let before = schema! {
-            (create_field_with_id("a", DataType::INTEGER, true, 1)),
-            (create_field_with_id("s", schema! {
-                (create_field_with_id("x", DataType::INTEGER, true, 3)),
-                (create_field_with_id("y", DataType::INTEGER, true, 4)),
-            }, true, 2)),
-            (create_field_with_id(
-                "arr",
-                ArrayType::new(
-                    schema! { (create_field_with_id("e", DataType::INTEGER, true, 6)) },
-                    false,
-                ),
-                true,
-                5,
-            )),
-        };
-        // Reorder the top-level fields and the fields of `s`, rename `s`, and make the elements of
-        // `arr` nullable.
-        let after = schema! {
-            (create_field_with_id(
-                "arr",
-                ArrayType::new(
-                    schema! { (create_field_with_id("e", DataType::INTEGER, true, 6)) },
-                    true,
-                ),
-                true,
-                5,
-            )),
-            (create_field_with_id("renamed", schema! {
-                (create_field_with_id("y", DataType::INTEGER, true, 4)),
-                (create_field_with_id("x", DataType::INTEGER, true, 3)),
-            }, true, 2)),
-            (create_field_with_id("a", DataType::INTEGER, true, 1)),
-        };
+    fn test_renaming_a_parent_does_not_move_its_fields() {
+        let before =
+            schema! { (create_field_with_id("s", xy_struct(("x", 2), ("y", 3)), true, 1)) };
+        let after =
+            schema! { (create_field_with_id("renamed", xy_struct(("x", 2), ("y", 3)), true, 1)) };
 
         let diff = SchemaDiff::new(&before, &after).unwrap();
         assert!(diff.added_fields.is_empty());
         assert!(diff.removed_fields.is_empty());
         assert_eq!(
             updates_by_path(&diff),
-            HashMap::from([
-                (column_name!("renamed"), vec![FieldChangeType::Renamed]),
-                (
-                    column_name!("arr"),
-                    vec![FieldChangeType::ContainerNullabilityLoosened]
-                ),
-            ])
+            HashMap::from([(column_name!("renamed"), vec![FieldChangeType::Renamed])])
         );
     }
 }
