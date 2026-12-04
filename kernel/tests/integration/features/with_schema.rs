@@ -1,6 +1,6 @@
 //! Integration tests for `with_schema`, which changes a table to a complete target schema.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use delta_kernel::arrow::array::{Array, Int32Array, Int64Array, StringArray, new_null_array};
@@ -8,8 +8,8 @@ use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::schema::{
-    ArrayType, ColumnMetadataKey, DataType, MetadataValue, SchemaRef, StructField, StructType,
-    schema_ref,
+    ArrayType, ColumnMetadataKey, DataType, MapType, MetadataValue, SchemaRef, StructField,
+    StructType, schema_ref,
 };
 use delta_kernel::snapshot::{Snapshot, SnapshotRef};
 use delta_kernel::transaction::create_table::create_table;
@@ -467,12 +467,14 @@ async fn with_schema_rejects_widening_a_partition_column() -> Result<()> {
 
 #[tokio::test]
 async fn with_schema_assigns_ids_only_to_new_fields_without_annotations() -> Result<()> {
+    // GIVEN: a table
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let v0 = cm_table(&table_path, engine.as_ref(), "name", &[])?;
     let old_max = max_column_id(&v0);
     let supplied_id = old_max + 5;
 
-    // `c` and `e.f` have no annotations. `d` has its own ID and physical name.
+    // WHEN: the target adds `c` and `e.f` without annotations, and `d` with its own ID and
+    // physical name
     let bare_struct = StructField::nullable(
         "e",
         StructType::try_new([StructField::nullable("f", DataType::STRING)])?,
@@ -488,6 +490,7 @@ async fn with_schema_assigns_ids_only_to_new_fields_without_annotations() -> Res
     });
     let v1 = alter_to(&v0, target, engine.as_ref())?;
 
+    // THEN: `d` keeps its values and Kernel gives new values to the other fields
     let schema = v1.schema();
     let d = schema.field("d").expect("supplied field");
     assert_eq!(d.column_mapping_id(), Some(supplied_id));
@@ -523,6 +526,145 @@ async fn with_schema_assigns_ids_only_to_new_fields_without_annotations() -> Res
     assigned_ids.dedup();
     assert_eq!(assigned_ids.len(), 3);
     assert_eq!(max_column_id(&v1), *assigned_ids.last().unwrap());
+    Ok(())
+}
+
+/// Returns `field` with `new` added to the struct that `field` has, or that its array elements or
+/// map values have.
+fn with_field_added_to_inner_struct(field: &StructField, new: StructField) -> StructField {
+    let append = |inner: &StructType| DataType::from(with_field_appended(inner, new.clone()));
+    let data_type = match field.data_type() {
+        DataType::Struct(inner) => append(inner),
+        DataType::Array(array) => match array.element_type() {
+            DataType::Struct(inner) => ArrayType::new(append(inner), array.contains_null()).into(),
+            other => panic!("unexpected element type {other}"),
+        },
+        DataType::Map(map) => match map.value_type() {
+            DataType::Struct(inner) => MapType::new(
+                map.key_type().clone(),
+                append(inner),
+                map.value_contains_null(),
+            )
+            .into(),
+            other => panic!("unexpected value type {other}"),
+        },
+        other => panic!("unexpected type {other}"),
+    };
+    with_data_type(field, data_type)
+}
+
+#[tokio::test]
+async fn with_schema_assigns_ids_to_fields_added_inside_containers() -> Result<()> {
+    // GIVEN: a table with a struct, an array of structs, and a map with struct values
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let inner = |name: &str| StructType::try_new([StructField::nullable(name, DataType::INTEGER)]);
+    let schema = Arc::new(StructType::try_new([
+        StructField::nullable("s", inner("a")?),
+        StructField::nullable("arr", ArrayType::new(inner("x")?, true)),
+        StructField::nullable("m", MapType::new(DataType::STRING, inner("y")?, true)),
+    ])?);
+    let v0 = create_table_and_load_snapshot(
+        &table_path,
+        schema,
+        engine.as_ref(),
+        &[("delta.columnMapping.mode", "name")],
+    )?;
+    let old_max = max_column_id(&v0);
+
+    // WHEN: the target adds a field without annotations to each inner struct
+    let new_field = StructField::nullable("z", DataType::STRING);
+    let target = map_fields(&v0.schema(), |field| {
+        Some(with_field_added_to_inner_struct(field, new_field.clone()))
+    });
+    let v1 = alter_to(&v0, target, engine.as_ref())?;
+
+    // THEN: each new field has a different ID that is larger than the old maximum, and
+    // `maxColumnId` is the largest of them
+    let mut new_ids = Vec::new();
+    for name in ["s", "arr", "m"] {
+        let field = v1.schema().field(name).cloned().expect("column");
+        let inner = match field.data_type() {
+            DataType::Struct(inner) => inner.clone(),
+            DataType::Array(array) => match array.element_type() {
+                DataType::Struct(inner) => inner.clone(),
+                other => panic!("unexpected element type {other}"),
+            },
+            DataType::Map(map) => match map.value_type() {
+                DataType::Struct(inner) => inner.clone(),
+                other => panic!("unexpected value type {other}"),
+            },
+            other => panic!("unexpected type {other}"),
+        };
+        new_ids.push(
+            inner
+                .field("z")
+                .expect("new field")
+                .column_mapping_id()
+                .unwrap(),
+        );
+    }
+    assert!(new_ids.iter().all(|id| *id > old_max));
+    assert_eq!(HashSet::<i64>::from_iter(new_ids.clone()).len(), 3);
+    assert_eq!(max_column_id(&v1), *new_ids.iter().max().unwrap());
+    Ok(())
+}
+
+#[tokio::test]
+async fn with_schema_treats_a_field_without_annotations_as_a_new_column() -> Result<()> {
+    // GIVEN: a table with a column `name`
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let v0 = cm_table(&table_path, engine.as_ref(), "name", &[])?;
+    let old_name = v0.schema().field("name").cloned().expect("name");
+
+    // WHEN: the target has a `name` column without annotations
+    let target = map_field(&v0.schema(), "name", |_| {
+        StructField::nullable("name", DataType::STRING)
+    });
+    let v1 = alter_to(&v0, target, engine.as_ref())?;
+
+    // THEN: `name` is a new column with a new ID and a new physical name
+    let new_name = v1.schema().field("name").cloned().expect("name");
+    assert!(new_name.column_mapping_id() > old_name.column_mapping_id());
+    assert_ne!(
+        new_name.get_config_value(&ColumnMetadataKey::ColumnMappingPhysicalName),
+        old_name.get_config_value(&ColumnMetadataKey::ColumnMappingPhysicalName)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn with_schema_adds_file_columns_without_annotations() -> Result<()> {
+    // GIVEN: a table that has a file column, and so supports the file type
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let schema = Arc::new(StructType::try_new([StructField::nullable(
+        "f0",
+        DataType::file_type(),
+    )])?);
+    let v0 = create_table_and_load_snapshot(
+        &table_path,
+        schema,
+        engine.as_ref(),
+        &[("delta.columnMapping.mode", "name")],
+    )?;
+    let old_max = max_column_id(&v0);
+
+    // WHEN: the target adds a file column and an array of files, both without annotations
+    let target = [
+        StructField::nullable("f", DataType::file_type()),
+        StructField::nullable("fs", ArrayType::new(DataType::file_type(), true)),
+    ]
+    .into_iter()
+    .fold(v0.schema().as_ref().clone(), |schema, field| {
+        with_field_appended(&schema, field)
+    });
+    let v1 = alter_to(&v0, target, engine.as_ref())?;
+
+    // THEN: the columns have IDs that are larger than the old maximum
+    for name in ["f", "fs"] {
+        let field = v1.schema().field(name).cloned().expect("added column");
+        assert!(field.column_mapping_id().unwrap() > old_max);
+    }
+    assert!(max_column_id(&v1) > old_max);
     Ok(())
 }
 
@@ -580,6 +722,14 @@ fn add_reusing_physical_name(schema: &StructType, max_id: i64) -> StructType {
 fn add_with_default(schema: &StructType, max_id: i64) -> StructType {
     let field = new_field("c", DataType::STRING, true, max_id + 1)
         .add_metadata([("CURRENT_DEFAULT", "'x'")]);
+    with_field_appended(schema, field)
+}
+
+fn add_with_only_physical_name(schema: &StructType, _max_id: i64) -> StructType {
+    let field = StructField::nullable("c", DataType::STRING).add_metadata([(
+        ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
+        MetadataValue::String("col-c".into()),
+    )]);
     with_field_appended(schema, field)
 }
 
@@ -683,6 +833,10 @@ fn change_physical_name(schema: &StructType, _max_id: i64) -> StructType {
 #[case::add_reusing_physical_name(add_reusing_physical_name, "already used")]
 #[case::add_with_default(add_with_default, "CURRENT_DEFAULT")]
 #[case::add_with_only_id(add_with_only_id, "both a column mapping ID and a physical name")]
+#[case::add_with_only_physical_name(
+    add_with_only_physical_name,
+    "both a column mapping ID and a physical name"
+)]
 #[case::add_bare_struct_with_partial_child(
     add_bare_struct_with_partial_child,
     "both a column mapping ID and a physical name"
