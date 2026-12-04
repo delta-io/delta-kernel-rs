@@ -10,7 +10,7 @@ use url::Url;
 use crate::engine::RelaxedCounter;
 use crate::expressions::{ExpressionRef, PredicateRef, Scalar};
 #[cfg(feature = "declarative-plans")]
-use crate::plans::{Operation, PlanExecutor, PlanResult};
+use crate::plans::{Operation, Plan, PlanExecutor, PlanExecutorCapabilities, PlanResult};
 use crate::schema::{DataType, SchemaRef};
 use crate::{
     CancellationTokenRef, Engine, EngineData, EvaluationHandler, ExpressionEvaluator,
@@ -188,24 +188,18 @@ impl Engine for CountingEngine {
     }
 }
 
-/// Implements `$trait` for [`CountingHandler`]. Each call goes through [`Deref::deref`], which
-/// counts it.
-macro_rules! forward_counting_handler {
-    ($trait:ident {
-        $(fn $method:ident($($arg:ident: $ty:ty),* $(,)?) -> $result:ty;)*
-    }) => {
-        impl<T: ?Sized + $trait> $trait for CountingHandler<T> {
-            $(
-                fn $method(&self, $($arg: $ty),*) -> $result {
-                    $trait::$method(Deref::deref(self), $($arg),*)
-                }
-            )*
+/// Forwards methods to the inner handler. Each call goes through [`Deref::deref`], which counts
+/// it. Use it inside an impl of the handler trait for [`CountingHandler`].
+macro_rules! forward_counted {
+    ($(fn $method:ident($($arg:ident: $ty:ty),* $(,)?) -> $result:ty;)*) => {$(
+        fn $method(&self, $($arg: $ty),*) -> $result {
+            Deref::deref(self).$method($($arg),*)
         }
-    };
+    )*};
 }
 
-forward_counting_handler! {
-    EvaluationHandler {
+impl<T: ?Sized + EvaluationHandler> EvaluationHandler for CountingHandler<T> {
+    forward_counted! {
         fn new_expression_evaluator(
             input_schema: SchemaRef,
             expression: ExpressionRef,
@@ -222,8 +216,8 @@ forward_counting_handler! {
     }
 }
 
-forward_counting_handler! {
-    StorageHandler {
+impl<T: ?Sized + StorageHandler> StorageHandler for CountingHandler<T> {
+    forward_counted! {
         fn list_from(
             path: &Url,
             end: Option<&Url>,
@@ -238,6 +232,11 @@ forward_counting_handler! {
             files: Vec<FileSlice>,
             cancellation_token: Option<CancellationTokenRef>,
         ) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>>;
+        fn read_small_file(file: FileSlice) -> KernelResult<Bytes>;
+        fn read_small_file_with_cancellation(
+            file: FileSlice,
+            cancellation_token: Option<CancellationTokenRef>,
+        ) -> KernelResult<Bytes>;
         fn copy_atomic(src: &Url, dest: &Url) -> KernelResult<()>;
         fn put(path: &Url, data: Bytes, overwrite: bool) -> KernelResult<()>;
         fn head(path: &Url) -> KernelResult<FileMeta>;
@@ -245,8 +244,8 @@ forward_counting_handler! {
     }
 }
 
-forward_counting_handler! {
-    JsonHandler {
+impl<T: ?Sized + JsonHandler> JsonHandler for CountingHandler<T> {
+    forward_counted! {
         fn parse_json(
             json_strings: Box<dyn EngineData>,
             output_schema: SchemaRef,
@@ -270,8 +269,8 @@ forward_counting_handler! {
     }
 }
 
-forward_counting_handler! {
-    ParquetHandler {
+impl<T: ?Sized + ParquetHandler> ParquetHandler for CountingHandler<T> {
+    forward_counted! {
         fn read_parquet_files(
             files: &[FileMeta],
             physical_schema: SchemaRef,
@@ -296,18 +295,30 @@ forward_counting_handler! {
 }
 
 #[cfg(feature = "declarative-plans")]
-forward_counting_handler! {
-    PlanExecutor {
+impl<T: ?Sized + PlanExecutor> PlanExecutor for CountingHandler<T> {
+    forward_counted! {
         fn execute_op(op: Operation) -> KernelResult<PlanResult>;
+        fn execute_plan(plan: Plan) -> KernelResult<PlanResult>;
         fn read_parquet_footer(file: FileMeta) -> KernelResult<ParquetFooter>;
+    }
+
+    // A query, not an operation, so it bypasses the counting `Deref`.
+    fn capabilities(&self) -> PlanExecutorCapabilities {
+        self.inner.capabilities()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "declarative-plans")]
+    use crate::engine::DelegatingEngine;
     use crate::engine::sync::SyncEngine;
+    #[cfg(feature = "declarative-plans")]
+    use crate::engine::sync::plan::SyncPlanExecutor;
     use crate::schema::StructType;
+    #[cfg(feature = "declarative-plans")]
+    use crate::unit_test_utils::plans::IOOnlyPlanExecutor;
 
     #[test]
     fn handler_access_does_not_count_as_an_operation() {
@@ -316,6 +327,16 @@ mod tests {
         let _ = engine.storage_handler();
         let _ = engine.json_handler();
         let _ = engine.parquet_handler();
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[test]
+    fn plan_executor_capabilities_are_forwarded_without_counting() {
+        let inner = DelegatingEngine::new(Arc::new(SyncEngine::new()))
+            .with_plan_executor(Arc::new(IOOnlyPlanExecutor(SyncPlanExecutor::default())));
+        let engine = CountingEngine::new_no_io(Arc::new(inner));
+        let executor = engine.require_plan_executor().unwrap();
+        assert_eq!(executor.capabilities(), PlanExecutorCapabilities::IoOnly);
     }
 
     #[test]
