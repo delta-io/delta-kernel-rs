@@ -15,6 +15,9 @@ use crate::{
     SharedExternEngine, SharedSnapshot, unwrap_and_parse_path_as_url,
 };
 
+#[cfg(feature = "declarative-cdf-in-dev")]
+pub mod summary;
+
 /// An opaque, shared handle owning a [`CommitRange`] produced by
 /// [`commit_range_builder_build`]. The caller owns the handle and must release it with
 /// [`free_commit_range`].
