@@ -15,8 +15,10 @@ use crate::engine::arrow_utils::parse_json_impl;
 use crate::engine::sync::SyncEngine;
 use crate::expressions::TryFromStructRows;
 use crate::last_checkpoint_hint::LastCheckpointHint;
+use crate::metrics::{CheckpointHintWriteOutcome, CheckpointWriteReportOutcome, MetricEvent};
 use crate::plans::{IoOperation, Operation, PlanExecutor, PlanResult};
 use crate::schema::{DataType, StructField, StructType, ToSchema, schema_ref};
+use crate::unit_test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
 use crate::{Engine, EngineData, Error, KernelError, KernelResult, Snapshot, Version};
 
 /// Asserts the condition, version and diagnostic details of a checkpoint integrity failure.
@@ -29,6 +31,7 @@ pub(super) fn assert_checkpoint_integrity_error(error: Error, version: Version, 
     assert_eq!(error.sql_state(), Some("XXKDS"));
     assert_eq!(error.parameters()[0].value(), version.to_string());
 }
+
 
 fn result_rows(writer: &CheckpointWriter) -> KernelResult<[Value; 1]> {
     Ok([json!({
@@ -210,12 +213,33 @@ async fn checkpoint_preserves_a_newer_hint() -> Result<(), Box<dyn std::error::E
     let writer = snapshot.create_checkpoint_writer(&engine)?;
     let hint_path = LastCheckpointHint::path(&writer.snapshot.log_segment().log_root)?;
     let previous_hint = file_bytes(&engine, &hint_path)?;
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
     // WHEN: the older snapshot writes its checkpoint.
     writer.write_declarative_checkpoint(&engine)?;
 
     // THEN: the checkpoint was written and the newer hint is unchanged.
     assert!(!file_bytes(&engine, &writer.checkpoint_path()?)?.is_empty());
     assert_eq!(file_bytes(&engine, &hint_path)?, previous_hint);
+    let events = reporter.events();
+    let reports: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            MetricEvent::DeclarativeCheckpointWriteCompleted(report) => Some(report),
+            _ => None,
+        })
+        .collect();
+    let [report] = reports.as_slice() else {
+        panic!("expected one write report: {events:?}")
+    };
+    assert_eq!(report.outcome, CheckpointWriteReportOutcome::Success);
+    assert_eq!(
+        report.hint_outcome,
+        CheckpointHintWriteOutcome::SkippedNewer
+    );
+    assert!(report.output.is_some());
+    assert!(report.hint_duration_ns.is_some());
+    assert_eq!(report.hint_serialized_size_bytes, None);
     Ok(())
 }
 
