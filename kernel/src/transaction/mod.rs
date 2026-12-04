@@ -1619,6 +1619,7 @@ mod tests {
     };
     use crate::arrow::record_batch::RecordBatch;
     use crate::committer::{CommitResponse, FileSystemCommitter, PublishMetadata};
+    use crate::engine::CountingEngine;
     use crate::engine::arrow_conversion::{TryFromArrow, TryIntoArrow};
     use crate::engine::arrow_data::ArrowEngineData;
     use crate::engine::arrow_expression::ArrowEvaluationHandler;
@@ -1891,6 +1892,18 @@ mod tests {
         ) -> KernelResult<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn committer_without_history_support_returns_unsupported() {
+        let table_root = Url::parse("memory:///table/").unwrap();
+        let engine = CountingEngine::new_no_io(Arc::new(SyncEngine::in_memory()));
+        let result = GenericErrorCommitter.get_winning_commits(&engine, &table_root, 1);
+        assert!(matches!(
+            result,
+            Err(Error::Kernel(error))
+                if matches!(error.without_backtrace(), KernelError::Unsupported(_))
+        ));
     }
 
     /// A mock catalog committer, used to test catalog committer validation.
