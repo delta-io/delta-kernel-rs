@@ -18,7 +18,7 @@ Route the review to these Reviewer subagents, each with `args.purpose: "review"`
 - `delta-protocol-reviewer` -- Delta protocol compliance and correctness.
 - `maintainer-claude-reviewer` -- Claude deep Rust + protocol pass and general project conventions.
 - `maintainer-codex-reviewer` -- Codex deep Rust + protocol pass and general project conventions.
-- `architecture-reviewer` -- abstraction cuts, API surface, bloat, bad layering.
+- `architecture-reviewer` -- responsibilities, abstractions, public APIs, and dependencies.
 - `test-coverage-reviewer` -- whether tests cover new/changed logic paths.
 - `docs-reviewer` -- PR description and doc/comment accuracy and consistency with the code.
 
