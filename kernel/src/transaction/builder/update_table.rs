@@ -159,6 +159,10 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// must be larger than `delta.columnMapping.maxColumnId`, and its own physical name, which
     /// no version of the table may have used.
     ///
+    /// On `icebergCompatV2`, `icebergCompatV3`, and `icebergNativeV4` tables, a new array or map
+    /// field also needs nested IDs in `delta.columnMapping.nested.ids`. Kernel gives them to a
+    /// field without annotations. The Iceberg compatibility checks for writes also apply.
+    ///
     /// Kernel accepts these changes:
     /// - Add nullable columns.
     /// - Drop columns, except partition columns, clustering columns, columns in
@@ -353,9 +357,9 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// - Conflicting application ids or domain metadata, or reserved or unsupported domains.
     /// - Connector commit information that does not contain exactly one row.
     ///
-    /// Schema changes are rejected when `icebergCompatV2`, `icebergCompatV3`, or
-    /// `allowColumnDefaults` is enabled, or when the table has generated columns. This applies to
-    /// standalone ALTER TABLE transactions and schema evolution during data-changing writes.
+    /// Schema changes are rejected when `allowColumnDefaults` is enabled or the table has
+    /// generated columns. Incremental schema changes, such as [`add_column`](Self::add_column),
+    /// are also rejected on `icebergCompatV2` and `icebergCompatV3` tables.
     pub fn build(
         self,
         engine: &dyn Engine,
@@ -595,15 +599,11 @@ fn has_schema_changes_since(evolved: &TableConfiguration, read: &TableConfigurat
         || evolved.metadata().configuration() != read.metadata().configuration()
 }
 
-fn apply_schema_changes(
-    table_config: TableConfiguration,
-    changes: Vec<SchemaOperation>,
-) -> Result<TableConfiguration> {
-    validate_schema_change_supported(&table_config)?;
-    evolve_table_config(&table_config, changes)
-}
-
-fn validate_schema_change_supported(table_config: &TableConfiguration) -> Result<()> {
+/// Rejects incremental schema changes on tables with Iceberg compatibility. These changes do not
+/// assign nested IDs. [`with_schema`](UpdateTableTransactionBuilder::with_schema) does.
+fn reject_incremental_schema_changes_with_iceberg_compat(
+    table_config: &TableConfiguration,
+) -> Result<()> {
     let unsupported_iceberg_compat = [TableFeature::IcebergCompatV2, TableFeature::IcebergCompatV3]
         .into_iter()
         .find(|feature| table_config.is_feature_enabled(feature));
@@ -612,6 +612,19 @@ fn validate_schema_change_supported(table_config: &TableConfiguration) -> Result
             "Schema changes are not yet supported on tables with {feature} enabled"
         ))));
     }
+    Ok(())
+}
+
+fn apply_schema_changes(
+    table_config: TableConfiguration,
+    changes: Vec<SchemaOperation>,
+) -> Result<TableConfiguration> {
+    reject_incremental_schema_changes_with_iceberg_compat(&table_config)?;
+    validate_schema_change_supported(&table_config)?;
+    evolve_table_config(&table_config, changes)
+}
+
+fn validate_schema_change_supported(table_config: &TableConfiguration) -> Result<()> {
     if table_config.is_feature_enabled(&TableFeature::AllowColumnDefaults) {
         return Err(Error::Kernel(KernelError::unsupported(
             "Schema changes are not yet supported on tables with allowColumnDefaults enabled",
