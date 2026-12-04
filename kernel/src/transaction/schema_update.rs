@@ -914,6 +914,8 @@ mod tests {
             stats_columns,
             has_check_constraints,
             column_defaults_supported: false,
+            type_widening_enabled: false,
+            iceberg_widenings_only: false,
             current_max_column_id: 1,
             current_physical_names: HashSet::new(),
         }
@@ -998,6 +1000,18 @@ mod tests {
             .unwrap()
             .get_config_value(&ColumnMetadataKey::Collations)
             .cloned())
+    }
+
+    #[test]
+    fn existing_type_changes_that_are_not_an_array_are_rejected() {
+        // GIVEN a `delta.typeChanges` annotation that is not an array
+        let current = MetadataValue::from("not an array");
+
+        // WHEN a type change is appended
+        let result = append_type_changes(Some(&current), &[json!({"fromType": "integer"})]);
+
+        // THEN Kernel rejects the annotation
+        assert!(matches!(result, Err(KernelError::Schema(m)) if m.contains("not an array")));
     }
 
     #[rstest]
