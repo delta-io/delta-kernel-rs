@@ -13,6 +13,7 @@ pub(super) struct CheckpointRoot {
     pub(super) size: i64,
     pub(super) last_modified: i64,
     pub(super) checkpoint_schema: String,
+    pub(super) num_of_remove_files: i64,
 }
 
 #[derive(delta_kernel_derive::TryFromStructRows)]

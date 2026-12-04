@@ -1979,6 +1979,11 @@ impl Snapshot {
     /// reflects the new checkpoint. Commits and compaction files subsumed by the checkpoint are
     /// dropped from the returned snapshot.
     ///
+    /// V1 writes use a full relational plan executor when available. Structured collation
+    /// statistics use the handler path to sample their output schema; V2 and engines without
+    /// full plan execution also use handlers. Both paths verify the written file before publishing
+    /// `_last_checkpoint`.
+    ///
     /// # Parameters
     /// - `engine`: Engine for data processing and I/O
     /// - `spec`: Checkpoint format specification. `None` uses the default checkpoint settings
@@ -2095,14 +2100,18 @@ impl Snapshot {
             })) => {
                 let hint =
                     file_actions_per_sidecar_hint.unwrap_or(DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT);
-                writer.write_v2_checkpoint_with_sidecars(engine, hint, metrics.clone())
+                writer
+                    .write_v2_checkpoint_with_sidecars(engine, hint, metrics.clone())
+                    .map_err(Error::from)
             }
             _ => writer.write_checkpoint_without_sidecars(engine, metrics.clone()),
         };
 
         let info = match write_result {
             Ok(info) => info,
-            Err(KernelError::FileAlreadyExists(_)) => {
+            Err(Error::Kernel(error))
+                if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_)) =>
+            {
                 // NOTE: Per write_parquet_file's documentation, it should silently overwrite
                 // existing files, so we log a warning but still return the correct result.
                 warn!(
@@ -2113,7 +2122,7 @@ impl Snapshot {
                 span.record("outcome", CheckpointWriteOutcome::AlreadyExists.as_ref());
                 return Ok((CheckpointWriteResult::AlreadyExists, Arc::clone(self)));
             }
-            Err(e) => return Err(Error::Kernel(e)),
+            Err(e) => return Err(e),
         };
 
         // Freeze duration before hint publication. ReportGeneratorLayer waits for the final API
@@ -2124,7 +2133,7 @@ impl Snapshot {
         );
         // TODO(#3828): Report separate outcome and duration metrics for `_last_checkpoint`
         // publication.
-        writer.finalize(engine, &info.last_checkpoint_stats)?;
+        writer.finalize_written_checkpoint(engine, &info)?;
 
         let checkpoint_log_path = ParsedLogPath::new(info.file_meta).ok_or_else(|| {
             KernelError::internal_error("Checkpoint path could not be parsed as a log path")

@@ -153,6 +153,11 @@ async fn replay_selects_latest_action_without_retention(
     assert_eq!(state.schema(), &schema);
     let file_version =
         (remove_version.unwrap_or(1) as i64).max(if checkpoint.is_some() { 3 } else { 0 });
+    let data_change = if matches!(checkpoint, Some(CheckpointSpec::V1)) && file_version == 3 {
+        "false"
+    } else {
+        "true"
+    };
     let plan = state.build()?;
     let parquet_bytes: u64 = plan
         .nodes
@@ -183,12 +188,12 @@ async fn replay_selects_latest_action_without_retention(
         ("add", &["add.path", "add.dataChange"][..], format!(r#"+--------------+----------------+---------+
 | add.path     | add.dataChange | version |
 +--------------+----------------+---------+
-| data.parquet | true           | {file_version}       |
+| data.parquet | {data_change:<14} | {file_version}       |
 +--------------+----------------+---------+"#)),
         ("remove", &["remove.path", "remove.dataChange", "remove.deletionTimestamp"][..], format!(r#"+--------------+-------------------+--------------------------+---------+
 | remove.path  | remove.dataChange | remove.deletionTimestamp | version |
 +--------------+-------------------+--------------------------+---------+
-| data.parquet | true              | 9223372036854775807      | {file_version}       |
+| data.parquet | {data_change:<17} | 9223372036854775807      | {file_version}       |
 +--------------+-------------------+--------------------------+---------+"#)),
         ("metaData", &["metaData.configuration"][..], r#"+------------------------+---------+
 | metaData.configuration | version |
