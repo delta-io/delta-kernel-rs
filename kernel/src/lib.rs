@@ -255,8 +255,7 @@ pub type FileDataReadResultIterator = Box<dyn KernelResultIterator<Box<dyn Engin
 
 /// The metadata that describes an object.
 ///
-/// Struct and scalar conversions use the file-write metadata schema, validating the URL and
-/// rejecting negative file sizes.
+/// Struct and scalar conversions validate the URL and reject negative file sizes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileMeta {
     /// The fully qualified path to the object
@@ -359,7 +358,6 @@ impl TryFrom<Scalar> for FileMeta {
 struct FileMetaRaw {
     location: String,
     size: i64,
-    #[schema_rename = "last_modified"]
     last_modified: i64,
 }
 
@@ -1324,17 +1322,17 @@ mod tests {
     #[case::large_file("memory:///file", i64::MAX, None)]
     #[case::invalid_url("not a URL", 12, Some("Invalid written file URL"))]
     #[case::negative_size("memory:///file", -1, Some("Write returned negative file size"))]
-    fn file_meta_decodes_wire_rows(
+    fn file_meta_decodes_struct_rows(
         #[case] location: &str,
         #[case] size: i64,
         #[case] error: Option<&str>,
         #[values(false, true)] wrapped: bool,
     ) -> KernelResult<()> {
-        // GIVEN: a row with the file-write wire names and types.
+        // GIVEN: a row with the derived metadata field names and types.
         let schema = schema_ref! {
             not_null "location": STRING,
             not_null "size": LONG,
-            not_null "last_modified": LONG,
+            not_null "lastModified": LONG,
         };
         assert_eq!(FileMeta::schema_ref(), &schema);
         let data = StructData::try_new(schema, vec![location.into(), size.into(), 7i64.into()])?;

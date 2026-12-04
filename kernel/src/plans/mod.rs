@@ -324,7 +324,6 @@ mod tests {
     use super::*;
     use crate::Engine;
     use crate::engine::sync::SyncEngine;
-    use crate::plans::ir::nodes::FILE_META_SCHEMA;
 
     #[rstest]
     #[case::valid("memory:///file", 12, vec![0, 1, 0], true)]
@@ -344,7 +343,7 @@ mod tests {
         let evaluation = SyncEngine::new().evaluation_handler();
         let values = vec![path.into(), size.into(), 7i64.into()];
         let batches = rows_per_batch.into_iter().map(move |rows| {
-            evaluation.create_many(FILE_META_SCHEMA.clone(), vec![values.clone(); rows])
+            evaluation.create_many(FileMeta::schema_ref().clone(), vec![values.clone(); rows])
         });
         let result = FileMeta::collect_batches(
             batches.chain(late_error.then(|| Err(KernelError::generic("late result error")))),

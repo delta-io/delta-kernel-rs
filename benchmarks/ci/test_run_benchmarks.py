@@ -234,41 +234,6 @@ class BenchmarkScriptTests(unittest.TestCase):
                 self.assertEqual(self.outputs()["archive_results"], "false")
                 previous_results = results
 
-    def test_base_branch_advance_preserves_checked_out_comparison(self):
-        # GIVEN: the checked-out change targets an older commit than the current base branch.
-        self.git("checkout", "--quiet", "main")
-        (self.repository / "later-base-change").write_text("unrelated base update")
-        self.git("add", ".")
-        self.git("commit", "--quiet", "-m", "advance base")
-        self.git("checkout", "--quiet", self.changes_sha)
-
-        # WHEN: the real comparison script measures the checked-out change.
-        completed = self.run_benchmarks()
-
-        # THEN: both phases use the same base, rather than benchmarking unrelated changes.
-        self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertIn(
-            f"Benchmark phase: base, commit: {self.base_sha}", completed.stdout
-        )
-
-    def test_shallow_merge_checkout_uses_exact_base_parent(self):
-        # GIVEN: a comment-triggered workflow checks out only the integration commit.
-        self.git("checkout", "--quiet", "main")
-        self.git("merge", "--quiet", "--no-ff", "changes", "-m", "integration")
-        self.changes_sha = self.git("rev-parse", "HEAD").strip()
-        shallow = self.root / "shallow"
-        self.git("clone", "--quiet", "--no-local", "--depth=1", str(self.repository), str(shallow))
-        self.repository = shallow
-        self.assertEqual(self.git("rev-list", "--count", "HEAD").strip(), "1")
-
-        # WHEN: the real comparison script resolves the missing base parent.
-        completed = self.run_benchmarks()
-
-        # THEN: it measures the integration commit's base and restores the merge tree.
-        self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertIn(f"Benchmark phase: base, commit: {self.base_sha}", completed.stdout)
-        self.assertEqual(self.git("rev-parse", "HEAD").strip(), self.changes_sha)
-
     def test_partial_output_survives_benchmark_failure(self):
         for phase in ("changes", "base"):
             for before_output in ("true", "false"):

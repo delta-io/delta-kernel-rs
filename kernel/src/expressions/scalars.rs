@@ -2750,32 +2750,6 @@ mod tests {
         display_names: Vec<String>,
     }
 
-    #[rstest]
-    fn derived_struct_conversion_preserves_renamed_fields(#[values(false, true)] wrapped: bool) {
-        #[derive(Debug, PartialEq, ToSchema, IntoStructData, TryFromStructData)]
-        struct Row {
-            #[schema_rename = "last_modified"]
-            modified: i64,
-        }
-
-        // GIVEN: the wire field name differs from the Rust field name.
-        let schema = schema_ref! { not_null "last_modified": LONG };
-        let data = StructData::try_new(schema.clone(), vec![7i64.into()]).unwrap();
-
-        // WHEN: the row is decoded from either supported scalar representation.
-        let row = if wrapped {
-            Row::try_from(Scalar::Struct(data.clone()))
-        } else {
-            Row::try_from(data.clone())
-        }
-        .unwrap();
-
-        // THEN: decoding and encoding retain the declared wire schema and value.
-        assert_eq!(row, Row { modified: 7 });
-        assert_eq!(Row::schema_ref(), &schema);
-        assert_eq!(StructData::from(row), data);
-    }
-
     #[derive(ToSchema, IntoStructData)]
     struct OptionalFeatures {
         features: Option<Vec<TableFeature>>,

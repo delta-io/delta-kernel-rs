@@ -834,6 +834,8 @@ mod tests {
         };
         let (path, schema) = (path.clone(), schema.clone());
         let read_schema: ArrowSchema = schema.as_ref().try_into_arrow()?;
+        let meta_schema: Arc<ArrowSchema> =
+            Arc::new(FileMeta::schema_ref().as_ref().try_into_arrow()?);
         let result = executor.execute_op(Operation::QueryPlan(plan))?;
         let data = result.into_data()?.map(|data| {
             let batch = data?.try_into_record_batch()?;
@@ -844,7 +846,11 @@ mod tests {
             } else {
                 assert_batches_sorted_eq!(expected_stats, &[batch.project(&columns)?]);
             }
-            Ok(Box::new(ArrowEngineData::new(batch)) as Box<dyn crate::EngineData>)
+            let metadata = RecordBatch::try_new(
+                meta_schema.clone(),
+                batch.columns()[..FILE_META_SCHEMA.num_fields()].to_vec(),
+            )?;
+            Ok(Box::new(ArrowEngineData::new(metadata)) as Box<dyn crate::EngineData>)
         });
         let meta = FileMeta::collect_batches(data)?;
         let executor = &executor.executor;
@@ -1261,6 +1267,13 @@ mod tests {
             inputs,
             WriteParquet::new(schema.clone(), path.clone()).with_overwrite(true),
         )?
+        .project_patch(|patch| {
+            patch.replace(
+                "last_modified",
+                StructField::not_null("lastModified", DataType::LONG),
+                col!("last_modified"),
+            )
+        })?
         .build()?;
         let result = scoped.execute_plan_into::<FileMeta>(write);
         let problem = if cfg!(feature = "arrow-60") {

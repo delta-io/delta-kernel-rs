@@ -8,7 +8,7 @@ use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::{
     Attribute, Data, DataStruct, DeriveInput, Error, Expr, ExprLit, Field, Fields, Item, ItemMacro,
-    Lit, LitStr, Meta, PathArguments, Token, Type, Visibility, parse_macro_input,
+    Lit, Meta, PathArguments, Token, Type, Visibility, parse_macro_input,
 };
 
 mod enum_derives;
@@ -133,7 +133,7 @@ fn validate_single_segment(segment: &str, span: Span) -> Result<(), Error> {
 /// action (this macro allows the use of standard rust snake_case, and will convert to the correct
 /// delta schema camelCase version).
 ///
-/// `#[schema_rename = "name"]` overrides a struct field's or enum variant's schema name.
+/// `#[schema_rename = "name"]` overrides an enum variant's lower-camel field name.
 /// Enum variants each wrap one struct, with one nullable schema field per variant.
 ///
 /// Supported field attributes:
@@ -224,34 +224,6 @@ fn get_schema_name(name: &Ident) -> Ident {
     Ident::new(&ret, name.span())
 }
 
-fn schema_rename(attributes: &[Attribute]) -> Result<Option<LitStr>, Error> {
-    let mut name = None;
-    for attribute in attributes
-        .iter()
-        .filter(|a| a.path().is_ident("schema_rename"))
-    {
-        let value = attribute.meta.require_name_value().map_err(|_| {
-            Error::new_spanned(attribute, "expected #[schema_rename = \"fieldName\"]")
-        })?;
-        let expr = &value.value;
-        let value = syn::parse2::<LitStr>(quote! { #expr })
-            .map_err(|_| Error::new_spanned(attribute, "schema name must be a string"))?;
-        if value.value().is_empty() || name.replace(value).is_some() {
-            return Err(Error::new_spanned(
-                attribute,
-                "schema name must be nonempty and specified once",
-            ));
-        }
-    }
-    Ok(name)
-}
-
-fn field_schema_name(field: &Field) -> Result<LitStr, Error> {
-    let ident = field.ident.as_ref().unwrap();
-    Ok(schema_rename(&field.attrs)?
-        .unwrap_or_else(|| LitStr::new(&get_schema_name(ident).to_string(), ident.span())))
-}
-
 /// Reads a `#[<attr_name> = N]` field attribute, returning `Ok(None)` if absent. The value must be
 /// an integer literal in `1..=i32::MAX` (the valid Parquet field-id range); a bare `#[<attr_name>]`
 /// or `#[<attr_name>(..)]` shape, a non-integer, or an out-of-range value is a hard error. If the
@@ -330,10 +302,7 @@ fn has_named_attr(attrs: &[Attribute], name: &str) -> bool {
 }
 
 fn gen_schema_field(field: &Field) -> TokenStream {
-    let name = match field_schema_name(field) {
-        Ok(name) => name,
-        Err(error) => return error.to_compile_error(),
-    };
+    let name = get_schema_name(field.ident.as_ref().unwrap());
     let have_schema_null = has_named_attr(&field.attrs, "allow_null_container_values");
 
     match field.ty {
@@ -368,9 +337,9 @@ fn gen_schema_field(field: &Field) -> TokenStream {
                         .to_compile_error();
                     }
                 }
-                quote_spanned! { field.span() => #(#type_path_quoted)* get_nullable_container_struct_field(#name) }
+                quote_spanned! { field.span() => #(#type_path_quoted)* get_nullable_container_struct_field(stringify!(#name)) }
             } else {
-                quote_spanned! { field.span() => #(#type_path_quoted)* get_struct_field(#name) }
+                quote_spanned! { field.span() => #(#type_path_quoted)* get_struct_field(stringify!(#name)) }
             };
 
             let field_id = match get_named_attr_id(&field.attrs, "field_id") {
@@ -405,7 +374,7 @@ fn gen_schema_field(field: &Field) -> TokenStream {
                     )
                     .to_compile_error();
                 }
-                let nested_key = format!("{}.element", name.value());
+                let nested_key = format!("{}.element", name);
                 quote_spanned! { field.span() =>
                     #with_field_id.add_metadata([(
                         delta_kernel::schema::ColumnMetadataKey::ColumnMappingNestedIds.as_ref().to_string(),
@@ -476,13 +445,6 @@ fn try_from_struct_data_fields<'a>(
 
 fn gen_schema_fields(data: &Data, span: Span) -> Result<TokenStream, Error> {
     let fields = schema_fields(data, "ToSchema", span)?;
-    let mut names = std::collections::HashSet::new();
-    for field in &fields {
-        let name = field_schema_name(field)?;
-        if !names.insert(name.value().to_lowercase()) {
-            return Err(Error::new(name.span(), "duplicate schema field name"));
-        }
-    }
     let fields = fields.iter().map(|f| gen_schema_field(f));
     Ok(quote! { #(#fields),* })
 }
@@ -576,7 +538,6 @@ fn struct_data_encoder(
 /// Missing, duplicate, and unknown fields are errors. Every field type must implement
 /// `TryFrom<Scalar, Error = KernelError>`. `#[skip_schema]` is rejected because the reverse
 /// conversion cannot infer a value or schema for a field omitted by `ToSchema`.
-/// `#[schema_rename = "name"]` uses the same wire field name as `ToSchema`.
 /// `#[allow_null_container_values]` permits nullable map values and drops null entries when
 /// constructing the native map, preserving an absent optional map as `None`.
 /// Enum variants each wrap one struct, and exactly one variant must be non-null.
@@ -604,7 +565,7 @@ fn try_from_struct_data_impl(input: &DeriveInput) -> Result<TokenStream, Error> 
     let (field_types, field_values): (Vec<_>, Vec<_>) = fields
         .iter()
         .map(|field| {
-            let name = field_schema_name(field)?;
+            let name = field.ident.as_ref().map(get_schema_name);
             let ty = &field.ty;
             let drop_nulls = has_named_attr(&field.attrs, "allow_null_container_values");
             let conversion_type = if drop_nulls {
@@ -613,7 +574,7 @@ fn try_from_struct_data_impl(input: &DeriveInput) -> Result<TokenStream, Error> 
                 quote! { #ty }
             };
             let value = quote_spanned! { field.span() =>
-                #fields_binding.take_field::<#conversion_type>(#name)?
+                #fields_binding.take_field::<#conversion_type>(stringify!(#name))?
             };
             let value = if drop_nulls {
                 quote! {
@@ -622,10 +583,8 @@ fn try_from_struct_data_impl(input: &DeriveInput) -> Result<TokenStream, Error> 
             } else {
                 value
             };
-            Ok((conversion_type, value))
+            (conversion_type, value)
         })
-        .collect::<Result<Vec<_>, Error>>()?
-        .into_iter()
         .unzip();
 
     let result = quote! { Self { #(#field_idents: #field_values,)* } };
@@ -1165,19 +1124,6 @@ mod tests {
         assert!(
             tokens.contains("compile_error"),
             "expected rejection, found: {tokens}"
-        );
-    }
-
-    #[rstest]
-    #[case::empty(r#"struct S { #[schema_rename = ""] field: String }"#)]
-    #[case::non_string("struct S { #[schema_rename = 7] field: String }")]
-    #[case::repeated(r#"struct S { #[schema_rename = "a"] #[schema_rename = "b"] field: String }"#)]
-    #[case::duplicate(r#"struct S { first: String, #[schema_rename = "FIRST"] second: String }"#)]
-    fn schema_rename_rejects_invalid_fields(#[case] input: &str) {
-        assert!(
-            schema_fields_tokens(input)
-                .unwrap()
-                .contains("compile_error")
         );
     }
 

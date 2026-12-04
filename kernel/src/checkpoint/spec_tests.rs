@@ -19,7 +19,7 @@ use crate::object_store::path::Path;
 use crate::parquet::arrow::ArrowWriter;
 use crate::snapshot::SnapshotRef;
 use crate::unit_test_utils::string_array_to_engine_data;
-use crate::{JsonHandler as _, Snapshot};
+use crate::{JsonHandler as _, KernelError, Snapshot};
 
 const ROOT: &str = "memory:///";
 const UUID: &str = "550e8400-e29b-41d4-a716-446655440000";
@@ -315,6 +315,19 @@ fn checkpoint_kernel_cannot_read_correctly_fails_discovery(
     // When discovery reads it.
     let error = snapshot.reader().get_checkpoint_info(&engine).unwrap_err();
     // Then discovery reports the error, and the snapshot caches nothing.
+    assert!(
+        matches!(
+            (contents, error.without_backtrace()),
+            (
+                Contents::MetadataVersionMismatch,
+                KernelError::InvalidCheckpoint(_)
+            ) | (
+                Contents::DuplicateMetadata,
+                KernelError::ScalarConversion(_)
+            )
+        ),
+        "{error}"
+    );
     assert!(
         error.to_string().contains(message),
         "expected {message:?} in {error}"

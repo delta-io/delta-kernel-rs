@@ -116,7 +116,25 @@ pub(super) fn try_from_struct_data(struct_name: &Ident, variants: &[Variant<'_>]
 }
 
 fn schema_name(ident: &Ident, attributes: &[Attribute]) -> Result<LitStr, Error> {
-    if let Some(name) = super::schema_rename(attributes)? {
+    let mut name = None;
+    for attribute in attributes
+        .iter()
+        .filter(|a| a.path().is_ident("schema_rename"))
+    {
+        let value = attribute.meta.require_name_value().map_err(|_| {
+            Error::new_spanned(attribute, "expected #[schema_rename = \"fieldName\"]")
+        })?;
+        let expr = &value.value;
+        let value = syn::parse2::<LitStr>(quote! { #expr })
+            .map_err(|_| Error::new_spanned(attribute, "schema name must be a string"))?;
+        if value.value().is_empty() || name.replace(value).is_some() {
+            return Err(Error::new_spanned(
+                attribute,
+                "schema name must be nonempty and specified once",
+            ));
+        }
+    }
+    if let Some(name) = name {
         return Ok(name);
     }
     let ident = ident.unraw();

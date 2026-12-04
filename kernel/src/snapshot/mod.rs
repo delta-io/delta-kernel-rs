@@ -44,7 +44,7 @@ use crate::crc::{
 };
 use crate::expressions::ColumnName;
 #[cfg(feature = "declarative-plans")]
-use crate::expressions::lit;
+use crate::expressions::{col, lit};
 use crate::incremental_scan::IncrementalScanBuilder;
 use crate::log_replay::ActionsBatch;
 #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -69,6 +69,8 @@ use crate::row_tracking::{ROW_TRACKING_DOMAIN_NAME, parse_row_tracking_high_wate
 use crate::scan::ScanBuilder;
 #[cfg(feature = "declarative-plans")]
 use crate::scan::StatsOptions;
+#[cfg(feature = "declarative-plans")]
+use crate::schema::{DataType, StructField};
 use crate::schema::{GeneratedColumn, SchemaRef};
 use crate::table_configuration::{InCommitTimestampEnablement, TableConfiguration};
 use crate::table_features::{Operation, TableFeature, physical_to_logical_column_name_and_type};
@@ -1730,7 +1732,15 @@ impl Snapshot {
             })?;
         let path =
             ParsedLogPath::new_log_compaction(self.table_root(), start_version, end_version)?;
-        let plan = PlanBuilder::write_json([actions], path.location, false, false)?.build()?;
+        let plan = PlanBuilder::write_json([actions], path.location, false, false)?
+            .project_patch(|patch| {
+                patch.replace(
+                    "last_modified",
+                    StructField::not_null("lastModified", DataType::LONG),
+                    col!("last_modified"),
+                )
+            })?
+            .build()?;
         match executor.execute_plan_into::<FileMeta>(plan) {
             Ok(file_meta) => Ok(file_meta),
             Err(error) => match error.without_backtrace() {
