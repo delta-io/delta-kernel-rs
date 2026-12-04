@@ -1,5 +1,8 @@
-//! Conversions from the kernel plan IR into the prost-generated proto wire types.
+//! Conversions between kernel types and the prost-generated proto wire types.
 
+use std::collections::HashMap;
+
+use super::expressions::scalar::Value;
 use super::plan::join_key_type::Kind as JoinKeyTypeKind;
 use super::plan::{JoinKeyPrimitiveType as JoinKeyPrimitive, agg as proto_agg};
 #[cfg(feature = "geo-type-in-dev")]
@@ -21,8 +24,8 @@ use crate::expressions::{
 };
 use crate::plans::ir::nodes::{
     Agg, Aggregate, DynamicScan, FileType, Filter, JoinKey, JoinKeyField, JoinKeyType, Operator,
-    PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, Values, WriteJson,
-    WriteParquet,
+    ParquetDataPageFormat, PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet,
+    SemiJoin, Values, WriteJson, WriteParquet, WriteParquetFiles,
 };
 use crate::plans::ir::plan::{Plan, PlanNode};
 use crate::plans::{IoOperation, Operation};
@@ -32,6 +35,7 @@ use crate::schema::{
 };
 #[cfg(feature = "geo-type-in-dev")]
 use crate::schema::{EdgeInterpolationAlgorithm, GeographyType, GeometryType};
+use crate::table_properties::ParquetCompressionCodec;
 use crate::{FileMeta, FileSlice, KernelError, KernelResult};
 
 // === Helpers ===
@@ -159,6 +163,7 @@ impl From<&Operator> for proto_plan::Operator {
             Operator::PrefixSum(n) => Op::PrefixSum(n.into()),
             Operator::WriteJson(n) => Op::WriteJson(n.into()),
             Operator::WriteParquet(n) => Op::WriteParquet(n.into()),
+            Operator::WriteParquetFiles(n) => Op::WriteParquetFiles(n.into()),
             Operator::SemiJoin(n) => Op::SemiJoin(n.into()),
             Operator::UnionAll(_) => Op::UnionAll(proto_plan::UnionAllNode {}),
         };
@@ -247,6 +252,12 @@ impl From<&WriteParquet> for proto_plan::WriteParquetNode {
             file_path: node.file_path.to_string(),
             overwrite: node.overwrite,
             ordered: node.ordered,
+            compression_codec: node
+                .compression_codec
+                .map(|codec| proto_plan::ParquetCompressionCodec::from(codec) as i32),
+            data_page_format: node
+                .data_page_format
+                .map(|format| proto_plan::ParquetDataPageFormat::from(format) as i32),
             write_schema: Some(node.write_schema.as_ref().into()),
             stats_agg: node
                 .stats_agg
@@ -256,6 +267,45 @@ impl From<&WriteParquet> for proto_plan::WriteParquetNode {
                     agg: Some((&stats.agg).into()),
                 })
                 .collect(),
+        }
+    }
+}
+
+impl From<&WriteParquetFiles> for proto_plan::WriteParquetFilesNode {
+    fn from(node: &WriteParquetFiles) -> Self {
+        Self {
+            write_schema: Some(node.write_schema.as_ref().into()),
+            base_url: node.base_url.to_string(),
+            file_namer: node.file_namer.to_bytes(),
+            emit_empty_file: node.emit_empty_file,
+            compression_codec: node
+                .compression_codec
+                .map(|codec| proto_plan::ParquetCompressionCodec::from(codec) as i32),
+            data_page_format: node
+                .data_page_format
+                .map(|format| proto_plan::ParquetDataPageFormat::from(format) as i32),
+        }
+    }
+}
+
+impl From<ParquetCompressionCodec> for proto_plan::ParquetCompressionCodec {
+    fn from(codec: ParquetCompressionCodec) -> Self {
+        match codec {
+            ParquetCompressionCodec::Uncompressed => Self::Uncompressed,
+            ParquetCompressionCodec::Snappy => Self::Snappy,
+            ParquetCompressionCodec::Gzip => Self::Gzip,
+            ParquetCompressionCodec::Lz4 => Self::Lz4,
+            ParquetCompressionCodec::Lz4Raw => Self::Lz4Raw,
+            ParquetCompressionCodec::Zstd => Self::Zstd,
+        }
+    }
+}
+
+impl From<ParquetDataPageFormat> for proto_plan::ParquetDataPageFormat {
+    fn from(format: ParquetDataPageFormat) -> Self {
+        match format {
+            ParquetDataPageFormat::DataPageV1 => Self::DataPageV1,
+            ParquetDataPageFormat::DataPageV2 => Self::DataPageV2,
         }
     }
 }
@@ -708,6 +758,116 @@ impl From<&DecimalData> for proto_expr::DecimalData {
             bits: decimal.bits().to_be_bytes().to_vec(),
             decimal_type: Some((*decimal.ty()).into()),
         }
+    }
+}
+
+impl proto_expr::StructData {
+    /// Decodes a struct of primitive fields into named scalar values.
+    ///
+    /// Rejects unequal field/value counts, duplicate names, missing or mismatched types, and
+    /// NULL values for non-nullable fields. Nested fields and values are unsupported.
+    pub fn try_into_primitive_map(self) -> KernelResult<HashMap<String, Scalar>> {
+        if self.fields.len() != self.values.len() {
+            return Err(KernelError::generic(
+                "Struct fields and values must have equal lengths",
+            ));
+        }
+        let mut values = HashMap::with_capacity(self.fields.len());
+        for (field, value) in self.fields.into_iter().zip(self.values) {
+            let field = StructField::try_from(field)?;
+            let value = value.try_into_scalar(field.data_type())?;
+            if !field.is_nullable() && value.is_null() {
+                return Err(KernelError::generic(format!(
+                    "Non-nullable field {} cannot be NULL",
+                    field.name()
+                )));
+            }
+            if values.insert(field.name().clone(), value).is_some() {
+                return Err(KernelError::generic(format!(
+                    "Duplicate struct field {}",
+                    field.name()
+                )));
+            }
+        }
+        Ok(values)
+    }
+}
+
+impl proto_expr::Scalar {
+    /// Decodes a primitive scalar, checking its declared type and narrow integer ranges.
+    ///
+    /// `expected` supplies the interval qualifier absent from the scalar payload. Nested values
+    /// and types are unsupported. Field nullability is checked by the enclosing struct conversion.
+    pub fn try_into_scalar(self, expected: &DataType) -> KernelResult<Scalar> {
+        if !matches!(expected, DataType::Primitive(_)) {
+            return Err(KernelError::unsupported(
+                "Only primitive scalar types are supported",
+            ));
+        }
+        let value = self
+            .value
+            .ok_or_else(|| KernelError::generic("Scalar is missing its value"))?;
+        let scalar = match value {
+            Value::Integer(v) => Scalar::Integer(v),
+            Value::Long(v) => Scalar::Long(v),
+            Value::Short(v) => Scalar::Short(v.try_into().map_err(KernelError::generic_err)?),
+            Value::Byte(v) => Scalar::Byte(v.try_into().map_err(KernelError::generic_err)?),
+            Value::Float(v) => Scalar::Float(v),
+            Value::Double(v) => Scalar::Double(v),
+            Value::String(v) => Scalar::String(v),
+            Value::Boolean(v) => Scalar::Boolean(v),
+            Value::Timestamp(v) => Scalar::Timestamp(v),
+            Value::TimestampNtz(v) => Scalar::TimestampNtz(v),
+            Value::Date(v) => Scalar::Date(v),
+            Value::Binary(v) => Scalar::Binary(v),
+            Value::Null(ty) => Scalar::Null(ty.try_into()?),
+            Value::Decimal(v) => {
+                let ty = v
+                    .decimal_type
+                    .ok_or_else(|| KernelError::generic("Decimal is missing its type"))?;
+                if v.bits.is_empty() || v.bits.len() > 16 {
+                    return Err(KernelError::generic("Decimal must contain 1 to 16 bytes"));
+                }
+                let mut bits = if v.bits[0] & 0x80 != 0 {
+                    [0xff; 16]
+                } else {
+                    [0; 16]
+                };
+                bits[16 - v.bits.len()..].copy_from_slice(&v.bits);
+                Scalar::Decimal(DecimalData::try_new(
+                    i128::from_be_bytes(bits),
+                    ty.try_into()?,
+                )?)
+            }
+            Value::IntervalYearMonth(v) => match expected {
+                DataType::Primitive(PrimitiveType::IntervalYearMonth(ty)) => {
+                    Scalar::interval_year_month(v, *ty)?
+                }
+                _ => {
+                    return Err(KernelError::generic("Interval does not match field type"));
+                }
+            },
+            Value::IntervalDayTime(v) => match expected {
+                DataType::Primitive(PrimitiveType::IntervalDayTime(ty)) => {
+                    Scalar::interval_day_time(v, *ty)?
+                }
+                _ => {
+                    return Err(KernelError::generic("Interval does not match field type"));
+                }
+            },
+            Value::Struct(_) | Value::Array(_) | Value::Map(_) => {
+                return Err(KernelError::unsupported(
+                    "Nested scalar values are unsupported",
+                ));
+            }
+        };
+        if scalar.data_type() != *expected {
+            return Err(KernelError::generic(format!(
+                "Scalar type {} does not match expected type {expected}",
+                scalar.data_type()
+            )));
+        }
+        Ok(scalar)
     }
 }
 
@@ -1180,8 +1340,9 @@ mod tests {
     use crate::mumbling::tests::encode_positions;
     use crate::plans::ir::nodes::{
         Agg, Aggregate, DynamicScan, FILE_META_SCHEMA, FileType, Filter, JoinKey, JoinKeyField,
-        JoinKeyType, Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet,
-        SemiJoin, StatsAgg, UnionAll, Values, WriteJson, WriteParquet,
+        JoinKeyType, Operator, ParquetDataPageFormat, PrefixSum, Project, RelationRef, ScanFile,
+        ScanJson, ScanParquet, SemiJoin, StatsAgg, UnionAll, Values, WriteJson, WriteParquet,
+        WriteParquetFiles,
     };
     use crate::plans::ir::plan::{Plan, PlanNode};
     use crate::plans::proto::expressions::expression::Kind as ExprKind;
@@ -1190,7 +1351,7 @@ mod tests {
         expressions as proto_expr, operation as proto_op, plan as proto_plan,
         schema as proto_schema,
     };
-    use crate::plans::{IoOperation, Operation, PlanBuilder};
+    use crate::plans::{FileNamer, IoOperation, Operation, PlanBuilder};
     use crate::schema::{
         ArrayType, DataType, DecimalType, IntervalDayToSecondType, IntervalYearToMonthType,
         MapType, MetadataValue, PrimitiveType, SchemaRef, StructField, StructType, ToSchema as _,
@@ -1198,6 +1359,7 @@ mod tests {
     };
     #[cfg(feature = "geo-type-in-dev")]
     use crate::schema::{EdgeInterpolationAlgorithm, GeographyType, GeometryType};
+    use crate::table_properties::ParquetCompressionCodec;
     use crate::{FileMeta, FileSlice, KernelResult};
 
     // === Test helpers ===
@@ -1549,6 +1711,10 @@ mod tests {
     #[case(Operator::WriteParquet(WriteParquet::new(
         sample_schema(), Url::parse("memory:///out.parquet").unwrap(),
     )), "write_parquet")]
+    #[case(Operator::WriteParquetFiles(WriteParquetFiles::new(
+        sample_schema(), Url::parse("memory:///files/").unwrap(),
+        FileNamer::uuid("part-", ".parquet"),
+    )), "write_parquet_files")]
     fn from_operator(#[case] op: Operator, #[case] expected: &str) {
         use proto_plan::operator::Op;
         let kind = match proto_plan::Operator::from(&op).op.unwrap() {
@@ -1565,8 +1731,182 @@ mod tests {
             Op::UnionAll(_) => "union_all",
             Op::WriteJson(_) => "write_json",
             Op::WriteParquet(_) => "write_parquet",
+            Op::WriteParquetFiles(node) => {
+                assert_eq!(node.write_schema, Some(sample_schema().as_ref().into()));
+                assert_eq!(node.base_url, "memory:///files/");
+                assert!(!node.file_namer.is_empty());
+                "write_parquet_files"
+            }
         };
         assert_eq!(kind, expected);
+    }
+
+    #[rstest]
+    fn write_parquet_files_wire_preserves_empty_output_option(
+        #[values(None, Some(false), Some(true))] emit_empty_file: Option<bool>,
+    ) -> KernelResult<()> {
+        // GIVEN: a multi-file write with the default or an explicit empty-output policy.
+        let defaults = WriteParquetFiles::new(
+            sample_schema(),
+            Url::parse("memory:///files/")?,
+            FileNamer::uuid("part-", ".parquet"),
+        );
+        let mut write = defaults.clone();
+        if let Some(emit_empty_file) = emit_empty_file {
+            write = write.with_emit_empty_file(emit_empty_file);
+        }
+        let input = PlanBuilder::scan_parquet([sample_file_meta()], &[], sample_schema())?;
+        let plan = PlanBuilder::write_parquet_files([input], write)?.build()?;
+
+        // WHEN: the operation is encoded and decoded through the public wire API.
+        let Some(proto_op::operation::Op::QueryPlan(plan)) = decode(&Operation::QueryPlan(plan)).op
+        else {
+            panic!("expected QueryPlan");
+        };
+        let Some(proto_plan::operator::Op::WriteParquetFiles(write)) =
+            &plan.nodes.last().unwrap().op.as_ref().unwrap().op
+        else {
+            panic!("expected WriteParquetFiles");
+        };
+
+        // THEN: the empty-output flag and opaque naming bytes have their declared wire fields.
+        let naming = defaults.file_namer.to_bytes();
+        assert_eq!(write.file_namer, naming);
+        let restored = FileNamer::from_bytes(&write.file_namer)?;
+        let name = restored.next_path(&std::collections::HashMap::new())?;
+        assert!(name.starts_with("part-"));
+        assert!(name.ends_with(".parquet"));
+        let mut expected = b"\x0a\x0e\x0a\x0c\x0a\x02id\x12\x04\x0a\x02\x08\x03\x18\x01\
+            \x12\x10memory:///files/"
+            .to_vec();
+        if emit_empty_file == Some(true) {
+            expected.extend([0x20, 0x01]);
+        }
+        expected.push(0x3a);
+        prost::encoding::encode_varint(naming.len() as u64, &mut expected);
+        expected.extend(naming);
+        assert_eq!(prost::Message::encode_to_vec(write), expected);
+        Ok(())
+    }
+
+    #[rstest]
+    fn parquet_writes_wire_preserves_physical_options(
+        #[values(false, true)] multiple_files: bool,
+        #[values(
+            (None, 0u8),
+            (Some(ParquetCompressionCodec::Uncompressed), 1),
+            (Some(ParquetCompressionCodec::Snappy), 2),
+            (Some(ParquetCompressionCodec::Gzip), 3),
+            (Some(ParquetCompressionCodec::Lz4), 4),
+            (Some(ParquetCompressionCodec::Lz4Raw), 5),
+            (Some(ParquetCompressionCodec::Zstd), 6),
+        )]
+        codec: (Option<ParquetCompressionCodec>, u8),
+        #[values(
+            (None, 0u8),
+            (Some(ParquetDataPageFormat::DataPageV1), 1),
+            (Some(ParquetDataPageFormat::DataPageV2), 2),
+        )]
+        format: (Option<ParquetDataPageFormat>, u8),
+    ) -> KernelResult<()> {
+        // GIVEN: generic writes carrying physical options alongside existing write settings.
+        let naming = FileNamer::uuid("part-", ".parquet").to_bytes();
+        let schema = sample_schema();
+        let input = PlanBuilder::scan_parquet([sample_file_meta()], &[], schema.clone())?;
+        let plan = if multiple_files {
+            let mut write = WriteParquetFiles::new(
+                schema.clone(),
+                Url::parse("memory:///files/")?,
+                FileNamer::uuid("part-", ".parquet"),
+            )
+            .with_emit_empty_file(true);
+            if let Some(codec) = codec.0 {
+                write = write.with_compression_codec(codec);
+            }
+            if let Some(format) = format.0 {
+                write = write.with_data_page_format(format);
+            }
+            PlanBuilder::write_parquet_files([input], write)?
+        } else {
+            let mut write = WriteParquet::new(schema.clone(), Url::parse("memory:///out.parquet")?)
+                .with_stats_agg([StatsAgg::new("row_count", Agg::CountStar)])
+                .with_overwrite(true)
+                .with_ordered(true);
+            if let Some(codec) = codec.0 {
+                write = write.with_compression_codec(codec);
+            }
+            if let Some(format) = format.0 {
+                write = write.with_data_page_format(format);
+            }
+            PlanBuilder::write_parquet([input], write)?
+        }
+        .build()?;
+
+        // WHEN: the public wire API serializes the plan and a consumer decodes it.
+        let Some(proto_op::operation::Op::QueryPlan(plan)) = decode(&Operation::QueryPlan(plan)).op
+        else {
+            panic!("expected QueryPlan");
+        };
+        let op = plan
+            .nodes
+            .last()
+            .unwrap()
+            .op
+            .as_ref()
+            .unwrap()
+            .op
+            .as_ref()
+            .unwrap();
+
+        // THEN: the fixed existing payload survives and optional fields retain explicit presence.
+        let (actual, legacy_bytes, codec_tag, format_tag) = match op {
+            proto_plan::operator::Op::WriteParquetFiles(write) => {
+                assert!(write.emit_empty_file);
+                assert_eq!(write.write_schema, Some(schema.as_ref().into()));
+                let legacy = b"\x0a\x0e\x0a\x0c\x0a\x02id\x12\x04\x0a\x02\x08\x03\x18\x01\
+                    \x12\x10memory:///files/\x20\x01";
+                (
+                    prost::Message::encode_to_vec(write),
+                    legacy.as_slice(),
+                    0x28,
+                    0x30,
+                )
+            }
+            proto_plan::operator::Op::WriteParquet(write) => {
+                assert!(write.overwrite && write.ordered);
+                assert_eq!(write.write_schema, Some(schema.as_ref().into()));
+                assert_eq!(write.stats_agg.len(), 1);
+                assert_eq!(write.stats_agg[0].name, "row_count");
+                let legacy = b"\x0a\x15memory:///out.parquet\
+                    \x12\x0e\x0a\x0c\x0a\x02id\x12\x04\x0a\x02\x08\x03\x18\x01\
+                    \x18\x01\x20\x01\x2a\x0f\x0a\x09row_count\x12\x02\x3a\x00\
+                    \x32\x4a\x0a\x10\x0a\x08location\x12\x04\x0a\x02\x08\x01\
+                    \x0a\x0c\x0a\x04size\x12\x04\x0a\x02\x08\x02\
+                    \x0a\x15\x0a\x0dlast_modified\x12\x04\x0a\x02\x08\x02\
+                    \x0a\x11\x0a\x09row_count\x12\x04\x0a\x02\x08\x02";
+                (
+                    prost::Message::encode_to_vec(write),
+                    legacy.as_slice(),
+                    0x38,
+                    0x40,
+                )
+            }
+            _ => panic!("expected Parquet write"),
+        };
+        let mut expected = legacy_bytes.to_vec();
+        if codec.0.is_some() {
+            expected.extend([codec_tag, codec.1]);
+        }
+        if format.0.is_some() {
+            expected.extend([format_tag, format.1]);
+        }
+        if multiple_files {
+            expected.push(0x3a);
+            prost::encoding::encode_varint(naming.len() as u64, &mut expected);
+            expected.extend(naming);
+        }
+        assert_eq!(actual, expected);
+        Ok(())
     }
 
     #[rstest]
@@ -3038,5 +3378,147 @@ mod tests {
     })]
     fn metadata_value_decode_rejects_invalid(#[case] proto: proto_schema::MetadataValue) {
         assert!(MetadataValue::try_from(proto).is_err());
+    }
+
+    #[rstest]
+    #[case::integer(Scalar::Integer(7))]
+    #[case::long(Scalar::Long(i64::MAX))]
+    #[case::short(Scalar::Short(i16::MIN))]
+    #[case::byte(Scalar::Byte(i8::MIN))]
+    #[case::float(Scalar::Float(1.25))]
+    #[case::double(Scalar::Double(-1.25))]
+    #[case::string(Scalar::String("a/b%20c".into()))]
+    #[case::boolean(Scalar::Boolean(true))]
+    #[case::timestamp(Scalar::Timestamp(1_234_567))]
+    #[case::timestamp_ntz(Scalar::TimestampNtz(-1_234_567))]
+    #[case::date(Scalar::Date(-7))]
+    #[case::binary(Scalar::Binary(vec![0, 128, 255]))]
+    #[case::decimal(Scalar::decimal(-1234, 8, 2).unwrap())]
+    #[case::year_month(Scalar::interval_year_month(-15, IntervalYearToMonthType::IntervalYearToMonth).unwrap())]
+    #[case::day_time(Scalar::interval_day_time(-7, IntervalDayToSecondType::IntervalDayToSecond).unwrap())]
+    #[case::null(Scalar::Null(DataType::DATE))]
+    fn primitive_struct_proto_decodes_typed_values(#[case] value: Scalar) {
+        let proto = proto_expr::StructData {
+            fields: vec![(&StructField::nullable("p", value.data_type())).into()],
+            values: vec![(&value).into()],
+        };
+        let decoded = proto.try_into_primitive_map().unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded["p"], value);
+    }
+
+    #[rstest]
+    #[case::empty_decimal(vec![], false)]
+    #[case::oversized_decimal(vec![0; 17], false)]
+    #[case::positive_decimal(vec![1], true)]
+    #[case::negative_decimal(vec![0xff], true)]
+    fn primitive_struct_proto_checks_decimal_encoding(#[case] bits: Vec<u8>, #[case] valid: bool) {
+        // GIVEN: a signed decimal payload or an invalid encoded byte length.
+        let negative = bits.first() == Some(&0xff);
+        let proto = proto_expr::StructData {
+            fields: vec![
+                (&StructField::not_null("p", Scalar::decimal(1, 3, 0).unwrap().data_type())).into(),
+            ],
+            values: vec![proto_expr::Scalar {
+                value: Some(proto_expr::scalar::Value::Decimal(
+                    proto_expr::DecimalData {
+                        bits,
+                        decimal_type: Some(proto_schema::DecimalType {
+                            precision: 3,
+                            scale: 0,
+                        }),
+                    },
+                )),
+            }],
+        };
+        // WHEN: protobuf conversion checks the payload and restores its sign.
+        let result = proto.try_into_primitive_map();
+        // THEN: valid bytes preserve the value; malformed lengths return an error.
+        if valid {
+            assert_eq!(
+                result.unwrap()["p"],
+                Scalar::decimal(if negative { -1 } else { 1 }, 3, 0).unwrap()
+            );
+        } else {
+            assert!(result.is_err());
+        }
+    }
+
+    #[rstest]
+    #[case::length("length")]
+    #[case::missing_type("missing_type")]
+    #[case::missing_value("missing_value")]
+    #[case::duplicate("duplicate")]
+    #[case::wrong_type("wrong_type")]
+    #[case::required_null("required_null")]
+    #[case::wrong_null_type("wrong_null_type")]
+    #[case::short_overflow("short_overflow")]
+    #[case::byte_overflow("byte_overflow")]
+    #[case::nested_type("nested_type")]
+    #[case::nested_value("nested_value")]
+    #[case::decimal_type("decimal_type")]
+    #[case::decimal_precision("decimal_precision")]
+    #[case::interval_type("interval_type")]
+    fn primitive_struct_proto_rejects_invalid_values(#[case] invalid: &str) {
+        // GIVEN: an otherwise valid primitive partition record with one malformed part.
+        let mut proto = proto_expr::StructData {
+            fields: vec![(&StructField::not_null("p", DataType::INTEGER)).into()],
+            values: vec![(&Scalar::Integer(7)).into()],
+        };
+        match invalid {
+            "length" => proto.values.clear(),
+            "missing_type" => proto.fields[0].data_type = None,
+            "missing_value" => proto.values[0].value = None,
+            "duplicate" => {
+                proto.fields.push(proto.fields[0].clone());
+                proto.values.push(proto.values[0].clone());
+            }
+            "wrong_type" => proto.values[0] = (&Scalar::Long(7)).into(),
+            "required_null" => proto.values[0] = (&Scalar::Null(DataType::INTEGER)).into(),
+            "wrong_null_type" => {
+                proto.fields[0].nullable = true;
+                proto.values[0] = (&Scalar::Null(DataType::STRING)).into();
+            }
+            "short_overflow" => {
+                proto.fields[0].data_type = Some((&DataType::SHORT).into());
+                proto.values[0].value = Some(proto_expr::scalar::Value::Short(32768));
+            }
+            "byte_overflow" => {
+                proto.fields[0].data_type = Some((&DataType::BYTE).into());
+                proto.values[0].value = Some(proto_expr::scalar::Value::Byte(-129));
+            }
+            "nested_type" => {
+                proto.fields[0].data_type =
+                    Some((&DataType::from(ArrayType::new(DataType::INTEGER, true))).into())
+            }
+            "nested_value" => {
+                proto.values[0].value = Some(proto_expr::scalar::Value::Struct(
+                    proto_expr::StructData::default(),
+                ))
+            }
+            "decimal_type" | "decimal_precision" => {
+                proto.fields[0].data_type =
+                    Some((&Scalar::decimal(1, 1, 0).unwrap().data_type()).into());
+                proto.values[0].value = Some(proto_expr::scalar::Value::Decimal(
+                    proto_expr::DecimalData {
+                        bits: vec![127],
+                        decimal_type: (invalid == "decimal_precision").then_some(
+                            proto_schema::DecimalType {
+                                precision: 1,
+                                scale: 0,
+                            },
+                        ),
+                    },
+                ));
+            }
+            "interval_type" => {
+                proto.values[0].value = Some(proto_expr::scalar::Value::IntervalYearMonth(7))
+            }
+            _ => unreachable!(),
+        }
+        // WHEN: the record crosses the shared primitive conversion boundary.
+        let result = proto.try_into_primitive_map();
+        // THEN: malformed values cannot become apparently valid partition scalars.
+        assert!(result.is_err());
     }
 }
