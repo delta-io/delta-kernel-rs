@@ -40,6 +40,7 @@ impl CheckpointWriter {
     /// Uses the table's checkpoint statistics settings and partition schema.
     /// Fails if this version is checkpointed or the target file exists.
     /// The executor must write hints atomically. If the hint write fails, the checkpoint remains.
+    /// Successful publication updates the snapshot's cached hint without changing its replay files.
     ///
     /// Emits exactly one [`crate::metrics::MetricEvent::DeclarativeCheckpointWriteCompleted`] for
     /// every outcome, with stage timings, validated output and hint outcome, including partial
@@ -195,7 +196,7 @@ impl CheckpointWriter {
         let mut metrics = CheckpointHintWriteMetrics::default();
         let stage = Instant::now();
         let published = (|| {
-            if let Some(hint_version) = self.snapshot.log_segment().last_checkpoint_version()
+            if let Some(hint_version) = self.snapshot.last_checkpoint_hint().map(|hint| hint.version)
                 && hint_version > self.snapshot.version()
             {
                 return Ok(true);
@@ -211,8 +212,7 @@ impl CheckpointWriter {
                     /* overwrite */ true,
                 )))
                 .and_then(|result| result.into_unit())?;
-            // TODO(#4354): Update Snapshot's cached last-checkpoint hint after successful
-            // publication.
+            self.snapshot.cache_published_checkpoint_hint(hint);
             Ok(false)
         })();
         metrics.duration_ns = elapsed_ns(stage);

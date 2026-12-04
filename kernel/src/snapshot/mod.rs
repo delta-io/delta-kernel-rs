@@ -2,11 +2,9 @@
 //! has schema etc.)
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 #[cfg(feature = "declarative-plans")]
 use std::sync::Mutex;
-#[cfg(any(feature = "adaptive-metadata-in-dev", feature = "declarative-plans"))]
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use delta_kernel_derive::internal_api;
@@ -48,6 +46,7 @@ use crate::expressions::ColumnName;
 #[cfg(feature = "declarative-plans")]
 use crate::expressions::lit;
 use crate::incremental_scan::IncrementalScanBuilder;
+use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::log_replay::ActionsBatch;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::log_segment::{CheckpointReadOptions, LastManifestCommitResolution};
@@ -144,6 +143,8 @@ pub struct Snapshot {
     span: tracing::Span,
     log_segment: LogSegment,
     table_configuration: TableConfiguration,
+    /// A hint published by this snapshot, kept separately from its frozen replay files.
+    published_checkpoint_hint: OnceLock<Arc<LastCheckpointHint>>,
     /// The newest CRC resolved at construction, kept so later queries and CRC writes reuse it
     /// instead of re-reading from disk. Queried via [`Snapshot::crc_at_version`] (authoritative,
     /// zero-I/O) or [`Snapshot::base_crc`] (possibly stale). See [`SnapshotCrc`].
@@ -372,6 +373,7 @@ impl Snapshot {
             built_as_latest,
             skipped_new_checkpoints,
             retained_checkpoint_type: None,
+            published_checkpoint_hint: OnceLock::new(),
             #[cfg(feature = "declarative-plans")]
             checkpoint_info: OnceLock::new(),
             #[cfg(feature = "declarative-plans")]
@@ -384,6 +386,22 @@ impl Snapshot {
             #[cfg(feature = "adaptive-metadata-in-dev")]
             last_manifest_commit,
         }
+    }
+
+    /// Returns the newest hint observed at construction or published by this snapshot.
+    pub(crate) fn last_checkpoint_hint(&self) -> Option<&LastCheckpointHint> {
+        self.log_segment
+            .last_checkpoint_metadata
+            .iter()
+            .chain(self.published_checkpoint_hint.get().map(Arc::as_ref))
+            .max_by_key(|hint| hint.version)
+    }
+
+    /// Retains a successfully published hint without changing the snapshot's replay segment.
+    #[cfg(feature = "declarative-plans")]
+    pub(crate) fn cache_published_checkpoint_hint(&self, hint: LastCheckpointHint) {
+        // This snapshot writes only its own version, so concurrent publications share a version.
+        let _ = self.published_checkpoint_hint.set(Arc::new(hint));
     }
 
     /// Returns only completed metadata, without waiting for or starting checkpoint discovery.
