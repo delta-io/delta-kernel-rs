@@ -31,7 +31,7 @@ impl<E: TaskExecutor> ObjectStoreStorageHandler<E> {
         }
     }
 
-    /// Set the maximum number of files to read in parallel.
+    /// Sets the readahead for file reads and batched HEAD requests.
     pub fn with_readahead(mut self, readahead: usize) -> Self {
         self.readahead = readahead;
         self

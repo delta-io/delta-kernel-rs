@@ -5603,6 +5603,54 @@ async fn test_new_as_published_with_checkpoint_at_snapshot_version(
 }
 
 #[rstest]
+#[tokio::test]
+async fn checkpoint_keeps_listed_metadata_until_its_timestamp_reference_is_replaced(
+    #[values(false, true)] checkpoint_listed: bool,
+) -> KernelResult<()> {
+    // GIVEN: storage has published copies of both staged commits. A checkpoint is either listed
+    // or written after snapshot construction.
+    let segment = create_segment_for(LogSegmentConfig {
+        published_commit_versions: &[0, 1, 2],
+        staged_commit_versions: &[1, 2],
+        checkpoint_version: checkpoint_listed.then_some(2),
+        ..Default::default()
+    })
+    .await;
+    let checkpointed = if checkpoint_listed {
+        segment
+    } else {
+        assert!(segment.listed_published_commits.keys().copied().eq([1, 2]));
+        segment.try_new_with_checkpoint(create_log_path(
+            "memory:///_delta_log/00000000000000000002.checkpoint.parquet",
+        ))?
+    };
+    assert!(checkpointed.listed.ascending_commit_files.is_empty());
+    assert!(
+        checkpointed
+            .listed_published_commits
+            .keys()
+            .copied()
+            .eq([2])
+    );
+
+    // WHEN: only the timestamp reference needs to switch to the published path.
+    let published = checkpointed
+        .new_as_published(&PanicEngine, Some(2))?
+        .unwrap();
+
+    // THEN: the listed metadata suffices. Appending a newer commit also displaces that reference.
+    assert_eq!(
+        published.listed.latest_commit_file.as_ref(),
+        checkpointed.listed_published_commits.get(&2)
+    );
+    let appended = checkpointed.new_with_commit_appended(create_log_path(
+        "memory:///_delta_log/00000000000000000003.json",
+    ))?;
+    assert!(appended.listed_published_commits.is_empty());
+    Ok(())
+}
+
+#[rstest]
 #[case::first_destination_missing(2)]
 #[case::last_destination_missing(1)]
 #[tokio::test]

@@ -26,7 +26,7 @@ use crate::{KernelError, KernelResult, KernelResultIterator, StorageHandler, Ver
 #[cfg(test)]
 mod tests;
 
-/// Published commit paths observed in storage at versions covered by a catalog log tail.
+/// Published commit paths observed in storage for use when replacing staged references.
 pub(crate) type ListedPublishedCommits = BTreeMap<Version, ParsedLogPath>;
 
 /// Represents the set of log files found during a listing operation in the Delta log directory.

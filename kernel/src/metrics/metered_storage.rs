@@ -17,8 +17,8 @@ use crate::{
 };
 
 /// Decorator over an engine-provided `Arc<dyn StorageHandler>` that emits the kernel's
-/// standard `"storage"` spans on operations that produce metrics. `put`, `head`, and `delete`
-/// are pass-through and emit nothing.
+/// standard `"storage"` spans on operations that produce metrics. Metadata lookups, `put`, and
+/// `delete` pass through without emitting spans.
 pub struct MeteredStorageHandler {
     inner: Arc<dyn StorageHandler>,
 }

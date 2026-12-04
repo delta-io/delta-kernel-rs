@@ -368,7 +368,7 @@ impl SnapshotHint {
         // One retained path suffices to reject a hint attached to a different table's builder.
         // LogSegment::try_new below rejects empty replay history.
         validate_snapshot_hint_paths(log_segment_files.iter_all_paths().take(1), &log_root)?;
-        let mut log_segment = LogSegment::try_new(
+        let log_segment = LogSegment::try_new(
             log_segment_files,
             log_root,
             Some(version),
@@ -377,8 +377,8 @@ impl SnapshotHint {
         .map_err(|source| SnapshotHintError::LogSegment {
             source: Box::new(source),
         })
-        .map_err(KernelError::from)?;
-        log_segment.listed_published_commits = listed_published_commits;
+        .map_err(KernelError::from)?
+        .with_listed_published_commits(listed_published_commits);
         // Regular construction derives this field from storage listing. A hint supplies it, so
         // only the hint path needs to validate it explicitly.
         require!(
@@ -2417,12 +2417,37 @@ mod tests {
         })
         .to_string();
         add_commit(&table_root, store.as_ref(), 2, upgrade).await?;
+        // A connector can retain the replay paths and watermark without the listed destinations.
+        let portable_hint = SnapshotHint::try_new(
+            &table_root,
+            hint.version,
+            hint.publication_watermark(),
+            hint.log_segment_files
+                .iter_all_paths()
+                .unique_by(|file| &file.location.location)
+                .map(|file| LogPath::try_new(file.location.clone()))
+                .try_collect()?,
+            hint.protocol.clone(),
+            hint.metadata.clone(),
+            hint.last_checkpoint_hint.clone(),
+            hint.crc.clone(),
+            hint.freshness,
+            hint.checkpoint_type,
+        )?;
         let historical = SnapshotBuilder::new_for(&table_root)
             .at_version(1)
             .with_max_catalog_version(2)
-            .with_snapshot_hint(hint.clone())
+            .with_snapshot_hint(portable_hint)
             .build(engine.as_ref())?;
-        assert_eq!(historical.log_segment().listed, source.log_segment().listed);
+        assert_eq!(
+            source
+                .log_segment()
+                .listed_published_commits
+                .contains_key(&1),
+            published
+        );
+        assert!(historical.log_segment().listed_published_commits.is_empty());
+        assert_eq!(historical, source);
         assert!(!historical.is_built_as_latest());
         let hinted = SnapshotBuilder::new_for(table_root)
             .with_max_catalog_version(1)
