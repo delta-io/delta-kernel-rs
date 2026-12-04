@@ -79,6 +79,9 @@ mod update_table;
 mod write_state;
 
 pub use bound_write_context::BoundWriteContext;
+#[internal_api]
+#[cfg_attr(not(feature = "internal-api"), allow(unused_imports))]
+pub(crate) use conflict::facts::TxnFacts;
 #[cfg(feature = "declarative-plans")]
 pub use exec_mode::Declarative;
 pub use exec_mode::{ExecutionMode, Imperative};
@@ -1048,7 +1051,7 @@ impl<STATE: std::fmt::Debug, MODE: ExecutionMode> CommitResult<STATE, MODE> {
     }
 
     /// Unwraps the [`ConflictedTransaction`], panicking if the commit did not conflict.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     #[allow(clippy::panic)]
     pub fn unwrap_conflicted(self) -> ConflictedTransaction<STATE, MODE> {
         match self {

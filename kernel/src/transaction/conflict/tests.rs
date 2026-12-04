@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -6,6 +7,7 @@ use tempfile::TempDir;
 use test_utils::read_actions_from_commit;
 use url::Url;
 
+use crate::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
 use crate::arrow::array::StringArray;
 use crate::committer::{
     CommitMetadata, CommitResponse, Committer, FileSystemCommitter, PublishMetadata, WinningCommits,
@@ -13,10 +15,17 @@ use crate::committer::{
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::sync::SyncEngine;
 use crate::engine_data::FilteredEngineData;
+use crate::scan::state::ScanFile;
 use crate::schema::{DataType, StructField};
+use crate::table_properties::{ISOLATION_LEVEL, IsolationLevel};
 use crate::transaction::exec_mode::StagedDataChanges as _;
-use crate::transaction::{CommitResult, Transaction, UpdateTableOperation};
-use crate::unit_test_utils::{assert_result_error_with_message, copy_test_table};
+use crate::transaction::{
+    CommitResult, ConflictedTransaction, SchemaOperation, Transaction, TxnFacts,
+    UpdateTableOperation,
+};
+use crate::unit_test_utils::{
+    assert_result_error_with_message, copy_test_table, nullable_add_files,
+};
 use crate::{
     Engine, KernelError, KernelResult, KernelResultIterator, Result, Snapshot, SnapshotRef, Version,
 };
@@ -274,6 +283,17 @@ fn write_append_only_winner(url: &Url) {
         .unwrap()
         .remove(0);
     metadata["configuration"]["delta.appendOnly"] = "true".into();
+    let action = serde_json::json!({ "metaData": metadata }).to_string();
+    write_raw_winners(url, &[vec![action.as_str()]], "");
+}
+
+/// Writes a raw commit at version 1 that sets `delta.isolationLevel` to `level` and keeps the
+/// schema.
+fn write_isolation_level_winner(url: &Url, level: &str) {
+    let mut metadata = read_actions_from_commit(url, 0, "metaData")
+        .unwrap()
+        .remove(0);
+    metadata["configuration"][ISOLATION_LEVEL] = level.into();
     let action = serde_json::json!({ "metaData": metadata }).to_string();
     write_raw_winners(url, &[vec![action.as_str()]], "");
 }
@@ -986,5 +1006,369 @@ fn get_rebaseable_commit_reruns_the_pre_commit_checks_on_the_new_snapshot() -> R
     let result = rebased.commit(engine);
 
     assert_result_error_with_message(result, "Append-only tables cannot remove files");
+    Ok(())
+}
+
+// === txn_facts ===
+
+/// Builds a transaction on `snapshot`, lets `stage` change it, and commits it through a committer
+/// that always conflicts.
+fn conflict_after(
+    engine: &dyn Engine,
+    snapshot: &SnapshotRef,
+    operation: UpdateTableOperation,
+    data_change: bool,
+    stage: impl FnOnce(&dyn Engine, Transaction) -> Result<Transaction>,
+) -> Result<ConflictedTransaction> {
+    let txn = snapshot
+        .clone()
+        .update_table(operation, "test-engine", data_change)
+        .build(engine, Box::new(ConflictOnlyCommitter))?;
+    let txn = stage(engine, txn)?;
+    Ok(txn.commit(engine)?.unwrap_conflicted())
+}
+
+#[test]
+fn txn_facts_of_a_write_without_staged_changes() -> Result<()> {
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let snapshot = latest_snapshot(engine, &url)?;
+    let conflicted = conflict_after(
+        engine,
+        &snapshot,
+        UpdateTableOperation::Write,
+        true,
+        |_, txn| Ok(txn),
+    )?;
+
+    let facts = conflicted.txn_facts()?;
+
+    assert_eq!(
+        facts,
+        TxnFacts {
+            read_version: 0,
+            isolation_level: IsolationLevel::Serializable,
+            is_manifest_commit: false,
+            has_data_change: false,
+            operation: UpdateTableOperation::Write,
+            changes_metadata: false,
+            has_other_actions: false,
+            rewrites_files: false,
+            written_domains: vec![],
+            written_app_ids: vec![],
+        }
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::unset(None, Ok(IsolationLevel::Serializable))]
+#[case::write_serializable(Some("WriteSerializable"), Ok(IsolationLevel::WriteSerializable))]
+#[case::camel_case_snapshot_isolation(
+    Some("snapshotIsolation"),
+    Ok(IsolationLevel::SnapshotIsolation)
+)]
+#[case::unknown_value(Some("ReadCommitted"), Err("Unknown value 'ReadCommitted'"))]
+fn txn_facts_reads_the_table_isolation_level(
+    #[case] level: Option<&str>,
+    #[case] expected: std::result::Result<IsolationLevel, &str>,
+) -> Result<()> {
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    if let Some(level) = level {
+        write_isolation_level_winner(&url, level);
+    }
+    let snapshot = latest_snapshot(engine, &url)?;
+    let conflicted = conflict_after(
+        engine,
+        &snapshot,
+        UpdateTableOperation::Write,
+        true,
+        |_, txn| Ok(txn),
+    )?;
+
+    let facts = conflicted.txn_facts();
+
+    match expected {
+        Ok(expected) => assert_eq!(facts?.isolation_level, expected),
+        Err(message) => assert_result_error_with_message(facts, message),
+    }
+    Ok(())
+}
+
+#[rstest]
+#[case::reorg(UpdateTableOperation::Reorg)]
+#[case::custom(UpdateTableOperation::Custom("CUSTOM OPERATION".to_string()))]
+fn txn_facts_reports_the_operation(#[case] operation: UpdateTableOperation) -> Result<()> {
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let snapshot = latest_snapshot(engine, &url)?;
+    let conflicted = conflict_after(engine, &snapshot, operation.clone(), true, |_, txn| Ok(txn))?;
+
+    assert_eq!(conflicted.txn_facts()?.operation, operation);
+    Ok(())
+}
+
+#[rstest]
+fn txn_facts_derives_the_data_change_and_rewrite_flags_from_the_staged_removes(
+    #[values(true, false)] data_change: bool,
+    #[values(true, false)] remove: bool,
+) -> Result<()> {
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let snapshot = latest_snapshot(engine, &url)?;
+    let conflicted = conflict_after(
+        engine,
+        &snapshot,
+        UpdateTableOperation::Write,
+        data_change,
+        |engine, mut txn| {
+            if remove {
+                remove_all_files(engine, &mut txn)?;
+            }
+            Ok(txn)
+        },
+    )?;
+
+    let facts = conflicted.txn_facts()?;
+
+    assert_eq!(facts.has_data_change, data_change && remove);
+    assert_eq!(facts.rewrites_files, remove);
+    assert_eq!(conflicted.staged_remove_files().is_empty(), !remove);
+    Ok(())
+}
+
+#[test]
+fn txn_facts_derives_a_data_change_from_a_staged_add() -> Result<()> {
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let snapshot = latest_snapshot(engine, &url)?;
+    let conflicted = conflict_after(
+        engine,
+        &snapshot,
+        UpdateTableOperation::Write,
+        true,
+        |_, mut txn| {
+            let add = nullable_add_files(&["extra.parquet"]);
+            txn.add_files(Box::new(ArrowEngineData::new(add)));
+            Ok(txn)
+        },
+    )?;
+
+    let facts = conflicted.txn_facts()?;
+
+    assert!(facts.has_data_change);
+    assert!(!facts.rewrites_files);
+    assert!(conflicted.staged_remove_files().is_empty());
+    Ok(())
+}
+
+/// Stages a deletion-vector update of the first file of the read snapshot of `txn`.
+fn update_first_dv(engine: &dyn Engine, txn: &mut Transaction) -> Result<()> {
+    let snapshot = txn.read_snapshot()?.clone();
+    let scan = snapshot.scan_builder().build()?;
+    let mut paths = Vec::new();
+    for metadata in scan.scan_metadata(engine)? {
+        paths = metadata?.visit_scan_files(paths, |paths: &mut Vec<String>, file: ScanFile| {
+            paths.push(file.path)
+        })?;
+    }
+    let descriptor = DeletionVectorDescriptor {
+        storage_type: DeletionVectorStorageType::PersistedRelative,
+        path_or_inline_dv: "dv-new.bin".into(),
+        offset: Some(0),
+        size_in_bytes: 1,
+        cardinality: 1,
+    };
+    txn.update_deletion_vectors(
+        HashMap::from([(paths[0].clone(), descriptor)]),
+        Transaction::scan_metadata_to_engine_data(scan.scan_metadata(engine)?),
+    )?;
+    Ok(())
+}
+
+#[rstest]
+fn txn_facts_derives_a_data_change_from_a_dv_update(
+    #[values(true, false)] data_change: bool,
+) -> Result<()> {
+    let (url, _tempdir) = copy_test_table("table-with-dv-small")?;
+    let engine = SyncEngine::new();
+    let snapshot = latest_snapshot(&engine, &url)?;
+    let conflicted = conflict_after(
+        &engine,
+        &snapshot,
+        UpdateTableOperation::Write,
+        data_change,
+        |engine, mut txn| {
+            update_first_dv(engine, &mut txn)?;
+            Ok(txn)
+        },
+    )?;
+
+    let facts = conflicted.txn_facts()?;
+
+    assert_eq!(facts.has_data_change, data_change);
+    assert!(facts.rewrites_files);
+    assert!(conflicted.staged_remove_files().is_empty());
+    assert!(!conflicted.staged_dv_update_files().is_empty());
+    Ok(())
+}
+
+#[test]
+fn txn_facts_ignores_a_dv_input_that_matches_no_file() -> Result<()> {
+    let (url, _tempdir) = copy_test_table("table-with-dv-small")?;
+    let engine = SyncEngine::new();
+    let snapshot = latest_snapshot(&engine, &url)?;
+    let conflicted = conflict_after(
+        &engine,
+        &snapshot,
+        UpdateTableOperation::Write,
+        true,
+        |engine, mut txn| {
+            let scan = txn.read_snapshot()?.clone().scan_builder().build()?;
+            txn.update_deletion_vectors(
+                HashMap::new(),
+                Transaction::scan_metadata_to_engine_data(scan.scan_metadata(engine)?),
+            )?;
+            Ok(txn)
+        },
+    )?;
+
+    let facts = conflicted.txn_facts()?;
+
+    assert!(!facts.has_data_change);
+    assert!(!facts.rewrites_files);
+    Ok(())
+}
+
+#[test]
+fn txn_facts_ignores_a_remove_batch_with_no_selected_rows() -> Result<()> {
+    let (url, _tempdir) = copy_test_table("table-without-dv-small")?;
+    let engine = SyncEngine::new();
+    let snapshot = latest_snapshot(&engine, &url)?;
+    let conflicted = conflict_after(
+        &engine,
+        &snapshot,
+        UpdateTableOperation::Write,
+        true,
+        |engine, mut txn| {
+            let scan = txn.read_snapshot()?.clone().scan_builder().build()?;
+            for metadata in scan.scan_metadata(engine)? {
+                let (data, _) = metadata?.scan_files.into_parts();
+                let rows = data.len();
+                txn.remove_files(FilteredEngineData::try_new(data, vec![false; rows])?);
+            }
+            Ok(txn)
+        },
+    )?;
+
+    let facts = conflicted.txn_facts()?;
+
+    assert!(!facts.rewrites_files);
+    assert!(!facts.has_data_change);
+    Ok(())
+}
+
+#[test]
+fn txn_facts_reports_a_schema_change_as_a_metadata_change() -> Result<()> {
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let mut txn = latest_snapshot(engine, &url)?
+        .update_table(UpdateTableOperation::Write, "test-engine", false)
+        .with_schema_changes([SchemaOperation::add_column(
+            None,
+            StructField::nullable("new_column", DataType::STRING),
+        )])?
+        .build(engine, Box::new(ConflictOnlyCommitter))?;
+    txn.ack_column_defaults();
+    txn.ack_row_tracking_preservation();
+    let conflicted = txn.commit(engine)?.unwrap_conflicted();
+
+    assert!(conflicted.txn_facts()?.changes_metadata);
+    Ok(())
+}
+
+#[test]
+fn txn_facts_reports_the_app_ids_of_the_txn_actions_as_other_actions() -> Result<()> {
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let snapshot = latest_snapshot(engine, &url)?;
+    let conflicted = conflict_after(
+        engine,
+        &snapshot,
+        UpdateTableOperation::Write,
+        true,
+        |_, txn| Ok(txn.with_transaction_id("app".to_string(), 1)),
+    )?;
+
+    let facts = conflicted.txn_facts()?;
+
+    assert_eq!(facts.written_app_ids, vec!["app".to_string()]);
+    assert!(facts.has_other_actions);
+    Ok(())
+}
+
+#[test]
+fn txn_facts_lists_the_added_and_the_removed_domains() -> Result<()> {
+    let (url, _tempdir) = copy_test_table("crc-full")?;
+    let engine = SyncEngine::new();
+    let snapshot = latest_snapshot(&engine, &url)?;
+    let conflicted = conflict_after(
+        &engine,
+        &snapshot,
+        UpdateTableOperation::Write,
+        true,
+        |_, txn| {
+            Ok(txn
+                .with_domain_metadata("app.added".to_string(), "configuration".to_string())
+                .with_domain_metadata_removed("app.removed".to_string()))
+        },
+    )?;
+
+    let mut domains = conflicted.txn_facts()?.written_domains;
+    domains.sort();
+    assert_eq!(domains, ["app.added", "app.removed"]);
+    Ok(())
+}
+
+/// Reports a conflict one version after the attempted version, and writes nothing.
+struct ReportsVersionAfterAttempt;
+
+impl Committer for ReportsVersionAfterAttempt {
+    fn commit(
+        &self,
+        _engine: &dyn Engine,
+        _actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
+        commit_metadata: CommitMetadata,
+    ) -> KernelResult<CommitResponse> {
+        Ok(CommitResponse::Conflict {
+            version: commit_metadata.version() + 1,
+        })
+    }
+
+    fn is_catalog_committer(&self) -> bool {
+        false
+    }
+
+    fn publish(
+        &self,
+        _engine: &dyn Engine,
+        _publish_metadata: PublishMetadata,
+    ) -> KernelResult<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn reported_version_after_the_attempt_does_not_move_the_conflict_version() -> Result<()> {
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let txn = write_txn(
+        engine,
+        &latest_snapshot(engine, &url)?,
+        Box::new(ReportsVersionAfterAttempt),
+    )?;
+    let conflicted = txn.commit(engine)?.unwrap_conflicted();
+    assert_eq!(conflicted.conflict_version(), 1);
     Ok(())
 }

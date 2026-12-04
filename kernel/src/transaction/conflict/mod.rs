@@ -6,14 +6,17 @@
 use std::slice;
 use std::sync::LazyLock;
 
-use super::{ConflictedTransaction, ExecutionMode};
+use delta_kernel_derive::internal_api;
+
+use super::{ConflictedTransaction, ExecutionMode, UpdateTable};
 use crate::actions::COMMIT_INFO_NAME;
 use crate::committer::{WinningCommit, WinningCommits};
 use crate::engine_data::{GetData, RowVisitor, TypedGetData as _};
 use crate::schema::{ColumnName, ColumnNamesAndTypes, DataType, SchemaRef, lazy_schema_ref};
 use crate::utils::require;
-use crate::{Engine, KernelError, KernelResult, Version};
+use crate::{Engine, KernelError, KernelResult, SnapshotRef, Version};
 
+pub(super) mod facts;
 mod rebase;
 #[cfg(test)]
 mod tests;
@@ -68,6 +71,15 @@ impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
         winners.validate_for_conflict(table_root, self.conflict_version)?;
         let landed = find_landed_winner(engine, winners, &state.txn_id)?;
         Ok(landed.map(|winner| winner.version))
+    }
+}
+
+impl<MODE: ExecutionMode> ConflictedTransaction<UpdateTable, MODE> {
+    /// The snapshot that the transaction read. Its commit tries the version after it.
+    #[internal_api]
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    pub(crate) fn read_snapshot(&self) -> KernelResult<&SnapshotRef> {
+        self.transaction.read_snapshot()
     }
 }
 
