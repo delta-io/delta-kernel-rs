@@ -27,7 +27,7 @@ use crate::checkpoint::{CheckpointSpec, V2CheckpointConfig};
 use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::sync::SyncEngine;
-use crate::engine::{DelegatingEngine, PanicEngine};
+use crate::engine::{CountingEngine, DelegatingEngine};
 use crate::log_replay::HasSelectionVector;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
@@ -487,8 +487,9 @@ async fn test_v1_checkpoint_latest_version_by_default(
         };
         // WHEN: invalid statistics are finalized with an engine that rejects all I/O.
         let version = writer.snapshot.version();
-        let error = writer.finalize(&PanicEngine, &stats).unwrap_err();
-        // THEN: the Delta integrity failure is returned before any handler is called.
+        let no_io = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
+        let error = writer.finalize(&no_io, &stats).unwrap_err();
+        // THEN: the Delta integrity failure is returned before any I/O.
         assert_checkpoint_integrity_error(error, version, expected_error);
         return Ok(());
     }
