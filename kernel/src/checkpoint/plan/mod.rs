@@ -1,5 +1,7 @@
 //! Single-part checkpoint reconstruction using shared metadata planning and action replay.
 
+use url::Url;
+
 use super::metrics::CheckpointMetrics;
 use super::{CheckpointWriter, LastCheckpointHintStats, verify_written_file};
 use crate::action_reconciliation::RetentionCalculator as _;
@@ -8,16 +10,14 @@ use crate::action_reconciliation::plan::{MetadataPlanner, VERSION};
 use crate::actions::{Metadata, Protocol};
 use crate::expressions::{Expression as Expr, Predicate, col, column_name, lit};
 use crate::last_checkpoint_hint::LastCheckpointHint;
-#[cfg(test)]
-use crate::plans::Plan;
 use crate::plans::ir::nodes::{Agg, StatsAgg, WriteParquet};
-use crate::plans::{IoOperation, Operation, PlanBuilder, PlanExecutorExt};
+use crate::plans::{IoOperation, Operation, Plan, PlanBuilder, PlanExecutor, PlanExecutorExt};
 use crate::scan::{PartitionValuesOptions, StatsOptions};
 use crate::schema::{SchemaRef, ToSchema};
 use crate::struct_patch::ProjectionStructPatchBuilder;
-use crate::{DeltaError, Engine, FileMeta, KernelError, KernelResult, Result};
+use crate::{DeltaError, Engine, FileMeta, KernelError, KernelResult, Result, Version};
 
-// Reference implementation default, measured in UTF-16 code units.
+// Maximum allowed checkpoint schema size in UTF-16 code units.
 const CHECKPOINT_SCHEMA_THRESHOLD: usize = 20_000;
 
 const NUM_ACTIONS: &str = "numActions";
@@ -29,11 +29,10 @@ impl CheckpointWriter {
     /// Writes and validates a V1 checkpoint, then atomically publishes its `_last_checkpoint` hint
     /// unless this writer's snapshot records a newer checkpoint.
     ///
-    /// Statistics and parsed partition values follow this writer's configuration. V2 writers are
-    /// rejected before planning reads. An existing checkpoint file causes an error and is never
-    /// overwritten. If hint publication fails, the completed checkpoint remains in storage. The
-    /// executor must provide atomic byte writes for hint publication.
+    /// Uses this writer's statistics and partition settings. Fails if the checkpoint file exists.
+    /// The executor must write hints atomically. If the hint write fails, the checkpoint remains.
     pub fn write_declarative_checkpoint(&self, engine: &dyn Engine) -> Result<()> {
+        let executor = engine.require_plan_executor()?;
         let actions = self.checkpoint_actions(engine)?;
         let checkpoint_schema = actions.schema().clone();
         let write = WriteParquet::new(checkpoint_schema.clone(), self.checkpoint_path()?)
@@ -59,31 +58,7 @@ impl CheckpointWriter {
                 CheckpointResult::schema_ref().clone(),
             )?
             .build()?;
-        let executor = engine.require_plan_executor()?;
-        let result: CheckpointResult = executor.execute_plan_into(plan)?;
-        let (root, bytes) = self.checkpoint_hint_from_result(result, checkpoint_schema)?;
-        verify_written_file(
-            engine,
-            &root.location,
-            root.size,
-            &CheckpointMetrics::disabled(),
-        )?;
-        if self
-            .snapshot
-            .log_segment()
-            .last_checkpoint_version()
-            .is_some_and(|version| version > self.snapshot.version())
-        {
-            return Ok(());
-        }
-        executor
-            .execute_op(Operation::IoOperation(IoOperation::write_bytes(
-                LastCheckpointHint::path(&self.snapshot.log_segment().log_root)?,
-                bytes.into(),
-                true,
-            )))?
-            .into_unit()?;
-        Ok(())
+        self.execute_checkpoint_plan(engine, executor.as_ref(), plan, checkpoint_schema)
     }
 
     /// Builds the rows for a single-part V1 checkpoint.
@@ -98,76 +73,39 @@ impl CheckpointWriter {
         self.checkpoint_actions(engine)?.build()
     }
 
-    fn checkpoint_hint_from_result(
+    fn execute_checkpoint_plan(
         &self,
-        rows: CheckpointResult,
+        engine: &dyn Engine,
+        executor: &dyn PlanExecutor,
+        plan: Plan,
         checkpoint_schema: SchemaRef,
-    ) -> Result<(FileMeta, Vec<u8>)> {
-        let _ = (rows.protocol, rows.meta_data);
-        if rows.num_protocols != 1 || rows.num_metadata != 1 {
-            return Err(DeltaError::log_failed_integrity(
-                self.snapshot.version(),
-                "Expected one protocol and metadata action",
-            )
-            .into());
+    ) -> Result<()> {
+        let result: CheckpointResult = executor.execute_plan_into(plan)?;
+        let root = result.validate(self.snapshot.version(), &self.checkpoint_path()?)?;
+        verify_written_file(
+            engine,
+            &root.location,
+            root.size,
+            &CheckpointMetrics::disabled(),
+        )?;
+        if self
+            .snapshot
+            .log_segment()
+            .last_checkpoint_version()
+            .is_some_and(|version| version > self.snapshot.version())
+        {
+            return Ok(());
         }
-        rows.statistics.validate(self.snapshot.version())?;
-        let root = FileMeta::new(
-            url::Url::parse(&rows.root.location).map_err(KernelError::from)?,
-            rows.root.last_modified,
-            rows.root.size.try_into().map_err(|_| {
-                DeltaError::log_failed_integrity(self.snapshot.version(), "Negative root size")
-            })?,
-        );
-        let bytes = self.serialize_checkpoint_hint(&rows.statistics, &root, checkpoint_schema)?;
-        Ok((root, bytes))
-    }
-
-    fn serialize_checkpoint_hint(
-        &self,
-        stats: &LastCheckpointHintStats,
-        root_file: &FileMeta,
-        checkpoint_schema: SchemaRef,
-    ) -> Result<Vec<u8>> {
-        if root_file.location != self.checkpoint_path()? {
-            return Err(DeltaError::log_failed_integrity(
-                self.snapshot.version(),
-                "Checkpoint root does not match this writer",
-            )
-            .into());
-        }
-        let root_size = i64::try_from(root_file.size).map_err(|_| {
-            DeltaError::log_failed_integrity(
-                self.snapshot.version(),
-                "Checkpoint root size exceeds i64",
-            )
-        })?;
-        if stats.size_in_bytes != root_size {
-            return Err(DeltaError::log_failed_integrity(
-                self.snapshot.version(),
-                "Checkpoint byte count does not match root file",
-            )
-            .into());
-        }
-        let schema_json = serde_json::to_string(&checkpoint_schema).map_err(KernelError::from)?;
-        let checkpoint_schema = (schema_json.encode_utf16().count() <= CHECKPOINT_SCHEMA_THRESHOLD)
-            .then_some(checkpoint_schema);
-        let hint = LastCheckpointHint {
-            version: self.snapshot.version(),
-            size: stats.num_actions,
-            parts: None,
-            size_in_bytes: Some(stats.size_in_bytes),
-            num_of_add_files: Some(stats.num_of_add_files),
-            checkpoint_schema,
-            checksum: None,
-            tags: None,
-            v2_checkpoint: None,
-            #[cfg(feature = "adaptive-metadata-in-dev")]
-            checkpoint_type: None,
-            #[cfg(feature = "adaptive-metadata-in-dev")]
-            amt_checkpoint: None,
-        };
-        Ok(serde_json::to_vec(&hint).map_err(KernelError::from)?)
+        let hint = result.into_last_checkpoint_hint(self.snapshot.version(), checkpoint_schema)?;
+        let bytes = serde_json::to_vec(&hint).map_err(KernelError::from)?;
+        executor
+            .execute_op(Operation::IoOperation(IoOperation::write_bytes(
+                LastCheckpointHint::path(&self.snapshot.log_segment().log_root)?,
+                bytes.into(),
+                true,
+            )))?
+            .into_unit()?;
+        Ok(())
     }
 
     fn checkpoint_actions(&self, engine: &dyn Engine) -> KernelResult<PlanBuilder> {
@@ -254,6 +192,72 @@ struct CheckpointResult {
     meta_data: Metadata,
     num_protocols: i64,
     num_metadata: i64,
+}
+
+impl CheckpointResult {
+    fn validate(&self, version: Version, expected_root: &Url) -> Result<FileMeta> {
+        let _ = (&self.protocol, &self.meta_data);
+        if self.num_protocols != 1 || self.num_metadata != 1 {
+            return Err(DeltaError::log_failed_integrity(
+                version,
+                &format!(
+                    "Expected one protocol and one metadata action; received protocol={}, metadata={}",
+                    self.num_protocols, self.num_metadata,
+                ),
+            )
+            .into());
+        }
+        self.statistics.validate(version)?;
+        let root = FileMeta::new(
+            Url::parse(&self.root.location).map_err(KernelError::from)?,
+            self.root.last_modified,
+            self.root
+                .size
+                .try_into()
+                .map_err(|_| DeltaError::log_failed_integrity(version, "Negative root size"))?,
+        );
+        if root.location != *expected_root {
+            return Err(DeltaError::log_failed_integrity(
+                version,
+                "Checkpoint root does not match this writer",
+            )
+            .into());
+        }
+        if self.statistics.size_in_bytes != self.root.size {
+            return Err(DeltaError::log_failed_integrity(
+                version,
+                "Checkpoint byte count does not match root file",
+            )
+            .into());
+        }
+        Ok(root)
+    }
+
+    fn into_last_checkpoint_hint(
+        self,
+        version: Version,
+        checkpoint_schema: SchemaRef,
+    ) -> KernelResult<LastCheckpointHint> {
+        let stats = &self.statistics;
+        let schema_json = serde_json::to_string(&checkpoint_schema)?;
+        let checkpoint_schema = (schema_json.encode_utf16().count() <= CHECKPOINT_SCHEMA_THRESHOLD)
+            .then_some(checkpoint_schema);
+        Ok(LastCheckpointHint {
+            version,
+            size: stats.num_actions,
+            parts: None,
+            size_in_bytes: Some(stats.size_in_bytes),
+            num_of_add_files: Some(stats.num_of_add_files),
+            checkpoint_schema,
+            checksum: None,
+            tags: None,
+            v2_checkpoint: None,
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            checkpoint_type: None,
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            amt_checkpoint: None,
+        })
+    }
 }
 
 // Checkpoint removes carry only tombstone metadata; sparse patches preserve null actions.

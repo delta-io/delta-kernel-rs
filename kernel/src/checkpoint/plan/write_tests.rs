@@ -8,10 +8,9 @@ use url::Url;
 
 use super::CHECKPOINT_SCHEMA_THRESHOLD;
 use crate::committer::FileSystemCommitter;
-use crate::engine::CountingEngine;
 use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::sync::SyncEngine;
-use crate::engine::{DelegatingEngine, PanicEngine};
+use crate::engine::{CountingEngine, DelegatingEngine};
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::path::ParsedLogPath;
 use crate::plans::{IoOperation, Operation, PlanExecutor, PlanResult};
@@ -73,7 +72,7 @@ pub(super) fn checkpoint_table(
     Ok((table, snapshot, engine))
 }
 
-fn file_bytes(engine: &dyn Engine, path: &Url) -> KernelResult<Bytes> {
+pub(super) fn file_bytes(engine: &dyn Engine, path: &Url) -> KernelResult<Bytes> {
     engine
         .storage_handler()
         .read_files(vec![(path.clone(), None)])?
@@ -314,7 +313,8 @@ async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
 }
 
 #[test]
-fn checkpoint_rejects_v2_output_without_io() -> Result<(), Box<dyn std::error::Error>> {
+fn checkpoint_requires_executor_before_rejecting_v2() -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: a V2 writer and the files stored before checkpointing.
     let table = TestTableBuilder::new()
         .with_features(FeatureSet::new().v2_checkpoint())
         .build()?;
@@ -326,15 +326,26 @@ fn checkpoint_rejects_v2_output_without_io() -> Result<(), Box<dyn std::error::E
         .list_from(&log, None)?
         .collect::<KernelResult<Vec<_>>>()?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
-    let no_io = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
+    let no_io = Arc::new(CountingEngine::new_no_io(Arc::new(SyncEngine::new())));
+    let no_executor = DelegatingEngine::new(no_io.clone()).without_plan_executor();
+    // WHEN: data planning rejects V2 without I/O.
     ::test_utils::assert_result_error_with_message(
-        writer.declarative_checkpoint_data_plan(&no_io),
+        writer.declarative_checkpoint_data_plan(&no_executor),
         "This plan requires a V1 checkpoint writer",
     );
+    // WHEN: execution needs an executor before format validation.
     ::test_utils::assert_result_error_with_message(
-        writer.write_declarative_checkpoint(&no_io),
+        writer.write_declarative_checkpoint(&no_executor),
+        "does not provide a PlanExecutor",
+    );
+    // WHEN: an executor permits format validation without other handlers.
+    let plan_only = DelegatingEngine::new(no_io)
+        .with_plan_executor(engine.require_plan_executor()?);
+    ::test_utils::assert_result_error_with_message(
+        writer.write_declarative_checkpoint(&plan_only),
         "This plan requires a V1 checkpoint writer",
     );
+    // THEN: none of these failures creates or changes files.
     assert_eq!(
         engine
             .storage_handler()
