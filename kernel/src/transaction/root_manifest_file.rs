@@ -2,7 +2,7 @@
 
 use crate::action_reconciliation::calculate_transaction_expiration_timestamp;
 use crate::actions::visitors::SetTransactionMap;
-use crate::actions::{CheckpointAction, ContentRoot, DomainMetadata, SetTransaction};
+use crate::actions::{CheckpointAction, ContentRoot, DomainMetadata, Metadata, SetTransaction};
 use crate::crc::merge_domain_metadata;
 use crate::error::KernelError;
 use crate::log_segment::DomainMetadataMap;
@@ -30,12 +30,14 @@ impl RootManifestFile {
     /// Builds the self-contained `checkpoint` action committing this root manifest at
     /// `commit_version`. A reader restores from it without replaying earlier commits, so it carries
     /// the table's protocol and metadata plus every active domain metadata and set transaction
-    /// (this transaction's `dm_changes` and `set_transactions` merged in, newest wins).
+    /// (this transaction's `dm_changes` and `set_transactions` merged in, newest wins). `metadata`
+    /// is the Metadata the checkpoint carries; it must match the Metadata the commit writes.
     pub(super) fn compute_checkpoint_action(
         &self,
         engine: &dyn Engine,
         commit_version: Version,
         table_config: &TableConfiguration,
+        metadata: &Metadata,
         dm_changes: &[DomainMetadata],
         set_transactions: &[SetTransaction],
     ) -> KernelResult<CheckpointAction> {
@@ -69,7 +71,7 @@ impl RootManifestFile {
             version,
             content_root,
             table_config.protocol().clone(),
-            table_config.metadata().clone(),
+            metadata.clone(),
             transactions.into_values().collect(),
             domain_metadata.into_values().collect(),
         ))
@@ -162,6 +164,7 @@ mod tests {
             &engine,
             1,
             snapshot.table_configuration(),
+            snapshot.table_configuration().metadata(),
             &dm_changes,
             &set_transactions,
         )?;
@@ -178,6 +181,37 @@ mod tests {
         );
         assert_eq!(checkpoint.domain_metadata, dm_changes);
         assert_eq!(checkpoint.transactions, set_transactions);
+        Ok(())
+    }
+
+    #[test]
+    fn compute_checkpoint_action_carries_the_given_metadata() -> Result<()> {
+        // A commit that newly enables ICT stamps its Metadata with enablement info that the
+        // effective table configuration does not hold; the checkpoint must carry the stamp too.
+        let (engine, table_root) = setup_table()?;
+        let snapshot = Snapshot::builder_for(table_root.clone()).build(&engine)?;
+        let manifest = root_manifest(
+            &table_root,
+            "metadata/root-v1.parquet",
+            1024,
+            snapshot.clone(),
+        );
+        let stamped = snapshot
+            .table_configuration()
+            .metadata()
+            .clone()
+            .with_configuration_entry("delta.inCommitTimestampEnablementVersion", "1");
+
+        let checkpoint = manifest.compute_checkpoint_action(
+            &engine,
+            1,
+            snapshot.table_configuration(),
+            &stamped,
+            &[],
+            &[],
+        )?;
+
+        assert_eq!(checkpoint.metadata(), &stamped);
         Ok(())
     }
 
@@ -201,6 +235,7 @@ mod tests {
             &engine,
             2,
             snapshot.table_configuration(),
+            snapshot.table_configuration().metadata(),
             &[],
             &[],
         )?;
@@ -244,6 +279,7 @@ mod tests {
             engine,
             snapshot.version() + 1,
             snapshot.table_configuration(),
+            snapshot.table_configuration().metadata(),
             &[],
             &[],
         )?)
@@ -383,7 +419,14 @@ mod tests {
             )])
             .build();
 
-        let checkpoint = manifest.compute_checkpoint_action(&engine, 2, &table_config, &[], &[])?;
+        let checkpoint = manifest.compute_checkpoint_action(
+            &engine,
+            2,
+            &table_config,
+            table_config.metadata(),
+            &[],
+            &[],
+        )?;
         assert!(checkpoint.transactions.is_empty());
         Ok(())
     }
@@ -422,6 +465,7 @@ mod tests {
             &engine,
             3,
             snapshot.table_configuration(),
+            snapshot.table_configuration().metadata(),
             std::slice::from_ref(&new_domain_metadata),
             std::slice::from_ref(&new_transaction),
         )?;
@@ -521,6 +565,7 @@ mod tests {
             &engine,
             4,
             snapshot.table_configuration(),
+            snapshot.table_configuration().metadata(),
             &[],
             &[],
         )?;
@@ -573,6 +618,7 @@ mod tests {
             &engine,
             2,
             snapshot.table_configuration(),
+            snapshot.table_configuration().metadata(),
             &[],
             &[],
         )?;
@@ -717,6 +763,7 @@ mod tests {
             &engine,
             2,
             snapshot.table_configuration(),
+            snapshot.table_configuration().metadata(),
             &dm_changes,
             &[],
         )?;

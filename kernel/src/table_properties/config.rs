@@ -106,7 +106,7 @@ const FEATURE_ENABLEMENT_PROPERTIES: &[TablePropertyDef] = &[
     create_only(ENABLE_ICEBERG_NATIVE_V4, validate_bool),
     editable(CHECKPOINT_POLICY, validate_checkpoint_policy),
     create_only(ENABLE_ROW_TRACKING, validate_bool),
-    create_only(ENABLE_IN_COMMIT_TIMESTAMPS, validate_bool),
+    editable(ENABLE_IN_COMMIT_TIMESTAMPS, validate_bool),
     // Known enablement keys that CREATE does not accept today.
     recognized(ENABLE_ICEBERG_COMPAT_V1),
     #[cfg(not(feature = "adaptive-metadata-in-dev"))]
@@ -114,6 +114,11 @@ const FEATURE_ENABLEMENT_PROPERTIES: &[TablePropertyDef] = &[
 ];
 
 /// Kernel-managed keys. Writers must not set these directly.
+///
+/// The ICT enablement version/timestamp are stamped by the kernel when in-commit timestamps turn
+/// on (see [`crate::transaction::protocol_prep::with_ict_enablement_info`]), which bypasses this
+/// registry. Letting callers set them directly would corrupt ICT provenance and timestamp-based
+/// time travel, so they are recognized but not editable.
 const KERNEL_MANAGED_PROPERTIES: &[TablePropertyDef] = &[
     recognized(COLUMN_MAPPING_MAX_COLUMN_ID),
     recognized(MATERIALIZED_ROW_ID_COLUMN_NAME),
@@ -648,6 +653,16 @@ mod tests {
         "delta.dataSkippingNumIndexedCols",
         "many",
         "Invalid value 'many' for table property"
+    )]
+    #[case::in_commit_timestamp_enablement_version_not_editable(
+        "delta.inCommitTimestampEnablementVersion",
+        "5",
+        "Cannot modify the table property 'delta.inCommitTimestampEnablementVersion'"
+    )]
+    #[case::in_commit_timestamp_enablement_timestamp_not_editable(
+        "delta.inCommitTimestampEnablementTimestamp",
+        "1700000000000",
+        "Cannot modify the table property 'delta.inCommitTimestampEnablementTimestamp'"
     )]
     fn update_rejects_unsupported_or_invalid(
         #[case] key: &str,

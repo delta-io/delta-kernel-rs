@@ -162,10 +162,11 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// keys use the protocol defaults) or if a stored retention value cannot be parsed.
     ///
     /// The feature-enablement properties `delta.appendOnly`, `delta.enableChangeDataFeed`,
-    /// `delta.enableDeletionVectors`, `delta.enableTypeWidening`, and `delta.checkpointPolicy` are
-    /// accepted and upgrade the protocol during [`build`](Self::build). Other feature-enablement
-    /// properties (in-commit timestamps, row tracking, column mapping, IcebergCompat),
-    /// `delta.feature.*` signals, CHECK constraints, and unknown `delta.*` keys are rejected.
+    /// `delta.enableDeletionVectors`, `delta.enableTypeWidening`, `delta.checkpointPolicy`, and
+    /// `delta.enableInCommitTimestamps` are accepted and upgrade the protocol during
+    /// [`build`](Self::build). Other feature-enablement properties (row tracking, column mapping,
+    /// IcebergCompat), `delta.feature.*` signals, CHECK constraints, and unknown `delta.*` keys
+    /// are rejected.
     ///
     /// Property changes are applied during [`build`](Self::build). For `ALTER TABLE`, requested
     /// adds always emit Metadata, including when every value already matches the current
@@ -680,10 +681,13 @@ mod tests {
     use crate::arrow::array::{ArrayRef, Int32Array, StringArray};
     use crate::arrow::datatypes::Schema as ArrowSchema;
     use crate::arrow::record_batch::RecordBatch;
-    use crate::committer::FileSystemCommitter;
+    use crate::committer::{
+        CommitMetadata, CommitResponse, Committer, FileSystemCommitter, PublishMetadata,
+    };
     use crate::engine::arrow_conversion::TryIntoArrow;
     use crate::engine::arrow_data::ArrowEngineData;
     use crate::engine::sync::SyncEngine;
+    use crate::engine_data::FilteredEngineData;
     #[cfg(feature = "adaptive-metadata-in-dev")]
     use crate::expressions::ColumnName;
     use crate::expressions::column_name;
@@ -696,8 +700,43 @@ mod tests {
     };
     use crate::transaction::create_table::create_table;
     use crate::transaction::{SchemaOperation, UpdateTableOperation};
-    use crate::unit_test_utils::{copy_test_table, load_test_table, test_schema_flat};
-    use crate::{Engine, Error, KernelError, Result, SnapshotRef};
+    use crate::unit_test_utils::{
+        assert_result_error_with_message, copy_test_table, load_test_table, test_schema_flat,
+    };
+    use crate::{
+        Engine, Error, FileMeta, KernelError, KernelResult, KernelResultIterator, Result,
+        SnapshotRef,
+    };
+
+    /// Writes catalog-managed commits to the published log path so unit tests can create such
+    /// tables without a real catalog.
+    struct PublishingCatalogCommitter;
+
+    impl Committer for PublishingCatalogCommitter {
+        fn commit(
+            &self,
+            engine: &dyn Engine,
+            actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
+            commit_metadata: CommitMetadata,
+        ) -> KernelResult<CommitResponse> {
+            let path = commit_metadata.published_commit_path()?;
+            let written_size =
+                engine
+                    .json_handler()
+                    .write_json_file(&path, Box::new(actions), false)?;
+            Ok(CommitResponse::Committed {
+                file_meta: FileMeta::new(path, commit_metadata.in_commit_timestamp(), written_size),
+            })
+        }
+
+        fn is_catalog_committer(&self) -> bool {
+            true
+        }
+
+        fn publish(&self, _: &dyn Engine, _: PublishMetadata) -> KernelResult<()> {
+            Ok(())
+        }
+    }
 
     #[rstest]
     #[case::write(UpdateTableOperation::Write)]
@@ -1331,6 +1370,11 @@ mod tests {
     #[case::change_data_feed("delta.enableChangeDataFeed", "true", TableFeature::ChangeDataFeed)]
     #[case::deletion_vectors("delta.enableDeletionVectors", "true", TableFeature::DeletionVectors)]
     #[case::type_widening("delta.enableTypeWidening", "true", TableFeature::TypeWidening)]
+    #[case::in_commit_timestamps(
+        "delta.enableInCommitTimestamps",
+        "true",
+        TableFeature::InCommitTimestamp
+    )]
     fn with_table_properties_added_enables_feature_and_upgrades_protocol(
         #[case] key: &str,
         #[case] value: &str,
@@ -1406,6 +1450,31 @@ mod tests {
                 .to_string()
                 .contains("cannot be enabled together with"),
             "error={error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn with_table_properties_added_rejects_ict_disable_on_catalog_managed_table() -> Result<()> {
+        let engine = Arc::new(SyncEngine::in_memory());
+        let snapshot = create_table("memory:///", test_schema_flat(), "test-engine", true)
+            .with_table_properties([("delta.feature.catalogManaged", "supported")])
+            .build(engine.as_ref(), Box::new(PublishingCatalogCommitter))?
+            .commit(engine.as_ref())?
+            .unwrap_post_commit_snapshot();
+        assert!(
+            snapshot
+                .table_configuration()
+                .is_feature_supported(&TableFeature::CatalogManaged)
+        );
+
+        let result = snapshot
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .with_table_properties_added([("delta.enableInCommitTimestamps", "false")])
+            .build(engine.as_ref(), Box::new(PublishingCatalogCommitter));
+        assert_result_error_with_message(
+            result,
+            "Cannot disable inCommitTimestamp on a catalogManaged table",
         );
         Ok(())
     }

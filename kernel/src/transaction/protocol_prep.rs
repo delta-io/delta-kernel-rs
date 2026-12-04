@@ -20,7 +20,8 @@ use crate::table_features::{
 use crate::table_properties::{
     COLUMN_MAPPING_MODE, CheckpointPolicy, ENABLE_DELETION_VECTORS, ENABLE_ICEBERG_COMPAT_V1,
     ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3, ENABLE_ICEBERG_NATIVE_V4,
-    ENABLE_IN_COMMIT_TIMESTAMPS, ENABLE_ROW_TRACKING, ROW_TRACKING_SUSPENDED, TableProperties,
+    ENABLE_IN_COMMIT_TIMESTAMPS, ENABLE_ROW_TRACKING, IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP,
+    IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION, ROW_TRACKING_SUSPENDED, TableProperties,
     strip_table_feature_signal_prefix,
 };
 use crate::{KernelError, KernelResult, Result};
@@ -81,6 +82,7 @@ const UPDATE_PROPERTY_DRIVEN_FEATURES: &[TableFeature] = &[
     TableFeature::AppendOnly,
     TableFeature::ChangeDataFeed,
     TableFeature::DeletionVectors,
+    TableFeature::InCommitTimestamp,
 ];
 
 /// Maps the `delta.feature.*` entries of one property batch (one `with_table_properties` or
@@ -162,10 +164,31 @@ pub(crate) fn prepare_protocol_for_update(
     let mut metadata_side_effects = false;
 
     metadata_side_effects |= apply_iceberg_compat_property_dependencies(&mut metadata)?;
+    metadata_side_effects |= apply_ict_disablement_cleanup(before, &mut metadata)?;
 
     let (mut reader_features, mut writer_features) = supported_feature_lists(after.protocol());
     let (original_reader, original_writer) = supported_feature_lists(before.protocol());
     let (original_reader_len, original_writer_len) = (original_reader.len(), original_writer.len());
+    if reader_features.contains(&TableFeature::CatalogManaged)
+        || writer_features.contains(&TableFeature::CatalogManaged)
+    {
+        // ICT itself is added by the CatalogManaged feature requirement during dependency
+        // expansion; its enablement is property-driven, so the property must be set here.
+        match TableProperties::from(metadata.configuration().iter()).enable_in_commit_timestamps {
+            Some(true) => {}
+            Some(false) => {
+                return Err(KernelError::generic(format!(
+                    "Catalog-managed tables require '{ENABLE_IN_COMMIT_TIMESTAMPS}=true', \
+                     but it was explicitly set to 'false'"
+                ))
+                .into());
+            }
+            None => {
+                metadata = metadata.with_configuration_entry(ENABLE_IN_COMMIT_TIMESTAMPS, "true");
+                metadata_side_effects = true;
+            }
+        }
+    }
     let table_properties = TableProperties::from(metadata.configuration().iter());
 
     auto_enable_property_driven_features(
@@ -223,6 +246,32 @@ pub(crate) fn prepare_protocol_for_update(
     })
 }
 
+/// Returns true when this commit newly enables ICT relative to `read_config`.
+pub(crate) fn transaction_enables_ict(
+    read_config: &TableConfiguration,
+    effective_config: &TableConfiguration,
+) -> bool {
+    effective_config.is_feature_enabled(&TableFeature::InCommitTimestamp)
+        && !read_config.is_feature_enabled(&TableFeature::InCommitTimestamp)
+}
+
+/// Stamps ICT enablement version/timestamp into metadata for a commit that newly enables ICT.
+pub(crate) fn with_ict_enablement_info(
+    metadata: crate::actions::Metadata,
+    commit_version: crate::Version,
+    in_commit_timestamp: i64,
+) -> crate::actions::Metadata {
+    metadata
+        .with_configuration_entry(
+            IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION,
+            commit_version.to_string(),
+        )
+        .with_configuration_entry(
+            IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP,
+            in_commit_timestamp.to_string(),
+        )
+}
+
 /// Rejects CDF-reserved column names (`_change_type`, `_commit_version`, `_commit_timestamp`) in
 /// the final schema when this transaction newly enables Change Data Feed. Without this check a
 /// later `TableChanges` read fails on duplicate fields.
@@ -236,6 +285,32 @@ fn reject_cdf_reserved_columns(
         validate_cdf_column_names(after.logical_schema().as_ref(), after.column_mapping_mode())?;
     }
     Ok(())
+}
+
+fn apply_ict_disablement_cleanup(
+    before: &TableConfiguration,
+    metadata: &mut crate::actions::Metadata,
+) -> KernelResult<bool> {
+    let was_enabled = before.is_feature_enabled(&TableFeature::InCommitTimestamp);
+    let now_enabled = metadata
+        .configuration()
+        .get(ENABLE_IN_COMMIT_TIMESTAMPS)
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    if !(was_enabled && !now_enabled) {
+        return Ok(false);
+    }
+    if before.is_feature_supported(&TableFeature::CatalogManaged)
+        || before.is_feature_supported(&TableFeature::CatalogOwnedPreview)
+    {
+        return Err(KernelError::generic(
+            "Cannot disable inCommitTimestamp on a catalogManaged table",
+        ));
+    }
+    *metadata = metadata.clone().with_configuration_keys_unset([
+        IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION,
+        IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP,
+    ]);
+    Ok(true)
 }
 
 fn apply_iceberg_compat_property_dependencies(
@@ -616,6 +691,17 @@ mod tests {
         ENABLE_CHANGE_DATA_FEED,
         TableFeature::ChangeDataFeed
     )]
+    #[case::ict_on_reader_v1(
+        MockProtocolBuilder::new().with_versions(1, 2).build(),
+        ENABLE_IN_COMMIT_TIMESTAMPS,
+        TableFeature::InCommitTimestamp
+    )]
+    #[case::ict_on_reader_v2_with_column_mapping(
+        Protocol::try_new(2, 7, None::<Vec<TableFeature>>, Some([TableFeature::ColumnMapping]))
+            .unwrap(),
+        ENABLE_IN_COMMIT_TIMESTAMPS,
+        TableFeature::InCommitTimestamp
+    )]
     fn prepare_protocol_for_update_writer_only_feature_keeps_legacy_reader_version(
         #[case] protocol: Protocol,
         #[case] property: &str,
@@ -931,6 +1017,86 @@ mod tests {
         assert!(readers.contains(&TableFeature::V2Checkpoint));
         assert!(writers.contains(&TableFeature::V2Checkpoint));
         assert!(writers.contains(&TableFeature::ChangeDataFeed));
+    }
+
+    #[rstest]
+    #[case::fills_missing_ict_property(None, Ok(Some("true")))]
+    #[case::rejects_explicit_false(Some("false"), Err("explicitly set to 'false'"))]
+    fn prepare_protocol_for_update_catalog_managed_requires_ict_property(
+        #[case] ict_property: Option<&str>,
+        #[case] expected: std::result::Result<Option<&str>, &str>,
+    ) {
+        let protocol = MockProtocolBuilder::new()
+            .with_features([
+                TableFeature::CatalogManaged,
+                TableFeature::InCommitTimestamp,
+            ])
+            .build();
+        let props: Vec<(&str, &str)> = ict_property
+            .map(|value| (ENABLE_IN_COMMIT_TIMESTAMPS, value))
+            .into_iter()
+            .collect();
+        let before = MockTableConfigurationBuilder::new()
+            .with_properties(props.clone())
+            .with_protocol(protocol.clone())
+            .build();
+        let after = MockTableConfigurationBuilder::new()
+            .with_properties(props)
+            .with_protocol(protocol)
+            .build();
+
+        let result = prepare_protocol_for_update(&before, after);
+        match expected {
+            Ok(value) => {
+                let result = result.unwrap();
+                assert!(result.metadata_side_effects);
+                assert_eq!(
+                    result
+                        .table_config
+                        .metadata()
+                        .configuration()
+                        .get(ENABLE_IN_COMMIT_TIMESTAMPS)
+                        .map(String::as_str),
+                    value
+                );
+            }
+            Err(message) => assert_result_error_with_message(result, message),
+        }
+    }
+
+    #[test]
+    fn with_ict_enablement_info_stamps_version_and_timestamp() {
+        let stamped = with_ict_enablement_info(metadata_with(&[]), 7, 1_700_000_000_000);
+        assert_eq!(
+            stamped
+                .configuration()
+                .get(IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION)
+                .map(String::as_str),
+            Some("7")
+        );
+        assert_eq!(
+            stamped
+                .configuration()
+                .get(IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP)
+                .map(String::as_str),
+            Some("1700000000000")
+        );
+    }
+
+    #[test]
+    fn transaction_enables_ict_requires_property_transition() {
+        let without = MockTableConfigurationBuilder::new().build();
+        let with_ict = MockTableConfigurationBuilder::new()
+            .with_properties([(ENABLE_IN_COMMIT_TIMESTAMPS, "true")])
+            .with_protocol(
+                MockProtocolBuilder::new()
+                    .with_features([TableFeature::InCommitTimestamp])
+                    .build(),
+            )
+            .build();
+        assert!(transaction_enables_ict(&without, &with_ict));
+        assert!(!transaction_enables_ict(&with_ict, &with_ict));
+        assert!(!transaction_enables_ict(&without, &without));
     }
 
     #[test]
