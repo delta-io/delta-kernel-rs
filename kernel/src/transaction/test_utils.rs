@@ -129,6 +129,26 @@ impl TransactionTestHelper for Imperative {
         Ok(())
     }
 
+    fn commit_and_reload<S: std::fmt::Debug>(
+        &self,
+        txn: Transaction<S, Self>,
+        engine: &dyn Engine,
+        state: &Self::State,
+    ) -> Result<SnapshotRef> {
+        let root = txn.effective_table_config.table_root().clone();
+        let committed = self.commit(txn, engine, state)?.unwrap_committed();
+        let snapshot = committed
+            .post_commit_snapshot()
+            .expect("imperative commits must return a post-commit snapshot")
+            .clone();
+        let reloaded = Snapshot::builder_for(root)
+            .at_version(committed.commit_version())
+            .build(engine)?;
+        assert_eq!(snapshot.version(), reloaded.version());
+        assert_eq!(snapshot.schema(), reloaded.schema());
+        Ok(snapshot)
+    }
+
     fn commit<S>(
         &self,
         txn: Transaction<S, Self>,
