@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use ::test_utils::LoggingTest;
 use ::test_utils::table_builder::{FeatureSet, LogState, TableConfig, TestTable, TestTableBuilder};
 use bytes::Bytes;
 use rstest::rstest;
@@ -270,6 +271,51 @@ impl PlanExecutor for FailHintWrite {
         }
         self.inner.execute_op(op)
     }
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_logs_planning_and_hint_metrics(
+    #[values(false, true)] fail_hint: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: an empty table and an executor that can fail hint publication.
+    let (_table, snapshot, inner) = checkpoint_table("empty", None)?;
+    let executor = inner.require_plan_executor()?;
+    let executor: Arc<dyn PlanExecutor> = if fail_hint {
+        Arc::new(FailHintWrite { inner: executor })
+    } else {
+        executor
+    };
+    let engine = DelegatingEngine::new(Arc::new(inner)).with_plan_executor(executor);
+    let writer = snapshot.clone().create_checkpoint_writer(&engine)?;
+    let logging = LoggingTest::new();
+
+    // WHEN: the checkpoint operation writes its data and attempts hint publication.
+    let result = writer.write_declarative_checkpoint(&engine);
+    if fail_hint {
+        ::test_utils::assert_result_error_with_message(result, "hint publication failure");
+    } else {
+        result?;
+    }
+
+    // THEN: planning and hint logs carry the operation context, sizes, timing and actual outcome.
+    let logs = logging.logs();
+    for expected in [
+        "metric_context=MetricContext",
+        "operation_id: MetricId(",
+        "metadata_planning=MetadataPlanningReport",
+        "serialized_size_bytes=",
+        "num_actions=2",
+        "num_add_files=0",
+        "duration=",
+        snapshot.table_configuration().metadata().id(),
+        snapshot.table_root().as_str(),
+    ] {
+        assert!(logs.contains(expected), "Missing {expected}: {logs}");
+    }
+    let outcome = if fail_hint { "error" } else { "written" };
+    assert!(logs.contains(&format!("outcome={outcome:?}")), "{logs}");
+    Ok(())
 }
 
 #[rstest]
