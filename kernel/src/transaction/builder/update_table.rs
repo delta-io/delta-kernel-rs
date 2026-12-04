@@ -170,6 +170,10 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// - Rename columns, except partition columns, columns in `delta.dataSkippingStatsColumns`, and
     ///   structs that contain them.
     /// - Make a field, an array element, or a map value nullable.
+    /// - Widen types, if the `typeWidening` feature is enabled: `byte` -> `short` -> `int` ->
+    ///   `long`, `float` -> `double`, `date` -> `timestamp_ntz`, and decimal changes that keep the
+    ///   scale and the integer digits. Not for partition columns. Kernel records each widening in
+    ///   `delta.typeChanges`.
     /// - Remove `CURRENT_DEFAULT` values, change comments and other metadata that Delta does not
     ///   manage, and reorder fields. Kernel rejects new or changed default values, because tables
     ///   with `allowColumnDefaults` do not support schema changes yet.
