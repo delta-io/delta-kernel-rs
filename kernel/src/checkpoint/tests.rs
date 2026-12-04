@@ -394,16 +394,27 @@ async fn read_last_checkpoint_file(store: &Arc<InMemory>) -> KernelResult<Value>
 /// - A table that does not support v2Checkpoint
 /// - No version specified (latest version is used)
 #[rstest::rstest]
-#[case::valid(None)]
-#[case::negative_actions(Some((-1, 10, 0)))]
-#[case::negative_size(Some((4, -1, 1)))]
-#[case::negative_adds(Some((4, 10, -1)))]
-#[case::adds_exceed_actions(Some((4, 10, 5)))]
-#[case::too_few_non_adds(Some((2, 17, 1)))]
-#[case::empty_boundary(Some((0, 0, 0)))]
+#[case::valid(None, "")]
+#[case::negative_actions(Some((-1, 10, 0)), "numActions must be non-negative, got -1")]
+#[case::negative_size(Some((4, -1, 1)), "sizeInBytes must be non-negative, got -1")]
+#[case::negative_adds(Some((4, 10, -1)), "numOfAddFiles must be non-negative, got -1")]
+#[case::adds_exceed_actions(Some((4, 10, 5)), "numOfAddFiles (5) exceeds numActions (4)")]
+#[case::too_few_non_adds(Some((2, 17, 1)), "got 1 (numActions=2, numOfAddFiles=1)")]
+#[case::empty_boundary(Some((0, 0, 0)), "got 0 (numActions=0, numOfAddFiles=0)")]
+#[case::multiple_failures(
+    Some((1, -1, 2)),
+    concat!(
+        "Checkpoint statistics are incorrect:\n",
+        "\tsizeInBytes must be non-negative, got -1\n",
+        "\tnumOfAddFiles (2) exceeds numActions (1)\n",
+        "\tAt least 2 non-Add actions are required for protocol and metadata; ",
+        "got -1 (numActions=1, numOfAddFiles=2)"
+    )
+)]
 #[tokio::test]
 async fn test_v1_checkpoint_latest_version_by_default(
     #[case] invalid_statistics: Option<(i64, i64, i64)>,
+    #[case] expected_error: &str,
 ) -> Result<()> {
     let (store, _) = new_in_memory_store();
     let engine = SyncEngine::new_with_store(store.clone());
@@ -478,11 +489,7 @@ async fn test_v1_checkpoint_latest_version_by_default(
         let version = writer.snapshot.version();
         let error = writer.finalize(&PanicEngine, &stats).unwrap_err();
         // THEN: the Delta integrity failure is returned before any handler is called.
-        assert_checkpoint_integrity_error(
-            error,
-            version,
-            &format!("Invalid checkpoint statistics: {stats:?}"),
-        );
+        assert_checkpoint_integrity_error(error, version, expected_error);
         return Ok(());
     }
     try_finalize_checkpoint(writer, &engine, &metadata, data_iter)?;

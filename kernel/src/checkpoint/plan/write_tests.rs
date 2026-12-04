@@ -72,7 +72,7 @@ pub(super) fn checkpoint_table(
     Ok((table, snapshot, engine))
 }
 
-fn file_bytes(engine: &dyn Engine, path: &Url) -> KernelResult<Bytes> {
+pub(super) fn file_bytes(engine: &dyn Engine, path: &Url) -> KernelResult<Bytes> {
     engine
         .storage_handler()
         .read_files(vec![(path.clone(), None)])?
@@ -313,7 +313,8 @@ async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
 }
 
 #[test]
-fn checkpoint_rejects_v2_output_before_engine_access() -> Result<(), Box<dyn std::error::Error>> {
+fn checkpoint_requires_executor_before_rejecting_v2() -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: a V2 writer and the files stored before checkpointing.
     let table = TestTableBuilder::new()
         .with_features(FeatureSet::new().v2_checkpoint())
         .build()?;
@@ -325,14 +326,24 @@ fn checkpoint_rejects_v2_output_before_engine_access() -> Result<(), Box<dyn std
         .list_from(&log, None)?
         .collect::<KernelResult<Vec<_>>>()?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
+    // WHEN: data planning rejects V2 before requesting handlers.
     ::test_utils::assert_result_error_with_message(
         writer.declarative_checkpoint_data_plan(&PanicEngine),
         "This plan requires a V1 checkpoint writer",
     );
+    // WHEN: execution needs an executor before format validation.
     ::test_utils::assert_result_error_with_message(
         writer.write_declarative_checkpoint(&PanicEngine),
+        "does not provide a PlanExecutor",
+    );
+    // WHEN: an executor permits format validation without other handlers.
+    let plan_only = DelegatingEngine::new(Arc::new(PanicEngine))
+        .with_plan_executor(engine.require_plan_executor()?);
+    ::test_utils::assert_result_error_with_message(
+        writer.write_declarative_checkpoint(&plan_only),
         "This plan requires a V1 checkpoint writer",
     );
+    // THEN: none of these failures creates or changes files.
     assert_eq!(
         engine
             .storage_handler()

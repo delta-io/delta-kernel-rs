@@ -239,15 +239,47 @@ impl LastCheckpointHintStats {
     }
 
     fn validate(&self, version: Version) -> Result<()> {
-        if self.num_actions < 0
-            || self.size_in_bytes < 0
-            || self.num_of_add_files < 0
-            || self.num_of_add_files > self.num_actions
-            || self.num_actions - self.num_of_add_files < 2
-        {
+        let Self {
+            num_actions,
+            size_in_bytes,
+            num_of_add_files,
+        } = *self;
+        let mut failures = Vec::new();
+        if num_actions < 0 {
+            failures.push(format!(
+                "numActions must be non-negative, got {num_actions}"
+            ));
+        }
+        if size_in_bytes < 0 {
+            failures.push(format!(
+                "sizeInBytes must be non-negative, got {size_in_bytes}"
+            ));
+        }
+        if num_of_add_files < 0 {
+            failures.push(format!(
+                "numOfAddFiles must be non-negative, got {num_of_add_files}"
+            ));
+        }
+        if num_of_add_files > num_actions {
+            failures.push(format!(
+                "numOfAddFiles ({num_of_add_files}) exceeds numActions ({num_actions})"
+            ));
+        }
+        // Invalid i64 counts can overflow a signed subtraction.
+        let non_add_actions = i128::from(num_actions) - i128::from(num_of_add_files);
+        if non_add_actions < 2 {
+            failures.push(format!(
+                "At least 2 non-Add actions are required for protocol and metadata; \
+                 got {non_add_actions} (numActions={num_actions}, numOfAddFiles={num_of_add_files})"
+            ));
+        }
+        if !failures.is_empty() {
             return Err(DeltaError::log_failed_integrity(
                 version,
-                &format!("Invalid checkpoint statistics: {self:?}"),
+                &format!(
+                    "Checkpoint statistics are incorrect:\n\t{}",
+                    failures.join("\n\t")
+                ),
             )
             .into());
         }
