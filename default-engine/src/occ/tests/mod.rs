@@ -4,18 +4,20 @@
 mod detect_conflicts;
 mod end_to_end;
 mod occ_plan;
+mod real_table;
 mod winner_check_plan;
 
+use std::path::Path;
 use std::sync::Arc;
 
-use delta_kernel::committer::{Committer as _, FileSystemCommitter, WinningCommit, WinningCommits};
+use delta_kernel::committer::{Committer, FileSystemCommitter, WinningCommit};
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::engine::sync::plan::SyncPlanExecutor;
 use delta_kernel::expressions::{Expression, PredicateRef, Scalar, lit};
 use delta_kernel::object_store::local::LocalFileSystem;
-use delta_kernel::plans::{Operation, PlanExecutor as _};
+use delta_kernel::plans::PlanExecutor as _;
 use delta_kernel::scan::state::ScanFile as ScanStateFile;
-use delta_kernel::schema::{PrimitiveType, SchemaRef, schema, schema_ref};
+use delta_kernel::schema::{PrimitiveType, schema, schema_ref};
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::transaction::{ReadFiles, UpdateTableOperation};
@@ -23,13 +25,12 @@ use delta_kernel::{Snapshot, SnapshotRef};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_utils::{
-    AddFilePartitionKeyModify, add_commit, assert_result_error_with_message,
+    AddFilePartitionKeyModify, add_commit, assert_result_error_with_message, copy_directory,
     create_add_files_metadata, create_log_path, delta_path_for_version, into_record_batch,
-    modify_add_file_partition_keys,
+    load_test_data, modify_add_file_partition_keys, read_actions_from_commit,
 };
 use url::Url;
 
-use super::winner_check_plan::{WinnerSummary, read_winner_summaries, winner_check_plan};
 use super::*;
 use crate::DefaultEngine;
 use crate::executor::tokio::TokioBackgroundExecutor;
@@ -107,6 +108,35 @@ fn manifest_checkpoint(version: Version) -> Value {
 }
 
 // === Fixtures ===
+
+/// Sets `delta.isolationLevel` to `level` in a metadata commit at the version after the latest.
+fn set_isolation_level(url: &Url, level: &str) {
+    let mut metadata = read_actions_from_commit(url, 0, "metaData")
+        .unwrap()
+        .remove(0);
+    metadata["configuration"]["delta.isolationLevel"] = level.into();
+    let latest = Snapshot::builder_for(url.as_str())
+        .build(&test_engine())
+        .unwrap()
+        .version();
+    // The table has in-commit timestamps, so the commit carries one.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let commit_info = json!({"commitInfo": {
+        "inCommitTimestamp": now_ms,
+        "timestamp": now_ms,
+        "operation": "SET TBLPROPERTIES",
+    }});
+    let body = [
+        commit_info.to_string(),
+        json!({ "metaData": metadata }).to_string(),
+    ]
+    .join("\n");
+    let store = LocalFileSystem::new();
+    futures::executor::block_on(add_commit(url.as_str(), &store, latest + 1, body)).unwrap();
+}
 
 /// Writes `commits` to a new table, and returns the table and the winners after `read_version`.
 fn table_winners(
@@ -319,6 +349,20 @@ fn commit_adds(url: &Url, key: &str, files: &[(&str, &str)]) -> Version {
         .commit_version()
 }
 
+/// Copies the test table `name` from `kernel/tests/data` into a temporary directory.
+fn copy_test_table(name: &str) -> (Url, TempDir) {
+    let parent = concat!(env!("CARGO_MANIFEST_DIR"), "/../kernel/tests/data");
+    let dir = if Path::new(parent).join(name).is_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        copy_directory(&Path::new(parent).join(name), &dir.path().join(name)).unwrap();
+        dir
+    } else {
+        load_test_data(parent, name).unwrap()
+    };
+    let url = Url::from_directory_path(dir.path().join(name)).unwrap();
+    (url, dir)
+}
+
 // === Read-side helpers ===
 
 fn snapshot_at(url: &Url, version: Version) -> SnapshotRef {
@@ -349,6 +393,31 @@ fn scan_paths(snapshot: &SnapshotRef, predicate: Option<PredicateRef>) -> Vec<St
     paths
 }
 
+/// Relations and read scope of a DELETE that reads and removes the files that
+/// `partition_predicate` selects. With no predicate, the DELETE reads and removes every file.
+fn delete_selecting(
+    snapshot: &SnapshotRef,
+    partition_schema: SchemaRef,
+    partition_predicate: Option<PredicateRef>,
+) -> (TestRelations, ReadScope) {
+    let paths = scan_paths(snapshot, partition_predicate.clone());
+    let read: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let relations = TestRelations::new(&read, &read);
+    let scope = files_scope(paths.clone(), partition_schema, partition_predicate);
+    (relations, scope)
+}
+
+/// Detects a conflict of `facts`, with the winners after `read_version` in the table at `url`.
+fn detect_in_table(
+    relations: &TestRelations,
+    facts: &LoserFacts,
+    url: &Url,
+    read_version: Version,
+) -> Option<Conflict> {
+    let winners = winners_after(url, read_version);
+    outcome(relations.detect(facts, &winners).unwrap())
+}
+
 // === Expected results ===
 
 fn outcome(detection: ConflictDetection) -> Option<Conflict> {
@@ -364,4 +433,29 @@ fn conflict(version: Version, operation: Option<&str>, kind: ConflictKind) -> Op
         operation: operation.map(str::to_string),
         kind,
     })
+}
+
+/// The `rowIdHighWaterMark` of the row-tracking domain that commit `version` writes.
+fn row_id_high_water_mark(url: &Url, version: Version) -> i64 {
+    let domains = read_actions_from_commit(url, version, "domainMetadata").unwrap();
+    let domain = domains
+        .iter()
+        .find(|domain| domain["domain"] == "delta.rowTracking")
+        .unwrap();
+    let configuration: Value =
+        serde_json::from_str(domain["configuration"].as_str().unwrap()).unwrap();
+    configuration["rowIdHighWaterMark"].as_i64().unwrap()
+}
+
+/// The `baseRowId` of the add action of `path` in commit `version`.
+fn base_row_id(url: &Url, version: Version, path: &str) -> i64 {
+    let adds = read_actions_from_commit(url, version, "add").unwrap();
+    let add = adds.iter().find(|add| add["path"] == path).unwrap();
+    add["baseRowId"].as_i64().unwrap()
+}
+
+/// The `inCommitTimestamp` of commit `version`.
+fn in_commit_timestamp(url: &Url, version: Version) -> i64 {
+    let commit_info = read_actions_from_commit(url, version, "commitInfo").unwrap();
+    commit_info[0]["inCommitTimestamp"].as_i64().unwrap()
 }
