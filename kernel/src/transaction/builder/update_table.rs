@@ -167,8 +167,6 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// second call replaces the first target. This method cannot be combined with incremental
     /// schema changes such as [`add_column`](Self::add_column).
     ///
-    /// This method is experimental. It needs the `schema-diff` feature.
-    ///
     /// # Supported changes
     ///
     /// - Add nullable columns.
@@ -195,17 +193,30 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///   the physical name of a dropped column can read that column's old data.
     ///
     /// Kernel raises `maxColumnId` to cover the new IDs. A new field, and each field nested in
-    /// it, cannot have defaults, generation expressions, identity, invariants, nested IDs, or
+    /// it, cannot have defaults, generation expressions, identity, invariants, or
     /// `delta.typeChanges`.
+    ///
+    /// # Nested IDs
+    ///
+    /// On `icebergCompatV2`, `icebergCompatV3`, and `icebergNativeV4-preview` tables, a new array
+    /// or map field also needs nested IDs in `delta.columnMapping.nested.ids`. Kernel gives them to
+    /// a field without annotations. The Iceberg compatibility checks for writes also apply.
+    ///
+    /// A new field with its own ID can also have its own nested IDs, on any table. Then the
+    /// annotation must have exactly the keys `<physical name>.element`, `.key`, and `.value` that
+    /// the type of the field needs. Each nested ID must be a 32-bit ID that is larger than
+    /// `delta.columnMapping.maxColumnId` and is not used by another new field. A `file` element,
+    /// key, or value also uses the six IDs after its nested ID. `parquet.field.nested.ids` is
+    /// rejected.
     ///
     /// # Type widening
     ///
     /// The table must have the `typeWidening` feature enabled. `typeWidening-preview` alone is not
     /// enough. Kernel accepts `byte` -> `short` -> `int` -> `long`, `float` -> `double`, `date` ->
     /// `timestamp_ntz` (the table must support `timestampNtz`), and decimal changes that do not
-    /// decrease the scale or the integer digits. If the table supports `icebergCompatV1` or
-    /// `icebergCompatV2`, Iceberg V2 must also allow the widening. Partition columns cannot be
-    /// widened.
+    /// decrease the scale or the integer digits. If the table supports `icebergCompatV1`,
+    /// `icebergCompatV2`, or `icebergCompatV3`, Iceberg must also allow the widening. Partition
+    /// columns cannot be widened.
     ///
     /// Kernel appends each widening to the field's `delta.typeChanges`. The target can leave out
     /// that history, give the current history, or give it with the new entries already appended.
@@ -241,9 +252,8 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     ///
     /// # Table feature limitations
     ///
-    /// Tables with `icebergCompatV2`, `icebergCompatV3`, enabled `allowColumnDefaults`, or
-    /// generated columns reject `with_schema`, even with the current schema.
-    #[cfg(feature = "schema-diff")]
+    /// Tables with enabled `allowColumnDefaults` or with generated columns reject `with_schema`,
+    /// even with the current schema.
     pub fn with_schema(mut self, schema: SchemaRef) -> Self {
         self.local_state.target_schema = Some(schema);
         self
@@ -421,9 +431,9 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// - Conflicting application ids or domain metadata, or reserved or unsupported domains.
     /// - Connector commit information that does not contain exactly one row.
     ///
-    /// Schema changes are rejected when `icebergCompatV2`, `icebergCompatV3`, or
-    /// `allowColumnDefaults` is enabled, or when the table has generated columns. This applies to
-    /// standalone ALTER TABLE transactions and schema evolution during data-changing writes.
+    /// Schema changes are rejected when `allowColumnDefaults` is enabled or the table has
+    /// generated columns. Incremental schema changes, such as [`add_column`](Self::add_column),
+    /// are also rejected on `icebergCompatV2` and `icebergCompatV3` tables.
     pub fn build(self, engine: &dyn Engine) -> Result<Transaction<UpdateTable, MODE>> {
         let properties_added = self.validate()?;
         let transaction = try_new_update_table(self, engine, properties_added)?;
@@ -673,15 +683,11 @@ fn try_new_update_table<MODE: ExecutionMode>(
     })
 }
 
-fn apply_schema_changes(
-    table_config: TableConfiguration,
-    changes: Vec<SchemaOperation>,
-) -> Result<TableConfiguration> {
-    validate_schema_change_supported(&table_config)?;
-    evolve_table_config(&table_config, changes)
-}
-
-fn validate_schema_change_supported(table_config: &TableConfiguration) -> Result<()> {
+/// Rejects incremental schema changes on tables with Iceberg compatibility. These changes do not
+/// assign nested IDs. [`with_schema`](UpdateTableTransactionBuilder::with_schema) does.
+fn reject_incremental_schema_changes_with_iceberg_compat(
+    table_config: &TableConfiguration,
+) -> Result<()> {
     let unsupported_iceberg_compat = [TableFeature::IcebergCompatV2, TableFeature::IcebergCompatV3]
         .into_iter()
         .find(|feature| table_config.is_feature_enabled(feature));
@@ -690,6 +696,19 @@ fn validate_schema_change_supported(table_config: &TableConfiguration) -> Result
             "Schema changes are not yet supported on tables with {feature} enabled"
         ))));
     }
+    Ok(())
+}
+
+fn apply_schema_changes(
+    table_config: TableConfiguration,
+    changes: Vec<SchemaOperation>,
+) -> Result<TableConfiguration> {
+    reject_incremental_schema_changes_with_iceberg_compat(&table_config)?;
+    validate_schema_change_supported(&table_config)?;
+    evolve_table_config(&table_config, changes)
+}
+
+fn validate_schema_change_supported(table_config: &TableConfiguration) -> Result<()> {
     if table_config.is_feature_enabled(&TableFeature::AllowColumnDefaults) {
         return Err(Error::Kernel(KernelError::unsupported(
             "Schema changes are not yet supported on tables with allowColumnDefaults enabled",
