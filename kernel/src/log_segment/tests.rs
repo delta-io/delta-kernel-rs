@@ -360,6 +360,7 @@ fn log_segment_stats_counts_only_replay_commits(
         checkpoint_version: checkpoint_only.then_some(0),
         log_root: Url::parse("memory:///_delta_log/").unwrap(),
         last_checkpoint_metadata: None,
+        listed_published_commits: Default::default(),
         listed: LogSegmentFiles {
             ascending_commit_files: commits,
             checkpoint_parts: if checkpoint_only {
@@ -434,6 +435,7 @@ fn original_stats_require_originals_even_with_compaction_coverage(
         checkpoint_version: None,
         log_root: Url::parse("memory:///_delta_log/").unwrap(),
         last_checkpoint_metadata: None,
+        listed_published_commits: Default::default(),
         listed: LogSegmentFiles {
             ascending_commit_files: commit_sizes
                 .iter()
@@ -2109,7 +2111,7 @@ async fn test_list_log_files_with_version() -> KernelResult<()> {
         None,
     )
     .await;
-    let result = LogSegmentFiles::list(
+    let (result, _) = LogSegmentFiles::list(
         storage.as_ref(),
         &log_root,
         vec![], // log_tail
@@ -5404,19 +5406,33 @@ async fn test_new_as_published_uses_published_file_metadata(
     #[case] expect_updated: bool,
 ) {
     // GIVEN: a commit version may have both a published file and a catalog-supplied staged file.
-    let mut original = create_segment_for(LogSegmentConfig {
-        published_commit_versions,
-        staged_commit_versions,
-        ..Default::default()
-    })
-    .await;
-    // Only destinations eligible for replacement exist; reading any other path must fail.
-    let paths: Vec<_> = staged_commit_versions
+    let paths: Vec<_> = published_commit_versions
         .iter()
-        .filter(|version| published_through.is_some_and(|through| **version <= through))
         .map(|version| delta_path_for_version(*version, "json"))
         .collect();
-    let (storage, _) = build_log_with_paths_and_checkpoint(&paths, None).await;
+    let (storage, log_root) = build_log_with_paths_and_checkpoint(&paths, None).await;
+    let mut original = LogSegment::for_snapshot_impl(
+        storage.as_ref(),
+        log_root.clone(),
+        staged_commit_log_paths(staged_commit_versions),
+        None,
+        None,
+    )
+    .unwrap();
+    let missing: Vec<_> = staged_commit_versions
+        .iter()
+        .copied()
+        .filter(|v| {
+            published_through.is_some_and(|through| *v <= through)
+                && !published_commit_versions.contains(v)
+        })
+        .collect();
+    for &version in &missing {
+        let path = log_root.join(&published_commit_file_name(version)).unwrap();
+        storage
+            .put(&path, bytes::Bytes::from_static(b"published"), false)
+            .unwrap();
+    }
     let engine = DelegatingEngine::new(Arc::new(PanicEngine)).with_storage_handler(storage.clone());
     for file in original
         .listed
@@ -5436,10 +5452,10 @@ async fn test_new_as_published_uses_published_file_metadata(
         }
     }
     let source = original.clone();
-    let publish_engine: &dyn Engine = if expect_updated {
-        &engine
-    } else {
+    let publish_engine: &dyn Engine = if missing.is_empty() {
         &PanicEngine
+    } else {
+        &engine
     };
 
     // WHEN: replace staged references through the published version.
@@ -5730,6 +5746,7 @@ fn original_commit_coverage_respects_range_bounds(
         checkpoint_version: None,
         log_root: Url::parse("memory:///_delta_log/").unwrap(),
         last_checkpoint_metadata: None,
+        listed_published_commits: Default::default(),
         listed: LogSegmentFiles {
             ascending_commit_files: commits
                 .iter()

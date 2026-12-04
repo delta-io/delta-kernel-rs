@@ -905,6 +905,7 @@ impl Snapshot {
     ///   `LogSegmentFiles`.
     /// - Cached checkpoint sidecar descriptors and their Url strings, after resolution.
     /// - The log root Url string.
+    /// - Listed published copies of retained staged commit paths.
     /// - The raw `schemaString` JSON on table metadata.
     ///
     /// The raw `schemaString` JSON is counted for each snapshot even when shared, so summing
@@ -920,6 +921,14 @@ impl Snapshot {
     /// TODO(#2757): Optimize the estimation accuracy.
     pub fn estimated_owned_heap_size_bytes(&self) -> usize {
         let size = self.log_segment.listed.estimated_heap_size_bytes()
+            + self
+                .log_segment
+                .listed_published_commits
+                .values()
+                .map(|file| {
+                    size_of::<(Version, ParsedLogPath)>() + file.estimated_heap_size_bytes()
+                })
+                .sum::<usize>()
             + self.log_segment.log_root.as_str().len()
             + self
                 .table_configuration()
@@ -2179,7 +2188,8 @@ impl Snapshot {
     ///
     /// The returned snapshot uses published paths for commits known to be published, even when
     /// no new commits need copying. Each replaced reference carries the published file's size and
-    /// modification time, read from storage.
+    /// modification time. Kernel reuses metadata from the log listing and reads the metadata for
+    /// any other published paths from storage.
     ///
     /// The input snapshot keeps its original paths. Use the returned snapshot for reads after
     /// staged commit files are removed.

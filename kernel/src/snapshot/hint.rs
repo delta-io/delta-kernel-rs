@@ -11,7 +11,7 @@ use crate::error::SnapshotHintError;
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::log_path::LogPath;
 use crate::log_segment::{LogSegment, validate_catalog_version_bounds};
-use crate::log_segment_files::{CheckpointHandling, LogSegmentFiles};
+use crate::log_segment_files::{CheckpointHandling, ListedPublishedCommits, LogSegmentFiles};
 use crate::path::{DELTA_LOG_DIR_WITH_SLASH, ParsedLogPath};
 use crate::snapshot::{IncrementalReplay, SnapshotRef};
 use crate::table_configuration::TableConfiguration;
@@ -93,6 +93,7 @@ pub(crate) struct SnapshotHint {
     /// `latest_crc_file` identifies the latest CRC present in storage and may be older than
     /// `version`.
     log_segment_files: LogSegmentFiles,
+    listed_published_commits: ListedPublishedCommits,
     /// The table protocol at `version`.
     protocol: Protocol,
     /// The table metadata at `version`.
@@ -159,13 +160,15 @@ impl SnapshotHint {
         parsed_paths
             .sort_unstable_by(|a, b| (a.version, &a.filename).cmp(&(b.version, &b.filename)));
         let parsed_paths = parsed_paths.into_iter().map(Ok);
-        let mut log_segment_files = LogSegmentFiles::build_log_segment_files(
-            parsed_paths,
-            Vec::new(),
-            0,
-            None,
-            CheckpointHandling::Adopt,
-        )?;
+        let (mut log_segment_files, listed_published_commits) =
+            LogSegmentFiles::build_log_segment_files(
+                &log_root,
+                parsed_paths,
+                Vec::new(),
+                0,
+                None,
+                CheckpointHandling::Adopt,
+            )?;
         match publication_watermark {
             PublicationWatermark::InferFromLogPaths => {}
             PublicationWatermark::NoPublishedCommits => {
@@ -178,6 +181,7 @@ impl SnapshotHint {
         Ok(Self {
             version,
             log_segment_files,
+            listed_published_commits,
             protocol,
             metadata,
             last_checkpoint_hint,
@@ -281,6 +285,7 @@ impl SnapshotHint {
         Ok(Self {
             version: snapshot.version(),
             log_segment_files: segment.listed.clone(),
+            listed_published_commits: segment.listed_published_commits.clone(),
             protocol: snapshot.table_configuration().protocol().clone(),
             metadata: snapshot.table_configuration().metadata().clone(),
             last_checkpoint_hint: last_checkpoint_hint.cloned(),
@@ -345,6 +350,7 @@ impl SnapshotHint {
         let SnapshotHint {
             version,
             log_segment_files,
+            listed_published_commits,
             protocol,
             metadata,
             last_checkpoint_hint,
@@ -362,7 +368,7 @@ impl SnapshotHint {
         // One retained path suffices to reject a hint attached to a different table's builder.
         // LogSegment::try_new below rejects empty replay history.
         validate_snapshot_hint_paths(log_segment_files.iter_all_paths().take(1), &log_root)?;
-        let log_segment = LogSegment::try_new(
+        let mut log_segment = LogSegment::try_new(
             log_segment_files,
             log_root,
             Some(version),
@@ -372,6 +378,7 @@ impl SnapshotHint {
             source: Box::new(source),
         })
         .map_err(KernelError::from)?;
+        log_segment.listed_published_commits = listed_published_commits;
         // Regular construction derives this field from storage listing. A hint supplies it, so
         // only the hint path needs to validate it explicitly.
         require!(

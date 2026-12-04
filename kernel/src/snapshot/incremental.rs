@@ -410,14 +410,16 @@ impl Snapshot {
             // No version can follow Version::MAX.
             return Ok(NewSegment::Unchanged);
         };
-        let new_listed_files = LogSegmentFiles::list_with_checkpoint_handling(
-            storage.as_ref(),
-            &log_root,
-            log_tail,
-            Some(listing_start),
-            requested_version,
-            checkpoint_handling,
-        )?;
+        let tail_start = log_tail.first().map(|file| file.version);
+        let (new_listed_files, mut listed_published_commits) =
+            LogSegmentFiles::list_with_checkpoint_handling(
+                storage.as_ref(),
+                &log_root,
+                log_tail,
+                Some(listing_start),
+                requested_version,
+                checkpoint_handling,
+            )?;
 
         // NB: we need to check both checkpoints and commits since we filter commits at and below
         // the checkpoint version. Example: if we have a checkpoint + commit at version 1, the log
@@ -470,7 +472,9 @@ impl Snapshot {
             // of the listing, so a full rebuild is required. The existing snapshot's CRC
             // is older than the new checkpoint and cannot apply, but a fresh on-disk CRC
             // at or above the new checkpoint still advances per `incremental_replay`.
-            return Ok(NewSegment::Rebuild(new_log_segment));
+            return Ok(NewSegment::Rebuild(
+                new_log_segment.with_listed_published_commits(listed_published_commits),
+            ));
         }
         // Not Case D.1. Fall through: Case E if the version did not advance and there is no
         // checkpoint; otherwise Case F (including D.2: checkpoint at or below the existing
@@ -506,6 +510,22 @@ impl Snapshot {
         //    (existing commits above checkpoint@v2 = [commit@v3])
         //    combined segment: checkpoint@v2 + commit@v3 (from existing) + commit@v4 (from new)
         //    checkpoint@v2 is kept in checkpoint_parts to advance the listing base.
+        // The combined segment keeps the cached replay paths. A relisting can also observe
+        // the published copy of a cached staged commit when the new catalog tail omits it.
+        let mut published_commits = existing_log_segment.listed_published_commits.clone();
+        published_commits.append(&mut listed_published_commits);
+        let relisted = &new_log_segment.listed.ascending_commit_files;
+        for staged in existing_log_segment
+            .listed
+            .staged_commits()
+            .take_while(|file| tail_start.is_none_or(|start| file.version < start))
+        {
+            if let Ok(i) = relisted.binary_search_by_key(&staged.version, |file| file.version)
+                && relisted[i].is_published_commit_at(&log_root)
+            {
+                published_commits.insert(staged.version, relisted[i].clone());
+            }
+        }
         new_log_segment
             .listed
             .ascending_commit_files
@@ -577,7 +597,9 @@ impl Snapshot {
             new_checkpoint_hint,
         )?;
 
-        Ok(NewSegment::Combined(combined_log_segment))
+        Ok(NewSegment::Combined(
+            combined_log_segment.with_listed_published_commits(published_commits),
+        ))
     }
 
     /// Reuses the snapshot when its build flags match, otherwise copies its retained state.
@@ -664,7 +686,9 @@ mod tests {
     use rstest::rstest;
     use serde_json::json;
     use test_utils::table_builder::TestTableBuilder;
-    use test_utils::{LoggingTest, add_commit, delta_path_for_version};
+    use test_utils::{
+        LoggingTest, add_commit, delta_path_for_version, staged_commit_path_for_version,
+    };
     use url::Url;
 
     use super::*;
@@ -672,6 +696,7 @@ mod tests {
     use crate::arrow::array::StringArray;
     use crate::arrow::record_batch::RecordBatch;
     use crate::commit_range::CommitRange;
+    use crate::engine::PanicEngine;
     use crate::engine::arrow_data::ArrowEngineData;
     use crate::engine::sync::SyncEngine;
     use crate::metrics::{
@@ -685,10 +710,71 @@ mod tests {
     use crate::schema::schema;
     use crate::snapshot::{CheckpointWriteResult, commit};
     use crate::unit_test_utils::{
-        Action, CapturingReporter, install_thread_local_metrics_reporter, serialize_actions,
-        string_array_to_engine_data,
+        Action, CapturingReporter, create_log_path, install_thread_local_metrics_reporter,
+        serialize_actions, string_array_to_engine_data,
     };
     use crate::{DeltaErrorCondition, Engine, Error, KernelResult, Result};
+
+    #[rstest]
+    #[case::storage_only(true, false)]
+    #[case::storage_and_catalog(true, true)]
+    #[case::catalog_only(false, true)]
+    fn incremental_publish_uses_only_observed_destination_metadata(
+        #[case] listed: bool,
+        #[case] in_catalog_tail: bool,
+    ) -> Result<()> {
+        // GIVEN: the cached snapshot retains staged commit 1. The next catalog response may
+        // name its published path with a different size and modification time.
+        let engine = SyncEngine::in_memory();
+        let storage = engine.storage_handler();
+        let log_root = Url::parse("memory:///_delta_log/").unwrap();
+        let staged =
+            |v| create_log_path(&format!("memory:///{}", staged_commit_path_for_version(v)));
+        let published =
+            |v| create_log_path(&format!("memory:///{}", delta_path_for_version(v, "json")));
+        let first = published(0);
+        storage.put(&first.location.location, "zero".into(), false)?;
+        let base =
+            LogSegment::for_snapshot_impl(storage.as_ref(), log_root, vec![staged(1)], None, None)?;
+        let one = published(1);
+        let destination = one.location.location.clone();
+        if listed {
+            storage.put(&destination, "published".into(), false)?;
+        }
+        let tail = in_catalog_tail
+            .then_some(one)
+            .into_iter()
+            .chain([staged(2)])
+            .collect();
+
+        // WHEN: the update keeps the cached staged path and publication replaces it.
+        let NewSegment::Combined(segment) = Snapshot::build_new_segment(
+            &engine,
+            &base,
+            1,
+            tail,
+            Some(2),
+            CheckpointHandling::Adopt,
+        )?
+        else {
+            panic!("expected an incremental update")
+        };
+        let publish_engine: &dyn Engine = if listed { &PanicEngine } else { &engine };
+        let result = segment.new_as_published(publish_engine, Some(1));
+
+        // THEN: a real listing supplies the destination metadata without HEAD. A catalog path
+        // alone still requires a lookup and exposes the missing destination.
+        if listed {
+            let updated = result?.unwrap();
+            assert_eq!(
+                updated.listed.ascending_commit_files[1].location,
+                storage.head(&destination)?
+            );
+        } else {
+            assert!(matches!(result, Err(KernelError::FileNotFound(_))));
+        }
+        Ok(())
+    }
 
     #[cfg(feature = "declarative-plans")]
     #[rstest]

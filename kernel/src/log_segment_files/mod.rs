@@ -11,7 +11,7 @@
 //!
 //! [`LogSegment`]: crate::log_segment::LogSegment
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use delta_kernel_derive::internal_api;
 use itertools::Itertools;
@@ -25,6 +25,9 @@ use crate::{KernelError, KernelResult, KernelResultIterator, StorageHandler, Ver
 
 #[cfg(test)]
 mod tests;
+
+/// Published commit paths observed in storage at versions covered by a catalog log tail.
+pub(crate) type ListedPublishedCommits = BTreeMap<Version, ParsedLogPath>;
 
 /// Represents the set of log files found during a listing operation in the Delta log directory.
 ///
@@ -401,8 +404,7 @@ impl ListingAccumulator {
 const BACKWARD_SCAN_WINDOW_SIZE: u64 = 1000;
 
 impl LogSegmentFiles {
-    /// Assembles a `LogSegmentFiles` from `fs_files` (an iterator of files
-    /// listed from storage) and `log_tail` (catalog-provided commits).
+    /// Assembles the replay files and retains the listed published copies shadowed by the catalog.
     ///
     /// - `fs_files`: files listed from storage in ascending version order
     /// - `log_tail`: list of commits that takes precedence over the filesystem ones
@@ -411,12 +413,13 @@ impl LogSegmentFiles {
     /// - `end_version`: upper bound (inclusive) on versions to include, `None` means no bound
     /// - `checkpoint_handling`: whether complete checkpoints replace the replay base
     pub(crate) fn build_log_segment_files(
+        log_root: &Url,
         fs_files: impl KernelResultIterator<ParsedLogPath>,
         log_tail: Vec<ParsedLogPath>,
         start_version: Version,
         end_version: Option<Version>,
         checkpoint_handling: CheckpointHandling,
-    ) -> KernelResult<Self> {
+    ) -> KernelResult<(Self, ListedPublishedCommits)> {
         // `validate_catalog_managed_log_tail` enforces that log_tail is only commits, and
         // LogSegment checks no gaps/duplicates, so we don't duplicate that here
         debug_assert!(
@@ -426,6 +429,7 @@ impl LogSegmentFiles {
 
         let log_tail_start_version = log_tail.first().map(|f| f.version);
         let end = end_version.unwrap_or(Version::MAX);
+        let mut published_commits = ListedPublishedCommits::new();
 
         let mut acc = ListingAccumulator {
             end_version,
@@ -452,6 +456,14 @@ impl LogSegmentFiles {
             if file.is_commit()
                 && log_tail_start_version.is_some_and(|tail_start| file.version >= tail_start)
             {
+                if (start_version..=end).contains(&file.version)
+                    && log_tail
+                        .last()
+                        .is_some_and(|last| file.version <= last.version)
+                    && file.is_published_commit_at(log_root)
+                {
+                    published_commits.insert(file.version, file);
+                }
                 continue;
             }
 
@@ -496,7 +508,7 @@ impl LogSegmentFiles {
             acc.output.latest_commit_file = Some(commit_file.clone());
         }
 
-        Ok(acc.output)
+        Ok((acc.output, published_commits))
     }
 
     pub(crate) fn ascending_commit_files(&self) -> &Vec<ParsedLogPath> {
@@ -623,7 +635,7 @@ impl LogSegmentFiles {
         log_tail: Vec<ParsedLogPath>,
         start_version: Option<Version>,
         end_version: Option<Version>,
-    ) -> KernelResult<Self> {
+    ) -> KernelResult<(Self, ListedPublishedCommits)> {
         Self::list_with_checkpoint_handling(
             storage,
             log_root,
@@ -641,11 +653,18 @@ impl LogSegmentFiles {
         start_version: Option<Version>,
         end_version: Option<Version>,
         checkpoint_handling: CheckpointHandling,
-    ) -> KernelResult<Self> {
+    ) -> KernelResult<(Self, ListedPublishedCommits)> {
         let start = start_version.unwrap_or(0);
         let end = end_version.unwrap_or(Version::MAX);
         let fs_iter = list_delta_log_from_storage(storage, log_root, start, end)?;
-        Self::build_log_segment_files(fs_iter, log_tail, start, end_version, checkpoint_handling)
+        Self::build_log_segment_files(
+            log_root,
+            fs_iter,
+            log_tail,
+            start,
+            end_version,
+            checkpoint_handling,
+        )
     }
 
     /// List all commit and checkpoint files after the provided checkpoint. It is guaranteed that
@@ -662,8 +681,8 @@ impl LogSegmentFiles {
         log_root: &Url,
         log_tail: Vec<ParsedLogPath>,
         end_version: Option<Version>,
-    ) -> KernelResult<Self> {
-        let listed_files = Self::list(
+    ) -> KernelResult<(Self, ListedPublishedCommits)> {
+        let (listed_files, published_commits) = Self::list(
             storage,
             log_root,
             log_tail,
@@ -678,7 +697,7 @@ impl LogSegmentFiles {
             if let Some(manifest_commit_version) = checkpoint_metadata.amt_manifest_commit_version()
             {
                 validate_amt_listing(&listed_files, checkpoint_metadata, manifest_commit_version)?;
-                return Ok(listed_files);
+                return Ok((listed_files, published_commits));
             }
             // The hint names a checkpoint that no longer exists, and because the listing started
             // at the hinted version, no checkpoint exists at or after it either. The log was
@@ -719,7 +738,7 @@ impl LogSegmentFiles {
                  this version; using the checkpoint file's own fields"
             );
         }
-        Ok(listed_files)
+        Ok((listed_files, published_commits))
     }
 
     /// Returns a [`LogSegmentFiles`] ending at `end_version`, rooted at the most recent complete
@@ -751,7 +770,7 @@ impl LogSegmentFiles {
         log_root: &Url,
         log_tail: Vec<ParsedLogPath>,
         end_version: Version,
-    ) -> KernelResult<Self> {
+    ) -> KernelResult<(Self, ListedPublishedCommits)> {
         // Scan backward in 1000-version windows, collecting ALL file types, until a complete
         // checkpoint is found or the log is exhausted.
         let mut windows: Vec<Vec<ParsedLogPath>> = Vec::new();
@@ -778,6 +797,7 @@ impl LogSegmentFiles {
         let fs_iter = windows.into_iter().rev().flatten().map(Ok);
         let start = found_checkpoint_version.unwrap_or(0);
         Self::build_log_segment_files(
+            log_root,
             fs_iter,
             log_tail,
             start,

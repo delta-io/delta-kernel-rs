@@ -173,6 +173,13 @@ impl StorageHandler for MeteredStorageHandler {
         self.inner.head(path)
     }
 
+    fn head_files<'a>(
+        &'a self,
+        paths: &'a [Url],
+    ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta> + 'a>> {
+        self.inner.head_files(paths)
+    }
+
     fn delete(&self, path: &Url) -> KernelResult<()> {
         self.inner.delete(path)
     }

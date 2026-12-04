@@ -1,11 +1,12 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rstest::rstest;
 use url::Url;
 
 use super::*;
 use crate::engine::sync::SyncEngine;
-use crate::engine::{CancellableEngine, DelegatingEngine, RelaxedCounter};
+use crate::engine::{CancellableEngine, DelegatingEngine, PanicEngine, RelaxedCounter};
+use crate::log_segment::LogSegment;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 use crate::object_store::path::Path as ObjectPath;
@@ -143,6 +144,7 @@ struct CountingStorageHandler {
     inner: Arc<dyn StorageHandler>,
     list_from_count: RelaxedCounter,
     items_listed: Arc<RelaxedCounter>,
+    head_batches: Mutex<Vec<Vec<Url>>>,
 }
 
 impl CountingStorageHandler {
@@ -151,6 +153,7 @@ impl CountingStorageHandler {
             inner,
             list_from_count: RelaxedCounter::default(),
             items_listed: Arc::new(RelaxedCounter::default()),
+            head_batches: Default::default(),
         }
     }
 
@@ -196,6 +199,14 @@ impl StorageHandler for CountingStorageHandler {
         panic!("head should not be called during listing");
     }
 
+    fn head_files<'a>(
+        &'a self,
+        paths: &'a [Url],
+    ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta> + 'a>> {
+        self.head_batches.lock().unwrap().push(paths.to_vec());
+        self.inner.head_files(paths)
+    }
+
     fn delete(&self, _path: &Url) -> KernelResult<()> {
         panic!("delete should not be called during listing");
     }
@@ -219,7 +230,8 @@ fn list_and_destructure(
     Option<ParsedLogPath>,
     Option<Version>,
 ) {
-    let r = LogSegmentFiles::list(storage, log_root, log_tail, start_version, end_version).unwrap();
+    let (r, _) =
+        LogSegmentFiles::list(storage, log_root, log_tail, start_version, end_version).unwrap();
     (
         r.ascending_commit_files,
         r.ascending_compaction_files,
@@ -231,6 +243,85 @@ fn list_and_destructure(
 }
 
 // ===== list() tests =====
+
+#[tokio::test]
+async fn publish_batches_only_paths_missing_from_the_listing() {
+    // GIVEN: the listing has published copies of 0 and 2, and a different table's path for 1.
+    let (storage, root) = create_storage(vec![
+        (1, Commit, CommitSource::Filesystem),
+        (3, Commit, CommitSource::Filesystem),
+    ])
+    .await;
+    let paths: Vec<_> = (0..4)
+        .map(|v| root.join(&format!("{v:020}.json")).unwrap())
+        .collect();
+    let listed_meta = |url, size| FileMeta::new(url, 1234, size);
+    let expected = [
+        listed_meta(paths[0].clone(), 100),
+        storage.head(&paths[1]).unwrap(),
+        listed_meta(paths[2].clone(), 102),
+        storage.head(&paths[3]).unwrap(),
+    ];
+    let listed = [
+        expected[0].clone(),
+        listed_meta(
+            Url::parse("memory:///other/_delta_log/00000000000000000001.json").unwrap(),
+            101,
+        ),
+        expected[2].clone(),
+    ]
+    .into_iter()
+    .map(|meta| Ok(ParsedLogPath::new(meta).unwrap()));
+    let tail = (0..4)
+        .map(|v| {
+            let path = format!("memory:///{}", log_path_for_file_type(v, &StagedCommit));
+            ParsedLogPath::new(FileMeta::new(Url::parse(&path).unwrap(), 0, 7)).unwrap()
+        })
+        .collect();
+    let (files, published) = LogSegmentFiles::build_log_segment_files(
+        &root,
+        listed,
+        tail,
+        0,
+        None,
+        CheckpointHandling::Adopt,
+    )
+    .unwrap();
+    let segment = LogSegment::try_new_for_snapshot(files, root, None, None)
+        .unwrap()
+        .with_listed_published_commits(published);
+    let counter = Arc::new(CountingStorageHandler::new(storage));
+    let engine = DelegatingEngine::new(Arc::new(PanicEngine)).with_storage_handler(counter.clone());
+
+    // WHEN: publication replaces the catalog paths, including the latest timestamp reference.
+    let result = segment.new_as_published(&engine, Some(3)).unwrap().unwrap();
+
+    // THEN: both missing URLs share one ordered batch. Every reference has its own destination
+    // metadata.
+    assert_eq!(
+        *counter.head_batches.lock().unwrap(),
+        [vec![paths[1].clone(), paths[3].clone()]]
+    );
+    assert!(
+        result
+            .listed
+            .ascending_commit_files
+            .iter()
+            .map(|p| &p.location)
+            .eq(&expected)
+    );
+    assert_eq!(
+        result.listed.latest_commit_file.unwrap().location,
+        expected[3]
+    );
+    assert!(
+        segment
+            .listed
+            .ascending_commit_files
+            .iter()
+            .all(|p| p.file_type == StagedCommit)
+    );
+}
 
 #[tokio::test]
 async fn test_empty_log_tail() {
@@ -709,7 +800,7 @@ async fn backward_scan_single_checkpoint_cases(
     let (storage, log_root) = create_storage(log_files).await;
     let counter = CountingStorageHandler::new(storage);
 
-    let result =
+    let (result, _) =
         LogSegmentFiles::list_with_backward_checkpoint_scan(&counter, &log_root, vec![], 1005)
             .unwrap();
 
@@ -835,7 +926,7 @@ async fn backward_scan_multipart_checkpoint_cases(
     let (storage, log_root) = create_storage(log_files).await;
     let counter = CountingStorageHandler::new(storage);
 
-    let result = LogSegmentFiles::list_with_backward_checkpoint_scan(
+    let (result, _) = LogSegmentFiles::list_with_backward_checkpoint_scan(
         &counter,
         &log_root,
         vec![],
@@ -887,7 +978,7 @@ async fn backward_scan_with_log_tail_derives_lower_bound_from_checkpoint() {
         })
         .collect();
 
-    let result = LogSegmentFiles::list_with_backward_checkpoint_scan(
+    let (result, _) = LogSegmentFiles::list_with_backward_checkpoint_scan(
         storage.as_ref(),
         &log_root,
         log_tail,
@@ -937,7 +1028,7 @@ async fn backward_scan_with_log_tail_starting_before_checkpoint() {
         })
         .collect();
 
-    let result = LogSegmentFiles::list_with_backward_checkpoint_scan(
+    let (result, _) = LogSegmentFiles::list_with_backward_checkpoint_scan(
         storage.as_ref(),
         &log_root,
         log_tail,
@@ -979,7 +1070,7 @@ async fn backward_scan_log_tail_defines_latest_version() {
         CommitSource::Catalog,
     )];
 
-    let result = LogSegmentFiles::list_with_backward_checkpoint_scan(
+    let (result, _) = LogSegmentFiles::list_with_backward_checkpoint_scan(
         storage.as_ref(),
         &log_root,
         log_tail,
@@ -1040,7 +1131,7 @@ async fn test_zero_byte_commit_kept_in_listing() {
     ];
     let (storage, log_root) = create_storage_with_empty_files(log_files).await;
 
-    let result =
+    let (result, _) =
         LogSegmentFiles::list(storage.as_ref(), &log_root, vec![], Some(0), Some(2)).unwrap();
     assert_eq!(result.ascending_commit_files.len(), 3);
     assert_eq!(result.ascending_commit_files[0].version, 0);
@@ -1069,7 +1160,7 @@ async fn test_zero_byte_compaction_skipped_commits_used(#[case] use_backward_sca
     ];
     let (storage, log_root) = create_storage_with_empty_files(log_files).await;
 
-    let result = if use_backward_scan {
+    let (result, _) = if use_backward_scan {
         LogSegmentFiles::list_with_backward_checkpoint_scan(storage.as_ref(), &log_root, vec![], 4)
             .unwrap()
     } else {
@@ -1109,7 +1200,7 @@ async fn test_zero_byte_checkpoint_skipped_older_used(#[case] use_backward_scan:
     ];
     let (storage, log_root) = create_storage_with_empty_files(log_files).await;
 
-    let result = if use_backward_scan {
+    let (result, _) = if use_backward_scan {
         LogSegmentFiles::list_with_backward_checkpoint_scan(storage.as_ref(), &log_root, vec![], 10)
             .unwrap()
     } else {
@@ -1138,7 +1229,7 @@ async fn test_zero_byte_crc_kept() {
     ];
     let (storage, log_root) = create_storage_with_empty_files(log_files).await;
 
-    let result =
+    let (result, _) =
         LogSegmentFiles::list(storage.as_ref(), &log_root, vec![], Some(0), Some(2)).unwrap();
 
     // The 0-byte CRC at v2 is kept (latest_crc_file tracks the highest version)
@@ -1162,7 +1253,7 @@ async fn test_zero_byte_checkpoint_backward_scan_crosses_windows() {
     let (storage, log_root) = create_storage_with_empty_files(log_files).await;
     let counter = CountingStorageHandler::new(storage);
 
-    let result =
+    let (result, _) =
         LogSegmentFiles::list_with_backward_checkpoint_scan(&counter, &log_root, vec![], 1005)
             .unwrap();
 
@@ -1311,7 +1402,7 @@ async fn test_list_ignoring_checkpoints_keeps_commits_and_crc() {
     ]);
     let (storage, log_root) = create_storage(files).await;
 
-    let result = LogSegmentFiles::list_with_checkpoint_handling(
+    let (result, _) = LogSegmentFiles::list_with_checkpoint_handling(
         storage.as_ref(),
         &log_root,
         vec![],
@@ -1650,7 +1741,7 @@ async fn last_checkpoint_hint_applies_iff_it_names_the_selected_checkpoint(
     )
     .await;
 
-    let listed = LogSegmentFiles::list_with_checkpoint_hint(
+    let (listed, _) = LogSegmentFiles::list_with_checkpoint_hint(
         &hint,
         storage.as_ref(),
         &log_root,

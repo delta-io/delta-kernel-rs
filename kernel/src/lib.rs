@@ -705,6 +705,16 @@ pub trait StorageHandler: AsAny {
     /// If the file does not exist, this must return an `Err` with [`KernelError::FileNotFound`].
     fn head(&self, path: &Url) -> KernelResult<FileMeta>;
 
+    /// Reads file metadata in input order, yielding one result per path on success.
+    /// A missing file yields [`KernelError::FileNotFound`] at its position. Engines may issue the
+    /// requests concurrently. The default calls [`Self::head`] as results are consumed.
+    fn head_files<'a>(
+        &'a self,
+        paths: &'a [Url],
+    ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta> + 'a>> {
+        Ok(Box::new(paths.iter().map(|path| self.head(path))))
+    }
+
     /// Delete the file at the given path.
     ///
     /// This operation is idempotent: deleting a path that does not exist should return `Ok(())`.
