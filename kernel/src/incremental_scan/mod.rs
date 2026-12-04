@@ -11,7 +11,6 @@ use crate::engine_data::{FilteredEngineData, GetData, RowVisitor};
 use crate::expressions::{ColumnName, column_name};
 use crate::log_replay::deduplicator::{Deduplicator, FileActionInfo};
 use crate::log_replay::{FileActionDeduplicator, FileActionKey};
-use crate::path::ParsedLogPath;
 use crate::scan::data_skipping::DataSkippingFilter;
 use crate::scan::{
     COMMIT_READ_SCHEMA, PartitionValuesOptions, PhysicalPredicate, map_to_struct_options,
@@ -124,10 +123,11 @@ impl IncrementalScanBuilder {
     /// - `Err` if the target snapshot's protocol contains an unsupported reader feature.
     /// - `Err` if the engine fails to read the log.
     pub fn build(self, engine: &dyn Engine) -> Result<Option<IncrementalScanStream>> {
-        // TODO(#2493): the version validation, the snapshot-commit-list extraction and
-        // clipping below, and the "snapshot covers the range" check should all be replaced
-        // by a single `CommitRange::builder_from(...).build(engine)` call once it can also
-        // list the commits at or before the snapshot's checkpoint.
+        // TODO(#2493): replace the version validation, the commit selection, and the range
+        // coverage check below with one `CommitRange::builder_from(...).build(engine)` call once
+        // it can also list the commits through the snapshot's checkpoint. Its coverage failure
+        // becomes a typed error (e.g. `KernelError::CommitsUnavailable { missing:
+        // Range<Version> }`), pattern-matched here to return `None`.
         // https://github.com/delta-io/delta-kernel-rs/issues/2493
         let target_version = self.target_snapshot.version();
         require!(
@@ -159,41 +159,38 @@ impl IncrementalScanBuilder {
             .table_configuration()
             .ensure_operation_supported(Operation::Scan)?;
 
-        // TODO(#2493): replace this block with one `CommitRange::builder_from(...)` call once it
-        // can also list the commits at or before the snapshot's checkpoint.
-        // The commits after the checkpoint come from the snapshot's already-validated commit
-        // list, not from a storage listing. This is correct for catalog-managed tables: the
-        // snapshot's log_segment
-        // includes any staged/ratified-but-unpublished commits passed in via `with_log_tail`,
-        // which a fresh storage listing would silently miss. `CommitRange` will own this
-        // listing-and-validation responsibility centrally.
-        let snapshot_commits = &self
-            .target_snapshot
-            .log_segment()
-            .listed
-            .ascending_commit_files;
-        let snapshot_first_version = snapshot_commits.first().map(|c| c.version);
-
-        // TODO(#2493): this "snapshot covers range" check becomes a typed error from
-        // `CommitRange::build` (e.g. `KernelError::CommitsUnavailable { missing: Range<Version>
-        // }`), pattern-matched here to return `None`.
-        let listed_commits = if snapshot_first_version.is_some_and(|v| v <= start_version) {
-            Vec::new()
-        } else if self.read_commits_across_checkpoints {
-            // The segment holds every commit after the target's checkpoint, so the missing
-            // commits end at the checkpoint version. A checkpoint exists only for a published
-            // version, so a plain listing finds them all without the catalog's log tail. A
-            // segment without a checkpoint starts at version 0 and covers every range, so the
-            // `else` branch is defensive.
-            let Some(end_version) = self.target_snapshot.log_segment().checkpoint_version else {
-                return Ok(None);
-            };
-            match self.list_published_commits(engine, start_version, end_version)? {
-                Some(commits) => commits,
-                None => return Ok(None),
+        let log_segment = self.target_snapshot.log_segment();
+        let snapshot_commits = &log_segment.listed.ascending_commit_files;
+        // The segment holds every commit after its checkpoint, so only the in-range prefix
+        // through the checkpoint can need listing. Without a checkpoint, the segment holds every
+        // commit from its first one. That first commit is not necessarily version 0 (a log
+        // truncated without a checkpoint), so the segment covers the range only if it starts at or
+        // before `start_version`.
+        let prefix_end = match log_segment.checkpoint_version {
+            Some(checkpoint_version) => {
+                (start_version <= checkpoint_version).then_some(checkpoint_version)
             }
-        } else {
-            return Ok(None);
+            None if snapshot_commits
+                .first()
+                .is_some_and(|c| c.version <= start_version) =>
+            {
+                None
+            }
+            None => return Ok(None),
+        };
+        let mut commit_locations = match prefix_end {
+            None => Vec::new(),
+            Some(end_version) if self.read_commits_across_checkpoints => {
+                // Commits through the checkpoint are published, so this prefix needs no catalog
+                // log tail.
+                let Some(prefix) =
+                    self.list_published_commits(engine, start_version, end_version)?
+                else {
+                    return Ok(None);
+                };
+                prefix
+            }
+            Some(_) => return Ok(None),
         };
 
         // TODO(#2866): derive in-range manifest commits' file changes from the metadata tree
@@ -207,22 +204,19 @@ impl IncrementalScanBuilder {
             return Ok(None);
         }
 
-        // Collect in-range commit locations in newest-first order. Handing all of them to
-        // `read_json_files` in a single call lets the engine's prefetch (e.g.
-        // `DefaultEngine`'s `buffered(buffer_size)`) overlap object-store GETs across
-        // commits, instead of paying first-byte latency once per commit serially.
-        // Newest-first order gives `FileActionDeduplicator` newest-wins semantics across
-        // the range.
-        let commit_locations: Vec<FileMeta> = listed_commits
-            .iter()
-            .chain(
-                snapshot_commits
-                    .iter()
-                    .filter(|c| c.version >= start_version && c.version <= target_version),
-            )
-            .rev()
-            .map(|c| c.location.clone())
-            .collect();
+        // Keep snapshot-selected paths: staged commits may be absent from storage listings.
+        commit_locations.extend(
+            snapshot_commits
+                .iter()
+                .filter(|c| c.version >= start_version && c.version <= target_version)
+                .map(|c| c.location.clone()),
+        );
+        // Handing all in-range commits to `read_json_files` in a single call lets the engine's
+        // prefetch (e.g. `DefaultEngine`'s `buffered(buffer_size)`) overlap object-store GETs
+        // across commits, instead of paying first-byte latency once per commit serially.
+        // Newest-first order gives `FileActionDeduplicator` newest-wins semantics across the
+        // range.
+        commit_locations.reverse();
 
         let actions = engine.json_handler().read_json_files(
             &commit_locations,
@@ -246,14 +240,14 @@ impl IncrementalScanBuilder {
         }))
     }
 
-    /// Lists the published commits in `[start_version, end_version]` from `_delta_log/`, or
-    /// returns `None` if any of them is missing.
+    /// Lists the locations of the published commits in `[start_version, end_version]` from
+    /// `_delta_log/`, in ascending version order, or returns `None` if any of them is missing.
     fn list_published_commits(
         &self,
         engine: &dyn Engine,
         start_version: Version,
         end_version: Version,
-    ) -> Result<Option<Vec<ParsedLogPath>>> {
+    ) -> Result<Option<Vec<FileMeta>>> {
         let range = match CommitRange::builder_for(self.target_snapshot.table_root(), start_version)
             .with_end_version(end_version)
             .build(engine)
@@ -271,7 +265,11 @@ impl IncrementalScanBuilder {
             }
             Err(e) => return Err(e.into()),
         };
-        Ok(Some(range.commit_files()?.collect::<KernelResult<_>>()?))
+        let locations = range
+            .commit_files()?
+            .map(|commit| commit.map(|c| c.location))
+            .collect::<KernelResult<_>>()?;
+        Ok(Some(locations))
     }
 
     /// Lowers `self.predicate` into the per-batch skipping strategy applied to live Adds.

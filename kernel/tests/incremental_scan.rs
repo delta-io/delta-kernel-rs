@@ -2635,6 +2635,54 @@ async fn returns_none_when_commits_before_checkpoint_are_missing(
     Ok(())
 }
 
+// A log truncated without a checkpoint loads a segment whose first commit is after version 0. A
+// range that starts before that commit is not served, with or without the option.
+#[rstest]
+#[tokio::test]
+async fn returns_none_when_log_truncated_without_checkpoint(
+    #[values(false, true)] read_across_checkpoints: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (storage, engine, table_url) = setup_test();
+    let table_root = table_url.as_str();
+    // Versions 0 and 1 are absent; v2 re-declares the protocol and metadata.
+    add_commit(
+        table_root,
+        storage.as_ref(),
+        2,
+        actions_to_string(vec![TestAction::Metadata, TestAction::Add("A".to_string())]),
+    )
+    .await?;
+    add_commit(
+        table_root,
+        storage.as_ref(),
+        3,
+        actions_to_string(vec![TestAction::Add("B".to_string())]),
+    )
+    .await?;
+    let target = Snapshot::builder_for(table_url).build(engine.as_ref())?;
+    assert_eq!(target.version(), 3);
+
+    let build = |base_version| {
+        let builder = target.clone().incremental_scan_builder(base_version);
+        let builder = if read_across_checkpoints {
+            builder.read_commits_across_checkpoints()
+        } else {
+            builder
+        };
+        builder.build(engine.as_ref())
+    };
+
+    // A range that starts at the segment's first commit is served from the segment.
+    let listing = unwrap_listing(build(1)?);
+    assert_eq!(
+        listing.summary.live_adds,
+        HashSet::from([key("A"), key("B")])
+    );
+    assert!(build(0)?.is_none());
+
+    Ok(())
+}
+
 // Catalog-managed: the commits up to the checkpoint are published and come from the listing. The
 // staged commits after it reach the scan only through the target's log tail.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
