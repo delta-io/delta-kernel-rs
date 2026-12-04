@@ -25,7 +25,7 @@ use tracing::span::Attributes;
 use tracing::warn;
 use uuid::Uuid;
 
-use super::ScanPlanReport;
+use super::{CheckpointWriteReport, ScanPlanReport};
 use crate::log_segment::LogSegment;
 
 // ====================================================================
@@ -161,6 +161,8 @@ pub enum MetricEvent {
     StorageListCompleted(StorageListCompleted),
     StorageReadCompleted(StorageReadCompleted),
     StorageCopyCompleted(StorageCopyCompleted),
+    /// A declarative checkpoint attempt completed, including errors and skipped hints.
+    DeclarativeCheckpointWriteCompleted(CheckpointWriteReport),
 }
 
 impl MetricEvent {
@@ -188,6 +190,7 @@ impl MetricEvent {
             Self::ParquetReadCompleted(event) => &event.ctx,
             Self::ScanMetadataCompleted(event) => &event.ctx,
             Self::ScanPlanGenerationCompleted(event) => &event.ctx,
+            Self::DeclarativeCheckpointWriteCompleted(event) => &event.ctx,
             Self::StorageListCompleted(event) => &event.ctx,
             Self::StorageReadCompleted(event) => &event.ctx,
             Self::StorageCopyCompleted(event) => &event.ctx,
@@ -221,6 +224,7 @@ impl MetricEvent {
             | Self::ProtocolMetadataLoadFailure(_)
             | Self::ScanMetadataCompleted(_)
             | Self::ScanPlanGenerationCompleted(_)
+            | Self::DeclarativeCheckpointWriteCompleted(_)
             | Self::StorageListCompleted(_)
             | Self::StorageReadCompleted(_)
             | Self::StorageCopyCompleted(_) => {}
@@ -251,6 +255,7 @@ impl MetricEvent {
             Self::SetTransactionLoadSuccess(_) => Err(SetTransactionLoadSuccess::SPAN_NAME),
             Self::LastCheckpointReadCompleted(_) => Err(LastCheckpointReadCompleted::SPAN_NAME),
             Self::ScanPlanGenerationCompleted(_) => Err(ScanPlanReport::SPAN_NAME),
+            Self::DeclarativeCheckpointWriteCompleted(_) => Err(CheckpointWriteReport::SPAN_NAME),
             Self::ScanMetadataCompleted(_) => Err(ScanMetadataCompleted::SPAN_NAME),
             Self::JsonReadCompleted(_) => Err(JsonReadCompleted::SPAN_NAME),
             Self::ParquetReadCompleted(_) => Err(ParquetReadCompleted::SPAN_NAME),
@@ -287,6 +292,7 @@ impl MetricEvent {
             Self::CheckpointWriteSuccess(_) => Err(CheckpointWriteSuccess::SPAN_NAME),
             Self::ChecksumWriteSuccess(_) => Err(ChecksumWriteSuccess::SPAN_NAME),
             Self::ScanPlanGenerationCompleted(_) => Err(ScanPlanReport::SPAN_NAME),
+            Self::DeclarativeCheckpointWriteCompleted(_) => Err(CheckpointWriteReport::SPAN_NAME),
             Self::ScanMetadataCompleted(_) => Err(ScanMetadataCompleted::SPAN_NAME),
             Self::JsonReadCompleted(_) => Err(JsonReadCompleted::SPAN_NAME),
             Self::ParquetReadCompleted(_) => Err(ParquetReadCompleted::SPAN_NAME),
@@ -421,6 +427,7 @@ impl MetricEvent {
             | Self::ParquetReadCompleted(_)
             | Self::ScanMetadataCompleted(_)
             | Self::ScanPlanGenerationCompleted(_)
+            | Self::DeclarativeCheckpointWriteCompleted(_)
             | Self::StorageListCompleted(_)
             | Self::StorageReadCompleted(_)
             | Self::StorageCopyCompleted(_)) => e,
@@ -460,6 +467,7 @@ impl fmt::Display for MetricEvent {
             Self::ParquetReadCompleted(e) => e.fmt(f),
             Self::ScanMetadataCompleted(e) => e.fmt(f),
             Self::ScanPlanGenerationCompleted(e) => write!(f, "ScanPlanGenerationCompleted({e})"),
+            Self::DeclarativeCheckpointWriteCompleted(e) => e.fmt(f),
             Self::StorageListCompleted(e) => e.fmt(f),
             Self::StorageReadCompleted(e) => e.fmt(f),
             Self::StorageCopyCompleted(e) => e.fmt(f),

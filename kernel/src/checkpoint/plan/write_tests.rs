@@ -11,10 +11,12 @@ use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::sync::SyncEngine;
 use crate::engine::{CountingEngine, DelegatingEngine};
 use crate::last_checkpoint_hint::LastCheckpointHint;
+use crate::metrics::{CheckpointHintWriteOutcome, CheckpointWriteReportOutcome, MetricEvent};
 use crate::path::ParsedLogPath;
 use crate::schema::DataType;
 use crate::transaction::UpdateTableOperation;
 use crate::unit_test_utils::plans::{execute_plan as execute, json_rows};
+use crate::unit_test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
 use crate::{Engine, Error, KernelError, KernelResult, Snapshot, SnapshotRef};
 
 pub(super) fn checkpoint_table(
@@ -246,6 +248,175 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     Ok(())
 }
 
+struct FailHintWrite {
+    inner: Arc<dyn PlanExecutor>,
+}
+
+impl PlanExecutor for FailHintWrite {
+    fn execute_op(&self, op: Operation) -> KernelResult<PlanResult> {
+        if matches!(&op, Operation::IoOperation(IoOperation::WriteBytes { .. })) {
+            return Err(KernelError::generic("hint publication failure"));
+        }
+        self.inner.execute_op(op)
+    }
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_reports_planning_output_and_hint_outcomes(
+    #[values(false, true)] fail_hint: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: an empty table and an executor that can fail hint publication.
+    let (_table, snapshot, inner) = checkpoint_table("empty", None)?;
+    let executor = inner.require_plan_executor()?;
+    let executor: Arc<dyn PlanExecutor> = if fail_hint {
+        Arc::new(FailHintWrite { inner: executor })
+    } else {
+        executor
+    };
+    let engine = DelegatingEngine::new(Arc::new(inner)).with_plan_executor(executor);
+    let writer = snapshot.clone().create_checkpoint_writer(&engine)?;
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
+
+    // WHEN: the checkpoint operation writes its data and attempts hint publication.
+    let result = writer.write_declarative_checkpoint(&engine);
+    if fail_hint {
+        ::test_utils::assert_result_error_with_message(result, "hint publication failure");
+    } else {
+        result?;
+    }
+
+    // THEN: one completed report retains validated output even if hint publication fails.
+    let events = reporter.events();
+    let reports: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            MetricEvent::DeclarativeCheckpointWriteCompleted(report) => Some(report),
+            _ => None,
+        })
+        .collect();
+    let [report] = reports.as_slice() else {
+        panic!("expected one write report: {events:?}")
+    };
+    assert_eq!(report.version, snapshot.version());
+    assert_eq!(
+        report.ctx.table_id.as_deref(),
+        Some(snapshot.table_configuration().metadata().id())
+    );
+    assert_eq!(
+        report.ctx.table_path.as_deref(),
+        Some(snapshot.table_root().as_str())
+    );
+    assert!(report.ctx.correlation_id.is_none());
+    assert!(report.planning_duration_ns.is_some());
+    assert!(report.execution_duration_ns.is_some());
+    assert!(report.validation_duration_ns.is_some());
+    assert!(report.hint_duration_ns.is_some());
+    let output = report.output.as_ref().unwrap();
+    assert_eq!((output.num_actions, output.num_add_files), (2, 0));
+    assert_eq!(
+        output.size_in_bytes,
+        file_bytes(&engine, &writer.checkpoint_path()?)?.len() as u64
+    );
+    assert!(report.hint_serialized_size_bytes.unwrap() > 0);
+    assert_eq!(
+        report.outcome,
+        if fail_hint {
+            CheckpointWriteReportOutcome::HintError
+        } else {
+            CheckpointWriteReportOutcome::Success
+        }
+    );
+    assert_eq!(
+        report.hint_outcome,
+        if fail_hint {
+            CheckpointHintWriteOutcome::Error
+        } else {
+            CheckpointHintWriteOutcome::Written
+        }
+    );
+    assert!(report.num_plan_nodes > 0);
+    let metadata = report.metadata_planning.as_ref().unwrap();
+    assert!(metadata.total_json_bytes > 0);
+    assert_eq!(metadata.total_parquet_bytes, 0);
+    assert_eq!(metadata.compaction_file_count, 0);
+
+    let first_id = report.ctx.operation_id;
+    drop(_guard);
+    let retry_reporter = Arc::new(CapturingReporter::default());
+    let _retry_guard = install_thread_local_metrics_reporter(retry_reporter.clone());
+    // WHEN: the same real executor attempts to overwrite the completed checkpoint.
+    let error = writer.write_declarative_checkpoint(&engine).unwrap_err();
+    assert!(matches!(error, Error::Kernel(error)
+        if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_))));
+    // THEN: it reports execution failure with a fresh identity and no validated output or hint.
+    let events = retry_reporter.events();
+    let reports: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            MetricEvent::DeclarativeCheckpointWriteCompleted(report) => Some(report),
+            _ => None,
+        })
+        .collect();
+    let [report] = reports.as_slice() else {
+        panic!("expected one retry report: {events:?}")
+    };
+    assert_ne!(report.ctx.operation_id, first_id);
+    assert_eq!(report.outcome, CheckpointWriteReportOutcome::ExecutionError);
+    assert!(report.planning_duration_ns.is_some());
+    assert!(report.execution_duration_ns.is_some());
+    assert!(report.validation_duration_ns.is_none());
+    assert!(report.output.is_none());
+    assert_eq!(
+        report.hint_outcome,
+        CheckpointHintWriteOutcome::NotAttempted
+    );
+    assert!(report.hint_duration_ns.is_none());
+    assert!(report.hint_serialized_size_bytes.is_none());
+    Ok(())
+}
+
+#[rstest]
+#[case::no_hint("mixed")]
+#[case::existing_hint("predecessor")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
+    #[case] state: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: a checkpoint executor that fails the first hint write, after writing the data.
+    let (_table, snapshot, inner) = checkpoint_table(state, None)?;
+    let hint_path = LastCheckpointHint::path(&snapshot.log_segment().log_root)?;
+    let previous = (state == "predecessor")
+        .then(|| file_bytes(&inner, &hint_path))
+        .transpose()?;
+    let executor = Arc::new(FailHintWrite {
+        inner: inner.require_plan_executor()?,
+    });
+    let engine = DelegatingEngine::new(Arc::new(inner)).with_plan_executor(executor);
+
+    // WHEN: hint publication fails after the checkpoint data has completed.
+    let writer = snapshot.clone().create_checkpoint_writer(&engine)?;
+    ::test_utils::assert_result_error_with_message(
+        writer.write_declarative_checkpoint(&engine),
+        "hint publication failure",
+    );
+    let path = writer.checkpoint_path()?;
+    let data = file_bytes(&engine, &path)?;
+    let error = writer.write_declarative_checkpoint(&engine).unwrap_err();
+    assert!(matches!(error, Error::Kernel(error)
+        if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_))));
+    assert_eq!(file_bytes(&engine, &path)?, data);
+    // THEN: the old hint is unchanged, or no hint was created.
+    if let Some(previous) = previous {
+        assert_eq!(file_bytes(&engine, &hint_path)?, previous);
+    } else {
+        assert!(engine.storage_handler().head(&hint_path).is_err());
+    }
+
+    Ok(())
+}
+
 #[test]
 fn checkpoint_rejects_v2_output_without_io() -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN: a V2 writer and the files stored before checkpointing.
@@ -262,6 +433,8 @@ fn checkpoint_rejects_v2_output_without_io() -> Result<(), Box<dyn std::error::E
     let writer = snapshot.create_checkpoint_writer(&engine)?;
     let no_io = Arc::new(CountingEngine::new_no_io(Arc::new(SyncEngine::new())));
     let no_executor = DelegatingEngine::new(no_io.clone()).without_plan_executor();
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
     // WHEN: data planning rejects V2 without I/O.
     ::test_utils::assert_result_error_with_message(
         writer.declarative_checkpoint_data_plan(&no_executor),
@@ -279,6 +452,37 @@ fn checkpoint_rejects_v2_output_without_io() -> Result<(), Box<dyn std::error::E
         writer.write_declarative_checkpoint(&plan_only),
         "This plan requires a V1 checkpoint writer",
     );
+    let events = reporter.events();
+    let reports: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            MetricEvent::DeclarativeCheckpointWriteCompleted(report) => Some(report),
+            _ => None,
+        })
+        .collect();
+    let [executor, planning] = reports.as_slice() else {
+        panic!("expected two write reports: {events:?}")
+    };
+    assert_eq!(
+        executor.outcome,
+        CheckpointWriteReportOutcome::ExecutorError
+    );
+    assert!(executor.planning_duration_ns.is_none());
+    assert_eq!(
+        planning.outcome,
+        CheckpointWriteReportOutcome::PlanningError
+    );
+    assert!(planning.planning_duration_ns.is_some());
+    for report in reports {
+        assert!(report.metadata_planning.is_none());
+        assert!(report.execution_duration_ns.is_none());
+        assert!(report.validation_duration_ns.is_none());
+        assert!(report.output.is_none());
+        assert_eq!(
+            report.hint_outcome,
+            CheckpointHintWriteOutcome::NotAttempted
+        );
+    }
     // THEN: none of these failures creates or changes files.
     assert_eq!(
         engine
@@ -287,5 +491,49 @@ fn checkpoint_rejects_v2_output_without_io() -> Result<(), Box<dyn std::error::E
             .collect::<KernelResult<Vec<_>>>()?,
         before
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_report_retains_failed_input_checkpoint_lookup()
+-> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: a snapshot whose previously selected checkpoint disappears before write planning.
+    let (table, snapshot, engine) = checkpoint_table("predecessor", None)?;
+    let hint_path = LastCheckpointHint::path(&snapshot.log_segment().log_root)?;
+    engine.storage_handler().delete(&hint_path)?;
+    let snapshot = Snapshot::builder_for(table.table_root()).build(&engine)?;
+    let input = snapshot
+        .log_segment()
+        .listed
+        .checkpoint_parts
+        .first()
+        .unwrap();
+    engine.storage_handler().delete(&input.location.location)?;
+    let writer = snapshot.create_checkpoint_writer(&engine)?;
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
+    // WHEN: discovery cannot resolve the missing input checkpoint.
+    assert!(writer.write_declarative_checkpoint(&engine).is_err());
+    // THEN: lookup metrics survive without constructing a planner or attempting execution.
+    let events = reporter.events();
+    let reports: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            MetricEvent::DeclarativeCheckpointWriteCompleted(report) => Some(report),
+            _ => None,
+        })
+        .collect();
+    let [report] = reports.as_slice() else {
+        panic!("expected one report: {events:?}")
+    };
+    assert_eq!(report.outcome, CheckpointWriteReportOutcome::PlanningError);
+    assert!(report.planning_duration_ns.is_some());
+    assert!(report.execution_duration_ns.is_none());
+    assert!(report.metadata_planning.is_none());
+    let checkpoint = report.checkpoint.as_ref().unwrap();
+    assert_eq!(checkpoint.version, 1);
+    assert!(checkpoint.root_footer_calls + checkpoint.metadata_query_calls > 0);
+    assert!(checkpoint.info.is_none());
+    assert!(report.output.is_none());
     Ok(())
 }
