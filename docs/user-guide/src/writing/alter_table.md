@@ -109,7 +109,7 @@ commit. See [Check constraints](./check_constraints.md) for the acknowledgement.
 | The field name must not already exist (case-insensitive) | Delta column names are unique within a struct. |
 | The field must be nullable | Existing files do not contain the new column. They read back `NULL`, which would violate a `NOT NULL` constraint. |
 | The table must support writes | Tables with unsupported writer features cannot be altered. |
-| The evolved schema must not require protocol features the table does not enable | For example, adding a `TIMESTAMP_NTZ` column to a table without the `timestampNtz` feature fails. |
+| The evolved schema must not require protocol features the table does not enable | For example, adding a `VARIANT` column to a table without the `variantType` feature fails. `timestampNtz` is the exception: adding a `TIMESTAMP_NTZ` column enables it in the same commit. |
 | Column mapping tables must be protocol-valid | When column mapping is enabled, Kernel assigns or preserves column-mapping IDs and physical names for the added column and updates `delta.columnMapping.maxColumnId`. |
 
 > [!NOTE]
@@ -162,6 +162,8 @@ accepts through feature signals are allowed, and the signal is applied to the pr
 values, unknown features, and rejected features fail the build. Signals cannot be combined with a
 blind append. Feature signals cannot bypass the existing-table toggle rejections above.
 
+`delta.enableVariantShredding=true` also enables the `variantShredding` and `variantType`
+features, unless `variantShredding` or `variantShredding-preview` is already in the protocol.
 Listing `iceberg` in `delta.universalFormat.enabledFormats` requires `delta.enableIcebergCompatV2`
 or `delta.enableIcebergCompatV3` to already be `true`, and both cannot be enabled together.
 Adding `hudi` to an existing table is rejected.

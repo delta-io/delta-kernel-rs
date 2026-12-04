@@ -1593,6 +1593,7 @@ mod tests {
     #[case::change_data_feed("delta.feature.changeDataFeed", TableFeature::ChangeDataFeed)]
     #[case::deletion_vectors("delta.feature.deletionVectors", TableFeature::DeletionVectors)]
     #[case::type_widening("delta.feature.typeWidening", TableFeature::TypeWidening)]
+    #[case::timestamp_ntz("delta.feature.timestampNtz", TableFeature::TimestampWithoutTimezone)]
     #[case::mixed_case("DELTA.FEATURE.DeletionVectors", TableFeature::DeletionVectors)]
     fn with_table_properties_added_accepts_feature_signal_and_upgrades_protocol(
         #[case] key: &str,
@@ -1734,6 +1735,54 @@ mod tests {
             Error::Kernel(KernelError::InvalidTransactionState(message))
             if message == "blind append cannot include property changes"
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn with_table_properties_added_enables_variant_shredding_ga() -> Result<()> {
+        let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
+        let transaction = snapshot
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .with_table_properties_added([("delta.enableVariantShredding", "true")])
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+
+        let config = &transaction.effective_table_config;
+        assert!(config.is_feature_supported(&TableFeature::VariantShredding));
+        assert!(config.is_feature_supported(&TableFeature::VariantType));
+        assert!(!config.is_feature_supported(&TableFeature::VariantShreddingPreview));
+        Ok(())
+    }
+
+    #[test]
+    fn variant_shredding_ga_signal_adds_variant_type_and_skips_preview() -> Result<()> {
+        let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
+        let transaction = snapshot
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .with_table_properties_added([
+                ("delta.enableVariantShredding", "true"),
+                ("delta.feature.variantShredding", "supported"),
+            ])
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+
+        let config = &transaction.effective_table_config;
+        assert!(config.is_feature_supported(&TableFeature::VariantShredding));
+        assert!(config.is_feature_supported(&TableFeature::VariantType));
+        assert!(!config.is_feature_supported(&TableFeature::VariantShreddingPreview));
+        Ok(())
+    }
+
+    #[test]
+    fn add_timestamp_ntz_column_enables_timestamp_ntz_feature() -> Result<()> {
+        let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
+        let transaction = snapshot
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .add_column(StructField::nullable("ts", DataType::TIMESTAMP_NTZ))
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        assert!(
+            transaction
+                .effective_table_config
+                .is_feature_supported(&TableFeature::TimestampWithoutTimezone)
+        );
         Ok(())
     }
 

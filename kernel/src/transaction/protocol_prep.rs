@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::actions::Protocol;
+use crate::schema::Schema;
 use crate::schema::validation::validate_cdf_column_names;
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
@@ -18,6 +19,7 @@ use crate::table_features::{
     TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature,
     add_feature_to_lists, auto_enable_property_driven_features, ensure_domain_metadata_dependency,
     extract_enabled_reader_features, extract_enabled_writer_features,
+    schema_contains_timestamp_ntz,
 };
 use crate::table_properties::{
     COLUMN_MAPPING_MODE, CheckpointPolicy, ENABLE_DELETION_VECTORS, ENABLE_ICEBERG_COMPAT_V1,
@@ -58,6 +60,8 @@ pub(crate) const ALLOWED_DELTA_FEATURES: &[TableFeature] = &[
     TableFeature::RowTracking,
     TableFeature::VariantType,
     TableFeature::VariantShredding,
+    // Also derived from any final schema containing timestamp-without-time-zone columns.
+    TableFeature::TimestampWithoutTimezone,
     // Invariants is auto-enabled by `maybe_enable_invariants` when the schema has non-null
     // fields. Allowing explicit `delta.feature.invariants=supported` lets users pre-enable
     // the feature on an all-nullable table so a later ALTER TABLE ADD COLUMN NOT NULL does
@@ -155,6 +159,28 @@ pub(crate) fn validate_feature_signal_values(
         .collect()
 }
 
+/// Returns `protocol` with `timestampNtz` added when `schema` has timestamp-without-timezone
+/// columns, or `None` when no change is needed.
+pub(crate) fn protocol_with_timestamp_ntz(
+    protocol: &Protocol,
+    schema: &Schema,
+) -> KernelResult<Option<Protocol>> {
+    if !schema_contains_timestamp_ntz(schema) {
+        return Ok(None);
+    }
+    let (mut reader, mut writer) = supported_feature_lists(protocol);
+    let (reader_len, writer_len) = (reader.len(), writer.len());
+    add_feature_to_lists(
+        TableFeature::TimestampWithoutTimezone,
+        &mut reader,
+        &mut writer,
+    );
+    if reader.len() == reader_len && writer.len() == writer_len {
+        return Ok(None);
+    }
+    protocol_with_features(protocol, reader, writer).map(Some)
+}
+
 /// Result of preparing protocol (and possibly metadata) after an existing-table property update.
 pub(crate) struct ProtocolPrepResult {
     pub table_config: TableConfiguration,
@@ -181,6 +207,8 @@ pub(crate) fn prepare_protocol_for_update(
     metadata_side_effects |= apply_ict_disablement_cleanup(before, &mut metadata)?;
     metadata_side_effects |= apply_row_tracking_materialized_names(before, &mut metadata)?;
 
+    // `after` may already carry protocol changes from schema evolution (timestampNtz), so the
+    // change check compares against `before`. Features are only ever added below.
     let (mut reader_features, mut writer_features) = supported_feature_lists(after.protocol());
     let (original_reader, original_writer) = supported_feature_lists(before.protocol());
     let (original_reader_len, original_writer_len) = (original_reader.len(), original_writer.len());
@@ -215,6 +243,22 @@ pub(crate) fn prepare_protocol_for_update(
         &mut reader_features,
         &mut writer_features,
     );
+    // Enabling shredding opts in to GA variantShredding, which PROTOCOL.md requires in both
+    // feature lists. A table already on GA or the preview keeps its protocol unchanged, so clients
+    // that only know the preview are not locked out.
+    let variant_shredding_satisfied = [
+        TableFeature::VariantShredding,
+        TableFeature::VariantShreddingPreview,
+    ]
+    .iter()
+    .any(|f| reader_features.contains(f) || writer_features.contains(f));
+    if table_properties.enable_variant_shredding == Some(true) && !variant_shredding_satisfied {
+        add_feature_to_lists(
+            TableFeature::VariantShredding,
+            &mut reader_features,
+            &mut writer_features,
+        );
+    }
     // Clients that only know typeWidening-preview cannot read GA typeWidening, so a table already
     // on the preview keeps its protocol.
     let type_widening_preview_enabled = reader_features
@@ -784,7 +828,9 @@ mod tests {
     use crate::actions::Metadata;
     use crate::schema::schema_ref;
     use crate::table_features::{SET_TABLE_FEATURE_SUPPORTED_VALUE, TableFeature};
-    use crate::table_properties::{APPEND_ONLY, CHECKPOINT_POLICY, ENABLE_CHANGE_DATA_FEED};
+    use crate::table_properties::{
+        APPEND_ONLY, CHECKPOINT_POLICY, ENABLE_CHANGE_DATA_FEED, ENABLE_VARIANT_SHREDDING,
+    };
     use crate::unit_test_utils::{
         MockProtocolBuilder, MockTableConfigurationBuilder, assert_result_error_with_message,
         test_schema_flat_with_column_mapping,
@@ -862,6 +908,45 @@ mod tests {
         assert_result_error_with_message(result, "Conflicting spellings of feature signal");
     }
 
+    #[test]
+    fn protocol_with_timestamp_ntz_is_noop_when_feature_already_present() {
+        let protocol = MockProtocolBuilder::new()
+            .with_features([TableFeature::TimestampWithoutTimezone])
+            .build();
+        let schema = schema_ref! { nullable "ts": TIMESTAMP_NTZ };
+        let result = protocol_with_timestamp_ntz(&protocol, &schema).unwrap();
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn protocol_with_timestamp_ntz_returns_none_without_timestamp_ntz_columns() {
+        let protocol = MockProtocolBuilder::new().build();
+        let schema = schema_ref! { nullable "value": INTEGER };
+        let result = protocol_with_timestamp_ntz(&protocol, &schema).unwrap();
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn protocol_with_timestamp_ntz_upgrades_legacy_protocol() {
+        let protocol = MockProtocolBuilder::new().with_versions(1, 2).build();
+        let schema = schema_ref! { nullable "ts": TIMESTAMP_NTZ };
+        let upgraded = protocol_with_timestamp_ntz(&protocol, &schema)
+            .unwrap()
+            .expect("protocol should gain timestampNtz");
+        assert!(
+            upgraded
+                .reader_features()
+                .unwrap()
+                .contains(&TableFeature::TimestampWithoutTimezone)
+        );
+        assert!(
+            upgraded
+                .writer_features()
+                .unwrap()
+                .contains(&TableFeature::TimestampWithoutTimezone)
+        );
+    }
+
     #[rstest]
     #[case::preview_present_keeps_protocol(&[TableFeature::TypeWideningPreview], false)]
     #[case::no_preview_adds_ga(&[], true)]
@@ -927,6 +1012,26 @@ mod tests {
         );
         assert!(protocol.reader_features().is_none());
         assert!(protocol.writer_features().unwrap().contains(&feature));
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::preview_with_ga_type(&[TableFeature::VariantType, TableFeature::VariantShreddingPreview])]
+    #[case::preview_only(&[TableFeature::VariantTypePreview, TableFeature::VariantShreddingPreview])]
+    #[case::ga_already_present(&[TableFeature::VariantType, TableFeature::VariantShredding])]
+    fn prepare_protocol_for_update_variant_shredding_keeps_existing_shredding_feature(
+        #[case] features: &[TableFeature],
+    ) -> Result<()> {
+        // Clients that only know the preview must keep reading preview tables, so enabling
+        // shredding on a table that already lists a shredding feature leaves the protocol alone.
+        let protocol = MockProtocolBuilder::new().with_features(features).build();
+        let before = MockTableConfigurationBuilder::new()
+            .with_properties([(ENABLE_VARIANT_SHREDDING, "true")])
+            .with_protocol(protocol.clone())
+            .build();
+        let result = prepare_protocol_for_update(&before, before.clone(), &[])?;
+        assert!(!result.should_emit_protocol);
+        assert_eq!(result.table_config.protocol(), &protocol);
         Ok(())
     }
 
