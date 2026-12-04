@@ -13,8 +13,10 @@ use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::arrow_utils::parse_json_impl;
 use crate::expressions::TryFromStructRows;
 use crate::last_checkpoint_hint::LastCheckpointHint;
+use crate::metrics::{CheckpointHintWriteOutcome, CheckpointWriteReportOutcome, MetricEvent};
 use crate::plans::{IoOperation, Operation, PlanExecutor, PlanResult};
 use crate::schema::{DataType, StructField, StructType, ToSchema, schema_ref};
+use crate::unit_test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
 use crate::{Engine, EngineData, Error, KernelError, KernelResult, Version};
 
 /// Asserts the condition, version and diagnostic details of a checkpoint integrity failure.
@@ -27,6 +29,7 @@ pub(super) fn assert_checkpoint_integrity_error(error: Error, version: Version, 
     assert_eq!(error.sql_state(), Some("XXKDS"));
     assert_eq!(error.parameters()[0].value(), version.to_string());
 }
+
 
 fn result_rows(writer: &CheckpointWriter) -> KernelResult<[Value; 1]> {
     Ok([json!({
