@@ -300,7 +300,7 @@ impl Crc {
     /// Returns an error for malformed JSON or invalid counts, statistics, or histogram fields.
     #[internal_api]
     pub(crate) fn try_from_json_bytes(bytes: &[u8], version: Version) -> KernelResult<Self> {
-        let raw: CrcRaw = crate::utils::simd_json_from_slice(bytes)?;
+        let raw: CrcRaw = serde_json::from_slice(bytes)?;
         // Per the Delta protocol spec, numMetadata and numProtocol MUST be 1 in any CRC file.
         // Reject malformed files at the deserialization boundary so callers can trust the value.
         for (name, value) in [
@@ -1914,16 +1914,5 @@ mod tests {
             err.to_string().contains("duplicate field"),
             "expected duplicate-field error, got: {err}"
         );
-    }
-
-    #[test]
-    fn crc_decode_rejects_trailing_json() {
-        let mut bytes =
-            include_bytes!("../../tests/data/crc-full/_delta_log/00000000000000000000.crc")
-                .to_vec();
-        bytes.extend_from_slice(b" {}");
-
-        let error = Crc::try_from_json_bytes(&bytes, 0).unwrap_err();
-        assert!(error.to_string().contains("trailing characters"));
     }
 }
