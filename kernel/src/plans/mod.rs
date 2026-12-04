@@ -194,11 +194,12 @@ pub trait PlanExecutorExt: PlanExecutor {
     ///
     /// Supports numbers, booleans, strings, binary, dates, string lists, string maps, and nested
     /// structs with fields. Null structs mask their children, including required fields.
-    /// List elements and map values must be non-nullable in the schema, even for empty streams.
     /// String-list source schemas must declare non-null elements; batches are also checked.
-    /// Required nulls and null string-list elements return errors. Null map entries are dropped;
-    /// duplicate-key results are unspecified. Other collections, decimals, and timestamps are
-    /// unsupported, including for empty streams.
+    /// Required nulls and null string-list elements return errors. Null map values are preserved
+    /// for nullable value types and dropped for non-null value types. Fields annotated with
+    /// `#[allow_null_container_values]` read nullable values and drop null entries when converting
+    /// into a native map. Duplicate-key results are unspecified. Other collections, decimals, and
+    /// timestamps are unsupported, including for empty streams.
     fn execute_plan_into<T: TryFromStructRows>(&self, plan: Plan) -> KernelResult<T> {
         let schema = <T::Row as ToSchema>::schema_ref();
         for field in schema.fields() {
