@@ -3,9 +3,9 @@ use std::sync::Arc;
 use rstest::rstest;
 use serde_json::{Value, json};
 
-use super::super::result::RESULT_SCHEMA;
-use super::super::write_tests::checkpoint_table;
 use super::CHECKPOINT_SCHEMA_THRESHOLD;
+use super::CheckpointResult;
+use super::write_tests::checkpoint_table;
 use crate::arrow::array::StringArray;
 use crate::checkpoint::CheckpointWriter;
 use crate::checkpoint::tests::assert_checkpoint_integrity_error;
@@ -13,23 +13,23 @@ use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::arrow_utils::parse_json_impl;
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::plans::PlanResult;
-use crate::schema::{DataType, StructField, StructType, schema, schema_ref};
+use crate::schema::{DataType, StructField, StructType, ToSchema, schema_ref};
 use crate::{EngineData, Error, FileMeta, KernelError, KernelResult};
 
-fn result_rows(writer: &CheckpointWriter) -> KernelResult<[Value; 4]> {
-    Ok([
-        json!({"statistics": {"numActions": 2, "numOfAddFiles": 0, "sizeInBytes": 17}}),
-        json!({"root": {"location": writer.checkpoint_path()?, "size": 17, "lastModified": 19, "numOfRemoveFiles": 0,
-            "checkpointSchema": serde_json::to_string(&schema! { nullable "value": LONG })?}}),
-        json!({"protocol": writer.snapshot.table_configuration().protocol()}),
-        json!({"metaData": writer.snapshot.table_configuration().metadata()}),
-    ])
+fn result_rows(writer: &CheckpointWriter) -> KernelResult<[Value; 1]> {
+    Ok([json!({
+        "statistics": {"numActions": 2, "numOfAddFiles": 0, "sizeInBytes": 17},
+        "root": {"location": writer.checkpoint_path()?, "size": 17, "lastModified": 19},
+        "protocol": writer.snapshot.table_configuration().protocol(),
+        "metaData": writer.snapshot.table_configuration().metadata(),
+        "numProtocols": 1, "numMetadata": 1,
+    })])
 }
 
-fn data_result(rows: [Value; 4]) -> KernelResult<PlanResult> {
+fn data_result(rows: [Value; 1]) -> KernelResult<PlanResult> {
     let batch = parse_json_impl(
         &StringArray::from(rows.map(|row| row.to_string()).to_vec()),
-        RESULT_SCHEMA.clone(),
+        CheckpointResult::schema_ref().clone(),
     )?;
     Ok(PlanResult::Data(Box::new(std::iter::once(Ok(
         Box::new(ArrowEngineData::new(batch)) as Box<dyn EngineData>,
@@ -57,8 +57,8 @@ fn checkpoint_statistics_decoder_validates_counts_and_root(
         json!({"numActions": counts[0], "numOfAddFiles": counts[1], "sizeInBytes": counts[2]});
     // WHEN: the writer validates the complete result before returning hint bytes.
     let bytes = writer
-        .checkpoint_info_from_result(data_result(rows)?)
-        .map(|info| info.hint_bytes.unwrap());
+        .checkpoint_hint_from_result(data_result(rows)?, schema_ref! { nullable "value": LONG })
+        .map(|(_, bytes)| bytes);
     // THEN: inconsistent inputs fail with a Delta integrity error; valid inputs describe the hint.
     if let Some(message) = expected_error {
         assert_checkpoint_integrity_error(bytes.unwrap_err(), writer.snapshot.version(), message);
@@ -83,7 +83,10 @@ fn checkpoint_statistics_decoder_preserves_late_errors() -> Result<(), Box<dyn s
         ))));
     // WHEN: the writer consumes the complete result stream.
     let error = writer
-        .checkpoint_info_from_result(PlanResult::Data(Box::new(batches)))
+        .checkpoint_hint_from_result(
+            PlanResult::Data(Box::new(batches)),
+            schema_ref! { nullable "value": LONG },
+        )
         .unwrap_err();
     // THEN: no hint is returned and the source error retains its type and message.
     assert!(matches!(&error, Error::Kernel(_)));
@@ -103,7 +106,11 @@ fn checkpoint_statistics_decoder_preserves_late_errors() -> Result<(), Box<dyn s
     "Checkpoint root does not match this writer"
 )]
 #[case::negative_size("00000000000000000000.checkpoint.parquet", -1, "Negative root size")]
-#[case::malformed_name("not-a-log-file.parquet", 17, "Invalid checkpoint root file")]
+#[case::malformed_name(
+    "not-a-log-file.parquet",
+    17,
+    "Checkpoint root does not match this writer"
+)]
 #[case::commit_file(
     "00000000000000000000.json",
     17,
@@ -118,11 +125,11 @@ fn checkpoint_statistics_decoder_rejects_invalid_root(
     let (_table, snapshot, engine) = checkpoint_table("empty", None)?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
     let mut rows = result_rows(&writer)?;
-    rows[1]["root"]["location"] = json!(writer.snapshot.log_segment().log_root.join(path)?);
-    rows[1]["root"]["size"] = json!(size);
+    rows[0]["root"]["location"] = json!(writer.snapshot.log_segment().log_root.join(path)?);
+    rows[0]["root"]["size"] = json!(size);
     // WHEN: the writer validates the descriptor before returning a hint.
     let error = writer
-        .checkpoint_info_from_result(data_result(rows)?)
+        .checkpoint_hint_from_result(data_result(rows)?, schema_ref! { nullable "value": LONG })
         .unwrap_err();
     // THEN: the failure identifies checkpoint integrity at this writer's version.
     assert_checkpoint_integrity_error(error, writer.snapshot.version(), expected_error);
@@ -130,23 +137,26 @@ fn checkpoint_statistics_decoder_rejects_invalid_root(
 }
 
 #[rstest]
-#[case::negative(-1)]
-#[case::too_many(1)]
-#[case::overflow(i64::MAX)]
-fn checkpoint_statistics_decoder_rejects_invalid_remove_count(
-    #[case] num_removes: i64,
+#[case::missing_protocol(0, 1)]
+#[case::duplicate_protocol(2, 1)]
+#[case::missing_metadata(1, 0)]
+#[case::duplicate_metadata(1, 2)]
+fn checkpoint_result_requires_one_protocol_and_metadata(
+    #[case] num_protocols: i64,
+    #[case] num_metadata: i64,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (_table, snapshot, engine) = checkpoint_table("empty", None)?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
     let mut rows = result_rows(&writer)?;
-    rows[1]["root"]["numOfRemoveFiles"] = json!(num_removes);
+    rows[0]["numProtocols"] = json!(num_protocols);
+    rows[0]["numMetadata"] = json!(num_metadata);
     let error = writer
-        .checkpoint_info_from_result(data_result(rows)?)
+        .checkpoint_hint_from_result(data_result(rows)?, schema_ref! { nullable "value": LONG })
         .unwrap_err();
     assert_checkpoint_integrity_error(
         error,
         writer.snapshot.version(),
-        "Invalid checkpoint Remove count",
+        "Expected one protocol and metadata action",
     );
     Ok(())
 }

@@ -1,13 +1,12 @@
 use ::test_utils::table_builder::{FeatureSet, LogState, TableConfig, TestTable, TestTableBuilder};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use rstest::rstest;
 use serde_json::{Value, json};
 use url::Url;
 
-use super::write_metadata::CHECKPOINT_SCHEMA_THRESHOLD;
+use super::CHECKPOINT_SCHEMA_THRESHOLD;
 use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::sync::SyncEngine;
@@ -16,10 +15,9 @@ use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::path::ParsedLogPath;
 use crate::plans::{IoOperation, Operation, PlanExecutor, PlanResult};
 use crate::schema::DataType;
-use crate::snapshot::CheckpointWriteResult;
 use crate::transaction::UpdateTableOperation;
 use crate::unit_test_utils::plans::{execute_plan as execute, json_rows};
-use crate::{Engine, KernelError, KernelResult, Snapshot, SnapshotRef};
+use crate::{Engine, Error, KernelError, KernelResult, Snapshot, SnapshotRef};
 
 pub(super) fn checkpoint_table(
     state: &str,
@@ -128,13 +126,10 @@ async fn checkpoint_plan_writes_actions_and_hint_then_reloads(
         .filter(|row| row.get("add").is_some())
         .count();
 
-    // WHEN: the production operation writes the checkpoint and its hint together.
-    let (result, checkpointed) = snapshot.checkpoint(&engine, None)?;
-    assert_eq!(result, CheckpointWriteResult::Written);
-    assert_eq!(
-        checkpointed.log_segment().checkpoint_version,
-        Some(snapshot.version())
-    );
+    // WHEN: the explicit plan API writes the checkpoint and its hint together.
+    writer
+        .declarative_checkpoint_plan(&engine)?
+        .execute(&engine)?;
     let stored = storage.head(&writer.checkpoint_path()?)?;
 
     // THEN: persisted fields honor the writer's settings and preserve state after log cleanup.
@@ -207,11 +202,15 @@ async fn checkpoint_plan_writes_actions_and_hint_then_reloads(
         })
     );
     let hint: LastCheckpointHint = serde_json::from_slice(&bytes)?;
-    assert!(hint.applies_to(&[ParsedLogPath::new(stored).unwrap()]));
-    assert_eq!(
-        checkpointed.checkpoint(&engine, None)?.0,
-        CheckpointWriteResult::AlreadyExists
-    );
+    assert!(hint.applies_to(&[ParsedLogPath::new(stored.clone()).unwrap()]));
+    let checkpoint_bytes = file_bytes(&engine, &stored.location)?;
+    let error = writer
+        .declarative_checkpoint_plan(&engine)?
+        .execute(&engine)
+        .unwrap_err();
+    assert!(matches!(error, Error::Kernel(error)
+        if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_))));
+    assert_eq!(file_bytes(&engine, &stored.location)?, checkpoint_bytes);
     assert_eq!(file_bytes(&engine, &hint_path)?, bytes);
 
     // Retain the target commit for timestamp lookup; older history cannot mask the checkpoint.
@@ -265,16 +264,13 @@ async fn checkpoint_plan_writes_actions_and_hint_then_reloads(
     Ok(())
 }
 
-struct FailFirstHintWrite {
+struct FailHintWrite {
     inner: Arc<dyn PlanExecutor>,
-    fail: AtomicBool,
 }
 
-impl PlanExecutor for FailFirstHintWrite {
+impl PlanExecutor for FailHintWrite {
     fn execute_op(&self, op: Operation) -> KernelResult<PlanResult> {
-        if matches!(&op, Operation::IoOperation(IoOperation::WriteBytes { .. }))
-            && self.fail.swap(false, Ordering::Relaxed)
-        {
+        if matches!(&op, Operation::IoOperation(IoOperation::WriteBytes { .. })) {
             return Err(KernelError::generic("hint publication failure"));
         }
         self.inner.execute_op(op)
@@ -285,7 +281,7 @@ impl PlanExecutor for FailFirstHintWrite {
 #[case::no_hint("mixed")]
 #[case::existing_hint("predecessor")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn checkpoint_retries_after_hint_publication_failure(
+async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
     #[case] state: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN: a checkpoint executor that fails the first hint write, after writing the data.
@@ -294,24 +290,28 @@ async fn checkpoint_retries_after_hint_publication_failure(
     let previous = (state == "predecessor")
         .then(|| file_bytes(&inner, &hint_path))
         .transpose()?;
-    let executor = Arc::new(FailFirstHintWrite {
+    let executor = Arc::new(FailHintWrite {
         inner: inner.require_plan_executor()?,
-        fail: AtomicBool::new(true),
     });
     let engine = DelegatingEngine::new(Arc::new(inner)).with_plan_executor(executor);
 
     // WHEN: hint publication fails after the checkpoint data has completed.
+    let writer = snapshot.clone().create_checkpoint_writer(&engine)?;
     ::test_utils::assert_result_error_with_message(
-        snapshot.checkpoint(&engine, None),
+        writer
+            .declarative_checkpoint_plan(&engine)?
+            .execute(&engine),
         "hint publication failure",
     );
-    let writer = snapshot.clone().create_checkpoint_writer(&engine)?;
-    assert!(
-        engine
-            .storage_handler()
-            .head(&writer.checkpoint_path()?)
-            .is_ok()
-    );
+    let path = writer.checkpoint_path()?;
+    let data = file_bytes(&engine, &path)?;
+    let error = writer
+        .declarative_checkpoint_plan(&engine)?
+        .execute(&engine)
+        .unwrap_err();
+    assert!(matches!(error, Error::Kernel(error)
+        if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_))));
+    assert_eq!(file_bytes(&engine, &path)?, data);
     // THEN: the old hint is unchanged, or no hint was created.
     if let Some(previous) = previous {
         assert_eq!(file_bytes(&engine, &hint_path)?, previous);
@@ -319,12 +319,6 @@ async fn checkpoint_retries_after_hint_publication_failure(
         assert!(engine.storage_handler().head(&hint_path).is_err());
     }
 
-    // WHEN: the same production operation is retried on the original snapshot.
-    let (result, _) = snapshot.checkpoint(&engine, None)?;
-    // THEN: it completes and publishes the hint despite the existing checkpoint data file.
-    assert_eq!(result, CheckpointWriteResult::Written);
-    let hint: LastCheckpointHint = serde_json::from_slice(&file_bytes(&engine, &hint_path)?)?;
-    assert_eq!(hint.version, snapshot.version());
     Ok(())
 }
 
