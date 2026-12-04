@@ -73,11 +73,12 @@ impl Operator {
     /// assert!(!filter.input_arity().accepts(0));
     ///
     /// let union = Operator::UnionAll(UnionAll);
-    /// assert_eq!(union.input_arity(), InputArity::AtLeast(0));
-    /// assert!(union.input_arity().accepts(0));
+    /// assert_eq!(union.input_arity(), InputArity::AtLeast(1));
+    /// assert!(!union.input_arity().accepts(0));
+    /// assert!(union.input_arity().accepts(1));
     /// assert!(union.input_arity().accepts(3));
     /// ```
-    pub const fn input_arity(&self) -> InputArity {
+    pub fn input_arity(&self) -> InputArity {
         match self {
             Self::ScanParquet(_)
             | Self::ScanJson(_)
@@ -89,7 +90,7 @@ impl Operator {
             | Self::Aggregate(_)
             | Self::PrefixSum(_) => InputArity::Exactly(1),
             Self::SemiJoin(_) => InputArity::Exactly(2),
-            Self::UnionAll(_) => InputArity::AtLeast(0),
+            Self::UnionAll(_) => InputArity::AtLeast(1),
             Self::WriteJson(_) | Self::WriteParquet(_) => InputArity::AtLeast(1),
         }
     }
@@ -1567,13 +1568,9 @@ impl JoinKeyType {
     }
 }
 
-/// The unordered bag union of N input relations. All rows of all inputs appear in the
+/// The unordered bag union of one or more input relations. All rows of all inputs appear in the
 /// output, in arbitrary order. All input schemas must agree, and the output schema
 /// is the common schema of the inputs.
-///
-/// With no input relations, the raw operator emits no rows. In contrast,
-/// [`PlanBuilder::union_all`](crate::PlanBuilder::union_all) requires at least one input to
-/// determine the output schema.
 ///
 /// # Example
 ///
@@ -1677,7 +1674,7 @@ mod tests {
             &schema(&[("n", true)]), &schema(&[("n", true)]),
         ).unwrap()],
     }), InputArity::Exactly(2))]
-    #[case::union_all(Operator::UnionAll(UnionAll), InputArity::AtLeast(0))]
+    #[case::union_all(Operator::UnionAll(UnionAll), InputArity::AtLeast(1))]
     #[case::write_json(Operator::WriteJson(WriteJson {
         schema: schema(&[("n", true)]),
         file_path: Url::parse("memory:///out.json").unwrap(),
@@ -1689,21 +1686,6 @@ mod tests {
     )), InputArity::AtLeast(1))]
     fn operator_input_arity(#[case] operator: Operator, #[case] expected: InputArity) {
         assert_eq!(operator.input_arity(), expected);
-    }
-
-    #[test]
-    fn input_arity_counts_relations_with_empty_rows() {
-        let input =
-            super::super::plan::PlanNode::new(Values::new(schema(&[("n", true)]), vec![]), vec![]);
-        let filter = super::super::plan::PlanNode::new(
-            Filter {
-                predicate: Predicate::TRUE.into(),
-            },
-            vec![0],
-        );
-        assert!(input.op.input_arity().accepts(input.inputs.len()));
-        assert!(filter.op.input_arity().accepts(filter.inputs.len()));
-        assert!(!filter.op.input_arity().accepts(0));
     }
 
     /// Builds a flat `LONG` schema from `(name, nullable)` pairs.
