@@ -104,37 +104,31 @@ fn snapshot_data_files_to_delete_plan_impl(
 /// Connectors can compose this plan with their own candidate relation, including file inventory,
 /// then apply connector-specific protections and deletion. Live Adds and their DVs come from
 /// snapshot replay. Checkpoint tombstones are protected when `deletionTimestamp >= cutoff_ms`
-/// (missing counts as 0); available Remove actions newer than `cut_version` are protected by
-/// version even with stale or missing timestamps. `cut_version` is the latest commit at or before
-/// the retention cutoff:
-/// Add DVs at or after it and CDC strictly after it are collected from available commits, including
-/// pre-checkpoint files where present. Missing pre-checkpoint JSON files are skipped. `None` starts
-/// at version 0. LITE candidate discovery
-/// separately reads commit JSON over its anchored range. The plan has non-null `absolute_path` and
-/// nullable `relative_path` columns.
+/// (missing counts as 0); available Remove actions newer than the resolved cut are protected by
+/// version even with stale or missing timestamps. Kernel resolves the cut as the latest published
+/// commit at or before `cutoff_ms`; if none exists, history scanning starts at version 0. Add DVs
+/// at or after the cut and CDC strictly after it are collected from available commit JSON,
+/// including pre-checkpoint files where present. Missing pre-checkpoint JSON files are skipped.
+/// LITE candidate discovery separately reads commit JSON over its anchored range. The plan has
+/// non-null `absolute_path` and nullable `relative_path` columns.
 ///
 /// # Safety
 ///
-/// `snapshot` and `engine` must be valid handles. The `cut_version` tag must be a valid C enum
-/// variant. The snapshot must be freshly built at its latest visible version. The function borrows
-/// both handles and clones the snapshot reference for this call.
+/// `snapshot` and `engine` must be valid handles. The snapshot must be freshly built at its latest
+/// visible version. The function borrows both handles and clones the snapshot reference for this
+/// call.
 #[cfg(feature = "declarative-plans")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn snapshot_reachable_data_files_plan(
     snapshot: Handle<SharedSnapshot>,
     engine: Handle<SharedExternEngine>,
-    cut_version: OptionalValue<u64>,
     cutoff_ms: i64,
 ) -> ExternResult<KernelOwnedBytes> {
     let snapshot = unsafe { snapshot.clone_as_arc() };
     let extern_engine = unsafe { engine.as_ref() };
     let inner_engine = extern_engine.engine();
-    let result = snapshot_reachable_data_files_plan_impl(
-        &snapshot,
-        inner_engine.as_ref(),
-        cut_version.into(),
-        cutoff_ms,
-    );
+    let result =
+        snapshot_reachable_data_files_plan_impl(&snapshot, inner_engine.as_ref(), cutoff_ms);
     unsafe { result.into_extern_result(&extern_engine) }
 }
 
@@ -142,11 +136,10 @@ pub unsafe extern "C" fn snapshot_reachable_data_files_plan(
 fn snapshot_reachable_data_files_plan_impl(
     snapshot: &SnapshotRef,
     engine: &dyn Engine,
-    cut_version: Option<Version>,
     cutoff_ms: i64,
 ) -> delta_kernel::Result<KernelOwnedBytes> {
     let plan = snapshot
-        .get_reachable_data_files(engine, cut_version, cutoff_ms)?
+        .get_reachable_data_files(engine, cutoff_ms)?
         .build()?;
     Ok(Operation::QueryPlan(plan).to_proto_bytes().into())
 }
@@ -213,7 +206,6 @@ mod tests {
             snapshot_reachable_data_files_plan(
                 snapshot.shallow_copy(),
                 engine.shallow_copy(),
-                OptionalValue::None,
                 i64::MAX,
             )
         };

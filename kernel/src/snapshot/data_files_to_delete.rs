@@ -154,7 +154,8 @@ impl Snapshot {
                 lite_candidates(self, engine, anchor_version, cut_version, cutoff_ms)?
             }
         };
-        let reachable = self.get_reachable_data_files(engine, cut_version, cutoff_ms)?;
+        let reachable =
+            self.get_reachable_data_files_with_cut_version(engine, cut_version, cutoff_ms)?;
         let table_relative = candidates
             .clone()
             .filter(Expr::column([RELATIVE_PATH]).is_not_null())?
@@ -195,10 +196,11 @@ impl Snapshot {
     /// after the cut are protected by version even when timestamps are old or missing. Checkpoint
     /// tombstones present in the selected checkpoint are filtered by timestamp; without a
     /// checkpoint, all commits are replayed.
-    /// Add DVs from available commits at or after
-    /// `cut_version` and CDC from available commits strictly after it are also protected, including
-    /// commits between the cut and checkpoint. Connectors can combine paths from this snapshot with
-    /// other protected-path sets; clone discovery remains connector-owned.
+    /// Kernel resolves `V_cut` as the latest published commit at or before `cutoff_ms`; if none
+    /// exists, history scanning starts at version 0. Add DVs at or after `V_cut` and CDC strictly
+    /// after it are protected from available commit JSON, including pre-checkpoint commits. Missing
+    /// pre-checkpoint JSON is skipped. Connectors can combine this snapshot's paths with other
+    /// protected-path sets; clone discovery remains connector-owned.
     #[internal_api]
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     #[tracing::instrument(
@@ -210,7 +212,6 @@ impl Snapshot {
     pub(crate) fn get_reachable_data_files(
         self: &SnapshotRef,
         engine: &dyn Engine,
-        cut_version: Option<Version>,
         cutoff_ms: i64,
     ) -> Result<PlanBuilder> {
         ensure_cleanup_supported(self)?;
@@ -220,6 +221,16 @@ impl Snapshot {
             )
             .into());
         }
+        let cut_version = resolve_cut_version(self, engine, cutoff_ms)?;
+        self.get_reachable_data_files_with_cut_version(engine, cut_version, cutoff_ms)
+    }
+
+    fn get_reachable_data_files_with_cut_version(
+        self: &SnapshotRef,
+        engine: &dyn Engine,
+        cut_version: Option<Version>,
+        cutoff_ms: i64,
+    ) -> Result<PlanBuilder> {
         if let Some(version) = cut_version.filter(|version| *version > self.version()) {
             return Err(KernelError::generic(format!(
                 "retention cut version {version} is newer than snapshot version {}",
@@ -797,7 +808,7 @@ mod tests {
         let (_, snapshot) = snapshot.checkpoint(&engine, None)?;
         assert_eq!(snapshot.version(), 2);
         let plan = snapshot
-            .get_reachable_data_files(&engine, Some(0), cutoff_ms)?
+            .get_reachable_data_files_with_cut_version(&engine, Some(0), cutoff_ms)?
             .build()?;
         let mut actual = execute_paths(&engine, Some(plan))?;
         actual.sort();
@@ -813,7 +824,7 @@ mod tests {
         );
 
         let at_cut_plan = snapshot
-            .get_reachable_data_files(&engine, Some(2), cutoff_ms)?
+            .get_reachable_data_files_with_cut_version(&engine, Some(2), cutoff_ms)?
             .build()?;
         let checkpoint_commit = delta_path_for_version(2, "json");
         assert!(at_cut_plan.nodes.iter().any(|node| match &node.op {
@@ -854,7 +865,7 @@ mod tests {
         assert_eq!(snapshot.log_segment().checkpoint_version, Some(1));
 
         let plan = snapshot
-            .get_reachable_data_files(&engine, Some(0), cutoff_ms)?
+            .get_reachable_data_files_with_cut_version(&engine, Some(0), cutoff_ms)?
             .build()?;
         let expected = if protected {
             vec!["memory:///removed.parquet".to_owned()]
@@ -892,7 +903,7 @@ mod tests {
         assert_eq!(snapshot.log_segment().checkpoint_version, None);
 
         let plan = snapshot
-            .get_reachable_data_files(&engine, cut_version, cutoff_ms)?
+            .get_reachable_data_files_with_cut_version(&engine, cut_version, cutoff_ms)?
             .build()?;
         let expected = match cut_version {
             Some(1) => vec!["memory:///retained.parquet".to_owned()],
@@ -977,7 +988,7 @@ mod tests {
         assert_eq!(snapshot.log_segment().checkpoint_version, Some(1));
 
         let plan = snapshot
-            .get_reachable_data_files(&engine, Some(0), cutoff_ms)?
+            .get_reachable_data_files_with_cut_version(&engine, Some(0), cutoff_ms)?
             .build()?;
         let mut actual = execute_paths(&engine, Some(plan))?;
         actual.sort();
