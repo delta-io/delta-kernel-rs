@@ -3,9 +3,8 @@ use std::sync::Arc;
 use rstest::rstest;
 use serde_json::{Value, json};
 
-use super::CHECKPOINT_SCHEMA_THRESHOLD;
-use super::CheckpointResult;
 use super::write_tests::checkpoint_table;
+use super::{CHECKPOINT_SCHEMA_THRESHOLD, CheckpointResult};
 use crate::arrow::array::StringArray;
 use crate::checkpoint::CheckpointWriter;
 use crate::checkpoint::tests::assert_checkpoint_integrity_error;

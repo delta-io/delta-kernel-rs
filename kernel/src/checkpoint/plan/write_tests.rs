@@ -1,8 +1,6 @@
 use std::sync::Arc;
 
 use ::test_utils::table_builder::{FeatureSet, LogState, TableConfig, TestTable, TestTableBuilder};
-use std::sync::Arc;
-
 use bytes::Bytes;
 use rstest::rstest;
 use serde_json::{Value, json};
