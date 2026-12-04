@@ -95,6 +95,7 @@ fn checkpoint_action_at_path(
     checkpoint_line(&checkpoint)
 }
 
+/// A manifest checkpoint must cover every version before the first remaining commit.
 #[rstest]
 #[case::covers_through_first_commit(2500, true)]
 #[case::covers_through_previous_commit(2499, true)]
@@ -1833,8 +1834,7 @@ async fn put_crc_with_pointer(store: &InMemory, version: u64, pointer: LastManif
         .unwrap();
 }
 
-// A manifest checkpoint supplies a replay base, but writing its checksum still requires
-// content-tree file stats. Ordinary protocol and metadata actions cannot replace commit zero.
+/// A manifest covers the missing prefix, but the checksum writer cannot read its file stats yet.
 #[rstest]
 #[case::adaptive_metadata(checkpoint_commit(2, &[], one_column_schema()), true)]
 #[case::classic(format!("{}\n{}", protocol_commit(1, 2), classic_metadata_commit()), false)]

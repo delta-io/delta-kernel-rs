@@ -1623,6 +1623,7 @@ async fn two_uuid_checkpoints_at_one_version_select_greater_filename() {
     );
 }
 
+/// Recovery requires the original target and drops the hint even if its checkpoint reappears.
 #[rstest]
 #[case::checkpoint_reappears(true, true)]
 #[case::observed_tip_disappears(false, false)]
@@ -1677,6 +1678,7 @@ async fn missing_checkpoint_recovery_validates_the_original_tip_and_drops_the_hi
     }
 }
 
+/// Recovery searches below the hint and stops at the first window with a complete checkpoint.
 #[rstest]
 #[case::first_window(1, 1)]
 #[case::second_window(BACKWARD_SCAN_WINDOW_SIZE + 1, 2)]
@@ -1742,6 +1744,7 @@ async fn missing_checkpoint_recovery_stops_at_the_nearest_complete_checkpoint(
     );
 }
 
+/// A missing checkpoint at version zero can be recovered by relisting commit zero alone.
 #[tokio::test]
 async fn missing_checkpoint_at_zero_recovers_without_a_backward_window() {
     let (storage, root) = create_storage(vec![(0, Commit, CommitSource::Filesystem)]).await;
@@ -1776,6 +1779,7 @@ async fn missing_checkpoint_at_zero_recovers_without_a_backward_window() {
     );
 }
 
+/// With no checkpoint or commit at or after the hint, a latest read fails after one listing.
 #[tokio::test]
 async fn latest_recovery_fails_after_one_listing_without_a_commit_at_or_after_the_hint() {
     let log_files = (0..=8)
@@ -1801,6 +1805,7 @@ async fn latest_recovery_fails_after_one_listing_without_a_commit_at_or_after_th
     assert_eq!(counted.call_count(), 1);
 }
 
+/// The scan stops in the first window if it has a complete checkpoint or is empty and uncovered.
 #[rstest]
 #[case::large_gap(5, 1_000_000, Some(1_000_001 - BACKWARD_SCAN_WINDOW_SIZE))]
 #[case::catalog_covers_only_start_of_window(5, 1006, Some(8))]
@@ -1842,6 +1847,7 @@ async fn backward_scan_stops_at_an_uncovered_empty_window(
     }
 }
 
+/// Catalog commits bridge empty windows so the scan can reach a checkpoint and skip older files.
 #[rstest]
 #[case::adjacent_window(BACKWARD_SCAN_WINDOW_SIZE)]
 #[case::several_windows(8 * BACKWARD_SCAN_WINDOW_SIZE)]
@@ -1877,9 +1883,7 @@ async fn backward_scan_skips_old_history_across_catalog_only_windows(#[case] gap
     );
 }
 
-/// v5 holds a complete 2-part checkpoint and two uuid-named ones, so listing selects uuid `bbbb`.
-/// Each case points the hint at a different candidate; only the one naming `bbbb` applies. Runs
-/// `applies_to` against listed paths rather than hand-built ones.
+/// For pinned and latest reads, the hint applies only if it names the selected checkpoint instance.
 #[rstest]
 #[case::hint_names_winner_uuid(
     hint_naming_uuid(

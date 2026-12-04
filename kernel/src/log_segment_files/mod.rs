@@ -126,7 +126,9 @@ fn group_checkpoint_parts(
     checkpoints
 }
 
-/// Adds a file to its checkpoint instance in log listing order.
+/// Groups files at one version by checkpoint instance so parts from different checkpoints
+/// cannot make an incomplete checkpoint look complete. Listing order lets each multipart
+/// instance keep just the consecutive parts starting at part 1.
 fn insert_checkpoint_part(
     checkpoints: &mut HashMap<CheckpointInstance, Vec<ParsedLogPath>>,
     part_file: ParsedLogPath,
@@ -143,7 +145,6 @@ fn insert_checkpoint_part(
             part_num: 1,
             num_parts,
         } => {
-            // Start a new multi-part checkpoint
             checkpoints.insert(
                 CheckpointInstance::MultiPart {
                     num_parts: *num_parts,
@@ -155,14 +156,10 @@ fn insert_checkpoint_part(
             part_num,
             num_parts,
         } => {
-            // Continue a multi-part checkpoint.
-            // Checkpoint parts are required to be in-order from log listing to build
-            // a multi-part checkpoint
             if let Some(part_files) = checkpoints.get_mut(&CheckpointInstance::MultiPart {
                 num_parts: *num_parts,
             }) && *part_num as usize == 1 + part_files.len()
             {
-                // Safe to append because all previous parts exist
                 part_files.push(part_file);
             }
         }
@@ -346,7 +343,8 @@ struct ListingAccumulator {
 }
 
 impl ListingAccumulator {
-    /// Reads the filesystem portion of a listing and reserves overlapping commits for the catalog.
+    /// Collects files from storage while leaving the catalog tail available for a recovery listing.
+    /// The caller can check for a complete checkpoint before deciding which listing gets the tail.
     fn from_storage(
         fs_files: impl KernelResultIterator<ParsedLogPath>,
         log_tail: &[ParsedLogPath],
@@ -367,10 +365,8 @@ impl ListingAccumulator {
             ..Default::default()
         };
 
-        // Phase 1: Stream filesystem files lazily (no collect).
-        // We always list from the filesystem even when the log_tail covers the entire commit
-        // range, because non-commit files (CRC, checkpoints, compactions) only exist on the
-        // filesystem — the log_tail only provides commit files.
+        // Even when the catalog supplies every commit, only storage lists checkpoints, CRCs,
+        // and compactions.
         for file_result in fs_files {
             let file = file_result?;
 
@@ -381,8 +377,7 @@ impl ListingAccumulator {
                     acc.output.max_published_version.max(Some(file.version));
             }
 
-            // Skip filesystem commits at versions covered by the log_tail (the log_tail
-            // is authoritative for commits). Non-commit files are always kept.
+            // From its first version onward, the catalog determines which commits exist.
             if file.is_commit()
                 && log_tail_start_version.is_some_and(|tail_start| file.version >= tail_start)
             {
@@ -396,18 +391,12 @@ impl ListingAccumulator {
         Ok(acc)
     }
 
-    /// Consumes the catalog commits and flushes the last checkpoint group.
+    /// Appends the catalog commits to the chosen listing and selects any pending checkpoint.
     fn finish(mut self, log_tail: Vec<ParsedLogPath>, start_version: Version) -> LogSegmentFiles {
         let end = self.end_version.unwrap_or(Version::MAX);
-        // Phase 2: Process log_tail entries. We do this after Phase 1 because log_tail commits
-        // start at log_tail_start_version and are in ascending version order — they always extend
-        // (or overlap with, but supersede) the filesystem-listed commits. Processing them after
-        // Phase 1 maintains ascending version order throughout, which is required by the checkpoint
-        // grouping logic. Note that Phase 1 already skipped filesystem commits at log_tail
-        // versions, so there's no duplication here.
-        //
-        // log_tail entries at versions before a checkpoint may still be included
-        // here - LogSegment::try_new is the safeguard that filters those out unconditionally
+        // Every retained storage commit precedes the catalog tail, so appending it keeps commits
+        // in version order. A checkpoint from storage can be newer than some catalog commits.
+        // LogSegment filters out commits at or below that checkpoint before replay.
         let filtered_log_tail = log_tail
             .into_iter()
             .filter(|entry| entry.version >= start_version && entry.version <= end);
@@ -422,16 +411,12 @@ impl ListingAccumulator {
             self.process_file(file);
         }
 
-        // Flush the final group
+        // At end of input there is no next version to trigger checkpoint selection.
         if let Some(gv) = self.group_version {
             self.select_checkpoint_for_group(gv);
         }
 
-        // Since ascending_commit_files is cleared when a checkpoint is adopted, a non-empty list
-        // contains only commits after the most recent adopted checkpoint. The last element is the
-        // highest version commit overall, so we update latest_commit_file to it. If it's empty,
-        // we keep the value set at the checkpoint (if a commit existed at the checkpoint version),
-        // or remains None.
+        // If checkpoint selection cleared the list, keep the commit it saved at that version.
         if let Some(commit_file) = self.output.ascending_commit_files.last() {
             self.output.latest_commit_file = Some(commit_file.clone());
         }

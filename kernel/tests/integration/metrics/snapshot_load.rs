@@ -39,6 +39,7 @@ use url::Url;
 
 use super::{LogState, TestTableBuilder, insert_rows, measuring_engine, simple_schema};
 
+/// A hint can parse successfully even when the build uses another checkpoint or recovery fails.
 #[rstest]
 #[case::matching(3, None, &[3], None, 4, CheckpointHintOutcome::UsedHint)]
 #[case::newer(1, None, &[1, 3], None, 4, CheckpointHintOutcome::UsedNewerCheckpoint)]
@@ -113,6 +114,7 @@ async fn snapshot_reports_how_it_used_a_readable_checkpoint_hint(
     Ok(())
 }
 
+/// A reader without manifest support reports the hint as invalid and can still build the snapshot.
 #[cfg(not(feature = "adaptive-metadata-in-dev"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn snapshot_ignores_unsupported_manifest_hint() -> Result<(), Box<dyn std::error::Error>> {

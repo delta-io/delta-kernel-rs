@@ -426,7 +426,8 @@ impl LogSegment {
         )
     }
 
-    /// First commit when the segment has neither a checkpoint file nor commit zero.
+    /// Returns the first commit above zero when a fresh snapshot needs a manifest checkpoint
+    /// to cover the missing prefix.
     pub(crate) fn first_commit_without_replay_base(&self) -> Option<Version> {
         self.listed
             .ascending_commit_files
@@ -572,7 +573,8 @@ impl LogSegment {
             .map(|crc| self.end_version - crc.version)
     }
 
-    /// Discovers the replay segment using a hint already read from storage.
+    /// Selects the files for a fresh snapshot and validates that they reach the target chosen
+    /// before any recovery listing.
     fn discover_for_snapshot(
         storage: &dyn StorageHandler,
         log_root: Url,
