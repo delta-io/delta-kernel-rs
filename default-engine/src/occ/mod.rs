@@ -29,6 +29,48 @@ use delta_kernel::plans::{PlanBuilder, PlanResult};
 use delta_kernel::schema::SchemaRef;
 #[cfg(test)]
 use delta_kernel::{KernelError, KernelResult, ROW_TRACKING_DOMAIN_NAME, Version};
+#[cfg(test)]
+pub use winner_check_plan::WinnerRule;
+#[cfg(test)]
+use winner_check_plan::WinnerSummary;
+
+// Only the tests use these types until `detect_conflicts` exists.
+/// A winner that conflicts with T.
+#[cfg(test)]
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conflict {
+    /// The version of the winning commit.
+    pub version: Version,
+    /// The winner's `commitInfo.operation`. `None` when the winner has no `commitInfo` action or
+    /// no operation.
+    pub operation: Option<String>,
+    /// The check that the winner fails.
+    pub kind: ConflictKind,
+}
+
+/// The check that a winning commit fails.
+#[cfg(test)]
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConflictKind {
+    /// The winner breaks a winner rule.
+    Winner(WinnerRule),
+}
+
+/// Returns the conflict at `version`, with the operation of that winner from `summaries`.
+#[cfg(test)]
+fn conflict_at(summaries: &[WinnerSummary], version: Version, kind: ConflictKind) -> Conflict {
+    let operation = summaries
+        .iter()
+        .find(|summary| summary.version == version)
+        .and_then(|summary| summary.operation.clone());
+    Conflict {
+        version,
+        operation,
+        kind,
+    }
+}
 
 /// The facts about T that the winner check plan reads.
 #[cfg(test)]

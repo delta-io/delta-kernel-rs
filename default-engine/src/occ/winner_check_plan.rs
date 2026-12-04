@@ -17,9 +17,9 @@ use delta_kernel::schema::{ColumnNamesAndTypes, DataType, SchemaRef, lazy_schema
 use delta_kernel::{KernelError, KernelResult, Version};
 
 use super::{
-    CHECKPOINT_ACTION_NAME, CHECKPOINT_METADATA_NAME, COMMIT_INFO_NAME, DOMAIN_METADATA_NAME,
-    LoserFacts, METADATA_NAME, PROTOCOL_NAME, ROW_TRACKING_DOMAIN_NAME, SET_TRANSACTION_NAME,
-    VERSION, scan_winners, to_version, visit_batches,
+    CHECKPOINT_ACTION_NAME, CHECKPOINT_METADATA_NAME, COMMIT_INFO_NAME, Conflict, ConflictKind,
+    DOMAIN_METADATA_NAME, LoserFacts, METADATA_NAME, PROTOCOL_NAME, ROW_TRACKING_DOMAIN_NAME,
+    SET_TRANSACTION_NAME, VERSION, conflict_at, scan_winners, to_version, visit_batches,
 };
 
 const IDENTITY_ONLY_METADATA_UPDATE_TAG: &str = "delta.identity.schemaUpdate";
@@ -221,6 +221,14 @@ pub(super) fn read_winner_summaries(
         )));
     }
     Ok(summaries)
+}
+
+/// Returns the earliest winner that breaks a winner rule. `summaries` must be in version order.
+pub(super) fn first_winner_conflict(summaries: &[WinnerSummary]) -> Option<Conflict> {
+    let (version, rule) = summaries
+        .iter()
+        .find_map(|summary| Some((summary.version, summary.first_violation?)))?;
+    Some(conflict_at(summaries, version, ConflictKind::Winner(rule)))
 }
 
 /// One row for each action. Columns that don't apply to the action are NULL.

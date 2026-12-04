@@ -9,6 +9,7 @@ use delta_kernel::engine::sync::plan::SyncPlanExecutor;
 use delta_kernel::expressions::Scalar;
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::plans::{Operation, PlanExecutor as _};
+use delta_kernel::schema::schema;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_utils::{
@@ -38,6 +39,35 @@ fn commit_info(operation: &str) -> Value {
 
 fn remove(path: &str, data_change: bool) -> Value {
     json!({"remove": {"path": path, "deletionTimestamp": 0, "dataChange": data_change}})
+}
+
+fn protocol() -> Value {
+    json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}})
+}
+
+fn metadata() -> Value {
+    let schema = schema! { nullable "date": DATE };
+    let schema_string = serde_json::to_string(&schema).unwrap();
+    json!({"metaData": {
+        "id": "test-table",
+        "format": {"provider": "parquet", "options": {}},
+        "schemaString": schema_string,
+        "partitionColumns": ["date"],
+        "configuration": {},
+        "createdTime": 0,
+    }})
+}
+
+fn domain(name: &str, configuration: &str) -> Value {
+    json!({"domainMetadata": {"domain": name, "configuration": configuration, "removed": false}})
+}
+
+fn removed_domain(name: &str) -> Value {
+    json!({"domainMetadata": {"domain": name, "configuration": "{}", "removed": true}})
+}
+
+fn txn(app_id: &str) -> Value {
+    json!({"txn": {"appId": app_id, "version": 3, "lastUpdated": 0}})
 }
 
 // === Fixtures ===
@@ -102,4 +132,14 @@ fn try_winner_summaries(
 
 fn winner_summaries(facts: &LoserFacts, winners: &[WinningCommit]) -> Vec<WinnerSummary> {
     try_winner_summaries(facts, winners).unwrap()
+}
+
+// === Expected results ===
+
+fn conflict(version: Version, operation: Option<&str>, kind: ConflictKind) -> Option<Conflict> {
+    Some(Conflict {
+        version,
+        operation: operation.map(str::to_string),
+        kind,
+    })
 }
