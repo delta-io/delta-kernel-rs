@@ -224,6 +224,7 @@ async fn with_schema_adds_drops_renames_and_relaxes_in_one_commit(
 
 #[tokio::test]
 async fn with_schema_widens_type_and_records_type_change() -> Result<()> {
+    // GIVEN: a table with type widening and an `int` column that has data
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let v0 = cm_table(
         &table_path,
@@ -233,11 +234,13 @@ async fn with_schema_widens_type_and_records_type_change() -> Result<()> {
     )?;
     let v1 = write_ids(&v0, &engine, vec![7]).await?;
 
+    // WHEN: the column becomes `long`
     let target = map_field(&v1.schema(), "id", |field| {
         with_data_type(field, DataType::LONG)
     });
     let v2 = alter_to(&v1, target, engine.as_ref())?;
 
+    // THEN: the column is `long` and has one `delta.typeChanges` entry
     let id = v2.schema().field("id").cloned().expect("id");
     assert_eq!(id.data_type(), &DataType::LONG);
     let expected_history =
@@ -247,7 +250,7 @@ async fn with_schema_widens_type_and_records_type_change() -> Result<()> {
         Some(&expected_history)
     );
 
-    // The old int data reads as long.
+    // AND: the old `int` data reads as `long`
     let batches = read_all(&v2, &engine)?;
     let ids: Vec<i64> = batches
         .iter()
@@ -264,7 +267,8 @@ async fn with_schema_widens_type_and_records_type_change() -> Result<()> {
         .collect();
     assert_eq!(ids, [7]);
 
-    // If a later target omits the Delta-managed history, the table keeps it.
+    // WHEN: a later target omits the Delta-managed history
+    // THEN: the table keeps it
     let without_history = map_field(&v2.schema(), "id", |field| {
         let mut field = field.clone();
         field
@@ -434,6 +438,34 @@ async fn with_schema_reordering_fields_writes_metadata_in_a_data_operation() -> 
 }
 
 #[tokio::test]
+async fn with_schema_rejects_widening_a_partition_column() -> Result<()> {
+    // GIVEN: a table with type widening that is partitioned by an `int` column
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    create_table(&table_path, base_schema(), "Test/1.0", true)
+        .with_data_layout(DataLayout::partitioned(["id"]))
+        .with_table_properties([
+            ("delta.columnMapping.mode", "name"),
+            ("delta.enableTypeWidening", "true"),
+        ])
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_committed();
+    let v0: SnapshotRef = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+
+    // WHEN: the target widens the partition column
+    let target = map_field(&v0.schema(), "id", |field| {
+        with_data_type(field, DataType::LONG)
+    });
+
+    // THEN: the build fails
+    assert_result_error_with_message(
+        build_alter(&v0, target, engine.as_ref()),
+        "partition column",
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn with_schema_widens_clustering_column() -> Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     create_table(&table_path, base_schema(), "Test/1.0", true)
@@ -579,7 +611,7 @@ fn change_physical_name(schema: &StructType, _max_id: i64) -> StructType {
 #[case::add_without_id(add_without_id, "missing column mapping ID")]
 #[case::add_with_nested_ids(add_with_nested_ids, "delta.columnMapping.nested.ids")]
 #[case::tighten_nullability(tighten_nullability, "nullable to non-nullable")]
-#[case::change_string_to_int(change_string_to_int, "only type widening")]
+#[case::change_string_to_int(change_string_to_int, "does not allow this type change")]
 #[case::widen_without_feature(widen_without_feature, "typeWidening")]
 #[case::move_nested_field_to_root(move_nested_field_to_root, "different parent")]
 #[case::wrap_existing_column_in_new_struct(wrap_existing_column_in_new_struct, "different parent")]
