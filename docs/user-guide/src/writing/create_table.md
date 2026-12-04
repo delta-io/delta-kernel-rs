@@ -336,6 +336,9 @@ indicates a transient error.
 - Custom properties (not starting with `delta.`) are always allowed
 - `delta.*` properties must be supported by Kernel and have valid values
 - Feature signals (`delta.feature.*`) must name a feature Kernel supports for CREATE TABLE
+- `delta.universalFormat.enabledFormats` is rejected. To turn on UniForm, create the table
+  with `delta.enableIcebergCompatV2` or `delta.enableIcebergCompatV3`, then set the format
+  with [`ALTER TABLE`](alter_table.md).
 - Catalog-managed tables cannot set `delta.enableInCommitTimestamps=false`. Kernel
   auto-enables ICT for catalog-managed tables.
 
