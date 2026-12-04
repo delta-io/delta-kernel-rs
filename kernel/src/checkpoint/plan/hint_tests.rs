@@ -280,6 +280,7 @@ async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
     let previous = (state == "predecessor")
         .then(|| file_bytes(&inner, &hint_path))
         .transpose()?;
+    let previous_cached = snapshot.last_checkpoint_hint().cloned();
     let executor = Arc::new(FailHintWrite {
         inner: inner.require_plan_executor()?,
     });
@@ -297,7 +298,8 @@ async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
     assert!(matches!(error, Error::Kernel(error)
         if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_))));
     assert_eq!(file_bytes(&engine, &path)?, data);
-    // THEN: the old hint is unchanged, or no hint was created.
+    // THEN: both the cached and stored hints are unchanged.
+    assert_eq!(snapshot.last_checkpoint_hint(), previous_cached.as_ref());
     if let Some(previous) = previous {
         assert_eq!(file_bytes(&engine, &hint_path)?, previous);
     } else {
