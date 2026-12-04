@@ -519,8 +519,9 @@ impl Snapshot {
         incremental_replay: IncrementalReplay,
         built_as_latest: bool,
     ) -> Result<Self> {
+        let first_without_base = log_segment.first_commit_without_replay_base();
         #[cfg(not(feature = "adaptive-metadata-in-dev"))]
-        if log_segment.first_commit_without_replay_base().is_some() {
+        if first_without_base.is_some() {
             return Err(KernelError::MissingVersion(0).into());
         }
         let PreparedSnapshot {
@@ -552,7 +553,7 @@ impl Snapshot {
         );
         // A manifest commit can contain the checkpoint even when there is no checkpoint file.
         #[cfg(feature = "adaptive-metadata-in-dev")]
-        if let Some(first) = snapshot.log_segment.first_commit_without_replay_base()
+        if let Some(first) = first_without_base
             && !snapshot
                 .latest_checkpoint_action(engine)?
                 .is_some_and(|action| {

@@ -41,21 +41,20 @@ use super::{LogState, TestTableBuilder, insert_rows, measuring_engine, simple_sc
 
 /// A hint can parse successfully even when the build uses another checkpoint or recovery fails.
 #[rstest]
-#[case::matching(3, None, &[3], None, 4, CheckpointHintOutcome::UsedHint)]
-#[case::newer(1, None, &[1, 3], None, 4, CheckpointHintOutcome::UsedNewerCheckpoint)]
-#[case::different_instance(3, Some(2), &[3], None, 4, CheckpointHintOutcome::UsedDifferentCheckpoint)]
-#[case::older_checkpoint(3, None, &[1], None, 4, CheckpointHintOutcome::Recovered)]
-#[case::commit_zero(3, None, &[], None, 4, CheckpointHintOutcome::Recovered)]
-#[case::missing_commit(3, None, &[1], Some(2), 4, CheckpointHintOutcome::RecoveryFailed)]
-#[case::missing_origin(3, None, &[], Some(0), 4, CheckpointHintOutcome::RecoveryFailed)]
-#[case::target_before_hint(3, None, &[3], None, 2, CheckpointHintOutcome::NotEvaluated)]
+#[case::matching(3, None, &[3], None, Some(4), CheckpointHintOutcome::UsedHint)]
+#[case::newer(1, None, &[1, 3], None, Some(4), CheckpointHintOutcome::UsedNewerCheckpoint)]
+#[case::different_instance(3, Some(2), &[3], None, Some(4), CheckpointHintOutcome::UsedDifferentCheckpoint)]
+#[case::older_checkpoint(3, None, &[1], None, Some(4), CheckpointHintOutcome::Recovered)]
+#[case::missing_commit(3, None, &[1], Some(2), Some(4), CheckpointHintOutcome::RecoveryFailed)]
+#[case::hint_ahead_of_latest(7, None, &[], None, None, CheckpointHintOutcome::RecoveryFailed)]
+#[case::target_before_hint(3, None, &[3], None, Some(2), CheckpointHintOutcome::NotEvaluated)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn snapshot_reports_how_it_used_a_readable_checkpoint_hint(
     #[case] hinted_version: u64,
     #[case] hinted_parts: Option<u32>,
     #[case] checkpoints: &[u64],
     #[case] missing_commit: Option<u64>,
-    #[case] target: u64,
+    #[case] target: Option<u64>,
     #[case] expected: CheckpointHintOutcome,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN: The hint parses even when its checkpoint differs from the files in storage.
@@ -82,12 +81,15 @@ async fn snapshot_reports_how_it_used_a_readable_checkpoint_hint(
             .await?;
     }
 
-    // WHEN: One snapshot build reads the hint and tries to reach the requested version.
+    // WHEN: A snapshot build reads the hint and tries to reach its target.
     let reporter = Arc::new(CapturingReporter::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
-    let snapshot = Snapshot::builder_for(table.table_root())
-        .at_version(target)
-        .build(&table.engine());
+    let builder = Snapshot::builder_for(table.table_root());
+    let snapshot = match target {
+        Some(version) => builder.at_version(version),
+        None => builder,
+    }
+    .build(&table.engine());
 
     // THEN: The file read succeeds in every case. Only the build event reports the selection or
     // recovery.

@@ -532,7 +532,6 @@ async fn recover_pinned_snapshot_after_hinted_checkpoint_disappears(
 async fn checkpoint_free_snapshot_requires_all_commits_after_its_base(
     #[case] missing: Version,
     #[values(false, true)] pinned: bool,
-    #[values(false, true)] stale_hint: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(6))
@@ -546,22 +545,6 @@ async fn checkpoint_free_snapshot_requires_all_commits_after_its_base(
         .delete(&test_utils::delta_path_for_version(missing, "json"))
         .await?;
 
-    let fresh = Snapshot::builder_for(table.table_root());
-    if stale_hint {
-        table
-            .store()
-            .put(
-                &Path::from("_delta_log/_last_checkpoint"),
-                json!({"version": 4, "size": 1}).to_string().into(),
-            )
-            .await?;
-    }
-    let refresh = Snapshot::builder_from(base);
-    let (fresh, refresh) = if pinned {
-        (fresh.at_version(6), refresh.at_version(6))
-    } else {
-        (fresh, refresh)
-    };
     let assert_missing = |error: delta_kernel::Error| {
         let source = match &error {
             delta_kernel::Error::Kernel(kernel) => Some(kernel),
@@ -574,8 +557,32 @@ async fn checkpoint_free_snapshot_requires_all_commits_after_its_base(
             "{error:?}"
         );
     };
-    assert_missing(fresh.build(&engine).unwrap_err());
-    let updated = refresh.build(&engine);
+    let build_fresh = || {
+        let builder = Snapshot::builder_for(table.table_root());
+        if pinned {
+            builder.at_version(6)
+        } else {
+            builder
+        }
+        .build(&engine)
+    };
+    assert_missing(build_fresh().unwrap_err());
+    table
+        .store()
+        .put(
+            &Path::from("_delta_log/_last_checkpoint"),
+            json!({"version": 4, "size": 1}).to_string().into(),
+        )
+        .await?;
+    assert_missing(build_fresh().unwrap_err());
+
+    let refresh = Snapshot::builder_from(base);
+    let updated = if pinned {
+        refresh.at_version(6)
+    } else {
+        refresh
+    }
+    .build(&engine);
     if missing <= 4 {
         assert_eq!(updated?.version(), 6);
     } else {
