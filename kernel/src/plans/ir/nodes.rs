@@ -15,6 +15,7 @@ use crate::expressions::{ColumnName, ExpressionRef, PredicateRef, Scalar, Struct
 use crate::schema::{
     DataType, PrimitiveType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref,
 };
+use crate::table_properties::ParquetCompressionCodec;
 use crate::utils::CollectInto;
 use crate::{FileMeta, KernelError, KernelResult};
 
@@ -124,7 +125,8 @@ pub struct WriteJson {
 ///
 /// `write_schema` covers every input column and supplies file metadata, including Parquet field
 /// IDs. Field order, names, types (including nested fields), and nullability must match. The
-/// engine chooses compression and row-group sizing.
+/// engine must honor explicit compression and data-page choices; it chooses unspecified physical
+/// options, compression levels and row-group sizing.
 /// The output is [`FILE_META_SCHEMA`] followed by the named `stats_agg` results in list order.
 /// Statistics cover all input rows using the usual [`Agg`] null semantics. Inputs must bind
 /// identical statistics schemas, including metadata.
@@ -150,10 +152,17 @@ pub struct WriteParquet {
     pub overwrite: bool,
     /// Whether all rows from each input must precede rows from the next input.
     pub ordered: bool,
+    /// Compression codec, or `None` for engine policy. Explicit uncompressed output is distinct
+    /// from leaving the codec unspecified. Compression levels remain engine policy.
+    pub compression_codec: Option<ParquetCompressionCodec>,
+    /// Data-page format, or `None` for engine policy. This describes pages rather than the Parquet
+    /// footer version.
+    pub data_page_format: Option<ParquetDataPageFormat>,
 }
 
 impl WriteParquet {
     /// Configures a single-file write with no statistics, overwrite, or input ordering.
+    /// Compression and data-page format default to engine policy.
     pub fn new(write_schema: SchemaRef, file_path: Url) -> Self {
         Self {
             output_schema: FILE_META_SCHEMA.clone(),
@@ -162,6 +171,8 @@ impl WriteParquet {
             file_path,
             overwrite: false,
             ordered: false,
+            compression_codec: None,
+            data_page_format: None,
         }
     }
 
@@ -183,6 +194,18 @@ impl WriteParquet {
         self
     }
 
+    /// Sets the compression codec, leaving compression levels to the engine.
+    pub fn with_compression_codec(mut self, codec: ParquetCompressionCodec) -> Self {
+        self.compression_codec = Some(codec);
+        self
+    }
+
+    /// Sets the format of data pages.
+    pub fn with_data_page_format(mut self, format: ParquetDataPageFormat) -> Self {
+        self.data_page_format = Some(format);
+        self
+    }
+
     /// Builds an ungrouped aggregate from the statistics and resolved output schema.
     pub fn to_aggregate(&self) -> KernelResult<Aggregate> {
         let (names, aggs): (Vec<_>, Vec<_>) = self
@@ -196,6 +219,16 @@ impl WriteParquet {
             schema: self.output_schema.project(&names)?,
         })
     }
+}
+
+/// Format of Parquet data pages emitted by a write. This describes pages rather than Delta's
+/// writer protocol version or the Parquet footer version.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum ParquetDataPageFormat {
+    /// DataPageV1 pages, compatible with Parquet format `1.0.0`.
+    DataPageV1,
+    /// DataPageV2 pages, compatible with Parquet format `2.MINOR.PATCH`.
+    DataPageV2,
 }
 
 /// A named aggregate statistic produced by [`WriteParquet`].
