@@ -7,18 +7,23 @@ mod dv;
 mod removefile;
 mod utils;
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 pub(super) use addfile::{validate_add_files, validate_no_clustering_providers_set};
 use derive_more::Constructor;
 pub(super) use dv::validate_dv_matched_files;
 pub(super) use removefile::validate_remove_files;
+use utils::columns_and_types_from_schema;
 
 use crate::engine_data::{
     FilteredEngineData, FilteredRowVisitor, GetData, RowIndexIterator, RowVisitor,
+    TypedGetData as _,
 };
-use crate::expressions::ColumnName;
+use crate::expressions::{ColumnName, column_name};
+use crate::scan::log_replay::PATH_NAME;
+use crate::scan::scan_row_schema;
 use crate::schema::{ColumnNamesAndTypes, DataType};
 use crate::utils::require;
 use crate::{EngineData, KernelError, KernelResult};
@@ -166,6 +171,53 @@ impl FilteredRowVisitor for StagedDataValidator<'_> {
         rows: RowIndexIterator<'_>,
     ) -> KernelResult<()> {
         self.validate_rows(rows, getters)
+    }
+}
+
+/// Fails unless the `path` of each selected remove and DV-update row is in `read_files`. The
+/// paths are compared as exact strings.
+pub(super) fn validate_removed_paths_are_read(
+    removes: &[FilteredEngineData],
+    dv_matched_files: &[FilteredEngineData],
+    read_files: &HashSet<&str>,
+) -> KernelResult<()> {
+    static PATH_COLUMNS: LazyLock<KernelResult<ColumnNamesAndTypes>> = LazyLock::new(|| {
+        columns_and_types_from_schema(&scan_row_schema(), vec![column_name!(PATH_NAME)])
+    });
+    let columns = PATH_COLUMNS.as_ref().map_err(|error| {
+        KernelError::internal_error(format!(
+            "The path column must exist in the scan-row schema: {error}"
+        ))
+    })?;
+    let validator = || {
+        StagedDataValidator::new(
+            columns,
+            vec![Box::new(ReadPathValidation { read_files }) as Box<dyn Validation + '_>],
+        )
+    };
+    validator().validate_selected_rows(removes)?;
+    validator().validate_selected_rows(dv_matched_files)
+}
+
+/// Checks that the `path` of a row is one of the read files.
+struct ReadPathValidation<'a> {
+    read_files: &'a HashSet<&'a str>,
+}
+
+impl Validation for ReadPathValidation<'_> {
+    fn validate_row<'a>(
+        &mut self,
+        row: usize,
+        getters: &[&'a dyn GetData<'a>],
+    ) -> KernelResult<()> {
+        let path: &str = getters[0].get(row, PATH_NAME)?;
+        require!(
+            self.read_files.contains(path),
+            KernelError::invalid_transaction_state(format!(
+                "The transaction removes or updates '{path}', but its read files don't include it"
+            ))
+        );
+        Ok(())
     }
 }
 

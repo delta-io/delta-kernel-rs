@@ -795,11 +795,16 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         Ok(())
     }
 
-    /// Checks the declared reads against the blind-append flag.
+    /// Checks the declared reads against the read snapshot, the blind-append flag and the staged
+    /// file changes.
     fn validate_reads(&self) -> KernelResult<()> {
-        self.state
-            .reads
-            .validate_declaration(self.state.is_blind_append)
+        let rewrites_files = self.staged_data_changes.has_selected_removes()
+            || self.staged_data_changes.has_dv_updates();
+        self.state.reads.validate_for_commit(
+            self.state.read_snapshot_opt.as_deref(),
+            self.state.is_blind_append,
+            rewrites_files,
+        )
     }
 
     /// Validate the staged manifest write, if any. A root-manifest-file commit must carry no data

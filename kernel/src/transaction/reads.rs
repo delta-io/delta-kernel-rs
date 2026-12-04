@@ -1,6 +1,6 @@
 //! What a transaction read, as the engine declares it for conflict detection.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
@@ -10,7 +10,8 @@ use crate::expressions::{
     JunctionPredicate, JunctionPredicateOp, MapToStructOptions, Predicate, PredicateRef,
 };
 use crate::scan::Scan;
-use crate::schema::{SchemaRef, StructField, StructType};
+use crate::schema::{DataType, SchemaRef, StructField, StructType};
+use crate::snapshot::Snapshot;
 use crate::{KernelError, KernelResult, Version};
 
 /// The reads of a transaction: the part of the table it read, and the app IDs whose `txn` version
@@ -67,11 +68,38 @@ impl Reads {
         &self.app_ids
     }
 
-    /// Fails unless a blind append declares `ReadScope::Nothing`.
-    pub(crate) fn validate_declaration(&self, is_blind_append: bool) -> KernelResult<()> {
+    /// Checks the parts of the declaration that don't depend on the staged files: the blind-append
+    /// scope, and the snapshot and partition schema of a `Files` scope. `read_snapshot` is `None`
+    /// for a create-table transaction, which has nothing to compare.
+    pub(crate) fn validate_declaration(
+        &self,
+        read_snapshot: Option<&Snapshot>,
+        is_blind_append: bool,
+    ) -> KernelResult<()> {
         if is_blind_append && self.scope != ReadScope::Nothing {
             return Err(KernelError::invalid_transaction_state(
                 "A blind append reads nothing, so its read scope must be ReadScope::Nothing",
+            ));
+        }
+        if let (ReadScope::Files(files), Some(read_snapshot)) = (&self.scope, read_snapshot) {
+            files.validate_declared(read_snapshot)?;
+        }
+        Ok(())
+    }
+
+    /// Checks the declaration at commit. `rewrites_files` is true when the transaction removes a
+    /// file or updates a deletion vector.
+    pub(crate) fn validate_for_commit(
+        &self,
+        read_snapshot: Option<&Snapshot>,
+        is_blind_append: bool,
+        rewrites_files: bool,
+    ) -> KernelResult<()> {
+        self.validate_declaration(read_snapshot, is_blind_append)?;
+        if self.scope == ReadScope::Nothing && rewrites_files {
+            return Err(KernelError::invalid_transaction_state(
+                "A transaction that removes a file or updates a deletion vector must declare the \
+                 files that it read",
             ));
         }
         Ok(())
@@ -217,6 +245,66 @@ impl ReadFiles {
     pub(crate) fn map_to_struct_options(&self) -> &MapToStructOptions {
         &self.map_to_struct_options
     }
+
+    /// Fails unless the files come from a scan of `read_snapshot`, and their partition schema and
+    /// partition predicate match the table.
+    fn validate_declared(&self, read_snapshot: &Snapshot) -> KernelResult<()> {
+        let (version, table_root) = &self.scan_snapshot;
+        if *version != read_snapshot.version() || table_root != read_snapshot.table_root() {
+            return Err(KernelError::invalid_transaction_state(format!(
+                "The read files come from a scan of version {version} at {table_root}, but \
+                 the transaction reads version {} at {}",
+                read_snapshot.version(),
+                read_snapshot.table_root(),
+            )));
+        }
+        ensure_partition_schema_matches(read_snapshot, &self.partition_schema)?;
+        self.ensure_predicate_on_partition_columns()
+    }
+
+    /// Fails unless the partition predicate references only partition columns. The plans evaluate
+    /// it against the partition values by physical name. An executor may evaluate a missing column
+    /// to NULL, which drops winner adds that should match.
+    fn ensure_predicate_on_partition_columns(&self) -> KernelResult<()> {
+        let Some(predicate) = &self.partition_predicate else {
+            return Ok(());
+        };
+        for column in predicate.references() {
+            let is_partition_column =
+                matches!(column.path(), [name] if self.partition_schema.contains(name));
+            if !is_partition_column {
+                return Err(KernelError::invalid_transaction_state(format!(
+                    "The partition predicate references {column}, which is not a partition column"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Fails unless `partition_schema` has the physical partition columns of `read_snapshot`, by name
+/// and data type. The plans compare partition values by name, so a different schema would drop
+/// the winner adds that should match.
+fn ensure_partition_schema_matches(
+    read_snapshot: &Snapshot,
+    partition_schema: &StructType,
+) -> KernelResult<()> {
+    let table: BTreeMap<&str, &DataType> = read_snapshot
+        .table_configuration()
+        .physical_partition_fields()
+        .map(|(field, physical_name)| (physical_name, field.data_type()))
+        .collect();
+    let scope: BTreeMap<&str, &DataType> = partition_schema
+        .fields()
+        .map(|field| (field.name().as_str(), field.data_type()))
+        .collect();
+    if table != scope {
+        return Err(KernelError::invalid_transaction_state(
+            "The partition columns of the read files do not match the table's physical partition \
+             columns, by name and data type",
+        ));
+    }
+    Ok(())
 }
 
 /// Pushes the conjuncts of `predicate` that reference only the partition columns in `names`.

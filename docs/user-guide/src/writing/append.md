@@ -342,8 +342,9 @@ If another writer commits first, `commit` returns a conflicted transaction. Kern
 the winning commits. Your connector decides whether to rebase and retry.
 
 Before you commit, call [`Transaction::set_reads`] to declare what the transaction read. The call
-returns an error when a blind append declares a scope other than `ReadScope::Nothing`. A `Files`
-scope lists every file that the scans returned, not only the files that the transaction changes.
+returns an error when the declared scope doesn't match the transaction, so check its result. A
+`Files` scope lists every file that the scans returned, not only the files that the transaction
+changes. It must include each file that the transaction removes or updates, or the commit fails.
 Without a declaration, the transaction reads the whole table. A blind append reads nothing by
 default. A transaction that runs more than one scan of the table, such as a MERGE whose source reads
 the same table, must declare the whole table, because the files of one scan don't cover the other
