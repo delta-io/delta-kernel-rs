@@ -1,0 +1,13 @@
+{
+  "versions": 7,
+  "commitPresenceMasks": 128,
+  "compactedPresenceMasks": 16,
+  "checkpointRoots": [
+    null,
+    2
+  ],
+  "queries": 28672,
+  "plans": 12714,
+  "compactedPlans": 5184,
+  "inventories": 4096
+}

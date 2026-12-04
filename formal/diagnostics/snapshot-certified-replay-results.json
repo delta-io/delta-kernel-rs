@@ -1,0 +1,41 @@
+{
+  "kernelRevision": "074aebc7599eb98bd326c2c265e48984912701ad",
+  "protocol": {
+    "repository": "https://github.com/delta-io/delta",
+    "commit": "283a5c547ad1b8f34edb077bf1df5a4fea9ab945",
+    "path": "PROTOCOL.md",
+    "sha256": "5027f2051eae8e88bc0feb7b39078a129a0dc11cfce0132faeea6bd846a844f9",
+    "license": "Apache-2.0"
+  },
+  "contract": "SnapshotOutput.Correct",
+  "bounds": {
+    "cases": 16,
+    "commits": 12,
+    "seed": 0,
+    "batchSizes": [
+      1,
+      2,
+      1024
+    ],
+    "layouts": [
+      "json",
+      "checkpoint",
+      "crc",
+      "checkpoint-crc"
+    ],
+    "storageOnly": false,
+    "incrementalOnly": false,
+    "githubIssuesOnly": false
+  },
+  "histories": 28,
+  "matchingRuns": 300,
+  "differences": 0,
+  "certifiedSnapshots": 9657,
+  "loadQueries": 0,
+  "availableLoads": 0,
+  "unavailableLoads": 0,
+  "optionalLoads": 0,
+  "checksumLoads": 0,
+  "advancedChecksums": 0,
+  "incrementalCoverage": {}
+}

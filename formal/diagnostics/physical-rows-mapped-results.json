@@ -1,0 +1,59 @@
+{
+  "kernelRevision": "074aebc7599eb98bd326c2c265e48984912701ad",
+  "protocol": {
+    "repository": "https://github.com/delta-io/delta",
+    "commit": "283a5c547ad1b8f34edb077bf1df5a4fea9ab945",
+    "path": "PROTOCOL.md",
+    "sha256": "5027f2051eae8e88bc0feb7b39078a129a0dc11cfce0132faeea6bd846a844f9",
+    "license": "Apache-2.0"
+  },
+  "bounds": {
+    "profiles": [
+      "small"
+    ],
+    "masks": [
+      0,
+      5,
+      10,
+      15
+    ],
+    "forms": [
+      "json",
+      "v1",
+      "v2-json",
+      "v2-parquet"
+    ],
+    "mappings": [
+      "name",
+      "id"
+    ],
+    "batchSizes": [
+      1,
+      1024
+    ],
+    "encodings": [
+      "array/bitset",
+      "run"
+    ],
+    "locations": [
+      "inline",
+      "relative-uuid"
+    ],
+    "includeKnownCleanup": false,
+    "scenarioLimit": null
+  },
+  "counts": {
+    "scenarios": 128,
+    "runs": 256,
+    "loadQueries": 4736,
+    "availableLoads": 4736,
+    "optionalLoads": 0,
+    "unavailableLoads": 0,
+    "checksumLoads": 1664,
+    "advancedChecksums": 1280,
+    "rowComparisons": 4736,
+    "checkpointLoads": 3456
+  },
+  "differences": 0,
+  "failures": []
+}

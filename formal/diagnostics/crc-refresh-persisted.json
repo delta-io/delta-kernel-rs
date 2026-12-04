@@ -1,0 +1,135 @@
+{
+  "commits": [
+    [
+      {
+        "protocol": {
+          "minReaderVersion": 3,
+          "minWriterVersion": 7,
+          "readerFeatures": [
+            "deletionVectors"
+          ],
+          "writerFeatures": [
+            "deletionVectors",
+            "domainMetadata"
+          ]
+        }
+      },
+      {
+        "metaData": {
+          "id": "00000000-0000-0000-0000-000000000001",
+          "name": null,
+          "description": null,
+          "format": {
+            "provider": "parquet",
+            "options": {}
+          },
+          "schemaString": "{\"type\": \"struct\", \"fields\": [{\"name\": \"id\", \"type\": \"long\", \"nullable\": true, \"metadata\": {}}]}",
+          "partitionColumns": [],
+          "configuration": {},
+          "createdTime": 0
+        }
+      }
+    ],
+    [
+      {
+        "add": {
+          "path": "a.parquet",
+          "size": 101,
+          "modificationTime": 1001,
+          "partitionValues": {},
+          "dataChange": true,
+          "stats": "{\"numRecords\": 10}"
+        }
+      },
+      {
+        "commitInfo": {
+          "operation": "WRITE"
+        }
+      }
+    ],
+    [
+      {
+        "add": {
+          "path": "a.parquet",
+          "size": 101,
+          "modificationTime": 1001,
+          "partitionValues": {},
+          "dataChange": false,
+          "stats": "{\"numRecords\": 10, \"minValues\": {\"id\": 0}, \"maxValues\": {\"id\": 0}, \"nullCount\": {\"id\": 0}}"
+        }
+      },
+      {
+        "commitInfo": {
+          "operation": "WRITE"
+        }
+      }
+    ]
+  ],
+  "layout": "json",
+  "timeline": [
+    {
+      "publishedThrough": 2,
+      "storage": {
+        "commitVersions": [
+          0,
+          1,
+          2
+        ],
+        "checkpoints": [],
+        "checksums": [
+          {
+            "version": 1,
+            "contents": {
+              "numFiles": 1,
+              "tableSizeBytes": 101,
+              "numProtocol": 1,
+              "numMetadata": 1,
+              "protocol": {
+                "minReaderVersion": 3,
+                "minWriterVersion": 7,
+                "readerFeatures": [
+                  "deletionVectors"
+                ],
+                "writerFeatures": [
+                  "deletionVectors",
+                  "domainMetadata"
+                ]
+              },
+              "metadata": {
+                "id": "00000000-0000-0000-0000-000000000001",
+                "name": null,
+                "description": null,
+                "format": {
+                  "provider": "parquet",
+                  "options": {}
+                },
+                "schemaString": "{\"type\": \"struct\", \"fields\": [{\"name\": \"id\", \"type\": \"long\", \"nullable\": true, \"metadata\": {}}]}",
+                "partitionColumns": [],
+                "configuration": {},
+                "createdTime": 0
+              }
+            }
+          }
+        ]
+      },
+      "loads": [
+        {
+          "id": "control",
+          "targetVersion": 2,
+          "crcReplay": false
+        },
+        {
+          "id": "write",
+          "targetVersion": 2,
+          "crcReplay": true,
+          "writeChecksum": true
+        },
+        {
+          "id": "reload",
+          "targetVersion": 2,
+          "crcReplay": false
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,1044 @@
+{
+  "request": {
+    "writeProgram": {
+      "properties": {},
+      "steps": [
+        {
+          "kind": "append",
+          "rows": [
+            null,
+            1,
+            1
+          ],
+          "transaction": {
+            "appId": "writer",
+            "version": 0
+          }
+        },
+        {
+          "kind": "delete-all",
+          "transaction": {
+            "appId": "writer",
+            "version": 1
+          },
+          "checkpoint": true
+        }
+      ]
+    }
+  },
+  "actual": {
+    "checkpoints": [
+      {
+        "parts": [
+          [
+            {
+              "txn": {
+                "appId": "writer",
+                "lastUpdated": 1794518963506,
+                "version": 1
+              }
+            },
+            {
+              "remove": {
+                "dataChange": true,
+                "deletionTimestamp": 1794518963506,
+                "extendedFileMetadata": true,
+                "partitionValues": {},
+                "path": "43db68e5-3da1-4607-8255-59388173409c.parquet",
+                "size": 290,
+                "stats": "{\"numRecords\":3,\"nullCount\":{\"id\":1},\"minValues\":{\"id\":1},\"maxValues\":{\"id\":1},\"tightBounds\":true}"
+              }
+            },
+            {
+              "protocol": {
+                "minReaderVersion": 3,
+                "minWriterVersion": 7,
+                "readerFeatures": [],
+                "writerFeatures": []
+              }
+            },
+            {
+              "metaData": {
+                "configuration": {},
+                "createdTime": 1794518963439,
+                "format": {
+                  "options": {},
+                  "provider": "parquet"
+                },
+                "id": "b94713f9-abcf-4ce0-a999-a7e47d1c8ad5",
+                "partitionColumns": [],
+                "schemaString": "{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}}]}"
+              }
+            }
+          ]
+        ],
+        "spec": "v1",
+        "version": 2
+      }
+    ],
+    "checksums": [],
+    "commits": [
+      [
+        {
+          "commitInfo": {
+            "engineInfo": "protocol-conformance",
+            "kernelVersion": "v0.30.1",
+            "operation": "CREATE TABLE",
+            "operationParameters": {},
+            "timestamp": 1794518963440,
+            "txnId": "48663c17-ec56-4e6c-864f-b83ee9d2a4b4"
+          }
+        },
+        {
+          "protocol": {
+            "minReaderVersion": 3,
+            "minWriterVersion": 7,
+            "readerFeatures": [],
+            "writerFeatures": []
+          }
+        },
+        {
+          "metaData": {
+            "configuration": {},
+            "createdTime": 1794518963439,
+            "format": {
+              "options": {},
+              "provider": "parquet"
+            },
+            "id": "b94713f9-abcf-4ce0-a999-a7e47d1c8ad5",
+            "partitionColumns": [],
+            "schemaString": "{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}}]}"
+          }
+        }
+      ],
+      [
+        {
+          "commitInfo": {
+            "engineInfo": "protocol-conformance",
+            "kernelVersion": "v0.30.1",
+            "operation": "WRITE",
+            "operationParameters": {},
+            "timestamp": 1794518963452,
+            "txnId": "078f2acc-7cd0-46e6-a35d-d09778ea4252"
+          }
+        },
+        {
+          "add": {
+            "dataChange": true,
+            "modificationTime": 1794518963455,
+            "partitionValues": {},
+            "path": "43db68e5-3da1-4607-8255-59388173409c.parquet",
+            "size": 290,
+            "stats": "{\"numRecords\":3,\"nullCount\":{\"id\":1},\"minValues\":{\"id\":1},\"maxValues\":{\"id\":1},\"tightBounds\":true}"
+          }
+        },
+        {
+          "txn": {
+            "appId": "writer",
+            "lastUpdated": 1794518963452,
+            "version": 0
+          }
+        }
+      ],
+      [
+        {
+          "commitInfo": {
+            "engineInfo": "protocol-conformance",
+            "kernelVersion": "v0.30.1",
+            "operation": "DELETE",
+            "operationParameters": {},
+            "timestamp": 1794518963506,
+            "txnId": "8acdc9f5-032c-4127-8a77-e56028bd457a"
+          }
+        },
+        {
+          "txn": {
+            "appId": "writer",
+            "lastUpdated": 1794518963506,
+            "version": 1
+          }
+        },
+        {
+          "remove": {
+            "dataChange": true,
+            "deletionTimestamp": 1794518963506,
+            "extendedFileMetadata": true,
+            "partitionValues": {},
+            "path": "43db68e5-3da1-4607-8255-59388173409c.parquet",
+            "size": 290,
+            "stats": "{\"numRecords\":3,\"nullCount\":{\"id\":1},\"minValues\":{\"id\":1},\"maxValues\":{\"id\":1},\"tightBounds\":true}"
+          }
+        }
+      ]
+    ],
+    "creationClock": {
+      "finished": 1794518963445,
+      "started": 1794518963436
+    },
+    "historical": [
+      {
+        "rows": [],
+        "snapshot": {
+          "activeFiles": [],
+          "domains": {},
+          "fileMetrics": {
+            "numFiles": 0,
+            "tableSizeBytes": 0
+          },
+          "metadata": {
+            "configuration": {},
+            "createdTime": 1794518963439,
+            "description": null,
+            "format": {
+              "options": {},
+              "provider": "parquet"
+            },
+            "id": "b94713f9-abcf-4ce0-a999-a7e47d1c8ad5",
+            "name": null,
+            "partitionColumns": [],
+            "schema": {
+              "fields": [
+                {
+                  "metadata": {},
+                  "name": "id",
+                  "nullable": true,
+                  "type": "long"
+                }
+              ],
+              "type": "struct"
+            }
+          },
+          "protocol": {
+            "minReaderVersion": 3,
+            "minWriterVersion": 7,
+            "readerFeatures": [],
+            "writerFeatures": []
+          },
+          "tombstones": [],
+          "transactions": {
+            "writer": null
+          },
+          "version": 0
+        }
+      },
+      {
+        "rows": [
+          null,
+          1,
+          1
+        ],
+        "snapshot": {
+          "activeFiles": [
+            {
+              "dvId": null,
+              "modificationTime": 1794518963455,
+              "partitionValues": {},
+              "path": "43db68e5-3da1-4607-8255-59388173409c.parquet",
+              "size": 290,
+              "stats": {
+                "maxValues": {
+                  "id": 1
+                },
+                "minValues": {
+                  "id": 1
+                },
+                "nullCount": {
+                  "id": 1
+                },
+                "numRecords": 3,
+                "tightBounds": true
+              }
+            }
+          ],
+          "domains": {},
+          "fileMetrics": {
+            "numFiles": 1,
+            "tableSizeBytes": 290
+          },
+          "metadata": {
+            "configuration": {},
+            "createdTime": 1794518963439,
+            "description": null,
+            "format": {
+              "options": {},
+              "provider": "parquet"
+            },
+            "id": "b94713f9-abcf-4ce0-a999-a7e47d1c8ad5",
+            "name": null,
+            "partitionColumns": [],
+            "schema": {
+              "fields": [
+                {
+                  "metadata": {},
+                  "name": "id",
+                  "nullable": true,
+                  "type": "long"
+                }
+              ],
+              "type": "struct"
+            }
+          },
+          "protocol": {
+            "minReaderVersion": 3,
+            "minWriterVersion": 7,
+            "readerFeatures": [],
+            "writerFeatures": []
+          },
+          "tombstones": [],
+          "transactions": {
+            "writer": 0
+          },
+          "version": 1
+        }
+      },
+      {
+        "rows": [],
+        "snapshot": {
+          "activeFiles": [],
+          "domains": {},
+          "fileMetrics": {
+            "numFiles": 0,
+            "tableSizeBytes": 0
+          },
+          "metadata": {
+            "configuration": {},
+            "createdTime": 1794518963439,
+            "description": null,
+            "format": {
+              "options": {},
+              "provider": "parquet"
+            },
+            "id": "b94713f9-abcf-4ce0-a999-a7e47d1c8ad5",
+            "name": null,
+            "partitionColumns": [],
+            "schema": {
+              "fields": [
+                {
+                  "metadata": {},
+                  "name": "id",
+                  "nullable": true,
+                  "type": "long"
+                }
+              ],
+              "type": "struct"
+            }
+          },
+          "protocol": {
+            "minReaderVersion": 3,
+            "minWriterVersion": 7,
+            "readerFeatures": [],
+            "writerFeatures": []
+          },
+          "tombstones": [
+            {
+              "deletionTimestamp": 1794518963506,
+              "dvId": null,
+              "path": "43db68e5-3da1-4607-8255-59388173409c.parquet"
+            }
+          ],
+          "transactions": {
+            "writer": 1
+          },
+          "version": 2
+        }
+      }
+    ],
+    "outcomes": [
+      {
+        "committed": true,
+        "finished": 1794518963457,
+        "started": 1794518963452,
+        "step": 0,
+        "version": 1
+      },
+      {
+        "committed": true,
+        "finished": 1794518963510,
+        "started": 1794518963506,
+        "step": 1,
+        "version": 2
+      }
+    ],
+    "physicalFiles": [
+      {
+        "path": "43db68e5-3da1-4607-8255-59388173409c.parquet",
+        "rows": [
+          null,
+          1,
+          1
+        ],
+        "size": 290
+      }
+    ],
+    "probes": [
+      {
+        "rows": [],
+        "snapshot": {
+          "activeFiles": [],
+          "domains": {},
+          "fileMetrics": {
+            "numFiles": 0,
+            "tableSizeBytes": 0
+          },
+          "metadata": {
+            "configuration": {},
+            "createdTime": 1794518963439,
+            "description": null,
+            "format": {
+              "options": {},
+              "provider": "parquet"
+            },
+            "id": "b94713f9-abcf-4ce0-a999-a7e47d1c8ad5",
+            "name": null,
+            "partitionColumns": [],
+            "schema": {
+              "fields": [
+                {
+                  "metadata": {},
+                  "name": "id",
+                  "nullable": true,
+                  "type": "long"
+                }
+              ],
+              "type": "struct"
+            }
+          },
+          "protocol": {
+            "minReaderVersion": 3,
+            "minWriterVersion": 7,
+            "readerFeatures": [],
+            "writerFeatures": []
+          },
+          "tombstones": [],
+          "transactions": {
+            "writer": null
+          },
+          "version": 0
+        }
+      },
+      {
+        "cold": {
+          "rows": [
+            null,
+            1,
+            1
+          ],
+          "snapshot": {
+            "activeFiles": [
+              {
+                "dvId": null,
+                "modificationTime": 1794518963455,
+                "partitionValues": {},
+                "path": "43db68e5-3da1-4607-8255-59388173409c.parquet",
+                "size": 290,
+                "stats": {
+                  "maxValues": {
+                    "id": 1
+                  },
+                  "minValues": {
+                    "id": 1
+                  },
+                  "nullCount": {
+                    "id": 1
+                  },
+                  "numRecords": 3,
+                  "tightBounds": true
+                }
+              }
+            ],
+            "domains": {},
+            "fileMetrics": {
+              "numFiles": 1,
+              "tableSizeBytes": 290
+            },
+            "metadata": {
+              "configuration": {},
+              "createdTime": 1794518963439,
+              "description": null,
+              "format": {
+                "options": {},
+                "provider": "parquet"
+              },
+              "id": "b94713f9-abcf-4ce0-a999-a7e47d1c8ad5",
+              "name": null,
+              "partitionColumns": [],
+              "schema": {
+                "fields": [
+                  {
+                    "metadata": {},
+                    "name": "id",
+                    "nullable": true,
+                    "type": "long"
+                  }
+                ],
+                "type": "struct"
+              }
+            },
+            "protocol": {
+              "minReaderVersion": 3,
+              "minWriterVersion": 7,
+              "readerFeatures": [],
+              "writerFeatures": []
+            },
+            "tombstones": [],
+            "transactions": {
+              "writer": 0
+            },
+            "version": 1
+          }
+        },
+        "incremental": {
+          "rows": [
+            null,
+            1,
+            1
+          ],
+          "snapshot": {
+            "activeFiles": [
+              {
+                "dvId": null,
+                "modificationTime": 1794518963455,
+                "partitionValues": {},
+                "path": "43db68e5-3da1-4607-8255-59388173409c.parquet",
+                "size": 290,
+                "stats": {
+                  "maxValues": {
+                    "id": 1
+                  },
+                  "minValues": {
+                    "id": 1
+                  },
+                  "nullCount": {
+                    "id": 1
+                  },
+                  "numRecords": 3,
+                  "tightBounds": true
+                }
+              }
+            ],
+            "domains": {},
+            "fileMetrics": {
+              "numFiles": 1,
+              "tableSizeBytes": 290
+            },
+            "metadata": {
+              "configuration": {},
+              "createdTime": 1794518963439,
+              "description": null,
+              "format": {
+                "options": {},
+                "provider": "parquet"
+              },
+              "id": "b94713f9-abcf-4ce0-a999-a7e47d1c8ad5",
+              "name": null,
+              "partitionColumns": [],
+              "schema": {
+                "fields": [
+                  {
+                    "metadata": {},
+                    "name": "id",
+                    "nullable": true,
+                    "type": "long"
+                  }
+                ],
+                "type": "struct"
+              }
+            },
+            "protocol": {
+              "minReaderVersion": 3,
+              "minWriterVersion": 7,
+              "readerFeatures": [],
+              "writerFeatures": []
+            },
+            "tombstones": [],
+            "transactions": {
+              "writer": 0
+            },
+            "version": 1
+          }
+        },
+        "latest": {
+          "rows": [
+            null,
+            1,
+            1
+          ],
+          "snapshot": {
+            "activeFiles": [
+              {
+                "dvId": null,
+                "modificationTime": 1794518963455,
+                "partitionValues": {},
+                "path": "43db68e5-3da1-4607-8255-59388173409c.parquet",
+                "size": 290,
+                "stats": {
+                  "maxValues": {
+                    "id": 1
+                  },
+                  "minValues": {
+                    "id": 1
+                  },
+                  "nullCount": {
+                    "id": 1
+                  },
+                  "numRecords": 3,
+                  "tightBounds": true
+                }
+              }
+            ],
+            "domains": {},
+            "fileMetrics": {
+              "numFiles": 1,
+              "tableSizeBytes": 290
+            },
+            "metadata": {
+              "configuration": {},
+              "createdTime": 1794518963439,
+              "description": null,
+              "format": {
+                "options": {},
+                "provider": "parquet"
+              },
+              "id": "b94713f9-abcf-4ce0-a999-a7e47d1c8ad5",
+              "name": null,
+              "partitionColumns": [],
+              "schema": {
+                "fields": [
+                  {
+                    "metadata": {},
+                    "name": "id",
+                    "nullable": true,
+                    "type": "long"
+                  }
+                ],
+                "type": "struct"
+              }
+            },
+            "protocol": {
+              "minReaderVersion": 3,
+              "minWriterVersion": 7,
+              "readerFeatures": [],
+              "writerFeatures": []
+            },
+            "tombstones": [],
+            "transactions": {
+              "writer": 0
+            },
+            "version": 1
+          }
+        },
+        "originalBase": {
+          "rows": [
+            null,
+            1,
+            1
+          ],
+          "snapshot": {
+            "activeFiles": [
+              {
+                "dvId": null,
+                "modificationTime": 1794518963455,
+                "partitionValues": {},
+                "path": "43db68e5-3da1-4607-8255-59388173409c.parquet",
+                "size": 290,
+                "stats": {
+                  "maxValues": {
+                    "id": 1
+                  },
+                  "minValues": {
+                    "id": 1
+                  },
+                  "nullCount": {
+                    "id": 1
+                  },
+                  "numRecords": 3,
+                  "tightBounds": true
+                }
+              }
+            ],
+            "domains": {},
+            "fileMetrics": {
+              "numFiles": 1,
+              "tableSizeBytes": 290
+            },
+            "metadata": {
+              "configuration": {},
+              "createdTime": 1794518963439,
+              "description": null,
+              "format": {
+                "options": {},
+                "provider": "parquet"
+              },
+              "id": "b94713f9-abcf-4ce0-a999-a7e47d1c8ad5",
+              "name": null,
+              "partitionColumns": [],
+              "schema": {
+                "fields": [
+                  {
+                    "metadata": {},
+                    "name": "id",
+                    "nullable": true,
+                    "type": "long"
+                  }
+                ],
+                "type": "struct"
+              }
+            },
+            "protocol": {
+              "minReaderVersion": 3,
+              "minWriterVersion": 7,
+              "readerFeatures": [],
+              "writerFeatures": []
+            },
+            "tombstones": [],
+            "transactions": {
+              "writer": 0
+            },
+            "version": 1
+          }
+        },
+        "postCommit": {
+          "rows": [
+            null,
+            1,
+            1
+          ],
+          "snapshot": {
+            "activeFiles": [
+              {
+                "dvId": null,
+                "modificationTime": 1794518963455,
+                "partitionValues": {},
+                "path": "43db68e5-3da1-4607-8255-59388173409c.parquet",
+                "size": 290,
+                "stats": {
+                  "maxValues": {
+                    "id": 1
+                  },
+                  "minValues": {
+                    "id": 1
+                  },
+                  "nullCount": {
+                    "id": 1
+                  },
+                  "numRecords": 3,
+                  "tightBounds": true
+                }
+              }
+            ],
+            "domains": {},
+            "fileMetrics": {
+              "numFiles": 1,
+              "tableSizeBytes": 290
+            },
+            "metadata": {
+              "configuration": {},
+              "createdTime": 1794518963439,
+              "description": null,
+              "format": {
+                "options": {},
+                "provider": "parquet"
+              },
+              "id": "b94713f9-abcf-4ce0-a999-a7e47d1c8ad5",
+              "name": null,
+              "partitionColumns": [],
+              "schema": {
+                "fields": [
+                  {
+                    "metadata": {},
+                    "name": "id",
+                    "nullable": true,
+                    "type": "long"
+                  }
+                ],
+                "type": "struct"
+              }
+            },
+            "protocol": {
+              "minReaderVersion": 3,
+              "minWriterVersion": 7,
+              "readerFeatures": [],
+              "writerFeatures": []
+            },
+            "tombstones": [],
+            "transactions": {
+              "writer": 0
+            },
+            "version": 1
+          }
+        }
+      },
+      {
+        "cold": {
+          "rows": [],
+          "snapshot": {
+            "activeFiles": [],
+            "domains": {},
+            "fileMetrics": {
+              "numFiles": 0,
+              "tableSizeBytes": 0
+            },
+            "metadata": {
+              "configuration": {},
+              "createdTime": 1794518963439,
+              "description": null,
+              "format": {
+                "options": {},
+                "provider": "parquet"
+              },
+              "id": "b94713f9-abcf-4ce0-a999-a7e47d1c8ad5",
+              "name": null,
+              "partitionColumns": [],
+              "schema": {
+                "fields": [
+                  {
+                    "metadata": {},
+                    "name": "id",
+                    "nullable": true,
+                    "type": "long"
+                  }
+                ],
+                "type": "struct"
+              }
+            },
+            "protocol": {
+              "minReaderVersion": 3,
+              "minWriterVersion": 7,
+              "readerFeatures": [],
+              "writerFeatures": []
+            },
+            "tombstones": [
+              {
+                "deletionTimestamp": 1794518963506,
+                "dvId": null,
+                "path": "43db68e5-3da1-4607-8255-59388173409c.parquet"
+              }
+            ],
+            "transactions": {
+              "writer": 1
+            },
+            "version": 2
+          }
+        },
+        "incremental": {
+          "rows": [],
+          "snapshot": {
+            "activeFiles": [],
+            "domains": {},
+            "fileMetrics": {
+              "numFiles": 0,
+              "tableSizeBytes": 0
+            },
+            "metadata": {
+              "configuration": {},
+              "createdTime": 1794518963439,
+              "description": null,
+              "format": {
+                "options": {},
+                "provider": "parquet"
+              },
+              "id": "b94713f9-abcf-4ce0-a999-a7e47d1c8ad5",
+              "name": null,
+              "partitionColumns": [],
+              "schema": {
+                "fields": [
+                  {
+                    "metadata": {},
+                    "name": "id",
+                    "nullable": true,
+                    "type": "long"
+                  }
+                ],
+                "type": "struct"
+              }
+            },
+            "protocol": {
+              "minReaderVersion": 3,
+              "minWriterVersion": 7,
+              "readerFeatures": [],
+              "writerFeatures": []
+            },
+            "tombstones": [
+              {
+                "deletionTimestamp": 1794518963506,
+                "dvId": null,
+                "path": "43db68e5-3da1-4607-8255-59388173409c.parquet"
+              }
+            ],
+            "transactions": {
+              "writer": 1
+            },
+            "version": 2
+          }
+        },
+        "latest": {
+          "rows": [],
+          "snapshot": {
+            "activeFiles": [],
+            "domains": {},
+            "fileMetrics": {
+              "numFiles": 0,
+              "tableSizeBytes": 0
+            },
+            "metadata": {
+              "configuration": {},
+              "createdTime": 1794518963439,
+              "description": null,
+              "format": {
+                "options": {},
+                "provider": "parquet"
+              },
+              "id": "b94713f9-abcf-4ce0-a999-a7e47d1c8ad5",
+              "name": null,
+              "partitionColumns": [],
+              "schema": {
+                "fields": [
+                  {
+                    "metadata": {},
+                    "name": "id",
+                    "nullable": true,
+                    "type": "long"
+                  }
+                ],
+                "type": "struct"
+              }
+            },
+            "protocol": {
+              "minReaderVersion": 3,
+              "minWriterVersion": 7,
+              "readerFeatures": [],
+              "writerFeatures": []
+            },
+            "tombstones": [
+              {
+                "deletionTimestamp": 1794518963506,
+                "dvId": null,
+                "path": "43db68e5-3da1-4607-8255-59388173409c.parquet"
+              }
+            ],
+            "transactions": {
+              "writer": 1
+            },
+            "version": 2
+          }
+        },
+        "originalBase": {
+          "rows": [],
+          "snapshot": {
+            "activeFiles": [],
+            "domains": {},
+            "fileMetrics": {
+              "numFiles": 0,
+              "tableSizeBytes": 0
+            },
+            "metadata": {
+              "configuration": {},
+              "createdTime": 1794518963439,
+              "description": null,
+              "format": {
+                "options": {},
+                "provider": "parquet"
+              },
+              "id": "b94713f9-abcf-4ce0-a999-a7e47d1c8ad5",
+              "name": null,
+              "partitionColumns": [],
+              "schema": {
+                "fields": [
+                  {
+                    "metadata": {},
+                    "name": "id",
+                    "nullable": true,
+                    "type": "long"
+                  }
+                ],
+                "type": "struct"
+              }
+            },
+            "protocol": {
+              "minReaderVersion": 3,
+              "minWriterVersion": 7,
+              "readerFeatures": [],
+              "writerFeatures": []
+            },
+            "tombstones": [
+              {
+                "deletionTimestamp": 1794518963506,
+                "dvId": null,
+                "path": "43db68e5-3da1-4607-8255-59388173409c.parquet"
+              }
+            ],
+            "transactions": {
+              "writer": 1
+            },
+            "version": 2
+          }
+        },
+        "postCommit": {
+          "rows": [],
+          "snapshot": {
+            "activeFiles": [],
+            "domains": {},
+            "fileMetrics": {
+              "numFiles": 0,
+              "tableSizeBytes": 0
+            },
+            "metadata": {
+              "configuration": {},
+              "createdTime": 1794518963439,
+              "description": null,
+              "format": {
+                "options": {},
+                "provider": "parquet"
+              },
+              "id": "b94713f9-abcf-4ce0-a999-a7e47d1c8ad5",
+              "name": null,
+              "partitionColumns": [],
+              "schema": {
+                "fields": [
+                  {
+                    "metadata": {},
+                    "name": "id",
+                    "nullable": true,
+                    "type": "long"
+                  }
+                ],
+                "type": "struct"
+              }
+            },
+            "protocol": {
+              "minReaderVersion": 3,
+              "minWriterVersion": 7,
+              "readerFeatures": [],
+              "writerFeatures": []
+            },
+            "tombstones": [
+              {
+                "deletionTimestamp": 1794518963506,
+                "dvId": null,
+                "path": "43db68e5-3da1-4607-8255-59388173409c.parquet"
+              }
+            ],
+            "transactions": {
+              "writer": 1
+            },
+            "version": 2
+          }
+        }
+      }
+    ]
+  },
+  "reason": "emitted checkpoint/checksum violates protocol contents",
+  "validation": {
+    "error": {
+      "kind": "input",
+      "message": "checkpoint Remove records must omit stats and tags"
+    }
+  },
+  "checked": {
+    "snapshotComparisons": 14,
+    "rowComparisons": 14,
+    "commits": 2,
+    "legalHistories": 1,
+    "ictCommits": 0
+  }
+}

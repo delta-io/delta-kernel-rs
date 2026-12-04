@@ -1,0 +1,85 @@
+diff --git a/kernel/src/log_compaction/writer.rs b/kernel/src/log_compaction/writer.rs
+index c4d77f5f..f8449d6e 100644
+--- a/kernel/src/log_compaction/writer.rs
++++ b/kernel/src/log_compaction/writer.rs
+@@ -53,39 +53,35 @@ impl RetentionCalculator for LogCompactionWriter {
+ }
+ 
+ impl LogCompactionWriter {
+-    // TODO(#2337): re-enable log compaction once testing is sufficient
+     pub(crate) fn try_new(
+-        _snapshot: SnapshotRef,
+-        _start_version: Version,
+-        _end_version: Version,
++        snapshot: SnapshotRef,
++        start_version: Version,
++        end_version: Version,
+     ) -> KernelResult<Self> {
+-        Err(KernelError::unsupported(
+-            "Log compaction is not currently supported",
+-        ))
+-        // if start_version >= end_version {
+-        //     return Err(KernelError::generic(format!(
+-        //         "Invalid version range: end_version {end_version} must be greater than \
+-        //          start_version {start_version}"
+-        //     )));
+-        // }
+-        //
+-        // // We disallow log compaction if the Snapshot is not published. If we didn't, this
+-        // // could create gaps in the version history, thereby breaking old readers.
+-        // snapshot.log_segment().validate_published()?;
+-        //
+-        // // Compute the compaction path once during construction
+-        // let compaction_path = ParsedLogPath::new_log_compaction(
+-        //     snapshot.table_root(),
+-        //     start_version,
+-        //     end_version,
+-        // )?;
+-        //
+-        // Ok(Self {
+-        //     snapshot,
+-        //     start_version,
+-        //     end_version,
+-        //     compaction_path: compaction_path.location,
+-        // })
++        if start_version >= end_version {
++            return Err(KernelError::generic(format!(
++                "Invalid version range: end_version {end_version} must be greater than \
++                 start_version {start_version}"
++            )));
++        }
++
++        // We disallow log compaction if the Snapshot is not published. If we didn't, this
++        // could create gaps in the version history, thereby breaking old readers.
++        snapshot.log_segment().validate_published()?;
++
++        // Compute the compaction path once during construction
++        let compaction_path = ParsedLogPath::new_log_compaction(
++            snapshot.table_root(),
++            start_version,
++            end_version,
++        )?;
++
++        Ok(Self {
++            snapshot,
++            start_version,
++            end_version,
++            compaction_path: compaction_path.location,
++        })
+     }
+ 
+     /// Get the path where the compaction file will be written
+diff --git a/kernel/src/log_segment_files/mod.rs b/kernel/src/log_segment_files/mod.rs
+--- a/kernel/src/log_segment_files/mod.rs
++++ b/kernel/src/log_segment_files/mod.rs
+@@ -324,7 +324,5 @@
+             Commit | StagedCommit => self.output.ascending_commit_files.push(file),
+-            // TODO(#2337): re-enable log compaction once testing is sufficient
+-            // CompactedCommit { hi } if self.end_version.is_none_or(|end| hi <= end) => {
+-            //     self.output.ascending_compaction_files.push(file);
+-            // }
+-            // CompactedCommit { .. } => (), // Failed the bounds check above
++            CompactedCommit { hi } if self.end_version.is_none_or(|end| hi <= end) => {
++                self.output.ascending_compaction_files.push(file);
++            }
+             CompactedCommit { .. } => {
