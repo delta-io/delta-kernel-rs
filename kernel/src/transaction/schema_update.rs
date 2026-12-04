@@ -18,7 +18,8 @@ use crate::schema::{
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
     ColumnMappingMode, Operation, TableFeature, find_max_column_id_in_schema,
-    physical_to_logical_column_name_and_type, validate_column_mapping_id,
+    is_iceberg_allowed_type_change, physical_to_logical_column_name_and_type,
+    validate_column_mapping_id,
 };
 use crate::transaction::schema_evolution::build_evolved_table_config;
 use crate::transforms::{SchemaTransform, transform_output_type};
@@ -145,6 +146,9 @@ struct ValidationContext<'a> {
     /// `true` if the protocol supports `allowColumnDefaults`.
     column_defaults_supported: bool,
     type_widening_enabled: bool,
+    /// `true` if the protocol supports `icebergCompatV1` or `icebergCompatV2`. Then only the type
+    /// changes that Iceberg V2 allows are valid.
+    iceberg_widenings_only: bool,
     current_max_column_id: i64,
     /// All physical names in the current schema, at all levels.
     current_physical_names: HashSet<&'a str>,
@@ -189,6 +193,9 @@ impl<'a> ValidationContext<'a> {
                 .is_feature_supported(&TableFeature::AllowColumnDefaults),
             type_widening_enabled: table_config.is_feature_enabled(&TableFeature::TypeWidening)
                 || table_config.is_feature_enabled(&TableFeature::TypeWideningPreview),
+            iceberg_widenings_only: table_config
+                .is_feature_supported(&TableFeature::IcebergCompatV1)
+                || table_config.is_feature_supported(&TableFeature::IcebergCompatV2),
             current_max_column_id,
             current_physical_names,
         })
@@ -434,13 +441,14 @@ fn validate_type_change(
     collect_widenings(
         update.before.data_type(),
         update.after.data_type(),
+        context.iceberg_widenings_only,
         &mut Vec::new(),
         &mut widenings,
     )
     .map_err(|(from, to)| {
         KernelError::schema(format!(
-            "Cannot change the type of column '{path}' from {from} to {to}: only type widening \
-             is supported"
+            "Cannot change the type of column '{path}' from {from} to {to}: the table does not \
+             allow this type change"
         ))
     })?;
     if widenings.is_empty() {
@@ -464,11 +472,12 @@ fn validate_type_change(
 
 /// Walks `before` and `after` through arrays and maps and adds a `delta.typeChanges` entry
 /// to `out` for each widened primitive type. Returns the first pair of types that is not a
-/// widening. The walk stops at structs, because
-/// [`SchemaDiff`] compares their fields.
+/// widening. If `iceberg_only` is `true`, Iceberg V2 must also allow the widening. The walk stops
+/// at structs, because [`SchemaDiff`] compares their fields.
 fn collect_widenings<'t>(
     before: &'t DataType,
     after: &'t DataType,
+    iceberg_only: bool,
     field_path: &mut Vec<&'static str>,
     out: &mut Vec<serde_json::Value>,
 ) -> std::result::Result<(), (&'t DataType, &'t DataType)> {
@@ -476,21 +485,36 @@ fn collect_widenings<'t>(
         (DataType::Struct(_), DataType::Struct(_)) => Ok(()),
         (DataType::Array(b), DataType::Array(a)) => {
             field_path.push("element");
-            collect_widenings(b.element_type(), a.element_type(), field_path, out)?;
+            collect_widenings(
+                b.element_type(),
+                a.element_type(),
+                iceberg_only,
+                field_path,
+                out,
+            )?;
             field_path.pop();
             Ok(())
         }
         (DataType::Map(b), DataType::Map(a)) => {
             field_path.push("key");
-            collect_widenings(b.key_type(), a.key_type(), field_path, out)?;
+            collect_widenings(b.key_type(), a.key_type(), iceberg_only, field_path, out)?;
             field_path.pop();
             field_path.push("value");
-            collect_widenings(b.value_type(), a.value_type(), field_path, out)?;
+            collect_widenings(
+                b.value_type(),
+                a.value_type(),
+                iceberg_only,
+                field_path,
+                out,
+            )?;
             field_path.pop();
             Ok(())
         }
         (b, a) if b == a => Ok(()),
-        (DataType::Primitive(from), DataType::Primitive(to)) if is_legal_widening(from, to) => {
+        (DataType::Primitive(from), DataType::Primitive(to))
+            if is_legal_widening(from, to)
+                && (!iceberg_only || is_iceberg_allowed_type_change(before, after)) =>
+        {
             let mut entry = serde_json::json!({ "fromType": before, "toType": after });
             if !field_path.is_empty() {
                 entry["fieldPath"] = serde_json::Value::String(field_path.join("."));
@@ -505,13 +529,17 @@ fn collect_widenings<'t>(
 /// Returns `true` if Kernel accepts the change from `from` to `to` as a type widening. The two
 /// types must be different.
 fn is_legal_widening(from: &PrimitiveType, to: &PrimitiveType) -> bool {
-    use PrimitiveType::*;
     match (from, to) {
-        (Byte, Short | Integer | Long) | (Short, Integer | Long) | (Integer, Long) => true,
-        (Float, Double) => true,
-        (Date, TimestampNtz) => true,
+        (
+            PrimitiveType::Byte,
+            PrimitiveType::Short | PrimitiveType::Integer | PrimitiveType::Long,
+        )
+        | (PrimitiveType::Short, PrimitiveType::Integer | PrimitiveType::Long)
+        | (PrimitiveType::Integer, PrimitiveType::Long)
+        | (PrimitiveType::Float, PrimitiveType::Double)
+        | (PrimitiveType::Date, PrimitiveType::TimestampNtz) => true,
         // The scale cannot decrease, and the number of integer digits cannot decrease.
-        (Decimal(from), Decimal(to)) => {
+        (PrimitiveType::Decimal(from), PrimitiveType::Decimal(to)) => {
             to.scale() >= from.scale()
                 && to.precision() - to.scale() >= from.precision() - from.scale()
         }
@@ -787,7 +815,7 @@ mod tests {
             true,
         ));
         let mut entries = Vec::new();
-        collect_widenings(&before, &after, &mut Vec::new(), &mut entries).unwrap();
+        collect_widenings(&before, &after, false, &mut Vec::new(), &mut entries).unwrap();
         assert_eq!(
             entries,
             [
@@ -801,7 +829,7 @@ mod tests {
     fn illegal_change_inside_container_reports_offending_types() {
         let before = DataType::from(ArrayType::new(DataType::LONG, true));
         let after = DataType::from(ArrayType::new(DataType::INTEGER, true));
-        let err = collect_widenings(&before, &after, &mut Vec::new(), &mut Vec::new());
+        let err = collect_widenings(&before, &after, false, &mut Vec::new(), &mut Vec::new());
         assert_eq!(err, Err((&DataType::LONG, &DataType::INTEGER)));
     }
 
@@ -962,7 +990,7 @@ mod tests {
     ) -> KernelResult<Option<MetadataValue>> {
         let current = StructType::try_new([current]).unwrap();
         let target = StructType::try_new([target]).unwrap();
-        let mut reconciler = AnnotationReconciler::new(&current)?;
+        let mut reconciler = AnnotationReconciler::new(&current, TypeChanges::new())?;
         let schema = reconciler.transform_struct(&target)?.into_owned();
         Ok(schema
             .fields()
@@ -998,6 +1026,76 @@ mod tests {
             );
         } else {
             assert!(matches!(result, Err(KernelError::Schema(_))));
+        }
+    }
+
+    #[rstest]
+    #[case::int_to_long(DataType::INTEGER, DataType::LONG, true)]
+    #[case::float_to_double(DataType::FLOAT, DataType::DOUBLE, true)]
+    #[case::decimal_precision_up(decimal(10, 2).into(), decimal(12, 2).into(), true)]
+    #[case::date_to_timestamp_ntz(DataType::DATE, DataType::TIMESTAMP_NTZ, false)]
+    #[case::decimal_scale_up(decimal(10, 2).into(), decimal(12, 4).into(), false)]
+    fn iceberg_tables_accept_only_the_widenings_that_iceberg_allows(
+        #[case] before: DataType,
+        #[case] after: DataType,
+        #[case] accepted: bool,
+    ) {
+        let result = collect_widenings(&before, &after, true, &mut Vec::new(), &mut Vec::new());
+        assert_eq!(result.is_ok(), accepted);
+    }
+
+    fn old_entry() -> serde_json::Value {
+        json!({ "fromType": "byte", "toType": "short" })
+    }
+
+    fn new_entry() -> serde_json::Value {
+        json!({ "fromType": "short", "toType": "integer" })
+    }
+
+    fn field_with_history(history: Option<serde_json::Value>) -> StructField {
+        let field = field_with_id(1, &[]);
+        match history {
+            Some(history) => field.add_metadata([(
+                ColumnMetadataKey::TypeChanges.as_ref(),
+                MetadataValue::Other(history),
+            )]),
+            None => field,
+        }
+    }
+
+    #[rstest]
+    #[case::omitted_with_history(Some(json!([old_entry()])), None, Some(json!([old_entry(), new_entry()])))]
+    #[case::current_history(Some(json!([old_entry()])), Some(json!([old_entry()])), Some(json!([old_entry(), new_entry()])))]
+    #[case::current_plus_new(
+        Some(json!([old_entry()])),
+        Some(json!([old_entry(), new_entry()])),
+        Some(json!([old_entry(), new_entry()]))
+    )]
+    #[case::bogus_history(Some(json!([old_entry()])), Some(json!([new_entry()])), None)]
+    #[case::omitted_without_history(None, None, Some(json!([new_entry()])))]
+    #[case::new_without_history(None, Some(json!([new_entry()])), Some(json!([new_entry()])))]
+    fn type_change_history_has_each_new_entry_once(
+        #[case] current_history: Option<serde_json::Value>,
+        #[case] target_history: Option<serde_json::Value>,
+        #[case] expected: Option<serde_json::Value>,
+    ) {
+        let current = StructType::try_new([field_with_history(current_history)]).unwrap();
+        let target = StructType::try_new([field_with_history(target_history)]).unwrap();
+        let mut reconciler =
+            AnnotationReconciler::new(&current, TypeChanges::from([(1, vec![new_entry()])]))
+                .unwrap();
+
+        let result = reconciler.transform_struct(&target);
+        match expected {
+            Some(history) => {
+                let schema = result.unwrap().into_owned();
+                let field = schema.fields().next().unwrap();
+                assert_eq!(
+                    field.get_config_value(&ColumnMetadataKey::TypeChanges),
+                    Some(&MetadataValue::Other(history))
+                );
+            }
+            None => assert!(matches!(result, Err(KernelError::Schema(_)))),
         }
     }
 }
