@@ -12,10 +12,33 @@ Eligible small follow-up updates use incremental review. Use `/review full` to f
 code review after a redesign.
 
 Automatic reviews run inline when a non-draft PR is opened, reopened or marked ready for review.
-Pushes do not request another review. Comment commands require write-or-higher permission or an
-`AI_REVIEW_ALLOWLIST` entry. In the Actions "AI PR Review" workflow, users with write-or-higher
+With the optional final review App enabled, pushes also request a full review. Comment commands
+require write-or-higher permission or an `AI_REVIEW_ALLOWLIST` entry. In the Actions "AI PR Review" workflow, users with write-or-higher
 permission can also dispatch a run with `pr` and `full_review` (default `false`). Unknown comment
 options fail the run.
+
+## Final review App
+
+A maintainer can register a dedicated GitHub App (for example, `delta-kernel-final-review`).
+Disable webhooks, grant **Pull requests: Read and write**, and install the App on this repository.
+Set the Actions repository variable `FINAL_REVIEW_APP_ID` to the App's **client ID**, and the
+Actions secret `FINAL_REVIEW_APP_KEY` to its generated PEM private key. The workflow uses the
+existing AI gateway configuration. Enable stale approval dismissal in branch protection if a new
+push should invalidate approvals for merge purposes. The project still requires code-owner review.
+
+With the App configured, each eligible push or review request runs a full AI review. The App can
+approve an open, non-draft PR after the run publishes a complete review with zero remaining
+findings. It reads all public conversation comments, review bodies and inline comments, including
+outdated threads. Every thread must be resolved. A separate tool-free model checks requested fixes
+against the reviewed patch and pinned source around inline comments, including reverted files.
+The workflow sends this evidence to the configured gateway, validates quoted fixes against it,
+and rechecks the discussion and commit before submitting an approval pinned to that SHA.
+
+A scheduled workflow checks twice an hour for clean AI reviews waiting on unresolved threads.
+Once the last thread closes, it reruns the original authorized workflow. To retry immediately,
+or after GitHub's 30-day rerun window, post `/review full`. The Actions log records why the
+stamp was withheld. An unavailable review, missing evidence or changed discussion requires a fresh
+successful verification.
 
 ## Components
 
