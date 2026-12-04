@@ -283,6 +283,21 @@ fn clustering_statistics_identify_failing_physical_column(
 }
 
 #[test]
+fn summary_dispatch_reports_unknown_check_name() -> KernelResult<()> {
+    let checks: CheckList = vec![Box::new(AddFileFieldsCheck)];
+    let plan = build_plan(&[], &[], &checks, &STATS_SCHEMA)?;
+    let summary: CheckResults = SyncPlanExecutor::default().execute_plan_into(plan)?;
+    let error = summary.build_error("unknownCheck").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(r#"Unknown check: "unknownCheck""#),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
 fn common_input_schema_keeps_table_statistics_independently_of_checks() -> KernelResult<()> {
     let stats_schema = schema_ref! {
         nullable "numRecords": LONG,
@@ -297,7 +312,7 @@ fn common_input_schema_keeps_table_statistics_independently_of_checks() -> Kerne
         &DataType::from(stats_schema.clone()),
     );
     for check in [
-        Box::new(AddFileFieldsCheck) as Box<dyn StagedDataCheck>,
+        Box::new(AddFileFieldsCheck) as Box<dyn DynStagedDataCheck>,
         Box::new(AppendOnlyCheck),
     ] {
         let plan = build_plan(&[], &[], &[check], &stats_schema)?;

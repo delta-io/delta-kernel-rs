@@ -1,7 +1,26 @@
 //! Validates staged file actions for a declarative transaction.
 //!
-//! The plan aggregates each check's first failure into [`CheckResults`]. A present error struct
-//! remains a failure even if its fields are null. Validation follows the selected check order.
+//! The main components of this module are:
+//!
+//! 1. A shared plan builder ([`build_plan`]) which unions staged inputs and feeds them to checks.
+//! 2. Row-level checks ([`StagedDataCheck`]) which read the shared input schema and project errors
+//!    into fixed result slots declared in [`CheckResults`].
+//! 3. A shared validation function ([`validate_result`]) which interprets the typed summary using
+//!    the selected checks.
+//!
+//! ## Core Plan Shape
+//!
+//! The pre-commit validation plan has the following shape:
+//!
+//! 1. Validate staged schemas and select common input fields plus the table's statistics subtree,
+//!    then UNION staged adds and removes into a single input stream.
+//! 2. PROJECT a nullable error struct for each check, using its `project_error` expression.
+//!    Disabled checks retain their result slots with a null error struct.
+//! 3. AGGREGATE into a single summary row, taking the FIRST_NON_NULL error struct for each check.
+//!
+//! The plan output is decoded into [`CheckResults`]. A null error struct means the check passed;
+//! a present error struct means it failed, even when all its fields are null. [`validate_result`]
+//! examines the summary in selected-check order and returns the first failing check's error.
 
 mod checks;
 
@@ -17,7 +36,7 @@ use checks::{
 };
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
-use crate::expressions::{ColumnName, Expression, col, null_lit};
+use crate::expressions::{ColumnName, Expression, StructData, col, null_lit};
 use crate::plans::ir::nodes::{Agg, Aggregate};
 use crate::plans::{Plan, PlanBuilder, RelationRef};
 use crate::schema::{DataType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref};
@@ -25,7 +44,7 @@ use crate::struct_patch::StructPatchBuilder;
 use crate::{KernelError, KernelResult};
 
 /// Checks selected from the transaction's effective configuration, in validation order.
-pub(super) type CheckList = Vec<Box<dyn StagedDataCheck>>;
+pub(super) type CheckList = Vec<Box<dyn DynStagedDataCheck>>;
 
 /// One optional failure per check; several checks may fail in the same summary.
 #[derive(ToSchema, TryFromStructData)]
@@ -41,14 +60,38 @@ pub(super) struct CheckResults {
 ///
 /// Each check projects a null error struct if the check passed, or a present error struct if the
 /// check failed, even when all error fields are null.
+///
+/// A check's inputs must be present in [`INPUT_SCHEMA`]. Its [`NAME`](Self::NAME) must match its
+/// camelCase schema field in [`CheckResults`] and its dispatch in [`CheckResults::build_error`].
 pub(super) trait StagedDataCheck {
+    /// Typed details from a failing row, with conversion and schema derived from its fields.
+    type ErrorInfo: TryFrom<StructData, Error = KernelError> + ToSchema;
+
+    /// The camelCase schema field name in [`CheckResults`].
+    const NAME: &'static str;
+    /// Returns a null error struct for a passing row or a present error struct for a failing row.
+    fn project_error(&self) -> Expression;
+    /// Constructs an error from this check's typed failure payload.
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError>;
+}
+
+/// Provides a dyn-compatible interface for selecting and projecting typed checks.
+pub(super) trait DynStagedDataCheck {
     /// Returns this check's camelCase schema field name in [`CheckResults`].
     fn name(&self) -> &'static str;
     /// Returns an expression which projects a null error struct if the check passed, or a present
     /// error struct if the check failed.
     fn project_error(&self) -> Expression;
-    /// Constructs an error from this check's optional summary payload.
-    fn decode_error(&self, result: &mut CheckResults) -> KernelResult<Option<KernelError>>;
+}
+
+impl<C: StagedDataCheck> DynStagedDataCheck for C {
+    fn name(&self) -> &'static str {
+        C::NAME
+    }
+
+    fn project_error(&self) -> Expression {
+        StagedDataCheck::project_error(self)
+    }
 }
 
 /// Builds a declarative plan with a single-row summary containing results from the given `checks`.
@@ -56,7 +99,7 @@ pub(super) trait StagedDataCheck {
 pub(super) fn build_plan(
     adds: &[RelationRef],
     removes: &[RelationRef],
-    checks: &[Box<dyn StagedDataCheck>],
+    checks: &[Box<dyn DynStagedDataCheck>],
     stats_schema: &StructType,
 ) -> KernelResult<Plan> {
     if checks.is_empty() {
@@ -89,15 +132,38 @@ pub(super) fn build_plan(
 
 /// Returns the first failing check in selection order.
 pub(super) fn validate_result(
-    mut result: CheckResults,
-    checks: &[Box<dyn StagedDataCheck>],
+    result: CheckResults,
+    checks: &[Box<dyn DynStagedDataCheck>],
 ) -> KernelResult<()> {
     for check in checks {
-        if let Some(error) = check.decode_error(&mut result)? {
+        if let Some(error) = result.build_error(check.name())? {
             return Err(error);
         }
     }
     Ok(())
+}
+
+impl CheckResults {
+    fn build_error(&self, name: &str) -> KernelResult<Option<KernelError>> {
+        let error = match name {
+            AddFileFieldsCheck::NAME => self
+                .add_fields
+                .as_ref()
+                .map(AddFileFieldsCheck::build_error),
+            RemoveFileFieldsCheck::NAME => self
+                .remove_fields
+                .as_ref()
+                .map(RemoveFileFieldsCheck::build_error),
+            AppendOnlyCheck::NAME => self.append_only.as_ref().map(AppendOnlyCheck::build_error),
+            NumRecordsCheck::NAME => self.num_records.as_ref().map(NumRecordsCheck::build_error),
+            ClusteringStatsCheck::NAME => self
+                .clustering_stats
+                .as_ref()
+                .map(ClusteringStatsCheck::build_error),
+            _ => return Err(invalid_summary(format!("Unknown check: {name:?}"))),
+        };
+        error.transpose()
+    }
 }
 
 fn build_input(

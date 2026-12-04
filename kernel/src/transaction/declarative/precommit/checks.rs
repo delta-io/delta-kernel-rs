@@ -1,6 +1,6 @@
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
-use super::{CheckResults, StagedDataCheck, invalid_summary};
+use super::{StagedDataCheck, invalid_summary};
 use crate::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT};
 use crate::expressions::{ColumnName, Expression, Predicate, col, lit};
 use crate::schema::DataType;
@@ -24,9 +24,9 @@ pub(in crate::transaction::declarative) struct AddFileFieldsError {
 }
 
 impl StagedDataCheck for AddFileFieldsCheck {
-    fn name(&self) -> &'static str {
-        "addFields"
-    }
+    type ErrorInfo = AddFileFieldsError;
+
+    const NAME: &'static str = "addFields";
 
     fn project_error(&self) -> Expression {
         let is_failed = Predicate::and(
@@ -49,40 +49,34 @@ impl StagedDataCheck for AddFileFieldsCheck {
         )
     }
 
-    fn decode_error(&self, result: &mut CheckResults) -> KernelResult<Option<KernelError>> {
-        result
-            .add_fields
-            .take()
-            .map(|sample| {
-                let context = file_context(sample.path.as_deref());
-                let Some(path) = sample.path.as_deref() else {
-                    return Ok(KernelError::invalid_transaction_state(format!(
-                        "AddFile {context} is missing required field 'path'"
-                    )));
-                };
-                if path.is_empty() {
-                    return Ok(KernelError::invalid_transaction_state(format!(
-                        "AddFile {context} has an empty path"
-                    )));
-                }
-                let Some(size) = sample.size else {
-                    return Ok(KernelError::invalid_transaction_state(format!(
-                        "AddFile {context} is missing required field 'size'"
-                    )));
-                };
-                if size < 0 {
-                    return Ok(KernelError::invalid_transaction_state(format!(
-                        "AddFile {context} has negative size {size}; size must be non-negative"
-                    )));
-                }
-                if sample.modification_time.is_none() {
-                    return Ok(KernelError::invalid_transaction_state(format!(
-                        "AddFile {context} is missing required field 'modificationTime'"
-                    )));
-                }
-                Err(invalid_summary("Field sample satisfies its check"))
-            })
-            .transpose()
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+        let context = file_context(sample.path.as_deref());
+        let Some(path) = sample.path.as_deref() else {
+            return Ok(KernelError::invalid_transaction_state(format!(
+                "AddFile {context} is missing required field 'path'"
+            )));
+        };
+        if path.is_empty() {
+            return Ok(KernelError::invalid_transaction_state(format!(
+                "AddFile {context} has an empty path"
+            )));
+        }
+        let Some(size) = sample.size else {
+            return Ok(KernelError::invalid_transaction_state(format!(
+                "AddFile {context} is missing required field 'size'"
+            )));
+        };
+        if size < 0 {
+            return Ok(KernelError::invalid_transaction_state(format!(
+                "AddFile {context} has negative size {size}; size must be non-negative"
+            )));
+        }
+        if sample.modification_time.is_none() {
+            return Ok(KernelError::invalid_transaction_state(format!(
+                "AddFile {context} is missing required field 'modificationTime'"
+            )));
+        }
+        Err(invalid_summary("Field sample satisfies its check"))
     }
 }
 
@@ -99,9 +93,9 @@ pub(in crate::transaction::declarative) struct RemoveFileFieldsError {
 }
 
 impl StagedDataCheck for RemoveFileFieldsCheck {
-    fn name(&self) -> &'static str {
-        "removeFields"
-    }
+    type ErrorInfo = RemoveFileFieldsError;
+
+    const NAME: &'static str = "removeFields";
 
     fn project_error(&self) -> Expression {
         let is_failed = Predicate::and(
@@ -119,35 +113,29 @@ impl StagedDataCheck for RemoveFileFieldsCheck {
         )
     }
 
-    fn decode_error(&self, result: &mut CheckResults) -> KernelResult<Option<KernelError>> {
-        result
-            .remove_fields
-            .take()
-            .map(|sample| {
-                let context = file_context(sample.path.as_deref());
-                let Some(path) = sample.path.as_deref() else {
-                    return Ok(KernelError::invalid_transaction_state(format!(
-                        "RemoveFile {context} is missing required field 'path'"
-                    )));
-                };
-                if path.is_empty() {
-                    return Ok(KernelError::invalid_transaction_state(format!(
-                        "RemoveFile {context} has an empty path"
-                    )));
-                }
-                let Some(size) = sample.size else {
-                    return Ok(KernelError::invalid_transaction_state(format!(
-                        "RemoveFile {context} is missing required field 'size'"
-                    )));
-                };
-                if size < 0 {
-                    return Ok(KernelError::invalid_transaction_state(format!(
-                        "RemoveFile {context} has negative size {size}; size must be non-negative"
-                    )));
-                }
-                Err(invalid_summary("Field sample satisfies its check"))
-            })
-            .transpose()
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+        let context = file_context(sample.path.as_deref());
+        let Some(path) = sample.path.as_deref() else {
+            return Ok(KernelError::invalid_transaction_state(format!(
+                "RemoveFile {context} is missing required field 'path'"
+            )));
+        };
+        if path.is_empty() {
+            return Ok(KernelError::invalid_transaction_state(format!(
+                "RemoveFile {context} has an empty path"
+            )));
+        }
+        let Some(size) = sample.size else {
+            return Ok(KernelError::invalid_transaction_state(format!(
+                "RemoveFile {context} is missing required field 'size'"
+            )));
+        };
+        if size < 0 {
+            return Ok(KernelError::invalid_transaction_state(format!(
+                "RemoveFile {context} has negative size {size}; size must be non-negative"
+            )));
+        }
+        Err(invalid_summary("Field sample satisfies its check"))
     }
 }
 
@@ -162,9 +150,9 @@ pub(in crate::transaction::declarative) struct AppendOnlyError {
 }
 
 impl StagedDataCheck for AppendOnlyCheck {
-    fn name(&self) -> &'static str {
-        "appendOnly"
-    }
+    type ErrorInfo = AppendOnlyError;
+
+    const NAME: &'static str = "appendOnly";
 
     fn project_error(&self) -> Expression {
         Expression::struct_with_nullability_from(
@@ -173,17 +161,11 @@ impl StagedDataCheck for AppendOnlyCheck {
         )
     }
 
-    fn decode_error(&self, result: &mut CheckResults) -> KernelResult<Option<KernelError>> {
-        result
-            .append_only
-            .take()
-            .map(|sample| {
-                Ok(KernelError::invalid_transaction_state(format!(
-                    "Append-only table cannot remove file {} when data_change is true",
-                    file_context(sample.path.as_deref())
-                )))
-            })
-            .transpose()
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+        Ok(KernelError::invalid_transaction_state(format!(
+            "Append-only table cannot remove file {} when data_change is true",
+            file_context(sample.path.as_deref())
+        )))
     }
 }
 
@@ -199,9 +181,9 @@ pub(in crate::transaction::declarative) struct NumRecordsError {
 }
 
 impl StagedDataCheck for NumRecordsCheck {
-    fn name(&self) -> &'static str {
-        "numRecords"
-    }
+    type ErrorInfo = NumRecordsError;
+
+    const NAME: &'static str = "numRecords";
 
     fn project_error(&self) -> Expression {
         let is_failed = Predicate::and(
@@ -217,22 +199,18 @@ impl StagedDataCheck for NumRecordsCheck {
         )
     }
 
-    fn decode_error(&self, result: &mut CheckResults) -> KernelResult<Option<KernelError>> {
-        result
-            .num_records
-            .take()
-            .map(|sample| match sample.num_records {
-                None => Ok(KernelError::invalid_transaction_state(format!(
-                    "AddFile {} is missing required statistics 'numRecords'",
-                    file_context(sample.path.as_deref())
-                ))),
-                Some(count) if count < 0 => Ok(KernelError::invalid_transaction_state(format!(
-                    "AddFile {} has negative numRecords {count}; numRecords must be non-negative",
-                    file_context(sample.path.as_deref())
-                ))),
-                Some(_) => Err(invalid_summary("Record count is non-negative")),
-            })
-            .transpose()
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+        match sample.num_records {
+            None => Ok(KernelError::invalid_transaction_state(format!(
+                "AddFile {} is missing required statistics 'numRecords'",
+                file_context(sample.path.as_deref())
+            ))),
+            Some(count) if count < 0 => Ok(KernelError::invalid_transaction_state(format!(
+                "AddFile {} has negative numRecords {count}; numRecords must be non-negative",
+                file_context(sample.path.as_deref())
+            ))),
+            Some(_) => Err(invalid_summary("Record count is non-negative")),
+        }
     }
 }
 
@@ -314,47 +292,41 @@ impl ClusteringStatsCheck {
 }
 
 impl StagedDataCheck for ClusteringStatsCheck {
-    fn name(&self) -> &'static str {
-        "clusteringStats"
-    }
+    type ErrorInfo = ClusteringStatsError;
+
+    const NAME: &'static str = "clusteringStats";
 
     fn project_error(&self) -> Expression {
         // All columns share one fixed error shape, with the failing column carried as data.
         Expression::coalesce(self.columns.iter().map(Self::project_column_error))
     }
 
-    fn decode_error(&self, result: &mut CheckResults) -> KernelResult<Option<KernelError>> {
-        result
-            .clustering_stats
-            .take()
-            .map(|sample| {
-                let nr = sample.num_records;
-                let nc = sample.null_count;
-                let column = sample.column;
-                let mut missing = Vec::new();
-                if nc.is_none() {
-                    missing.push("nullCount");
-                }
-                let needs_bounds = nr.is_none() || nc.is_none() || nr != nc;
-                if needs_bounds && !sample.has_min {
-                    missing.push("minValues");
-                }
-                if needs_bounds && !sample.has_max {
-                    missing.push("maxValues");
-                }
-                if missing.is_empty() {
-                    return Err(invalid_summary(
-                        "Clustering sample has all required statistics",
-                    ));
-                }
-                Ok(KernelError::invalid_transaction_state(format!(
-                    "AddFile {} is missing statistics [{}] for physical column '{}'",
-                    file_context(sample.path.as_deref()),
-                    missing.join(", "),
-                    column,
-                )))
-            })
-            .transpose()
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+        let nr = sample.num_records;
+        let nc = sample.null_count;
+        let column = &sample.column;
+        let mut missing = Vec::new();
+        if nc.is_none() {
+            missing.push("nullCount");
+        }
+        let needs_bounds = nr.is_none() || nc.is_none() || nr != nc;
+        if needs_bounds && !sample.has_min {
+            missing.push("minValues");
+        }
+        if needs_bounds && !sample.has_max {
+            missing.push("maxValues");
+        }
+        if missing.is_empty() {
+            return Err(invalid_summary(
+                "Clustering sample has all required statistics",
+            ));
+        }
+        Ok(KernelError::invalid_transaction_state(format!(
+            "AddFile {} is missing statistics [{}] for physical column '{}'",
+            file_context(sample.path.as_deref()),
+            missing.join(", "),
+            column,
+        )))
     }
 }
 
