@@ -57,6 +57,67 @@ pub enum Operator {
     WriteParquet(WriteParquet),
 }
 
+impl Operator {
+    /// Returns the permitted number of input relations for this operator.
+    ///
+    /// This counts relations, regardless of their row counts. It does not validate input indices,
+    /// input order, schemas, row values, or executor support.
+    ///
+    /// ```
+    /// use delta_kernel::plans::ir::nodes::{Filter, InputArity, Operator, UnionAll};
+    /// use delta_kernel::expressions::Predicate;
+    ///
+    /// let filter = Operator::Filter(Filter { predicate: Predicate::TRUE.into() });
+    /// assert_eq!(filter.input_arity(), InputArity::Exactly(1));
+    /// assert!(filter.input_arity().accepts(1));
+    /// assert!(!filter.input_arity().accepts(0));
+    ///
+    /// let union = Operator::UnionAll(UnionAll);
+    /// assert_eq!(union.input_arity(), InputArity::AtLeast(0));
+    /// assert!(union.input_arity().accepts(0));
+    /// assert!(union.input_arity().accepts(3));
+    /// ```
+    pub const fn input_arity(&self) -> InputArity {
+        match self {
+            Self::ScanParquet(_)
+            | Self::ScanJson(_)
+            | Self::Values(_)
+            | Self::RelationSource(_) => InputArity::Exactly(0),
+            Self::Project(_)
+            | Self::Filter(_)
+            | Self::DynamicScan(_)
+            | Self::Aggregate(_)
+            | Self::PrefixSum(_) => InputArity::Exactly(1),
+            Self::SemiJoin(_) => InputArity::Exactly(2),
+            Self::UnionAll(_) => InputArity::AtLeast(0),
+            Self::WriteJson(_) | Self::WriteParquet(_) => InputArity::AtLeast(1),
+        }
+    }
+}
+
+/// Number of input relations an [`Operator`] accepts.
+///
+/// Compare this rule with [`PlanNode::inputs`](super::plan::PlanNode::inputs)'s length when
+/// checking a node's input count. An input relation can contain zero rows without changing that
+/// count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputArity {
+    /// Requires exactly this many input relations.
+    Exactly(usize),
+    /// Requires at least this many input relations.
+    AtLeast(usize),
+}
+
+impl InputArity {
+    /// Returns whether the supplied number of input relations is permitted.
+    pub const fn accepts(self, count: usize) -> bool {
+        match self {
+            Self::Exactly(expected) => count == expected,
+            Self::AtLeast(minimum) => count >= minimum,
+        }
+    }
+}
+
 /// File metadata returned by [`WriteJson`] and [`WriteParquet`]: the fully qualified `location`,
 /// `size` in bytes, and `last_modified` in milliseconds since the Unix epoch.
 pub static FILE_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
@@ -70,6 +131,8 @@ pub static FILE_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 ///
 /// # Implementation Contract
 ///
+/// - Requires at least one input relation. This input-count rule is separate from the nonempty-row
+///   requirement below.
 /// - The declared `schema` supplies the JSON field names and types. Every input batch must match
 ///   it, including field order, nullability, and metadata. A schema mismatch is an error and must
 ///   leave the destination untouched.
@@ -1508,6 +1571,10 @@ impl JoinKeyType {
 /// output, in arbitrary order. All input schemas must agree, and the output schema
 /// is the common schema of the inputs.
 ///
+/// With no input relations, the raw operator emits no rows. In contrast,
+/// [`PlanBuilder::union_all`](crate::PlanBuilder::union_all) requires at least one input to
+/// determine the output schema.
+///
 /// # Example
 ///
 /// `UnionAll` over two relations with schema `{ id: int }`:
@@ -1545,9 +1612,99 @@ mod tests {
     use delta_kernel_derive::{IntoStructData, ToSchema, TryFromStructData};
 
     use super::*;
-    use crate::expressions::column_name;
+    use crate::expressions::{Expression, Predicate, col, column_name};
     use crate::schema::{DataType, MetadataValue, StructField, schema, schema_ref};
     use crate::unit_test_utils::assert_result_error_with_message;
+
+    #[rstest::rstest]
+    #[case::source(InputArity::Exactly(0), &[0], &[1, usize::MAX])]
+    #[case::unary(InputArity::Exactly(1), &[1], &[0, 2, usize::MAX])]
+    #[case::binary(InputArity::Exactly(2), &[2], &[0, 1, 3, usize::MAX])]
+    #[case::zero_minimum(InputArity::AtLeast(0), &[0, 1, 2, usize::MAX], &[])]
+    #[case::one_minimum(InputArity::AtLeast(1), &[1, 2, usize::MAX], &[0])]
+    #[case::two_minimum(InputArity::AtLeast(2), &[2, 3, usize::MAX], &[0, 1])]
+    #[case::maximum_minimum(InputArity::AtLeast(usize::MAX), &[usize::MAX], &[0, usize::MAX - 1])]
+    fn input_arity_accepts_counts(
+        #[case] arity: InputArity,
+        #[case] accepted: &[usize],
+        #[case] rejected: &[usize],
+    ) {
+        for &count in accepted {
+            assert!(arity.accepts(count), "{arity:?} should accept {count}");
+        }
+        for &count in rejected {
+            assert!(!arity.accepts(count), "{arity:?} should reject {count}");
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::scan_parquet(Operator::ScanParquet(ScanParquet {
+        files: vec![], file_constant_columns: vec![], schema: schema(&[("n", true)]),
+    }), InputArity::Exactly(0))]
+    #[case::scan_json(Operator::ScanJson(ScanJson {
+        files: vec![], file_constant_columns: vec![], schema: schema(&[("n", true)]),
+    }), InputArity::Exactly(0))]
+    #[case::values(Operator::Values(Values::new(schema(&[("n", true)]), vec![])),
+        InputArity::Exactly(0))]
+    #[case::relation_source(Operator::RelationSource(RelationRef::new(
+        "retained", schema(&[("n", true)]),
+    )), InputArity::Exactly(0))]
+    #[case::project(Operator::Project(Project {
+        expr: Arc::new(Expression::struct_from([col!("n")])),
+        schema: schema(&[("n", true)]),
+    }), InputArity::Exactly(1))]
+    #[case::filter(Operator::Filter(Filter { predicate: Predicate::TRUE.into() }),
+        InputArity::Exactly(1))]
+    #[case::dynamic_scan(Operator::DynamicScan(DynamicScan {
+        schema: schema(&[("n", true)]),
+        file_type: FileType::Parquet,
+        base_url: Url::parse("memory:///").unwrap(),
+        file_constant_columns: vec![],
+        path_column: column_name!("path"),
+        file_size_column: column_name!("size"),
+        last_modified_column: column_name!("last_modified"),
+        dv_column: None,
+    }), InputArity::Exactly(1))]
+    #[case::aggregate(Operator::Aggregate(Aggregate::ungrouped(schema(&[("n", true)]))
+        .count_star().build().unwrap()), InputArity::Exactly(1))]
+    #[case::prefix_sum(Operator::PrefixSum(PrefixSum::try_new(
+        &schema(&[("n", true)]), column_name!("n"), "offset",
+    ).unwrap()), InputArity::Exactly(1))]
+    #[case::semi_join(Operator::SemiJoin(SemiJoin {
+        inverted: false,
+        keys: vec![JoinKey::try_new(
+            column_name!("n"), column_name!("n"),
+            &schema(&[("n", true)]), &schema(&[("n", true)]),
+        ).unwrap()],
+    }), InputArity::Exactly(2))]
+    #[case::union_all(Operator::UnionAll(UnionAll), InputArity::AtLeast(0))]
+    #[case::write_json(Operator::WriteJson(WriteJson {
+        schema: schema(&[("n", true)]),
+        file_path: Url::parse("memory:///out.json").unwrap(),
+        overwrite: false,
+        ordered: false,
+    }), InputArity::AtLeast(1))]
+    #[case::write_parquet(Operator::WriteParquet(WriteParquet::new(
+        schema(&[("n", true)]), Url::parse("memory:///out.parquet").unwrap(),
+    )), InputArity::AtLeast(1))]
+    fn operator_input_arity(#[case] operator: Operator, #[case] expected: InputArity) {
+        assert_eq!(operator.input_arity(), expected);
+    }
+
+    #[test]
+    fn input_arity_counts_relations_with_empty_rows() {
+        let input =
+            super::super::plan::PlanNode::new(Values::new(schema(&[("n", true)]), vec![]), vec![]);
+        let filter = super::super::plan::PlanNode::new(
+            Filter {
+                predicate: Predicate::TRUE.into(),
+            },
+            vec![0],
+        );
+        assert!(input.op.input_arity().accepts(input.inputs.len()));
+        assert!(filter.op.input_arity().accepts(filter.inputs.len()));
+        assert!(!filter.op.input_arity().accepts(0));
+    }
 
     /// Builds a flat `LONG` schema from `(name, nullable)` pairs.
     fn schema(fields: &[(&str, bool)]) -> SchemaRef {
