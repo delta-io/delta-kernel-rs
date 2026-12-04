@@ -17,9 +17,11 @@ use crate::expressions::joined_column_name;
 /// Represents the difference between two schemas
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SchemaDiff {
-    /// Fields that were added in the new schema
+    /// Fields that were added in the new schema. A common field that moved into the subtree of an
+    /// added field is in `updated_fields`.
     pub(crate) added_fields: Vec<FieldChange>,
-    /// Fields that were removed from the original schema
+    /// Fields that were removed from the original schema. A common field that moved out of the
+    /// subtree of a removed field is in `updated_fields`.
     pub(crate) removed_fields: Vec<FieldChange>,
     /// Fields that were modified between schemas
     pub(crate) updated_fields: Vec<FieldUpdate>,
@@ -116,8 +118,8 @@ impl SchemaDiff {
         self.added_fields.len() + self.removed_fields.len() + self.updated_fields.len()
     }
 
-    /// Returns true if there are any breaking changes (removed fields, type changes, or tightened
-    /// nullability)
+    /// Returns true if the diff has an added non-nullable field, or an update that is a type
+    /// change, a metadata change, a move, or tightened nullability.
     pub(crate) fn has_breaking_changes(&self) -> bool {
         self.breaking_changes
     }
@@ -293,8 +295,8 @@ fn compute_schema_diff(
         let before_field_with_path = &before_by_id[&id];
         let after_field_with_path = &after_by_id[&id];
 
-        // A common field can have an added or removed ancestor only if it moved.
-        // `compute_field_update` reports this as `FieldChangeType::ParentChanged`.
+        // A common field has an added or removed ancestor only if it or an ancestor moved. Only
+        // the field whose own parent changed is reported as `ParentChanged`.
         if let Some(field_update) =
             compute_field_update(before_field_with_path, after_field_with_path)?
         {
@@ -2892,22 +2894,173 @@ mod tests {
         );
     }
 
+    fn updates_by_path(diff: &SchemaDiff) -> HashMap<ColumnName, Vec<FieldChangeType>> {
+        diff.updated_fields
+            .iter()
+            .map(|u| (u.path.clone(), u.change_types.clone()))
+            .collect()
+    }
+
     #[test]
-    fn test_field_moved_between_map_key_and_value_is_reported() {
-        let inner = |id| schema! { (create_field_with_id("f", DataType::INTEGER, true, id)) };
+    fn test_fields_swapped_between_map_key_and_value_are_reported() {
+        let key_struct =
+            |name, id| schema! { (create_field_with_id(name, DataType::INTEGER, true, id)) };
         let before = schema! {
-            (create_field_with_id("m", MapType::new(inner(2), DataType::STRING, true), true, 1)),
+            (create_field_with_id(
+                "m",
+                MapType::new(key_struct("a", 2), key_struct("b", 3), true),
+                true,
+                1,
+            )),
         };
         let after = schema! {
-            (create_field_with_id("m", MapType::new(DataType::STRING, inner(2), true), true, 1)),
+            (create_field_with_id(
+                "m",
+                MapType::new(key_struct("b", 3), key_struct("a", 2), true),
+                true,
+                1,
+            )),
         };
 
         let diff = SchemaDiff::new(&before, &after).unwrap();
-        let moved = diff
-            .updated_fields
-            .iter()
-            .find(|u| u.path == column_name!("m.value.f"))
-            .expect("moved field reported");
-        assert!(moved.change_types.contains(&FieldChangeType::ParentChanged));
+        assert!(diff.added_fields.is_empty());
+        assert!(diff.removed_fields.is_empty());
+        assert_eq!(
+            updates_by_path(&diff),
+            HashMap::from([
+                (
+                    column_name!("m.key.b"),
+                    vec![FieldChangeType::ParentChanged]
+                ),
+                (
+                    column_name!("m.value.a"),
+                    vec![FieldChangeType::ParentChanged]
+                ),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_field_moved_out_of_removed_struct_is_reported() {
+        let before = schema! {
+            (create_field_with_id("s", schema! {
+                (create_field_with_id("x", DataType::INTEGER, true, 2)),
+            }, true, 1)),
+        };
+        let after = schema! {
+            (create_field_with_id("x", DataType::INTEGER, true, 2)),
+        };
+
+        let diff = SchemaDiff::new(&before, &after).unwrap();
+        assert!(diff.added_fields.is_empty());
+        assert_eq!(diff.removed_fields.len(), 1);
+        assert_eq!(diff.removed_fields[0].path, column_name!("s"));
+        assert_eq!(
+            updates_by_path(&diff),
+            HashMap::from([(column_name!("x"), vec![FieldChangeType::ParentChanged])])
+        );
+    }
+
+    #[test]
+    fn test_field_moved_into_array_element_is_reported() {
+        let inner = schema! { (create_field_with_id("x", DataType::INTEGER, true, 2)) };
+        let before = schema! { (create_field_with_id("c", inner.clone(), true, 1)) };
+        let after = schema! {
+            (create_field_with_id("c", ArrayType::new(inner, true), true, 1)),
+        };
+
+        let diff = SchemaDiff::new(&before, &after).unwrap();
+        assert!(diff.added_fields.is_empty());
+        assert!(diff.removed_fields.is_empty());
+        assert_eq!(
+            updates_by_path(&diff),
+            HashMap::from([
+                (column_name!("c"), vec![FieldChangeType::TypeChanged]),
+                (
+                    column_name!("c.element.x"),
+                    vec![FieldChangeType::ParentChanged]
+                ),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_only_the_moved_field_is_reported_in_an_added_struct() {
+        // `x` moves into the added struct `s`. `y` stays under `x`, and `z` is added under `x`.
+        let before = schema! {
+            (create_field_with_id("x", schema! {
+                (create_field_with_id("y", DataType::INTEGER, true, 5)),
+            }, true, 1)),
+        };
+        let after = schema! {
+            (create_field_with_id("s", schema! {
+                (create_field_with_id("x", schema! {
+                    (create_field_with_id("y", DataType::INTEGER, true, 5)),
+                    (create_field_with_id("z", DataType::INTEGER, true, 4)),
+                }, true, 1)),
+            }, true, 2)),
+        };
+
+        let diff = SchemaDiff::new(&before, &after).unwrap();
+        // `z` is in the subtree of the added `s`, so it is not reported separately.
+        assert_eq!(diff.added_fields.len(), 1);
+        assert_eq!(diff.added_fields[0].path, column_name!("s"));
+        assert!(diff.removed_fields.is_empty());
+        assert_eq!(
+            updates_by_path(&diff),
+            HashMap::from([(column_name!("s.x"), vec![FieldChangeType::ParentChanged])])
+        );
+    }
+
+    #[test]
+    fn test_changes_that_keep_the_field_location_are_not_moves() {
+        let before = schema! {
+            (create_field_with_id("a", DataType::INTEGER, true, 1)),
+            (create_field_with_id("s", schema! {
+                (create_field_with_id("x", DataType::INTEGER, true, 3)),
+                (create_field_with_id("y", DataType::INTEGER, true, 4)),
+            }, true, 2)),
+            (create_field_with_id(
+                "arr",
+                ArrayType::new(
+                    schema! { (create_field_with_id("e", DataType::INTEGER, true, 6)) },
+                    false,
+                ),
+                true,
+                5,
+            )),
+        };
+        // Reorder the top-level fields and the fields of `s`, rename `s`, and make the elements of
+        // `arr` nullable.
+        let after = schema! {
+            (create_field_with_id(
+                "arr",
+                ArrayType::new(
+                    schema! { (create_field_with_id("e", DataType::INTEGER, true, 6)) },
+                    true,
+                ),
+                true,
+                5,
+            )),
+            (create_field_with_id("renamed", schema! {
+                (create_field_with_id("y", DataType::INTEGER, true, 4)),
+                (create_field_with_id("x", DataType::INTEGER, true, 3)),
+            }, true, 2)),
+            (create_field_with_id("a", DataType::INTEGER, true, 1)),
+        };
+
+        let diff = SchemaDiff::new(&before, &after).unwrap();
+        assert!(diff.added_fields.is_empty());
+        assert!(diff.removed_fields.is_empty());
+        assert_eq!(
+            updates_by_path(&diff),
+            HashMap::from([
+                (column_name!("renamed"), vec![FieldChangeType::Renamed]),
+                (
+                    column_name!("arr"),
+                    vec![FieldChangeType::ContainerNullabilityLoosened]
+                ),
+            ])
+        );
     }
 }
