@@ -9,7 +9,6 @@ mod update_table;
 mod write_context;
 
 use std::collections::HashMap;
-use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 pub use committed::{
@@ -37,6 +36,7 @@ use delta_kernel::transaction::{
 };
 use delta_kernel::{Engine, EngineData};
 use delta_kernel_ffi_macros::handle_descriptor;
+use derive_more::{Deref, DerefMut};
 pub use partition_value::{
     ExclusivePartitionValueMap, free_partition_value_map, partition_value_map_insert_binary,
     partition_value_map_insert_bool, partition_value_map_insert_byte,
@@ -115,7 +115,10 @@ pub struct MutableCommitter;
 ///
 /// The C API binds the committer at build time and commits without one, so transaction handles
 /// carry both.
+#[derive(Deref, DerefMut)]
 pub struct FfiTransaction<STATE = UpdateTable> {
+    #[deref]
+    #[deref_mut]
     transaction: Transaction<STATE>,
     committer: Box<dyn Committer>,
 }
@@ -156,20 +159,6 @@ impl<STATE: 'static> FfiTransaction<STATE> {
 
     fn commit(self, engine: &dyn Engine) -> delta_kernel::Result<CommitResult<STATE>> {
         self.transaction.commit(engine, self.committer.as_ref())
-    }
-}
-
-impl<STATE> Deref for FfiTransaction<STATE> {
-    type Target = Transaction<STATE>;
-
-    fn deref(&self) -> &Transaction<STATE> {
-        &self.transaction
-    }
-}
-
-impl<STATE> DerefMut for FfiTransaction<STATE> {
-    fn deref_mut(&mut self) -> &mut Transaction<STATE> {
-        &mut self.transaction
     }
 }
 
