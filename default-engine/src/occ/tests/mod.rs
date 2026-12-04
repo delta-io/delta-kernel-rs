@@ -70,6 +70,13 @@ fn txn(app_id: &str) -> Value {
     json!({"txn": {"appId": app_id, "version": 3, "lastUpdated": 0}})
 }
 
+/// A manifest commit's `checkpoint` action.
+///
+/// Its one element holds only `checkpointMetadata.version`.
+fn manifest_checkpoint(version: Version) -> Value {
+    json!({"checkpoint": [{"checkpointMetadata": {"version": version}}]})
+}
+
 // === Fixtures ===
 
 /// Writes `commits` to a new table, and returns the table and the winners after `read_version`.
@@ -115,6 +122,7 @@ fn fake_summary(version: Version, operation: &str, is_blind_append: bool) -> Win
 fn default_facts() -> LoserFacts {
     LoserFacts {
         changes_metadata: false,
+        rewrites_files: false,
         written_domains: vec![],
         read_app_ids: vec![],
     }

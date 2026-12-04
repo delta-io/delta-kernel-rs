@@ -78,6 +78,8 @@ fn conflict_at(summaries: &[WinnerSummary], version: Version, kind: ConflictKind
 struct LoserFacts {
     /// T writes a `metaData` action.
     changes_metadata: bool,
+    /// T removes a file or updates a deletion vector.
+    rewrites_files: bool,
     /// The domains that T writes, including the domains of its removal tombstones.
     written_domains: Vec<String>,
     /// The app IDs whose `txn` version T read, plus every app ID that T writes in a `txn` action,
@@ -133,6 +135,40 @@ fn visit_batches<V: RowVisitor + Default>(result: PlanResult) -> KernelResult<V>
 fn to_version(version: i64) -> KernelResult<Version> {
     Version::try_from(version)
         .map_err(|_| KernelError::internal_error(format!("Negative winner version {version}")))
+}
+
+// Only the tests use these checks until `detect_conflicts` exists.
+/// Returns an error when a winner is a manifest commit.
+///
+/// Its file changes can live in a content tree that the plans don't read, and its `checkpoint`
+/// array holds the table state, not changes.
+#[cfg(test)]
+fn ensure_no_manifest_commit(summaries: &[WinnerSummary]) -> KernelResult<()> {
+    if let Some(summary) = summaries.iter().find(|summary| summary.is_manifest_commit) {
+        return Err(KernelError::unsupported(format!(
+            "Conflict detection does not support the manifest commit at version {}",
+            summary.version
+        )));
+    }
+    Ok(())
+}
+
+/// Returns an error when a winner removes the `delta.rowTracking` domain.
+///
+/// A rebased transaction takes its row IDs from the latest high-water mark. A reset mark could
+/// assign IDs that already exist.
+#[cfg(test)]
+fn ensure_no_row_tracking_removal(summaries: &[WinnerSummary]) -> KernelResult<()> {
+    if let Some(summary) = summaries
+        .iter()
+        .find(|summary| summary.removes_row_tracking)
+    {
+        return Err(KernelError::unsupported(format!(
+            "The winning commit at version {} removes the `delta.rowTracking` domain",
+            summary.version
+        )));
+    }
+    Ok(())
 }
 
 /// The top-level action that a manifest commit writes.

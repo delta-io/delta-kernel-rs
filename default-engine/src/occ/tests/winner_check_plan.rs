@@ -4,8 +4,28 @@ use rstest::rstest;
 use super::*;
 use crate::occ::ConflictKind::Winner;
 use crate::occ::winner_check_plan::{
-    COMMIT_INFO_ACTIONS, WINNER_CHECK_OUTPUT_SCHEMA, first_winner_conflict,
+    COMMIT_INFO_ACTIONS, ROW_TRACKING_BACKFILL_OPERATION, ROW_TRACKING_UNBACKFILL_OPERATION,
+    WINNER_CHECK_OUTPUT_SCHEMA, first_winner_conflict,
 };
+
+/// The position of `rule` in the order that detection reports one winner's rules. The match fails
+/// to compile for a new variant.
+fn priority(rule: WinnerRule) -> usize {
+    match rule {
+        WinnerRule::ProtocolChanged => 0,
+        WinnerRule::MetadataChanged => 1,
+        WinnerRule::DomainConflict => 2,
+        WinnerRule::TxnConflict => 3,
+        WinnerRule::BackfillConflict => 4,
+    }
+}
+
+#[test]
+fn all_lists_each_rule_at_its_priority() {
+    for (index, rule) in WinnerRule::ALL.into_iter().enumerate() {
+        assert_eq!(priority(rule), index);
+    }
+}
 
 fn summaries_with(
     adjust: impl FnOnce(&mut LoserFacts),
@@ -246,4 +266,61 @@ fn identity_only_metadata_winner(
     let summaries = summaries_with(set_facts, &[(7, actions)]);
     let expected = rule_at_7("UPDATE SCHEMA", WinnerRule::MetadataChanged).filter(|_| fails);
     assert_eq!(first_winner_conflict(&summaries), expected);
+}
+
+// === Row tracking and manifest commits ===
+
+#[rstest]
+#[case::backfill_fails_a_rewrite(ROW_TRACKING_BACKFILL_OPERATION, true)]
+#[case::backfill_passes_without_a_rewrite(ROW_TRACKING_BACKFILL_OPERATION, false)]
+#[case::unbackfill_fails_a_rewrite(ROW_TRACKING_UNBACKFILL_OPERATION, true)]
+fn row_tracking_backfill_winner(#[case] operation: &str, #[case] rewrites_files: bool) {
+    let set_facts = |facts: &mut LoserFacts| facts.rewrites_files = rewrites_files;
+    let summaries = summaries_with(set_facts, &[(7, vec![commit_info(operation)])]);
+    let expected = rule_at_7(operation, WinnerRule::BackfillConflict).filter(|_| rewrites_files);
+    assert_eq!(first_winner_conflict(&summaries), expected);
+}
+
+#[rstest]
+#[case::manifest_commit(
+    vec![(7, vec![commit_info("WRITE"), manifest_checkpoint(7)])],
+    "Unsupported: Conflict detection does not support the manifest commit at version 7",
+)]
+#[case::manifest_commit_after_clean_winner(
+    vec![
+        (7, vec![commit_info("WRITE")]),
+        (8, vec![commit_info("WRITE"), manifest_checkpoint(8)]),
+    ],
+    "Unsupported: Conflict detection does not support the manifest commit at version 8",
+)]
+fn manifest_commit_check(#[case] commits: Vec<(Version, Vec<Value>)>, #[case] message: &str) {
+    let summaries = summaries(&commits);
+    assert_result_error_with_message(ensure_no_manifest_commit(&summaries), message);
+}
+
+#[test]
+fn removed_row_tracking_domain_fails_removal_check() {
+    let summaries = summaries(&[(
+        7,
+        vec![
+            commit_info("WRITE"),
+            removed_domain(ROW_TRACKING_DOMAIN_NAME),
+        ],
+    )]);
+    assert_result_error_with_message(
+        ensure_no_row_tracking_removal(&summaries),
+        "Unsupported: The winning commit at version 7 removes the `delta.rowTracking` domain",
+    );
+}
+
+#[test]
+fn live_row_tracking_domain_and_removed_other_domain_pass_removal_check() {
+    let summaries = summaries(&[
+        (
+            7,
+            vec![commit_info("WRITE"), domain(ROW_TRACKING_DOMAIN_NAME, "{}")],
+        ),
+        (8, vec![commit_info("WRITE"), removed_domain("app.x")]),
+    ]);
+    ensure_no_row_tracking_removal(&summaries).unwrap();
 }

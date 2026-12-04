@@ -25,6 +25,13 @@ use super::{
 const IDENTITY_ONLY_METADATA_UPDATE_TAG: &str = "delta.identity.schemaUpdate";
 const IDENTITY_ONLY_METADATA_UPDATE_TAG_VALUE: &str = "true";
 
+pub(super) const ROW_TRACKING_BACKFILL_OPERATION: &str = "ROW TRACKING BACKFILL";
+pub(super) const ROW_TRACKING_UNBACKFILL_OPERATION: &str = "ROW TRACKING UNBACKFILL";
+const ROW_TRACKING_BACKFILL_OPERATIONS: [&str; 2] = [
+    ROW_TRACKING_BACKFILL_OPERATION,
+    ROW_TRACKING_UNBACKFILL_OPERATION,
+];
+
 const OPERATION: &str = "operation";
 const IS_BLIND_APPEND: &str = "is_blind_append";
 pub(super) const COMMIT_INFO_ACTIONS: &str = "commit_info_actions";
@@ -119,16 +126,19 @@ pub enum WinnerRule {
     DomainConflict,
     /// The winner writes a `txn` for an app ID that T read.
     TxnConflict,
+    /// The winner is a row-tracking backfill or unbackfill, and T rewrites files.
+    BackfillConflict,
 }
 
 impl WinnerRule {
     /// Every rule, in the order in which detection reports one winner's rules. A rule that isn't
     /// in this list is never checked.
-    pub(super) const ALL: [Self; 4] = [
+    pub(super) const ALL: [Self; 5] = [
         Self::ProtocolChanged,
         Self::MetadataChanged,
         Self::DomainConflict,
         Self::TxnConflict,
+        Self::BackfillConflict,
     ];
 
     /// The rule's name in the winner check plan.
@@ -138,6 +148,7 @@ impl WinnerRule {
             Self::MetadataChanged => "metadata_changed",
             Self::DomainConflict => "domain_conflict",
             Self::TxnConflict => "txn_conflict",
+            Self::BackfillConflict => "backfill_conflict",
         }
     }
 
@@ -286,6 +297,10 @@ fn rule_predicate(rule: WinnerRule, facts: &LoserFacts) -> Predicate {
         ),
         WinnerRule::DomainConflict => has_matches(CONFLICTING_DOMAIN_ACTIONS),
         WinnerRule::TxnConflict => has_matches(CONFLICTING_TXN_ACTIONS),
+        WinnerRule::BackfillConflict if facts.rewrites_files => Predicate::or_from(
+            ROW_TRACKING_BACKFILL_OPERATIONS.map(|operation| col!(OPERATION).eq(lit(operation))),
+        ),
+        WinnerRule::BackfillConflict => Predicate::FALSE,
     }
 }
 
