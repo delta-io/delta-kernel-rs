@@ -244,7 +244,8 @@ impl FileSizeHistogram {
     ///
     /// The delta may contain negative values (more files removed than added in a bin).
     /// Returns a new histogram whose file counts and total bytes are the sum of the two inputs.
-    /// Returns an error if any resulting bin would have negative file counts or total bytes.
+    /// Returns an error if any resulting bin would overflow or have negative file counts or total
+    /// bytes.
     pub(crate) fn try_apply_delta(
         &self,
         delta: &FileSizeHistogram,
@@ -257,8 +258,14 @@ impl FileSizeHistogram {
         let mut file_counts = Vec::with_capacity(len);
         let mut total_bytes = Vec::with_capacity(len);
         for i in 0..len {
-            let count = self.file_counts[i] + delta.file_counts[i];
-            let bytes = self.total_bytes[i] + delta.total_bytes[i];
+            let (Some(count), Some(bytes)) = (
+                self.file_counts[i].checked_add(delta.file_counts[i]),
+                self.total_bytes[i].checked_add(delta.total_bytes[i]),
+            ) else {
+                return Err(KernelError::internal_error(format!(
+                    "Merge would overflow the counts or bytes at bin {i}"
+                )));
+            };
             require!(
                 count >= 0 && bytes >= 0,
                 KernelError::internal_error(format!(
