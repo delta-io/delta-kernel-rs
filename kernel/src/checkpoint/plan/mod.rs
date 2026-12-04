@@ -1,8 +1,5 @@
 //! Single-part checkpoint reconstruction using shared metadata planning and action replay.
 
-use std::time::Instant;
-
-use tracing::{info, info_span};
 use url::Url;
 
 use super::{CheckpointWriter, LastCheckpointHintStats};
@@ -12,7 +9,6 @@ use crate::action_reconciliation::plan::{MetadataPlanner, VERSION};
 use crate::actions::{Metadata, Protocol};
 use crate::expressions::{Expression as Expr, Predicate, col, column_name, lit};
 use crate::last_checkpoint_hint::LastCheckpointHint;
-use crate::metrics::{MetricContext, MetricId};
 use crate::plans::ir::nodes::{Agg, StatsAgg, WriteParquet};
 use crate::plans::{IoOperation, Operation, Plan, PlanBuilder, PlanExecutor, PlanExecutorExt};
 use crate::scan::{PartitionValuesOptions, StatsOptions};
@@ -36,17 +32,6 @@ impl CheckpointWriter {
     /// The executor must write hints atomically. If the hint write fails, the checkpoint remains.
     pub fn write_declarative_checkpoint(&self, engine: &dyn Engine) -> Result<()> {
         let executor = engine.require_plan_executor()?;
-        let metric_context = MetricContext {
-            table_id: Some(self.snapshot.table_configuration().metadata().id().into()),
-            table_path: Some(self.snapshot.table_root().as_str().into()),
-            ..MetricContext::new(MetricId::new())
-        };
-        let _span = info_span!(
-            "checkpoint.write_declarative",
-            ?metric_context,
-            version = self.snapshot.version(),
-        )
-        .entered();
         let (plan, checkpoint_schema) = self.checkpoint_plan(engine)?;
         let checkpoint_result: CheckpointResult = executor.execute_plan_into(plan)?;
         checkpoint_result.validate(self.snapshot.version(), &self.checkpoint_path()?)?;
@@ -100,38 +85,23 @@ impl CheckpointWriter {
         result: CheckpointResult,
         checkpoint_schema: SchemaRef,
     ) -> Result<()> {
-        let start = Instant::now();
-        if let Some(hint_version) = self.snapshot.log_segment().last_checkpoint_version()
-            && hint_version > self.snapshot.version()
+        if self
+            .snapshot
+            .log_segment()
+            .last_checkpoint_version()
+            .is_some_and(|version| version > self.snapshot.version())
         {
-            info!(
-                outcome = "skipped_newer",
-                hint_version,
-                duration = ?start.elapsed(),
-                "Skipping _last_checkpoint write: existing hint is newer than checkpoint",
-            );
             return Ok(());
         }
         let hint = result.into_last_checkpoint_hint(self.snapshot.version(), checkpoint_schema)?;
         let bytes = serde_json::to_vec(&hint).map_err(KernelError::from)?;
-        let serialized_size_bytes = bytes.len();
-        let write_result = executor
+        executor
             .execute_op(Operation::IoOperation(IoOperation::write_bytes(
                 LastCheckpointHint::path(&self.snapshot.log_segment().log_root)?,
                 bytes.into(),
                 true,
-            )))
-            .and_then(|result| result.into_unit());
-        info!(
-            outcome = if write_result.is_ok() { "written" } else { "error" },
-            serialized_size_bytes,
-            num_actions = hint.size,
-            num_add_files = hint.num_of_add_files,
-            checkpoint_size_bytes = hint.size_in_bytes,
-            duration = ?start.elapsed(),
-            "Checkpoint hint publication completed",
-        );
-        write_result?;
+            )))?
+            .into_unit()?;
         // TODO: Update Snapshot's cached last-checkpoint hint after successful publication.
         Ok(())
     }
