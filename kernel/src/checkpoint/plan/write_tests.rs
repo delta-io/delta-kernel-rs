@@ -1,10 +1,12 @@
+use std::sync::Arc;
+
 use ::test_utils::table_builder::{FeatureSet, LogState, TableConfig, TestTable, TestTableBuilder};
 use bytes::Bytes;
 use rstest::rstest;
 use url::Url;
 
 use crate::committer::FileSystemCommitter;
-use crate::engine::PanicEngine;
+use crate::engine::CountingEngine;
 use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::sync::SyncEngine;
 use crate::path::ParsedLogPath;
@@ -253,7 +255,7 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
 }
 
 #[test]
-fn checkpoint_rejects_v2_output_before_engine_access() -> Result<(), Box<dyn std::error::Error>> {
+fn checkpoint_rejects_v2_output_without_io() -> Result<(), Box<dyn std::error::Error>> {
     let table = TestTableBuilder::new()
         .with_features(FeatureSet::new().v2_checkpoint())
         .build()?;
@@ -265,12 +267,13 @@ fn checkpoint_rejects_v2_output_before_engine_access() -> Result<(), Box<dyn std
         .list_from(&log, None)?
         .collect::<KernelResult<Vec<_>>>()?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
+    let no_io = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
     ::test_utils::assert_result_error_with_message(
-        writer.declarative_checkpoint_data_plan(&PanicEngine),
+        writer.declarative_checkpoint_data_plan(&no_io),
         "This plan requires a V1 checkpoint writer",
     );
     ::test_utils::assert_result_error_with_message(
-        writer.declarative_checkpoint_plan(&PanicEngine),
+        writer.declarative_checkpoint_plan(&no_io),
         "This plan requires a V1 checkpoint writer",
     );
     assert_eq!(
