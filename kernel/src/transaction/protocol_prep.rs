@@ -1,13 +1,29 @@
-//! Protocol preparation shared by CREATE TABLE and UPDATE TABLE.
+//! Protocol preparation for existing-table metadata updates.
 //!
-//! Explicit `delta.feature.<name>=supported` signals are resolved by
-//! [`resolve_feature_signal_batch`] against [`ALLOWED_DELTA_FEATURES`].
+//! When UPDATE TABLE sets feature-enablement properties (for example
+//! `delta.enableDeletionVectors=true`), Kernel upgrades the protocol to support the required
+//! features, matching Java Kernel's `autoUpgradeProtocolBasedOnMetadata` path for property-driven
+//! enablement. CREATE TABLE resolves explicit `delta.feature.<name>=supported` signals with
+//! [`resolve_feature_signal_batch`].
 
 use std::collections::HashMap;
 
-use crate::table_features::{SET_TABLE_FEATURE_SUPPORTED_VALUE, TableFeature};
-use crate::table_properties::strip_table_feature_signal_prefix;
-use crate::{KernelError, KernelResult};
+use crate::actions::Protocol;
+use crate::schema::validation::validate_cdf_column_names;
+use crate::table_configuration::TableConfiguration;
+use crate::table_features::{
+    FeatureRequirement, FeatureType, SET_TABLE_FEATURE_SUPPORTED_VALUE,
+    TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature,
+    add_feature_to_lists, auto_enable_property_driven_features, ensure_domain_metadata_dependency,
+    extract_enabled_reader_features, extract_enabled_writer_features,
+};
+use crate::table_properties::{
+    COLUMN_MAPPING_MODE, CheckpointPolicy, ENABLE_DELETION_VECTORS, ENABLE_ICEBERG_COMPAT_V1,
+    ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3, ENABLE_ICEBERG_NATIVE_V4,
+    ENABLE_IN_COMMIT_TIMESTAMPS, ENABLE_ROW_TRACKING, ROW_TRACKING_SUSPENDED, TableProperties,
+    strip_table_feature_signal_prefix,
+};
+use crate::{KernelError, KernelResult, Result};
 
 /// Table features that `delta.feature.<name>=supported` may enable, on CREATE/UPDATE TABLE
 ///
@@ -58,6 +74,13 @@ pub(crate) const ALLOWED_DELTA_FEATURES: &[TableFeature] = &[
     TableFeature::IcebergCompatV3,
     #[cfg(feature = "adaptive-metadata-in-dev")]
     TableFeature::IcebergNativeV4Preview,
+];
+
+/// Features that UPDATE TABLE may auto-add to the protocol from enablement properties.
+const UPDATE_PROPERTY_DRIVEN_FEATURES: &[TableFeature] = &[
+    TableFeature::AppendOnly,
+    TableFeature::ChangeDataFeed,
+    TableFeature::DeletionVectors,
 ];
 
 /// Maps the `delta.feature.*` entries of one property batch (one `with_table_properties` or
@@ -119,13 +142,394 @@ pub(crate) fn validate_feature_signal_values(
         .collect()
 }
 
+/// Result of preparing protocol (and possibly metadata) after an existing-table property update.
+pub(crate) struct ProtocolPrepResult {
+    pub table_config: TableConfiguration,
+    pub should_emit_protocol: bool,
+    /// True when protocol prep mutated metadata beyond the caller's prior property/schema changes.
+    pub metadata_side_effects: bool,
+}
+
+/// Upgrades protocol (and applies metadata side effects) for property-driven feature enablement.
+///
+/// `before` is the table configuration prior to this transaction's property/schema changes.
+/// `after` already includes those changes.
+pub(crate) fn prepare_protocol_for_update(
+    before: &TableConfiguration,
+    after: TableConfiguration,
+) -> Result<ProtocolPrepResult> {
+    let mut metadata = after.metadata().clone();
+    let mut metadata_side_effects = false;
+
+    metadata_side_effects |= apply_iceberg_compat_property_dependencies(&mut metadata)?;
+
+    let (mut reader_features, mut writer_features) = supported_feature_lists(after.protocol());
+    let (original_reader, original_writer) = supported_feature_lists(before.protocol());
+    let (original_reader_len, original_writer_len) = (original_reader.len(), original_writer.len());
+    let table_properties = TableProperties::from(metadata.configuration().iter());
+
+    auto_enable_property_driven_features(
+        UPDATE_PROPERTY_DRIVEN_FEATURES,
+        &table_properties,
+        &mut reader_features,
+        &mut writer_features,
+    );
+    // Clients that only know typeWidening-preview cannot read GA typeWidening, so a table already
+    // on the preview keeps its protocol.
+    let type_widening_preview_enabled = reader_features
+        .contains(&TableFeature::TypeWideningPreview)
+        || writer_features.contains(&TableFeature::TypeWideningPreview);
+    if table_properties.enable_type_widening == Some(true) && !type_widening_preview_enabled {
+        add_feature_to_lists(
+            TableFeature::TypeWidening,
+            &mut reader_features,
+            &mut writer_features,
+        );
+    }
+    maybe_enable_v2_checkpoint_for_policy(
+        &table_properties,
+        &mut reader_features,
+        &mut writer_features,
+    );
+    expand_feature_dependencies(&mut reader_features, &mut writer_features);
+    ensure_domain_metadata_dependency(&mut reader_features, &mut writer_features);
+
+    let should_emit_protocol = reader_features.len() != original_reader_len
+        || writer_features.len() != original_writer_len;
+    let new_protocol = if should_emit_protocol {
+        protocol_with_features(after.protocol(), reader_features, writer_features)?
+    } else {
+        after.protocol().clone()
+    };
+
+    let table_config = if should_emit_protocol || metadata_side_effects {
+        TableConfiguration::try_new(
+            metadata,
+            new_protocol,
+            after.table_root().clone(),
+            after.version(),
+        )?
+    } else {
+        after
+    };
+    reject_cdf_reserved_columns(before, &table_config)?;
+    // Reject enablement that Kernel cannot write (for example IcebergCompatV1).
+    table_config.ensure_write_supported()?;
+
+    Ok(ProtocolPrepResult {
+        table_config,
+        should_emit_protocol,
+        metadata_side_effects,
+    })
+}
+
+/// Rejects CDF-reserved column names (`_change_type`, `_commit_version`, `_commit_timestamp`) in
+/// the final schema when this transaction newly enables Change Data Feed. Without this check a
+/// later `TableChanges` read fails on duplicate fields.
+fn reject_cdf_reserved_columns(
+    before: &TableConfiguration,
+    after: &TableConfiguration,
+) -> KernelResult<()> {
+    let newly_enabled = after.is_feature_enabled(&TableFeature::ChangeDataFeed)
+        && !before.is_feature_enabled(&TableFeature::ChangeDataFeed);
+    if newly_enabled {
+        validate_cdf_column_names(after.logical_schema().as_ref(), after.column_mapping_mode())?;
+    }
+    Ok(())
+}
+
+fn apply_iceberg_compat_property_dependencies(
+    metadata: &mut crate::actions::Metadata,
+) -> KernelResult<bool> {
+    let mut changed = false;
+    if is_true(metadata, ENABLE_ICEBERG_COMPAT_V2) {
+        require_column_mapping_mode_name_or_id(metadata, "IcebergCompatV2")?;
+        reject_true_properties(
+            metadata,
+            "IcebergCompatV2",
+            &[
+                ENABLE_ICEBERG_COMPAT_V1,
+                ENABLE_ICEBERG_COMPAT_V3,
+                ENABLE_DELETION_VECTORS,
+            ],
+        )?;
+    }
+    if is_true(metadata, ENABLE_ICEBERG_COMPAT_V3) {
+        require_column_mapping_mode_name_or_id(metadata, "IcebergCompatV3")?;
+        require_true_property(metadata, ENABLE_ROW_TRACKING, "IcebergCompatV3")?;
+        if is_true(metadata, ROW_TRACKING_SUSPENDED) {
+            return Err(KernelError::generic(format!(
+                "IcebergCompatV3 cannot be enabled while '{ROW_TRACKING_SUSPENDED}' is 'true'"
+            )));
+        }
+        reject_true_properties(
+            metadata,
+            "IcebergCompatV3",
+            &[ENABLE_ICEBERG_COMPAT_V1, ENABLE_ICEBERG_COMPAT_V2],
+        )?;
+    }
+    if is_true(metadata, ENABLE_ICEBERG_NATIVE_V4) {
+        require_column_mapping_mode(metadata, "id", "IcebergNativeV4")?;
+        changed |=
+            require_property_value(metadata, ENABLE_DELETION_VECTORS, "true", "IcebergNativeV4")?;
+        changed |= require_property_value(
+            metadata,
+            ENABLE_IN_COMMIT_TIMESTAMPS,
+            "true",
+            "IcebergNativeV4",
+        )?;
+        require_true_property(metadata, ENABLE_ROW_TRACKING, "IcebergNativeV4")?;
+        if is_true(metadata, ROW_TRACKING_SUSPENDED) {
+            return Err(KernelError::generic(format!(
+                "IcebergNativeV4 cannot be enabled while '{ROW_TRACKING_SUSPENDED}' is 'true'"
+            )));
+        }
+        reject_true_properties(
+            metadata,
+            "IcebergNativeV4",
+            &[
+                ENABLE_ICEBERG_COMPAT_V1,
+                ENABLE_ICEBERG_COMPAT_V2,
+                ENABLE_ICEBERG_COMPAT_V3,
+            ],
+        )?;
+    }
+    Ok(changed)
+}
+
+fn maybe_enable_v2_checkpoint_for_policy(
+    table_properties: &TableProperties,
+    reader_features: &mut Vec<TableFeature>,
+    writer_features: &mut Vec<TableFeature>,
+) {
+    if table_properties.checkpoint_policy == Some(CheckpointPolicy::V2) {
+        add_feature_to_lists(TableFeature::V2Checkpoint, reader_features, writer_features);
+    }
+}
+
+fn expand_feature_dependencies(
+    reader_features: &mut Vec<TableFeature>,
+    writer_features: &mut Vec<TableFeature>,
+) {
+    loop {
+        let before_reader = reader_features.len();
+        let before_writer = writer_features.len();
+        let snapshot: Vec<TableFeature> = reader_features
+            .iter()
+            .chain(writer_features.iter())
+            .cloned()
+            .collect();
+        for feature in snapshot {
+            for requirement in feature.info().feature_requirements {
+                match requirement {
+                    FeatureRequirement::Supported(dep) | FeatureRequirement::Enabled(dep) => {
+                        add_feature_to_lists(dep.clone(), reader_features, writer_features);
+                    }
+                    FeatureRequirement::NotSupported(_)
+                    | FeatureRequirement::NotEnabled(_)
+                    | FeatureRequirement::Custom(_) => {}
+                }
+            }
+        }
+        if reader_features.len() == before_reader && writer_features.len() == before_writer {
+            break;
+        }
+    }
+}
+
+/// Returns the reader and writer features `protocol` supports, as two lists that agree on
+/// reader-writer features.
+///
+/// A legacy version implies a reader-writer feature only when both versions imply it, matching
+/// Delta Spark's `implicitlySupportedFeatures`: `(1,5)` does not support `columnMapping`, and on
+/// `(2,7)` the explicit `writerFeatures` decide. Explicit table-features lists are kept as written.
+fn supported_feature_lists(protocol: &Protocol) -> (Vec<TableFeature>, Vec<TableFeature>) {
+    let mut reader = extract_enabled_reader_features(protocol);
+    let mut writer = extract_enabled_writer_features(protocol);
+    if protocol.min_reader_version() < TABLE_FEATURES_MIN_READER_VERSION {
+        reader.retain(|feature| writer.contains(feature));
+    }
+    if protocol.min_writer_version() < TABLE_FEATURES_MIN_WRITER_VERSION {
+        writer.retain(|feature| {
+            feature.feature_type() != FeatureType::ReaderWriter || reader.contains(feature)
+        });
+    }
+    (reader, writer)
+}
+
+fn protocol_with_features(
+    current: &Protocol,
+    reader_features: Vec<TableFeature>,
+    writer_features: Vec<TableFeature>,
+) -> KernelResult<Protocol> {
+    // Existing table-feature protocols keep unknown/custom features already present.
+    let mut reader = reader_features;
+    let mut writer = writer_features;
+    if current.min_reader_version() == TABLE_FEATURES_MIN_READER_VERSION
+        && let Some(existing) = current.reader_features()
+    {
+        for feature in existing {
+            if !reader.contains(feature) {
+                reader.push(feature.clone());
+            }
+        }
+    }
+    if current.min_writer_version() == TABLE_FEATURES_MIN_WRITER_VERSION
+        && let Some(existing) = current.writer_features()
+    {
+        for feature in existing {
+            if !writer.contains(feature) {
+                writer.push(feature.clone());
+            }
+        }
+    }
+    // Writer-only enablement must not force a reader upgrade. When every reader feature is already
+    // implied by the table's legacy reader version (for example `columnMapping` on reader v2),
+    // keep that version and leave `readerFeatures` absent, so legacy reader clients are not
+    // needlessly locked out (PROTOCOL.md: writer-only features do not raise reader requirements).
+    // Promote to the table-features reader version only when a reader feature is newly required.
+    let current_reader_version = current.min_reader_version();
+    if current_reader_version < TABLE_FEATURES_MIN_READER_VERSION
+        && reader
+            .iter()
+            .all(|f| f.is_valid_for_legacy_reader(current_reader_version))
+    {
+        return Protocol::try_new(
+            current_reader_version,
+            TABLE_FEATURES_MIN_WRITER_VERSION,
+            None::<Vec<TableFeature>>,
+            Some(writer),
+        );
+    }
+    Protocol::try_new_modern(reader, writer)
+}
+
+fn is_true(metadata: &crate::actions::Metadata, key: &str) -> bool {
+    metadata
+        .configuration()
+        .get(key)
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+}
+
+fn require_column_mapping_mode_name_or_id(
+    metadata: &crate::actions::Metadata,
+    feature_name: &str,
+) -> KernelResult<()> {
+    match metadata
+        .configuration()
+        .get(COLUMN_MAPPING_MODE)
+        .map(String::as_str)
+    {
+        Some("name") | Some("id") => Ok(()),
+        Some(other) => Err(KernelError::generic(format!(
+            "{feature_name} requires '{COLUMN_MAPPING_MODE}' to be 'name' or 'id', got '{other}'"
+        ))),
+        None => Err(KernelError::generic(format!(
+            "{feature_name} requires '{COLUMN_MAPPING_MODE}' to be 'name' or 'id'"
+        ))),
+    }
+}
+
+/// Fills `key` with `required` when absent, and errors when it is set to a different value.
+///
+/// Column-mapping mode is excluded: existing tables cannot change mode, so callers must use
+/// [`require_column_mapping_mode`] / [`require_column_mapping_mode_name_or_id`] instead.
+fn require_property_value(
+    metadata: &mut crate::actions::Metadata,
+    key: &str,
+    required: &str,
+    feature_name: &str,
+) -> KernelResult<bool> {
+    match metadata.configuration().get(key).map(String::as_str) {
+        None => {
+            *metadata = metadata.clone().with_configuration_entry(key, required);
+            Ok(true)
+        }
+        Some(value) if value == required => Ok(false),
+        Some(other) => Err(KernelError::generic(format!(
+            "{feature_name} requires '{key}' to be '{required}', got '{other}'"
+        ))),
+    }
+}
+
+fn require_column_mapping_mode(
+    metadata: &crate::actions::Metadata,
+    required: &str,
+    feature_name: &str,
+) -> KernelResult<()> {
+    match metadata
+        .configuration()
+        .get(COLUMN_MAPPING_MODE)
+        .map(String::as_str)
+    {
+        Some(value) if value == required => Ok(()),
+        Some(other) => Err(KernelError::generic(format!(
+            "{feature_name} requires '{COLUMN_MAPPING_MODE}' to be '{required}', got '{other}'"
+        ))),
+        None => Err(KernelError::generic(format!(
+            "{feature_name} requires '{COLUMN_MAPPING_MODE}' to be '{required}'"
+        ))),
+    }
+}
+
+/// Row tracking cannot be enabled on an existing table, so dependents require it to already be on.
+fn require_true_property(
+    metadata: &crate::actions::Metadata,
+    key: &str,
+    feature_name: &str,
+) -> KernelResult<()> {
+    if is_true(metadata, key) {
+        return Ok(());
+    }
+    Err(KernelError::generic(format!(
+        "{feature_name} requires '{key}' to be 'true'"
+    )))
+}
+
+fn reject_true_properties(
+    metadata: &crate::actions::Metadata,
+    feature_name: &str,
+    keys: &[&str],
+) -> KernelResult<()> {
+    for key in keys {
+        if is_true(metadata, key) {
+            return Err(KernelError::generic(format!(
+                "{feature_name} cannot be enabled together with '{key}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::{HashMap, HashSet};
+
     use rstest::rstest;
 
     use super::*;
+    use crate::actions::Metadata;
+    use crate::schema::schema_ref;
     use crate::table_features::{SET_TABLE_FEATURE_SUPPORTED_VALUE, TableFeature};
-    use crate::unit_test_utils::assert_result_error_with_message;
+    use crate::table_properties::{APPEND_ONLY, CHECKPOINT_POLICY, ENABLE_CHANGE_DATA_FEED};
+    use crate::unit_test_utils::{
+        MockProtocolBuilder, MockTableConfigurationBuilder, assert_result_error_with_message,
+    };
+
+    fn metadata_with(props: &[(&str, &str)]) -> Metadata {
+        Metadata::try_new(
+            None,
+            None,
+            schema_ref! { nullable "value": INTEGER },
+            vec![],
+            0,
+            props
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<HashMap<_, _>>(),
+        )
+        .unwrap()
+    }
 
     #[rstest]
     #[case::wrong_value("delta.feature.deletionVectors", "enabled", "Only 'supported'")]
@@ -182,5 +586,376 @@ mod tests {
             "UPDATE TABLE",
         );
         assert_result_error_with_message(result, "Conflicting spellings of feature signal");
+    }
+
+    #[rstest]
+    #[case::preview_present_keeps_protocol(&[TableFeature::TypeWideningPreview], false)]
+    #[case::no_preview_adds_ga(&[], true)]
+    fn prepare_protocol_for_update_type_widening_respects_preview(
+        #[case] existing: &[TableFeature],
+        #[case] expect_protocol_change: bool,
+    ) -> Result<()> {
+        let before = MockTableConfigurationBuilder::new()
+            .with_properties([("delta.enableTypeWidening", "true")])
+            .with_protocol(MockProtocolBuilder::new().with_features(existing).build())
+            .build();
+        let result = prepare_protocol_for_update(&before, before.clone())?;
+        assert_eq!(result.should_emit_protocol, expect_protocol_change);
+        assert_eq!(
+            result
+                .table_config
+                .is_feature_supported(&TableFeature::TypeWidening),
+            !existing.contains(&TableFeature::TypeWideningPreview),
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::cdf_on_reader_v1(
+        MockProtocolBuilder::new().with_versions(1, 2).build(),
+        ENABLE_CHANGE_DATA_FEED,
+        TableFeature::ChangeDataFeed
+    )]
+    fn prepare_protocol_for_update_writer_only_feature_keeps_legacy_reader_version(
+        #[case] protocol: Protocol,
+        #[case] property: &str,
+        #[case] feature: TableFeature,
+    ) -> Result<()> {
+        // Only the writer version moves to table features, so legacy reader clients still read.
+        let reader_version = protocol.min_reader_version();
+        let before = MockTableConfigurationBuilder::new()
+            .with_protocol(protocol.clone())
+            .build();
+        let after = MockTableConfigurationBuilder::new()
+            .with_properties([(property, "true")])
+            .with_protocol(protocol)
+            .build();
+
+        let result = prepare_protocol_for_update(&before, after)?;
+        assert!(result.should_emit_protocol);
+
+        let protocol = result.table_config.protocol();
+        assert_eq!(protocol.min_reader_version(), reader_version);
+        assert_eq!(
+            protocol.min_writer_version(),
+            TABLE_FEATURES_MIN_WRITER_VERSION
+        );
+        assert!(protocol.reader_features().is_none());
+        assert!(protocol.writer_features().unwrap().contains(&feature));
+        Ok(())
+    }
+
+    #[test]
+    fn prepare_protocol_for_update_rejects_cdf_reserved_column_when_newly_enabled() {
+        let reserved_schema = schema_ref! { nullable "_change_type": STRING };
+        let before = MockTableConfigurationBuilder::new()
+            .with_schema(reserved_schema.clone())
+            .build();
+        let after = MockTableConfigurationBuilder::new()
+            .with_schema(reserved_schema)
+            .with_properties([(ENABLE_CHANGE_DATA_FEED, "true")])
+            .with_protocol(
+                MockProtocolBuilder::new()
+                    .with_features([TableFeature::ChangeDataFeed])
+                    .build(),
+            )
+            .build();
+        assert_result_error_with_message(
+            prepare_protocol_for_update(&before, after),
+            "reserved for Change Data Feed",
+        );
+    }
+
+    #[rstest]
+    #[case::missing_mode(&[(ENABLE_ICEBERG_COMPAT_V2, "true")], "name' or 'id")]
+    #[case::invalid_mode(
+        &[(ENABLE_ICEBERG_COMPAT_V2, "true"), (COLUMN_MAPPING_MODE, "none")],
+        "got 'none'"
+    )]
+    #[case::v3_missing_row_tracking(
+        &[
+            (ENABLE_ICEBERG_COMPAT_V3, "true"),
+            (COLUMN_MAPPING_MODE, "name"),
+        ],
+        "requires 'delta.enableRowTracking' to be 'true'"
+    )]
+    #[case::v3_row_tracking_suspended(
+        &[
+            (ENABLE_ICEBERG_COMPAT_V3, "true"),
+            (COLUMN_MAPPING_MODE, "name"),
+            (ENABLE_ROW_TRACKING, "true"),
+            (ROW_TRACKING_SUSPENDED, "true"),
+        ],
+        "cannot be enabled while 'delta.rowTrackingSuspended' is 'true'"
+    )]
+    #[case::native_v4_missing_mode(&[(ENABLE_ICEBERG_NATIVE_V4, "true")], "to be 'id'")]
+    #[case::native_v4_wrong_mode(
+        &[(ENABLE_ICEBERG_NATIVE_V4, "true"), (COLUMN_MAPPING_MODE, "name")],
+        "got 'name'"
+    )]
+    #[case::native_v4_missing_row_tracking(
+        &[
+            (ENABLE_ICEBERG_NATIVE_V4, "true"),
+            (COLUMN_MAPPING_MODE, "id"),
+            (ENABLE_DELETION_VECTORS, "true"),
+            (ENABLE_IN_COMMIT_TIMESTAMPS, "true"),
+        ],
+        "IcebergNativeV4 requires 'delta.enableRowTracking' to be 'true'"
+    )]
+    #[case::native_v4_row_tracking_suspended(
+        &[
+            (ENABLE_ICEBERG_NATIVE_V4, "true"),
+            (COLUMN_MAPPING_MODE, "id"),
+            (ENABLE_DELETION_VECTORS, "true"),
+            (ENABLE_IN_COMMIT_TIMESTAMPS, "true"),
+            (ENABLE_ROW_TRACKING, "true"),
+            (ROW_TRACKING_SUSPENDED, "true"),
+        ],
+        "IcebergNativeV4 cannot be enabled while 'delta.rowTrackingSuspended' is 'true'"
+    )]
+    #[case::native_v4_dv_disabled(
+        &[
+            (ENABLE_ICEBERG_NATIVE_V4, "true"),
+            (COLUMN_MAPPING_MODE, "id"),
+            (ENABLE_DELETION_VECTORS, "false"),
+            (ENABLE_ROW_TRACKING, "true"),
+        ],
+        "requires 'delta.enableDeletionVectors' to be 'true', got 'false'"
+    )]
+    fn apply_iceberg_compat_property_dependencies_rejects_invalid_metadata(
+        #[case] props: &[(&str, &str)],
+        #[case] expected: &str,
+    ) {
+        let mut metadata = metadata_with(props);
+        assert_result_error_with_message(
+            apply_iceberg_compat_property_dependencies(&mut metadata),
+            expected,
+        );
+    }
+
+    #[test]
+    fn apply_iceberg_compat_property_dependencies_fills_native_v4_defaults() {
+        let mut metadata = metadata_with(&[
+            (ENABLE_ICEBERG_NATIVE_V4, "true"),
+            (COLUMN_MAPPING_MODE, "id"),
+            (ENABLE_ROW_TRACKING, "true"),
+        ]);
+        assert!(apply_iceberg_compat_property_dependencies(&mut metadata).unwrap());
+        assert_eq!(
+            metadata
+                .configuration()
+                .get(ENABLE_DELETION_VECTORS)
+                .map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            metadata
+                .configuration()
+                .get(ENABLE_IN_COMMIT_TIMESTAMPS)
+                .map(String::as_str),
+            Some("true")
+        );
+    }
+
+    #[rstest]
+    #[case::dv_on_reader_v1(
+        Protocol::try_new(1, 2, None::<Vec<TableFeature>>, None::<Vec<TableFeature>>).unwrap(),
+        ENABLE_DELETION_VECTORS,
+        "true",
+        &[TableFeature::DeletionVectors],
+        &[TableFeature::AppendOnly, TableFeature::Invariants, TableFeature::DeletionVectors]
+    )]
+    #[case::v2_checkpoint_on_reader_v1(
+        Protocol::try_new(1, 2, None::<Vec<TableFeature>>, None::<Vec<TableFeature>>).unwrap(),
+        CHECKPOINT_POLICY,
+        "v2",
+        &[TableFeature::V2Checkpoint],
+        &[TableFeature::AppendOnly, TableFeature::Invariants, TableFeature::V2Checkpoint]
+    )]
+    #[case::dv_on_reader_v2_with_explicit_writer_features(
+        Protocol::try_new(2, 7, None::<Vec<TableFeature>>, Some([TableFeature::AppendOnly])).unwrap(),
+        ENABLE_DELETION_VECTORS,
+        "true",
+        &[TableFeature::DeletionVectors],
+        &[TableFeature::AppendOnly, TableFeature::DeletionVectors]
+    )]
+    fn prepare_protocol_for_update_upgrades_legacy_protocol_to_consistent_feature_lists(
+        #[case] protocol: Protocol,
+        #[case] property: &str,
+        #[case] value: &str,
+        #[case] expected_reader: &[TableFeature],
+        #[case] expected_writer: &[TableFeature],
+    ) -> Result<()> {
+        let before = MockTableConfigurationBuilder::new()
+            .with_protocol(protocol.clone())
+            .build();
+        let after = MockTableConfigurationBuilder::new()
+            .with_properties([(property, value)])
+            .with_protocol(protocol)
+            .build();
+
+        let result = prepare_protocol_for_update(&before, after)?;
+        assert!(result.should_emit_protocol);
+
+        let protocol = result.table_config.protocol();
+        assert_eq!(
+            protocol.min_reader_version(),
+            TABLE_FEATURES_MIN_READER_VERSION
+        );
+        assert_eq!(
+            protocol.min_writer_version(),
+            TABLE_FEATURES_MIN_WRITER_VERSION
+        );
+        let as_set = |features: &[TableFeature]| features.iter().cloned().collect::<HashSet<_>>();
+        assert_eq!(
+            as_set(protocol.reader_features().unwrap()),
+            as_set(expected_reader)
+        );
+        assert_eq!(
+            as_set(protocol.writer_features().unwrap()),
+            as_set(expected_writer)
+        );
+        Ok(())
+    }
+
+    // Writer v5 implies `checkConstraints`, which Kernel writes only with
+    // `check-constraints-in-dev`, so these cases check the feature lists and protocol rebuild
+    // rather than full protocol prep.
+    #[rstest]
+    #[case::column_mapping_legacy(
+        2,
+        &[TableFeature::ColumnMapping],
+        &[TableFeature::ColumnMapping]
+    )]
+    #[case::writer_v5_without_reader_v2(1, &[], &[])]
+    fn supported_feature_lists_keep_column_mapping_only_when_both_versions_imply_it(
+        #[case] reader_version: i32,
+        #[case] expected_reader: &[TableFeature],
+        #[case] expected_writer_rw: &[TableFeature],
+    ) {
+        let protocol = Protocol::try_new(
+            reader_version,
+            5,
+            None::<Vec<TableFeature>>,
+            None::<Vec<TableFeature>>,
+        )
+        .unwrap();
+        let (reader, writer) = supported_feature_lists(&protocol);
+        assert_eq!(reader, expected_reader);
+        let writer_rw: Vec<_> = writer
+            .into_iter()
+            .filter(|f| f.feature_type() == FeatureType::ReaderWriter)
+            .collect();
+        assert_eq!(writer_rw, expected_writer_rw);
+    }
+
+    #[rstest]
+    #[case::writer_only_keeps_reader_v1(TableFeature::InCommitTimestamp, 1)]
+    #[case::reader_writer_moves_to_table_features(
+        TableFeature::DeletionVectors,
+        TABLE_FEATURES_MIN_READER_VERSION
+    )]
+    fn protocol_with_features_on_writer_v5_without_reader_v2_has_no_orphaned_column_mapping(
+        #[case] feature: TableFeature,
+        #[case] expected_reader_version: i32,
+    ) {
+        let protocol =
+            Protocol::try_new(1, 5, None::<Vec<TableFeature>>, None::<Vec<TableFeature>>).unwrap();
+        let (mut reader, mut writer) = supported_feature_lists(&protocol);
+        add_feature_to_lists(feature.clone(), &mut reader, &mut writer);
+
+        let upgraded = protocol_with_features(&protocol, reader, writer).unwrap();
+        assert_eq!(upgraded.min_reader_version(), expected_reader_version);
+        let writer_features = upgraded.writer_features().unwrap();
+        assert!(writer_features.contains(&feature));
+        assert!(!writer_features.contains(&TableFeature::ColumnMapping));
+    }
+
+    #[rstest]
+    #[case::writer_v1_gains_append_only(1, true)]
+    #[case::writer_v2_already_implies_append_only(2, false)]
+    fn prepare_protocol_for_update_append_only_emits_protocol_only_when_missing(
+        #[case] writer_version: i32,
+        #[case] expect_protocol_change: bool,
+    ) -> Result<()> {
+        let protocol = Protocol::try_new(
+            1,
+            writer_version,
+            None::<Vec<TableFeature>>,
+            None::<Vec<TableFeature>>,
+        )
+        .unwrap();
+        let before = MockTableConfigurationBuilder::new()
+            .with_protocol(protocol.clone())
+            .build();
+        let after = MockTableConfigurationBuilder::new()
+            .with_properties([(APPEND_ONLY, "true")])
+            .with_protocol(protocol)
+            .build();
+
+        let result = prepare_protocol_for_update(&before, after)?;
+        assert_eq!(result.should_emit_protocol, expect_protocol_change);
+        assert!(
+            result
+                .table_config
+                .is_feature_enabled(&TableFeature::AppendOnly)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn extract_enabled_writer_features_returns_empty_for_unknown_writer_version() {
+        // Writer version 8 is valid to construct but outside legacy (1..=6) and table-features (7).
+        let protocol =
+            Protocol::try_new(1, 8, None::<Vec<TableFeature>>, None::<Vec<TableFeature>>).unwrap();
+        assert!(extract_enabled_writer_features(&protocol).is_empty());
+    }
+
+    #[test]
+    fn protocol_with_features_preserves_existing_features_absent_from_input_lists() {
+        let current = MockProtocolBuilder::new()
+            .with_features([TableFeature::DeletionVectors, TableFeature::AppendOnly])
+            .build();
+        // Pass incomplete lists so the merge path must re-add existing features.
+        let merged = protocol_with_features(
+            &current,
+            vec![TableFeature::V2Checkpoint],
+            vec![TableFeature::V2Checkpoint, TableFeature::ChangeDataFeed],
+        )
+        .unwrap();
+        let readers = merged.reader_features().unwrap();
+        let writers = merged.writer_features().unwrap();
+        assert!(readers.contains(&TableFeature::DeletionVectors));
+        assert!(writers.contains(&TableFeature::DeletionVectors));
+        assert!(writers.contains(&TableFeature::AppendOnly));
+        assert!(readers.contains(&TableFeature::V2Checkpoint));
+        assert!(writers.contains(&TableFeature::V2Checkpoint));
+        assert!(writers.contains(&TableFeature::ChangeDataFeed));
+    }
+
+    #[test]
+    fn require_true_property_and_column_mapping_helpers_error_directly() {
+        let metadata = metadata_with(&[(COLUMN_MAPPING_MODE, "none")]);
+        assert_result_error_with_message(
+            require_true_property(&metadata, ENABLE_ROW_TRACKING, "IcebergCompatV3"),
+            "requires 'delta.enableRowTracking' to be 'true'",
+        );
+        assert_result_error_with_message(
+            require_column_mapping_mode_name_or_id(&metadata, "IcebergCompatV2"),
+            "got 'none'",
+        );
+        assert_result_error_with_message(
+            require_column_mapping_mode(&metadata, "id", "IcebergNativeV4"),
+            "got 'none'",
+        );
+        let empty = metadata_with(&[]);
+        assert_result_error_with_message(
+            require_column_mapping_mode_name_or_id(&empty, "IcebergCompatV2"),
+            "to be 'name' or 'id'",
+        );
+        assert_result_error_with_message(
+            require_column_mapping_mode(&empty, "id", "IcebergNativeV4"),
+            "to be 'id'",
+        );
     }
 }

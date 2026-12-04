@@ -1045,6 +1045,23 @@ pub(crate) fn extract_enabled_reader_features(protocol: &Protocol) -> Vec<TableF
     }
 }
 
+/// Extract the writer features enabled for `protocol`. For `min_writer_version == 7` returns the
+/// explicit `writer_features` list; for `1..=6` returns the legacy-inferred features.
+pub(crate) fn extract_enabled_writer_features(protocol: &Protocol) -> Vec<TableFeature> {
+    match protocol.min_writer_version() {
+        TABLE_FEATURES_MIN_WRITER_VERSION => protocol
+            .writer_features()
+            .map(|f| f.to_vec())
+            .unwrap_or_default(),
+        v if (1..=6).contains(&v) => LEGACY_WRITER_FEATURES
+            .iter()
+            .filter(|f| f.is_valid_for_legacy_writer(v))
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Add `feature` to the appropriate feature list(s) for its type, skipping duplicates.
 pub(crate) fn add_feature_to_lists(
     feature: TableFeature,
