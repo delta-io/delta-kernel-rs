@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use ::test_utils::LoggingTest;
 use ::test_utils::table_builder::{LogState, TestTableBuilder};
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -209,11 +210,13 @@ async fn checkpoint_preserves_a_newer_hint() -> Result<(), Box<dyn std::error::E
     let writer = snapshot.create_checkpoint_writer(&engine)?;
     let hint_path = LastCheckpointHint::path(&writer.snapshot.log_segment().log_root)?;
     let previous_hint = file_bytes(&engine, &hint_path)?;
+    let logging = LoggingTest::new();
     // WHEN: the older snapshot writes its checkpoint.
     writer.write_declarative_checkpoint(&engine)?;
 
     // THEN: the checkpoint was written and the newer hint is unchanged.
     assert!(!file_bytes(&engine, &writer.checkpoint_path()?)?.is_empty());
     assert_eq!(file_bytes(&engine, &hint_path)?, previous_hint);
+    assert!(logging.logs().contains("outcome=\"skipped_newer\""));
     Ok(())
 }
