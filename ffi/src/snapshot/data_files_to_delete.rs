@@ -103,14 +103,12 @@ fn snapshot_data_files_to_delete_plan_impl(
 ///
 /// Connectors can compose this plan with their own candidate relation, including file inventory,
 /// then apply connector-specific protections and deletion. Live Adds and their DVs come from
-/// snapshot replay. Checkpoint tombstones are protected when `deletionTimestamp >= cutoff_ms`
-/// (missing counts as 0); available Remove actions newer than the resolved cut are protected by
-/// version even with stale or missing timestamps. Kernel resolves the cut as the latest published
-/// commit at or before `cutoff_ms`; if none exists, history scanning starts at version 0. Add DVs
-/// at or after the cut and CDC strictly after it are collected from available commit JSON,
-/// including pre-checkpoint files where present. Missing pre-checkpoint JSON files are skipped.
-/// LITE candidate discovery separately reads commit JSON over its anchored range. The plan has
-/// non-null `absolute_path` and nullable `relative_path` columns.
+/// snapshot replay. The caller supplies the current time and effective retention in milliseconds;
+/// Kernel computes their difference as the cutoff. Checkpoint tombstones are protected when their
+/// `deletionTimestamp` is at or after that cutoff, with missing timestamps counting as 0. Remove
+/// actions use the same timestamp rule. DVs from live Adds and retained Removes are included; CDC
+/// paths are not. LITE candidates come from commit JSON. The plan has non-null `absolute_path` and
+/// nullable `relative_path` columns.
 ///
 /// # Safety
 ///
@@ -122,13 +120,18 @@ fn snapshot_data_files_to_delete_plan_impl(
 pub unsafe extern "C" fn snapshot_reachable_data_files_plan(
     snapshot: Handle<SharedSnapshot>,
     engine: Handle<SharedExternEngine>,
-    cutoff_ms: i64,
+    now_ms: i64,
+    retention_ms: u64,
 ) -> ExternResult<KernelOwnedBytes> {
     let snapshot = unsafe { snapshot.clone_as_arc() };
     let extern_engine = unsafe { engine.as_ref() };
     let inner_engine = extern_engine.engine();
-    let result =
-        snapshot_reachable_data_files_plan_impl(&snapshot, inner_engine.as_ref(), cutoff_ms);
+    let result = snapshot_reachable_data_files_plan_impl(
+        &snapshot,
+        inner_engine.as_ref(),
+        now_ms,
+        retention_ms,
+    );
     unsafe { result.into_extern_result(&extern_engine) }
 }
 
@@ -136,10 +139,11 @@ pub unsafe extern "C" fn snapshot_reachable_data_files_plan(
 fn snapshot_reachable_data_files_plan_impl(
     snapshot: &SnapshotRef,
     engine: &dyn Engine,
-    cutoff_ms: i64,
+    now_ms: i64,
+    retention_ms: u64,
 ) -> delta_kernel::Result<KernelOwnedBytes> {
     let plan = snapshot
-        .get_reachable_data_files(engine, cutoff_ms)?
+        .get_reachable_data_files(engine, now_ms, Duration::from_millis(retention_ms))?
         .build()?;
     Ok(Operation::QueryPlan(plan).to_proto_bytes().into())
 }
@@ -207,6 +211,7 @@ mod tests {
                 snapshot.shallow_copy(),
                 engine.shallow_copy(),
                 i64::MAX,
+                0,
             )
         };
         let bytes = unsafe { ok_or_panic(result).into_vec() };
