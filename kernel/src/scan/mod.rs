@@ -1208,6 +1208,11 @@ impl Scan {
         }
     }
 
+    /// The timezone that interprets offset-less `TIMESTAMP` partition values, if one is set.
+    pub(crate) fn partition_timestamp_timezone(&self) -> Option<&str> {
+        self.partition_values_options.timestamp_timezone.as_deref()
+    }
+
     /// Get an iterator of [`ScanMetadata`]s that should be used to facilitate a scan. This handles
     /// log-replay, reconciling Add and Remove actions, and applying data skipping (if possible).
     ///

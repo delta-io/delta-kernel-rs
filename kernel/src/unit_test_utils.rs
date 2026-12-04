@@ -454,6 +454,23 @@ pub(crate) mod adaptive_metadata_fixtures {
     use crate::transaction::UpdateTableOperation;
     use crate::{create_row, version_as_i64};
 
+    /// A `stats` column for `batch` recording one record per file, which row tracking requires.
+    fn one_record_stats(batch: &RecordBatch) -> ArrayRef {
+        let schema = batch.schema();
+        let DataType::Struct(fields) = schema.field_with_name("stats").unwrap().data_type() else {
+            panic!("add-file stats must be a struct");
+        };
+        let rows = batch.num_rows();
+        let columns = fields
+            .iter()
+            .map(|field| match field.name().as_str() {
+                "numRecords" => Arc::new(Int64Array::from(vec![1; rows])) as ArrayRef,
+                _ => new_null_array(field.data_type(), rows),
+            })
+            .collect();
+        Arc::new(StructArray::try_new(fields.clone(), columns, None).unwrap())
+    }
+
     /// The protocol and metadata of a minimal adaptiveMetadata table.
     pub(crate) fn adaptive_metadata_protocol_and_metadata() -> (Protocol, Metadata) {
         adaptive_metadata_pm(test_schema_flat_with_column_mapping(), &[])
@@ -907,23 +924,6 @@ pub(crate) mod adaptive_metadata_fixtures {
             .unwrap()
             .unwrap_committed()
             .commit_version()
-    }
-
-    /// A `stats` column for `batch` recording one record per file, which row tracking requires.
-    fn one_record_stats(batch: &RecordBatch) -> ArrayRef {
-        let schema = batch.schema();
-        let DataType::Struct(fields) = schema.field_with_name("stats").unwrap().data_type() else {
-            panic!("add-file stats must be a struct");
-        };
-        let rows = batch.num_rows();
-        let columns = fields
-            .iter()
-            .map(|field| match field.name().as_str() {
-                "numRecords" => Arc::new(Int64Array::from(vec![1; rows])) as ArrayRef,
-                _ => new_null_array(field.data_type(), rows),
-            })
-            .collect();
-        Arc::new(StructArray::try_new(fields.clone(), columns, None).unwrap())
     }
 
     fn write_transaction(engine: &SyncEngine, snapshot: SnapshotRef) -> Transaction {
