@@ -153,9 +153,11 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// table must use column mapping. It validates the changes and writes the new schema in the
     /// Metadata action. A field whose ID is not in `schema` is dropped.
     ///
-    /// A field must have its column mapping ID and physical name. The ID of a new field must
-    /// be larger than `delta.columnMapping.maxColumnId`. No version of the table may have used
-    /// its physical name.
+    /// A field must have a column mapping ID and a physical name, or neither. A field with
+    /// neither is a new column, even if a current column has the same name. Kernel gives it the
+    /// next ID and a `col-<uuid>` physical name. A new field can also have its own ID, which
+    /// must be larger than `delta.columnMapping.maxColumnId`, and its own physical name, which
+    /// no version of the table may have used.
     ///
     /// Kernel accepts these changes:
     /// - Add nullable columns.
