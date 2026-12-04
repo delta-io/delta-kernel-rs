@@ -42,7 +42,7 @@ pub(super) struct CheckResults {
 /// Each check projects a null error struct if the check passed, or a present error struct if the
 /// check failed, even when all error fields are null.
 pub(super) trait StagedDataCheck {
-    /// Returns this check's field name in [`CheckResults`].
+    /// Returns this check's camelCase schema field name in [`CheckResults`].
     fn name(&self) -> &'static str;
     /// Returns an expression which projects a null error struct if the check passed, or a present
     /// error struct if the check failed.
@@ -51,8 +51,7 @@ pub(super) trait StagedDataCheck {
     fn decode_error(&self, result: &mut CheckResults) -> KernelResult<Option<KernelError>>;
 }
 
-/// Builds a declarative plan that resolves down to a single-row summary containing results from the
-/// given `checks`. See the module documentation for more details on the plan shape.
+/// Builds a declarative plan with a single-row summary containing results from the given `checks`.
 /// `stats_schema` comes from the transaction's table configuration, independently of the checks.
 pub(super) fn build_plan(
     adds: &[RelationRef],
@@ -68,6 +67,9 @@ pub(super) fn build_plan(
     let input = build_input(adds, removes, stats_schema)?;
 
     let schema = CheckResults::schema_ref();
+    for check in checks {
+        schema.field_at(&ColumnName::new([check.name()]))?;
+    }
     let expressions = schema.fields().map(|field| {
         checks
             .iter()
