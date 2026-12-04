@@ -84,7 +84,8 @@ use std::time::SystemTime;
 use bytes::Bytes;
 use url::Url;
 
-use self::schema::{DataType, SchemaRef};
+use self::expressions::StructData;
+use self::schema::{ColumnNamesAndTypes, DataType, SchemaRef, ToSchema};
 
 mod action_reconciliation;
 pub mod actions;
@@ -253,6 +254,9 @@ pub type FileDataReadResult = (FileMeta, Box<dyn EngineData>);
 pub type FileDataReadResultIterator = Box<dyn KernelResultIterator<Box<dyn EngineData>>>;
 
 /// The metadata that describes an object.
+///
+/// Struct and scalar conversions use the file-write metadata schema, validating the URL and
+/// rejecting negative file sizes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileMeta {
     /// The fully qualified path to the object
@@ -317,6 +321,46 @@ impl FileMeta {
         i64::try_from(self.size)
             .map_err(|_| KernelError::generic(format!("file size {} exceeds i64::MAX", self.size)))
     }
+}
+
+impl ToSchema for FileMeta {
+    fn schema_ref() -> &'static SchemaRef {
+        FileMetaRaw::schema_ref()
+    }
+
+    fn leaf_columns() -> &'static ColumnNamesAndTypes {
+        FileMetaRaw::leaf_columns()
+    }
+}
+
+impl TryFrom<StructData> for FileMeta {
+    type Error = KernelError;
+
+    fn try_from(value: StructData) -> KernelResult<Self> {
+        let raw = FileMetaRaw::try_from(value)?;
+        let location = Url::parse(&raw.location).map_err(|err| {
+            KernelError::internal_error(format!("Invalid written file URL: {err}"))
+        })?;
+        let size = u64::try_from(raw.size)
+            .map_err(|_| KernelError::internal_error("Write returned negative file size"))?;
+        Ok(Self::new(location, raw.last_modified, size))
+    }
+}
+
+impl TryFrom<Scalar> for FileMeta {
+    type Error = KernelError;
+
+    fn try_from(value: Scalar) -> KernelResult<Self> {
+        StructData::try_from(value)?.try_into()
+    }
+}
+
+#[derive(delta_kernel_derive::ToSchema, delta_kernel_derive::TryFromStructData)]
+struct FileMetaRaw {
+    location: String,
+    size: i64,
+    #[schema_rename = "last_modified"]
+    last_modified: i64,
 }
 
 /// Extension trait that makes it easier to work with traits objects that implement [`Any`],
@@ -1271,6 +1315,48 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::schema::schema_ref;
+    use crate::unit_test_utils::assert_result_error_with_message;
+
+    #[rstest]
+    #[case::valid("memory:///file", 12, None)]
+    #[case::empty_file("memory:///file", 0, None)]
+    #[case::large_file("memory:///file", i64::MAX, None)]
+    #[case::invalid_url("not a URL", 12, Some("Invalid written file URL"))]
+    #[case::negative_size("memory:///file", -1, Some("Write returned negative file size"))]
+    fn file_meta_decodes_wire_rows(
+        #[case] location: &str,
+        #[case] size: i64,
+        #[case] error: Option<&str>,
+        #[values(false, true)] wrapped: bool,
+    ) -> KernelResult<()> {
+        // GIVEN: a row with the file-write wire names and types.
+        let schema = schema_ref! {
+            not_null "location": STRING,
+            not_null "size": LONG,
+            not_null "last_modified": LONG,
+        };
+        assert_eq!(FileMeta::schema_ref(), &schema);
+        let data = StructData::try_new(schema, vec![location.into(), size.into(), 7i64.into()])?;
+
+        // WHEN: metadata is decoded through either scalar conversion entry point.
+        let result = if wrapped {
+            FileMeta::try_from(Scalar::Struct(data))
+        } else {
+            FileMeta::try_from(data)
+        };
+
+        // THEN: domain validation is preserved while the wire path becomes a URL.
+        if let Some(error) = error {
+            assert_result_error_with_message(result, error);
+        } else {
+            assert_eq!(
+                result?,
+                FileMeta::new(Url::parse(location)?, 7, size as u64)
+            );
+        }
+        Ok(())
+    }
 
     #[rstest]
     #[case::zero(0, Some(0))]

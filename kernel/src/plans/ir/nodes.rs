@@ -12,9 +12,7 @@ use url::Url;
 
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::expressions::{ColumnName, ExpressionRef, PredicateRef, Scalar, StructData};
-use crate::schema::{
-    DataType, PrimitiveType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref,
-};
+use crate::schema::{DataType, PrimitiveType, SchemaRef, StructField, StructType, ToSchema};
 use crate::utils::CollectInto;
 use crate::{FileMeta, KernelError, KernelResult};
 
@@ -59,11 +57,7 @@ pub enum Operator {
 
 /// File metadata returned by [`WriteJson`] and [`WriteParquet`]: the fully qualified `location`,
 /// `size` in bytes, and `last_modified` in milliseconds since the Unix epoch.
-pub static FILE_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
-    not_null "location": STRING,
-    not_null "size": LONG,
-    not_null "last_modified": LONG,
-};
+pub static FILE_META_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| FileMeta::schema_ref().clone());
 
 /// Writes all rows from its inputs to one newline-delimited JSON file at `file_path`.
 /// Outputs exactly one row matching [`FILE_META_SCHEMA`] after the write succeeds.

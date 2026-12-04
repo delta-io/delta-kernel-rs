@@ -1,9 +1,7 @@
 use delta_kernel_derive::internal_api;
 use url::Url;
 
-use crate::plans::{
-    Operation, PlanBuilder, RelationRef, ScopedPlanExecutor, file_meta_from_batches,
-};
+use crate::plans::{PlanBuilder, PlanExecutorExt, RelationRef, ScopedPlanExecutor};
 use crate::{FileMeta, KernelResult};
 
 /// Writes out ordered [`RelationRef`] inputs as JSON and returns metadata for the written file.
@@ -24,11 +22,7 @@ pub(crate) fn write_commit_json_declarative(
         true,  // ordered
     )?
     .build()?;
-    let file_meta = file_meta_from_batches(
-        executor
-            .execute_op(Operation::QueryPlan(plan))?
-            .into_data()?,
-    )?;
+    let file_meta: FileMeta = executor.execute_plan_into(plan)?;
     debug_assert_eq!(file_meta.location, path);
     Ok(file_meta)
 }
