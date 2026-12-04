@@ -66,6 +66,8 @@ pub(crate) enum FieldChangeType {
     ContainerNullabilityLoosened,
     /// The container nullability was tightened (breaking change)
     ContainerNullabilityTightened,
+    /// The field moved to a different parent field or container position (breaking change)
+    Moved,
 }
 
 /// Errors that can occur during schema diffing
@@ -180,6 +182,24 @@ struct FieldWithPath {
     field: StructField,
     path: ColumnName,
     field_id: i64,
+    parent: FieldParent,
+}
+
+/// The location of a field: the ID of its nearest enclosing struct field (`None` at the root)
+/// and the container segments (`element`, `key`, `value`) between that struct field and the
+/// field.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct FieldParent {
+    field_id: Option<i64>,
+    container_segments: Vec<&'static str>,
+}
+
+impl FieldParent {
+    fn with_segment(&self, segment: &'static str) -> Self {
+        let mut parent = self.clone();
+        parent.container_segments.push(segment);
+        parent
+    }
 }
 
 /// Computes the difference between two schemas using field IDs for identification
@@ -208,10 +228,11 @@ fn compute_schema_diff(
 ) -> Result<SchemaDiff, SchemaDiffError> {
     // Collect all fields with their paths from both schemas
     let root = ColumnName::default();
+    let root_parent = FieldParent::default();
     let mut before_fields = Vec::new();
-    collect_all_fields_with_paths(before, &root, &mut before_fields)?;
+    collect_all_fields_with_paths(before, &root, &root_parent, &mut before_fields)?;
     let mut after_fields = Vec::new();
-    collect_all_fields_with_paths(after, &root, &mut after_fields)?;
+    collect_all_fields_with_paths(after, &root, &root_parent, &mut after_fields)?;
 
     // Build maps by field ID
     let before_by_id = build_field_map_by_id(&before_fields)?;
@@ -272,32 +293,8 @@ fn compute_schema_diff(
         let before_field_with_path = &before_by_id[&id];
         let after_field_with_path = &after_by_id[&id];
 
-        // Invariant: A field in common_ids must have existed in both schemas, which means
-        // its parent path must also have existed in both schemas. Therefore, neither an
-        // added nor removed ancestor should be a parent of an updated field.
-        #[cfg(debug_assertions)]
-        {
-            let added_paths: HashSet<ColumnName> =
-                added_fields.iter().map(|f| f.path.clone()).collect();
-            let removed_paths: HashSet<ColumnName> =
-                removed_fields.iter().map(|f| f.path.clone()).collect();
-
-            debug_assert!(
-                !has_added_ancestor(&after_field_with_path.path, &added_paths),
-                "Field with ID {} at path '{}' is in common_ids but has an added ancestor. \
-                 This violates the invariant that common fields must have existed in both schemas.",
-                id,
-                after_field_with_path.path
-            );
-            debug_assert!(
-                !has_added_ancestor(&after_field_with_path.path, &removed_paths),
-                "Field with ID {} at path '{}' is in common_ids but has a removed ancestor. \
-                 This violates the invariant that common fields must have existed in both schemas.",
-                id,
-                after_field_with_path.path
-            );
-        }
-
+        // A common field can have an added or removed ancestor only if it moved.
+        // `compute_field_update` reports this as `FieldChangeType::Moved`.
         if let Some(field_update) =
             compute_field_update(before_field_with_path, after_field_with_path)?
         {
@@ -325,6 +322,7 @@ fn is_breaking_change_type(change_type: &FieldChangeType) -> bool {
             | FieldChangeType::NullabilityTightened
             | FieldChangeType::ContainerNullabilityTightened
             | FieldChangeType::MetadataChanged
+            | FieldChangeType::Moved
     )
 }
 
@@ -447,12 +445,13 @@ fn validate_physical_name(
 fn collect_fields_from_datatype(
     data_type: &DataType,
     parent_path: &ColumnName,
+    parent: &FieldParent,
     out: &mut Vec<FieldWithPath>,
 ) -> Result<(), SchemaDiffError> {
     match data_type {
         DataType::Struct(struct_type) => {
             // Collect fields from this struct
-            collect_all_fields_with_paths(struct_type, parent_path, out)?;
+            collect_all_fields_with_paths(struct_type, parent_path, parent, out)?;
         }
         DataType::Array(array_type) => {
             // TODO: Add IcebergCompatV2 support - check that array nested field IDs remain stable
@@ -462,7 +461,12 @@ fn collect_fields_from_datatype(
 
             // For arrays, we use "element" as the path segment and recurse into element type
             let element_path = joined_column_name!(parent_path, "element");
-            collect_fields_from_datatype(array_type.element_type(), &element_path, out)?;
+            collect_fields_from_datatype(
+                array_type.element_type(),
+                &element_path,
+                &parent.with_segment("element"),
+                out,
+            )?;
         }
         DataType::Map(map_type) => {
             // TODO: Add IcebergCompatV2 support - check that map nested field IDs remain stable
@@ -472,10 +476,20 @@ fn collect_fields_from_datatype(
 
             // For maps, we use "key" and "value" as path segments and recurse into both types
             let key_path = joined_column_name!(parent_path, "key");
-            collect_fields_from_datatype(map_type.key_type(), &key_path, out)?;
+            collect_fields_from_datatype(
+                map_type.key_type(),
+                &key_path,
+                &parent.with_segment("key"),
+                out,
+            )?;
 
             let value_path = joined_column_name!(parent_path, "value");
-            collect_fields_from_datatype(map_type.value_type(), &value_path, out)?;
+            collect_fields_from_datatype(
+                map_type.value_type(),
+                &value_path,
+                &parent.with_segment("value"),
+                out,
+            )?;
         }
         _ => {
             // Primitive types don't have nested fields
@@ -489,6 +503,7 @@ fn collect_fields_from_datatype(
 fn collect_all_fields_with_paths(
     schema: &StructType,
     parent_path: &ColumnName,
+    parent: &FieldParent,
     out: &mut Vec<FieldWithPath>,
 ) -> Result<(), SchemaDiffError> {
     for field in schema.fields() {
@@ -501,10 +516,15 @@ fn collect_all_fields_with_paths(
             field: field.clone(),
             path: field_path.clone(),
             field_id,
+            parent: parent.clone(),
         });
 
         // Recursively collect nested struct fields from the field's data type
-        collect_fields_from_datatype(field.data_type(), &field_path, out)?;
+        let child_parent = FieldParent {
+            field_id: Some(field_id),
+            container_segments: Vec::new(),
+        };
+        collect_fields_from_datatype(field.data_type(), &field_path, &child_parent, out)?;
     }
 
     Ok(())
@@ -556,6 +576,11 @@ fn compute_field_update(
         check_field_nullability_change(before.field.nullable, after.field.nullable)
     {
         changes.push(change);
+    }
+
+    // A field must keep the same parent field and container position
+    if before.parent != after.parent {
+        changes.push(FieldChangeType::Moved);
     }
 
     // Validate physical name consistency
@@ -2814,5 +2839,75 @@ mod tests {
             vec![FieldChangeType::ContainerNullabilityTightened]
         );
         assert!(diff.has_breaking_changes());
+    }
+
+    #[test]
+    fn test_field_moved_between_parents_is_reported() {
+        let before = schema! {
+            (create_field_with_id("s1", schema! {
+                (create_field_with_id("x", DataType::INTEGER, true, 3)),
+            }, true, 1)),
+            (create_field_with_id("s2", schema! {
+                (create_field_with_id("y", DataType::INTEGER, true, 4)),
+            }, true, 2)),
+        };
+        let after = schema! {
+            (create_field_with_id("s1", schema! {
+                (create_field_with_id("y", DataType::INTEGER, true, 4)),
+            }, true, 1)),
+            (create_field_with_id("s2", schema! {
+                (create_field_with_id("x", DataType::INTEGER, true, 3)),
+            }, true, 2)),
+        };
+
+        let diff = SchemaDiff::new(&before, &after).unwrap();
+        assert!(diff.added_fields.is_empty());
+        assert!(diff.removed_fields.is_empty());
+        assert_eq!(diff.updated_fields.len(), 2);
+        for update in &diff.updated_fields {
+            assert_eq!(update.change_types, vec![FieldChangeType::Moved]);
+        }
+        assert!(diff.has_breaking_changes());
+    }
+
+    #[test]
+    fn test_field_moved_into_added_struct_is_reported() {
+        let before = schema! {
+            (create_field_with_id("x", DataType::INTEGER, true, 1)),
+        };
+        let after = schema! {
+            (create_field_with_id("s", schema! {
+                (create_field_with_id("x", DataType::INTEGER, true, 1)),
+            }, true, 2)),
+        };
+
+        let diff = SchemaDiff::new(&before, &after).unwrap();
+        assert_eq!(diff.added_fields.len(), 1);
+        assert_eq!(diff.added_fields[0].path, column_name!("s"));
+        assert_eq!(diff.updated_fields.len(), 1);
+        assert_eq!(diff.updated_fields[0].path, column_name!("s.x"));
+        assert_eq!(
+            diff.updated_fields[0].change_types,
+            vec![FieldChangeType::Moved]
+        );
+    }
+
+    #[test]
+    fn test_field_moved_between_map_key_and_value_is_reported() {
+        let inner = |id| schema! { (create_field_with_id("f", DataType::INTEGER, true, id)) };
+        let before = schema! {
+            (create_field_with_id("m", MapType::new(inner(2), DataType::STRING, true), true, 1)),
+        };
+        let after = schema! {
+            (create_field_with_id("m", MapType::new(DataType::STRING, inner(2), true), true, 1)),
+        };
+
+        let diff = SchemaDiff::new(&before, &after).unwrap();
+        let moved = diff
+            .updated_fields
+            .iter()
+            .find(|u| u.path == column_name!("m.value.f"))
+            .expect("moved field reported");
+        assert!(moved.change_types.contains(&FieldChangeType::Moved));
     }
 }
