@@ -64,6 +64,7 @@ mod domain_metadata;
 mod exec_mode;
 mod imperative;
 mod operation;
+pub(crate) mod protocol_prep;
 pub(crate) use operation::CommitOperation;
 pub use operation::UpdateTableOperation;
 #[cfg(feature = "adaptive-metadata-in-dev")]
