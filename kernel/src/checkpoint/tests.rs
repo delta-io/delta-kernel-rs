@@ -28,14 +28,11 @@ use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::sync::SyncEngine;
 use crate::engine::{DelegatingEngine, PanicEngine};
-use crate::expressions::StructData;
 use crate::log_replay::HasSelectionVector;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 use crate::object_store::path::Path;
-#[cfg(feature = "declarative-plans")]
-use crate::plans::{IoOperation, Operation};
-use crate::schema::{DataType as KernelDataType, StructField, ToSchema as _, schema_ref};
+use crate::schema::{DataType as KernelDataType, StructField, schema_ref};
 use crate::table_features::TableFeature;
 use crate::transaction::UpdateTableOperation;
 use crate::transaction::create_table::create_table;
@@ -45,7 +42,18 @@ use crate::unit_test_utils::{
     adaptive_metadata_table_configuration, test_schema_flat_with_column_mapping,
 };
 pub(super) use crate::unit_test_utils::{create_add_action, create_remove_action};
-use crate::{Engine, Error, FileMeta, KernelError, KernelResult, LogPath, Result, Snapshot};
+use crate::{Error, FileMeta, KernelError, KernelResult, LogPath, Result, Snapshot, Version};
+
+/// Asserts the condition, version and diagnostic details of a checkpoint integrity failure.
+pub(super) fn assert_checkpoint_integrity_error(error: Error, version: Version, message: &str) {
+    assert!(error.to_string().contains(message), "{error}");
+    let Error::Delta(error) = error else {
+        panic!("expected a Delta integrity error, got {error:?}");
+    };
+    assert_eq!(error.name(), "DELTA_TXN_LOG_FAILED_INTEGRITY");
+    assert_eq!(error.sql_state(), Some("XXKDS"));
+    assert_eq!(error.parameters()[0].value(), version.to_string());
+}
 
 fn checkpoint_engine(engine: SyncEngine, declarative: bool) -> DelegatingEngine {
     let engine = DelegatingEngine::new(Arc::new(engine));
@@ -74,38 +82,6 @@ fn checkpoint_batches(
         .checkpoint_data(engine)?
         .map(|batch| batch?.apply_selection_vector()?.try_into_record_batch())
         .collect()
-}
-
-fn write_v1_checkpoint(
-    snapshot: &Arc<Snapshot>,
-    engine: &dyn Engine,
-    declarative: bool,
-) -> Result<()> {
-    #[cfg(feature = "declarative-plans")]
-    if declarative {
-        let writer = snapshot.clone().create_checkpoint_writer(engine)?;
-        let executor = engine.require_plan_executor()?;
-        let result = executor.execute_op(Operation::QueryPlan(
-            writer.declarative_checkpoint_plan(engine)?,
-        ))?;
-        let bytes = writer.last_checkpoint_bytes_from_result(result)?;
-        executor
-            .execute_op(Operation::IoOperation(IoOperation::write_bytes(
-                snapshot
-                    .log_segment()
-                    .log_root
-                    .join("_last_checkpoint")
-                    .map_err(KernelError::from)?,
-                bytes.into(),
-                true,
-            )))?
-            .into_unit()?;
-        return Ok(());
-    }
-    #[cfg(not(feature = "declarative-plans"))]
-    let _ = declarative;
-    snapshot.checkpoint(engine, None)?;
-    Ok(())
 }
 
 #[rstest::rstest]
@@ -473,29 +449,20 @@ async fn test_v1_checkpoint_latest_version_by_default(
         size: size_in_bytes,
     };
     if let Some((num_actions, size_in_bytes, num_of_add_files)) = invalid_statistics {
-        let stats = LastCheckpointHintStats::try_from(StructData::try_new(
-            LastCheckpointHintStats::schema_ref().clone(),
-            vec![
-                num_actions.into(),
-                size_in_bytes.into(),
-                num_of_add_files.into(),
-            ],
-        )?)?;
+        let stats = LastCheckpointHintStats {
+            num_actions,
+            size_in_bytes,
+            num_of_add_files,
+        };
         // WHEN: invalid statistics are finalized with an engine that rejects all I/O.
-        let expected_version = writer.snapshot.version().to_string();
+        let version = writer.snapshot.version();
         let error = writer.finalize(&PanicEngine, &stats).unwrap_err();
         // THEN: the Delta integrity failure is returned before any handler is called.
-        assert!(
-            error
-                .to_string()
-                .contains(&format!("Invalid checkpoint statistics: {stats:?}"))
+        assert_checkpoint_integrity_error(
+            error,
+            version,
+            &format!("Invalid checkpoint statistics: {stats:?}"),
         );
-        let Error::Delta(error) = error else {
-            panic!("expected a Delta integrity error, got {error:?}");
-        };
-        assert_eq!(error.name(), "DELTA_TXN_LOG_FAILED_INTEGRITY");
-        assert_eq!(error.sql_state(), Some("XXKDS"));
-        assert_eq!(error.parameters()[0].value(), expected_version);
         return Ok(());
     }
     try_finalize_checkpoint(writer, &engine, &metadata, data_iter)?;
@@ -844,12 +811,23 @@ fn create_add_action_with_stats(path: &str, num_records: i64) -> Action {
 }
 
 #[rstest::rstest]
-#[case::imperative(false)]
-#[cfg_attr(feature = "declarative-plans", case::declarative(true))]
+#[case::imperative(false, false)]
+#[cfg_attr(feature = "declarative-plans", case::declarative(true, false))]
+#[cfg_attr(feature = "declarative-plans", case::io_only(true, true))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_snapshot_checkpoint(#[case] declarative: bool) -> Result<()> {
+async fn test_snapshot_checkpoint(#[case] declarative: bool, #[case] io_only: bool) -> Result<()> {
     let (store, _) = new_in_memory_store();
     let engine = checkpoint_engine(SyncEngine::new_with_store(store.clone()), declarative);
+    #[cfg(feature = "declarative-plans")]
+    let engine = if io_only {
+        engine.with_plan_executor(Arc::new(crate::unit_test_utils::plans::IOOnlyPlanExecutor(
+            crate::engine::sync::plan::SyncPlanExecutor::new(Some(store.clone())),
+        )))
+    } else {
+        engine
+    };
+    #[cfg(not(feature = "declarative-plans"))]
+    let _ = io_only;
 
     // Version 0: metadata & protocol
     write_commit_to_store(
@@ -909,7 +887,7 @@ async fn test_snapshot_checkpoint(#[case] declarative: bool) -> Result<()> {
     let table_root = Url::parse("memory:///").map_err(KernelError::from)?;
     let snapshot = Snapshot::builder_for(table_root.clone()).build(&engine)?;
 
-    write_v1_checkpoint(&snapshot, &engine, declarative)?;
+    snapshot.checkpoint(&engine, None)?;
 
     // First checkpoint: 1 metadata + 1 protocol + 5 add + 3 remove = 10, numOfAddFiles = 5
     let checkpoint_path = Path::from("_delta_log/00000000000000000004.checkpoint.parquet");
@@ -937,7 +915,7 @@ async fn test_snapshot_checkpoint(#[case] declarative: bool) -> Result<()> {
 
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
 
-    write_v1_checkpoint(&snapshot, &engine, declarative)?;
+    snapshot.checkpoint(&engine, None)?;
 
     // Second checkpoint: 1 metadata + 1 protocol + 7 add + 4 remove = 13, numOfAddFiles = 7
     let checkpoint_path = Path::from("_delta_log/00000000000000000006.checkpoint.parquet");

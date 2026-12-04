@@ -567,6 +567,9 @@ pub struct CheckpointWriteFailure {
 /// Their sum does not represent the total checkpoint duration. Unreached stages report zero;
 /// failures retain measurements accumulated before the error.
 ///
+/// Executor-owned processing stages are not measured for declarative checkpoint writes and report
+/// zero.
+///
 /// Action counts are taken before reconciliation and include discarded actions. If processing
 /// fails, counts include the entire received batch. Counts exclude actions generated for the new
 /// checkpoint, such as checkpoint metadata and sidecar references.
@@ -611,6 +614,7 @@ pub struct CheckpointProcessingStats {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CheckpointOutputStats {
     /// Parquet writer time, excluding pulls from its input iterator. Includes failing write calls.
+    /// Zero for declarative writes, whose execution phases are owned by the executor.
     pub parquet_write_duration: Duration,
     /// Time querying storage metadata and verifying written file sizes, including failures.
     pub verification_duration: Duration,

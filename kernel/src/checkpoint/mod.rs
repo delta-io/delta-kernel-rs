@@ -129,6 +129,8 @@ use crate::expressions::Scalar;
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::log_replay::HasSelectionVector;
 use crate::path::{self, ParsedLogPath};
+#[cfg(feature = "declarative-plans")]
+use crate::plans::{IoOperation, Operation, PlanExecutorCapabilities};
 use crate::schema::{SchemaRef, StructField, lazy_schema_ref};
 use crate::snapshot::SnapshotRef;
 use crate::table_configuration::TableConfiguration;
@@ -265,6 +267,8 @@ pub(crate) struct WrittenCheckpointInfo {
     pub(crate) num_remove_files: u64,
     /// Actual sidecar files written, excluding the main checkpoint file.
     pub(crate) num_sidecars: u64,
+    #[cfg(feature = "declarative-plans")]
+    pub(crate) hint_bytes: Option<Vec<u8>>,
 }
 
 /// Schemas and configs needed for building the checkpoint read/output schemas.
@@ -597,17 +601,7 @@ impl CheckpointWriter {
     ) -> Result<()> {
         last_checkpoint_stats.validate(self.snapshot.version())?;
 
-        // Skip writing `_last_checkpoint` if the existing hint already points to a newer
-        // checkpoint, to avoid regressing the hint.
-        let checkpoint_version = self.snapshot.version();
-        if let Some(hint_version) = self.snapshot.log_segment().last_checkpoint_version()
-            && hint_version > checkpoint_version
-        {
-            info!(
-                hint_version,
-                checkpoint_version,
-                "Skipping _last_checkpoint write: existing hint is newer than checkpoint"
-            );
+        if !self.should_write_last_checkpoint() {
             return Ok(());
         }
 
@@ -630,6 +624,28 @@ impl CheckpointWriter {
         )?;
 
         Ok(())
+    }
+
+    pub(crate) fn finalize_written_checkpoint(
+        self,
+        engine: &dyn Engine,
+        info: &WrittenCheckpointInfo,
+    ) -> Result<()> {
+        #[cfg(feature = "declarative-plans")]
+        if let Some(bytes) = &info.hint_bytes {
+            if self.should_write_last_checkpoint() {
+                engine
+                    .require_plan_executor()?
+                    .execute_op(Operation::IoOperation(IoOperation::write_bytes(
+                        LastCheckpointHint::path(&self.snapshot.log_segment().log_root)?,
+                        bytes.clone().into(),
+                        true,
+                    )))?
+                    .into_unit()?;
+            }
+            return Ok(());
+        }
+        self.finalize(engine, &info.last_checkpoint_stats)
     }
 
     pub(crate) fn write_v2_checkpoint_with_sidecars(
@@ -724,7 +740,20 @@ impl CheckpointWriter {
         &self,
         engine: &dyn Engine,
         metrics: CheckpointMetrics,
-    ) -> KernelResult<WrittenCheckpointInfo> {
+    ) -> Result<WrittenCheckpointInfo> {
+        #[cfg(feature = "declarative-plans")]
+        {
+            // Structured collation bounds require sampling before selecting the output schema.
+            let needs_collation_sampling = self.schema_context.stats_config.write_stats_as_struct
+                && self.snapshot.table_configuration().has_collations_feature();
+            if !self.schema_context.is_v2
+                && !needs_collation_sampling
+                && let Some(executor) = engine.plan_executor()
+                && executor.capabilities() == PlanExecutorCapabilities::Full
+            {
+                return self.write_declarative_checkpoint(engine, executor.as_ref(), &metrics);
+            }
+        }
         let checkpoint_path = self.checkpoint_path()?;
         let (data_iter, _) = self.checkpoint_data_with_schema(engine, metrics.clone())?;
         let state = data_iter.state();
@@ -742,7 +771,7 @@ impl CheckpointWriter {
             false,
         )?;
 
-        build_written_checkpoint_info(
+        Ok(build_written_checkpoint_info(
             engine,
             &checkpoint_path,
             state,
@@ -750,7 +779,23 @@ impl CheckpointWriter {
             0, /* sidecar_sizes_sum */
             0, /* sidecar_count */
             &metrics,
-        )
+        )?)
+    }
+
+    fn should_write_last_checkpoint(&self) -> bool {
+        // A checkpoint of an older snapshot must not regress its known hint.
+        let checkpoint_version = self.snapshot.version();
+        if let Some(hint_version) = self.snapshot.log_segment().last_checkpoint_version()
+            && hint_version > checkpoint_version
+        {
+            info!(
+                hint_version,
+                checkpoint_version,
+                "Skipping _last_checkpoint write: existing hint is newer than checkpoint"
+            );
+            return false;
+        }
+        true
     }
 
     /// Creates the checkpoint metadata action for V2 checkpoints.
@@ -986,5 +1031,7 @@ fn build_written_checkpoint_info(
         last_checkpoint_stats,
         num_remove_files,
         num_sidecars: sidecar_count,
+        #[cfg(feature = "declarative-plans")]
+        hint_bytes: None,
     })
 }

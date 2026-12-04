@@ -1,23 +1,17 @@
 //! Complete `_last_checkpoint` metadata for single-part V1 checkpoints.
 
-mod write;
-
 use super::super::{CheckpointWriter, LastCheckpointHintStats};
-use super::result::{
-    CheckpointResult, CheckpointRoot, RESULT_SCHEMA, ROOT_SCHEMA, STATISTICS_SCHEMA,
-};
+use super::result::CheckpointRoot;
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::path::{CheckpointInstance, ParsedLogPath};
 use crate::schema::SchemaRef;
 use crate::{DeltaError, FileMeta, KernelError, KernelResult, Result, Version};
 
-const NUM_ACTIONS: &str = "numActions";
-const NUM_ADDS: &str = "numOfAddFiles";
 // Delta-Spark's checkpointSchema.writeThresholdLength default, measured in UTF-16 code units.
-const CHECKPOINT_SCHEMA_THRESHOLD: usize = 20_000;
+pub(super) const CHECKPOINT_SCHEMA_THRESHOLD: usize = 20_000;
 
 impl CheckpointRoot {
-    fn into_parts(self, version: Version) -> Result<(FileMeta, SchemaRef)> {
+    pub(super) fn into_parts(self, version: Version) -> Result<(FileMeta, SchemaRef)> {
         let root = FileMeta::new(
             url::Url::parse(&self.location).map_err(KernelError::from)?,
             self.last_modified,
@@ -33,7 +27,7 @@ impl CheckpointRoot {
 }
 
 impl CheckpointWriter {
-    fn serialize_checkpoint_hint(
+    pub(super) fn serialize_checkpoint_hint(
         &self,
         stats: &LastCheckpointHintStats,
         root_file: &FileMeta,
