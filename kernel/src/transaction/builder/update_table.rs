@@ -9,7 +9,7 @@ use super::TransactionBuilder;
 use super::state::TransactionBuilderState;
 use crate::committer::Committer;
 use crate::expressions::ColumnName;
-use crate::schema::StructField;
+use crate::schema::{SchemaRef, StructField};
 use crate::snapshot::SnapshotRef;
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
@@ -21,6 +21,7 @@ use crate::table_properties::{
 };
 use crate::transaction::domain_metadata::validate_unique_domains;
 use crate::transaction::schema_evolution::{SchemaOperation, evolve_table_config};
+use crate::transaction::schema_update::evolve_table_config_to_schema;
 use crate::transaction::{
     ExecutionMode, Imperative, Transaction, UpdateTable, UpdateTableOperation,
 };
@@ -66,6 +67,7 @@ pub struct UpdateTableBuilderState {
     snapshot: SnapshotRef,
     operation: UpdateTableOperation,
     schema_changes: Option<Vec<SchemaOperation>>,
+    target_schema: Option<SchemaRef>,
     /// Property-add batches in call order. Each inner vec is one
     /// [`with_table_properties_added`](UpdateTableTransactionBuilder::with_table_properties_added)
     /// call; later calls override earlier values for the same canonical key at build.
@@ -82,7 +84,11 @@ impl UpdateTableBuilderState {
     }
 
     fn has_metadata_changes(&self) -> bool {
-        self.schema_changes.is_some() || self.has_property_changes()
+        self.has_schema_changes() || self.has_property_changes()
+    }
+
+    fn has_schema_changes(&self) -> bool {
+        self.schema_changes.is_some() || self.target_schema.is_some()
     }
 }
 
@@ -94,6 +100,10 @@ impl<MODE: ExecutionMode> std::fmt::Debug for TransactionBuilder<UpdateTable, MO
             .field(
                 "schema_change_count",
                 &self.local_state.schema_changes.as_ref().map_or(0, Vec::len),
+            )
+            .field(
+                "has_target_schema",
+                &self.local_state.target_schema.is_some(),
             )
             .field(
                 "properties_added_count",
@@ -125,6 +135,7 @@ impl TransactionBuilder<UpdateTable> {
                 snapshot,
                 operation,
                 schema_changes: None,
+                target_schema: None,
                 properties_added: Vec::new(),
                 properties_removed: HashSet::new(),
                 domain_metadata_removals: Vec::new(),
@@ -136,6 +147,38 @@ impl TransactionBuilder<UpdateTable> {
 }
 
 impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
+    /// Sets the complete target schema for the table.
+    ///
+    /// Kernel matches the fields of `schema` to the current schema by column mapping ID, so the
+    /// table must use column mapping. It validates the changes and writes the new schema in the
+    /// Metadata action. A field whose ID is not in `schema` is dropped.
+    ///
+    /// A field must have its column mapping ID and physical name. The ID of a new field must
+    /// be larger than `delta.columnMapping.maxColumnId`. No version of the table may have used
+    /// its physical name.
+    ///
+    /// Kernel accepts these changes:
+    /// - Add nullable columns.
+    /// - Drop columns, except partition columns, clustering columns, columns in
+    ///   `delta.dataSkippingStatsColumns`, and structs that contain them.
+    /// - Rename columns, except partition columns, columns in `delta.dataSkippingStatsColumns`, and
+    ///   structs that contain them.
+    /// - Make a field, an array element, or a map value nullable.
+    /// - Remove default values, change comments and other metadata that Delta does not manage, and
+    ///   reorder fields.
+    ///
+    /// Drops and renames fail on tables with CHECK constraints. Delta-managed annotations, such
+    /// as `delta.typeChanges` and identity, can be omitted or repeated on a field that stays.
+    /// Kernel keeps the current values, and a change fails.
+    ///
+    /// A second call replaces the first target. This method cannot be combined with incremental
+    /// schema changes such as [`add_column`](Self::add_column). [`build`](Self::build) validates
+    /// the target, so for a data operation [`Transaction::write_state`] uses the new schema.
+    pub fn with_schema(mut self, schema: SchemaRef) -> Self {
+        self.local_state.target_schema = Some(schema);
+        self
+    }
+
     /// Marks the transaction as a blind append assertion.
     ///
     /// Blind appends add new files without depending on existing table state. Commit validation
@@ -344,7 +387,12 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
                 "blind append requires data_change to be true",
             ));
         }
-        if self.local_state.is_blind_append && self.local_state.schema_changes.is_some() {
+        if self.local_state.target_schema.is_some() && self.local_state.schema_changes.is_some() {
+            return Err(KernelError::invalid_transaction_state(
+                "with_schema cannot be combined with incremental schema changes",
+            ));
+        }
+        if self.local_state.is_blind_append && self.local_state.has_schema_changes() {
             return Err(KernelError::invalid_transaction_state(
                 "blind append cannot include schema changes",
             ));
@@ -406,6 +454,7 @@ fn try_new_update_table<MODE: ExecutionMode>(
         snapshot: read_snapshot,
         operation,
         schema_changes,
+        target_schema,
         properties_added,
         properties_removed,
         domain_metadata_removals,
@@ -453,9 +502,20 @@ fn try_new_update_table<MODE: ExecutionMode>(
     )?;
 
     let is_alter = operation == UpdateTableOperation::AlterTable;
-    let has_schema_changes = schema_changes.is_some();
+    let has_schema_changes = schema_changes.is_some() || target_schema.is_some();
     let effective_table_config = match schema_changes {
         Some(changes) => apply_schema_changes(effective_table_config, changes)?,
+        None => effective_table_config,
+    };
+    let effective_table_config = match target_schema {
+        Some(schema) => {
+            validate_schema_change_supported(&effective_table_config)?;
+            evolve_table_config_to_schema(
+                &effective_table_config,
+                &schema,
+                clustering_columns.as_deref(),
+            )?
+        }
         None => effective_table_config,
     };
     let properties_added = if properties_added.is_empty() {
@@ -515,6 +575,11 @@ fn apply_schema_changes(
     table_config: TableConfiguration,
     changes: Vec<SchemaOperation>,
 ) -> Result<TableConfiguration> {
+    validate_schema_change_supported(&table_config)?;
+    evolve_table_config(&table_config, changes)
+}
+
+fn validate_schema_change_supported(table_config: &TableConfiguration) -> Result<()> {
     let unsupported_iceberg_compat = [TableFeature::IcebergCompatV2, TableFeature::IcebergCompatV3]
         .into_iter()
         .find(|feature| table_config.is_feature_enabled(feature));
@@ -536,7 +601,7 @@ fn apply_schema_changes(
         )
         .into());
     }
-    evolve_table_config(&table_config, changes)
+    Ok(())
 }
 
 /// Drops entries from `new_properties` that already match `current` exactly.
