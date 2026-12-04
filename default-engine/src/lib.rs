@@ -34,6 +34,8 @@ pub mod executor;
 pub mod file_stream;
 pub mod filesystem;
 pub mod json;
+#[cfg(feature = "occ")]
+pub mod occ;
 pub mod parquet;
 pub mod rest_store;
 pub mod stats;

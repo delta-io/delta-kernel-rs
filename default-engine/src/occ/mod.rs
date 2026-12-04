@@ -1,0 +1,102 @@
+//! Conflict detection for a transaction T that lost a commit race.
+//!
+//! This module needs the `occ` feature. The feature enables `delta_kernel/declarative-plans`, so
+//! the build runs `protoc` and `prost-build`. The plan executor must run the `ScanJson`, `Project`
+//! and `Aggregate` nodes that the winner check plan uses.
+
+// Only the tests use the winner check plan until `detect_conflicts` exists.
+#[cfg(test)]
+mod winner_check_plan;
+
+#[cfg(test)]
+mod tests;
+
+// Only the tests use the items below until `detect_conflicts` exists.
+#[cfg(test)]
+use delta_kernel::actions::{
+    CHECKPOINT_METADATA_NAME, COMMIT_INFO_NAME, DOMAIN_METADATA_NAME, METADATA_NAME, PROTOCOL_NAME,
+    SET_TRANSACTION_NAME,
+};
+#[cfg(test)]
+use delta_kernel::committer::WinningCommit;
+#[cfg(test)]
+use delta_kernel::engine_data::RowVisitor;
+#[cfg(test)]
+use delta_kernel::plans::ir::nodes::ScanFile;
+#[cfg(test)]
+use delta_kernel::plans::{PlanBuilder, PlanResult};
+#[cfg(test)]
+use delta_kernel::schema::SchemaRef;
+#[cfg(test)]
+use delta_kernel::{KernelError, KernelResult, ROW_TRACKING_DOMAIN_NAME, Version};
+
+/// The facts about T that the winner check plan reads.
+#[cfg(test)]
+#[derive(Debug)]
+struct LoserFacts {
+    /// T writes a `metaData` action.
+    changes_metadata: bool,
+    /// The domains that T writes, including the domains of its removal tombstones.
+    written_domains: Vec<String>,
+    /// The app IDs whose `txn` version T read, plus every app ID that T writes in a `txn` action,
+    /// because a writer reads the version first.
+    read_app_ids: Vec<String>,
+}
+
+#[cfg(test)]
+impl LoserFacts {
+    fn written_domains_except_row_tracking(&self) -> impl Iterator<Item = &str> {
+        self.written_domains
+            .iter()
+            .map(String::as_str)
+            .filter(|domain| *domain != ROW_TRACKING_DOMAIN_NAME)
+    }
+}
+
+/// Winner rows are read from the commit file of each winner: a JSON scan with each row's winner
+/// version in `VERSION`.
+#[cfg(test)]
+fn scan_winners<'a>(
+    winners: impl IntoIterator<Item = &'a WinningCommit>,
+    schema: SchemaRef,
+) -> KernelResult<PlanBuilder> {
+    let files = winners
+        .into_iter()
+        .map(|winner| {
+            let version = i64::try_from(winner.version).map_err(|_| {
+                KernelError::internal_error(format!(
+                    "Winner version {} is too large",
+                    winner.version
+                ))
+            })?;
+            Ok(ScanFile {
+                meta: winner.log_path.file_meta().clone(),
+                file_constants: vec![version.into()],
+            })
+        })
+        .collect::<KernelResult<Vec<_>>>()?;
+    PlanBuilder::scan_json(files, &[VERSION], schema)
+}
+
+#[cfg(test)]
+fn visit_batches<V: RowVisitor + Default>(result: PlanResult) -> KernelResult<V> {
+    let mut visitor = V::default();
+    for batch in result.into_data()? {
+        visitor.visit_rows_of(batch?.as_ref())?;
+    }
+    Ok(visitor)
+}
+
+#[cfg(test)]
+fn to_version(version: i64) -> KernelResult<Version> {
+    Version::try_from(version)
+        .map_err(|_| KernelError::internal_error(format!("Negative winner version {version}")))
+}
+
+/// The top-level action that a manifest commit writes.
+#[cfg(test)]
+const CHECKPOINT_ACTION_NAME: &str = "checkpoint";
+
+/// The column that holds each winner's version in the plans.
+#[cfg(test)]
+const VERSION: &str = "version";

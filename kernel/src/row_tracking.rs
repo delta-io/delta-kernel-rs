@@ -4,6 +4,7 @@
 
 use std::sync::LazyLock;
 
+use delta_kernel_derive::internal_api;
 use serde::{Deserialize, Serialize};
 
 use crate::actions::{DomainMetadata, NUM_RECORDS};
@@ -20,6 +21,7 @@ pub struct RowTrackingDomainMetadata {
 }
 
 /// The domain name for row tracking metadata.
+#[internal_api]
 pub(crate) const ROW_TRACKING_DOMAIN_NAME: &str = "delta.rowTracking";
 
 /// The row-tracking high-water mark before any fresh row IDs have been assigned.
