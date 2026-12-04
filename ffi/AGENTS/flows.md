@@ -101,17 +101,16 @@ In-Commit Timestamp is unavailable from retained CRC state. Domain-metadata and 
 FFI reads also use an unscoped reader, preserving the engine's cancellation and timeout behavior.
 The C API signatures do not expose reader state or a cancellation token.
 
-`snapshot_reachable_data_files_plan(snapshot, engine, cut_version, cutoff_ms)` returns owned
-serialized plan bytes for one snapshot's reachable paths, with `absolute_path` and nullable
-`relative_path` columns. Relative paths use Kernel URI encoding, including percent-encoded non-ASCII
-bytes. Connectors can join this relation with candidates such as inventory. The caller resolves
-`cut_version`; `None` starts required history at version 0. Checkpoint tombstones use the
-`deletionTimestamp >= cutoff_ms` filter, while available Remove actions newer than the cut are
-protected by version. Add-DV and CDC protection also scans available commit JSON between the cut and
-checkpoint; missing pre-checkpoint files are skipped. LITE candidates come from its raw commit range
-and keep Removes with
-`deletionTimestamp < cutoff_ms`. The plan does not list candidates, classify clones, or delete
-files. Free the returned bytes with `free_kernel_bytes`.
+`snapshot_reachable_data_files_plan(snapshot, engine, cutoff_ms)` returns owned serialized plan
+bytes for one snapshot's reachable paths, with `absolute_path` and nullable `relative_path` columns.
+Relative paths use Kernel URI encoding, including percent-encoded non-ASCII bytes. Connectors can
+join this relation with candidates such as inventory. Kernel resolves the latest published version
+at or before `cutoff_ms`; if none exists, history scanning starts at version 0. Checkpoint
+tombstones with `deletionTimestamp >= cutoff_ms` are protected; available Remove actions newer than
+the resolved cut are protected by version. Add-DV and CDC protection scans available commit JSON
+at or after the cut; missing pre-checkpoint files are skipped. LITE candidates come from its raw
+commit range and keep Removes with `deletionTimestamp < cutoff_ms`. The plan does not list
+candidates, classify clones, or delete files. Free the returned bytes with `free_kernel_bytes`.
 
 `snapshot_data_files_to_delete_plan(snapshot, engine, mode, now_ms, retention_ms, anchor_version)`
 returns `OptionalValue<KernelOwnedBytes>` containing a serialized `Operation::QueryPlan`, or `None`
