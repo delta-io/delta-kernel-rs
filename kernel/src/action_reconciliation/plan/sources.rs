@@ -140,6 +140,7 @@ pub(crate) fn commit_arm(
 mod tests {
     use std::sync::Arc;
 
+    use ::test_utils::assert_batches_sorted_eq;
     use ::test_utils::table_builder::{FeatureSet, LogState, TestTableBuilder};
     use rstest::rstest;
 
@@ -148,6 +149,7 @@ mod tests {
     use crate::actions::visitors::SidecarVisitor;
     use crate::arrow::array::{BooleanArray, Int64Array, RecordBatch};
     use crate::arrow::compute::filter_record_batch;
+    use crate::arrow::util::pretty::pretty_format_batches;
     use crate::checkpoint::{CheckpointSpec, V2CheckpointConfig};
     use crate::committer::FileSystemCommitter;
     use crate::engine::arrow_data::EngineDataArrowExt as _;
@@ -157,7 +159,7 @@ mod tests {
     use crate::plans::ir::nodes::Operator;
     use crate::scan::StatsOptions;
     use crate::transaction::UpdateTableOperation;
-    use crate::unit_test_utils::plans::{execute_plan, json_rows};
+    use crate::unit_test_utils::plans::execute_plan;
     use crate::{Engine, FilteredEngineData, RowVisitor as _, Snapshot};
 
     #[rstest]
@@ -227,19 +229,12 @@ mod tests {
         let snapshot = transaction.commit(&engine)?.unwrap_post_commit_snapshot();
         let version = crate::version_as_i64(snapshot.version())?;
 
-        // Compare selected payloads with the data prepared for this checkpoint format.
+        // Compare full selected payloads against imperative checkpoint reconstruction.
         let writer = snapshot.clone().create_checkpoint_writer(&engine)?;
-        let batches = if matches!(spec, CheckpointSpec::V1) {
-            execute_plan(&engine, writer.declarative_checkpoint_data_plan(&engine)?)?
-        } else {
-            writer
-                .checkpoint_data(&engine)?
-                .map(|data| data?.apply_selection_vector()?.try_into_record_batch())
-                .collect::<KernelResult<Vec<_>>>()?
-        };
-        let expected = batches
-            .into_iter()
-            .map(|batch| {
+        let expected = writer
+            .checkpoint_data(&engine)?
+            .map(|data| {
+                let batch = data?.apply_selection_vector()?.try_into_record_batch()?;
                 let selected = BooleanArray::from_iter(
                     (0..batch.num_rows())
                         .map(|row| names.iter().any(|name| batch[*name].is_valid(row))),
@@ -337,7 +332,12 @@ mod tests {
             names.iter().copied().chain([VERSION]).collect::<Vec<_>>(),
         );
         let actual = execute_plan(&engine, plan)?;
-        assert_eq!(json_rows(&expected, false)?, json_rows(&actual, false)?);
+        let expected = pretty_format_batches(&expected)
+            .map_err(KernelError::from)?
+            .to_string();
+        let mut expected = expected.trim().lines().collect::<Vec<_>>();
+        ::test_utils::sort_lines!(expected);
+        assert_batches_sorted_eq!(expected, &actual);
         Ok(())
     }
 }
