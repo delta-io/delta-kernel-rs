@@ -1,5 +1,7 @@
-//! Shared action builders and fixtures.
+//! Shared action builders and fixtures. T is the losing transaction. By default, T is a DELETE of
+//! the partition `DELETED_DATE`. `delete_conflict` also makes T read and remove `DELETED_FILE`.
 
+mod detect_conflicts;
 mod occ_plan;
 mod winner_check_plan;
 
@@ -42,10 +44,6 @@ fn commit_info(operation: &str) -> Value {
     json!({"commitInfo": {"timestamp": 0, "operation": operation, "isBlindAppend": false}})
 }
 
-fn remove(path: &str, data_change: bool) -> Value {
-    json!({"remove": {"path": path, "deletionTimestamp": 0, "dataChange": data_change}})
-}
-
 fn add_with_partition_values(path: &str, partition_values: Value) -> Value {
     json!({"add": {
         "path": path,
@@ -58,6 +56,10 @@ fn add_with_partition_values(path: &str, partition_values: Value) -> Value {
 
 fn add(path: &str, date: &str) -> Value {
     add_with_partition_values(path, json!({"date": date}))
+}
+
+fn remove(path: &str, data_change: bool) -> Value {
+    json!({"remove": {"path": path, "deletionTimestamp": 0, "dataChange": data_change}})
 }
 
 fn protocol() -> Value {
@@ -137,6 +139,56 @@ fn fake_summary(version: Version, operation: &str, is_blind_append: bool) -> Win
     }
 }
 
+/// T's file actions and read files, as the plans read them.
+struct TestRelations {
+    removed: Vec<String>,
+    added: Vec<String>,
+    read: Vec<String>,
+}
+
+impl TestRelations {
+    /// T removes the files in `removed` and reads the files in `read`. The plans read the paths of
+    /// T's removes, deletion-vector updates and adds.
+    fn new(removed: &[&str], read: &[&str]) -> Self {
+        Self {
+            removed: Vec::from_iter(removed.iter().map(|path| path.to_string())),
+            added: Vec::new(),
+            read: Vec::from_iter(read.iter().map(|path| path.to_string())),
+        }
+    }
+
+    /// T also adds the files in `added`.
+    fn with_added(mut self, added: &[&str]) -> Self {
+        self.added = Vec::from_iter(added.iter().map(|path| path.to_string()));
+        self
+    }
+
+    fn detect(
+        &self,
+        facts: &LoserFacts,
+        winners: &WinningCommits,
+    ) -> KernelResult<ConflictDetection> {
+        ensure_supported_loser(facts)?;
+        let relations =
+            LoserRelations::from_paths(&self.removed, self.added.clone(), Some(&self.read));
+        check_winners(&SyncPlanExecutor::default(), facts, winners, relations)
+    }
+}
+
+/// Runs the winner check plan on `winners` and reads its summaries.
+fn try_winner_summaries(
+    facts: &LoserFacts,
+    winners: &[WinningCommit],
+) -> KernelResult<Vec<WinnerSummary>> {
+    let plan = winner_check_plan(facts, winners)?;
+    let result = SyncPlanExecutor::default().execute_op(Operation::QueryPlan(plan));
+    read_winner_summaries(result?, winners)
+}
+
+fn winner_summaries(facts: &LoserFacts, winners: &[WinningCommit]) -> Vec<WinnerSummary> {
+    try_winner_summaries(facts, winners).unwrap()
+}
+
 /// A `Files` read scope of `read_files`, under `partition_schema` and `partition_predicate`.
 fn files_scope(
     read_files: Vec<String>,
@@ -164,6 +216,7 @@ fn deleted_date_scope(read_files: &[&str]) -> ReadScope {
 fn partitioned_delete_facts(read_scope: &ReadScope) -> LoserFacts<'_> {
     LoserFacts {
         isolation_level: IsolationLevel::WriteSerializable,
+        is_manifest_commit: false,
         has_data_change: true,
         operation_changes_data: true,
         changes_metadata: false,
@@ -189,21 +242,14 @@ fn date(value: &str) -> Scalar {
     PrimitiveType::Date.parse_scalar(value).unwrap()
 }
 
-/// Runs the winner check plan on `winners` and reads its summaries.
-fn try_winner_summaries(
-    facts: &LoserFacts,
-    winners: &[WinningCommit],
-) -> KernelResult<Vec<WinnerSummary>> {
-    let plan = winner_check_plan(facts, winners)?;
-    let result = SyncPlanExecutor::default().execute_op(Operation::QueryPlan(plan));
-    read_winner_summaries(result?, winners)
-}
-
-fn winner_summaries(facts: &LoserFacts, winners: &[WinningCommit]) -> Vec<WinnerSummary> {
-    try_winner_summaries(facts, winners).unwrap()
-}
-
 // === Expected results ===
+
+fn outcome(detection: ConflictDetection) -> Option<Conflict> {
+    match detection {
+        ConflictDetection::NoConflict(_) => None,
+        ConflictDetection::Conflict(conflict) => Some(conflict),
+    }
+}
 
 fn conflict(version: Version, operation: Option<&str>, kind: ConflictKind) -> Option<Conflict> {
     Some(Conflict {

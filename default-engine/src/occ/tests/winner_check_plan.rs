@@ -27,6 +27,7 @@ fn all_lists_each_rule_at_its_priority() {
     }
 }
 
+/// The winner check summaries of `commits` for the default T after `adjust`.
 fn summaries_with(
     adjust: impl FnOnce(&mut LoserFacts),
     commits: &[(Version, Vec<Value>)],
@@ -40,6 +41,10 @@ fn summaries_with(
 
 fn summaries(commits: &[(Version, Vec<Value>)]) -> Vec<WinnerSummary> {
     summaries_with(|_| {}, commits)
+}
+
+fn rule_at_7(operation: &str, rule: WinnerRule) -> Option<Conflict> {
+    conflict(7, Some(operation), Winner(rule))
 }
 
 fn only_summary(summaries: &[WinnerSummary]) -> &WinnerSummary {
@@ -138,11 +143,9 @@ fn empty_winner_commit_fails_winner_summary_check() {
             (9, vec![commit_info("WRITE")]),
         ],
     );
+    let scope = deleted_date_scope(&[]);
     assert_result_error_with_message(
-        try_winner_summaries(
-            &partitioned_delete_facts(&deleted_date_scope(&[])),
-            &winners,
-        ),
+        try_winner_summaries(&partitioned_delete_facts(&scope), &winners),
         "Unsupported: Conflict detection read no action from the commit file of \
          version 8",
     );
@@ -163,21 +166,15 @@ fn winner_with_several_commit_infos_fails_winner_summary_check() {
             ),
         ],
     );
+    let scope = deleted_date_scope(&[]);
     assert_result_error_with_message(
-        try_winner_summaries(
-            &partitioned_delete_facts(&deleted_date_scope(&[])),
-            &winners,
-        ),
+        try_winner_summaries(&partitioned_delete_facts(&scope), &winners),
         "Unsupported: Conflict detection can't check the winning commits at \
          versions [8], because each has more than one `commitInfo` action",
     );
 }
 
 // === Winner rules ===
-
-fn rule_at_7(operation: &str, rule: WinnerRule) -> Option<Conflict> {
-    conflict(7, Some(operation), Winner(rule))
-}
 
 #[rstest]
 #[case::protocol_fails(vec![protocol()], &[], &[], rule_at_7("WRITE", WinnerRule::ProtocolChanged))]

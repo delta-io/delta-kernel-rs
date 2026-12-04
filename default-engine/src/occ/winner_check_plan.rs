@@ -10,20 +10,18 @@ use std::sync::LazyLock;
 use delta_kernel::committer::WinningCommit;
 use delta_kernel::engine_data::{GetData, RowVisitor, TypedGetData as _};
 use delta_kernel::expressions::{
-    ColumnName, Expression, Predicate, col, column_name, lit, null_lit,
+    ColumnName, Expression, Predicate, Scalar, col, column_name, lit, null_lit,
 };
-use delta_kernel::plans::{Plan, PlanResult};
+use delta_kernel::plans::{Operation, Plan, PlanBuilder, PlanExecutor, PlanResult};
 use delta_kernel::schema::{ColumnNamesAndTypes, DataType, SchemaRef, lazy_schema_ref};
 use delta_kernel::{KernelError, KernelResult, Version};
 
 use super::{
-    CHECKPOINT_ACTION_NAME, CHECKPOINT_METADATA_NAME, COMMIT_INFO_NAME, Conflict, ConflictKind,
-    DOMAIN_METADATA_NAME, LoserFacts, METADATA_NAME, PROTOCOL_NAME, ROW_TRACKING_DOMAIN_NAME,
-    SET_TRANSACTION_NAME, VERSION, conflict_at, scan_winners, to_version, visit_batches,
+    ADD_NAME, CHECKPOINT_ACTION_NAME, CHECKPOINT_METADATA_NAME, COMMIT_INFO_NAME, Conflict,
+    ConflictKind, DOMAIN_METADATA_NAME, LoserFacts, METADATA_NAME, PATH, PATH_SCHEMA,
+    PROTOCOL_NAME, ROW_TRACKING_DOMAIN_NAME, SET_TRANSACTION_NAME, VERSION, conflict_at, path_rows,
+    scan_winners, to_version, visit_batches,
 };
-
-const IDENTITY_ONLY_METADATA_UPDATE_TAG: &str = "delta.identity.schemaUpdate";
-const IDENTITY_ONLY_METADATA_UPDATE_TAG_VALUE: &str = "true";
 
 pub(super) const ROW_TRACKING_BACKFILL_OPERATION: &str = "ROW TRACKING BACKFILL";
 pub(super) const ROW_TRACKING_UNBACKFILL_OPERATION: &str = "ROW TRACKING UNBACKFILL";
@@ -31,6 +29,8 @@ const ROW_TRACKING_BACKFILL_OPERATIONS: [&str; 2] = [
     ROW_TRACKING_BACKFILL_OPERATION,
     ROW_TRACKING_UNBACKFILL_OPERATION,
 ];
+const IDENTITY_ONLY_METADATA_UPDATE_TAG: &str = "delta.identity.schemaUpdate";
+const IDENTITY_ONLY_METADATA_UPDATE_TAG_VALUE: &str = "true";
 
 const OPERATION: &str = "operation";
 const IS_BLIND_APPEND: &str = "is_blind_append";
@@ -126,7 +126,8 @@ pub enum WinnerRule {
     DomainConflict,
     /// The winner writes a `txn` for an app ID that T read.
     TxnConflict,
-    /// The winner is a row-tracking backfill or unbackfill, and T rewrites files.
+    /// The winner is a row-tracking backfill or unbackfill, and T rewrites files or adds a file
+    /// that the winner also adds.
     BackfillConflict,
 }
 
@@ -242,6 +243,44 @@ pub(super) fn first_winner_conflict(summaries: &[WinnerSummary]) -> Option<Confl
     Some(conflict_at(summaries, version, ConflictKind::Winner(rule)))
 }
 
+/// Sets [`WinnerRule::BackfillConflict`] on each backfill winner whose add paths include a path
+/// that T adds. Only winners that break no other rule are checked, because that rule comes last.
+// Delta Spark's handling of a backfill that re-adds a path that T adds is not confirmed. The rule
+// fails closed: a backfill winner that re-adds one of T's paths conflicts.
+pub(super) fn mark_backfill_path_overlaps(
+    executor: &dyn PlanExecutor,
+    summaries: &mut [WinnerSummary],
+    winners: &[WinningCommit],
+    t_added_paths: &[String],
+) -> KernelResult<()> {
+    if t_added_paths.is_empty() {
+        return Ok(());
+    }
+    let candidates = Vec::from_iter(winners.iter().filter(|winner| {
+        summaries.iter().any(|summary| {
+            summary.version == winner.version
+                && summary.first_violation.is_none()
+                && summary
+                    .operation
+                    .as_deref()
+                    .is_some_and(is_row_tracking_backfill_or_unbackfill)
+        })
+    }));
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let plan = backfill_overlap_plan(&candidates, path_rows(t_added_paths))?;
+    let result = executor.execute_op(Operation::QueryPlan(plan))?;
+    let overlaps = visit_batches::<VersionVisitor>(result)?.0;
+    for summary in summaries
+        .iter_mut()
+        .filter(|summary| overlaps.contains(&summary.version))
+    {
+        summary.first_violation = Some(WinnerRule::BackfillConflict);
+    }
+    Ok(())
+}
+
 pub(super) fn is_row_tracking_backfill_or_unbackfill(operation: &str) -> bool {
     ROW_TRACKING_BACKFILL_OPERATIONS.contains(&operation)
 }
@@ -251,12 +290,12 @@ fn action_row_expr(facts: &LoserFacts) -> Expression {
     let conflicting_domains = facts
         .written_domains_except_row_tracking()
         .map(|domain| col!(DOMAIN_METADATA_NAME, "domain").eq(lit(domain)));
+    let is_row_tracking = col!(DOMAIN_METADATA_NAME, "domain").eq(lit(ROW_TRACKING_DOMAIN_NAME));
+    let removed = col!(DOMAIN_METADATA_NAME, "removed").eq(lit(true));
     let conflicting_app_ids = facts
         .read_app_ids
         .iter()
         .map(|app_id| col!(SET_TRANSACTION_NAME, "appId").eq(lit(app_id.as_str())));
-    let is_row_tracking = col!(DOMAIN_METADATA_NAME, "domain").eq(lit(ROW_TRACKING_DOMAIN_NAME));
-    let removed = col!(DOMAIN_METADATA_NAME, "removed").eq(lit(true));
     Expression::struct_from([
         col!(VERSION),
         col!(COMMIT_INFO_NAME, "operation"),
@@ -315,6 +354,58 @@ fn has_matches(count: &str) -> Predicate {
 /// 1 when `predicate` holds, NULL otherwise, so `count` over a marker column gives the matches.
 fn marker(predicate: Predicate) -> Expression {
     Expression::case_when([(predicate, lit(1i64))], null_lit(DataType::LONG))
+}
+
+/// The versions of the winners that re-add a file of T's adds.
+static OVERLAP_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    not_null (VERSION): LONG,
+};
+
+static BACKFILL_ADDS_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    not_null (VERSION): LONG,
+    nullable (ADD_NAME): {
+        not_null (PATH): STRING,
+    },
+};
+
+/// Returns the versions of `winners` whose add paths are in `t_add_rows`.
+fn backfill_overlap_plan(
+    winners: &[&WinningCommit],
+    t_add_rows: Vec<Vec<Scalar>>,
+) -> KernelResult<Plan> {
+    let adds = scan_winners(winners.iter().copied(), BACKFILL_ADDS_SCHEMA.clone())?
+        .filter(col!(ADD_NAME).is_not_null())?;
+    let t_adds = PlanBuilder::values(PATH_SCHEMA.clone(), t_add_rows)?;
+    adds.semi_join(t_adds, [column_name!(ADD_NAME, PATH)], [column_name!(PATH)])?
+        .project(
+            Expression::struct_from([col!(VERSION)]),
+            OVERLAP_SCHEMA.clone(),
+        )?
+        .build()
+}
+
+#[derive(Default)]
+struct VersionVisitor(Vec<Version>);
+
+impl RowVisitor for VersionVisitor {
+    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+        static COLUMNS: LazyLock<ColumnNamesAndTypes> =
+            LazyLock::new(|| OVERLAP_SCHEMA.leaves(None));
+        COLUMNS.as_ref()
+    }
+
+    fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
+        let [version] = getters else {
+            return Err(KernelError::internal_error(format!(
+                "Unexpected overlap getter count {}",
+                getters.len()
+            )));
+        };
+        for row in 0..row_count {
+            self.0.push(to_version(version.get(row, VERSION)?)?);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
