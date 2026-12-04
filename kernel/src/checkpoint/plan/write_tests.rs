@@ -339,8 +339,8 @@ fn checkpoint_requires_executor_before_rejecting_v2() -> Result<(), Box<dyn std:
         "does not provide a PlanExecutor",
     );
     // WHEN: an executor permits format validation without other handlers.
-    let plan_only = DelegatingEngine::new(no_io)
-        .with_plan_executor(engine.require_plan_executor()?);
+    let plan_only =
+        DelegatingEngine::new(no_io).with_plan_executor(engine.require_plan_executor()?);
     ::test_utils::assert_result_error_with_message(
         writer.write_declarative_checkpoint(&plan_only),
         "This plan requires a V1 checkpoint writer",
