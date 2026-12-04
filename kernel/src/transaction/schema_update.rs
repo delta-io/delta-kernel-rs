@@ -184,6 +184,12 @@ impl<'a> SchemaTransform<'a> for ColumnMappingAssigner {
         // The fields in a variant do not have column mapping annotations.
         Ok(Cow::Borrowed(stype))
     }
+
+    fn transform_file(&mut self, stype: &'a StructType) -> KernelResult<Cow<'a, StructType>> {
+        // The fields in a file type do not have column mapping annotations.
+        // `try_assign_flat_column_mapping_info` reserves the IDs of these fields.
+        Ok(Cow::Borrowed(stype))
+    }
 }
 
 fn partial_annotation_error(field: &StructField) -> KernelError {
