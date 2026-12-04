@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use delta_kernel::arrow::array::{Array, Int32Array, StringArray, new_null_array};
 use delta_kernel::arrow::datatypes::DataType as ArrowDataType;
@@ -2210,6 +2211,50 @@ async fn alter_table_enabling_ict_stamps_enablement_version_and_timestamp()
     assert_eq!(props.enable_in_commit_timestamps, Some(true));
     assert_eq!(props.in_commit_timestamp_enablement_version, Some(1));
     assert!(props.in_commit_timestamp_enablement_timestamp.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn alter_table_enabling_ict_on_post_commit_snapshot_uses_storage_modification_time()
+-> delta_kernel::Result<()> {
+    let (temp_dir, table_path, engine) = test_table_setup()?;
+    let snapshot =
+        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
+    let post_commit_snapshot = snapshot
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .with_table_properties_added([("user.key", "value")])
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_post_commit_snapshot();
+
+    // Simulate a storage clock ahead of the writer clock by moving the commit's mtime forward.
+    let storage_mtime = SystemTime::now() + Duration::from_secs(24 * 60 * 60);
+    std::fs::File::options()
+        .write(true)
+        .open(temp_dir.path().join("_delta_log/00000000000000000001.json"))
+        .and_then(|file| file.set_modified(storage_mtime))
+        .map_err(|e| KernelError::generic(e.to_string()))?;
+    let storage_mtime_ms = storage_mtime
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| KernelError::generic(e.to_string()))?
+        .as_millis() as i64;
+
+    post_commit_snapshot
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .with_table_properties_added([("delta.enableInCommitTimestamps", "true")])
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_committed();
+
+    let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    let enablement_timestamp = reloaded
+        .table_properties()
+        .in_commit_timestamp_enablement_timestamp
+        .expect("ICT enablement timestamp should be set");
+    assert!(
+        enablement_timestamp > storage_mtime_ms,
+        "enablement ICT {enablement_timestamp} must exceed previous commit mtime {storage_mtime_ms}"
+    );
     Ok(())
 }
 

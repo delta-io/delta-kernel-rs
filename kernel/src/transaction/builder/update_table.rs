@@ -167,14 +167,20 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// Feature-enablement `delta.*` properties (for example `delta.enableDeletionVectors`) are
     /// accepted and upgrade the protocol during [`build`](Self::build).
     /// `delta.feature.<name>=supported` signals enable the named feature on the protocol; the same
-    /// features CREATE TABLE accepts are allowed. Signal prefixes and feature names match
-    /// case-insensitively, and the same feature signaled twice in one call is rejected. CHECK
-    /// constraints and unknown `delta.*` keys are
-    /// rejected. Changes that would rewrite an existing table are also rejected during
-    /// [`build`](Self::build): toggling row tracking, changing the column mapping mode, and
-    /// enabling or disabling IcebergCompat or Iceberg writer compatibility. Property changes are
-    /// applied during [`build`](Self::build). For `ALTER TABLE`,
-    /// requested adds always emit Metadata, including when every value already matches the current
+    /// features CREATE TABLE accepts are allowed, except `catalogManaged`. Signal prefixes and
+    /// feature names match case-insensitively, and the same feature signaled twice in one call is
+    /// rejected. CHECK constraints and unknown `delta.*` keys are rejected.
+    ///
+    /// Changes an existing table cannot support are rejected during [`build`](Self::build), whether
+    /// requested through a property or a feature signal:
+    /// - enabling or disabling row tracking
+    /// - changing the column mapping mode
+    /// - enabling or disabling IcebergCompat or Iceberg writer compatibility
+    /// - any `delta.feature.catalogManaged` signal, even on tables that already support it
+    /// - newly adding `hudi` to `delta.universalFormat.enabledFormats`
+    ///
+    /// Property changes are applied during [`build`](Self::build). For `ALTER TABLE`, requested
+    /// adds always emit Metadata, including when every value already matches the current
     /// configuration. Data operations skip unchanged values so Metadata is emitted only when at
     /// least one added value actually changes.
     pub fn with_table_properties_added<I, K, V>(mut self, properties: I) -> Self

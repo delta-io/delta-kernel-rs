@@ -697,6 +697,7 @@ struct NonfileCommitActions {
 /// Commit state used to build the post-commit CRC and snapshot.
 struct PostCommitInputs {
     commit_info: CommitInfo,
+    metadata: Option<Metadata>,
     dm_changes: Vec<DomainMetadata>,
     #[cfg(feature = "adaptive-metadata-in-dev")]
     checkpoint_action: Option<CheckpointAction>,
@@ -1172,13 +1173,14 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         let prev_timestamp = match reader.get_in_commit_timestamp(engine)? {
             Some(prev_ict) => Some(prev_ict),
             // This commit enables ICT, so the previous commit's file modification time is the
-            // floor.
+            // floor. Read it from storage: post-commit snapshots carry a committer-synthesized
+            // modification time based on the writer clock, which can lag the storage clock.
             None if protocol_prep::transaction_enables_ict(
                 read_snapshot.table_configuration(),
                 &self.effective_table_config,
             ) =>
             {
-                Some(reader.get_timestamp(engine)?)
+                Some(read_snapshot.latest_commit_file_storage_modification_time(engine)?)
             }
             None => None,
         };
@@ -1271,7 +1273,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
 
     /// Generate non-file commit actions as in-memory structs, that can then be encoded into the
     /// committable format (e.g EngineData)
-    fn prepare_nonfile_actions(&mut self, engine: &dyn Engine) -> Result<NonfileCommitActions> {
+    fn prepare_nonfile_actions(&self, engine: &dyn Engine) -> Result<NonfileCommitActions> {
         let set_transactions = self.set_transactions.clone();
         let in_commit_timestamp = self.get_in_commit_timestamp(engine)?;
         let mut kernel_commit_info = CommitInfo::new(
@@ -1303,28 +1305,26 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         self.set_adaptive_metadata_commit_info(engine, &mut kernel_commit_info)?;
 
         let commit_version = self.get_commit_version();
-        // When UPDATE newly enables ICT, stamp enablement version/timestamp into Metadata
-        // (matches Java InCommitTimestampUtils.getUpdatedMetadataWithICTEnablementInfo).
-        if let (Some(ict), Some(read_snapshot)) =
-            (in_commit_timestamp, self.read_snapshot_opt.as_ref())
-            && protocol_prep::transaction_enables_ict(
-                read_snapshot.table_configuration(),
-                &self.effective_table_config,
-            )
-        {
-            let stamped = protocol_prep::with_ict_enablement_info(
-                self.effective_table_config.metadata().clone(),
-                commit_version,
-                ict,
-            );
-            self.effective_table_config = TableConfiguration::try_new(
-                stamped,
-                self.effective_table_config.protocol().clone(),
-                self.effective_table_config.table_root().clone(),
-                self.effective_table_config.version(),
-            )?;
-            self.should_emit_metadata = true;
-        }
+        // When UPDATE newly enables ICT, stamp enablement version/timestamp into Metadata. The
+        // final ICT is only known here, so the stamped Metadata travels with the prepared actions
+        // instead of being written back into `effective_table_config`.
+        let metadata = match (in_commit_timestamp, self.read_snapshot_opt.as_ref()) {
+            (Some(ict), Some(read_snapshot))
+                if protocol_prep::transaction_enables_ict(
+                    read_snapshot.table_configuration(),
+                    &self.effective_table_config,
+                ) =>
+            {
+                Some(protocol_prep::with_ict_enablement_info(
+                    self.effective_table_config.metadata().clone(),
+                    commit_version,
+                    ict,
+                ))
+            }
+            _ => self
+                .should_emit_metadata
+                .then(|| self.effective_table_config.metadata().clone()),
+        };
 
         Ok(NonfileCommitActions {
             commit_version,
@@ -1332,9 +1332,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             protocol: self
                 .should_emit_protocol
                 .then(|| self.effective_table_config.protocol().clone()),
-            metadata: self
-                .should_emit_metadata
-                .then(|| self.effective_table_config.metadata().clone()),
+            metadata,
             set_transactions,
         })
     }
@@ -1431,6 +1429,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         &self,
         file_stats: FileStatsDelta,
         commit_info: CommitInfo,
+        metadata: Option<Metadata>,
         dm_changes: Vec<DomainMetadata>,
     ) -> KernelResult<CrcDelta> {
         // TODO: drop these conversions by migrating the upstream chain
@@ -1459,9 +1458,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             protocol: self
                 .should_emit_protocol
                 .then(|| self.effective_table_config.protocol().clone()),
-            metadata: self
-                .should_emit_metadata
-                .then(|| self.effective_table_config.metadata().clone()),
+            metadata,
             domain_metadata,
             set_transactions,
             in_commit_timestamp: commit_info.in_commit_timestamp,

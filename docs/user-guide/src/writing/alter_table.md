@@ -162,15 +162,14 @@ accepts through feature signals are allowed, and the signal is applied to the pr
 values, unknown features, and rejected features fail the build. Signals cannot be combined with a
 blind append. Feature signals cannot bypass the existing-table toggle rejections above.
 
-`delta.enableVariantShredding=true` also enables `variantShredding-preview`, unless the
-`variantShredding` feature is already in the protocol.
-`delta.universalFormat.enabledFormats` accepts `iceberg` and `hudi`. Listing `iceberg` requires
-`delta.enableIcebergCompatV2` or `delta.enableIcebergCompatV3` to be `true`, and both cannot be
-enabled together.
+`delta.enableVariantShredding=true` also enables the `variantShredding` and `variantType`
+features, unless `variantShredding` or `variantShredding-preview` is already in the protocol.
+Listing `iceberg` in `delta.universalFormat.enabledFormats` requires `delta.enableIcebergCompatV2`
+or `delta.enableIcebergCompatV3` to already be `true`, and both cannot be enabled together.
+Adding `hudi` to an existing table is rejected.
 
-Adding a `timestamp_ntz` column enables the `timestampNtz` feature in the same commit. Enabling
-`catalogManaged` through a feature signal also sets `delta.enableInCommitTimestamps` to `true`, and
-an explicit `false` is rejected.
+Adding a `timestamp_ntz` column enables the `timestampNtz` feature in the same commit. Kernel
+rejects any `delta.feature.catalogManaged` signal on an existing table.
 
 ```rust,ignore
 let result = snapshot

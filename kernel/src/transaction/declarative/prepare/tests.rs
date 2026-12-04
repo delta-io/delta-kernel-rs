@@ -125,8 +125,8 @@ fn assembles_create_actions_with_commit_info_first(
     }
 
     // WHEN: Commit actions are assembled from the staged relations.
-    let nonfile_actions = txn.prepare_nonfile_actions(&engine)?;
-    let batches = txn.assemble_commit_batches(&engine, &executor, &nonfile_actions)?;
+    let batches =
+        txn.assemble_commit_batches(&engine, &executor, &txn.prepare_nonfile_actions(&engine)?)?;
     // THEN: CommitInfo comes first, adds preserve their stats, and row ID ranges are contiguous.
     assert_eq!(batches.actions.len(), 2);
     assert_eq!(batches.domain_metadata_changes.len(), 1);
@@ -239,9 +239,8 @@ fn rejects_add_relations_with_different_optional_columns(
     )?)?;
 
     // WHEN/THEN: The raw union rejects incompatible input schemas during action preparation.
-    let nonfile_actions = txn.prepare_nonfile_actions(&engine)?;
     assert_result_error_with_message(
-        txn.assemble_commit_batches(&engine, &executor, &nonfile_actions),
+        txn.assemble_commit_batches(&engine, &executor, &txn.prepare_nonfile_actions(&engine)?),
         "schema differing from input 0",
     );
     Ok(())
@@ -261,8 +260,11 @@ fn assembles_append_without_row_tracking_fields() -> Result<()> {
             .with_stats_schema(txn.stats_schema()?)],
     )?)?;
 
-    let nonfile_actions = txn.prepare_nonfile_actions(engine.as_ref())?;
-    let batches = txn.assemble_commit_batches(engine.as_ref(), &executor, &nonfile_actions)?;
+    let batches = txn.assemble_commit_batches(
+        engine.as_ref(),
+        &executor,
+        &txn.prepare_nonfile_actions(engine.as_ref())?,
+    )?;
     assert!(batches.domain_metadata_changes.is_empty());
     assert_batches_sorted_eq!(
         vec![
@@ -339,8 +341,11 @@ fn assembles_only_one_relation_for_a_commit_with_no_other_actions() -> Result<()
         .with_execution_mode::<Declarative>()
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
     txn.commit_timestamp = 1000;
-    let nonfile_actions = txn.prepare_nonfile_actions(engine.as_ref())?;
-    let batches = txn.assemble_commit_batches(engine.as_ref(), &executor, &nonfile_actions)?;
+    let batches = txn.assemble_commit_batches(
+        engine.as_ref(),
+        &executor,
+        &txn.prepare_nonfile_actions(engine.as_ref())?,
+    )?;
 
     assert_eq!(batches.actions.len(), 1);
     assert_batches_sorted_eq!(
@@ -434,8 +439,8 @@ fn assembles_domain_tombstones_and_preserves_remove_metadata(
 
     // WHEN: A remove, optional add, and optional empty add relation are prepared with domain
     // removals.
-    let nonfile_actions = txn.prepare_nonfile_actions(&engine)?;
-    let batches = txn.assemble_commit_batches(&engine, &executor, &nonfile_actions)?;
+    let batches =
+        txn.assemble_commit_batches(&engine, &executor, &txn.prepare_nonfile_actions(&engine)?)?;
     // THEN: Domain tombstones and removes preserve their metadata and adds use fresh row IDs.
     assert_eq!(batches.actions.len(), 2);
     assert_eq!(

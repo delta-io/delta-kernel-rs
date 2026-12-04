@@ -39,7 +39,10 @@ enum PropertyAccess {
     /// Accepted on CREATE and UPDATE with value validation.
     Editable(fn(&str) -> bool),
     /// Accepted on UPDATE with value validation, where protocol preparation handles the key.
-    /// CREATE TABLE does not accept it yet.
+    /// CREATE TABLE does not accept it yet. Acceptance here only means the key and value are
+    /// valid: protocol preparation still rejects transitions it cannot apply to an existing table.
+    /// For keys such as `delta.enableIcebergWriterCompatV1`, only values that leave the feature's
+    /// enablement state unchanged pass.
     UpdateOnly(fn(&str) -> bool),
     /// Known to kernel but not settable through property APIs. Either kernel owns the value (for
     /// example `delta.columnMapping.maxColumnId`, which kernel advances itself when columns are
