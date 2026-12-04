@@ -332,6 +332,13 @@ impl Snapshot {
                     })?
             }
         };
+        metric_context.resolve_table_id(
+            resolution
+                .metadata
+                .as_ref()
+                .unwrap_or(existing_table_config.metadata())
+                .id(),
+        );
         emit_protocol_metadata_load(metric_context, resolution.source, pm_start.elapsed());
         debug!(
             source = ?resolution.source,
