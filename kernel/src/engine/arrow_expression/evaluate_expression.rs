@@ -35,7 +35,10 @@ use crate::arrow::error::ArrowError;
 use crate::arrow::json::StructMode;
 use crate::arrow::json::writer::{EncoderOptions, make_encoder};
 use crate::delta_kernel_derive::internal_api;
-use crate::engine::arrow_conversion::{LIST_ARRAY_ROOT, TryFromKernel, TryIntoArrow};
+use crate::engine::arrow_conversion::{
+    LIST_ARRAY_ROOT, MAP_KEY_DEFAULT, MAP_ROOT_DEFAULT, MAP_VALUE_DEFAULT, TryFromKernel,
+    TryIntoArrow,
+};
 use crate::engine::arrow_expression::opaque::{
     ArrowOpaqueExpressionOpAdaptor, ArrowOpaquePredicateOpAdaptor,
 };
@@ -45,12 +48,13 @@ use crate::error::{KernelError, KernelResult};
 use crate::expressions::{
     BinaryExpression, BinaryExpressionOp, BinaryPredicate, BinaryPredicateOp, CaseWhenExpression,
     CastExpression, CastMode, Expression, ExpressionRef, ExpressionStructPatch, JunctionPredicate,
-    JunctionPredicateOp, MumblingBitmapContainsPredicate, OpaqueExpression, OpaquePredicate,
-    Predicate, Scalar, UnaryExpression, UnaryExpressionOp, UnaryPredicate, UnaryPredicateOp,
-    VariadicExpression, VariadicExpressionOp,
+    JunctionPredicateOp, MapData, MapExpression, MumblingBitmapContainsPredicate, OpaqueExpression,
+    OpaquePredicate, Predicate, Scalar, UnaryExpression, UnaryExpressionOp, UnaryPredicate,
+    UnaryPredicateOp, VariadicExpression, VariadicExpressionOp,
 };
-use crate::schema::{DataType, PrimitiveType, StructField, StructType};
+use crate::schema::{ArrayType, DataType, PrimitiveType, StructField, StructType};
 use crate::uri_reference::{scheme_len, uri_encode_location};
+use crate::utils::require;
 
 #[internal_api]
 pub(crate) trait ProvidesColumnByName {
@@ -393,6 +397,7 @@ pub fn evaluate_expression(
         (Variadic(VariadicExpression { op: Array, exprs }), result_type) => {
             evaluate_array_expression(exprs, batch, result_type)
         }
+        (Map(map), result_type) => evaluate_map_expression(map, batch, result_type),
         (Opaque(OpaqueExpression { op, exprs }), _) => {
             match op
                 .any_ref()
@@ -458,8 +463,8 @@ pub fn evaluate_expression(
 /// evaluate, the same way a bare struct expression does), and when it declares the element
 /// field non-nullable, no input may contain nulls. See [`VariadicExpressionOp::Array`] for
 /// the expression contract.
-fn evaluate_array_expression(
-    exprs: &[Expression],
+fn evaluate_array_expression<'a>(
+    exprs: impl IntoIterator<Item = &'a Expression>,
     batch: &RecordBatch,
     result_type: Option<&DataType>,
 ) -> KernelResult<ArrayRef> {
@@ -478,7 +483,7 @@ fn evaluate_array_expression(
     let contains_null = array_type.is_none_or(|a| a.contains_null());
 
     let element_arrays: Vec<ArrayRef> = exprs
-        .iter()
+        .into_iter()
         .map(|expr| evaluate_expression(expr, batch, element_kernel_type))
         .try_collect()?;
 
@@ -545,6 +550,78 @@ fn evaluate_array_expression(
     // consistent with the other expression arms. (Element nullability is enforced above, since
     // `validate_array_type` runs in TypesAndNames mode where nullability checks are a no-op.)
     validate_array_type(Arc::new(list), result_type)
+}
+
+fn evaluate_map_expression(
+    map: &MapExpression,
+    batch: &RecordBatch,
+    result_type: Option<&DataType>,
+) -> KernelResult<ArrayRef> {
+    let map_type = &map.map_type;
+    require!(
+        map_type.key_type() == &DataType::STRING && map_type.value_type() == &DataType::STRING,
+        KernelError::unsupported("Map expressions currently require string keys and values")
+    );
+    let declared_type = DataType::from(map_type.clone());
+    require!(
+        result_type.is_none_or(|ty| ty == &declared_type),
+        KernelError::generic("Map result type does not match its declared map type")
+    );
+    if map.entries.is_empty() {
+        return Scalar::Map(MapData::try_new(
+            map_type.clone(),
+            std::iter::empty::<(Scalar, Scalar)>(),
+        )?)
+        .to_array(batch.num_rows());
+    }
+    let key_type = DataType::from(ArrayType::new(map_type.key_type().clone(), false));
+    let value_type = DataType::from(ArrayType::new(
+        map_type.value_type().clone(),
+        map_type.value_contains_null(),
+    ));
+    let keys = evaluate_array_expression(
+        map.entries.iter().map(|(key, _)| key),
+        batch,
+        Some(&key_type),
+    )?;
+    let values = evaluate_array_expression(
+        map.entries.iter().map(|(_, value)| value),
+        batch,
+        Some(&value_type),
+    )?;
+    let keys = keys.as_list::<i32>();
+    let values = values.as_list::<i32>();
+    let key_data = keys.values().to_data();
+    for offsets in keys.value_offsets().windows(2) {
+        for i in offsets[0] as usize..offsets[1] as usize {
+            for j in offsets[0] as usize..i {
+                require!(
+                    key_data.slice(i, 1) != key_data.slice(j, 1),
+                    KernelError::generic("Map expression contains duplicate keys")
+                );
+            }
+        }
+    }
+    let entries = StructArray::try_new(
+        vec![
+            ArrowField::new(MAP_KEY_DEFAULT, keys.values().data_type().clone(), false),
+            ArrowField::new(
+                MAP_VALUE_DEFAULT,
+                values.values().data_type().clone(),
+                map_type.value_contains_null(),
+            ),
+        ]
+        .into(),
+        vec![keys.values().clone(), values.values().clone()],
+        None,
+    )?;
+    let field = Arc::new(ArrowField::new(
+        MAP_ROOT_DEFAULT,
+        entries.data_type().clone(),
+        false,
+    ));
+    let map = MapArray::try_new(field, keys.offsets().clone(), entries, None, false)?;
+    validate_array_type(Arc::new(map), Some(&declared_type))
 }
 
 fn evaluate_case_when(
@@ -4764,6 +4841,56 @@ mod tests {
 
         let result = evaluate_expression(&expr, &batch, Some(&output_type));
         assert_result_error_with_message(result, "Missing Struct fields");
+    }
+
+    #[rstest]
+    fn typed_map_without_result_hint_preserves_empty_maps_and_input_rows(
+        #[values(false, true)] empty: bool,
+        #[values(false, true)] nullable: bool,
+        #[values(0, 2)] num_rows: usize,
+    ) {
+        // GIVEN: the expression declares the map type, including when there are no entries.
+        let batch = RecordBatch::try_from_iter([(
+            "value",
+            Arc::new(StringArray::from(vec!["first", "second"])) as ArrayRef,
+        )])
+        .unwrap()
+        .slice(0, num_rows);
+        let entries = if empty {
+            vec![]
+        } else {
+            vec![(lit("key"), col!("value"))]
+        };
+        let expr = Expr::map(
+            MapType::new(DataType::STRING, DataType::STRING, nullable),
+            entries,
+        );
+        // WHEN: the evaluator receives no projection schema, including for zero input rows.
+        let result = evaluate_expression(&expr, &batch, None).unwrap();
+        // THEN: each input row gets a present map with its declared value nullability.
+        let map = result.as_map();
+        assert_eq!(map.len(), num_rows);
+        assert_eq!(map.null_count(), 0);
+        assert_eq!(map.entries().fields()[1].is_nullable(), nullable);
+        assert_eq!(map.entries().len(), if empty { 0 } else { num_rows });
+        if !empty {
+            let expected = [Some("first"), Some("second")];
+            assert_eq!(
+                map.values().as_string::<i32>().iter().collect::<Vec<_>>(),
+                expected[..num_rows]
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::key(MapType::new(DataType::LONG, DataType::STRING, true))]
+    #[case::value(MapType::new(DataType::STRING, DataType::LONG, true))]
+    fn typed_map_rejects_types_outside_initial_string_support(#[case] map_type: MapType) {
+        let expr = Expr::map(map_type, []);
+        assert_result_error_with_message(
+            evaluate_expression(&expr, &create_test_batch(), None),
+            "Map expressions currently require string keys and values",
+        );
     }
 
     fn int_array_ty(contains_null: bool) -> DataType {

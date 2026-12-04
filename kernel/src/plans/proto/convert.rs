@@ -418,6 +418,17 @@ impl From<&Expression> for proto_expr::Expression {
             Expression::StructPatch(patch) => Kind::Transform(patch.into()),
             Expression::Unary(unary) => Kind::Unary(Box::new(unary.into())),
             Expression::Binary(binary) => Kind::Binary(Box::new(binary.into())),
+            Expression::Map(map) => Kind::Map(proto_expr::MapExpression {
+                map_type: Some((&map.map_type).into()),
+                entries: map
+                    .entries
+                    .iter()
+                    .map(|(key, value)| proto_expr::MapExpressionEntry {
+                        key: Some(key.into()),
+                        value: Some(value.into()),
+                    })
+                    .collect(),
+            }),
             Expression::Variadic(variadic) => Kind::Variadic(variadic.into()),
             Expression::Opaque(opaque) => Kind::Opaque(opaque.into()),
             Expression::Unknown(name) => Kind::Unknown(name.clone()),
@@ -1968,6 +1979,7 @@ mod tests {
     #[case(Expression::unary(UnaryExpressionOp::TO_JSON, lit(1)), "unary")]
     #[case(Expression::binary(BinaryExpressionOp::Plus, lit(1), lit(2)), "binary")]
     #[case(expr!(coalesce(1, 2)), "variadic")]
+    #[case(Expression::map(MapType::new(DataType::STRING, DataType::STRING, true), [(lit("tag"), lit("1"))]), "map")]
     #[case(Expression::opaque(TestOpaqueExprOp, [lit(1)]), "opaque")]
     #[case(Expression::parse_json(lit("{}"), sample_schema()), "parse_json")]
     #[case(
@@ -1995,6 +2007,7 @@ mod tests {
             Kind::Transform(_) => "transform",
             Kind::Unary(_) => "unary",
             Kind::Binary(_) => "binary",
+            Kind::Map(_) => "map",
             Kind::Variadic(_) => "variadic",
             Kind::CaseWhen(_) => "case_when",
             Kind::Opaque(_) => "opaque",
@@ -2216,6 +2229,54 @@ mod tests {
             proto_expr::VariadicExpressionOp::Coalesce as i32
         );
         assert_eq!(variadic.exprs.len(), 3);
+    }
+
+    #[test]
+    fn typed_map_preserves_type_and_paired_expressions_on_wire() {
+        // GIVEN: a typed map pairs a literal key with a runtime expression.
+        let expr = Expression::map(
+            MapType::new(DataType::STRING, DataType::STRING, true),
+            [(
+                lit("literalTag"),
+                Expression::cast(col!("count"), DataType::STRING),
+            )],
+        );
+        // WHEN: the producer encodes a MAP on the wire.
+        let proto = proto_expr::Expression::from(&expr);
+        let bytes = prost::Message::encode_to_vec(&proto);
+        // THEN: field 15 identifies typed MAP; existing fields are not repurposed.
+        assert_eq!(bytes[0], 0x7a);
+        let decoded: proto_expr::Expression = prost::Message::decode(bytes.as_slice()).unwrap();
+        assert_eq!(decoded, proto);
+        let Some(proto_expr::expression::Kind::Map(map)) = decoded.kind else {
+            panic!("expected typed MAP");
+        };
+        assert_eq!(
+            map.map_type,
+            Some((&MapType::new(DataType::STRING, DataType::STRING, true)).into())
+        );
+        assert_eq!(map.entries.len(), 1);
+        assert_eq!(map.entries[0].key, Some((&lit("literalTag")).into()));
+        assert_eq!(
+            map.entries[0].value,
+            Some((&Expression::cast(col!("count"), DataType::STRING)).into())
+        );
+    }
+
+    #[rstest]
+    fn typed_empty_map_retains_type_on_protobuf_wire(#[values(false, true)] nullable: bool) {
+        // GIVEN: no operands can supply the empty map's type or nullability.
+        let map_type = MapType::new(DataType::STRING, DataType::STRING, nullable);
+        let proto = proto_expr::Expression::from(&Expression::map(map_type.clone(), []));
+        // WHEN: the typed map crosses the wire.
+        let bytes = prost::Message::encode_to_vec(&proto);
+        let decoded: proto_expr::Expression = prost::Message::decode(bytes.as_slice()).unwrap();
+        // THEN: the declared type remains present and paired entries remain empty.
+        let Some(proto_expr::expression::Kind::Map(map)) = decoded.kind else {
+            panic!("expected typed MAP");
+        };
+        assert_eq!(map.map_type, Some((&map_type).into()));
+        assert!(map.entries.is_empty());
     }
 
     #[test]
