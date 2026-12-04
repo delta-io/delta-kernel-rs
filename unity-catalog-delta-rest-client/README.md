@@ -5,13 +5,14 @@
 
 A Rust client for the Unity Catalog Delta APIs.
 
-It provides two REST structs:
+The REST clients separate table loads from commit submissions:
 
 - `UCDeltaTableClient`: concrete HTTP methods for the connector-driven endpoints:
   `load_table`, credential vending, `/config`, table and staging-table creation, and
-  metrics reporting.
-- `UCUpdateTableRestClient`: an implementation of the `UpdateTableClient` trait (from
-  `unity-catalog-delta-client-api`) against the `update_table` commit endpoint.
+  metrics reporting. It implements `LoadTableClient` using its existing `load_table` method.
+- `UCUpdateTableRestClient`: implements `UpdateTableClient` for commit submissions.
+- `UCClientAdapter`: combines these clients and implements both `LoadTableClient` and
+  `UpdateTableClient`. Each client keeps its own configuration.
 
 ## Example
 
@@ -43,5 +44,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-To coordinate commits (version >= 1), construct a `UCUpdateTableRestClient` and use it as the
-`UpdateTableClient` trait object; see the crate-level documentation for details.
+To supply both read and write capabilities to a committer, combine the clients:
+
+```rust,no_run
+# use unity_catalog_delta_rest_client::{ClientConfig, UCClientAdapter, UCDeltaTableClient, UCUpdateTableRestClient};
+# fn example(config: ClientConfig) -> unity_catalog_delta_rest_client::Result<()> {
+let client = UCClientAdapter::new(
+    UCDeltaTableClient::new(config.clone())?,
+    UCUpdateTableRestClient::new(config)?,
+);
+# Ok(())
+# }
+```
+
+Table loads use the loader's retry configuration. Set `with_max_retries(0)` when the caller should
+control retries. Commit submissions make one request.

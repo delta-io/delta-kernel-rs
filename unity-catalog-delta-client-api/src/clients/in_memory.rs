@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::RwLock;
 
-use super::UpdateTableClient;
+use super::{LoadTableClient, UpdateTableClient};
 use crate::error::{Error, Result};
 use crate::models::{
     Commit, LoadTableResponse, TableIdentifier, TableMetadata, UpdateTableRequest,
@@ -150,6 +150,17 @@ impl Default for InMemoryUpdateTableClient {
     }
 }
 
+impl LoadTableClient for InMemoryUpdateTableClient {
+    async fn load_table(
+        &self,
+        _target: &TableIdentifier,
+        expected_table_uuid: &str,
+    ) -> Result<LoadTableResponse> {
+        // This test registry uses UUID keys and does not track storage locations.
+        self.load_table_response(expected_table_uuid, "memory:///")
+    }
+}
+
 impl UpdateTableClient for InMemoryUpdateTableClient {
     async fn update_table(
         &self,
@@ -181,10 +192,47 @@ impl UpdateTableClient for InMemoryUpdateTableClient {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
     use crate::models::{DeltaTableRequirement, DeltaTableUpdate};
 
     const TABLE_ID: &str = "test-table-id";
+
+    #[rstest]
+    #[case::empty(0, vec![])]
+    #[case::unpublished(3, vec![1, 2, 3])]
+    #[case::published_prefix(3, vec![3])]
+    #[tokio::test]
+    async fn history_preserves_ratified_bound_and_retained_commits(
+        #[case] latest_version: i64,
+        #[case] retained_versions: Vec<i64>,
+    ) {
+        let client = InMemoryUpdateTableClient::new();
+        let retained_commits: Vec<_> = retained_versions.into_iter().map(make_commit).collect();
+        client.insert_table(
+            TABLE_ID,
+            TableData {
+                max_ratified_version: latest_version,
+                catalog_commits: retained_commits.clone(),
+            },
+        );
+
+        let history = client.load_table(&target(), TABLE_ID).await.unwrap();
+
+        assert_eq!(history.metadata.table_uuid, TABLE_ID);
+        assert_eq!(history.latest_table_version, Some(latest_version));
+        assert_eq!(history.commits, retained_commits);
+    }
+
+    #[tokio::test]
+    async fn history_of_missing_table_returns_table_not_found() {
+        let client = InMemoryUpdateTableClient::new();
+        assert!(matches!(
+            client.load_table(&target(), TABLE_ID).await,
+            Err(Error::TableNotFound(table_id)) if table_id == TABLE_ID
+        ));
+    }
 
     fn make_commit(version: i64) -> Commit {
         Commit::new(

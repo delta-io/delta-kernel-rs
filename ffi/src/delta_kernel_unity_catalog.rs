@@ -14,7 +14,7 @@ use delta_kernel_ffi_macros::handle_descriptor;
 use delta_kernel_unity_catalog::UCCommitter;
 use tracing::trace;
 use unity_catalog_delta_client_api::{
-    Result as ApiResult, TableIdentifier, UpdateTableClient,
+    LoadTableClient, LoadTableResponse, Result as ApiResult, TableIdentifier, UpdateTableClient,
     UpdateTableRequest as ClientUpdateTableRequest,
 };
 
@@ -63,6 +63,19 @@ pub struct FfiUCCommitClient {
 // caller to ensure they pass a thread safe pointer that remains valid
 unsafe impl Send for FfiUCCommitClient {}
 unsafe impl Sync for FfiUCCommitClient {}
+
+// The C callback exposes commit submission only.
+impl LoadTableClient for FfiUCCommitClient {
+    async fn load_table(
+        &self,
+        _target: &TableIdentifier,
+        _expected_table_uuid: &str,
+    ) -> ApiResult<LoadTableResponse> {
+        Err(unity_catalog_delta_client_api::Error::UnsupportedOperation(
+            "FFI UC client does not support table loads".to_string(),
+        ))
+    }
+}
 
 impl UpdateTableClient for FfiUCCommitClient {
     /// Commit a new version to the table.
@@ -164,11 +177,11 @@ pub unsafe extern "C" fn free_uc_commit_client(commit_client: Handle<SharedFfiUC
 
 // we need our own struct here because we want to override the calls to enter the tokio runtime
 // before calling into the standard committer
-struct FfiUCCommitter<C: UpdateTableClient> {
+struct FfiUCCommitter<C: LoadTableClient + UpdateTableClient> {
     inner: UCCommitter<C>,
 }
 
-impl<C: UpdateTableClient + 'static> Committer for FfiUCCommitter<C> {
+impl<C: LoadTableClient + UpdateTableClient + 'static> Committer for FfiUCCommitter<C> {
     fn commit(
         &self,
         engine: &dyn delta_kernel::Engine,

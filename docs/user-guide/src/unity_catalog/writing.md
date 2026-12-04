@@ -18,18 +18,21 @@ Before reading this page, make sure you understand the generic
 
 ## Set up clients and resolve the table
 
-Use `UCClient` to load the table and fetch read-write credentials, and build a
-`UCUpdateTableRestClient` for the commit path. Both clients share a
-`ClientConfig`.
+Use `UCDeltaTableClient` to load the table and fetch read-write credentials. Combine it with
+`UCUpdateTableRestClient` in a `UCClientAdapter` for the committer. The example configures both
+clients from the same `ClientConfig`.
 
 ```rust,ignore
 use std::sync::Arc;
 use unity_catalog_delta_client_api::Operation;
-use unity_catalog_delta_rest_client::{ClientConfig, UCClient, UCUpdateTableRestClient};
+use unity_catalog_delta_rest_client::{ClientConfig, UCDeltaTableClient, UCClientAdapter, UCUpdateTableRestClient};
 
 let config = ClientConfig::build("my-workspace.cloud.databricks.com", token).with_additional_user_agent([("MyConnector", "1.0")]).build()?;
-let uc_client = UCClient::new(config.clone())?;
-let update_client = Arc::new(UCUpdateTableRestClient::new(config)?);
+let uc_client = UCDeltaTableClient::new(config.clone())?;
+let catalog_client = Arc::new(UCClientAdapter::new(
+    uc_client.clone(),
+    UCUpdateTableRestClient::new(config)?,
+));
 
 // Load the table: metadata + inline log tail
 let resp = uc_client
@@ -75,7 +78,7 @@ use unity_catalog_delta_client_api::TableIdentifier;
 
 let table_id = resp.metadata.table_uuid.clone();
 let committer = Box::new(UCCommitter::new(
-    update_client.clone(),
+    catalog_client.clone(),
     table_id.clone(),
     TableIdentifier::new("my_catalog", "my_schema", "my_table"),
 ));
@@ -184,7 +187,7 @@ use unity_catalog_delta_client_api::TableIdentifier;
 
 // Build a committer to drive publishing
 let committer: Box<dyn delta_kernel::committer::Committer> = Box::new(UCCommitter::new(
-    update_client.clone(),
+    catalog_client.clone(),
     table_id.clone(),
     TableIdentifier::new("my_catalog", "my_schema", "my_table"),
 ));
@@ -260,12 +263,15 @@ use std::sync::Arc;
 use delta_kernel::transaction::{CommitResult, UpdateTableOperation};
 use delta_kernel_unity_catalog::{snapshot_builder_from_load_table, UCCommitter};
 use unity_catalog_delta_client_api::{Operation, TableIdentifier};
-use unity_catalog_delta_rest_client::{ClientConfig, UCClient, UCUpdateTableRestClient};
+use unity_catalog_delta_rest_client::{ClientConfig, UCDeltaTableClient, UCClientAdapter, UCUpdateTableRestClient};
 
 // 1. Set up clients
 let config = ClientConfig::build("my-workspace.cloud.databricks.com", token).with_additional_user_agent([("MyConnector", "1.0")]).build()?;
-let uc_client = UCClient::new(config.clone())?;
-let update_client = Arc::new(UCUpdateTableRestClient::new(config)?);
+let uc_client = UCDeltaTableClient::new(config.clone())?;
+let catalog_client = Arc::new(UCClientAdapter::new(
+    uc_client.clone(),
+    UCUpdateTableRestClient::new(config)?,
+));
 
 // 2. Load the table and fetch read-write credentials
 let resp = uc_client
@@ -287,7 +293,7 @@ let snapshot = snapshot_builder_from_load_table(&resp)?.build(&engine)?;
 
 // 5. Create transaction with UCCommitter
 let committer = Box::new(UCCommitter::new(
-    update_client.clone(),
+    catalog_client.clone(),
     table_id.clone(),
     TableIdentifier::new("my_catalog", "my_schema", "my_table"),
 ));
@@ -307,7 +313,7 @@ txn.add_files(file_metadata);
 
 // 7. Commit, publish, and checkpoint
 let committer_for_publish: Box<dyn delta_kernel::committer::Committer> = Box::new(UCCommitter::new(
-    update_client.clone(),
+    catalog_client.clone(),
     table_id.clone(),
     TableIdentifier::new("my_catalog", "my_schema", "my_table"),
 ));
