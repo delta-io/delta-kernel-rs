@@ -61,7 +61,7 @@ mod operation;
 pub(crate) use operation::CommitOperation;
 pub use operation::UpdateTableOperation;
 mod reads;
-pub use reads::{ReadScope, Reads};
+pub use reads::{ReadFiles, ReadScope, Reads};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 mod leaf_writer;
 #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -2601,11 +2601,25 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_blind_append_rejects_reads_other_than_nothing() -> Result<()> {
+    #[rstest]
+    #[case::whole_table(false)]
+    #[case::files(true)]
+    fn test_blind_append_rejects_reads_other_than_nothing(#[case] files: bool) -> Result<()> {
         let (_engine, mut txn, _tempdir) =
             create_existing_table_txn_with(true, UpdateTableTransactionBuilder::with_blind_append)?;
-        let error = txn.set_reads(Reads::default()).unwrap_err();
+        let reads = if files {
+            let snapshot = txn.read_snapshot()?;
+            let files = ReadFiles::new(
+                vec![],
+                schema_ref! {},
+                snapshot.version(),
+                snapshot.table_root().clone(),
+            );
+            Reads::new(ReadScope::Files(files))
+        } else {
+            Reads::default()
+        };
+        let error = txn.set_reads(reads).unwrap_err();
         assert!(
             error.to_string().contains("must be ReadScope::Nothing"),
             "{error}"

@@ -15,13 +15,17 @@ use crate::committer::{
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::sync::SyncEngine;
 use crate::engine_data::FilteredEngineData;
+use crate::expressions::{Expression, MapToStructOptions, Predicate, PredicateRef, lit};
+use crate::scan::PartitionValuesOptions;
 use crate::scan::state::ScanFile;
-use crate::schema::{DataType, StructField};
-use crate::table_properties::{ISOLATION_LEVEL, IsolationLevel};
+use crate::schema::{DataType, StructField, schema_ref};
+use crate::table_properties::{COLUMN_MAPPING_MODE, ISOLATION_LEVEL, IsolationLevel};
+use crate::transaction::create_table::create_table;
+use crate::transaction::data_layout::DataLayout;
 use crate::transaction::exec_mode::StagedDataChanges as _;
 use crate::transaction::{
-    CommitResult, ConflictedTransaction, ReadScope, Reads, SchemaOperation, Transaction, TxnFacts,
-    UpdateTableOperation,
+    CommitResult, ConflictedTransaction, ReadFiles, ReadScope, Reads, SchemaOperation, Transaction,
+    TxnFacts, UpdateTableOperation,
 };
 use crate::unit_test_utils::{
     assert_result_error_with_message, copy_test_table, nullable_add_files,
@@ -689,7 +693,7 @@ fn commit_returns_committed_for_a_landed_create_table_attempt() -> Result<()> {
 /// Each case stages one change after an attempt that landed. `crc-full` supports domain metadata.
 #[rstest]
 #[case::add_files("table-without-dv-small", |_: &dyn Engine, mut txn: Transaction| {
-    let add = crate::unit_test_utils::nullable_add_files(&["extra.parquet"]);
+    let add = nullable_add_files(&["extra.parquet"]);
     txn.add_files(Box::new(ArrowEngineData::new(add)));
     Ok(txn)
 })]
@@ -1339,6 +1343,17 @@ fn txn_facts_lists_the_added_and_the_removed_domains() -> Result<()> {
 
 // === reads ===
 
+/// A `Files` read of one file of an unpartitioned table at `snapshot`, with the default timestamp
+/// options.
+fn files_read(snapshot: &SnapshotRef) -> ReadScope {
+    ReadScope::Files(ReadFiles::new(
+        vec!["part-a.parquet".to_string()],
+        schema_ref! {},
+        snapshot.version(),
+        snapshot.table_root().clone(),
+    ))
+}
+
 #[test]
 fn reads_default_to_the_whole_table_without_app_ids() -> Result<()> {
     let (engine, url, _tempdir) = setup_table()?;
@@ -1353,6 +1368,45 @@ fn reads_default_to_the_whole_table_without_app_ids() -> Result<()> {
     )?;
 
     assert_eq!(*conflicted.reads(), Reads::default());
+    Ok(())
+}
+
+#[test]
+fn set_reads_replaces_the_default_reads() -> Result<()> {
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let snapshot = latest_snapshot(engine, &url)?;
+    let reads = Reads::new(files_read(&snapshot)).with_app_ids(["app"]);
+    let conflicted = conflict_after(
+        engine,
+        &snapshot,
+        UpdateTableOperation::Write,
+        true,
+        |_, mut txn| {
+            txn.set_reads(reads.clone())?;
+            Ok(txn)
+        },
+    )?;
+
+    assert_eq!(*conflicted.reads(), reads);
+    Ok(())
+}
+
+#[test]
+fn get_rebaseable_resets_the_reads_to_the_default() -> Result<()> {
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let snapshot = latest_snapshot(engine, &url)?;
+    let reads = Reads::new(files_read(&snapshot)).with_app_ids(["app"]);
+    let mut txn = write_txn(engine, &snapshot, Box::new(FileSystemCommitter::new()))?;
+    txn.set_reads(reads.clone())?;
+    commit_winner(engine, &url)?;
+    let conflicted = txn.commit(engine)?.unwrap_conflicted();
+    let winners = conflicted.get_winning_commits(engine)?;
+
+    let rebased = conflicted.get_rebaseable(engine, &winners)?;
+
+    assert_eq!(rebased.state.reads, Reads::default());
     Ok(())
 }
 
@@ -1395,5 +1449,100 @@ fn reported_version_after_the_attempt_does_not_move_the_conflict_version() -> Re
     )?;
     let conflicted = txn.commit(engine)?.unwrap_conflicted();
     assert_eq!(conflicted.conflict_version(), 1);
+    Ok(())
+}
+
+// === ReadFiles::from_scan ===
+
+/// Reads the files of a scan of `snapshot` that uses `predicate`, with no returned paths.
+fn read_files_of_scan(
+    snapshot: &SnapshotRef,
+    predicate: Option<PredicateRef>,
+) -> Result<ReadFiles> {
+    let scan = snapshot
+        .clone()
+        .scan_builder()
+        .with_predicate(predicate)
+        .build()?;
+    Ok(ReadFiles::from_scan(&scan, vec![])?)
+}
+
+fn id_eq() -> Predicate {
+    Expression::column(["id"]).eq(lit(1))
+}
+
+fn name_eq() -> Predicate {
+    Expression::column(["name"]).eq(lit("x"))
+}
+
+fn v_eq() -> Predicate {
+    Expression::column(["v"]).eq(lit(2i64))
+}
+
+/// Creates a table partitioned by the `INTEGER` column `id` and the `STRING` column `name`.
+fn create_partitioned_table(
+    engine: &dyn Engine,
+    column_mapping: &str,
+) -> Result<(Url, TempDir, SnapshotRef)> {
+    let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+    let url = Url::from_directory_path(tempdir.path()).unwrap();
+    let schema =
+        schema_ref! { nullable "id": INTEGER, nullable "name": STRING, nullable "v": LONG };
+    let snapshot = create_table(url.as_str(), schema, "test-engine", true)
+        .with_table_properties([(COLUMN_MAPPING_MODE, column_mapping)])
+        .with_data_layout(DataLayout::partitioned(["id", "name"]))
+        .build(engine, Box::new(FileSystemCommitter::new()))?
+        .commit(engine)?
+        .unwrap_post_commit_snapshot();
+    Ok((url, tempdir, snapshot))
+}
+
+#[rstest]
+#[case::partition_conjunct_of_an_and_keeps_it(Predicate::and(id_eq(), v_eq()), Some(id_eq()))]
+#[case::or_with_a_data_column_is_dropped(Predicate::or(id_eq(), v_eq()), None)]
+#[case::not_of_a_data_column_is_dropped(Predicate::not(v_eq()), None)]
+#[case::nested_and_keeps_every_partition_conjunct(
+    Predicate::and(id_eq(), Predicate::and(name_eq(), v_eq())),
+    Some(Predicate::and_from([id_eq(), name_eq()])),
+)]
+#[case::data_predicate_has_no_partition_conjunct(v_eq(), None)]
+fn from_scan_keeps_only_the_partition_conjuncts(
+    #[case] predicate: Predicate,
+    #[case] expected: Option<Predicate>,
+) -> Result<()> {
+    let (_url, _tempdir, snapshot) = create_partitioned_table(&SyncEngine::new(), "none")?;
+    let files = read_files_of_scan(&snapshot, Some(Arc::new(predicate)))?;
+    assert_eq!(
+        files.partition_predicate().map(|p| p.as_ref().clone()),
+        expected
+    );
+    Ok(())
+}
+
+#[test]
+fn from_scan_of_an_unpartitioned_table_has_no_partition_predicate() -> Result<()> {
+    let (engine, url, _tempdir) = setup_table()?;
+    let snapshot = latest_snapshot(engine.as_ref(), &url)?;
+    let predicate = Expression::column(["value"]).eq(lit(1));
+    let files = read_files_of_scan(&snapshot, Some(Arc::new(predicate)))?;
+    assert_eq!(files.partition_predicate(), None);
+    Ok(())
+}
+
+#[test]
+fn from_scan_keeps_the_partition_timezone_of_the_scan() -> Result<()> {
+    let (_url, _tempdir, snapshot) = create_partitioned_table(&SyncEngine::new(), "none")?;
+    let options =
+        PartitionValuesOptions::string_map_only().with_timestamp_timezone("America/Los_Angeles");
+    let scan = snapshot
+        .clone()
+        .scan_builder()
+        .with_partition_values(options)
+        .build()?;
+    let files = ReadFiles::from_scan(&scan, vec![])?;
+    assert_eq!(
+        files.map_to_struct_options(),
+        &MapToStructOptions::default().with_timestamp_timezone("America/Los_Angeles"),
+    );
     Ok(())
 }
