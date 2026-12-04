@@ -22,7 +22,9 @@ use delta_kernel::history_manager::{
 #[cfg(feature = "default-engine-base")]
 use delta_kernel::object_store::ObjectStore;
 use delta_kernel::schema::Schema;
-use delta_kernel::snapshot::{CheckpointWriteResult, LogSegmentStats, Snapshot, SnapshotRef};
+use delta_kernel::snapshot::{
+    CheckpointWriteResult, ChecksumWriteResult, LogSegmentStats, Snapshot, SnapshotRef,
+};
 use delta_kernel::{Engine, EngineData, FileStats, KernelResult, Version};
 use delta_kernel_ffi_macros::handle_descriptor;
 use tracing::trace;
@@ -1252,6 +1254,32 @@ impl FfiCheckpointWriteResult {
     }
 }
 
+/// Outcome of a version checksum (CRC) write performed via [`snapshot_write_checksum`]. Mirrors
+/// the kernel's [`ChecksumWriteResult`].
+///
+/// `Written` carries a snapshot whose log segment records the new CRC file. `AlreadyExists`
+/// carries the input snapshot unchanged: a CRC file at this version was already present, either
+/// listed in the input snapshot or found when writing (for example, written by another writer).
+///
+/// Both variants carry an owned `Handle<SharedSnapshot>` that the caller must release via
+/// [`free_snapshot`].
+///
+/// cbindgen:prefix-with-name=true
+#[repr(C)]
+pub enum FfiChecksumWriteResult {
+    Written(Handle<SharedSnapshot>),
+    AlreadyExists(Handle<SharedSnapshot>),
+}
+
+impl FfiChecksumWriteResult {
+    fn from_kernel(result: ChecksumWriteResult, snapshot: SnapshotRef) -> Self {
+        match result {
+            ChecksumWriteResult::Written => Self::Written(snapshot.into()),
+            ChecksumWriteResult::AlreadyExists => Self::AlreadyExists(snapshot.into()),
+        }
+    }
+}
+
 /// Checkpoint write configuration for [`checkpoint_snapshot`]. Mirrors the kernel's
 /// [`CheckpointSpec`] and [`V2CheckpointConfig`] across the C ABI; see those types for the
 /// authoritative semantics and constraints.
@@ -1337,6 +1365,44 @@ pub unsafe extern "C" fn checkpoint_snapshot(
         snapshot_ref
             .checkpoint(engine_ref.engine().as_ref(), kernel_spec.as_ref())
             .map(|(result, updated)| FfiCheckpointWriteResult::from_kernel(result, updated))
+    });
+    unsafe { result.into_extern_result(&engine.as_ref()) }
+}
+
+/// Write a version checksum (CRC) file for the given snapshot's version. Mirrors the kernel's
+/// [`delta_kernel::snapshot::Snapshot::write_checksum`] API across the C ABI; see it for how the
+/// CRC is resolved and which tables cannot get one.
+///
+/// Writers should call this on the post-commit snapshot after every commit
+/// (`committed_transaction_post_commit_snapshot`). If the transaction's read snapshot had a CRC at
+/// its version (it was loaded at a version with a CRC file, or was itself a post-commit snapshot
+/// holding one), the post-commit snapshot holds the new CRC in memory and the call only writes the
+/// file. Otherwise the kernel replays part or all of the log to compute it.
+///
+/// Returns [`FfiChecksumWriteResult::Written`] with a snapshot that records the new CRC file, or
+/// [`FfiChecksumWriteResult::AlreadyExists`] with the input snapshot when a CRC file at this
+/// version was already present. Existing CRC files are never overwritten. In both branches the
+/// caller owns the returned snapshot handle and must release it via [`free_snapshot`].
+///
+/// Fails with `FFIKernelError::ChecksumWriteUnsupported` when the table's state cannot be
+/// summarized in a CRC (for example after an operation that kernel cannot replay incrementally);
+/// a connector that writes CRCs best-effort can skip it.
+///
+/// # Safety
+///
+/// Caller is responsible for passing valid handles. Both are borrowed; the caller still owns and
+/// releases them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snapshot_write_checksum(
+    snapshot: Handle<SharedSnapshot>,
+    engine: Handle<SharedExternEngine>,
+) -> ExternResult<FfiChecksumWriteResult> {
+    let result = catch_panic(|| {
+        let engine_ref = unsafe { engine.as_ref() };
+        let snapshot_ref: SnapshotRef = unsafe { snapshot.clone_as_arc() };
+        snapshot_ref
+            .write_checksum(engine_ref.engine().as_ref())
+            .map(|(result, snapshot)| FfiChecksumWriteResult::from_kernel(result, snapshot))
     });
     unsafe { result.into_extern_result(&engine.as_ref()) }
 }
@@ -1973,17 +2039,21 @@ mod tests {
     use std::ptr::NonNull;
 
     use delta_kernel::actions::Metadata;
+    use delta_kernel::committer::FileSystemCommitter;
+    use delta_kernel::metrics::{ChecksumWriteResolutionMode, MetricEvent};
     use delta_kernel::object_store::memory::InMemory;
     use delta_kernel::object_store::path::Path;
     use delta_kernel::object_store::{DynObjectStore, ObjectStoreExt as _};
     use delta_kernel::schema::schema_ref;
+    use delta_kernel::transaction::UpdateTableOperation;
+    use delta_kernel::transaction::create_table::create_table as create_kernel_table;
     use delta_kernel_default_engine::DefaultEngineBuilder;
     use delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
     use rstest::rstest;
     use serde_json::Value;
     use test_utils::table_builder::{LogState, TestTableBuilder};
     use test_utils::{
-        METADATA, METADATA_WITH_FEATURES, METADATA_WITH_TABLE_PROPERTIES,
+        CapturingReporter, METADATA, METADATA_WITH_FEATURES, METADATA_WITH_TABLE_PROPERTIES,
         TEST_ICT_ENABLEMENT_TIMESTAMP, TestAction, actions_to_string,
         actions_to_string_catalog_managed, actions_to_string_partitioned,
         actions_to_string_with_metadata, add_commit, add_staged_commit,
@@ -1996,7 +2066,8 @@ mod tests {
     use crate::ffi_test_utils::{
         TEST_ERROR_ALLOCATORS, allocate_str, assert_extern_result_delta_error,
         assert_extern_result_error_contains, assert_extern_result_error_with_message,
-        build_snapshot, ok_or_panic, recover_string, setup_snapshot,
+        build_snapshot, engine_handle_for_store, install_thread_local_metrics_reporter,
+        ok_or_panic, recover_string, setup_snapshot,
     };
 
     unsafe extern "C" fn allocate_null_err(
@@ -3165,6 +3236,189 @@ mod tests {
         }
 
         unsafe { free_snapshot(written_snap) }
+        unsafe { free_snapshot(snapshot) }
+        unsafe { free_engine(engine) }
+        Ok(())
+    }
+
+    // === snapshot_write_checksum ===
+
+    enum ChecksumWriteTable {
+        /// Post-commit snapshot of commits on top of a create-table commit: the CRC is in memory.
+        PostCommit,
+        /// Commits only, no CRC on disk: the CRC is replayed from the commit history.
+        CommitHistory,
+    }
+
+    /// Seeds a table at version 0 from [`METADATA`], then commits one add per entry of
+    /// `operations` at versions 1.., each with a `commitInfo` naming that operation.
+    async fn seed_table_with_add_commits(
+        storage: &InMemory,
+        table_root: &str,
+        operations: &[&str],
+    ) -> KernelResult<()> {
+        seed_v1_table(storage, table_root, 0).await?;
+        for (i, operation) in operations.iter().enumerate() {
+            let commit_info = format!(
+                r#"{{"commitInfo":{{"timestamp":1587968586154,"operation":"{operation}"}}}}"#
+            );
+            let add = actions_to_string(vec![TestAction::Add(format!("file{i}.parquet"))]);
+            add_commit(
+                table_root,
+                storage,
+                (i + 1) as u64,
+                format!("{commit_info}\n{add}"),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Builds a version-2 table without a CRC file and returns a snapshot at version 2. The
+    /// engine handle shares `storage`.
+    async fn setup_checksum_write_test(
+        table: &ChecksumWriteTable,
+        storage: Arc<InMemory>,
+    ) -> Result<(Handle<SharedExternEngine>, Handle<SharedSnapshot>), Box<dyn std::error::Error>>
+    {
+        let table_root = "memory:///";
+        let engine: Arc<dyn Engine> = Arc::new(DefaultEngineBuilder::new(storage.clone()).build());
+        let snapshot = match table {
+            ChecksumWriteTable::PostCommit => {
+                let schema = schema_ref! { nullable "id": INTEGER };
+                let mut snapshot = create_kernel_table(table_root, schema, "ffi-test", true)
+                    .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
+                    .commit(engine.as_ref())?
+                    .unwrap_post_commit_snapshot();
+                for _ in 0..2 {
+                    snapshot = snapshot
+                        .update_table(UpdateTableOperation::Write, "ffi-test", true)
+                        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
+                        .commit(engine.as_ref())?
+                        .unwrap_post_commit_snapshot();
+                }
+                snapshot.into()
+            }
+            ChecksumWriteTable::CommitHistory => {
+                seed_table_with_add_commits(storage.as_ref(), table_root, &["WRITE", "WRITE"])
+                    .await?;
+                let engine = engine_to_handle(engine.clone(), TEST_ERROR_ALLOCATORS);
+                let snapshot = unsafe {
+                    build_snapshot(kernel_string_slice!(table_root), engine.shallow_copy())
+                };
+                unsafe { free_engine(engine) };
+                snapshot
+            }
+        };
+        Ok((engine_to_handle(engine, TEST_ERROR_ALLOCATORS), snapshot))
+    }
+
+    fn checksum_write_modes(reporter: &CapturingReporter) -> Vec<ChecksumWriteResolutionMode> {
+        reporter
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                MetricEvent::ChecksumWriteSuccess(event) => Some(event.resolution_mode),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[rstest]
+    #[case::post_commit(ChecksumWriteTable::PostCommit, ChecksumWriteResolutionMode::Cached)]
+    #[case::commit_history(ChecksumWriteTable::CommitHistory, ChecksumWriteResolutionMode::Full)]
+    #[tokio::test]
+    async fn test_snapshot_write_checksum_writes_once_then_reports_already_exists(
+        #[case] table: ChecksumWriteTable,
+        #[case] expected_mode: ChecksumWriteResolutionMode,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // GIVEN: a version-2 table with no CRC file, and a snapshot at version 2.
+        // Install the reporter first: the write span's parent is the snapshot's span, which must
+        // come from the same subscriber.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        let storage = Arc::new(InMemory::new());
+        let (engine, snapshot) = setup_checksum_write_test(&table, storage.clone()).await?;
+        let crc_path = Path::from("_delta_log/00000000000000000002.crc");
+
+        // WHEN: the checksum is written from that snapshot.
+        let written = match unsafe {
+            ok_or_panic(snapshot_write_checksum(
+                snapshot.shallow_copy(),
+                engine.shallow_copy(),
+            ))
+        } {
+            FfiChecksumWriteResult::Written(snap) => snap,
+            FfiChecksumWriteResult::AlreadyExists(_) => panic!("expected Written"),
+        };
+
+        // THEN: the CRC file exists and was resolved by the expected path, and the returned
+        // snapshot at the same version carries the table's file stats.
+        storage.head(&crc_path).await?;
+        assert_eq!(checksum_write_modes(&reporter), [expected_mode]);
+        assert_eq!(unsafe { version(written.shallow_copy()) }, 2);
+        let OptionalValue::Some(stats) = (unsafe { snapshot_file_stats(written.shallow_copy()) })
+        else {
+            panic!("expected file stats on the written snapshot");
+        };
+        let expected_num_files = match table {
+            ChecksumWriteTable::PostCommit => 0,
+            ChecksumWriteTable::CommitHistory => 2,
+        };
+        assert_eq!(stats.num_files, expected_num_files);
+
+        // WHEN/THEN: the returned snapshot lists the CRC, and the input snapshot finds it on
+        // write; both report AlreadyExists with a usable handle.
+        for input in [&written, &snapshot] {
+            match unsafe {
+                ok_or_panic(snapshot_write_checksum(
+                    input.shallow_copy(),
+                    engine.shallow_copy(),
+                ))
+            } {
+                FfiChecksumWriteResult::AlreadyExists(snap) => unsafe {
+                    assert_eq!(version(snap.shallow_copy()), 2);
+                    free_snapshot(snap);
+                },
+                FfiChecksumWriteResult::Written(_) => panic!("expected AlreadyExists"),
+            }
+        }
+
+        unsafe { free_snapshot(written) }
+        unsafe { free_snapshot(snapshot) }
+        unsafe { free_engine(engine) }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_snapshot_write_checksum_after_manual_update_returns_unsupported()
+    -> KernelResult<()> {
+        // GIVEN: a table whose latest commit is a Manual Update, so replay cannot determine the
+        // file stats a CRC requires.
+        let storage = Arc::new(InMemory::new());
+        let table_root = "memory:///";
+        seed_table_with_add_commits(storage.as_ref(), table_root, &["Manual Update"]).await?;
+        let engine = engine_handle_for_store(storage.clone());
+        let snapshot =
+            unsafe { build_snapshot(kernel_string_slice!(table_root), engine.shallow_copy()) };
+
+        // WHEN: the checksum is written.
+        let result =
+            unsafe { snapshot_write_checksum(snapshot.shallow_copy(), engine.shallow_copy()) };
+
+        // THEN: the call fails with the dedicated error code and writes no CRC file.
+        assert_extern_result_error_contains(
+            result,
+            FFIKernelError::ChecksumWriteUnsupported,
+            "unsupported operation \"Manual Update\"",
+        );
+        assert!(
+            storage
+                .head(&Path::from("_delta_log/00000000000000000001.crc"))
+                .await
+                .is_err()
+        );
+
         unsafe { free_snapshot(snapshot) }
         unsafe { free_engine(engine) }
         Ok(())
