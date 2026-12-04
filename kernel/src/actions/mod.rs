@@ -1513,16 +1513,13 @@ impl LastManifestCommit {
         Ok(())
     }
 
-    /// Whether some commit after `version`, up to this manifest commit, may record its file
-    /// actions only in the metadata tree, leaving them out of its commit JSON.
+    /// Returns true if a manifest commit occurred after `version`.
     ///
-    /// Only the latest pointer is needed. A manifest commit's file actions live only in the tree
-    /// when its content root version is its own version, and content root versions never decrease
-    /// across manifest commits, so any such commit after `version` has a content root version at
-    /// or below this one's. A lagging content root makes the answer conservative.
+    /// Any manifest commit can put its file changes in the tree only, also when its content
+    /// root version is older than its own version. The latest pointer is enough: each later
+    /// commit points to the newest manifest commit.
     pub(crate) fn may_have_tree_only_file_actions_after(&self, version: Version) -> bool {
-        // `validate` guarantees content_root_version is non-negative.
-        self.content_root_version as u64 > version
+        u64::try_from(self.version).is_ok_and(|v| v > version)
     }
 
     /// Parses the first `commitInfo.lastManifestCommit` in `data`, if any.
@@ -2269,12 +2266,12 @@ mod tests {
 
     #[cfg(feature = "adaptive-metadata-in-dev")]
     #[rstest]
-    #[case::content_root_after_version(2, 2, 1, true)]
-    #[case::content_root_at_version(2, 2, 2, false)]
-    #[case::content_root_before_version(2, 2, 3, false)]
+    #[case::manifest_commit_after_version(2, 2, 1, true)]
+    #[case::manifest_commit_at_version(2, 2, 2, false)]
+    #[case::manifest_commit_before_version(2, 2, 3, false)]
     #[case::lagging_content_root_after_version(2, 1, 0, true)]
-    #[case::lagging_content_root_at_version(2, 1, 1, false)]
-    fn test_may_have_tree_only_file_actions_after_compares_content_root_version(
+    #[case::lagging_content_root_at_version(2, 1, 1, true)]
+    fn test_may_have_tree_only_file_actions_after_compares_version(
         #[case] version: i64,
         #[case] content_root_version: i64,
         #[case] after: Version,
