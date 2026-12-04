@@ -438,8 +438,14 @@ impl From<&Expression> for proto_expr::Expression {
                     else_expr: Some(Box::new(case_when.else_expr.as_ref().into())),
                 }))
             }
-            // No proto cast node yet; serialize as an opaque unknown.
-            Expression::Cast(cast) => Kind::Unknown(cast.unknown_name()),
+            Expression::Cast(cast) => Kind::Cast(Box::new(proto_expr::CastExpression {
+                expr: Some(Box::new(cast.expr.as_ref().into())),
+                target: Some((&cast.target).into()),
+                mode: match cast.options.mode() {
+                    crate::expressions::CastMode::Safe => proto_expr::CastMode::Safe as i32,
+                    crate::expressions::CastMode::Strict => proto_expr::CastMode::Strict as i32,
+                },
+            })),
         };
         proto_expr::Expression { kind: Some(kind) }
     }
@@ -1976,6 +1982,8 @@ mod tests {
         "map_to_struct"
     )]
     #[case(Expression::unknown("x"), "unknown")]
+    #[case(Expression::cast(col!("n"), DataType::INTEGER), "cast")]
+    #[case(Expression::cast_strict(col!("n"), DataType::INTEGER), "cast")]
     #[case(Expression::case_when([(Predicate::TRUE, lit(1))], lit(2)), "case_when")]
     fn from_expression(#[case] expr: Expression, #[case] expected: &str) {
         use proto_expr::expression::Kind;
@@ -1992,25 +2000,105 @@ mod tests {
             Kind::Opaque(_) => "opaque",
             Kind::ParseJson(_) => "parse_json",
             Kind::MapToStruct(_) => "map_to_struct",
+            Kind::Cast(_) => "cast",
             Kind::Unknown(_) => "unknown",
         };
         assert_eq!(kind, expected);
     }
 
-    #[rstest]
-    #[case::safe(Expression::cast(col!("n"), DataType::INTEGER), "cast_to_integer")]
-    #[case::strict(
-        Expression::cast_strict(col!("n"), DataType::INTEGER),
-        "strict_cast_to_integer"
-    )]
-    fn from_cast_expression_keeps_mode_in_unknown_name(
-        #[case] expr: Expression,
-        #[case] expected: &str,
-    ) {
+    #[test]
+    fn safe_cast_serializes_as_field_fourteen() {
+        // GIVEN: a safe cast whose operand and target have independently specified wire bytes.
+        let expression = Expression::cast(col!("n"), DataType::INTEGER);
+        // WHEN: the existing expression API is transported through protobuf.
+        let proto = proto_expr::Expression::from(&expression);
+        let bytes = prost::Message::encode_to_vec(&proto);
+        // THEN: field 14 carries CAST with operand field 1 and target type field 2.
         assert_eq!(
-            proto_expr::Expression::from(&expr).kind,
-            Some(ExprKind::Unknown(expected.to_string()))
+            bytes,
+            [
+                0x72, 0x0d, 0x0a, 0x05, 0x12, 0x03, 0x0a, 0x01, b'n', 0x12, 0x04, 0x0a, 0x02, 0x08,
+                0x03
+            ],
         );
+        let decoded: proto_expr::Expression = prost::Message::decode(bytes.as_slice()).unwrap();
+        assert_eq!(decoded, proto);
+    }
+
+    #[rstest]
+    #[case::integer(DataType::INTEGER)]
+    #[case::string(DataType::STRING)]
+    #[case::decimal(DataType::Primitive(PrimitiveType::decimal(12, 4).unwrap()))]
+    fn cast_round_trips_operand_target_and_mode(
+        #[case] target: DataType,
+        #[values(false, true)] strict: bool,
+    ) {
+        // GIVEN: a cast whose target includes its complete logical type and explicit failure mode.
+        let (expression, expected_mode) = if strict {
+            (
+                Expression::cast_strict(col!("n"), target.clone()),
+                proto_expr::CastMode::Strict,
+            )
+        } else {
+            (
+                Expression::cast(col!("n"), target.clone()),
+                proto_expr::CastMode::Safe,
+            )
+        };
+        // WHEN: the typed expression crosses the protobuf wire.
+        let proto = proto_expr::Expression::from(&expression);
+        let bytes = prost::Message::encode_to_vec(&proto);
+        let decoded: proto_expr::Expression = prost::Message::decode(bytes.as_slice()).unwrap();
+        // THEN: the operand, target and mode survive without an opaque fallback.
+        let Some(ExprKind::Cast(cast)) = decoded.kind else {
+            panic!("expected typed CAST");
+        };
+        assert_eq!(cast.mode, expected_mode as i32);
+        assert_eq!(
+            proto_expr::CastMode::try_from(cast.mode).unwrap(),
+            expected_mode
+        );
+        assert_eq!(DataType::try_from(cast.target.unwrap()).unwrap(), target);
+        assert_eq!(
+            cast.expr.unwrap().kind,
+            Some(ExprKind::Column(proto_expr::ColumnName {
+                path: vec!["n".to_string()],
+            })),
+        );
+    }
+
+    #[test]
+    fn strict_cast_serializes_mode_as_field_three() {
+        // GIVEN: a strict cast of the same operand and target as the safe wire fixture.
+        let expr = Expression::cast_strict(col!("n"), DataType::INTEGER);
+        // WHEN: the expression crosses the protobuf wire.
+        let proto = proto_expr::Expression::from(&expr);
+        let bytes = prost::Message::encode_to_vec(&proto);
+        // THEN: typed CAST field 14 includes STRICT=1 in mode field 3.
+        assert_eq!(
+            bytes,
+            [
+                0x72, 0x0f, 0x0a, 0x05, 0x12, 0x03, 0x0a, 0x01, b'n', 0x12, 0x04, 0x0a, 0x02, 0x08,
+                0x03, 0x18, 0x01
+            ],
+        );
+    }
+
+    #[test]
+    fn cast_rejects_unknown_wire_mode() {
+        // GIVEN: a typed CAST carrying an unrecognized mode number in field 3.
+        let bytes = [
+            0x72, 0x0f, 0x0a, 0x05, 0x12, 0x03, 0x0a, 0x01, b'n', 0x12, 0x04, 0x0a, 0x02, 0x08,
+            0x03, 0x18, 0x02,
+        ];
+        // WHEN: a consumer decodes the message and checks the raw mode number.
+        let decoded: proto_expr::Expression = prost::Message::decode(bytes.as_slice()).unwrap();
+        let Some(ExprKind::Cast(cast)) = decoded.kind else {
+            panic!("expected typed CAST");
+        };
+        // THEN: the unrecognized mode is preserved for rejection, never coerced to Safe.
+        assert_eq!(cast.mode, 2);
+        assert!(proto_expr::CastMode::try_from(cast.mode).is_err());
     }
 
     #[rstest]
