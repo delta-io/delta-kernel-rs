@@ -23,7 +23,7 @@ use crate::table_properties::{
 use crate::transaction::domain_metadata::validate_unique_domains;
 use crate::transaction::schema_evolution::{SchemaOperation, evolve_table_config};
 use crate::transaction::{
-    ExecutionMode, Imperative, Transaction, UpdateTable, UpdateTableOperation,
+    ExecutionMode, Imperative, Reads, Transaction, UpdateTable, UpdateTableOperation,
 };
 use crate::utils::{current_time_ms, require};
 use crate::{Engine, Error, KernelError, KernelResult, Result};
@@ -143,6 +143,9 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// requires staged Add metadata and rejects staged Remove metadata or deletion-vector batches.
     /// Blind append is also invalid for `ALTER TABLE`, schema changes, property changes, or
     /// `dataChange = false`.
+    ///
+    /// The default reads are [`ReadScope::Nothing`](crate::transaction::ReadScope::Nothing), and
+    /// commit rejects any other scope.
     pub fn with_blind_append(mut self) -> Self {
         self.local_state.is_blind_append = true;
         self
@@ -517,6 +520,7 @@ fn try_new_update_table<MODE: ExecutionMode>(
         should_emit_metadata,
         user_domain_removals: domain_metadata_removals,
         is_blind_append,
+        reads: Reads::undeclared(is_blind_append),
         physical_clustering_columns: clustering_columns,
         ..Transaction::new(
             common_state,

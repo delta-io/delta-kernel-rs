@@ -73,6 +73,8 @@ mod operation;
 mod test_utils;
 pub(crate) use operation::CommitOperation;
 pub use operation::UpdateTableOperation;
+mod reads;
+pub use reads::{ReadScope, Reads};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 mod leaf_writer;
 #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -355,6 +357,9 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     row_tracking_preservation_acknowledged: bool,
     // Whether this transaction should be marked as a blind append.
     is_blind_append: bool,
+    // The reads that the engine declared for conflict detection. Commit ignores them, except
+    // that a blind append must declare `ReadScope::Nothing`.
+    reads: Reads,
     // The manifest this transaction will write, if any. The two ways of writing it are mutually
     // exclusive, so a single field makes staging both unrepresentable.
     #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -817,6 +822,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             generated_columns_acknowledged: false,
             row_tracking_preservation_acknowledged: false,
             is_blind_append: false,
+            reads: Reads::default(),
             #[cfg(feature = "adaptive-metadata-in-dev")]
             manifest_write: None,
             physical_clustering_columns: None,
@@ -945,6 +951,11 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         );
 
         Ok(())
+    }
+
+    /// Checks the declared reads against the blind-append flag.
+    fn validate_reads(&self) -> KernelResult<()> {
+        self.reads.validate_declaration(self.is_blind_append)
     }
 
     /// Validate the staged manifest write, if any. A root-manifest-file commit must carry no data
@@ -1288,6 +1299,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         }
 
         self.validate_blind_append_semantics()?;
+        self.validate_reads()?;
         self.ensure_schema_non_empty_for_data_writes()?;
         #[cfg(feature = "adaptive-metadata-in-dev")]
         self.validate_manifest_write_semantics()?;
@@ -1928,6 +1940,7 @@ mod tests {
             generated_columns_acknowledged,
             row_tracking_preservation_acknowledged,
             is_blind_append,
+            reads,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             manifest_write,
             physical_clustering_columns,
@@ -1966,6 +1979,7 @@ mod tests {
         assert!(!generated_columns_acknowledged);
         assert!(!row_tracking_preservation_acknowledged);
         assert!(!is_blind_append);
+        assert_eq!(reads, Reads::default());
         assert!(dv_matched_files.is_empty());
         assert_eq!(num_dv_updates, 0);
         #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -3080,6 +3094,7 @@ mod tests {
         // Blind append validations only consider staged DV updates (not whether any selection
         // vector actually matched), so a blind append is still disallowed.
         txn.is_blind_append = true;
+        txn.reads = Reads::undeclared(true);
         assert_result_error_with_message(
             txn.validate_commit(),
             "Blind append cannot update deletion vectors",
@@ -3259,6 +3274,26 @@ mod tests {
         )?;
         stage_dummy_file(&helper, &mut txn, &state)?;
         txn.validate_blind_append_semantics()?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_blind_append_builder_reads_nothing_by_default() -> Result<()> {
+        let (_engine, txn, _tempdir) =
+            create_existing_table_txn_with(true, UpdateTableTransactionBuilder::with_blind_append)?;
+        assert_eq!(txn.reads.scope(), &ReadScope::Nothing);
+        Ok(())
+    }
+
+    #[test]
+    fn test_blind_append_rejects_reads_other_than_nothing() -> Result<()> {
+        let (_engine, mut txn, _tempdir) =
+            create_existing_table_txn_with(true, UpdateTableTransactionBuilder::with_blind_append)?;
+        let error = txn.set_reads(Reads::default()).unwrap_err();
+        assert!(
+            error.to_string().contains("must be ReadScope::Nothing"),
+            "{error}"
+        );
         Ok(())
     }
 

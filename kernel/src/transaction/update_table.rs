@@ -2,7 +2,7 @@
 
 use delta_kernel_derive::internal_api;
 
-use super::{ExecutionMode, Transaction, UpdateTable};
+use super::{ExecutionMode, Reads, Transaction, UpdateTable};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use super::{
     ManifestWrite, manifest_commit_state::ManifestCommitState, root_manifest_file::RootManifestFile,
@@ -23,6 +23,22 @@ impl<MODE: ExecutionMode> Transaction<UpdateTable, MODE> {
     // -------------------------------------------------------------------------
     // Public API
     // -------------------------------------------------------------------------
+
+    /// Declares what this transaction read, for conflict detection.
+    ///
+    /// Call this before [`commit`](Self::commit), so that a conflicted transaction carries the
+    /// reads. See [`Reads`] for the default. The
+    /// [`get_rebaseable`](crate::transaction::ConflictedTransaction::get_rebaseable) call resets
+    /// the reads, so declare them again on the rebased transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a blind append declares a scope other than `ReadScope::Nothing`.
+    pub fn set_reads(&mut self, reads: Reads) -> KernelResult<()> {
+        reads.validate_declaration(self.is_blind_append)?;
+        self.reads = reads;
+        Ok(())
+    }
 
     /// The snapshot that this transaction reads. Its commit tries the version after it.
     ///

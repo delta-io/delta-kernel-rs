@@ -253,6 +253,9 @@ match txn.commit(&engine)? {
 > first.
 
 [`Transaction::commit` rustdoc]: https://docs.rs/delta_kernel/latest/delta_kernel/transaction/struct.Transaction.html#method.commit
+[`ConflictedTransaction::get_rebaseable`]: https://docs.rs/delta_kernel/latest/delta_kernel/transaction/struct.ConflictedTransaction.html#method.get_rebaseable
+[`Transaction::set_reads`]: https://docs.rs/delta_kernel/latest/delta_kernel/transaction/struct.Transaction.html#method.set_reads
+[`Reads`]: https://docs.rs/delta_kernel/latest/delta_kernel/transaction/struct.Reads.html
 
 ## Blind appends
 
@@ -332,6 +335,19 @@ Kernel ignores reserved fields in custom commit info. Use `with_operation_parame
 `with_operation_metrics()` to set those fields. Each setter replaces the complete map. A `None`
 value is written as `null`. If a key appears more than once, the last value wins. Fields with names
 that do not collide are preserved as-is.
+
+## Conflicts
+
+If another writer commits first, `commit` returns a conflicted transaction. Kernel doesn't check
+the winning commits. Your connector decides whether to rebase and retry.
+
+Before you commit, call [`Transaction::set_reads`] to declare what the transaction read. The call
+returns an error when a blind append declares a scope other than `ReadScope::Nothing`. Without a
+declaration, the transaction reads the whole table. A blind append reads nothing by default. See
+[`Reads`] for the declaration types.
+
+To rebase after a conflict, call [`ConflictedTransaction::get_rebaseable`]. It resets the reads, so
+declare them again on the rebased transaction.
 
 ## After committing
 
