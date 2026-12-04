@@ -201,8 +201,10 @@ impl<T: ToNullableContainerType> GetNullableContainerStructField for Option<T> {
 /// Converts a decoded map with nullable values, dropping null entries.
 #[internal_api]
 pub(crate) trait FromNullableContainer: Sized {
+    /// The decoded map form whose values may be null.
     type Nullable;
 
+    /// Drops null-valued entries, preserving an absent optional map as `None`.
     fn from_nullable(value: Self::Nullable) -> Self;
 }
 

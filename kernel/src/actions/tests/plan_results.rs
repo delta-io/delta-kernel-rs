@@ -3,9 +3,9 @@ use std::fmt::Debug;
 
 use rstest::rstest;
 
-use super::deletion_vector::DeletionVectorDescriptor;
-use super::deletion_vector::DeletionVectorStorageType::Inline;
-use super::{Add, CheckpointMetadata, Remove, Sidecar};
+use crate::actions::deletion_vector::DeletionVectorDescriptor;
+use crate::actions::deletion_vector::DeletionVectorStorageType::Inline;
+use crate::actions::{Add, CheckpointMetadata, Remove, Sidecar};
 use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::expressions::{MapData, Scalar, StructData};
 use crate::plans::{PlanBuilder, PlanExecutorExt};
@@ -32,7 +32,7 @@ fn add(detailed: bool) -> Add {
         default_row_commit_version: detailed.then_some(11),
         clustering_provider: detailed.then(|| "cluster".to_owned()),
         #[cfg(feature = "adaptive-metadata-in-dev")]
-        back_reference: detailed.then(|| super::BackReference {
+        back_reference: detailed.then(|| crate::actions::BackReference {
             manifest: "metadata/leaf.parquet".to_owned(),
             pos: 3,
         }),
@@ -92,6 +92,7 @@ where
         + Debug
         + PartialEq,
 {
+    // GIVEN: annotated maps with injected null entries and Add tags that preserve null values.
     let expected = action(detailed);
     let data: StructData = expected.clone().into();
     let (schema, mut row) = data.into_parts();
@@ -104,8 +105,10 @@ where
             *value = Scalar::Map(MapData::from_pairs::<String, String>(pairs, true));
         }
     }
+    // WHEN: the action is decoded through typed plan execution.
     let plan = PlanBuilder::values(schema, vec![row])?.build()?;
     let actual: Vec<T> = SyncPlanExecutor::default().execute_plan_into(plan)?;
+    // THEN: annotated maps drop injected nulls while Add tags retain their null values.
     assert_eq!(actual, vec![expected]);
     Ok(())
 }
@@ -129,6 +132,7 @@ where
         + Debug
         + PartialEq,
 {
+    // GIVEN: a present map that is empty or contains only null-valued entries.
     let data: StructData = expected.clone().into();
     let (schema, mut row) = data.into_parts();
     if null_entry {
@@ -138,8 +142,10 @@ where
             true,
         ));
     }
+    // WHEN: the action is decoded through typed plan execution.
     let plan = PlanBuilder::values(schema, vec![row])?.build()?;
     let actual: Vec<T> = SyncPlanExecutor::default().execute_plan_into(plan)?;
+    // THEN: dropping null entries preserves the present empty map, including Some(empty).
     assert_eq!(actual, vec![expected]);
     Ok(())
 }

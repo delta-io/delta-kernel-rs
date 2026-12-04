@@ -48,8 +48,6 @@ pub mod deletion_vector;
 pub mod deletion_vector_writer;
 pub mod set_transaction;
 
-#[cfg(all(test, feature = "declarative-plans", feature = "arrow-expression"))]
-mod plan_results;
 mod schema_deserializer;
 
 // see comment in ../lib.rs for the path module for why we include this way
@@ -2210,6 +2208,9 @@ mod tests {
     use crate::schema::{DataType, MapType, StructField, schema, schema_ref};
     use crate::unit_test_utils::assert_result_error_with_message;
     use crate::{DeltaErrorCondition, Error, create_row};
+
+    #[cfg(all(feature = "declarative-plans", feature = "arrow-expression"))]
+    mod plan_results;
 
     #[rstest]
     #[case::add(ADD_NAME, Some("path"))]
