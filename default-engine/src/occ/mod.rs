@@ -17,20 +17,25 @@ mod tests;
 
 // Only the tests use the items below until `detect_conflicts` exists.
 #[cfg(test)]
+use std::sync::LazyLock;
+
+#[cfg(test)]
 use delta_kernel::actions::{
-    CHECKPOINT_METADATA_NAME, COMMIT_INFO_NAME, DOMAIN_METADATA_NAME, METADATA_NAME, PROTOCOL_NAME,
-    SET_TRANSACTION_NAME,
+    ADD_NAME, CHECKPOINT_METADATA_NAME, COMMIT_INFO_NAME, DOMAIN_METADATA_NAME, METADATA_NAME,
+    PROTOCOL_NAME, REMOVE_NAME, SET_TRANSACTION_NAME,
 };
 #[cfg(test)]
 use delta_kernel::committer::WinningCommit;
 #[cfg(test)]
 use delta_kernel::engine_data::RowVisitor;
 #[cfg(test)]
+use delta_kernel::expressions::Scalar;
+#[cfg(test)]
 use delta_kernel::plans::ir::nodes::ScanFile;
 #[cfg(test)]
 use delta_kernel::plans::{PlanBuilder, PlanResult};
 #[cfg(test)]
-use delta_kernel::schema::SchemaRef;
+use delta_kernel::schema::{SchemaRef, lazy_schema_ref};
 #[cfg(test)]
 use delta_kernel::table_properties::IsolationLevel;
 #[cfg(test)]
@@ -204,3 +209,40 @@ const CHECKPOINT_ACTION_NAME: &str = "checkpoint";
 /// The column that holds each winner's version in the plans.
 #[cfg(test)]
 const VERSION: &str = "version";
+#[cfg(test)]
+const PATH: &str = "path";
+
+#[cfg(test)]
+static PATH_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
+    not_null (PATH): STRING,
+};
+
+/// The rows of T's paths that the plans read. Each row is built once.
+#[cfg(test)]
+struct LoserRelations {
+    /// The `path` of T's removes, deletion-vector updates and adds, one row for each.
+    file_action_rows: Vec<Vec<Scalar>>,
+    /// The `path` of the files that T read. Present only for `ReadScope::Files`.
+    read_file_rows: Option<Vec<Vec<Scalar>>>,
+}
+
+#[cfg(test)]
+impl LoserRelations {
+    /// `removed` holds the paths of T's removes and DV updates. An add with the path of an
+    /// existing file replaces that file, so `added` counts as removed too.
+    fn from_paths(removed: &[String], added: Vec<String>, read_files: Option<&[String]>) -> Self {
+        Self {
+            file_action_rows: path_rows(removed.iter().chain(&added)),
+            read_file_rows: read_files.map(path_rows),
+        }
+    }
+}
+
+/// One row of a `path` column for each path.
+#[cfg(test)]
+fn path_rows<'a>(paths: impl IntoIterator<Item = &'a String>) -> Vec<Vec<Scalar>> {
+    paths
+        .into_iter()
+        .map(|path| vec![path.as_str().into()])
+        .collect()
+}
