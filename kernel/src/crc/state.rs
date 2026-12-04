@@ -35,8 +35,10 @@ pub enum FileStatsState {
     Complete(FileStats),
     /// File stats cannot be determined incrementally. Reasons include a non-incremental
     /// operation (like `ANALYZE STATS`) that re-adds files without corresponding removes,
-    /// or a counted remove action with a missing `size` field. A full add/remove reconciliation
-    /// pass can recover `Complete`.
+    /// a counted remove action with a missing `size` field, or a commit other than OPTIMIZE,
+    /// REORG, RECOMPRESSION or REMOVE COLUMN MAPPING that adds files with `dataChange=false`,
+    /// since those adds may re-add existing files. A full add/remove reconciliation pass can
+    /// recover `Complete`.
     Indeterminate {
         /// Operation that prevented incremental statistics, when known.
         unsupported_operation: Option<String>,
