@@ -3,7 +3,7 @@
 //! Kernel matches the fields of the two schemas by column mapping ID, so the table must
 //! use column mapping. [`SchemaDiff`] finds the changes, [`validate_schema_diff`] checks
 //! them, and [`AnnotationReconciler`] keeps the Delta-managed annotations of fields that
-//! stay.
+//! stay. [`ColumnMappingAssigner`] first gives IDs to fields that have none.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -15,14 +15,14 @@ use crate::schema::collation_utils::rewrite_collation_field_prefix;
 use crate::schema::diff::{FieldChange, FieldChangeType, FieldUpdate, SchemaDiff};
 use crate::schema::validation::validate_schema;
 use crate::schema::{
-    ColumnMetadataKey, DataType, DecimalType, MetadataValue, PrimitiveType, SchemaRef, StructField,
-    StructType,
+    ColumnMetadataKey, DataType, DecimalType, ExistingColumnMappingAnnotations, MetadataValue,
+    PrimitiveType, SchemaRef, StructField, StructType,
 };
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
     ColumnMappingMode, Operation, TableFeature, find_max_column_id_in_schema,
     is_iceberg_allowed_type_change, physical_to_logical_column_name_and_type,
-    validate_column_mapping_id,
+    try_assign_flat_column_mapping_info, validate_column_mapping_id,
 };
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::utils::require;
@@ -87,13 +87,65 @@ pub(crate) fn evolve_to_target_schema(
     Ok(evolved)
 }
 
+// === ID assignment ===
+
+/// Gives a column mapping ID and a physical name to each field that has neither. A field
+/// that has only one of them causes an error.
+struct ColumnMappingAssigner {
+    max_id: i64,
+}
+
+impl<'a> SchemaTransform<'a> for ColumnMappingAssigner {
+    transform_output_type!(|'a, T| KernelResult<Cow<'a, T>>);
+
+    fn transform_struct_field(
+        &mut self,
+        field: &'a StructField,
+    ) -> KernelResult<Cow<'a, StructField>> {
+        let ExistingColumnMappingAnnotations { id, physical_name } =
+            field.validate_and_extract_existing_column_mapping_annotations()?;
+        match (id, physical_name) {
+            (Some(_), Some(_)) => self.recurse_into_struct_field(field),
+            (None, None) => {
+                // The assignment also covers the fields in the subtree. A partial annotation in
+                // the subtree must cause an error, so examine the subtree first.
+                try_for_each_field(field, &mut |nested| {
+                    let ExistingColumnMappingAnnotations { id, physical_name } =
+                        nested.validate_and_extract_existing_column_mapping_annotations()?;
+                    require!(
+                        id.is_some() == physical_name.is_some(),
+                        partial_annotation_error(nested)
+                    );
+                    Ok(())
+                })?;
+                Ok(Cow::Owned(try_assign_flat_column_mapping_info(
+                    field,
+                    &mut self.max_id,
+                )?))
+            }
+            _ => Err(partial_annotation_error(field)),
+        }
+    }
+
+    fn transform_variant(&mut self, stype: &'a StructType) -> KernelResult<Cow<'a, StructType>> {
+        // The fields in a variant do not have column mapping annotations.
+        Ok(Cow::Borrowed(stype))
+    }
+}
+
+fn partial_annotation_error(field: &StructField) -> KernelError {
+    KernelError::schema(format!(
+        "Field '{}' must have both a column mapping ID and a physical name, or neither",
+        field.name()
+    ))
+}
+
 /// The facts about a table that decide which schema changes are valid.
 struct EvolutionContext<'a> {
     column_mapping_mode: ColumnMappingMode,
     change_data_feed_enabled: bool,
     /// The value of `delta.columnMapping.maxColumnId`.
     stored_max_column_id: i64,
-    /// The larger of `stored_max_column_id` and the largest ID in the current schema.
     /// Lowercase names of the partition columns.
     partition_columns: HashSet<String>,
     /// Logical paths of the clustering columns in the current schema.
@@ -104,6 +156,7 @@ struct EvolutionContext<'a> {
     /// `true` if the protocol supports `icebergCompatV1` or `icebergCompatV2`. Then only the type
     /// changes that Iceberg V2 allows are valid.
     iceberg_widenings_only: bool,
+    /// The larger of `stored_max_column_id` and the largest ID in the current schema.
     current_max_column_id: i64,
     /// The physical names that an added field cannot use: all physical names in the current
     /// schema, at all levels, and the materialized row tracking column names.
@@ -230,12 +283,20 @@ fn evolve_schema(
         );
         Ok(())
     })?;
-    let diff = SchemaDiff::new(current, target)
+    // Start above all IDs in the target, so that a new ID is not equal to an ID that the caller
+    // supplied.
+    let mut assigner = ColumnMappingAssigner {
+        max_id: context
+            .current_max_column_id
+            .max(find_max_column_id_in_schema(target).unwrap_or(0)),
+    };
+    let target = assigner.transform_struct(target)?;
+    let diff = SchemaDiff::new(current, &target)
         .map_err(|e| KernelError::schema(format!("Invalid target schema: {e}")))?;
     let type_changes = validate_schema_diff(context, &diff)?;
 
     let mut reconciler = AnnotationReconciler::new(current, type_changes)?;
-    let evolved_schema = Arc::new(reconciler.transform_struct(target)?.into_owned());
+    let evolved_schema = Arc::new(reconciler.transform_struct(&target)?.into_owned());
     validate_schema(
         &evolved_schema,
         context.column_mapping_mode,
@@ -319,18 +380,13 @@ fn validate_added_field_annotations(
             context.current_max_column_id
         ))
     );
-    require!(
-        field.has_physical_name_annotation(),
-        KernelError::schema(format!(
-            "Cannot add column {column}: a column mapping physical name is required"
-        ))
-    );
+    // `ColumnMappingAssigner` makes sure that the field has a physical name.
     let physical = field.physical_name(context.column_mapping_mode);
     require!(
-        !physical.is_empty() && !context.current_physical_names.contains(physical),
+        !context.current_physical_names.contains(physical),
         KernelError::schema(format!(
-            "Cannot add column {column}: physical name '{physical}' is empty or \
-             already used by the table"
+            "Cannot add column {column}: physical name '{physical}' is already \
+             used by the table"
         ))
     );
     if let Some(key) = rejected_on_add_keys().find(|key| field.metadata().contains_key(*key)) {
