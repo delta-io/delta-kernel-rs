@@ -38,9 +38,11 @@ Snapshot builder API (`ffi/src/snapshot/builder.rs` and `ffi/src/snapshot/hint/m
 - `snapshot_builder_with_max_catalog_version(builder, version)` -- optional: set max catalog version (for catalog-managed tables)
 - `snapshot_builder_with_snapshot_hint(builder, hint)` -- optional: validate and copy a complete
   typed snapshot hint into the builder. Log paths may name published or staged commits, checkpoint
-  files, or CRC files; log compaction paths are rejected. Kernel validates every supplied path beneath
-  the builder's `_delta_log` root before grouping and checkpoint selection, preserving supplied
-  locations. The connector must canonicalize paths into the same URL form as the table root.
+  files, CRC files, or compaction commits. See the `snapshot_builder_with_snapshot_hint` rustdoc for
+  replay coverage requirements and the limits of hints missing original commits. Kernel validates
+  every supplied path beneath the builder's `_delta_log` root before grouping and checkpoint
+  selection, preserving supplied locations. The connector must canonicalize paths into the same URL
+  form as the table root.
   A failed call consumes and drops the builder
 - `snapshot_builder_build(builder)` -- consume the builder and produce a `SharedSnapshot`
 - `free_snapshot_builder(builder)` -- discard without building (e.g. on error paths)
@@ -58,12 +60,12 @@ borrowed. The callback runs once on success and is not invoked on error. All nes
 when the callback returns; copy retained values during the callback. No hint handle is returned.
 Supply the copied values through `snapshot_builder_with_snapshot_hint` when rebuilding a snapshot.
 The hint preserves build-time freshness, not current freshness, a matching checkpoint hint,
-the selected checkpoint type when known, and an at-version CRC. Stale CRCs are omitted.
-Checksum telemetry is preserved for an exported CRC. A snapshot hint without a CRC carries no
-provenance, including when export omits a stale CRC or the snapshot reported `Unusable`.
-A snapshot rebuilt at the hint version reports `Absent`. An imported CRC has `SnapshotHint` provenance.
-When its status was omitted, its disk version is unspecified. Installing the snapshot hint rejects
-an inconsistent claim. See `FfiSnapshotHint` for the claim rules.
+the selected checkpoint type when known, an at-version CRC, and retained compaction commits.
+Stale CRCs are omitted. Checksum telemetry is preserved for an exported CRC. A snapshot hint
+without a CRC carries no provenance, including when export omits a stale CRC or the snapshot
+reported `Unusable`. A snapshot rebuilt at the hint version reports `Absent`. An imported CRC has
+`SnapshotHint` provenance. When its status was omitted, its disk version is unspecified. Installing
+the snapshot hint rejects an inconsistent claim. See `FfiSnapshotHint` for the claim rules.
 
 The `last_checkpoint` and `crc` fields in `FfiSnapshotHint` use borrowed nullable pointers.
 `checkpoint_type` and `crc_provenance` are inline `OptionalValue` fields.

@@ -656,15 +656,17 @@ fn eval_semi_join(
     probe: &[RecordBatch],
     build: &[RecordBatch],
 ) -> KernelResult<Vec<RecordBatch>> {
+    let probe_columns = Vec::from_iter(join.keys.iter().map(|key| key.probe().clone()));
+    let build_columns = Vec::from_iter(join.keys.iter().map(|key| key.build().clone()));
     let mut build_keys = HashSet::new();
     for batch in build {
-        build_keys.extend(encode_keys_as_rows(batch, &join.build_keys)?);
+        build_keys.extend(encode_keys_as_rows(batch, &build_columns)?);
     }
 
     probe
         .iter()
         .map(|batch| {
-            let keep = encode_keys_as_rows(batch, &join.probe_keys)?
+            let keep = encode_keys_as_rows(batch, &probe_columns)?
                 .into_iter()
                 .map(|key| join.inverted != build_keys.contains(&key));
             Ok(filter_record_batch(batch, &BooleanArray::from_iter(keep))?)

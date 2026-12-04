@@ -1,5 +1,6 @@
 //! Represents a segment of a delta log. [`LogSegment`] wraps a set of checkpoint and commit
 //! files.
+use std::collections::BTreeMap;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use std::fmt::Display;
 use std::num::NonZero;
@@ -131,10 +132,10 @@ pub(crate) struct ActionsWithCheckpointInfo<A: KernelResultIterator<ActionsBatch
 
 /// A [`LogSegment`] represents a contiguous section of the log and is made of checkpoint files,
 /// commit files, and log compaction files. It guarantees the following:
-///     1. Commit file versions will not have any gaps between them.
+///     1. Original and compaction commits together cover every version in the replay range.
 ///     2. If checkpoint(s) is/are present in the range, only commits with versions greater than the
 ///        most recent checkpoint version are retained. There will not be a gap between the
-///        checkpoint version and the first commit version.
+///        checkpoint version and the first replay file.
 ///     3. All checkpoint_parts must belong to the same checkpoint version, and must form a complete
 ///        version. Multi-part checkpoints must have all their parts.
 ///     4. Each retained log compaction starts after the checkpoint version, if any, and ends at or
@@ -339,18 +340,20 @@ fn augment_checkpoint_read_schema(
 }
 
 impl LogSegment {
-    /// Returns original replay commit file statistics, failing if the byte sum overflows.
+    /// Returns replay file statistics for original commits, failing if original commits are
+    /// unavailable or the byte sum overflows.
     pub(crate) fn stats(&self) -> KernelResult<LogSegmentStats> {
-        self.original_commit_paths(None, self.end_version)
-            .iter()
-            .try_fold(LogSegmentStats::default(), |mut stats, path| {
+        self.original_commit_paths(None)?.iter().try_fold(
+            LogSegmentStats::default(),
+            |mut stats, path| {
                 stats.total_commit_file_bytes = stats
                     .total_commit_file_bytes
                     .checked_add(path.location.size)
                     .ok_or_else(|| KernelError::generic("Log segment commit file size overflow"))?;
                 stats.num_commit_files += 1;
                 Ok(stats)
-            })
+            },
+        )
     }
 
     /// Creates a LogSegment for a newly created table at version 0 from a single commit file.
@@ -395,6 +398,10 @@ impl LogSegment {
     }
 
     /// Validates the supplied files and constructs their replay segment.
+    /// Original and compaction commits must provide a complete replay cover. Overlapping candidates
+    /// are retained; replay selects a non-overlapping cover. Operations requiring original commits
+    /// must check their availability separately.
+    /// Without an explicit end version, the latest original commit or checkpoint sets the target.
     #[internal_api]
     pub(crate) fn try_new(
         mut listed_files: LogSegmentFiles,
@@ -524,7 +531,8 @@ impl LogSegment {
         let time_travel_version = time_travel_version.into();
         let start = std::time::Instant::now();
         let build = || {
-            let checkpoint_hint = LastCheckpointHint::try_read(storage, &log_root)?;
+            let checkpoint_hint =
+                LastCheckpointHint::try_read(storage, &log_root, &metric_context)?;
             Self::for_snapshot_impl(
                 storage,
                 log_root,
@@ -602,6 +610,7 @@ impl LogSegment {
     }
 
     /// Validates a snapshot's replay files with its selected checkpoint and target version.
+    /// Requires original commits for listed snapshots and classifies missing-history errors.
     /// Shared log consumers use `try_new` to retain their Kernel error contracts.
     pub(crate) fn try_new_for_snapshot(
         mut listed_files: LogSegmentFiles,
@@ -611,12 +620,30 @@ impl LogSegment {
     ) -> Result<Self> {
         // TODO(#3421): Move Delta error classification into the shared constructor when the
         // remaining public APIs and their log-segment callers migrate to `Result`.
-        Self::try_new_impl(
-            &mut listed_files,
-            log_root.clone(),
-            time_travel_version,
-            checkpoint_hint,
-        )
+        (|| {
+            if time_travel_version.is_some() && !listed_files.ascending_compaction_files.is_empty()
+            {
+                validate_commit_files_sorted(&listed_files.ascending_commit_files)?;
+                let checkpoint_version = listed_files
+                    .checkpoint_parts
+                    .first()
+                    .map(|file| file.version);
+                let commits = &mut listed_files.ascending_commit_files;
+                commits
+                    .retain(|file| checkpoint_version.is_none_or(|version| file.version > version));
+                // Compaction commits optimize listed replay. Snapshot discovery still requires
+                // original commits and derives the latest version from them or the checkpoint.
+                validate_checkpoint_commit_gap(checkpoint_version, commits)?;
+                validate_commit_files_contiguous(commits)?;
+                validate_end_version(commits, &listed_files.checkpoint_parts, time_travel_version)?;
+            }
+            Self::try_new_impl(
+                &mut listed_files,
+                log_root.clone(),
+                time_travel_version,
+                checkpoint_hint,
+            )
+        })()
         .map_err(|error| {
             let KernelError::MissingVersion(missing) = error.without_backtrace() else {
                 return Error::Kernel(error);
@@ -666,7 +693,7 @@ impl LogSegment {
         log_root: Url,
         start_version: Version,
         end_version: impl Into<Option<Version>>,
-    ) -> KernelResult<Self> {
+    ) -> Result<Self> {
         Self::for_table_changes_with_log_tail(storage, log_root, start_version, end_version, vec![])
     }
 
@@ -677,14 +704,20 @@ impl LogSegment {
         start_version: Version,
         end_version: impl Into<Option<Version>>,
         log_tail: Vec<ParsedLogPath>,
-    ) -> KernelResult<Self> {
+    ) -> Result<Self> {
         let end_version = end_version.into();
         if let Some(end_version) = end_version
             && start_version > end_version
         {
-            return Err(KernelError::generic(
+            // TODO(3421): Remove the KernelError generic source following the error migration
+            let source = KernelError::generic(
                 "Failed to build LogSegment: start_version cannot be greater than end_version",
-            ));
+            );
+            return Err(Error::Delta(DeltaError::invalid_cdc_range(
+                start_version,
+                end_version,
+                Some(Box::new(source)),
+            )));
         }
 
         // TODO: compactions?
@@ -704,7 +737,12 @@ impl LogSegment {
             start_version,
             listed_files.ascending_commit_files().first(),
         )?;
-        LogSegment::try_new(listed_files, log_root, end_version, None)
+        Ok(LogSegment::try_new(
+            listed_files,
+            log_root,
+            end_version,
+            None,
+        )?)
     }
 
     #[allow(unused)]
@@ -1099,7 +1137,7 @@ impl LogSegment {
         let commits = Self::read_commit_files(
             engine,
             &self
-                .original_commit_paths(Some(version), self.end_version)
+                .original_commit_paths(Some(version))?
                 .into_iter()
                 .map(|path| path.location.clone())
                 .collect::<Vec<_>>(),
@@ -1136,6 +1174,58 @@ impl LogSegment {
                 checkpoint_read_schema,
             },
         })
+    }
+
+    /// Whether every original commit in `(after, through]` is retained.
+    /// `None` starts at version zero. Equal bounds form an empty, covered range; reversed bounds
+    /// are not covered.
+    pub(crate) fn has_original_commits(&self, after: Option<Version>, through: Version) -> bool {
+        let mut next = match after {
+            Some(v) if v >= through => return v == through,
+            Some(v) => v + 1,
+            None => 0,
+        };
+        for file in self
+            .listed
+            .ascending_commit_files
+            .iter()
+            .filter(|p| after.is_none_or(|v| p.version > v) && p.version <= through)
+        {
+            if next != file.version {
+                return false;
+            }
+            if file.version == through {
+                return true;
+            }
+            next = file.version + 1;
+        }
+        false
+    }
+
+    /// Whether the segment's entire replay range has original commit metadata.
+    pub(crate) fn has_complete_original_commits(&self) -> bool {
+        self.listed.ascending_compaction_files.is_empty() || {
+            let after = self
+                .checkpoint_version
+                .or_else(|| self.first_replay_version()?.checked_sub(1));
+            self.has_original_commits(after, self.end_version)
+        }
+    }
+
+    /// Requires original commits for the segment's entire replay range.
+    pub(crate) fn require_original_commits(&self) -> KernelResult<()> {
+        self.require_original_commits_in_range(None)
+    }
+
+    /// Requires original commits for every version above `after` through the segment's end.
+    pub(crate) fn require_original_commits_after(&self, after: Version) -> KernelResult<()> {
+        self.require_original_commits_in_range(Some(after))
+    }
+
+    /// Whether the tail can be replayed without slicing a compaction across `after`.
+    #[cfg(feature = "declarative-plans")]
+    pub(crate) fn has_replay_after(&self, after: Version) -> bool {
+        self.validate_replay_cover(Some(after)).is_ok()
     }
 
     /// Reads original commits and checkpoint files with the same action schema, newest first.
@@ -1214,7 +1304,7 @@ impl LogSegment {
         schema: SchemaRef,
     ) -> KernelResult<impl KernelResultIterator<ActionsBatch> + use<>> {
         let files = self
-            .original_commit_paths(None, self.end_version)
+            .original_commit_paths(None)?
             .into_iter()
             .map(|path| path.location.clone())
             .collect::<Vec<_>>();
@@ -1229,7 +1319,7 @@ impl LogSegment {
         use_compactions: bool,
     ) -> KernelResult<impl KernelResultIterator<ActionsBatch> + use<>> {
         let files = if !use_compactions {
-            self.original_commit_paths(None, self.end_version)
+            self.original_commit_paths(None)?
                 .into_iter()
                 .map(|path| path.location.clone())
                 .collect()
@@ -1239,9 +1329,10 @@ impl LogSegment {
         Self::read_commit_files(engine, &files, schema)
     }
 
-    /// Returns commits and log compactions covering the segment's commits, newest first.
-    /// The greedy selection may not be minimal when compactions overlap. It relies on the file
-    /// range guarantees of [`LogSegment`].
+    /// Returns original and compaction commits covering the segment's commits, newest first.
+    /// Selection prefers wider compaction commits, but avoids choices that leave gaps when original
+    /// commits are missing. The cover may not be minimal when compaction commits overlap.
+    /// It relies on the file range guarantees of [`LogSegment`].
     pub(crate) fn find_commit_cover(&self) -> Vec<FileMeta> {
         self.find_commit_cover_after(None)
     }
@@ -1296,10 +1387,15 @@ impl LogSegment {
         })
         .filter(|path| oldest_exclusive.is_none_or(|oldest| path.version > oldest));
 
+        // Cloning all_files is cheap: it copies iterator state and references, not file metadata.
+        let start_version = oldest_exclusive
+            .and_then(|version| version.checked_add(1))
+            .or_else(|| all_files.clone().next().map(|file| file.version));
+        let mut has_gap = false;
         let mut last_pushed: Option<&ParsedLogPath> = None;
 
         let mut selected_files = vec![];
-        for next in all_files {
+        for next in all_files.clone() {
             match last_pushed {
                 // Resolve version number ties in favor of the later file (it covers a wider range)
                 Some(prev) if prev.version == next.version => {
@@ -1314,11 +1410,21 @@ impl LogSegment {
                     trace!("Skipping log file {next:?}, it's already covered.");
                     continue;
                 }
-                _ => {} // just fall through
+                Some(prev) => {
+                    has_gap |= prev.last_version().checked_add(1) != Some(next.version);
+                }
+                None => has_gap = Some(next.version) != start_version,
             }
             trace!("Provisionally selecting {next:?}");
             last_pushed = Some(next);
             selected_files.push(next);
+        }
+        let complete =
+            !has_gap && last_pushed.is_some_and(|file| file.last_version() == newest_inclusive);
+        if !complete
+            && let Some(cover) = Self::complete_commit_cover(all_files.collect(), newest_inclusive)
+        {
+            return cover;
         }
         selected_files.reverse();
         selected_files
@@ -1361,27 +1467,30 @@ impl LogSegment {
         Ok(commits.chain(checkpoint))
     }
 
-    /// Original published and staged commits in `(after, through]`, newest first.
-    fn original_commit_paths(
-        &self,
-        after: Option<Version>,
-        through: Version,
-    ) -> Vec<&ParsedLogPath> {
-        self.listed
+    /// Published and staged original commits through the segment's end, newest first.
+    /// `after` restricts the range to versions above that bound; `None` requests the whole
+    /// replay range. Returns an error if any required original commits are unavailable.
+    fn original_commit_paths(&self, after: Option<Version>) -> KernelResult<Vec<&ParsedLogPath>> {
+        match after {
+            Some(version) => self.require_original_commits_after(version)?,
+            None => self.require_original_commits()?,
+        }
+        Ok(self
+            .listed
             .ascending_commit_files
             .iter()
             .rev()
-            .filter(|file| file.version <= through && after.is_none_or(|v| file.version > v))
-            .collect()
+            .filter(|file| after.is_none_or(|v| file.version > v))
+            .collect())
     }
 
     /// Selects scan commits, using log compactions when `use_compactions` is true.
     #[cfg(feature = "declarative-plans")]
-    fn scan_commit_paths(&self, use_compactions: bool) -> Vec<&ParsedLogPath> {
+    fn scan_commit_paths(&self, use_compactions: bool) -> KernelResult<Vec<&ParsedLogPath>> {
         if !use_compactions {
-            self.original_commit_paths(None, self.end_version)
+            self.original_commit_paths(None)
         } else {
-            self.find_commit_cover_paths(None)
+            Ok(self.find_commit_cover_paths(None))
         }
     }
 
@@ -1426,7 +1535,7 @@ impl LogSegment {
         use_compactions: bool,
     ) -> KernelResult<Vec<ScanFile>> {
         Self::version_tagged_scan_files(
-            self.scan_commit_paths(use_compactions),
+            self.scan_commit_paths(use_compactions)?,
             ParsedLogPath::version_as_i64,
         )
     }
@@ -1739,7 +1848,8 @@ impl LogSegment {
     /// Creates a pruned LogSegment of only the commits and compactions in
     /// `(start_v_exclusive, end_version]`, dropping checkpoint files, CRC files, and
     /// last-checkpoint metadata.
-    pub(crate) fn segment_after_version(&self, start_v_exclusive: Version) -> Self {
+    /// Returns an error if the tail cannot be covered without slicing a compaction.
+    pub(crate) fn segment_after_version(&self, start_v_exclusive: Version) -> KernelResult<Self> {
         // A checkpoint above start_v_exclusive would drop the commits between them, since the
         // returned segment keeps only (start_v_exclusive, end] and no checkpoint.
         debug_assert!(
@@ -1748,9 +1858,10 @@ impl LogSegment {
             "segment_after_version: start_v_exclusive ({start_v_exclusive}) is below checkpoint {:?}",
             self.checkpoint_version,
         );
+        self.validate_replay_cover(Some(start_v_exclusive))?;
         let (commits, compactions) =
             self.filtered_commits_and_compactions(Some(start_v_exclusive), self.end_version);
-        LogSegment {
+        Ok(LogSegment {
             end_version: self.end_version,
             checkpoint_version: None,
             log_root: self.log_root.clone(),
@@ -1763,7 +1874,7 @@ impl LogSegment {
                 latest_commit_file: None,
                 max_published_version: None,
             },
-        }
+        })
     }
 
     /// Filters commits and compactions to those within `(lo_exclusive, hi_inclusive]`.
@@ -2029,6 +2140,95 @@ impl LogSegment {
         true
     }
 
+    /// The earliest retained original or compaction commit's start version, or `None` for an
+    /// empty replay tail.
+    fn first_replay_version(&self) -> Option<Version> {
+        self.listed
+            .ascending_commit_files
+            .first()
+            .map(|p| p.version)
+            .into_iter()
+            .chain(
+                self.listed
+                    .ascending_compaction_files
+                    .first()
+                    .map(|p| p.version),
+            )
+            .min()
+    }
+
+    /// Requires a complete cover from the requested lower bound through the segment's end.
+    fn validate_replay_cover(&self, after: Option<Version>) -> KernelResult<()> {
+        if after == Some(self.end_version) {
+            return Ok(());
+        }
+        let start = match after {
+            Some(v) => v.checked_add(1),
+            None => self.first_replay_version(),
+        }
+        .ok_or(KernelError::EmptyLog)?;
+        let mut next = start;
+        for path in self.find_commit_cover_paths(after).into_iter().rev() {
+            require!(next == path.version, KernelError::MissingVersion(next));
+            let end = path.last_version();
+            if end == self.end_version {
+                return Ok(());
+            }
+            next = end + 1;
+        }
+        Err(KernelError::MissingVersion(next))
+    }
+
+    /// Finds a complete cover after greedy selection fails. Choosing the widest compaction commit
+    /// can leave a gap when original commits are missing, even though a shorter candidate
+    /// permits a complete suffix.
+    fn complete_commit_cover(
+        files: Vec<&ParsedLogPath>,
+        end_version: Version,
+    ) -> Option<Vec<&ParsedLogPath>> {
+        let mut next = files.first()?.version;
+        // Work backwards so each retained choice has a complete suffix. Reverse ordering visits
+        // wider same-start compaction commits first; keep that preference only for a viable suffix.
+        let mut choices = BTreeMap::new();
+        for path in files.into_iter().rev() {
+            let end = path.last_version();
+            if end == end_version || choices.contains_key(&(end + 1)) {
+                choices.entry(path.version).or_insert(path);
+            }
+        }
+
+        let mut selected = Vec::new();
+        loop {
+            let path = *choices.get(&next)?;
+            selected.push(path);
+            let end = path.last_version();
+            if end == end_version {
+                selected.reverse();
+                return Some(selected);
+            }
+            next = end + 1;
+        }
+    }
+
+    fn require_original_commits_in_range(&self, after: Option<Version>) -> KernelResult<()> {
+        let covered = match after {
+            Some(version) => self.has_original_commits(Some(version), self.end_version),
+            None => self.has_complete_original_commits(),
+        };
+        require!(
+            covered,
+            KernelError::OriginalCommitsUnavailable {
+                start_version: after
+                    .or(self.checkpoint_version)
+                    .map(|version| version.saturating_add(1))
+                    .or_else(|| self.first_replay_version())
+                    .unwrap_or(0),
+                end_version: self.end_version,
+            }
+        );
+        Ok(())
+    }
+
     /// Retains the files on failure so callers can classify errors using the validated state.
     /// Commits at or before the checkpoint are filtered out before replay continuity checks.
     /// Log compactions outside the range guaranteed by [`LogSegment`] are dropped.
@@ -2038,6 +2238,7 @@ impl LogSegment {
         end_version: Option<Version>,
         last_checkpoint_metadata: Option<LastCheckpointHint>,
     ) -> KernelResult<Self> {
+        let has_compactions = !listed_files.ascending_compaction_files.is_empty();
         validate_log_path_fields(listed_files)?;
         validate_compaction_files(&listed_files.ascending_compaction_files)?;
         validate_checkpoint_parts(&listed_files.checkpoint_parts)?;
@@ -2056,13 +2257,20 @@ impl LogSegment {
                 None
             };
 
-        validate_checkpoint_commit_gap(checkpoint_version, &listed_files.ascending_commit_files)?;
-        validate_commit_files_contiguous(&listed_files.ascending_commit_files)?;
-        let effective_version = validate_end_version(
-            &listed_files.ascending_commit_files,
-            &listed_files.checkpoint_parts,
-            end_version,
-        )?;
+        let effective_version = if has_compactions && let Some(end_version) = end_version {
+            validate_end_version_with_compactions(listed_files, checkpoint_version, end_version)?
+        } else {
+            validate_checkpoint_commit_gap(
+                checkpoint_version,
+                &listed_files.ascending_commit_files,
+            )?;
+            validate_commit_files_contiguous(&listed_files.ascending_commit_files)?;
+            validate_end_version(
+                &listed_files.ascending_commit_files,
+                &listed_files.checkpoint_parts,
+                end_version,
+            )?
+        };
         // Like commits, compactions must start after the checkpoint: replay should only read
         // compactions ahead of the checkpoint.
         listed_files.ascending_compaction_files.retain(|file| {
@@ -2073,7 +2281,15 @@ impl LogSegment {
                         && hi <= effective_version
             )
         });
-        validate_latest_commit_file(listed_files, effective_version)?;
+        if has_compactions {
+            validate_latest_commit_file_with_compactions(
+                listed_files,
+                checkpoint_version,
+                effective_version,
+            )?;
+        } else {
+            validate_latest_commit_file(listed_files, effective_version)?;
+        }
         validate_crc(
             listed_files.latest_crc_file.as_ref(),
             checkpoint_version,
@@ -2088,6 +2304,12 @@ impl LogSegment {
             listed: std::mem::take(listed_files),
         };
 
+        if has_compactions
+            && let Err(error) = log_segment.validate_replay_cover(log_segment.checkpoint_version)
+        {
+            *listed_files = log_segment.listed;
+            return Err(error);
+        }
         info!(segment = %log_segment.summary());
 
         Ok(log_segment)
@@ -2355,16 +2577,52 @@ fn validate_end_version(
         .ok_or(KernelError::EmptyLog)?
         .version;
     if let Some(end_version) = end_version {
-        if effective_version < end_version {
-            return Err(KernelError::MissingVersion(effective_version + 1));
-        }
-        if effective_version > end_version {
-            return Err(KernelError::invalid_log_segment(format!(
-                "effective version {effective_version} is newer than requested end version {end_version}"
-            )));
-        }
+        check_end_version(effective_version, end_version)?;
     }
     Ok(effective_version)
+}
+
+/// Validates an explicit target against original commits, compaction commits, and checkpoints.
+fn validate_end_version_with_compactions(
+    listed_files: &LogSegmentFiles,
+    checkpoint_version: Option<Version>,
+    end_version: Version,
+) -> KernelResult<Version> {
+    let latest =
+        listed_files
+            .ascending_commit_files
+            .last()
+            .map(|p| p.version)
+            .into_iter()
+            .chain(checkpoint_version)
+            .chain(listed_files.ascending_compaction_files.iter().filter_map(
+                |p| match p.file_type {
+                    LogPathFileType::CompactedCommit { hi }
+                        if checkpoint_version.is_none_or(|cp| p.version > cp)
+                            && hi <= end_version =>
+                    {
+                        Some(hi)
+                    }
+                    _ => None,
+                },
+            ))
+            .max()
+            .ok_or(KernelError::EmptyLog)?;
+    check_end_version(latest, end_version)?;
+    Ok(latest)
+}
+
+/// Requires the effective version to match the requested target.
+fn check_end_version(effective_version: Version, end_version: Version) -> KernelResult<()> {
+    if effective_version < end_version {
+        return Err(KernelError::MissingVersion(effective_version + 1));
+    }
+    if effective_version > end_version {
+        return Err(KernelError::invalid_log_segment(format!(
+            "effective version {effective_version} is newer than requested end version {end_version}"
+        )));
+    }
+    Ok(())
 }
 
 /// Validates the `latest_commit_file` field of a [`LogSegmentFiles`]. Enforces:
@@ -2391,6 +2649,37 @@ fn validate_latest_commit_file(
                 commit.version,
             ))
         );
+    }
+    Ok(())
+}
+
+/// Drops a superseded latest-original pointer before validating the hinted target's original
+/// commit.
+fn validate_latest_commit_file_with_compactions(
+    listed_files: &mut LogSegmentFiles,
+    checkpoint_version: Option<Version>,
+    effective_version: Version,
+) -> KernelResult<()> {
+    if listed_files
+        .latest_commit_file
+        .as_ref()
+        .is_some_and(|latest| {
+            latest.version < effective_version
+                && (Some(latest) == listed_files.ascending_commit_files.last()
+                    || Some(latest.version) == checkpoint_version)
+        })
+    {
+        // Grouping may retain the checkpoint-version original commit only for timestamp lookup.
+        // Neither it nor an older replay commit supplies the compacted target's timestamp.
+        listed_files.latest_commit_file = None;
+    }
+    if listed_files.latest_commit_file.is_some()
+        || listed_files
+            .ascending_commit_files
+            .last()
+            .is_some_and(|p| p.version == effective_version)
+    {
+        validate_latest_commit_file(listed_files, effective_version)?;
     }
     Ok(())
 }

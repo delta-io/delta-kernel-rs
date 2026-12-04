@@ -1,7 +1,1 @@
-${project_guidance}
-
-${review_rules}
-
-${maintainer}
-
-${ci_environment}
+../../../../../.agents/skills/delta-kernel-review/references/maintainer-codex-reviewer.md

@@ -238,6 +238,12 @@ impl Snapshot {
 
     /// Create a new [`IncrementalSnapshotBuilder`] to incrementally update an existing [`Snapshot`]
     /// to a more recent version.
+    ///
+    /// If a snapshot hint omitted original commits in favor of compaction commits, building from
+    /// that snapshot returns [`KernelError::OriginalCommitsUnavailable`] unless the same
+    /// version is explicitly requested. This also applies to a refresh without a target
+    /// version, even if the table has not changed. Load a fresh snapshot with
+    /// [`Self::builder_for`] to refresh it.
     pub fn builder_from(existing_snapshot: SnapshotRef) -> IncrementalSnapshotBuilder {
         SnapshotBuilder::new_from(existing_snapshot)
     }
@@ -307,6 +313,11 @@ impl Snapshot {
         crc: SnapshotCrc,
     ) -> Result<SnapshotCrc> {
         table_configuration.ensure_operation_supported(Operation::SnapshotLoad)?;
+        require!(
+            !table_configuration.is_feature_enabled(&TableFeature::AdaptiveMetadataPreview)
+                || log_segment.has_complete_original_commits(),
+            KernelError::unsupported("compaction-only hints for adaptive metadata tables").into()
+        );
         Ok(SnapshotCrc::try_new(
             crc,
             table_configuration.version(),
@@ -581,9 +592,11 @@ impl Snapshot {
 
         // Step 1: read the latest on-disk CRC and, if usable, advance it to the end version
         //         (or use it as-is when already there) per `incremental_replay`.
-        let base_crc = log_segment.read_latest_crc(engine).inspect_err(|_| {
-            emit_protocol_metadata_load_failure(metric_context, pm_start.elapsed())
-        })?;
+        let base_crc = log_segment
+            .read_latest_crc(engine, metric_context)
+            .inspect_err(|_| {
+                emit_protocol_metadata_load_failure(metric_context, pm_start.elapsed())
+            })?;
         let crc_at_version = log_segment
             .try_build_crc_within_budget(engine, base_crc.as_ref(), incremental_replay)
             .inspect_err(|_| {
@@ -759,6 +772,8 @@ impl Snapshot {
     /// # Errors
     ///
     /// Returns an error if the total commit file size exceeds [`u64::MAX`].
+    /// Returns [`KernelError::OriginalCommitsUnavailable`] if the hint omits original commits
+    /// covered by compaction commits.
     pub fn log_segment_stats(&self) -> KernelResult<LogSegmentStats> {
         self.log_segment.stats()
     }
@@ -1040,7 +1055,7 @@ impl Snapshot {
         name = SET_TRANSACTION_LOADED_SPAN,
         skip_all,
         err,
-        fields(report, from_cache, found)
+        fields(report, operation_id = %MetricId::new(), from_cache, found)
     )]
     fn get_app_id_version(
         &self,
@@ -1083,6 +1098,9 @@ impl Snapshot {
         // `setTransactions` field) has no authoritative transaction set, so it cannot root the
         // scan and falls through to the full replay below.
         if let Some(base) = self.tail_replay_base_crc(engine)?
+            && self
+                .log_segment()
+                .has_original_commits(Some(base.version), self.version())
             && let SetTransactionState::Complete(base_active) = &base.set_transaction_state
         {
             debug!(
@@ -1136,6 +1154,7 @@ impl Snapshot {
         &self,
         domain: &str,
         engine: &dyn Engine,
+        correlation_id: Option<&str>,
     ) -> KernelResult<Option<String>> {
         if domain.starts_with(INTERNAL_DOMAIN_PREFIX) {
             return Err(KernelError::generic(
@@ -1143,7 +1162,7 @@ impl Snapshot {
             ));
         }
 
-        self.get_domain_metadata_internal(domain, engine)
+        self.get_domain_metadata_internal(domain, engine, correlation_id)
     }
 
     /// Get the row-tracking high-water mark for this snapshot.
@@ -1154,8 +1173,12 @@ impl Snapshot {
     ///
     /// Reads domain metadata, potentially replaying the log, and returns an error if the metadata
     /// cannot be read or its JSON configuration is malformed.
-    fn get_row_tracking_high_water_mark(&self, engine: &dyn Engine) -> KernelResult<Option<i64>> {
-        self.get_domain_metadata_internal(ROW_TRACKING_DOMAIN_NAME, engine)?
+    fn get_row_tracking_high_water_mark(
+        &self,
+        engine: &dyn Engine,
+        correlation_id: Option<&str>,
+    ) -> KernelResult<Option<i64>> {
+        self.get_domain_metadata_internal(ROW_TRACKING_DOMAIN_NAME, engine, correlation_id)?
             .map(|config| parse_row_tracking_high_water_mark(&config))
             .transpose()
     }
@@ -1181,8 +1204,11 @@ impl Snapshot {
     fn get_clustering_column_infos(
         &self,
         engine: &dyn Engine,
+        correlation_id: Option<&str>,
     ) -> KernelResult<Option<Vec<ClusteringColumnInfo>>> {
-        let Some(physical_columns) = self.get_physical_clustering_columns(engine)? else {
+        let Some(physical_columns) =
+            self.get_physical_clustering_columns(engine, correlation_id)?
+        else {
             return Ok(None);
         };
         let column_mapping_mode = self.table_configuration.column_mapping_mode();
@@ -1217,8 +1243,9 @@ impl Snapshot {
     fn get_physical_clustering_columns(
         &self,
         engine: &dyn Engine,
+        correlation_id: Option<&str>,
     ) -> KernelResult<Option<Vec<ColumnName>>> {
-        match self.get_clustering_domain_metadata(engine)? {
+        match self.get_clustering_domain_metadata(engine, correlation_id)? {
             Some(config) => Ok(Some(parse_clustering_columns(&config)?)),
             None => Ok(None),
         }
@@ -1229,7 +1256,11 @@ impl Snapshot {
     /// Returns `Ok(None)` when the `ClusteredTable` feature is absent on the protocol, or when
     /// the domain has no current entry. The JSON has the shape
     /// `{"clusteringColumns":[["col1"],["addr","city"], ...]}` with physical column names.
-    fn get_clustering_domain_metadata(&self, engine: &dyn Engine) -> KernelResult<Option<String>> {
+    fn get_clustering_domain_metadata(
+        &self,
+        engine: &dyn Engine,
+        correlation_id: Option<&str>,
+    ) -> KernelResult<Option<String>> {
         if !self
             .table_configuration
             .protocol()
@@ -1237,7 +1268,7 @@ impl Snapshot {
         {
             return Ok(None);
         }
-        self.get_domain_metadata_internal(CLUSTERING_DOMAIN_NAME, engine)
+        self.get_domain_metadata_internal(CLUSTERING_DOMAIN_NAME, engine, correlation_id)
     }
 
     /// Load domain metadata: if Complete in the CRC, answer from the cache; else if every
@@ -1251,12 +1282,13 @@ impl Snapshot {
         name = DOMAIN_METADATA_LOADED_SPAN,
         skip_all,
         err,
-        fields(report, from_cache, num_domains_returned)
+        fields(report, operation_id = %MetricId::new(), correlation_id = correlation_id.unwrap_or(""), from_cache, num_domains_returned)
     )]
     fn get_domain_metadatas_internal(
         &self,
         engine: &dyn Engine,
         domains: Option<&HashSet<&str>>,
+        correlation_id: Option<&str>,
     ) -> KernelResult<DomainMetadataMap> {
         fn record_metric(from_cache: bool, num_domains_returned: usize) {
             let span = tracing::Span::current();
@@ -1306,6 +1338,9 @@ impl Snapshot {
         // `domainMetadata` field) has no authoritative active-domain set, so it cannot root the
         // scan and falls through to the full replay below.
         if let Some(base) = self.tail_replay_base_crc(engine)?
+            && self
+                .log_segment()
+                .has_original_commits(Some(base.version), self.version())
             && let DomainMetadataState::Complete(base_active) = &base.domain_metadata_state
         {
             debug!(
@@ -1351,8 +1386,13 @@ impl Snapshot {
         &self,
         domain: &str,
         engine: &dyn Engine,
+        correlation_id: Option<&str>,
     ) -> KernelResult<Option<String>> {
-        let mut map = self.get_domain_metadatas_internal(engine, Some(&HashSet::from([domain])))?;
+        let mut map = self.get_domain_metadatas_internal(
+            engine,
+            Some(&HashSet::from([domain])),
+            correlation_id,
+        )?;
         Ok(map.remove(domain).map(|dm| dm.configuration().to_owned()))
     }
 
@@ -1360,8 +1400,12 @@ impl Snapshot {
     ///
     /// Internal (`delta.*`) domains are filtered out.
     #[allow(unused)]
-    fn get_all_domain_metadata(&self, engine: &dyn Engine) -> KernelResult<Vec<DomainMetadata>> {
-        let all_metadata = self.get_domain_metadatas_internal(engine, None)?;
+    fn get_all_domain_metadata(
+        &self,
+        engine: &dyn Engine,
+        correlation_id: Option<&str>,
+    ) -> KernelResult<Vec<DomainMetadata>> {
+        let all_metadata = self.get_domain_metadatas_internal(engine, None, correlation_id)?;
         Ok(all_metadata
             .into_values()
             .filter(|domain| !domain.is_internal())
@@ -1424,14 +1468,10 @@ impl Snapshot {
             }
         }
 
-        // Fallback: read the ICT from latest_commit_file
-        match &self.log_segment.listed.latest_commit_file {
-            Some(commit_file_meta) => {
-                let ict = commit_file_meta.read_in_commit_timestamp(engine)?;
-                Ok(Some(ict))
-            }
-            None => Err(KernelError::MissingVersion(self.version())),
-        }
+        // Fallback: read the ICT from the latest original commit.
+        self.latest_commit_file()?
+            .read_in_commit_timestamp(engine)
+            .map(Some)
     }
 
     /// The `lastManifestCommit` (adaptiveMetadata) as of this snapshot's version: the latest
@@ -1502,13 +1542,7 @@ impl Snapshot {
             .in_commit_timestamp_enablement()?
         {
             InCommitTimestampEnablement::NotEnabled => {
-                match &self.log_segment.listed.latest_commit_file {
-                    Some(commit_file_meta) => {
-                        let ts = commit_file_meta.location.last_modified;
-                        Ok(ts)
-                    }
-                    None => Err(KernelError::MissingVersion(self.version())),
-                }
+                Ok(self.latest_commit_file()?.location.last_modified)
             }
             InCommitTimestampEnablement::Enabled { .. } => {
                 self.get_in_commit_timestamp(engine)?.ok_or_else(|| {
@@ -1520,6 +1554,23 @@ impl Snapshot {
                 })
             }
         }
+    }
+
+    fn latest_commit_file(&self) -> KernelResult<&ParsedLogPath> {
+        self.log_segment
+            .listed
+            .latest_commit_file
+            .as_ref()
+            .ok_or_else(|| {
+                if !self.log_segment.has_complete_original_commits() {
+                    KernelError::OriginalCommitsUnavailable {
+                        start_version: self.version(),
+                        end_version: self.version(),
+                    }
+                } else {
+                    KernelError::MissingVersion(self.version())
+                }
+            })
     }
 
     // ============================================================================
@@ -1747,7 +1798,7 @@ impl Snapshot {
     ///   read from the commit file.
     /// - I/O errors from the engine's storage handler if the write fails.
     #[instrument(parent = &self.span, name = CHECKSUM_WRITE_SPAN, skip_all, err,
-        fields(report, outcome, resolution_mode, bytes_written))]
+        fields(report, operation_id = %MetricId::new(), outcome, resolution_mode, bytes_written))]
     pub fn write_checksum(
         self: &SnapshotRef,
         engine: &dyn Engine,
@@ -2889,7 +2940,12 @@ mod tests {
 
         let engine = SyncEngine::new();
         let storage = engine.storage_handler();
-        let cp = LastCheckpointHint::try_read(storage.as_ref(), &url).unwrap();
+        let cp = LastCheckpointHint::try_read(
+            storage.as_ref(),
+            &url,
+            &SnapshotLoadMetricContext::for_test(),
+        )
+        .unwrap();
         assert!(cp.is_none());
     }
 
@@ -2943,8 +2999,12 @@ mod tests {
         let engine = SyncEngine::new_with_store(store);
         let storage = engine.storage_handler();
         let url = Url::parse("memory:///invalid/").expect("valid url");
-        let invalid =
-            LastCheckpointHint::try_read(storage.as_ref(), &url).expect("read last checkpoint");
+        let invalid = LastCheckpointHint::try_read(
+            storage.as_ref(),
+            &url,
+            &SnapshotLoadMetricContext::for_test(),
+        )
+        .expect("read last checkpoint");
         assert!(invalid.is_none())
     }
 
@@ -2978,8 +3038,12 @@ mod tests {
         // valid, invalid and valid with tags.
         for (path_prefix, _, expected_result) in test_cases {
             let url = Url::parse(&format!("memory:///{path_prefix}/")).expect("valid url");
-            let result =
-                LastCheckpointHint::try_read(storage.as_ref(), &url).expect("read last checkpoint");
+            let result = LastCheckpointHint::try_read(
+                storage.as_ref(),
+                &url,
+                &SnapshotLoadMetricContext::for_test(),
+            )
+            .expect("read last checkpoint");
             assert_eq!(result, expected_result);
         }
     }
@@ -3070,27 +3134,30 @@ mod tests {
 
         let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
 
-        assert_eq!(snapshot.get_domain_metadata("domain1", &engine)?, None);
         assert_eq!(
-            snapshot.get_domain_metadata("domain2", &engine)?,
+            snapshot.get_domain_metadata("domain1", &engine, None)?,
+            None
+        );
+        assert_eq!(
+            snapshot.get_domain_metadata("domain2", &engine, None)?,
             Some("domain2_commit1".to_string())
         );
         assert_eq!(
-            snapshot.get_domain_metadata("domain3", &engine)?,
+            snapshot.get_domain_metadata("domain3", &engine, None)?,
             Some("domain3_commit0".to_string())
         );
         let err = snapshot
-            .get_domain_metadata("delta.domain3", &engine)
+            .get_domain_metadata("delta.domain3", &engine, None)
             .unwrap_err();
         assert!(matches!(err, KernelError::Generic(msg) if
                 msg == "User DomainMetadata are not allowed to use system-controlled 'delta.*' domain"));
 
         assert_eq!(
-            snapshot.get_domain_metadata_internal("delta.domain3", &engine)?,
+            snapshot.get_domain_metadata_internal("delta.domain3", &engine, None)?,
             Some("domain3_commit1".to_string())
         );
 
-        let mut metadata = snapshot.get_all_domain_metadata(&engine)?;
+        let mut metadata = snapshot.get_all_domain_metadata(&engine, None)?;
         metadata.sort_by(|a, b| a.domain().cmp(b.domain()));
 
         let mut expected = vec![
@@ -3160,7 +3227,7 @@ mod tests {
         .await;
 
         let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
-        let result = snapshot.get_row_tracking_high_water_mark(&engine);
+        let result = snapshot.get_row_tracking_high_water_mark(&engine, None);
         if let Some(expected_error) = expected_error {
             assert_result_error_with_message(result, expected_error);
         } else {
@@ -3915,7 +3982,7 @@ mod tests {
             .commit(&engine)
             .unwrap();
         let snapshot = Snapshot::builder_for("memory:///").build(&engine).unwrap();
-        let result = snapshot.get_clustering_column_infos(&engine).unwrap();
+        let result = snapshot.get_clustering_column_infos(&engine, None).unwrap();
 
         match expected_logical {
             None => assert_eq!(result, None),

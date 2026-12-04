@@ -32,7 +32,7 @@ use crate::crc::{
     read_crc_file_or_none, size_to_u64,
 };
 use crate::engine_data::{GetData, TypedGetData as _};
-use crate::metrics::ProtocolMetadataSource;
+use crate::metrics::{ProtocolMetadataSource, SnapshotLoadMetricContext};
 use crate::path::ParsedLogPath;
 use crate::schema::{
     ColumnName, ColumnNamesAndTypes, DataType, MetadataColumnSpec, SchemaRef, StructField,
@@ -94,7 +94,9 @@ impl LogSegment {
         if base.version() == self.end_version {
             return Ok(Some((base.clone(), ProtocolMetadataSource::CrcAtTarget)));
         }
-        if !incremental_replay.should_advance(base.version(), self.end_version)? {
+        if !(self.has_original_commits(Some(base.version()), self.end_version)
+            && incremental_replay.should_advance(base.version(), self.end_version)?)
+        {
             return Ok(None);
         }
         // TODO(#3421): Classify required-commit gaps and replay-file failures during CRC
@@ -114,20 +116,18 @@ impl LogSegment {
         &self,
         engine: &dyn Engine,
         in_memory_base: Option<CrcWithProvenance>,
+        context: &SnapshotLoadMetricContext,
     ) -> KernelResult<Option<CrcWithProvenance>> {
-        let latest_file = self.listed.latest_crc_file.as_ref();
-        let selected = match latest_file {
-            Some(file)
-                if in_memory_base
-                    .as_ref()
-                    .is_none_or(|crc| file.version > crc.version()) =>
-            {
-                read_crc_file_or_none(engine, file)?
-            }
-            _ => None,
-        }
-        .or(in_memory_base)
-        .filter(|crc| {
+        let preferred_disk_crc = self.listed.latest_crc_file.as_ref().filter(|file| {
+            in_memory_base
+                .as_ref()
+                .is_none_or(|crc| file.version > crc.version())
+        });
+        let disk_crc = preferred_disk_crc
+            .map(|file| read_crc_file_or_none(engine, file, context))
+            .transpose()?
+            .flatten();
+        let selected = disk_crc.or(in_memory_base).filter(|crc| {
             self.checkpoint_version
                 .is_none_or(|checkpoint| crc.version() >= checkpoint)
         });
@@ -141,8 +141,9 @@ impl LogSegment {
     pub(crate) fn read_latest_crc(
         &self,
         engine: &dyn Engine,
+        metric_context: &SnapshotLoadMetricContext,
     ) -> KernelResult<Option<CrcWithProvenance>> {
-        self.pick_latest_base_crc(engine, None)
+        self.pick_latest_base_crc(engine, None, metric_context)
     }
 
     /// Produce a fresh `Crc` at `self.end_version` by reverse-replaying the commits in
@@ -220,6 +221,7 @@ impl LogSegment {
                 "build_crc_from_version_zero called with a checkpoint present"
             )
         );
+        self.require_original_commits()?;
         let Some(first) = self.listed.ascending_commit_files.first() else {
             return Ok(None);
         };
@@ -238,8 +240,9 @@ impl LogSegment {
     /// log replay. `seed_histogram` is an empty histogram with the same bin boundaries as
     /// the downstream base CRC, or `None` to skip histogram tracking on the delta.
     ///
-    /// Errors if `base_version >= self.end_version` or if the segment is missing the
-    /// commit at `base_version + 1` (i.e. has a gap above `base_version`).
+    /// Errors if `base_version >= self.end_version`. Returns
+    /// [`KernelError::OriginalCommitsUnavailable`] if original commits are not retained
+    /// throughout the range.
     pub(crate) fn build_crc_delta_from_base(
         &self,
         engine: &dyn Engine,
@@ -255,25 +258,13 @@ impl LogSegment {
             ))
         );
 
-        let deltas: Vec<_> = self
+        self.require_original_commits_after(base_version)?;
+        let deltas = self
             .listed
             .ascending_commit_files
             .iter()
-            .filter(|c| c.version > base_version)
-            .collect();
-
-        let first_above = deltas.first().map(|c| c.version);
-        require!(
-            first_above == Some(base_version + 1),
-            KernelError::internal_error(format!(
-                "build_crc_delta_from_base: segment is missing commit {} \
-                 (lowest commit above base_version is {:?})",
-                base_version + 1,
-                first_above,
-            ))
-        );
-
-        self.replay_commits_into_crc_delta(engine, deltas.into_iter(), seed_histogram)
+            .filter(|c| c.version > base_version);
+        self.replay_commits_into_crc_delta(engine, deltas, seed_histogram)
     }
 
     /// Replay the given commits into a [`CrcDelta`]. The shared core of

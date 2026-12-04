@@ -65,7 +65,7 @@ use crate::schema::{SchemaRef, lazy_schema_ref};
 #[cfg(feature = "declarative-plans")]
 use crate::{
     DeltaError, Error, KernelError, Result, Snapshot, Version,
-    log_segment::{LogSegment, validate_start_version_available},
+    log_segment::{LogSegment, validate_commit_files_contiguous, validate_start_version_available},
     log_segment_files::LogSegmentFiles,
     path::LogPathFileType,
     utils::require,
@@ -125,6 +125,12 @@ impl Snapshot {
         );
         validate_start_version_available(start_version, commits_to_compact.first())
             .and_then(|()| {
+                validate_commit_files_contiguous(commits_to_compact)?;
+                if let Some(last) = commits_to_compact.last()
+                    && last.version < end_version
+                {
+                    return Err(KernelError::MissingVersion(last.version + 1));
+                }
                 LogSegment::try_new(
                     LogSegmentFiles {
                         ascending_commit_files: commits_to_compact.to_vec(),

@@ -23,6 +23,8 @@ use crate::crc::{
 };
 use crate::engine::CancellableEngine;
 use crate::engine::sync::SyncEngine;
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::metrics::SnapshotLoadMetricContext;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 use crate::path::ParsedLogPath;
@@ -519,7 +521,7 @@ impl BuiltCrcTest {
         let retained =
             in_memory_base.map(|crc| CrcWithProvenance::from_snapshot_hint(crc.clone(), None));
         Ok(log_segment
-            .pick_latest_base_crc(engine, retained)?
+            .pick_latest_base_crc(engine, retained, &SnapshotLoadMetricContext::for_test())?
             .map(|crc| crc.version()))
     }
 
@@ -528,6 +530,7 @@ impl BuiltCrcTest {
         try_read_crc_file(
             &self.engine,
             &ParsedLogPath::create_parsed_crc(&self.url, version),
+            &crate::metrics::SnapshotLoadMetricContext::for_test(),
         )
     }
 
@@ -614,7 +617,9 @@ impl BuiltCrcTest {
         let log_root = self.url.join("_delta_log/").unwrap();
         let log_segment =
             LogSegment::for_snapshot_impl(storage.as_ref(), log_root, vec![], None, None).unwrap();
-        let crc = log_segment.read_latest_crc(&self.engine).unwrap();
+        let crc = log_segment
+            .read_latest_crc(&self.engine, &SnapshotLoadMetricContext::for_test())
+            .unwrap();
         log_segment
             .read_protocol_metadata_opt(&self.engine, crc.as_ref().map(CrcWithProvenance::crc))
             .unwrap()
@@ -1733,7 +1738,11 @@ async fn pick_latest_base_crc_preserves_source_and_cancellation(
         CrcWithProvenance::from_snapshot_hint(base.clone(), known_source.then_some(base.version));
 
     // When the baseline is selected, reading a newer disk candidate may be cancelled.
-    let result = segment.pick_latest_base_crc(&engine, Some(retained));
+    let result = segment.pick_latest_base_crc(
+        &engine,
+        Some(retained),
+        &SnapshotLoadMetricContext::for_test(),
+    );
 
     // Then cancellation propagates; otherwise selection preserves or establishes the source.
     if cancelled && disk_version == Some(1) {

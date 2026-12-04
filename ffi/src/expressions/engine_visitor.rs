@@ -5,10 +5,10 @@ use std::ffi::c_void;
 use delta_kernel::expressions::{
     ArrayData, BinaryExpression, BinaryExpressionOp, BinaryPredicate, BinaryPredicateOp,
     CaseWhenExpression, ColumnName, Expression, ExpressionRef, ExpressionStructPatch,
-    JunctionPredicate, JunctionPredicateOp, MapData, MapToStructExpression, OpaqueExpression,
-    OpaqueExpressionOpRef, OpaquePredicate, OpaquePredicateOpRef, ParseJsonExpression, Predicate,
-    Scalar, StructData, UnaryExpression, UnaryExpressionOp, UnaryPredicate, UnaryPredicateOp,
-    VariadicExpression, VariadicExpressionOp,
+    JunctionPredicate, JunctionPredicateOp, MUMBLING_BITMAP_CONTAINS_NAME, MapData,
+    MapToStructExpression, OpaqueExpression, OpaqueExpressionOpRef, OpaquePredicate,
+    OpaquePredicateOpRef, ParseJsonExpression, Predicate, Scalar, StructData, UnaryExpression,
+    UnaryExpressionOp, UnaryPredicate, UnaryPredicateOp, VariadicExpression, VariadicExpressionOp,
 };
 
 use super::kernel_visitor::NullTypeTag;
@@ -192,6 +192,10 @@ pub struct EngineExpressionVisitor {
     /// `child_list_id`. See [`UnaryExpressionOp::UriEncodeFileLocation`] for the encoding the
     /// implementation must produce.
     pub visit_uri_encode_file_location: VisitUnaryFn,
+    /// Visits the `MapLen` unary operator belonging to the list identified by `sibling_list_id`.
+    /// The map sub-expression will be in a _one_ item list identified by `child_list_id`. See
+    /// [`UnaryExpressionOp::MapLen`] for the result the implementation must produce.
+    pub visit_map_len: VisitUnaryFn,
     /// Visits the `ParseJson` expression belonging to the list identified by `sibling_list_id`.
     /// The sub-expression (JSON string) will be in a _one_ item list identified by
     /// `child_list_id`. The `output_schema` handle specifies the schema to parse the JSON
@@ -218,6 +222,11 @@ pub struct EngineExpressionVisitor {
     /// Visits the `In` binary operator belonging to the list identified by `sibling_list_id`.
     /// The operands will be in a _two_ item list identified by `child_list_id`
     pub visit_in: VisitBinaryFn,
+    /// Visits the `MapHasKey` binary operator belonging to the list identified by
+    /// `sibling_list_id`. The map and key operands will be in a _two_ item list identified by
+    /// `child_list_id`. See [`BinaryPredicateOp::MapHasKey`] for the result the implementation
+    /// must produce.
+    pub visit_map_has_key: VisitBinaryFn,
     /// Visits the `Add` binary operator belonging to the list identified by `sibling_list_id`.
     /// The operands will be in a _two_ item list identified by `child_list_id`
     pub visit_add: VisitBinaryFn,
@@ -700,6 +709,9 @@ fn visit_expression_impl(
                     sibling_list_id,
                     child_list_id,
                 ),
+                UnaryExpressionOp::MapLen => {
+                    (visitor.visit_map_len)(visitor.data, sibling_list_id, child_list_id)
+                }
             }
         }
         Expression::Binary(BinaryExpression { op, left, right }) => {
@@ -777,11 +789,7 @@ fn visit_expression_impl(
             );
         }
         // TODO(#2975): Add a dedicated visitor callback for cast expressions.
-        Expression::Cast(cast) => visit_unknown(
-            visitor,
-            sibling_list_id,
-            &format!("cast_to_{}", cast.target),
-        ),
+        Expression::Cast(cast) => visit_unknown(visitor, sibling_list_id, &cast.unknown_name()),
         Expression::Unknown(name) => visit_unknown(visitor, sibling_list_id, name),
     }
 }
@@ -817,6 +825,7 @@ fn visit_predicate_impl(
                 BinaryPredicateOp::Equal => visitor.visit_eq,
                 BinaryPredicateOp::Distinct => visitor.visit_distinct,
                 BinaryPredicateOp::In => visitor.visit_in,
+                BinaryPredicateOp::MapHasKey => visitor.visit_map_has_key,
             };
             visit_fn(visitor.data, sibling_list_id, child_list_id);
         }
@@ -825,6 +834,9 @@ fn visit_predicate_impl(
         }
         Predicate::Opaque(OpaquePredicate { op, exprs }) => {
             visit_predicate_opaque(visitor, op, exprs, sibling_list_id)
+        }
+        Predicate::MumblingBitmapContains(_) => {
+            visit_unknown(visitor, sibling_list_id, MUMBLING_BITMAP_CONTAINS_NAME)
         }
         Predicate::Unknown(name) => visit_unknown(visitor, sibling_list_id, name),
     }
@@ -847,7 +859,7 @@ fn visit_predicate_internal(predicate: &Predicate, visitor: &mut EngineExpressio
 
 #[cfg(test)]
 mod tests {
-    use delta_kernel::expressions::{Expression, MapToStructOptions, Scalar, lit};
+    use delta_kernel::expressions::{Expression, MapToStructOptions, Scalar, col, lit};
     use delta_kernel::schema::{IntervalDayToSecondType, IntervalYearToMonthType};
     use rstest::rstest;
 
@@ -1027,6 +1039,7 @@ mod tests {
             visit_has_uri_scheme: ignore_child_list,
             visit_to_json: ignore_to_json,
             visit_uri_encode_file_location: ignore_child_list,
+            visit_map_len: ignore_child_list,
             visit_parse_json: ignore_parse_json,
             visit_map_to_struct,
             visit_lt: ignore_child_list,
@@ -1034,6 +1047,7 @@ mod tests {
             visit_eq: ignore_child_list,
             visit_distinct: ignore_child_list,
             visit_in: ignore_child_list,
+            visit_map_has_key: ignore_child_list,
             visit_add: ignore_child_list,
             visit_minus: ignore_child_list,
             visit_multiply: ignore_child_list,
@@ -1049,6 +1063,23 @@ mod tests {
             visit_unknown: visit_unknown_name,
             visit_case_when: ignore_case_when,
         }
+    }
+
+    #[test]
+    fn visit_predicate_lowers_mumbling_bitmap_contains_to_unknown() {
+        let mut builder = TestExpressionBuilder::default();
+        let mut visitor = test_visitor(&mut builder);
+        // A serialized empty bitmap is just its header: version 1, no set bits, no containers.
+        let empty_bitmap = vec![1, 0, 0, 0, 0, 0];
+        let pred = Predicate::try_mumbling_bitmap_contains(empty_bitmap, col!("pos")).unwrap();
+        visit_predicate_internal(&pred, &mut visitor);
+        assert_eq!(
+            builder.events,
+            vec![LiteralEvent::Unknown {
+                sibling_list_id: 0,
+                name: MUMBLING_BITMAP_CONTAINS_NAME.to_string(),
+            }]
+        );
     }
 
     #[test]

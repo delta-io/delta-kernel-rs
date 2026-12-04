@@ -109,6 +109,7 @@ mod log_compaction;
 mod log_path;
 mod log_reader;
 pub mod metrics;
+pub(crate) mod mumbling;
 pub mod partition;
 pub(crate) mod path_encoding;
 #[cfg(feature = "declarative-plans")]
@@ -201,7 +202,7 @@ pub use engine_data::{
 };
 pub use error::{
     BoxedError, DeltaError, DeltaErrorCondition, DeltaErrorParameter, Error, KernelError,
-    KernelResult, KernelResultIterator, Result,
+    KernelResult, KernelResultIterator, Result, ResultIterator,
 };
 use expressions::Scalar;
 pub use expressions::{Expression, ExpressionRef, Predicate, PredicateRef};
