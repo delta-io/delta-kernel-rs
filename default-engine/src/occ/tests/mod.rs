@@ -2,22 +2,30 @@
 //! the partition `DELETED_DATE`. `delete_conflict` also makes T read and remove `DELETED_FILE`.
 
 mod detect_conflicts;
+mod end_to_end;
 mod occ_plan;
 mod winner_check_plan;
 
 use std::sync::Arc;
 
 use delta_kernel::committer::{Committer as _, FileSystemCommitter, WinningCommit, WinningCommits};
+use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::engine::sync::plan::SyncPlanExecutor;
 use delta_kernel::expressions::{Expression, PredicateRef, Scalar, lit};
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::plans::{Operation, PlanExecutor as _};
+use delta_kernel::scan::state::ScanFile as ScanStateFile;
 use delta_kernel::schema::{PrimitiveType, SchemaRef, schema, schema_ref};
-use delta_kernel::transaction::ReadFiles;
+use delta_kernel::transaction::create_table::create_table;
+use delta_kernel::transaction::data_layout::DataLayout;
+use delta_kernel::transaction::{ReadFiles, UpdateTableOperation};
+use delta_kernel::{Snapshot, SnapshotRef};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_utils::{
-    add_commit, assert_result_error_with_message, create_log_path, delta_path_for_version,
+    AddFilePartitionKeyModify, add_commit, assert_result_error_with_message,
+    create_add_files_metadata, create_log_path, delta_path_for_version, into_record_batch,
+    modify_add_file_partition_keys,
 };
 use url::Url;
 
@@ -240,6 +248,105 @@ fn equals(column: &str, value: impl Into<Scalar>) -> PredicateRef {
 
 fn date(value: &str) -> Scalar {
     PrimitiveType::Date.parse_scalar(value).unwrap()
+}
+
+// === Table and commit helpers ===
+
+/// Creates a table partitioned by `part`, with row tracking and in-commit timestamps. At version 1,
+/// it has one file in partition `a` and one in partition `b`.
+fn kernel_table() -> (Url, TempDir) {
+    kernel_table_with(&[])
+}
+
+/// Like [`kernel_table`], with the extra table `properties`.
+fn kernel_table_with(properties: &[(&str, &str)]) -> (Url, TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let url = Url::from_directory_path(dir.path()).unwrap();
+    let engine = test_engine();
+    let mut table_properties = vec![
+        ("delta.enableRowTracking", "true"),
+        ("delta.enableInCommitTimestamps", "true"),
+    ];
+    table_properties.extend_from_slice(properties);
+    create_table(
+        url.as_str(),
+        schema_ref! { nullable "id": INTEGER, nullable "part": STRING },
+        "Test/1.0",
+        true,
+    )
+    .with_data_layout(DataLayout::partitioned(["part"]))
+    .with_table_properties(table_properties)
+    .build(&engine, Box::new(FileSystemCommitter::new()))
+    .unwrap()
+    .commit(&engine)
+    .unwrap()
+    .unwrap_committed();
+    let files = [
+        ("part=a/file-a.parquet", "a"),
+        ("part=b/file-b.parquet", "b"),
+    ];
+    let version = commit_adds(&url, "part", &files);
+    assert_eq!(version, 1);
+    (url, dir)
+}
+
+/// Commits a Kernel WRITE that adds `files` to the latest version of the table at `url`.
+///
+/// Each file is a `(path, value)` pair, and `value` is its value of partition column `key`.
+fn commit_adds(url: &Url, key: &str, files: &[(&str, &str)]) -> Version {
+    let engine = test_engine();
+    let snapshot = Snapshot::builder_for(url.as_str()).build(&engine).unwrap();
+    let mut txn = snapshot
+        .update_table(UpdateTableOperation::Write, "Test/1.0", true)
+        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .unwrap();
+    for (path, value) in files {
+        let add_files =
+            create_add_files_metadata(txn.add_files_schema(), vec![(*path, 1, 0, Some(1))])
+                .unwrap();
+        let batch = modify_add_file_partition_keys(
+            into_record_batch(add_files),
+            &[AddFilePartitionKeyModify::Insert {
+                key,
+                value: Some(value),
+            }],
+        );
+        txn.add_files(Box::new(ArrowEngineData::new(batch)));
+    }
+    txn.commit(&engine)
+        .unwrap()
+        .unwrap_committed()
+        .commit_version()
+}
+
+// === Read-side helpers ===
+
+fn snapshot_at(url: &Url, version: Version) -> SnapshotRef {
+    Snapshot::builder_for(url.as_str())
+        .at_version(version)
+        .build(&test_engine())
+        .unwrap()
+}
+
+/// The `path` values that a scan of `snapshot` returns for `predicate`, as written in the log.
+fn scan_paths(snapshot: &SnapshotRef, predicate: Option<PredicateRef>) -> Vec<String> {
+    let engine = test_engine();
+    let scan = snapshot
+        .clone()
+        .scan_builder()
+        .with_predicate(predicate)
+        .build()
+        .unwrap();
+    let mut paths = Vec::new();
+    for metadata in scan.scan_metadata(&engine).unwrap() {
+        paths = metadata
+            .unwrap()
+            .visit_scan_files(paths, |paths: &mut Vec<String>, file: ScanStateFile| {
+                paths.push(file.path)
+            })
+            .unwrap();
+    }
+    paths
 }
 
 // === Expected results ===
