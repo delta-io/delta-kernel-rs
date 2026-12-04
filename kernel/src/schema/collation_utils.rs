@@ -1,4 +1,4 @@
-//! Detection, validation, and physical-name rewriting of field-relative collation annotations.
+//! Collation annotation validation, physical-name rewriting, and statistics identifiers.
 
 use crate::schema::{
     ColumnMetadataKey, DataType, FieldMetadataKeyChecker, MetadataValue, Schema, StructField,
@@ -7,6 +7,19 @@ use crate::table_configuration::TableConfiguration;
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::utils::require;
 use crate::{KernelError, KernelResult};
+
+/// Statistics field containing bounds keyed by versioned collation identifier.
+pub(crate) const COLLATION_STATS: &str = "statsWithCollation";
+
+/// Accepts non-default `Provider.Name.Version`, allowing dots within the nonempty version.
+pub(crate) fn valid_versioned_collation_identifier(identifier: &str) -> bool {
+    let mut parts = identifier.splitn(3, '.');
+    let (Some(provider), Some(name), Some(version)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    !version.is_empty() && valid_collation_identifier(&format!("{provider}.{name}"))
+}
 
 /// Returns whether any field, including fields inside containers, carries collation metadata.
 pub(crate) fn schema_has_collations(schema: &Schema) -> bool {
@@ -275,5 +288,22 @@ mod tests {
             MetadataValue::String(r#"{"field":"custom.name"}"#.into()),
         )]);
         assert!(validate_collation_annotations(&StructType::try_new([field]).unwrap()).is_err());
+    }
+
+    #[rstest]
+    #[case("ICU.en_US.72", true)]
+    #[case("ICU.en_US.73.1", true)]
+    #[case("unknown.UTF8_BINARY.1", true)]
+    #[case("SPARK.UTF8_BINARY.1", false)]
+    #[case("spark.utf8_binary.1", false)]
+    #[case("ICU.en_US", false)]
+    #[case("ICU.en_US.", false)]
+    #[case("ICU..72", false)]
+    #[case(".en_US.72", false)]
+    fn statistics_identifiers_are_versioned_and_non_default(
+        #[case] identifier: &str,
+        #[case] valid: bool,
+    ) {
+        assert_eq!(valid_versioned_collation_identifier(identifier), valid);
     }
 }

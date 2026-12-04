@@ -4,7 +4,6 @@
 //! Structured writes sample versioned identifiers from the first active Add and derive STRING
 //! bound columns from the table schema. Later identifiers may be omitted from structured stats.
 
-use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 
 use serde_json::Value;
@@ -15,14 +14,13 @@ use crate::engine_data::{FilteredRowVisitor, GetData, RowIndexIterator, TypedGet
 use crate::expressions::{
     ColumnName, Expression, ExpressionRef, UnaryExpressionOp, col, column_name,
 };
+use crate::scan::data_skipping::stats_schema::collation_bounds_schema;
+use crate::schema::collation_utils::COLLATION_STATS;
 use crate::schema::{
     DataType, SchemaRef, SchemaStructPatchBuilder, StructField, StructType, schema,
 };
 use crate::struct_patch::ProjectionStructPatchBuilder;
-use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::{KernelError, KernelResult, Snapshot};
-
-const COLLATION_STATS: &str = "statsWithCollation";
 
 /// Returns the source collation stats field, if present in parsed checkpoint stats.
 pub(crate) fn source_collation_stats(schema: &StructType) -> Option<&StructField> {
@@ -121,10 +119,9 @@ pub(super) fn checkpoint_stats_schema(
     let data_schema = snapshot
         .table_configuration()
         .physical_data_schema_without_partition_columns();
-    let Some(bound_schema) = StringBoundsTransform.transform_struct(&data_schema) else {
+    let Some(bound_schema) = collation_bounds_schema(&data_schema, None) else {
         return Ok((binary_stats, Vec::new()));
     };
-    let bound_schema = bound_schema.into_owned();
     let mut visitor = CollationStatsVisitor::default();
     let mut buffered = Vec::new();
     for batch in batches {
@@ -196,21 +193,6 @@ impl FilteredRowVisitor for CollationStatsVisitor {
             break;
         }
         Ok(())
-    }
-}
-
-struct StringBoundsTransform;
-
-impl<'a> SchemaTransform<'a> for StringBoundsTransform {
-    transform_output_type!(|'a, T| Option<Cow<'a, T>>);
-
-    fn transform_struct_field(&mut self, field: &'a StructField) -> Option<Cow<'a, StructField>> {
-        let data_type = match field.data_type() {
-            DataType::Struct(child) => DataType::from(self.transform_struct(child)?.into_owned()),
-            data_type if data_type == &DataType::STRING => DataType::STRING,
-            _ => return None,
-        };
-        Some(Cow::Owned(StructField::nullable(field.name(), data_type)))
     }
 }
 
@@ -298,12 +280,7 @@ mod tests {
         #[case] source: StructType,
         #[case] expected: Option<StructType>,
     ) {
-        assert_eq!(
-            StringBoundsTransform
-                .transform_struct(&source)
-                .map(Cow::into_owned),
-            expected,
-        );
+        assert_eq!(collation_bounds_schema(&source, None), expected,);
     }
 
     #[rstest]
