@@ -841,7 +841,7 @@ mod tests {
                         .try_into_arrow()
                         .map_err(KernelError::from)?,
                 ));
-                txn.engine_commit_info = Some((Box::new(ArrowEngineData::new(data)), schema));
+                txn.engine_commit_info = Some((Arc::new(ArrowEngineData::new(data)), schema));
             }
             _ => unreachable!(),
         }
