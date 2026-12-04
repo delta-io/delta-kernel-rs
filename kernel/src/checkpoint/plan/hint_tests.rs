@@ -205,7 +205,6 @@ fn checkpoint_schema_respects_length_limit(
     |row: &mut Value| row["root"]["location"] = json!("memory:///wrong.parquet"),
     "Checkpoint root does not match this writer"
 )]
-#[case::missing_file(|_: &mut Value| {}, "not found")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkpoint_validates_results_before_skipping_a_newer_hint(
     #[case] edit: fn(&mut Value),
@@ -223,14 +222,7 @@ async fn checkpoint_validates_results_before_skipping_a_newer_hint(
     let writer = snapshot.create_checkpoint_writer(&engine)?;
     let hint_path = LastCheckpointHint::path(&writer.snapshot.log_segment().log_root)?;
     let previous_hint = file_bytes(&engine, &hint_path)?;
-    assert!(
-        engine
-            .storage_handler()
-            .head(&writer.checkpoint_path()?)
-            .is_err()
-    );
-
-    // WHEN: execution returns invalid metadata or describes a missing checkpoint.
+    // WHEN: execution returns invalid checkpoint metadata.
     let [mut row] = result_rows(&writer)?;
     edit(&mut row);
     let schema = CheckpointResult::schema_ref().clone();
@@ -241,7 +233,6 @@ async fn checkpoint_validates_results_before_skipping_a_newer_hint(
     .project(Expr::parse_json(col!("json"), schema.clone()), schema)?
     .build()?;
     let result = writer.execute_checkpoint_plan(
-        &engine,
         engine.require_plan_executor()?.as_ref(),
         plan,
         schema_ref! { nullable "value": LONG },
