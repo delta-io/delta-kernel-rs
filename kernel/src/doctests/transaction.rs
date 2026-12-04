@@ -153,9 +153,10 @@ pub struct BuilderDefaultMode;
 #[cfg(not(feature = "declarative-plans"))]
 pub struct ModeSelectionRequiresDeclarativePlans;
 
-/// Declarative transactions stage relation handles and expose a separate commit entry point.
+// TODO: Change compile_fail to no_run once commit_declarative is public.
+/// Declarative transactions stage relation handles, but committing is internal.
 ///
-/// ```no_run
+/// ```compile_fail,E0624
 /// use delta_kernel::committer::FileSystemCommitter;
 /// use delta_kernel::plans::{RelationRef, ScopedPlanExecutor};
 /// use delta_kernel::snapshot::SnapshotRef;
@@ -182,9 +183,10 @@ pub struct ModeSelectionRequiresDeclarativePlans;
 #[cfg(feature = "declarative-plans")]
 pub struct DeclarativeCommit;
 
-/// Create-table builders support declarative mode and retain their table-specific setters.
+// TODO: Change compile_fail to no_run once commit_declarative is public.
+/// Create-table builders support declarative mode, but committing is internal.
 ///
-/// ```no_run
+/// ```compile_fail,E0624
 /// use delta_kernel::committer::FileSystemCommitter;
 /// use delta_kernel::plans::{RelationRef, ScopedPlanExecutor};
 /// use delta_kernel::schema::SchemaRef;

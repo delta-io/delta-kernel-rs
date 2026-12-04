@@ -44,6 +44,8 @@ impl<S> Transaction<S, Declarative> {
     /// Declarative commits return no post-commit snapshot and do not update CRC statistics.
     /// Load a new snapshot to read the committed table. Deletion-vector updates, adaptive metadata,
     /// and connector-supplied `EngineData` commit info are unsupported.
+    // TODO: Make this public once all required pre-commit validations are implemented.
+    #[cfg_attr(not(test), allow(dead_code))] // No production callers until validation is complete.
     #[instrument(
         parent = &self.span,
         name = TRANSACTION_COMMIT_SPAN,
@@ -67,7 +69,7 @@ impl<S> Transaction<S, Declarative> {
         ),
         err
     )]
-    pub fn commit_declarative(
+    pub(crate) fn commit_declarative(
         self,
         engine: &dyn Engine,
         executor: &dyn ScopedPlanExecutor,
@@ -134,9 +136,8 @@ impl<S> Transaction<S, Declarative> {
     /// columns and the structure of `stats`. The `partitionValues` keys of each row must match
     /// the table's physical partition column names.
     ///
-    /// The relation must remain available in the executor passed to
-    /// [`commit_declarative`](Self::commit_declarative) until commit completes. Staging does not
-    /// execute the relation or validate its rows.
+    /// The relation must remain available in the executor passed to `commit_declarative` until
+    /// commit completes. Staging does not execute the relation or validate its rows.
     pub fn add_files_ref(&mut self, add_metadata: RelationRef) -> KernelResult<()> {
         let actual = add_metadata.schema();
         let expected = SchemaStructPatchBuilder::new()
@@ -255,8 +256,8 @@ impl Transaction<UpdateTable, Declarative> {
     /// struct schemas depend on the scan options. Field order is ignored, including within nested
     /// structs. Schema errors leave the staged relations unchanged.
     /// The relation must contain only the rows selected for removal and remain
-    /// available in the executor passed to [`commit_declarative`](Self::commit_declarative) until
-    /// commit completes. Staging does not execute the relation or validate its rows.
+    /// available in the executor passed to `commit_declarative` until commit completes. Staging
+    /// does not execute the relation or validate its rows.
     pub fn remove_files_ref(&mut self, remove_metadata: RelationRef) -> KernelResult<()> {
         let actual = remove_metadata.schema();
         let expected = scan_row_schema_with_parsed_columns(
@@ -282,8 +283,8 @@ impl Transaction<UpdateTable, Declarative> {
     ///   in `new_dv_descriptors`. Every row in `existing_data_files` must have an accurate
     ///   `stats.numRecords` value.
     ///
-    /// Both relations must remain available in the executor passed to
-    /// [`commit_declarative`](Self::commit_declarative) until commit completes.
+    /// Both relations must remain available in the executor passed to `commit_declarative` until
+    /// commit completes.
     pub fn update_deletion_vectors_ref(
         &mut self,
         new_dv_descriptors: RelationRef,
@@ -797,6 +798,68 @@ mod tests {
         assert_eq!(txn.staged_data_changes.has_removes(), remove_files);
         assert_eq!(txn.staged_data_changes.has_dv_inputs(), update_dvs);
         assert_eq!(txn.staged_data_changes.has_dv_updates(), update_dvs);
+        Ok(())
+    }
+
+    #[test]
+    fn successful_commits_return_maintenance_counts_without_a_snapshot() -> Result<()> {
+        // GIVEN: A declarative create-table transaction with no staged data files.
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let txn = create_table(
+            tempdir.path().to_string_lossy(),
+            schema_ref! { nullable "id": LONG },
+            "test-engine",
+            true,
+        )
+        .with_execution_mode::<Declarative>()
+        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+
+        // WHEN: The create-table transaction commits.
+        let committed = txn
+            .commit_declarative(&engine, &executor)?
+            .unwrap_committed();
+
+        // THEN: The result has initial maintenance counts and no post-commit snapshot.
+        assert_eq!(committed.commit_version(), 0);
+        assert!(committed.post_commit_snapshot().is_none());
+        assert_eq!(committed.post_commit_stats().commits_since_checkpoint, 1);
+        assert_eq!(
+            committed.post_commit_stats().commits_since_log_compaction,
+            1
+        );
+
+        // GIVEN: A declarative update built from the persisted table's snapshot.
+        let snapshot =
+            crate::Snapshot::builder_for(tempdir.path().to_string_lossy()).build(&engine)?;
+        let expected_checkpoint_count = snapshot.log_segment().commits_since_checkpoint() + 1;
+        let expected_compaction_count = snapshot
+            .log_segment()
+            .commits_since_log_compaction_or_checkpoint()
+            + 1;
+        let expected_version = snapshot.version() + 1;
+        let txn = snapshot
+            .update_table(UpdateTableOperation::Write, "test-engine", true)
+            .with_execution_mode::<Declarative>()
+            .build(&engine, Box::new(FileSystemCommitter::new()))?;
+
+        // WHEN: The existing-table transaction commits.
+        let committed = txn
+            .commit_declarative(&engine, &executor)?
+            .unwrap_committed();
+
+        // THEN: Both maintenance counts advance from the read snapshot, without returning one.
+        assert_eq!(committed.commit_version(), expected_version);
+        assert!(committed.post_commit_snapshot().is_none());
+        assert_eq!(
+            committed.post_commit_stats().commits_since_checkpoint,
+            expected_checkpoint_count,
+        );
+        assert_eq!(
+            committed.post_commit_stats().commits_since_log_compaction,
+            expected_compaction_count,
+        );
         Ok(())
     }
 
