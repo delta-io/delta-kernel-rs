@@ -117,11 +117,13 @@ use std::sync::LazyLock;
 use url::Url;
 
 mod builder;
+mod file_namer;
 pub mod ir;
 pub mod proto;
 
 pub use builder::PlanBuilder;
 use bytes::Bytes;
+pub use file_namer::FileNamer;
 pub use ir::nodes::{RelationId, RelationRef};
 pub use ir::plan::Plan;
 pub use ir::{IoOperation, Operation};
