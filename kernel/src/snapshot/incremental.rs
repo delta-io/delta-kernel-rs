@@ -189,7 +189,6 @@ impl Snapshot {
             tracing::Span::current().record("version", existing_snapshot_version);
         }
 
-        let existing_log_segment = &existing_snapshot.log_segment;
         let skipped_new_checkpoints = checkpoint_handling == CheckpointHandling::Ignore;
 
         // Assemble the new segment as one fallible unit so a load failure emits exactly once, via
@@ -197,8 +196,7 @@ impl Snapshot {
         let segment_load_start = std::time::Instant::now();
         let (combined_log_segment, new_end_version) = match Self::build_new_segment(
             engine,
-            existing_log_segment,
-            existing_snapshot_version,
+            &existing_snapshot,
             log_tail,
             requested_version,
             checkpoint_handling,
@@ -383,12 +381,13 @@ impl Snapshot {
     /// propagated `Err` is a genuine listing/assembly failure.
     fn build_new_segment(
         engine: &dyn Engine,
-        existing_log_segment: &LogSegment,
-        existing_snapshot_version: Version,
+        existing_snapshot: &Snapshot,
         log_tail: Vec<ParsedLogPath>,
         requested_version: Option<Version>,
         checkpoint_handling: CheckpointHandling,
     ) -> Result<NewSegment> {
+        let existing_log_segment = existing_snapshot.log_segment();
+        let existing_snapshot_version = existing_snapshot.version();
         existing_log_segment.require_original_commits()?;
         let log_root = existing_log_segment.log_root.clone();
         let storage = engine.storage_handler();
@@ -443,15 +442,12 @@ impl Snapshot {
         // OR could be from 1 -> new_version
         // Save the latest_commit before moving new_listed_files
         let new_latest_commit_file = new_listed_files.latest_commit_file().clone();
-        // Note: new_log_segment won't have last_checkpoint_metadata since we're listing without a
-        // hint. If the new segment has a checkpoint, we will return it as is. Otherwise, we
-        // will preserve last_checkpoint_metadata when merging the new log segment with the
-        // old one.
+        // Preserve observed hints through both checkpoint rebuilds and incremental replay.
         let mut new_log_segment = LogSegment::try_new_for_snapshot(
             new_listed_files,
             log_root.clone(),
             requested_version,
-            None,
+            existing_snapshot.last_checkpoint_hint().cloned(),
         )?;
 
         let new_end_version = new_log_segment.end_version;
@@ -542,19 +538,17 @@ impl Snapshot {
         // When the new listing found a checkpoint at or below the existing snapshot version,
         // advance the base so future listings start from new_checkpoint_version+1; otherwise
         // preserve the existing base.
-        // Note: the incremental listing never uses a _last_checkpoint hint, so
-        // new_log_segment.last_checkpoint_metadata is always None when a new checkpoint
-        // is found here. The combined segment will read the new checkpoint's parquet footer at
-        // scan time. When no new checkpoint was found, preserve the existing hint if available.
+        // Incremental listing does not read hints; reuse any hint published by the snapshot.
+        // LogSegment::checkpoint_hint checks that it matches the selected checkpoint.
         let (new_checkpoint_parts, new_checkpoint_hint) = if new_checkpoint_version.is_some() {
             (
                 new_log_segment.listed.checkpoint_parts.clone(),
-                new_log_segment.last_checkpoint_metadata.clone(),
+                existing_snapshot.last_checkpoint_hint().cloned(),
             )
         } else {
             (
                 existing_log_segment.listed.checkpoint_parts.clone(),
-                existing_log_segment.last_checkpoint_metadata.clone(),
+                existing_snapshot.last_checkpoint_hint().cloned(),
             )
         };
         let combined_log_segment = LogSegment::try_new_for_snapshot(
@@ -602,6 +596,7 @@ impl Snapshot {
             built_as_latest,
             skipped_new_checkpoints,
             retained_checkpoint_type: existing.retained_checkpoint_type,
+            published_checkpoint_hint: existing.published_checkpoint_hint.clone(),
             #[cfg(feature = "declarative-plans")]
             checkpoint_info: existing.checkpoint_info.clone(),
             #[cfg(feature = "declarative-plans")]
