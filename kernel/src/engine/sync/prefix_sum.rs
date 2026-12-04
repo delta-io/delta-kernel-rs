@@ -218,7 +218,7 @@ mod tests {
             })
             .collect::<KernelResult<Vec<_>>>()?;
         let plan = PlanBuilder::union_all(sources)?
-            .prefix_sum(column_name!("outer.stats.numRecords"), "offset")?
+            .prefix_sum(column_name!("outer.stats.numRecords"), "offset", None)?
             .build()?;
         let output = scoped
             .execute_op(Operation::QueryPlan(plan))?

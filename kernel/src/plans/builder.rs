@@ -616,8 +616,8 @@ impl PlanBuilder {
         output: impl Into<String>,
         start: Option<i64>,
     ) -> KernelResult<Self> {
-        let prefix_sum = PrefixSum::try_new(self.schema(), input, output)?
-            .with_start(start.unwrap_or_default());
+        let prefix_sum =
+            PrefixSum::try_new(self.schema(), input, output)?.with_start(start.unwrap_or_default());
         let schema = Arc::clone(&prefix_sum.schema);
         Ok(self.unary_op_or_absent(schema, prefix_sum))
     }
