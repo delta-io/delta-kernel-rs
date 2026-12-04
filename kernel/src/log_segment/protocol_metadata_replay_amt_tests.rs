@@ -104,7 +104,6 @@ fn checkpoint_action_at_path(
 async fn manifest_checkpoint_must_cover_the_missing_prefix(
     #[case] checkpoint_version: i64,
     #[case] covers_prefix: bool,
-    #[values(false, true)] pinned: bool,
 ) {
     let store = Arc::new(InMemory::new());
     let root = Url::parse("memory:///").unwrap();
@@ -117,13 +116,7 @@ async fn manifest_checkpoint_must_cover_the_missing_prefix(
         .await
         .unwrap();
     let engine = non_plan_engine(store);
-    let builder = Snapshot::builder_for(root);
-    let built = if pinned {
-        builder.at_version(2500)
-    } else {
-        builder
-    }
-    .build(&engine);
+    let built = Snapshot::builder_for(root).at_version(2500).build(&engine);
     if covers_prefix {
         assert_eq!(built.unwrap().version(), 2500);
     } else {

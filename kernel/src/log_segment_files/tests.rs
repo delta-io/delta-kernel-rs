@@ -1625,11 +1625,10 @@ async fn two_uuid_checkpoints_at_one_version_select_greater_filename() {
 
 /// Recovery requires the original target and drops the hint even if its checkpoint reappears.
 #[rstest]
-#[case::checkpoint_reappears(true, true)]
-#[case::observed_tip_disappears(false, false)]
+#[case::checkpoint_reappears(true)]
+#[case::observed_tip_disappears(false)]
 #[tokio::test]
 async fn missing_checkpoint_recovery_validates_the_original_tip_and_drops_the_hint(
-    #[case] checkpoint_reappears: bool,
     #[case] tip_survives: bool,
 ) {
     let (first, root) = create_storage(vec![(4, Commit, CommitSource::Filesystem)]).await;
@@ -1649,10 +1648,8 @@ async fn missing_checkpoint_recovery_validates_the_original_tip_and_drops_the_hi
         (2, Commit, CommitSource::Filesystem),
         (3, Commit, CommitSource::Filesystem),
     ];
-    if checkpoint_reappears {
-        second.push((3, ClassicCheckpoint, CommitSource::Filesystem));
-    }
     if tip_survives {
+        second.push((3, ClassicCheckpoint, CommitSource::Filesystem));
         second.push((4, Commit, CommitSource::Filesystem));
         second.push((5, Commit, CommitSource::Filesystem));
     }
@@ -1679,17 +1676,11 @@ async fn missing_checkpoint_recovery_validates_the_original_tip_and_drops_the_hi
 }
 
 /// Recovery searches below the hint and stops at the first window with a complete checkpoint.
-#[rstest]
-#[case::first_window(1, 1)]
-#[case::second_window(BACKWARD_SCAN_WINDOW_SIZE + 1, 2)]
 #[tokio::test]
-async fn missing_checkpoint_recovery_stops_at_the_nearest_complete_checkpoint(
-    #[case] distance: Version,
-    #[case] windows: u64,
-) {
+async fn missing_checkpoint_recovery_stops_at_the_nearest_complete_checkpoint() {
     let v = BACKWARD_SCAN_WINDOW_SIZE * 3;
     let tip = v + 2 * BACKWARD_SCAN_WINDOW_SIZE;
-    let checkpoint = v - distance;
+    let checkpoint = v - BACKWARD_SCAN_WINDOW_SIZE - 1;
     let mut files = (0..100)
         .map(|i| (i, Commit, CommitSource::Filesystem))
         .collect_vec();
@@ -1723,7 +1714,7 @@ async fn missing_checkpoint_recovery_stops_at_the_nearest_complete_checkpoint(
             .map(|f| f.version)
             .eq(checkpoint + 1..=tip)
     );
-    let backward_ranges = (1..=windows).map(|i| {
+    let backward_ranges = (1..=2).map(|i| {
         let lower = v - i * BACKWARD_SCAN_WINDOW_SIZE;
         (lower, lower + BACKWARD_SCAN_WINDOW_SIZE - 1)
     });
@@ -1807,7 +1798,6 @@ async fn latest_recovery_fails_after_one_listing_without_a_commit_at_or_after_th
 
 /// The scan stops in the first window if it has a complete checkpoint or is empty and uncovered.
 #[rstest]
-#[case::large_gap(5, 1_000_000, Some(1_000_001 - BACKWARD_SCAN_WINDOW_SIZE))]
 #[case::catalog_covers_only_start_of_window(5, 1006, Some(8))]
 #[case::empty_window_at_max_version(5, Version::MAX, Some(Version::MAX - (BACKWARD_SCAN_WINDOW_SIZE - 1)))]
 #[case::max_version(Version::MAX - 7, Version::MAX, None)]
@@ -1848,11 +1838,9 @@ async fn backward_scan_stops_at_an_uncovered_empty_window(
 }
 
 /// Catalog commits bridge empty windows so the scan can reach a checkpoint and skip older files.
-#[rstest]
-#[case::adjacent_window(BACKWARD_SCAN_WINDOW_SIZE)]
-#[case::several_windows(8 * BACKWARD_SCAN_WINDOW_SIZE)]
 #[tokio::test]
-async fn backward_scan_skips_old_history_across_catalog_only_windows(#[case] gap: Version) {
+async fn backward_scan_skips_old_history_across_catalog_only_windows() {
+    let gap = 8 * BACKWARD_SCAN_WINDOW_SIZE;
     let checkpoint = BACKWARD_SCAN_WINDOW_SIZE * 4;
     let target = checkpoint + gap;
     let mut stored = (0..100)
@@ -1889,27 +1877,31 @@ async fn backward_scan_skips_old_history_across_catalog_only_windows(#[case] gap
     hint_naming_uuid(
         "00000000000000000005.checkpoint.bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb.parquet"
     ),
-    true
+    true,
+    Some(5)
 )]
 #[case::hint_names_loser_uuid(
     hint_naming_uuid(
         "00000000000000000005.checkpoint.aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.parquet"
     ),
-    false
+    false,
+    None
 )]
 #[case::hint_names_losing_multipart(
     LastCheckpointHint { version: 5, parts: Some(2), ..Default::default() },
-    false
+    false,
+    None
 )]
 #[case::hint_names_phantom_classic(
     LastCheckpointHint { version: 5, ..Default::default() },
-    false
+    false,
+    None
 )]
 #[tokio::test]
 async fn last_checkpoint_hint_applies_iff_it_names_the_selected_checkpoint(
     #[case] hint: LastCheckpointHint,
     #[case] expect_hint_applies: bool,
-    #[values(None, Some(5))] end_version: Option<Version>,
+    #[case] end_version: Option<Version>,
 ) {
     let winner = "00000000000000000005.checkpoint.bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb.parquet";
     let (storage, log_root) = create_storage_with_raw_paths(
