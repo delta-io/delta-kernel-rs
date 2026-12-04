@@ -1,5 +1,5 @@
 use crate::error::Result;
-use crate::models::{TableIdentifier, UpdateTableRequest};
+use crate::models::{LoadTableResponse, TableIdentifier, UpdateTableRequest};
 
 #[cfg(any(test, feature = "test-utils"))]
 mod in_memory;
@@ -7,8 +7,7 @@ mod in_memory;
 #[cfg(any(test, feature = "test-utils"))]
 pub use in_memory::{InMemoryUpdateTableClient, TableData};
 
-/// Trait for committing new versions to a UC-managed Delta table via the
-/// `update_table` endpoint.
+/// A client for committing new versions to UC-managed Delta tables.
 ///
 /// Implementations are responsible for any retry logic on transient failures.
 #[allow(async_fn_in_trait)]
@@ -19,4 +18,21 @@ pub trait UpdateTableClient: Send + Sync {
         target: &TableIdentifier,
         request: UpdateTableRequest,
     ) -> Result<()>;
+}
+
+/// A client for loading table metadata and commits tracked by UC.
+///
+/// Implementations are responsible for retries on transient failures.
+#[allow(async_fn_in_trait)]
+pub trait LoadTableClient: Send + Sync {
+    /// Loads table metadata and commits tracked by UC.
+    ///
+    /// Catalog clients resolve `target` by name. `expected_table_uuid` is the identity the caller
+    /// opened. Return the actual identity in the response metadata; callers must compare it with
+    /// the expected UUID and reject a replaced table before using its commits.
+    async fn load_table(
+        &self,
+        target: &TableIdentifier,
+        expected_table_uuid: &str,
+    ) -> Result<LoadTableResponse>;
 }

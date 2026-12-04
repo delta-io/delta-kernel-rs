@@ -3,8 +3,8 @@ use reqwest::StatusCode;
 use tracing::instrument;
 use unity_catalog_delta_client_api::{
     CatalogConfig, CommitReport, CreateStagingTableRequest, CreateStagingTableResponse,
-    CreateTableRequest, CredentialsResponse, LoadTableResponse, MetricsReport, Operation,
-    ReportMetricsRequest,
+    CreateTableRequest, CredentialsResponse, LoadTableClient, LoadTableResponse, MetricsReport,
+    Operation, ReportMetricsRequest, TableIdentifier,
 };
 use url::Url;
 
@@ -203,5 +203,17 @@ impl UCDeltaTableClient {
             execute_without_retry(|| self.http_client.post(url.clone()).json(&request).send())
                 .await?;
         handle_response(response).await
+    }
+}
+
+impl LoadTableClient for UCDeltaTableClient {
+    async fn load_table(
+        &self,
+        target: &TableIdentifier,
+        _expected_table_uuid: &str,
+    ) -> unity_catalog_delta_client_api::Result<LoadTableResponse> {
+        self.load_table(&target.catalog, &target.schema, &target.table)
+            .await
+            .map_err(Into::into)
     }
 }
