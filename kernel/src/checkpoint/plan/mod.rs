@@ -2,8 +2,7 @@
 
 use url::Url;
 
-use super::metrics::CheckpointMetrics;
-use super::{CheckpointWriter, LastCheckpointHintStats, verify_written_file};
+use super::{CheckpointWriter, LastCheckpointHintStats};
 use crate::action_reconciliation::RetentionCalculator as _;
 use crate::action_reconciliation::plan::action_set::ActionSet;
 use crate::action_reconciliation::plan::{MetadataPlanner, VERSION};
@@ -58,7 +57,7 @@ impl CheckpointWriter {
                 CheckpointResult::schema_ref().clone(),
             )?
             .build()?;
-        self.execute_checkpoint_plan(engine, executor.as_ref(), plan, checkpoint_schema)
+        self.execute_checkpoint_plan(executor.as_ref(), plan, checkpoint_schema)
     }
 
     /// Builds the rows for a single-part V1 checkpoint.
@@ -75,19 +74,12 @@ impl CheckpointWriter {
 
     fn execute_checkpoint_plan(
         &self,
-        engine: &dyn Engine,
         executor: &dyn PlanExecutor,
         plan: Plan,
         checkpoint_schema: SchemaRef,
     ) -> Result<()> {
         let result: CheckpointResult = executor.execute_plan_into(plan)?;
-        let root = result.validate(self.snapshot.version(), &self.checkpoint_path()?)?;
-        verify_written_file(
-            engine,
-            &root.location,
-            root.size,
-            &CheckpointMetrics::disabled(),
-        )?;
+        result.validate(self.snapshot.version(), &self.checkpoint_path()?)?;
         if self
             .snapshot
             .log_segment()
