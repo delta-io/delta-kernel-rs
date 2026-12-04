@@ -314,6 +314,20 @@ pub(crate) fn prepare_protocol_for_update(
     })
 }
 
+/// Validates `delta.universalFormat.enabledFormats` on a new table with the same rules UPDATE
+/// applies. `hudi` is rejected for the same reason as on UPDATE (see
+/// [`reject_newly_enabled_hudi_uniform`]).
+pub(crate) fn validate_universal_format_for_create(
+    table_config: &TableConfiguration,
+) -> KernelResult<()> {
+    if has_hudi_uniform(table_config) {
+        return Err(KernelError::unsupported(
+            "Enabling 'hudi' universal format during CREATE TABLE is not supported yet",
+        ));
+    }
+    validate_universal_format(table_config)
+}
+
 /// Returns true when this commit newly enables ICT relative to `read_config`.
 pub(crate) fn transaction_enables_ict(
     read_config: &TableConfiguration,
@@ -425,19 +439,20 @@ fn reject_newly_enabled_hudi_uniform(
     before: &TableConfiguration,
     after: &TableConfiguration,
 ) -> KernelResult<()> {
-    let has_hudi = |config: &TableConfiguration| {
-        config
-            .metadata()
-            .configuration()
-            .get(UNIVERSAL_FORMAT_ENABLED_FORMATS)
-            .is_some_and(|formats| formats.split(',').map(str::trim).any(|f| f == "hudi"))
-    };
-    if has_hudi(after) && !has_hudi(before) {
+    if has_hudi_uniform(after) && !has_hudi_uniform(before) {
         return Err(KernelError::unsupported(
             "Enabling 'hudi' universal format on an existing table is not supported yet",
         ));
     }
     Ok(())
+}
+
+fn has_hudi_uniform(config: &TableConfiguration) -> bool {
+    config
+        .metadata()
+        .configuration()
+        .get(UNIVERSAL_FORMAT_ENABLED_FORMATS)
+        .is_some_and(|formats| formats.split(',').map(str::trim).any(|f| f == "hudi"))
 }
 
 /// Rejects CDF-reserved column names (`_change_type`, `_commit_version`, `_commit_timestamp`) in

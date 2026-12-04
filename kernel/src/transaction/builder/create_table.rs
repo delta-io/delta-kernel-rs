@@ -51,6 +51,7 @@ use crate::transaction::create_table::CreateTableTransaction;
 use crate::transaction::data_layout::DataLayout;
 use crate::transaction::protocol_prep::{
     ALLOWED_DELTA_FEATURES, resolve_feature_signal_batch, validate_feature_signal_values,
+    validate_universal_format_for_create,
 };
 use crate::transaction::{CommitOperation, CreateTable, ExecutionMode, Imperative, Transaction};
 use crate::utils::{current_time_ms, try_parse_uri};
@@ -1087,6 +1088,7 @@ fn try_new_create_table<MODE: ExecutionMode>(
     clustering_columns: Option<Vec<ColumnName>>,
     common_state: TransactionBuilderState,
 ) -> Result<Transaction<CreateTable, MODE>> {
+    validate_universal_format_for_create(&effective_table_config)?;
     validate_iceberg_compat_if_needed(
         &effective_table_config,
         &V2_VALIDATOR,
@@ -2950,7 +2952,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "adaptive-metadata-in-dev")]
     fn build_create_table_txn(
         schema: SchemaRef,
         properties: &[(&str, &str)],
@@ -2966,6 +2967,65 @@ mod tests {
         )
         .with_table_properties(properties.iter().copied())
         .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))
+    }
+
+    #[rstest]
+    #[case::iceberg_with_compat_v2("iceberg", ENABLE_ICEBERG_COMPAT_V2)]
+    #[case::iceberg_with_compat_v3("iceberg", ENABLE_ICEBERG_COMPAT_V3)]
+    #[case::empty_formats("", ENABLE_ICEBERG_COMPAT_V2)]
+    fn create_table_accepts_universal_format_with_iceberg_compat(
+        #[case] formats: &str,
+        #[case] compat_key: &str,
+    ) {
+        let txn = build_create_table_txn(
+            build_iceberg_compat_test_schema(),
+            &[
+                ("delta.universalFormat.enabledFormats", formats),
+                (compat_key, "true"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            txn.effective_table_config
+                .metadata()
+                .configuration()
+                .get("delta.universalFormat.enabledFormats")
+                .map(String::as_str),
+            Some(formats),
+        );
+    }
+
+    #[rstest]
+    #[case::iceberg_without_compat(
+        &[("delta.universalFormat.enabledFormats", "iceberg")],
+        "must be set to \"true\" to enable iceberg uniform format"
+    )]
+    #[case::iceberg_with_compat_disabled(
+        &[
+            ("delta.universalFormat.enabledFormats", "iceberg"),
+            (ENABLE_ICEBERG_COMPAT_V2, "false"),
+        ],
+        "must be set to \"true\" to enable iceberg uniform format"
+    )]
+    #[case::hudi(
+        &[("delta.universalFormat.enabledFormats", "hudi")],
+        "Enabling 'hudi' universal format during CREATE TABLE is not supported yet"
+    )]
+    #[case::iceberg_and_hudi(
+        &[
+            ("delta.universalFormat.enabledFormats", "iceberg,hudi"),
+            (ENABLE_ICEBERG_COMPAT_V2, "true"),
+        ],
+        "Enabling 'hudi' universal format during CREATE TABLE is not supported yet"
+    )]
+    fn create_table_rejects_invalid_universal_format(
+        #[case] properties: &[(&str, &str)],
+        #[case] expected: &str,
+    ) {
+        assert_result_error_with_message(
+            build_create_table_txn(build_iceberg_compat_test_schema(), properties),
+            expected,
+        );
     }
 
     #[cfg(feature = "adaptive-metadata-in-dev")]

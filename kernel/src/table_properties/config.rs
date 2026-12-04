@@ -114,8 +114,8 @@ const FEATURE_ENABLEMENT_PROPERTIES: &[TablePropertyDef] = &[
     update_only(ENABLE_ICEBERG_WRITER_COMPAT_V1, validate_bool),
     update_only(ENABLE_ICEBERG_WRITER_COMPAT_V3, validate_bool),
     update_only(ENABLE_VARIANT_SHREDDING, validate_bool),
-    // UniForm requires IcebergCompat, which protocol preparation validates on UPDATE.
-    update_only(UNIVERSAL_FORMAT_ENABLED_FORMATS, validate_universal_formats),
+    // UniForm requires IcebergCompat, which both builders validate after resolving properties.
+    editable(UNIVERSAL_FORMAT_ENABLED_FORMATS, validate_universal_formats),
 ];
 
 /// Kernel-managed keys. Writers must not set these directly.
@@ -611,6 +611,11 @@ mod tests {
     )]
     #[case::column_mapping("delta.columnMapping.mode", "id", "delta.columnMapping.mode")]
     #[case::checkpoint_policy("delta.checkpointPolicy", "v2", "delta.checkpointPolicy")]
+    #[case::universal_formats(
+        "DELTA.universalFormat.enabledFormats",
+        "iceberg",
+        "delta.universalFormat.enabledFormats"
+    )]
     fn create_accepts_allowed_and_user_properties(
         #[case] key: &str,
         #[case] value: &str,
@@ -740,11 +745,10 @@ mod tests {
         "Setting delta property 'delta.enableIcebergWriterCompatV1' is not supported during CREATE \
          TABLE"
     )]
-    #[case::update_only_universal_formats(
+    #[case::unknown_universal_format(
         "delta.universalFormat.enabledFormats",
-        "iceberg",
-        "Setting delta property 'delta.universalFormat.enabledFormats' is not supported during \
-         CREATE TABLE"
+        "delta",
+        "Invalid value 'delta' for 'delta.universalFormat.enabledFormats'"
     )]
     fn create_rejects_unsupported_or_invalid(
         #[case] key: &str,

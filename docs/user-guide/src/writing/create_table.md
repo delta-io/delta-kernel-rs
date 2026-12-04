@@ -336,9 +336,9 @@ indicates a transient error.
 - Custom properties (not starting with `delta.`) are always allowed
 - `delta.*` properties must be supported by Kernel and have valid values
 - Feature signals (`delta.feature.*`) must name a feature Kernel supports for CREATE TABLE
-- `delta.universalFormat.enabledFormats` is rejected. To turn on UniForm, create the table
-  with `delta.enableIcebergCompatV2` or `delta.enableIcebergCompatV3`, then set the format
-  with [`ALTER TABLE`](alter_table.md).
+- Listing `iceberg` in `delta.universalFormat.enabledFormats` requires
+  `delta.enableIcebergCompatV2` or `delta.enableIcebergCompatV3` to be `true`, but not both.
+  Kernel rejects `hudi` because it doesn't check Hudi's schema requirements yet.
 - Catalog-managed tables cannot set `delta.enableInCommitTimestamps=false`. Kernel
   auto-enables ICT for catalog-managed tables.
 
