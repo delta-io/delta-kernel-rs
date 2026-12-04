@@ -139,25 +139,25 @@ With the `declarative-cdf-in-dev` feature, a range can also summarize its commit
 the engine's plan executor runs, and validates the result itself:
 
 ```
-snapshot_table_state(snapshot)                           // -> SharedTableState
-commit_range_get_commit_summaries(range, engine, state)  // -> SharedCommitSummaries
-     // or commit_range_get_commit_summaries_from_version_zero(range, engine)
-  -> visit_commit_summaries(summaries, engine, context, visitor)  // one call, every summary
-  -> commit_summaries_table_state(summaries, index)      // -> SharedTableState after a commit
+snapshot_table_state(snapshot)                       // -> SharedTableState
+commit_range_visit_commit_summaries(range, engine, state, context, visitor)
+     // or commit_range_visit_commit_summaries_from_version_zero(range, engine, context, visitor)
+  -> visitor(context, summaries)                     // one call, every summary
+  // returns the SharedTableState at the range's end version
 ```
 
 The commits of the range apply to the state of the table at the version before the range. A
 range that starts at version 0 has no version before it: use the `_from_version_zero` variant,
 which takes no state. A range that starts above version 0 cannot be summarized without the state
-before it. That state comes from a snapshot, or from the summaries of the range before: the state
-after a commit is the state before the next one, so consecutive ranges need a snapshot only for
-the first of them.
+before it. That state comes from a snapshot, or from summarizing the range before: each call
+returns the state after the commit at its range's end version, whatever the range's ordering,
+so consecutive ranges need a snapshot only for the first of them.
 
-`visit_commit_summaries` calls the visitor once with a slice of `FfiCommitSummary` records, in
-the range's ordering. The records and everything that they address are borrowed until the
-visitor returns. Release the summaries with `free_commit_summaries` and every table state with
-`free_table_state`. A table state borrows from neither the snapshot nor the summaries that it
-comes from.
+The call computes every summary and its C representation before it invokes the visitor, so the
+visitor runs exactly once on success and never on error. It receives a slice of
+`FfiCommitSummary` records in the range's ordering; the records and everything that they address
+are borrowed until the visitor returns. The caller owns every table state, which borrows from
+neither the snapshot nor the call that it comes from, and releases it with `free_table_state`.
 
 ## Incremental Scan Flow
 

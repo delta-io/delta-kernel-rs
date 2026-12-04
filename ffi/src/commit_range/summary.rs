@@ -1,12 +1,11 @@
 //! Commit summaries of a commit range: what each of its commits did to the table.
 //!
 //! ```text
-//! snapshot_table_state(snapshot)                           // -> SharedTableState
-//! commit_range_get_commit_summaries(range, engine, state)  // -> SharedCommitSummaries
-//!     // or commit_range_get_commit_summaries_from_version_zero(range, engine)
-//!   -> visit_commit_summaries(summaries, engine, context, visitor)  // one call, every summary
-//!   -> commit_summaries_table_state(summaries, index)      // -> SharedTableState after a commit
-//!   -> free_commit_summaries(summaries)
+//! snapshot_table_state(snapshot)                       // -> SharedTableState
+//! commit_range_visit_commit_summaries(range, engine, state, context, visitor)
+//!     // or commit_range_visit_commit_summaries_from_version_zero(range, engine, context, visitor)
+//!   -> visitor(context, summaries)                     // one call, every summary
+//!   // returns the SharedTableState at the range's end version, the state before the next range
 //! free_table_state(state)
 //! ```
 
@@ -27,16 +26,11 @@ use crate::{
 };
 
 /// An opaque, shared handle to the state of a table as of one version, which
-/// [`commit_range_get_commit_summaries`] takes as the state before a range. It comes from
-/// [`snapshot_table_state`] or [`commit_summaries_table_state`]. The caller owns the handle and
+/// [`commit_range_visit_commit_summaries`] takes as the state before a range. It comes from
+/// [`snapshot_table_state`] or from summarizing the range before. The caller owns the handle and
 /// must release it with [`free_table_state`].
 #[handle_descriptor(target=TableState, mutable=false, sized=true)]
 pub struct SharedTableState;
-
-/// An opaque, shared handle owning the summaries of the commits of a range, in the range's
-/// ordering. The caller owns the handle and must release it with [`free_commit_summaries`].
-#[handle_descriptor(target=Vec<CommitSummary>, mutable=false, sized=true)]
-pub struct SharedCommitSummaries;
 
 /// What one commit of a range did to its table. `None` means that the fact is unknown; it never
 /// means zero or false.
@@ -134,128 +128,79 @@ pub unsafe extern "C" fn snapshot_table_state(
     Arc::new(snapshot.table_state()).into()
 }
 
-/// Summarizes the commits of `commit_range`, which apply to `state_before_start`.
+/// Summarizes the commits of `commit_range`, which apply to `state_before_start`, and passes
+/// every summary to `visitor` in one call, in the range's ordering.
 ///
 /// `state_before_start` must be the state of the range's table at the version before the
 /// range's start version, whatever the range's ordering. A range cannot be summarized without
 /// it: what its first commit changed depends on the state before it. For a range that starts at
 /// version 0, which has no version before it, use
-/// [`commit_range_get_commit_summaries_from_version_zero`].
+/// [`commit_range_visit_commit_summaries_from_version_zero`].
 ///
 /// Kernel reads the commits through a declarative plan, which the plan executor of `engine`
-/// runs. The returned handle borrows from neither `commit_range` nor `state_before_start`. Read
-/// the summaries with [`visit_commit_summaries`].
+/// runs. All summaries are computed and converted before the callback, which runs exactly once
+/// if this call succeeds and not at all otherwise. `context` is passed unchanged to `visitor` and
+/// may be null. Everything that the callback receives is borrowed and expires when it returns:
+/// copy what is needed afterwards.
+///
+/// Returns the state of the table after the commit at the range's end version, its highest
+/// version, whatever the range's ordering. That is the state before the next range. It borrows
+/// from none of the inputs; the caller owns it and must release it with [`free_table_state`].
+/// Returns `None` only if the range has no summary.
 ///
 /// Returns a `CommitRangeError` if the range was built with commit range validation disabled,
 /// if it starts at version 0, if the state belongs to another table or version, or if the
 /// plan's result does not hold exactly one row for every commit of the range. Returns an error
-/// if `engine` has no plan executor, or if a commit of the range is invalid or one that Kernel
-/// cannot read.
+/// if `engine` has no plan executor, if a commit of the range is invalid or one that Kernel
+/// cannot read, or if a summary has no C representation.
 ///
 /// # Safety
 ///
-/// Caller is responsible for passing valid handles. All are borrowed for this call.
+/// Caller is responsible for passing valid handles, which are borrowed for this call. The
+/// callback must not free them, retain borrowed pointers, or unwind across the FFI boundary.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn commit_range_get_commit_summaries(
+pub unsafe extern "C" fn commit_range_visit_commit_summaries(
     commit_range: Handle<SharedCommitRange>,
     engine: Handle<SharedExternEngine>,
     state_before_start: Handle<SharedTableState>,
-) -> ExternResult<Handle<SharedCommitSummaries>> {
+    context: NullableCvoid,
+    visitor: CommitSummariesVisitor,
+) -> ExternResult<OptionalValue<Handle<SharedTableState>>> {
     let result = catch_panic(|| {
         let commit_range = unsafe { commit_range.as_ref() };
         let engine = unsafe { engine.as_ref() }.engine();
         let state = unsafe { state_before_start.as_ref() };
-        commit_summaries_impl(commit_range, engine.as_ref(), Some(state))
+        visit_commit_summaries_impl(commit_range, engine.as_ref(), Some(state), context, visitor)
     });
     unsafe { result.into_extern_result(&engine.as_ref()) }
 }
 
-/// Like [`commit_range_get_commit_summaries`], for a range that starts at version 0, the first
+/// Like [`commit_range_visit_commit_summaries`], for a range that starts at version 0, the first
 /// commit of its table.
 ///
 /// No version precedes that commit, so there is no state to pass. The commit creates the table
 /// and reports every top-level column of its schema as added.
 ///
 /// Returns a `CommitRangeError` if the range does not start at version 0, and otherwise the
-/// errors of [`commit_range_get_commit_summaries`].
-///
-/// # Safety
-///
-/// Caller is responsible for passing valid handles. All are borrowed for this call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn commit_range_get_commit_summaries_from_version_zero(
-    commit_range: Handle<SharedCommitRange>,
-    engine: Handle<SharedExternEngine>,
-) -> ExternResult<Handle<SharedCommitSummaries>> {
-    let result = catch_panic(|| {
-        let commit_range = unsafe { commit_range.as_ref() };
-        let engine = unsafe { engine.as_ref() }.engine();
-        commit_summaries_impl(commit_range, engine.as_ref(), None)
-    });
-    unsafe { result.into_extern_result(&engine.as_ref()) }
-}
-
-/// Passes every summary of `summaries` to `visitor` in one call, in the range's ordering.
-///
-/// `context` is passed unchanged to `visitor` and may be null. The callback runs exactly once
-/// if this call succeeds and not at all otherwise. Everything that it receives is borrowed and
-/// expires when it returns: copy what is needed afterwards.
-///
-/// Returns `true`, or an error if a summary has no C representation, which the allocator of
-/// `engine` reports.
+/// results and errors of [`commit_range_visit_commit_summaries`].
 ///
 /// # Safety
 ///
 /// Caller is responsible for passing valid handles, which are borrowed for this call. The
-/// callback must not free `summaries`, retain borrowed pointers, or unwind across the FFI
-/// boundary.
+/// callback must not free them, retain borrowed pointers, or unwind across the FFI boundary.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn visit_commit_summaries(
-    summaries: Handle<SharedCommitSummaries>,
+pub unsafe extern "C" fn commit_range_visit_commit_summaries_from_version_zero(
+    commit_range: Handle<SharedCommitRange>,
     engine: Handle<SharedExternEngine>,
     context: NullableCvoid,
     visitor: CommitSummariesVisitor,
-) -> ExternResult<bool> {
-    let result = catch_panic(|| -> Result<bool> {
-        let summaries = unsafe { summaries.as_ref() };
-        let backing = CommitSummariesBacking::try_new(summaries)?;
-        // The backing owns everything that the records borrow until the callback returns.
-        visitor(context, unsafe { FfiSlice::new_unsafe(&backing.records) });
-        Ok(true)
+) -> ExternResult<OptionalValue<Handle<SharedTableState>>> {
+    let result = catch_panic(|| {
+        let commit_range = unsafe { commit_range.as_ref() };
+        let engine = unsafe { engine.as_ref() }.engine();
+        visit_commit_summaries_impl(commit_range, engine.as_ref(), None, context, visitor)
     });
     unsafe { result.into_extern_result(&engine.as_ref()) }
-}
-
-/// Returns the state of the table after the commit of the summary at `index` of `summaries`,
-/// which is the state before the commit that follows, or `None` if `summaries` holds no summary
-/// at `index`. Indexes follow the range's ordering, like the summaries that
-/// [`visit_commit_summaries`] passes.
-///
-/// The returned handle does not borrow from `summaries`.
-///
-/// # Safety
-///
-/// Caller is responsible for passing a valid handle, which is borrowed for this call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn commit_summaries_table_state(
-    summaries: Handle<SharedCommitSummaries>,
-    index: usize,
-) -> OptionalValue<Handle<SharedTableState>> {
-    let summaries = unsafe { summaries.as_ref() };
-    summaries
-        .get(index)
-        .map(|summary| Arc::new(summary.table_state().clone()).into())
-        .into()
-}
-
-/// Releases the summaries of a commit range.
-///
-/// # Safety
-///
-/// Caller is responsible for passing a valid handle, which must not be used afterwards.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn free_commit_summaries(summaries: Handle<SharedCommitSummaries>) {
-    unsafe { summaries.drop_handle() };
 }
 
 /// Releases a table state.
@@ -268,13 +213,24 @@ pub unsafe extern "C" fn free_table_state(state: Handle<SharedTableState>) {
     unsafe { state.drop_handle() };
 }
 
-fn commit_summaries_impl(
+fn visit_commit_summaries_impl(
     commit_range: &CommitRange,
     engine: &dyn Engine,
     state_before_start: Option<&TableState>,
-) -> Result<Handle<SharedCommitSummaries>> {
+    context: NullableCvoid,
+    visitor: CommitSummariesVisitor,
+) -> Result<OptionalValue<Handle<SharedTableState>>> {
     let summaries = commit_range.commit_summaries(engine, state_before_start)?;
-    Ok(Arc::new(summaries).into())
+    let backing = CommitSummariesBacking::try_new(&summaries)?;
+    // The end version is the highest one, whichever end of the range's ordering it is at.
+    let state_at_end = summaries
+        .iter()
+        .max_by_key(|summary| summary.version())
+        .map(|summary| summary.table_state().clone());
+    // `summaries` and `backing` own everything that the records borrow until the callback
+    // returns.
+    visitor(context, unsafe { FfiSlice::new_unsafe(&backing.records) });
+    Ok(state_at_end.map(|state| Arc::new(state).into()).into())
 }
 
 /// Owns the C-layout records of a list of summaries, and the arrays that the records address,
@@ -434,6 +390,7 @@ impl<'a> SchemaChangeBacking<'a> {
 #[cfg(test)]
 mod tests {
     use delta_kernel::Snapshot;
+    use delta_kernel::commit_range::CommitOrdering;
     use delta_kernel::engine::sync::SyncEngine;
     use delta_kernel::expressions::ColumnName;
     use delta_kernel::object_store::memory::InMemory;
@@ -513,21 +470,60 @@ mod tests {
         }
     }
 
-    /// Summarizes `range`, whose commits apply to `state`, and releases `state`.
+    /// Summarizes `range`, whose commits apply to `state` or, without one, start at version 0,
+    /// and releases `state`. Returns the result and what the visitor received.
     fn summarize(
         range: &Handle<SharedCommitRange>,
         engine: &Handle<SharedExternEngine>,
-        state: Handle<SharedTableState>,
-    ) -> ExternResult<Handle<SharedCommitSummaries>> {
-        unsafe {
-            let summaries = commit_range_get_commit_summaries(
-                range.shallow_copy(),
-                engine.shallow_copy(),
-                state.shallow_copy(),
-            );
-            free_table_state(state);
-            summaries
-        }
+        state: Option<Handle<SharedTableState>>,
+    ) -> (
+        ExternResult<OptionalValue<Handle<SharedTableState>>>,
+        Visits,
+    ) {
+        let mut visits = Visits::default();
+        let context = Some(std::ptr::NonNull::from(&mut visits).cast());
+        let result = unsafe {
+            match state {
+                Some(state) => {
+                    let result = commit_range_visit_commit_summaries(
+                        range.shallow_copy(),
+                        engine.shallow_copy(),
+                        state.shallow_copy(),
+                        context,
+                        copy_summaries,
+                    );
+                    free_table_state(state);
+                    result
+                }
+                None => commit_range_visit_commit_summaries_from_version_zero(
+                    range.shallow_copy(),
+                    engine.shallow_copy(),
+                    context,
+                    copy_summaries,
+                ),
+            }
+        };
+        (result, visits)
+    }
+
+    /// Summarizes `range` like [`summarize`], which must succeed. Returns a copy of what the
+    /// visitor received in its one call and the state at the range's end version.
+    fn visit(
+        range: &Handle<SharedCommitRange>,
+        engine: &Handle<SharedExternEngine>,
+        state: Option<Handle<SharedTableState>>,
+    ) -> (Vec<VisitedSummary>, Handle<SharedTableState>) {
+        let (result, mut visits) = summarize(range, engine, state);
+        let OptionalValue::Some(state_at_end) = ok_or_panic(result) else {
+            panic!("a range with summaries has a state at its end version");
+        };
+        // The visitor receives every summary in a single call.
+        assert_eq!(visits.calls.len(), 1);
+        (visits.calls.remove(0), state_at_end)
+    }
+
+    fn version(state: &Handle<SharedTableState>) -> u64 {
+        unsafe { state.as_ref() }.version()
     }
 
     /// A copy of what a record of a schema change holds.
@@ -635,40 +631,22 @@ mod tests {
         visits.calls.push(visited);
     }
 
-    /// Visits `summaries` and returns a copy of what the visitor received in its one call.
-    fn visit(
-        summaries: &Handle<SharedCommitSummaries>,
-        engine: &Handle<SharedExternEngine>,
-    ) -> Vec<VisitedSummary> {
-        let mut visits = Visits::default();
-        let context = std::ptr::NonNull::from(&mut visits).cast();
-        let completed = unsafe {
-            ok_or_panic(visit_commit_summaries(
-                summaries.shallow_copy(),
-                engine.shallow_copy(),
-                Some(context),
-                copy_summaries,
-            ))
-        };
-        assert!(completed);
-        // The visitor receives every summary in a single call.
-        assert_eq!(visits.calls.len(), 1);
-        visits.calls.remove(0)
-    }
-
     #[tokio::test]
     async fn visitor_receives_one_summary_per_commit() {
         let (engine, range) = setup(&[CREATE, ADD_COLUMN, WRITE], 1).await;
-        let summaries = ok_or_panic(summarize(&range, &engine, state_at(&engine, 0)));
+        // The commits have no in-commit timestamp, so their timestamps are those of their files,
+        // which the Rust API reports.
+        let timestamps = {
+            let engine = unsafe { engine.as_ref() }.engine();
+            let snapshot = Snapshot::builder_for(TABLE_ROOT).at_version(0);
+            let before = snapshot.build(engine.as_ref()).unwrap().table_state();
+            let summaries =
+                unsafe { range.as_ref() }.commit_summaries(engine.as_ref(), Some(&before));
+            Vec::from_iter(summaries.unwrap().iter().map(CommitSummary::timestamp))
+        };
 
-        let visited = visit(&summaries, &engine);
+        let (visited, state_at_end) = visit(&range, &engine, Some(state_at(&engine, 0)));
 
-        // The commits have no in-commit timestamp, so their timestamps are those of their files.
-        let timestamps = Vec::from_iter(
-            unsafe { summaries.as_ref() }
-                .iter()
-                .map(CommitSummary::timestamp),
-        );
         // The first commit of the range adds a column, which the state before the range tells.
         // The second changes nothing. The table has neither partition columns nor row tracking.
         let added = VisitedChange::added(&["value"]);
@@ -701,45 +679,66 @@ mod tests {
             },
         ];
         assert_eq!(visited, expected);
+        assert_eq!(version(&state_at_end), 2);
 
         unsafe {
-            free_commit_summaries(summaries);
+            free_table_state(state_at_end);
             free_commit_range(range);
             free_engine(engine);
         }
     }
 
     #[tokio::test]
-    async fn state_after_a_commit_is_the_state_before_the_next_range() {
+    async fn state_at_the_end_of_a_range_is_the_state_before_the_next_range() {
         let (engine, first) = setup(&[CREATE, ADD_COLUMN], 1).await;
-        let first_summaries = ok_or_panic(summarize(&first, &engine, state_at(&engine, 0)));
+        let (_, state) = visit(&first, &engine, Some(state_at(&engine, 0)));
+        // The state borrows from none of the inputs of the call that returned it.
+        unsafe {
+            free_commit_range(first);
+            free_engine(engine);
+        }
         // The second range starts after the first one, on a table with one more commit.
-        let (engine_with_write, second) = setup(&[CREATE, ADD_COLUMN, WRITE], 2).await;
+        let (engine, second) = setup(&[CREATE, ADD_COLUMN, WRITE], 2).await;
 
-        let state = unsafe { commit_summaries_table_state(first_summaries.shallow_copy(), 0) };
-        let OptionalValue::Some(state) = state else {
-            panic!("the first range has one summary");
-        };
-        // The state does not borrow from the summaries.
-        unsafe { free_commit_summaries(first_summaries) };
-        let second_summaries = ok_or_panic(summarize(&second, &engine_with_write, state));
+        let (visited, state_at_end) = visit(&second, &engine, Some(state));
 
         // The column that the first range added is part of the state, so it is not added again.
-        let visited = visit(&second_summaries, &engine_with_write);
         assert_eq!(visited.len(), 1);
         assert_eq!(visited[0].version, 2);
         assert_eq!(visited[0].schema_changes, []);
-
-        let no_summary =
-            unsafe { commit_summaries_table_state(second_summaries.shallow_copy(), 1) };
-        assert!(matches!(no_summary, OptionalValue::None));
+        assert_eq!(version(&state_at_end), 2);
 
         unsafe {
-            free_commit_summaries(second_summaries);
-            free_commit_range(first);
+            free_table_state(state_at_end);
             free_commit_range(second);
             free_engine(engine);
-            free_engine(engine_with_write);
+        }
+    }
+
+    #[tokio::test]
+    async fn descending_range_returns_the_state_at_its_end_version() {
+        let (engine, ascending) = setup(&[CREATE, ADD_COLUMN, WRITE], 1).await;
+        unsafe { free_commit_range(ascending) };
+        // The FFI builder has no ordering option, so the Rust API builds the descending range.
+        let range: Handle<SharedCommitRange> = {
+            let engine = unsafe { engine.as_ref() }.engine();
+            let builder = CommitRange::builder_for(TABLE_ROOT, 1)
+                .with_end_version(2)
+                .with_ordering(CommitOrdering::DescendingOrder);
+            Arc::new(builder.build(engine.as_ref()).unwrap()).into()
+        };
+
+        let (visited, state_at_end) = visit(&range, &engine, Some(state_at(&engine, 0)));
+
+        // The summary of the end version comes first, and its state is the one returned.
+        let versions = Vec::from_iter(visited.iter().map(|summary| summary.version));
+        assert_eq!(versions, [2, 1]);
+        assert_eq!(version(&state_at_end), 2);
+
+        unsafe {
+            free_table_state(state_at_end);
+            free_commit_range(range);
+            free_engine(engine);
         }
     }
 
@@ -748,29 +747,26 @@ mod tests {
         let (engine, range) = setup(&[CREATE, ADD_COLUMN], 0).await;
 
         // No version precedes version 0, so the state at version 0 cannot be the one before the
-        // range.
+        // range. The call fails before it calls the visitor.
+        let (with_state, visits) = summarize(&range, &engine, Some(state_at(&engine, 0)));
+        assert!(visits.calls.is_empty());
         assert_extern_result_error_contains(
-            summarize(&range, &engine, state_at(&engine, 0)),
+            with_state,
             FFIKernelError::CommitRangeError,
             "a commit range that starts at version 0 has no version before it",
         );
 
-        let summaries = unsafe {
-            ok_or_panic(commit_range_get_commit_summaries_from_version_zero(
-                range.shallow_copy(),
-                engine.shallow_copy(),
-            ))
-        };
+        let (visited, state_at_end) = visit(&range, &engine, None);
 
         // The first commit adds the column that it creates the table with, and the second
         // commit adds one more.
         let added = |name: &str| vec![VisitedChange::added(&[name])];
-        let visited = visit(&summaries, &engine);
         let changes = Vec::from_iter(visited.into_iter().map(|summary| summary.schema_changes));
         assert_eq!(changes, [added("id"), added("value")]);
+        assert_eq!(version(&state_at_end), 1);
 
         unsafe {
-            free_commit_summaries(summaries);
+            free_table_state(state_at_end);
             free_commit_range(range);
             free_engine(engine);
         }
@@ -780,13 +776,10 @@ mod tests {
     async fn range_with_a_later_start_version_needs_the_state_before_it() {
         let (engine, range) = setup(&[CREATE, WRITE], 1).await;
 
-        let without_state = unsafe {
-            commit_range_get_commit_summaries_from_version_zero(
-                range.shallow_copy(),
-                engine.shallow_copy(),
-            )
-        };
+        let (without_state, visits) = summarize(&range, &engine, None);
 
+        // The call fails before it calls the visitor.
+        assert!(visits.calls.is_empty());
         assert_extern_result_error_contains(
             without_state,
             FFIKernelError::CommitRangeError,
