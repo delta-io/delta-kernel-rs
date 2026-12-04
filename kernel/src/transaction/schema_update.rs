@@ -1052,6 +1052,21 @@ mod tests {
     }
 
     #[rstest]
+    #[case::not_an_object(MetadataValue::from("x"))]
+    #[case::id_is_not_a_number(MetadataValue::Other(json!({ "c.element": "x" })))]
+    fn invalid_nested_id_annotations_are_rejected(#[case] value: MetadataValue) {
+        // GIVEN a nested ID annotation that is not an object of numbers
+        let field = field_with_id(1, &[])
+            .add_metadata([(ColumnMetadataKey::ColumnMappingNestedIds.as_ref(), value)]);
+
+        // WHEN Kernel reads the nested IDs
+        let result = nested_ids(&field);
+
+        // THEN Kernel rejects the annotation
+        assert!(matches!(result, Err(KernelError::Schema(m)) if m.contains("invalid")));
+    }
+
+    #[rstest]
     #[case::omitted_default_is_removed(&[], None)]
     #[case::same_default_is_kept(&[("CURRENT_DEFAULT", "'a'")], Some("'a'"))]
     #[case::changed_default_is_used(&[("CURRENT_DEFAULT", "'b'")], Some("'b'"))]
@@ -1089,6 +1104,7 @@ mod tests {
     ) -> ValidationContext<'_> {
         ValidationContext {
             column_mapping_mode: ColumnMappingMode::Name,
+            requires_nested_ids: false,
             partition_columns: HashSet::new(),
             clustering_columns: Vec::new(),
             stats_columns,
