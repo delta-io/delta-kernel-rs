@@ -151,7 +151,7 @@
 ### Experimental and internal API migration
 
 - With `declarative-plans`, implement `EngineData::is_null` with one logical null flag per row,
-  including null ancestors. C callers must pass `FfiPlanExecutorCapabilities` to
+for the selected column itself. Do not combine ancestor null masks; callers must check parent structs separately. C callers must pass `FfiPlanExecutorCapabilities` to
   `get_plan_executor`. Pass `Full` to retain declarative protocol and metadata replay, or `IoOnly`
   for imperative replay ([#3959]), ([#3977]).
 - Extend declarative executors for `Operator::PrefixSum`, `Operator::WriteParquet`, and
