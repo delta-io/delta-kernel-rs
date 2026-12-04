@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 use delta_kernel_derive::internal_api;
+use simd_json::prelude::{ValueAsMutObject, ValueAsScalar};
 use tracing::instrument;
 
 use super::{Imperative, Transaction, UpdateTable};
@@ -495,6 +496,7 @@ struct DvMatchVisitor<'a> {
     /// Matched rows carry the new DV and their original stats with `tightBounds` forced to
     /// `false`.
     new_entries: Vec<DvUpdateEntry>,
+    stats_json_buffers: simd_json::Buffers,
     /// Indexes of rows that matched a file path in dv_update. These must be in
     /// ascending order
     matched_file_indexes: Vec<usize>,
@@ -512,6 +514,8 @@ impl<'a> DvMatchVisitor<'a> {
         Self {
             dv_updates,
             new_entries: Vec::new(),
+            // BorrowedValue is recursive; match serde_json::Value's observed depth boundary.
+            stats_json_buffers: simd_json::Buffers::with_max_depth(128, 127),
             matched_file_indexes: Vec::new(),
         }
     }
@@ -557,7 +561,25 @@ impl FilteredRowVisitor for DvMatchVisitor<'_> {
                          deletion vectors require an accurate {NUM_RECORDS}"
                     ))
                 })?;
-                let mut parsed: serde_json::Value = serde_json::from_str(&stats).map_err(|e| {
+                let mut stats_bytes = stats.as_bytes().to_vec();
+                let parsed_result = match simd_json::to_tape_with_buffers(
+                    &mut stats_bytes,
+                    &mut self.stats_json_buffers,
+                ) {
+                    Ok(tape)
+                        if crate::utils::simd_json_tape_has_single_root(&tape)
+                            && !crate::utils::simd_json_contains_negative_zero_integer(
+                                stats.as_bytes(),
+                                self.stats_json_buffers.structural_indexes(),
+                            ) =>
+                    {
+                        tape.deserialize()
+                            .map_err(|e| e.to_string())
+                            .or_else(|_| serde_json::from_str(&stats).map_err(|e| e.to_string()))
+                    }
+                    _ => serde_json::from_str(&stats).map_err(|e| e.to_string()),
+                };
+                let mut parsed: simd_json::BorrowedValue<'_> = parsed_result.map_err(|e| {
                     KernelError::generic(format!(
                         "update_deletion_vectors: stats for {path} is not valid JSON: {e}"
                     ))
@@ -569,7 +591,7 @@ impl FilteredRowVisitor for DvMatchVisitor<'_> {
                 })?;
                 if stats_obj
                     .get(NUM_RECORDS)
-                    .and_then(serde_json::Value::as_u64)
+                    .and_then(ValueAsScalar::as_u64)
                     .is_none()
                 {
                     return Err(KernelError::generic(format!(
@@ -580,15 +602,17 @@ impl FilteredRowVisitor for DvMatchVisitor<'_> {
 
                 // Widen tightBounds to false (unless already false) instead of recomputing the
                 // stats.
-                let already_wide = stats_obj
-                    .get(TIGHT_BOUNDS)
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(false);
+                let already_wide =
+                    stats_obj.get(TIGHT_BOUNDS).and_then(ValueAsScalar::as_bool) == Some(false);
                 let new_stats = if already_wide {
+                    drop(parsed);
                     stats
                 } else {
-                    stats_obj.insert(TIGHT_BOUNDS.to_string(), serde_json::Value::Bool(false));
-                    serde_json::to_string(&parsed).map_err(|e| {
+                    stats_obj.insert(
+                        TIGHT_BOUNDS.into(),
+                        simd_json::BorrowedValue::Static(simd_json::StaticNode::Bool(false)),
+                    );
+                    simd_json::serde::to_string(&parsed).map_err(|e| {
                         KernelError::generic(format!(
                             "update_deletion_vectors: failed to re-serialize stats for {path}: {e}"
                         ))
@@ -673,6 +697,20 @@ mod tests {
     #[case::stats_missing_num_records(Some("{}"), &[], Some(NUM_RECORDS))]
     #[case::stats_not_json_object(Some("5"), &[], Some("not a JSON object"))]
     #[case::stats_invalid_json(Some("{not json"), &[], Some("not valid JSON"))]
+    #[case::stats_num_records_overflow(
+        Some(r#"{"numRecords":18446744073709551616}"#),
+        &[],
+        Some(NUM_RECORDS),
+    )]
+    #[case::stats_num_records_negative(Some(r#"{"numRecords":-1}"#), &[], Some(NUM_RECORDS))]
+    #[case::stats_num_records_negative_zero(Some(r#"{"numRecords":-0}"#), &[], Some(NUM_RECORDS))]
+    #[case::stats_num_records_fractional(
+        Some(r#"{"numRecords":10.0}"#),
+        &[],
+        Some(NUM_RECORDS),
+    )]
+    #[case::stats_trailing_object(Some(r#"{"numRecords":10} {}"#), &[], Some("not valid JSON"))]
+    #[case::stats_trailing_scalar(Some(r#"{"numRecords":10} 0"#), &[], Some("not valid JSON"))]
     #[case::stats_with_num_records(Some(r#"{"numRecords":10}"#), &[], None)]
     #[case::extra_columns_dont_shift_indexes(
         Some(r#"{"numRecords":10}"#),
@@ -684,11 +722,14 @@ mod tests {
         #[case] extra_columns: &[&str],
         #[case] expected_err: Option<&str>,
     ) {
+        // GIVEN: a matched file row with valid, invalid, or non-single-root stats JSON.
         let dv_updates = dv_updates_for(TEST_PATH);
         let mut visitor = DvMatchVisitor::new(&dv_updates);
         let data = make_scan_metadata_row(TEST_PATH, stats, extra_columns);
 
+        // WHEN: the visitor validates its stats before applying the deletion vector.
         let result = visitor.visit_rows_of(&data);
+        // THEN: malformed stats and invalid record counts retain the expected error category.
         match expected_err {
             Some(sub_str) => {
                 let msg = result.expect_err("expected error").to_string();
@@ -699,6 +740,82 @@ mod tests {
                 result.expect("validation should pass");
                 assert_eq!(visitor.matched_file_indexes, vec![0]);
             }
+        }
+    }
+
+    #[rstest]
+    #[case::tight_bounds_false(" { \"numRecords\":10, \"tightBounds\":false } ", true)]
+    #[case::tight_bounds_missing(
+        r#"{"numRecords":10,"nested":{"values":[true,null,3.25]},"escaped":"quote \" slash \\ snowman \u2603","unknownHuge":18446744073709551616}"#,
+        false,
+    )]
+    #[case::tight_bounds_true(r#"{"numRecords":10,"tightBounds":true}"#, false)]
+    #[case::unknown_negative_zero_rewritten(
+        r#"{"numRecords":10,"tightBounds":true,"unknown":-0}"#,
+        false
+    )]
+    #[case::unknown_negative_zero_preserved(
+        r#"{"numRecords":10,"tightBounds":false,"unknown":-0}"#,
+        true
+    )]
+    #[case::duplicate_num_records(r#"{"numRecords":1,"numRecords":2}"#, false)]
+    #[case::maximum_num_records(r#"{"numRecords":18446744073709551615,"tightBounds":false}"#, true)]
+    #[case::duplicate_tight_bounds_last_false(
+        r#"{"numRecords":10,"tightBounds":true,"tightBounds":false}"#,
+        true
+    )]
+    #[case::duplicate_tight_bounds_last_true(
+        r#"{"numRecords":10,"tightBounds":false,"tightBounds":true}"#,
+        false
+    )]
+    fn dv_match_visitor_rewrites_stats_with_borrowed_parser(
+        #[case] stats: &str,
+        #[case] expect_original_bytes: bool,
+    ) {
+        // GIVEN: stats with arbitrary fields and duplicate keys that follow last-key semantics.
+        let mut expected: serde_json::Value = serde_json::from_str(stats).unwrap();
+        let was_already_wide = expected[TIGHT_BOUNDS].as_bool() == Some(false);
+        expected[TIGHT_BOUNDS] = serde_json::Value::Bool(false);
+
+        let dv_updates = dv_updates_for(TEST_PATH);
+        let mut visitor = DvMatchVisitor::new(&dv_updates);
+        let data = make_scan_metadata_row(TEST_PATH, Some(stats), &[]);
+
+        // WHEN: the matched file stats are validated and widened.
+        visitor
+            .visit_rows_of(&data)
+            .expect("valid stats should pass validation");
+        assert_eq!(visitor.matched_file_indexes, vec![0]);
+        let Scalar::String(updated) = &visitor.new_entries[0].stats else {
+            panic!("expected updated stats string");
+        };
+
+        // THEN: all fields retain their values, and already-wide input keeps its exact bytes.
+        let actual: serde_json::Value = serde_json::from_str(updated).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(expect_original_bytes, was_already_wide);
+        if expect_original_bytes {
+            assert_eq!(updated, stats);
+        }
+    }
+
+    #[test]
+    fn dv_match_visitor_depth_limit_matches_serde_json() {
+        let dv_updates = dv_updates_for(TEST_PATH);
+        for depth in 126..=130 {
+            // GIVEN: stats with nesting near the materialized JSON parser's recursion limit.
+            let stats = format!(
+                "{{\"numRecords\":10,\"tightBounds\":false,\"nested\":{}0{}}}",
+                "[".repeat(depth),
+                "]".repeat(depth)
+            );
+            let expected = serde_json::from_str::<serde_json::Value>(&stats).is_ok();
+            let mut visitor = DvMatchVisitor::new(&dv_updates);
+            let data = make_scan_metadata_row(TEST_PATH, Some(&stats), &[]);
+            // WHEN: the DV visitor validates the stats through its bounded parser.
+            let actual = visitor.visit_rows_of(&data).is_ok();
+            // THEN: acceptance matches serde_json at the nesting boundary.
+            assert_eq!(actual, expected, "nesting depth {depth}");
         }
     }
 

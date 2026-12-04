@@ -374,7 +374,12 @@ impl WriteState {
     /// Returns an error if the bytes contain an unsupported format version or do not contain a
     /// valid serialized write state.
     pub fn decode(bytes: &[u8]) -> KernelResult<Arc<Self>> {
-        let wire: DecodedWriteStateWire = serde_json::from_slice(bytes)?;
+        // SIMD setup outweighs its throughput gain for compact serialized write states.
+        let wire: DecodedWriteStateWire = if bytes.len() < 1_024 {
+            serde_json::from_slice(bytes)?
+        } else {
+            crate::utils::simd_json_from_slice(bytes)?
+        };
         require!(
             wire.version == WRITE_STATE_FORMAT_VERSION,
             KernelError::generic(format!(
@@ -936,6 +941,22 @@ mod tests {
         let encoded: serde_json::Value = serde_json::from_slice(&state.encode().unwrap()).unwrap();
         assert_eq!(encoded["version"], 1);
         assert!(encoded.get("write_state").is_some());
+    }
+
+    #[test]
+    fn write_state_decode_rejects_trailing_json() {
+        let state = partitioned_write_state(
+            ColumnMappingMode::None,
+            false, /* materialize_partition_columns */
+            false, /* randomize_file_prefixes */
+            2,     /* random_prefix_length */
+            false, /* row_tracking_enabled */
+        );
+        let mut encoded = state.encode().unwrap();
+        encoded.extend_from_slice(b" {}");
+
+        let error = WriteState::decode(&encoded).unwrap_err();
+        assert!(error.to_string().contains("trailing characters"));
     }
 
     #[test]

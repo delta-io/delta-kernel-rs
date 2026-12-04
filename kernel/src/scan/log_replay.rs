@@ -489,8 +489,9 @@ impl ScanLogReplayProcessor {
         state: SerializableScanState,
     ) -> KernelResult<Self> {
         // Deserialize internal state from json
-        let internal_state: InternalScanState = serde_json::from_slice(&state.internal_state_blob)
-            .map_err(KernelError::MalformedJson)?;
+        let internal_state: InternalScanState =
+            crate::utils::simd_json_from_slice(&state.internal_state_blob)
+                .map_err(KernelError::MalformedJson)?;
         if let Some(schemas) = &internal_state.physical_stats_schemas {
             schemas.validate()?;
         }
@@ -2422,7 +2423,33 @@ mod tests {
             seen_file_keys: HashSet::new(),
             checkpoint_info,
         };
-        assert!(ScanLogReplayProcessor::from_serializable_state(&engine, invalid_state).is_err());
+        let error = ScanLogReplayProcessor::from_serializable_state(&engine, invalid_state)
+            .err()
+            .unwrap();
+        assert!(matches!(
+            error.without_backtrace(),
+            KernelError::MalformedJson(_)
+        ));
+    }
+
+    #[test]
+    fn test_serialization_rejects_trailing_json_in_internal_blob() {
+        // GIVEN: an otherwise valid serialized scan state with a second JSON root.
+        let engine = SyncEngine::new();
+        let mut state = processor_with_dv_normalization_root(&engine, None)
+            .into_serializable_state()
+            .unwrap();
+        state.internal_state_blob.extend_from_slice(b" {}");
+
+        // WHEN: the processor restores its internal state.
+        let error = ScanLogReplayProcessor::from_serializable_state(&engine, state)
+            .err()
+            .unwrap();
+        // THEN: the trailing object is rejected as malformed JSON.
+        assert!(matches!(
+            error.without_backtrace(),
+            KernelError::MalformedJson(_)
+        ));
     }
 
     #[test]
@@ -2464,6 +2491,7 @@ mod tests {
 
     #[test]
     fn deserialize_internal_state_with_extry_fields_fails() {
+        // GIVEN: a serialized internal state with an unknown field.
         let schema: SchemaRef = schema_ref! { nullable "id": INTEGER };
         let invalid_internal_state = InternalScanState {
             logical_schema: schema.clone(),
@@ -2484,10 +2512,23 @@ mod tests {
         let blob = serde_json::to_string(&invalid_internal_state).unwrap();
         let mut obj: serde_json::Value = serde_json::from_str(&blob).unwrap();
         obj["new_field"] = serde_json::json!("my_new_value");
-        let invalid_blob = obj.to_string();
-
-        let res: KernelResult<InternalScanState, _> = serde_json::from_str(&invalid_blob);
-        assert_result_error_with_message(res, "unknown field");
+        let engine = SyncEngine::new();
+        let state = SerializableScanState {
+            predicate: None,
+            internal_state_blob: obj.to_string().into_bytes(),
+            seen_file_keys: HashSet::new(),
+            checkpoint_info: test_checkpoint_info(),
+        };
+        // WHEN: the processor restores the state through its production decoder.
+        let error = ScanLogReplayProcessor::from_serializable_state(&engine, state)
+            .err()
+            .unwrap();
+        // THEN: the unknown field remains rejected with the malformed-JSON error class.
+        assert!(matches!(
+            error.without_backtrace(),
+            KernelError::MalformedJson(_)
+        ));
+        assert!(error.to_string().contains("unknown field `new_field`"));
     }
 
     #[test]

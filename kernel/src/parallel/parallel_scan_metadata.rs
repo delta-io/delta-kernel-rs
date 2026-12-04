@@ -238,7 +238,7 @@ impl ParallelState {
     #[allow(unused)]
     pub fn from_bytes(engine: &dyn Engine, bytes: &[u8]) -> KernelResult<Self> {
         let state: SerializableScanState =
-            serde_json::from_slice(bytes).map_err(KernelError::MalformedJson)?;
+            crate::utils::simd_json_from_slice(bytes).map_err(KernelError::MalformedJson)?;
         Self::from_serializable_state(engine, state)
     }
 }
@@ -289,6 +289,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::ParallelState;
+    use crate::KernelError;
     use crate::engine::sync::SyncEngine;
     use crate::log_segment::CheckpointReadInfo;
     use crate::metrics::{MetricEvent, ScanType, TableType};
@@ -346,5 +347,74 @@ mod tests {
             .expect("ScanMetadataCompleted emitted");
         assert_eq!(event.table_type, TableType::CatalogManaged);
         assert_eq!(event.scan_type, ScanType::ParallelPhase);
+    }
+
+    #[test]
+    fn parallel_state_bytes_round_trip_and_reject_trailing_json() {
+        // GIVEN: a parallel scan state with a valid serialized processor.
+        let engine = SyncEngine::new();
+        let schema: SchemaRef = schema_ref! { nullable "id": INTEGER };
+        let state_info = Arc::new(StateInfo {
+            logical_schema: schema.clone(),
+            physical_schema: schema,
+            physical_predicate: PhysicalPredicate::None,
+            transform_spec: None,
+            column_mapping_mode: ColumnMappingMode::None,
+            physical_stats_schemas: None,
+            physical_partition_schema: None,
+            eligible_physical_stats_columns: HashSet::new(),
+            requested_physical_stats_columns: Vec::new(),
+            is_catalog_managed: false,
+            skip_row_transforms: false,
+            dv_normalization_root: None,
+        });
+        let processor = ScanLogReplayProcessor::new(
+            &engine,
+            state_info,
+            CheckpointReadInfo::without_stats_parsed(),
+            ScanStatsOptions::default(),
+            ScanPartitionValuesOptions::default(),
+        )
+        .unwrap();
+        let state = ParallelState::from_serializable_state(
+            &engine,
+            processor.into_serializable_state().unwrap(),
+        )
+        .unwrap();
+        let expected_schema = state.file_read_schema();
+        let bytes = state.into_bytes().unwrap();
+
+        // WHEN: a worker reconstructs the state from the encoded bytes.
+        let decoded = ParallelState::from_bytes(&engine, &bytes).unwrap();
+        // THEN: the reconstructed read schema matches the original state.
+        assert_eq!(decoded.file_read_schema(), expected_schema);
+
+        // WHEN: the outer state contains an unknown field.
+        let mut with_unknown_field: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        with_unknown_field["new_field"] = serde_json::json!(true);
+        let error =
+            ParallelState::from_bytes(&engine, &serde_json::to_vec(&with_unknown_field).unwrap())
+                .err()
+                .unwrap();
+        assert!(matches!(
+            error.without_backtrace(),
+            KernelError::MalformedJson(_)
+        ));
+        assert!(error.to_string().contains("unknown field `new_field`"));
+
+        // THEN: trailing values and malformed JSON retain the malformed-JSON error class.
+        let mut trailing = bytes;
+        trailing.extend_from_slice(b" {}");
+        let error = ParallelState::from_bytes(&engine, &trailing).err().unwrap();
+        assert!(matches!(
+            error.without_backtrace(),
+            KernelError::MalformedJson(_)
+        ));
+
+        let error = ParallelState::from_bytes(&engine, b"{").err().unwrap();
+        assert!(matches!(
+            error.without_backtrace(),
+            KernelError::MalformedJson(_)
+        ));
     }
 }

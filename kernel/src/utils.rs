@@ -7,9 +7,13 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use delta_kernel_derive::internal_api;
+use serde::de::DeserializeOwned;
 use url::Url;
 
 use crate::{FileSize, KernelError, KernelResult};
+
+// Match serde_json's default recursion cap; simd-json defaults to a deeper nesting limit.
+const SERDE_JSON_MAX_DEPTH: usize = 127;
 
 /// Phantom type parameter `T`: The containing type mentions but does not own any instance of `T`.
 ///
@@ -31,6 +35,80 @@ macro_rules! require {
 }
 
 pub(crate) use require;
+
+/// Deserializes owned JSON values with simd-json, falling back to serde_json's errors when needed.
+pub(crate) fn simd_json_from_slice<T>(bytes: &[u8]) -> serde_json::Result<T>
+where
+    T: DeserializeOwned,
+{
+    let mut buffers = simd_json::Buffers::with_max_depth(bytes.len(), SERDE_JSON_MAX_DEPTH);
+    simd_json_from_slice_with_buffers(bytes, &mut buffers)
+}
+
+/// Deserializes an owned value using reusable SIMD buffers and serde_json-compatible fallbacks.
+pub(crate) fn simd_json_from_slice_with_buffers<T>(
+    bytes: &[u8],
+    buffers: &mut simd_json::Buffers,
+) -> serde_json::Result<T>
+where
+    T: DeserializeOwned,
+{
+    let mut input = bytes.to_vec();
+    let Ok(tape) = simd_json::to_tape_with_buffers(&mut input, buffers) else {
+        return serde_json::from_slice(bytes);
+    };
+
+    if !simd_json_tape_has_single_root(&tape)
+        || simd_json_contains_negative_zero_integer(bytes, buffers.structural_indexes())
+    {
+        return serde_json::from_slice(bytes);
+    }
+
+    tape.deserialize()
+        .or_else(|_| serde_json::from_slice(bytes))
+}
+
+/// Returns whether a tape contains exactly one complete JSON root.
+pub(crate) fn simd_json_tape_has_single_root(tape: &simd_json::Tape<'_>) -> bool {
+    let Some(root) = tape.0.first() else {
+        return false;
+    };
+    let root_node_count = match root {
+        simd_json::Node::Object { count, .. } | simd_json::Node::Array { count, .. } => {
+            count.saturating_add(1)
+        }
+        _ => 1,
+    };
+    tape.0.len() == root_node_count
+}
+
+/// Checks number starts from stage-1 indexes, which exclude string interiors.
+///
+/// The bytes must be the original input corresponding to the supplied parser indexes.
+pub(crate) fn simd_json_contains_negative_zero_integer(
+    bytes: &[u8],
+    structural_indexes: &[u32],
+) -> bool {
+    if !bytes.contains(&b'-') {
+        return false;
+    }
+
+    structural_indexes.iter().any(|&index| {
+        let Ok(start) = usize::try_from(index) else {
+            return false;
+        };
+        if bytes.get(start) != Some(&b'-') {
+            return false;
+        }
+        let Some(end) = start.checked_add(2) else {
+            return false;
+        };
+        bytes.get(start..end) == Some(&b"-0"[..])
+            && bytes.get(end).is_none_or(|next| {
+                matches!(next, b',' | b']' | b'}' | b' ' | b'\t' | b'\n' | b'\r')
+            })
+    })
+}
 
 /// Dual of the `FromIterator` trait, similar to how `Into` is the dual of `From`. It is
 /// automatically implemented for any iterable whose items collect into `T`, and can drastically
@@ -267,7 +345,88 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Debug;
+
+    use serde::Deserialize;
+    use serde::de::DeserializeOwned;
+
     use super::*;
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(deny_unknown_fields)]
+    struct TestJson {
+        id: i64,
+        values: Vec<i64>,
+    }
+
+    fn assert_matches_serde_json<T>(bytes: &[u8])
+    where
+        T: Debug + DeserializeOwned + PartialEq,
+    {
+        let mut buffers = simd_json::Buffers::with_max_depth(bytes.len(), SERDE_JSON_MAX_DEPTH);
+        match (
+            serde_json::from_slice::<T>(bytes),
+            simd_json_from_slice_with_buffers::<T>(bytes, &mut buffers),
+        ) {
+            (Ok(expected), Ok(actual)) => assert_eq!(actual, expected),
+            (Err(expected), Err(actual)) => {
+                assert_eq!(actual.classify(), expected.classify());
+                assert_eq!(actual.to_string(), expected.to_string());
+            }
+            (expected, actual) => panic!("parsers disagree: {expected:?} vs {actual:?}"),
+        }
+    }
+
+    #[test]
+    fn simd_json_from_slice_matches_serde_json_values_and_errors() {
+        // GIVEN: typed values with duplicate fields, bad numbers, or trailing JSON.
+        // WHEN: each parser decodes the value.
+        // THEN: successful values and error class/message match.
+        for input in [
+            &br#"{"id":9223372036854775807,"values":[-9223372036854775808,0,1]}"#[..],
+            &b" { \"id\" : 1 , \"values\" : [2, 3] }  \n\t"[..],
+            &br#"{"id":1,"id":2,"values":[]}"#[..],
+            &br#"{"id":1,"values":[],"extra":true}"#[..],
+            &br#"{"id":9223372036854775808,"values":[]}"#[..],
+            &br#"{"id":1.5,"values":[]}"#[..],
+            &br#"{"id":1,"values":[]} {}"#[..],
+            &br#"{"id":1,"values":[]"#[..],
+            &b"{\xff}"[..],
+        ] {
+            assert_matches_serde_json::<TestJson>(input);
+        }
+        // GIVEN: untyped numbers and duplicate object keys.
+        // WHEN: each parser decodes serde_json::Value.
+        // THEN: numeric and duplicate-key behavior matches serde_json.
+        for input in [
+            &b"9007199254740993"[..],
+            &b"-9223372036854775809"[..],
+            &b"18446744073709551616"[..],
+            &b"-0"[..],
+            &br#"{"negative_zero":-0}"#[..],
+            &br#"{"text":"-0 and \"quoted\" text"}"#[..],
+            &b"-0.0"[..],
+            &b"-0e0"[..],
+            &b"1e100"[..],
+            &b"1e400"[..],
+            &br#"{"key":1,"key":2}"#[..],
+        ] {
+            assert_matches_serde_json::<serde_json::Value>(input);
+        }
+    }
+
+    #[test]
+    fn simd_json_from_slice_matches_serde_json_depth_errors() {
+        // GIVEN: arrays and objects around serde_json's default recursion limit.
+        for depth in 126..=130 {
+            let array = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+            let object = format!("{}0{}", "{{\"value\": ".repeat(depth), "}".repeat(depth));
+            // WHEN: both parsers deserialize each nested value.
+            // THEN: accepted values and recursion errors match serde_json.
+            assert_matches_serde_json::<serde_json::Value>(array.as_bytes());
+            assert_matches_serde_json::<serde_json::Value>(object.as_bytes());
+        }
+    }
 
     #[test]
     fn test_path_parsing() {
