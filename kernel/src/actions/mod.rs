@@ -19,6 +19,7 @@ use crate::amt_path_util::amt_manifest_filemeta;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::expressions::ArrayData;
 use crate::expressions::{Scalar, StructData};
+use crate::schema::derive_macro_utils::StructDataFields;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::schema::{ArrayType, DataType, schema};
 use crate::schema::{
@@ -2024,6 +2025,36 @@ pub(crate) struct Sidecar {
     pub tags: Option<HashMap<String, String>>,
 }
 
+impl TryFrom<StructData> for Sidecar {
+    type Error = KernelError;
+
+    fn try_from(data: StructData) -> KernelResult<Self> {
+        let mut fields = StructDataFields::try_new(data, Self::schema_ref())?;
+        let value = Self {
+            path: fields.take_field("path")?,
+            size_in_bytes: fields.take_field("sizeInBytes")?,
+            modification_time: fields.take_field("modificationTime")?,
+            tags: fields
+                .take_field::<Option<HashMap<String, Option<String>>>>("tags")?
+                .map(|tags| {
+                    tags.into_iter()
+                        .filter_map(|(key, value)| value.map(|value| (key, value)))
+                        .collect()
+                }),
+        };
+        fields.finish()?;
+        Ok(value)
+    }
+}
+
+impl TryFrom<Scalar> for Sidecar {
+    type Error = KernelError;
+
+    fn try_from(value: Scalar) -> KernelResult<Self> {
+        Self::try_from(StructData::try_from(value)?)
+    }
+}
+
 impl Sidecar {
     /// Creates a sidecar action.
     #[internal_api]
@@ -2076,6 +2107,34 @@ pub(crate) struct CheckpointMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[allow_null_container_values]
     pub(crate) tags: Option<HashMap<String, String>>,
+}
+
+impl TryFrom<StructData> for CheckpointMetadata {
+    type Error = KernelError;
+
+    fn try_from(data: StructData) -> KernelResult<Self> {
+        let mut fields = StructDataFields::try_new(data, Self::schema_ref())?;
+        let value = Self {
+            version: fields.take_field("version")?,
+            tags: fields
+                .take_field::<Option<HashMap<String, Option<String>>>>("tags")?
+                .map(|tags| {
+                    tags.into_iter()
+                        .filter_map(|(key, value)| value.map(|value| (key, value)))
+                        .collect()
+                }),
+        };
+        fields.finish()?;
+        Ok(value)
+    }
+}
+
+impl TryFrom<Scalar> for CheckpointMetadata {
+    type Error = KernelError;
+
+    fn try_from(value: Scalar) -> KernelResult<Self> {
+        Self::try_from(StructData::try_from(value)?)
+    }
 }
 
 impl CheckpointMetadata {
