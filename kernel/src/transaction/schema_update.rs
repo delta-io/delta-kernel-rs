@@ -1,0 +1,781 @@
+//! Changes the schema of a table to a target schema that the caller supplies.
+//!
+//! Kernel matches the fields of the two schemas by column mapping ID, so the table must
+//! use column mapping. [`SchemaDiff`] finds the changes, [`validate_schema_diff`] checks
+//! them, and [`AnnotationReconciler`] keeps the Delta-managed annotations of fields that
+//! stay.
+
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use crate::expressions::ColumnName;
+use crate::schema::diff::{FieldChange, FieldChangeType, FieldUpdate, SchemaDiff};
+use crate::schema::validation::validate_schema;
+use crate::schema::{ColumnMetadataKey, DataType, MetadataValue, StructField, StructType};
+use crate::table_configuration::TableConfiguration;
+use crate::table_features::{
+    ColumnMappingMode, Operation, TableFeature, find_max_column_id_in_schema,
+    physical_to_logical_column_name_and_type, validate_column_mapping_id,
+};
+use crate::transaction::schema_evolution::build_evolved_table_config;
+use crate::transforms::{SchemaTransform, transform_output_type};
+use crate::utils::require;
+use crate::{KernelError, KernelResult, Result};
+
+/// Column annotations that Delta manages. A field that stays can omit them or repeat the
+/// current values. The ID and physical name are not here, because the diff handles them.
+const PROTECTED_ANNOTATIONS: &[ColumnMetadataKey] = &[
+    ColumnMetadataKey::ColumnMappingNestedIds,
+    ColumnMetadataKey::ParquetFieldId,
+    ColumnMetadataKey::ParquetFieldNestedIds,
+    ColumnMetadataKey::GenerationExpression,
+    ColumnMetadataKey::IdentityStart,
+    ColumnMetadataKey::IdentityStep,
+    ColumnMetadataKey::IdentityHighWaterMark,
+    ColumnMetadataKey::IdentityAllowExplicitInsert,
+    ColumnMetadataKey::InternalColumn,
+    ColumnMetadataKey::Invariants,
+    ColumnMetadataKey::MetadataSpec,
+    ColumnMetadataKey::TypeChanges,
+    ColumnMetadataKey::Collations,
+];
+
+/// Column annotations that an added field cannot have.
+const REJECTED_ON_ADD: &[ColumnMetadataKey] = &[
+    ColumnMetadataKey::ColumnMappingNestedIds,
+    ColumnMetadataKey::ParquetFieldNestedIds,
+    ColumnMetadataKey::GenerationExpression,
+    ColumnMetadataKey::CurrentDefault,
+    ColumnMetadataKey::IdentityStart,
+    ColumnMetadataKey::IdentityStep,
+    ColumnMetadataKey::IdentityHighWaterMark,
+    ColumnMetadataKey::IdentityAllowExplicitInsert,
+    ColumnMetadataKey::InternalColumn,
+    ColumnMetadataKey::Invariants,
+    ColumnMetadataKey::MetadataSpec,
+    ColumnMetadataKey::TypeChanges,
+];
+
+/// The Spark existence-default annotation. [`ColumnMetadataKey`] does not include it. Kernel
+/// protects it on a field that stays and rejects it on an added field.
+const EXISTS_DEFAULT: &str = "EXISTS_DEFAULT";
+
+/// Validates the change from the current schema of `table_config` to `target` and returns the
+/// table configuration with the new schema. `physical_clustering_columns` are the physical
+/// paths of the clustering columns, if the table has any.
+pub(crate) fn evolve_table_config_to_schema(
+    table_config: &TableConfiguration,
+    target: &StructType,
+    physical_clustering_columns: Option<&[ColumnName]>,
+) -> Result<TableConfiguration> {
+    let column_mapping_mode = table_config.column_mapping_mode();
+    require!(
+        column_mapping_mode != ColumnMappingMode::None,
+        KernelError::unsupported(
+            "Replacing the table schema requires column mapping to be enabled",
+        )
+        .into()
+    );
+    StructType::ensure_no_metadata_columns(&mut target.fields())?;
+
+    let current = table_config.logical_schema();
+    let stored_max_column_id = table_config
+        .table_properties()
+        .column_mapping_max_column_id
+        .ok_or_else(|| {
+            KernelError::invalid_protocol(
+                "Column mapping is enabled but delta.columnMapping.maxColumnId is not set in \
+                 table properties",
+            )
+        })?;
+    validate_column_mapping_id(stored_max_column_id).map_err(|e| {
+        KernelError::invalid_protocol(format!(
+            "Table property `delta.columnMapping.maxColumnId`: {e}"
+        ))
+    })?;
+    // A writer that does not obey the protocol can leave the property lower than an ID in the
+    // schema. Use the larger value.
+    let current_max_column_id =
+        stored_max_column_id.max(find_max_column_id_in_schema(&current).unwrap_or(0));
+
+    let diff = SchemaDiff::new(&current, target)
+        .map_err(|e| KernelError::schema(format!("Invalid target schema: {e}")))?;
+    let context = ValidationContext::try_new(
+        table_config,
+        &current,
+        physical_clustering_columns,
+        current_max_column_id,
+    )?;
+    validate_schema_diff(&context, &diff)?;
+
+    let mut reconciler = AnnotationReconciler::new(&current)?;
+    let evolved_schema = Arc::new(reconciler.transform_struct(target)?.into_owned());
+    validate_schema(
+        &evolved_schema,
+        column_mapping_mode,
+        table_config.is_feature_enabled(&TableFeature::ChangeDataFeed),
+    )?;
+
+    let new_max_column_id = find_max_column_id_in_schema(&evolved_schema)
+        .unwrap_or(0)
+        .max(current_max_column_id);
+    let evolved = build_evolved_table_config(
+        table_config,
+        evolved_schema,
+        (new_max_column_id != stored_max_column_id).then_some(new_max_column_id),
+    )?;
+    evolved.ensure_operation_supported(Operation::Write)?;
+    Ok(evolved)
+}
+
+// === Validation ===
+
+/// The table state that [`validate_schema_diff`] uses.
+struct ValidationContext<'a> {
+    column_mapping_mode: ColumnMappingMode,
+    /// Lowercase names of the partition columns.
+    partition_columns: HashSet<String>,
+    /// Logical paths of the clustering columns in the current schema.
+    clustering_columns: Vec<ColumnName>,
+    stats_columns: &'a [ColumnName],
+    has_check_constraints: bool,
+    /// `true` if the protocol supports `allowColumnDefaults`.
+    column_defaults_supported: bool,
+    current_max_column_id: i64,
+    /// All physical names in the current schema, at all levels.
+    current_physical_names: HashSet<&'a str>,
+}
+
+impl<'a> ValidationContext<'a> {
+    fn try_new(
+        table_config: &'a TableConfiguration,
+        current: &'a StructType,
+        physical_clustering_columns: Option<&[ColumnName]>,
+        current_max_column_id: i64,
+    ) -> KernelResult<Self> {
+        let column_mapping_mode = table_config.column_mapping_mode();
+        let clustering_columns = physical_clustering_columns
+            .unwrap_or_default()
+            .iter()
+            .map(|physical| {
+                physical_to_logical_column_name_and_type(current, physical, column_mapping_mode)
+                    .map(|(logical, _)| logical)
+            })
+            .collect::<KernelResult<_>>()?;
+        let mut current_physical_names = HashSet::new();
+        try_for_each_schema_field(current, &mut |field| {
+            current_physical_names.insert(field.physical_name(column_mapping_mode));
+            Ok(())
+        })?;
+        Ok(Self {
+            column_mapping_mode,
+            partition_columns: table_config
+                .logical_partition_columns()
+                .iter()
+                .map(|name| name.to_lowercase())
+                .collect(),
+            clustering_columns,
+            stats_columns: table_config
+                .table_properties()
+                .data_skipping_stats_columns
+                .as_deref()
+                .unwrap_or_default(),
+            has_check_constraints: table_config.has_check_constraints(),
+            column_defaults_supported: table_config
+                .is_feature_supported(&TableFeature::AllowColumnDefaults),
+            current_max_column_id,
+            current_physical_names,
+        })
+    }
+
+    fn is_partition_column(&self, path: &ColumnName) -> bool {
+        match path.path() {
+            [name] => self.partition_columns.contains(&name.to_lowercase()),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if `path` is a clustering column or contains one.
+    fn contains_clustering_column(&self, path: &ColumnName) -> bool {
+        self.clustering_columns
+            .iter()
+            .any(|column| is_prefix_ignoring_case(path, column))
+    }
+
+    /// Returns `true` if `path` is in `delta.dataSkippingStatsColumns` or contains a column that
+    /// is in it.
+    fn contains_stats_column(&self, path: &ColumnName) -> bool {
+        self.stats_columns
+            .iter()
+            .any(|column| is_prefix_ignoring_case(path, column))
+    }
+}
+
+/// Validates each change in `diff` and stops at the first error.
+///
+/// Updated fields come first, because a field that moves into an added struct also has an
+/// added ancestor, and the caller must get the error about the move.
+fn validate_schema_diff(context: &ValidationContext<'_>, diff: &SchemaDiff) -> KernelResult<()> {
+    for update in &diff.updated_fields {
+        validate_updated_field(context, update)?;
+    }
+    for removed in &diff.removed_fields {
+        validate_removed_field(context, removed)?;
+    }
+    for added in &diff.added_fields {
+        validate_added_field(context, added)?;
+    }
+    Ok(())
+}
+
+/// Validates an added field and its subtree.
+fn validate_added_field(context: &ValidationContext<'_>, added: &FieldChange) -> KernelResult<()> {
+    let path = &added.path;
+    require!(
+        added.field.is_nullable(),
+        KernelError::schema(format!(
+            "Cannot add non-nullable column '{path}'. Added columns must be nullable because \
+             existing data files do not contain this column."
+        ))
+    );
+    try_for_each_field(&added.field, &mut |field| {
+        validate_added_field_annotations(context, path, field)
+    })
+}
+
+fn validate_added_field_annotations(
+    context: &ValidationContext<'_>,
+    path: &ColumnName,
+    field: &StructField,
+) -> KernelResult<()> {
+    let name = field.name();
+    let id = column_mapping_id(field)?;
+    require!(
+        id > context.current_max_column_id,
+        KernelError::schema(format!(
+            "Cannot add column '{name}' under '{path}': ID {id} must be greater than the \
+             table's current maximum column ID {}",
+            context.current_max_column_id
+        ))
+    );
+    require!(
+        field.has_physical_name_annotation(),
+        KernelError::schema(format!(
+            "Cannot add column '{name}' under '{path}': a column mapping physical name is required"
+        ))
+    );
+    let physical = field.physical_name(context.column_mapping_mode);
+    require!(
+        !physical.is_empty() && !context.current_physical_names.contains(physical),
+        KernelError::schema(format!(
+            "Cannot add column '{name}' under '{path}': physical name '{physical}' is empty or \
+             already used by the table schema"
+        ))
+    );
+    if let Some(key) = field
+        .metadata()
+        .keys()
+        .find(|key| is_rejected_on_add(key.as_str()))
+    {
+        return Err(KernelError::schema(format!(
+            "Cannot add column '{name}' under '{path}': metadata annotation '{key}' is not \
+             supported on added columns"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_removed_field(
+    context: &ValidationContext<'_>,
+    removed: &FieldChange,
+) -> KernelResult<()> {
+    let path = &removed.path;
+    require!(
+        !context.is_partition_column(path),
+        KernelError::schema(format!("Cannot drop partition column '{path}'"))
+    );
+    require!(
+        !context.contains_clustering_column(path),
+        KernelError::schema(format!(
+            "Cannot drop column '{path}': it is or contains a clustering column"
+        ))
+    );
+    require!(
+        !context.contains_stats_column(path),
+        KernelError::schema(format!(
+            "Cannot drop column '{path}': it is or contains a column named by \
+             delta.dataSkippingStatsColumns"
+        ))
+    );
+    require!(
+        !context.has_check_constraints,
+        KernelError::unsupported(format!(
+            "Cannot drop column '{path}': dropping columns is not supported on tables with \
+             CHECK constraints"
+        ))
+    );
+    Ok(())
+}
+
+fn validate_updated_field(
+    context: &ValidationContext<'_>,
+    update: &FieldUpdate,
+) -> KernelResult<()> {
+    let path = &update.path;
+    for change in &update.change_types {
+        match change {
+            FieldChangeType::ParentChanged => {
+                return Err(KernelError::schema(format!(
+                    "Cannot move column '{path}' to a different parent field"
+                )));
+            }
+            FieldChangeType::Renamed => validate_rename(context, update)?,
+            FieldChangeType::NullabilityTightened => {
+                return Err(KernelError::schema(format!(
+                    "Cannot change column '{path}' from nullable to non-nullable"
+                )));
+            }
+            FieldChangeType::ContainerNullabilityTightened => {
+                return Err(KernelError::schema(format!(
+                    "Cannot make the array elements or map values of column '{path}' \
+                     non-nullable"
+                )));
+            }
+            FieldChangeType::TypeChanged => {
+                return Err(KernelError::unsupported(format!(
+                    "Cannot change the type of column '{path}': type changes are not supported"
+                )));
+            }
+            // `AnnotationReconciler` examines the annotations of all fields that stay, including
+            // changes that the diff does not show.
+            FieldChangeType::MetadataChanged => validate_current_default(context, update)?,
+            FieldChangeType::NullabilityLoosened
+            | FieldChangeType::ContainerNullabilityLoosened => {}
+        }
+    }
+    Ok(())
+}
+
+/// A table that does not support `allowColumnDefaults` cannot get a new or a changed default.
+/// Removing a default is always allowed.
+fn validate_current_default(
+    context: &ValidationContext<'_>,
+    update: &FieldUpdate,
+) -> KernelResult<()> {
+    let key = ColumnMetadataKey::CurrentDefault;
+    let after = update.after.get_config_value(&key);
+    require!(
+        context.column_defaults_supported
+            || after.is_none()
+            || after == update.before.get_config_value(&key),
+        KernelError::schema(format!(
+            "Cannot set a default value on column '{}': the table does not support \
+             allowColumnDefaults",
+            update.path
+        ))
+    );
+    Ok(())
+}
+
+fn validate_rename(context: &ValidationContext<'_>, update: &FieldUpdate) -> KernelResult<()> {
+    let before = update.before.name();
+    let after = update.after.name();
+    // `update.path` has the new name. Table properties use the current name.
+    let before_path = match update.path.parent() {
+        Some(parent) => parent.join(&ColumnName::new([before])),
+        None => ColumnName::new([before]),
+    };
+    require!(
+        !context.is_partition_column(&before_path),
+        KernelError::schema(format!(
+            "Cannot rename partition column '{before_path}' to '{after}'"
+        ))
+    );
+    require!(
+        !context.contains_stats_column(&before_path),
+        KernelError::schema(format!(
+            "Cannot rename column '{before_path}' to '{after}': it is or contains a column named \
+             by delta.dataSkippingStatsColumns"
+        ))
+    );
+    require!(
+        !context.has_check_constraints,
+        KernelError::unsupported(format!(
+            "Cannot rename column '{before_path}' to '{after}': renaming columns is not \
+             supported on tables with CHECK constraints"
+        ))
+    );
+    Ok(())
+}
+
+// === Schema construction ===
+
+/// Makes the new schema from the target schema. On each field that stays, it keeps the current
+/// protected annotations.
+struct AnnotationReconciler<'c> {
+    current_by_id: HashMap<i64, &'c StructField>,
+}
+
+impl<'c> AnnotationReconciler<'c> {
+    fn new(current: &'c StructType) -> KernelResult<Self> {
+        let mut current_by_id = HashMap::new();
+        try_for_each_schema_field(current, &mut |field| {
+            current_by_id.insert(column_mapping_id(field)?, field);
+            Ok(())
+        })?;
+        Ok(Self { current_by_id })
+    }
+
+    /// Returns `target` with the protected annotations resolved, or `None` if nothing changes.
+    /// The target can omit an annotation or give its current value.
+    fn reconcile(&mut self, target: &StructField) -> KernelResult<Option<StructField>> {
+        let id = column_mapping_id(target)?;
+        let Some(current) = self.current_by_id.get(&id) else {
+            // This is an added field. Validation examined its annotations.
+            return Ok(None);
+        };
+        let mut metadata = target.metadata().clone();
+        for key in protected_annotation_keys() {
+            // The collation paths start with the name of the field, so a rename changes them.
+            let current_value = if key == ColumnMetadataKey::Collations.as_ref() {
+                rename_collation_paths(current.metadata().get(key), current.name(), target.name())
+            } else {
+                current.metadata().get(key).cloned()
+            };
+            let target_value = target.metadata().get(key);
+            require!(
+                target_value.is_none() || target_value == current_value.as_ref(),
+                protected_annotation_error(target, key)
+            );
+            match current_value {
+                Some(value) => metadata.insert(key.into(), value),
+                None => metadata.remove(key),
+            };
+        }
+        Ok((metadata != *target.metadata()).then(|| StructField {
+            metadata,
+            ..target.clone()
+        }))
+    }
+}
+
+impl<'a> SchemaTransform<'a> for AnnotationReconciler<'_> {
+    transform_output_type!(|'a, T| KernelResult<Cow<'a, T>>);
+
+    fn transform_struct_field(
+        &mut self,
+        field: &'a StructField,
+    ) -> KernelResult<Cow<'a, StructField>> {
+        let reconciled = self.reconcile(field)?;
+        // `reconcile` changes only the metadata, so the nested fields come from `field`.
+        let data_type = self.transform(field.data_type())?;
+        Ok(match (reconciled, data_type) {
+            (None, Cow::Borrowed(_)) => Cow::Borrowed(field),
+            (reconciled, data_type) => Cow::Owned(StructField {
+                data_type: data_type.into_owned(),
+                ..reconciled.unwrap_or_else(|| field.clone())
+            }),
+        })
+    }
+
+    fn transform_variant(&mut self, stype: &'a StructType) -> KernelResult<Cow<'a, StructType>> {
+        // The fields in a variant do not have column mapping annotations.
+        Ok(Cow::Borrowed(stype))
+    }
+
+    fn transform_file(&mut self, stype: &'a StructType) -> KernelResult<Cow<'a, StructType>> {
+        // The fields in a file type do not have column mapping annotations.
+        Ok(Cow::Borrowed(stype))
+    }
+}
+
+/// Returns the `__COLLATIONS` annotation with the field name `from` replaced by `to` at the start
+/// of each path.
+fn rename_collation_paths(
+    collations: Option<&MetadataValue>,
+    from: &str,
+    to: &str,
+) -> Option<MetadataValue> {
+    let Some(MetadataValue::Other(serde_json::Value::Object(paths))) = collations else {
+        return collations.cloned();
+    };
+    let renamed = paths
+        .iter()
+        .map(|(path, identifier)| {
+            let path = path
+                .strip_prefix(from)
+                .map_or_else(|| path.clone(), |suffix| format!("{to}{suffix}"));
+            (path, identifier.clone())
+        })
+        .collect();
+    Some(MetadataValue::Other(serde_json::Value::Object(renamed)))
+}
+
+fn protected_annotation_error(field: &StructField, key: &str) -> KernelError {
+    KernelError::schema(format!(
+        "Cannot change column annotation '{key}' on column '{}': the annotation is managed by \
+         Delta and must be omitted or match its current value",
+        field.name()
+    ))
+}
+
+// === Helpers ===
+
+/// Returns the keys of all protected annotations.
+fn protected_annotation_keys() -> impl Iterator<Item = &'static str> {
+    PROTECTED_ANNOTATIONS
+        .iter()
+        .map(|key| key.as_ref())
+        .chain([EXISTS_DEFAULT])
+}
+
+/// Returns `true` if an added field cannot have the annotation `key`.
+fn is_rejected_on_add(key: &str) -> bool {
+    key == EXISTS_DEFAULT
+        || REJECTED_ON_ADD
+            .iter()
+            .any(|rejected| rejected.as_ref() == key)
+}
+
+/// Returns the column mapping ID of `field`. [`SchemaDiff::new`] makes sure that each field has
+/// an ID, so an error here is an internal error.
+fn column_mapping_id(field: &StructField) -> KernelResult<i64> {
+    field.column_mapping_id().ok_or_else(|| {
+        KernelError::internal_error(format!("Field '{}' has no column mapping ID", field.name()))
+    })
+}
+
+/// Calls `f` for each struct field in `schema`, at all levels. Stops at the first error.
+fn try_for_each_schema_field<'s>(
+    schema: &'s StructType,
+    f: &mut impl FnMut(&'s StructField) -> KernelResult<()>,
+) -> KernelResult<()> {
+    schema
+        .fields()
+        .try_for_each(|field| try_for_each_field(field, f))
+}
+
+/// Calls `f` for `field` and for each struct field in its data type, at all levels. Stops at the
+/// first error.
+fn try_for_each_field<'s>(
+    field: &'s StructField,
+    f: &mut impl FnMut(&'s StructField) -> KernelResult<()>,
+) -> KernelResult<()> {
+    fn visit_type<'s>(
+        data_type: &'s DataType,
+        f: &mut impl FnMut(&'s StructField) -> KernelResult<()>,
+    ) -> KernelResult<()> {
+        match data_type {
+            DataType::Struct(inner) => try_for_each_schema_field(inner, f),
+            DataType::Array(array) => visit_type(array.element_type(), f),
+            DataType::Map(map) => {
+                visit_type(map.key_type(), f)?;
+                visit_type(map.value_type(), f)
+            }
+            _ => Ok(()),
+        }
+    }
+    f(field)?;
+    visit_type(field.data_type(), f)
+}
+
+/// Returns `true` if `prefix` is equal to `path` or is an ancestor of `path`. The comparison
+/// ignores case.
+fn is_prefix_ignoring_case(prefix: &ColumnName, path: &ColumnName) -> bool {
+    prefix.path().len() <= path.path().len()
+        && prefix
+            .path()
+            .iter()
+            .zip(path.path())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+    use serde_json::json;
+
+    use super::*;
+
+    fn field_with_id(id: i64, annotations: &[(&str, &str)]) -> StructField {
+        StructField::nullable("c", DataType::STRING)
+            .add_metadata([
+                (
+                    ColumnMetadataKey::ColumnMappingId.as_ref(),
+                    MetadataValue::Number(id),
+                ),
+                (
+                    ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
+                    MetadataValue::String(format!("col-{id}")),
+                ),
+            ])
+            .add_metadata(annotations.iter().copied())
+    }
+
+    fn reconcile(current: &[(&str, &str)], target: &[(&str, &str)]) -> KernelResult<StructField> {
+        let current = StructType::try_new([field_with_id(1, current)]).unwrap();
+        let target = StructType::try_new([field_with_id(1, target)]).unwrap();
+        let mut reconciler = AnnotationReconciler::new(&current)?;
+        let schema = reconciler.transform_struct(&target)?.into_owned();
+        Ok(schema.field("c").unwrap().clone())
+    }
+
+    #[rstest]
+    #[case::omitted_default_is_removed(&[], None)]
+    #[case::same_default_is_kept(&[("CURRENT_DEFAULT", "'a'")], Some("'a'"))]
+    #[case::changed_default_is_used(&[("CURRENT_DEFAULT", "'b'")], Some("'b'"))]
+    fn current_default_comes_from_target(
+        #[case] target: &[(&str, &str)],
+        #[case] expected: Option<&str>,
+    ) {
+        let field = reconcile(&[("CURRENT_DEFAULT", "'a'")], target).unwrap();
+        assert_eq!(
+            field.metadata().get("CURRENT_DEFAULT"),
+            expected.map(MetadataValue::from).as_ref()
+        );
+    }
+
+    #[test]
+    fn omitted_exists_default_is_kept() {
+        let field = reconcile(&[(EXISTS_DEFAULT, "'a'")], &[]).unwrap();
+        assert_eq!(
+            field.metadata().get(EXISTS_DEFAULT),
+            Some(&MetadataValue::from("'a'"))
+        );
+    }
+
+    #[test]
+    fn changed_exists_default_is_rejected() {
+        let result = reconcile(&[(EXISTS_DEFAULT, "'a'")], &[(EXISTS_DEFAULT, "'b'")]);
+        assert!(
+            matches!(result, Err(KernelError::Schema(message)) if message.contains(EXISTS_DEFAULT))
+        );
+    }
+
+    fn validation_context(
+        stats_columns: &[ColumnName],
+        has_check_constraints: bool,
+    ) -> ValidationContext<'_> {
+        ValidationContext {
+            column_mapping_mode: ColumnMappingMode::Name,
+            partition_columns: HashSet::new(),
+            clustering_columns: Vec::new(),
+            stats_columns,
+            has_check_constraints,
+            column_defaults_supported: false,
+            current_max_column_id: 1,
+            current_physical_names: HashSet::new(),
+        }
+    }
+
+    #[rstest]
+    #[case::stats_column(true, false, "delta.dataSkippingStatsColumns")]
+    #[case::check_constraints(false, true, "CHECK constraints")]
+    fn dropping_a_protected_column_is_rejected(
+        #[case] in_stats_columns: bool,
+        #[case] has_check_constraints: bool,
+        #[case] error_contains: &str,
+    ) {
+        // GIVEN a table that names column `c` in its stats columns, or has CHECK constraints
+        let stats_columns = if in_stats_columns {
+            vec![ColumnName::new(["c"])]
+        } else {
+            Vec::new()
+        };
+        let context = validation_context(&stats_columns, has_check_constraints);
+        let removed = FieldChange {
+            field: field_with_id(1, &[]),
+            path: ColumnName::new(["c"]),
+        };
+
+        // WHEN the column is dropped
+        let result = validate_removed_field(&context, &removed);
+
+        // THEN the drop is rejected
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(error_contains), "{error}");
+    }
+
+    #[rstest]
+    #[case::stats_column(true, false, "delta.dataSkippingStatsColumns")]
+    #[case::check_constraints(false, true, "CHECK constraints")]
+    fn renaming_a_protected_column_is_rejected(
+        #[case] in_stats_columns: bool,
+        #[case] has_check_constraints: bool,
+        #[case] error_contains: &str,
+    ) {
+        // GIVEN a table that names column `c` in its stats columns, or has CHECK constraints
+        let stats_columns = if in_stats_columns {
+            vec![ColumnName::new(["c"])]
+        } else {
+            Vec::new()
+        };
+        let context = validation_context(&stats_columns, has_check_constraints);
+        let update = FieldUpdate {
+            before: field_with_id(1, &[]),
+            after: field_with_id(1, &[]).with_name("d"),
+            path: ColumnName::new(["d"]),
+            change_types: vec![FieldChangeType::Renamed],
+        };
+
+        // WHEN the column is renamed
+        let result = validate_rename(&context, &update);
+
+        // THEN the rename is rejected
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(error_contains), "{error}");
+    }
+
+    fn collated_field(name: &str, collations: serde_json::Value) -> StructField {
+        field_with_id(1, &[]).with_name(name).add_metadata([(
+            ColumnMetadataKey::Collations.as_ref(),
+            MetadataValue::Other(collations),
+        )])
+    }
+
+    fn reconcile_collations(
+        current: StructField,
+        target: StructField,
+    ) -> KernelResult<Option<MetadataValue>> {
+        let current = StructType::try_new([current]).unwrap();
+        let target = StructType::try_new([target]).unwrap();
+        let mut reconciler = AnnotationReconciler::new(&current)?;
+        let schema = reconciler.transform_struct(&target)?.into_owned();
+        Ok(schema
+            .fields()
+            .next()
+            .unwrap()
+            .get_config_value(&ColumnMetadataKey::Collations)
+            .cloned())
+    }
+
+    #[rstest]
+    #[case::paths_have_the_new_name(json!({ "d": "ICU.sv", "d.element": "ICU.de" }), true)]
+    #[case::omitted(serde_json::Value::Null, true)]
+    #[case::paths_have_the_old_name(json!({ "c": "ICU.sv", "c.element": "ICU.de" }), false)]
+    #[case::changed_collation(json!({ "d": "ICU.fr", "d.element": "ICU.de" }), false)]
+    fn renaming_a_field_renames_its_collation_paths(
+        #[case] target_collations: serde_json::Value,
+        #[case] accepted: bool,
+    ) {
+        let current = collated_field("c", json!({ "c": "ICU.sv", "c.element": "ICU.de" }));
+        let target = if target_collations.is_null() {
+            field_with_id(1, &[]).with_name("d")
+        } else {
+            collated_field("d", target_collations)
+        };
+
+        let result = reconcile_collations(current, target);
+        if accepted {
+            assert_eq!(
+                result.unwrap(),
+                Some(MetadataValue::Other(
+                    json!({ "d": "ICU.sv", "d.element": "ICU.de" })
+                ))
+            );
+        } else {
+            assert!(matches!(result, Err(KernelError::Schema(_))));
+        }
+    }
+}

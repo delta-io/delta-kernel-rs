@@ -289,6 +289,16 @@ pub(crate) fn evolve_table_config(
         evolved_schema
     };
 
+    build_evolved_table_config(table_config, evolved_schema, new_max_column_id)
+}
+
+/// Writes `evolved_schema` and, if given, the new `delta.columnMapping.maxColumnId` to the
+/// metadata of `table_config`, and validates the result against the protocol.
+pub(crate) fn build_evolved_table_config(
+    table_config: &TableConfiguration,
+    evolved_schema: SchemaRef,
+    new_max_column_id: Option<i64>,
+) -> Result<TableConfiguration> {
     let evolved_metadata = table_config
         .metadata()
         .clone()
@@ -297,7 +307,6 @@ pub(crate) fn evolve_table_config(
             evolved_metadata.with_configuration_entry(COLUMN_MAPPING_MAX_COLUMN_ID, id.to_string())
         });
 
-    // Validates the evolved metadata against the protocol.
     TableConfiguration::try_new_with_schema(table_config, evolved_metadata, evolved_schema)
 }
 

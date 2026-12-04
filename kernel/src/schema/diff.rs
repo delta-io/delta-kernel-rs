@@ -4,7 +4,7 @@
 //! using field IDs as the primary mechanism for identifying fields across schema versions.
 //! Supports nested field comparison within structs, arrays, and maps.
 
-// This module is not used outside the diff subsystem; suppress unused-code warnings.
+// Only tests use some parts of the diff API.
 #![allow(dead_code)]
 
 use std::collections::{HashMap, HashSet};
