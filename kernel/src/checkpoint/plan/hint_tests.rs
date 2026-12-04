@@ -10,10 +10,10 @@ use crate::checkpoint::CheckpointWriter;
 use crate::checkpoint::tests::assert_checkpoint_integrity_error;
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::arrow_utils::parse_json_impl;
+use crate::expressions::TryFromStructRows;
 use crate::last_checkpoint_hint::LastCheckpointHint;
-use crate::plans::PlanResult;
 use crate::schema::{DataType, StructField, StructType, ToSchema, schema_ref};
-use crate::{EngineData, Error, FileMeta, KernelError, KernelResult};
+use crate::{EngineData, FileMeta, KernelResult};
 
 fn result_rows(writer: &CheckpointWriter) -> KernelResult<[Value; 1]> {
     Ok([json!({
@@ -25,14 +25,14 @@ fn result_rows(writer: &CheckpointWriter) -> KernelResult<[Value; 1]> {
     })])
 }
 
-fn data_result(rows: [Value; 1]) -> KernelResult<PlanResult> {
+fn checkpoint_result(rows: [Value; 1]) -> KernelResult<CheckpointResult> {
     let batch = parse_json_impl(
         &StringArray::from(rows.map(|row| row.to_string()).to_vec()),
         CheckpointResult::schema_ref().clone(),
     )?;
-    Ok(PlanResult::Data(Box::new(std::iter::once(Ok(
-        Box::new(ArrowEngineData::new(batch)) as Box<dyn EngineData>,
-    )))))
+    CheckpointResult::collect_batches(std::iter::once(Ok(
+        Box::new(ArrowEngineData::new(batch)) as Box<dyn EngineData>
+    )))
 }
 
 #[rstest]
@@ -56,7 +56,10 @@ fn checkpoint_statistics_decoder_validates_counts_and_root(
         json!({"numActions": counts[0], "numOfAddFiles": counts[1], "sizeInBytes": counts[2]});
     // WHEN: the writer validates the complete result before returning hint bytes.
     let bytes = writer
-        .checkpoint_hint_from_result(data_result(rows)?, schema_ref! { nullable "value": LONG })
+        .checkpoint_hint_from_result(
+            checkpoint_result(rows)?,
+            schema_ref! { nullable "value": LONG },
+        )
         .map(|(_, bytes)| bytes);
     // THEN: inconsistent inputs fail with a Delta integrity error; valid inputs describe the hint.
     if let Some(message) = expected_error {
@@ -67,29 +70,6 @@ fn checkpoint_statistics_decoder_validates_counts_and_root(
         assert_eq!(hint.num_of_add_files, Some(counts[1]));
         assert_eq!(hint.size_in_bytes, Some(counts[2]));
     }
-    Ok(())
-}
-
-#[test]
-fn checkpoint_statistics_decoder_preserves_late_errors() -> Result<(), Box<dyn std::error::Error>> {
-    // GIVEN: complete result data followed by a stream error.
-    let (_table, snapshot, engine) = checkpoint_table("empty", None)?;
-    let writer = snapshot.create_checkpoint_writer(&engine)?;
-    let batches = data_result(result_rows(&writer)?)?
-        .into_data()?
-        .chain(std::iter::once(Err(KernelError::generic(
-            "late checkpoint result error",
-        ))));
-    // WHEN: the writer consumes the complete result stream.
-    let error = writer
-        .checkpoint_hint_from_result(
-            PlanResult::Data(Box::new(batches)),
-            schema_ref! { nullable "value": LONG },
-        )
-        .unwrap_err();
-    // THEN: no hint is returned and the source error retains its type and message.
-    assert!(matches!(&error, Error::Kernel(_)));
-    assert!(error.to_string().contains("late checkpoint result error"));
     Ok(())
 }
 
@@ -128,7 +108,10 @@ fn checkpoint_statistics_decoder_rejects_invalid_root(
     rows[0]["root"]["size"] = json!(size);
     // WHEN: the writer validates the descriptor before returning a hint.
     let error = writer
-        .checkpoint_hint_from_result(data_result(rows)?, schema_ref! { nullable "value": LONG })
+        .checkpoint_hint_from_result(
+            checkpoint_result(rows)?,
+            schema_ref! { nullable "value": LONG },
+        )
         .unwrap_err();
     // THEN: the failure identifies checkpoint integrity at this writer's version.
     assert_checkpoint_integrity_error(error, writer.snapshot.version(), expected_error);
@@ -150,7 +133,10 @@ fn checkpoint_result_requires_one_protocol_and_metadata(
     rows[0]["numProtocols"] = json!(num_protocols);
     rows[0]["numMetadata"] = json!(num_metadata);
     let error = writer
-        .checkpoint_hint_from_result(data_result(rows)?, schema_ref! { nullable "value": LONG })
+        .checkpoint_hint_from_result(
+            checkpoint_result(rows)?,
+            schema_ref! { nullable "value": LONG },
+        )
         .unwrap_err();
     assert_checkpoint_integrity_error(
         error,

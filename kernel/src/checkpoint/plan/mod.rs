@@ -6,12 +6,12 @@ use crate::action_reconciliation::RetentionCalculator as _;
 use crate::action_reconciliation::plan::action_set::ActionSet;
 use crate::action_reconciliation::plan::{MetadataPlanner, VERSION};
 use crate::actions::{Metadata, Protocol};
-use crate::expressions::{Expression as Expr, Predicate, TryFromStructRows, col, column_name, lit};
+use crate::expressions::{Expression as Expr, Predicate, col, column_name, lit};
 use crate::last_checkpoint_hint::LastCheckpointHint;
 #[cfg(test)]
 use crate::plans::Plan;
 use crate::plans::ir::nodes::{Agg, StatsAgg, WriteParquet};
-use crate::plans::{IoOperation, Operation, PlanBuilder, PlanResult};
+use crate::plans::{IoOperation, Operation, PlanBuilder, PlanExecutorExt};
 use crate::scan::{PartitionValuesOptions, StatsOptions};
 use crate::schema::{SchemaRef, ToSchema};
 use crate::struct_patch::ProjectionStructPatchBuilder;
@@ -60,7 +60,7 @@ impl CheckpointWriter {
             )?
             .build()?;
         let executor = engine.require_plan_executor()?;
-        let result = executor.execute_plan(plan)?;
+        let result: CheckpointResult = executor.execute_plan_into(plan)?;
         let (root, bytes) = self.checkpoint_hint_from_result(result, checkpoint_schema)?;
         verify_written_file(
             engine,
@@ -100,10 +100,9 @@ impl CheckpointWriter {
 
     fn checkpoint_hint_from_result(
         &self,
-        result: PlanResult,
+        rows: CheckpointResult,
         checkpoint_schema: SchemaRef,
     ) -> Result<(FileMeta, Vec<u8>)> {
-        let rows = CheckpointResult::collect_batches(result.into_data()?)?;
         let _ = (rows.protocol, rows.meta_data);
         if rows.num_protocols != 1 || rows.num_metadata != 1 {
             return Err(DeltaError::log_failed_integrity(
