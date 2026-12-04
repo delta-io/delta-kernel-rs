@@ -57,7 +57,7 @@ pub(super) trait TransactionTestHelper: ExecutionMode {
     ) -> Result<Transaction<T, Self>>;
 
     /// Stages an add-file metadata batch in the selected execution mode.
-    fn add_files<S>(
+    fn add_files<S: 'static>(
         &self,
         txn: &mut Transaction<S, Self>,
         metadata: Box<dyn EngineData>,
@@ -73,7 +73,7 @@ pub(super) trait TransactionTestHelper: ExecutionMode {
     ) -> KernelResult<()>;
 
     /// Reloads the committed version for assertions shared by both execution modes.
-    fn commit_and_reload<S: std::fmt::Debug>(
+    fn commit_and_reload<S: std::fmt::Debug + 'static>(
         &self,
         txn: Transaction<S, Self>,
         engine: &dyn Engine,
@@ -87,7 +87,7 @@ pub(super) trait TransactionTestHelper: ExecutionMode {
     }
 
     /// Commits in the selected mode, preserving recoverable outcomes for the caller.
-    fn commit<S>(
+    fn commit<S: 'static>(
         &self,
         txn: Transaction<S, Self>,
         engine: &dyn Engine,
@@ -109,7 +109,7 @@ impl TransactionTestHelper for Imperative {
         T::build(builder, engine, committer)
     }
 
-    fn add_files<S>(
+    fn add_files<S: 'static>(
         &self,
         txn: &mut Transaction<S, Self>,
         metadata: Box<dyn EngineData>,
@@ -129,7 +129,7 @@ impl TransactionTestHelper for Imperative {
         Ok(())
     }
 
-    fn commit_and_reload<S: std::fmt::Debug>(
+    fn commit_and_reload<S: std::fmt::Debug + 'static>(
         &self,
         txn: Transaction<S, Self>,
         engine: &dyn Engine,
@@ -149,7 +149,7 @@ impl TransactionTestHelper for Imperative {
         Ok(snapshot)
     }
 
-    fn commit<S>(
+    fn commit<S: 'static>(
         &self,
         txn: Transaction<S, Self>,
         engine: &dyn Engine,
@@ -176,7 +176,7 @@ impl TransactionTestHelper for Declarative {
         T::build(builder.with_execution_mode::<Self>(), engine, committer)
     }
 
-    fn add_files<S>(
+    fn add_files<S: 'static>(
         &self,
         txn: &mut Transaction<S, Self>,
         metadata: Box<dyn EngineData>,
@@ -200,7 +200,7 @@ impl TransactionTestHelper for Declarative {
         Ok(())
     }
 
-    fn commit<S>(
+    fn commit<S: 'static>(
         &self,
         txn: Transaction<S, Self>,
         engine: &dyn Engine,
@@ -272,7 +272,7 @@ fn retain_metadata(
 }
 
 /// Stages a valid add whose null statistics use the transaction's complete statistics schema.
-pub(super) fn add_dummy_file<S, M: TransactionTestHelper>(
+pub(super) fn add_dummy_file<S: 'static, M: TransactionTestHelper>(
     helper: &M,
     txn: &mut Transaction<S, M>,
     state: &M::State,
