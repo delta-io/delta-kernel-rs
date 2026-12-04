@@ -1393,11 +1393,11 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         crc_delta: Option<CrcDelta>,
         #[cfg(feature = "adaptive-metadata-in-dev")] checkpoint_action: Option<CheckpointAction>,
     ) -> Result<CommittedTransaction> {
+        let parsed_commit = ParsedLogPath::parse_commit(file_meta)?;
+        let commit_version = parsed_commit.version;
         let post_commit_stats = self.compute_post_commit_stats();
-        let (commit_version, post_commit_snapshot) = match crc_delta {
+        let post_commit_snapshot = match crc_delta {
             Some(crc_delta) => {
-                let parsed_commit = ParsedLogPath::parse_commit(file_meta)?;
-                let commit_version = parsed_commit.version;
                 let snapshot = match &self.read_snapshot_opt {
                     Some(snap) => snap.new_post_commit(
                         parsed_commit,
@@ -1427,9 +1427,9 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
                         )?
                     }
                 };
-                (commit_version, Some(Arc::new(snapshot)))
+                Some(Arc::new(snapshot))
             }
-            None => (self.get_commit_version(), None),
+            None => None,
         };
 
         Ok(CommittedTransaction {
@@ -3026,8 +3026,8 @@ mod tests {
         #[case] operation: CommitOperation,
         #[case] expected: &str,
     ) -> Result<()> {
+        // GIVEN: A create-table or update-table transaction built with valid intent.
         let state = helper.new_state(None);
-        // Public builders reject these states. Mutate private intent to test the runtime guard.
         let result = if is_create_table {
             let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
             let engine = SyncEngine::new();
@@ -3041,15 +3041,18 @@ mod tests {
                 &engine,
                 Box::new(FileSystemCommitter::new()),
             )?;
+            // WHEN: Commit receives private intent that the public builder would reject.
             txn.operation = operation;
             helper.commit(txn, &engine, &state).map(|_| ())
         } else {
             let (engine, mut txn, _tempdir) =
                 create_existing_table_txn_in_mode(&helper, true, |builder| builder)?;
+            // WHEN: Commit receives private intent that the public builder would reject.
             txn.operation = operation;
             helper.commit(txn, engine.as_ref(), &state).map(|_| ())
         };
 
+        // THEN: Commit rejects the invalid operation with the expected validation error.
         let error = result.expect_err("invalid internal operation must be rejected");
         assert!(matches!(
             &error,
@@ -3112,6 +3115,7 @@ mod tests {
     fn test_validate_blind_append_rejects_removes(
         helper: impl TransactionTestHelper,
     ) -> Result<()> {
+        // GIVEN: A blind append stages an add and a removal from the table's scan metadata.
         let state = helper.new_state(None);
         let (engine, mut txn, _tempdir) = create_existing_table_txn_in_mode(
             &helper,
@@ -3131,7 +3135,11 @@ mod tests {
             .expect("test table has scan metadata")?
             .scan_files;
         helper.remove_files(&mut txn, remove_data, &state)?;
+
+        // WHEN: Blind-append validation inspects the staged actions.
         let result = txn.validate_blind_append_semantics();
+
+        // THEN: The removal makes the blind append invalid in either execution mode.
         assert!(matches!(
             result,
             Err(KernelError::InvalidTransactionState(_))
@@ -3771,6 +3779,45 @@ mod tests {
         // THEN: Recoverable and terminal failures perform no post-commit statistics work.
         assert!(!matches!(result, Ok(CommitResult::Committed(_))));
         assert!(!computed.get());
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::commit("00000000000000000042.json", Some(42))]
+    #[case::invalid_path("invalid.json", None)]
+    #[case::checkpoint("00000000000000000042.checkpoint.parquet", None)]
+    fn commits_without_file_stats_use_committer_metadata(
+        #[case] filename: &str,
+        #[case] expected_version: Option<Version>,
+    ) -> Result<()> {
+        // GIVEN: A committer returns metadata without file statistics for a post-commit snapshot.
+        let (_engine, txn, _tempdir) = create_existing_table_txn()?;
+        let file_meta = FileMeta {
+            location: txn
+                .effective_table_config
+                .table_root()
+                .join(&format!("_delta_log/{filename}"))
+                .map_err(KernelError::from)?,
+            last_modified: 0,
+            size: 0,
+        };
+
+        // WHEN: Commit metadata is translated without constructing a snapshot.
+        let result = txn.into_committed(
+            file_meta,
+            None,
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            None,
+        );
+
+        // THEN: Valid commit paths determine the version; invalid or non-commit paths fail.
+        if let Some(expected_version) = expected_version {
+            let committed = result?;
+            assert_eq!(committed.commit_version(), expected_version);
+            assert!(committed.post_commit_snapshot().is_none());
+        } else {
+            assert!(result.is_err());
+        }
         Ok(())
     }
 
