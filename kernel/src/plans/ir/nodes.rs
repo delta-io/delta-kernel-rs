@@ -65,22 +65,23 @@ pub static FILE_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 };
 
 /// Output schema of [`ListFiles`]: absolute `absolute_path`, table-relative `relative_path`, size
-/// in bytes, and `last_modified` in milliseconds since the Unix epoch.
+/// in bytes, `is_dir`, and `last_modified` in milliseconds since the Unix epoch.
 ///
 /// `relative_path` uses Kernel's URI-encoded path form, including percent-encoded non-ASCII bytes.
 pub static LIST_FILES_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null "absolute_path": STRING,
     not_null "relative_path": STRING,
     not_null "size": LONG,
+    not_null "is_dir": BOOLEAN,
     not_null "last_modified": LONG,
 };
 
 /// Recursively lists files beneath a hierarchical table-root URL.
 ///
-/// The engine performs the listing. It returns one row per file, with `absolute_path` as an
-/// absolute URL and `relative_path` URI-encoded relative to `base_url`. Ordering is unspecified.
-/// Directory and connector-specific filtering is applied by downstream plan operators or by the
-/// connector after compiling the plan.
+/// The engine performs the listing. Each row has an absolute URL, a `base_url`-relative URI-encoded
+/// path, and an `is_dir` flag. Directory entries are marked true; files are false. The default sync
+/// executor uses the file-only [`crate::StorageHandler::list_from`] contract, so it emits false and
+/// does not synthesize empty directories. Ordering is unspecified; filtering is applied downstream.
 #[derive(Debug, Clone)]
 pub struct ListFiles {
     /// Hierarchical directory URL ending in `/`.
