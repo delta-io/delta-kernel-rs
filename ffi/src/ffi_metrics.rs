@@ -1865,6 +1865,7 @@ mod tests {
         });
     }
 
+    /// The C success event preserves the snapshot load type, version, and recovery outcome.
     #[test]
     fn from_kernel_snapshot_hint_load_type_maps_to_appended_ffi_variant() {
         let event = kernel::MetricEvent::SnapshotBuildSuccess(kernel::SnapshotBuildSuccess {
@@ -1888,6 +1889,7 @@ mod tests {
         });
     }
 
+    /// C failure events preserve elapsed time and report failed recovery on the snapshot build.
     #[rstest]
     fn from_kernel_snapshot_lifecycle_failures_preserve_duration(
         #[values(0u64, 53, u64::MAX)] duration_ns: u64,

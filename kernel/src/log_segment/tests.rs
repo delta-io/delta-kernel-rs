@@ -65,7 +65,7 @@ use crate::{
 };
 
 impl LogSegment {
-    /// Builds a test segment with an explicit hint.
+    /// Lets tests supply the hint directly so they can exercise discovery without hint-file I/O.
     pub(super) fn for_snapshot_impl(
         storage: &dyn StorageHandler,
         log_root: Url,
@@ -790,6 +790,7 @@ async fn build_snapshot_with_correct_last_multipart_checkpoint() {
     assert_eq!(commit_files[1].version, 7);
 }
 
+/// Pinned and latest reads use checkpoint 3 when the hinted multipart checkpoint is missing a part.
 #[rstest]
 #[case::at_incomplete_checkpoint(Some(5))]
 #[case::latest(None)]
@@ -840,6 +841,7 @@ async fn build_snapshot_with_missing_checkpoint_part_from_hint(#[case] target: O
     assert_eq!(segment.last_checkpoint_version(), None);
 }
 
+/// Recovery reports the missing version if the commits cannot reach the target from a replay base.
 #[rstest]
 #[case::empty(None, &[], 0, None)]
 #[case::after_checkpoint(Some(1), &[3, 4], 2, Some("DELTA_TRUNCATED_TRANSACTION_LOG"))]
@@ -886,6 +888,7 @@ async fn missing_checkpoint_recovery_rejects_incomplete_history(
     }
 }
 
+/// Catalog commits at or beyond the missing checkpoint set the target for a latest read.
 #[rstest]
 #[case::at_hint(7..=7)]
 #[case::across_hint(6..=8)]

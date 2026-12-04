@@ -3033,6 +3033,7 @@ mod tests {
         assert_eq!(ProtocolMetadataSource::parse_or_unknown(value), expected);
     }
 
+    /// Among snapshot load failures, only the build failure displays the hint outcome.
     #[rstest]
     fn snapshot_load_failure_display_includes_context_and_duration(
         #[values(Duration::ZERO, Duration::from_nanos(73))] duration: Duration,

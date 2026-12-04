@@ -476,6 +476,7 @@ struct SnapshotLoadProtocolCase {
     expected_error: Option<&'static str>,
 }
 
+/// Losing the hinted checkpoint preserves the pinned version and scan rows when replay is complete.
 #[rstest]
 #[case::older_checkpoint(Some(1))]
 #[case::all_commits(None)]
@@ -522,6 +523,7 @@ async fn recover_pinned_snapshot_after_hinted_checkpoint_disappears(
     Ok(())
 }
 
+/// Without a checkpoint, a fresh build needs every commit and a refresh needs every new commit.
 #[rstest]
 #[case::missing_origin(0)]
 #[case::missing_within_cached_history(2)]
