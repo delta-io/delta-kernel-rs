@@ -71,7 +71,9 @@ jobs:
         with:
           acceptance: false
       - name: Compile bench harness
-        run: (cd benchmarks && cargo bench --locked --bench workload_bench --no-run)
+        run: |
+          (cd benchmarks && cargo bench --locked --features delta_kernel/vendored-protoc \
+            --bench workload_bench --no-run)
 
   bench-merge-queue-noop:
     # Placeholder job for the merge_group trigger so the workflow can be wired
