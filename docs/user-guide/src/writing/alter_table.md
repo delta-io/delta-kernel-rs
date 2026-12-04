@@ -151,8 +151,14 @@ Feature-enabling properties (for example `delta.enableChangeDataFeed` or
 feature on. `delta.feature.*` signals, unknown `delta.*` keys, and CHECK constraints are rejected.
 Re-setting a property to its current value still counts as an `ALTER TABLE` change.
 
-Properties that change row tracking, column mapping, or IcebergCompat are rejected on existing
-tables. Kernel also rejects disabling ICT on a `catalogManaged` table.
+These transitions need a rewrite or backfill, so Kernel rejects them on existing tables: enabling or
+disabling row tracking; any column-mapping mode change; enabling or disabling IcebergCompatV1, V2,
+or V3; enabling or disabling `icebergWriterCompatV1` or `icebergWriterCompatV3`; and disabling ICT
+on a `catalogManaged` table.
+
+Listing `iceberg` in `delta.universalFormat.enabledFormats` requires `delta.enableIcebergCompatV2`
+or `delta.enableIcebergCompatV3` to already be `true`, and both cannot be enabled together.
+Adding `hudi` to an existing table is rejected.
 
 ```rust,ignore
 let result = snapshot

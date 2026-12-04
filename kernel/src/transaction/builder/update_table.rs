@@ -161,12 +161,15 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// the update if the resulting log retention is shorter than deleted-file retention (absent
     /// keys use the protocol defaults) or if a stored retention value cannot be parsed.
     ///
-    /// The feature-enablement properties `delta.appendOnly`, `delta.enableChangeDataFeed`,
-    /// `delta.enableDeletionVectors`, `delta.enableTypeWidening`, `delta.checkpointPolicy`, and
-    /// `delta.enableInCommitTimestamps` are accepted and upgrade the protocol during
-    /// [`build`](Self::build). Other feature-enablement properties (row tracking, column mapping,
-    /// IcebergCompat), `delta.feature.*` signals, CHECK constraints, and unknown `delta.*` keys
-    /// are rejected.
+    /// Feature-enablement `delta.*` properties (for example `delta.enableDeletionVectors`) are
+    /// accepted and upgrade the protocol during [`build`](Self::build). `delta.feature.*` signals,
+    /// CHECK constraints, and unknown `delta.*` keys are rejected.
+    ///
+    /// Changes an existing table cannot support are rejected during [`build`](Self::build):
+    /// - enabling or disabling row tracking
+    /// - changing the column mapping mode
+    /// - enabling or disabling IcebergCompat or Iceberg writer compatibility
+    /// - newly adding `hudi` to `delta.universalFormat.enabledFormats`
     ///
     /// Property changes are applied during [`build`](Self::build). For `ALTER TABLE`, requested
     /// adds always emit Metadata, including when every value already matches the current
@@ -698,6 +701,8 @@ mod tests {
         DELETED_FILE_RETENTION_DURATION, ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3,
         LOG_RETENTION_DURATION,
     };
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    use crate::table_properties::{ENABLE_DELETION_VECTORS, ENABLE_IN_COMMIT_TIMESTAMPS};
     use crate::transaction::create_table::create_table;
     use crate::transaction::{SchemaOperation, UpdateTableOperation};
     use crate::unit_test_utils::{
@@ -1454,6 +1459,55 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
+    #[case::column_mapping_name(
+        "delta.columnMapping.mode",
+        "name",
+        "Changing column mapping mode on an existing table"
+    )]
+    #[case::column_mapping_id(
+        "delta.columnMapping.mode",
+        "id",
+        "Changing column mapping mode on an existing table"
+    )]
+    #[case::row_tracking_property("delta.enableRowTracking", "true", "row tracking")]
+    #[case::iceberg_compat_v1("delta.enableIcebergCompatV1", "true", "IcebergCompatV1")]
+    #[case::iceberg_compat_v2("delta.enableIcebergCompatV2", "true", "IcebergCompatV2")]
+    #[case::iceberg_compat_v3("delta.enableIcebergCompatV3", "true", "IcebergCompatV3")]
+    #[case::writer_compat_v1(
+        "delta.enableIcebergWriterCompatV1",
+        "true",
+        "Enabling or disabling Iceberg writer compatibility"
+    )]
+    #[case::writer_compat_v3(
+        "delta.enableIcebergWriterCompatV3",
+        "true",
+        "Enabling or disabling Iceberg writer compatibility"
+    )]
+    #[case::iceberg_uniform_without_compat(
+        "delta.universalFormat.enabledFormats",
+        "iceberg",
+        "enable iceberg uniform format"
+    )]
+    #[case::hudi_uniform(
+        "delta.universalFormat.enabledFormats",
+        "hudi",
+        "'hudi' universal format on an existing table is not supported"
+    )]
+    fn with_table_properties_added_rejects_unsupported_existing_table_change(
+        #[case] key: &str,
+        #[case] value: &str,
+        #[case] expected: &str,
+    ) -> Result<()> {
+        let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
+        let result = snapshot
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .with_table_properties_added([(key, value)])
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+        assert_result_error_with_message(result, expected);
+        Ok(())
+    }
+
     #[test]
     fn with_table_properties_added_rejects_ict_disable_on_catalog_managed_table() -> Result<()> {
         let engine = Arc::new(SyncEngine::in_memory());
@@ -1475,6 +1529,69 @@ mod tests {
         assert_result_error_with_message(
             result,
             "Cannot disable inCommitTimestamp on a catalogManaged table",
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    #[test]
+    fn with_table_properties_added_enables_iceberg_native_v4_fills_dv_and_ict() -> Result<()> {
+        let engine = Arc::new(SyncEngine::in_memory());
+        let snapshot = create_table("memory:///", test_schema_flat(), "test-engine", true)
+            .with_table_properties([
+                ("delta.columnMapping.mode", "id"),
+                ("delta.enableRowTracking", "true"),
+            ])
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
+            .commit(engine.as_ref())?
+            .unwrap_post_commit_snapshot();
+
+        let transaction = snapshot
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .with_table_properties_added([("delta.enableIcebergNativeV4", "true")])
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+
+        let config = &transaction.effective_table_config;
+        let props = config.metadata().configuration();
+        assert_eq!(
+            props.get(ENABLE_DELETION_VECTORS).map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            props.get(ENABLE_IN_COMMIT_TIMESTAMPS).map(String::as_str),
+            Some("true")
+        );
+        assert!(config.is_feature_enabled(&TableFeature::DeletionVectors));
+        assert!(config.is_feature_enabled(&TableFeature::InCommitTimestamp));
+        assert!(config.is_feature_supported(&TableFeature::IcebergNativeV4Preview));
+        assert!(config.is_feature_supported(&TableFeature::AdaptiveMetadataPreview));
+        Ok(())
+    }
+
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    #[test]
+    fn with_table_properties_added_rejects_iceberg_native_v4_with_dv_disabled() -> Result<()> {
+        let engine = Arc::new(SyncEngine::in_memory());
+        let snapshot = create_table("memory:///", test_schema_flat(), "test-engine", true)
+            .with_table_properties([
+                ("delta.columnMapping.mode", "id"),
+                ("delta.enableRowTracking", "true"),
+                ("delta.enableDeletionVectors", "false"),
+            ])
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
+            .commit(engine.as_ref())?
+            .unwrap_post_commit_snapshot();
+
+        let error = snapshot
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .with_table_properties_added([("delta.enableIcebergNativeV4", "true")])
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "IcebergNativeV4 requires 'delta.enableDeletionVectors' to be 'true', got 'false'"
+            ),
+            "error={error}"
         );
         Ok(())
     }
