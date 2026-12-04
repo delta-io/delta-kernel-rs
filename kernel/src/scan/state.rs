@@ -239,18 +239,12 @@ impl<T> FilteredRowVisitor for ScanFileVisitor<'_, T> {
 
 fn parse_stats(json: Option<String>, buffers: &mut simd_json::Buffers) -> Option<Stats> {
     json.and_then(|json| {
-        let mut bytes = json.as_bytes().to_vec();
-        match simd_json::serde::from_slice_with_buffers(&mut bytes, buffers) {
+        match crate::utils::simd_json_from_slice_with_buffers(json.as_bytes(), buffers) {
             Ok(stats) => Some(stats),
-            // serde_json skips unknown fields iteratively, so retry it when bounded simd parsing
-            // rejects deep stats. It also preserves serde_json's diagnostic for invalid input.
-            Err(_) => match serde_json::from_str(json.as_str()) {
-                Ok(stats) => Some(stats),
-                Err(e) => {
-                    warn!("Invalid stats string in Add file {json}: {}", e);
-                    None
-                }
-            },
+            Err(e) => {
+                warn!("Invalid stats string in Add file {json}: {}", e);
+                None
+            }
         }
     })
 }
@@ -276,16 +270,23 @@ mod tests {
     )]
     #[case::maximum_num_records(r#"{"numRecords":18446744073709551615}"#, Some(u64::MAX))]
     #[case::negative_num_records(r#"{"numRecords":-1}"#, None)]
+    #[case::negative_zero_num_records(r#"{"numRecords":-0}"#, None)]
+    #[case::unknown_negative_zero(r#"{"numRecords":10,"unknown":-0}"#, Some(10))]
     #[case::fractional_num_records(r#"{"numRecords":10.0}"#, None)]
     #[case::overflowed_num_records(r#"{"numRecords":18446744073709551616}"#, None)]
     #[case::duplicate_num_records(r#"{"numRecords":1,"numRecords":2}"#, None)]
+    #[case::trailing_object(r#"{"numRecords":10} {}"#, None)]
+    #[case::trailing_scalar(r#"{"numRecords":10} 0"#, None)]
     #[case::invalid_json(r#"{not json"#, None)]
     fn parses_scan_stats_and_ignores_unknown_fields(
         #[case] json: &str,
         #[case] expected: Option<u64>,
     ) {
+        // GIVEN: valid, malformed, boundary, or trailing JSON stats.
         let mut buffers = simd_json::Buffers::with_max_depth(128, 128);
+        // WHEN: scan stats are decoded through the bounded SIMD parser and serde fallback.
         let stats = super::parse_stats(Some(json.to_owned()), &mut buffers);
+        // THEN: invalid record counts and non-single-root input are ignored.
         assert_eq!(stats.map(|stats| stats.num_records), expected);
     }
 

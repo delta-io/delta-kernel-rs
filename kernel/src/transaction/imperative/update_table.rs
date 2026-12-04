@@ -559,16 +559,28 @@ impl FilteredRowVisitor for DvMatchVisitor<'_> {
                     ))
                 })?;
                 let mut stats_bytes = stats.as_bytes().to_vec();
-                let mut parsed: simd_json::BorrowedValue<'_> =
-                    simd_json::serde::from_slice_with_buffers(
-                        &mut stats_bytes,
-                        &mut self.stats_json_buffers,
-                    )
-                    .map_err(|e| {
-                        KernelError::generic(format!(
-                            "update_deletion_vectors: stats for {path} is not valid JSON: {e}"
-                        ))
-                    })?;
+                let parsed_result = match simd_json::to_tape_with_buffers(
+                    &mut stats_bytes,
+                    &mut self.stats_json_buffers,
+                ) {
+                    Ok(tape)
+                        if crate::utils::simd_json_tape_has_single_root(&tape)
+                            && !crate::utils::simd_json_contains_negative_zero_integer(
+                                stats.as_bytes(),
+                                self.stats_json_buffers.structural_indexes(),
+                            ) =>
+                    {
+                        tape.deserialize()
+                            .map_err(|e| e.to_string())
+                            .or_else(|_| serde_json::from_str(&stats).map_err(|e| e.to_string()))
+                    }
+                    _ => serde_json::from_str(&stats).map_err(|e| e.to_string()),
+                };
+                let mut parsed: simd_json::BorrowedValue<'_> = parsed_result.map_err(|e| {
+                    KernelError::generic(format!(
+                        "update_deletion_vectors: stats for {path} is not valid JSON: {e}"
+                    ))
+                })?;
                 let stats_obj = parsed.as_object_mut().ok_or_else(|| {
                     KernelError::generic(format!(
                         "update_deletion_vectors: stats for {path} is not a JSON object"
@@ -590,6 +602,7 @@ impl FilteredRowVisitor for DvMatchVisitor<'_> {
                 let already_wide =
                     stats_obj.get(TIGHT_BOUNDS).and_then(ValueAsScalar::as_bool) == Some(false);
                 let new_stats = if already_wide {
+                    drop(parsed);
                     stats
                 } else {
                     stats_obj.insert(
@@ -687,11 +700,14 @@ mod tests {
         Some(NUM_RECORDS),
     )]
     #[case::stats_num_records_negative(Some(r#"{"numRecords":-1}"#), &[], Some(NUM_RECORDS))]
+    #[case::stats_num_records_negative_zero(Some(r#"{"numRecords":-0}"#), &[], Some(NUM_RECORDS))]
     #[case::stats_num_records_fractional(
         Some(r#"{"numRecords":10.0}"#),
         &[],
         Some(NUM_RECORDS),
     )]
+    #[case::stats_trailing_object(Some(r#"{"numRecords":10} {}"#), &[], Some("not valid JSON"))]
+    #[case::stats_trailing_scalar(Some(r#"{"numRecords":10} 0"#), &[], Some("not valid JSON"))]
     #[case::stats_with_num_records(Some(r#"{"numRecords":10}"#), &[], None)]
     #[case::extra_columns_dont_shift_indexes(
         Some(r#"{"numRecords":10}"#),
@@ -703,11 +719,14 @@ mod tests {
         #[case] extra_columns: &[&str],
         #[case] expected_err: Option<&str>,
     ) {
+        // GIVEN: a matched file row with valid, invalid, or non-single-root stats JSON.
         let dv_updates = dv_updates_for(TEST_PATH);
         let mut visitor = DvMatchVisitor::new(&dv_updates);
         let data = make_scan_metadata_row(TEST_PATH, stats, extra_columns);
 
+        // WHEN: the visitor validates its stats before applying the deletion vector.
         let result = visitor.visit_rows_of(&data);
+        // THEN: malformed stats and invalid record counts retain the expected error category.
         match expected_err {
             Some(sub_str) => {
                 let msg = result.expect_err("expected error").to_string();
@@ -728,6 +747,14 @@ mod tests {
         false,
     )]
     #[case::tight_bounds_true(r#"{"numRecords":10,"tightBounds":true}"#, false)]
+    #[case::unknown_negative_zero_rewritten(
+        r#"{"numRecords":10,"tightBounds":true,"unknown":-0}"#,
+        false
+    )]
+    #[case::unknown_negative_zero_preserved(
+        r#"{"numRecords":10,"tightBounds":false,"unknown":-0}"#,
+        true
+    )]
     #[case::duplicate_num_records(r#"{"numRecords":1,"numRecords":2}"#, false)]
     #[case::maximum_num_records(r#"{"numRecords":18446744073709551615,"tightBounds":false}"#, true)]
     #[case::duplicate_tight_bounds_last_false(
