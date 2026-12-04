@@ -148,6 +148,57 @@ where
     Ok(result.map(|v| Arc::new(PrimitiveArray::<T>::from(vec![Some(v)])) as ArrayRef))
 }
 
+/// Computes floating-point bounds with sign-independent NaNs ordered above numbers.
+fn float_min_max<T>(array: &PrimitiveArray<T>) -> (Option<T::Native>, Option<T::Native>)
+where
+    T: ArrowPrimitiveType,
+    T::Native: Into<f64> + From<f32>,
+{
+    let mut lower = min(array);
+    let mut upper = max(array);
+    if lower.is_some_and(|value| {
+        let value = value.into();
+        value.is_nan() && value.is_sign_negative()
+    }) {
+        // A negative NaN hides the non-NaN minimum under Arrow's total ordering.
+        lower = array
+            .iter()
+            .flatten()
+            .filter(|value| !Into::<f64>::into(*value).is_nan())
+            .min_by(|left, right| Into::<f64>::into(*left).total_cmp(&Into::<f64>::into(*right)))
+            .or(Some(T::Native::from(f32::NAN)));
+        upper = Some(T::Native::from(f32::NAN));
+    }
+    let canonicalize = |value: T::Native| {
+        if value.into().is_nan() {
+            T::Native::from(f32::NAN)
+        } else {
+            value
+        }
+    };
+    (lower.map(canonicalize), upper.map(canonicalize))
+}
+
+/// Computes both bounds together to retain Arrow's reductions on ordinary inputs.
+fn agg_float<T>(column: &ArrayRef) -> KernelResult<(Option<ArrayRef>, Option<ArrayRef>)>
+where
+    T: ArrowPrimitiveType,
+    T::Native: Into<f64> + From<f32>,
+    PrimitiveArray<T>: From<Vec<Option<T::Native>>>,
+{
+    let array = column.as_primitive_opt::<T>().ok_or_else(|| {
+        KernelError::generic(format!(
+            "Failed to downcast column to PrimitiveArray<{}>",
+            std::any::type_name::<T>()
+        ))
+    })?;
+    let (lower, upper) = float_min_max(array);
+    let scalar_array = |value: Option<T::Native>| {
+        value.map(|value| Arc::new(PrimitiveArray::<T>::from(vec![Some(value)])) as ArrayRef)
+    };
+    Ok((scalar_array(lower), scalar_array(upper)))
+}
+
 /// Compute aggregation for a timestamp array, preserving timezone.
 fn agg_timestamp<T>(
     column: &ArrayRef,
@@ -255,7 +306,7 @@ fn compute_leaf_agg(column: &ArrayRef, agg: Agg) -> KernelResult<Option<ArrayRef
         DataType::UInt32 => agg_primitive::<UInt32Type>(column, agg),
         DataType::UInt64 => agg_primitive::<UInt64Type>(column, agg),
 
-        // Float types
+        // Collected floating-point bounds contain only canonical, positive NaNs.
         DataType::Float32 => agg_primitive::<Float32Type>(column, agg),
         DataType::Float64 => agg_primitive::<Float64Type>(column, agg),
 
@@ -433,11 +484,19 @@ fn compute_column_stats(
             // allows downstream consumers (like StatsColumnVerifier) to find the column and
             // check nullCount == numRecords. The JSON serializer omits null fields, so
             // the on-disk format still matches Spark's ignoreNullFields behavior.
+            let (min_value, max_value) = match column.data_type() {
+                DataType::Float32 => agg_float::<Float32Type>(column)?,
+                DataType::Float64 => agg_float::<Float64Type>(column)?,
+                _ => (
+                    compute_leaf_agg(column, Agg::Min)?,
+                    compute_leaf_agg(column, Agg::Max)?,
+                ),
+            };
             let null_fallback = || -> ArrayRef { Arc::new(new_null_array(column.data_type(), 1)) };
             Ok(ColumnStats {
                 null_count,
-                min_value: Some(compute_leaf_agg(column, Agg::Min)?.unwrap_or_else(&null_fallback)),
-                max_value: Some(compute_leaf_agg(column, Agg::Max)?.unwrap_or_else(null_fallback)),
+                min_value: Some(min_value.unwrap_or_else(&null_fallback)),
+                max_value: Some(max_value.unwrap_or_else(null_fallback)),
             })
         }
     }
@@ -933,8 +992,8 @@ fn null_count_only_column_names(
 #[cfg(test)]
 mod tests {
     use delta_kernel::arrow::array::{
-        Array, AsArray, BinaryArray, Decimal128Array, DictionaryArray, Float64Array, Int32Array,
-        Int64Array, ListArray, MapArray, NullArray, RecordBatchOptions, StringArray,
+        Array, AsArray, BinaryArray, Decimal128Array, DictionaryArray, Float32Array, Float64Array,
+        Int32Array, Int64Array, ListArray, MapArray, NullArray, RecordBatchOptions, StringArray,
     };
     use delta_kernel::arrow::buffer::{NullBuffer, OffsetBuffer};
     use delta_kernel::arrow::compute::concat_batches;
@@ -1973,6 +2032,171 @@ mod tests {
         .unwrap();
         let acc = FileStatsAccumulator::new(&[column_name!("id")], &physical_schema);
         assert!(acc.finish().unwrap().is_none());
+    }
+
+    #[rstest::rstest]
+    fn float_statistics_reject_mismatched_arrays(#[values(false, true)] double: bool) {
+        let column: ArrayRef = Arc::new(Int32Array::from(vec![1]));
+        let result = if double {
+            agg_float::<Float64Type>(&column)
+        } else {
+            agg_float::<Float32Type>(&column)
+        };
+        assert_result_error_with_message(result, "Failed to downcast column to PrimitiveArray");
+    }
+
+    #[rstest::rstest]
+    #[case::finite_and_nan(
+        vec![Some(f64::from_bits(0xfff8_0000_0000_0000)), Some(1.0), None],
+        Some(1.0), Some(f64::NAN)
+    )]
+    #[case::all_nan(
+        vec![Some(f64::NAN), Some(f64::from_bits(0xfff8_0000_0000_0000))],
+        Some(f64::NAN), Some(f64::NAN)
+    )]
+    #[case::positive_nan(
+        vec![Some(f64::NAN), Some(1.0), Some(-2.0), None],
+        Some(-2.0), Some(f64::NAN)
+    )]
+    #[case::negative_nan_only(
+        vec![Some(f64::from_bits(0xfff8_0000_0000_0001)), None],
+        Some(f64::NAN), Some(f64::NAN)
+    )]
+    #[case::negative_nan_and_infinities(
+        vec![Some(f64::INFINITY), Some(f64::from_bits(0xfff8_0000_0000_0000)),
+             Some(f64::NEG_INFINITY), Some(1.0)],
+        Some(f64::NEG_INFINITY), Some(f64::NAN)
+    )]
+    #[case::infinities(
+        vec![Some(f64::INFINITY), Some(1.0), Some(f64::NEG_INFINITY)],
+        Some(f64::NEG_INFINITY), Some(f64::INFINITY)
+    )]
+    #[case::signed_zero(
+        vec![Some(0.0), Some(-0.0)], Some(-0.0), Some(0.0)
+    )]
+    #[case::signed_zero_reversed(
+        vec![Some(-0.0), Some(0.0)], Some(-0.0), Some(0.0)
+    )]
+    #[case::all_null(vec![None, None], None, None)]
+    fn float_statistics_use_delta_nan_ordering(
+        #[case] values: Vec<Option<f64>>,
+        #[case] expected_min: Option<f64>,
+        #[case] expected_max: Option<f64>,
+        #[values(false, true)] double: bool,
+        #[values(1, 4)] batch_size: usize,
+    ) {
+        // GIVEN: negative and positive NaNs, finite values, or a column containing only nulls.
+        let array: ArrayRef = if double {
+            Arc::new(Float64Array::from(values))
+        } else {
+            Arc::new(Float32Array::from(
+                values
+                    .into_iter()
+                    .map(|v| v.map(|v| v as f32))
+                    .collect::<Vec<_>>(),
+            ))
+        };
+        let whole = RecordBatch::try_from_iter([("x", array)]).unwrap();
+        let physical_schema = StructType::try_from_arrow(whole.schema().as_ref()).unwrap();
+        let columns = [column_name!("x")];
+
+        // WHEN: collecting the whole file or merging separately collected row groups.
+        let single = collect_stats(&whole, &columns).unwrap();
+        let mut accumulator = FileStatsAccumulator::new(&columns, &physical_schema);
+        for offset in (0..whole.num_rows()).step_by(batch_size) {
+            accumulator
+                .merge(&whole.slice(offset, batch_size.min(whole.num_rows() - offset)))
+                .unwrap();
+        }
+        let merged = accumulator.finish().unwrap().unwrap();
+
+        // THEN: all NaNs have one ordering above finite values, with nulls kept distinct.
+        for stats in [&single, &merged] {
+            for (section, expected) in [(MIN_VALUES, expected_min), (MAX_VALUES, expected_max)] {
+                let leaf = child_struct(stats, section).column_by_name("x").unwrap();
+                assert_eq!(leaf.is_null(0), expected.is_none());
+                if let Some(expected) = expected {
+                    let actual = if double {
+                        leaf.as_primitive::<Float64Type>().value(0)
+                    } else {
+                        f64::from(leaf.as_primitive::<Float32Type>().value(0))
+                    };
+                    if expected.is_nan() {
+                        assert!(actual.is_nan());
+                        assert!(actual.is_sign_positive());
+                    } else {
+                        assert_eq!(actual.to_bits(), expected.to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    fn float_bounds_match_exhaustive_nan_last_ordering(#[values(false, true)] double: bool) {
+        // GIVEN: sequences covering nulls, finite values, infinities, signed zero, and both NaNs.
+        let domain = [
+            None,
+            Some(f64::NEG_INFINITY),
+            Some(-1.0),
+            Some(-0.0),
+            Some(0.0),
+            Some(1.0),
+            Some(f64::INFINITY),
+            Some(f64::NAN),
+            Some(f64::from_bits(0xfff8_0000_0000_0000)),
+        ];
+        for len in 0..=4 {
+            for mut pattern in 0..domain.len().pow(len) {
+                let values: Vec<_> = (0..len)
+                    .map(|_| {
+                        let value = domain[pattern % domain.len()];
+                        pattern /= domain.len();
+                        value
+                    })
+                    .collect();
+                let mut numbers: Vec<_> = values
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .filter(|value| !value.is_nan())
+                    .collect();
+                numbers.sort_by(f64::total_cmp);
+                let has_nan = values.iter().flatten().any(|value| value.is_nan());
+                let expected_min = numbers.first().copied().or(has_nan.then_some(f64::NAN));
+                let expected_max = if has_nan {
+                    Some(f64::NAN)
+                } else {
+                    numbers.last().copied()
+                };
+
+                // WHEN: collecting both bounds through the optimized float reduction.
+                let (lower, upper) = if double {
+                    float_min_max(&Float64Array::from(values.clone()))
+                } else {
+                    let array = Float32Array::from(
+                        values
+                            .iter()
+                            .map(|v| v.map(|v| v as f32))
+                            .collect::<Vec<_>>(),
+                    );
+                    let (lower, upper) = float_min_max(&array);
+                    (lower.map(f64::from), upper.map(f64::from))
+                };
+
+                // THEN: bounds preserve signed zero and canonicalize every NaN to the top.
+                assert_eq!(
+                    lower.map(f64::to_bits),
+                    expected_min.map(f64::to_bits),
+                    "{values:?}"
+                );
+                assert_eq!(
+                    upper.map(f64::to_bits),
+                    expected_max.map(f64::to_bits),
+                    "{values:?}"
+                );
+            }
+        }
     }
 
     #[rstest::rstest]
