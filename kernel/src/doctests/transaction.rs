@@ -365,11 +365,12 @@ pub struct ImperativeCannotUpdateDeletionVectorsRef;
 /// Imperative transactions cannot invoke the declarative commit path.
 ///
 /// ```compile_fail,E0599
+/// use delta_kernel::committer::Committer;
 /// use delta_kernel::plans::ScopedPlanExecutor;
 /// use delta_kernel::transaction::Transaction;
 ///
-/// fn commit(txn: Transaction, executor: &dyn ScopedPlanExecutor) {
-///     txn.commit_declarative(executor);
+/// fn commit(txn: Transaction, executor: &dyn ScopedPlanExecutor, committer: &dyn Committer) {
+///     txn.commit_declarative(executor, committer);
 /// }
 /// ```
 #[cfg(feature = "declarative-plans")]

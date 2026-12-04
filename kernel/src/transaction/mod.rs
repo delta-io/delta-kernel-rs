@@ -771,6 +771,26 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         }
     }
 
+    /// Validates that the committer type matches the commit type. A catalog committer must be
+    /// used for catalog-managed operations, and a non-catalog committer for path-based operations.
+    fn validate_commit_type(
+        is_catalog_committer: bool,
+        commit_type: &CommitType,
+    ) -> KernelResult<()> {
+        match (
+            is_catalog_committer,
+            commit_type.requires_catalog_committer(),
+        ) {
+            (true, true) | (false, false) => Ok(()),
+            (false, true) => Err(KernelError::generic(
+                "This table is catalog-managed and requires a catalog committer.",
+            )),
+            (true, false) => Err(KernelError::generic(
+                "This table is path-based and cannot be committed to with a catalog committer.",
+            )),
+        }
+    }
+
     /// Builds the [`CommitMetadata`] for this transaction. Determines the commit type,
     /// validates the committer, and assembles the protocol/metadata state.
     fn create_commit_metadata(
@@ -785,6 +805,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         let log_root = LogRoot::new(self.effective_table_config.table_root().clone())?;
         let is_create = self.is_create_table();
         let commit_type = Self::determine_commit_type(is_create, &self.effective_table_config);
+        Self::validate_commit_type(committer.is_catalog_committer(), &commit_type)?;
         // For create-table: previous P&M is None (no prior table), new P&M is set.
         // For existing table with metadata change: previous P&M is from snapshot, new P&M
         // is from effective config.
@@ -806,7 +827,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             new_protocol,
             new_metadata,
         )?;
-        let commit_metadata = CommitMetadata::new(
+        Ok(CommitMetadata::new(
             log_root,
             commit_version,
             commit_type,
@@ -814,9 +835,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             max_published_version,
             protocol_metadata,
             domain_metadata_changes,
-        );
-        commit_metadata.validate_committer(committer.is_catalog_committer())?;
-        Ok(commit_metadata)
+        ))
     }
 
     /// Validate that the transaction is eligible to be marked as a blind append.

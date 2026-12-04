@@ -16,8 +16,8 @@
 //! let disk_props = get_required_properties_for_disk(&staging_info.table_id);
 //! let create_table_txn = kernel::create_table(path, schema, "MyApp/1.0", /* data_change */ true)
 //!     .with_table_properties(disk_props)
-//!     .build(engine);
-//! create_table_txn.commit(engine, committer)?;
+//!     .build(engine)?;
+//! create_table_txn.commit(engine, &committer)?;
 //!
 //! // Step 3: Finalize table in UC
 //! let snapshot = /* load post-commit snapshot at version 0 */;

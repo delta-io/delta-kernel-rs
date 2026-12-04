@@ -140,11 +140,11 @@ Use `cargo metadata --no-deps` to discover current workspace package names. Read
 - Reuse helpers from `test_utils` and the integration-test fixtures instead of writing custom
   ones, such as `test_table_setup`, `TestTableBuilder`, `add_commit`, `read_actions_from_commit`,
   and `assert_result_error_with_message`. `AGENTS/testing.md` has the full catalog.
-- **Committing in tests:** Use `txn.commit(engine)?.unwrap_committed()` to assert a
-  successful commit and get the `CommittedTransaction`. When you only need the resulting
-  snapshot, use `txn.commit(engine)?.unwrap_post_commit_snapshot()` to get the
-  `SnapshotRef` directly. Do NOT use `match` + `panic!` for either: both helpers provide a clear
-  error message on failure. Available under `#[cfg(test)]` and the `test-utils` feature.
+- **Committing in tests:** Use `txn.commit(engine, &FileSystemCommitter)?.unwrap_committed()` to
+  assert a successful commit and get the `CommittedTransaction`. When you only need the resulting
+  snapshot, use `txn.commit(engine, &FileSystemCommitter)?.unwrap_post_commit_snapshot()` to
+  get the `SnapshotRef` directly. Do NOT use `match` + `panic!` for either: both helpers provide
+  a clear error message on failure. Available under `#[cfg(test)]` and the `test-utils` feature.
 - **Prefer snapshot/public API assertions over reading raw commit JSON.** Only read raw
   commit JSON when the data is inaccessible via public API (e.g., system domain metadata
   is blocked by `get_domain_metadata`). For commit JSON reads, use `read_actions_from_commit`
