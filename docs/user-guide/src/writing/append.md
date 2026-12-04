@@ -278,6 +278,11 @@ Kernel records `isBlindAppend: true` in the commit's `commitInfo` action. This f
 enables conflict resolution optimizations: two blind appends to the same table can never
 conflict with each other, because neither depends on the other's output.
 
+You can also declare the read scope instead of calling `with_blind_append()`. Call
+[`Transaction::set_reads`] with `ReadScope::Nothing`. Kernel then records `isBlindAppend: true` when
+the transaction only adds files, sets `data_change`, and changes no metadata or protocol.
+Otherwise the flag stays unset.
+
 Kernel rejects incompatible intent during `build()`: `ALTER TABLE`, schema changes, and
 `dataChange = false`. During `commit()`, Kernel requires staged Add metadata and rejects staged
 Remove metadata or deletion-vector batches. These checks use batch presence, so empty or fully

@@ -384,10 +384,12 @@ impl TransactionState {
     }
 
     /// Generate non-file commit actions as in-memory structs, that can then be encoded into the
-    /// committable format (e.g EngineData)
+    /// committable format (e.g EngineData). `is_blind_append` is the effective flag of the commit,
+    /// see `Transaction::commit_is_blind_append`.
     pub(super) fn prepare_nonfile_actions(
         &self,
         engine: &dyn Engine,
+        is_blind_append: bool,
     ) -> KernelResult<NonfileCommitActions> {
         let set_transactions = self.set_transactions.clone();
         let in_commit_timestamp = self.get_in_commit_timestamp(engine)?;
@@ -396,7 +398,7 @@ impl TransactionState {
             in_commit_timestamp,
             Some(self.operation.to_string()),
             Some(self.engine_info.clone()),
-            self.is_blind_append,
+            is_blind_append,
         );
         kernel_commit_info.txn_id = Some(self.txn_id.clone());
         if let Some(operation_parameters) = self.operation_parameters.clone() {
@@ -436,6 +438,7 @@ impl TransactionState {
         &self,
         file_stats: &FileStatsDelta,
         num_dv_updates: u64,
+        is_blind_append: bool,
         prepare_duration: Duration,
         committer_duration: Duration,
     ) {
@@ -445,7 +448,7 @@ impl TransactionState {
         span.record("num_dv_updates", num_dv_updates);
         span.record("add_files_bytes", file_stats.gross_add_bytes);
         span.record("remove_files_bytes", file_stats.gross_remove_bytes);
-        span.record("is_blind_append", self.is_blind_append);
+        span.record("is_blind_append", is_blind_append);
         span.record("data_change", self.data_change);
         span.record("operation", self.operation.as_str());
         span.record("prepare_duration_ns", prepare_duration.as_nanos() as u64);

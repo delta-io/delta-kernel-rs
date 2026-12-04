@@ -641,6 +641,51 @@ fn isolation_level_decides_whether_a_winner_append_conflicts(
     );
 }
 
+/// Under WriteSerializable, a winner INSERT that declares `Nothing` is a blind append, so it
+/// doesn't conflict with a DELETE. A winner that declares the whole table conflicts with it.
+#[rstest]
+#[case::winner_declares_nothing(ReadScope::Nothing, None)]
+#[case::winner_declares_whole_table(
+    ReadScope::WholeTable,
+    conflict(3, Some("WRITE"), Occ(OccCheck::ReadAppend))
+)]
+fn delete_against_winner_insert_depends_on_the_winner_reads(
+    #[case] winner_scope: ReadScope,
+    #[case] expected: Option<Conflict>,
+) {
+    let (url, _dir) = kernel_table();
+    set_isolation_level(&url, "WriteSerializable");
+    let engine = test_engine();
+    let snapshot = snapshot_at(&url, 2);
+    let loser = delete_partition_a(&snapshot, &engine);
+    let mut winner = snapshot
+        .clone()
+        .update_table(UpdateTableOperation::Write, "Test/1.0", true)
+        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .unwrap();
+    winner.set_reads(Reads::new(winner_scope)).unwrap();
+    add_file(&mut winner, "part=a/winner.parquet", "a");
+    assert_eq!(
+        winner
+            .commit(&engine)
+            .unwrap()
+            .unwrap_committed()
+            .commit_version(),
+        3
+    );
+
+    let conflicted = commit_expecting_conflict(loser, &engine);
+    let winners = conflicted.get_winning_commits(&engine).unwrap();
+    let detection = detect(&conflicted, &winners).unwrap();
+    assert_eq!(
+        detection,
+        expected.map_or(
+            ConflictDetection::NoConflict(NoConflict { version: 3 }),
+            ConflictDetection::Conflict
+        )
+    );
+}
+
 /// Both transactions remove the files of partition `a`. The winner's remove is a read-delete for T.
 #[test]
 fn read_delete_race_conflicts_with_the_winner_remove() {

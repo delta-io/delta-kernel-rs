@@ -41,6 +41,9 @@ impl<MODE: ExecutionMode> Transaction<UpdateTable, MODE> {
     /// [`ReadScope::WholeTable`](crate::transaction::ReadScope::WholeTable), see
     /// [`ReadFiles`](crate::transaction::ReadFiles).
     ///
+    /// A transaction that declares `Nothing` is recorded as a blind append in its `commitInfo`
+    /// when it only adds files, sets `data_change`, and changes no metadata or protocol.
+    ///
     /// # Errors
     ///
     /// Returns an error when the scope of `reads` doesn't match this transaction, such as a

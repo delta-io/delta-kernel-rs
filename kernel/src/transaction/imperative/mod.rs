@@ -154,7 +154,9 @@ impl<STATE> Transaction<STATE, Imperative> {
             protocol,
             metadata,
             set_transactions,
-        } = self.state.prepare_nonfile_actions(engine)?;
+        } = self
+            .state
+            .prepare_nonfile_actions(engine, self.commit_is_blind_append())?;
         let CommitBatches {
             actions,
             dm_changes,
@@ -250,6 +252,22 @@ impl<STATE> Transaction<STATE, Imperative> {
 // Imperative action processing
 // =============================================================================
 impl<STATE> Transaction<STATE, Imperative> {
+    /// Whether the commit records `commitInfo.isBlindAppend`. The builder's `with_blind_append`
+    /// sets it. Otherwise T must declare `ReadScope::Nothing`, stage only added files with
+    /// `dataChange` true, and change no metadata or protocol. Any other transaction leaves it
+    /// unset, because other writers skip their checks against a blind append. `txn` actions and
+    /// domain metadata don't matter, as in Delta Spark, which decides from the file actions only.
+    pub(super) fn commit_is_blind_append(&self) -> bool {
+        self.state.is_blind_append
+            || (self.state.reads.scope() == &ReadScope::Nothing
+                && self.state.data_change
+                && self.staged_data_changes.has_selected_adds()
+                && !self.staged_data_changes.has_removes()
+                && !self.staged_data_changes.has_dv_inputs()
+                && !self.state.should_emit_metadata
+                && !self.state.should_emit_protocol)
+    }
+
     /// Submits actions and returns the committer's response with its elapsed time.
     fn perform_commit(
         &self,
@@ -341,6 +359,7 @@ impl<STATE> Transaction<STATE, Imperative> {
                 self.state.record_commit_success_metrics(
                     &file_stats,
                     self.staged_data_changes.num_dv_updates as u64,
+                    self.commit_is_blind_append(),
                     prepare_duration,
                     committer_duration,
                 );

@@ -2717,6 +2717,108 @@ mod tests {
         Ok(())
     }
 
+    // ============================================================================
+    // commit_is_blind_append tests
+    // ============================================================================
+    fn nothing_reads_txn_with_add(
+        data_change: bool,
+    ) -> Result<(Arc<dyn Engine>, Transaction, tempfile::TempDir)> {
+        let (engine, mut txn, tempdir) = create_existing_table_txn_with(data_change, |b| b)?;
+        txn.set_reads(Reads::new(ReadScope::Nothing))?;
+        add_dummy_file(&mut txn);
+        Ok((engine, txn, tempdir))
+    }
+
+    #[test]
+    fn test_commit_is_blind_append_set_for_nothing_reads_with_only_adds() -> Result<()> {
+        let (_engine, txn, _tempdir) = nothing_reads_txn_with_add(true)?;
+        assert!(txn.commit_is_blind_append());
+        Ok(())
+    }
+
+    #[test]
+    fn test_commit_is_blind_append_unset_for_default_whole_table_reads() -> Result<()> {
+        let (_engine, mut txn, _tempdir) = create_existing_table_txn_with(true, |b| b)?;
+        add_dummy_file(&mut txn);
+        assert!(!txn.commit_is_blind_append());
+        Ok(())
+    }
+
+    #[test]
+    fn test_commit_is_blind_append_unset_for_files_scope() -> Result<()> {
+        let (_engine, mut txn, _tempdir) = create_existing_table_txn_with(true, |b| b)?;
+        let snapshot = txn.read_snapshot()?;
+        let files = ReadFiles::new(
+            vec![],
+            schema_ref! {},
+            snapshot.version(),
+            snapshot.table_root().clone(),
+        );
+        txn.set_reads(Reads::new(ReadScope::Files(files)))?;
+        add_dummy_file(&mut txn);
+        assert!(!txn.commit_is_blind_append());
+        Ok(())
+    }
+
+    #[test]
+    fn test_commit_is_blind_append_unset_with_remove() -> Result<()> {
+        let (_engine, mut txn, _tempdir) = nothing_reads_txn_with_add(true)?;
+        let remove_data = FilteredEngineData::with_all_rows_selected(string_array_to_engine_data(
+            StringArray::from(vec!["remove"]),
+        ));
+        txn.remove_files(remove_data);
+        assert!(!txn.commit_is_blind_append());
+        Ok(())
+    }
+
+    #[test]
+    fn test_commit_is_blind_append_unset_with_dv_update() -> Result<()> {
+        let (_engine, mut txn, _tempdir) = nothing_reads_txn_with_add(true)?;
+        let dv_data = FilteredEngineData::with_all_rows_selected(string_array_to_engine_data(
+            StringArray::from(vec!["dv"]),
+        ));
+        txn.staged_data_changes.dv_matched_files.push(dv_data);
+        assert!(!txn.commit_is_blind_append());
+        Ok(())
+    }
+
+    #[test]
+    fn test_commit_is_blind_append_unset_without_adds() -> Result<()> {
+        let (_engine, mut txn, _tempdir) = create_existing_table_txn_with(true, |b| b)?;
+        txn.set_reads(Reads::new(ReadScope::Nothing))?;
+        assert!(!txn.commit_is_blind_append());
+        Ok(())
+    }
+
+    #[test]
+    fn test_commit_is_blind_append_unset_without_data_change() -> Result<()> {
+        let (_engine, txn, _tempdir) = nothing_reads_txn_with_add(false)?;
+        assert!(!txn.commit_is_blind_append());
+        Ok(())
+    }
+
+    #[test]
+    fn test_commit_is_blind_append_unset_with_metadata_change() -> Result<()> {
+        let (_engine, mut txn, _tempdir) = create_existing_table_txn_with(true, |b| {
+            b.add_column(crate::schema::StructField::nullable(
+                "new_column",
+                crate::schema::DataType::STRING,
+            ))
+        })?;
+        txn.set_reads(Reads::new(ReadScope::Nothing))?;
+        add_dummy_file(&mut txn);
+        assert!(!txn.commit_is_blind_append());
+        Ok(())
+    }
+
+    #[test]
+    fn test_commit_is_blind_append_kept_for_builder_flag() -> Result<()> {
+        let (_engine, txn, _tempdir) =
+            create_existing_table_txn_with(true, UpdateTableTransactionBuilder::with_blind_append)?;
+        assert!(txn.commit_is_blind_append());
+        Ok(())
+    }
+
     #[test]
     fn test_blind_append_sets_commit_info_flag() -> KernelResult<()> {
         let commit_info = CommitInfo::new(1, None, None, None, true);
