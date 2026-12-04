@@ -1166,6 +1166,18 @@ mod tests {
         )])
     }
 
+    #[test]
+    fn existing_type_changes_that_are_not_an_array_are_rejected() {
+        // GIVEN a `delta.typeChanges` annotation that is not an array
+        let current = MetadataValue::from("not an array");
+
+        // WHEN a type change is appended
+        let result = append_type_changes(Some(&current), &[json!({"fromType": "integer"})]);
+
+        // THEN Kernel rejects the annotation
+        assert!(matches!(result, Err(KernelError::Schema(m)) if m.contains("not an array")));
+    }
+
     #[rstest]
     #[case::paths_have_the_new_name(json!({ "d": "ICU.sv" }), true)]
     #[case::omitted(serde_json::Value::Null, true)]
