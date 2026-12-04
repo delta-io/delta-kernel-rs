@@ -25,6 +25,9 @@ pub enum Operation {
 
 impl Operation {
     /// Serializes this [`Operation`] into its proto wire representation.
+    ///
+    /// Writers using a file namer also require the owning operation's
+    /// [resource bindings](crate::plans::proto#file-namer-bindings) during execution.
     pub fn to_proto_bytes(&self) -> Vec<u8> {
         use prost::Message as _;
         crate::plans::proto::operation::Operation::from(self).encode_to_vec()

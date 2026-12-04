@@ -12,10 +12,13 @@ use url::Url;
 
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::expressions::{ColumnName, ExpressionRef, PredicateRef, Scalar, StructData};
+use crate::file_uri::resolve_file_uri;
+use crate::plans::FileNamer;
 use crate::schema::{
     DataType, PrimitiveType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref,
 };
 use crate::table_properties::ParquetCompressionCodec;
+use crate::uri_reference::scheme_len;
 use crate::utils::CollectInto;
 use crate::{FileMeta, KernelError, KernelResult};
 
@@ -67,7 +70,8 @@ pub static FILE_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null "last_modified": LONG,
 };
 
-/// Per-file output of [`WriteParquetFiles`], including the name relative to its base URL.
+/// Per-file output of [`WriteParquetFiles`], with `file_name` the canonical relative URI path
+/// under its base URL, including any directories.
 pub static FILES_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null "file_name": STRING,
     ..(FILE_META_SCHEMA.fields()),
@@ -261,12 +265,13 @@ impl StatsAgg {
 ///
 /// Every input column is written, with schema and metadata as in [`WriteParquet`]. Globally empty
 /// input produces no files or rows unless [`Self::emit_empty_file`] is enabled.
-/// Each file is atomically created without overwriting. Engines choose file boundaries and replace
-/// the template's single `{uuid}` with a fresh UUID per file. Shared consumers of this node must
-/// observe the same files; they must not execute the write independently.
+/// Each file is atomically created without overwriting. Engines choose file boundaries and call
+/// [`Self::next_file`] once per emitted file, passing an empty partition map for this unpartitioned
+/// writer. Shared consumers must observe the same files without repeating writes or naming calls.
 ///
-/// Invalid `FILE` values must be rejected before publishing any file. Storage failures may leave
-/// completed files, but must not publish a partially serialized file. Input row order is
+/// Invalid `FILE` values must be rejected before publishing any file. Execution failures, including
+/// naming and storage errors, may leave completed files, but must not publish a partially
+/// serialized file. A naming error must leave that destination untouched. Input row order is
 /// unspecified.
 #[derive(Debug, Clone)]
 pub struct WriteParquetFiles {
@@ -274,9 +279,8 @@ pub struct WriteParquetFiles {
     pub write_schema: SchemaRef,
     /// Hierarchical directory URL ending in `/`, without a query or fragment.
     pub base_url: Url,
-    /// File name containing one `{uuid}`; other characters must be ASCII letters, digits, `-`,
-    /// `_`, or `.`, for example `part-{uuid}.parquet`.
-    pub file_name_template: String,
+    /// Supplies a fresh relative URI path for each emitted file, including any subdirectories.
+    pub file_namer: FileNamer,
     /// Whether globally empty input produces exactly one valid zero-row file and descriptor.
     /// Defaults to false. The decision covers all inputs and execution partitions, including
     /// absent inputs. Empty batches or relations do not produce additional files when any input
@@ -291,11 +295,11 @@ pub struct WriteParquetFiles {
 impl WriteParquetFiles {
     /// Configures a multi-file write that produces no files for globally empty input.
     /// Compression and data-page format default to engine policy.
-    pub fn new(write_schema: SchemaRef, base_url: Url, file_name_template: String) -> Self {
+    pub fn new(write_schema: SchemaRef, base_url: Url, file_namer: FileNamer) -> Self {
         Self {
             write_schema,
             base_url,
-            file_name_template,
+            file_namer,
             emit_empty_file: false,
             compression_codec: None,
             data_page_format: None,
@@ -320,6 +324,36 @@ impl WriteParquetFiles {
         self
     }
 
+    /// Generates and checks the next file's canonical relative URI path and absolute URL.
+    ///
+    /// Paths may contain nested directories and URI escaping. They must identify a file beneath
+    /// `base_url`; absolute paths, escapes, queries, fragments, and backslashes are rejected before
+    /// writing that destination. This calls the namer once; call it only for an emitted file.
+    pub fn next_file(
+        &self,
+        partition_values: &HashMap<String, Scalar>,
+    ) -> KernelResult<(String, Url)> {
+        self.validate_destination()?;
+        let path = self.file_namer.next_path(partition_values)?;
+        let invalid_path = || {
+            KernelError::generic(
+                "WriteParquetFiles requires a nonempty relative file path beneath its base URL, \
+                 without a query or fragment",
+            )
+        };
+        if scheme_len(&path).is_some() || path.contains(['?', '#']) {
+            return Err(invalid_path());
+        }
+        let url = resolve_file_uri(&self.base_url, &path)?;
+        let relative = url
+            .as_str()
+            .strip_prefix(self.base_url.as_str())
+            .filter(|path| !path.is_empty() && !path.ends_with('/'))
+            .ok_or_else(invalid_path)?
+            .to_owned();
+        Ok((relative, url))
+    }
+
     pub(crate) fn validate_destination(&self) -> KernelResult<()> {
         if self.base_url.cannot_be_a_base()
             || !self.base_url.path().ends_with('/')
@@ -327,18 +361,8 @@ impl WriteParquetFiles {
             || self.base_url.fragment().is_some()
         {
             return Err(KernelError::generic(
-                "WriteParquetFiles base URL must be hierarchical, end in `/`, and have no query or fragment",
-            ));
-        }
-        if self.file_name_template.matches("{uuid}").count() != 1
-            || !self
-                .file_name_template
-                .replace("{uuid}", "")
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        {
-            return Err(KernelError::generic(
-                "WriteParquetFiles requires one {uuid} and only letters, digits, `-`, `_`, or `.`",
+                "WriteParquetFiles base URL must be hierarchical, end in `/`, \
+                 and have no query or fragment",
             ));
         }
         Ok(())

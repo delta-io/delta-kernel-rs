@@ -13,7 +13,6 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use itertools::Itertools;
-use uuid::Uuid;
 
 use super::aggs::eval_aggregate;
 use super::json::try_create_from_json;
@@ -445,10 +444,7 @@ impl SyncPlanExecutor {
             Arc::new(FILES_META_SCHEMA.as_ref().try_into_arrow()?);
         let mut output = Vec::new();
         for bytes in files {
-            let file_name = write
-                .file_name_template
-                .replace("{uuid}", &Uuid::new_v4().to_string());
-            let path = write.base_url.join(&file_name)?;
+            let (file_name, path) = write.next_file(&HashMap::new())?;
             let meta = self.write_file_result(&path, bytes, false)?;
             let columns = std::iter::once(Arc::new(StringArray::from(vec![file_name])) as ArrayRef)
                 .chain(meta.columns().iter().cloned())
@@ -872,9 +868,12 @@ fn values_to_record_batch(values: Values) -> KernelResult<RecordBatch> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use rstest::rstest;
     use test_utils::{assert_batches_sorted_eq, sort_lines};
     use url::Url;
+    use uuid::Uuid;
 
     use super::*;
     use crate::actions::deletion_vector::DeletionVectorDescriptor;
@@ -897,7 +896,7 @@ mod tests {
     use crate::parquet::file::reader::FileReader;
     use crate::parquet::file::serialized_reader::SerializedFileReader;
     use crate::plans::ir::nodes::{Agg, ParquetDataPageFormat, StatsAgg};
-    use crate::plans::{PlanBuilder, file_meta_from_batches};
+    use crate::plans::{FileNamer, PlanBuilder, file_meta_from_batches};
     use crate::schema::{MapType, MetadataValue, StructField, ToSchema as _, schema, schema_ref};
     use crate::table_properties::ParquetCompressionCodec;
 
@@ -1194,8 +1193,17 @@ mod tests {
                 scoped.execute_and_retain("inputs", batches)?,
             )];
         }
-        let mut write =
-            WriteParquetFiles::new(schema.clone(), base.clone(), "part-{uuid}.parquet".into());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let namer = FileNamer::uuid("part-", ".parquet");
+        let file_namer = FileNamer::new({
+            let calls = calls.clone();
+            move |partitions| {
+                assert!(partitions.is_empty());
+                calls.fetch_add(1, Ordering::SeqCst);
+                namer.next_path(partitions)
+            }
+        });
+        let mut write = WriteParquetFiles::new(schema.clone(), base.clone(), file_namer);
         if let Some(emit_empty_file) = emit_empty_file {
             write = write.with_emit_empty_file(emit_empty_file);
         }
@@ -1224,6 +1232,7 @@ mod tests {
         } else {
             assert!(!stored.is_empty());
         }
+        assert_eq!(calls.load(Ordering::SeqCst), stored.len());
         assert_eq!(
             actual.iter().map(RecordBatch::num_rows).sum::<usize>(),
             stored.len() * 2
@@ -1286,6 +1295,176 @@ mod tests {
             assert_batches_sorted_eq!(
                 ["+----+", "| id |", "+----+", "| 1  |", "| 2  |", "+----+"].as_slice(),
                 &executor.eval_plan(read, None)?
+            );
+        }
+        Ok(())
+    }
+
+    #[rstest]
+    fn write_parquet_files_custom_namer_writes_nested_paths_and_shares_clone_state(
+        #[values(false, true)] in_memory: bool,
+    ) -> KernelResult<()> {
+        // GIVEN: cloned writers sharing a sequence-based namer and identical partition values.
+        let dir = tempfile::tempdir()?;
+        let base = if in_memory {
+            Url::parse("memory:///files/")?
+        } else {
+            Url::from_directory_path(dir.path()).unwrap()
+        };
+        let executor = SyncPlanExecutor::new(in_memory.then(|| Arc::new(InMemory::new()) as _));
+        let schema = schema_ref! { not_null "id": LONG };
+        let sequence = AtomicUsize::new(0);
+        let write = WriteParquetFiles::new(
+            schema.clone(),
+            base.clone(),
+            FileNamer::new(move |values| {
+                assert!(values.is_empty());
+                let index = sequence.fetch_add(1, Ordering::SeqCst);
+                Ok(format!(
+                    "region=New%20York/day=2026-12-04/part-{index}.parquet"
+                ))
+            }),
+        );
+        let first = PlanBuilder::write_parquet_files(
+            [PlanBuilder::values(
+                schema.clone(),
+                vec![vec![1i64.into()]],
+            )?],
+            write.clone(),
+        )?;
+        let second = PlanBuilder::write_parquet_files(
+            [PlanBuilder::values(
+                schema.clone(),
+                vec![vec![2i64.into()]],
+            )?],
+            write,
+        )?;
+        // WHEN: both writers execute and one writer has two consumers.
+        let plan = PlanBuilder::union_all([first.clone(), first, second])?.build()?;
+        let actual = executor.eval_plan(plan, None)?;
+        // THEN: fresh names retain nested URI paths and descriptors point to readable Parquet.
+        let stored = executor
+            .storage
+            .list_from(&base, None)?
+            .collect::<KernelResult<Vec<_>>>()?;
+        assert_eq!(stored.len(), 2);
+        let mut names = actual
+            .iter()
+            .flat_map(|batch| {
+                batch["file_name"]
+                    .as_string::<i32>()
+                    .iter()
+                    .map(|s| s.unwrap().to_owned())
+            })
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "region=New%20York/day=2026-12-04/part-0.parquet",
+                "region=New%20York/day=2026-12-04/part-0.parquet",
+                "region=New%20York/day=2026-12-04/part-1.parquet",
+            ]
+        );
+        let scan = PlanBuilder::scan_parquet(stored, &[], schema)?.build()?;
+        assert_batches_sorted_eq!(
+            ["+----+", "| id |", "+----+", "| 1  |", "| 2  |", "+----+"].as_slice(),
+            &executor.eval_plan(scan, None)?
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::callback_error(None)]
+    #[case::empty(Some(""))]
+    #[case::absolute(Some("<absolute>"))]
+    #[case::rooted(Some("/invalid.parquet"))]
+    #[case::authority(Some("//other/invalid.parquet"))]
+    #[case::escape(Some("../invalid.parquet"))]
+    #[case::encoded_escape(Some("%2e%2e/invalid.parquet"))]
+    #[case::encoded_separator_escape(Some("nested%2f..%2f..%2finvalid.parquet"))]
+    #[case::query(Some("invalid.parquet?query"))]
+    #[case::fragment(Some("invalid.parquet#fragment"))]
+    #[case::backslash(Some("nested\\invalid.parquet"))]
+    #[case::encoded_backslash(Some("nested%5cinvalid.parquet"))]
+    #[case::directory(Some("nested/"))]
+    #[case::encoded_directory(Some("nested%2f"))]
+    #[case::base_directory(Some("."))]
+    fn write_parquet_files_namer_errors_leave_only_prior_completed_files(
+        #[case] next_path: Option<&'static str>,
+        #[values(false, true)] in_memory: bool,
+        #[values(false, true)] prior_file: bool,
+    ) -> KernelResult<()> {
+        // GIVEN: a namer that fails immediately or after naming one complete file.
+        let dir = tempfile::tempdir()?;
+        let root = if in_memory {
+            Url::parse("memory:///test-root/")?
+        } else {
+            Url::from_directory_path(dir.path()).unwrap()
+        };
+        let base = root.join("files/")?;
+        let absolute = base.join("invalid.parquet")?.to_string();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let namer = FileNamer::new({
+            let calls = calls.clone();
+            move |_| {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 && prior_file {
+                    return Ok("complete.parquet".to_owned());
+                }
+                match next_path {
+                    Some("<absolute>") => Ok(absolute.clone()),
+                    Some(path) => Ok(path.to_owned()),
+                    None => Err(KernelError::generic("namer refused the file")),
+                }
+            }
+        });
+        let executor = SyncPlanExecutor::new(in_memory.then(|| Arc::new(InMemory::new()) as _));
+        let schema = schema_ref! { not_null "id": LONG };
+        let inputs = (1..=1 + usize::from(prior_file))
+            .map(|id| PlanBuilder::values(schema.clone(), vec![vec![(id as i64).into()]]))
+            .collect::<KernelResult<Vec<_>>>()?;
+        let plan = PlanBuilder::write_parquet_files(
+            inputs,
+            WriteParquetFiles::new(schema, base.clone(), namer),
+        )?
+        .build()?;
+        // WHEN: execution requests the failing name, without collecting all names in advance.
+        let error = executor
+            .eval_plan(plan, None)
+            .expect_err("invalid naming must fail");
+        // THEN: the failing target is untouched and any earlier file remains complete and readable.
+        if next_path.is_none() {
+            assert!(
+                error.to_string().contains("namer refused the file"),
+                "{error}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    error.without_backtrace(),
+                    KernelError::UnsupportedFileUri(_)
+                ) || error.to_string().contains("WriteParquetFiles"),
+                "{error}",
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1 + usize::from(prior_file));
+        let stored = executor
+            .storage
+            .list_from(&root, None)?
+            .collect::<KernelResult<Vec<_>>>()?;
+        assert_eq!(stored.len(), usize::from(prior_file));
+        if prior_file {
+            assert_eq!(stored[0].location, base.join("complete.parquet")?);
+            let reader = ParquetRecordBatchReaderBuilder::try_new(get_bytes(
+                executor.storage.store(),
+                &stored[0].location,
+            )?)?;
+            let batches = reader
+                .build()?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            assert_batches_sorted_eq!(
+                ["+----+", "| id |", "+----+", "| 1  |", "+----+"].as_slice(),
+                &batches
             );
         }
         Ok(())
@@ -1417,7 +1596,7 @@ mod tests {
         // WHEN: either generic writer executes with the requested physical options.
         let plan = if multiple_files {
             let mut write = WriteParquetFiles::new(
-                write_schema, Url::parse("memory:///")?, "{uuid}.parquet".into(),
+                write_schema, Url::parse("memory:///")?, FileNamer::uuid("", ".parquet"),
             );
             if let Some(codec) = codec.0 { write = write.with_compression_codec(codec); }
             if let Some(format) = page_format.0 { write = write.with_data_page_format(format); }
@@ -1617,7 +1796,7 @@ mod tests {
         // WHEN: either writer validates and persists the FILE-annotated schema.
         let write = if multiple_files {
             let mut write = WriteParquetFiles::new(
-                schema.clone(), base.clone(), "{uuid}.parquet".into(),
+                schema.clone(), base.clone(), FileNamer::uuid("", ".parquet"),
             );
             if let Some(format) = page_format {
                 write = write.with_compression_codec(ParquetCompressionCodec::Snappy)

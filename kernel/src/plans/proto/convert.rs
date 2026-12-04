@@ -273,7 +273,7 @@ impl From<&WriteParquetFiles> for proto_plan::WriteParquetFilesNode {
         Self {
             write_schema: Some(node.write_schema.as_ref().into()),
             base_url: node.base_url.to_string(),
-            file_name_template: node.file_name_template.clone(),
+            file_namer: Some(proto_plan::FileNamer {}),
             emit_empty_file: node.emit_empty_file,
             compression_codec: node
                 .compression_codec
@@ -1237,7 +1237,7 @@ mod tests {
         expressions as proto_expr, operation as proto_op, plan as proto_plan,
         schema as proto_schema,
     };
-    use crate::plans::{IoOperation, Operation, PlanBuilder};
+    use crate::plans::{FileNamer, IoOperation, Operation, PlanBuilder};
     use crate::schema::{
         ArrayType, DataType, DecimalType, IntervalDayToSecondType, IntervalYearToMonthType,
         MapType, MetadataValue, PrimitiveType, SchemaRef, StructField, StructType, ToSchema as _,
@@ -1598,7 +1598,7 @@ mod tests {
     )), "write_parquet")]
     #[case(Operator::WriteParquetFiles(WriteParquetFiles::new(
         sample_schema(), Url::parse("memory:///files/").unwrap(),
-        "part-{uuid}.parquet".into(),
+        FileNamer::uuid("part-", ".parquet"),
     )), "write_parquet_files")]
     fn from_operator(#[case] op: Operator, #[case] expected: &str) {
         use proto_plan::operator::Op;
@@ -1619,7 +1619,7 @@ mod tests {
             Op::WriteParquetFiles(node) => {
                 assert_eq!(node.write_schema, Some(sample_schema().as_ref().into()));
                 assert_eq!(node.base_url, "memory:///files/");
-                assert_eq!(node.file_name_template, "part-{uuid}.parquet");
+                assert!(node.file_namer.is_some());
                 "write_parquet_files"
             }
         };
@@ -1634,7 +1634,7 @@ mod tests {
         let defaults = WriteParquetFiles::new(
             sample_schema(),
             Url::parse("memory:///files/")?,
-            "part-{uuid}.parquet".into(),
+            FileNamer::uuid("part-", ".parquet"),
         );
         let mut write = defaults.clone();
         if let Some(emit_empty_file) = emit_empty_file {
@@ -1654,16 +1654,24 @@ mod tests {
             panic!("expected WriteParquetFiles");
         };
 
-        // THEN: existing field identifiers stay stable and only true adds the boolean at tag 4.
+        // THEN: template payloads have no callable, while new writes bind a scoped namer at tag 7.
         let legacy_bytes = b"\x0a\x0e\x0a\x0c\x0a\x02id\x12\x04\x0a\x02\x08\x03\x18\x01\
             \x12\x10memory:///files/\x1a\x13part-{uuid}.parquet";
         let legacy: proto_plan::WriteParquetFilesNode =
             prost::Message::decode(legacy_bytes.as_slice()).expect("legacy payload decodes");
-        assert_eq!(legacy, proto_plan::WriteParquetFilesNode::from(&defaults));
-        let mut expected = legacy_bytes.to_vec();
+        assert!(legacy.file_namer.is_none());
+        assert!(
+            proto_plan::WriteParquetFilesNode::from(&defaults)
+                .file_namer
+                .is_some()
+        );
+        let mut expected = b"\x0a\x0e\x0a\x0c\x0a\x02id\x12\x04\x0a\x02\x08\x03\x18\x01\
+            \x12\x10memory:///files/"
+            .to_vec();
         if emit_empty_file == Some(true) {
             expected.extend([0x20, 0x01]);
         }
+        expected.extend([0x3a, 0x00]);
         assert_eq!(prost::Message::encode_to_vec(write), expected);
         Ok(())
     }
@@ -1695,7 +1703,7 @@ mod tests {
             let mut write = WriteParquetFiles::new(
                 schema.clone(),
                 Url::parse("memory:///files/")?,
-                "part-{uuid}.parquet".into(),
+                FileNamer::uuid("part-", ".parquet"),
             )
             .with_emit_empty_file(true);
             if let Some(codec) = codec.0 {
@@ -1742,7 +1750,7 @@ mod tests {
                 assert!(write.emit_empty_file);
                 assert_eq!(write.write_schema, Some(schema.as_ref().into()));
                 let legacy = b"\x0a\x0e\x0a\x0c\x0a\x02id\x12\x04\x0a\x02\x08\x03\x18\x01\
-                    \x12\x10memory:///files/\x1a\x13part-{uuid}.parquet\x20\x01";
+                    \x12\x10memory:///files/\x20\x01";
                 (
                     prost::Message::encode_to_vec(write),
                     legacy.as_slice(),
@@ -1777,6 +1785,9 @@ mod tests {
         }
         if format.0.is_some() {
             expected.extend([format_tag, format.1]);
+        }
+        if multiple_files {
+            expected.extend([0x3a, 0x00]);
         }
         assert_eq!(actual, expected);
         Ok(())

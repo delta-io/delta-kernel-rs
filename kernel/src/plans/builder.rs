@@ -1216,7 +1216,7 @@ mod tests {
                 WriteParquetFiles::new(
                     id_schema(),
                     Url::parse("memory:///files/")?,
-                    "{uuid}.parquet".into(),
+                    crate::plans::FileNamer::uuid("", ".parquet"),
                 ),
             ),
             _ => panic!("unexpected writer {writer}"),
@@ -1269,7 +1269,11 @@ mod tests {
         let result = if multiple_files {
             PlanBuilder::write_parquet_files(
                 [vals(source)],
-                WriteParquetFiles::new(target, Url::parse("memory:///")?, "{uuid}.parquet".into()),
+                WriteParquetFiles::new(
+                    target,
+                    Url::parse("memory:///")?,
+                    crate::plans::FileNamer::uuid("", ".parquet"),
+                ),
             )
         } else {
             PlanBuilder::write_parquet(
@@ -1282,24 +1286,22 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::valid("memory:///files/", "part-{uuid}.parquet", true)]
-    #[case::missing_uuid("memory:///files/", "part.parquet", false)]
-    #[case::two_uuids("memory:///files/", "{uuid}-{uuid}.parquet", false)]
-    #[case::path("memory:///files/", "../{uuid}.parquet", false)]
-    #[case::absolute("memory:///files/", "file:{uuid}.parquet", false)]
-    #[case::query("memory:///files/", "{uuid}.parquet?x", false)]
-    #[case::base_file("memory:///files", "{uuid}.parquet", false)]
-    #[case::base_query("memory:///files/?x", "{uuid}.parquet", false)]
-    #[case::base_fragment("memory:///files/#x", "{uuid}.parquet", false)]
-    #[case::opaque_base("data:files/", "{uuid}.parquet", false)]
-    fn write_parquet_files_validates_destination(
+    #[case::valid("memory:///files/", true)]
+    #[case::base_file("memory:///files", false)]
+    #[case::base_query("memory:///files/?x", false)]
+    #[case::base_fragment("memory:///files/#x", false)]
+    #[case::opaque_base("data:files/", false)]
+    fn write_parquet_files_validates_base_without_calling_namer(
         #[case] base_url: &str,
-        #[case] template: &str,
         #[case] valid: bool,
     ) -> KernelResult<()> {
         let result = PlanBuilder::write_parquet_files(
             [],
-            WriteParquetFiles::new(id_schema(), Url::parse(base_url)?, template.into()),
+            WriteParquetFiles::new(
+                id_schema(),
+                Url::parse(base_url)?,
+                crate::plans::FileNamer::new(|_| panic!("building must not call the namer")),
+            ),
         );
         assert_eq!(result.is_ok(), valid);
         if valid {
