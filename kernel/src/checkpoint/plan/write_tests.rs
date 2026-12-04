@@ -128,9 +128,7 @@ async fn checkpoint_plan_writes_actions_and_hint_then_reloads(
         .count();
 
     // WHEN: the explicit plan API writes the checkpoint and its hint together.
-    writer
-        .declarative_checkpoint_plan(&engine)?
-        .execute(&engine)?;
+    writer.write_declarative_checkpoint(&engine)?;
     let stored = storage.head(&writer.checkpoint_path()?)?;
 
     // THEN: persisted fields honor the writer's settings and preserve state after log cleanup.
@@ -205,10 +203,7 @@ async fn checkpoint_plan_writes_actions_and_hint_then_reloads(
     let hint: LastCheckpointHint = serde_json::from_slice(&bytes)?;
     assert!(hint.applies_to(&[ParsedLogPath::new(stored.clone()).unwrap()]));
     let checkpoint_bytes = file_bytes(&engine, &stored.location)?;
-    let error = writer
-        .declarative_checkpoint_plan(&engine)?
-        .execute(&engine)
-        .unwrap_err();
+    let error = writer.write_declarative_checkpoint(&engine).unwrap_err();
     assert!(matches!(error, Error::Kernel(error)
         if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_))));
     assert_eq!(file_bytes(&engine, &stored.location)?, checkpoint_bytes);
@@ -299,17 +294,12 @@ async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
     // WHEN: hint publication fails after the checkpoint data has completed.
     let writer = snapshot.clone().create_checkpoint_writer(&engine)?;
     ::test_utils::assert_result_error_with_message(
-        writer
-            .declarative_checkpoint_plan(&engine)?
-            .execute(&engine),
+        writer.write_declarative_checkpoint(&engine),
         "hint publication failure",
     );
     let path = writer.checkpoint_path()?;
     let data = file_bytes(&engine, &path)?;
-    let error = writer
-        .declarative_checkpoint_plan(&engine)?
-        .execute(&engine)
-        .unwrap_err();
+    let error = writer.write_declarative_checkpoint(&engine).unwrap_err();
     assert!(matches!(error, Error::Kernel(error)
         if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_))));
     assert_eq!(file_bytes(&engine, &path)?, data);
@@ -342,7 +332,7 @@ fn checkpoint_rejects_v2_output_without_io() -> Result<(), Box<dyn std::error::E
         "This plan requires a V1 checkpoint writer",
     );
     ::test_utils::assert_result_error_with_message(
-        writer.declarative_checkpoint_plan(&no_io),
+        writer.write_declarative_checkpoint(&no_io),
         "This plan requires a V1 checkpoint writer",
     );
     assert_eq!(

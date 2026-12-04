@@ -151,8 +151,6 @@ mod types;
 
 pub use info::{CheckpointInfo, CheckpointKind};
 use metrics::{CheckpointMetrics, CheckpointPhase};
-#[cfg(feature = "declarative-plans")]
-pub use plan::CheckpointPlan;
 use sidecar::{SidecarSplitter, SingleSidecarDataIterator, create_sidecar_action_batch};
 pub use types::SelectedCheckpointType;
 #[cfg(test)]
