@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 
 use delta_kernel_derive::internal_api;
 
-use super::{ConflictedTransaction, ExecutionMode, UpdateTable};
+use super::{ConflictedTransaction, ExecutionMode, Reads, UpdateTable};
 use crate::actions::COMMIT_INFO_NAME;
 use crate::committer::{WinningCommit, WinningCommits};
 use crate::engine_data::{GetData, RowVisitor, TypedGetData as _};
@@ -80,6 +80,14 @@ impl<MODE: ExecutionMode> ConflictedTransaction<UpdateTable, MODE> {
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     pub(crate) fn read_snapshot(&self) -> KernelResult<&SnapshotRef> {
         self.transaction.read_snapshot()
+    }
+
+    /// The reads that the transaction declared with
+    /// [`Transaction::set_reads`](super::Transaction::set_reads).
+    #[internal_api]
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    pub(crate) fn reads(&self) -> &Reads {
+        &self.transaction.state.reads
     }
 }
 

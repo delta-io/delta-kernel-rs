@@ -5,7 +5,7 @@ use crate::snapshot::{Snapshot, SnapshotRef};
 use crate::table_configuration::TableConfiguration;
 use crate::transaction::builder::update_table::{update_table_span, write_table_config};
 use crate::transaction::{
-    ConflictedTransaction, Imperative, Transaction, TransactionState, UpdateTable,
+    ConflictedTransaction, Imperative, Reads, Transaction, TransactionState, UpdateTable,
 };
 use crate::utils::{PhantomType, current_time_ms};
 use crate::{Engine, KernelError, Result};
@@ -32,6 +32,10 @@ impl ConflictedTransaction<UpdateTable, Imperative> {
     /// and removals, the row-tracking high-water mark, operation metrics and commit info. The new
     /// transaction's [`commit`](Transaction::commit) runs all its pre-commit checks again, against
     /// the new snapshot.
+    ///
+    /// The reads reset to the default of [`Reads`]. The engine declares them again, from its
+    /// scans of the rebased snapshot. Pass the same `winners` that conflict detection checked,
+    /// so that no winner is missed.
     ///
     /// # Errors
     ///
@@ -126,6 +130,8 @@ fn rebase_state(
         row_tracking_preservation_acknowledged: same_rules
             && old.row_tracking_preservation_acknowledged,
         is_blind_append: old.is_blind_append,
+        // The engine declares the reads of the rebased transaction again, as it stages its changes.
+        reads: Reads::undeclared(old.is_blind_append),
         #[cfg(feature = "adaptive-metadata-in-dev")]
         manifest_write: None,
         physical_clustering_columns,

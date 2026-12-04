@@ -7,7 +7,8 @@ use std::time::Duration;
 use super::ManifestWrite;
 use super::builder::TransactionBuilderState;
 use super::{
-    CommitOperation, CommittedTransaction, NonfileCommitActions, PostCommitStats, TransactionState,
+    CommitOperation, CommittedTransaction, NonfileCommitActions, PostCommitStats, Reads,
+    TransactionState,
 };
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::{CheckpointAction, LastManifestCommit};
@@ -73,6 +74,7 @@ impl TransactionState {
             generated_columns_acknowledged: false,
             row_tracking_preservation_acknowledged: false,
             is_blind_append: false,
+            reads: Reads::default(),
             #[cfg(feature = "adaptive-metadata-in-dev")]
             manifest_write: None,
             physical_clustering_columns: None,

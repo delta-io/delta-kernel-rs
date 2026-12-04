@@ -20,7 +20,7 @@ use crate::schema::{DataType, StructField};
 use crate::table_properties::{ISOLATION_LEVEL, IsolationLevel};
 use crate::transaction::exec_mode::StagedDataChanges as _;
 use crate::transaction::{
-    CommitResult, ConflictedTransaction, SchemaOperation, Transaction, TxnFacts,
+    CommitResult, ConflictedTransaction, ReadScope, Reads, SchemaOperation, Transaction, TxnFacts,
     UpdateTableOperation,
 };
 use crate::unit_test_utils::{
@@ -824,6 +824,12 @@ fn get_rebaseable_carries_the_settings_and_drops_the_staged_changes(
     assert!(new.commit_timestamp > old_timestamp);
     assert_eq!(new.data_change, data_change);
     assert_eq!(new.is_blind_append, blind_append);
+    let expected_scope = if blind_append {
+        ReadScope::Nothing
+    } else {
+        ReadScope::WholeTable
+    };
+    assert_eq!(new.reads.scope(), &expected_scope);
     assert!(new.skip_dedup_validation);
     assert!(new.row_tracking_preservation_acknowledged);
     assert!(new.operation_metrics.is_none());
@@ -1328,6 +1334,25 @@ fn txn_facts_lists_the_added_and_the_removed_domains() -> Result<()> {
     let mut domains = conflicted.txn_facts()?.written_domains;
     domains.sort();
     assert_eq!(domains, ["app.added", "app.removed"]);
+    Ok(())
+}
+
+// === reads ===
+
+#[test]
+fn reads_default_to_the_whole_table_without_app_ids() -> Result<()> {
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let snapshot = latest_snapshot(engine, &url)?;
+    let conflicted = conflict_after(
+        engine,
+        &snapshot,
+        UpdateTableOperation::Write,
+        true,
+        |_, txn| Ok(txn),
+    )?;
+
+    assert_eq!(*conflicted.reads(), Reads::default());
     Ok(())
 }
 
