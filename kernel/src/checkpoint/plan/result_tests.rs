@@ -99,7 +99,7 @@ fn checkpoint_result_requires_one_complete_row(
     #[case] expected_error: Option<&str>,
     #[values(1, usize::MAX)] rows_per_batch: usize,
 ) -> KernelResult<()> {
-    // GIVEN: zero, one or two complete write descriptors, with optional batch splits or late errors.
+    // GIVEN: result rows with optional duplicates, batch splits or late errors.
     let row = result_rows()?.remove(0);
     let rows = vec![row; count];
     // WHEN: the complete result stream is collected.
