@@ -8,8 +8,10 @@ use crate::action_reconciliation::plan::{MetadataPlanner, VERSION};
 use crate::actions::{Metadata, Protocol};
 use crate::expressions::{Expression as Expr, Predicate, TryFromStructRows, col, column_name, lit};
 use crate::last_checkpoint_hint::LastCheckpointHint;
+#[cfg(test)]
+use crate::plans::Plan;
 use crate::plans::ir::nodes::{Agg, StatsAgg, WriteParquet};
-use crate::plans::{IoOperation, Operation, Plan, PlanBuilder, PlanResult};
+use crate::plans::{IoOperation, Operation, PlanBuilder, PlanResult};
 use crate::scan::{PartitionValuesOptions, StatsOptions};
 use crate::schema::{SchemaRef, ToSchema};
 use crate::struct_patch::ProjectionStructPatchBuilder;
@@ -23,63 +25,15 @@ const NUM_ADDS: &str = "numOfAddFiles";
 const NUM_PROTOCOLS: &str = "numProtocols";
 const NUM_METADATA: &str = "numMetadata";
 
-/// An executable V1 checkpoint write, including `_last_checkpoint` publication.
-///
-/// Construct with [`CheckpointWriter::declarative_checkpoint_plan`] and run with [`Self::execute`].
-pub struct CheckpointPlan<'a> {
-    writer: &'a CheckpointWriter,
-    plan: Plan,
-    checkpoint_schema: SchemaRef,
-}
-
-impl CheckpointPlan<'_> {
-    /// Writes and validates the checkpoint, then atomically publishes its hint unless the
-    /// writer's snapshot records a newer checkpoint.
-    ///
-    /// An existing checkpoint file causes an error and is never overwritten. If hint publication
-    /// fails, the completed checkpoint file remains in storage. The executor must provide atomic
-    /// byte writes for hint publication.
-    pub fn execute(self, engine: &dyn Engine) -> Result<()> {
-        let executor = engine.require_plan_executor()?;
-        let result = executor.execute_plan(self.plan)?;
-        let (root, bytes) = self
-            .writer
-            .checkpoint_hint_from_result(result, self.checkpoint_schema)?;
-        verify_written_file(
-            engine,
-            &root.location,
-            root.size,
-            &CheckpointMetrics::disabled(),
-        )?;
-        if self
-            .writer
-            .snapshot
-            .log_segment()
-            .last_checkpoint_version()
-            .is_some_and(|version| version > self.writer.snapshot.version())
-        {
-            return Ok(());
-        }
-        executor
-            .execute_op(Operation::IoOperation(IoOperation::write_bytes(
-                LastCheckpointHint::path(&self.writer.snapshot.log_segment().log_root)?,
-                bytes.into(),
-                true,
-            )))?
-            .into_unit()?;
-        Ok(())
-    }
-}
-
 impl CheckpointWriter {
-    /// Plans a V1 checkpoint write and its `_last_checkpoint` publication as one operation.
+    /// Writes and validates a V1 checkpoint, then atomically publishes its `_last_checkpoint` hint
+    /// unless this writer's snapshot records a newer checkpoint.
     ///
-    /// Execute the returned [`CheckpointPlan`] once. Statistics and parsed partition values follow
-    /// this writer's configuration. V2 writers are rejected before planning reads.
-    pub fn declarative_checkpoint_plan(
-        &self,
-        engine: &dyn Engine,
-    ) -> KernelResult<CheckpointPlan<'_>> {
+    /// Statistics and parsed partition values follow this writer's configuration. V2 writers are
+    /// rejected before planning reads. An existing checkpoint file causes an error and is never
+    /// overwritten. If hint publication fails, the completed checkpoint remains in storage. The
+    /// executor must provide atomic byte writes for hint publication.
+    pub fn write_declarative_checkpoint(&self, engine: &dyn Engine) -> Result<()> {
         let actions = self.checkpoint_actions(engine)?;
         let checkpoint_schema = actions.schema().clone();
         let write = WriteParquet::new(checkpoint_schema.clone(), self.checkpoint_path()?)
@@ -105,11 +59,31 @@ impl CheckpointWriter {
                 CheckpointResult::schema_ref().clone(),
             )?
             .build()?;
-        Ok(CheckpointPlan {
-            writer: self,
-            plan,
-            checkpoint_schema,
-        })
+        let executor = engine.require_plan_executor()?;
+        let result = executor.execute_plan(plan)?;
+        let (root, bytes) = self.checkpoint_hint_from_result(result, checkpoint_schema)?;
+        verify_written_file(
+            engine,
+            &root.location,
+            root.size,
+            &CheckpointMetrics::disabled(),
+        )?;
+        if self
+            .snapshot
+            .log_segment()
+            .last_checkpoint_version()
+            .is_some_and(|version| version > self.snapshot.version())
+        {
+            return Ok(());
+        }
+        executor
+            .execute_op(Operation::IoOperation(IoOperation::write_bytes(
+                LastCheckpointHint::path(&self.snapshot.log_segment().log_root)?,
+                bytes.into(),
+                true,
+            )))?
+            .into_unit()?;
+        Ok(())
     }
 
     /// Builds the rows for a single-part V1 checkpoint.
