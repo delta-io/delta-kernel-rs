@@ -9,7 +9,7 @@
 #
 # Expects the following environment variables:
 #
-#   BASE_REF   - base branch ref (e.g. "main")
+#   BASE_REF   - requested base branch ref, logged for context (e.g. "main")
 #   HEAD_SHA   - full SHA of the PR head commit
 #   RUNNER_TEMP - directory for isolated Criterion output and temporary comparisons
 #   COMMENT    - (optional) /bench PR comment body. Unset under the
@@ -100,16 +100,18 @@ if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
 fi
 BENCH_COMPARISON_DIR=$(mktemp -d "$RUNNER_TEMP/bench-comparison.XXXXXX")
 MERGE_SHA=$(git rev-parse HEAD)
+printf 'Requested base ref: %s\n' "$BASE_REF"
 printf 'Benchmark phase: changes, commit: %s\n' "$MERGE_SHA"
 (cd benchmarks && CRITERION_HOME="$BENCH_RESULTS_DIR/changes/criterion" \
   cargo bench --locked --bench workload_bench -- --save-baseline changes "$FILTER")
 
 # ---------------------------------------------------------------------------
-# 4. Switch to the base branch and benchmark it
+# 4. Benchmark the integration commit's base
 #    Criterion output is outside the checkout, so both measurement trees survive.
+#    Pin the first parent: the branch may advance or the PR may be retargeted during the run.
 # ---------------------------------------------------------------------------
-git fetch origin -- "$BASE_REF"
-git checkout FETCH_HEAD
+git fetch --depth=2 origin "$MERGE_SHA"
+git checkout "$MERGE_SHA^1"
 printf 'Benchmark phase: base, commit: %s\n' "$(git rev-parse HEAD)"
 (cd benchmarks && CRITERION_HOME="$BENCH_RESULTS_DIR/base/criterion" \
   cargo bench --locked --bench workload_bench -- --save-baseline base "$FILTER")

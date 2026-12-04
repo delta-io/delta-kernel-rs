@@ -132,7 +132,9 @@ and HTML/SVG reports. Output is isolated from build caches. Benchmark or compari
 available partial output; canceled runs do so when cancellation allows the upload step to finish.
 Artifacts are retained for 7 days and ZIP-compressed by the upload action at its default zlib level 6.
 
-The job logs include the measured commit SHAs, runner details, and per-benchmark `[io]` summaries.
+The comparison uses the checked-out integration commit and its first parent, so base-branch
+advances or PR retargeting cannot mix revisions. The job logs include the measured commit SHAs,
+runner details, and per-benchmark `[io]` summaries.
 Retrieve source/configuration from those commits; the workload release tag, asset name, and checksum
 are pinned in `benchmarks/build.rs`. These are available through GitHub and are not duplicated in the
 artifact. To download and reproduce the comparison using the same critcmp version as CI:
