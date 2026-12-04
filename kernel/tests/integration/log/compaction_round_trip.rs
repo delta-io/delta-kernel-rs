@@ -187,8 +187,8 @@ async fn partial_compaction_preserves_suppression(
         .update_table(UpdateTableOperation::Write, "test", true)
         .with_domain_metadata("test", "old")
         .with_transaction_id("app", 1)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_post_commit_snapshot();
     if checkpoint_prefix {
         prefix.checkpoint(engine.as_ref(), None)?;
@@ -526,7 +526,7 @@ async fn compaction_cannot_advance_latest_version() -> Result<(), Box<dyn std::e
             .any(|p| p.path().ends_with(".compacted.json"))
     );
     let committed = begin_transaction(snapshot, engine.as_ref())?
-        .commit(engine.as_ref())?
+        .commit(engine.as_ref(), &FileSystemCommitter)?
         .unwrap_committed();
     assert_eq!(committed.commit_version(), 4);
     assert_eq!(
@@ -569,7 +569,9 @@ async fn compaction_without_adds_preserves_state(
             "empty" => (),
             _ => panic!("unknown action"),
         }
-        snapshot = txn.commit(engine.as_ref())?.unwrap_post_commit_snapshot();
+        snapshot = txn
+            .commit(engine.as_ref(), &FileSystemCommitter)?
+            .unwrap_post_commit_snapshot();
     }
     let expected_rows = scan_results(snapshot.clone(), engine.clone())?;
     if action == "removal" {
@@ -771,8 +773,8 @@ async fn compaction_preserves_schema_changes(
         latest = latest
             .update_table(UpdateTableOperation::AlterTable, "test", false)
             .add_column(field)
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-            .commit(engine.as_ref())?
+            .build(engine.as_ref())?
+            .commit(engine.as_ref(), &FileSystemCommitter)?
             .unwrap_post_commit_snapshot();
     }
     let expected = scan_results(latest.clone(), engine.clone())?;

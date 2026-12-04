@@ -7,7 +7,7 @@ tables, you provide your own `Committer` that routes commits through your catalo
 
 > [!WARNING]
 > Kernel rejects `FileSystemCommitter` on a catalog-managed table at `txn.commit()`
-> time. You must provide a catalog committer before commit runs.
+> time. You must pass a catalog committer to `txn.commit()`.
 
 Before reading this page, make sure you understand [Catalog-managed tables](./overview.md).
 

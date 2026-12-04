@@ -13,6 +13,7 @@ use precommit::{
 use super::{CommitResult, Declarative, Transaction, UpdateTable, add_files_schema_with};
 #[cfg(doc)]
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
+use crate::committer::Committer;
 use crate::plans::{Operation, RelationRef, ScopedPlanExecutor};
 use crate::scan::log_replay::{
     CLUSTERING_PROVIDER_NAME, PARTITION_VALUES_PARSED_NAME, STATS_NAME, STATS_PARSED_NAME,
@@ -32,6 +33,7 @@ impl<S> Transaction<S, Declarative> {
     pub fn commit_declarative(
         self,
         _executor: &dyn ScopedPlanExecutor,
+        _committer: &dyn Committer,
     ) -> KernelResult<CommitResult<S, Declarative>> {
         Err(KernelError::unsupported(
             "Declarative transaction commits are not implemented",
@@ -360,13 +362,13 @@ mod tests {
             "test-engine",
             true,
         )
-        .build(&engine, Box::new(FileSystemCommitter::new()))?
-        .commit(&engine)?
+        .build(&engine)?
+        .commit(&engine, &FileSystemCommitter)?
         .unwrap_post_commit_snapshot();
         let mut txn = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
             .with_execution_mode::<Declarative>()
-            .build(&engine, Box::new(FileSystemCommitter::new()))?;
+            .build(&engine)?;
         let schema = if is_add {
             Arc::new(
                 SchemaStructPatchBuilder::new()
@@ -454,7 +456,7 @@ mod tests {
         let mut txn = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
             .with_execution_mode::<Declarative>()
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(engine.as_ref())?;
         let executor = SyncPlanExecutor::default().get_scoped();
 
         // WHEN: Scan metadata batches are retained and staged directly for removal.
@@ -515,7 +517,7 @@ mod tests {
         .with_table_properties(properties.iter().copied())
         .with_table_properties([("delta.appendOnly", append_only.to_string())])
         .with_execution_mode::<Declarative>()
-        .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))?;
+        .build(&SyncEngine::new())?;
         let checks = txn.file_action_checks()?;
         let mut expected = vec!["add_fields", "remove_fields"];
         if append_only && data_change {
@@ -556,7 +558,7 @@ mod tests {
         .with_table_properties([("delta.columnMapping.mode", column_mapping)])
         .with_data_layout(layout)
         .with_execution_mode::<Declarative>()
-        .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))?;
+        .build(&SyncEngine::new())?;
         let mut expected = vec!["add_fields", "remove_fields"];
         if !columns.is_empty() {
             expected.push("add_clustering_stats");
@@ -590,7 +592,7 @@ mod tests {
         let mut txn = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
             .with_execution_mode::<Declarative>()
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(engine.as_ref())?;
         if add_files {
             let schema = schema_ref! {
                 ..(txn.add_files_schema().fields().filter(|field| field.name() != "stats")),
@@ -627,9 +629,11 @@ mod tests {
         let txn = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
             .with_execution_mode::<Declarative>()
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build(engine.as_ref())?;
         let executor = SyncPlanExecutor::default().get_scoped();
-        let error = txn.commit_declarative(&executor).unwrap_err();
+        let error = txn
+            .commit_declarative(&executor, &FileSystemCommitter)
+            .unwrap_err();
         assert!(matches!(&error, KernelError::Unsupported(_)));
         assert!(error.to_string().contains("not implemented"));
         Ok(())
