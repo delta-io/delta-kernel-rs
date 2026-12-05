@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use delta_kernel::arrow::array::{Array, Int32Array, StringArray, new_null_array};
 use delta_kernel::arrow::datatypes::DataType as ArrowDataType;
@@ -2171,17 +2172,169 @@ async fn write_with_property_add_emits_metadata() -> delta_kernel::Result<()> {
 }
 
 #[tokio::test]
-async fn alter_table_rejects_feature_enabling_property() -> delta_kernel::Result<()> {
+async fn alter_table_enabling_ict_stamps_enablement_version_and_timestamp()
+-> delta_kernel::Result<()> {
+    // GIVEN: a table without in-commit timestamps.
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let snapshot =
+        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
+
+    // WHEN: ALTER TABLE enables ICT at version 1.
+    let post_commit = snapshot
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .with_table_properties_added([("delta.enableInCommitTimestamps", "true")])
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_post_commit_snapshot();
+
+    // THEN: the log stamps version 1 and the commit's own inCommitTimestamp.
+    let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    let props = reloaded.table_properties();
+    assert_eq!(props.enable_in_commit_timestamps, Some(true));
+    assert_eq!(props.in_commit_timestamp_enablement_version, Some(1));
+    let commit_info = read_actions_from_commit(reloaded.table_root(), 1, "commitInfo")?;
+    let commit_ict = commit_info[0]["inCommitTimestamp"]
+        .as_i64()
+        .expect("commitInfo.inCommitTimestamp should be set");
+    assert_eq!(
+        props.in_commit_timestamp_enablement_timestamp,
+        Some(commit_ict)
+    );
+    // THEN: the post-commit snapshot carries the same stamp as the log.
+    assert_eq!(post_commit.table_properties(), props);
+    Ok(())
+}
+
+#[tokio::test]
+async fn alter_table_enabling_ict_on_post_commit_snapshot_uses_storage_modification_time()
+-> delta_kernel::Result<()> {
+    // GIVEN: a post-commit snapshot whose latest commit file has a storage mtime ahead of the
+    // writer clock.
+    let (temp_dir, table_path, engine) = test_table_setup()?;
+    let snapshot =
+        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
+    let post_commit_snapshot = snapshot
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .with_table_properties_added([("user.key", "value")])
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_post_commit_snapshot();
+    let storage_mtime = SystemTime::now() + Duration::from_secs(24 * 60 * 60);
+    std::fs::File::options()
+        .write(true)
+        .open(temp_dir.path().join("_delta_log/00000000000000000001.json"))
+        .and_then(|file| file.set_modified(storage_mtime))
+        .map_err(|e| KernelError::generic(e.to_string()))?;
+    let storage_mtime_ms = storage_mtime
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| KernelError::generic(e.to_string()))?
+        .as_millis() as i64;
+
+    // WHEN: ICT is enabled from that post-commit snapshot.
+    post_commit_snapshot
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .with_table_properties_added([("delta.enableInCommitTimestamps", "true")])
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_committed();
+
+    // THEN: the enablement timestamp exceeds the previous commit's storage mtime.
+    let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    let enablement_timestamp = reloaded
+        .table_properties()
+        .in_commit_timestamp_enablement_timestamp
+        .expect("ICT enablement timestamp should be set");
+    assert!(
+        enablement_timestamp > storage_mtime_ms,
+        "enablement ICT {enablement_timestamp} must exceed previous commit mtime {storage_mtime_ms}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn alter_table_disabling_ict_clears_enablement_info() -> delta_kernel::Result<()> {
+    // GIVEN: a table whose ICT was enabled by ALTER TABLE, so the enablement keys are stamped.
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let snapshot =
+        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
+    let enabled = snapshot
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .with_table_properties_added([("delta.enableInCommitTimestamps", "true")])
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_post_commit_snapshot();
+    let props = enabled.table_properties();
+    assert!(props.in_commit_timestamp_enablement_version.is_some());
+    assert!(props.in_commit_timestamp_enablement_timestamp.is_some());
+
+    // WHEN: ALTER TABLE disables ICT.
+    enabled
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .with_table_properties_added([("delta.enableInCommitTimestamps", "false")])
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_committed();
+
+    // THEN: both enablement keys are cleared.
+    let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    let props = reloaded.table_properties();
+    assert_eq!(props.enable_in_commit_timestamps, Some(false));
+    assert_eq!(props.in_commit_timestamp_enablement_version, None);
+    assert_eq!(props.in_commit_timestamp_enablement_timestamp, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn alter_table_rejects_enabling_column_mapping() -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let snapshot =
         create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
 
     let result = snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
-        .with_table_properties_added([("delta.enableChangeDataFeed", "true")])
+        .with_table_properties_added([("delta.columnMapping.mode", "name")])
         .build(engine.as_ref(), committer());
 
-    assert_result_error_with_message(result, "Cannot modify the table property");
+    assert_result_error_with_message(
+        result,
+        "Changing column mapping mode on an existing table is not supported",
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn alter_table_enables_feature_property_and_upgrades_protocol() -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let snapshot =
+        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
+    assert_ne!(
+        snapshot.table_properties().enable_change_data_feed,
+        Some(true)
+    );
+
+    snapshot
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .with_table_properties_added([("delta.enableChangeDataFeed", "true")])
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_committed();
+
+    let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    assert_eq!(
+        reloaded.table_properties().enable_change_data_feed,
+        Some(true)
+    );
+    let protocol_actions = read_actions_from_commit(reloaded.table_root(), 1, "protocol")?;
+    assert_eq!(protocol_actions.len(), 1);
+    let writer_features = protocol_actions[0]["writerFeatures"]
+        .as_array()
+        .expect("writerFeatures array");
+    assert!(
+        writer_features
+            .iter()
+            .any(|feature| feature.as_str() == Some("changeDataFeed")),
+        "protocol={protocol_actions:?}"
+    );
     Ok(())
 }
 

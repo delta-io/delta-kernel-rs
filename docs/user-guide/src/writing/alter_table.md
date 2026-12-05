@@ -146,9 +146,19 @@ original casing. Recognized config-only `delta.*` keys, such as `delta.checkpoin
 and value-validated. Repeated calls merge. Two entries for the same `delta.*` key in one call
 (including exact duplicates and case variants) are rejected.
 
-Feature-enabling properties (for example `delta.enableChangeDataFeed`), `delta.feature.*` signals,
-unknown `delta.*` keys, and CHECK constraints are rejected. Setting properties does not change the
-protocol. Re-setting a property to its current value still counts as an `ALTER TABLE` change.
+Feature-enabling properties (for example `delta.enableChangeDataFeed` or
+`delta.enableDeletionVectors`) are accepted and may upgrade the protocol when the property turns a
+feature on. `delta.feature.*` signals, unknown `delta.*` keys, and CHECK constraints are rejected.
+Re-setting a property to its current value still counts as an `ALTER TABLE` change.
+
+These transitions need a rewrite or backfill, so Kernel rejects them on existing tables: enabling or
+disabling row tracking; any column-mapping mode change; enabling or disabling IcebergCompatV1, V2,
+or V3; enabling or disabling `icebergWriterCompatV1` or `icebergWriterCompatV3`; and disabling ICT
+on a `catalogManaged` table.
+
+Listing `iceberg` in `delta.universalFormat.enabledFormats` requires `delta.enableIcebergCompatV2`
+or `delta.enableIcebergCompatV3` to already be `true`, and both cannot be enabled together.
+Adding `hudi` to an existing table is rejected.
 
 ```rust,ignore
 let result = snapshot
@@ -156,6 +166,7 @@ let result = snapshot
     .with_table_properties_added([
         ("app.owner", "analytics"),
         ("delta.checkpointInterval", "10"),
+        ("delta.enableChangeDataFeed", "true"),
     ])
     .build(&engine, Box::new(FileSystemCommitter::new()))?
     .commit(&engine)?;
