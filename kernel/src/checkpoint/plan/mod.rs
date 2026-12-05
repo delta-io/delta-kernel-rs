@@ -158,7 +158,7 @@ impl CheckpointWriter {
         &self,
         result: CheckpointResult,
         report: &mut CheckpointWriteReport,
-    ) -> Result<LastCheckpointHintStats> {
+    ) -> Result<CheckpointStatistics> {
         report.outcome = CheckpointWriteReportOutcome::ValidationError;
         let stage = Instant::now();
         let validated = (|| {
