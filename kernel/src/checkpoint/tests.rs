@@ -73,7 +73,7 @@ fn checkpoint_batches(
         .collect()
 }
 
-fn write_v1_checkpoint(
+fn write_single_part_checkpoint(
     snapshot: &Arc<Snapshot>,
     engine: &dyn Engine,
     declarative: bool,
@@ -794,13 +794,23 @@ fn create_add_action_with_stats(path: &str, num_records: i64) -> Action {
 #[case::imperative(false)]
 #[cfg_attr(feature = "declarative-plans", case::declarative(true))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_snapshot_checkpoint(#[case] declarative: bool) -> Result<()> {
+async fn test_snapshot_checkpoint(
+    #[values(false, true)] v2: bool,
+    #[case] declarative: bool,
+) -> Result<()> {
     let (store, _) = new_in_memory_store();
     let engine = checkpoint_engine(SyncEngine::new_with_store(store.clone()), declarative);
     // Version 0: metadata & protocol
     write_commit_to_store(
         &store,
-        vec![create_metadata_action(), create_basic_protocol_action()],
+        vec![
+            create_metadata_action(),
+            if v2 {
+                create_v2_checkpoint_protocol_action()
+            } else {
+                create_basic_protocol_action()
+            },
+        ],
         0,
     )
     .await?;
@@ -855,16 +865,16 @@ async fn test_snapshot_checkpoint(#[case] declarative: bool) -> Result<()> {
     let table_root = Url::parse("memory:///").map_err(KernelError::from)?;
     let snapshot = Snapshot::builder_for(table_root.clone()).build(&engine)?;
 
-    write_v1_checkpoint(&snapshot, &engine, declarative)?;
+    write_single_part_checkpoint(&snapshot, &engine, declarative)?;
 
-    // First checkpoint: 1 metadata + 1 protocol + 5 add + 3 remove = 10, numOfAddFiles = 5
+    // First checkpoint: 1 metadata + 1 protocol + 5 adds + 3 removes, plus V2 metadata.
     let checkpoint_path = Path::from("_delta_log/00000000000000000004.checkpoint.parquet");
     let checkpoint_size = store
         .head(&checkpoint_path)
         .await
         .map_err(KernelError::from)?
         .size;
-    assert_last_checkpoint_contents(&store, 4, 10, 5, checkpoint_size).await?;
+    assert_last_checkpoint_contents(&store, 4, 10 + u64::from(v2), 5, checkpoint_size).await?;
 
     // Version 5: add 2 files, remove 1
     write_commit_to_store(
@@ -883,16 +893,16 @@ async fn test_snapshot_checkpoint(#[case] declarative: bool) -> Result<()> {
 
     let snapshot = Snapshot::builder_for(table_root).build(&engine)?;
 
-    write_v1_checkpoint(&snapshot, &engine, declarative)?;
+    write_single_part_checkpoint(&snapshot, &engine, declarative)?;
 
-    // Second checkpoint: 1 metadata + 1 protocol + 7 add + 4 remove = 13, numOfAddFiles = 7
+    // Second checkpoint: 1 metadata + 1 protocol + 7 adds + 4 removes, plus V2 metadata.
     let checkpoint_path = Path::from("_delta_log/00000000000000000006.checkpoint.parquet");
     let checkpoint_size = store
         .head(&checkpoint_path)
         .await
         .map_err(KernelError::from)?
         .size;
-    assert_last_checkpoint_contents(&store, 6, 13, 7, checkpoint_size).await?;
+    assert_last_checkpoint_contents(&store, 6, 13 + u64::from(v2), 7, checkpoint_size).await?;
 
     Ok(())
 }
@@ -1098,7 +1108,7 @@ async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer(
     // Checkpoint at version 2
     let snapshot_v2 = Snapshot::builder_for(table_root.clone()).build(&engine)?;
     assert_eq!(snapshot_v2.version(), 2);
-    write_v1_checkpoint(&snapshot_v2, &engine, declarative)?;
+    write_single_part_checkpoint(&snapshot_v2, &engine, declarative)?;
     let last_checkpoint = read_last_checkpoint_file(&store).await?;
     let size_in_bytes = last_checkpoint
         .get("sizeInBytes")
@@ -1112,7 +1122,7 @@ async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer(
     let snapshot_v1 = Snapshot::builder_for(table_root)
         .at_version(1)
         .build(&engine)?;
-    write_v1_checkpoint(&snapshot_v1, &engine, declarative)?;
+    write_single_part_checkpoint(&snapshot_v1, &engine, declarative)?;
     assert_last_checkpoint_contents(&store, 2, 4, 2, size_in_bytes).await?;
     Ok(())
 }

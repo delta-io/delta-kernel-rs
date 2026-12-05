@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use ::test_utils::table_builder::{FeatureSet, TableConfig, TestTableBuilder};
 use ::test_utils::{add_commit, record_batch_to_bytes};
 use itertools::Itertools as _;
@@ -9,9 +11,11 @@ use crate::actions::{ADD_SCHEMA, METADATA_FIELD, Metadata, PROTOCOL_FIELD, Proto
 use crate::arrow::array::{AsArray as _, StringArray};
 use crate::arrow::compute::{filter, is_not_null};
 use crate::arrow::record_batch::RecordBatch;
-use crate::checkpoint::CheckpointSpec;
+use crate::checkpoint::{CheckpointSpec, V2CheckpointConfig};
 use crate::engine::arrow_utils::parse_json_impl;
 use crate::engine::sync::SyncEngine;
+use crate::engine::sync::plan::SyncPlanExecutor;
+use crate::engine::{CountingEngine, DelegatingEngine};
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::path::Path;
 use crate::schema::schema_ref;
@@ -116,22 +120,35 @@ async fn checkpoint_plan_prefers_source_json_for_structured_stats(
 }
 
 #[rstest]
-#[case::v1(32, false)]
-#[case::no_indexed_columns(0, false)]
-#[case::clustering_not_indexed(0, true)]
+#[case::v1(false, false, 32, false, false)]
+#[case::v1_structured(false, false, 32, false, true)]
+#[case::v2_inline(true, false, 32, false, false)]
+#[case::v2_sidecars(true, true, 32, false, false)]
+#[case::v2_inline_structured(true, false, 32, false, true)]
+#[case::v2_sidecars_structured(true, true, 32, false, true)]
+#[case::no_indexed_columns(false, false, 0, false, false)]
+#[case::clustering_not_indexed(false, false, 0, true, false)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
+    #[case] v2: bool,
+    #[case] sidecars: bool,
     #[case] indexed_columns: i32,
     #[case] clustered: bool,
+    #[case] structured_stats: bool,
     #[values(false, true)] transaction_retention: bool,
 ) -> KernelResult<(), Box<dyn std::error::Error>> {
     // GIVEN: a checkpoint and newer commits with superseded files, transactions, and domains.
     let features = FeatureSet::new().deletion_vectors().domain_metadata();
+    let features = if v2 {
+        features.v2_checkpoint()
+    } else {
+        features
+    };
     let builder = TestTableBuilder::new()
         .with_features(features)
         .with_table_config(
             TableConfig::new()
-                .write_stats_as_struct(false)
+                .write_stats_as_struct(structured_stats)
                 .num_data_skipping_indexed_cols(indexed_columns.into()),
         );
     let table = if clustered {
@@ -160,7 +177,15 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
             .as_str()
             .unwrap(),
     )?;
-    let spec = CheckpointSpec::V1;
+    let spec = if sidecars {
+        CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
+            file_actions_per_sidecar_hint: Some(1),
+        })
+    } else if v2 {
+        CheckpointSpec::V2(V2CheckpointConfig::NoSidecar)
+    } else {
+        CheckpointSpec::V1
+    };
 
     metadata["id"] = json!("new");
     if transaction_retention {
@@ -226,10 +251,36 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
         .build(&engine)
         .unwrap();
     assert_eq!(snapshot.log_segment().checkpoint_version, Some(1));
-    // WHEN: replay reconstructs all actions and applies the configured retention.
     let writer = snapshot.clone().create_checkpoint_writer(&engine)?;
+    // WHEN: the existing writer's plans reconstruct all actions through only the executor.
+    let engine = DelegatingEngine::new(Arc::new(CountingEngine::new_no_io(Arc::new(
+        SyncEngine::new(),
+    ))))
+    .with_plan_executor(Arc::new(SyncPlanExecutor::new(Some(store.clone()))));
     let plan = writer.declarative_checkpoint_data_plan(&engine)?;
     let actual = execute(&engine, plan)?;
+    if v2 {
+        let (content, non_content) = writer.declarative_v2_checkpoint_data_plans(&engine)?;
+        let mut split = json_rows(&execute(&engine, content)?, false)?;
+        assert!(
+            split
+                .iter()
+                .all(|row| !row["add"].is_null() || !row["remove"].is_null())
+        );
+        assert!(split.iter().any(|row| !row["add"].is_null()));
+        assert!(split.iter().any(|row| !row["remove"].is_null()));
+        let non_content = json_rows(&execute(&engine, non_content)?, false)?;
+        assert!(
+            non_content
+                .iter()
+                .all(|row| row["add"].is_null() && row["remove"].is_null())
+        );
+        split.extend(non_content);
+        split.sort_by_cached_key(Value::to_string);
+        let mut combined = json_rows(&actual, false)?;
+        combined.retain(|row| row.get("checkpointMetadata").is_none());
+        assert_eq!(combined, split);
+    }
     // THEN: current actions survive, while superseded and expired actions are omitted.
     #[rustfmt::skip]
     let domain_contents: &[&str] = if clustered { &[
@@ -305,15 +356,56 @@ async fn checkpoint_plan_reconciles_all_groups_and_retains_after_replay(
             ::test_utils::assert_batches_sorted_eq!(expected, &actual);
         }
     }
+    if structured_stats {
+        let parsed = actual
+            .iter()
+            .map(|batch| {
+                let adds = batch["add"].as_struct();
+                let adds = filter(adds, &is_not_null(adds)?)?;
+                let adds = adds.as_struct();
+                let stats = adds["stats_parsed"].as_struct();
+                RecordBatch::try_from_iter([
+                    ("path", adds["path"].clone()),
+                    ("numRecords", stats["numRecords"].clone()),
+                    ("min", stats["minValues"].as_struct()["long_col"].clone()),
+                    ("max", stats["maxValues"].as_struct()["long_col"].clone()),
+                    (
+                        "nullCount",
+                        stats["nullCount"].as_struct()["long_col"].clone(),
+                    ),
+                ])
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        #[rustfmt::skip]
+        let expected = [
+            "+-------------------+------------+-----+-----+-----------+",
+            "| path              | numRecords | min | max | nullCount |",
+            "+-------------------+------------+-----+-----+-----------+",
+            "| keep.parquet      | 2          | 7   | 7   | 0         |",
+            "| same-path.parquet | 2          |     |     |           |",
+            "+-------------------+------------+-----+-----+-----------+",
+        ];
+        ::test_utils::assert_batches_sorted_eq!(&expected[..], &parsed);
+    }
     let rows = json_rows(&actual, true)?;
     assert_eq!(
         rows.len(),
-        6 + usize::from(clustered) + if transaction_retention { 1 } else { 3 }
+        6 + usize::from(clustered) + usize::from(v2) + if transaction_retention { 1 } else { 3 }
     );
     for name in ["protocol", "metaData"] {
         assert_eq!(rows.iter().filter(|row| !row[name].is_null()).count(), 1);
     }
+    assert_eq!(
+        rows.iter()
+            .filter(|row| !row["checkpointMetadata"].is_null())
+            .count(),
+        usize::from(v2),
+    );
     for row in rows {
+        if !row["checkpointMetadata"].is_null() {
+            assert_eq!(row["checkpointMetadata"]["version"], snapshot.version());
+            continue;
+        }
         assert_eq!(
             ActionSet::ALL
                 .output_action_names()
