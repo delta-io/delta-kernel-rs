@@ -37,7 +37,8 @@ pub(crate) const DEFAULT_DELETED_FILE_RETENTION_DURATION: &str = "interval 1 wee
 enum PropertyAccess {
     /// Accepted on CREATE and UPDATE with value validation.
     Editable(fn(&str) -> bool),
-    /// Accepted on CREATE with value validation; rejected on UPDATE until protocol prep exists.
+    /// Accepted on CREATE with value validation; rejected on UPDATE until protocol preparation
+    /// supports the key.
     CreateOnly(fn(&str) -> bool),
     /// Known to kernel but not settable through property APIs. Either kernel owns the value (for
     /// example `delta.columnMapping.maxColumnId`, which kernel advances itself when columns are
@@ -91,21 +92,21 @@ const EDITABLE_CONFIG_PROPERTIES: &[TablePropertyDef] = &[
     editable(PARQUET_FORMAT_VERSION, validate_parquet_format_version),
 ];
 
-/// Feature-enablement properties accepted on CREATE. UPDATE rejects them until protocol
-/// preparation can upgrade the table.
+/// Feature-enablement properties. Editable ones upgrade the protocol on UPDATE via
+/// [`crate::transaction::protocol_prep`]; create-only ones are rejected on UPDATE.
 const FEATURE_ENABLEMENT_PROPERTIES: &[TablePropertyDef] = &[
-    create_only(APPEND_ONLY, validate_bool),
+    editable(APPEND_ONLY, validate_bool),
     create_only(COLUMN_MAPPING_MODE, validate_column_mapping_mode),
-    create_only(ENABLE_CHANGE_DATA_FEED, validate_bool),
-    create_only(ENABLE_DELETION_VECTORS, validate_bool),
-    create_only(ENABLE_TYPE_WIDENING, validate_bool),
+    editable(ENABLE_CHANGE_DATA_FEED, validate_bool),
+    editable(ENABLE_DELETION_VECTORS, validate_bool),
+    editable(ENABLE_TYPE_WIDENING, validate_bool),
     create_only(ENABLE_ICEBERG_COMPAT_V2, validate_bool),
     create_only(ENABLE_ICEBERG_COMPAT_V3, validate_bool),
     #[cfg(feature = "adaptive-metadata-in-dev")]
     create_only(ENABLE_ICEBERG_NATIVE_V4, validate_bool),
-    create_only(CHECKPOINT_POLICY, validate_checkpoint_policy),
+    editable(CHECKPOINT_POLICY, validate_checkpoint_policy),
     create_only(ENABLE_ROW_TRACKING, validate_bool),
-    create_only(ENABLE_IN_COMMIT_TIMESTAMPS, validate_bool),
+    editable(ENABLE_IN_COMMIT_TIMESTAMPS, validate_bool),
     // Known enablement keys that CREATE does not accept today.
     recognized(ENABLE_ICEBERG_COMPAT_V1),
     #[cfg(not(feature = "adaptive-metadata-in-dev"))]
@@ -113,6 +114,11 @@ const FEATURE_ENABLEMENT_PROPERTIES: &[TablePropertyDef] = &[
 ];
 
 /// Kernel-managed keys. Writers must not set these directly.
+///
+/// The ICT enablement version/timestamp are stamped by the kernel when in-commit timestamps turn
+/// on (see [`crate::transaction::protocol_prep::with_ict_enablement_info`]), which bypasses this
+/// registry. Letting callers set them directly would corrupt ICT provenance and timestamp-based
+/// time travel, so they are recognized but not editable.
 const KERNEL_MANAGED_PROPERTIES: &[TablePropertyDef] = &[
     recognized(COLUMN_MAPPING_MAX_COLUMN_ID),
     recognized(MATERIALIZED_ROW_ID_COLUMN_NAME),
@@ -554,6 +560,11 @@ mod tests {
         "2.12.0",
         "delta.parquet.format.version"
     )]
+    #[case::feature_enablement(
+        "DELTA.enableDeletionVectors",
+        "true",
+        "delta.enableDeletionVectors"
+    )]
     fn update_accepts_editable_and_user_properties(
         #[case] key: &str,
         #[case] value: &str,
@@ -588,12 +599,6 @@ mod tests {
 
     #[rstest]
     #[case::unknown("delta.unknownProperty", "true", "Unknown configuration key")]
-    #[case::not_editable("delta.appendOnly", "true", "Cannot modify the table property")]
-    #[case::feature_enablement(
-        "delta.enableChangeDataFeed",
-        "true",
-        "Cannot modify the table property"
-    )]
     #[case::feature_signal(
         "delta.feature.deletionVectors",
         "supported",
@@ -648,6 +653,16 @@ mod tests {
         "delta.dataSkippingNumIndexedCols",
         "many",
         "Invalid value 'many' for table property"
+    )]
+    #[case::in_commit_timestamp_enablement_version_not_editable(
+        "delta.inCommitTimestampEnablementVersion",
+        "5",
+        "Cannot modify the table property 'delta.inCommitTimestampEnablementVersion'"
+    )]
+    #[case::in_commit_timestamp_enablement_timestamp_not_editable(
+        "delta.inCommitTimestampEnablementTimestamp",
+        "1700000000000",
+        "Cannot modify the table property 'delta.inCommitTimestampEnablementTimestamp'"
     )]
     fn update_rejects_unsupported_or_invalid(
         #[case] key: &str,
@@ -751,9 +766,8 @@ mod tests {
 
     #[test]
     fn update_rejects_every_non_editable_recognized_key() {
-        let non_editable = FEATURE_ENABLEMENT_PROPERTIES
+        let non_editable = KERNEL_MANAGED_PROPERTIES
             .iter()
-            .chain(KERNEL_MANAGED_PROPERTIES.iter())
             .chain(OTHER_RECOGNIZED_PROPERTIES.iter());
 
         for def in non_editable {
