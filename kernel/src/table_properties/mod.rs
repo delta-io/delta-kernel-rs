@@ -621,11 +621,15 @@ mod tests {
         assert_eq!(table_properties.enable_iceberg_compat_v3, Some(false));
     }
 
-    #[test]
-    fn known_key_unknown_val() {
-        let properties = HashMap::from([(APPEND_ONLY.to_string(), "wack".to_string())]);
+    #[rstest]
+    #[case::append_only(APPEND_ONLY)]
+    #[case::iceberg_writer_compat_v1(ENABLE_ICEBERG_WRITER_COMPAT_V1)]
+    #[case::iceberg_writer_compat_v3(ENABLE_ICEBERG_WRITER_COMPAT_V3)]
+    #[case::variant_shredding(ENABLE_VARIANT_SHREDDING)]
+    fn known_key_unknown_val(#[case] key: &str) {
+        let properties = HashMap::from([(key.to_string(), "wack".to_string())]);
         let table_properties = TableProperties::from(properties.iter());
-        let unknown_properties = HashMap::from([(APPEND_ONLY.to_string(), "wack".to_string())]);
+        let unknown_properties = HashMap::from([(key.to_string(), "wack".to_string())]);
         let expected = TableProperties {
             unknown_properties,
             ..Default::default()
