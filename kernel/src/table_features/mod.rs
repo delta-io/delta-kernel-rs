@@ -775,11 +775,14 @@ static VARIANT_TYPE_PREVIEW_INFO: FeatureInfo = FeatureInfo {
 static VARIANT_SHREDDING_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
-    feature_requirements: &[],
+    feature_requirements: &[FeatureRequirement::Supported(TableFeature::VariantType)],
     kernel_support: KernelSupport::Supported,
     enablement_check: EnablementCheck::AlwaysIfSupported,
 };
 
+// Preview shredding carries no static variant-type requirement, mirroring delta-spark: a table may
+// list `variantShredding-preview` alongside `variantType-preview` without GA `variantType`, and
+// such tables must still load. GA `variantShredding` requires GA `variantType` on reads and writes.
 static VARIANT_SHREDDING_PREVIEW_INFO: FeatureInfo = FeatureInfo {
     feature_type: FeatureType::ReaderWriter,
     min_legacy_version: None,
@@ -1036,6 +1039,23 @@ pub(crate) fn extract_enabled_reader_features(protocol: &Protocol) -> Vec<TableF
         v if (1..=2).contains(&v) => LEGACY_READER_FEATURES
             .iter()
             .filter(|f| f.is_valid_for_legacy_reader(v))
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Extract the writer features enabled for `protocol`. For `min_writer_version == 7` returns the
+/// explicit `writer_features` list; for `1..=6` returns the legacy-inferred features.
+pub(crate) fn extract_enabled_writer_features(protocol: &Protocol) -> Vec<TableFeature> {
+    match protocol.min_writer_version() {
+        TABLE_FEATURES_MIN_WRITER_VERSION => protocol
+            .writer_features()
+            .map(|f| f.to_vec())
+            .unwrap_or_default(),
+        v if (1..=6).contains(&v) => LEGACY_WRITER_FEATURES
+            .iter()
+            .filter(|f| f.is_valid_for_legacy_writer(v))
             .cloned()
             .collect(),
         _ => Vec::new(),
