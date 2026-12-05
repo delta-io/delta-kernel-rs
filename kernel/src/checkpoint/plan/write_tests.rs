@@ -126,6 +126,19 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     let log = snapshot.log_segment().log_root.clone();
     let hint_path = log.join("_last_checkpoint")?;
     let storage = engine.storage_handler();
+    let expected_first_commit = if state == "predecessor" { 2 } else { 0 };
+    let expected_last_commit = snapshot.version();
+    let mut expected_commit_bytes = 0;
+    for version in expected_first_commit..=expected_last_commit {
+        let path = log.join(&format!("{version:020}.json"))?;
+        expected_commit_bytes += storage.head(&path)?.size;
+    }
+    let expected_checkpoint_bytes = if state == "predecessor" {
+        let path = log.join("00000000000000000001.checkpoint.parquet")?;
+        storage.head(&path)?.size
+    } else {
+        0
+    };
     let expected = json_rows(
         &execute(&engine, writer.declarative_checkpoint_data_plan(&engine)?)?,
         false,
@@ -256,9 +269,11 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
         .all(|duration| duration.is_some())
     );
     assert!(report.num_plan_nodes > 0);
-    assert!(report.total_json_bytes.is_some());
-    assert!(report.total_parquet_bytes.is_some());
-    assert!(report.commit_total_size_bytes.is_some());
+    assert_eq!(report.total_json_bytes, Some(expected_commit_bytes));
+    assert_eq!(report.total_parquet_bytes, Some(expected_checkpoint_bytes));
+    assert_eq!(report.commit_total_size_bytes, Some(expected_commit_bytes));
+    assert_eq!(report.commit_start_version, Some(expected_first_commit));
+    assert_eq!(report.commit_end_version, Some(expected_last_commit));
     assert_eq!(report.checkpoint.is_some(), state == "predecessor");
     if let Some(checkpoint) = &report.checkpoint {
         assert_eq!(checkpoint.source, Some(CheckpointSource::SnapshotCache));

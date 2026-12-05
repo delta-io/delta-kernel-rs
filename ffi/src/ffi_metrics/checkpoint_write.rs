@@ -157,7 +157,11 @@ mod tests {
 
     use super::*;
     use crate::TryFromStringSlice;
+    #[cfg(feature = "declarative-plans")]
+    use crate::checkpoint::checkpoint_handles;
     use crate::ffi_metrics::with_ffi_event;
+    #[cfg(feature = "declarative-plans")]
+    use crate::{free_engine, free_snapshot};
 
     #[rstest]
     #[case::success(
@@ -312,5 +316,96 @@ mod tests {
         });
         // THEN: exactly one callback receives the whole report, with no owned FFI allocation.
         assert_eq!(calls, 1);
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[rstest]
+    #[tokio::test]
+    async fn callback_copies_resolved_checkpoint_information(#[values(false, true)] failed: bool) {
+        // GIVEN: resolved V2 metadata whose handles can be released before reporting.
+        let (snapshot, engine, _) =
+            checkpoint_handles(Some(FfiSelectedCheckpointType::V2), true, false).await;
+        let info = unsafe { snapshot.as_ref() }
+            .reader()
+            .get_checkpoint_info(unsafe { engine.as_ref() }.engine().as_ref())
+            .unwrap()
+            .unwrap();
+        unsafe {
+            free_snapshot(snapshot);
+            free_engine(engine);
+        }
+        let report = kernel::CheckpointWriteReport {
+            ctx: kernel::MetricContext::new(kernel::MetricId::new()),
+            version: 0,
+            checkpoint_type: SelectedCheckpointType::V2,
+            outcome: if failed {
+                kernel::CheckpointWriteReportOutcome::HintError
+            } else {
+                kernel::CheckpointWriteReportOutcome::Success
+            },
+            duration_ns: 19,
+            planning_duration_ns: None,
+            execution_duration_ns: None,
+            validation_duration_ns: None,
+            num_plan_nodes: 0,
+            total_json_bytes: None,
+            total_parquet_bytes: None,
+            commit_start_version: None,
+            commit_end_version: None,
+            commit_total_size_bytes: None,
+            checkpoint: Some(kernel::CheckpointMetrics {
+                info: Some(info),
+                ..Default::default()
+            }),
+            num_actions: None,
+            num_add_files: None,
+            size_in_bytes: None,
+            hint_outcome: kernel::CheckpointHintWriteOutcome::NotAttempted,
+            hint_duration_ns: None,
+            hint_serialized_size_bytes: None,
+        };
+        let event = if failed {
+            kernel::MetricEvent::DeclarativeCheckpointWriteFailed(report)
+        } else {
+            kernel::MetricEvent::DeclarativeCheckpointWriteCompleted(report)
+        };
+        let mut copied = None;
+        let mut calls = 0;
+
+        // WHEN: the callback copies the nested schema and hint before their borrowed views expire.
+        with_ffi_event(&event, |event| {
+            calls += 1;
+            let record = match event {
+                MetricEvent::DeclarativeCheckpointWriteCompleted(record) => {
+                    assert!(!failed);
+                    record
+                }
+                MetricEvent::DeclarativeCheckpointWriteFailed(record) => {
+                    assert!(failed);
+                    record
+                }
+                _ => panic!("expected a checkpoint-write event"),
+            };
+            let checkpoint = unsafe { record.checkpoint.as_ref() }.unwrap();
+            let info = unsafe { checkpoint.info.as_ref() }.unwrap();
+            assert_eq!(info.checkpoint_type, FfiSelectedCheckpointType::V2);
+            assert_eq!((info.leaf_file_count, info.size_in_bytes), (1, 30));
+            copied = Some((
+                unsafe { String::try_from_slice(&info.leaf_schema) }.unwrap(),
+                unsafe { info.last_checkpoint.try_to_kernel() }.unwrap(),
+            ));
+        });
+        drop(event);
+
+        // THEN: owned copies retain the fixture metadata after all source report storage is dropped.
+        assert_eq!(calls, 1);
+        let (schema, hint) = copied.unwrap();
+        assert_eq!(schema, r#"{"type":"struct","fields":[]}"#);
+        assert_eq!((hint.version(), hint.size()), (0, 7));
+        let sidecars = hint.v2_checkpoint().unwrap().sidecar_files().unwrap();
+        assert_eq!(sidecars.len(), 1);
+        assert_eq!(sidecars[0].path, "leaf.parquet");
+        assert_eq!(sidecars[0].size_in_bytes, 13);
+        assert_eq!(sidecars[0].modification_time, 23);
     }
 }
