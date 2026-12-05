@@ -11,7 +11,7 @@ use crate::engine::sync::plan::ScopedSyncPlanExecutor;
 use crate::expressions::{Expression, Scalar, col};
 use crate::plans::{Operation, PlanBuilder, PlanExecutor, RelationRef, ScopedPlanExecutor};
 use crate::scan::log_replay::TAGS_NAME;
-use crate::schema::{DataType, SchemaRef, lazy_schema_ref, schema_ref};
+use crate::schema::{DataType, SchemaRef, StructField, lazy_schema_ref, schema_ref};
 
 /// Table-specific statistics schema used by the staged-action fixtures.
 pub(super) static STATS_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
@@ -19,6 +19,7 @@ pub(super) static STATS_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     nullable "nullCount": { nullable "physical.id": LONG },
     nullable "minValues": { nullable "physical.id": LONG },
     nullable "maxValues": { nullable "physical.id": LONG },
+    nullable "tightBounds": BOOLEAN,
 };
 
 /// Metadata actions accepted by the shared staged-relation fixtures.
@@ -60,14 +61,19 @@ impl StagedAction {
     fn schema(&self) -> SchemaRef {
         match self {
             Self::Add {
-                tags, stats_schema, ..
+                path,
+                size,
+                modified,
+                tags,
+                stats_schema,
+                ..
             } => {
                 let schema = schema_ref! {
-                    nullable "stats": (stats_schema.as_ref().unwrap_or(&STATS_SCHEMA).clone()),
-                    nullable "path": STRING,
+                    (StructField::new("path", DataType::STRING, path.is_none())),
                     not_null "partitionValues": { STRING => nullable STRING },
-                    nullable "size": LONG,
-                    nullable "modificationTime": LONG,
+                    (StructField::new("size", DataType::LONG, size.is_none())),
+                    (StructField::new("modificationTime", DataType::LONG, modified.is_none())),
+                    nullable "stats": (stats_schema.as_ref().unwrap_or(&STATS_SCHEMA).clone()),
                 };
                 if tags.is_some() {
                     schema_ref! {

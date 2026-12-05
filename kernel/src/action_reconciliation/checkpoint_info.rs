@@ -341,7 +341,7 @@ mod tests {
     use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
     use crate::engine::sync::SyncEngine;
     use crate::engine::sync::plan::SyncPlanExecutor;
-    use crate::engine::{DelegatingEngine, PanicEngine, RelaxedCounter};
+    use crate::engine::{CountingEngine, DelegatingEngine, RelaxedCounter};
     use crate::expressions::Predicate;
     use crate::last_checkpoint_hint::{HintAction, LastCheckpointHint, LastCheckpointV2};
     use crate::log_segment_files::LogSegmentFiles;
@@ -612,8 +612,9 @@ mod tests {
         // Then: it follows the V1 spec, and the type is cached for later lookups.
         let info = result.unwrap().unwrap();
         assert_eq!(info.checkpoint_type(), SelectedCheckpointType::V1);
+        let no_io = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
         assert_eq!(
-            snapshot.reader().get_checkpoint_type(&PanicEngine).unwrap(),
+            snapshot.reader().get_checkpoint_type(&no_io).unwrap(),
             Some(SelectedCheckpointType::V1)
         );
     }

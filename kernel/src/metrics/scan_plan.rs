@@ -15,7 +15,7 @@ use tracing::info_span;
 use tracing::span::Attributes;
 use tracing::warn;
 
-use super::MetricId;
+use super::{MetricContext, MetricId};
 use crate::checkpoint::{CheckpointInfo, SelectedCheckpointType};
 use crate::expressions::ColumnName;
 use crate::last_checkpoint_hint::LastCheckpointHint;
@@ -111,14 +111,7 @@ pub struct MetadataPlanningReport {
 /// Metrics collected during declarative scan-plan generation, including partial state on error.
 #[derive(Debug, Clone)]
 pub struct ScanPlanReport {
-    /// Identity of this planning attempt.
-    pub operation_id: MetricId,
-    /// Table identifier from the snapshot's metadata.
-    pub table_id: String,
-    /// Table-root URL from the snapshot.
-    pub table_path: String,
-    /// Caller-supplied correlation identity.
-    pub correlation_id: Option<Arc<str>>,
+    pub ctx: MetricContext,
     /// Terminal planning result.
     pub outcome: ScanPlanOutcome,
     /// Wall-clock planning duration.
@@ -148,10 +141,7 @@ impl ScanPlanReport {
 
     fn with_operation_id(operation_id: MetricId) -> Self {
         Self {
-            operation_id,
-            table_id: String::new(),
-            table_path: String::new(),
-            correlation_id: None,
+            ctx: MetricContext::new(operation_id),
             outcome: ScanPlanOutcome::Error,
             duration_ns: 0,
             num_plan_nodes: 0,
@@ -174,10 +164,10 @@ pub(crate) fn emit_scan_plan_completed(report: &ScanPlanReport) {
     let _span = info_span!(
         ScanPlanReport::SPAN_NAME,
         report = Empty,
-        operation_id = %report.operation_id,
-        table_id = report.table_id.as_str(),
-        table_path = report.table_path.as_str(),
-        correlation_id = report.correlation_id.as_deref(),
+        operation_id = %report.ctx.operation_id,
+        table_id = report.ctx.table_id.as_deref(),
+        table_path = report.ctx.table_path.as_deref(),
+        correlation_id = report.ctx.correlation_id.as_deref(),
         outcome = report.outcome.as_ref(),
         duration_ns = report.duration_ns,
         num_plan_nodes = report.num_plan_nodes,
@@ -269,9 +259,9 @@ impl ScanPlanReport {
     fn record_text(&mut self, name: &str, value: &str) -> Result<(), ()> {
         let metadata = &mut self.metadata_planning;
         match name {
-            "table_id" => self.table_id = value.to_owned(),
-            "table_path" => self.table_path = value.to_owned(),
-            "correlation_id" => self.correlation_id = Some(value.into()),
+            "table_id" => self.ctx.table_id = Some(value.into()),
+            "table_path" => self.ctx.table_path = Some(value.into()),
+            "correlation_id" => self.ctx.correlation_id = Some(value.into()),
             "outcome" => self.outcome = value.parse().map_err(|_| ())?,
             "replay_base" => metadata.replay_base = Some(value.parse().map_err(|_| ())?),
             "partition_timezone" => {
@@ -383,10 +373,10 @@ impl fmt::Display for ScanPlanReport {
              replay_base={:?}, base_version={:?}, has_filter={}, read_collations={}, \
              commit_start_version={:?}, commit_end_version={:?}, \
              commit_total_size_bytes={}, compaction_file_count={}",
-            self.operation_id,
-            self.table_id,
-            self.table_path,
-            self.correlation_id,
+            self.ctx.operation_id,
+            self.ctx.table_id,
+            self.ctx.table_path,
+            self.ctx.correlation_id,
             self.outcome,
             self.duration_ns,
             self.num_plan_nodes,

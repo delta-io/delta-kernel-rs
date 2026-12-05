@@ -894,7 +894,7 @@ pub(crate) static SCAN_ROW_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 /// regardless of the engine's options, and keeps data-skipping paths uniform:
 /// `partitionValues_parsed.<col>` parallels `stats_parsed.minValues.<col>`. The checkpoint source
 /// is also `add.partitionValues_parsed`, a sibling of `add.stats_parsed`.
-fn scan_row_schema_with_parsed_columns(
+pub(crate) fn scan_row_schema_with_parsed_columns(
     stats_schema: Option<SchemaRef>,
     partition_schema: Option<SchemaRef>,
 ) -> KernelResult<SchemaRef> {

@@ -3,17 +3,24 @@ mod prepare;
 #[cfg(test)]
 mod test_utils;
 
+use std::sync::Arc;
+
 use precommit::{
     AddFileFieldsCheck, AppendOnlyCheck, CheckList, ClusteringStatsCheck, NumRecordsCheck,
     RemoveFileFieldsCheck,
 };
 
-use super::{CommitResult, Declarative, Transaction, UpdateTable};
+use super::{CommitResult, Declarative, Transaction, UpdateTable, add_files_schema_with};
 #[cfg(doc)]
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::plans::{Operation, RelationRef, ScopedPlanExecutor};
+use crate::scan::log_replay::{
+    CLUSTERING_PROVIDER_NAME, PARTITION_VALUES_PARSED_NAME, STATS_NAME, STATS_PARSED_NAME,
+    TAGS_NAME, scan_row_schema_with_parsed_columns,
+};
 #[cfg(doc)]
 use crate::scan::scan_row_schema;
+use crate::schema::{DataType, SchemaRef, SchemaStructPatchBuilder, StructField, StructType};
 use crate::table_features::TableFeature;
 use crate::{KernelError, KernelResult};
 
@@ -35,15 +42,30 @@ impl<S> Transaction<S, Declarative> {
     /// add/append/insert data (files) to the table. Note that this API can be called multiple times
     /// to add multiple relations.
     ///
-    /// The expected schema for `add_metadata` is given by [`Transaction::add_files_schema`].
+    /// The schema must equal [`Transaction::add_files_schema`], with the `stats` field replaced
+    /// by [`Transaction::stats_schema`] and optional nullable `tags` and `clusteringProvider`
+    /// columns as described in [`Transaction::add_files_schema`]. Schema errors leave the staged
+    /// relations unchanged. Field order is ignored, including within nested structs.
     /// All add relations staged in a transaction must have identical schemas, including optional
     /// columns and the structure of `stats`.
     ///
     /// The relation must remain available in the executor passed to
     /// [`commit_declarative`](Self::commit_declarative) until commit completes. Staging does not
     /// execute the relation or validate its rows.
-    pub fn add_files_ref(&mut self, add_metadata: RelationRef) {
+    pub fn add_files_ref(&mut self, add_metadata: RelationRef) -> KernelResult<()> {
+        let actual = add_metadata.schema();
+        let expected = SchemaStructPatchBuilder::new()
+            .replace(
+                STATS_NAME,
+                StructField::nullable(STATS_NAME, self.stats_schema()?),
+            )
+            .build(add_files_schema_with(
+                actual.contains(TAGS_NAME),
+                actual.contains(CLUSTERING_PROVIDER_NAME),
+            ))?;
+        validate_staged_schema(actual, &expected)?;
         self.staged_data_changes.add_files.push(add_metadata);
+        Ok(())
     }
 
     /// Performs validation against this transaction's staged file actions by executing a
@@ -119,12 +141,22 @@ impl Transaction<UpdateTable, Declarative> {
     /// delete data (at file-level granularity) from the table. Note that this API can be called
     /// multiple times to remove multiple relations.
     ///
-    /// The expected schema for `remove_metadata` is given by
-    /// [`scan_row_schema`]. The relation must contain only the rows selected for removal and remain
+    /// The schema for `remove_metadata` must equal [`scan_row_schema`], optionally extended with
+    /// nullable `stats_parsed` and `partitionValues_parsed` structs emitted by the scan. Their
+    /// struct schemas depend on the scan options. Field order is ignored, including within nested
+    /// structs. Schema errors leave the staged relations unchanged.
+    /// The relation must contain only the rows selected for removal and remain
     /// available in the executor passed to [`commit_declarative`](Self::commit_declarative) until
     /// commit completes. Staging does not execute the relation or validate its rows.
-    pub fn remove_files_ref(&mut self, remove_metadata: RelationRef) {
+    pub fn remove_files_ref(&mut self, remove_metadata: RelationRef) -> KernelResult<()> {
+        let actual = remove_metadata.schema();
+        let expected = scan_row_schema_with_parsed_columns(
+            parsed_column_schema(actual, STATS_PARSED_NAME)?,
+            parsed_column_schema(actual, PARTITION_VALUES_PARSED_NAME)?,
+        )?;
+        validate_staged_schema(actual, &expected)?;
         self.staged_data_changes.remove_files.push(remove_metadata);
+        Ok(())
     }
 
     /// Update deletion vectors for files in the table.
@@ -154,23 +186,302 @@ impl Transaction<UpdateTable, Declarative> {
     }
 }
 
+fn validate_staged_schema(actual: &StructType, expected: &StructType) -> KernelResult<()> {
+    if actual != expected {
+        return Err(KernelError::schema(format!(
+            "Unexpected staged schema; expected {expected:?}, got {actual:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn parsed_column_schema(schema: &StructType, name: &str) -> KernelResult<Option<SchemaRef>> {
+    schema
+        .field(name)
+        .map(|field| match field.data_type() {
+            // Scan options select these fields independently of the transaction's write stats.
+            DataType::Struct(schema) => Ok(Arc::new(schema.as_ref().clone())),
+            _ => Err(KernelError::schema(format!(
+                "Unexpected staged schema; expected {name} to be a struct"
+            ))),
+        })
+        .transpose()
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use rstest::rstest;
 
     use super::*;
     use crate::Result;
     use crate::actions::deletion_vector::DeletionVectorDescriptor;
     use crate::committer::FileSystemCommitter;
+    use crate::engine::arrow_conversion::TryIntoKernel;
+    use crate::engine::arrow_data::EngineDataArrowExt;
     use crate::engine::sync::SyncEngine;
     use crate::engine::sync::plan::SyncPlanExecutor;
-    use crate::scan::scan_row_schema;
-    use crate::schema::{ToSchema, schema_ref};
+    use crate::scan::{PartitionValuesOptions, StatsOptions, scan_row_schema};
+    use crate::schema::{ColumnName, DataType, MapType, ToSchema, schema_ref};
     use crate::transaction::UpdateTableOperation;
     use crate::transaction::create_table::create_table;
     use crate::transaction::data_layout::DataLayout;
     use crate::transaction::exec_mode::StagedDataChanges;
-    use crate::unit_test_utils::load_test_table;
+    use crate::unit_test_utils::{assert_result_error_with_message, load_test_table};
+
+    #[rstest]
+    #[case::add_schema(true, SchemaStructPatchBuilder::new(), true)]
+    #[case::remove_schema(false, SchemaStructPatchBuilder::new(), true)]
+    #[case::add_without_optional_columns(true,
+        SchemaStructPatchBuilder::new().drop(TAGS_NAME).drop(CLUSTERING_PROVIDER_NAME), true)]
+    #[case::add_with_only_tags(true,
+        SchemaStructPatchBuilder::new().drop(CLUSTERING_PROVIDER_NAME), true)]
+    #[case::add_with_only_clustering_provider(true,
+        SchemaStructPatchBuilder::new().drop(TAGS_NAME), true)]
+    #[case::add_reordered(true, SchemaStructPatchBuilder::new()
+        .drop("path").append(StructField::not_null("path", DataType::STRING)), true)]
+    #[case::remove_reordered(false, SchemaStructPatchBuilder::new()
+        .drop("path").append(StructField::nullable("path", DataType::STRING)), true)]
+    #[case::add_reordered_stats(true, SchemaStructPatchBuilder::new()
+        .drop_at(["stats"], "numRecords")
+        .append_at(["stats"], StructField::nullable("numRecords", DataType::LONG)), true)]
+    #[case::remove_reordered_nested_fields(false, SchemaStructPatchBuilder::new()
+        .drop_at(["fileConstantValues"], "baseRowId")
+        .append_at(["fileConstantValues"], StructField::nullable("baseRowId", DataType::LONG)), true)]
+    #[case::remove_with_parsed_stats(false, SchemaStructPatchBuilder::new()
+        .append(StructField::nullable(STATS_PARSED_NAME,
+            schema_ref! { nullable "numRecords": LONG })), true)]
+    #[case::remove_with_parsed_partitions(false, SchemaStructPatchBuilder::new()
+        .append(StructField::nullable(PARTITION_VALUES_PARSED_NAME,
+            schema_ref! { nullable "part": INTEGER })), true)]
+    #[case::remove_with_both_parsed_columns(false, SchemaStructPatchBuilder::new()
+        .append(StructField::nullable(STATS_PARSED_NAME,
+            schema_ref! { nullable "numRecords": LONG }))
+        .append(StructField::nullable(PARTITION_VALUES_PARSED_NAME,
+            schema_ref! { nullable "part": INTEGER })), true)]
+    #[case::remove_nonstruct_parsed_stats(false, SchemaStructPatchBuilder::new()
+        .append(StructField::nullable(STATS_PARSED_NAME, DataType::STRING)), false)]
+    #[case::remove_nonstruct_parsed_partitions(false, SchemaStructPatchBuilder::new()
+        .append(StructField::nullable(PARTITION_VALUES_PARSED_NAME, DataType::STRING)), false)]
+    #[case::remove_nonnullable_parsed_stats(false, SchemaStructPatchBuilder::new()
+        .append(StructField::not_null(STATS_PARSED_NAME,
+            schema_ref! { nullable "numRecords": LONG })), false)]
+    #[case::remove_nonnullable_parsed_partitions(false, SchemaStructPatchBuilder::new()
+        .append(StructField::not_null(PARTITION_VALUES_PARSED_NAME,
+            schema_ref! { nullable "part": INTEGER })), false)]
+    #[case::remove_parsed_stats_metadata(false, SchemaStructPatchBuilder::new()
+        .append(StructField::nullable(STATS_PARSED_NAME,
+            schema_ref! { nullable "numRecords": LONG }).with_metadata([("test", "value")])), false)]
+    #[case::remove_parsed_partitions_metadata(false, SchemaStructPatchBuilder::new()
+        .append(StructField::nullable(PARTITION_VALUES_PARSED_NAME,
+            schema_ref! { nullable "part": INTEGER }).with_metadata([("test", "value")])), false)]
+    #[case::remove_parsed_stats_with_missing_path(false, SchemaStructPatchBuilder::new()
+        .drop("path").append(StructField::nullable(STATS_PARSED_NAME,
+            schema_ref! { nullable "numRecords": LONG })), false)]
+    #[case::add_reordered_with_extra_column(true, SchemaStructPatchBuilder::new()
+        .drop("path").append(StructField::not_null("path", DataType::STRING))
+        .prepend(StructField::nullable("extra", DataType::BOOLEAN)), false)]
+    #[case::remove_reordered_with_extra_column(false, SchemaStructPatchBuilder::new()
+        .drop("path").append(StructField::nullable("path", DataType::STRING))
+        .prepend(StructField::nullable("extra", DataType::BOOLEAN)), false)]
+    #[case::add_nullable_path(true, SchemaStructPatchBuilder::new()
+        .replace("path", StructField::nullable("path", DataType::STRING)), false)]
+    #[case::remove_nonnullable_size(false, SchemaStructPatchBuilder::new()
+        .replace("size", StructField::not_null("size", DataType::LONG)), false)]
+    #[case::add_nonnullable_map_values(true, SchemaStructPatchBuilder::new().replace(
+        "partitionValues", StructField::not_null("partitionValues", MapType::new(
+            DataType::STRING, DataType::STRING, false))), false)]
+    #[case::add_field_metadata(true, SchemaStructPatchBuilder::new().replace(
+        "path", StructField::not_null("path", DataType::STRING)
+            .with_metadata([("test", "value")])), false)]
+    #[case::remove_field_metadata(false, SchemaStructPatchBuilder::new().replace(
+        "size", StructField::nullable("size", DataType::LONG)
+            .with_metadata([("test", "value")])), false)]
+    #[case::add_extra_stats(true, SchemaStructPatchBuilder::new()
+        .append_at(["stats"], StructField::nullable("extra", DataType::BOOLEAN)), false)]
+    #[case::add_nonnullable_stats_count(true, SchemaStructPatchBuilder::new().replace_at(
+        ["stats"], "numRecords", StructField::not_null("numRecords", DataType::LONG)), false)]
+    #[case::add_missing_path(true, SchemaStructPatchBuilder::new().drop("path"), false)]
+    #[case::add_missing_partitions(true, SchemaStructPatchBuilder::new().drop("partitionValues"),
+        false)]
+    #[case::add_missing_stats(true, SchemaStructPatchBuilder::new().drop("stats"), false)]
+    #[case::add_missing_record_count(true,
+        SchemaStructPatchBuilder::new().drop_at(["stats"], "numRecords"), false)]
+    #[case::add_missing_column_stats(true,
+        SchemaStructPatchBuilder::new().drop_at(["stats", "minValues"], "physical.id"),
+        false)]
+    #[case::add_wrong_size_type(true, SchemaStructPatchBuilder::new()
+        .replace("size", StructField::nullable("size", DataType::INTEGER)), false)]
+    #[case::add_json_stats(true, SchemaStructPatchBuilder::new()
+        .replace("stats", StructField::nullable("stats", DataType::STRING)), false)]
+    #[case::add_wrong_record_count_type(true, SchemaStructPatchBuilder::new().replace_at(
+        ["stats"], "numRecords", StructField::nullable("numRecords", DataType::STRING)),
+        false)]
+    #[case::add_wrong_column_stats_type(true, SchemaStructPatchBuilder::new().replace_at(
+        ["stats", "minValues"], "physical.id",
+        StructField::nullable("physical.id", DataType::INTEGER)),
+        false)]
+    #[case::add_wrong_partition_key_type(true, SchemaStructPatchBuilder::new().replace(
+        "partitionValues", StructField::nullable("partitionValues", MapType::new(
+            DataType::INTEGER, DataType::STRING, true))), false)]
+    #[case::add_wrong_tags_type(true, SchemaStructPatchBuilder::new().replace(
+        "tags", StructField::nullable("tags",
+            MapType::new(DataType::STRING, DataType::LONG, true))),
+        false)]
+    #[case::add_wrong_clustering_provider_type(true, SchemaStructPatchBuilder::new()
+        .replace("clusteringProvider", StructField::nullable("clusteringProvider", DataType::LONG)),
+        false)]
+    #[case::remove_missing_path(false, SchemaStructPatchBuilder::new().drop("path"), false)]
+    #[case::remove_missing_nullable_column(false, SchemaStructPatchBuilder::new().drop("stats"),
+        false)]
+    #[case::remove_missing_nested_field(false,
+        SchemaStructPatchBuilder::new().drop_at(["fileConstantValues"], "partitionValues"),
+        false)]
+    #[case::remove_wrong_stats_type(false, SchemaStructPatchBuilder::new()
+        .replace("stats", StructField::nullable("stats", DataType::LONG)), false)]
+    #[case::remove_wrong_row_id_type(false, SchemaStructPatchBuilder::new().replace_at(
+        ["fileConstantValues"], "baseRowId", StructField::nullable("baseRowId", DataType::STRING)),
+        false)]
+    #[case::remove_wrong_deletion_vector_type(false, SchemaStructPatchBuilder::new().replace_at(
+        ["deletionVector"], "storageType", StructField::nullable("storageType", DataType::LONG)),
+        false)]
+    fn validates_relation_schema_before_staging(
+        #[case] is_add: bool,
+        #[case] patch: SchemaStructPatchBuilder,
+        #[case] is_valid: bool,
+    ) -> Result<()> {
+        // GIVEN: A transaction and a candidate schema, with an existing ref for rejection cases.
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+        let engine = SyncEngine::new();
+        let snapshot = create_table(
+            tempdir.path().to_string_lossy(),
+            schema_ref! { nullable "physical.id": LONG },
+            "test-engine",
+            true,
+        )
+        .build(&engine, Box::new(FileSystemCommitter::new()))?
+        .commit(&engine)?
+        .unwrap_post_commit_snapshot();
+        let mut txn = snapshot
+            .update_table(UpdateTableOperation::Write, "test-engine", true)
+            .with_execution_mode::<Declarative>()
+            .build(&engine, Box::new(FileSystemCommitter::new()))?;
+        let schema = if is_add {
+            Arc::new(
+                SchemaStructPatchBuilder::new()
+                    .replace("stats", StructField::nullable("stats", txn.stats_schema()?))
+                    .build(add_files_schema_with(true, true))?,
+            )
+        } else {
+            scan_row_schema()
+        };
+        if !is_valid {
+            let existing = RelationRef::new("existing", schema.clone());
+            if is_add {
+                txn.add_files_ref(existing)?;
+            } else {
+                txn.remove_files_ref(existing)?;
+            }
+        }
+
+        // WHEN: The ref is submitted without being materialized by an executor.
+        let candidate = RelationRef::new("candidate", patch.build(&schema)?);
+        let result = if is_add {
+            txn.add_files_ref(candidate)
+        } else {
+            txn.remove_files_ref(candidate)
+        };
+
+        // THEN: Valid schemas are accepted and rejected refs leave the existing staging unchanged.
+        if is_valid {
+            result?;
+        } else {
+            assert_result_error_with_message(result, "Unexpected staged schema");
+        }
+        let (staged, other) = if is_add {
+            (
+                &txn.staged_data_changes.add_files,
+                &txn.staged_data_changes.remove_files,
+            )
+        } else {
+            (
+                &txn.staged_data_changes.remove_files,
+                &txn.staged_data_changes.add_files,
+            )
+        };
+        assert_eq!(staged.len(), 1);
+        assert_eq!(
+            staged[0].id(),
+            if !is_valid { "existing" } else { "candidate" }
+        );
+        assert!(other.is_empty());
+        Ok(())
+    }
+
+    #[rstest]
+    fn stages_remove_scan_output_with_parsed_columns(
+        #[values(
+            StatsOptions::json_only(),
+            StatsOptions::all_struct(),
+            StatsOptions::struct_columns(vec![ColumnName::new(["id"])])
+        )]
+        stats: StatsOptions,
+        #[values(false, true)] parsed_partitions: bool,
+    ) -> Result<()> {
+        // GIVEN: A scan chooses its stats fields and whether to emit typed partition values.
+        let (engine, snapshot, _tempdir) =
+            load_test_table("v1-multi-part-partitioned-struct-stats-only")?;
+        let builder = snapshot.clone().scan_builder().with_stats(stats);
+        let expected_stats = builder
+            .stats_output_schemas()?
+            .map(|schemas| StructField::nullable(STATS_PARSED_NAME, schemas.physical));
+        let expected_partitions = parsed_partitions
+            .then(|| {
+                snapshot
+                    .table_configuration()
+                    .build_partition_values_parsed_schema()
+            })
+            .flatten()
+            .map(|schema| StructField::nullable(PARTITION_VALUES_PARSED_NAME, schema));
+        let scan = builder
+            .with_partition_values(if parsed_partitions {
+                PartitionValuesOptions::with_struct()
+            } else {
+                PartitionValuesOptions::default()
+            })
+            .build()?;
+        let mut txn = snapshot
+            .update_table(UpdateTableOperation::Write, "test-engine", true)
+            .with_execution_mode::<Declarative>()
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        let executor = SyncPlanExecutor::default().get_scoped();
+
+        // WHEN: Scan metadata batches are retained and staged directly for removal.
+        let mut batch_count = 0;
+        for metadata in scan.scan_metadata(engine.as_ref())? {
+            let batch = metadata?
+                .scan_files
+                .apply_selection_vector()?
+                .try_into_record_batch()?;
+            let schema: StructType = batch
+                .schema()
+                .try_into_kernel()
+                .map_err(KernelError::from)?;
+            assert_eq!(schema.field(STATS_PARSED_NAME), expected_stats.as_ref());
+            assert_eq!(
+                schema.field(PARTITION_VALUES_PARSED_NAME),
+                expected_partitions.as_ref()
+            );
+            txn.remove_files_ref(executor.create_ref("removes", Arc::new(schema), batch)?)?;
+            batch_count += 1;
+        }
+
+        // THEN: Every batch is accepted with the parsed schemas selected by the scan.
+        assert!(batch_count > 0);
+        assert_eq!(txn.staged_data_changes.remove_files.len(), batch_count);
+        Ok(())
+    }
 
     // This test only validates which checks are selected. The check logic is validated in
     // precommit/tests.rs.
@@ -259,7 +570,7 @@ mod tests {
             ..(txn.add_files_schema().fields().filter(|field| field.name() != "stats")),
             nullable "stats": (txn.stats_schema()?),
         };
-        txn.add_files_ref(RelationRef::new("adds", source_schema));
+        txn.add_files_ref(RelationRef::new("adds", source_schema))?;
         precommit::build_plan(
             &txn.staged_data_changes.add_files,
             &txn.staged_data_changes.remove_files,
@@ -281,10 +592,14 @@ mod tests {
             .with_execution_mode::<Declarative>()
             .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
         if add_files {
-            txn.add_files_ref(RelationRef::new("adds", txn.add_files_schema().clone()));
+            let schema = schema_ref! {
+                ..(txn.add_files_schema().fields().filter(|field| field.name() != "stats")),
+                nullable "stats": (txn.stats_schema()?),
+            };
+            txn.add_files_ref(RelationRef::new("adds", schema))?;
         }
         if remove_files {
-            txn.remove_files_ref(RelationRef::new("removes", scan_row_schema()));
+            txn.remove_files_ref(RelationRef::new("removes", scan_row_schema()))?;
         }
         if update_dvs {
             txn.update_deletion_vectors_ref(

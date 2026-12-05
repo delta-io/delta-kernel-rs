@@ -214,7 +214,7 @@ fn prepare_add_files(
     let mut adds = PlanBuilder::union_all(inputs)?;
     let (base_row_id, commit_version) = match row_tracking_info {
         Some(info) => {
-            adds = adds.prefix_sum(column_name!("stats", NUM_RECORDS), ROW_OFFSET)?;
+            adds = adds.prefix_sum(column_name!("stats", NUM_RECORDS), ROW_OFFSET, None)?;
             (
                 lit(info.first_row_id) + col!(ROW_OFFSET),
                 lit(info.commit_version),

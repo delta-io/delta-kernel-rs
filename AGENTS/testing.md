@@ -70,9 +70,17 @@ This list is non-exhaustive: when in doubt, browse the source files directly
 
 **Handler access and overrides (from `delta_kernel::engine`, with `test-utils`)**
 
-- `PanicEngine`: assert that an operation requests no required engine handler.
+- Do not assert on handler access (calls to `Engine::*_handler()`) because that produces brittle
+  tests. Kernel declares no invariants about handler access, and some `Engine`-based entry points
+  access handlers even when they perform no I/O.
+- `CountingEngine`: delegates to an inner engine and counts actual handler method invocations.
+  Choose `new_no_io` / `new_only_storage_io` / `new` based on what the final assertion would be
+  (if any). The first two assert on drop. Midpoint checks can also call `assert_no_io` /
+  `assert_only_storage_io` regardless of which constructor was used.
+- `CountingReporter` / `CapturingReporter`: assert on logical operations that kernel reports as
+  metrics (counts, or full event payloads for `CapturingReporter`).
 - `DelegatingEngine`: override selected handlers while delegating the rest to an inner engine.
-  See the types' rustdoc for override and executor selection behavior.
+  See the type's rustdoc for override and executor selection behavior.
 
 **Engine + table setup (from `test_utils`)**
 

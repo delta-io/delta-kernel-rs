@@ -100,8 +100,7 @@ use root_manifest_file::RootManifestFile;
 pub use write_state::{BoundWriteContextBuilder, RowTrackingMetadataColumns, WriteState};
 
 /// Type alias for an iterator of [`EngineData`] results.
-pub(crate) type EngineDataResultIterator<'a> =
-    Box<dyn KernelResultIterator<Box<dyn EngineData>> + 'a>;
+pub(crate) type EngineDataResultIterator = Box<dyn KernelResultIterator<Box<dyn EngineData>>>;
 
 /// The static instance referenced by [`add_files_schema`] that doesn't contain the dataChange
 /// column.
@@ -305,7 +304,7 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     operation_parameters: Option<HashMap<String, Option<String>>>,
     operation_metrics: Option<HashMap<String, Option<String>>>,
     engine_info: String,
-    engine_commit_info: Option<(Box<dyn EngineData>, SchemaRef)>,
+    engine_commit_info: Option<(Arc<dyn EngineData>, SchemaRef)>,
     staged_data_changes: MODE,
     skip_dedup_validation: bool,
     // NB: hashmap would require either duplicating the appid or splitting SetTransaction
@@ -1414,10 +1413,17 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         // enforces presence: `try_compute_for_txn` above errors with `MissingData` if any
         // add or remove row lacks `size` (see `FileStatsVisitor::visit` in
         // `kernel/src/crc/file_stats.rs`). So at this point every size is known to be
-        // present, and only operation classification can flip `is_incremental_safe`.
+        // present, and only operation classification or a manifest write can flip
+        // `is_incremental_safe`.
         // TODO(#3714): Preserve incremental file stats for commits without add/remove actions,
         // matching replay's safety rule.
-        let is_incremental_safe = self.operation.is_incremental_safe();
+        let operation_is_incremental_safe = self.operation.is_incremental_safe();
+        // A manifest write records its files in the manifest, not as add/remove actions. The
+        // operation itself is still supported, so it is not reported as the cause.
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        let is_incremental_safe = operation_is_incremental_safe && self.manifest_write.is_none();
+        #[cfg(not(feature = "adaptive-metadata-in-dev"))]
+        let is_incremental_safe = operation_is_incremental_safe;
         Ok(CrcDelta {
             file_stats,
             protocol: self
@@ -1432,7 +1438,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             #[cfg(feature = "adaptive-metadata-in-dev")]
             last_manifest_commit: commit_info.last_manifest_commit,
             is_incremental_safe,
-            unsupported_operation: (!is_incremental_safe)
+            unsupported_operation: (!operation_is_incremental_safe)
                 .then(|| self.operation.as_str().to_string()),
         })
     }
@@ -1785,7 +1791,8 @@ mod tests {
         let expected_metrics = HashMap::from([("numFiles".into(), Some("3".into()))]);
         let expected_domains = vec![DomainMetadata::new("app.domain".into(), "{}".into())];
         let expected_commit_info_schema = schema_ref! { nullable "tag": STRING };
-        let commit_info = string_array_to_engine_data(StringArray::from(vec!["connector-tag"]));
+        let commit_info: Arc<dyn EngineData> =
+            string_array_to_engine_data(StringArray::from(vec!["connector-tag"])).into();
         let expected_commit_info = std::ptr::from_ref(commit_info.as_ref());
         let expected_commit_timestamp = 5678;
 
@@ -2760,11 +2767,11 @@ mod tests {
     fn test_update_deletion_vectors_iter_error_does_not_mutate_transaction() -> Result<()> {
         let (engine, snapshot) = setup_dv_enabled_table();
         let mut txn = create_dv_transaction(snapshot.clone(), &engine)?;
-        txn.staged_data_changes
-            .dv_matched_files
-            .push(FilteredEngineData::with_all_rows_selected(
-                string_array_to_engine_data(StringArray::from(vec!["sentinel"])),
-            ));
+        txn.staged_data_changes.dv_matched_files.push(Arc::new(
+            FilteredEngineData::with_all_rows_selected(string_array_to_engine_data(
+                StringArray::from(vec!["sentinel"]),
+            )),
+        ));
         let staged_len_before = txn.staged_data_changes.dv_matched_files.len();
         let scan = snapshot.scan_builder().build()?;
         let scan_metadata = scan.scan_metadata(&engine)?.collect::<Result<Vec<_>>>()?;
@@ -2857,7 +2864,7 @@ mod tests {
     // ============================================================================
     // validate_blind_append tests
     // ============================================================================
-    fn add_dummy_file<STATE>(txn: &mut Transaction<STATE>) {
+    fn add_dummy_file<STATE: 'static>(txn: &mut Transaction<STATE>) {
         let batch = create_valid_add_file_batch(false /* all_nullable */);
         txn.add_files(Box::new(ArrowEngineData::new(batch)));
     }
@@ -3047,7 +3054,9 @@ mod tests {
         let dv_data = FilteredEngineData::with_all_rows_selected(string_array_to_engine_data(
             StringArray::from(vec!["dv"]),
         ));
-        txn.staged_data_changes.dv_matched_files.push(dv_data);
+        txn.staged_data_changes
+            .dv_matched_files
+            .push(dv_data.into());
         let result = txn.validate_blind_append_semantics();
         assert!(matches!(
             result,

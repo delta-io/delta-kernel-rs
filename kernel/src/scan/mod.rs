@@ -167,9 +167,11 @@ pub use crate::parallel::parallel_scan_metadata::{
 ///   constructors, this is the only one that stops kernel from reading stats from parquet at all.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatsOptions {
-    /// Whether to emit JSON stats in declarative metadata plans, synthesizing them from compatible
-    /// structured stats when the source has no JSON. When false, declarative plans omit JSON stats
-    /// from every source.
+    /// Whether to emit JSON stats in declarative metadata plans. Source JSON is retained when its
+    /// field exists; otherwise compatible native stats containing `numRecords` are serialized.
+    /// Structured output independently prefers compatible native stats. Selection uses source
+    /// schemas; NULL rows do not fall back to another representation. When false, declarative
+    /// plans omit JSON stats from every source.
     ///
     /// Imperative scans use this flag only for synthesis from structured checkpoint stats;
     /// existing JSON from commits and checkpoints without compatible structured stats passes
@@ -1548,9 +1550,6 @@ impl Scan {
         let start = Instant::now();
         let metadata = self.snapshot.table_configuration().metadata();
         let mut report = ScanPlanReport {
-            table_id: metadata.id().to_owned(),
-            table_path: self.snapshot.table_root().as_str().to_owned(),
-            correlation_id: self.correlation_id.clone(),
             metadata_planning: MetadataPlanningReport {
                 stats: self.stats.clone(),
                 partition_values: self.partition_values_options.clone(),
@@ -1559,6 +1558,9 @@ impl Scan {
             },
             ..ScanPlanReport::new()
         };
+        report.ctx.table_id = Some(metadata.id().into());
+        report.ctx.table_path = Some(self.snapshot.table_root().as_str().into());
+        report.ctx.correlation_id = self.correlation_id.clone();
         let result = self.declarative_metadata_scan_plan_inner(engine, &mut report);
         report.outcome = match &result {
             Ok(Some(plan)) => {

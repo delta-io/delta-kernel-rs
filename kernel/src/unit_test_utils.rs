@@ -112,7 +112,7 @@ pub(crate) fn assert_scan_plan_metrics<T>(
     let [event] = reports.as_slice() else {
         panic!("expected one scan-plan report: {events:?}")
     };
-    assert_ne!(event.operation_id, crate::metrics::MetricId::nil());
+    assert_ne!(event.ctx.operation_id, crate::metrics::MetricId::nil());
     check(event);
     result
 }
@@ -138,7 +138,7 @@ pub(crate) fn is_io_event(event: &MetricEvent) -> bool {
         | MetricEvent::DomainMetadataLoadSuccess(_)
         | MetricEvent::DomainMetadataLoadFailure { .. }
         | MetricEvent::SetTransactionLoadSuccess(_)
-        | MetricEvent::SetTransactionLoadFailure
+        | MetricEvent::SetTransactionLoadFailure { .. }
         | MetricEvent::CrcReadSuccess(_)
         | MetricEvent::CrcReadFailure(_)
         | MetricEvent::LastCheckpointReadCompleted(_)

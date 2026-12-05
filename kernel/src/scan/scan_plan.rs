@@ -209,7 +209,7 @@ mod tests {
     use super::execution_tests::{declarative_metadata, metadata_row_count};
     use super::*;
     use crate::actions::LOG_ADD_SCHEMA;
-    use crate::arrow::array::{AsArray as _, StringArray, StructArray};
+    use crate::arrow::array::{Array as _, AsArray as _, StringArray, StructArray};
     use crate::checkpoint::CheckpointKind;
     use crate::checkpoint::collation_stats::source_collation_stats;
     use crate::crc::Crc;
@@ -798,24 +798,57 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::date(DataType::DATE, DataType::INTEGER, "1970-01-02", "1970-01-02")]
+    #[case::date(
+        DataType::DATE,
+        DataType::INTEGER,
+        "1970-01-02",
+        "1970-01-02",
+        None,
+        false,
+        StatsOptions::all()
+    )]
     #[case::timestamp(
         DataType::TIMESTAMP,
         DataType::LONG,
         "1970-01-01T00:00:00.000Z",
-        "1970-01-01T00:00:00.000001Z"
+        "1970-01-01T00:00:00.000001Z",
+        None,
+        false,
+        StatsOptions::all()
     )]
     #[case::timestamp_ntz(
         DataType::TIMESTAMP_NTZ,
         DataType::LONG,
         "1970-01-01T00:00:00.000",
-        "1970-01-01T00:00:00.000001"
+        "1970-01-01T00:00:00.000001",
+        None,
+        false,
+        StatsOptions::all()
+    )]
+    #[case::json_only_uses_source_json(
+        DataType::DATE, DataType::INTEGER, "1970-01-02", "1970-01-02",
+        Some(json!({"numRecords":2})), false, StatsOptions::json_only(),
+    )]
+    #[case::json_and_parsed_outputs_keep_distinct_sources(
+        DataType::DATE, DataType::INTEGER, "1970-01-02", "1970-01-02",
+        Some(json!({"numRecords":2})), false, StatsOptions::all(),
+    )]
+    #[case::json_null_stays_null(
+        DataType::DATE, DataType::INTEGER, "1970-01-02", "1970-01-02",
+        Some(json!(null)), false, StatsOptions::all(),
+    )]
+    #[case::parsed_null_stays_null(
+        DataType::DATE, DataType::INTEGER, "1970-01-02", "1970-01-02",
+        Some(json!({"numRecords":2})), true, StatsOptions::all(),
     )]
     fn metadata_plan_synthesizes_json_with_table_stats_types(
         #[case] logical_type: DataType,
         #[case] native_type: DataType,
         #[case] expected: &str,
         #[case] expected_native: &str,
+        #[case] source_json: Option<serde_json::Value>,
+        #[case] native_is_null: bool,
+        #[case] output_stats: StatsOptions,
     ) -> Result<()> {
         let features = [TableFeature::TimestampWithoutTimezone];
         let config = MockTableConfigurationBuilder::new()
@@ -825,7 +858,7 @@ mod tests {
         let stats_schema = config.stats_schema_builder().build()?;
         let file_schema = schema_ref! {
             nullable ADD_NAME: {
-                ..(ADD_SCHEMA.fields().filter(|field| field.name() != STATS)),
+                ..(ADD_SCHEMA.fields().filter(|field| field.name() != STATS || source_json.is_some())),
                 nullable STATS_PARSED: (expected_stats_schema(
                     &schema! { nullable "x": (native_type) },
                     &Default::default(), None, None,
@@ -842,9 +875,11 @@ mod tests {
         };
         let store = Arc::new(InMemory::new());
         let engine = SyncEngine::new_with_store(store.clone());
-        let add = serde_json::json!({ "add": {
+        let add = json!({ "add": {
             "path": "a.parquet", "partitionValues": {}, "size": 1,
-            "modificationTime": 1, "dataChange": true, "stats_parsed": stats(1.into()),
+            "modificationTime": 1, "dataChange": true,
+            "stats": source_json.as_ref().filter(|value| !value.is_null()).map(ToString::to_string),
+            "stats_parsed": (!native_is_null).then(|| stats(1.into())),
         }});
         let batch = parse_json_impl(&StringArray::from(vec![add.to_string()]), file_schema)?;
         futures::executor::block_on(store.put(
@@ -855,7 +890,7 @@ mod tests {
         let segment = log_segment(log_root(), &[], Some(checkpoint_path(FileType::Parquet)));
         let scan = Arc::new(Snapshot::new(segment, config)?)
             .scan_builder()
-            .with_stats(StatsOptions::all())
+            .with_stats(output_stats.clone())
             .build()?;
         let batches = declarative_metadata(&scan, &engine)?;
         assert_eq!(metadata_row_count(&batches), 1);
@@ -863,15 +898,26 @@ mod tests {
         let expected_native = StructArray::from(parse_json_impl(&native, stats_schema)?);
         for batch in batches {
             let json = batch.column_by_name(STATS).unwrap().as_string::<i32>();
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(json.value(0))
-                    .map_err(KernelError::from)?,
-                stats(expected.into())
-            );
-            assert_eq!(
-                batch.column_by_name(STATS_PARSED).unwrap().as_struct(),
-                &expected_native,
-            );
+            if source_json.as_ref().is_some_and(serde_json::Value::is_null) {
+                assert!(json.is_null(0));
+            } else {
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(json.value(0))
+                        .map_err(KernelError::from)?,
+                    source_json
+                        .clone()
+                        .unwrap_or_else(|| stats(expected.into())),
+                );
+            }
+            if output_stats != StatsOptions::json_only() {
+                let parsed = batch.column_by_name(STATS_PARSED).unwrap().as_struct();
+                if native_is_null {
+                    assert!(parsed.is_null(0));
+                    assert!(parsed.column_by_name("numRecords").unwrap().is_null(0));
+                } else {
+                    assert_eq!(parsed, &expected_native);
+                }
+            }
         }
         Ok(())
     }
@@ -899,29 +945,39 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::keeps_matching_file(StatsOptions::all_struct(), 5, 1)]
-    #[case::prunes_non_matching_file(StatsOptions::all_struct(), 20, 0)]
-    #[case::json_ignores_predicate(StatsOptions::json_only(), 20, 1)]
+    #[case::keeps_matching_file(StatsOptions::all_struct(), 5, 1, false)]
+    #[case::prunes_non_matching_file(StatsOptions::all_struct(), 20, 0, false)]
+    #[case::json_ignores_predicate(StatsOptions::json_only(), 20, 1, false)]
+    #[case::compatible_native_without_num_records(StatsOptions::all_struct(), 5, 1, true)]
     fn metadata_planner_falls_back_to_json_for_incompatible_stats(
         #[case] stats: StatsOptions,
         #[case] lower_bound: i64,
         #[case] expected_rows: usize,
+        #[case] compatible_types: bool,
     ) -> Result<()> {
         let stats_json =
             r#"{"numRecords":1,"minValues":{"x":10},"maxValues":{"x":10},"nullCount":{"x":0}}"#;
+        let (native_type, native_value) = if compatible_types {
+            (DataType::LONG, json!(1))
+        } else {
+            (DataType::STRING, json!("incompatible"))
+        };
         let file_schema = schema_ref! {
             nullable ADD_NAME: {
                 ..(ADD_SCHEMA.fields()),
-                nullable STATS_PARSED: { nullable "minValues": { nullable "x": STRING } },
+                nullable STATS_PARSED: {
+                    ..((!compatible_types).then(|| StructField::nullable("numRecords", DataType::LONG))),
+                    nullable "minValues": { nullable "x": (native_type) },
+                },
             },
         };
         let add = serde_json::json!({ "add": {
             "path": "a.parquet", "partitionValues": {}, "size": 1,
             "modificationTime": 1, "dataChange": true, "stats": stats_json,
-            "stats_parsed": { "minValues": { "x": "incompatible" } },
+            "stats_parsed": { "numRecords": 1, "minValues": { "x": native_value } },
         }});
         let json = StringArray::from(vec![add.to_string()]);
-        let batch = parse_json_impl(&json, file_schema.clone())?;
+        let batch = parse_json_impl(&json, file_schema)?;
         let store = Arc::new(InMemory::new());
         futures::executor::block_on(store.put(
             &Path::from("_delta_log/00000000000000000000.checkpoint.parquet"),
@@ -940,15 +996,6 @@ mod tests {
                 col("x") > lit(lower_bound)
             ))))
             .build()?;
-        let file_shape = CheckpointInfo {
-            leaf_checkpoint_schema: file_schema,
-            ..shape(CheckpointKind::Inline, None)
-        };
-        let plan = MetadataPlanner::try_from_scan(&scan)?
-            .with_checkpoint_info(Arc::new(file_shape.clone()))
-            .checkpoint_actions()?
-            .build()?;
-        assert_eq!(add_struct(leaf_read_schema(&plan)), &*ADD_SCHEMA);
         let batches = declarative_metadata(&scan, &SyncEngine::new_with_store(store))?;
         assert_eq!(metadata_row_count(&batches), expected_rows);
         for batch in batches {
