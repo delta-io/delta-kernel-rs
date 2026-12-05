@@ -342,6 +342,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use serde_json::json;
     use test_utils::{LogWriter, ensure_metrics_compatible_global_subscriber};
     use tracing::field::Empty;
     use tracing::span::{Attributes, Id, Record};
@@ -352,19 +353,24 @@ mod tests {
     use tracing_subscriber::layer::{Identity, SubscriberExt as _};
     use tracing_subscriber::registry::LookupSpan;
     use tracing_subscriber::{Layer, Registry, registry, reload};
+    use url::Url;
     use uuid::Uuid;
 
     use super::{LoggingMetricsReporter, MetricsReporter as _, ReportGeneratorLayer};
+    use crate::FileMeta;
     use crate::checkpoint::{CheckpointInfo, SelectedCheckpointType};
+    use crate::expressions::column_name;
     use crate::metrics::events::{
         SNAPSHOT_COMPLETED_SPAN, SnapshotLoadMetricContext, emit_log_segment_load_failure,
         emit_protocol_metadata_load_failure,
     };
     use crate::metrics::{
-        CheckpointOutputStats, CheckpointProcessingStats, CheckpointWriteMode,
-        CheckpointWriteOutcome, CheckpointWriteStats, CrcReadFailureReason,
-        LastCheckpointReadOutcome, MetricContext, MetricEvent, MetricId, ScanPlanOutcome,
-        ScanPlanReport, WithMetricsReporterLayer as _, emit_scan_plan_completed,
+        CheckpointHintWriteOutcome, CheckpointMetrics, CheckpointOutputStats,
+        CheckpointProcessingStats, CheckpointSource, CheckpointWriteMode, CheckpointWriteOutcome,
+        CheckpointWriteReport, CheckpointWriteReportOutcome, CheckpointWriteStats,
+        CrcReadFailureReason, LastCheckpointReadOutcome, MetadataPlanningReport, MetricContext,
+        MetricEvent, MetricId, ReplayBase, ScanPlanOutcome, ScanPlanReport,
+        WithMetricsReporterLayer as _, emit_checkpoint_write_completed, emit_scan_plan_completed,
     };
     use crate::scan::{PartitionValuesOptions, StatsOptions};
     use crate::schema::schema_ref;
@@ -451,44 +457,46 @@ mod tests {
 
     #[rstest::rstest]
     #[case::executor(
-        crate::metrics::CheckpointWriteReportOutcome::ExecutorError,
-        crate::metrics::CheckpointHintWriteOutcome::NotAttempted,
+        CheckpointWriteReportOutcome::PlanningError,
+        CheckpointHintWriteOutcome::NotAttempted,
         0
     )]
     #[case::planning(
-        crate::metrics::CheckpointWriteReportOutcome::PlanningError,
-        crate::metrics::CheckpointHintWriteOutcome::NotAttempted,
+        CheckpointWriteReportOutcome::PlanningError,
+        CheckpointHintWriteOutcome::NotAttempted,
         1
     )]
     #[case::execution(
-        crate::metrics::CheckpointWriteReportOutcome::ExecutionError,
-        crate::metrics::CheckpointHintWriteOutcome::NotAttempted,
+        CheckpointWriteReportOutcome::ExecutionError,
+        CheckpointHintWriteOutcome::NotAttempted,
         2
     )]
     #[case::validation(
-        crate::metrics::CheckpointWriteReportOutcome::ValidationError,
-        crate::metrics::CheckpointHintWriteOutcome::NotAttempted,
+        CheckpointWriteReportOutcome::ValidationError,
+        CheckpointHintWriteOutcome::NotAttempted,
         3
     )]
     #[case::hint(
-        crate::metrics::CheckpointWriteReportOutcome::HintError,
-        crate::metrics::CheckpointHintWriteOutcome::Error,
+        CheckpointWriteReportOutcome::HintError,
+        CheckpointHintWriteOutcome::Error,
         4
     )]
     #[case::skip(
-        crate::metrics::CheckpointWriteReportOutcome::Success,
-        crate::metrics::CheckpointHintWriteOutcome::SkippedNewer,
+        CheckpointWriteReportOutcome::Success,
+        CheckpointHintWriteOutcome::SkippedNewer,
         4
     )]
     #[case::written(
-        crate::metrics::CheckpointWriteReportOutcome::Success,
-        crate::metrics::CheckpointHintWriteOutcome::Written,
+        CheckpointWriteReportOutcome::Success,
+        CheckpointHintWriteOutcome::Written,
         4
     )]
     fn checkpoint_write_completion_preserves_partial_state_and_explicit_duration(
-        #[case] outcome: crate::metrics::CheckpointWriteReportOutcome,
-        #[case] hint: crate::metrics::CheckpointHintWriteOutcome,
+        #[case] outcome: CheckpointWriteReportOutcome,
+        #[case] hint: CheckpointHintWriteOutcome,
         #[case] stage: u8,
+        #[values(SelectedCheckpointType::V1, SelectedCheckpointType::V2)]
+        checkpoint_type: SelectedCheckpointType,
         #[values(false, true)] accepted: bool,
         #[values(false, true)] reload_wrapped: bool,
     ) {
@@ -515,61 +523,48 @@ mod tests {
             correlation_id: Some("".into()),
             ..MetricContext::new(MetricId::new())
         };
-        let mut report = crate::metrics::CheckpointWriteReport::new(ctx.clone(), 7);
+        let mut report = CheckpointWriteReport::new(ctx.clone(), 7, checkpoint_type);
         report.outcome = outcome;
         report.duration_ns = 79;
         report.planning_duration_ns = (stage >= 1).then_some(0);
         report.execution_duration_ns = (stage >= 2).then_some(0);
         report.validation_duration_ns = (stage >= 3).then_some(0);
         report.num_plan_nodes = if stage >= 2 { 13 } else { 0 };
-        report.metadata_planning = (stage >= 1).then(|| crate::metrics::MetadataPlanningReport {
-            stats: StatsOptions::struct_columns(vec![crate::expressions::column_name!(
-                "nested", "a.b"
-            )]),
-            partition_values: PartitionValuesOptions::with_struct().with_timestamp_timezone("UTC"),
-            replay_base: Some(crate::metrics::ReplayBase::Checkpoint),
-            base_version: Some(0),
-            commit_start_version: Some(1),
-            commit_end_version: Some(2),
-            commit_total_size_bytes: 11,
-            total_json_bytes: 19,
-            total_parquet_bytes: 30,
-            read_collations: true,
-            ..Default::default()
-        });
-        report.checkpoint = (stage >= 1).then(|| crate::metrics::CheckpointMetrics {
+        report.total_json_bytes = (stage >= 1).then_some(19);
+        report.total_parquet_bytes = (stage >= 1).then_some(30);
+        report.commit_start_version = (stage >= 1).then_some(1);
+        report.commit_end_version = (stage >= 1).then_some(2);
+        report.commit_total_size_bytes = (stage >= 1).then_some(0);
+        report.checkpoint = (stage >= 1).then(|| CheckpointMetrics {
             version: 0,
             root_footer_calls: 1,
             duration_ns: 0,
-            source: Some(crate::metrics::CheckpointSource::Resolved),
+            source: Some(CheckpointSource::Resolved),
             info: (stage >= 2).then(|| {
                 Arc::new(CheckpointInfo {
                     checkpoint_type: SelectedCheckpointType::V1,
                     leaf_checkpoint_schema: schema_ref! { nullable "private_schema_field": STRING },
-                    sidecars: vec![crate::FileMeta {
-                        location: url::Url::parse("memory:///private-sidecar.parquet").unwrap(),
+                    sidecars: vec![FileMeta {
+                        location: Url::parse("memory:///private-sidecar.parquet").unwrap(),
                         last_modified: 0,
                         size: 30,
                     }]
                     .into(),
                     size_in_bytes: 30,
                     last_checkpoint: Box::new(
-                        serde_json::from_value(serde_json::json!({"version":0,"size":2})).unwrap(),
+                        serde_json::from_value(json!({"version":0,"size":2})).unwrap(),
                     ),
                 })
             }),
             ..Default::default()
         });
-        report.output = (stage >= 4).then_some(crate::metrics::CheckpointWriteOutput {
-            num_actions: 2,
-            num_add_files: 0,
-            size_in_bytes: 17,
-        });
+        report.num_actions = (stage >= 4).then_some(2);
+        report.num_add_files = (stage >= 4).then_some(0);
+        report.size_in_bytes = (stage >= 4).then_some(17);
         report.hint_outcome = hint;
         report.hint_duration_ns = (stage >= 4).then_some(0);
-        report.hint_serialized_size_bytes = (stage >= 4
-            && hint != crate::metrics::CheckpointHintWriteOutcome::SkippedNewer)
-            .then_some(0);
+        report.hint_serialized_size_bytes =
+            (stage >= 4 && hint != CheckpointHintWriteOutcome::SkippedNewer).then_some(0);
         let display = report.to_string();
         assert!(display.contains("duration_ns=79"));
         assert!(display.contains(&format!("outcome={outcome}")));
@@ -578,7 +573,7 @@ mod tests {
         assert!(!display.contains("MetricContext"));
         // WHEN: the normal layer receives the completion, including under reload/filter wrappers.
         with_default(LookupOnlySubscriber(subscriber), || {
-            crate::metrics::emit_checkpoint_write_completed(&report);
+            emit_checkpoint_write_completed(&report);
         });
         // THEN: one complete event survives unchanged, or the configured filter suppresses it.
         let events = reporter.events();
@@ -586,14 +581,32 @@ mod tests {
             assert!(events.is_empty());
             return;
         }
-        let [MetricEvent::DeclarativeCheckpointWriteCompleted(actual)] = events.as_slice() else {
-            panic!("expected one completed report: {events:?}");
+        let [event] = events.as_slice() else {
+            panic!("expected one write report: {events:?}");
+        };
+        let actual = match event {
+            MetricEvent::DeclarativeCheckpointWriteCompleted(actual) => {
+                assert_eq!(outcome, CheckpointWriteReportOutcome::Success);
+                actual
+            }
+            MetricEvent::DeclarativeCheckpointWriteFailed(actual) => {
+                assert_ne!(outcome, CheckpointWriteReportOutcome::Success);
+                actual
+            }
+            _ => panic!("expected a checkpoint write report: {events:?}"),
         };
         assert_eq!(events[0].context(), &ctx);
         assert_eq!(format!("{actual:?}"), format!("{report:?}"));
         let mut event = events[0].clone().into_failure();
         event.set_duration_if_applicable(Duration::from_secs(5));
-        assert_eq!(format!("{event:?}"), format!("{:?}", events[0]));
+        let MetricEvent::DeclarativeCheckpointWriteFailed(actual) = &event else {
+            panic!("expected failed report: {event:?}");
+        };
+        assert_eq!(format!("{actual:?}"), format!("{report:?}"));
+        assert_eq!(
+            format!("{:?}", event.clone().into_failure()),
+            format!("{event:?}")
+        );
     }
 
     #[rstest::rstest]
@@ -604,8 +617,8 @@ mod tests {
         #[values(0, 64)] schema_depth: usize,
         #[values(
             StatsOptions::none(),
-            StatsOptions::all_struct_with_extra_indexed(vec![crate::expressions::column_name!("nested", "a.b")]),
-            StatsOptions::struct_columns(vec![crate::expressions::column_name!("nested", "a.b")]),
+            StatsOptions::all_struct_with_extra_indexed(vec![column_name!("nested", "a.b")]),
+            StatsOptions::struct_columns(vec![column_name!("nested", "a.b")]),
         )]
         stats: StatsOptions,
     ) {
@@ -652,38 +665,38 @@ mod tests {
             outcome: ScanPlanOutcome::Plan,
             duration_ns: 17,
             num_plan_nodes: 3,
-            checkpoint: with_checkpoint.then(|| crate::metrics::CheckpointMetrics {
+            checkpoint: with_checkpoint.then(|| CheckpointMetrics {
                 version: 0,
                 info: Some(Arc::new(CheckpointInfo {
                     checkpoint_type: SelectedCheckpointType::V2,
                     leaf_checkpoint_schema: leaf_schema,
-                    sidecars: vec![crate::FileMeta {
-                        location: url::Url::parse("memory:///sidecar.parquet").unwrap(),
+                    sidecars: vec![FileMeta {
+                        location: Url::parse("memory:///sidecar.parquet").unwrap(),
                         last_modified: 23,
                         size: 13,
                     }]
                     .into(),
                     size_in_bytes: 30,
                     last_checkpoint: Box::new(
-                        serde_json::from_value(serde_json::json!({
+                        serde_json::from_value(json!({
                             "version": 0, "size": 2,
                         }))
                         .unwrap(),
                     ),
                 })),
-                source: Some(crate::metrics::CheckpointSource::Resolved),
+                source: Some(CheckpointSource::Resolved),
                 root_footer_calls: 2,
                 sidecar_footer_calls: 3,
                 metadata_query_calls: 4,
                 duration_ns: 5,
             }),
-            metadata_planning: crate::metrics::MetadataPlanningReport {
+            metadata_planning: MetadataPlanningReport {
                 stats,
                 partition_values: PartitionValuesOptions::with_struct()
                     .with_timestamp_timezone("UTC"),
                 read_collations: true,
                 has_filter: true,
-                replay_base: Some(crate::metrics::ReplayBase::Checkpoint),
+                replay_base: Some(ReplayBase::Checkpoint),
                 base_version: Some(0),
                 commit_start_version: Some(1),
                 commit_end_version: Some(2),
