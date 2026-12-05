@@ -31,12 +31,12 @@ use crate::schema::{
 };
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
-    ColumnMappingMode, IcebergCompatValidationContext, SET_TABLE_FEATURE_SUPPORTED_VALUE,
-    TableFeature, V2_VALIDATOR, add_feature_to_lists, assign_column_mapping_metadata,
-    auto_enable_property_driven_features, ensure_domain_metadata_dependency,
-    find_max_column_id_in_schema, get_any_level_column_physical_name,
-    get_column_mapping_mode_from_properties, schema_contains_timestamp_ntz,
-    strip_stray_column_mapping_metadata, validate_iceberg_compat_if_needed,
+    ColumnMappingMode, IcebergCompatValidationContext, TableFeature, V2_VALIDATOR,
+    add_feature_to_lists, assign_column_mapping_metadata, auto_enable_property_driven_features,
+    ensure_domain_metadata_dependency, find_max_column_id_in_schema,
+    get_any_level_column_physical_name, get_column_mapping_mode_from_properties,
+    schema_contains_timestamp_ntz, strip_stray_column_mapping_metadata,
+    validate_iceberg_compat_if_needed,
 };
 use crate::table_properties::{
     CHECKPOINT_POLICY, COLUMN_MAPPING_MAX_COLUMN_ID, COLUMN_MAPPING_MODE, CheckpointPolicy,
@@ -45,65 +45,16 @@ use crate::table_properties::{
     ENABLE_IN_COMMIT_TIMESTAMPS, ENABLE_ROW_TRACKING, MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
     MATERIALIZED_ROW_ID_COLUMN_NAME, ROW_TRACKING_SUSPENDED, TableProperties,
     canonicalize_property_batch_for_create, is_table_feature_signal_key,
-    strip_table_feature_signal_prefix, validate_log_and_deleted_file_retention,
-    validate_property_values_for_create,
+    validate_log_and_deleted_file_retention, validate_property_values_for_create,
 };
 use crate::transaction::create_table::CreateTableTransaction;
 use crate::transaction::data_layout::DataLayout;
+use crate::transaction::protocol_prep::{
+    ALLOWED_DELTA_FEATURES, resolve_feature_signal_batch, validate_feature_signal_values,
+};
 use crate::transaction::{CommitOperation, CreateTable, ExecutionMode, Imperative, Transaction};
 use crate::utils::{current_time_ms, try_parse_uri};
 use crate::{Engine, KernelError, KernelResult, Result, StorageHandler};
-
-/// Table features allowed to be enabled via `delta.feature.*=supported` during CREATE TABLE.
-///
-/// Feature signals (`delta.feature.X=supported`) are validated against this list.
-/// Only features in this list can be enabled via feature signals.
-const ALLOWED_DELTA_FEATURES: &[TableFeature] = &[
-    // DomainMetadata is required for clustering and other system domain operations
-    TableFeature::DomainMetadata,
-    // ColumnMapping enables column mapping (name/id mode)
-    TableFeature::ColumnMapping,
-    // InCommitTimestamp enables in-commit timestamps (writer-only)
-    TableFeature::InCommitTimestamp,
-    // VacuumProtocolCheck ensures consistent protocol checks during VACUUM
-    TableFeature::VacuumProtocolCheck,
-    // CatalogManaged enables catalog-managed table support
-    TableFeature::CatalogManaged,
-    // Note: Clustering is NOT included here. Users should not enable clustering via
-    // `delta.feature.clustering = supported`. Instead, clustering is enabled by
-    // specifying clustering columns via `with_data_layout()`.
-    TableFeature::DeletionVectors,
-    TableFeature::V2Checkpoint,
-    // Simple protocol-only features: enabling these only updates the protocol action.
-    // They can also be auto-enabled via their enablement properties (e.g. delta.appendOnly=true)
-    // through `maybe_auto_enable_property_driven_features`.
-    TableFeature::AppendOnly,
-    TableFeature::ChangeDataFeed,
-    TableFeature::TypeWidening,
-    TableFeature::RowTracking,
-    TableFeature::VariantType,
-    TableFeature::VariantShredding,
-    // Invariants is auto-enabled by `maybe_enable_invariants` when the schema has non-null
-    // fields. Allowing explicit `delta.feature.invariants=supported` lets users pre-enable
-    // the feature on an all-nullable table so a later ALTER TABLE ADD COLUMN NOT NULL does
-    // not need a protocol upgrade.
-    TableFeature::Invariants,
-    // MaterializePartitionColumns keeps partition columns in the data files instead of
-    // dropping them on write. There is no `delta.*` enablement property; the only opt-in at
-    // create time is the explicit feature signal
-    // `delta.feature.materializePartitionColumns=supported`.
-    TableFeature::MaterializePartitionColumns,
-    TableFeature::Collations,
-    // IcebergCompatV2 is a writer-only feature that gates Iceberg V2 conversion compatibility.
-    // Dependent features (ColumnMapping) are auto-added during create table.
-    TableFeature::IcebergCompatV2,
-    // IcebergCompatV3 is a writer-only feature that gates Iceberg V3 conversion compatibility.
-    // Dependent features (ColumnMapping, RowTracking, DomainMetadata) are auto-added during
-    // create table.
-    TableFeature::IcebergCompatV3,
-    #[cfg(feature = "adaptive-metadata-in-dev")]
-    TableFeature::IcebergNativeV4Preview,
-];
 
 /// Ensures that no Delta table exists at the given path.
 ///
@@ -778,17 +729,11 @@ fn validate_extract_table_features_and_properties(
         let (signals, properties): (Vec<_>, Vec<_>) = batch
             .into_iter()
             .partition(|(k, _)| is_table_feature_signal_key(k));
-        feature_signals.extend(canonicalize_feature_signals(signals)?);
+        feature_signals.extend(resolve_feature_signal_batch(signals, "CREATE TABLE")?);
         normalized.extend(canonicalize_property_batch_for_create(properties)?);
     }
 
-    for (feature, (key, value)) in feature_signals {
-        if value != SET_TABLE_FEATURE_SUPPORTED_VALUE {
-            return Err(KernelError::generic(format!(
-                "Invalid value '{value}' for '{key}'. Only '{SET_TABLE_FEATURE_SUPPORTED_VALUE}' is allowed."
-            )));
-        }
-
+    for feature in validate_feature_signal_values(feature_signals)? {
         // VariantShredding requires VariantType as a dependency
         if feature == TableFeature::VariantShredding {
             add_feature_to_lists(
@@ -809,38 +754,6 @@ fn validate_extract_table_features_and_properties(
         reader_features,
         writer_features,
     })
-}
-
-/// Maps the `delta.feature.*` entries of one `with_table_properties` call to the
-/// [`TableFeature`]s they name, keeping each entry's original key and value for error messages.
-/// Prefix and feature name match case-insensitively, so `DELTA.FEATURE.DeletionVectors` and
-/// `delta.feature.deletionVectors` both map to [`TableFeature::DeletionVectors`]. Two entries
-/// that map to the same feature in one call are rejected.
-fn canonicalize_feature_signals(
-    signals: Vec<(String, String)>,
-) -> KernelResult<HashMap<TableFeature, (String, String)>> {
-    let mut resolved = HashMap::new();
-    for (key, value) in signals {
-        let Some(feature_name) = strip_table_feature_signal_prefix(&key) else {
-            continue;
-        };
-        let Some(feature) = ALLOWED_DELTA_FEATURES
-            .iter()
-            .find(|feature| feature.as_ref().eq_ignore_ascii_case(feature_name))
-            .cloned()
-        else {
-            return Err(KernelError::generic(format!(
-                "Enabling feature '{feature_name}' via '{key}' is not supported during CREATE TABLE"
-            )));
-        };
-        if let Some((existing, _)) = resolved.insert(feature, (key.clone(), value)) {
-            return Err(KernelError::generic(format!(
-                "Conflicting spellings of feature signal '{existing}' and '{key}' in the same \
-                 request"
-            )));
-        }
-    }
-    Ok(resolved)
 }
 
 /// Builder for configuring a new Delta table.
