@@ -91,6 +91,8 @@ mod cancellation_tests;
 mod crc_write_tests;
 mod hint;
 mod incremental;
+#[cfg(feature = "adaptive-metadata-in-dev")]
+mod manifest_tree_stats;
 mod reader;
 mod snapshot_crc;
 #[cfg(test)]
@@ -1781,7 +1783,9 @@ impl Snapshot {
     ///
     /// The CRC is resolved best-effort from the newest available root: an in-memory CRC at this
     /// version, a stale on-disk CRC advanced to this version, a checkpoint advanced to this
-    /// version, or the full commit history.
+    /// version, or the full commit history. On an adaptiveMetadata table, the file stats of
+    /// manifest commits since that root come from their manifest trees, read here rather than at
+    /// commit time. The reads cover only what those commits changed.
     ///
     /// Returns a tuple of [`ChecksumWriteResult`] and a [`SnapshotRef`]. On
     /// [`ChecksumWriteResult::Written`], the returned snapshot has the CRC file recorded in
@@ -1798,11 +1802,13 @@ impl Snapshot {
     ///   the resolved CRC's `file_stats_state` is `Indeterminate` (a non-incremental operation like
     ///   Manual Update, or a counted file action with a missing size; recoverable with a full state
     ///   reconstruction in the future), or if `delta.enableInCommitTimestamps` is `true` but
-    ///   `inCommitTimestampOpt` is absent. On an adaptiveMetadata table, kernel cannot count the
-    ///   files in a manifest tree, so this also fails once the table has a manifest commit, unless
-    ///   there is a CRC to build on that is at or after the newest manifest commit and at or after
-    ///   the snapshot's checkpoint, if it has one. Such a CRC must come from a writer that knows
-    ///   the tree's files.
+    ///   `inCommitTimestampOpt` is absent. On an adaptiveMetadata table, a manifest commit records
+    ///   its files only in its manifest tree, so kernel reads the tree of each manifest commit
+    ///   after the CRC it builds on. This fails if a commit after that CRC logs add or remove
+    ///   actions alongside a manifest commit, if a manifest commit's content root is older than the
+    ///   commit, or if a tree holds entries kernel cannot read or changes of more than its own
+    ///   commit. It also fails if the CRC would build on a checkpoint of a table with a manifest
+    ///   commit.
     /// - The underlying read error if in-commit timestamps are enabled but the timestamp cannot be
     ///   read from the commit file.
     /// - I/O errors from the engine's storage handler if the write fails.
@@ -1832,6 +1838,8 @@ impl Snapshot {
         self.table_configuration().ensure_read_write_supported()?;
 
         let crc = self.resolve_crc_for_write(engine, &tracing::Span::current())?;
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        let crc = self.complete_file_stats_from_manifest_trees(engine, crc)?;
 
         let crc_path = ParsedLogPath::new_crc(self.table_root(), self.version())?;
 

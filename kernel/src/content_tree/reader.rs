@@ -58,7 +58,7 @@ use crate::{
 
 mod commit_file_actions;
 
-pub(crate) use commit_file_actions::{CommitFileActions, read_commit_file_actions};
+pub(crate) use commit_file_actions::read_commit_file_actions;
 
 /// Reads the `Add` actions for every live data file in an AMT checkpoint's content tree.
 ///

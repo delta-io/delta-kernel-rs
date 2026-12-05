@@ -314,6 +314,8 @@ impl LogSegment {
         // will trigger it.
         acc.process_commit_file_end();
 
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        let pointers = std::mem::take(&mut acc.last_manifest_commits);
         #[cfg_attr(not(feature = "adaptive-metadata-in-dev"), allow(unused_mut))]
         let mut delta = acc.into_crc_delta();
         #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -321,10 +323,7 @@ impl LogSegment {
             (ascending_commits.last(), &delta.last_manifest_commit)
         {
             last_manifest_commit.ensure_at_or_before(newest.version)?;
-            // A manifest commit may record its file changes only in its tree, so replay cannot
-            // count them. The newest pointer names the newest manifest commit, and a pointer on a
-            // table without adaptiveMetadata means nothing.
-            let base_version = base.map(|(version, _)| version);
+            // A pointer on a table without adaptiveMetadata means nothing.
             let has_adaptive_metadata = delta
                 .protocol
                 .as_ref()
@@ -332,21 +331,54 @@ impl LogSegment {
                 .is_some_and(|protocol| {
                     protocol.has_table_feature(&TableFeature::AdaptiveMetadataPreview)
                 });
-            if has_adaptive_metadata
-                && base_version.is_none_or(|version| {
-                    last_manifest_commit.may_have_tree_only_file_actions_after(version)
-                })
-            {
-                debug!(
-                    "CRC reverse-replay: manifest commit at {} may record files only in its \
-                     manifest; defaulting to non-incremental-safe",
-                    last_manifest_commit.version
-                );
-                delta.is_incremental_safe = false;
+            if has_adaptive_metadata {
+                let base_version = base.map(|(version, _)| version);
+                record_manifest_commits(&mut delta, pointers, base_version)?;
             }
         }
         Ok(delta)
     }
+}
+
+/// Records in `delta` the manifest commits after `base_version` that `pointers` (the
+/// `lastManifestCommit` of each replayed commit) name. Every commit carries the newest manifest
+/// commit's pointer forward, and a manifest commit names itself, so the pointers name every
+/// manifest commit in the replayed range.
+///
+/// A manifest commit may record its file changes only in its tree, so replay does not count them;
+/// the delta's file stats stay pending on the trees instead. A manifest commit whose content root
+/// is older than the commit records changes of other commits too, so it makes the delta not
+/// incremental-safe.
+#[cfg(feature = "adaptive-metadata-in-dev")]
+fn record_manifest_commits(
+    delta: &mut CrcDelta,
+    mut pointers: Vec<LastManifestCommit>,
+    base_version: Option<Version>,
+) -> KernelResult<()> {
+    pointers.retain(|pointer| {
+        base_version.is_none_or(|version| pointer.may_have_tree_only_file_actions_after(version))
+    });
+    pointers.sort_by_key(|pointer| pointer.version);
+    pointers.dedup();
+    for pointer in pointers {
+        if pointer.content_root_version != pointer.version {
+            debug!(
+                "CRC reverse-replay: manifest commit at {} has an older content root at {}; \
+                 defaulting to non-incremental-safe",
+                pointer.version, pointer.content_root_version
+            );
+            delta.is_incremental_safe = false;
+        }
+        delta
+            .manifest_commits
+            .push(Version::try_from(pointer.version).map_err(|_| {
+                KernelError::internal_error(format!(
+                    "lastManifestCommit version {} is negative",
+                    pointer.version
+                ))
+            })?);
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -383,6 +415,10 @@ struct CrcReplayAccumulator {
     /// Operation from the first commitInfo, used to classify file actions at the commit boundary.
     current_commit_operation: Option<String>,
     current_commit_saw_commit_info: bool,
+
+    /// The `lastManifestCommit` of every replayed commit that has one.
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    last_manifest_commits: Vec<LastManifestCommit>,
 }
 
 impl CrcReplayAccumulator {
@@ -409,6 +445,8 @@ impl CrcReplayAccumulator {
             current_commit_saw_file_action: false,
             current_commit_operation: None,
             current_commit_saw_commit_info: false,
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            last_manifest_commits: Vec::new(),
         }
     }
 
@@ -504,6 +542,9 @@ impl CrcReplayAccumulator {
         }
         self.current_commit_operation = operation.map(str::to_owned);
         self.current_commit_saw_commit_info = true;
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        self.last_manifest_commits
+            .extend(last_manifest_commit.clone());
         if self.is_first_commit {
             self.delta.in_commit_timestamp = ict;
             #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -515,6 +556,10 @@ impl CrcReplayAccumulator {
 
     fn on_add(&mut self, size: i64) -> KernelResult<()> {
         self.current_commit_saw_file_action = true;
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        {
+            self.delta.has_file_actions = true;
+        }
         // Once the delta is no longer incremental-safe, [`Crc::apply`] will transition the
         // file-stats state to `Indeterminate` and discard the accumulated file stats and
         // histogram. Stop accumulating; further math is wasted work.
@@ -540,6 +585,10 @@ impl CrcReplayAccumulator {
     /// A missing size makes counted removes unsafe; excluded DV tombstones need no size.
     fn on_remove(&mut self, path: &str, size: Option<i64>) -> KernelResult<()> {
         self.current_commit_saw_file_action = true;
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        {
+            self.delta.has_file_actions = true;
+        }
         // Once the delta is no longer incremental-safe, [`Crc::apply`] will transition the
         // file-stats state to `Indeterminate` and discard the accumulated file stats and
         // histogram. Stop accumulating; further math is wasted work.
