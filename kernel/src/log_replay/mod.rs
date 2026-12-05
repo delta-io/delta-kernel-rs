@@ -41,8 +41,10 @@ impl FileActionKey {
     ///
     /// [`DeletionVectorDescriptor::unique_id_for`]: crate::actions::deletion_vector::DeletionVectorDescriptor::unique_id_for
     pub fn new(path: impl Into<String>, dv_unique_id: Option<String>) -> Self {
-        let path = path.into();
-        Self { path, dv_unique_id }
+        Self {
+            path: path.into(),
+            dv_unique_id,
+        }
     }
 
     /// The data file path, as stored on the action.
