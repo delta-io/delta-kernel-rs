@@ -3,6 +3,7 @@
 use std::slice;
 use std::sync::{Arc, LazyLock};
 
+use bytes::Bytes;
 use url::Url;
 
 use super::{
@@ -13,11 +14,13 @@ use super::{
 use crate::actions::{ADD_NAME, ADD_SCHEMA, CheckpointAction};
 use crate::content_tree::{
     ADDED_FILES_COUNT, CONTENT_TYPE, DELETED_FILES_COUNT, DELETED_POSITIONS, DataContentType,
-    LOCATION, MANIFEST_INFO, MODIFIED_FILES_COUNT, REPLACED_FILES_COUNT, REPLACED_POSITIONS,
-    SEQUENCE_NUMBER, TRACKING, TRACKING_COLUMNS, TrackingInfo, TrackingStatus,
+    EXISTING_FILES_COUNT, LOCATION, MANIFEST_DV, MANIFEST_INFO, MODIFIED_FILES_COUNT,
+    REPLACED_FILES_COUNT, REPLACED_POSITIONS, SEQUENCE_NUMBER, TRACKING, TRACKING_COLUMNS,
+    TRACKING_STATUS, TrackingInfo, TrackingStatus,
 };
 use crate::engine_data::{FilteredEngineData, GetData, RowVisitor, TypedGetData as _};
 use crate::expressions::{ColumnName, Expression, Predicate, col, lit};
+use crate::mumbling::MumblingBitmap;
 use crate::schema::{ColumnNamesAndTypes, DataType};
 use crate::{Engine, EngineData, ExpressionEvaluator, KernelError, KernelResult};
 
@@ -28,6 +31,9 @@ pub(crate) struct CommitFileActions {
     pub(crate) adds: Vec<Box<dyn EngineData>>,
     /// The entries the commit removed, each as the `Add` it replaced.
     pub(crate) removes: Vec<FilteredEngineData>,
+    /// The number of live files in the tree, counted from the root alone (see
+    /// [`LiveFileCounter`]).
+    pub(crate) live_files: i64,
 }
 
 /// Reads the files added and removed by the commit that wrote `checkpoint`'s content tree.
@@ -64,16 +70,12 @@ pub(crate) fn read_commit_file_actions(
         stats: None,
     };
     let unwrap = unwrap_add_evaluator(engine, &ctx)?;
-    let mut actions = CommitFileActions {
-        adds: Vec::new(),
-        removes: Vec::new(),
-    };
-    let mut push = |adds: Box<dyn EngineData>, removes: Box<dyn EngineData>| -> KernelResult<()> {
-        actions.adds.push(unwrap.evaluate(adds.as_ref())?);
-        let removes = unwrap.evaluate(removes.as_ref())?;
-        actions
-            .removes
-            .push(FilteredEngineData::with_all_rows_selected(removes));
+    let mut adds = Vec::new();
+    let mut removes = Vec::new();
+    let mut push = |added: Box<dyn EngineData>, removed: Box<dyn EngineData>| -> KernelResult<()> {
+        adds.push(unwrap.evaluate(added.as_ref())?);
+        let removed = unwrap.evaluate(removed.as_ref())?;
+        removes.push(FilteredEngineData::with_all_rows_selected(removed));
         Ok(())
     };
 
@@ -91,6 +93,7 @@ pub(crate) fn read_commit_file_actions(
     )?;
     let mut leaves = Vec::new();
     let mut snapshot = CommitSnapshotVisitor::new(checkpoint.content_root_version());
+    let mut live_files = LiveFileCounter::default();
     let batches = engine.parquet_handler().read_parquet_files(
         slice::from_ref(&checkpoint.root_filemeta(table_root)?),
         root.adds.read_schema.clone(),
@@ -99,6 +102,7 @@ pub(crate) fn read_commit_file_actions(
     for batch in batches {
         let batch = batch?;
         snapshot.visit_rows_of(batch.as_ref())?;
+        live_files.visit_rows_of(batch.as_ref())?;
         let marked = marker.evaluate(batch.as_ref())?;
         let [adds, removes] = root.convert_root(marked.as_ref())?;
         push(adds, removes)?;
@@ -106,9 +110,6 @@ pub(crate) fn read_commit_file_actions(
     }
 
     reject_duplicate_leaves(&leaves)?;
-    if leaves.is_empty() {
-        return Ok(actions);
-    }
     let leaf = CommitTransforms::try_new(engine, &ctx, ManifestKind::leaf(None))?;
     let leaves = leaves
         .into_iter()
@@ -136,7 +137,11 @@ pub(crate) fn read_commit_file_actions(
         })?;
         push(adds, removes)?;
     }
-    Ok(actions)
+    Ok(CommitFileActions {
+        adds,
+        removes,
+        live_files: live_files.count,
+    })
 }
 
 /// The transforms selecting the entries one kind of manifest records the commit added and
@@ -297,6 +302,71 @@ impl RowVisitor for CommitSnapshotVisitor {
                 }
                 _ => self.snapshot_id = Some(snapshot_id),
             }
+        }
+        Ok(())
+    }
+}
+
+/// Counts the live files of a tree from its root entry batches: each live `Data` entry, plus the
+/// `Added`, `Existing`, and `Modified` entries of each live leaf minus those its manifest deletion
+/// vector removes. Leaves are written with live entries only, so their counts and manifest deletion
+/// vectors account for every entry.
+#[derive(Default)]
+struct LiveFileCounter {
+    count: i64,
+}
+
+impl RowVisitor for LiveFileCounter {
+    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+        static NAMES_AND_TYPES: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
+            let info = |field| ColumnName::new([MANIFEST_INFO, field]);
+            (
+                vec![
+                    ColumnName::new([CONTENT_TYPE]),
+                    ColumnName::new([TRACKING, TRACKING_STATUS]),
+                    info(ADDED_FILES_COUNT),
+                    info(EXISTING_FILES_COUNT),
+                    info(MODIFIED_FILES_COUNT),
+                    info(MANIFEST_DV),
+                ],
+                vec![
+                    DataType::INTEGER,
+                    DataType::INTEGER,
+                    DataType::INTEGER,
+                    DataType::INTEGER,
+                    DataType::INTEGER,
+                    DataType::BINARY,
+                ],
+            )
+                .into()
+        });
+        NAMES_AND_TYPES.as_ref()
+    }
+
+    fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
+        for row in 0..row_count {
+            let status = TrackingStatus::try_from_repr(getters[1].get(row, TRACKING_STATUS)?)?;
+            if !status.is_live() {
+                continue;
+            }
+            self.count += match DataContentType::try_from_repr(getters[0].get(row, CONTENT_TYPE)?)?
+            {
+                DataContentType::Data => 1,
+                DataContentType::DataManifest => {
+                    let added: i32 = getters[2].get(row, ADDED_FILES_COUNT)?;
+                    let existing: i32 = getters[3].get(row, EXISTING_FILES_COUNT)?;
+                    let modified: i32 = getters[4].get(row, MODIFIED_FILES_COUNT)?;
+                    let dv: Option<&[u8]> = getters[5].get_opt(row, MANIFEST_DV)?;
+                    let removed = match dv {
+                        Some(dv) => {
+                            MumblingBitmap::deserialize(Bytes::copy_from_slice(dv))?.cardinality()
+                        }
+                        None => 0,
+                    };
+                    i64::from(added) + i64::from(existing) + i64::from(modified) - removed as i64
+                }
+                DataContentType::DeleteManifest => 0,
+            };
         }
         Ok(())
     }
@@ -653,6 +723,33 @@ mod tests {
             matches!(error.without_backtrace(), KernelError::Unsupported(m) if m.contains(message)),
             "{error}"
         );
+    }
+
+    #[test]
+    fn read_commit_file_actions_counts_the_trees_live_files() {
+        let engine = SyncEngine::in_memory();
+        let root = [
+            data("a.parquet", 1, TrackingStatus::Existing),
+            data("b.parquet", 1, TrackingStatus::Added),
+            data_with_dv("c.parquet", 1, TrackingStatus::Modified),
+            data("c.parquet", 1, TrackingStatus::Replaced),
+            data("d.parquet", 1, TrackingStatus::Deleted),
+            // 3 entries, 1 removed by the manifest deletion vector.
+            with_positions(
+                leaf("metadata/leaf.parquet", TrackingStatus::Existing, 3, 0),
+                &[0],
+                &[],
+                &[],
+            ),
+            leaf("metadata/gone.parquet", TrackingStatus::Deleted, 5, 0),
+        ];
+        let file = write_manifest(&engine, table_root().join(ROOT_PATH).unwrap(), &root);
+        let checkpoint = checkpoint_action_with_root(ROOT_PATH, file.size as i64, 1).unwrap();
+
+        let actions = read_commit_file_actions(&engine, &checkpoint, &table_root()).unwrap();
+
+        // a, b, c, and the leaf's 2 live entries.
+        assert_eq!(actions.live_files, 5);
     }
 
     #[test]

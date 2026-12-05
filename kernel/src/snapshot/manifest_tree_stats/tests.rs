@@ -9,7 +9,7 @@ use crate::arrow::array::AsArray as _;
 use crate::arrow::datatypes::Int64Type;
 use crate::committer::FileSystemCommitter;
 use crate::content_tree::test_utils::{
-    added_data_entry, data_manifest_entry, mumbling_bitmap, write_manifest,
+    added_data_entry, data_manifest_entry, mumbling_bitmap, test_dv_info, write_manifest,
 };
 use crate::content_tree::{ContentTreeNodeEntry, ManifestInfo, TrackingStatus};
 use crate::crc::{Crc, FileSizeHistogram, FileStats, FileStatsState};
@@ -410,6 +410,33 @@ fn checksum_refuses_tree_with_an_entry_of_an_earlier_commit() {
     let post_commit = commit_tree(&engine, &table_root, &root, &[]);
 
     // WHEN/THEN: the tree does not describe only version 2, so no checksum is written.
+    assert_checksum_write_unsupported(&engine, &post_commit);
+}
+
+/// The root of a tree that drops `b.parquet` without a `Deleted` entry.
+fn dropping_a_file() -> Vec<ContentTreeNodeEntry> {
+    logged_files()[..1].to_vec()
+}
+
+/// The root of a tree that updates `a.parquet`'s deletion vector without the `Replaced` entry for
+/// its old one.
+fn modifying_without_replaced_entry() -> Vec<ContentTreeNodeEntry> {
+    let mut root = logged_files();
+    root[0].tracking.status = TrackingStatus::Modified;
+    root[0].tracking.modified_snapshot_id = Some(2);
+    root[0].deletion_vector = Some(test_dv_info());
+    root
+}
+
+#[rstest]
+#[case::file_dropped_without_deleted_entry(dropping_a_file())]
+#[case::modified_entry_without_replaced_entry(modifying_without_replaced_entry())]
+fn checksum_refuses_counts_that_disagree_with_the_tree(#[case] root: Vec<ContentTreeNodeEntry>) {
+    // GIVEN: a root manifest commit at version 2 whose changes do not account for its live files.
+    let (engine, table_root) = table_with_logged_files(true);
+    let post_commit = commit_tree(&engine, &table_root, &root, &[]);
+
+    // WHEN/THEN: the counted files disagree with the tree's live files, so no checksum is written.
     assert_checksum_write_unsupported(&engine, &post_commit);
 }
 

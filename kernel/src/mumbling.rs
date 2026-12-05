@@ -112,6 +112,12 @@ impl MumblingBitmap {
         Ok(Self { containers })
     }
 
+    /// The number of set bits.
+    #[cfg_attr(not(feature = "adaptive-metadata-in-dev"), allow(dead_code))]
+    pub(crate) fn cardinality(&self) -> usize {
+        self.containers.iter().map(Container::count).sum()
+    }
+
     /// Whether position `pos` is set. Positions beyond the bitmap's containers are unset.
     #[cfg_attr(not(feature = "default-engine-base"), allow(dead_code))]
     pub(crate) fn contains(&self, pos: u32) -> bool {
@@ -277,11 +283,6 @@ pub(crate) mod tests {
     use super::*;
 
     impl MumblingBitmap {
-        /// The number of set bits.
-        fn cardinality(&self) -> usize {
-            self.iter().count()
-        }
-
         /// Whether the bitmap has no set bits.
         fn is_empty(&self) -> bool {
             self.iter().next().is_none()
