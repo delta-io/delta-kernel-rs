@@ -31,6 +31,10 @@ Snapshot builder API (`ffi/src/snapshot/builder.rs` and `ffi/src/snapshot/hint/m
 - `get_snapshot_builder(path, engine)` -- fresh snapshot from a table path
 - `get_snapshot_builder_from(old_snapshot, engine)` -- incremental update reusing an existing snapshot (avoids re-reading the log)
 - `snapshot_builder_with_version(builder, version)` -- optional: pin to a specific version
+- `snapshot_builder_recover_missing_checkpoint(builder)` -- optional: let a fresh builder replay
+  from an older complete checkpoint or commit zero when `_last_checkpoint` names a missing
+  conventional checkpoint. This is safe only for a location that contains one table history.
+  Incremental builders consume and replace the handle but ignore the setting
 - `snapshot_builder_with_incremental_crc_replay(builder, mode)` -- optional: advance a stale CRC
   within a commit limit or without a limit; defaults to disabled for fresh and incremental builds
 - `snapshot_builder_with_log_tail(builder, log_tail)` -- optional: set log tail (for catalog-managed tables)

@@ -20,17 +20,21 @@ use crate::{
 ///
 /// Create with [`get_snapshot_builder`] (from a table path) or [`get_snapshot_builder_from`]
 /// (incrementally from an existing snapshot). Configure with [`snapshot_builder_with_version`],
+/// [`snapshot_builder_recover_missing_checkpoint`],
 /// [`snapshot_builder_with_incremental_crc_replay`], [`snapshot_builder_with_log_tail`], and
 /// [`snapshot_builder_with_max_catalog_version`] (for catalog-managed tables). Builders returned
 /// by [`get_snapshot_builder`] may instead receive a complete typed snapshot hint with
 /// [`hint::snapshot_builder_with_snapshot_hint`]. Use [`snapshot_builder_with_correlation_id`] to
 /// associate the build's metrics with a caller-supplied identifier.
+/// Missing-checkpoint recovery applies only to builders from [`get_snapshot_builder`]; incremental
+/// builders from [`get_snapshot_builder_from`] ignore that setting.
 /// Finally, call [`snapshot_builder_build`] to consume the builder and obtain the snapshot. If you
 /// need to discard the builder without building, call [`free_snapshot_builder`].
 pub struct FfiSnapshotBuilder {
     pub(super) engine: Arc<dyn ExternEngine>,
     pub(super) source: FfiSnapshotBuilderSource,
     version: Option<Version>,
+    recover_missing_checkpoint: bool,
     correlation_id: Option<String>,
     incremental_replay: IncrementalReplay,
     log_tail: Vec<LogPath>,
@@ -141,6 +145,30 @@ pub unsafe extern "C" fn snapshot_builder_with_version(
 ) -> Handle<ExclusiveSnapshotBuilder> {
     let mut builder = unsafe { builder.into_inner() };
     builder.version = Some(version);
+    builder.into()
+}
+
+/// Configure a builder created from a table path to recover from a missing conventional checkpoint
+/// by replaying from an older complete checkpoint or from commit zero. All intervening commits
+/// through the target version must exist.
+///
+/// Enable recovery only when the storage location is dedicated to a single table history. Kernel
+/// cannot distinguish commits left by a former table at a reused location.
+///
+/// For a builder from [`get_snapshot_builder_from`], this function still consumes the input and
+/// returns its replacement, but the setting has no effect. Incremental builders update an existing
+/// snapshot and don't use the conventional checkpoint hint that this option recovers from.
+///
+/// # Safety
+///
+/// Caller must pass a valid builder handle. The input handle is consumed; the returned handle owns
+/// the builder with missing-checkpoint recovery enabled.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn snapshot_builder_recover_missing_checkpoint(
+    builder: Handle<ExclusiveSnapshotBuilder>,
+) -> Handle<ExclusiveSnapshotBuilder> {
+    let mut builder = unsafe { builder.into_inner() };
+    builder.recover_missing_checkpoint = true;
     builder.into()
 }
 
@@ -306,6 +334,7 @@ fn make_snapshot_builder(
         engine,
         source,
         version: None,
+        recover_missing_checkpoint: false,
         correlation_id: None,
         incremental_replay: IncrementalReplay::Disabled,
         log_tail: Vec::new(),
@@ -330,6 +359,7 @@ fn snapshot_builder_build_impl(
         engine,
         source,
         version,
+        recover_missing_checkpoint,
         correlation_id,
         incremental_replay,
         log_tail,
@@ -393,12 +423,15 @@ fn snapshot_builder_build_impl(
         snapshot_hint,
     };
     let snapshot = match source {
-        FfiSnapshotBuilderSource::TableRoot(url) => build(
-            Snapshot::builder_for(url),
-            engine.as_ref(),
-            options,
-            |builder, hint| Ok(builder.with_snapshot_hint(hint)),
-        ),
+        FfiSnapshotBuilderSource::TableRoot(url) => {
+            let mut builder = Snapshot::builder_for(url);
+            if recover_missing_checkpoint {
+                builder = builder.recover_missing_checkpoint();
+            }
+            build(builder, engine.as_ref(), options, |builder, hint| {
+                Ok(builder.with_snapshot_hint(hint))
+            })
+        }
         FfiSnapshotBuilderSource::ExistingSnapshot(snapshot) => build(
             Snapshot::builder_from(snapshot),
             engine.as_ref(),
@@ -420,16 +453,94 @@ mod tests {
     use std::ffi::c_char;
 
     use delta_kernel::metrics::MetricEvent;
+    use delta_kernel::object_store::ObjectStoreExt;
+    use delta_kernel::object_store::memory::InMemory;
+    use delta_kernel::object_store::path::Path;
     use rstest::rstest;
-    use test_utils::{CapturingReporter, TestAction, actions_to_string};
+    use serde_json::json;
+    use test_utils::{CapturingReporter, TestAction, actions_to_string, add_commit};
 
     use super::*;
     use crate::error::FFIKernelError;
     use crate::ffi_test_utils::{
-        assert_extern_result_error_with_message, error_only_engine_handle,
-        install_thread_local_metrics_reporter, ok_or_panic, recover_error, setup_snapshot,
+        assert_extern_result_error_contains, assert_extern_result_error_with_message,
+        engine_handle_for_store, error_only_engine_handle, install_thread_local_metrics_reporter,
+        ok_or_panic, recover_error, setup_snapshot,
     };
     use crate::{free_engine, free_snapshot, kernel_string_slice};
+
+    #[tokio::test]
+    async fn snapshot_builder_recovery_is_opt_in_and_recovers_missing_checkpoint() {
+        // GIVEN: a JSON-only table whose checkpoint hint names a checkpoint that doesn't exist.
+        let store = Arc::new(InMemory::new());
+        let table_root = "memory:///";
+        for version in 0..=4 {
+            let actions = if version == 0 {
+                vec![TestAction::Metadata]
+            } else {
+                vec![TestAction::Add(format!("part-{version}.parquet"))]
+            };
+            add_commit(
+                table_root,
+                store.as_ref(),
+                version,
+                actions_to_string(actions),
+            )
+            .await
+            .unwrap();
+        }
+        store
+            .put(
+                &Path::from("_delta_log/_last_checkpoint"),
+                json!({"version": 3, "size": 1}).to_string().into(),
+            )
+            .await
+            .unwrap();
+
+        let engine = engine_handle_for_store(store);
+        let engine_owner = unsafe { engine.clone_as_arc() };
+        let baseline = Arc::strong_count(&engine_owner);
+
+        // WHEN: the caller builds without enabling recovery.
+        let strict_builder = unsafe {
+            ok_or_panic(get_snapshot_builder(
+                kernel_string_slice!(table_root),
+                engine.shallow_copy(),
+            ))
+        };
+        let strict_builder = unsafe { snapshot_builder_with_version(strict_builder, 4) };
+
+        // THEN: strict handling remains the default and the consumed builder releases its engine.
+        assert_extern_result_error_contains(
+            unsafe { snapshot_builder_build(strict_builder) },
+            FFIKernelError::InvalidCheckpoint,
+            "Had a _last_checkpoint hint but didn't find any checkpoints",
+        );
+        assert_eq!(Arc::strong_count(&engine_owner), baseline);
+
+        // WHEN: recovery is enabled on a pinned snapshot builder.
+        let builder = unsafe {
+            ok_or_panic(get_snapshot_builder(
+                kernel_string_slice!(table_root),
+                engine.shallow_copy(),
+            ))
+        };
+        assert_eq!(Arc::strong_count(&engine_owner), baseline + 1);
+        let builder = unsafe { snapshot_builder_with_version(builder, 4) };
+        let builder = unsafe { snapshot_builder_recover_missing_checkpoint(builder) };
+        assert_eq!(Arc::strong_count(&engine_owner), baseline + 1);
+
+        // THEN: the expected snapshot builds and each retained handle is released exactly once.
+        let snapshot = unsafe { ok_or_panic(snapshot_builder_build(builder)) };
+        assert_eq!(unsafe { snapshot.as_ref() }.version(), 4);
+        assert_eq!(Arc::strong_count(&engine_owner), baseline);
+
+        unsafe {
+            free_snapshot(snapshot);
+            free_engine(engine);
+        }
+        assert_eq!(Arc::strong_count(&engine_owner), 1);
+    }
 
     #[rstest]
     fn correlation_id_setter_copies_input_and_consumes_builder_on_error(
