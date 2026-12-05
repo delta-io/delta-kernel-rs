@@ -2991,6 +2991,33 @@ mod test {
         );
     }
 
+    #[rstest]
+    #[case::no_variant_type(&[TableFeature::VariantShredding], false)]
+    #[case::only_preview_variant_type(
+        &[TableFeature::VariantTypePreview, TableFeature::VariantShredding],
+        false
+    )]
+    #[case::ga_variant_type(&[TableFeature::VariantType, TableFeature::VariantShredding], true)]
+    fn ga_variant_shredding_requires_ga_variant_type(
+        #[case] features: &[TableFeature],
+        #[case] supported: bool,
+        #[values(Operation::SnapshotLoad, Operation::Scan, Operation::Write)] operation: Operation,
+    ) {
+        let config = MockTableConfigurationBuilder::new()
+            .with_protocol(MockProtocolBuilder::new().with_features(features).build())
+            .build();
+
+        let result = config.ensure_operation_supported(operation);
+        if supported {
+            assert!(result.is_ok(), "{result:?}");
+        } else {
+            assert_result_error_with_message(
+                result,
+                "Feature 'variantShredding' requires 'variantType' to be supported",
+            );
+        }
+    }
+
     #[test]
     fn snapshot_load_allows_variant_shredding_preview_without_ga_variant_type() {
         // A table that lists `variantShredding-preview` with only `variantType-preview` (no GA
