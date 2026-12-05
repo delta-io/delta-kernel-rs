@@ -35,7 +35,10 @@ use crate::arrow::error::ArrowError;
 use crate::arrow::json::StructMode;
 use crate::arrow::json::writer::{EncoderOptions, make_encoder};
 use crate::delta_kernel_derive::internal_api;
-use crate::engine::arrow_conversion::{LIST_ARRAY_ROOT, TryFromKernel, TryIntoArrow};
+use crate::engine::arrow_conversion::{
+    LIST_ARRAY_ROOT, MAP_KEY_DEFAULT, MAP_ROOT_DEFAULT, MAP_VALUE_DEFAULT, TryFromKernel,
+    TryIntoArrow,
+};
 use crate::engine::arrow_expression::opaque::{
     ArrowOpaqueExpressionOpAdaptor, ArrowOpaquePredicateOpAdaptor,
 };
@@ -45,11 +48,13 @@ use crate::error::{KernelError, KernelResult};
 use crate::expressions::{
     BinaryExpression, BinaryExpressionOp, BinaryPredicate, BinaryPredicateOp, CaseWhenExpression,
     CastExpression, CastMode, Expression, ExpressionRef, ExpressionStructPatch, JunctionPredicate,
-    JunctionPredicateOp, OpaqueExpression, OpaquePredicate, Predicate, Scalar, UnaryExpression,
-    UnaryExpressionOp, UnaryPredicate, UnaryPredicateOp, VariadicExpression, VariadicExpressionOp,
+    JunctionPredicateOp, MapData, MapExpression, OpaqueExpression, OpaquePredicate, Predicate,
+    Scalar, UnaryExpression, UnaryExpressionOp, UnaryPredicate, UnaryPredicateOp,
+    VariadicExpression, VariadicExpressionOp,
 };
-use crate::schema::{DataType, PrimitiveType, StructField, StructType};
+use crate::schema::{ArrayType, DataType, PrimitiveType, StructField, StructType};
 use crate::uri_reference::{scheme_len, uri_encode_location};
+use crate::utils::require;
 
 #[internal_api]
 pub(crate) trait ProvidesColumnByName {
@@ -390,8 +395,9 @@ pub fn evaluate_expression(
             Ok(coalesce_arrays(&arrays, result_type)?)
         }
         (Variadic(VariadicExpression { op: Array, exprs }), result_type) => {
-            evaluate_array_expression(exprs, batch, result_type)
+            evaluate_array_expression(exprs, batch, result_type, false)
         }
+        (Map(map), result_type) => evaluate_map_expression(map, batch, result_type),
         (Opaque(OpaqueExpression { op, exprs }), _) => {
             match op
                 .any_ref()
@@ -456,11 +462,13 @@ pub fn evaluate_expression(
 /// to the children as a schema hint (struct/nested-array elements need their schema to
 /// evaluate, the same way a bare struct expression does), and when it declares the element
 /// field non-nullable, no input may contain nulls. See [`VariadicExpressionOp::Array`] for
-/// the expression contract.
-fn evaluate_array_expression(
-    exprs: &[Expression],
+/// the expression contract. MAP callers normalize validated STRING layouts to Utf8 before assembly;
+/// ARRAY callers keep the exact physical layout requirement.
+fn evaluate_array_expression<'a>(
+    exprs: impl IntoIterator<Item = &'a Expression>,
     batch: &RecordBatch,
     result_type: Option<&DataType>,
+    normalize_strings: bool,
 ) -> KernelResult<ArrayRef> {
     let num_rows = batch.num_rows();
 
@@ -477,8 +485,30 @@ fn evaluate_array_expression(
     let contains_null = array_type.is_none_or(|a| a.contains_null());
 
     let element_arrays: Vec<ArrayRef> = exprs
-        .iter()
-        .map(|expr| evaluate_expression(expr, batch, element_kernel_type))
+        .into_iter()
+        .map(|expr| -> KernelResult<ArrayRef> {
+            let array = evaluate_expression(expr, batch, element_kernel_type)?;
+            if normalize_strings
+                && matches!(
+                    array.data_type(),
+                    ArrowDataType::Utf8View | ArrowDataType::LargeUtf8
+                )
+            {
+                if let Some(views) = array.as_string_view_opt() {
+                    let bytes = views.iter().flatten().try_fold(0usize, |size, value| {
+                        size.checked_add(value.len())
+                            .filter(|size| *size <= i32::MAX as usize)
+                    });
+                    require!(
+                        bytes.is_some(),
+                        KernelError::generic("Map strings exceed Utf8 offset capacity")
+                    );
+                }
+                Ok(cast(&array, &ArrowDataType::Utf8)?)
+            } else {
+                Ok(array)
+            }
+        })
         .try_collect()?;
 
     let element_type = element_arrays
@@ -544,6 +574,68 @@ fn evaluate_array_expression(
     // consistent with the other expression arms. (Element nullability is enforced above, since
     // `validate_array_type` runs in TypesAndNames mode where nullability checks are a no-op.)
     validate_array_type(Arc::new(list), result_type)
+}
+
+fn evaluate_map_expression(
+    map: &MapExpression,
+    batch: &RecordBatch,
+    result_type: Option<&DataType>,
+) -> KernelResult<ArrayRef> {
+    let map_type = &map.map_type;
+    require!(
+        map_type.key_type() == &DataType::STRING && map_type.value_type() == &DataType::STRING,
+        KernelError::unsupported("Map expressions currently require string keys and values")
+    );
+    let declared_type = DataType::from(map_type.clone());
+    require!(
+        result_type.is_none_or(|ty| ty == &declared_type),
+        KernelError::generic("Map result type does not match its declared map type")
+    );
+    if map.entries.is_empty() {
+        return Scalar::Map(MapData::try_new(
+            map_type.clone(),
+            std::iter::empty::<(Scalar, Scalar)>(),
+        )?)
+        .to_array(batch.num_rows());
+    }
+    let key_type = DataType::from(ArrayType::new(map_type.key_type().clone(), false));
+    let value_type = DataType::from(ArrayType::new(
+        map_type.value_type().clone(),
+        map_type.value_contains_null(),
+    ));
+    let (keys, values): (Vec<_>, Vec<_>) =
+        map.entries.iter().map(|(key, value)| (key, value)).unzip();
+    let keys = evaluate_array_expression(keys, batch, Some(&key_type), true)?;
+    let values = evaluate_array_expression(values, batch, Some(&value_type), true)?;
+    let keys = keys.as_list::<i32>();
+    let values = values.as_list::<i32>();
+    let key_rows = map_string_rows(keys.values(), "MAP", |key| key)?;
+    require!(
+        key_rows
+            .chunks(map.entries.len())
+            .all(|row| row.iter().all_unique()),
+        KernelError::generic("Map expression contains duplicate keys")
+    );
+    let entries = StructArray::try_new(
+        vec![
+            ArrowField::new(MAP_KEY_DEFAULT, keys.values().data_type().clone(), false),
+            ArrowField::new(
+                MAP_VALUE_DEFAULT,
+                values.values().data_type().clone(),
+                map_type.value_contains_null(),
+            ),
+        ]
+        .into(),
+        vec![keys.values().clone(), values.values().clone()],
+        None,
+    )?;
+    let field = Arc::new(ArrowField::new(
+        MAP_ROOT_DEFAULT,
+        entries.data_type().clone(),
+        false,
+    ));
+    let map = MapArray::try_new(field, keys.offsets().clone(), entries, None, false)?;
+    validate_array_type(Arc::new(map), Some(&declared_type))
 }
 
 fn evaluate_case_when(
@@ -4685,6 +4777,115 @@ mod tests {
 
         let result = evaluate_expression(&expr, &batch, Some(&output_type));
         assert_result_error_with_message(result, "Missing Struct fields");
+    }
+
+    #[rstest]
+    fn typed_map_without_result_hint_preserves_empty_maps_and_input_rows(
+        #[values(false, true)] empty: bool,
+        #[values(false, true)] nullable: bool,
+        #[values(0, 2)] num_rows: usize,
+        #[values(ArrowDataType::Utf8, ArrowDataType::Utf8View, ArrowDataType::LargeUtf8)]
+        key_arrow_type: ArrowDataType,
+        #[values(ArrowDataType::Utf8, ArrowDataType::Utf8View, ArrowDataType::LargeUtf8)]
+        value_arrow_type: ArrowDataType,
+    ) {
+        // GIVEN: STRING columns can have different Arrow layouts from literal map entries.
+        let batch = RecordBatch::try_from_iter([
+            (
+                "key",
+                cast(
+                    &StringArray::from(vec!["first_key", "second_key"]),
+                    &key_arrow_type,
+                )
+                .unwrap(),
+            ),
+            (
+                "value",
+                cast(
+                    &StringArray::from(vec![Some("first"), (!nullable).then_some("second")]),
+                    &value_arrow_type,
+                )
+                .unwrap(),
+            ),
+        ])
+        .unwrap()
+        .slice(0, num_rows);
+        let entries = if empty {
+            vec![]
+        } else {
+            vec![
+                (lit("literal_key"), lit("literal_value")),
+                (col!("key"), col!("value")),
+            ]
+        };
+        let expr = Expr::map_from_entries(
+            MapType::new(DataType::STRING, DataType::STRING, nullable),
+            entries,
+        );
+        // WHEN: the evaluator receives no projection schema, including for zero input rows.
+        let result = evaluate_expression(&expr, &batch, None).unwrap();
+        // THEN: each row has the expected keys and values with the declared nullability.
+        let map = result.as_map();
+        assert_eq!(map.len(), num_rows);
+        assert_eq!(map.null_count(), 0);
+        assert_eq!(map.entries().fields()[1].is_nullable(), nullable);
+        assert_eq!(map.entries().len(), if empty { 0 } else { num_rows * 2 });
+        if !empty {
+            let expected_keys = [
+                Some("literal_key"),
+                Some("first_key"),
+                Some("literal_key"),
+                Some("second_key"),
+            ];
+            let expected_values = [
+                Some("literal_value"),
+                Some("first"),
+                Some("literal_value"),
+                (!nullable).then_some("second"),
+            ];
+            let keys = cast(map.keys().as_ref(), &ArrowDataType::Utf8).unwrap();
+            let values = cast(map.values().as_ref(), &ArrowDataType::Utf8).unwrap();
+            assert_eq!(
+                keys.as_string::<i32>().iter().collect::<Vec<_>>(),
+                expected_keys[..num_rows * 2]
+            );
+            assert_eq!(
+                values.as_string::<i32>().iter().collect::<Vec<_>>(),
+                expected_values[..num_rows * 2]
+            );
+        }
+    }
+
+    #[test]
+    fn typed_map_rejects_string_views_exceeding_utf8_offset_capacity() {
+        // GIVEN: shared string views exceed the materialized Utf8 capacity without a large buffer.
+        let value = "x".repeat(64 * 1024);
+        let source = StringViewArray::from(vec![value.as_str()]);
+        let num_rows = i32::MAX as usize / value.len() + 1;
+        let indices = UInt32Array::from(vec![0; num_rows]);
+        let values = take(&source, &indices, None).unwrap();
+        let batch = RecordBatch::try_from_iter([("value", values)]).unwrap();
+        let expr = Expr::map_from_entries(
+            MapType::new(DataType::STRING, DataType::STRING, false),
+            [(lit("key"), col!("value"))],
+        );
+
+        // WHEN: MAP normalizes the view values to Utf8.
+        let result = evaluate_expression(&expr, &batch, None);
+
+        // THEN: the conversion returns an error before materializing the oversized strings.
+        assert_result_error_with_message(result, "Map strings exceed Utf8 offset capacity");
+    }
+
+    #[rstest]
+    #[case::key(MapType::new(DataType::LONG, DataType::STRING, true))]
+    #[case::value(MapType::new(DataType::STRING, DataType::LONG, true))]
+    fn typed_map_rejects_types_outside_initial_string_support(#[case] map_type: MapType) {
+        let expr = Expr::map_from_entries(map_type, []);
+        assert_result_error_with_message(
+            evaluate_expression(&expr, &create_test_batch(), None),
+            "Map expressions currently require string keys and values",
+        );
     }
 
     fn int_array_ty(contains_null: bool) -> DataType {

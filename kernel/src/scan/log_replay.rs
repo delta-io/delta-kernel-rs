@@ -2581,6 +2581,11 @@ mod tests {
             }
             Expression::ParseJson(p) => count_to_json(&p.json_expr),
             Expression::MapToStruct(m) => count_to_json(&m.map_expr),
+            Expression::Map(m) => m
+                .entries
+                .iter()
+                .map(|(k, v)| count_to_json(k) + count_to_json(v))
+                .sum(),
             Expression::Cast(c) => count_to_json(&c.expr),
             Expression::Predicate(_)
             | Expression::Literal(_)

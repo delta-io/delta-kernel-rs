@@ -788,6 +788,7 @@ fn visit_expression_impl(
                 &raw const options
             );
         }
+        Expression::Map(_) => visit_unknown(visitor, sibling_list_id, "map"),
         // TODO(#2975): Add a dedicated visitor callback for cast expressions.
         Expression::Cast(cast) => visit_unknown(visitor, sibling_list_id, &cast.unknown_name()),
         Expression::Unknown(name) => visit_unknown(visitor, sibling_list_id, name),
@@ -857,7 +858,9 @@ fn visit_predicate_internal(predicate: &Predicate, visitor: &mut EngineExpressio
 #[cfg(test)]
 mod tests {
     use delta_kernel::expressions::{Expression, MapToStructOptions, Scalar, lit};
-    use delta_kernel::schema::{IntervalDayToSecondType, IntervalYearToMonthType};
+    use delta_kernel::schema::{
+        DataType, IntervalDayToSecondType, IntervalYearToMonthType, MapType,
+    };
     use rstest::rstest;
 
     use super::*;
@@ -1060,6 +1063,24 @@ mod tests {
             visit_unknown: visit_unknown_name,
             visit_case_when: ignore_case_when,
         }
+    }
+
+    #[test]
+    fn typed_map_uses_existing_unknown_callback() {
+        let expression = Expression::map_from_entries(
+            MapType::new(DataType::STRING, DataType::STRING, true),
+            [],
+        );
+        let mut builder = TestExpressionBuilder::default();
+        let mut visitor = test_visitor(&mut builder);
+        visit_expression_internal(&expression, &mut visitor);
+        assert_eq!(
+            builder.events,
+            vec![LiteralEvent::Unknown {
+                sibling_list_id: 0,
+                name: "map".into()
+            }]
+        );
     }
 
     #[test]
