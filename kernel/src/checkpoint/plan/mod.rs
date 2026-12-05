@@ -30,6 +30,7 @@ impl CheckpointWriter {
     ///
     /// Uses this writer's statistics and partition settings. Fails if the checkpoint file exists.
     /// The executor must write hints atomically. If the hint write fails, the checkpoint remains.
+    /// Successful publication updates the snapshot's cached hint without changing its replay files.
     pub fn write_declarative_checkpoint(&self, engine: &dyn Engine) -> Result<()> {
         let executor = engine.require_plan_executor()?;
         let (plan, checkpoint_schema) = self.checkpoint_plan(engine)?;
@@ -88,9 +89,8 @@ impl CheckpointWriter {
     ) -> Result<()> {
         if self
             .snapshot
-            .log_segment()
-            .last_checkpoint_version()
-            .is_some_and(|version| version > self.snapshot.version())
+            .last_checkpoint_hint()
+            .is_some_and(|hint| hint.version > self.snapshot.version())
         {
             return Ok(());
         }
@@ -104,7 +104,7 @@ impl CheckpointWriter {
                 true,
             )))?
             .into_unit()?;
-        // TODO(#4354): Update Snapshot's cached last-checkpoint hint after successful publication.
+        self.snapshot.cache_published_checkpoint_hint(hint);
         Ok(())
     }
 

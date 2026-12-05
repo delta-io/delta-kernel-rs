@@ -189,7 +189,6 @@ impl Snapshot {
             tracing::Span::current().record("version", existing_snapshot_version);
         }
 
-        let existing_log_segment = &existing_snapshot.log_segment;
         let skipped_new_checkpoints = checkpoint_handling == CheckpointHandling::Ignore;
 
         // Assemble the new segment as one fallible unit so a load failure emits exactly once, via
@@ -197,8 +196,7 @@ impl Snapshot {
         let segment_load_start = std::time::Instant::now();
         let (combined_log_segment, new_end_version) = match Self::build_new_segment(
             engine,
-            existing_log_segment,
-            existing_snapshot_version,
+            &existing_snapshot,
             log_tail,
             requested_version,
             checkpoint_handling,
@@ -383,12 +381,13 @@ impl Snapshot {
     /// propagated `Err` is a genuine listing/assembly failure.
     fn build_new_segment(
         engine: &dyn Engine,
-        existing_log_segment: &LogSegment,
-        existing_snapshot_version: Version,
+        existing_snapshot: &Snapshot,
         log_tail: Vec<ParsedLogPath>,
         requested_version: Option<Version>,
         checkpoint_handling: CheckpointHandling,
     ) -> Result<NewSegment> {
+        let existing_log_segment = existing_snapshot.log_segment();
+        let existing_snapshot_version = existing_snapshot.version();
         existing_log_segment.require_original_commits()?;
         let log_root = existing_log_segment.log_root.clone();
         let storage = engine.storage_handler();
@@ -443,15 +442,12 @@ impl Snapshot {
         // OR could be from 1 -> new_version
         // Save the latest_commit before moving new_listed_files
         let new_latest_commit_file = new_listed_files.latest_commit_file().clone();
-        // Note: new_log_segment won't have last_checkpoint_metadata since we're listing without a
-        // hint. If the new segment has a checkpoint, we will return it as is. Otherwise, we
-        // will preserve last_checkpoint_metadata when merging the new log segment with the
-        // old one.
+        // Preserve observed hints through both checkpoint rebuilds and incremental replay.
         let mut new_log_segment = LogSegment::try_new_for_snapshot(
             new_listed_files,
             log_root.clone(),
             requested_version,
-            None,
+            existing_snapshot.last_checkpoint_hint().cloned(),
         )?;
 
         let new_end_version = new_log_segment.end_version;
@@ -542,20 +538,12 @@ impl Snapshot {
         // When the new listing found a checkpoint at or below the existing snapshot version,
         // advance the base so future listings start from new_checkpoint_version+1; otherwise
         // preserve the existing base.
-        // Note: the incremental listing never uses a _last_checkpoint hint, so
-        // new_log_segment.last_checkpoint_metadata is always None when a new checkpoint
-        // is found here. The combined segment will read the new checkpoint's parquet footer at
-        // scan time. When no new checkpoint was found, preserve the existing hint if available.
-        let (new_checkpoint_parts, new_checkpoint_hint) = if new_checkpoint_version.is_some() {
-            (
-                new_log_segment.listed.checkpoint_parts.clone(),
-                new_log_segment.last_checkpoint_metadata.clone(),
-            )
+        // Incremental listing does not read hints; reuse any hint published by the snapshot.
+        // LogSegment::checkpoint_hint checks that it matches the selected checkpoint.
+        let new_checkpoint_parts = if new_checkpoint_version.is_some() {
+            new_log_segment.listed.checkpoint_parts
         } else {
-            (
-                existing_log_segment.listed.checkpoint_parts.clone(),
-                existing_log_segment.last_checkpoint_metadata.clone(),
-            )
+            existing_log_segment.listed.checkpoint_parts.clone()
         };
         let combined_log_segment = LogSegment::try_new_for_snapshot(
             LogSegmentFiles {
@@ -574,7 +562,7 @@ impl Snapshot {
             },
             log_root,
             requested_version,
-            new_checkpoint_hint,
+            existing_snapshot.last_checkpoint_hint().cloned(),
         )?;
 
         Ok(NewSegment::Combined(combined_log_segment))
@@ -602,6 +590,7 @@ impl Snapshot {
             built_as_latest,
             skipped_new_checkpoints,
             retained_checkpoint_type: existing.retained_checkpoint_type,
+            published_checkpoint_hint: existing.published_checkpoint_hint.clone(),
             #[cfg(feature = "declarative-plans")]
             checkpoint_info: existing.checkpoint_info.clone(),
             #[cfg(feature = "declarative-plans")]
@@ -664,16 +653,26 @@ mod tests {
     use rstest::rstest;
     use serde_json::json;
     use test_utils::table_builder::TestTableBuilder;
+    #[cfg(feature = "declarative-plans")]
+    use test_utils::table_builder::{FeatureSet, LogState};
     use test_utils::{LoggingTest, add_commit, delta_path_for_version};
     use url::Url;
 
     use super::*;
     use crate::actions::Protocol;
+    #[cfg(feature = "declarative-plans")]
+    use crate::actions::{ADD_FIELD, REMOVE_FIELD, get_all_actions_schema, get_commit_schema};
     use crate::arrow::array::StringArray;
     use crate::arrow::record_batch::RecordBatch;
     use crate::commit_range::CommitRange;
     use crate::engine::arrow_data::ArrowEngineData;
+    #[cfg(feature = "declarative-plans")]
+    use crate::engine::arrow_data::EngineDataArrowExt as _;
+    #[cfg(feature = "declarative-plans")]
+    use crate::engine::arrow_utils::parse_json_impl;
     use crate::engine::sync::SyncEngine;
+    #[cfg(feature = "declarative-plans")]
+    use crate::last_checkpoint_hint::LastCheckpointHint;
     use crate::metrics::{
         LogSegmentLoadSuccess, LogSegmentLoadType, MetricEvent, MetricId,
         ProtocolMetadataLoadSuccess, ProtocolMetadataSource,
@@ -683,7 +682,11 @@ mod tests {
     use crate::parquet::arrow::ArrowWriter;
     use crate::path::LogPathFileType;
     use crate::schema::schema;
+    #[cfg(feature = "declarative-plans")]
+    use crate::schema::{SchemaRef, schema_ref};
     use crate::snapshot::{CheckpointWriteResult, commit};
+    #[cfg(feature = "declarative-plans")]
+    use crate::unit_test_utils::plans::{execute_plan, json_rows};
     use crate::unit_test_utils::{
         Action, CapturingReporter, install_thread_local_metrics_reporter, serialize_actions,
         string_array_to_engine_data,
@@ -1039,6 +1042,116 @@ mod tests {
     // ============================================================================
     // Tests: incremental builder paths (Cases A/B/C/D.1/D.2/E/F)
     // ============================================================================
+
+    #[cfg(feature = "declarative-plans")]
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refreshed_snapshot_reads_sidecars_after_classic_checkpoint_replacement(
+        #[values(false, true)] declarative: bool,
+    ) -> KernelResult<(), Box<dyn std::error::Error>> {
+        // GIVEN: a V2-enabled table and a future classic V1 checkpoint with its schema in the hint.
+        let table = TestTableBuilder::new()
+            .with_features(FeatureSet::new().v2_checkpoint())
+            .with_log_state(LogState::with_latest_version(5))
+            .with_data(1, 1)
+            .build()?;
+        let engine = SyncEngine::new_with_store(table.store().clone());
+        let snapshot = Snapshot::builder_for(table.table_root()).build(&engine)?;
+        let batches = snapshot
+            .create_checkpoint_writer(&engine)?
+            .checkpoint_data(&engine)?
+            .map(|batch| batch?.apply_selection_vector()?.try_into_record_batch())
+            .collect::<KernelResult<Vec<_>>>()?;
+        let mut rows = json_rows(&batches, false)?;
+        rows.retain(|row| row.get("checkpointMetadata").is_none());
+        let mut expected: Vec<_> = rows
+            .iter()
+            .filter_map(|row| row.get("add"))
+            .map(|add| add["path"].as_str().unwrap().to_owned())
+            .collect();
+        expected.sort();
+        assert_eq!(expected.len(), 5);
+        let parquet_bytes =
+            |rows: &[serde_json::Value], schema: SchemaRef| -> KernelResult<Vec<u8>> {
+                let strings = StringArray::from_iter_values(rows.iter().map(ToString::to_string));
+                let batch = parse_json_impl(&strings, schema)?;
+                Ok(test_utils::record_batch_to_bytes(&batch))
+            };
+        let checkpoint_path = delta_path_for_version(5, "checkpoint.parquet");
+        let old_schema = get_commit_schema().clone();
+        let bytes = parquet_bytes(&rows, old_schema.clone())?;
+        let hint = LastCheckpointHint {
+            version: 5,
+            size: rows.len() as i64,
+            size_in_bytes: Some(bytes.len() as i64),
+            checkpoint_schema: Some(old_schema),
+            ..Default::default()
+        };
+        table.store().put(&checkpoint_path, bytes.into()).await?;
+        table
+            .store()
+            .put(
+                &"_delta_log/_last_checkpoint".into(),
+                serde_json::to_vec(&hint)?.into(),
+            )
+            .await?;
+        let bounded = Snapshot::builder_for(table.table_root())
+            .at_version(1)
+            .build(&engine)?;
+        assert_eq!(bounded.last_checkpoint_hint(), Some(&hint));
+        assert!(bounded.log_segment().checkpoint_version.is_none());
+
+        // WHEN: a racing writer replaces that same classic path with equivalent V2 sidecars.
+        let (sidecar_rows, mut root_rows): (Vec<_>, Vec<_>) = rows
+            .into_iter()
+            .partition(|row| row.get("add").is_some() || row.get("remove").is_some());
+        let sidecar = "00000000-0000-0000-0000-000000000005.parquet";
+        let bytes = parquet_bytes(&sidecar_rows, schema_ref! { (&ADD_FIELD), (&REMOVE_FIELD) })?;
+        let sidecar_size = bytes.len();
+        table
+            .store()
+            .put(
+                &format!("_delta_log/_sidecars/{sidecar}").into(),
+                bytes.into(),
+            )
+            .await?;
+        root_rows.extend([
+            json!({"checkpointMetadata": {"version": 5}}),
+            json!({"sidecar": {"path": sidecar, "sizeInBytes": sidecar_size, "modificationTime": 0}}),
+        ]);
+        // Nullable, all-null Add fields in the root are valid; the live files are in the sidecar.
+        let bytes = parquet_bytes(&root_rows, get_all_actions_schema().clone())?;
+        table.store().put(&checkpoint_path, bytes.into()).await?;
+        add_commit(
+            table.table_root(),
+            table.store().as_ref(),
+            6,
+            r#"{"commitInfo":{}}"#.into(),
+        )
+        .await?;
+        let refreshed = Snapshot::builder_from(bounded)
+            .at_version(6)
+            .build(&engine)?;
+        let scan = refreshed.scan_builder().build()?;
+        let mut actual = if declarative {
+            let plan = scan.declarative_metadata_scan_plan(&engine)?.unwrap();
+            json_rows(&execute_plan(&engine, plan)?, false)?
+                .into_iter()
+                .map(|row| row["add"]["path"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        } else {
+            let mut paths = Vec::new();
+            for batch in scan.scan_metadata(&engine)? {
+                paths = batch?.visit_scan_files(paths, |paths, file| paths.push(file.path))?;
+            }
+            paths
+        };
+
+        // THEN: refresh preserves every live file instead of trusting the replaced V1 schema.
+        actual.sort();
+        assert_eq!(actual, expected);
+        Ok(())
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_skip_new_checkpoints_preserves_checkpoint_history_across_updates() -> Result<()> {

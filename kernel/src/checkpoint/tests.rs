@@ -1056,13 +1056,18 @@ async fn test_checkpoint_excludes_tombstoned_domain_metadata() -> Result<()> {
 }
 
 #[rstest::rstest]
-#[case::imperative(false)]
-#[cfg_attr(feature = "declarative-plans", case::declarative(true))]
+#[case::imperative(false, false)]
+#[cfg_attr(feature = "declarative-plans", case::declarative(true, false))]
+#[cfg_attr(
+    feature = "declarative-plans",
+    case::declarative_incremental(true, true)
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer(
     #[case] declarative: bool,
+    #[case] incremental: bool,
 ) -> Result<()> {
-    // GIVEN: a table with a checkpoint and hint at version 2.
+    // GIVEN: a table with checkpoints at versions 2 and 4 and a hint at version 4.
     let (store, _) = new_in_memory_store();
     let engine = SyncEngine::new_with_store(store.clone());
 
@@ -1100,6 +1105,18 @@ async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer(
     let snapshot_v2 = Snapshot::builder_for(table_root.clone()).build(&engine)?;
     assert_eq!(snapshot_v2.version(), 2);
     write_v1_checkpoint(&snapshot_v2, &engine, declarative)?;
+    for version in 3..=4 {
+        add_commit(
+            table_root.as_str(),
+            store.as_ref(),
+            version,
+            actions_to_string(vec![TestAction::Add(format!("file{version}.parquet"))]),
+        )
+        .await
+        .map_err(|err| crate::KernelError::generic(err.to_string()))?;
+    }
+    let snapshot_v4 = Snapshot::builder_for(table_root.clone()).build(&engine)?;
+    write_v1_checkpoint(&snapshot_v4, &engine, declarative)?;
     let last_checkpoint = read_last_checkpoint_file(&store).await?;
     let size_in_bytes = last_checkpoint
         .get("sizeInBytes")
@@ -1107,26 +1124,39 @@ async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer(
         .ok_or_else(|| {
             crate::KernelError::generic("missing or invalid sizeInBytes in _last_checkpoint")
         })?;
-    assert_last_checkpoint_contents(&store, 2, 4, 2, size_in_bytes).await?;
+    assert_last_checkpoint_contents(&store, 4, 6, 4, size_in_bytes).await?;
 
     // WHEN: an older snapshot that knows about the newer hint writes a checkpoint.
     let snapshot_v1 = Snapshot::builder_for(table_root)
         .at_version(1)
         .build(&engine)?;
-    assert_eq!(snapshot_v1.log_segment().last_checkpoint_version(), Some(2));
+    let snapshot = if incremental {
+        Snapshot::builder_from(snapshot_v1)
+            .at_version(3)
+            .build(&engine)?
+    } else {
+        snapshot_v1
+    };
+    assert_eq!(
+        snapshot.last_checkpoint_hint().map(|hint| hint.version),
+        Some(4)
+    );
     let hint_path = Path::from("_delta_log/_last_checkpoint");
     let previous_hint = store.get(&hint_path).await.unwrap().bytes().await.unwrap();
-    write_v1_checkpoint(&snapshot_v1, &engine, declarative)?;
+    let previous_cached = snapshot.last_checkpoint_hint().cloned();
+    write_v1_checkpoint(&snapshot, &engine, declarative)?;
 
     // THEN: the checkpoint exists and every byte of the newer hint is unchanged.
     assert_eq!(
         store.get(&hint_path).await.unwrap().bytes().await.unwrap(),
         previous_hint,
     );
+    assert_eq!(snapshot.last_checkpoint_hint(), previous_cached.as_ref());
     store
-        .head(&Path::from(
-            "_delta_log/00000000000000000001.checkpoint.parquet",
-        ))
+        .head(&Path::from(format!(
+            "_delta_log/{:020}.checkpoint.parquet",
+            snapshot.version(),
+        )))
         .await
         .unwrap();
     Ok(())

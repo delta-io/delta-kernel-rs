@@ -423,7 +423,7 @@ impl LogSegment {
     }
 
     /// The retained `_last_checkpoint` hint, but only when it describes the checkpoint this segment
-    /// selected (see `LastCheckpointHint::applies_to`), so the caller may trust its fields.
+    /// selected (see `LastCheckpointHint::applies_to`).
     #[internal_api]
     pub(crate) fn checkpoint_hint(&self) -> Option<&LastCheckpointHint> {
         self.checkpoint_version?;
@@ -432,12 +432,13 @@ impl LogSegment {
             .filter(|hint| hint.applies_to(&self.listed.checkpoint_parts))
     }
 
-    /// The checkpoint schema from the `_last_checkpoint` hint, when the hint describes the selected
-    /// checkpoint (see [`Self::checkpoint_hint`]) and carried a `checkpointSchema`. `None`
-    /// otherwise -- the caller then reads the checkpoint footer instead.
-    // TODO(#4048): `applies_to` matches only version and naming, so this schema can describe an
-    // earlier classic-named file that another writer replaced, and hide the new file's sidecars.
+    /// The hinted schema when it describes the selected non-classic checkpoint and carries a
+    /// `checkpointSchema`. Classic checkpoint files can be replaced at the same path with a
+    /// different layout, so callers must read their current footer instead.
     pub(crate) fn checkpoint_hint_schema(&self) -> Option<SchemaRef> {
+        if self.listed.checkpoint_parts.first()?.file_type == ClassicCheckpoint {
+            return None;
+        }
         self.checkpoint_hint()?.checkpoint_schema.clone()
     }
 
@@ -1578,8 +1579,8 @@ impl LogSegment {
     /// - No checkpoint parts: return (None, [])
     /// - Multi-part (always V1, no sidecars): return checkpoint schema directly
     /// - UUID-named JSON (always V2): extract sidecars, read first sidecar's schema
-    /// - Classic-named or UUID-named parquet (V1 or V2): read checkpoint schema from hint or
-    ///   footer, then check for sidecar column to distinguish
+    /// - Classic-named or UUID-named parquet (V1 or V2): read the current footer for classic names,
+    ///   or use a matching hint schema for UUID names, then check for a sidecar column to distinguish
     ///   - Has sidecar column (V2): extract sidecars, read first sidecar's schema
     ///   - No sidecar column (V1): use checkpoint schema directly
     fn get_file_actions_schema_and_sidecars(
@@ -1587,7 +1588,6 @@ impl LogSegment {
         engine: &dyn Engine,
     ) -> KernelResult<(Option<SchemaRef>, Vec<FileMeta>)> {
         // Hint schema from `_last_checkpoint` avoids footer reads when available.
-        // TODO(#4048): a stale hint schema without a `sidecar` column hides the file's sidecars.
         let hint_schema = self.checkpoint_hint_schema();
 
         // All parts of a multi-part checkpoint belong to the same table version and follow
