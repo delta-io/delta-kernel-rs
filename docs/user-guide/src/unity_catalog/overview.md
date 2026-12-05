@@ -39,6 +39,7 @@ responsibility.
 This crate defines the **API contract** for communicating with Unity Catalog. It
 contains no HTTP code or network dependencies. The key types are:
 
+- **`LoadTableClient`** trait: loads table metadata and catalog-retained commits.
 - **`UpdateTableClient`** trait: commits a new version to a UC-managed table.
   Your implementation calls the UC commits API to ratify a staged commit.
 - **`LoadTableResponse`** / **`TableMetadata`** / **`Commit`**: the response
@@ -59,7 +60,7 @@ gRPC, or in-memory) without changing the code that depends on these traits.
 
 This crate provides the concrete REST-over-HTTP implementations:
 
-- **`UCClient`**: calls the UC Delta-Tables APIs. `load_table` returns a table's
+- **`UCDeltaTableClient`**: calls the UC Delta-Tables APIs. `load_table` returns a table's
   metadata plus its inline log tail in one call, `get_table_credentials` vends
   temporary cloud credentials scoped to the table's storage, and
   `create_staging_table` / `create_table` reserve and register a new
@@ -67,6 +68,7 @@ This crate provides the concrete REST-over-HTTP implementations:
 - **`UCUpdateTableRestClient`**: implements `UpdateTableClient` over HTTP. It
   submits staged commits to the UC `update_table` endpoint, where Unity Catalog
   ratifies them.
+- **`UCClientAdapter`**: combines the table loader and writer and implements both traits.
 - **`ClientConfig`** / **`ClientConfigBuilder`**: configuration for the HTTP
   clients, including the workspace URL and authentication token.
 
@@ -82,7 +84,7 @@ This crate connects the UC client layer to Kernel's APIs. It depends on both
 - **`log_tail_from_commits()`**: converts the inline commits from a `load_table`
   response into a `Vec<LogPath>` log tail. Use it directly when you need to assemble
   the `SnapshotBuilder` yourself.
-- **`UCCommitter<C: UpdateTableClient>`**: implements Kernel's `Committer` trait
+- **`UCCommitter<C: LoadTableClient + UpdateTableClient>`**: implements Kernel's `Committer` trait
   for UC tables. Version 0 (table creation) writes `00000000000000000000.json`
   directly and skips `update_table`. For version >= 1, it writes a staged commit
   to `_delta_log/_staged_commits/`, then calls the UC `update_table` API to ratify

@@ -70,10 +70,13 @@ use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::CommitResult;
 use delta_kernel_unity_catalog::UCCommitter;
 use unity_catalog_delta_client_api::{Operation, TableIdentifier};
-use unity_catalog_delta_rest_client::{ClientConfig, UCDeltaTableClient, UCUpdateTableRestClient};
+use unity_catalog_delta_rest_client::{ClientConfig, UCDeltaTableClient, UCClientAdapter, UCUpdateTableRestClient};
 
 let config = ClientConfig::build(&endpoint, &token).with_additional_user_agent([("MyConnector", "1.0")]).build()?;
-let update_client = Arc::new(UCUpdateTableRestClient::new(config)?);
+let catalog_client = Arc::new(UCClientAdapter::new(
+    UCDeltaTableClient::new(config.clone())?,
+    UCUpdateTableRestClient::new(config)?,
+));
 
 // Build the engine over the staging storage location using the staging credentials
 // (`staging_info.storage_credentials`). `build_engine_with_credentials` is a connector-owned
@@ -83,7 +86,7 @@ let engine = build_engine_with_credentials(&table_uri, &staging_info.storage_cre
 // Build the create-table transaction with the disk-bound properties. `UCCommitter::new` takes the
 // commit client plus the table's UC-assigned id and its three-part name.
 let committer = Box::new(UCCommitter::new(
-    update_client.clone(),
+    catalog_client.clone(),
     table_id.clone(),
     TableIdentifier::new("main", "default", "my_table"),
 ));
