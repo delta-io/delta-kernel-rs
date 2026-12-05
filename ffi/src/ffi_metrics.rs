@@ -802,11 +802,10 @@ pub enum MetricEvent {
     LastCheckpointReadCompleted(LastCheckpointReadCompleted),
     /// Scan-plan report with callback-scoped borrowed fields.
     ScanPlanGenerationCompleted(ScanPlanReport),
-    /// Successful report and nested storage, borrowed only for this metrics callback; never free
-    /// it.
-    DeclarativeCheckpointWriteCompleted(*const CheckpointWriteReport),
-    /// Failed report and partial state, borrowed only for this metrics callback; never free it.
-    DeclarativeCheckpointWriteFailed(*const CheckpointWriteReport),
+    /// Successful report with callback-scoped borrowed fields.
+    DeclarativeCheckpointWriteCompleted(CheckpointWriteReport),
+    /// Failed report and partial state with callback-scoped borrowed fields.
+    DeclarativeCheckpointWriteFailed(CheckpointWriteReport),
 }
 
 fn duration_ns(duration: std::time::Duration) -> u64 {
