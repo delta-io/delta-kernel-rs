@@ -2,7 +2,7 @@
 
 use url::Url;
 
-use super::{CheckpointWriter, LastCheckpointHintStats};
+use super::CheckpointWriter;
 use crate::action_reconciliation::RetentionCalculator as _;
 use crate::action_reconciliation::plan::action_set::ActionSet;
 use crate::action_reconciliation::plan::{MetadataPlanner, VERSION};
@@ -83,7 +83,7 @@ impl CheckpointWriter {
     fn write_checkpoint_hint(
         &self,
         executor: &dyn PlanExecutor,
-        statistics: LastCheckpointHintStats,
+        statistics: CheckpointStatistics,
         checkpoint_schema: SchemaRef,
     ) -> Result<()> {
         if self
@@ -177,8 +177,8 @@ struct FileMetaRaw {
     last_modified: i64,
 }
 
-#[derive(delta_kernel_derive::ToSchema, delta_kernel_derive::TryFromStructData)]
-struct CheckpointStatisticsRaw {
+#[derive(Debug, delta_kernel_derive::ToSchema, delta_kernel_derive::TryFromStructData)]
+struct CheckpointStatistics {
     num_actions: i64,
     size_in_bytes: i64,
     num_of_add_files: i64,
@@ -186,7 +186,7 @@ struct CheckpointStatisticsRaw {
 
 #[derive(delta_kernel_derive::ToSchema, delta_kernel_derive::TryFromStructData)]
 struct CheckpointResult {
-    statistics: CheckpointStatisticsRaw,
+    statistics: CheckpointStatistics,
     root: FileMetaRaw,
     protocol: Protocol,
     meta_data: Metadata,
@@ -195,7 +195,7 @@ struct CheckpointResult {
 }
 
 impl CheckpointResult {
-    fn validate(self, version: Version, expected_root: &Url) -> Result<LastCheckpointHintStats> {
+    fn validate(self, version: Version, expected_root: &Url) -> Result<CheckpointStatistics> {
         let _ = (&self.protocol, &self.meta_data);
         if self.num_protocols != 1 || self.num_metadata != 1 {
             return Err(DeltaError::log_failed_integrity(
@@ -207,12 +207,42 @@ impl CheckpointResult {
             )
             .into());
         }
-        let statistics = LastCheckpointHintStats {
-            num_actions: self.statistics.num_actions,
-            size_in_bytes: self.statistics.size_in_bytes,
-            num_of_add_files: self.statistics.num_of_add_files,
-        };
-        statistics.validate(version)?;
+        let statistics = self.statistics;
+        for (name, value) in [
+            ("numActions", statistics.num_actions),
+            ("sizeInBytes", statistics.size_in_bytes),
+            ("numOfAddFiles", statistics.num_of_add_files),
+        ] {
+            if value < 0 {
+                return Err(DeltaError::log_failed_integrity(
+                    version,
+                    &format!("{name} must be non-negative, got {value}"),
+                )
+                .into());
+            }
+        }
+        if statistics.num_of_add_files > statistics.num_actions {
+            return Err(DeltaError::log_failed_integrity(
+                version,
+                &format!(
+                    "numOfAddFiles ({}) exceeds numActions ({})",
+                    statistics.num_of_add_files, statistics.num_actions,
+                ),
+            )
+            .into());
+        }
+        let non_add_actions = statistics.num_actions - statistics.num_of_add_files;
+        if non_add_actions < 2 {
+            return Err(DeltaError::log_failed_integrity(
+                version,
+                &format!(
+                    "At least 2 non-Add actions are required for protocol and metadata; \
+                     got {non_add_actions} (numActions={}, numOfAddFiles={})",
+                    statistics.num_actions, statistics.num_of_add_files,
+                ),
+            )
+            .into());
+        }
         let root = FileMeta::new(
             Url::parse(&self.root.location).map_err(KernelError::from)?,
             self.root.last_modified,
@@ -239,7 +269,7 @@ impl CheckpointResult {
     }
 }
 
-impl LastCheckpointHintStats {
+impl CheckpointStatistics {
     fn into_last_checkpoint_hint(
         self,
         version: Version,

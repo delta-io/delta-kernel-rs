@@ -135,8 +135,8 @@ use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
 use crate::table_properties::TableProperties;
 use crate::{
-    DeltaError, Engine, EngineData, FileMeta, KernelError, KernelResult, KernelResultIterator,
-    Result, Version, version_as_i64,
+    Engine, EngineData, FileMeta, KernelError, KernelResult, KernelResultIterator, Result, Version,
+    version_as_i64,
 };
 
 pub(crate) mod collation_stats;
@@ -166,7 +166,6 @@ pub(crate) mod tests;
 /// more details.
 ///
 /// Construct via [`LastCheckpointHintStats::from_reconciliation_state`].
-/// [`CheckpointWriter::finalize`] checks numeric consistency.
 ///
 /// # Note
 /// This is intended for sophisticated connectors that customize how checkpoints are
@@ -234,54 +233,6 @@ impl LastCheckpointHintStats {
             size_in_bytes,
             num_of_add_files: state.add_actions_count(),
         })
-    }
-
-    fn validate(&self, version: Version) -> Result<()> {
-        let Self {
-            num_actions,
-            size_in_bytes,
-            num_of_add_files,
-        } = *self;
-        let mut failures = Vec::new();
-        if num_actions < 0 {
-            failures.push(format!(
-                "numActions must be non-negative, got {num_actions}"
-            ));
-        }
-        if size_in_bytes < 0 {
-            failures.push(format!(
-                "sizeInBytes must be non-negative, got {size_in_bytes}"
-            ));
-        }
-        if num_of_add_files < 0 {
-            failures.push(format!(
-                "numOfAddFiles must be non-negative, got {num_of_add_files}"
-            ));
-        }
-        if num_of_add_files > num_actions {
-            failures.push(format!(
-                "numOfAddFiles ({num_of_add_files}) exceeds numActions ({num_actions})"
-            ));
-        }
-        // Invalid i64 counts can overflow a signed subtraction.
-        let non_add_actions = i128::from(num_actions) - i128::from(num_of_add_files);
-        if non_add_actions < 2 {
-            failures.push(format!(
-                "At least 2 non-Add actions are required for protocol and metadata; \
-                 got {non_add_actions} (numActions={num_actions}, numOfAddFiles={num_of_add_files})"
-            ));
-        }
-        if !failures.is_empty() {
-            return Err(DeltaError::log_failed_integrity(
-                version,
-                &format!(
-                    "Checkpoint statistics are incorrect:\n\t{}",
-                    failures.join("\n\t")
-                ),
-            )
-            .into());
-        }
-        Ok(())
     }
 }
 
@@ -603,9 +554,6 @@ impl CheckpointWriter {
 
     /// Finalizes checkpoint creation by saving metadata about the checkpoint.
     ///
-    /// Returns `DELTA_TXN_LOG_FAILED_INTEGRITY` for negative statistics or counts that leave
-    /// fewer than two non-Add actions.
-    ///
     /// # Important
     /// This method **must** be called only after:
     /// 1. The checkpoint data iterator has been fully exhausted
@@ -624,9 +572,7 @@ impl CheckpointWriter {
         self,
         engine: &dyn Engine,
         last_checkpoint_stats: &LastCheckpointHintStats,
-    ) -> Result<()> {
-        last_checkpoint_stats.validate(self.snapshot.version())?;
-
+    ) -> KernelResult<()> {
         // Skip writing `_last_checkpoint` if the existing hint already points to a newer
         // checkpoint, to avoid regressing the hint.
         let checkpoint_version = self.snapshot.version();

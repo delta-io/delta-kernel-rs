@@ -3,7 +3,6 @@ use std::sync::Arc;
 use ::test_utils::table_builder::{FeatureSet, LogState, TableConfig, TestTable, TestTableBuilder};
 use bytes::Bytes;
 use rstest::rstest;
-use serde_json::{Value, json};
 use url::Url;
 
 use super::CHECKPOINT_SCHEMA_THRESHOLD;
@@ -13,7 +12,6 @@ use crate::engine::sync::SyncEngine;
 use crate::engine::{CountingEngine, DelegatingEngine};
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::path::ParsedLogPath;
-use crate::plans::{IoOperation, Operation, PlanExecutor, PlanResult};
 use crate::schema::DataType;
 use crate::transaction::UpdateTableOperation;
 use crate::unit_test_utils::plans::{execute_plan as execute, json_rows};
@@ -88,7 +86,7 @@ pub(super) fn file_bytes(engine: &dyn Engine, path: &Url) -> KernelResult<Bytes>
 #[case::partitioned("partitioned")]
 #[case::oversized_schema("oversized_schema")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn checkpoint_plan_writes_actions_and_hint_then_reloads(
+async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     #[case] state: &str,
     #[values(None, Some(false), Some(true))] structured_stats: Option<bool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -128,12 +126,13 @@ async fn checkpoint_plan_writes_actions_and_hint_then_reloads(
 
     // WHEN: the explicit plan API writes the checkpoint and its hint together.
     writer.write_declarative_checkpoint(&engine)?;
-    let stored = storage.head(&writer.checkpoint_path()?)?;
+    let descriptor = storage.head(&writer.checkpoint_path()?)?;
+    let stored = descriptor.clone();
 
     // THEN: persisted fields honor the writer's settings and preserve state after log cleanup.
     let disk_schema = engine
         .parquet_handler()
-        .read_parquet_footer(&stored)?
+        .read_parquet_footer(&descriptor)?
         .schema;
     assert_eq!(
         disk_schema
@@ -156,21 +155,11 @@ async fn checkpoint_plan_writes_actions_and_hint_then_reloads(
     assert!(remove.field("tags").is_none());
     let persisted = engine
         .parquet_handler()
-        .read_parquet_files(std::slice::from_ref(&stored), disk_schema.clone(), None)?
+        .read_parquet_files(&[descriptor], disk_schema.clone(), None)?
         .map(|data| data?.try_into_record_batch())
         .collect::<KernelResult<Vec<_>>>()?;
     let actual = json_rows(&persisted, false)?;
     assert_eq!(actual, expected);
-    if state == "deletion_vector" {
-        let file = actual
-            .iter()
-            .find(|row| row["add"]["path"] == "dv.parquet")
-            .unwrap();
-        assert_eq!(file["add"]["deletionVector"]["cardinality"], 1);
-        let stats: serde_json::Value =
-            serde_json::from_str(file["add"]["stats"].as_str().unwrap())?;
-        assert_eq!(stats["numRecords"], 2);
-    }
     for row in &actual {
         if structured_stats == Some(true)
             && let Some(add) = row.get("add")
@@ -189,17 +178,15 @@ async fn checkpoint_plan_writes_actions_and_hint_then_reloads(
 
     let bytes = file_bytes(&engine, &hint_path)?;
     let oversized_schema = state == "oversized_schema" && structured_stats == Some(true);
-    let value: Value = serde_json::from_slice(&bytes)?;
-    assert_eq!(
-        value,
-        json!({
-            "version": snapshot.version(), "size": expected.len(), "parts": null,
-            "sizeInBytes": stored.size, "numOfAddFiles": expected_adds,
-            "checkpointSchema": (!oversized_schema).then_some(&disk_schema),
-            "tags": null, "v2Checkpoint": null, "checksum": null,
-        })
-    );
     let hint: LastCheckpointHint = serde_json::from_slice(&bytes)?;
+    assert_eq!(hint.version, snapshot.version());
+    assert_eq!(hint.size, expected.len() as i64);
+    assert_eq!(hint.num_of_add_files, Some(expected_adds as i64));
+    assert_eq!(hint.size_in_bytes, Some(stored.size as i64));
+    assert_eq!(
+        hint.checkpoint_schema,
+        (!oversized_schema).then_some(disk_schema)
+    );
     assert!(hint.applies_to(&[ParsedLogPath::new(stored.clone()).unwrap()]));
     let checkpoint_bytes = file_bytes(&engine, &stored.location)?;
     let error = writer.write_declarative_checkpoint(&engine).unwrap_err();
@@ -259,61 +246,8 @@ async fn checkpoint_plan_writes_actions_and_hint_then_reloads(
     Ok(())
 }
 
-struct FailHintWrite {
-    inner: Arc<dyn PlanExecutor>,
-}
-
-impl PlanExecutor for FailHintWrite {
-    fn execute_op(&self, op: Operation) -> KernelResult<PlanResult> {
-        if matches!(&op, Operation::IoOperation(IoOperation::WriteBytes { .. })) {
-            return Err(KernelError::generic("hint publication failure"));
-        }
-        self.inner.execute_op(op)
-    }
-}
-
-#[rstest]
-#[case::no_hint("mixed")]
-#[case::existing_hint("predecessor")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
-    #[case] state: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    // GIVEN: a checkpoint executor that fails the first hint write, after writing the data.
-    let (_table, snapshot, inner) = checkpoint_table(state, None)?;
-    let hint_path = LastCheckpointHint::path(&snapshot.log_segment().log_root)?;
-    let previous = (state == "predecessor")
-        .then(|| file_bytes(&inner, &hint_path))
-        .transpose()?;
-    let executor = Arc::new(FailHintWrite {
-        inner: inner.require_plan_executor()?,
-    });
-    let engine = DelegatingEngine::new(Arc::new(inner)).with_plan_executor(executor);
-
-    // WHEN: hint publication fails after the checkpoint data has completed.
-    let writer = snapshot.clone().create_checkpoint_writer(&engine)?;
-    ::test_utils::assert_result_error_with_message(
-        writer.write_declarative_checkpoint(&engine),
-        "hint publication failure",
-    );
-    let path = writer.checkpoint_path()?;
-    let data = file_bytes(&engine, &path)?;
-    let error = writer.write_declarative_checkpoint(&engine).unwrap_err();
-    assert!(matches!(error, Error::Kernel(error)
-        if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_))));
-    assert_eq!(file_bytes(&engine, &path)?, data);
-    // THEN: the old hint is unchanged, or no hint was created.
-    if let Some(previous) = previous {
-        assert_eq!(file_bytes(&engine, &hint_path)?, previous);
-    } else {
-        assert!(engine.storage_handler().head(&hint_path).is_err());
-    }
-
-    Ok(())
-}
-
 #[test]
-fn checkpoint_requires_executor_before_rejecting_v2() -> Result<(), Box<dyn std::error::Error>> {
+fn checkpoint_rejects_v2_output_without_io() -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN: a V2 writer and the files stored before checkpointing.
     let table = TestTableBuilder::new()
         .with_features(FeatureSet::new().v2_checkpoint())

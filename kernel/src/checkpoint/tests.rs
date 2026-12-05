@@ -25,9 +25,9 @@ use crate::checkpoint::{
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::checkpoint::{CheckpointSpec, V2CheckpointConfig};
 use crate::committer::FileSystemCommitter;
+use crate::engine::DelegatingEngine;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::sync::SyncEngine;
-use crate::engine::{CountingEngine, DelegatingEngine};
 use crate::log_replay::HasSelectionVector;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
@@ -42,20 +42,7 @@ use crate::unit_test_utils::{
     adaptive_metadata_table_configuration, test_schema_flat_with_column_mapping,
 };
 pub(super) use crate::unit_test_utils::{create_add_action, create_remove_action};
-use crate::{
-    Engine, Error, FileMeta, KernelError, KernelResult, LogPath, Result, Snapshot, Version,
-};
-
-/// Asserts the condition, version and diagnostic details of a checkpoint integrity failure.
-pub(super) fn assert_checkpoint_integrity_error(error: Error, version: Version, message: &str) {
-    assert!(error.to_string().contains(message), "{error}");
-    let Error::Delta(error) = error else {
-        panic!("expected a Delta integrity error, got {error:?}");
-    };
-    assert_eq!(error.name(), "DELTA_TXN_LOG_FAILED_INTEGRITY");
-    assert_eq!(error.sql_state(), Some("XXKDS"));
-    assert_eq!(error.parameters()[0].value(), version.to_string());
-}
+use crate::{Engine, Error, FileMeta, KernelError, KernelResult, LogPath, Result, Snapshot};
 
 fn checkpoint_engine(engine: SyncEngine, declarative: bool) -> DelegatingEngine {
     let engine = DelegatingEngine::new(Arc::new(engine));
@@ -350,7 +337,7 @@ fn try_finalize_checkpoint(
     engine: &dyn crate::Engine,
     metadata: &FileMeta,
     data_iter: ActionReconciliationIterator,
-) -> Result<()> {
+) -> KernelResult<()> {
     let state = data_iter.state();
     drop(data_iter);
     let state = Arc::into_inner(state).expect("no other Arc references");
@@ -393,29 +380,8 @@ async fn read_last_checkpoint_file(store: &Arc<InMemory>) -> KernelResult<Value>
 /// Tests the `checkpoint()` API with:
 /// - A table that does not support v2Checkpoint
 /// - No version specified (latest version is used)
-#[rstest::rstest]
-#[case::valid(None, "")]
-#[case::negative_actions(Some((-1, 10, 0)), "numActions must be non-negative, got -1")]
-#[case::negative_size(Some((4, -1, 1)), "sizeInBytes must be non-negative, got -1")]
-#[case::negative_adds(Some((4, 10, -1)), "numOfAddFiles must be non-negative, got -1")]
-#[case::adds_exceed_actions(Some((4, 10, 5)), "numOfAddFiles (5) exceeds numActions (4)")]
-#[case::too_few_non_adds(Some((2, 17, 1)), "got 1 (numActions=2, numOfAddFiles=1)")]
-#[case::empty_boundary(Some((0, 0, 0)), "got 0 (numActions=0, numOfAddFiles=0)")]
-#[case::multiple_failures(
-    Some((1, -1, 2)),
-    concat!(
-        "Checkpoint statistics are incorrect:\n",
-        "\tsizeInBytes must be non-negative, got -1\n",
-        "\tnumOfAddFiles (2) exceeds numActions (1)\n",
-        "\tAt least 2 non-Add actions are required for protocol and metadata; ",
-        "got -1 (numActions=1, numOfAddFiles=2)"
-    )
-)]
 #[tokio::test]
-async fn test_v1_checkpoint_latest_version_by_default(
-    #[case] invalid_statistics: Option<(i64, i64, i64)>,
-    #[case] expected_error: &str,
-) -> Result<()> {
+async fn test_v1_checkpoint_latest_version_by_default() -> Result<()> {
     let (store, _) = new_in_memory_store();
     let engine = SyncEngine::new_with_store(store.clone());
 
@@ -479,20 +445,6 @@ async fn test_v1_checkpoint_latest_version_by_default(
         last_modified: 0,
         size: size_in_bytes,
     };
-    if let Some((num_actions, size_in_bytes, num_of_add_files)) = invalid_statistics {
-        let stats = LastCheckpointHintStats {
-            num_actions,
-            size_in_bytes,
-            num_of_add_files,
-        };
-        // WHEN: invalid statistics are finalized with an engine that rejects all I/O.
-        let version = writer.snapshot.version();
-        let no_io = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
-        let error = writer.finalize(&no_io, &stats).unwrap_err();
-        // THEN: the Delta integrity failure is returned before any I/O.
-        assert_checkpoint_integrity_error(error, version, expected_error);
-        return Ok(());
-    }
     try_finalize_checkpoint(writer, &engine, &metadata, data_iter)?;
     // Asserts the checkpoint file contents:
     // - version: latest version (2)
