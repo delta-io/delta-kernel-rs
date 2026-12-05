@@ -7,14 +7,16 @@ use serde_json::{Value, json};
 use super::write_tests::{checkpoint_table, file_bytes};
 use super::{CHECKPOINT_SCHEMA_THRESHOLD, CheckpointResult};
 use crate::arrow::array::StringArray;
-use crate::checkpoint::CheckpointWriter;
+use crate::checkpoint::{CheckpointWriter, SelectedCheckpointType};
 use crate::engine::DelegatingEngine;
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::arrow_utils::parse_json_impl;
 use crate::expressions::TryFromStructRows;
 use crate::last_checkpoint_hint::LastCheckpointHint;
+use crate::metrics::{CheckpointHintWriteOutcome, CheckpointWriteReportOutcome, MetricEvent};
 use crate::plans::{IoOperation, Operation, PlanExecutor, PlanResult};
 use crate::schema::{DataType, StructField, StructType, ToSchema, schema_ref};
+use crate::unit_test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
 use crate::{Engine, EngineData, Error, KernelError, KernelResult, Version};
 
 /// Asserts the condition, version and diagnostic details of a checkpoint integrity failure.
@@ -200,37 +202,84 @@ fn checkpoint_schema_respects_length_limit(
     Ok(())
 }
 
+#[rstest]
+#[case::invalid_counts(false)]
+#[case::late_stream_error(true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn checkpoint_invalid_result_leaves_hint_unchanged() -> Result<(), Box<dyn std::error::Error>>
-{
-    // GIVEN: an existing hint and an executor returning duplicate protocol counts after writing.
+async fn checkpoint_invalid_result_leaves_hint_unchanged(
+    #[case] late_stream_error: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: an existing hint and an executor with invalid counts or a late result-stream error.
     let (_table, snapshot, inner) = checkpoint_table("predecessor", None)?;
     let writer = snapshot.create_checkpoint_writer(&inner)?;
     let hint_path = LastCheckpointHint::path(&writer.snapshot.log_segment().log_root)?;
     let previous = file_bytes(&inner, &hint_path)?;
     let mut rows = result_rows(&writer)?;
-    rows[0]["numProtocols"] = json!(2);
+    if !late_stream_error {
+        rows[0]["numProtocols"] = json!(2);
+    }
     let executor = Arc::new(InvalidCheckpointResult {
         inner: inner.require_plan_executor()?,
         rows,
+        late_stream_error,
         hint_writes: AtomicUsize::new(0),
     });
     let engine = DelegatingEngine::new(Arc::new(inner)).with_plan_executor(executor.clone());
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
 
-    // WHEN: the public write API receives the inconsistent completed result.
+    // WHEN: the public write API collects the completed batch and any following stream error.
     let error = writer.write_declarative_checkpoint(&engine).unwrap_err();
 
-    // THEN: the data remains, but validation prevents any hint write.
-    assert_checkpoint_integrity_error(error, writer.snapshot.version(), "received protocol=2");
+    // THEN: the original error is preserved and the data remains without any hint write.
+    if late_stream_error {
+        assert!(
+            matches!(error, Error::Kernel(ref error)
+            if matches!(error.without_backtrace(), KernelError::Generic(message)
+                if message == "late result failure")),
+            "{error}"
+        );
+    } else {
+        assert_checkpoint_integrity_error(error, writer.snapshot.version(), "received protocol=2");
+    }
     assert_eq!(executor.hint_writes.load(Ordering::SeqCst), 0);
     assert_eq!(file_bytes(&engine, &hint_path)?, previous);
     assert!(!file_bytes(&engine, &writer.checkpoint_path()?)?.is_empty());
+    let events = super::write_tests::checkpoint_write_events(&reporter);
+    let [MetricEvent::DeclarativeCheckpointWriteFailed(report)] = events.as_slice() else {
+        panic!("expected one failed write report: {events:?}")
+    };
+    assert_eq!(
+        report.outcome,
+        if late_stream_error {
+            CheckpointWriteReportOutcome::ExecutionError
+        } else {
+            CheckpointWriteReportOutcome::ValidationError
+        }
+    );
+    assert!(report.execution_duration_ns.is_some());
+    assert_eq!(report.validation_duration_ns.is_some(), !late_stream_error);
+    assert_eq!(
+        report.hint_outcome,
+        CheckpointHintWriteOutcome::NotAttempted
+    );
+    assert_eq!(report.hint_duration_ns, None);
+    assert_eq!(report.hint_serialized_size_bytes, None);
+    assert_eq!(
+        (
+            report.num_actions,
+            report.num_add_files,
+            report.size_in_bytes
+        ),
+        (None, None, None)
+    );
     Ok(())
 }
 
 struct InvalidCheckpointResult {
     inner: Arc<dyn PlanExecutor>,
     rows: [Value; 1],
+    late_stream_error: bool,
     hint_writes: AtomicUsize,
 }
 
@@ -248,7 +297,12 @@ impl PlanExecutor for InvalidCheckpointResult {
             }
             let batch = super::result_tests::result_batch(&self.rows)?;
             let data = Box::new(ArrowEngineData::new(batch)) as Box<dyn EngineData>;
-            return Ok(PlanResult::Data(Box::new(std::iter::once(Ok(data)))));
+            let error = self
+                .late_stream_error
+                .then(|| Err(KernelError::generic("late result failure")));
+            return Ok(PlanResult::Data(Box::new(
+                std::iter::once(Ok(data)).chain(error),
+            )));
         }
         Ok(result)
     }
@@ -284,6 +338,8 @@ async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
         inner: inner.require_plan_executor()?,
     });
     let engine = DelegatingEngine::new(Arc::new(inner)).with_plan_executor(executor);
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
 
     // WHEN: hint publication fails after the checkpoint data has completed.
     let writer = snapshot.clone().create_checkpoint_writer(&engine)?;
@@ -297,6 +353,32 @@ async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
     assert!(matches!(error, Error::Kernel(error)
         if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_))));
     assert_eq!(file_bytes(&engine, &path)?, data);
+    // THEN: the reports retain validated output for hint failure and no output for retry failure.
+    let events = super::write_tests::checkpoint_write_events(&reporter);
+    let [
+        MetricEvent::DeclarativeCheckpointWriteFailed(report),
+        MetricEvent::DeclarativeCheckpointWriteFailed(retry),
+    ] = events.as_slice()
+    else {
+        panic!("expected hint failure followed by an existing-file failure: {events:?}")
+    };
+    assert_eq!(report.checkpoint_type, SelectedCheckpointType::V1);
+    assert_eq!(report.outcome, CheckpointWriteReportOutcome::HintError);
+    assert!(report.num_actions.is_some());
+    assert!(report.num_add_files.is_some());
+    assert_eq!(report.size_in_bytes, data.len().try_into().ok());
+    assert_eq!(report.hint_outcome, CheckpointHintWriteOutcome::Error);
+    assert!(report.hint_duration_ns.is_some());
+    assert!(
+        report
+            .hint_serialized_size_bytes
+            .is_some_and(|bytes| bytes > 0)
+    );
+    assert_eq!(retry.outcome, CheckpointWriteReportOutcome::ExecutionError);
+    assert_eq!(
+        (retry.num_actions, retry.num_add_files, retry.size_in_bytes),
+        (None, None, None)
+    );
     // THEN: the old hint is unchanged, or no hint was created.
     if let Some(previous) = previous {
         assert_eq!(file_bytes(&engine, &hint_path)?, previous);

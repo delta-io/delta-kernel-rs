@@ -9,7 +9,6 @@ use tracing::{Level, Span, Subscriber, event, warn};
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
 
-use super::ScanPlanReport;
 use super::events::{
     CheckpointWriteSuccess, ChecksumWriteSuccess, CrcReadSuccess, DomainMetadataLoadSuccess,
     JsonReadCompleted, LastCheckpointReadCompleted, LogSegmentLoadSuccess, MetricEvent,
@@ -17,6 +16,8 @@ use super::events::{
     SetTransactionLoadSuccess, SnapshotBuildSuccess, TransactionCommitSuccess,
     storage_metric_from_attrs,
 };
+use super::{CheckpointWriteReport, ScanPlanReport};
+use crate::metrics::CheckpointWriteReportOutcome;
 
 // ====================================================================
 // MetricsReporter trait + LoggingMetricsReporter
@@ -122,6 +123,15 @@ where
             return;
         };
         let event = match metadata.name() {
+            CheckpointWriteReport::SPAN_NAME => {
+                // A per-layer filter can retain this span while dropping its error event.
+                let report = CheckpointWriteReport::from_attrs(attrs);
+                Some(if report.outcome == CheckpointWriteReportOutcome::Success {
+                    MetricEvent::DeclarativeCheckpointWriteCompleted(report)
+                } else {
+                    MetricEvent::DeclarativeCheckpointWriteFailed(report)
+                })
+            }
             ScanPlanReport::SPAN_NAME => Some(MetricEvent::ScanPlanGenerationCompleted(
                 ScanPlanReport::from_attrs(attrs),
             )),
@@ -337,29 +347,35 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use serde_json::json;
     use test_utils::{LogWriter, ensure_metrics_compatible_global_subscriber};
     use tracing::field::Empty;
     use tracing::span::{Attributes, Id, Record};
     use tracing::subscriber::with_default;
     use tracing::{Subscriber, info, info_span, instrument};
-    use tracing_subscriber::filter::LevelFilter;
+    use tracing_subscriber::filter::{LevelFilter, filter_fn};
     use tracing_subscriber::fmt::layer;
     use tracing_subscriber::layer::{Identity, SubscriberExt as _};
     use tracing_subscriber::registry::LookupSpan;
     use tracing_subscriber::{Layer, Registry, registry, reload};
+    use url::Url;
     use uuid::Uuid;
 
     use super::{LoggingMetricsReporter, MetricsReporter as _, ReportGeneratorLayer};
+    use crate::FileMeta;
     use crate::checkpoint::{CheckpointInfo, SelectedCheckpointType};
+    use crate::expressions::column_name;
     use crate::metrics::events::{
         SNAPSHOT_COMPLETED_SPAN, SnapshotLoadMetricContext, emit_log_segment_load_failure,
         emit_protocol_metadata_load_failure,
     };
     use crate::metrics::{
-        CheckpointOutputStats, CheckpointProcessingStats, CheckpointWriteMode,
-        CheckpointWriteOutcome, CheckpointWriteStats, CrcReadFailureReason,
-        LastCheckpointReadOutcome, MetricContext, MetricEvent, MetricId, ScanPlanOutcome,
-        ScanPlanReport, WithMetricsReporterLayer as _, emit_scan_plan_completed,
+        CheckpointHintWriteOutcome, CheckpointMetrics, CheckpointOutputStats,
+        CheckpointProcessingStats, CheckpointSource, CheckpointWriteMode, CheckpointWriteOutcome,
+        CheckpointWriteReport, CheckpointWriteReportOutcome, CheckpointWriteStats,
+        CrcReadFailureReason, LastCheckpointReadOutcome, MetadataPlanningReport, MetricContext,
+        MetricEvent, MetricId, ReplayBase, ScanPlanOutcome, ScanPlanReport,
+        WithMetricsReporterLayer as _, emit_checkpoint_write_completed, emit_scan_plan_completed,
     };
     use crate::scan::{PartitionValuesOptions, StatsOptions};
     use crate::schema::schema_ref;
@@ -445,6 +461,162 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case::executor(
+        CheckpointWriteReportOutcome::PlanningError,
+        CheckpointHintWriteOutcome::NotAttempted,
+        0
+    )]
+    #[case::planning(
+        CheckpointWriteReportOutcome::PlanningError,
+        CheckpointHintWriteOutcome::NotAttempted,
+        1
+    )]
+    #[case::execution(
+        CheckpointWriteReportOutcome::ExecutionError,
+        CheckpointHintWriteOutcome::NotAttempted,
+        2
+    )]
+    #[case::validation(
+        CheckpointWriteReportOutcome::ValidationError,
+        CheckpointHintWriteOutcome::NotAttempted,
+        3
+    )]
+    #[case::hint(
+        CheckpointWriteReportOutcome::HintError,
+        CheckpointHintWriteOutcome::Error,
+        4
+    )]
+    #[case::skip(
+        CheckpointWriteReportOutcome::Success,
+        CheckpointHintWriteOutcome::SkippedNewer,
+        4
+    )]
+    #[case::written(
+        CheckpointWriteReportOutcome::Success,
+        CheckpointHintWriteOutcome::Written,
+        4
+    )]
+    fn checkpoint_write_completion_preserves_partial_state_and_explicit_duration(
+        #[case] outcome: CheckpointWriteReportOutcome,
+        #[case] hint: CheckpointHintWriteOutcome,
+        #[case] stage: u8,
+        #[values(SelectedCheckpointType::V1, SelectedCheckpointType::V2)]
+        checkpoint_type: SelectedCheckpointType,
+        #[values(false, true)] accepted: bool,
+        #[values(false, true)] reload_wrapped: bool,
+        #[values(false, true)] span_only: bool,
+    ) {
+        // GIVEN: a completed attempt with zero-valued measured stages and optional partial state.
+        ensure_metrics_compatible_global_subscriber();
+        let reporter = Arc::new(CapturingReporter::default());
+        let reporting = ReportGeneratorLayer::new(reporter.clone());
+        let reporting: Box<dyn Layer<Registry> + Send + Sync> = if reload_wrapped {
+            Box::new(reload::Layer::new(reporting).0)
+        } else {
+            Box::new(reporting)
+        };
+        let filter = filter_fn(move |metadata| accepted && (!span_only || metadata.is_span()));
+        let subscriber = registry()
+            .with(reporting.with_filter(filter))
+            .with(Identity::new().with_filter(LevelFilter::INFO));
+        let ctx = MetricContext {
+            table_id: Some("table-id".into()),
+            table_path: Some("memory:///table/".into()),
+            correlation_id: Some("".into()),
+            ..MetricContext::new(MetricId::new())
+        };
+        let mut report = CheckpointWriteReport::new(ctx.clone(), 7, checkpoint_type);
+        report.outcome = outcome;
+        report.duration_ns = 79;
+        report.planning_duration_ns = (stage >= 1).then_some(0);
+        report.execution_duration_ns = (stage >= 2).then_some(0);
+        report.validation_duration_ns = (stage >= 3).then_some(0);
+        report.num_plan_nodes = if stage >= 2 { 13 } else { 0 };
+        report.total_json_bytes = (stage >= 1).then_some(19);
+        report.total_parquet_bytes = (stage >= 1).then_some(30);
+        report.commit_start_version = (stage >= 1).then_some(1);
+        report.commit_end_version = (stage >= 1).then_some(2);
+        report.commit_total_size_bytes = (stage >= 1).then_some(0);
+        report.checkpoint = (stage >= 1).then(|| CheckpointMetrics {
+            version: 0,
+            root_footer_calls: 1,
+            duration_ns: 0,
+            source: Some(CheckpointSource::Resolved),
+            info: (stage >= 2).then(|| {
+                Arc::new(CheckpointInfo {
+                    checkpoint_type: SelectedCheckpointType::V1,
+                    leaf_checkpoint_schema: schema_ref! { nullable "private_schema_field": STRING },
+                    sidecars: vec![FileMeta {
+                        location: Url::parse("memory:///private-sidecar.parquet").unwrap(),
+                        last_modified: 0,
+                        size: 30,
+                    }]
+                    .into(),
+                    size_in_bytes: 30,
+                    last_checkpoint: Box::new(
+                        serde_json::from_value(json!({"version":0,"size":2})).unwrap(),
+                    ),
+                })
+            }),
+            ..Default::default()
+        });
+        report.num_actions = (stage >= 4).then_some(2);
+        report.num_add_files = (stage >= 4).then_some(0);
+        report.size_in_bytes = (stage >= 4).then_some(17);
+        report.hint_outcome = hint;
+        report.hint_duration_ns = (stage >= 4).then_some(0);
+        report.hint_serialized_size_bytes =
+            (stage >= 4 && hint != CheckpointHintWriteOutcome::SkippedNewer).then_some(0);
+        let display = report.to_string();
+        assert!(display.contains("duration_ns=79"));
+        assert!(display.contains(&format!("outcome={outcome}")));
+        assert!(!display.contains("private_schema_field"));
+        assert!(!display.contains("private-sidecar"));
+        assert!(!display.contains("MetricContext"));
+        // WHEN: this thread synchronously emits through the Registry and per-layer filter.
+        with_default(subscriber, || {
+            emit_checkpoint_write_completed(&report);
+        });
+        // THEN: one event for this attempt retains its outcome and duration, or is filtered out.
+        let events: Vec<_> = reporter
+            .events()
+            .into_iter()
+            .filter(|event| event.context().operation_id == ctx.operation_id)
+            .collect();
+        if !accepted {
+            assert!(events.is_empty());
+            return;
+        }
+        let [event] = events.as_slice() else {
+            panic!("expected one write report: {events:?}");
+        };
+        let (actual, failed) = match event {
+            MetricEvent::DeclarativeCheckpointWriteCompleted(actual) => (actual, false),
+            MetricEvent::DeclarativeCheckpointWriteFailed(actual) => (actual, true),
+            _ => panic!("expected a checkpoint write report: {events:?}"),
+        };
+        assert_eq!(events[0].context(), &ctx);
+        assert_eq!(actual.outcome, outcome);
+        assert_eq!(actual.duration_ns, 79);
+        assert_eq!(format!("{actual:?}"), format!("{report:?}"));
+        assert_eq!(
+            failed,
+            outcome != CheckpointWriteReportOutcome::Success,
+            "wrong callback kind for {outcome}: {event:?}"
+        );
+        let mut event = events[0].clone().into_failure();
+        event.set_duration_if_applicable(Duration::from_secs(5));
+        let MetricEvent::DeclarativeCheckpointWriteFailed(actual) = &event else {
+            panic!("expected failed report: {event:?}");
+        };
+        assert_eq!(format!("{actual:?}"), format!("{report:?}"));
+        assert_eq!(
+            format!("{:?}", event.clone().into_failure()),
+            format!("{event:?}")
+        );
+    }
+
+    #[rstest::rstest]
     fn scan_plan_completion_respects_filter_and_reload(
         #[values(false, true)] accepted: bool,
         #[values(false, true)] reload_wrapped: bool,
@@ -452,8 +624,8 @@ mod tests {
         #[values(0, 64)] schema_depth: usize,
         #[values(
             StatsOptions::none(),
-            StatsOptions::all_struct_with_extra_indexed(vec![crate::expressions::column_name!("nested", "a.b")]),
-            StatsOptions::struct_columns(vec![crate::expressions::column_name!("nested", "a.b")]),
+            StatsOptions::all_struct_with_extra_indexed(vec![column_name!("nested", "a.b")]),
+            StatsOptions::struct_columns(vec![column_name!("nested", "a.b")]),
         )]
         stats: StatsOptions,
     ) {
@@ -500,38 +672,38 @@ mod tests {
             outcome: ScanPlanOutcome::Plan,
             duration_ns: 17,
             num_plan_nodes: 3,
-            checkpoint: with_checkpoint.then(|| crate::metrics::CheckpointMetrics {
+            checkpoint: with_checkpoint.then(|| CheckpointMetrics {
                 version: 0,
                 info: Some(Arc::new(CheckpointInfo {
                     checkpoint_type: SelectedCheckpointType::V2,
                     leaf_checkpoint_schema: leaf_schema,
-                    sidecars: vec![crate::FileMeta {
-                        location: url::Url::parse("memory:///sidecar.parquet").unwrap(),
+                    sidecars: vec![FileMeta {
+                        location: Url::parse("memory:///sidecar.parquet").unwrap(),
                         last_modified: 23,
                         size: 13,
                     }]
                     .into(),
                     size_in_bytes: 30,
                     last_checkpoint: Box::new(
-                        serde_json::from_value(serde_json::json!({
+                        serde_json::from_value(json!({
                             "version": 0, "size": 2,
                         }))
                         .unwrap(),
                     ),
                 })),
-                source: Some(crate::metrics::CheckpointSource::Resolved),
+                source: Some(CheckpointSource::Resolved),
                 root_footer_calls: 2,
                 sidecar_footer_calls: 3,
                 metadata_query_calls: 4,
                 duration_ns: 5,
             }),
-            metadata_planning: crate::metrics::MetadataPlanningReport {
+            metadata_planning: MetadataPlanningReport {
                 stats,
                 partition_values: PartitionValuesOptions::with_struct()
                     .with_timestamp_timezone("UTC"),
                 read_collations: true,
                 has_filter: true,
-                replay_base: Some(crate::metrics::ReplayBase::Checkpoint),
+                replay_base: Some(ReplayBase::Checkpoint),
                 base_version: Some(0),
                 commit_start_version: Some(1),
                 commit_end_version: Some(2),
