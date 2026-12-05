@@ -115,11 +115,24 @@ impl CommitAction {
         self.timestamp
     }
 
-    pub(crate) fn protocol(&self) -> Option<&Protocol> {
+    /// The `Protocol` carried forward to this commit by [`super::CommitRange::commits`].
+    ///
+    /// In an ascending iteration this is the protocol of the newest commit of the range, up to
+    /// and including this one, that holds a `protocol` action; before any such commit it is the
+    /// seed snapshot's protocol when the iteration was given one, and `None` otherwise. A
+    /// connector can therefore tell, without reading any action itself, whether a commit of a
+    /// range changed the table's protocol: in an unseeded range the value is `Some` from the
+    /// first commit that holds a `protocol` action onward.
+    pub fn protocol(&self) -> Option<&Protocol> {
         self.protocol.as_ref()
     }
 
-    pub(crate) fn metadata(&self) -> Option<&Metadata> {
+    /// The `Metadata` carried forward to this commit by [`super::CommitRange::commits`].
+    ///
+    /// The counterpart of [`Self::protocol`] for the `metaData` action: the metadata of the
+    /// newest commit of the range, up to and including this one, that holds one; the seed
+    /// snapshot's before any such commit when a seed was given; `None` otherwise.
+    pub fn metadata(&self) -> Option<&Metadata> {
         self.metadata.as_ref()
     }
 
