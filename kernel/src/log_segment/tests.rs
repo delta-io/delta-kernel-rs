@@ -3703,21 +3703,19 @@ fn checkpoint_hint_sidecar_file_schema_resolution(
     }
 }
 
-/// Checkpoint schema resolution uses the `_last_checkpoint` schema only when the hint's version
-/// matches [`LogSegment::checkpoint_version`]. Otherwise the parquet footer is read.
+/// Classic checkpoint schema resolution reads the current footer even when the hint version matches.
 #[rstest]
-#[case::hint_matches_checkpoint(1, true)]
-#[case::hint_newer_than_checkpoint(99, false)]
-#[case::hint_older_than_checkpoint(0, false)]
+#[case::hint_matches_checkpoint(1)]
+#[case::hint_newer_than_checkpoint(99)]
+#[case::hint_older_than_checkpoint(0)]
 #[tokio::test]
 async fn test_get_file_actions_schema_v1_parquet_with_hint(
     #[case] hint_version: u64,
-    #[case] expect_hint_schema_used: bool,
 ) -> KernelResult<()> {
+    // GIVEN: a classic checkpoint footer and a hint describing a different schema.
     let (store, log_root) = new_in_memory_store();
     let engine = SyncEngine::new_with_store(store.clone());
 
-    // Build a checkpoint with an initial v1 schema
     let v1_schema = COMMIT_READ_SCHEMA.clone();
     add_checkpoint_to_store(
         &store,
@@ -3734,7 +3732,6 @@ async fn test_get_file_actions_schema_v1_parquet_with_hint(
         nullable "metadata": {},
     };
 
-    // Build a commit that uses v1 checkpoint and a hint that describes a different schema
     let commit_v2_path = log_root.join("00000000000000000002.json")?.to_string();
     let commit_v2 = create_log_path(&commit_v2_path);
     let log_segment = LogSegment::try_new(
@@ -3753,33 +3750,18 @@ async fn test_get_file_actions_schema_v1_parquet_with_hint(
         }),
     )?;
 
-    // Verify that checkpoint_schema only returns schema if it is valid
+    // WHEN: resolving the file-action schema for this classic checkpoint.
+    let (schema, sidecars) = log_segment.get_file_actions_schema_and_sidecars(&engine)?;
+
+    // THEN: the current footer wins regardless of the hint's version.
     assert_eq!(log_segment.checkpoint_version, Some(1));
     assert_eq!(log_segment.end_version, 2);
-    if expect_hint_schema_used {
-        assert_eq!(
-            log_segment.checkpoint_hint_schema().as_ref(),
-            Some(&hint_schema)
-        );
-    } else {
-        assert!(
-            log_segment.checkpoint_hint_schema().is_none(),
-            "hint should not have been returned since version does not match checkpoint_version"
-        );
-    }
-
-    // Verify that get_file_actions_schema_and_sidecars returns appropriate schema based on hint
-    // version
-    let (schema, sidecars) = log_segment.get_file_actions_schema_and_sidecars(&engine)?;
-    let schema = schema.expect("V1 checkpoint should yield a file actions schema");
-    if expect_hint_schema_used {
-        assert_eq!(schema, hint_schema, "should use hint when versions match");
-    } else {
-        assert_eq!(
-            schema, v1_schema,
-            "should read schema from parquet footer when versions mismatch"
-        );
-    }
+    assert!(log_segment.checkpoint_hint_schema().is_none());
+    assert_eq!(
+        schema,
+        Some(v1_schema),
+        "classic roots require the current footer"
+    );
     assert!(sidecars.is_empty(), "V1 checkpoint should have no sidecars");
 
     Ok(())
