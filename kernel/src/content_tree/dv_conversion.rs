@@ -90,10 +90,9 @@ pub(crate) static ADD_DV_HELPER_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 ///
 /// The descriptor is null for every entry [`AddDeletionVectorColumns`] pushed as null, and is
 /// otherwise built from the entry validated by [`AddDeletionVectorColumns::try_push`]. Evaluation
-/// fails if any entry with a deletion vector, including one the caller drops, has an offset or
-/// Delta size that does not fit the descriptor's i32 fields. A relative location becomes a
-/// `PersistedUnencodedRelative` (`'r'`) descriptor; an absolute one becomes `PersistedAbsolute`
-/// (`'p'`).
+/// fails if an entry with a deletion vector has an offset or Delta size that does not fit the
+/// descriptor's i32 fields. A relative location becomes a `PersistedUnencodedRelative` (`'r'`)
+/// descriptor; an absolute one becomes `PersistedAbsolute` (`'p'`).
 pub(crate) fn add_deletion_vector_expression() -> Expression {
     let dv_field = |field: &str| Expression::column([DV_INFO, field]);
     // Only the storage type and an absolute location's percent-encoding need per-row work, so only
@@ -115,7 +114,7 @@ pub(crate) fn add_deletion_vector_expression() -> Expression {
         ],
         // Keyed off the storage type helper, not `deletionVector`: row visitors read leaves
         // without the parent's null mask, so the descriptor must be null exactly where its
-        // `storageType` leaf is, including for entries the caller drops.
+        // `storageType` leaf is.
         Expression::from(Expression::column([DV_STORAGE_TYPE_HELPER]).is_not_null()),
     );
     // Engines need not null out the leaves of a null `deletionVector` struct, and CASE evaluates a
