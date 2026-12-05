@@ -228,6 +228,8 @@ async fn checkpoint_invalid_result_leaves_hint_unchanged() -> Result<(), Box<dyn
         hint_writes: AtomicUsize::new(0),
     });
     let engine = DelegatingEngine::new(Arc::new(inner)).with_plan_executor(executor.clone());
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
 
     // WHEN: the public write API receives the inconsistent completed result.
     let error = writer.write_declarative_checkpoint(&engine).unwrap_err();
@@ -237,6 +239,24 @@ async fn checkpoint_invalid_result_leaves_hint_unchanged() -> Result<(), Box<dyn
     assert_eq!(executor.hint_writes.load(Ordering::SeqCst), 0);
     assert_eq!(file_bytes(&engine, &hint_path)?, previous);
     assert!(!file_bytes(&engine, &writer.checkpoint_path()?)?.is_empty());
+    let events = super::write_tests::checkpoint_write_events(&reporter);
+    let [MetricEvent::DeclarativeCheckpointWriteFailed(report)] = events.as_slice() else {
+        panic!("expected one failed write report: {events:?}")
+    };
+    assert_eq!(
+        report.outcome,
+        CheckpointWriteReportOutcome::ValidationError
+    );
+    assert!(report.validation_duration_ns.is_some());
+    assert_eq!(report.hint_duration_ns, None);
+    assert_eq!(
+        (
+            report.num_actions,
+            report.num_add_files,
+            report.size_in_bytes
+        ),
+        (None, None, None)
+    );
     Ok(())
 }
 
