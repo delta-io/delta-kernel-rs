@@ -29,6 +29,8 @@ use crate::engine::DelegatingEngine;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::sync::SyncEngine;
 use crate::log_replay::HasSelectionVector;
+#[cfg(feature = "declarative-plans")]
+use crate::metrics::{CheckpointHintWriteOutcome, CheckpointWriteReportOutcome, MetricEvent};
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 use crate::object_store::path::Path;
@@ -37,6 +39,8 @@ use crate::table_features::TableFeature;
 use crate::transaction::UpdateTableOperation;
 use crate::transaction::create_table::create_table;
 use crate::unit_test_utils::Action;
+#[cfg(feature = "declarative-plans")]
+use crate::unit_test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::unit_test_utils::{
     adaptive_metadata_table_configuration, test_schema_flat_with_column_mapping,
@@ -1116,9 +1120,44 @@ async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer(
     assert_eq!(snapshot_v1.log_segment().last_checkpoint_version(), Some(2));
     let hint_path = Path::from("_delta_log/_last_checkpoint");
     let previous_hint = store.get(&hint_path).await.unwrap().bytes().await.unwrap();
-    write_v1_checkpoint(&snapshot_v1, &engine, declarative)?;
+    #[cfg(feature = "declarative-plans")]
+    let reporter = declarative.then(|| Arc::new(CapturingReporter::default()));
+    {
+        #[cfg(feature = "declarative-plans")]
+        let _guard = reporter
+            .as_ref()
+            .map(|reporter| install_thread_local_metrics_reporter(reporter.clone()));
+        write_v1_checkpoint(&snapshot_v1, &engine, declarative)?;
+    }
 
     // THEN: the checkpoint exists and every byte of the newer hint is unchanged.
+    #[cfg(feature = "declarative-plans")]
+    if let Some(reporter) = reporter {
+        let events: Vec<_> = reporter
+            .events()
+            .into_iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    MetricEvent::DeclarativeCheckpointWriteCompleted(_)
+                        | MetricEvent::DeclarativeCheckpointWriteFailed(_)
+                )
+            })
+            .collect();
+        let [MetricEvent::DeclarativeCheckpointWriteCompleted(report)] = events.as_slice() else {
+            panic!("expected one successful write report: {events:?}")
+        };
+        assert_eq!(report.outcome, CheckpointWriteReportOutcome::Success);
+        assert_eq!(
+            report.hint_outcome,
+            CheckpointHintWriteOutcome::SkippedNewer
+        );
+        assert!(report.num_actions.is_some());
+        assert!(report.num_add_files.is_some());
+        assert!(report.size_in_bytes.is_some());
+        assert!(report.hint_duration_ns.is_some());
+        assert_eq!(report.hint_serialized_size_bytes, None);
+    }
     assert_eq!(
         store.get(&hint_path).await.unwrap().bytes().await.unwrap(),
         previous_hint,
