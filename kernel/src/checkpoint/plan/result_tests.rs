@@ -27,7 +27,7 @@ fn result_rows() -> KernelResult<Vec<Value>> {
     })])
 }
 
-fn result_batch(rows: &[Value]) -> KernelResult<RecordBatch> {
+pub(super) fn result_batch(rows: &[Value]) -> KernelResult<RecordBatch> {
     // Allow malformed required values to reach the typed result decoder.
     let mut fields = Vec::new();
     for field in CheckpointResult::schema_ref().fields() {

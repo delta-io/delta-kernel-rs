@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ::test_utils::table_builder::{LogState, TestTableBuilder};
 use rstest::rstest;
@@ -9,13 +10,15 @@ use super::{CHECKPOINT_SCHEMA_THRESHOLD, CheckpointResult};
 use crate::arrow::array::StringArray;
 use crate::checkpoint::CheckpointWriter;
 use crate::checkpoint::tests::assert_checkpoint_integrity_error;
+use crate::engine::DelegatingEngine;
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::arrow_utils::parse_json_impl;
 use crate::engine::sync::SyncEngine;
 use crate::expressions::TryFromStructRows;
 use crate::last_checkpoint_hint::LastCheckpointHint;
+use crate::plans::{IoOperation, Operation, PlanExecutor, PlanResult};
 use crate::schema::{DataType, StructField, StructType, ToSchema, schema_ref};
-use crate::{EngineData, KernelResult, Snapshot};
+use crate::{Engine, EngineData, KernelResult, Snapshot};
 
 fn result_rows(writer: &CheckpointWriter) -> KernelResult<[Value; 1]> {
     Ok([json!({
@@ -89,8 +92,7 @@ fn checkpoint_statistics_decoder_validates_counts_and_root(
             message,
         );
     } else {
-        validation?;
-        let stats = result.statistics;
+        let stats = validation?;
         assert_eq!(stats.num_actions, counts[0]);
         assert_eq!(stats.num_of_add_files, counts[1]);
         assert_eq!(stats.size_in_bytes, counts[2]);
@@ -189,6 +191,7 @@ fn checkpoint_schema_respects_length_limit(
     let writer = snapshot.create_checkpoint_writer(&engine)?;
     // WHEN: the result becomes a hint at this schema-size boundary.
     let hint = checkpoint_result(result_rows(&writer)?)?
+        .validate(writer.snapshot.version(), &writer.checkpoint_path()?)?
         .into_last_checkpoint_hint(writer.snapshot.version(), schema.clone())?;
     // THEN: schemas at the inclusive limit are retained, including non-ASCII field names.
     assert_eq!(hint.checkpoint_schema, included.then_some(schema));
@@ -216,4 +219,58 @@ async fn checkpoint_preserves_a_newer_hint() -> Result<(), Box<dyn std::error::E
     assert!(!file_bytes(&engine, &writer.checkpoint_path()?)?.is_empty());
     assert_eq!(file_bytes(&engine, &hint_path)?, previous_hint);
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_invalid_result_leaves_hint_unchanged() -> Result<(), Box<dyn std::error::Error>>
+{
+    // GIVEN: an existing hint and an executor returning duplicate protocol counts after writing.
+    let (_table, snapshot, inner) = checkpoint_table("predecessor", None)?;
+    let writer = snapshot.create_checkpoint_writer(&inner)?;
+    let hint_path = LastCheckpointHint::path(&writer.snapshot.log_segment().log_root)?;
+    let previous = file_bytes(&inner, &hint_path)?;
+    let mut rows = result_rows(&writer)?;
+    rows[0]["numProtocols"] = json!(2);
+    let executor = Arc::new(InvalidCheckpointResult {
+        inner: inner.require_plan_executor()?,
+        rows,
+        hint_writes: AtomicUsize::new(0),
+    });
+    let engine = DelegatingEngine::new(Arc::new(inner)).with_plan_executor(executor.clone());
+
+    // WHEN: the public write API receives the inconsistent completed result.
+    let error = writer.write_declarative_checkpoint(&engine).unwrap_err();
+
+    // THEN: the data remains, but validation prevents any hint write.
+    assert_checkpoint_integrity_error(error, writer.snapshot.version(), "received protocol=2");
+    assert_eq!(executor.hint_writes.load(Ordering::SeqCst), 0);
+    assert_eq!(file_bytes(&engine, &hint_path)?, previous);
+    assert!(!file_bytes(&engine, &writer.checkpoint_path()?)?.is_empty());
+    Ok(())
+}
+
+struct InvalidCheckpointResult {
+    inner: Arc<dyn PlanExecutor>,
+    rows: [Value; 1],
+    hint_writes: AtomicUsize,
+}
+
+impl PlanExecutor for InvalidCheckpointResult {
+    fn execute_op(&self, op: Operation) -> KernelResult<PlanResult> {
+        let checkpoint_result = matches!(&op, Operation::QueryPlan(plan)
+            if plan.schema == *CheckpointResult::schema_ref());
+        if matches!(&op, Operation::IoOperation(IoOperation::WriteBytes { .. })) {
+            self.hint_writes.fetch_add(1, Ordering::SeqCst);
+        }
+        let result = self.inner.execute_op(op)?;
+        if checkpoint_result && let PlanResult::Data(batches) = result {
+            for batch in batches {
+                batch?;
+            }
+            let batch = super::result_tests::result_batch(&self.rows)?;
+            let data = Box::new(ArrowEngineData::new(batch)) as Box<dyn EngineData>;
+            return Ok(PlanResult::Data(Box::new(std::iter::once(Ok(data)))));
+        }
+        Ok(result)
+    }
 }

@@ -34,8 +34,9 @@ impl CheckpointWriter {
         let executor = engine.require_plan_executor()?;
         let (plan, checkpoint_schema) = self.checkpoint_plan(engine)?;
         let checkpoint_result: CheckpointResult = executor.execute_plan_into(plan)?;
-        checkpoint_result.validate(self.snapshot.version(), &self.checkpoint_path()?)?;
-        self.write_checkpoint_hint(executor.as_ref(), checkpoint_result, checkpoint_schema)
+        let statistics =
+            checkpoint_result.validate(self.snapshot.version(), &self.checkpoint_path()?)?;
+        self.write_checkpoint_hint(executor.as_ref(), statistics, checkpoint_schema)
     }
 
     /// Builds the rows for a single-part V1 checkpoint.
@@ -82,7 +83,7 @@ impl CheckpointWriter {
     fn write_checkpoint_hint(
         &self,
         executor: &dyn PlanExecutor,
-        result: CheckpointResult,
+        statistics: LastCheckpointHintStats,
         checkpoint_schema: SchemaRef,
     ) -> Result<()> {
         if self
@@ -93,7 +94,8 @@ impl CheckpointWriter {
         {
             return Ok(());
         }
-        let hint = result.into_last_checkpoint_hint(self.snapshot.version(), checkpoint_schema)?;
+        let hint =
+            statistics.into_last_checkpoint_hint(self.snapshot.version(), checkpoint_schema)?;
         let bytes = serde_json::to_vec(&hint).map_err(KernelError::from)?;
         executor
             .execute_op(Operation::IoOperation(IoOperation::write_bytes(
@@ -183,8 +185,15 @@ struct FileMetaRaw {
 }
 
 #[derive(delta_kernel_derive::ToSchema, delta_kernel_derive::TryFromStructData)]
+struct CheckpointStatisticsRaw {
+    num_actions: i64,
+    size_in_bytes: i64,
+    num_of_add_files: i64,
+}
+
+#[derive(delta_kernel_derive::ToSchema, delta_kernel_derive::TryFromStructData)]
 struct CheckpointResult {
-    statistics: LastCheckpointHintStats,
+    statistics: CheckpointStatisticsRaw,
     root: FileMetaRaw,
     protocol: Protocol,
     meta_data: Metadata,
@@ -193,7 +202,7 @@ struct CheckpointResult {
 }
 
 impl CheckpointResult {
-    fn validate(&self, version: Version, expected_root: &Url) -> Result<FileMeta> {
+    fn validate(self, version: Version, expected_root: &Url) -> Result<LastCheckpointHintStats> {
         let _ = (&self.protocol, &self.meta_data);
         if self.num_protocols != 1 || self.num_metadata != 1 {
             return Err(DeltaError::log_failed_integrity(
@@ -205,7 +214,12 @@ impl CheckpointResult {
             )
             .into());
         }
-        self.statistics.validate(version)?;
+        let statistics = LastCheckpointHintStats {
+            num_actions: self.statistics.num_actions,
+            size_in_bytes: self.statistics.size_in_bytes,
+            num_of_add_files: self.statistics.num_of_add_files,
+        };
+        statistics.validate(version)?;
         let root = FileMeta::new(
             Url::parse(&self.root.location).map_err(KernelError::from)?,
             self.root.last_modified,
@@ -221,31 +235,32 @@ impl CheckpointResult {
             )
             .into());
         }
-        if self.statistics.size_in_bytes != self.root.size {
+        if statistics.size_in_bytes != self.root.size {
             return Err(DeltaError::log_failed_integrity(
                 version,
                 "Checkpoint byte count does not match root file",
             )
             .into());
         }
-        Ok(root)
+        Ok(statistics)
     }
+}
 
+impl LastCheckpointHintStats {
     fn into_last_checkpoint_hint(
         self,
         version: Version,
         checkpoint_schema: SchemaRef,
     ) -> KernelResult<LastCheckpointHint> {
-        let stats = &self.statistics;
         let schema_json = serde_json::to_string(&checkpoint_schema)?;
         let checkpoint_schema = (schema_json.encode_utf16().count() <= CHECKPOINT_SCHEMA_THRESHOLD)
             .then_some(checkpoint_schema);
         Ok(LastCheckpointHint {
             version,
-            size: stats.num_actions,
+            size: self.num_actions,
             parts: None,
-            size_in_bytes: Some(stats.size_in_bytes),
-            num_of_add_files: Some(stats.num_of_add_files),
+            size_in_bytes: Some(self.size_in_bytes),
+            num_of_add_files: Some(self.num_of_add_files),
             checkpoint_schema,
             checksum: None,
             tags: None,
