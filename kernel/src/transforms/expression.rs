@@ -4,8 +4,8 @@ use std::sync::Arc;
 use crate::expressions::{
     BinaryExpression, BinaryPredicate, CaseWhenExpression, CastExpression, ColumnName, Expression,
     ExpressionRef, ExpressionStructPatch, JunctionPredicate, MapToStructExpression,
-    OpaqueExpression, OpaquePredicate, ParseJsonExpression, Predicate, Scalar, UnaryExpression,
-    UnaryPredicate, VariadicExpression,
+    MumblingBitmapContainsPredicate, OpaqueExpression, OpaquePredicate, ParseJsonExpression,
+    Predicate, Scalar, UnaryExpression, UnaryPredicate, VariadicExpression,
 };
 use crate::transforms::{
     Carrier, carrier_into_inner_opt, carrier_try_none, map_owned_children_or_else,
@@ -217,6 +217,16 @@ pub trait ExpressionTransform<'a> {
         self.recurse_into_pred_junction(pred)
     }
 
+    /// Called for each Mumbling bitmap lookup encountered during the traversal. The
+    /// provided implementation just forwards to
+    /// [`Self::recurse_into_pred_mumbling_bitmap_contains`].
+    fn transform_pred_mumbling_bitmap_contains(
+        &mut self,
+        pred: &'a MumblingBitmapContainsPredicate,
+    ) -> Self::Output<MumblingBitmapContainsPredicate> {
+        self.recurse_into_pred_mumbling_bitmap_contains(pred)
+    }
+
     /// Called for each opaque predicate encountered during the traversal. The provided
     /// implementation just forwards to [`Self::recurse_into_pred_opaque`].
     fn transform_pred_opaque(
@@ -323,6 +333,10 @@ pub trait ExpressionTransform<'a> {
                 let child = self.transform_pred_junction(j);
                 map_owned_or_else(pred, child, |j| Predicate::junction(j.op, j.preds))
             }
+            Predicate::MumblingBitmapContains(m) => {
+                let child = self.transform_pred_mumbling_bitmap_contains(m);
+                map_owned_or_else(pred, child, Predicate::MumblingBitmapContains)
+            }
             Predicate::Opaque(o) => {
                 let child = self.transform_pred_opaque(o);
                 map_owned_or_else(pred, child, Predicate::Opaque)
@@ -409,6 +423,15 @@ pub trait ExpressionTransform<'a> {
         let right = self.transform_expr(&b.right);
         let f = |(left, right)| BinaryPredicate::new(b.op, left, right);
         map_owned_pair_or_else(b, left, right, f)
+    }
+
+    /// Recursively transforms the looked-up value of a Mumbling bitmap lookup (unary).
+    fn recurse_into_pred_mumbling_bitmap_contains(
+        &mut self,
+        m: &'a MumblingBitmapContainsPredicate,
+    ) -> Self::Output<MumblingBitmapContainsPredicate> {
+        let value = self.transform_expr(m.value());
+        map_owned_or_else(m, value, |value| m.with_value(value))
     }
 
     /// Recursively transforms a unary expression's child (unary).
@@ -597,6 +620,13 @@ impl<'a> ExpressionTransform<'a> for ExpressionDepthChecker {
         self.depth_limited(Self::recurse_into_pred_binary, pred)
     }
 
+    fn transform_pred_mumbling_bitmap_contains(
+        &mut self,
+        pred: &'a MumblingBitmapContainsPredicate,
+    ) -> KernelResult<()> {
+        self.depth_limited(Self::recurse_into_pred_mumbling_bitmap_contains, pred)
+    }
+
     fn transform_pred_junction(&mut self, pred: &'a JunctionPredicate) -> KernelResult<()> {
         self.depth_limited(Self::recurse_into_pred_junction, pred)
     }
@@ -633,6 +663,7 @@ mod tests {
         DirectDataSkippingPredicateEvaluator, DirectPredicateEvaluator,
         IndirectDataSkippingPredicateEvaluator,
     };
+    use crate::mumbling::tests::encode_positions;
     use crate::schema::{DataType, StructType, schema_ref};
 
     #[derive(Debug, PartialEq)]
@@ -811,6 +842,19 @@ mod tests {
             matches!(result, Some(Cow::Borrowed(_))),
             expected.as_ref() == Some(&input)
         );
+    }
+
+    #[rstest::rstest]
+    fn test_transform_pred_mumbling_bitmap_contains_keeps_bitmap(
+        #[values(Some("new_col"), None)] replacement: Option<&'static str>,
+    ) {
+        let lookup = |name: &str| {
+            Pred::try_mumbling_bitmap_contains(encode_positions(&[1]), Expr::column([name]))
+                .unwrap()
+        };
+        let input = lookup("old_col");
+        let result = ColumnReplacer(replacement).transform_pred(&input);
+        assert_eq!(result.as_deref(), replacement.map(lookup).as_ref());
     }
 
     #[test]

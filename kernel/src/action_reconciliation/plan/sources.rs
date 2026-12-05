@@ -110,7 +110,7 @@ pub(crate) fn commit_arm(
 ) -> KernelResult<PlanBuilder> {
     let commit_files = match base_version {
         Some(version) => log_segment
-            .segment_after_version(version)
+            .segment_after_version(version)?
             .commit_cover_version_tagged_scan_files(use_compactions)?,
         None => log_segment.commit_cover_version_tagged_scan_files(use_compactions)?,
     };
@@ -269,10 +269,7 @@ mod tests {
             )?
             .location;
             let storage = engine.storage_handler();
-            let data = storage
-                .read_files(vec![(checkpoint.location.location.clone(), None)])?
-                .next()
-                .unwrap()?;
+            let data = storage.read_small_file((checkpoint.location.location.clone(), None))?;
             storage.put(&path, data, false)?;
             *checkpoint = ParsedLogPath::new(storage.head(&path)?).unwrap();
         }

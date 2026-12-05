@@ -43,9 +43,9 @@ use delta_kernel_derive::internal_api;
 use url::Url;
 
 use super::ir::nodes::{
-    Aggregate, AggregateBuilder, DynamicScan, FILE_META_SCHEMA, FileType, Filter, Operator,
-    PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, UnionAll, Values,
-    WriteJson, WriteParquet,
+    Aggregate, AggregateBuilder, DynamicScan, FILE_META_SCHEMA, FileType, Filter, JoinKey,
+    Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, UnionAll,
+    Values, WriteJson, WriteParquet,
 };
 use super::ir::plan::{Plan, PlanNode};
 use crate::expressions::{ColumnName, Expression, ExpressionRef, PredicateRef, Scalar, StructData};
@@ -583,7 +583,8 @@ impl PlanBuilder {
         self.aggregate(aggs(builder))
     }
 
-    /// Append exclusive prefixes of `input` as a new LONG column named `output`. See [`PrefixSum`].
+    /// Append exclusive prefixes of `input` as a new LONG column named `output`, starting at
+    /// `start` (`0` if `None`). See [`PrefixSum`].
     ///
     /// Over an absent input the result stays absent (with the prefix-sum output schema).
     ///
@@ -605,7 +606,7 @@ impl PlanBuilder {
     ///     schema,
     ///     vec![vec!["a".into(), 10i64.into()], vec!["b".into(), 5i64.into()]],
     /// )?
-    /// .prefix_sum(column_name!("numRecords"), "offset")?
+    /// .prefix_sum(column_name!("numRecords"), "offset", None)?
     /// .build()?;
     /// # Ok::<(), delta_kernel::KernelError>(())
     /// ```
@@ -613,8 +614,10 @@ impl PlanBuilder {
         self,
         input: impl Into<ColumnName>,
         output: impl Into<String>,
+        start: Option<i64>,
     ) -> KernelResult<Self> {
-        let prefix_sum = PrefixSum::try_new(self.schema(), input, output)?;
+        let prefix_sum =
+            PrefixSum::try_new(self.schema(), input, output)?.with_start(start.unwrap_or_default());
         let schema = Arc::clone(&prefix_sum.schema);
         Ok(self.unary_op_or_absent(schema, prefix_sum))
     }
@@ -624,8 +627,8 @@ impl PlanBuilder {
     ///
     /// Keys are columns (e.g. [`column_name!`](crate::expressions::column_name)), matched pairwise.
     ///
-    /// Produces an error when the probe and build key counts differ, or a probe/build key is absent
-    /// from its input schema.
+    /// Produces an error when the probe and build key counts differ, or a key pair does not form a
+    /// valid [`JoinKey`] (see [`JoinKey::try_new`]).
     ///
     /// # Example
     /// ```
@@ -677,8 +680,17 @@ impl PlanBuilder {
                 build_keys.len(),
             )));
         }
+        // Resolve the keys first so a missing column names its side and lists that side's schema;
+        // `JoinKey::try_new` then checks the key types.
         check_columns_resolve(self.schema(), &probe_keys, "join probe")?;
         check_columns_resolve(build.schema(), &build_keys, "join build")?;
+        let keys = probe_keys
+            .into_iter()
+            .zip(build_keys)
+            .map(|(probe_key, build_key)| {
+                JoinKey::try_new(probe_key, build_key, self.schema(), build.schema())
+            })
+            .collect::<KernelResult<_>>()?;
         // An uninhabited probe always produces an uninhabited result; forward it unchanged.
         let PlanBuilderRoot::Present(probe) = self.0 else {
             return Ok(self);
@@ -692,11 +704,7 @@ impl PlanBuilder {
             }
             PlanBuilderRoot::Absent(_) => return Ok(Self::absent(Arc::clone(&probe.schema))),
         };
-        let node = SemiJoin {
-            inverted,
-            probe_keys,
-            build_keys,
-        };
+        let node = SemiJoin { inverted, keys };
         let schema = Arc::clone(&probe.schema);
         Ok(Self::present(schema, node, vec![probe, build]))
     }
@@ -858,7 +866,9 @@ mod tests {
     use crate::FileMeta;
     use crate::actions::deletion_vector::DeletionVectorDescriptor;
     use crate::expressions::{Expression, Predicate, col, column_name, expr, lit};
-    use crate::plans::ir::nodes::{Agg, FileType, StatsAgg};
+    use crate::plans::ir::nodes::{Agg, FileType, JoinKeyField, JoinKeyType, StatsAgg};
+    #[cfg(feature = "udt-in-dev")]
+    use crate::schema::UserDefinedType;
     use crate::schema::{
         ArrayType, DataType, MapType, MetadataColumnSpec, StructField, StructType, schema,
         schema_ref,
@@ -904,6 +914,12 @@ mod tests {
     /// The absent (uninhabited) relation over `id_schema`.
     fn absent_src() -> PlanBuilder {
         absent_over(id_schema())
+    }
+
+    /// Joins two `{ k: key_type }` sources on `k`, so the key type alone decides acceptance.
+    fn self_join_on(key_type: DataType) -> KernelResult<PlanBuilder> {
+        let schema = Arc::new(StructType::try_new([StructField::nullable("k", key_type)])?);
+        vals(Arc::clone(&schema)).semi_join(vals(schema), [column_name!("k")], [column_name!("k")])
     }
 
     /// Build `builder` and assert its nodes match `expected` one-for-one in order, each described
@@ -1247,13 +1263,13 @@ mod tests {
     })]
     #[case::grouped_aggregate(absent_src().aggregate(
         Aggregate::group_by(part_schema(), [column_name!("id")]).max(column_name!("part"))))]
-    #[case::prefix_sum(absent_over(x_schema()).prefix_sum(column_name!("x"), "offset"))]
+    #[case::prefix_sum(absent_over(x_schema()).prefix_sum(column_name!("x"), "offset", None))]
     #[case::semi_join_absent_build(
         vals(id_schema()).semi_join(absent_src(), [column_name!("id")], [column_name!("id")]))]
     #[case::semi_join_absent_probe(
-        absent_src().semi_join(vals(x_schema()), [column_name!("id")], [column_name!("x")]))]
+        absent_src().semi_join(vals(id_schema()), [column_name!("id")], [column_name!("id")]))]
     #[case::anti_join_absent_probe(
-        absent_src().anti_join(vals(x_schema()), [column_name!("id")], [column_name!("x")]))]
+        absent_src().anti_join(vals(id_schema()), [column_name!("id")], [column_name!("id")]))]
     #[case::union_all_of_absent(PlanBuilder::union_all([absent_src(), absent_src()]))]
     fn collapses_to_absent(#[case] builder: KernelResult<PlanBuilder>) -> KernelResult<()> {
         assert!(builder?.build_opt()?.is_none()); // absent has no plan to run
@@ -1296,6 +1312,81 @@ mod tests {
         )?;
         assert_plan(anti, &[(&[], "values")]);
         Ok(())
+    }
+
+    #[test]
+    fn semi_join_records_struct_key_type_ignoring_nested_nullability() -> KernelResult<()> {
+        // GIVEN: struct keys shaped like kernel's replay action key, whose nested fields are
+        // nullable on the probe side and non-nullable on the build side.
+        let probe = schema_ref! {
+            nullable "key": {
+                nullable "path": STRING,
+                nullable "dv": { nullable "offset": INTEGER },
+                nullable "metadata": BOOLEAN,
+            },
+        };
+        let build = schema_ref! {
+            nullable "key": {
+                not_null "path": STRING,
+                not_null "dv": { not_null "offset": INTEGER },
+                not_null "metadata": BOOLEAN,
+            },
+        };
+
+        // WHEN: the two sides are semi-joined on the struct key.
+        let join =
+            vals(probe).semi_join(vals(build), [column_name!("key")], [column_name!("key")])?;
+
+        // THEN: the join is accepted and records the struct's fields, in order, as its key type.
+        let plan = assert_plan(
+            join,
+            &[(&[], "values"), (&[], "values"), (&[0, 1], "semi_join")],
+        );
+        let Operator::SemiJoin(node) = &plan.nodes[2].op else {
+            panic!("expected SemiJoin");
+        };
+        let field = |name: &str, key_type| JoinKeyField {
+            name: name.to_string(),
+            key_type,
+        };
+        let dv = JoinKeyType::Struct(vec![field("offset", JoinKeyType::Integer)]);
+        let expected = JoinKeyType::Struct(vec![
+            field("path", JoinKeyType::String),
+            field("dv", dv),
+            field("metadata", JoinKeyType::Boolean),
+        ]);
+        assert_eq!(node.keys.len(), 1);
+        assert_eq!(node.keys[0].key_type(), &expected);
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::boolean(DataType::BOOLEAN, JoinKeyType::Boolean)]
+    #[case::byte(DataType::BYTE, JoinKeyType::Byte)]
+    #[case::short(DataType::SHORT, JoinKeyType::Short)]
+    #[case::integer(DataType::INTEGER, JoinKeyType::Integer)]
+    #[case::long(DataType::LONG, JoinKeyType::Long)]
+    #[case::string(DataType::STRING, JoinKeyType::String)]
+    fn semi_join_records_primitive_key_type(
+        #[case] data_type: DataType,
+        #[case] expected: JoinKeyType,
+    ) -> KernelResult<()> {
+        let plan = self_join_on(data_type)?.build()?;
+        let Operator::SemiJoin(node) = &plan.nodes[2].op else {
+            panic!("expected SemiJoin");
+        };
+        assert_eq!(node.keys[0].key_type(), &expected);
+        Ok(())
+    }
+
+    #[cfg(feature = "udt-in-dev")]
+    #[test]
+    fn semi_join_rejects_user_defined_key_type() {
+        let udt = UserDefinedType::try_new(DataType::STRING, HashMap::new()).unwrap();
+        assert_result_error_with_message(
+            self_join_on(udt.into()),
+            "is not a supported join key type",
+        );
     }
 
     /// `aggregate` outputs the group keys followed by the aggregate columns.
@@ -1374,9 +1465,14 @@ mod tests {
     }
 
     /// `prefix_sum` appends the exclusive-prefix column and records a unary PrefixSum node.
-    #[test]
-    fn prefix_sum_appends_output_column() -> KernelResult<()> {
-        let plan = vals(x_schema()).prefix_sum(column_name!("x"), "offset")?;
+    #[rstest::rstest]
+    #[case::default_start(None, 0)]
+    #[case::explicit_start(Some(7), 7)]
+    fn prefix_sum_appends_output_column(
+        #[case] start: Option<i64>,
+        #[case] expected_start: i64,
+    ) -> KernelResult<()> {
+        let plan = vals(x_schema()).prefix_sum(column_name!("x"), "offset", start)?;
         let schema = plan.schema();
         assert_eq!(
             schema
@@ -1391,6 +1487,7 @@ mod tests {
         };
         assert_eq!(node.input, column_name!("x"));
         assert_eq!(node.output, "offset");
+        assert_eq!(node.start, expected_start);
         Ok(())
     }
 
@@ -1478,19 +1575,23 @@ mod tests {
     }
 
     /// `semi_join`/`anti_join` mirror the probe schema, record `[probe, build]` inputs in order,
-    /// and set `inverted` accordingly.
+    /// pair each probe key with its build key in order, and set `inverted` accordingly.
     #[rstest::rstest]
     fn join_mirrors_probe_and_orders_inputs(
         #[values(false, true)] inverted: bool,
     ) -> KernelResult<()> {
-        let probe = vals(id_schema());
-        let build = vals(x_schema());
+        let probe_schema = schema_ref! { nullable "id": STRING, nullable "n": LONG };
+        let probe = vals(Arc::clone(&probe_schema));
+        // Differently named keys show the output schema comes from the probe side alone.
+        let build = vals(schema_ref! { nullable "key": STRING, nullable "m": LONG });
+        let probe_keys = [column_name!("id"), column_name!("n")];
+        let build_keys = [column_name!("key"), column_name!("m")];
         let joined = if inverted {
-            probe.anti_join(build, [column_name!("id")], [column_name!("x")])?
+            probe.anti_join(build, probe_keys, build_keys)?
         } else {
-            probe.semi_join(build, [column_name!("id")], [column_name!("x")])?
+            probe.semi_join(build, probe_keys, build_keys)?
         };
-        assert_eq!(joined.schema(), &id_schema());
+        assert_eq!(joined.schema(), &probe_schema);
 
         let plan = assert_plan(
             joined,
@@ -1500,6 +1601,14 @@ mod tests {
             panic!("expected SemiJoin");
         };
         assert_eq!(node.inverted, inverted);
+        let parts = |k: &JoinKey| (k.probe().clone(), k.build().clone(), k.key_type().clone());
+        assert_eq!(
+            Vec::from_iter(node.keys.iter().map(parts)),
+            [
+                (column_name!("id"), column_name!("key"), JoinKeyType::String),
+                (column_name!("n"), column_name!("m"), JoinKeyType::Long),
+            ]
+        );
         Ok(())
     }
 
@@ -1706,11 +1815,11 @@ mod tests {
     #[case::aggregate_unknown_group_by("not found in schema",
         || vals(id_schema()).aggregate(Aggregate::group_by(id_schema(), [column_name!("nope")]).max(column_name!("id"))))]
     #[case::prefix_sum_unknown_input("not found in schema",
-        || vals(x_schema()).prefix_sum(column_name!("nope"), "offset"))]
+        || vals(x_schema()).prefix_sum(column_name!("nope"), "offset", None))]
     #[case::prefix_sum_non_long("must be LONG",
-        || vals(id_schema()).prefix_sum(column_name!("id"), "offset"))]
+        || vals(id_schema()).prefix_sum(column_name!("id"), "offset", None))]
     #[case::prefix_sum_duplicate_output("Duplicate field name",
-        || vals(x_schema()).prefix_sum(column_name!("x"), "x"))]
+        || vals(x_schema()).prefix_sum(column_name!("x"), "x", None))]
     // union
     #[case::union_schema_disagrees("differing",
         || PlanBuilder::union_all([vals(id_schema()), vals(x_schema())]))]
@@ -1722,6 +1831,35 @@ mod tests {
         || vals(id_schema()).anti_join(vals(x_schema()), [column_name!("id")], [column_name!("nope")]))]
     #[case::join_key_arity("must match",
         || vals(id_schema()).semi_join(vals(x_schema()), [column_name!("id")], [column_name!("x"), column_name!("x")]))]
+    #[case::join_key_type_mismatch("key types must match exactly",
+        || vals(id_schema()).semi_join(vals(x_schema()), [column_name!("id")], [column_name!("x")]))]
+    #[case::anti_join_key_type_mismatch("key types must match exactly",
+        || vals(id_schema()).anti_join(vals(x_schema()), [column_name!("id")], [column_name!("x")]))]
+    #[case::join_key_integer_vs_long("key types must match exactly",
+        || vals(schema_ref! { nullable "i": INTEGER }).semi_join(vals(x_schema()), [column_name!("i")], [column_name!("x")]))]
+    #[case::join_build_key_unsupported("key `d` has type double; double is not a supported",
+        || vals(x_schema()).semi_join(vals(schema_ref! { nullable "d": DOUBLE }), [column_name!("x")], [column_name!("d")]))]
+    #[case::join_key_reordered_struct("key types must match exactly", || {
+        let probe = schema_ref! { nullable "s": { nullable "a": LONG, nullable "b": LONG } };
+        let build = schema_ref! { nullable "s": { nullable "b": LONG, nullable "a": LONG } };
+        vals(probe).semi_join(vals(build), [column_name!("s")], [column_name!("s")])
+    })]
+    #[case::join_key_float("float is not a supported join key type",
+        || self_join_on(DataType::FLOAT))]
+    #[case::join_key_double("double is not a supported join key type",
+        || self_join_on(DataType::DOUBLE))]
+    #[case::join_key_date("date is not a supported join key type", || self_join_on(DataType::DATE))]
+    #[case::join_key_array("array<string> is not a supported join key type",
+        || self_join_on(DataType::from(ArrayType::new(DataType::STRING, true))))]
+    #[case::join_key_struct_with_double("struct<f: double>; double is not a supported",
+        || self_join_on(DataType::from(schema! { nullable "f": DOUBLE })))]
+    #[case::join_key_map("map<string, string> is not a supported join key type",
+        || self_join_on(DataType::from(MapType::new(DataType::STRING, DataType::STRING, false))))]
+    #[case::join_key_variant("variant is not a supported join key type",
+        || self_join_on(DataType::unshredded_variant()))]
+    #[case::join_key_float_absent_probe("float is not a supported join key type",
+        || absent_over(schema_ref! { nullable "k": FLOAT }).semi_join(
+            vals(schema_ref! { nullable "k": FLOAT }), [column_name!("k")], [column_name!("k")]))]
     // dynamic scan file constants
     #[case::dynamic_scan_missing_source("`version`", || build_dynamic_scan_with_schemas(
         dynamic_scan_input_missing("version"),

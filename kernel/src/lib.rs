@@ -109,6 +109,7 @@ mod log_compaction;
 mod log_path;
 mod log_reader;
 pub mod metrics;
+pub(crate) mod mumbling;
 pub mod partition;
 pub(crate) mod path_encoding;
 #[cfg(feature = "declarative-plans")]
@@ -201,7 +202,7 @@ pub use engine_data::{
 };
 pub use error::{
     BoxedError, DeltaError, DeltaErrorCondition, DeltaErrorParameter, Error, KernelError,
-    KernelResult, KernelResultIterator, Result,
+    KernelResult, KernelResultIterator, Result, ResultIterator,
 };
 use expressions::Scalar;
 pub use expressions::{Expression, ExpressionRef, Predicate, PredicateRef};
@@ -626,6 +627,8 @@ pub trait StorageHandler: AsAny {
     }
 
     /// Read data specified by the start and end offset from the file.
+    ///
+    /// If a file does not exist, its result must be an `Err` with [`KernelError::FileNotFound`].
     fn read_files(
         &self,
         files: Vec<FileSlice>,
@@ -647,6 +650,44 @@ pub trait StorageHandler: AsAny {
         check_cancelled(cancellation_token.as_ref())?;
         let iter = self.read_files(files)?;
         Ok(Box::new(CancellableIterator::new(iter, cancellation_token)))
+    }
+
+    /// Reads one complete file or byte range.
+    ///
+    /// If the file does not exist, this must fail with [`KernelError::FileNotFound`].
+    ///
+    /// The default implementation delegates to [`read_files`](Self::read_files). It fails unless
+    /// that call yields exactly one result.
+    fn read_small_file(&self, file: FileSlice) -> KernelResult<Bytes> {
+        let mut reads = self.read_files(vec![file])?.fuse();
+        let Some(data) = reads.next().transpose()? else {
+            return Err(KernelError::internal_error(
+                "single-file read returned no result",
+            ));
+        };
+        if reads.next().is_some() {
+            return Err(KernelError::internal_error(
+                "single-file read returned more than one result",
+            ));
+        }
+        Ok(data)
+    }
+
+    /// Cancellation-aware variant of [`read_small_file`].
+    ///
+    /// Implementations must follow the [Engine operation cancellation contract]. The provided
+    /// implementation checks before delegating to [`read_small_file`] but cannot interrupt the read
+    /// after it starts.
+    ///
+    /// [`read_small_file`]: Self::read_small_file
+    /// [Engine operation cancellation contract]: crate::cancellation#engine-operation-contract
+    fn read_small_file_with_cancellation(
+        &self,
+        file: FileSlice,
+        cancellation_token: Option<CancellationTokenRef>,
+    ) -> KernelResult<Bytes> {
+        check_cancelled(cancellation_token.as_ref())?;
+        self.read_small_file(file)
     }
 
     /// Copy a file atomically from source to destination. If the destination file already exists,

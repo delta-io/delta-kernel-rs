@@ -7,8 +7,9 @@
 //! [`FrameReporterLayer`] separately reports dynamic enter/exit notifications for tracing spans
 //! that opt in with [`ENABLE_CALL_FRAME_FIELD`]. It does not create or modify [`MetricEvent`]s.
 //!
-//! Events with an `operation_id` use [`MetricId`] for correlation. Handler and file-read events,
-//! including `_last_checkpoint` reads, do not carry an operation ID.
+//! Every event owns a [`MetricContext`]. Operation IDs identify Kernel operations; optional
+//! correlation IDs identify caller requests. Handler operations have independent operation IDs
+//! and no caller correlation unless their API supplies it.
 //!
 //! # Example: Implementing a Custom MetricsReporter
 //!
@@ -28,7 +29,7 @@
 //!                 println!("Snapshot completed: v{} in {:?}", e.version, e.duration);
 //!             }
 //!             MetricEvent::SnapshotBuildFailure(e) => {
-//!                 println!("Snapshot {} failed after {:?}", e.operation_id, e.duration);
+//!                 println!("Snapshot {} failed after {:?}", e.ctx.operation_id, e.duration);
 //!             }
 //!             _ => {}
 //!         }
@@ -60,8 +61,9 @@
 //!
 //! # Handler Metrics
 //!
-//! Storage, JSON, and Parquet handler operations emit one event per read or copy
-//! operation, fired when the returned iterator is exhausted or dropped:
+//! Storage, JSON, and Parquet handler operations emit one event per read or copy operation.
+//! An operation that returns an iterator fires its event when the iterator is exhausted or
+//! dropped. An operation that returns no iterator fires when the call returns. The events are
 //! `StorageListCompleted` / `StorageReadCompleted` / `StorageCopyCompleted` for storage,
 //! `JsonReadCompleted` for `JsonHandler::read_json_files`, and `ParquetReadCompleted`
 //! for `ParquetHandler::read_parquet_files`. `DefaultEngine` wraps its three handlers
@@ -99,8 +101,8 @@ pub use events::{
     ChecksumWriteOutcome, ChecksumWriteResolutionMode, ChecksumWriteSuccess, CommitFailureReason,
     CrcReadFailure, CrcReadFailureReason, CrcReadSuccess, DomainMetadataLoadSuccess,
     JsonReadCompleted, LastCheckpointReadCompleted, LastCheckpointReadOutcome,
-    LogSegmentLoadFailure, LogSegmentLoadSuccess, LogSegmentLoadType, MetricEvent, MetricId,
-    ParquetReadCompleted, ProtocolMetadataLoadFailure, ProtocolMetadataLoadSuccess,
+    LogSegmentLoadFailure, LogSegmentLoadSuccess, LogSegmentLoadType, MetricContext, MetricEvent,
+    MetricId, ParquetReadCompleted, ProtocolMetadataLoadFailure, ProtocolMetadataLoadSuccess,
     ProtocolMetadataSource, ScanMetadataCompleted, ScanType, SetTransactionLoadSuccess,
     SnapshotBuildFailure, SnapshotBuildSuccess, SnapshotLoadMetricContext, SnapshotLoadType,
     StorageCopyCompleted, StorageListCompleted, StorageReadCompleted, TableType,

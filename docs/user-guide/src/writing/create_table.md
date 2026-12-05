@@ -156,9 +156,9 @@ create_table(url.as_str(), schema, "my-app/1.0", /* data_change */ true)
 # }
 ```
 
-Custom properties (those not starting with `delta.`) are always allowed. Delta properties
-(`delta.*`) are validated against an allow list. Kernel only permits properties for
-features it supports.
+Custom properties (those not starting with `delta.`) are always allowed. Kernel only permits
+Delta properties (`delta.*`) for features it supports. It matches their keys case-insensitively,
+stores them in their canonical spelling, and rejects invalid values when you call `build()`.
 
 ## Clustered tables
 
@@ -334,8 +334,8 @@ indicates a transient error.
 
 **Table properties:**
 - Custom properties (not starting with `delta.`) are always allowed
-- `delta.*` properties are checked against an allow list
-- Feature signals (`delta.feature.*`) are checked against an allow list
+- `delta.*` properties must be supported by Kernel and have valid values
+- Feature signals (`delta.feature.*`) must name a feature Kernel supports for CREATE TABLE
 - Catalog-managed tables cannot set `delta.enableInCommitTimestamps=false`. Kernel
   auto-enables ICT for catalog-managed tables.
 

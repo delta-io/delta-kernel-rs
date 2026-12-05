@@ -88,7 +88,7 @@ pub struct SharedConfiguration;
 /// use delta_kernel::actions::deletion_vector::DeletionVectorDescriptor;
 /// use delta_kernel::engine_data::FilteredEngineData;
 /// use delta_kernel::transaction::{CommitResult, UpdateTable, Imperative, Transaction};
-/// use delta_kernel::{Engine, EngineData, Result, KernelResultIterator};
+/// use delta_kernel::{Engine, EngineData, Result, ResultIterator};
 ///
 /// fn stage_and_commit(
 ///     txn: Transaction,
@@ -96,7 +96,7 @@ pub struct SharedConfiguration;
 ///     add_metadata: Box<dyn EngineData>,
 ///     remove_metadata: FilteredEngineData,
 ///     new_dv_descriptors: HashMap<String, DeletionVectorDescriptor>,
-///     existing_data_files: impl KernelResultIterator<FilteredEngineData>,
+///     existing_data_files: impl ResultIterator<FilteredEngineData>,
 /// ) -> Result<CommitResult> {
 ///     let mut txn: Transaction<UpdateTable, Imperative> = txn;
 ///     txn.add_files(add_metadata);
@@ -174,8 +174,8 @@ pub struct ModeSelectionRequiresDeclarativePlans;
 ///         .with_execution_mode::<Declarative>()
 ///         .with_transaction_id("app", 1)
 ///         .build(engine, Box::new(FileSystemCommitter::new()))?;
-///     txn.add_files_ref(adds);
-///     txn.remove_files_ref(removes);
+///     txn.add_files_ref(adds)?;
+///     txn.remove_files_ref(removes)?;
 ///     Ok(txn.commit_declarative(executor)?)
 /// }
 /// ```
@@ -202,7 +202,7 @@ pub struct DeclarativeCommit;
 ///         .with_execution_mode::<Declarative>()
 ///         .with_table_properties([("app.version", "1")])
 ///         .build(engine, Box::new(FileSystemCommitter::new()))?;
-///     txn.add_files_ref(adds);
+///     txn.add_files_ref(adds)?;
 ///     Ok(txn.commit_declarative(executor)?)
 /// }
 /// ```

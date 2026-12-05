@@ -155,18 +155,17 @@ pub(super) mod tests {
     use delta_kernel::arrow::datatypes::{
         DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
     };
+    use delta_kernel::engine::CountingEngine;
     use delta_kernel::engine::sync::SyncEngine;
-    use delta_kernel::engine::{DelegatingEngine, PanicEngine};
     use delta_kernel::last_checkpoint_hint::LastCheckpointHint;
     use delta_kernel::object_store::ObjectStoreExt as _;
     use delta_kernel::object_store::memory::InMemory;
     use delta_kernel::object_store::path::Path;
     use delta_kernel::parquet::arrow::ArrowWriter;
-    use delta_kernel::plans::{Operation, PlanExecutor, PlanResult};
     use delta_kernel::snapshot::{
         PublicationWatermark, Snapshot, SnapshotHint, SnapshotHintFreshness,
     };
-    use delta_kernel::{Engine, FileMeta, KernelResult, LogPath};
+    use delta_kernel::{Engine, FileMeta, LogPath};
     use rstest::rstest;
     use url::Url;
 
@@ -347,18 +346,9 @@ pub(super) mod tests {
         }
     }
 
-    /// Panics on any execution: a snapshot built from these hints must resolve without I/O.
-    struct NoIoExecutor;
-
-    impl PlanExecutor for NoIoExecutor {
-        fn execute_op(&self, _op: Operation) -> KernelResult<PlanResult> {
-            panic!("unexpected declarative execution")
-        }
-    }
-
     /// Builds handles from a snapshot hint, returning the checkpoint root's size. Every case runs
     /// without I/O except V1: discovery reads a classic-named checkpoint's footer, so that case
-    /// writes a real checkpoint to in-memory storage.
+    /// writes a real checkpoint to in-memory storage. The no-I/O engine asserts on drop.
     pub(crate) async fn checkpoint_handles(
         checkpoint: Option<FfiSelectedCheckpointType>,
         manifest: bool,
@@ -445,10 +435,7 @@ pub(super) mod tests {
         let engine: Arc<dyn Engine> = if checkpoint == Some(FfiSelectedCheckpointType::V1) {
             Arc::new(SyncEngine::new_with_store(store))
         } else {
-            Arc::new(
-                DelegatingEngine::new(Arc::new(PanicEngine))
-                    .with_plan_executor(Arc::new(NoIoExecutor)),
-            )
+            Arc::new(CountingEngine::new_no_io(Arc::new(SyncEngine::in_memory())))
         };
         let snapshot = Snapshot::builder_for("memory:///checkpoint-info/")
             .with_snapshot_hint(hint)

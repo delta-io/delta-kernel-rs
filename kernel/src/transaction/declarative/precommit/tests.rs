@@ -1,4 +1,3 @@
-use StagedAction::{Add, AddWithStats, Remove};
 use rstest::rstest;
 
 use super::*;
@@ -9,7 +8,7 @@ use crate::expressions::{col, lit};
 use crate::plans::{Operation, PlanExecutor, ScopedPlanExecutor};
 use crate::schema::{SchemaStructPatchBuilder, schema_ref};
 use crate::transaction::declarative::test_utils::{
-    STATS_SCHEMA, StagedAction, Stats, fields_input, make_ref,
+    STATS_SCHEMA, StagedAction, Stats, add, add_with_stats, fields_input, make_ref, remove,
 };
 
 fn run_checks(checks: CheckList, actions: &[StagedAction]) -> KernelResult<()> {
@@ -17,10 +16,10 @@ fn run_checks(checks: CheckList, actions: &[StagedAction]) -> KernelResult<()> {
     let mut adds = Vec::new();
     let mut removes = Vec::new();
     for action in actions {
-        let relation = make_ref(&executor, action)?;
+        let relation = make_ref(&executor, std::slice::from_ref(action))?;
         match action {
-            Add(..) | AddWithStats(..) => adds.push(relation),
-            Remove(..) => removes.push(relation),
+            StagedAction::Add { .. } => adds.push(relation),
+            StagedAction::Remove { .. } => removes.push(relation),
         }
     }
     let plan = build_plan(&adds, &removes, &checks, &STATS_SCHEMA)?;
@@ -46,24 +45,24 @@ fn assert_result(result: KernelResult<()>, expected_error: Option<&str>) -> Kern
 
 #[rstest]
 #[case::empty(&[], None)]
-#[case::valid(&[Add(Some("part"), Some(0), Some(-1))], None)]
-#[case::missing_path(&[Add(None, Some(1), Some(1))], Some("missing required field 'path'"))]
-#[case::all_null(&[Add(None, None, None)], Some("missing required field 'path'"))]
-#[case::empty_path(&[Add(Some(""), Some(1), Some(1))], Some("empty path"))]
-#[case::missing_size(&[Add(Some("part"), None, Some(1))], Some("missing required field 'size'"))]
-#[case::negative_size(&[Add(Some("part"), Some(-1), Some(1))], Some("negative size -1"))]
-#[case::missing_modified(&[Add(Some("part"), Some(1), None)],
+#[case::valid(&[add(Some("part"), Some(0), Some(-1))], None)]
+#[case::missing_path(&[add(None, Some(1), Some(1))], Some("missing required field 'path'"))]
+#[case::all_null(&[add(None, None, None)], Some("missing required field 'path'"))]
+#[case::empty_path(&[add(Some(""), Some(1), Some(1))], Some("empty path"))]
+#[case::missing_size(&[add(Some("part"), None, Some(1))], Some("missing required field 'size'"))]
+#[case::negative_size(&[add(Some("part"), Some(-1), Some(1))], Some("negative size -1"))]
+#[case::missing_modified(&[add(Some("part"), Some(1), None)],
     Some("missing required field 'modificationTime'"))]
-#[case::ignores_removes(&[Remove(None, None)], None)]
-#[case::mixed(&[Remove(Some("removed"), Some(1)), Add(Some("part"), None, Some(1))],
+#[case::ignores_removes(&[remove(None, None)], None)]
+#[case::mixed(&[remove(Some("removed"), Some(1)), add(Some("part"), None, Some(1))],
     Some("missing required field 'size'"))]
 #[case::first_failure(&[
-    Add(Some("good"), Some(1), Some(1)), Add(Some("missing-size"), None, Some(1)),
-    Add(Some("negative-size"), Some(-7), Some(1)),
+    add(Some("good"), Some(1), Some(1)), add(Some("missing-size"), None, Some(1)),
+    add(Some("negative-size"), Some(-7), Some(1)),
 ], Some("AddFile for 'missing-size' is missing required field 'size'"))]
 #[case::first_failure_all_null(&[
-    Add(Some("good"), Some(1), Some(1)), Add(None, None, None),
-    Add(Some("negative-size"), Some(-7), Some(1)),
+    add(Some("good"), Some(1), Some(1)), add(None, None, None),
+    add(Some("negative-size"), Some(-7), Some(1)),
 ], Some("AddFile with missing path is missing required field 'path'"))]
 fn add_file_fields(
     #[case] actions: &[StagedAction],
@@ -77,14 +76,14 @@ fn add_file_fields(
 
 #[rstest]
 #[case::empty(&[], None)]
-#[case::valid(&[Remove(Some("part"), Some(0))], None)]
-#[case::missing_path(&[Remove(None, Some(1))], Some("missing required field 'path'"))]
-#[case::all_null(&[Remove(None, None)], Some("missing required field 'path'"))]
-#[case::empty_path(&[Remove(Some(""), Some(1))], Some("empty path"))]
-#[case::missing_size(&[Remove(Some("part"), None)], Some("missing required field 'size'"))]
-#[case::negative_size(&[Remove(Some("part"), Some(-1))], Some("negative size -1"))]
-#[case::ignores_adds(&[Add(None, None, None)], None)]
-#[case::mixed(&[Add(Some("added"), Some(1), Some(1)), Remove(Some("part"), None)],
+#[case::valid(&[remove(Some("part"), Some(0))], None)]
+#[case::missing_path(&[remove(None, Some(1))], Some("missing required field 'path'"))]
+#[case::all_null(&[remove(None, None)], Some("missing required field 'path'"))]
+#[case::empty_path(&[remove(Some(""), Some(1))], Some("empty path"))]
+#[case::missing_size(&[remove(Some("part"), None)], Some("missing required field 'size'"))]
+#[case::negative_size(&[remove(Some("part"), Some(-1))], Some("negative size -1"))]
+#[case::ignores_adds(&[add(None, None, None)], None)]
+#[case::mixed(&[add(Some("added"), Some(1), Some(1)), remove(Some("part"), None)],
     Some("missing required field 'size'"))]
 fn remove_file_fields(
     #[case] actions: &[StagedAction],
@@ -98,11 +97,11 @@ fn remove_file_fields(
 
 #[rstest]
 #[case::empty(&[], None)]
-#[case::adds(&[Add(Some("part"), Some(1), Some(1))], None)]
-#[case::ignores_invalid_adds(&[Add(None, None, None)], None)]
-#[case::removes(&[Remove(Some("part"), Some(0))], Some("cannot remove file for 'part'"))]
-#[case::missing_path(&[Remove(None, None)], Some("cannot remove file with missing path"))]
-#[case::mixed(&[Add(Some("added"), Some(1), Some(1)), Remove(Some("part"), Some(1))],
+#[case::adds(&[add(Some("part"), Some(1), Some(1))], None)]
+#[case::ignores_invalid_adds(&[add(None, None, None)], None)]
+#[case::removes(&[remove(Some("part"), Some(0))], Some("cannot remove file for 'part'"))]
+#[case::missing_path(&[remove(None, None)], Some("cannot remove file with missing path"))]
+#[case::mixed(&[add(Some("added"), Some(1), Some(1)), remove(Some("part"), Some(1))],
     Some("cannot remove file for 'part'"))]
 fn append_only(#[case] actions: &[StagedAction], #[case] error: Option<&str>) -> KernelResult<()> {
     assert_result(run_checks(vec![Box::new(AppendOnlyCheck)], actions), error)
@@ -120,17 +119,17 @@ const fn stats(nr: Option<i64>, nc: Option<i64>, min: Option<i64>, max: Option<i
 
 #[rstest]
 #[case::empty(&[], None)]
-#[case::missing(&[AddWithStats("part", stats(None, None, None, None))], Some("numRecords"))]
-#[case::negative(&[AddWithStats("part", stats(Some(-1), None, None, None))],
+#[case::missing(&[add_with_stats("part", stats(None, None, None, None))], Some("numRecords"))]
+#[case::negative(&[add_with_stats("part", stats(Some(-1), None, None, None))],
     Some("AddFile for 'part' has negative numRecords -1"))]
-#[case::zero(&[AddWithStats("part", stats(Some(0), None, None, None))], None)]
-#[case::positive(&[AddWithStats("part", stats(Some(1), None, None, None))], None)]
-#[case::null_parent(&[AddWithStats("part", Stats {
+#[case::zero(&[add_with_stats("part", stats(Some(0), None, None, None))], None)]
+#[case::positive(&[add_with_stats("part", stats(Some(1), None, None, None))], None)]
+#[case::null_parent(&[add_with_stats("part", Stats {
     null_parent: true, ..stats(Some(1), Some(0), Some(1), Some(2))
 })], Some("numRecords"))]
-#[case::ignores_removes(&[Remove(Some("part"), Some(1))], None)]
-#[case::mixed(&[Remove(Some("removed"), Some(1)),
-    AddWithStats("part", stats(None, None, None, None))], Some("numRecords"))]
+#[case::ignores_removes(&[remove(Some("part"), Some(1))], None)]
+#[case::mixed(&[remove(Some("removed"), Some(1)),
+    add_with_stats("part", stats(None, None, None, None))], Some("numRecords"))]
 fn record_count_is_present_and_non_negative(
     #[case] actions: &[StagedAction],
     #[case] error: Option<&str>,
@@ -140,24 +139,24 @@ fn record_count_is_present_and_non_negative(
 
 #[rstest]
 #[case::empty(&[], None)]
-#[case::missing(&[AddWithStats("part", stats(None, None, None, None))],
+#[case::missing(&[add_with_stats("part", stats(None, None, None, None))],
     Some("[nullCount, minValues, maxValues]"))]
-#[case::empty_file(&[AddWithStats("part", stats(Some(0), Some(0), None, None))], None)]
-#[case::all_null(&[AddWithStats("part", stats(Some(3), Some(3), None, None))], None)]
-#[case::no_record_count(&[AddWithStats("part", stats(None, Some(1), Some(2), Some(4)))], None)]
-#[case::no_null_count(&[AddWithStats("part", stats(Some(3), None, Some(2), Some(4)))],
+#[case::empty_file(&[add_with_stats("part", stats(Some(0), Some(0), None, None))], None)]
+#[case::all_null(&[add_with_stats("part", stats(Some(3), Some(3), None, None))], None)]
+#[case::no_record_count(&[add_with_stats("part", stats(None, Some(1), Some(2), Some(4)))], None)]
+#[case::no_null_count(&[add_with_stats("part", stats(Some(3), None, Some(2), Some(4)))],
     Some("[nullCount]"))]
-#[case::no_min(&[AddWithStats("part", stats(Some(3), Some(1), None, Some(4)))],
+#[case::no_min(&[add_with_stats("part", stats(Some(3), Some(1), None, Some(4)))],
     Some("[minValues]"))]
-#[case::no_max(&[AddWithStats("part", stats(Some(3), Some(1), Some(2), None))],
+#[case::no_max(&[add_with_stats("part", stats(Some(3), Some(1), Some(2), None))],
     Some("[maxValues]"))]
-#[case::present(&[AddWithStats("part", stats(Some(3), Some(1), Some(2), Some(5)))], None)]
-#[case::null_parent(&[AddWithStats("part", Stats {
+#[case::present(&[add_with_stats("part", stats(Some(3), Some(1), Some(2), Some(5)))], None)]
+#[case::null_parent(&[add_with_stats("part", Stats {
     null_parent: true, ..stats(Some(1), Some(0), Some(1), Some(2))
 })], Some("[nullCount, minValues, maxValues]"))]
-#[case::ignores_removes(&[Remove(Some("part"), Some(1))], None)]
-#[case::mixed(&[Remove(Some("removed"), Some(1)),
-    AddWithStats("part", stats(Some(3), Some(1), None, Some(4)))], Some("[minValues]"))]
+#[case::ignores_removes(&[remove(Some("part"), Some(1))], None)]
+#[case::mixed(&[remove(Some("removed"), Some(1)),
+    add_with_stats("part", stats(Some(3), Some(1), None, Some(4)))], Some("[minValues]"))]
 fn clustering_statistics(
     #[case] actions: &[StagedAction],
     #[case] error: Option<&str>,

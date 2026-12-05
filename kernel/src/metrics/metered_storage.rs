@@ -11,7 +11,7 @@ use bytes::Bytes;
 use url::Url;
 
 use crate::metrics::events::{StorageCopyCompleted, StorageListCompleted, StorageReadCompleted};
-use crate::metrics::{MetricsIterator, emit_storage_span};
+use crate::metrics::{MetricId, MetricsIterator, emit_storage_span};
 use crate::{
     CancellationTokenRef, FileMeta, FileSlice, KernelResult, KernelResultIterator, StorageHandler,
 };
@@ -43,15 +43,33 @@ impl std::fmt::Debug for MeteredStorageHandler {
     }
 }
 
+/// Emits one `StorageReadCompleted` span for a single-file read. Like `copy_atomic`, it emits for
+/// every call, including failed ones. A failed call counts as zero files and zero bytes.
+fn emit_small_read_span(operation_id: MetricId, start: Instant, result: &KernelResult<Bytes>) {
+    let (num_files, bytes_read) = match result {
+        Ok(bytes) => (1, bytes.len() as u64),
+        Err(_) => (0, 0),
+    };
+    emit_storage_span(
+        operation_id,
+        StorageReadCompleted::NAME,
+        start.elapsed(),
+        num_files,
+        bytes_read,
+    );
+}
+
 impl StorageHandler for MeteredStorageHandler {
     fn list_from(
         &self,
         path: &Url,
         end: Option<&Url>,
     ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
+        let operation_id = MetricId::new();
         let start = Instant::now();
         let inner = self.inner.list_from(path, end)?;
         Ok(Box::new(MetricsIterator::<_, FileMeta>::new(
+            operation_id,
             inner,
             StorageListCompleted::NAME,
             start,
@@ -65,11 +83,13 @@ impl StorageHandler for MeteredStorageHandler {
         end: Option<&Url>,
         cancellation_token: Option<CancellationTokenRef>,
     ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
+        let operation_id = MetricId::new();
         let start = Instant::now();
         let inner = self
             .inner
             .list_from_with_cancellation(path, end, cancellation_token)?;
         Ok(Box::new(MetricsIterator::<_, FileMeta>::new(
+            operation_id,
             inner,
             StorageListCompleted::NAME,
             start,
@@ -80,9 +100,11 @@ impl StorageHandler for MeteredStorageHandler {
         &self,
         files: Vec<FileSlice>,
     ) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>> {
+        let operation_id = MetricId::new();
         let start = Instant::now();
         let inner = self.inner.read_files(files)?;
         Ok(Box::new(MetricsIterator::<_, Bytes>::new(
+            operation_id,
             inner,
             StorageReadCompleted::NAME,
             start,
@@ -94,21 +116,52 @@ impl StorageHandler for MeteredStorageHandler {
         files: Vec<FileSlice>,
         cancellation_token: Option<CancellationTokenRef>,
     ) -> KernelResult<Box<dyn KernelResultIterator<Bytes>>> {
+        let operation_id = MetricId::new();
         let start = Instant::now();
         let inner = self
             .inner
             .read_files_with_cancellation(files, cancellation_token)?;
         Ok(Box::new(MetricsIterator::<_, Bytes>::new(
+            operation_id,
             inner,
             StorageReadCompleted::NAME,
             start,
         )))
     }
 
+    fn read_small_file(&self, file: FileSlice) -> KernelResult<Bytes> {
+        let operation_id = MetricId::new();
+        let start = Instant::now();
+        let result = self.inner.read_small_file(file);
+        emit_small_read_span(operation_id, start, &result);
+        result
+    }
+
+    fn read_small_file_with_cancellation(
+        &self,
+        file: FileSlice,
+        cancellation_token: Option<CancellationTokenRef>,
+    ) -> KernelResult<Bytes> {
+        let operation_id = MetricId::new();
+        let start = Instant::now();
+        let result = self
+            .inner
+            .read_small_file_with_cancellation(file, cancellation_token);
+        emit_small_read_span(operation_id, start, &result);
+        result
+    }
+
     fn copy_atomic(&self, src: &Url, dest: &Url) -> KernelResult<()> {
+        let operation_id = MetricId::new();
         let start = Instant::now();
         let result = self.inner.copy_atomic(src, dest);
-        emit_storage_span(StorageCopyCompleted::NAME, start.elapsed(), 0, 0);
+        emit_storage_span(
+            operation_id,
+            StorageCopyCompleted::NAME,
+            start.elapsed(),
+            0,
+            0,
+        );
         result
     }
 
@@ -216,6 +269,7 @@ mod tests {
         let MetricEvent::StorageListCompleted(e) = listed else {
             unreachable!();
         };
+        assert_ne!(e.ctx.operation_id.as_bytes(), [0; 16]);
         assert_eq!(e.num_files, 2);
     }
 
@@ -239,6 +293,7 @@ mod tests {
         let MetricEvent::StorageReadCompleted(e) = read else {
             unreachable!();
         };
+        assert_ne!(e.ctx.operation_id.as_bytes(), [0; 16]);
         assert_eq!(e.num_files, 2);
         assert_eq!(e.bytes_read, 40);
     }

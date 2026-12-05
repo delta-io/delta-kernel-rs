@@ -12,7 +12,9 @@ use url::Url;
 
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::expressions::{ColumnName, ExpressionRef, PredicateRef, Scalar, StructData};
-use crate::schema::{DataType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref};
+use crate::schema::{
+    DataType, PrimitiveType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref,
+};
 use crate::utils::CollectInto;
 use crate::{FileMeta, KernelError, KernelResult};
 
@@ -1245,10 +1247,12 @@ impl TryFrom<AggregateBuilder> for Aggregate {
 ///
 /// # Semantics
 ///
-/// The output for row `i` is `SUM(input[0..i])`, or `0` for `i=0`. NULL inputs do not contribute
-/// and produce NULL outputs for their respective rows. Zero-valued inputs are valid but produce
-/// duplicate outputs (because they do not increase the value of the sum). Input rows are consumed
-/// exactly once in any order and output rows can be produced in any order.
+/// The output for row `i` is `start + SUM(input[0..i])`, or `start` for `i=0`. NULL inputs do not
+/// contribute and produce NULL outputs for their respective rows. Zero-valued inputs are valid but
+/// produce duplicate outputs (because they do not increase the value of the sum). Input rows are
+/// consumed exactly once in any order and output rows can be produced in any order. Executors
+/// must fail if `start + SUM(input)` over all non-NULL rows overflows i64, even though that final
+/// total is not emitted.
 ///
 /// # Output schema
 ///
@@ -1258,7 +1262,7 @@ impl TryFrom<AggregateBuilder> for Aggregate {
 /// # Example
 ///
 /// ```text
-/// PrefixSum { input: numRecords, output: offset, schema: { path, numRecords, offset } }
+/// PrefixSum { input: numRecords, output: offset, start: 0, schema: { path, numRecords, offset } }
 /// ```
 ///
 /// One valid output (encounter order):
@@ -1288,12 +1292,19 @@ impl TryFrom<AggregateBuilder> for Aggregate {
 ///  e   |          5 |     20
 /// ```
 /// This produces the ranges `[0..20, 20..20, 20..25, 25..25, 25..35]`.
+///
+/// With `start: 100`, every non-NULL offset in this second example shifts by 100, producing the
+/// ranges `[100..120, 120..120, 120..125, 125..125, 125..135]`.
 #[derive(Debug, Clone)]
 pub struct PrefixSum {
     /// LONG column to accumulate. May be nested (e.g. `stats.numRecords`).
     pub input: ColumnName,
     /// Name of the new top-level LONG column holding exclusive prefixes.
     pub output: String,
+    /// Initial value of the running sum. [`Self::try_new`] sets it to `0`; use
+    /// [`Self::with_start`] to change it. A start derived from table state (e.g. the row ID
+    /// high-water mark) requires rebuilding the plan when that state changes.
+    pub start: i64,
     /// Input schema with [`Self::output`] appended.
     pub schema: SchemaRef,
 }
@@ -1328,8 +1339,15 @@ impl PrefixSum {
         Ok(Self {
             input,
             output,
+            start: 0,
             schema,
         })
+    }
+
+    /// Sets [`Self::start`].
+    #[must_use]
+    pub fn with_start(self, start: i64) -> Self {
+        Self { start, ..self }
     }
 }
 
@@ -1344,10 +1362,12 @@ impl PrefixSum {
 ///
 /// The output schema is the same as the probe input's schema.
 ///
+/// A probe row matches a build row when the two columns of every [`JoinKey`] are equal.
+///
 /// # Example
 ///
 /// ```text
-/// SemiJoin { probe_keys: ["path"], build_keys: ["path"] }
+/// SemiJoin { keys: [JoinKey { probe: "path", build: "path", key_type: String }] }
 ///
 /// probe               build
 /// path | version      path
@@ -1370,8 +1390,118 @@ impl PrefixSum {
 #[derive(Debug, Clone)]
 pub struct SemiJoin {
     pub inverted: bool,
-    pub probe_keys: Vec<ColumnName>,
-    pub build_keys: Vec<ColumnName>,
+    pub keys: Vec<JoinKey>,
+}
+
+/// A probe column and a build column of a [`SemiJoin`] that are compared for equality. Both
+/// columns have the same [`JoinKeyType`], which [`JoinKey::try_new`] checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinKey {
+    probe: ColumnName,
+    build: ColumnName,
+    key_type: JoinKeyType,
+}
+
+impl JoinKey {
+    /// Pairs the `probe` column of `probe_schema` with the `build` column of `build_schema`.
+    ///
+    /// Produces an error when either column is absent from its schema, has a type with no
+    /// [`JoinKeyType`], or has a key type that differs from the other column's.
+    pub fn try_new(
+        probe: ColumnName,
+        build: ColumnName,
+        probe_schema: &StructType,
+        build_schema: &StructType,
+    ) -> KernelResult<Self> {
+        let probe_type = probe_schema.field_at(&probe)?.data_type();
+        let build_type = build_schema.field_at(&build)?.data_type();
+        let key_type_of = |column: &ColumnName, data_type: &DataType| {
+            JoinKeyType::from_data_type(data_type).map_err(|unsupported| {
+                KernelError::generic(format!(
+                    "join: key `{column}` has type {data_type}; {unsupported} is not a supported \
+                     join key type"
+                ))
+            })
+        };
+        let key_type = key_type_of(&probe, probe_type)?;
+        if key_type_of(&build, build_type)? != key_type {
+            return Err(KernelError::generic(format!(
+                "join: probe key `{probe}` has type {probe_type} but build key `{build}` has type \
+                 {build_type}; key types must match exactly",
+            )));
+        }
+        Ok(Self {
+            probe,
+            build,
+            key_type,
+        })
+    }
+
+    /// The probe-side column.
+    pub fn probe(&self) -> &ColumnName {
+        &self.probe
+    }
+
+    /// The build-side column.
+    pub fn build(&self) -> &ColumnName {
+        &self.build
+    }
+
+    /// The type shared by both columns.
+    pub fn key_type(&self) -> &JoinKeyType {
+        &self.key_type
+    }
+}
+
+/// The type of a [`JoinKey`]: a boolean, integer, or string, or a struct of join key types. Every
+/// executor compares these the same way; other types, such as floating-point types with their NaN
+/// and signed zeros, cannot be join keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JoinKeyType {
+    Boolean,
+    Byte,
+    Short,
+    Integer,
+    Long,
+    String,
+    /// A struct compared field by field. Two struct key types match only with the same field
+    /// names and types in the same order; field nullability is not part of a join key type.
+    Struct(Vec<JoinKeyField>),
+}
+
+/// A field of a [`JoinKeyType::Struct`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinKeyField {
+    pub name: String,
+    pub key_type: JoinKeyType,
+}
+
+impl JoinKeyType {
+    /// The join key type of `data_type`, or the first type within `data_type` that has none.
+    fn from_data_type(data_type: &DataType) -> Result<Self, &DataType> {
+        let key_type = match data_type {
+            DataType::Primitive(PrimitiveType::Boolean) => Self::Boolean,
+            DataType::Primitive(PrimitiveType::Byte) => Self::Byte,
+            DataType::Primitive(PrimitiveType::Short) => Self::Short,
+            DataType::Primitive(PrimitiveType::Integer) => Self::Integer,
+            DataType::Primitive(PrimitiveType::Long) => Self::Long,
+            DataType::Primitive(PrimitiveType::String) => Self::String,
+            DataType::Struct(fields) => Self::Struct(
+                fields
+                    .fields()
+                    .map(|field| {
+                        let key_type = Self::from_data_type(field.data_type())?;
+                        Ok(JoinKeyField {
+                            name: field.name().clone(),
+                            key_type,
+                        })
+                    })
+                    .collect::<Result<_, &DataType>>()?,
+            ),
+            unsupported => return Err(unsupported),
+        };
+        Ok(key_type)
+    }
 }
 
 /// The unordered bag union of N input relations. All rows of all inputs appear in the
@@ -1680,6 +1810,7 @@ mod tests {
         assert_eq!(offset.nullable, leaf_nullable || ancestor_nullable);
         assert_eq!(prefix.output, "offset");
         assert_eq!(prefix.input, column);
+        assert_eq!(prefix.start, 0);
     }
 
     #[test]

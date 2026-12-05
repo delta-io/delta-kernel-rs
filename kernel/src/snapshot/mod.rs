@@ -236,6 +236,12 @@ impl Snapshot {
 
     /// Create a new [`IncrementalSnapshotBuilder`] to incrementally update an existing [`Snapshot`]
     /// to a more recent version.
+    ///
+    /// If a snapshot hint omitted original commits in favor of compaction commits, building from
+    /// that snapshot returns [`KernelError::OriginalCommitsUnavailable`] unless the same
+    /// version is explicitly requested. This also applies to a refresh without a target
+    /// version, even if the table has not changed. Load a fresh snapshot with
+    /// [`Self::builder_for`] to refresh it.
     pub fn builder_from(existing_snapshot: SnapshotRef) -> IncrementalSnapshotBuilder {
         SnapshotBuilder::new_from(existing_snapshot)
     }
@@ -303,6 +309,11 @@ impl Snapshot {
         crc: Option<Arc<Crc>>,
     ) -> Result<SnapshotCrc> {
         table_configuration.ensure_operation_supported(Operation::SnapshotLoad)?;
+        require!(
+            !table_configuration.is_feature_enabled(&TableFeature::AdaptiveMetadataPreview)
+                || log_segment.has_complete_original_commits(),
+            KernelError::unsupported("compaction-only hints for adaptive metadata tables").into()
+        );
         Ok(SnapshotCrc::try_new(
             crc,
             table_configuration.version(),
@@ -760,6 +771,8 @@ impl Snapshot {
     /// # Errors
     ///
     /// Returns an error if the total commit file size exceeds [`u64::MAX`].
+    /// Returns [`KernelError::OriginalCommitsUnavailable`] if the hint omits original commits
+    /// covered by compaction commits.
     pub fn log_segment_stats(&self) -> KernelResult<LogSegmentStats> {
         self.log_segment.stats()
     }
@@ -1029,7 +1042,7 @@ impl Snapshot {
         name = SET_TRANSACTION_LOADED_SPAN,
         skip_all,
         err,
-        fields(report, from_cache, found)
+        fields(report, operation_id = %MetricId::new(), from_cache, found)
     )]
     fn get_app_id_version(
         &self,
@@ -1072,6 +1085,9 @@ impl Snapshot {
         // `setTransactions` field) has no authoritative transaction set, so it cannot root the
         // scan and falls through to the full replay below.
         if let Some(base) = self.tail_replay_base_crc(engine)?
+            && self
+                .log_segment()
+                .has_original_commits(Some(base.version), self.version())
             && let SetTransactionState::Complete(base_active) = &base.set_transaction_state
         {
             debug!(
@@ -1309,6 +1325,9 @@ impl Snapshot {
         // `domainMetadata` field) has no authoritative active-domain set, so it cannot root the
         // scan and falls through to the full replay below.
         if let Some(base) = self.tail_replay_base_crc(engine)?
+            && self
+                .log_segment()
+                .has_original_commits(Some(base.version), self.version())
             && let DomainMetadataState::Complete(base_active) = &base.domain_metadata_state
         {
             debug!(
@@ -1436,14 +1455,10 @@ impl Snapshot {
             }
         }
 
-        // Fallback: read the ICT from latest_commit_file
-        match &self.log_segment.listed.latest_commit_file {
-            Some(commit_file_meta) => {
-                let ict = commit_file_meta.read_in_commit_timestamp(engine)?;
-                Ok(Some(ict))
-            }
-            None => Err(KernelError::MissingVersion(self.version())),
-        }
+        // Fallback: read the ICT from the latest original commit.
+        self.latest_commit_file()?
+            .read_in_commit_timestamp(engine)
+            .map(Some)
     }
 
     /// The `lastManifestCommit` (adaptiveMetadata) as of this snapshot's version: the latest
@@ -1514,13 +1529,7 @@ impl Snapshot {
             .in_commit_timestamp_enablement()?
         {
             InCommitTimestampEnablement::NotEnabled => {
-                match &self.log_segment.listed.latest_commit_file {
-                    Some(commit_file_meta) => {
-                        let ts = commit_file_meta.location.last_modified;
-                        Ok(ts)
-                    }
-                    None => Err(KernelError::MissingVersion(self.version())),
-                }
+                Ok(self.latest_commit_file()?.location.last_modified)
             }
             InCommitTimestampEnablement::Enabled { .. } => {
                 self.get_in_commit_timestamp(engine)?.ok_or_else(|| {
@@ -1532,6 +1541,23 @@ impl Snapshot {
                 })
             }
         }
+    }
+
+    fn latest_commit_file(&self) -> KernelResult<&ParsedLogPath> {
+        self.log_segment
+            .listed
+            .latest_commit_file
+            .as_ref()
+            .ok_or_else(|| {
+                if !self.log_segment.has_complete_original_commits() {
+                    KernelError::OriginalCommitsUnavailable {
+                        start_version: self.version(),
+                        end_version: self.version(),
+                    }
+                } else {
+                    KernelError::MissingVersion(self.version())
+                }
+            })
     }
 
     // ============================================================================
@@ -1759,7 +1785,7 @@ impl Snapshot {
     ///   read from the commit file.
     /// - I/O errors from the engine's storage handler if the write fails.
     #[instrument(parent = &self.span, name = CHECKSUM_WRITE_SPAN, skip_all, err,
-        fields(report, outcome, resolution_mode, bytes_written))]
+        fields(report, operation_id = %MetricId::new(), outcome, resolution_mode, bytes_written))]
     pub fn write_checksum(
         self: &SnapshotRef,
         engine: &dyn Engine,
@@ -2271,7 +2297,7 @@ mod tests {
     use crate::arrow::array::StringArray;
     use crate::arrow::record_batch::RecordBatch;
     use crate::committer::{CommitMetadata, CommitResponse, FileSystemCommitter};
-    use crate::engine::PanicEngine;
+    use crate::engine::CountingEngine;
     use crate::engine::arrow_data::ArrowEngineData;
     use crate::engine::sync::SyncEngine;
     use crate::last_checkpoint_hint::LastCheckpointHint;
@@ -2499,7 +2525,8 @@ mod tests {
         assert_eq!(source.log_segment(), &original_segment);
 
         // Publishing the returned snapshot again must neither copy files nor create a new snapshot.
-        let repeated = published.publish(&PanicEngine, &committer).unwrap();
+        let counting = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
+        let repeated = published.publish(&counting, &committer).unwrap();
         assert!(Arc::ptr_eq(&published, &repeated));
         assert_eq!(*committer.calls.borrow(), expected_calls);
     }
@@ -2532,16 +2559,15 @@ mod tests {
             .unwrap(),
         );
         let original_segment = source.log_segment().clone();
+        let engine = CountingEngine::new(Arc::new(engine));
 
         // WHEN: publish with nothing left in ascending_commit_files to copy.
-        let publish_engine: &dyn Engine = if published_through == Some(2) {
-            &engine
-        } else {
-            &PanicEngine
-        };
         let result = source
-            .publish(publish_engine, &FileSystemCommitter::new())
+            .publish(&engine, &FileSystemCommitter::new())
             .unwrap();
+        if published_through != Some(2) {
+            engine.assert_no_io();
+        }
 
         // THEN: replace latest_commit_file only if version 2 is known to be published.
         assert!(
@@ -2576,7 +2602,7 @@ mod tests {
     fn test_publish_retry_after_committer_failure() {
         // GIVEN: commit 1 is published, and the committer fails its first attempt to publish 2.
         let source = snapshot_with_staged_commits(Some(1), Some(0), true);
-        let engine = engine_with_published_commits();
+        let engine = CountingEngine::new(Arc::new(engine_with_published_commits()));
         let original_segment = source.log_segment().clone();
         let committer = RecordingPublishCommitter {
             fail_once: Cell::new(true),
@@ -2584,11 +2610,12 @@ mod tests {
         };
 
         // WHEN: publication fails.
-        let result = source.publish(&PanicEngine, &committer);
+        let result = source.publish(&engine, &committer);
 
         // THEN: report the failure and leave the input snapshot unchanged.
         assert_result_error_with_message(result, "injected publication failure");
         assert_eq!(source.log_segment(), &original_segment);
+        engine.assert_no_io();
 
         // WHEN: retry publication from the same input snapshot.
         let result = source.publish(&engine, &committer).unwrap();
@@ -2668,9 +2695,10 @@ mod tests {
         } else {
             &filesystem
         };
+        let engine = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
 
         // WHEN: attempt to publish the snapshot.
-        let result = source.publish(&PanicEngine, committer);
+        let result = source.publish(&engine, committer);
 
         // THEN: reject the unsupported table or committer before copying any files.
         assert_result_error_with_message(result, error);
@@ -2697,9 +2725,10 @@ mod tests {
             files.pop();
         }
         let committer = RecordingPublishCommitter::default();
+        let engine = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
 
         // WHEN: attempt to publish with a missing version or missing final commit.
-        let result = source.publish(&PanicEngine, &committer);
+        let result = source.publish(&engine, &committer);
 
         // THEN: reject the incomplete commit list before calling the committer.
         assert_result_error_with_message(result, error);
@@ -2721,10 +2750,11 @@ mod tests {
             .new_as_published(&engine, Some(2))
             .unwrap()
             .unwrap();
+        let engine = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
 
         // WHEN: call publish without any catalog commits to copy.
         let result = source
-            .publish(&PanicEngine, &FileSystemCommitter::new())
+            .publish(&engine, &FileSystemCommitter::new())
             .unwrap();
 
         // THEN: return the original snapshot.

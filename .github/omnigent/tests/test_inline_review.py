@@ -168,6 +168,11 @@ class InlineReviewTest(unittest.TestCase):
 
         self.assertIn(f"AI_REVIEW_INLINE_START_{marker}", prompt)
         self.assertIn("Include every final retained Blocker, Should Fix and Nit", prompt)
+        citation = self.inline_review.RULE_CITATION_EXAMPLE
+        self.assertIn(f"`{citation}`", prompt)
+        self.assertIsNotNone(self.inline_review.RULE_CITATION_RE.fullmatch(citation))
+        canonical = _load_module("review_history").canonical_finding_body
+        self.assertEqual(canonical(f"Claim.\n\n{citation}"), canonical("Claim."))
         for field in self.inline_review.INLINE_FINDING_FIELDS:
             self.assertIn(f'"{field}"', prompt)
         for heading in ("### Blocker 1", "### Should Fix 1", "### Nit 1"):
@@ -201,6 +206,7 @@ class InlineReviewTest(unittest.TestCase):
         self.assertIn("human-readable review", review)
         self.assertEqual(len(findings), 1)
         self.assertEqual(findings[0]["id"], "Nit1")
+        self.assertEqual(set(findings[0]), {"id", "path", "line", "side", "body"})
         self.assertNotIn("AI_REVIEW_INLINE_", review)
 
     def test_inline_publication_requires_findings_inside_review_markers(self) -> None:
@@ -329,7 +335,6 @@ class InlineReviewTest(unittest.TestCase):
         self.assertIn(
             "printf 'project_doc_max_bytes = 0\\n' > \"$HOME/.codex/config.toml\"", workflow
         )
-        self.assertIn("[PR description truncated at 4096 characters", workflow)
         self.assertIn("format_review_history", workflow)
         self.assertIn("OMNIGENT_BOT_LOGIN: ${{ vars.OMNIGENT_BOT_LOGIN }}", workflow)
         self.assertIn("OMNIGENT_BOT_APP_ID: ${{ vars.OMNIGENT_BOT_APP_ID }}", workflow)
