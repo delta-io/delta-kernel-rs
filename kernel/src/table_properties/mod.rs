@@ -172,13 +172,23 @@ pub struct TableProperties {
     /// When enabled, table content metadata is kept in the Adaptive Metadata Tree (AMT).
     pub enable_iceberg_native_v4: Option<bool>,
 
-    /// Whether Iceberg writer compatibility V1 is enabled for this table.
+    /// Whether Iceberg writer compatibility V1 is enabled for this table. When `true`, writers
+    /// must keep the table safe to read and write as an Apache Iceberg table: column mapping in
+    /// `id` mode with physical names `col-<id>`, on top of IcebergCompatV2. See the
+    /// [IcebergWriterCompatV1 RFC].
+    ///
+    /// [IcebergWriterCompatV1 RFC]: https://github.com/delta-io/delta/blob/master/protocol_rfcs/iceberg-writer-compat-v1.md
     pub enable_iceberg_writer_compat_v1: Option<bool>,
 
-    /// Whether Iceberg writer compatibility V3 is enabled for this table.
+    /// Whether Iceberg writer compatibility V3 is enabled for this table. Kernel parses this flag
+    /// but does not implement the feature.
     pub enable_iceberg_writer_compat_v3: Option<bool>,
 
-    /// Whether variant shredding is enabled for this table.
+    /// Whether variant shredding is enabled for this table. When `true` and the protocol lists
+    /// `variantShredding`, writers may write variant columns in shredded form; otherwise they must
+    /// write them unshredded. See [variant shredding] in the protocol.
+    ///
+    /// [variant shredding]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#variant-shredding
     pub enable_variant_shredding: Option<bool>,
 
     /// The degree to which a transaction must be isolated from modifications made by concurrent
@@ -479,6 +489,15 @@ mod tests {
         // Verify all property key constants have the correct string values.
         // This also ensures coverage tools recognize these lines as exercised.
         assert_eq!(APPEND_ONLY, "delta.appendOnly");
+        assert_eq!(
+            ENABLE_ICEBERG_WRITER_COMPAT_V1,
+            "delta.enableIcebergWriterCompatV1"
+        );
+        assert_eq!(
+            ENABLE_ICEBERG_WRITER_COMPAT_V3,
+            "delta.enableIcebergWriterCompatV3"
+        );
+        assert_eq!(ENABLE_VARIANT_SHREDDING, "delta.enableVariantShredding");
         assert_eq!(AUTO_COMPACT, "delta.autoOptimize.autoCompact");
         assert_eq!(OPTIMIZE_WRITE, "delta.autoOptimize.optimizeWrite");
         assert_eq!(CHECKPOINT_INTERVAL, "delta.checkpointInterval");
