@@ -1,11 +1,7 @@
 //! Observations from declarative scan-plan generation.
 
 use std::fmt;
-use std::sync::Arc;
 
-use serde::Deserialize;
-#[cfg(any(feature = "declarative-plans", test))]
-use serde::Serialize;
 use strum::{AsRefStr, Display as StrumDisplay, EnumString, IntoStaticStr};
 #[cfg(any(feature = "declarative-plans", test))]
 use tracing::field::Empty;
@@ -15,13 +11,13 @@ use tracing::info_span;
 use tracing::span::Attributes;
 use tracing::warn;
 
+use super::checkpoint::{CheckpointMetrics, record_checkpoint_text, record_checkpoint_u64};
+#[cfg(any(feature = "declarative-plans", test))]
+use super::checkpoint::{checkpoint_info_json, json_field};
 use super::{MetricContext, MetricId};
-use crate::checkpoint::{CheckpointInfo, SelectedCheckpointType};
+use crate::Version;
 use crate::expressions::ColumnName;
-use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::scan::{PartitionValuesOptions, StatsOptions, StructStats};
-use crate::schema::SchemaRef;
-use crate::{FileMeta, Version};
 
 /// Result of one scan-plan-generation attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, AsRefStr, StrumDisplay, EnumString, IntoStaticStr)]
@@ -45,38 +41,6 @@ pub enum ReplayBase {
     Checkpoint,
     /// Replay starts from commits alone.
     Empty,
-}
-
-/// Checkpoint discovery path reached by an attempt, independently of success or failure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, AsRefStr, StrumDisplay, EnumString, IntoStaticStr)]
-#[strum(serialize_all = "snake_case")]
-pub enum CheckpointSource {
-    /// Completed checkpoint information was reused from the snapshot cache.
-    SnapshotCache,
-    /// Applicable `_last_checkpoint` metadata was used without checkpoint I/O.
-    LastCheckpoint,
-    /// At least one checkpoint footer or metadata-query invocation was attempted.
-    /// Applicable hint metadata may also have been used.
-    Resolved,
-}
-
-/// Checkpoint selection and work observed during one planning attempt.
-#[derive(Debug, Clone, Default)]
-pub struct CheckpointMetrics {
-    /// Selected checkpoint version, retained on failure.
-    pub version: Version,
-    /// Shared resolved information, absent if discovery failed.
-    pub info: Option<Arc<CheckpointInfo>>,
-    /// Discovery path reached by this attempt, absent until a source is reached.
-    pub source: Option<CheckpointSource>,
-    /// Root-footer engine invocations in this attempt.
-    pub root_footer_calls: u64,
-    /// Sidecar-footer engine invocations in this attempt.
-    pub sidecar_footer_calls: u64,
-    /// Checkpoint-metadata query engine invocations in this attempt.
-    pub metadata_query_calls: u64,
-    /// Elapsed lookup time in nanoseconds, including waiting for shared resolution.
-    pub duration_ns: u64,
 }
 
 /// Metrics collected during metadata planning.
@@ -206,44 +170,18 @@ pub(crate) fn emit_scan_plan_completed(report: &ScanPlanReport) {
 
 impl Visit for ScanPlanReport {
     fn record_u64(&mut self, field: &Field, value: u64) {
-        let metadata = &mut self.metadata_planning;
         match field.name() {
             "duration_ns" => self.duration_ns = value,
             "num_plan_nodes" => self.num_plan_nodes = value,
-            "base_version" => metadata.base_version = Some(value),
-            "commit_start_version" => metadata.commit_start_version = Some(value),
-            "commit_end_version" => metadata.commit_end_version = Some(value),
-            "commit_total_size_bytes" => metadata.commit_total_size_bytes = value,
-            "compaction_file_count" => metadata.compaction_file_count = value,
-            "total_json_bytes" => metadata.total_json_bytes = value,
-            "total_parquet_bytes" => metadata.total_parquet_bytes = value,
-            "checkpoint_version" => self.checkpoint.get_or_insert_default().version = value,
-            "root_footer_calls" => {
-                self.checkpoint.get_or_insert_default().root_footer_calls = value
+            _ => {
+                self.metadata_planning.record_u64(field, value);
+                record_checkpoint_u64(&mut self.checkpoint, field, value);
             }
-            "sidecar_footer_calls" => {
-                self.checkpoint.get_or_insert_default().sidecar_footer_calls = value
-            }
-            "metadata_query_calls" => {
-                self.checkpoint.get_or_insert_default().metadata_query_calls = value
-            }
-            "checkpoint_duration_ns" => self.checkpoint.get_or_insert_default().duration_ns = value,
-            _ => {}
         }
     }
 
     fn record_bool(&mut self, field: &Field, value: bool) {
-        let metadata = &mut self.metadata_planning;
-        match field.name() {
-            "stats_json" => metadata.stats.synthesize_json = value,
-            "variant_min_max" => metadata.stats.variant_min_max = value,
-            #[cfg(feature = "geo-type-in-dev")]
-            "geometry_min_max" => metadata.stats.geometry_min_max = value,
-            "partition_struct" => metadata.partition_values.parsed_struct = value,
-            "read_collations" => metadata.read_collations = value,
-            "has_filter" => metadata.has_filter = value,
-            _ => {}
-        }
+        self.metadata_planning.record_bool(field, value);
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
@@ -257,18 +195,57 @@ impl Visit for ScanPlanReport {
 
 impl ScanPlanReport {
     fn record_text(&mut self, name: &str, value: &str) -> Result<(), ()> {
-        let metadata = &mut self.metadata_planning;
         match name {
             "table_id" => self.ctx.table_id = Some(value.into()),
             "table_path" => self.ctx.table_path = Some(value.into()),
             "correlation_id" => self.ctx.correlation_id = Some(value.into()),
             "outcome" => self.outcome = value.parse().map_err(|_| ())?,
-            "replay_base" => metadata.replay_base = Some(value.parse().map_err(|_| ())?),
-            "partition_timezone" => {
-                metadata.partition_values.timestamp_timezone = Some(value.into())
+            _ => {
+                self.metadata_planning.record_text(name, value)?;
+                record_checkpoint_text(&mut self.checkpoint, name, value)?;
             }
+        }
+        Ok(())
+    }
+}
+
+impl Visit for MetadataPlanningReport {
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        match field.name() {
+            "base_version" => self.base_version = Some(value),
+            "commit_start_version" => self.commit_start_version = Some(value),
+            "commit_end_version" => self.commit_end_version = Some(value),
+            "commit_total_size_bytes" => self.commit_total_size_bytes = value,
+            "compaction_file_count" => self.compaction_file_count = value,
+            "total_json_bytes" => self.total_json_bytes = value,
+            "total_parquet_bytes" => self.total_parquet_bytes = value,
+            _ => {}
+        }
+    }
+
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        match field.name() {
+            "stats_json" => self.stats.synthesize_json = value,
+            "variant_min_max" => self.stats.variant_min_max = value,
+            #[cfg(feature = "geo-type-in-dev")]
+            "geometry_min_max" => self.stats.geometry_min_max = value,
+            "partition_struct" => self.partition_values.parsed_struct = value,
+            "read_collations" => self.read_collations = value,
+            "has_filter" => self.has_filter = value,
+            _ => {}
+        }
+    }
+
+    fn record_debug(&mut self, _: &Field, _: &dyn fmt::Debug) {}
+}
+
+impl MetadataPlanningReport {
+    pub(super) fn record_text(&mut self, name: &str, value: &str) -> Result<(), ()> {
+        match name {
+            "replay_base" => self.replay_base = Some(value.parse().map_err(|_| ())?),
+            "partition_timezone" => self.partition_values.timestamp_timezone = Some(value.into()),
             "stats_struct" => {
-                metadata.stats.struct_stats = match value {
+                self.stats.struct_stats = match value {
                     "none" => StructStats::None,
                     "all_indexed" => StructStats::AllIndexed {
                         extra_indexed: Vec::new(),
@@ -281,85 +258,17 @@ impl ScanPlanReport {
             }
             "stats_columns" => {
                 let columns: Vec<ColumnName> = serde_json::from_str(value).map_err(|_| ())?;
-                match &mut metadata.stats.struct_stats {
+                match &mut self.stats.struct_stats {
                     StructStats::AllIndexed { extra_indexed } => *extra_indexed = columns,
                     StructStats::Columns { requested } => *requested = columns,
                     StructStats::None if columns.is_empty() => {}
                     _ => return Err(()),
                 }
             }
-            "checkpoint_source" => {
-                self.checkpoint.get_or_insert_default().source =
-                    Some(value.parse().map_err(|_| ())?)
-            }
-            "checkpoint_info" => {
-                self.checkpoint.get_or_insert_default().info =
-                    Some(Arc::new(checkpoint_info_from_json(value).map_err(|_| ())?))
-            }
             _ => {}
         }
         Ok(())
     }
-}
-
-#[cfg(any(feature = "declarative-plans", test))]
-fn json_field<T: Serialize + ?Sized>(value: &T) -> Option<String> {
-    serde_json::to_string(value)
-        .map_err(|error| {
-            warn!(%error, "Failed to encode scan-plan metric field");
-        })
-        .ok()
-}
-
-// Only compound fields use JSON; this private tuple preserves the complete checkpoint information
-// without adding serialization to its public API or introducing another checkpoint summary type.
-#[cfg(any(feature = "declarative-plans", test))]
-fn checkpoint_info_json(info: &CheckpointInfo) -> Option<String> {
-    let sidecars: Vec<_> = info
-        .sidecars
-        .iter()
-        .map(|file| (&file.location, file.last_modified, file.size))
-        .collect();
-    json_field(&(
-        info.checkpoint_type() == SelectedCheckpointType::V2,
-        info.leaf_schema(),
-        sidecars,
-        info.size_in_bytes(),
-        info.last_checkpoint(),
-    ))
-}
-
-fn checkpoint_info_from_json(value: &str) -> serde_json::Result<CheckpointInfo> {
-    type Fields = (
-        bool,
-        SchemaRef,
-        Vec<(url::Url, i64, u64)>,
-        u64,
-        Box<LastCheckpointHint>,
-    );
-    let mut deserializer = serde_json::Deserializer::from_str(value);
-    deserializer.disable_recursion_limit();
-    let (v2, leaf_checkpoint_schema, sidecars, size_in_bytes, last_checkpoint) =
-        Fields::deserialize(serde_stacker::Deserializer::new(&mut deserializer))?;
-    deserializer.end()?;
-    Ok(CheckpointInfo {
-        checkpoint_type: if v2 {
-            SelectedCheckpointType::V2
-        } else {
-            SelectedCheckpointType::V1
-        },
-        leaf_checkpoint_schema,
-        sidecars: sidecars
-            .into_iter()
-            .map(|(location, last_modified, size)| FileMeta {
-                location,
-                last_modified,
-                size,
-            })
-            .collect(),
-        size_in_bytes,
-        last_checkpoint,
-    })
 }
 
 impl fmt::Display for ScanPlanReport {

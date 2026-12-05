@@ -41,6 +41,21 @@ verification, before hint publication. Recording `duration_ns` preserves that bo
 reporting span closes after the final API result is known. Calls that return before data completion
 use span-close timing.
 
+## Declarative checkpoint completion
+
+`CheckpointWriteReport` reports one `write_declarative_checkpoint` attempt through
+`DeclarativeCheckpointWriteCompleted` on success or `DeclarativeCheckpointWriteFailed` on error.
+The error channel converts the event without changing the report or the returned error. The report
+retains the failed stage and any partial state. Planning reuses `MetadataPlanningReport` and
+checkpoint lookup metrics; selected input sizes describe the plan, not measured reads. Optional
+stage times separate unattempted work from failed work. Total elapsed time includes hint handling
+and stops before report encoding and callback delivery.
+
+Output counts and bytes appear only after result validation and survive hint failures or newer-hint
+skips. Hint payload size means prepared JSON bytes, not bytes confirmed written; skipped hints have
+no payload size. Imperative checkpoint events retain their existing data-completion timing and
+iterator counters. Declarative execution does not expose those internal processing counters.
+
 ## Completion outcomes
 
 `LastCheckpointReadCompleted` reports every `_last_checkpoint` read attempt with an outcome and
