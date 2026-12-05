@@ -109,7 +109,7 @@ commit. See [Check constraints](./check_constraints.md) for the acknowledgement.
 | The field name must not already exist (case-insensitive) | Delta column names are unique within a struct. |
 | The field must be nullable | Existing files do not contain the new column. They read back `NULL`, which would violate a `NOT NULL` constraint. |
 | The table must support writes | Tables with unsupported writer features cannot be altered. |
-| The evolved schema must not require protocol features the table does not enable | For example, adding a `TIMESTAMP_NTZ` column to a table without the `timestampNtz` feature fails. |
+| The evolved schema must not require protocol features the table does not enable | For example, adding a `VARIANT` column to a table without the `variantType` feature fails. `timestampNtz` is the exception: adding a `TIMESTAMP_NTZ` column enables it in the same commit. |
 | Column mapping tables must be protocol-valid | When column mapping is enabled, Kernel assigns or preserves column-mapping IDs and physical names for the added column and updates `delta.columnMapping.maxColumnId`. |
 
 > [!NOTE]
@@ -146,9 +146,29 @@ original casing. Recognized config-only `delta.*` keys, such as `delta.checkpoin
 and value-validated. Repeated calls merge. Two entries for the same `delta.*` key in one call
 (including exact duplicates and case variants) are rejected.
 
-Feature-enabling properties (for example `delta.enableChangeDataFeed`), `delta.feature.*` signals,
-unknown `delta.*` keys, and CHECK constraints are rejected. Setting properties does not change the
-protocol. Re-setting a property to its current value still counts as an `ALTER TABLE` change.
+Feature-enabling properties (for example `delta.enableChangeDataFeed` or
+`delta.enableDeletionVectors`) are accepted and may upgrade the protocol when the property turns a
+feature on. Unknown `delta.*` keys and CHECK constraints are rejected. Re-setting a property to its
+current value still counts as an `ALTER TABLE` change.
+
+These transitions need a rewrite or backfill, so Kernel rejects them on existing tables: enabling or
+disabling row tracking; any column-mapping mode change; enabling or disabling IcebergCompatV1, V2,
+or V3; enabling or disabling `icebergWriterCompatV1` or `icebergWriterCompatV3`; and disabling ICT
+on a `catalogManaged` table.
+
+To enable a feature without a matching property, pass `delta.feature.<name>` set to `supported`,
+for example `("delta.feature.deletionVectors", "supported")`. Only features that CREATE TABLE also
+accepts through feature signals are allowed, and the signal is applied to the protocol only. Other
+values, unknown features, and rejected features fail the build. Signals cannot be combined with a
+blind append. Feature signals cannot bypass the existing-table toggle rejections above.
+
+`delta.enableVariantShredding=true` also enables the `variantShredding` and `variantType`
+features, unless `variantShredding` or `variantShredding-preview` is already in the protocol.
+Listing `iceberg` in `delta.universalFormat.enabledFormats` requires `delta.enableIcebergCompatV2`
+or `delta.enableIcebergCompatV3` to already be `true`, and both cannot be enabled together.
+Adding `hudi` to an existing table is rejected.
+
+Kernel rejects any `delta.feature.catalogManaged` signal on an existing table.
 
 ```rust,ignore
 let result = snapshot
@@ -156,6 +176,7 @@ let result = snapshot
     .with_table_properties_added([
         ("app.owner", "analytics"),
         ("delta.checkpointInterval", "10"),
+        ("delta.enableChangeDataFeed", "true"),
     ])
     .build(&engine, Box::new(FileSystemCommitter::new()))?
     .commit(&engine)?;
