@@ -304,7 +304,7 @@ fn checkpoint_breaking_a_writer_rule_is_read_without_error(
 
 #[rstest]
 #[case::metadata_version_mismatch(Contents::MetadataVersionMismatch, "version mismatch")]
-#[case::duplicate_metadata(Contents::DuplicateMetadata, "Duplicate checkpointMetadata")]
+#[case::duplicate_metadata(Contents::DuplicateMetadata, "at most one row")]
 fn checkpoint_kernel_cannot_read_correctly_fails_discovery(
     #[case] contents: Contents,
     #[case] message: &str,
@@ -317,7 +317,7 @@ fn checkpoint_kernel_cannot_read_correctly_fails_discovery(
     // Then discovery reports the error, and the snapshot caches nothing.
     assert!(
         matches!(error.without_backtrace(), KernelError::InvalidCheckpoint(m) if m.contains(message)),
-        "expected {message:?} in {error}"
+        "{error}"
     );
     assert!(snapshot.cached_checkpoint_info().is_none());
 }

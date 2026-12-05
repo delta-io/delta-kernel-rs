@@ -64,7 +64,7 @@ use crate::metrics::{
 };
 use crate::path::ParsedLogPath;
 #[cfg(feature = "declarative-plans")]
-use crate::plans::{Operation as PlanOperation, PlanBuilder, file_meta_from_batches};
+use crate::plans::{PlanBuilder, PlanExecutorExt};
 use crate::row_tracking::{ROW_TRACKING_DOMAIN_NAME, parse_row_tracking_high_water_mark};
 use crate::scan::ScanBuilder;
 #[cfg(feature = "declarative-plans")]
@@ -1730,11 +1730,10 @@ impl Snapshot {
             })?;
         let path =
             ParsedLogPath::new_log_compaction(self.table_root(), start_version, end_version)?;
-        let plan = PlanBuilder::write_json([actions], path.location, false, false)?.build()?;
-        match executor
-            .execute_op(PlanOperation::QueryPlan(plan))
-            .and_then(|result| file_meta_from_batches(result.into_data()?))
-        {
+        let plan = PlanBuilder::write_json([actions], path.location, false, false)?
+            .project_file_meta()?
+            .build()?;
+        match executor.execute_plan_into::<FileMeta>(plan) {
             Ok(file_meta) => Ok(file_meta),
             Err(error) => match error.without_backtrace() {
                 KernelError::FileNotFound(path) => {
