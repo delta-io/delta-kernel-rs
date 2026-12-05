@@ -352,12 +352,15 @@ async fn incremental_snapshot_reuses_published_hint_and_can_publish_its_own()
     // WHEN: an incremental snapshot selects that checkpoint.
     let updated = Snapshot::builder_from(snapshot.clone()).build(&engine)?;
 
-    // THEN: its hint is reused, and the new snapshot can retain its own publication.
+    // THEN: the incremental snapshot reuses the published hint.
     assert_eq!(updated.log_segment().checkpoint_hint(), Some(&published));
+
+    // WHEN: the incremental snapshot publishes its own checkpoint.
     updated
         .clone()
         .create_checkpoint_writer(&engine)?
         .write_declarative_checkpoint(&engine)?;
+    // THEN: it retains its publication without replacing the original snapshot's cached hint.
     assert_eq!(
         updated.last_checkpoint_hint().unwrap().version,
         updated.version()
