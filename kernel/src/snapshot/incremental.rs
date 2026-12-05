@@ -696,7 +696,7 @@ mod tests {
     use crate::arrow::array::StringArray;
     use crate::arrow::record_batch::RecordBatch;
     use crate::commit_range::CommitRange;
-    use crate::engine::PanicEngine;
+    use crate::engine::CountingEngine;
     use crate::engine::arrow_data::ArrowEngineData;
     use crate::engine::sync::SyncEngine;
     use crate::metrics::{
@@ -759,8 +759,12 @@ mod tests {
         else {
             panic!("expected an incremental update")
         };
-        let publish_engine: &dyn Engine = if listed { &PanicEngine } else { &engine };
-        let result = segment.new_as_published(publish_engine, Some(1));
+        let engine = if listed {
+            CountingEngine::new_no_io(Arc::new(engine))
+        } else {
+            CountingEngine::new_only_storage_io(Arc::new(engine))
+        };
+        let result = segment.new_as_published(&engine, Some(1));
 
         // THEN: a real listing supplies the destination metadata without HEAD. A catalog path
         // alone still requires a lookup and exposes the missing destination.

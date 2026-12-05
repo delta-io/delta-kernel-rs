@@ -22,9 +22,11 @@ use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 #[cfg(feature = "declarative-plans")]
+use delta_kernel::engine::sync::SyncEngine;
+#[cfg(feature = "declarative-plans")]
 use delta_kernel::engine::sync::plan::SyncPlanExecutor;
 #[cfg(feature = "declarative-plans")]
-use delta_kernel::engine::{DelegatingEngine, PanicEngine};
+use delta_kernel::engine::{CountingEngine, DelegatingEngine};
 use delta_kernel::engine_data::FilteredEngineData;
 use delta_kernel::object_store::path::Path;
 use delta_kernel::object_store::{DynObjectStore, ObjectStore, ObjectStoreExt};
@@ -562,7 +564,9 @@ pub fn write_log_compaction(
         let _ = engine;
         // Use file URL handling to preserve Windows drive letters in listed paths.
         let store = (snapshot.table_root().scheme() != "file").then_some(store);
-        let engine = DelegatingEngine::new(Arc::new(PanicEngine))
+        // Use a counting engine to ensure that the plan executor does all the I/O.
+        let inner = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
+        let engine = DelegatingEngine::new(Arc::new(inner))
             .with_plan_executor(Arc::new(SyncPlanExecutor::new(store)));
         Ok(snapshot.compact_log(&engine, start, end)?.location)
     }

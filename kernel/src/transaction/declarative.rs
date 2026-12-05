@@ -13,7 +13,7 @@ use precommit::{
 use super::{CommitResult, Declarative, Transaction, UpdateTable, add_files_schema_with};
 #[cfg(doc)]
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
-use crate::plans::{Operation, RelationRef, ScopedPlanExecutor};
+use crate::plans::{PlanExecutorExt as _, RelationRef, ScopedPlanExecutor};
 use crate::scan::log_replay::{
     CLUSTERING_PROVIDER_NAME, PARTITION_VALUES_PARSED_NAME, STATS_NAME, STATS_PARSED_NAME,
     TAGS_NAME, scan_row_schema_with_parsed_columns,
@@ -87,10 +87,7 @@ impl<S> Transaction<S, Declarative> {
             &checks,
             self.stats_schema()?.as_ref(),
         )?;
-        let result = executor
-            .execute_op(Operation::QueryPlan(plan))?
-            .into_data()?;
-        precommit::validate_result(result, &checks)
+        precommit::validate_result(executor.execute_plan_into(plan)?, &checks)
     }
 
     /// Selects which pre-commit check should be run (based on the effective table configuration
@@ -517,12 +514,12 @@ mod tests {
         .with_execution_mode::<Declarative>()
         .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))?;
         let checks = txn.file_action_checks()?;
-        let mut expected = vec!["add_fields", "remove_fields"];
+        let mut expected = vec!["addFields", "removeFields"];
         if append_only && data_change {
-            expected.push("append_only_no_removes");
+            expected.push("appendOnly");
         }
         if requires_num_records {
-            expected.push("add_num_records_present");
+            expected.push("numRecords");
         }
         assert_eq!(
             checks.iter().map(|check| check.name()).collect::<Vec<_>>(),
@@ -557,9 +554,9 @@ mod tests {
         .with_data_layout(layout)
         .with_execution_mode::<Declarative>()
         .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))?;
-        let mut expected = vec!["add_fields", "remove_fields"];
+        let mut expected = vec!["addFields", "removeFields"];
         if !columns.is_empty() {
-            expected.push("add_clustering_stats");
+            expected.push("clusteringStats");
         }
         let checks = txn.file_action_checks()?;
         assert_eq!(

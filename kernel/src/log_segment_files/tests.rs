@@ -5,7 +5,7 @@ use url::Url;
 
 use super::*;
 use crate::engine::sync::SyncEngine;
-use crate::engine::{CancellableEngine, DelegatingEngine, PanicEngine, RelaxedCounter};
+use crate::engine::{CancellableEngine, CountingEngine, DelegatingEngine, RelaxedCounter};
 use crate::log_segment::LogSegment;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
@@ -291,13 +291,16 @@ async fn publish_batches_only_paths_missing_from_the_listing() {
         .unwrap()
         .with_listed_published_commits(published);
     let counter = Arc::new(CountingStorageHandler::new(storage));
-    let engine = DelegatingEngine::new(Arc::new(PanicEngine)).with_storage_handler(counter.clone());
+    let engine = DelegatingEngine::new(Arc::new(SyncEngine::in_memory()))
+        .with_storage_handler(counter.clone());
+    let engine = CountingEngine::new_only_storage_io(Arc::new(engine));
 
     // WHEN: publication replaces the catalog paths, including the latest timestamp reference.
     let result = segment.new_as_published(&engine, Some(3)).unwrap().unwrap();
 
     // THEN: both missing URLs share one ordered batch. Every reference has its own destination
     // metadata.
+    assert_eq!(engine.storage.op_count(), 1);
     assert_eq!(
         *counter.head_batches.lock().unwrap(),
         [vec![paths[1].clone(), paths[3].clone()]]

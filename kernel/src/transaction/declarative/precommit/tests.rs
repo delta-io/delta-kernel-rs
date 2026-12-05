@@ -1,15 +1,26 @@
 use rstest::rstest;
 
 use super::*;
+use crate::EngineData;
 use crate::arrow::compute::concat_batches;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::sync::plan::SyncPlanExecutor;
-use crate::expressions::{col, lit};
-use crate::plans::{Operation, PlanExecutor, ScopedPlanExecutor};
+use crate::expressions::{Scalar, col, lit};
+use crate::plans::{Operation, PlanExecutor, PlanExecutorExt as _, PlanResult, ScopedPlanExecutor};
 use crate::schema::{SchemaStructPatchBuilder, schema_ref};
 use crate::transaction::declarative::test_utils::{
     STATS_SCHEMA, StagedAction, Stats, add, add_with_stats, fields_input, make_ref, remove,
 };
+use crate::unit_test_utils::assert_result_error_with_message;
+
+// Control batch boundaries and late errors while exercising typed execution and validation.
+struct StreamPlanExecutor(std::sync::Mutex<Option<PlanResult>>);
+
+impl PlanExecutor for StreamPlanExecutor {
+    fn execute_op(&self, _op: Operation) -> KernelResult<PlanResult> {
+        Ok(self.0.lock().unwrap().take().unwrap())
+    }
+}
 
 fn run_checks(checks: CheckList, actions: &[StagedAction]) -> KernelResult<()> {
     let executor = SyncPlanExecutor::default().get_scoped();
@@ -23,10 +34,8 @@ fn run_checks(checks: CheckList, actions: &[StagedAction]) -> KernelResult<()> {
         }
     }
     let plan = build_plan(&adds, &removes, &checks, &STATS_SCHEMA)?;
-    let results = executor
-        .execute_op(Operation::QueryPlan(plan))?
-        .into_data()?;
-    validate_result(results, &checks)
+    let summary = executor.execute_plan_into(plan)?;
+    validate_result(summary, &checks)
 }
 
 fn assert_result(result: KernelResult<()>, expected_error: Option<&str>) -> KernelResult<()> {
@@ -163,7 +172,7 @@ fn clustering_statistics(
 ) -> KernelResult<()> {
     let column = ColumnName::new(["physical.id"]);
     let check = ClusteringStatsCheck::new([(column, DataType::LONG)])?;
-    assert_eq!(check.name(), "add_clustering_stats");
+    assert_eq!(check.name(), "clusteringStats");
     assert_result(run_checks(vec![Box::new(check)], actions), error)
 }
 
@@ -260,11 +269,9 @@ fn clustering_statistics_identify_failing_physical_column(
         ])?),
     ];
     let plan = build_plan(&[source], &[], &checks, &stats_schema)?;
-    assert_eq!(plan.schema, *RESULT_SCHEMA);
-    let results = executor
-        .execute_op(Operation::QueryPlan(plan))?
-        .into_data()?;
-    let result = validate_result(results, &checks);
+    assert_eq!(plan.schema, *CheckResults::schema_ref());
+    let summary = executor.execute_plan_into(plan)?;
+    let result = validate_result(summary, &checks);
     if let Some(column) = expected_column {
         let error = result.unwrap_err();
         assert!(error.to_string().contains("AddFile for 'part'"), "{error}");
@@ -274,6 +281,30 @@ fn clustering_statistics_identify_failing_physical_column(
         result?;
     }
     Ok(())
+}
+
+#[test]
+fn build_plan_rejects_unknown_check_name() {
+    // GIVEN: a check whose name does not match a derived result field.
+    struct UnknownCheck;
+    impl DynStagedDataCheck for UnknownCheck {
+        fn name(&self) -> &'static str {
+            "append_only"
+        }
+
+        fn project_error(&self) -> Expression {
+            panic!("unknown checks must be rejected before projection")
+        }
+
+        fn error(&self, _: &CheckResults) -> KernelResult<Option<KernelError>> {
+            panic!("unknown checks must be rejected before validation")
+        }
+    }
+    let checks: CheckList = vec![Box::new(UnknownCheck)];
+    // WHEN: the plan validates its selected checks.
+    let result = build_plan(&[], &[], &checks, &STATS_SCHEMA);
+    // THEN: the diagnostic identifies the invalid check name.
+    assert_result_error_with_message(result, r#"Unknown check: "append_only""#);
 }
 
 #[test]
@@ -295,7 +326,7 @@ fn common_input_schema_keeps_table_statistics_independently_of_checks() -> Kerne
         Box::new(AppendOnlyCheck),
     ] {
         let plan = build_plan(&[], &[], &[check], &stats_schema)?;
-        assert_eq!(plan.schema, *RESULT_SCHEMA);
+        assert_eq!(plan.schema, *CheckResults::schema_ref());
     }
     Ok(())
 }
@@ -360,33 +391,33 @@ fn empty_inputs(#[values(false, true)] with_source: bool) -> KernelResult<()> {
         vec![]
     };
     let plan = build_plan(&sources, &[], &checks, &STATS_SCHEMA)?;
-    let results = executor
-        .execute_op(Operation::QueryPlan(plan))?
-        .into_data()?;
-    validate_result(results, &checks)
+    let summary = executor.execute_plan_into(plan)?;
+    validate_result(summary, &checks)
 }
 
 #[rstest]
-#[case::no_batches(&[], false, Some("Expected exactly one pre-commit validation row, but got 0"))]
-#[case::empty_batch(&[0], false, Some("Expected exactly one pre-commit validation row, but got 0"))]
+#[case::no_batches(&[], false, Some("expected exactly one row, found 0 rows"))]
+#[case::empty_batch(&[0], false, Some("expected exactly one row, found 0 rows"))]
 #[case::one_row(&[1], false, None)]
 #[case::leading_empty_batch(&[0, 1], false, None)]
 #[case::trailing_empty_batch(&[1, 0], false, None)]
 #[case::surrounding_empty_batches(&[0, 1, 0], false, None)]
 #[case::multiple_rows_in_batch(&[2], false,
-    Some("Expected exactly one pre-commit validation row, but got 2"))]
+    Some("expected exactly one row, found at least 2 rows"))]
 #[case::multiple_rows_across_batches(&[1, 1], false,
-    Some("Expected exactly one pre-commit validation row, but got 2"))]
+    Some("expected exactly one row, found at least 2 rows"))]
 #[case::late_stream_error(&[1], true, Some("late stream error"))]
 #[case::late_stream_error_after_empty(&[1, 0], true, Some("late stream error"))]
-#[case::late_stream_error_after_multiple_rows(&[1, 1], true, Some("late stream error"))]
+#[case::late_stream_error_after_multiple_rows(&[1, 1], true,
+    Some("expected exactly one row, found at least 2 rows"))]
 #[case::first_stream_error(&[], true, Some("late stream error"))]
-fn summary_stream_exhaustion(
+fn summary_stream_cardinality_and_errors(
     #[case] batch_sizes: &[usize],
     #[case] late_error: bool,
     #[case] expected_error: Option<&str>,
     #[values(false, true)] invalid_size: bool,
 ) -> KernelResult<()> {
+    // GIVEN: a valid or failing summary split into batches, with an optional later stream error.
     let checks: CheckList = vec![Box::new(AddFileFieldsCheck)];
     let executor = SyncPlanExecutor::default().get_scoped();
     let source = executor.execute_and_retain(
@@ -400,7 +431,7 @@ fn summary_stream_exhaustion(
     )?;
     let plan = build_plan(&[source], &[], &checks, &STATS_SCHEMA)?;
     let template = executor
-        .execute_op(Operation::QueryPlan(plan))?
+        .execute_plan(plan.clone())?
         .into_data()?
         .next()
         .unwrap()?
@@ -415,7 +446,14 @@ fn summary_stream_exhaustion(
     if late_error {
         stream.push(Err(KernelError::generic("late stream error")));
     }
-    let result = validate_result(stream.into_iter(), &checks);
+    let executor = StreamPlanExecutor(std::sync::Mutex::new(Some(PlanResult::Data(Box::new(
+        stream.into_iter(),
+    )))));
+    // WHEN: typed collection consumes the stream before domain checks inspect the summary.
+    let result = executor
+        .execute_plan_into::<CheckResults>(plan)
+        .and_then(|summary| validate_result(summary, &checks));
+    // THEN: stream and cardinality errors take precedence over the summary's domain failure.
     let expected_error = expected_error.or(invalid_size.then_some("negative size -1"));
     if let Some(message) = expected_error {
         let error = result.unwrap_err();
@@ -424,4 +462,30 @@ fn summary_stream_exhaustion(
         result?;
     }
     Ok(())
+}
+
+#[rstest]
+#[case::add_first(false, "AddFile for 'added' has negative size -1")]
+#[case::remove_first(true, "RemoveFile for 'removed' has negative size -1")]
+fn check_priority_follows_check_list(
+    #[case] reverse: bool,
+    #[case] expected_error: &str,
+) -> KernelResult<()> {
+    let mut checks: CheckList = vec![
+        Box::new(AddFileFieldsCheck),
+        Box::new(RemoveFileFieldsCheck),
+    ];
+    if reverse {
+        checks.reverse();
+    }
+    assert_result(
+        run_checks(
+            checks,
+            &[
+                add(Some("added"), Some(-1), Some(1)),
+                remove(Some("removed"), Some(-1)),
+            ],
+        ),
+        Some(expected_error),
+    )
 }

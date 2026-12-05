@@ -782,12 +782,12 @@ mod tests {
     use crate::engine::file_groups;
     use crate::engine::sync::get_bytes;
     use crate::expressions::{
-        Expression, Predicate, StructData, col, column_name, expr, lit, null_lit,
+        Expression, Predicate, StructData, TryFromStructRows, col, column_name, expr, lit, null_lit,
     };
     use crate::object_store::memory::InMemory;
     use crate::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use crate::plans::ir::nodes::{Agg, StatsAgg};
-    use crate::plans::{PlanBuilder, file_meta_from_batches};
+    use crate::plans::{PlanBuilder, PlanExecutorExt};
     use crate::schema::{MapType, MetadataValue, StructField, ToSchema as _, schema, schema_ref};
 
     fn write_plan(
@@ -834,6 +834,8 @@ mod tests {
         };
         let (path, schema) = (path.clone(), schema.clone());
         let read_schema: ArrowSchema = schema.as_ref().try_into_arrow()?;
+        let meta_schema: Arc<ArrowSchema> =
+            Arc::new(FileMeta::schema_ref().as_ref().try_into_arrow()?);
         let result = executor.execute_op(Operation::QueryPlan(plan))?;
         let data = result.into_data()?.map(|data| {
             let batch = data?.try_into_record_batch()?;
@@ -844,9 +846,13 @@ mod tests {
             } else {
                 assert_batches_sorted_eq!(expected_stats, &[batch.project(&columns)?]);
             }
-            Ok(Box::new(ArrowEngineData::new(batch)) as Box<dyn crate::EngineData>)
+            let metadata = RecordBatch::try_new(
+                meta_schema.clone(),
+                batch.columns()[..FILE_META_SCHEMA.num_fields()].to_vec(),
+            )?;
+            Ok(Box::new(ArrowEngineData::new(metadata)) as Box<dyn crate::EngineData>)
         });
-        let meta = file_meta_from_batches(data)?;
+        let meta = FileMeta::collect_batches(data)?;
         let executor = &executor.executor;
         assert_eq!(meta, executor.storage.head(&path)?);
         assert_eq!(
@@ -1261,15 +1267,16 @@ mod tests {
             inputs,
             WriteParquet::new(schema.clone(), path.clone()).with_overwrite(true),
         )?
+        .project_file_meta()?
         .build()?;
-        let result = scoped.execute_op(Operation::QueryPlan(write));
+        let result = scoped.execute_plan_into::<FileMeta>(write);
         let problem = if cfg!(feature = "arrow-60") {
             problem
         } else {
             Some("requires the `arrow-60` feature")
         };
         if let Some(problem) = problem {
-            let error = result.err().expect("FILE write must fail");
+            let error = result.expect_err("FILE write must fail");
             assert!(error.to_string().contains(problem), "{error}");
             assert_eq!(get_bytes(executor.storage.store(), &path)?, original);
             return Ok(());
@@ -1277,8 +1284,7 @@ mod tests {
         assert!(!expected_file.is_empty());
         #[cfg(feature = "arrow-60")]
         {
-            let data = result?.into_data()?;
-            let file = file_meta_from_batches(data)?;
+            let file = result?;
             let reader = ParquetRecordBatchReaderBuilder::try_new(get_bytes(
                 executor.storage.store(),
                 &file.location,
