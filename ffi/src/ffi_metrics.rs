@@ -802,8 +802,11 @@ pub enum MetricEvent {
     LastCheckpointReadCompleted(LastCheckpointReadCompleted),
     /// Scan-plan report with callback-scoped borrowed fields.
     ScanPlanGenerationCompleted(ScanPlanReport),
-    /// Borrowed report and nested storage, valid only for this metrics callback; never free it.
+    /// Successful report and nested storage, borrowed only for this metrics callback; never free
+    /// it.
     DeclarativeCheckpointWriteCompleted(*const CheckpointWriteReport),
+    /// Failed report and partial state, borrowed only for this metrics callback; never free it.
+    DeclarativeCheckpointWriteFailed(*const CheckpointWriteReport),
 }
 
 fn duration_ns(duration: std::time::Duration) -> u64 {
@@ -823,7 +826,9 @@ impl MetricEvent {
     pub(crate) fn from_kernel(event: &kernel::MetricEvent) -> Option<Self> {
         use kernel::MetricEvent as K;
         Some(match event {
-            K::ScanPlanGenerationCompleted(_) | K::DeclarativeCheckpointWriteCompleted(_) => {
+            K::ScanPlanGenerationCompleted(_)
+            | K::DeclarativeCheckpointWriteCompleted(_)
+            | K::DeclarativeCheckpointWriteFailed(_) => {
                 return None;
             }
             K::LogSegmentLoadSuccess(kernel::LogSegmentLoadSuccess {
@@ -1150,7 +1155,14 @@ pub(crate) fn with_ffi_event(event: &kernel::MetricEvent, f: impl FnOnce(MetricE
             scan_plan::with_event(report, f)
         }
         kernel::MetricEvent::DeclarativeCheckpointWriteCompleted(report) => {
-            checkpoint_write::with_event(report, f)
+            checkpoint_write::with_event(
+                report,
+                MetricEvent::DeclarativeCheckpointWriteCompleted,
+                f,
+            )
+        }
+        kernel::MetricEvent::DeclarativeCheckpointWriteFailed(report) => {
+            checkpoint_write::with_event(report, MetricEvent::DeclarativeCheckpointWriteFailed, f)
         }
         _ => {
             if let Some(event) = MetricEvent::from_kernel(event) {
