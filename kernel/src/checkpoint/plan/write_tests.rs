@@ -14,6 +14,7 @@ use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::path::ParsedLogPath;
 use crate::schema::DataType;
 use crate::transaction::UpdateTableOperation;
+use crate::unit_test_utils::copy_test_table;
 use crate::unit_test_utils::plans::{execute_plan as execute, json_rows};
 use crate::{Engine, Error, KernelError, KernelResult, Snapshot, SnapshotRef};
 
@@ -124,6 +125,8 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
         .filter(|row| row.get("add").is_some())
         .count();
 
+    let original_segment = snapshot.log_segment().clone();
+    let original_hint = snapshot.to_snapshot_hint()?;
     // WHEN: the explicit plan API writes the checkpoint and its hint together.
     writer.write_declarative_checkpoint(&engine)?;
     let descriptor = storage.head(&writer.checkpoint_path()?)?;
@@ -188,6 +191,17 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
         (!oversized_schema).then_some(disk_schema)
     );
     assert!(hint.applies_to(&[ParsedLogPath::new(stored.clone()).unwrap()]));
+    assert_eq!(snapshot.last_checkpoint_hint(), Some(&hint));
+    let copied = Snapshot::builder_from(snapshot.clone())
+        .skip_new_checkpoints()
+        .build(&engine)?;
+    assert!(!Arc::ptr_eq(&snapshot, &copied));
+    assert_eq!(copied.last_checkpoint_hint(), Some(&hint));
+    assert_eq!(snapshot.log_segment(), &original_segment);
+    assert_eq!(
+        snapshot.to_snapshot_hint()?.last_checkpoint_hint(),
+        original_hint.last_checkpoint_hint(),
+    );
     let checkpoint_bytes = file_bytes(&engine, &stored.location)?;
     let error = writer.write_declarative_checkpoint(&engine).unwrap_err();
     assert!(matches!(error, Error::Kernel(error)
@@ -287,5 +301,74 @@ fn checkpoint_rejects_v2_output_without_io() -> Result<(), Box<dyn std::error::E
             .collect::<KernelResult<Vec<_>>>()?,
         before
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incremental_snapshot_reuses_published_hint_and_can_publish_its_own()
+-> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: a snapshot that has published its checkpoint after construction.
+    let (table, snapshot, engine) = checkpoint_table("mixed", None)?;
+    snapshot
+        .clone()
+        .create_checkpoint_writer(&engine)?
+        .write_declarative_checkpoint(&engine)?;
+    let published = snapshot.last_checkpoint_hint().unwrap().clone();
+    ::test_utils::add_commit(
+        table.table_root(),
+        table.store().as_ref(),
+        snapshot.version() + 1,
+        r#"{"commitInfo":{}}"#.to_string(),
+    )
+    .await?;
+
+    // WHEN: an incremental snapshot deliberately skips the published checkpoint.
+    let ignored = Snapshot::builder_from(snapshot.clone())
+        .skip_new_checkpoints()
+        .build(&engine)?;
+    // THEN: the getter retains the hint without claiming it describes the replay segment.
+    assert_eq!(ignored.last_checkpoint_hint(), Some(&published));
+    assert!(ignored.log_segment().checkpoint_hint().is_none());
+
+    // WHEN: an incremental snapshot selects that checkpoint.
+    let updated = Snapshot::builder_from(snapshot.clone()).build(&engine)?;
+
+    // THEN: the incremental snapshot reuses the published hint.
+    assert_eq!(updated.log_segment().checkpoint_hint(), Some(&published));
+
+    // WHEN: the incremental snapshot publishes its own checkpoint.
+    updated
+        .clone()
+        .create_checkpoint_writer(&engine)?
+        .write_declarative_checkpoint(&engine)?;
+    // THEN: it retains its publication without replacing the original snapshot's cached hint.
+    assert_eq!(
+        updated.last_checkpoint_hint().unwrap().version,
+        updated.version()
+    );
+    assert_eq!(snapshot.last_checkpoint_hint(), Some(&published));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_replaces_cached_multipart_hint_at_same_version()
+-> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: a snapshot using a multipart checkpoint at its own version.
+    let (url, _table) = copy_test_table("v1-multi-part-struct-stats-only")?;
+    let engine = SyncEngine::new();
+    let snapshot = Snapshot::builder_for(url).build(&engine)?;
+    assert_eq!(snapshot.last_checkpoint_hint().unwrap().parts, Some(3));
+    let original_segment = snapshot.log_segment().clone();
+    let writer = snapshot.clone().create_checkpoint_writer(&engine)?;
+
+    // WHEN: it publishes a single-part checkpoint at that same version.
+    writer.write_declarative_checkpoint(&engine)?;
+
+    // THEN: the cached hint matches publication while replay retains its original checkpoint.
+    let path = LastCheckpointHint::path(&snapshot.log_segment().log_root)?;
+    let published: LastCheckpointHint = serde_json::from_slice(&file_bytes(&engine, &path)?)?;
+    assert_eq!(published.parts, None);
+    assert_eq!(snapshot.last_checkpoint_hint(), Some(&published));
+    assert_eq!(snapshot.log_segment(), &original_segment);
     Ok(())
 }

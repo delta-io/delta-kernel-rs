@@ -196,26 +196,44 @@ fn checkpoint_schema_respects_length_limit(
     Ok(())
 }
 
+#[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn checkpoint_preserves_a_newer_hint() -> Result<(), Box<dyn std::error::Error>> {
+async fn checkpoint_preserves_a_newer_hint(
+    #[values(false, true)] incremental: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN: an older snapshot that knows about a newer checkpoint hint.
     let table = TestTableBuilder::new()
-        .with_log_state(LogState::with_latest_version(2).with_checkpoint_at([2]))
+        .with_log_state(LogState::with_latest_version(4).with_checkpoint_at([2, 4]))
         .build()?;
     let engine = SyncEngine::new_with_store(table.store().clone());
     let snapshot = Snapshot::builder_for(table.table_root())
         .at_version(1)
         .build(&engine)?;
-    assert_eq!(snapshot.log_segment().last_checkpoint_version(), Some(2));
+    let snapshot = if incremental {
+        Snapshot::builder_from(snapshot)
+            .at_version(3)
+            .build(&engine)?
+    } else {
+        snapshot
+    };
+    assert_eq!(
+        snapshot.last_checkpoint_hint().map(|hint| hint.version),
+        Some(4)
+    );
     let writer = snapshot.create_checkpoint_writer(&engine)?;
     let hint_path = LastCheckpointHint::path(&writer.snapshot.log_segment().log_root)?;
     let previous_hint = file_bytes(&engine, &hint_path)?;
+    let previous_cached = writer.snapshot.last_checkpoint_hint().cloned();
     // WHEN: the older snapshot writes its checkpoint.
     writer.write_declarative_checkpoint(&engine)?;
 
     // THEN: the checkpoint was written and the newer hint is unchanged.
     assert!(!file_bytes(&engine, &writer.checkpoint_path()?)?.is_empty());
     assert_eq!(file_bytes(&engine, &hint_path)?, previous_hint);
+    assert_eq!(
+        writer.snapshot.last_checkpoint_hint(),
+        previous_cached.as_ref()
+    );
     Ok(())
 }
 
@@ -299,6 +317,7 @@ async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
     let previous = (state == "predecessor")
         .then(|| file_bytes(&inner, &hint_path))
         .transpose()?;
+    let previous_cached = snapshot.last_checkpoint_hint().cloned();
     let executor = Arc::new(FailHintWrite {
         inner: inner.require_plan_executor()?,
     });
@@ -316,7 +335,8 @@ async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
     assert!(matches!(error, Error::Kernel(error)
         if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_))));
     assert_eq!(file_bytes(&engine, &path)?, data);
-    // THEN: the old hint is unchanged, or no hint was created.
+    // THEN: both the cached and stored hints are unchanged.
+    assert_eq!(snapshot.last_checkpoint_hint(), previous_cached.as_ref());
     if let Some(previous) = previous {
         assert_eq!(file_bytes(&engine, &hint_path)?, previous);
     } else {
