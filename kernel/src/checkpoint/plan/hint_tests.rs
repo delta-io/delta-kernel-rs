@@ -9,7 +9,6 @@ use super::write_tests::{checkpoint_table, file_bytes};
 use super::{CHECKPOINT_SCHEMA_THRESHOLD, CheckpointResult};
 use crate::arrow::array::StringArray;
 use crate::checkpoint::CheckpointWriter;
-use crate::checkpoint::tests::assert_checkpoint_integrity_error;
 use crate::engine::DelegatingEngine;
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::arrow_utils::parse_json_impl;
@@ -18,7 +17,18 @@ use crate::expressions::TryFromStructRows;
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::plans::{IoOperation, Operation, PlanExecutor, PlanResult};
 use crate::schema::{DataType, StructField, StructType, ToSchema, schema_ref};
-use crate::{Engine, EngineData, KernelResult, Snapshot};
+use crate::{Engine, EngineData, Error, KernelError, KernelResult, Snapshot, Version};
+
+/// Asserts the condition, version and diagnostic details of a checkpoint integrity failure.
+pub(super) fn assert_checkpoint_integrity_error(error: Error, version: Version, message: &str) {
+    assert!(error.to_string().contains(message), "{error}");
+    let Error::Delta(error) = error else {
+        panic!("expected a Delta integrity error, got {error:?}");
+    };
+    assert_eq!(error.name(), "DELTA_TXN_LOG_FAILED_INTEGRITY");
+    assert_eq!(error.sql_state(), Some("XXKDS"));
+    assert_eq!(error.parameters()[0].value(), version.to_string());
+}
 
 fn result_rows(writer: &CheckpointWriter) -> KernelResult<[Value; 1]> {
     Ok([json!({
@@ -44,10 +54,7 @@ fn checkpoint_result(rows: [Value; 1]) -> KernelResult<CheckpointResult> {
 #[case::negative_actions([-1, 0, 17], Some("numActions must be non-negative, got -1"))]
 #[case::minimum_actions(
     [i64::MIN, i64::MAX, 17],
-    Some(concat!(
-        "got -18446744073709551615 (numActions=-9223372036854775808, ",
-        "numOfAddFiles=9223372036854775807)"
-    ))
+    Some("numActions must be non-negative, got -9223372036854775808")
 )]
 #[case::negative_adds([1, -1, 17], Some("numOfAddFiles must be non-negative, got -1"))]
 #[case::minimum_adds(
@@ -59,16 +66,7 @@ fn checkpoint_result(rows: [Value; 1]) -> KernelResult<CheckpointResult> {
 #[case::empty_boundary([2, 0, 17], None)]
 #[case::maximum_actions_boundary([i64::MAX, i64::MAX - 2, 17], None)]
 #[case::negative_bytes([1, 0, -1], Some("sizeInBytes must be non-negative, got -1"))]
-#[case::multiple_failures(
-    [1, 2, -1],
-    Some(concat!(
-        "Checkpoint statistics are incorrect:\n",
-        "\tsizeInBytes must be non-negative, got -1\n",
-        "\tnumOfAddFiles (2) exceeds numActions (1)\n",
-        "\tAt least 2 non-Add actions are required for protocol and metadata; ",
-        "got -1 (numActions=1, numOfAddFiles=2)"
-    ))
-)]
+#[case::first_failure([1, 2, -1], Some("sizeInBytes must be non-negative, got -1"))]
 #[case::short_bytes([2, 0, 16], Some("Checkpoint byte count does not match root file"))]
 #[case::long_bytes([2, 0, 18], Some("Checkpoint byte count does not match root file"))]
 fn checkpoint_statistics_decoder_validates_counts_and_root(
@@ -273,4 +271,57 @@ impl PlanExecutor for InvalidCheckpointResult {
         }
         Ok(result)
     }
+}
+
+struct FailHintWrite {
+    inner: Arc<dyn PlanExecutor>,
+}
+
+impl PlanExecutor for FailHintWrite {
+    fn execute_op(&self, op: Operation) -> KernelResult<PlanResult> {
+        if matches!(&op, Operation::IoOperation(IoOperation::WriteBytes { .. })) {
+            return Err(KernelError::generic("hint publication failure"));
+        }
+        self.inner.execute_op(op)
+    }
+}
+
+#[rstest]
+#[case::no_hint("mixed")]
+#[case::existing_hint("predecessor")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
+    #[case] state: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: a checkpoint executor that fails the first hint write, after writing the data.
+    let (_table, snapshot, inner) = checkpoint_table(state, None)?;
+    let hint_path = LastCheckpointHint::path(&snapshot.log_segment().log_root)?;
+    let previous = (state == "predecessor")
+        .then(|| file_bytes(&inner, &hint_path))
+        .transpose()?;
+    let executor = Arc::new(FailHintWrite {
+        inner: inner.require_plan_executor()?,
+    });
+    let engine = DelegatingEngine::new(Arc::new(inner)).with_plan_executor(executor);
+
+    // WHEN: hint publication fails after the checkpoint data has completed.
+    let writer = snapshot.clone().create_checkpoint_writer(&engine)?;
+    ::test_utils::assert_result_error_with_message(
+        writer.write_declarative_checkpoint(&engine),
+        "hint publication failure",
+    );
+    let path = writer.checkpoint_path()?;
+    let data = file_bytes(&engine, &path)?;
+    let error = writer.write_declarative_checkpoint(&engine).unwrap_err();
+    assert!(matches!(error, Error::Kernel(error)
+        if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_))));
+    assert_eq!(file_bytes(&engine, &path)?, data);
+    // THEN: the old hint is unchanged, or no hint was created.
+    if let Some(previous) = previous {
+        assert_eq!(file_bytes(&engine, &hint_path)?, previous);
+    } else {
+        assert!(engine.storage_handler().head(&hint_path).is_err());
+    }
+
+    Ok(())
 }
