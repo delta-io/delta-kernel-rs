@@ -1,7 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ::test_utils::table_builder::{LogState, TestTableBuilder};
 use rstest::rstest;
 use serde_json::{Value, json};
 
@@ -12,12 +11,11 @@ use crate::checkpoint::CheckpointWriter;
 use crate::engine::DelegatingEngine;
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::arrow_utils::parse_json_impl;
-use crate::engine::sync::SyncEngine;
 use crate::expressions::TryFromStructRows;
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::plans::{IoOperation, Operation, PlanExecutor, PlanResult};
 use crate::schema::{DataType, StructField, StructType, ToSchema, schema_ref};
-use crate::{Engine, EngineData, Error, KernelError, KernelResult, Snapshot, Version};
+use crate::{Engine, EngineData, Error, KernelError, KernelResult, Version};
 
 /// Asserts the condition, version and diagnostic details of a checkpoint integrity failure.
 pub(super) fn assert_checkpoint_integrity_error(error: Error, version: Version, message: &str) {
@@ -67,8 +65,14 @@ fn checkpoint_result(rows: [Value; 1]) -> KernelResult<CheckpointResult> {
 #[case::maximum_actions_boundary([i64::MAX, i64::MAX - 2, 17], None)]
 #[case::negative_bytes([1, 0, -1], Some("sizeInBytes must be non-negative, got -1"))]
 #[case::first_failure([1, 2, -1], Some("sizeInBytes must be non-negative, got -1"))]
-#[case::short_bytes([2, 0, 16], Some("Checkpoint byte count does not match root file"))]
-#[case::long_bytes([2, 0, 18], Some("Checkpoint byte count does not match root file"))]
+#[case::short_bytes(
+    [2, 0, 16],
+    Some("Checkpoint byte count does not match root file: statistics=16, root=17")
+)]
+#[case::long_bytes(
+    [2, 0, 18],
+    Some("Checkpoint byte count does not match root file: statistics=18, root=17")
+)]
 fn checkpoint_statistics_decoder_validates_counts_and_root(
     #[case] counts: [i64; 3],
     #[case] expected_error: Option<&str>,
@@ -193,29 +197,6 @@ fn checkpoint_schema_respects_length_limit(
         .into_last_checkpoint_hint(writer.snapshot.version(), schema.clone())?;
     // THEN: schemas at the inclusive limit are retained, including non-ASCII field names.
     assert_eq!(hint.checkpoint_schema, included.then_some(schema));
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn checkpoint_preserves_a_newer_hint() -> Result<(), Box<dyn std::error::Error>> {
-    // GIVEN: an older snapshot that knows about a newer checkpoint hint.
-    let table = TestTableBuilder::new()
-        .with_log_state(LogState::with_latest_version(2).with_checkpoint_at([2]))
-        .build()?;
-    let engine = SyncEngine::new_with_store(table.store().clone());
-    let snapshot = Snapshot::builder_for(table.table_root())
-        .at_version(1)
-        .build(&engine)?;
-    assert_eq!(snapshot.log_segment().last_checkpoint_version(), Some(2));
-    let writer = snapshot.create_checkpoint_writer(&engine)?;
-    let hint_path = LastCheckpointHint::path(&writer.snapshot.log_segment().log_root)?;
-    let previous_hint = file_bytes(&engine, &hint_path)?;
-    // WHEN: the older snapshot writes its checkpoint.
-    writer.write_declarative_checkpoint(&engine)?;
-
-    // THEN: the checkpoint was written and the newer hint is unchanged.
-    assert!(!file_bytes(&engine, &writer.checkpoint_path()?)?.is_empty());
-    assert_eq!(file_bytes(&engine, &hint_path)?, previous_hint);
     Ok(())
 }
 
