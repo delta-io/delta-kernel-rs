@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use super::write_tests::{checkpoint_table, file_bytes};
 use super::{CHECKPOINT_SCHEMA_THRESHOLD, CheckpointResult};
 use crate::arrow::array::StringArray;
-use crate::checkpoint::CheckpointWriter;
+use crate::checkpoint::{CheckpointWriter, SelectedCheckpointType};
 use crate::engine::DelegatingEngine;
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::arrow_utils::parse_json_impl;
@@ -29,7 +29,6 @@ pub(super) fn assert_checkpoint_integrity_error(error: Error, version: Version, 
     assert_eq!(error.sql_state(), Some("XXKDS"));
     assert_eq!(error.parameters()[0].value(), version.to_string());
 }
-
 
 fn result_rows(writer: &CheckpointWriter) -> KernelResult<[Value; 1]> {
     Ok([json!({
@@ -307,6 +306,8 @@ async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
         inner: inner.require_plan_executor()?,
     });
     let engine = DelegatingEngine::new(Arc::new(inner)).with_plan_executor(executor);
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
 
     // WHEN: hint publication fails after the checkpoint data has completed.
     let writer = snapshot.clone().create_checkpoint_writer(&engine)?;
@@ -320,6 +321,32 @@ async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
     assert!(matches!(error, Error::Kernel(error)
         if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_))));
     assert_eq!(file_bytes(&engine, &path)?, data);
+    // THEN: the reports retain validated output for hint failure and no output for retry failure.
+    let events = super::write_tests::checkpoint_write_events(&reporter);
+    let [
+        MetricEvent::DeclarativeCheckpointWriteFailed(report),
+        MetricEvent::DeclarativeCheckpointWriteFailed(retry),
+    ] = events.as_slice()
+    else {
+        panic!("expected hint failure followed by an existing-file failure: {events:?}")
+    };
+    assert_eq!(report.checkpoint_type, SelectedCheckpointType::V1);
+    assert_eq!(report.outcome, CheckpointWriteReportOutcome::HintError);
+    assert!(report.num_actions.is_some());
+    assert!(report.num_add_files.is_some());
+    assert_eq!(report.size_in_bytes, data.len().try_into().ok());
+    assert_eq!(report.hint_outcome, CheckpointHintWriteOutcome::Error);
+    assert!(report.hint_duration_ns.is_some());
+    assert!(
+        report
+            .hint_serialized_size_bytes
+            .is_some_and(|bytes| bytes > 0)
+    );
+    assert_eq!(retry.outcome, CheckpointWriteReportOutcome::ExecutionError);
+    assert_eq!(
+        (retry.num_actions, retry.num_add_files, retry.size_in_bytes),
+        (None, None, None)
+    );
     // THEN: the old hint is unchanged, or no hint was created.
     if let Some(previous) = previous {
         assert_eq!(file_bytes(&engine, &hint_path)?, previous);
