@@ -1,7 +1,7 @@
 //! Reads the file changes of the commit that wrote an AMT content tree.
 
 use std::slice;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use url::Url;
 
@@ -13,12 +13,12 @@ use super::{
 use crate::actions::{ADD_NAME, ADD_SCHEMA, CheckpointAction};
 use crate::content_tree::{
     ADDED_FILES_COUNT, CONTENT_TYPE, DELETED_FILES_COUNT, DELETED_POSITIONS, DataContentType,
-    MANIFEST_INFO, MODIFIED_FILES_COUNT, REPLACED_FILES_COUNT, REPLACED_POSITIONS, TRACKING,
-    TrackingStatus,
+    LOCATION, MANIFEST_INFO, MODIFIED_FILES_COUNT, REPLACED_FILES_COUNT, REPLACED_POSITIONS,
+    SEQUENCE_NUMBER, TRACKING, TRACKING_COLUMNS, TrackingInfo, TrackingStatus,
 };
-use crate::engine_data::FilteredEngineData;
-use crate::expressions::{Expression, Predicate, col, lit};
-use crate::schema::DataType;
+use crate::engine_data::{FilteredEngineData, GetData, RowVisitor, TypedGetData as _};
+use crate::expressions::{ColumnName, Expression, Predicate, col, lit};
+use crate::schema::{ColumnNamesAndTypes, DataType};
 use crate::{Engine, EngineData, ExpressionEvaluator, KernelError, KernelResult};
 
 /// The files the commit that wrote an AMT content tree added and removed. Each row holds the
@@ -43,8 +43,14 @@ pub(crate) struct CommitFileActions {
 /// compacted leaf, is not read. Neither is a leaf the commit carried over without changes, so the
 /// reads are bounded by the commit's changes.
 ///
-/// The tree describes only the commit that wrote it: a tree written by a later commit, or an
-/// entry written by an earlier commit and not yet marked `Existing`, yields the wrong changes.
+/// The tree describes only the commit that wrote it, at its content root version. A writer resets
+/// the entries it carries over to `Existing` and clears their changed positions, so the changes in
+/// the root must all be of one snapshot, and its `Added` entries must have that version as their
+/// `sequenceNumber`.
+///
+/// # Errors
+/// Returns [`KernelError::Unsupported`] if the root holds changes of more than one snapshot or an
+/// `Added` entry of another version, or if the tree holds an entry the read path cannot read.
 pub(crate) fn read_commit_file_actions(
     engine: &dyn Engine,
     checkpoint: &CheckpointAction,
@@ -84,6 +90,7 @@ pub(crate) fn read_commit_file_actions(
         changed_leaves_predicate(),
     )?;
     let mut leaves = Vec::new();
+    let mut snapshot = CommitSnapshotVisitor::new(checkpoint.content_root_version());
     let batches = engine.parquet_handler().read_parquet_files(
         slice::from_ref(&checkpoint.root_filemeta(table_root)?),
         root.adds.read_schema.clone(),
@@ -91,6 +98,7 @@ pub(crate) fn read_commit_file_actions(
     )?;
     for batch in batches {
         let batch = batch?;
+        snapshot.visit_rows_of(batch.as_ref())?;
         let marked = marker.evaluate(batch.as_ref())?;
         let [adds, removes] = root.convert_root(marked.as_ref())?;
         push(adds, removes)?;
@@ -210,6 +218,88 @@ fn changed_leaves_predicate() -> Predicate {
             positions(REPLACED_POSITIONS),
         ]),
     )
+}
+
+/// Checks that the changes in root entry batches are all of the commit that wrote the tree (see
+/// [`read_commit_file_actions`]). A change's snapshot is the `snapshotId` of an `Added` or
+/// `Deleted` entry, and the `modifiedSnapshotId` of a `Modified` entry or of a `DataManifest` entry
+/// with changed positions. A `Replaced` entry keeps the tracking of the entry it was, so it names
+/// no snapshot.
+struct CommitSnapshotVisitor {
+    /// The version of the commit that wrote the tree.
+    version: i64,
+    /// The snapshot of the first change seen.
+    snapshot_id: Option<i64>,
+}
+
+impl CommitSnapshotVisitor {
+    fn new(version: i64) -> Self {
+        Self {
+            version,
+            snapshot_id: None,
+        }
+    }
+
+    /// The snapshot `entry` (at `location`) names as the snapshot of its change, if any.
+    fn change_snapshot_id(
+        &self,
+        location: &str,
+        entry: &TrackingInfo,
+    ) -> KernelResult<Option<i64>> {
+        let has_positions = entry.deleted_positions.is_some() || entry.replaced_positions.is_some();
+        Ok(match entry.status {
+            TrackingStatus::Added => {
+                if entry.sequence_number != Some(self.version) {
+                    return Err(KernelError::unsupported(format!(
+                        "AMT root entry '{location}' is Added with {SEQUENCE_NUMBER} {:?}, but the \
+                         tree was written at version {}",
+                        entry.sequence_number, self.version
+                    )));
+                }
+                entry.snapshot_id
+            }
+            TrackingStatus::Deleted => entry.snapshot_id,
+            TrackingStatus::Modified => entry.modified_snapshot_id,
+            TrackingStatus::Existing if has_positions => entry.modified_snapshot_id,
+            TrackingStatus::Existing | TrackingStatus::Replaced => None,
+        })
+    }
+}
+
+impl RowVisitor for CommitSnapshotVisitor {
+    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+        static NAMES_AND_TYPES: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
+            let (tracking_names, tracking_types) = TRACKING_COLUMNS.as_ref();
+            let names = [ColumnName::new([LOCATION])]
+                .into_iter()
+                .chain(tracking_names.iter().cloned());
+            let types = [DataType::STRING]
+                .into_iter()
+                .chain(tracking_types.iter().cloned());
+            (names.collect(), types.collect()).into()
+        });
+        NAMES_AND_TYPES.as_ref()
+    }
+
+    fn visit<'a>(&mut self, row_count: usize, getters: &[&'a dyn GetData<'a>]) -> KernelResult<()> {
+        for row in 0..row_count {
+            let location: &str = getters[0].get(row, LOCATION)?;
+            let entry = TrackingInfo::try_from_getters(row, &getters[1..])?;
+            let Some(snapshot_id) = self.change_snapshot_id(location, &entry)? else {
+                continue;
+            };
+            match self.snapshot_id {
+                Some(first) if first != snapshot_id => {
+                    return Err(KernelError::unsupported(format!(
+                        "AMT root manifest holds changes of snapshots {first} and {snapshot_id}, \
+                         so it does not describe one commit"
+                    )));
+                }
+                _ => self.snapshot_id = Some(snapshot_id),
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Evaluates an `Add`-action batch ([`ReadContext::add_schema`]) to its `add` struct's fields.
@@ -509,6 +599,60 @@ mod tests {
         let (adds, removes) = read_changes(tree).unwrap();
         assert_eq!(adds, expected_adds);
         assert_eq!(removes, expected_removes);
+    }
+
+    /// `entry` as written by snapshot `snapshot_id` at `version`.
+    fn written_by(
+        mut entry: ContentTreeNodeEntry,
+        snapshot_id: i64,
+        version: i64,
+    ) -> ContentTreeNodeEntry {
+        entry.tracking.snapshot_id = Some(snapshot_id);
+        entry.tracking.sequence_number = Some(version);
+        entry
+    }
+
+    #[rstest]
+    #[case::added_entry_of_an_earlier_version(
+        vec![written_by(data("a.parquet", 100, TrackingStatus::Added), 1, 0)],
+        "is Added with sequenceNumber Some(0), but the tree was written at version 1"
+    )]
+    #[case::added_entry_of_another_snapshot(
+        vec![
+            data("a.parquet", 100, TrackingStatus::Added),
+            written_by(data("b.parquet", 100, TrackingStatus::Added), 2, 1),
+        ],
+        "holds changes of snapshots 1 and 2"
+    )]
+    #[case::changed_positions_of_another_snapshot(
+        vec![
+            data("a.parquet", 100, TrackingStatus::Added),
+            {
+                let mut entry = with_positions(
+                    leaf("metadata/leaf.parquet", TrackingStatus::Existing, 2, 0),
+                    &[0],
+                    &[0],
+                    &[],
+                );
+                entry.tracking.modified_snapshot_id = Some(2);
+                entry
+            },
+        ],
+        "holds changes of snapshots 1 and 2"
+    )]
+    fn read_commit_file_actions_rejects_changes_of_another_commit(
+        #[case] root: Vec<ContentTreeNodeEntry>,
+        #[case] message: &str,
+    ) {
+        let tree = TestTree {
+            root,
+            leaves: vec![("metadata/leaf.parquet", leaf_files(2))],
+        };
+        let error = read_changes(tree).err().unwrap();
+        assert!(
+            matches!(error.without_backtrace(), KernelError::Unsupported(m) if m.contains(message)),
+            "{error}"
+        );
     }
 
     #[test]
