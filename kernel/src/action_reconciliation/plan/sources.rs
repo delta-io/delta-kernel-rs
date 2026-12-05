@@ -1,7 +1,7 @@
 //! Physical action reads using the caller's requested schema.
 
-use super::VERSION;
 use super::action_set::{ActionSet, ActionSource};
+use super::{CheckpointSource, VERSION};
 use crate::action_reconciliation::file_metadata::STATS_FIELD as STATS;
 use crate::actions::{ADD_NAME, Add, LOG_ADD_SCHEMA};
 use crate::checkpoint::{CheckpointInfo, CheckpointKind};
@@ -19,6 +19,7 @@ use crate::{KernelError, KernelResult, PlanBuilder, Version};
 pub(crate) fn checkpoint_actions(
     segment: &LogSegment,
     checkpoint_info: Option<&CheckpointInfo>,
+    checkpoint_source: Option<&CheckpointSource>,
     actions: ActionSet,
     schema: SchemaRef,
     report: &mut MetadataPlanningReport,
@@ -47,20 +48,27 @@ pub(crate) fn checkpoint_actions(
             PlanBuilder::values(schema, vec![])
         };
     }
-    let info = checkpoint_info
-        .ok_or_else(|| KernelError::schema("File reads require checkpoint information"))?;
-    if info.kind() == CheckpointKind::Inline {
-        return scan(parts, file_type, schema);
-    }
-    let constants = parts
-        .first()
-        .map(|part| part.file_constants.clone())
-        .unwrap_or_default();
-    let sidecars = info.sidecars.iter().map(|file| ScanFile {
-        meta: file.clone(),
-        file_constants: constants.clone(),
-    });
-    let sidecar_files = scan(sidecars.collect(), FileType::Parquet, schema.clone())?;
+    let sidecar_files = if let Some(source) = checkpoint_source {
+        let Some(sidecars) = source.sidecar_actions(segment, schema.clone())? else {
+            return scan(parts, file_type, schema);
+        };
+        sidecars
+    } else {
+        let info = checkpoint_info
+            .ok_or_else(|| KernelError::schema("File reads require checkpoint information"))?;
+        if info.kind() == CheckpointKind::Inline {
+            return scan(parts, file_type, schema);
+        }
+        let constants = parts
+            .first()
+            .map(|part| part.file_constants.clone())
+            .unwrap_or_default();
+        let sidecars = info.sidecars.iter().map(|file| ScanFile {
+            meta: file.clone(),
+            file_constants: constants.clone(),
+        });
+        scan(sidecars.collect(), FileType::Parquet, schema.clone())?
+    };
     if !actions.contains_non_content_actions() {
         return Ok(sidecar_files);
     }

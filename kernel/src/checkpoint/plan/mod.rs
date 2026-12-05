@@ -5,7 +5,7 @@ use url::Url;
 use super::CheckpointWriter;
 use crate::action_reconciliation::RetentionCalculator as _;
 use crate::action_reconciliation::plan::action_set::ActionSet;
-use crate::action_reconciliation::plan::{MetadataPlanner, VERSION};
+use crate::action_reconciliation::plan::{CheckpointSource, MetadataPlanner, VERSION};
 use crate::actions::{Metadata, Protocol};
 use crate::expressions::{Expression as Expr, Predicate, col, column_name, lit};
 use crate::last_checkpoint_hint::LastCheckpointHint;
@@ -114,7 +114,11 @@ impl CheckpointWriter {
                 "This plan requires a V1 checkpoint writer",
             ));
         }
-        self.metadata_planner(engine, ActionSet::ALL)?
+        self.metadata_planner(ActionSet::ALL)?
+            .with_checkpoint_source(CheckpointSource::resolve(
+                self.snapshot.log_segment(),
+                engine,
+            )?)
             .replay()
             .plan?
             // Retention follows replay so expired removes and deleted domains still
@@ -127,11 +131,7 @@ impl CheckpointWriter {
     }
 
     /// Configures metadata replay using this writer's output representations and schemas.
-    fn metadata_planner(
-        &self,
-        engine: &dyn Engine,
-        actions: ActionSet,
-    ) -> KernelResult<MetadataPlanner<'_>> {
+    fn metadata_planner(&self, actions: ActionSet) -> KernelResult<MetadataPlanner<'_>> {
         let context = &self.schema_context;
         let config = self.snapshot.table_configuration();
         let segment = self.snapshot.log_segment();
@@ -154,26 +154,23 @@ impl CheckpointWriter {
         let read_stats_schema = stats
             .json_synthesis_schema(config)?
             .or_else(|| output_stats_schema.clone());
-        Ok(MetadataPlanner::new(
-            segment,
-            self.snapshot.checkpoint_info(engine)?,
-            actions,
-            /* use_compactions */ false,
+        Ok(
+            MetadataPlanner::new(segment, None, actions, /* use_compactions */ false)
+                .with_prefer_reading_json_over_structured_stats()
+                .with_stats_schemas(read_stats_schema, output_stats_schema)
+                .with_read_collations(stats.synthesize_json && config.has_collations_feature())
+                .with_stats(stats)
+                .with_partition_values(
+                    PartitionValuesOptions {
+                        parsed_struct: parsed_partitions,
+                        ..Default::default()
+                    },
+                    context
+                        .partition_schema
+                        .clone()
+                        .filter(|_| parsed_partitions),
+                ),
         )
-        .with_prefer_reading_json_over_structured_stats()
-        .with_stats_schemas(read_stats_schema, output_stats_schema)
-        .with_read_collations(stats.synthesize_json && config.has_collations_feature())
-        .with_stats(stats)
-        .with_partition_values(
-            PartitionValuesOptions {
-                parsed_struct: parsed_partitions,
-                ..Default::default()
-            },
-            context
-                .partition_schema
-                .clone()
-                .filter(|_| parsed_partitions),
-        ))
     }
 }
 
@@ -348,3 +345,6 @@ mod result_tests;
 
 #[cfg(test)]
 mod hint_tests;
+
+#[cfg(test)]
+mod reconstruction_tests;

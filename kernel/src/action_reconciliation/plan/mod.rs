@@ -7,8 +7,10 @@
 #![allow(dead_code)]
 
 pub(crate) mod action_set;
+mod checkpoint_source;
 mod metadata_planner;
 pub(crate) mod sources;
+pub(crate) use checkpoint_source::CheckpointSource;
 pub(crate) use metadata_planner::MetadataPlanner;
 
 pub(crate) const VERSION: &str = "version";
