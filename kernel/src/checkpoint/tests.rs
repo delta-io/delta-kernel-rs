@@ -1062,6 +1062,7 @@ async fn test_checkpoint_excludes_tombstoned_domain_metadata() -> Result<()> {
 async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer(
     #[case] declarative: bool,
 ) -> Result<()> {
+    // GIVEN: a table with a checkpoint and hint at version 2.
     let (store, _) = new_in_memory_store();
     let engine = SyncEngine::new_with_store(store.clone());
 
@@ -1108,12 +1109,26 @@ async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer(
         })?;
     assert_last_checkpoint_contents(&store, 2, 4, 2, size_in_bytes).await?;
 
-    // Time-travel to version 1 and writing a checkpoint should not override _last_checkpoint
+    // WHEN: an older snapshot that knows about the newer hint writes a checkpoint.
     let snapshot_v1 = Snapshot::builder_for(table_root)
         .at_version(1)
         .build(&engine)?;
+    assert_eq!(snapshot_v1.log_segment().last_checkpoint_version(), Some(2));
+    let hint_path = Path::from("_delta_log/_last_checkpoint");
+    let previous_hint = store.get(&hint_path).await.unwrap().bytes().await.unwrap();
     write_v1_checkpoint(&snapshot_v1, &engine, declarative)?;
-    assert_last_checkpoint_contents(&store, 2, 4, 2, size_in_bytes).await?;
+
+    // THEN: the checkpoint exists and every byte of the newer hint is unchanged.
+    assert_eq!(
+        store.get(&hint_path).await.unwrap().bytes().await.unwrap(),
+        previous_hint,
+    );
+    store
+        .head(&Path::from(
+            "_delta_log/00000000000000000001.checkpoint.parquet",
+        ))
+        .await
+        .unwrap();
     Ok(())
 }
 

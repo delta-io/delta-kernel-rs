@@ -268,7 +268,10 @@ impl CheckpointResult {
         if statistics.size_in_bytes != self.root.size {
             return Err(DeltaError::log_failed_integrity(
                 version,
-                "Checkpoint byte count does not match root file",
+                &format!(
+                    "Checkpoint byte count does not match root file: statistics={}, root={}",
+                    statistics.size_in_bytes, self.root.size,
+                ),
             )
             .into());
         }
