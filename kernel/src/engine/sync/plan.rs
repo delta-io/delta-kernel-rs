@@ -1267,13 +1267,7 @@ mod tests {
             inputs,
             WriteParquet::new(schema.clone(), path.clone()).with_overwrite(true),
         )?
-        .project_patch(|patch| {
-            patch.replace(
-                "last_modified",
-                StructField::not_null("lastModified", DataType::LONG),
-                col!("last_modified"),
-            )
-        })?
+        .project_file_meta()?
         .build()?;
         let result = scoped.execute_plan_into::<FileMeta>(write);
         let problem = if cfg!(feature = "arrow-60") {

@@ -279,7 +279,14 @@ fn collect_checkpoint_metadata(
         checkpoint_metadata: Option<CheckpointMetadata>,
     }
     metrics.metadata_query_calls += 1;
-    let rows: CheckpointRows = exec.execute_plan_into(plan)?;
+    let rows: CheckpointRows =
+        exec.execute_plan_into(plan)
+            .map_err(|error| match error.without_backtrace() {
+                KernelError::ScalarConversion(_) => {
+                    KernelError::invalid_checkpoint(error.to_string())
+                }
+                _ => error,
+            })?;
     Ok((rows.sidecar, rows.checkpoint_metadata))
 }
 

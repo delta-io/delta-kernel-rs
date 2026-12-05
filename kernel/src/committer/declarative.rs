@@ -1,9 +1,7 @@
 use delta_kernel_derive::internal_api;
 use url::Url;
 
-use crate::expressions::col;
 use crate::plans::{PlanBuilder, PlanExecutorExt, RelationRef, ScopedPlanExecutor};
-use crate::schema::{DataType, StructField};
 use crate::{FileMeta, KernelResult};
 
 /// Writes out ordered [`RelationRef`] inputs as JSON and returns metadata for the written file.
@@ -23,13 +21,7 @@ pub(crate) fn write_commit_json_declarative(
         false, // overwrite
         true,  // ordered
     )?
-    .project_patch(|patch| {
-        patch.replace(
-            "last_modified",
-            StructField::not_null("lastModified", DataType::LONG),
-            col!("last_modified"),
-        )
-    })?
+    .project_file_meta()?
     .build()?;
     let file_meta: FileMeta = executor.execute_plan_into(plan)?;
     debug_assert_eq!(file_meta.location, path);

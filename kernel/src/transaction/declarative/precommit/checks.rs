@@ -1,6 +1,6 @@
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
-use super::{StagedDataCheck, invalid_summary};
+use super::{CheckResults, StagedDataCheck, invalid_summary};
 use crate::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT};
 use crate::expressions::{ColumnName, Expression, Predicate, col, lit};
 use crate::schema::DataType;
@@ -27,6 +27,10 @@ impl StagedDataCheck for AddFileFieldsCheck {
     type ErrorInfo = AddFileFieldsError;
 
     const NAME: &'static str = "addFields";
+
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
+        results.add_fields.as_ref()
+    }
 
     fn project_error(&self) -> Expression {
         let is_failed = Predicate::and(
@@ -97,6 +101,10 @@ impl StagedDataCheck for RemoveFileFieldsCheck {
 
     const NAME: &'static str = "removeFields";
 
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
+        results.remove_fields.as_ref()
+    }
+
     fn project_error(&self) -> Expression {
         let is_failed = Predicate::and(
             Predicate::is_not_null(col!("remove")),
@@ -154,6 +162,10 @@ impl StagedDataCheck for AppendOnlyCheck {
 
     const NAME: &'static str = "appendOnly";
 
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
+        results.append_only.as_ref()
+    }
+
     fn project_error(&self) -> Expression {
         Expression::struct_with_nullability_from(
             [col!("remove.path")],
@@ -184,6 +196,10 @@ impl StagedDataCheck for NumRecordsCheck {
     type ErrorInfo = NumRecordsError;
 
     const NAME: &'static str = "numRecords";
+
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
+        results.num_records.as_ref()
+    }
 
     fn project_error(&self) -> Expression {
         let is_failed = Predicate::and(
@@ -295,6 +311,10 @@ impl StagedDataCheck for ClusteringStatsCheck {
     type ErrorInfo = ClusteringStatsError;
 
     const NAME: &'static str = "clusteringStats";
+
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
+        results.clustering_stats.as_ref()
+    }
 
     fn project_error(&self) -> Expression {
         // All columns share one fixed error shape, with the failing column carried as data.

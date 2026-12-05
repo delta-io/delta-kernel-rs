@@ -11,6 +11,7 @@ use crate::schema::{SchemaStructPatchBuilder, schema_ref};
 use crate::transaction::declarative::test_utils::{
     STATS_SCHEMA, StagedAction, Stats, add, add_with_stats, fields_input, make_ref, remove,
 };
+use crate::unit_test_utils::assert_result_error_with_message;
 
 // Control batch boundaries and late errors while exercising typed execution and validation.
 struct StreamPlanExecutor(std::sync::Mutex<Option<PlanResult>>);
@@ -283,18 +284,27 @@ fn clustering_statistics_identify_failing_physical_column(
 }
 
 #[test]
-fn summary_dispatch_reports_unknown_check_name() -> KernelResult<()> {
-    let checks: CheckList = vec![Box::new(AddFileFieldsCheck)];
-    let plan = build_plan(&[], &[], &checks, &STATS_SCHEMA)?;
-    let summary: CheckResults = SyncPlanExecutor::default().execute_plan_into(plan)?;
-    let error = summary.build_error("unknownCheck").unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains(r#"Unknown check: "unknownCheck""#),
-        "{error}"
-    );
-    Ok(())
+fn build_plan_rejects_unknown_check_name() {
+    // GIVEN: a check whose name does not match a derived result field.
+    struct UnknownCheck;
+    impl DynStagedDataCheck for UnknownCheck {
+        fn name(&self) -> &'static str {
+            "append_only"
+        }
+
+        fn project_error(&self) -> Expression {
+            panic!("unknown checks must be rejected before projection")
+        }
+
+        fn error(&self, _: &CheckResults) -> KernelResult<Option<KernelError>> {
+            panic!("unknown checks must be rejected before validation")
+        }
+    }
+    let checks: CheckList = vec![Box::new(UnknownCheck)];
+    // WHEN: the plan validates its selected checks.
+    let result = build_plan(&[], &[], &checks, &STATS_SCHEMA);
+    // THEN: the diagnostic identifies the invalid check name.
+    assert_result_error_with_message(result, r#"Unknown check: "append_only""#);
 }
 
 #[test]

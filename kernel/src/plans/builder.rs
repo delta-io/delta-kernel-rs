@@ -48,9 +48,11 @@ use super::ir::nodes::{
     Values, WriteJson, WriteParquet,
 };
 use super::ir::plan::{Plan, PlanNode};
-use crate::expressions::{ColumnName, Expression, ExpressionRef, PredicateRef, Scalar, StructData};
+use crate::expressions::{
+    ColumnName, Expression, ExpressionRef, PredicateRef, Scalar, StructData, col,
+};
 use crate::schema::compare::fields_equal_ignoring_metadata;
-use crate::schema::{SchemaRef, ToSchema};
+use crate::schema::{DataType, SchemaRef, StructField, ToSchema};
 use crate::struct_patch::ProjectionStructPatchBuilder;
 use crate::utils::CollectInto;
 use crate::{KernelError, KernelResult};
@@ -770,6 +772,17 @@ impl PlanBuilder {
         Ok(match &self.0 {
             PlanBuilderRoot::Present(root) => Some(Self::build_plan(root)),
             PlanBuilderRoot::Absent(_) => None,
+        })
+    }
+
+    /// Aligns writer metadata with [`FileMeta`](crate::FileMeta)'s derived schema.
+    pub(crate) fn project_file_meta(self) -> KernelResult<Self> {
+        self.project_patch(|patch| {
+            patch.replace(
+                "last_modified",
+                StructField::not_null("lastModified", DataType::LONG),
+                col!("last_modified"),
+            )
         })
     }
 

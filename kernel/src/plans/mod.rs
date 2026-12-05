@@ -324,34 +324,50 @@ mod tests {
     use super::*;
     use crate::Engine;
     use crate::engine::sync::SyncEngine;
+    use crate::unit_test_utils::assert_result_error_with_message;
 
     #[rstest]
-    #[case::valid("memory:///file", 12, vec![0, 1, 0], true)]
-    #[case::empty_file("memory:///file", 0, vec![1], true)]
-    #[case::empty("memory:///file", 12, vec![], false)]
-    #[case::multiple("memory:///file", 12, vec![2], false)]
-    #[case::multiple_batches("memory:///file", 12, vec![1, 1], false)]
-    #[case::negative_size("memory:///file", -1, vec![1], false)]
-    #[case::invalid_url("invalid URL", 12, vec![1], false)]
+    #[case::valid("memory:///file", 12, vec![0, 1, 0], None)]
+    #[case::empty_file("memory:///file", 0, vec![1], None)]
+    #[case::empty("memory:///file", 12, vec![], Some("expected exactly one row, found 0 rows"))]
+    #[case::multiple("memory:///file", 12, vec![2], Some("expected exactly one row, found at least 2 rows"))]
+    #[case::multiple_batches("memory:///file", 12, vec![1, 1], Some("expected exactly one row, found at least 2 rows"))]
+    #[case::negative_size("memory:///file", -1, vec![1], Some("Write returned negative file size"))]
+    #[case::invalid_url("invalid URL", 12, vec![1], Some("Invalid written file URL"))]
     fn written_file_metadata(
         #[case] path: &str,
         #[case] size: i64,
         #[case] rows_per_batch: Vec<usize>,
-        #[case] valid: bool,
+        #[case] expected_error: Option<&str>,
         #[values(false, true)] late_error: bool,
     ) -> KernelResult<()> {
+        // GIVEN: valid or malformed metadata split into batches, optionally followed by an error.
+        let expected_error =
+            if late_error && (expected_error.is_none() || rows_per_batch.is_empty()) {
+                Some("late result error")
+            } else {
+                expected_error
+            };
         let evaluation = SyncEngine::new().evaluation_handler();
         let values = vec![path.into(), size.into(), 7i64.into()];
         let batches = rows_per_batch.into_iter().map(move |rows| {
             evaluation.create_many(FileMeta::schema_ref().clone(), vec![values.clone(); rows])
         });
+        // WHEN: typed collection validates the rows and consumes the stream.
         let result = FileMeta::collect_batches(
             batches.chain(late_error.then(|| Err(KernelError::generic("late result error")))),
         );
-        if valid && !late_error {
-            assert_eq!(result?, FileMeta::new(Url::parse(path)?, 7, size as u64));
+        // THEN: errors retain their diagnostic and cardinality classification.
+        if let Some(message) = expected_error {
+            let error = result.as_ref().unwrap_err();
+            assert_eq!(
+                matches!(error.without_backtrace(), KernelError::ScalarConversion(_)),
+                message.starts_with("expected exactly one row"),
+                "{error}"
+            );
+            assert_result_error_with_message(result, message);
         } else {
-            assert!(result.is_err());
+            assert_eq!(result?, FileMeta::new(Url::parse(path)?, 7, size as u64));
         }
         Ok(())
     }

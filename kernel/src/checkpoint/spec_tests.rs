@@ -316,21 +316,8 @@ fn checkpoint_kernel_cannot_read_correctly_fails_discovery(
     let error = snapshot.reader().get_checkpoint_info(&engine).unwrap_err();
     // Then discovery reports the error, and the snapshot caches nothing.
     assert!(
-        matches!(
-            (contents, error.without_backtrace()),
-            (
-                Contents::MetadataVersionMismatch,
-                KernelError::InvalidCheckpoint(_)
-            ) | (
-                Contents::DuplicateMetadata,
-                KernelError::ScalarConversion(_)
-            )
-        ),
+        matches!(error.without_backtrace(), KernelError::InvalidCheckpoint(m) if m.contains(message)),
         "{error}"
-    );
-    assert!(
-        error.to_string().contains(message),
-        "expected {message:?} in {error}"
     );
     assert!(snapshot.cached_checkpoint_info().is_none());
 }

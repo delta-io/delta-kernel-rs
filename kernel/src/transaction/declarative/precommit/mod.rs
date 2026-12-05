@@ -62,7 +62,7 @@ pub(super) struct CheckResults {
 /// check failed, even when all error fields are null.
 ///
 /// A check's inputs must be present in [`INPUT_SCHEMA`]. Its [`NAME`](Self::NAME) must match its
-/// camelCase schema field in [`CheckResults`] and its dispatch in [`CheckResults::build_error`].
+/// camelCase schema field in [`CheckResults`].
 pub(super) trait StagedDataCheck {
     /// Typed details from a failing row, with conversion and schema derived from its fields.
     type ErrorInfo: TryFrom<StructData, Error = KernelError> + ToSchema;
@@ -73,6 +73,8 @@ pub(super) trait StagedDataCheck {
     fn project_error(&self) -> Expression;
     /// Constructs an error from this check's typed failure payload.
     fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError>;
+    /// Selects this check's typed failure payload.
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo>;
 }
 
 /// Provides a dyn-compatible interface for selecting and projecting typed checks.
@@ -82,6 +84,8 @@ pub(super) trait DynStagedDataCheck {
     /// Returns an expression which projects a null error struct if the check passed, or a present
     /// error struct if the check failed.
     fn project_error(&self) -> Expression;
+    /// Builds an error from this check's selected payload.
+    fn error(&self, results: &CheckResults) -> KernelResult<Option<KernelError>>;
 }
 
 impl<C: StagedDataCheck> DynStagedDataCheck for C {
@@ -91,6 +95,10 @@ impl<C: StagedDataCheck> DynStagedDataCheck for C {
 
     fn project_error(&self) -> Expression {
         StagedDataCheck::project_error(self)
+    }
+
+    fn error(&self, results: &CheckResults) -> KernelResult<Option<KernelError>> {
+        C::slot(results).map(C::build_error).transpose()
     }
 }
 
@@ -111,7 +119,9 @@ pub(super) fn build_plan(
 
     let schema = CheckResults::schema_ref();
     for check in checks {
-        schema.field_at(&ColumnName::new([check.name()]))?;
+        schema
+            .field_at(&ColumnName::new([check.name()]))
+            .map_err(|_| invalid_summary(format!("Unknown check: {:?}", check.name())))?;
     }
     let expressions = schema.fields().map(|field| {
         checks
@@ -136,34 +146,11 @@ pub(super) fn validate_result(
     checks: &[Box<dyn DynStagedDataCheck>],
 ) -> KernelResult<()> {
     for check in checks {
-        if let Some(error) = result.build_error(check.name())? {
+        if let Some(error) = check.error(&result)? {
             return Err(error);
         }
     }
     Ok(())
-}
-
-impl CheckResults {
-    fn build_error(&self, name: &str) -> KernelResult<Option<KernelError>> {
-        let error = match name {
-            AddFileFieldsCheck::NAME => self
-                .add_fields
-                .as_ref()
-                .map(AddFileFieldsCheck::build_error),
-            RemoveFileFieldsCheck::NAME => self
-                .remove_fields
-                .as_ref()
-                .map(RemoveFileFieldsCheck::build_error),
-            AppendOnlyCheck::NAME => self.append_only.as_ref().map(AppendOnlyCheck::build_error),
-            NumRecordsCheck::NAME => self.num_records.as_ref().map(NumRecordsCheck::build_error),
-            ClusteringStatsCheck::NAME => self
-                .clustering_stats
-                .as_ref()
-                .map(ClusteringStatsCheck::build_error),
-            _ => return Err(invalid_summary(format!("Unknown check: {name:?}"))),
-        };
-        error.transpose()
-    }
 }
 
 fn build_input(
