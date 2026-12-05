@@ -17,6 +17,7 @@ use super::events::{
     storage_metric_from_attrs,
 };
 use super::{CheckpointWriteReport, ScanPlanReport};
+use crate::metrics::CheckpointWriteReportOutcome;
 
 // ====================================================================
 // MetricsReporter trait + LoggingMetricsReporter
@@ -123,9 +124,13 @@ where
         };
         let event = match metadata.name() {
             CheckpointWriteReport::SPAN_NAME => {
-                Some(MetricEvent::DeclarativeCheckpointWriteCompleted(
-                    CheckpointWriteReport::from_attrs(attrs),
-                ))
+                // A per-layer filter can retain this span while dropping its error event.
+                let report = CheckpointWriteReport::from_attrs(attrs);
+                Some(if report.outcome == CheckpointWriteReportOutcome::Success {
+                    MetricEvent::DeclarativeCheckpointWriteCompleted(report)
+                } else {
+                    MetricEvent::DeclarativeCheckpointWriteFailed(report)
+                })
             }
             ScanPlanReport::SPAN_NAME => Some(MetricEvent::ScanPlanGenerationCompleted(
                 ScanPlanReport::from_attrs(attrs),
@@ -348,7 +353,7 @@ mod tests {
     use tracing::span::{Attributes, Id, Record};
     use tracing::subscriber::with_default;
     use tracing::{Subscriber, info, info_span, instrument};
-    use tracing_subscriber::filter::LevelFilter;
+    use tracing_subscriber::filter::{LevelFilter, filter_fn};
     use tracing_subscriber::fmt::layer;
     use tracing_subscriber::layer::{Identity, SubscriberExt as _};
     use tracing_subscriber::registry::LookupSpan;
@@ -499,6 +504,7 @@ mod tests {
         checkpoint_type: SelectedCheckpointType,
         #[values(false, true)] accepted: bool,
         #[values(false, true)] reload_wrapped: bool,
+        #[values(false, true)] span_only: bool,
     ) {
         // GIVEN: a completed attempt with zero-valued measured stages and optional partial state.
         ensure_metrics_compatible_global_subscriber();
@@ -509,11 +515,7 @@ mod tests {
         } else {
             Box::new(reporting)
         };
-        let filter = if accepted {
-            LevelFilter::INFO
-        } else {
-            LevelFilter::OFF
-        };
+        let filter = filter_fn(move |metadata| accepted && (!span_only || metadata.is_span()));
         let subscriber = registry()
             .with(reporting.with_filter(filter))
             .with(Identity::new().with_filter(LevelFilter::INFO));
@@ -571,12 +573,16 @@ mod tests {
         assert!(!display.contains("private_schema_field"));
         assert!(!display.contains("private-sidecar"));
         assert!(!display.contains("MetricContext"));
-        // WHEN: the normal layer receives the completion, including under reload/filter wrappers.
-        with_default(LookupOnlySubscriber(subscriber), || {
+        // WHEN: this thread synchronously emits through the Registry and per-layer filter.
+        with_default(subscriber, || {
             emit_checkpoint_write_completed(&report);
         });
-        // THEN: one complete event survives unchanged, or the configured filter suppresses it.
-        let events = reporter.events();
+        // THEN: one event for this attempt retains its outcome and duration, or is filtered out.
+        let events: Vec<_> = reporter
+            .events()
+            .into_iter()
+            .filter(|event| event.context().operation_id == ctx.operation_id)
+            .collect();
         if !accepted {
             assert!(events.is_empty());
             return;
@@ -584,19 +590,20 @@ mod tests {
         let [event] = events.as_slice() else {
             panic!("expected one write report: {events:?}");
         };
-        let actual = match event {
-            MetricEvent::DeclarativeCheckpointWriteCompleted(actual) => {
-                assert_eq!(outcome, CheckpointWriteReportOutcome::Success);
-                actual
-            }
-            MetricEvent::DeclarativeCheckpointWriteFailed(actual) => {
-                assert_ne!(outcome, CheckpointWriteReportOutcome::Success);
-                actual
-            }
+        let (actual, failed) = match event {
+            MetricEvent::DeclarativeCheckpointWriteCompleted(actual) => (actual, false),
+            MetricEvent::DeclarativeCheckpointWriteFailed(actual) => (actual, true),
             _ => panic!("expected a checkpoint write report: {events:?}"),
         };
         assert_eq!(events[0].context(), &ctx);
+        assert_eq!(actual.outcome, outcome);
+        assert_eq!(actual.duration_ns, 79);
         assert_eq!(format!("{actual:?}"), format!("{report:?}"));
+        assert_eq!(
+            failed,
+            outcome != CheckpointWriteReportOutcome::Success,
+            "wrong callback kind for {outcome}: {event:?}"
+        );
         let mut event = events[0].clone().into_failure();
         event.set_duration_if_applicable(Duration::from_secs(5));
         let MetricEvent::DeclarativeCheckpointWriteFailed(actual) = &event else {
