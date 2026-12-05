@@ -192,6 +192,11 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     );
     assert!(hint.applies_to(&[ParsedLogPath::new(stored.clone()).unwrap()]));
     assert_eq!(snapshot.last_checkpoint_hint(), Some(&hint));
+    let copied = Snapshot::builder_from(snapshot.clone())
+        .skip_new_checkpoints()
+        .build(&engine)?;
+    assert!(!Arc::ptr_eq(&snapshot, &copied));
+    assert_eq!(copied.last_checkpoint_hint(), Some(&hint));
     assert_eq!(snapshot.log_segment(), &original_segment);
     assert_eq!(
         snapshot.to_snapshot_hint()?.last_checkpoint_hint(),
@@ -316,6 +321,14 @@ async fn incremental_snapshot_reuses_published_hint_and_can_publish_its_own()
         r#"{"commitInfo":{}}"#.to_string(),
     )
     .await?;
+
+    // WHEN: an incremental snapshot deliberately skips the published checkpoint.
+    let ignored = Snapshot::builder_from(snapshot.clone())
+        .skip_new_checkpoints()
+        .build(&engine)?;
+    // THEN: the getter retains the hint without claiming it describes the replay segment.
+    assert_eq!(ignored.last_checkpoint_hint(), Some(&published));
+    assert!(ignored.log_segment().checkpoint_hint().is_none());
 
     // WHEN: an incremental snapshot selects that checkpoint.
     let updated = Snapshot::builder_from(snapshot.clone()).build(&engine)?;
