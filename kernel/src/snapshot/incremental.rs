@@ -541,7 +541,7 @@ impl Snapshot {
         // Incremental listing does not read hints; reuse any hint published by the snapshot.
         // LogSegment::checkpoint_hint checks that it matches the selected checkpoint.
         let new_checkpoint_parts = if new_checkpoint_version.is_some() {
-            new_log_segment.listed.checkpoint_parts.clone()
+            new_log_segment.listed.checkpoint_parts
         } else {
             existing_log_segment.listed.checkpoint_parts.clone()
         };
@@ -668,6 +668,8 @@ mod tests {
     use crate::engine::arrow_data::ArrowEngineData;
     #[cfg(feature = "declarative-plans")]
     use crate::engine::arrow_data::EngineDataArrowExt as _;
+    #[cfg(feature = "declarative-plans")]
+    use crate::engine::arrow_utils::parse_json_impl;
     use crate::engine::sync::SyncEngine;
     #[cfg(feature = "declarative-plans")]
     use crate::last_checkpoint_hint::LastCheckpointHint;
@@ -1072,10 +1074,7 @@ mod tests {
         let parquet_bytes =
             |rows: &[serde_json::Value], schema: SchemaRef| -> KernelResult<Vec<u8>> {
                 let strings = StringArray::from_iter_values(rows.iter().map(ToString::to_string));
-                let data = engine
-                    .json_handler()
-                    .parse_json(string_array_to_engine_data(strings), schema)?;
-                let batch: RecordBatch = ArrowEngineData::try_from_engine_data(data)?.into();
+                let batch = parse_json_impl(&strings, schema)?;
                 Ok(test_utils::record_batch_to_bytes(&batch))
             };
         let checkpoint_path = delta_path_for_version(5, "checkpoint.parquet");
