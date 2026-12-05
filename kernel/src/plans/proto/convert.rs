@@ -1,5 +1,8 @@
-//! Conversions from the kernel plan IR into the prost-generated proto wire types.
+//! Conversions between kernel types and the prost-generated proto wire types.
 
+use std::collections::HashMap;
+
+use super::expressions::scalar::Value;
 use super::plan::join_key_type::Kind as JoinKeyTypeKind;
 use super::plan::{JoinKeyPrimitiveType as JoinKeyPrimitive, agg as proto_agg};
 #[cfg(feature = "geo-type-in-dev")]
@@ -708,6 +711,116 @@ impl From<&DecimalData> for proto_expr::DecimalData {
             bits: decimal.bits().to_be_bytes().to_vec(),
             decimal_type: Some((*decimal.ty()).into()),
         }
+    }
+}
+
+impl proto_expr::StructData {
+    /// Decodes a struct of primitive fields into named scalar values.
+    ///
+    /// Rejects unequal field/value counts, duplicate names, missing or mismatched types, and
+    /// NULL values for non-nullable fields. Nested fields and values are unsupported.
+    pub fn try_into_primitive_map(self) -> KernelResult<HashMap<String, Scalar>> {
+        if self.fields.len() != self.values.len() {
+            return Err(KernelError::generic(
+                "Struct fields and values must have equal lengths",
+            ));
+        }
+        let mut values = HashMap::with_capacity(self.fields.len());
+        for (field, value) in self.fields.into_iter().zip(self.values) {
+            let field = StructField::try_from(field)?;
+            let value = value.try_into_scalar(field.data_type())?;
+            if !field.is_nullable() && value.is_null() {
+                return Err(KernelError::generic(format!(
+                    "Non-nullable field {} cannot be NULL",
+                    field.name()
+                )));
+            }
+            if values.insert(field.name().clone(), value).is_some() {
+                return Err(KernelError::generic(format!(
+                    "Duplicate struct field {}",
+                    field.name()
+                )));
+            }
+        }
+        Ok(values)
+    }
+}
+
+impl proto_expr::Scalar {
+    /// Decodes a primitive scalar, checking its declared type and narrow integer ranges.
+    ///
+    /// `expected` supplies the interval qualifier absent from the scalar payload. Nested values
+    /// and types are unsupported. Field nullability is checked by the enclosing struct conversion.
+    fn try_into_scalar(self, expected: &DataType) -> KernelResult<Scalar> {
+        if !matches!(expected, DataType::Primitive(_)) {
+            return Err(KernelError::unsupported(
+                "Only primitive scalar types are supported",
+            ));
+        }
+        let value = self
+            .value
+            .ok_or_else(|| KernelError::generic("Scalar is missing its value"))?;
+        let scalar = match value {
+            Value::Integer(v) => Scalar::Integer(v),
+            Value::Long(v) => Scalar::Long(v),
+            Value::Short(v) => Scalar::Short(v.try_into().map_err(KernelError::generic_err)?),
+            Value::Byte(v) => Scalar::Byte(v.try_into().map_err(KernelError::generic_err)?),
+            Value::Float(v) => Scalar::Float(v),
+            Value::Double(v) => Scalar::Double(v),
+            Value::String(v) => Scalar::String(v),
+            Value::Boolean(v) => Scalar::Boolean(v),
+            Value::Timestamp(v) => Scalar::Timestamp(v),
+            Value::TimestampNtz(v) => Scalar::TimestampNtz(v),
+            Value::Date(v) => Scalar::Date(v),
+            Value::Binary(v) => Scalar::Binary(v),
+            Value::Null(ty) => Scalar::Null(ty.try_into()?),
+            Value::Decimal(v) => {
+                let ty = v
+                    .decimal_type
+                    .ok_or_else(|| KernelError::generic("Decimal is missing its type"))?;
+                if v.bits.is_empty() || v.bits.len() > 16 {
+                    return Err(KernelError::generic("Decimal must contain 1 to 16 bytes"));
+                }
+                let mut bits = if v.bits[0] & 0x80 != 0 {
+                    [0xff; 16]
+                } else {
+                    [0; 16]
+                };
+                bits[16 - v.bits.len()..].copy_from_slice(&v.bits);
+                Scalar::Decimal(DecimalData::try_new(
+                    i128::from_be_bytes(bits),
+                    ty.try_into()?,
+                )?)
+            }
+            Value::IntervalYearMonth(v) => match expected {
+                DataType::Primitive(PrimitiveType::IntervalYearMonth(ty)) => {
+                    Scalar::interval_year_month(v, *ty)?
+                }
+                _ => {
+                    return Err(KernelError::generic("Interval does not match field type"));
+                }
+            },
+            Value::IntervalDayTime(v) => match expected {
+                DataType::Primitive(PrimitiveType::IntervalDayTime(ty)) => {
+                    Scalar::interval_day_time(v, *ty)?
+                }
+                _ => {
+                    return Err(KernelError::generic("Interval does not match field type"));
+                }
+            },
+            Value::Struct(_) | Value::Array(_) | Value::Map(_) => {
+                return Err(KernelError::unsupported(
+                    "Nested scalar values are unsupported",
+                ));
+            }
+        };
+        if scalar.data_type() != *expected {
+            return Err(KernelError::generic(format!(
+                "Scalar type {} does not match expected type {expected}",
+                scalar.data_type()
+            )));
+        }
+        Ok(scalar)
     }
 }
 
@@ -3038,5 +3151,147 @@ mod tests {
     })]
     fn metadata_value_decode_rejects_invalid(#[case] proto: proto_schema::MetadataValue) {
         assert!(MetadataValue::try_from(proto).is_err());
+    }
+
+    #[rstest]
+    #[case::integer(Scalar::Integer(7))]
+    #[case::long(Scalar::Long(i64::MAX))]
+    #[case::short(Scalar::Short(i16::MIN))]
+    #[case::byte(Scalar::Byte(i8::MIN))]
+    #[case::float(Scalar::Float(1.25))]
+    #[case::double(Scalar::Double(-1.25))]
+    #[case::string(Scalar::String("a/b%20c".into()))]
+    #[case::boolean(Scalar::Boolean(true))]
+    #[case::timestamp(Scalar::Timestamp(1_234_567))]
+    #[case::timestamp_ntz(Scalar::TimestampNtz(-1_234_567))]
+    #[case::date(Scalar::Date(-7))]
+    #[case::binary(Scalar::Binary(vec![0, 128, 255]))]
+    #[case::decimal(Scalar::decimal(-1234, 8, 2).unwrap())]
+    #[case::year_month(Scalar::interval_year_month(-15, IntervalYearToMonthType::IntervalYearToMonth).unwrap())]
+    #[case::day_time(Scalar::interval_day_time(-7, IntervalDayToSecondType::IntervalDayToSecond).unwrap())]
+    #[case::null(Scalar::Null(DataType::DATE))]
+    fn primitive_struct_proto_decodes_typed_values(#[case] value: Scalar) {
+        let proto = proto_expr::StructData {
+            fields: vec![(&StructField::nullable("p", value.data_type())).into()],
+            values: vec![(&value).into()],
+        };
+        let decoded = proto.try_into_primitive_map().unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded["p"], value);
+    }
+
+    #[rstest]
+    #[case::empty_decimal(vec![], false)]
+    #[case::oversized_decimal(vec![0; 17], false)]
+    #[case::positive_decimal(vec![1], true)]
+    #[case::negative_decimal(vec![0xff], true)]
+    fn primitive_struct_proto_checks_decimal_encoding(#[case] bits: Vec<u8>, #[case] valid: bool) {
+        // GIVEN: a signed decimal payload or an invalid encoded byte length.
+        let negative = bits.first() == Some(&0xff);
+        let proto = proto_expr::StructData {
+            fields: vec![
+                (&StructField::not_null("p", Scalar::decimal(1, 3, 0).unwrap().data_type())).into(),
+            ],
+            values: vec![proto_expr::Scalar {
+                value: Some(proto_expr::scalar::Value::Decimal(
+                    proto_expr::DecimalData {
+                        bits,
+                        decimal_type: Some(proto_schema::DecimalType {
+                            precision: 3,
+                            scale: 0,
+                        }),
+                    },
+                )),
+            }],
+        };
+        // WHEN: protobuf conversion checks the payload and restores its sign.
+        let result = proto.try_into_primitive_map();
+        // THEN: valid bytes preserve the value; malformed lengths return an error.
+        if valid {
+            assert_eq!(
+                result.unwrap()["p"],
+                Scalar::decimal(if negative { -1 } else { 1 }, 3, 0).unwrap()
+            );
+        } else {
+            assert!(result.is_err());
+        }
+    }
+
+    #[rstest]
+    #[case::length("length")]
+    #[case::missing_type("missing_type")]
+    #[case::missing_value("missing_value")]
+    #[case::duplicate("duplicate")]
+    #[case::wrong_type("wrong_type")]
+    #[case::required_null("required_null")]
+    #[case::wrong_null_type("wrong_null_type")]
+    #[case::short_overflow("short_overflow")]
+    #[case::byte_overflow("byte_overflow")]
+    #[case::nested_type("nested_type")]
+    #[case::nested_value("nested_value")]
+    #[case::decimal_type("decimal_type")]
+    #[case::decimal_precision("decimal_precision")]
+    #[case::interval_type("interval_type")]
+    fn primitive_struct_proto_rejects_invalid_values(#[case] invalid: &str) {
+        // GIVEN: an otherwise valid primitive partition record with one malformed part.
+        let mut proto = proto_expr::StructData {
+            fields: vec![(&StructField::not_null("p", DataType::INTEGER)).into()],
+            values: vec![(&Scalar::Integer(7)).into()],
+        };
+        match invalid {
+            "length" => proto.values.clear(),
+            "missing_type" => proto.fields[0].data_type = None,
+            "missing_value" => proto.values[0].value = None,
+            "duplicate" => {
+                proto.fields.push(proto.fields[0].clone());
+                proto.values.push(proto.values[0].clone());
+            }
+            "wrong_type" => proto.values[0] = (&Scalar::Long(7)).into(),
+            "required_null" => proto.values[0] = (&Scalar::Null(DataType::INTEGER)).into(),
+            "wrong_null_type" => {
+                proto.fields[0].nullable = true;
+                proto.values[0] = (&Scalar::Null(DataType::STRING)).into();
+            }
+            "short_overflow" => {
+                proto.fields[0].data_type = Some((&DataType::SHORT).into());
+                proto.values[0].value = Some(proto_expr::scalar::Value::Short(32768));
+            }
+            "byte_overflow" => {
+                proto.fields[0].data_type = Some((&DataType::BYTE).into());
+                proto.values[0].value = Some(proto_expr::scalar::Value::Byte(-129));
+            }
+            "nested_type" => {
+                proto.fields[0].data_type =
+                    Some((&DataType::from(ArrayType::new(DataType::INTEGER, true))).into())
+            }
+            "nested_value" => {
+                proto.values[0].value = Some(proto_expr::scalar::Value::Struct(
+                    proto_expr::StructData::default(),
+                ))
+            }
+            "decimal_type" | "decimal_precision" => {
+                proto.fields[0].data_type =
+                    Some((&Scalar::decimal(1, 1, 0).unwrap().data_type()).into());
+                proto.values[0].value = Some(proto_expr::scalar::Value::Decimal(
+                    proto_expr::DecimalData {
+                        bits: vec![127],
+                        decimal_type: (invalid == "decimal_precision").then_some(
+                            proto_schema::DecimalType {
+                                precision: 1,
+                                scale: 0,
+                            },
+                        ),
+                    },
+                ));
+            }
+            "interval_type" => {
+                proto.values[0].value = Some(proto_expr::scalar::Value::IntervalYearMonth(7))
+            }
+            _ => unreachable!(),
+        }
+        // WHEN: the record crosses the shared primitive conversion boundary.
+        let result = proto.try_into_primitive_map();
+        // THEN: malformed values cannot become apparently valid partition scalars.
+        assert!(result.is_err());
     }
 }
