@@ -1,0 +1,530 @@
+//! Reads the file changes of the commit that wrote an AMT content tree.
+
+use std::slice;
+use std::sync::Arc;
+
+use url::Url;
+
+use super::{
+    COMMIT_ADDED_COLUMN, COMMIT_REMOVED_COLUMN, CommitChanges, EntryTransform, LeafBatches,
+    LeafReadContext, LeafRef, LeafRefProjection, ManifestKind, ParentColumns, REMOVED_COLUMN,
+    ReadContext, reject_duplicate_leaves, status_predicate,
+};
+use crate::actions::{ADD_NAME, ADD_SCHEMA, CheckpointAction};
+use crate::content_tree::{
+    ADDED_FILES_COUNT, CONTENT_TYPE, DELETED_FILES_COUNT, DELETED_POSITIONS, DataContentType,
+    MANIFEST_INFO, MODIFIED_FILES_COUNT, REPLACED_FILES_COUNT, REPLACED_POSITIONS, TRACKING,
+    TrackingStatus,
+};
+use crate::engine_data::FilteredEngineData;
+use crate::expressions::{Expression, Predicate, col, lit};
+use crate::schema::DataType;
+use crate::{Engine, EngineData, ExpressionEvaluator, KernelError, KernelResult};
+
+/// The files the commit that wrote an AMT content tree added and removed. Each row holds the
+/// fields of the `Add` action for one file entry, as top-level columns ([`ADD_SCHEMA`]).
+pub(crate) struct CommitFileActions {
+    /// The entries the commit added.
+    pub(crate) adds: Vec<Box<dyn EngineData>>,
+    /// The entries the commit removed, each as the `Add` it replaced.
+    pub(crate) removes: Vec<FilteredEngineData>,
+}
+
+/// Reads the files added and removed by the commit that wrote `checkpoint`'s content tree.
+///
+/// The tree records what that commit changed:
+/// - A root entry, and an entry of a leaf the commit added, carries its change as its tracking
+///   status. `Added` and `Modified` entries are adds; `Deleted` and `Replaced` entries are removes.
+/// - A leaf the commit carried over is immutable, so its root entry's `deletedPositions` and
+///   `replacedPositions` mark the leaf entries the commit removed. The commit added none of them.
+///
+/// A deletion vector update is thus a remove of the old entry and an add of the new one. `Existing`
+/// entries are unchanged, so a leaf the commit added that holds only `Existing` entries, such as a
+/// compacted leaf, is not read. Neither is a leaf the commit carried over without changes, so the
+/// reads are bounded by the commit's changes.
+///
+/// The tree describes only the commit that wrote it: a tree written by a later commit, or an
+/// entry written by an earlier commit and not yet marked `Existing`, yields the wrong changes.
+pub(crate) fn read_commit_file_actions(
+    engine: &dyn Engine,
+    checkpoint: &CheckpointAction,
+    table_root: &Url,
+) -> KernelResult<CommitFileActions> {
+    let ctx = ReadContext {
+        table_root: table_root.clone(),
+        // These fields do not change which files the commit added or removed.
+        modification_time: 0,
+        data_change: true,
+        stats: None,
+    };
+    let unwrap = unwrap_add_evaluator(engine, &ctx)?;
+    let mut actions = CommitFileActions {
+        adds: Vec::new(),
+        removes: Vec::new(),
+    };
+    let mut push = |adds: Box<dyn EngineData>, removes: Box<dyn EngineData>| -> KernelResult<()> {
+        actions.adds.push(unwrap.evaluate(adds.as_ref())?);
+        let removes = unwrap.evaluate(removes.as_ref())?;
+        actions
+            .removes
+            .push(FilteredEngineData::with_all_rows_selected(removes));
+        Ok(())
+    };
+
+    let root = CommitTransforms::try_new(engine, &ctx, ManifestKind::root(None))?;
+    let marker = root.adds.marker(
+        engine,
+        ParentColumns::none().with_commit_changes(CommitChanges::by_status()),
+    )?;
+    let leaf_refs = LeafRefProjection::try_new_matching(
+        engine,
+        &root.adds.read_schema,
+        table_root,
+        None,
+        changed_leaves_predicate(),
+    )?;
+    let mut leaves = Vec::new();
+    let batches = engine.parquet_handler().read_parquet_files(
+        slice::from_ref(&checkpoint.root_filemeta(table_root)?),
+        root.adds.read_schema.clone(),
+        None,
+    )?;
+    for batch in batches {
+        let batch = batch?;
+        let marked = marker.evaluate(batch.as_ref())?;
+        let [adds, removes] = root.convert_root(marked.as_ref())?;
+        push(adds, removes)?;
+        leaves.extend(leaf_refs.leaf_refs(batch)?);
+    }
+
+    reject_duplicate_leaves(&leaves)?;
+    if leaves.is_empty() {
+        return Ok(actions);
+    }
+    let leaf = CommitTransforms::try_new(engine, &ctx, ManifestKind::leaf(None))?;
+    let leaves = leaves
+        .into_iter()
+        .map(|leaf_ref| {
+            leaf_ref.check_readable()?;
+            let changes = leaf_changes(&leaf_ref)?;
+            let context = LeafReadContext::new_marking(
+                engine,
+                &leaf.adds,
+                leaf_ref.file_meta.location.as_str(),
+                &leaf_ref.parent_info,
+                leaf_ref.removed,
+                Some(changes),
+            )?;
+            Ok((leaf_ref.file_meta, context))
+        })
+        .collect::<KernelResult<_>>()?;
+    let mut leaves = LeafBatches::try_new(engine, leaves, leaf.adds.read_schema.clone(), None)?;
+    while let Some(next) = leaves.next_batch() {
+        let (context, batch) = next?;
+        let converted =
+            context.convert_leaf_entries(&[&leaf.adds, &leaf.removes], batch.as_ref())?;
+        let [adds, removes] = converted.try_into().map_err(|_| {
+            KernelError::internal_error("AMT leaf conversion produced the wrong batch count")
+        })?;
+        push(adds, removes)?;
+    }
+    Ok(actions)
+}
+
+/// The transforms selecting the entries one kind of manifest records the commit added and
+/// removed (see [`CommitChanges`]).
+struct CommitTransforms {
+    adds: EntryTransform,
+    removes: EntryTransform,
+}
+
+impl CommitTransforms {
+    fn try_new(engine: &dyn Engine, ctx: &ReadContext, kind: ManifestKind) -> KernelResult<Self> {
+        let parent = || ParentColumns::none().with_commit_changes(CommitChanges::by_status());
+        let data = || Predicate::eq(col!(CONTENT_TYPE), lit(DataContentType::Data));
+        // An entry the manifest deletion vector removes is not live, so the commit did not add it.
+        let added = Predicate::and_from([
+            data(),
+            Predicate::from_expr(col!(COMMIT_ADDED_COLUMN)),
+            Predicate::not(Predicate::from_expr(col!(REMOVED_COLUMN))),
+        ]);
+        let removed = Predicate::and(data(), Predicate::from_expr(col!(COMMIT_REMOVED_COLUMN)));
+        Ok(Self {
+            adds: EntryTransform::try_new_selecting(engine, ctx, kind.clone(), parent(), added)?,
+            removes: EntryTransform::try_new_selecting(engine, ctx, kind, parent(), removed)?,
+        })
+    }
+
+    /// Converts a marked root entry batch into its `[adds, removes]` `Add`-action batches.
+    fn convert_root(&self, marked: &dyn EngineData) -> KernelResult<[Box<dyn EngineData>; 2]> {
+        let adds = self.adds.select(marked)?;
+        let removes = self.removes.select(marked)?;
+        Ok([
+            self.adds.convert(adds.as_ref(), vec![])?,
+            self.removes.convert(removes.as_ref(), vec![])?,
+        ])
+    }
+}
+
+/// Which entries of `leaf` the commit changed: by status for a leaf the commit added, by position
+/// for one it carried over.
+fn leaf_changes(leaf: &LeafRef) -> KernelResult<CommitChanges> {
+    let parent = &leaf.parent_info;
+    if parent.status != TrackingStatus::Added {
+        return CommitChanges::by_positions(parent);
+    }
+    // A leaf the commit added has no earlier entries for the commit to delete or replace.
+    if parent.deleted_positions.is_some() || parent.replaced_positions.is_some() {
+        return Err(KernelError::unsupported(format!(
+            "AMT DataManifest entry '{}' is Added but has {DELETED_POSITIONS} or \
+             {REPLACED_POSITIONS}",
+            leaf.file_meta.location
+        )));
+    }
+    Ok(CommitChanges::by_status())
+}
+
+/// The root `DataManifest` entries whose leaves hold changes of the commit that wrote the tree:
+/// an added leaf with an entry that is not `Existing`, or a carried-over leaf with changed
+/// positions.
+fn changed_leaves_predicate() -> Predicate {
+    let count = |field| Expression::column([MANIFEST_INFO, field]);
+    let has_changed_entries = Predicate::or_from(
+        [
+            ADDED_FILES_COUNT,
+            MODIFIED_FILES_COUNT,
+            DELETED_FILES_COUNT,
+            REPLACED_FILES_COUNT,
+        ]
+        .map(|field| Predicate::gt(count(field), lit(0))),
+    );
+    let positions = |field| Predicate::is_not_null(Expression::column([TRACKING, field]));
+    Predicate::and(
+        Predicate::eq(col!(CONTENT_TYPE), lit(DataContentType::DataManifest)),
+        Predicate::or_from([
+            Predicate::and(
+                status_predicate([TrackingStatus::Added]),
+                has_changed_entries,
+            ),
+            positions(DELETED_POSITIONS),
+            positions(REPLACED_POSITIONS),
+        ]),
+    )
+}
+
+/// Evaluates an `Add`-action batch ([`ReadContext::add_schema`]) to its `add` struct's fields.
+fn unwrap_add_evaluator(
+    engine: &dyn Engine,
+    ctx: &ReadContext,
+) -> KernelResult<Arc<dyn ExpressionEvaluator>> {
+    engine.evaluation_handler().new_expression_evaluator(
+        ctx.add_schema(),
+        Arc::new(Expression::column([ADD_NAME])),
+        DataType::from(ADD_SCHEMA.clone()),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+    use crate::arrow::array::{AsArray as _, RecordBatch};
+    use crate::arrow::datatypes::Int64Type;
+    use crate::content_tree::test_utils::{
+        added_data_entry, data_manifest_entry, mumbling_bitmap, test_dv_info, write_manifest,
+    };
+    use crate::content_tree::{ContentTreeNodeEntry, ManifestInfo};
+    use crate::engine::arrow_data::EngineDataArrowExt as _;
+    use crate::engine::sync::SyncEngine;
+    use crate::unit_test_utils::adaptive_metadata_fixtures::checkpoint_action_with_root;
+
+    const ROOT_PATH: &str = "metadata/root.parquet";
+
+    fn table_root() -> Url {
+        Url::parse("memory:///table/").unwrap()
+    }
+
+    /// A test content tree: the root's entries, and each leaf's path and entries.
+    struct TestTree {
+        root: Vec<ContentTreeNodeEntry>,
+        leaves: Vec<(&'static str, Vec<ContentTreeNodeEntry>)>,
+    }
+
+    /// Writes `tree`'s leaves, then its root, and reads the commit's `(adds, removes)` as sorted
+    /// `(path, size)` pairs. A root `DataManifest` entry whose leaf `tree` does not list
+    /// references a missing file, so reading it fails.
+    fn read_changes(tree: TestTree) -> KernelResult<(Vec<File>, Vec<File>)> {
+        let engine = SyncEngine::in_memory();
+        for (path, entries) in &tree.leaves {
+            write_manifest(&engine, table_root().join(path).unwrap(), entries);
+        }
+        let root = write_manifest(&engine, table_root().join(ROOT_PATH).unwrap(), &tree.root);
+        let checkpoint = checkpoint_action_with_root(ROOT_PATH, root.size as i64, 1)?;
+        let actions = read_commit_file_actions(&engine, &checkpoint, &table_root())?;
+        let removes = actions.removes.into_iter().map(|removes| {
+            assert!(removes.selection_vector().is_empty());
+            removes.into_parts().0
+        });
+        Ok((files(actions.adds), files(removes)))
+    }
+
+    /// A file's `(path, size)`.
+    type File = (String, i64);
+
+    /// The sorted `(path, size)` of every row of `batches`.
+    fn files(batches: impl IntoIterator<Item = Box<dyn EngineData>>) -> Vec<File> {
+        let mut files: Vec<_> = batches
+            .into_iter()
+            .flat_map(|batch| {
+                let batch: RecordBatch = batch.try_into_record_batch().unwrap();
+                let paths = batch.column_by_name("path").unwrap().as_string::<i32>();
+                let sizes = batch.column_by_name("size").unwrap();
+                let sizes = sizes.as_primitive::<Int64Type>();
+                let rows: Vec<_> = paths
+                    .iter()
+                    .zip(sizes.iter())
+                    .map(|(path, size)| (path.unwrap().to_string(), size.unwrap()))
+                    .collect();
+                rows
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    fn file(path: &str, size: i64) -> File {
+        (path.to_string(), size)
+    }
+
+    /// A root `Data` entry with `status`.
+    fn data(path: &str, size: i64, status: TrackingStatus) -> ContentTreeNodeEntry {
+        let mut entry = added_data_entry(path, size, 10, 0, 1);
+        entry.tracking.status = status;
+        entry
+    }
+
+    /// A root `Data` entry with `status` and a deletion vector updated in snapshot 1.
+    fn data_with_dv(path: &str, size: i64, status: TrackingStatus) -> ContentTreeNodeEntry {
+        let mut entry = data(path, size, status);
+        entry.deletion_vector = Some(test_dv_info());
+        entry.tracking.modified_snapshot_id = Some(1);
+        entry
+    }
+
+    /// A leaf entry as a writer leaves it: `Added`, inheriting its tracking from its parent.
+    fn leaf_data(path: &str, size: i64) -> ContentTreeNodeEntry {
+        let mut entry = added_data_entry(path, size, 10, 0, 0);
+        entry.tracking.snapshot_id = None;
+        entry.tracking.sequence_number = None;
+        entry.tracking.file_sequence_number = None;
+        entry.tracking.first_row_id = None;
+        entry
+    }
+
+    /// A root `DataManifest` entry with `status` for the leaf at `path`, counting `added` and
+    /// `existing` entries.
+    fn leaf(path: &str, status: TrackingStatus, added: i32, existing: i32) -> ContentTreeNodeEntry {
+        let mut entry = data_manifest_entry(path, 1, status);
+        entry.manifest_info = Some(ManifestInfo {
+            added_files_count: added,
+            existing_files_count: existing,
+            ..entry.manifest_info.unwrap()
+        });
+        entry
+    }
+
+    /// `entry` with its manifest deletion vector at `dv` and this commit's `deletedPositions` and
+    /// `replacedPositions`.
+    fn with_positions(
+        mut entry: ContentTreeNodeEntry,
+        dv: &[u32],
+        deleted: &[u32],
+        replaced: &[u32],
+    ) -> ContentTreeNodeEntry {
+        let bitmap =
+            |positions: &[u32]| (!positions.is_empty()).then(|| mumbling_bitmap(positions));
+        entry.manifest_info.as_mut().unwrap().dv = bitmap(dv);
+        entry.tracking.deleted_positions = bitmap(deleted);
+        entry.tracking.replaced_positions = bitmap(replaced);
+        entry.tracking.modified_snapshot_id = Some(1);
+        entry
+    }
+
+    /// Leaf entries `l0.parquet`, `l1.parquet`, ... sized 10, 11, ....
+    fn leaf_files(count: usize) -> Vec<ContentTreeNodeEntry> {
+        (0..count)
+            .map(|i| leaf_data(&format!("l{i}.parquet"), 10 + i as i64))
+            .collect()
+    }
+
+    #[rstest]
+    #[case::inline_adds(
+        TestTree {
+            root: vec![
+                data("a.parquet", 100, TrackingStatus::Added),
+                data("b.parquet", 200, TrackingStatus::Existing),
+            ],
+            leaves: vec![],
+        },
+        vec![file("a.parquet", 100)],
+        vec![],
+    )]
+    #[case::inline_deletes(
+        TestTree {
+            root: vec![
+                data("a.parquet", 100, TrackingStatus::Deleted),
+                data("b.parquet", 200, TrackingStatus::Existing),
+            ],
+            leaves: vec![],
+        },
+        vec![],
+        vec![file("a.parquet", 100)],
+    )]
+    #[case::new_leaf(
+        TestTree {
+            root: vec![leaf("metadata/leaf.parquet", TrackingStatus::Added, 2, 0)],
+            leaves: vec![("metadata/leaf.parquet", leaf_files(2))],
+        },
+        vec![file("l0.parquet", 10), file("l1.parquet", 11)],
+        vec![],
+    )]
+    #[case::leaf_deletes_only_this_commits_positions(
+        TestTree {
+            root: vec![with_positions(
+                leaf("metadata/leaf.parquet", TrackingStatus::Existing, 3, 0),
+                &[0, 1],
+                &[1],
+                &[],
+            )],
+            leaves: vec![("metadata/leaf.parquet", leaf_files(3))],
+        },
+        vec![],
+        vec![file("l1.parquet", 11)],
+    )]
+    #[case::inline_replaced_by_modified(
+        TestTree {
+            root: vec![
+                data("a.parquet", 100, TrackingStatus::Replaced),
+                data_with_dv("a.parquet", 100, TrackingStatus::Modified),
+            ],
+            leaves: vec![],
+        },
+        vec![file("a.parquet", 100)],
+        vec![file("a.parquet", 100)],
+    )]
+    #[case::leaf_entry_replaced_by_modified_root_entry(
+        TestTree {
+            root: vec![
+                with_positions(
+                    leaf("metadata/leaf.parquet", TrackingStatus::Existing, 2, 0),
+                    &[0],
+                    &[],
+                    &[0],
+                ),
+                data_with_dv("l0.parquet", 10, TrackingStatus::Modified),
+            ],
+            leaves: vec![("metadata/leaf.parquet", leaf_files(2))],
+        },
+        vec![file("l0.parquet", 10)],
+        vec![file("l0.parquet", 10)],
+    )]
+    #[case::leaf_entry_replaced_by_modified_entry_in_new_leaf(
+        TestTree {
+            root: vec![
+                with_positions(
+                    leaf("metadata/old.parquet", TrackingStatus::Existing, 2, 0),
+                    &[1],
+                    &[],
+                    &[1],
+                ),
+                {
+                    let mut entry = leaf("metadata/new.parquet", TrackingStatus::Added, 0, 0);
+                    entry.manifest_info.as_mut().unwrap().modified_files_count = 1;
+                    entry
+                },
+            ],
+            leaves: vec![
+                ("metadata/old.parquet", leaf_files(2)),
+                ("metadata/new.parquet", vec![{
+                    let mut entry = leaf_data("l1.parquet", 11);
+                    entry.tracking.status = TrackingStatus::Modified;
+                    entry.tracking.sequence_number = Some(1);
+                    entry.tracking.first_row_id = Some(10);
+                    entry.deletion_vector = Some(test_dv_info());
+                    entry.tracking.modified_snapshot_id = Some(1);
+                    entry
+                }]),
+            ],
+        },
+        vec![file("l1.parquet", 11)],
+        vec![file("l1.parquet", 11)],
+    )]
+    #[case::mixed(
+        TestTree {
+            root: vec![
+                data("a.parquet", 100, TrackingStatus::Added),
+                data("b.parquet", 200, TrackingStatus::Deleted),
+                data("c.parquet", 300, TrackingStatus::Existing),
+                leaf("metadata/new.parquet", TrackingStatus::Added, 1, 0),
+                with_positions(
+                    leaf("metadata/old.parquet", TrackingStatus::Existing, 3, 0),
+                    &[2],
+                    &[2],
+                    &[],
+                ),
+                // Compacted: holds only `Existing` entries, so it is not read.
+                leaf("metadata/compacted.parquet", TrackingStatus::Added, 0, 4),
+            ],
+            leaves: vec![
+                ("metadata/new.parquet", vec![leaf_data("n.parquet", 7)]),
+                ("metadata/old.parquet", leaf_files(3)),
+            ],
+        },
+        vec![file("a.parquet", 100), file("n.parquet", 7)],
+        vec![file("b.parquet", 200), file("l2.parquet", 12)],
+    )]
+    #[case::no_op(
+        TestTree {
+            root: vec![
+                data("c.parquet", 300, TrackingStatus::Existing),
+                // Carried over with no changes in this commit, so it is not read.
+                with_positions(
+                    leaf("metadata/old.parquet", TrackingStatus::Existing, 3, 0),
+                    &[2],
+                    &[],
+                    &[],
+                ),
+            ],
+            leaves: vec![],
+        },
+        vec![],
+        vec![],
+    )]
+    fn read_commit_file_actions_reads_the_commits_changes(
+        #[case] tree: TestTree,
+        #[case] expected_adds: Vec<File>,
+        #[case] expected_removes: Vec<File>,
+    ) {
+        let (adds, removes) = read_changes(tree).unwrap();
+        assert_eq!(adds, expected_adds);
+        assert_eq!(removes, expected_removes);
+    }
+
+    #[test]
+    fn read_commit_file_actions_rejects_added_leaf_with_changed_positions() {
+        let mut added = leaf("metadata/leaf.parquet", TrackingStatus::Added, 1, 0);
+        added.tracking.deleted_positions = Some(mumbling_bitmap(&[0]));
+        let tree = TestTree {
+            root: vec![added],
+            leaves: vec![("metadata/leaf.parquet", leaf_files(1))],
+        };
+        let error = read_changes(tree).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("is Added but has deletedPositions"),
+            "{error}"
+        );
+    }
+}
