@@ -10,8 +10,8 @@ use tracing::warn;
 use tracing::{field::Empty, info_span};
 
 #[cfg(any(feature = "declarative-plans", test))]
-use super::scan_plan::checkpoint_info_json;
-use super::scan_plan::{record_checkpoint_text, record_checkpoint_u64};
+use super::checkpoint::checkpoint_info_json;
+use super::checkpoint::{record_checkpoint_text, record_checkpoint_u64};
 use super::{CheckpointMetrics, MetricContext, MetricId};
 use crate::Version;
 use crate::checkpoint::SelectedCheckpointType;

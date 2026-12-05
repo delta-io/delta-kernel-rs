@@ -237,30 +237,46 @@ async fn checkpoint_preserves_a_newer_hint() -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
+#[rstest]
+#[case::invalid_counts(false)]
+#[case::late_stream_error(true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn checkpoint_invalid_result_leaves_hint_unchanged() -> Result<(), Box<dyn std::error::Error>>
-{
-    // GIVEN: an existing hint and an executor returning duplicate protocol counts after writing.
+async fn checkpoint_invalid_result_leaves_hint_unchanged(
+    #[case] late_stream_error: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: an existing hint and an executor with invalid counts or a late result-stream error.
     let (_table, snapshot, inner) = checkpoint_table("predecessor", None)?;
     let writer = snapshot.create_checkpoint_writer(&inner)?;
     let hint_path = LastCheckpointHint::path(&writer.snapshot.log_segment().log_root)?;
     let previous = file_bytes(&inner, &hint_path)?;
     let mut rows = result_rows(&writer)?;
-    rows[0]["numProtocols"] = json!(2);
+    if !late_stream_error {
+        rows[0]["numProtocols"] = json!(2);
+    }
     let executor = Arc::new(InvalidCheckpointResult {
         inner: inner.require_plan_executor()?,
         rows,
+        late_stream_error,
         hint_writes: AtomicUsize::new(0),
     });
     let engine = DelegatingEngine::new(Arc::new(inner)).with_plan_executor(executor.clone());
     let reporter = Arc::new(CapturingReporter::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
 
-    // WHEN: the public write API receives the inconsistent completed result.
+    // WHEN: the public write API collects the completed batch and any following stream error.
     let error = writer.write_declarative_checkpoint(&engine).unwrap_err();
 
-    // THEN: the data remains, but validation prevents any hint write.
-    assert_checkpoint_integrity_error(error, writer.snapshot.version(), "received protocol=2");
+    // THEN: the original error is preserved and the data remains without any hint write.
+    if late_stream_error {
+        assert!(
+            matches!(error, Error::Kernel(ref error)
+            if matches!(error.without_backtrace(), KernelError::Generic(message)
+                if message == "late result failure")),
+            "{error}"
+        );
+    } else {
+        assert_checkpoint_integrity_error(error, writer.snapshot.version(), "received protocol=2");
+    }
     assert_eq!(executor.hint_writes.load(Ordering::SeqCst), 0);
     assert_eq!(file_bytes(&engine, &hint_path)?, previous);
     assert!(!file_bytes(&engine, &writer.checkpoint_path()?)?.is_empty());
@@ -270,10 +286,20 @@ async fn checkpoint_invalid_result_leaves_hint_unchanged() -> Result<(), Box<dyn
     };
     assert_eq!(
         report.outcome,
-        CheckpointWriteReportOutcome::ValidationError
+        if late_stream_error {
+            CheckpointWriteReportOutcome::ExecutionError
+        } else {
+            CheckpointWriteReportOutcome::ValidationError
+        }
     );
-    assert!(report.validation_duration_ns.is_some());
+    assert!(report.execution_duration_ns.is_some());
+    assert_eq!(report.validation_duration_ns.is_some(), !late_stream_error);
+    assert_eq!(
+        report.hint_outcome,
+        CheckpointHintWriteOutcome::NotAttempted
+    );
     assert_eq!(report.hint_duration_ns, None);
+    assert_eq!(report.hint_serialized_size_bytes, None);
     assert_eq!(
         (
             report.num_actions,
@@ -288,6 +314,7 @@ async fn checkpoint_invalid_result_leaves_hint_unchanged() -> Result<(), Box<dyn
 struct InvalidCheckpointResult {
     inner: Arc<dyn PlanExecutor>,
     rows: [Value; 1],
+    late_stream_error: bool,
     hint_writes: AtomicUsize,
 }
 
@@ -305,7 +332,12 @@ impl PlanExecutor for InvalidCheckpointResult {
             }
             let batch = super::result_tests::result_batch(&self.rows)?;
             let data = Box::new(ArrowEngineData::new(batch)) as Box<dyn EngineData>;
-            return Ok(PlanResult::Data(Box::new(std::iter::once(Ok(data)))));
+            let error = self
+                .late_stream_error
+                .then(|| Err(KernelError::generic("late result failure")));
+            return Ok(PlanResult::Data(Box::new(
+                std::iter::once(Ok(data)).chain(error),
+            )));
         }
         Ok(result)
     }
