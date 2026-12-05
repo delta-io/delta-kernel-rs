@@ -63,9 +63,9 @@ impl From<kernel::CheckpointHintWriteOutcome> for CheckpointHintWriteOutcome {
     }
 }
 
-/// One completed declarative checkpoint attempt. Every pointer and nested string/path is borrowed
-/// only for the metrics callback; copy retained values before returning. Each optional pointer is
-/// NULL independently when that group is absent. No pointed-to value may be freed by the receiver.
+/// One completed declarative checkpoint attempt. Nested pointers and strings are borrowed only for
+/// the metrics callback; copy retained values before returning. Optional pointers are NULL when
+/// absent. No pointed-to value may be freed by the receiver.
 #[repr(C)]
 pub struct CheckpointWriteReport {
     pub ctx: MetricContext,
@@ -99,7 +99,7 @@ pub struct CheckpointWriteReport {
 
 pub(super) fn with_event(
     event: &kernel::CheckpointWriteReport,
-    event_kind: fn(*const CheckpointWriteReport) -> MetricEvent,
+    event_kind: fn(CheckpointWriteReport) -> MetricEvent,
     f: impl FnOnce(MetricEvent),
 ) {
     let info = event
@@ -144,7 +144,7 @@ pub(super) fn with_event(
             hint_duration_ns: event.hint_duration_ns.into(),
             hint_serialized_size_bytes: event.hint_serialized_size_bytes.into(),
         };
-        f(event_kind(&record));
+        f(event_kind(record));
     }) {
         tracing::warn!(%error, "Failed to convert checkpoint-write metric checkpoint information");
     }
@@ -254,8 +254,6 @@ mod tests {
                 }
                 _ => panic!("wrong event"),
             };
-            // Safety: all views are read only inside the callback that owns their borrow.
-            let record = unsafe { record.as_ref() }.unwrap();
             assert_eq!(record.ctx.operation_id.bytes, ctx.operation_id.as_bytes());
             for (field, expected) in [
                 (&record.ctx.table_id, "table-id"),
