@@ -272,6 +272,7 @@ fn report_retains_selected_inputs(
         checkpoint_version: checkpoint.then_some(5),
         log_root: Url::parse("memory:///_delta_log/").unwrap(),
         last_checkpoint_metadata: None,
+        listed_published_commits: Default::default(),
         listed: LogSegmentFiles {
             ascending_commit_files: (0..=5)
                 .filter(|_| !checkpoint)

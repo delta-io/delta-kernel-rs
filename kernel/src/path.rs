@@ -343,6 +343,13 @@ impl<Location: AsUrl> ParsedLogPath<Location> {
         )
     }
 
+    pub(crate) fn is_published_commit_at(&self, log_root: &Url) -> bool {
+        self.file_type == LogPathFileType::Commit
+            && log_root
+                .join(&published_commit_file_name(self.version))
+                .is_ok_and(|path| &path == self.location.as_url())
+    }
+
     #[internal_api]
     pub(crate) fn is_checkpoint(&self) -> bool {
         CheckpointInstance::of(self).is_some()
