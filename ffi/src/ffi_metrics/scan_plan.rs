@@ -65,149 +65,103 @@ pub struct ScanPlanReport {
     pub compaction_file_count: u64,
 }
 
-/// Metadata planning options and selected input sizes, borrowed for one metric callback.
-/// All strings and nested column paths expire when that callback returns.
-#[repr(C)]
-pub struct MetadataPlanningReport {
-    pub stats: FfiStatsOptions,
-    pub variant_min_max: bool,
-    /// False when Geometry statistics support is disabled.
-    pub geometry_min_max: bool,
-    pub partition_values: FfiPartitionValuesOptions,
-    pub partition_timezone: OptionalValue<KernelStringSlice>,
-    pub read_collations: bool,
-    pub has_filter: bool,
-    pub replay_base: OptionalValue<ReplayBase>,
-    pub base_version: OptionalValue<u64>,
-    pub commit_start_version: OptionalValue<u64>,
-    pub commit_end_version: OptionalValue<u64>,
-    pub commit_total_size_bytes: u64,
-    pub compaction_file_count: u64,
-    pub total_json_bytes: u64,
-    pub total_parquet_bytes: u64,
-}
-
-pub(super) fn with_metadata(
-    metadata: &kernel::MetadataPlanningReport,
-    f: impl FnOnce(MetadataPlanningReport),
-) {
-    let columns = match metadata.stats.struct_stats() {
-        StructStats::None => &[][..],
-        StructStats::AllIndexed { extra_indexed } => extra_indexed.as_slice(),
-        StructStats::Columns { requested } => requested.as_slice(),
-    };
-    let paths: Vec<Vec<_>> = columns
-        .iter()
-        .map(|column| {
-            column
-                .path()
-                .iter()
-                .map(|part| kernel_string_slice!(part))
-                .collect()
-        })
-        .collect();
-    let columns: Vec<_> = paths
-        .iter()
-        .map(|path| FfiColumnName {
-            // Safety: the paths and their borrowed strings outlive the callback.
-            path: unsafe { FfiSlice::new_unsafe(path) },
-        })
-        .collect();
-    // Safety: columns and all nested storage remain alive until the callback returns.
-    let columns = unsafe { FfiColumnNameArray::new_unsafe(&columns) };
-    let stats = FfiStatsOptions::from_kernel(&metadata.stats, columns);
-    f(MetadataPlanningReport {
-        stats,
-        variant_min_max: metadata.stats.variant_min_max(),
-        geometry_min_max: {
-            #[cfg(feature = "geo-type-in-dev")]
-            {
-                metadata.stats.geometry_min_max()
-            }
-            #[cfg(not(feature = "geo-type-in-dev"))]
-            {
-                false
-            }
-        },
-        partition_values: if metadata.partition_values.parsed_struct() {
-            FfiPartitionValuesOptions::WithStruct
-        } else {
-            FfiPartitionValuesOptions::StringMapOnly
-        },
-        partition_timezone: metadata
-            .partition_values
-            .timestamp_timezone()
-            .map(|timezone| kernel_string_slice!(timezone))
-            .into(),
-        read_collations: metadata.read_collations,
-        has_filter: metadata.has_filter,
-        replay_base: metadata
-            .replay_base
-            .map(|base| match base {
-                kernel::ReplayBase::Crc => ReplayBase::Crc,
-                kernel::ReplayBase::Checkpoint => ReplayBase::Checkpoint,
-                kernel::ReplayBase::Empty => ReplayBase::Empty,
-            })
-            .into(),
-        base_version: metadata.base_version.into(),
-        commit_start_version: metadata.commit_start_version.into(),
-        commit_end_version: metadata.commit_end_version.into(),
-        commit_total_size_bytes: metadata.commit_total_size_bytes,
-        compaction_file_count: metadata.compaction_file_count,
-        total_json_bytes: metadata.total_json_bytes,
-        total_parquet_bytes: metadata.total_parquet_bytes,
-    });
-}
-
 pub(super) fn with_event<F: FnOnce(MetricEvent)>(event: &kernel::ScanPlanReport, f: F) {
     let info = event
         .checkpoint
         .as_ref()
         .and_then(|metrics| metrics.info.as_deref());
     if let Err(error) = visit(info, |info| {
-        with_metadata(&event.metadata_planning, |metadata| {
-            let metrics = event
-                .checkpoint
+        let metadata = &event.metadata_planning;
+        let columns = match metadata.stats.struct_stats() {
+            StructStats::None => &[][..],
+            StructStats::AllIndexed { extra_indexed } => extra_indexed.as_slice(),
+            StructStats::Columns { requested } => requested.as_slice(),
+        };
+        let paths: Vec<Vec<_>> = columns
+            .iter()
+            .map(|column| {
+                column
+                    .path()
+                    .iter()
+                    .map(|part| kernel_string_slice!(part))
+                    .collect()
+            })
+            .collect();
+        let columns: Vec<_> = paths
+            .iter()
+            .map(|path| FfiColumnName {
+                // Safety: the paths and their borrowed strings outlive the callback.
+                path: unsafe { FfiSlice::new_unsafe(path) },
+            })
+            .collect();
+        // Safety: columns and all nested storage remain alive until the callback returns.
+        let columns = unsafe { FfiColumnNameArray::new_unsafe(&columns) };
+        let stats = FfiStatsOptions::from_kernel(&metadata.stats, columns);
+        let metrics = event
+            .checkpoint
+            .as_ref()
+            .map(|metrics| FfiCheckpointMetrics {
+                version: metrics.version,
+                info,
+                source: metrics.source.map(Into::into).into(),
+                root_footer_calls: metrics.root_footer_calls,
+                sidecar_footer_calls: metrics.sidecar_footer_calls,
+                metadata_query_calls: metrics.metadata_query_calls,
+                duration_ns: metrics.duration_ns,
+            });
+        let record = ScanPlanReport {
+            ctx: (&event.ctx).into(),
+            outcome: match event.outcome {
+                kernel::ScanPlanOutcome::Plan => ScanPlanOutcome::Plan,
+                kernel::ScanPlanOutcome::Empty => ScanPlanOutcome::Empty,
+                kernel::ScanPlanOutcome::Error => ScanPlanOutcome::Error,
+            },
+            duration_ns: event.duration_ns,
+            stats,
+            variant_min_max: metadata.stats.variant_min_max(),
+            geometry_min_max: {
+                #[cfg(feature = "geo-type-in-dev")]
+                {
+                    metadata.stats.geometry_min_max()
+                }
+                #[cfg(not(feature = "geo-type-in-dev"))]
+                {
+                    false
+                }
+            },
+            partition_values: if metadata.partition_values.parsed_struct() {
+                FfiPartitionValuesOptions::WithStruct
+            } else {
+                FfiPartitionValuesOptions::StringMapOnly
+            },
+            partition_timezone: metadata
+                .partition_values
+                .timestamp_timezone()
+                .map(|timezone| kernel_string_slice!(timezone))
+                .into(),
+            read_collations: metadata.read_collations,
+            has_filter: metadata.has_filter,
+            num_plan_nodes: event.num_plan_nodes,
+            total_json_bytes: metadata.total_json_bytes,
+            total_parquet_bytes: metadata.total_parquet_bytes,
+            replay_base: metadata
+                .replay_base
+                .map(|base| match base {
+                    kernel::ReplayBase::Crc => ReplayBase::Crc,
+                    kernel::ReplayBase::Checkpoint => ReplayBase::Checkpoint,
+                    kernel::ReplayBase::Empty => ReplayBase::Empty,
+                })
+                .into(),
+            base_version: metadata.base_version.into(),
+            checkpoint: metrics
                 .as_ref()
-                .map(|metrics| FfiCheckpointMetrics {
-                    version: metrics.version,
-                    info,
-                    source: metrics.source.map(Into::into).into(),
-                    root_footer_calls: metrics.root_footer_calls,
-                    sidecar_footer_calls: metrics.sidecar_footer_calls,
-                    metadata_query_calls: metrics.metadata_query_calls,
-                    duration_ns: metrics.duration_ns,
-                });
-            let record = ScanPlanReport {
-                ctx: (&event.ctx).into(),
-                outcome: match event.outcome {
-                    kernel::ScanPlanOutcome::Plan => ScanPlanOutcome::Plan,
-                    kernel::ScanPlanOutcome::Empty => ScanPlanOutcome::Empty,
-                    kernel::ScanPlanOutcome::Error => ScanPlanOutcome::Error,
-                },
-                duration_ns: event.duration_ns,
-                num_plan_nodes: event.num_plan_nodes,
-                checkpoint: metrics
-                    .as_ref()
-                    .map_or(std::ptr::null(), std::ptr::from_ref),
-                stats: metadata.stats,
-                variant_min_max: metadata.variant_min_max,
-                geometry_min_max: metadata.geometry_min_max,
-                partition_values: metadata.partition_values,
-                partition_timezone: metadata.partition_timezone,
-                read_collations: metadata.read_collations,
-                has_filter: metadata.has_filter,
-                replay_base: metadata.replay_base,
-                base_version: metadata.base_version,
-                commit_start_version: metadata.commit_start_version,
-                commit_end_version: metadata.commit_end_version,
-                commit_total_size_bytes: metadata.commit_total_size_bytes,
-                compaction_file_count: metadata.compaction_file_count,
-                total_json_bytes: metadata.total_json_bytes,
-                total_parquet_bytes: metadata.total_parquet_bytes,
-            };
-            f(MetricEvent::ScanPlanGenerationCompleted(record));
-        });
+                .map_or(std::ptr::null(), std::ptr::from_ref),
+            commit_start_version: metadata.commit_start_version.into(),
+            commit_end_version: metadata.commit_end_version.into(),
+            commit_total_size_bytes: metadata.commit_total_size_bytes,
+            compaction_file_count: metadata.compaction_file_count,
+        };
+        f(MetricEvent::ScanPlanGenerationCompleted(record));
     }) {
         tracing::warn!(%error, "Failed to convert scan-plan metric checkpoint information");
     }

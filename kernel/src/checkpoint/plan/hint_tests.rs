@@ -221,23 +221,18 @@ async fn checkpoint_preserves_a_newer_hint() -> Result<(), Box<dyn std::error::E
     // THEN: the checkpoint was written and the newer hint is unchanged.
     assert!(!file_bytes(&engine, &writer.checkpoint_path()?)?.is_empty());
     assert_eq!(file_bytes(&engine, &hint_path)?, previous_hint);
-    let events = reporter.events();
-    let reports: Vec<_> = events
-        .iter()
-        .filter_map(|event| match event {
-            MetricEvent::DeclarativeCheckpointWriteCompleted(report) => Some(report),
-            _ => None,
-        })
-        .collect();
-    let [report] = reports.as_slice() else {
-        panic!("expected one write report: {events:?}")
+    let events = super::write_tests::checkpoint_write_events(&reporter);
+    let [MetricEvent::DeclarativeCheckpointWriteCompleted(report)] = events.as_slice() else {
+        panic!("expected one successful write report: {events:?}")
     };
     assert_eq!(report.outcome, CheckpointWriteReportOutcome::Success);
     assert_eq!(
         report.hint_outcome,
         CheckpointHintWriteOutcome::SkippedNewer
     );
-    assert!(report.output.is_some());
+    assert!(report.num_actions.is_some());
+    assert!(report.num_add_files.is_some());
+    assert!(report.size_in_bytes.is_some());
     assert!(report.hint_duration_ns.is_some());
     assert_eq!(report.hint_serialized_size_bytes, None);
     Ok(())
