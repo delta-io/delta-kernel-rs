@@ -98,7 +98,7 @@ use crate::table_configuration::TableConfiguration;
 use crate::table_features::Operation;
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::utils::require;
-use crate::{Engine, Error, KernelError, KernelResult, Result, Version};
+use crate::{Engine, Error, KernelError, KernelResult, Result, TableRoot, Version};
 
 /// A range of Delta commits, holding resolved `[start_version, end_version]` bounds plus the
 /// materialized commit-file pointers in `commit_files`.
@@ -123,6 +123,15 @@ impl CommitRange {
     /// Begin building a [`CommitRange`] rooted at `table_root`, starting at `start_version`.
     pub fn builder_for(table_root: impl AsRef<str>, start_version: Version) -> CommitRangeBuilder {
         CommitRangeBuilder::new_for(table_root, start_version)
+    }
+
+    /// Begin building a [`CommitRange`] for a table whose root is already resolved, starting at
+    /// `start_version`.
+    ///
+    /// Unlike [`CommitRange::builder_for`], the builder uses the root as given and does not consult
+    /// the local filesystem.
+    pub fn builder_for_root(table_root: TableRoot, start_version: Version) -> CommitRangeBuilder {
+        CommitRangeBuilder::new_for_root(table_root, start_version)
     }
 
     /// Begin building a [`CommitRange`] derived from an existing snapshot, starting at

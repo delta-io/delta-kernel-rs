@@ -13,8 +13,9 @@ use crate::log_segment_files::{
 };
 use crate::path::{LogPathFileType, ParsedLogPath};
 use crate::snapshot::SnapshotRef;
+use crate::table_root::TableLocation;
 use crate::utils::require;
-use crate::{Engine, KernelError, KernelResult, KernelResultIterator, LogPath, Version};
+use crate::{Engine, KernelError, KernelResult, KernelResultIterator, LogPath, TableRoot, Version};
 
 /// Builder for a [`CommitRange`].
 ///
@@ -27,7 +28,7 @@ use crate::{Engine, KernelError, KernelResult, KernelResultIterator, LogPath, Ve
 /// validation permits empty and reversed ranges; [`CommitRange::commits`] is unavailable on
 /// such ranges. Use `into_commit_files` for ascending raw commit-file iteration.
 pub struct CommitRangeBuilder {
-    table_root: String,
+    table_root: TableLocation,
     start_version: Version,
     end_version: Option<Version>,
     snapshot: Option<SnapshotRef>,
@@ -40,8 +41,19 @@ pub struct CommitRangeBuilder {
 
 impl CommitRangeBuilder {
     pub(crate) fn new_for(table_root: impl AsRef<str>, start_version: Version) -> Self {
+        Self::new_for_location(
+            TableLocation::Uri(table_root.as_ref().to_string()),
+            start_version,
+        )
+    }
+
+    pub(crate) fn new_for_root(table_root: TableRoot, start_version: Version) -> Self {
+        Self::new_for_location(TableLocation::Root(table_root), start_version)
+    }
+
+    fn new_for_location(table_root: TableLocation, start_version: Version) -> Self {
         CommitRangeBuilder {
-            table_root: table_root.as_ref().to_string(),
+            table_root,
             start_version,
             end_version: None,
             snapshot: None,
@@ -54,8 +66,12 @@ impl CommitRangeBuilder {
     }
 
     pub(crate) fn new_from(snapshot: SnapshotRef, start_version: Version) -> Self {
+        // The snapshot's root was resolved when the snapshot was built; resolving it again could
+        // consult the local filesystem.
         CommitRangeBuilder {
-            table_root: snapshot.table_root().to_string(),
+            table_root: TableLocation::Root(TableRoot::from_resolved(
+                snapshot.table_root().clone(),
+            )),
             start_version,
             end_version: None,
             snapshot: Some(snapshot),
@@ -148,7 +164,7 @@ impl CommitRangeBuilder {
     pub fn build(self, engine: &dyn Engine) -> KernelResult<CommitRange> {
         self.validate_supported_modes()?;
 
-        let table_root = Self::parse_table_root(&self.table_root)?;
+        let table_root = self.table_root.resolve()?;
         let log_root = table_root.join("_delta_log/")?;
         self.validate_inputs()?;
         let CommitRangeBuilder {
@@ -234,7 +250,7 @@ impl CommitRangeBuilder {
         );
         self.validate_supported_modes()?;
         self.validate_inputs()?;
-        let log_root = Self::parse_table_root(&self.table_root)?.join("_delta_log/")?;
+        let log_root = self.table_root.resolve()?.join("_delta_log/")?;
         let configured_end = self.end_version.or(self.max_catalog_version);
         let listing_cap = if !self.fail_on_data_loss {
             configured_end
@@ -447,11 +463,6 @@ impl CommitRangeBuilder {
             self.max_catalog_version,
             &self.log_tail,
         )
-    }
-
-    /// Parse the stored table-root string into a [`Url`].
-    fn parse_table_root(table_root: &str) -> KernelResult<Url> {
-        crate::utils::try_parse_uri(table_root)
     }
 }
 

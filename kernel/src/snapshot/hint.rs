@@ -15,6 +15,7 @@ use crate::log_segment_files::{CheckpointHandling, LogSegmentFiles};
 use crate::path::{DELTA_LOG_DIR_WITH_SLASH, ParsedLogPath};
 use crate::snapshot::{IncrementalReplay, SnapshotRef};
 use crate::table_configuration::TableConfiguration;
+use crate::table_root::TableLocation;
 use crate::utils::{require, try_parse_uri};
 use crate::{KernelError, KernelResult, Result, Snapshot, Version};
 
@@ -299,7 +300,7 @@ impl SnapshotHint {
     /// Returns an error for conflicting settings, invalid table roots, or inconsistent hint state.
     pub(super) fn build(
         self: Box<Self>,
-        table_root: Option<String>,
+        table_root: Option<TableLocation>,
         requested_version: Option<Version>,
         log_tail: Vec<LogPath>,
         max_catalog_version: Option<Version>,
@@ -338,7 +339,7 @@ impl SnapshotHint {
                 "SnapshotBuilder with a snapshot hint must have a table root",
             )
         })?;
-        let table_url = try_parse_uri(table_root)?;
+        let table_url = table_root.resolve()?;
         let log_root = table_url
             .join(DELTA_LOG_DIR_WITH_SLASH)
             .map_err(KernelError::from)?;
