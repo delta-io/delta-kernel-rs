@@ -32,6 +32,7 @@ pub(crate) use timestamp_ntz::{
 };
 
 use crate::actions::Protocol;
+pub use crate::clustering::parse_clustering_columns;
 use crate::expressions::Scalar;
 use crate::schema::derive_macro_utils::ToDataType;
 use crate::schema::{DataType, Schema, schema_has_invariants};
@@ -79,6 +80,7 @@ pub const SET_TABLE_FEATURE_SUPPORTED_VALUE: &str = "supported";
 /// Each variant corresponds to one such feature. A feature is either:
 /// - **ReaderWriter** (must be supported by both readers and writers), or
 /// - **WriterOnly** (applies only to writers).
+///
 /// There are no ReaderOnly features. See `TableFeature::feature_type` for the category of each.
 ///
 /// The kernel currently supports all reader features.
@@ -97,11 +99,8 @@ pub const SET_TABLE_FEATURE_SUPPORTED_VALUE: &str = "supported";
 )]
 #[strum(serialize_all = "camelCase")]
 #[serde(rename_all = "camelCase")]
-#[internal_api]
 #[derive(EnumIter)]
-// ^^ We must derive EnumIter only after internal_api adjusts visibility. Otherwise, internal-api
-// builds will fail because the now-public `TableFeature::iter()` returns a pub(crate) type.
-pub(crate) enum TableFeature {
+pub enum TableFeature {
     //////////////////////////
     // Writer-only features //
     //////////////////////////
@@ -273,8 +272,7 @@ pub(crate) enum EnablementCheck {
 
 /// Represents the type of operation being performed on a table
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[internal_api]
-pub(crate) enum Operation {
+pub enum Operation {
     /// Create a [`Snapshot`](crate::Snapshot) on the table.
     SnapshotLoad,
     /// Read operations on regular table data

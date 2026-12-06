@@ -137,10 +137,15 @@ pub(crate) fn create_clustering_domain_metadata(columns: &[ColumnName]) -> Domai
     DomainMetadata::new(CLUSTERING_DOMAIN_NAME.to_string(), config)
 }
 
-/// Parses clustering columns from a JSON configuration string.
+/// Parses the clustering columns from the configuration of a `delta.clustering` domain metadata
+/// action.
 ///
-/// Returns `Ok(columns)` if the configuration is valid, or an error if malformed.
-pub(crate) fn parse_clustering_columns(json_str: &str) -> KernelResult<Vec<ColumnName>> {
+/// The columns are physical column names, as the domain records them.
+///
+/// # Errors
+///
+/// Returns an error if the configuration is not a valid clustering domain configuration.
+pub fn parse_clustering_columns(json_str: &str) -> KernelResult<Vec<ColumnName>> {
     let metadata: ClusteringDomainMetadata = serde_json::from_str(json_str)?;
     Ok(metadata
         .clustering_columns

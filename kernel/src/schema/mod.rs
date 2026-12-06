@@ -658,8 +658,7 @@ impl StructField {
     /// NOTE: Caller affirms that the schema was already validated by
     /// [`crate::table_configuration::TableConfiguration::try_new`]. In `None` mode a stale
     /// annotation may still be present (it is ignored, and the logical name is returned).
-    #[internal_api]
-    pub(crate) fn physical_name(&self, column_mapping_mode: ColumnMappingMode) -> &str {
+    pub fn physical_name(&self, column_mapping_mode: ColumnMappingMode) -> &str {
         if let ColumnMappingMode::Id | ColumnMappingMode::Name = column_mapping_mode
             && let Some(MetadataValue::String(physical_name)) = self
                 .metadata
