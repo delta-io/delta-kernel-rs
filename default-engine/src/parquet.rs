@@ -14,7 +14,7 @@ use delta_kernel::engine::arrow_utils::{
     RowIndexBuilder, fixup_parquet_read, ordering_needs_row_indexes, parquet_read_plan,
     to_parquet_bytes, validate_file_values_for_write,
 };
-use delta_kernel::engine::parquet_read::ParquetReadPlan;
+use delta_kernel::engine::parquet_read::ParquetReadRequest;
 use delta_kernel::engine::parquet_row_group_skipping::ParquetRowGroupSkipping;
 use delta_kernel::engine::{data_file_writer_options, reader_options, writer_options};
 use delta_kernel::expressions::ColumnName;
@@ -271,15 +271,14 @@ impl<E: TaskExecutor> DefaultParquetHandler<E> {
 
 #[derive(Clone)]
 enum ParquetReadMode {
-    Conservative(Option<PredicateRef>),
-    Exact(ParquetReadOptions),
+    Conservative(SchemaRef, Option<PredicateRef>),
+    Exact(ParquetReadRequest),
 }
 
 /// Internal async implementation of read_parquet_files
 async fn read_parquet_files_impl(
     store: Arc<DynObjectStore>,
     files: Vec<FileMeta>,
-    physical_schema: SchemaRef,
     mode: ParquetReadMode,
     buffer_size: usize,
     batch_size: usize,
@@ -287,8 +286,6 @@ async fn read_parquet_files_impl(
     if files.is_empty() {
         return Ok(Box::pin(stream::empty()));
     }
-
-    let arrow_schema = Arc::new(physical_schema.as_ref().try_into_arrow()?);
 
     // get the first FileMeta to decide how to fetch the file.
     // NB: This means that every file in `FileMeta` _must_ have the same scheme or things will break
@@ -299,11 +296,12 @@ async fn read_parquet_files_impl(
     //   -> parse to parquet
     // SAFETY: we did is_empty check above, this is ok.
     if files[0].location.is_presigned() {
-        let file_opener = Box::new(PresignedUrlOpener::new(
-            batch_size,
-            physical_schema.clone(),
-            mode,
-        ));
+        let output_schema = match &mode {
+            ParquetReadMode::Conservative(schema, _) => schema,
+            ParquetReadMode::Exact(request) => request.output_schema(),
+        };
+        let arrow_schema = Arc::new(output_schema.as_ref().try_into_arrow()?);
+        let file_opener = Box::new(PresignedUrlOpener::new(batch_size, mode));
         let stream = FileStream::new(files, arrow_schema, file_opener)?.map_ok(
             |record_batch| -> Box<dyn EngineData> { Box::new(ArrowEngineData::new(record_batch)) },
         );
@@ -313,9 +311,8 @@ async fn read_parquet_files_impl(
     // an iterator of futures that open each file
     let file_futures = files.into_iter().map(move |file| {
         let store = store.clone();
-        let schema = physical_schema.clone();
         let mode = mode.clone();
-        async move { open_parquet_file(store, schema, mode, batch_size, file).await }
+        async move { open_parquet_file(store, mode, batch_size, file).await }
     });
     // create a stream from that iterator which buffers up to `buffer_size` futures at a time
     let result_stream = stream::iter(file_futures)
@@ -348,8 +345,7 @@ impl<E: TaskExecutor> ParquetHandler for DefaultParquetHandler<E> {
         let future = read_parquet_files_impl(
             self.store.clone(),
             files.to_vec(),
-            physical_schema,
-            ParquetReadMode::Conservative(predicate),
+            ParquetReadMode::Conservative(physical_schema, predicate),
             self.buffer_size.get(),
             self.batch_size.get(),
         );
@@ -366,13 +362,11 @@ impl<E: TaskExecutor> ParquetHandler for DefaultParquetHandler<E> {
         read_schema: SchemaRef,
         options: ParquetReadOptions,
     ) -> KernelResult<FileDataReadResultIterator> {
-        options.validate(&read_schema)?;
         let cancellation_token = options.cancellation_token().cloned();
         let future = read_parquet_files_impl(
             self.store.clone(),
             vec![file.clone()],
-            read_schema,
-            ParquetReadMode::Exact(options),
+            ParquetReadMode::Exact(ParquetReadRequest::try_new(read_schema, options)?),
             1,
             self.batch_size.get(),
         );
@@ -483,7 +477,6 @@ impl<E: TaskExecutor> ParquetHandler for DefaultParquetHandler<E> {
 /// Opens a Parquet file and returns a stream of record batches
 async fn open_parquet_file(
     store: Arc<DynObjectStore>,
-    table_schema: SchemaRef,
     mode: ParquetReadMode,
     batch_size: usize,
     file_meta: FileMeta,
@@ -519,9 +512,9 @@ async fn open_parquet_file(
     };
 
     let metadata = ArrowReaderMetadata::load_async(&mut reader, reader_options()).await?;
-    let predicate = match mode {
-        ParquetReadMode::Exact(options) => {
-            let plan = ParquetReadPlan::new(metadata, table_schema, options, file_location)?;
+    let (table_schema, predicate) = match mode {
+        ParquetReadMode::Exact(request) => {
+            let plan = request.plan(metadata, file_location)?;
             let (builder, finish) = plan.configure(|metadata| {
                 ParquetRecordBatchStreamBuilder::new_with_metadata(reader, metadata)
                     .with_batch_size(batch_size)
@@ -531,7 +524,7 @@ async fn open_parquet_file(
                 .map(move |batch| finish(batch?).map(Into::into))
                 .boxed());
         }
-        ParquetReadMode::Conservative(predicate) => predicate,
+        ParquetReadMode::Conservative(schema, predicate) => (schema, predicate),
     };
     let (requested_ordering, mask) = parquet_read_plan(&table_schema, &metadata)?;
 
@@ -569,15 +562,13 @@ async fn open_parquet_file(
 struct PresignedUrlOpener {
     batch_size: usize,
     mode: ParquetReadMode,
-    table_schema: SchemaRef,
     client: reqwest::Client,
 }
 
 impl PresignedUrlOpener {
-    pub(crate) fn new(batch_size: usize, schema: SchemaRef, mode: ParquetReadMode) -> Self {
+    fn new(batch_size: usize, mode: ParquetReadMode) -> Self {
         Self {
             batch_size,
-            table_schema: schema,
             mode,
             client: reqwest::Client::new(),
         }
@@ -591,7 +582,6 @@ impl FileOpener for PresignedUrlOpener {
         _range: Option<Range<i64>>,
     ) -> KernelResult<FileOpenFuture> {
         let batch_size = self.batch_size;
-        let table_schema = self.table_schema.clone();
         let mode = self.mode.clone();
         let client = self.client.clone(); // uses Arc internally according to reqwest docs
         let file_location = file_meta.location.to_string();
@@ -600,10 +590,9 @@ impl FileOpener for PresignedUrlOpener {
             // fetch the file from the interweb
             let reader = client.get(&file_location).send().await?.bytes().await?;
             let metadata = ArrowReaderMetadata::load(&reader, reader_options())?;
-            let predicate = match mode {
-                ParquetReadMode::Exact(options) => {
-                    let plan =
-                        ParquetReadPlan::new(metadata, table_schema, options, file_location)?;
+            let (table_schema, predicate) = match mode {
+                ParquetReadMode::Exact(request) => {
+                    let plan = request.plan(metadata, file_location)?;
                     let (builder, finish) = plan.configure(|metadata| {
                         ParquetRecordBatchReaderBuilder::new_with_metadata(reader, metadata)
                             .with_batch_size(batch_size)
@@ -613,7 +602,7 @@ impl FileOpener for PresignedUrlOpener {
                         .map(move |batch| finish(batch?).map(Into::into))
                         .boxed());
                 }
-                ParquetReadMode::Conservative(predicate) => predicate,
+                ParquetReadMode::Conservative(schema, predicate) => (schema, predicate),
             };
             let (requested_ordering, mask) = parquet_read_plan(&table_schema, &metadata)?;
 
@@ -661,16 +650,17 @@ mod tests {
     use delta_kernel::actions::{NUM_RECORDS, TIGHT_BOUNDS};
     use delta_kernel::arrow::array::{
         Array, AsArray, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array,
-        Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, RecordBatch, StringArray,
-        TimestampMicrosecondArray,
+        Float64Array, Int8Array, Int16Array, Int32Array, Int32Builder, Int64Array, MapBuilder,
+        RecordBatch, StringArray, StringBuilder, StructArray, TimestampMicrosecondArray,
     };
-    use delta_kernel::arrow::compute::cast;
+    use delta_kernel::arrow::buffer::NullBuffer;
+    use delta_kernel::arrow::compute::{cast, concat_batches};
     use delta_kernel::arrow::datatypes::{
         DataType as ArrowDataType, Field, Schema as ArrowSchema, TimeUnit, TimestampMicrosecondType,
     };
     use delta_kernel::engine::arrow_conversion::TryIntoKernel as _;
     use delta_kernel::engine::arrow_data::ArrowEngineData;
-    use delta_kernel::expressions::{Predicate, Scalar, expr};
+    use delta_kernel::expressions::{Predicate, Scalar, col, expr};
     use delta_kernel::object_store::local::LocalFileSystem;
     use delta_kernel::object_store::memory::InMemory;
     use delta_kernel::object_store::{
@@ -803,19 +793,164 @@ mod tests {
         );
     }
 
-    #[test]
-    fn exact_read_cancellation_precedes_io() {
+    async fn read_projected_batches(
+        batch: RecordBatch,
+        schema: SchemaRef,
+        options: ParquetReadOptions,
+    ) -> Vec<RecordBatch> {
+        let (store, file, _server) =
+            parquet_test_source(record_batch_to_bytes(&batch), false).await;
+        DefaultParquetHandler::new(store, Arc::new(TokioBackgroundExecutor::new()))
+            .read_parquet_file_with_options(&file, schema, options)
+            .unwrap()
+            .map(into_record_batch)
+            .try_collect()
+            .unwrap()
+    }
+
+    #[rstest::rstest]
+    #[case::full(None, false)]
+    #[case::project_missing(Some("a"), false)]
+    #[case::filter_missing(Some("b"), true)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn exact_read_resolves_field_ids_before_projection(
+        #[values(false, true)] nested: bool,
+        #[case] output: Option<&str>,
+        #[case] filter: bool,
+    ) {
+        let field = |name, id| {
+            StructField::nullable(name, DataType::INTEGER).with_metadata([(
+                ColumnMetadataKey::ParquetFieldId.as_ref(),
+                MetadataValue::Number(id),
+            )])
+        };
+        let wrap = |fields| {
+            let schema = StructType::try_new(fields).unwrap();
+            if nested {
+                schema_ref! { nullable "s": (schema) }
+            } else {
+                Arc::new(schema)
+            }
+        };
+        let stored = wrap(vec![field("a", 2)]);
+        let schema: Arc<ArrowSchema> = Arc::new(stored.as_ref().try_into_arrow().unwrap());
+        let values: Arc<dyn Array> = Arc::new(Int32Array::from(vec![5, 6]));
+        let values = if nested {
+            let ArrowDataType::Struct(children) = schema.field(0).data_type() else {
+                unreachable!()
+            };
+            Arc::new(StructArray::new(children.clone(), vec![values], None))
+        } else {
+            values
+        };
+        let batch = RecordBatch::try_new(schema, vec![values]).unwrap();
+
+        let fields = vec![field("a", 1), field("b", 2)];
+        let mut options = ParquetReadOptions::default();
+        if let Some(name) = output {
+            let projected = fields
+                .iter()
+                .filter(|f| f.name() == name)
+                .cloned()
+                .collect();
+            options = options.with_output_schema(wrap(projected));
+        }
+        if filter {
+            let column = if nested { col!("s.a") } else { col!("a") };
+            options = options.with_row_filter(Arc::new(column.is_null()));
+        }
+        let batches = read_projected_batches(batch, wrap(fields), options).await;
+        let batch = concat_batches(&batches[0].schema(), &batches).unwrap();
+        let data = if nested {
+            batch.column(0).as_struct().clone()
+        } else {
+            StructArray::from(batch)
+        };
+        assert_eq!(data.len(), 2);
+        assert_eq!(
+            data.column_names(),
+            output.map_or_else(|| vec!["a", "b"], |name| vec![name])
+        );
+        if let Some(a) = data.column_by_name("a") {
+            assert_eq!(a.null_count(), 2);
+        }
+        if let Some(b) = data.column_by_name("b") {
+            assert_eq!(
+                b.as_any().downcast_ref::<Int32Array>().unwrap(),
+                &Int32Array::from(vec![5, 6])
+            );
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::projection(None, &[false, true, false])]
+    #[case::null_parent(Some(true), &[true])]
+    #[case::present_parent(Some(false), &[false, false])]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn exact_read_keeps_struct_validity_when_projected_children_are_missing(
+        #[case] keep_null: Option<bool>,
+        #[case] expected_nulls: &[bool],
+    ) {
+        let mut maps = MapBuilder::new(None, StringBuilder::new(), Int32Builder::new());
+        for value in [5, 6, 7] {
+            maps.keys().append_value("k");
+            maps.values().append_value(value);
+            maps.append(true).unwrap();
+        }
+        let maps = maps.finish();
+        let parent = StructArray::new(
+            vec![Arc::new(Field::new(
+                "stored",
+                maps.data_type().clone(),
+                true,
+            ))]
+            .into(),
+            vec![Arc::new(maps)],
+            Some(NullBuffer::from(vec![true, false, true])),
+        );
+        let outer = StructArray::new(
+            vec![Arc::new(Field::new("s", parent.data_type().clone(), true))].into(),
+            vec![Arc::new(parent)],
+            None,
+        );
+        let batch =
+            RecordBatch::try_from_iter([("outer", Arc::new(outer) as Arc<dyn Array>)]).unwrap();
+        let schema =
+            schema_ref! { nullable "outer": { nullable "s": { nullable "added": INTEGER } } };
+        let mut options = ParquetReadOptions::default();
+        if let Some(keep_null) = keep_null {
+            let column = col!("outer.s");
+            options = options.with_row_filter(Arc::new(if keep_null {
+                column.is_null()
+            } else {
+                column.is_not_null()
+            }));
+        }
+        let batches = read_projected_batches(batch, schema, options).await;
+        let mut actual = Vec::new();
+        for batch in batches {
+            let parent = batch.column(0).as_struct().column(0).as_struct();
+            assert_eq!(parent.column(0).null_count(), parent.len());
+            actual.extend((0..parent.len()).map(|i| parent.is_null(i)));
+        }
+        assert_eq!(actual, expected_nulls);
+    }
+
+    #[rstest::rstest]
+    #[case::cancelled(ParquetReadOptions::default().with_cancellation_token(Arc::new(test_utils::TestCancellationToken::cancelled())), "cancelled")]
+    #[case::invalid_projection(ParquetReadOptions::default().with_output_schema(schema_ref! { nullable "absent": INTEGER }), "absent")]
+    #[case::invalid_filter(ParquetReadOptions::default().with_row_filter(Arc::new(col!("absent").is_null())), "absent")]
+    fn exact_read_rejects_invalid_requests_before_io(
+        #[case] options: ParquetReadOptions,
+        #[case] message: &str,
+    ) {
         let handler = DefaultParquetHandler::new(
             Arc::new(InMemory::new()),
             Arc::new(TokioBackgroundExecutor::new()),
         );
-        let options = ParquetReadOptions::default()
-            .with_cancellation_token(Arc::new(test_utils::TestCancellationToken::cancelled()));
         let file = FileMeta::new(Url::parse("memory:///missing.parquet").unwrap(), 0, 0);
-        assert!(
-            matches!(handler.read_parquet_file_with_options(&file, schema_ref! {}, options),
-            Err(error) if matches!(error.without_backtrace(), KernelError::Cancelled))
-        );
+        let result = handler.read_parquet_file_with_options(&file, schema_ref! {}, options);
+        assert_result_error_with_message(result, message);
     }
 
     fn long_schema(name: &str) -> StructType {
@@ -930,8 +1065,10 @@ mod tests {
             .clone();
         let stream = open_parquet_file(
             store,
-            Arc::new(physical_schema.try_into_kernel().unwrap()),
-            ParquetReadMode::Conservative(None),
+            ParquetReadMode::Conservative(
+                Arc::new(physical_schema.try_into_kernel().unwrap()),
+                None,
+            ),
             DEFAULT_BATCH_SIZE,
             file_meta,
         )
@@ -1013,8 +1150,7 @@ mod tests {
         };
         let stream = open_parquet_file(
             counting_store.clone(),
-            physical_schema,
-            ParquetReadMode::Conservative(None),
+            ParquetReadMode::Conservative(physical_schema, None),
             DEFAULT_BATCH_SIZE,
             file_meta,
         )

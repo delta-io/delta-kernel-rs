@@ -75,6 +75,15 @@ fn file_bytes() -> Bytes {
     record_batch_to_bytes_with_props(&batch, properties).into()
 }
 
+fn read_plan(
+    metadata: ArrowReaderMetadata,
+    schema: SchemaRef,
+    options: ParquetReadOptions,
+    location: String,
+) -> KernelResult<ParquetReadPlan> {
+    ParquetReadRequest::try_new(schema, options)?.plan(metadata, location)
+}
+
 fn read_options(
     schema: SchemaRef,
     options: ParquetReadOptions,
@@ -90,7 +99,7 @@ fn read_bytes(
     batch_size: usize,
 ) -> KernelResult<Vec<RecordBatch>> {
     let metadata = ArrowReaderMetadata::load(&bytes, reader_options())?;
-    let plan = ParquetReadPlan::new(metadata, schema, options, "memory:///data.parquet".into())?;
+    let plan = read_plan(metadata, schema, options, "memory:///data.parquet".into())?;
     let (builder, finish) = plan.configure(|metadata| {
         ParquetRecordBatchReaderBuilder::new_with_metadata(bytes, metadata)
             .with_batch_size(batch_size)
@@ -213,7 +222,7 @@ fn exact_read_rejects_invalid_options_before_decoding(#[case] options: ParquetRe
     let bytes = file_bytes();
     let metadata = ArrowReaderMetadata::load(&bytes, reader_options()).unwrap();
     assert!(
-        ParquetReadPlan::new(
+        read_plan(
             metadata,
             schema_ref! { nullable "x": INTEGER },
             options,
@@ -355,7 +364,7 @@ fn exact_read_nested_filter_materializes_output_only_for_survivors(
     let options = ParquetReadOptions::default()
         .with_output_schema(output.clone())
         .with_row_filter(Arc::new(col!("s.key").gt(lit(lower_bound))));
-    let plan = ParquetReadPlan::new(metadata, schema, options, "file".into()).unwrap();
+    let plan = read_plan(metadata, schema, options, "file".into()).unwrap();
     let (builder, finish) = plan
         .configure(|metadata| ParquetRecordBatchReaderBuilder::new_with_metadata(reader, metadata));
     let batches: Vec<RecordBatch> = builder
@@ -394,6 +403,14 @@ fn exact_read_nested_filter_materializes_output_only_for_survivors(
 }
 
 #[test]
+fn exact_read_row_indexes_reuse_footer_with_ordered_ordinals() {
+    let metadata = ArrowReaderMetadata::load(&file_bytes(), reader_options()).unwrap();
+    let footer = metadata.metadata().clone();
+    let with_indexes = with_row_numbers(metadata).unwrap();
+    assert!(Arc::ptr_eq(&footer, with_indexes.metadata()));
+}
+
+#[test]
 fn exact_read_row_indexes_use_footer_order_with_missing_ordinal() {
     let bytes = file_bytes();
     let metadata = ArrowReaderMetadata::load(&bytes, reader_options()).unwrap();
@@ -425,7 +442,7 @@ fn exact_read_row_indexes_use_footer_order_with_missing_ordinal() {
         ))
         .with_result_offset(1)
         .with_result_limit(3);
-    let plan = ParquetReadPlan::new(metadata, schema, options, "file".into()).unwrap();
+    let plan = read_plan(metadata, schema, options, "file".into()).unwrap();
     let (builder, finish) = plan.configure(|metadata| {
         ParquetRecordBatchReaderBuilder::new_with_metadata(bytes, metadata).with_batch_size(2)
     });
@@ -499,7 +516,7 @@ fn exact_read_row_group_limit_depends_on_arrow_version_and_row_indexes(
     if filter_row_index {
         options = options.with_row_filter(Arc::new(col!("position").ge(lit(total_rows - 3))));
     }
-    let plan = ParquetReadPlan::new(metadata, schema, options, "file".into());
+    let plan = read_plan(metadata, schema, options, "file".into());
     if cfg!(all(feature = "arrow-59", not(feature = "arrow-60")))
         && row_group_count > 32_768
         && (project_row_index || filter_row_index)

@@ -12,7 +12,7 @@ use crate::engine::arrow_utils::{
     RowIndexBuilder, fixup_parquet_read, ordering_needs_row_indexes, parquet_read_plan,
     to_parquet_bytes,
 };
-use crate::engine::parquet_read::ParquetReadPlan;
+use crate::engine::parquet_read::ParquetReadRequest;
 use crate::engine::parquet_row_group_skipping::ParquetRowGroupSkipping;
 use crate::engine::{reader_options, writer_options};
 use crate::object_store::DynObjectStore;
@@ -89,10 +89,10 @@ impl ParquetHandler for SyncParquetHandler {
     ) -> KernelResult<FileDataReadResultIterator> {
         let token = options.cancellation_token().cloned();
         check_cancelled(token.as_ref())?;
-        options.validate(&read_schema)?;
+        let request = ParquetReadRequest::try_new(read_schema, options)?;
         let bytes = get_bytes(self.store.as_ref(), &file.location)?;
         let metadata = ArrowReaderMetadata::load(&bytes, reader_options())?;
-        let plan = ParquetReadPlan::new(metadata, read_schema, options, file.location.to_string())?;
+        let plan = request.plan(metadata, file.location.to_string())?;
         let (builder, finish) = plan.configure(|metadata| {
             ParquetRecordBatchReaderBuilder::new_with_metadata(bytes, metadata)
         });

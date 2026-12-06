@@ -160,9 +160,8 @@ impl FileRowSelection {
 ///
 /// Built-in Arrow engines inherit limitations in conditional/IN/JSON expression evaluation and
 /// schema reconciliation. Field-ID name fallback can reject differing IDs, even without output
-/// projection. Projected field-ID bindings, nullable parents with only missing children, nested
-/// collection reconciliation, and reordered FILE fields need further work.
-/// This API is not used by [`crate::scan::Scan::execute`].
+/// projection. Other limitations include nested collection reconciliation and reordered FILE
+/// fields. This API is not used by [`crate::scan::Scan::execute`].
 ///
 /// With Arrow 59, built-in engines return [`KernelError::Unsupported`] before emitting batches
 /// if a file has more than 32,768 row groups and the output or predicate needs row indexes.
@@ -281,8 +280,9 @@ impl ParquetReadOptions {
     /// Engines must also validate selection bounds before returning data. Predicate support and
     /// type errors may be reported during iteration.
     pub fn validate(&self, read_schema: &StructType) -> KernelResult<()> {
-        let output = self.output_schema.as_deref().unwrap_or(read_schema);
-        validate_projection(read_schema, output)?;
+        if let Some(output) = self.output_schema.as_deref() {
+            validate_projection(read_schema, output)?;
+        }
         if let Some(predicate) = &self.row_filter {
             for column in predicate.references() {
                 read_schema.field_at(column)?;

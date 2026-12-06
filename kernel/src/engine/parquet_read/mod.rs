@@ -14,7 +14,7 @@ use crate::engine::arrow_conversion::TryIntoArrow as _;
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::arrow_expression::evaluate_expression::evaluate_predicate;
 use crate::engine::arrow_utils::{
-    ReorderIndex, fixup_parquet_read, ordering_needs_row_indexes, parquet_read_plan,
+    ParquetSchemaBinding, ReorderIndex, fixup_parquet_read, ordering_needs_row_indexes,
 };
 use crate::engine::reader_options;
 use crate::expressions::ColumnName;
@@ -25,7 +25,7 @@ use crate::parquet::arrow::{ProjectionMask, RowNumber};
 use crate::schema::{DataType as KernelDataType, SchemaRef, StructField, StructType};
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::utils::FoldWithOption as _;
-use crate::{KernelError, KernelResult, ParquetReadOptions};
+use crate::{KernelError, KernelResult, ParquetReadOptions, PredicateRef};
 
 /// A decoder configuration and schema reconciliation plan for one exact file read.
 #[internal_api]
@@ -42,28 +42,51 @@ pub(crate) struct ParquetReadPlan {
     file_location: String,
 }
 
-impl ParquetReadPlan {
-    /// Validates options and prepares decoding, including any required virtual row indexes.
+/// An exact read whose projection and predicate references have been checked against its schema.
+#[derive(Clone)]
+#[internal_api]
+pub(crate) struct ParquetReadRequest {
+    read_schema: SchemaRef,
+    options: ParquetReadOptions,
+}
+
+impl ParquetReadRequest {
+    /// Validates the requested output and filter references before the handler opens the file.
     #[internal_api]
-    pub(crate) fn new(
-        metadata: ArrowReaderMetadata,
+    pub(crate) fn try_new(
         read_schema: SchemaRef,
         options: ParquetReadOptions,
-        file_location: String,
     ) -> KernelResult<Self> {
         options.validate(&read_schema)?;
-        let output_schema = options
-            .output_schema()
-            .cloned()
-            .unwrap_or(read_schema.clone());
+        Ok(Self {
+            read_schema,
+            options,
+        })
+    }
+
+    /// Returns the schema of the batches produced by this request.
+    #[internal_api]
+    pub(crate) fn output_schema(&self) -> &SchemaRef {
+        self.options.output_schema().unwrap_or(&self.read_schema)
+    }
+
+    /// Plans this read against the file footer, checking row bounds and decoder compatibility.
+    #[internal_api]
+    pub(crate) fn plan(
+        self,
+        metadata: ArrowReaderMetadata,
+        file_location: String,
+    ) -> KernelResult<ParquetReadPlan> {
+        let output_schema = self.output_schema().clone();
+        let Self {
+            read_schema,
+            options,
+        } = self;
         for field in output_schema.fields() {
             NonEmptyStructs.transform_struct_field(field)?;
         }
-        // TODO: Reconcile field-ID name fallback and resolve projections against the complete
-        // read schema before scan adoption.
-        // TODO: Preserve nullable parents with only missing children and reconcile nested
-        // collections and reordered FILE fields in the shared reader helpers.
-        let (output_ordering, projection) = parquet_read_plan(&output_schema, &metadata)?;
+        let binding = ParquetSchemaBinding::new(&read_schema, &metadata);
+        let (output_ordering, projection) = binding.project(&output_schema)?;
         let total_rows = validated_row_count(
             metadata.metadata().file_metadata().num_rows(),
             metadata
@@ -93,92 +116,26 @@ impl ParquetReadPlan {
             })
             .transpose()?;
 
-        let mut virtual_row_indexes = ordering_needs_row_indexes(&output_ordering);
-        let filter = if let Some(predicate) = options.row_filter() {
-            let mut projection = PredicateProjection {
-                references: predicate.references(),
-                path: Vec::new(),
-            };
-            let predicate_schema = Arc::new(match projection.transform_struct(&read_schema) {
-                Some(schema) => schema.into_owned(),
-                None => StructType::try_new([])?,
-            });
-            for field in predicate_schema.fields() {
-                NonEmptyStructs.transform_struct_field(field)?;
+        let output_needs_indexes = ordering_needs_row_indexes(&output_ordering);
+        let (filter, virtual_row_indexes) = match options.row_filter() {
+            Some(predicate) => {
+                let (filter, needs_indexes) = plan_row_filter(
+                    &binding,
+                    &read_schema,
+                    predicate.clone(),
+                    output_needs_indexes,
+                    file_location.clone(),
+                )?;
+                (Some(filter), needs_indexes)
             }
-            let empty =
-                RecordBatch::new_empty(Arc::new(predicate_schema.as_ref().try_into_arrow()?));
-            // TODO: Validate skipped conditional branches and fix IN/JSON evaluator edge cases
-            // before Scan::execute adopts exact filtering.
-            evaluate_predicate(predicate, &empty, false)?;
-            let (ordering, mask) = parquet_read_plan(&predicate_schema, &metadata)?;
-            virtual_row_indexes |= ordering_needs_row_indexes(&ordering);
-
-            // TODO: Add conservative footer pruning for exact predicates.
-            let predicate = predicate.clone();
-            let location = file_location.clone();
-            let row_indexes = virtual_row_indexes;
-            let callback =
-                ArrowPredicateFn::new(mask.unwrap_or_else(ProjectionMask::all), move |batch| {
-                    let evaluate = || -> KernelResult<BooleanArray> {
-                        let batch =
-                            reconcile(batch, &ordering, &predicate_schema, row_indexes, &location)?;
-                        let keep = evaluate_predicate(&predicate, batch.record_batch(), false)?;
-                        if keep.len() == 1 {
-                            return Ok(BooleanArray::from_iter(std::iter::repeat_n(
-                                Some(keep.value(0) && keep.is_valid(0)),
-                                batch.record_batch().num_rows(),
-                            )));
-                        }
-                        Ok(keep)
-                    };
-                    evaluate().map_err(|error| ArrowError::ExternalError(Box::new(error)))
-                });
-            Some(RowFilter::new(vec![Box::new(callback)]))
-        } else {
-            None
+            None => (None, output_needs_indexes),
         };
-
         let metadata = if virtual_row_indexes {
-            // TODO(#3966): Support Arrow 59 row indexes without the i16 row-group ordinal limit.
-            #[cfg(all(feature = "arrow-59", not(feature = "arrow-60")))]
-            if metadata.metadata().num_row_groups() > i16::MAX as usize + 1 {
-                return Err(KernelError::unsupported(
-                    "Exact Parquet reads with Arrow 59 do not support row indexes in files \
-                     with more than 32,768 row groups",
-                ));
-            }
-            let field = Arc::new(
-                Field::new("__kernel_row_number", DataType::Int64, false)
-                    .with_extension_type(RowNumber),
-            );
-            // RowNumber requires complete, unique ordinals, which Parquet does not require.
-            // Our reader retains footer order, so physical positions define these identifiers.
-            let row_groups = metadata
-                .metadata()
-                .row_groups()
-                .iter()
-                .enumerate()
-                .map(|(index, group)| {
-                    let ordinal = index.try_into().map_err(KernelError::generic_err)?;
-                    Ok(group.clone().into_builder().set_ordinal(ordinal).build()?)
-                })
-                .collect::<KernelResult<Vec<_>>>()?;
-            let parquet_metadata = metadata
-                .metadata()
-                .as_ref()
-                .clone()
-                .into_builder()
-                .set_row_groups(row_groups)
-                .build();
-            ArrowReaderMetadata::try_new(
-                Arc::new(parquet_metadata),
-                reader_options().with_virtual_columns(vec![field])?,
-            )?
+            with_row_numbers(metadata)?
         } else {
             metadata
         };
-        Ok(Self {
+        Ok(ParquetReadPlan {
             metadata,
             output_schema,
             output_ordering,
@@ -195,7 +152,9 @@ impl ParquetReadPlan {
             file_location,
         })
     }
+}
 
+impl ParquetReadPlan {
     /// Constructs and configures a reader with this plan's metadata, returning the reconciliation
     /// function to apply to each decoded batch.
     #[internal_api]
@@ -222,6 +181,91 @@ impl ParquetReadPlan {
             )
         })
     }
+}
+
+fn plan_row_filter(
+    binding: &ParquetSchemaBinding<'_>,
+    read_schema: &StructType,
+    predicate: PredicateRef,
+    output_needs_indexes: bool,
+    location: String,
+) -> KernelResult<(RowFilter, bool)> {
+    let mut projection = PredicateProjection {
+        references: predicate.references(),
+        path: Vec::new(),
+    };
+    let predicate_schema = Arc::new(match projection.transform_struct(read_schema) {
+        Some(schema) => schema.into_owned(),
+        None => StructType::try_new([])?,
+    });
+    for field in predicate_schema.fields() {
+        NonEmptyStructs.transform_struct_field(field)?;
+    }
+    let empty = RecordBatch::new_empty(Arc::new(predicate_schema.as_ref().try_into_arrow()?));
+    // TODO: Validate skipped conditional branches and fix IN/JSON evaluator edge cases
+    // before Scan::execute adopts exact filtering.
+    evaluate_predicate(&predicate, &empty, false)?;
+    let (ordering, mask) = binding.project(&predicate_schema)?;
+    let row_indexes = output_needs_indexes || ordering_needs_row_indexes(&ordering);
+
+    // TODO: Add conservative footer pruning for exact predicates.
+    let callback = ArrowPredicateFn::new(mask.unwrap_or_else(ProjectionMask::all), move |batch| {
+        let evaluate = || -> KernelResult<BooleanArray> {
+            let batch = reconcile(batch, &ordering, &predicate_schema, row_indexes, &location)?;
+            let keep = evaluate_predicate(&predicate, batch.record_batch(), false)?;
+            if keep.len() == 1 {
+                return Ok(BooleanArray::from_iter(std::iter::repeat_n(
+                    Some(keep.value(0) && keep.is_valid(0)),
+                    batch.record_batch().num_rows(),
+                )));
+            }
+            Ok(keep)
+        };
+        evaluate().map_err(|error| ArrowError::ExternalError(Box::new(error)))
+    });
+    Ok((RowFilter::new(vec![Box::new(callback)]), row_indexes))
+}
+
+fn with_row_numbers(metadata: ArrowReaderMetadata) -> KernelResult<ArrowReaderMetadata> {
+    // TODO(#3966): Support Arrow 59 row indexes without the i16 row-group ordinal limit.
+    #[cfg(all(feature = "arrow-59", not(feature = "arrow-60")))]
+    if metadata.metadata().num_row_groups() > i16::MAX as usize + 1 {
+        return Err(KernelError::unsupported(
+            "Exact Parquet reads with Arrow 59 do not support row indexes in files \
+             with more than 32,768 row groups",
+        ));
+    }
+    // RowNumber requires unique ordinals in footer order. Writers may omit them.
+    let footer = metadata.metadata();
+    let footer = if footer
+        .row_groups()
+        .iter()
+        .enumerate()
+        .all(|(index, group)| {
+            group
+                .ordinal()
+                .is_some_and(|ordinal| usize::try_from(ordinal) == Ok(index))
+        }) {
+        Arc::clone(footer)
+    } else {
+        let mut footer = footer.as_ref().clone().into_builder();
+        let groups = footer
+            .take_row_groups()
+            .into_iter()
+            .enumerate()
+            .map(|(index, group)| {
+                let ordinal = index.try_into().map_err(KernelError::generic_err)?;
+                Ok(group.into_builder().set_ordinal(ordinal).build()?)
+            })
+            .collect::<KernelResult<Vec<_>>>()?;
+        Arc::new(footer.set_row_groups(groups).build())
+    };
+    let field =
+        Field::new("__kernel_row_number", DataType::Int64, false).with_extension_type(RowNumber);
+    Ok(ArrowReaderMetadata::try_new(
+        footer,
+        reader_options().with_virtual_columns(vec![Arc::new(field)])?,
+    )?)
 }
 
 fn validated_row_count(
