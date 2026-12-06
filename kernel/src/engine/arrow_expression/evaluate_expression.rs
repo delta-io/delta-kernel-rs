@@ -3768,6 +3768,11 @@ mod tests {
         "2024-01-15T12:30:45.123456789Z",
         "2024-01-15T12:30:45.123456789Z"
     )]
+    #[case::seven_fractional_digits(
+        None,
+        "1970-01-01T00:00:00.1234567Z",
+        "1970-01-01T00:00:00.123456700Z"
+    )]
     fn test_map_to_struct_timestamp_nanos_timezone_keeps_nanosecond_precision(
         #[case] timestamp_timezone: Option<&str>,
         #[case] raw: &str,
