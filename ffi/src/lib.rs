@@ -1443,6 +1443,8 @@ impl From<LogSegmentStats> for FfiLogSegmentStats {
 /// # Errors
 ///
 /// Returns an error if the total commit file size exceeds `u64::MAX`.
+/// Returns [`OriginalCommitsUnavailable`](crate::error::FFIKernelError::OriginalCommitsUnavailable)
+/// when the hint omits required original commits.
 ///
 /// # Safety
 ///

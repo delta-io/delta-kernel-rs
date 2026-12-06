@@ -1,10 +1,9 @@
 """Post final AI findings as GitHub PR comments and save confirmed comment URLs.
 
-For PR comment modes, create a main AI review comment and post each finding as an inline
+Create a main AI review comment and post each finding as an inline
 review comment or a separate PR Conversation comment. Reuse matching bot comments instead
 of posting another copy. The command writes final finding IDs, severities, comment URLs and
 posting errors to the JSON file named by --output, /tmp/publication_record.json in CI.
-Explicit summary and artifact modes prepare report records without posting PR comments.
 """
 
 from __future__ import annotations
@@ -20,7 +19,9 @@ from typing import Any
 from inline_review import diff_positions, diff_sections
 from markdown_utils import markdown_lines
 from review_history import canonical_finding_body
-from review_publish import BOT_MARKER, finding_label, format_finding, format_review_summary
+from review_publish import (
+    BOT_MARKER, REVISION_MARKER, finding_label, format_finding, format_review_summary,
+)
 
 _ID = re.compile(r"\[?(Blocker|Should\s*Fix|Nit)\s*([1-9][0-9]*)\]?", re.I)
 _HEADING = re.compile(r"^#{2,4}\s+(\[?(?:Blocker|Should\s*Fix|Nit)\s*[1-9][0-9]*\]?)(.*)$", re.I)
@@ -228,13 +229,12 @@ def _out_of_scope_sections(review: str) -> list[tuple[int, int]]:
 def publish_findings(
     *, github: Any, repository: str, pr_number: int, head_sha: str, run_url: str,
     review: str, structured: Any, github_pr_patch: str, pr_change_patch: str | None,
-    trusted_bot_logins: list[str], mode: str = "inline", placement: str = "inline-or-conversation",
+    trusted_bot_logins: list[str],
 ) -> dict[str, Any]:
     """Post or reuse finding comments and update the main AI review comment for one commit.
 
     Return final findings with confirmed comment URLs and posting errors. An unobserved write
-    remains unconfirmed without an automatic retry. Summary and artifact modes return report
-    records without posting PR comments.
+    remains unconfirmed without an automatic retry.
     """
     if not re.fullmatch(r"[0-9a-f]{40}", head_sha):
         raise ValueError("invalid head SHA")
@@ -242,18 +242,14 @@ def publish_findings(
         raise ValueError("invalid PR destination")
     if not run_url.startswith(f"https://github.com/{repository}/actions/runs/"):
         raise ValueError("invalid workflow run URL")
-    if mode not in {"inline", "collapsed", "comment", "summary", "artifact"}:
-        raise ValueError("invalid publication mode")
+    revisions = list(REVISION_MARKER.finditer(review))
+    revision = revisions[0] if len(revisions) == 1 else None
+    review = REVISION_MARKER.sub("", review).strip()
     findings, errors = collect_findings(review, structured)
     record: dict[str, Any] = {
-        "head_sha": head_sha, "run_url": run_url, "mode": mode, "findings": findings,
+        "head_sha": head_sha, "run_url": run_url, "findings": findings,
         "errors": errors, "complete": False, "main_url": None,
     }
-    if mode in {"summary", "artifact"}:
-        for finding in findings:
-            finding.update(head_sha=head_sha, placement=mode, url=None, delivery=None)
-        record["complete"] = not errors
-        return record
     prefix = f"repos/{repository}"
     issue_path = f"{prefix}/issues/{pr_number}/comments"
     inline_path = f"{prefix}/pulls/{pr_number}/comments"
@@ -319,8 +315,7 @@ def publish_findings(
             continue
         position = finding["path"], finding["line"], finding["side"]
         can_inline = (
-            mode == "inline" and placement == "inline-or-conversation"
-            and position in github_pr_patch_positions and position in pr_change_patch_positions
+            position in github_pr_patch_positions and position in pr_change_patch_positions
             and (
                 finding["side"] != "LEFT"
                 or github_pr_patch_sections.get(finding["path"]) == pr_change_patch_sections.get(finding["path"])
@@ -373,6 +368,11 @@ def publish_findings(
         ),
     )
     final_body = summary.replace(BOT_MARKER, f"{BOT_MARKER}\n{main_marker}", 1)
+    if (
+        not errors and all(finding.get("url") for finding in findings)
+        and revision is not None and revision[2] == head_sha
+    ):
+        final_body += "\n\n" + revision[0]
     try:
         github.write("PATCH", f"{prefix}/issues/comments/{main['id']}", {"body": final_body})
     except PublicationError:
@@ -460,17 +460,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     for name in (
         "review", "findings", "github-pr-patch", "trusted-bot-logins", "output",
-        "check-output", "full-review-output",
+        "check-output",
     ):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--pr-change-patch", type=Path)
-    for name in ("head-sha", "run-url", "repository", "mode"):
+    for name in ("head-sha", "run-url", "repository"):
         parser.add_argument(f"--{name}", required=True)
     parser.add_argument("--pr-number", type=int, required=True)
-    parser.add_argument(
-        "--placement", choices=["inline-or-conversation", "conversation"],
-        default="inline-or-conversation",
-    )
     args = parser.parse_args()
     review = args.review.read_text()
     record = publish_findings(
@@ -483,13 +479,11 @@ def main() -> None:
             if args.pr_change_patch else None
         ),
         trusted_bot_logins=json.loads(args.trusted_bot_logins.read_text()),
-        mode=args.mode, placement=args.placement,
     )
     args.output.write_text(json.dumps(record, indent=2) + "\n")
     for error in record["errors"]:
         print(f"::warning::{error}")
     args.check_output.write_text(publication_check(review, record))
-    args.full_review_output.write_text(complete_review(review, record["findings"]) + "\n")
 
 
 if __name__ == "__main__":

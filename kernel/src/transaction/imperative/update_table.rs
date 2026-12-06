@@ -22,10 +22,12 @@ use crate::expressions::{
 };
 use crate::scan::data_skipping::stats_schema::schema_with_all_fields_nullable;
 use crate::scan::log_replay::get_scan_metadata_transform_expr;
-use crate::scan::{restored_add_schema, scan_row_schema};
+use crate::scan::{ScanMetadata, restored_add_schema, scan_row_schema};
 use crate::schema::{ArrayType, SchemaRef, ToSchema, lazy_schema_ref};
 use crate::table_features::TableFeature;
-use crate::{DataType, Engine, Expression, KernelResult, KernelResultIterator};
+use crate::{
+    DataType, Engine, Error, Expression, KernelResult, KernelResultIterator, Result, ResultIterator,
+};
 
 impl Transaction<UpdateTable, Imperative> {
     /// Remove files from the table in this transaction. This API generally enables the engine to
@@ -85,7 +87,7 @@ impl Transaction<UpdateTable, Imperative> {
     pub fn remove_files(&mut self, remove_metadata: FilteredEngineData) {
         self.staged_data_changes
             .remove_files_metadata
-            .push(remove_metadata);
+            .push(remove_metadata.into());
     }
 
     // -------------------------------------------------------------------------
@@ -108,8 +110,8 @@ impl Transaction<UpdateTable, Imperative> {
     /// txn.update_deletion_vectors(dv_map, files_iter)?;
     /// ```
     pub fn scan_metadata_to_engine_data(
-        scan_metadata: impl KernelResultIterator<crate::scan::ScanMetadata>,
-    ) -> impl KernelResultIterator<FilteredEngineData> {
+        scan_metadata: impl ResultIterator<ScanMetadata>,
+    ) -> impl ResultIterator<FilteredEngineData> {
         scan_metadata.map(|result| result.map(|metadata| metadata.scan_files))
     }
 
@@ -182,12 +184,12 @@ impl Transaction<UpdateTable, Imperative> {
     pub(crate) fn update_deletion_vectors(
         &mut self,
         new_dv_descriptors: HashMap<String, DeletionVectorDescriptor>,
-        existing_data_files: impl KernelResultIterator<FilteredEngineData>,
-    ) -> KernelResult<()> {
+        existing_data_files: impl ResultIterator<FilteredEngineData>,
+    ) -> Result<()> {
         if self.is_create_table() {
-            return Err(KernelError::generic(
+            return Err(Error::Kernel(KernelError::generic(
                 "Deletion vector operations require an existing table",
-            ));
+            )));
         }
         self.ensure_deletion_vectors_enabled()?;
 
@@ -231,16 +233,16 @@ impl Transaction<UpdateTable, Imperative> {
         }
 
         if matched_dv_files != new_dv_descriptors.len() {
-            return Err(KernelError::generic(format!(
+            return Err(Error::Kernel(KernelError::generic(format!(
                 "Number of matched DV files does not match number of new DV descriptors: {} != {}",
                 matched_dv_files,
                 new_dv_descriptors.len()
-            )));
+            ))));
         }
 
         self.staged_data_changes
             .dv_matched_files
-            .extend(matched_files);
+            .extend(matched_files.into_iter().map(Arc::new));
         self.staged_data_changes.num_dv_updates += matched_dv_files;
         Ok(())
     }
@@ -360,17 +362,17 @@ pub(super) fn new_dv_column_schema() -> &'static SchemaRef {
 
 // DV updates can only be staged on update-table transactions. The create-table guard protects
 // action generation, which is shared by all imperative transaction states.
-impl<STATE> Transaction<STATE, Imperative> {
+impl<STATE: 'static> Transaction<STATE, Imperative> {
     /// Generate remove/add action pairs for files with DV updates.
     ///
     /// This method processes the cached matched files, generating the necessary Remove and Add
     /// actions. For each file:
     /// 1. A Remove action is generated for the old file
     /// 2. An Add action is generated with the new DV descriptor
-    pub(super) fn generate_dv_update_actions<'a>(
-        &'a self,
-        engine: &'a dyn Engine,
-    ) -> KernelResult<impl KernelResultIterator<FilteredEngineData> + 'a> {
+    pub(super) fn generate_dv_update_actions(
+        &self,
+        engine: &dyn Engine,
+    ) -> KernelResult<impl KernelResultIterator<FilteredEngineData> + use<STATE>> {
         // Create-table transactions should not have any DV update actions
         if self.is_create_table() && !self.staged_data_changes.dv_matched_files.is_empty() {
             return Err(crate::error::KernelError::internal_error(
@@ -378,15 +380,15 @@ impl<STATE> Transaction<STATE, Imperative> {
             ));
         }
 
+        let remove_files_metadata = self.staged_data_changes.dv_matched_files.clone();
         let remove_actions = self.generate_remove_actions(
             engine,
-            self.staged_data_changes.dv_matched_files.iter(),
+            remove_files_metadata.into_iter(),
             true, /* has_dv_update_columns */
         )?;
-        let add_actions = self.generate_adds_for_dv_update(
-            engine,
-            self.staged_data_changes.dv_matched_files.iter(),
-        )?;
+        let file_metadata_batch = self.staged_data_changes.dv_matched_files.clone();
+        let add_actions =
+            self.generate_adds_for_dv_update(engine, file_metadata_batch.into_iter())?;
         Ok(remove_actions.chain(add_actions))
     }
 
@@ -394,11 +396,14 @@ impl<STATE> Transaction<STATE, Imperative> {
     ///
     /// This transforms scan file metadata with new DV descriptors (appended as a temporary column)
     /// into Add actions for the Delta log.
-    fn generate_adds_for_dv_update<'a>(
-        &'a self,
-        engine: &'a dyn Engine,
-        file_metadata_batch: impl Iterator<Item = &'a FilteredEngineData> + Send + 'a,
-    ) -> KernelResult<impl KernelResultIterator<FilteredEngineData> + 'a> {
+    fn generate_adds_for_dv_update<T>(
+        &self,
+        engine: &dyn Engine,
+        file_metadata_batch: T,
+    ) -> KernelResult<impl KernelResultIterator<FilteredEngineData> + use<STATE, T>>
+    where
+        T: Iterator<Item = Arc<FilteredEngineData>> + Send + 'static,
+    {
         let evaluation_handler = engine.evaluation_handler();
         // Struct patch to replace the deletionVector field with the new DV/stats from
         // NEW_DELETION_VECTOR_NAME/NEW_STATS_NAME, then drop the

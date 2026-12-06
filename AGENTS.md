@@ -16,6 +16,7 @@ automatically.
 |---|---|
 | Any change under `ffi/` | `ffi/AGENTS.md` |
 | Any change under `.github/` | `.github/CLAUDE.md` |
+| Writing or updating a PR description | `.github/PULL_REQUEST_TEMPLATE.md` |
 | Any user-guide edit | `docs/user-guide/CLAUDE.md` |
 | Writing or changing a test, test helper, or test table | `AGENTS/testing.md` |
 | Adding test data under `kernel/tests/data/` | `kernel/tests/README.md` |
@@ -286,8 +287,9 @@ A separate "Returns an `Option<ColumnName>`" section would add nothing to the si
 ### Code comments
 
 - Code comments state intent and explain "why": don't restate what the code self-documents.
-- Comments earn their place only for hidden invariants, real-bug workarounds, or
-  constraints the reader can't see from the code itself.
+- Comments earn their place only for hidden invariants, real-bug workarounds, constraints the
+  reader can't see from the code itself, or
+  [test phase descriptions](AGENTS/testing.md#test-readability).
 - Don't enumerate what grep can answer. Lists like `// Used by a, b, c` rot the
   moment `d` lands. Describe the shape; let the reader grep.
 - Use `==` as a visual section divider in comments (e.g. `// === Helpers ===` or
@@ -321,9 +323,7 @@ Examples: `feat: add checkpoint stream support`, `fix: handle empty log segment`
 Breaking change examples: `feat!: make_physical takes column mapping and sets parquet field ids`,
 `chore!: remove the arrow-55 feature`
 
-**Description:** follow the template in `.github/PULL_REQUEST_TEMPLATE.md`. Err on the
-side of simplicity: don't list every change. Focus on key API changes, functionality,
-and data flow. Keep it concise.
+**Description:** follow `.github/PULL_REQUEST_TEMPLATE.md`.
 
 ## Deep Context
 

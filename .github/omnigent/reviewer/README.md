@@ -1,9 +1,21 @@
 # AI review architecture and terminology
 
 [`ai-review.yml`](../../workflows/ai-review.yml) runs an orchestrator model and specialist review
-models. Python prepares their inputs and output requests; workflow steps create GitHub comments,
-Checks or saved reports. This document defines those responsibilities and the text exchanged.
+models. Python prepares their inputs and output requests; workflow steps create GitHub comments
+and Checks. This document defines those responsibilities and the text exchanged.
 Contributor disclosures belong in [`AI_POLICY.md`](../../../AI_POLICY.md).
+
+## Request a review
+
+Post `/review` on a PR, on its own line. It posts findings on changed lines where possible.
+Eligible small follow-up updates use incremental review. Use `/review full` to force a full
+code review after a redesign.
+
+Automatic reviews run inline when a non-draft PR is opened, reopened or marked ready for review.
+Pushes do not request another review. Comment commands require write-or-higher permission or an
+`AI_REVIEW_ALLOWLIST` entry. In the Actions "AI PR Review" workflow, users with write-or-higher
+permission can also dispatch a run with `pr` and `full_review` (default `false`). Unknown comment
+options fail the run.
 
 ## Components
 
@@ -26,8 +38,8 @@ task message.
 | --- | --- | --- |
 | Role instructions | Standing rules for a model role, loaded from its configured `REVIEW.md` with shared text expanded. | The Docs role checks documentation against code. |
 | Assignment | The request the orchestrator writes for a particular subagent, before Python appends the shared PR task text and any maintainer guidance. | "Review PR #1234's documentation for accuracy." |
-| Task message | The initial run-specific message delivered to a model session. | That Docs assignment plus PR metadata, reviewed SHA, description, earlier AI review text and patch excerpt. |
-| Shared PR task text | Text appended to each subagent assignment: optional review-range instructions, earlier AI review text, PR metadata, description excerpt and patch excerpt. | Python writes it to `/tmp/child_task_pr_data.md`. |
+| Task message | The initial run-specific message delivered to a model session. | That Docs assignment plus PR metadata, reviewed SHA, description after GitStack cleanup, earlier AI review text and the complete selected patch. |
+| Shared PR task text | Text appended to each subagent assignment: optional review-range instructions, earlier AI review text, PR metadata, description after GitStack cleanup and the complete selected patch. | Python writes it to `/tmp/child_task_pr_data.md`. |
 | Child task body (implementation term) | Text appended after an assignment: shared PR task text, preceded by trusted root `AGENTS.md` for the two maintainer roles. | The `append_child_task_body()` hook and its error messages use this term. |
 | Response format instructions | Requirements for the response's run-specific start/end markers and final-finding JSON with optional locations. | The workflow's `output_contract` variable contains these instructions. |
 | Trusted project guidance | Project rules selected from the trusted workflow revision. | Root `AGENTS.md`, appended inside the two maintainer task messages. |
@@ -55,7 +67,7 @@ between them. Every ORCHESTRATOR box below represents the same model session at 
 +-------------------------------------------+     +-------------------------------------------+
 | TRUSTED WORKFLOW REVISION                 |     | GITHUB AND REFERENCE DATA                 |
 | Workflow/Python, config.yaml, REVIEW.md,  |     | PR metadata, original description, patch, |
-| shared instruction text and AGENTS.md     |     | earlier AI reviews, PR/Delta source       |
+| shared rules/policy and AGENTS.md         |     | earlier AI reviews, PR/Delta source       |
 +-------------------------------------------+     +-------------------------------------------+
                       | selected code/instructions                      | review data
                       +------------------------+------------------------+
@@ -63,6 +75,7 @@ between them. Every ORCHESTRATOR box below represents the same model session at 
              +-------------------------------------------------------------------+
              | (1) GITHUB ACTIONS WORKFLOW: shell and Python helpers             |
              | Select review base/head; fetch PR data; prepare message text.     |
+             | prepare_reviewer.py expands shared blocks into role REVIEW.md.    |
              | Save the PR patch and task text as files on the Actions runner.   |
              | Start Omnigent with the orchestrator configuration and task.      |
              +-------------------------------------------------------------------+
@@ -81,6 +94,7 @@ between them. Every ORCHESTRATOR box below represents the same model session at 
              |                + shared PR task text.                             |
              | Include trusted root AGENTS.md for the two maintainer roles only. |
              | Start each selected subagent with its configured instructions.    |
+             | Protocol instructions include its assigned rules.                 |
              +-------------------------------------------------------------------+
                                                | task message for each selected role
         (4) AVAILABLE REVIEWER SUBAGENTS: DOCS + OTHER SELECTED RELEVANT ROLES
@@ -96,7 +110,7 @@ between them. Every ORCHESTRATOR box below represents the same model session at 
 +-------------+ +-------------+ +-------------+ +-------------+ +-------------+ +-------------+
        |               |               |               |               |               |
        +---------------+---------------+-------+-------+---------------+---------------+
-                                               | reviewer results: candidate findings or none
+                                               | candidate findings (optional Rule: rule_NN) or none
                                                v
 +-----------------------------------------------------+     +---------------------------------+
 | (5) ORCHESTRATOR MODEL SESSION                      |---->| CHECKER SUBAGENT                |
@@ -109,6 +123,7 @@ between them. Every ORCHESTRATOR box below represents the same model session at 
              +-------------------------------------------------------------------+
              | (6) ORCHESTRATOR MODEL SESSION                                    |
              | Merge duplicates; select findings; write the orchestrator report. |
+             | Preserve cited Rule IDs in Markdown and JSON finding bodies.      |
              +-------------------------------------------------------------------+
                                                | orchestrator report + optional inline-location JSON
                                                v
@@ -116,18 +131,18 @@ between them. Every ORCHESTRATOR box below represents the same model session at 
              | (7) GITHUB ACTIONS WORKFLOW: shell and Python helpers             |
              | Python checks and extracts the orchestrator report.               |
              | finding_publication.py posts or reuses each finding comment.      |
+             | Compare without the trailing Rule line; keep it in new comments.  |
              | review_publish.py formats the main comment and finding comments.  |
              | Workflow attempts the AI Review Summary Check Run.                |
              +-------------------------------------------------------------------+
-                                               | output mode selects report location
-              +--------------------------------+--------------------------------+
-              v                                v                                v
-+---------------------------+    +---------------------------+    +---------------------------+
-| GITHUB: INLINE MODE       |    | GITHUB: COMMENT OR        |    | ACTIONS: SUMMARY OR       |
-| Main Conversation comment |    | COLLAPSED MODE            |    | ARTIFACT MODE             |
-| plus one comment per      |    | Main Conversation comment |    | Job summary or artifact   |
-| final finding             |    | plus finding comments     |    |                           |
-+---------------------------+    +---------------------------+    +---------------------------+
+                                               | inline review publication
+                                               v
+                              +---------------------------------+
+                              | GITHUB                          |
+                              | Main Conversation comment plus  |
+                              | an inline thread per finding,   |
+                              | with Conversation fallback      |
+                              +---------------------------------+
 ```
 
 When credentials and the reviewed head are available, the workflow attempts to create the
@@ -186,7 +201,7 @@ Reviewer or Checker subagent's completed report to the orchestrator.
 | Message | Contents, in order | Producer |
 | --- | --- | --- |
 | Orchestrator role instructions | [`REVIEW.md`](REVIEW.md) with shared blocks expanded | Checked in; [`config.yaml`](config.yaml) selects `instructions`. |
-| Orchestrator task message | PR metadata/description; run-specific rules, earlier AI review text and response format instructions; patch excerpt | The "Collect PR data and build reviewer tasks" step in [`ai-review.yml`](../../workflows/ai-review.yml). The "Run AI review" step passes the text to `omnigent run -p`. |
+| Orchestrator task message | PR metadata/description; run-specific rules, earlier AI review text and response format instructions; complete selected patch | The "Collect PR data and build reviewer tasks" step in [`ai-review.yml`](../../workflows/ai-review.yml). The "Run AI review" step loads the text from disk and invokes Omnigent in-process. |
 | Subagent role instructions | `agents/<role>/REVIEW.md` with shared blocks expanded | Checked in; that role's `config.yaml` selects `instructions`. |
 | Reviewer subagent task message | Orchestrator assignment; trusted root `AGENTS.md` for the two maintainer roles; shared PR task text | The orchestrator writes the assignment; [`child_task.py`](../child_task.py) appends the remaining text. |
 | Checker subagent task message | Orchestrator assignment containing candidate findings; shared PR task text | The same dispatch hook appends the shared PR task text to the checker assignment. |
@@ -243,9 +258,8 @@ Next line: 7
 6. The Docs subagent returns a candidate finding: "The command runs tests in the root workspace,
    but `integration-tests` declares a separate workspace. Run that workspace separately."
    The orchestrator receives this reviewer result, applies the checker policy where required,
-   and decides whether to include the correction in the orchestrator report. Python prepares the
-   comment request or report; the workflow's output steps create the selected GitHub objects
-   or saved report.
+   and decides whether to include the correction in the orchestrator report. The workflow publishes
+   retained findings as PR comments and includes them in the Check Run.
 
 ## PR change patch and stacked PRs
 
@@ -277,39 +291,48 @@ stops model review and creates a neutral Check Run explaining the boundary probl
 check's instructions to refresh the description or synchronize the stack, then retry.
 [`resolve_review_base`](../review_scope.py) selects the boundary and logs its decision.
 
-A **patch excerpt** is the leading portion of the fetched PR change patch inserted into task
-messages. Selecting the commit range happens before applying the excerpt's byte limit.
-`pr_change_patch_bytes` in the workflow holds the fetched patch; `pr_change_patch_excerpt_text`
-holds the decoded excerpt. Neither a fetched patch nor a model's successful return proves every
-changed line was examined.
+`review_diff` in the workflow holds the complete selected full or incremental patch inserted into
+task messages. Neither a fetched patch nor a model's successful return proves every changed line
+was examined.
+
+## Repeat reviews
+
+Repeat reviews use the newest trusted bot's completed main Conversation comment, stamped by the
+workflow with the effective review base and head. Legacy GitHub reviews need the same stamp and
+matching commit metadata. Individual finding comments and ordinary issue comments are ignored.
+A newer incomplete main comment prevents reuse of an older baseline.
+
+The base must remain unchanged and the reviewed head must be a verified ancestor of the current
+head. Missing history, rewritten history, merge commits, unavailable or incomplete comparisons,
+more than 20 changed files, or more than 200 changed lines force a full review. Rust API/impl,
+field/parameter/return-type, dependency, wire-format and file move/deletion changes also force a
+full review. These syntax checks cannot recognize every redesign; use `/review full`
+when the architecture changes.
+
+Both task messages receive the complete selected diff and review scope. During incremental review
+they also receive the complete PR change patch for checking the current title and description.
+The complete patch remains available for inline placement. Findings on deleted lines from the
+incremental range use Conversation comments because those lines belong to the previous reviewed
+head rather than the PR base.
+
+Only validated output receives a revision stamp. The publisher adds it to the final main comment
+after all findings have confirmed destinations, including a successful Conversation fallback for a
+rejected inline comment. Failed or incomplete publication cannot establish a baseline. Repeated
+clean reviews record each reviewed revision so subsequent runs can advance from it.
 
 ## Input limits
 
-The workflow applies these limits while preparing the initial task messages:
+The workflow loads `/tmp/orchestrator_task.md` inside Python and invokes Omnigent in the same
+process. The task text never passes through an OS command-line argument. The workflow includes
+the selected patch in full and applies no byte limit to the initial task messages. Model context
+windows and gateway request limits still apply; large patches also increase memory use and token
+cost across reviewers. Source-tool reads can return additional context later in the conversation.
 
-| Workflow local | What it limits | Value |
-| --- | --- | --- |
-| `max_patch_excerpt_bytes` | Raw PR change patch bytes, before decoding; the same excerpt is included in orchestrator and subagent task messages. | 80,000 bytes |
-| `max_orchestrator_initial_task_message_bytes` | The entire initial orchestrator task message, encoded as UTF-8. | 120,000 bytes |
-| `pr_description_excerpt_text` | The original PR description, before adding any truncation warning. | 4,096 Python characters |
+The workflow removes a complete recognized leading GitStack navigation block and passes the
+remaining description in full to the orchestrator and child reviewers. Unrecognized text is
+preserved. Review-range selection uses the complete original description before this cleanup.
 
-The patch excerpt omits the assignment and other PR data. Subagent task messages contain their
-assignments, shared PR task text and optional maintainer guidance; the task builder does not apply a
-combined 120,000-byte limit to those messages. Source-tool reads can return additional context
-later in the conversation.
-
-The 120,000-byte guard protects the single `omnigent run -p` command argument. On Linux with
-4 KiB pages, one argument is limited to 131,072 bytes including its trailing NUL. Separate role
-instructions, tool definitions and later conversation are outside this initial-message guard.
-It is not the model's context-window limit. The patch cap is an input-size policy, without a
-measured review-quality optimum established by this workflow.
-
-The workflow takes the description's first 4,096 characters without removing generated stack
-navigation. A long stack header can therefore crowd out author-written text. A patch exceeding
-80,000 bytes gets a truncation warning. If the orchestrator's initial task message exceeds
-120,000 UTF-8 bytes, the workflow stops before starting the orchestrator.
-
-## GitHub comments, Checks and saved reports
+## GitHub comments and Checks
 
 | Term | GitHub object and visible location |
 | --- | --- |
@@ -319,32 +342,28 @@ navigation. A long stack header can therefore crowd out author-written text. A p
 | Main AI review comment | A Conversation comment with severity counts, the reviewed commit, an assessment summary and links to finding comments. |
 | Confirmed comment URL | A URL returned by GitHub or read from an existing trusted bot comment. It establishes that the comment exists. |
 | `AI Review Summary` Check Run | The commit-specific result in the PR's Checks tab, with GitHub conclusion `neutral`. |
-| Actions artifact | Downloadable files attached to a workflow run. |
 
 A **Blocker** is a supported correctness, protocol or safety defect, a materially inaccurate PR
 explanation, or an undisclosed breaking change that needs correction before approval. **Should
 Fix** is a concrete advisory improvement. A **Nit** is a smaller useful correction. The selection
-rules, including limits on convention findings, are in [`REVIEW.md`](REVIEW.md#consolidation).
+rules, including limits on convention findings, are in [the orchestrator prompt](../../../.agents/skills/delta-kernel-review/references/orchestrator.md#consolidation).
 
-In PR comment modes, [`finding_publication.py`](../finding_publication.py) creates a main AI review
-comment, posts or reuses each final finding's comment, then updates the main comment with confirmed
-counts and links. [`review_publish.py`](../review_publish.py) formats the comment text. `inline`
-mode attempts inline placement; `comment` and `collapsed` modes use Conversation finding comments.
-
-In `summary` mode, the workflow writes the complete report to its Actions job summary. In
-`artifact` mode, it uploads the report and supporting files listed below. These modes create no
-PR comments.
+Automatic reviews, `/review` comments and workflow dispatch all use inline publication.
+[`finding_publication.py`](../finding_publication.py) creates a main AI review comment, posts or
+reuses each final finding's comment, then updates the main
+comment with confirmed counts and links. [`review_publish.py`](../review_publish.py) formats the
+comment text. Findings without a valid inline location become separate Conversation comments.
 
 When credentials and the reviewed PR head are available, the workflow attempts to create an
 `AI Review Summary` Check Run. It includes all parsed final findings when available.
-If review-range selection fails, it shows the resolver's error. Otherwise, it shows a
-generic unavailable message and a workflow-run link for diagnostics. Its GitHub conclusion is
-`neutral`; this does not mean the AI approved the PR.
+If review-range selection fails, it shows the specific reason.
+Other failures show a generic unavailable message. The Check Run's GitHub conclusion is `neutral`;
+this does not mean the AI approved the PR. An unavailable review also produces
+a Conversation comment with the same reason and a workflow-run link, unless the job was cancelled.
 
 ### Files on the Actions runner
 
-`/tmp/` paths below are local to the Actions runner. Artifact mode uploads the complete report, publication record,
-PR change patch and shared PR task text with seven-day retention.
+`/tmp/` paths below are local to the Actions runner.
 
 | Runner file | Writer | Consumer and purpose |
 | --- | --- | --- |
@@ -352,22 +371,22 @@ PR change patch and shared PR task text with seven-day retention.
 | `/tmp/pr_history.json` | History fetch step | History code prepares earlier AI review text for the orchestrator. |
 | `/tmp/pr_review_comments.json` | Review-comment fetch step | History code associates earlier inline comments with diff sides. |
 | `/tmp/pr_diff.txt` | Selected-range fetch | Task builder reads the PR change patch; publication code also checks inline locations against it. |
-| `/tmp/github_pr_diff.txt` | Patch fetch | Publication code checks inline locations against GitHub's comparison; other modes reuse the PR change patch. |
-| `/tmp/orchestrator_task.md` | Task builder | Workflow passes the initial task text to `omnigent run -p`. |
+| `/tmp/github_pr_diff.txt` | Patch fetch | Publication code checks inline locations against GitHub's comparison. |
+| `/tmp/review_diff.txt` | Task builder | Selected full or incremental patch used for code review. |
+| `/tmp/review_scope.json` | Task builder | Validation reads the incremental flag before preparing findings. |
+| `/tmp/orchestrator_task.md` | Task builder | Python loads the initial task text and invokes Omnigent in-process. |
 | `/tmp/child_task_pr_data.md` | Task builder | Dispatch hook appends shared PR task text to subagent assignments. |
 | `/tmp/child_task_root_guidance.md` | Task builder | Dispatch hook adds trusted root guidance for the two maintainer roles. |
 | `/tmp/review_raw_output.txt` | Model-run step | Validation step extracts the marked orchestrator report. |
 | `/tmp/review_output.txt` | Validation step | Publication reads the extracted orchestrator report; the Check Run uses it if the prepared check summary is unavailable. |
 | `/tmp/inline_findings.json` | Validation step | Publication code reads final findings and optional locations. |
 | `/tmp/publication_record.json` | Publication step | Records final findings, confirmed comment URLs and posting errors. |
-| `/tmp/review_output_complete.txt` | Publication step | Summary, artifact and Check Run outputs include all parsed final findings. |
-| `/tmp/check-summary.txt` | Publication step or diagnostic path | Check Run reads the assessment and findings, resolver error or generic unavailable message. |
+| `/tmp/check-summary.txt` | Publication step or range resolver; Check step supplies a generic fallback | Check Run and, for unavailable reviews, the Conversation comment read the review or failure reason. |
 
 ### Finding comments and confirmed comment URLs
 
-With `FINDING_PLACEMENT=inline-or-conversation`, the workflow's `inline` mode attaches each final
-finding to a changed line when both the PR change patch and GitHub PR patch accept that
-location. That creates an inline review comment.
+The workflow attaches each final finding to a changed line when both the PR change patch and
+GitHub PR patch accept that location. That creates an inline review comment.
 Each other finding gets a separate PR Conversation comment, including PR-wide concerns and
 locations GitHub rejects. LEFT-side findings use Conversation comments when the file's two diff
 sections differ. The workflow does not limit the number of inline finding comments.
@@ -383,7 +402,6 @@ The command writes finding IDs, severities, reviewed SHA, comment URLs and posti
 `/tmp/publication_record.json`. The workflow uses that file to build the Check Run report.
 The Check Run includes all final findings. Posting errors appear in the workflow log and main
 comment; the Check Run does not add a separate comment-delivery summary.
-`summary` and `artifact` modes record their selected report output without posting finding comments.
 
 ### Main AI review comment format
 
@@ -435,15 +453,37 @@ labels such as `[Should Fix 1]`.
 
 **Suggested fix:** <the proposed correction>
 
+Rule: rule_01
+
 ---
 <sub>Raised by: <reviewer names> · Reviewed `<short SHA>` · [AI Review](<main URL>)</sub>
 <sub>Feedback: react 👍 if helpful, 👎 if unhelpful or incorrect, or 👀 if out of scope.</sub>
 ```
 
+Rule-based findings end with one citation such as `Rule: rule_01`, identifying the primary applicable
+rule. General findings omit it. The citation stays in the Markdown finding and JSON `body`; the JSON
+fields remain unchanged. Citations do not set severity, bypass checking, or establish
+that other rules passed. They are model-supplied references, without validation against a rule
+or its revision. Finding comparison ignores one trailing `Rule: rule_NN` line outside fenced
+code, after removing attribution and publication footers. Adding, changing, or removing that
+line therefore permits reuse of an existing comment. Reuse leaves the original comment body and
+citation unchanged; the current citation remains in the new report. A rule ID does not identify a
+defect; independent findings can cite the same rule.
+
 ## Shared instruction blocks
 
+Role prompts and shared blocks are maintained in
+[`.agents/skills/delta-kernel-review/references/`](../../../.agents/skills/delta-kernel-review/references/),
+with review rules in [`.agents/rules/`](../../../.agents/rules/). The CI `REVIEW.md`,
+`agents/<role>/REVIEW.md` and `shared/` paths are relative symlinks to those sources;
+editing through either path changes the same instructions used by the skill.
+`prepare_reviewer.py` dereferences the links when copying the bundle, then expands only the copy.
+The workflow excludes `.agents/skills/delta-kernel-review`, `.agents/rules` and
+`.github/omnigent` from its project-guidance snapshot so review policy is not injected again
+as repository guidance.
+
 Each `REVIEW.md` contains that role's instructions in reading order, including placeholders for
-shared instruction blocks. Text that several roles share is stored once under [`shared/`](shared),
+shared instruction blocks. Text that several roles share is reached through [`shared/`](shared),
 and a `REVIEW.md` names it with a placeholder line. The line `${review_rules}` stands for
 `shared/review_rules.md`.
 
@@ -451,6 +491,7 @@ and a `REVIEW.md` names it with a placeholder line. The line `${review_rules}` s
 |---|---|---|
 | `${project_guidance}` | Where project rules live, which sources are untrusted, and the limits on convention-only findings | Every subagent |
 | `${review_rules}` | Finding scope, known issues and review history | All roles |
+| `${applying_rules}` | Rule interpretation and citations | Protocol |
 | `${pr_description}` | PR description accuracy | The orchestrator and `docs-reviewer` |
 | `${maintainer}` | The maintainer role and review criteria | Both maintainer reviewers |
 | `${ci_environment}` | CI restrictions | Every subagent except `disprove-reviewer` |
@@ -484,6 +525,25 @@ python3 .github/omnigent/prepare_reviewer.py /tmp/reviewer
 The "Expand reviewer instructions" step in `ai-review.yml` runs the same command and uses the copy
 in place of the checked-out directory. To inspect a role's expanded instructions, read its
 `REVIEW.md` in the prepared copy.
+
+### Numbered rules
+
+Files named [`.agents/rules/rule_NN.md`](../../../.agents/rules/) contain focused review criteria
+with applicability, an evidence standard, legitimate cases, paired incorrect/correct examples,
+and links to public authority.
+The `shared/rule_NN.md` paths link to these files.
+Each rule uses the same `rule_` ID with at least two digits in its filename, heading, include,
+and any finding citation. IDs stay stable when a rule's title or owner changes.
+
+The owning role's `REVIEW.md` includes `${applying_rules}` before its numbered rules, then each rule
+once with a whole-line placeholder such as `${rule_01}`. The
+[Protocol reviewer](../../../.agents/skills/delta-kernel-review/references/delta-protocol-reviewer.md#rules) shows its
+assigned rules in reading order. Rules use the existing shared-block expansion and remain
+alongside general expert review and reporting policy. Omnigent receives the expanded Markdown as
+role instructions; it does not parse the rule sections into executable checks.
+The include list defines assignment; rules have no runtime ownership metadata. Keep placeholders
+out of shared blocks because expansion does not support nested includes. The preparation tests
+check rule identity, required sections, unique assignment, and complete expansion.
 
 ## How a subagent task message is assembled
 
@@ -552,7 +612,8 @@ by the output of `build_pr_data()`. For a maintainer reviewer, put the output of
 under `append_child_task_body`.
 
 The unit tests and the workflow's runtime probes check that instructions expand and load, tasks
-are assembled in order, and sources are readable. They do not measure review quality.
+are assembled in order, and sources are readable. They do not measure review quality. For live
+validation, follow the [pre-merge testing guide](../TESTING.md).
 
 ## Finding scope
 
@@ -600,9 +661,7 @@ To change a version:
    allows, so the diff shows only what the change requires. Add `--upgrade` to refresh every
    pin, in a pull request of its own.
 3. Commit the `.in` and `.txt` files together.
-4. Run a review from the branch before merging. Automatic reviews use the reviewer on `main`,
-   so a pull request does not exercise its own lock. Push the branch to this repository, then
-   run `gh workflow run ai-review.yml --ref <branch> -f pr=<number> -f output_mode=artifact`.
+4. [Test the candidate lock before merge](../TESTING.md).
 5. List the packages the lock adds and drops in the pull request description.
 
 `../package.json` and `../package-lock.json` pin the Claude Code and Codex CLIs.

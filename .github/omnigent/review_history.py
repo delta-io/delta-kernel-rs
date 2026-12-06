@@ -6,6 +6,7 @@ import re
 from collections.abc import Collection
 from typing import Any
 
+from inline_review import RULE_CITATION_RE
 from markdown_utils import markdown_lines
 from review_publish import BOT_MARKER, FINDING_FEEDBACK_FOOTER, strip_review_body
 
@@ -75,15 +76,24 @@ def canonical_finding_body(body: str) -> str:
     )
     body = body.replace("<details><summary>Details</summary>", "").replace("</details>", "")
     lines = []
+    trailing_rule_index = None
     for _, line, fence in markdown_lines(body):
         if fence is None:
             if re.match(r"^(?:\*\*)?Raised by(?:\*\*)?:", line, re.I):
                 continue
+        if line.strip():
+            trailing_rule_index = (
+                len(lines) if fence is None
+                and RULE_CITATION_RE.fullmatch(line.rstrip("\r\n")) else None
+            )
+        if fence is None:
             line = re.sub(
                 r"^(?:\*\*)?(?:Explanation|Suggested fix)(?:\*\*)?:[ \t]*"
                 r"(?:\*\*)?[ \t]*", "", line, flags=re.I,
             )
         lines.append(line)
+    if trailing_rule_index is not None:
+        lines.pop(trailing_rule_index)
     body = "".join(lines)
     return _normalize(_FINDING_PREFIX.sub("", body.strip()))
 
