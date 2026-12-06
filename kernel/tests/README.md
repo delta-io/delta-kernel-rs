@@ -126,6 +126,7 @@ The golden V2 checkpoint tables have a different protocol (v1/v2, no table featu
 | Table | Location | Schema | Protocol (R/W) | Description | Tests |
 |-------|----------|--------|----------|-------------|-------|
 | `data-reader-timestamp_ntz` | data/ | `id: int, tsNtz: timestamp_ntz, tsNtzPartition: timestamp_ntz` partitioned by `tsNtzPartition` | v3/v7, r:`timestampNtz` | Timestamp without timezone as data + partition column | `read.rs::timestamp_ntz`, `golden_tables.rs::golden_data_reader_timestamp_ntz` |
+| `timestamp-nanos` | data/ | `id: long, ts: timestamp_ltz(9), ts_ntz: timestamp_ntz(9)` | v3/v7, r/w:`timestampNanos,timestampNtz` | 4 rows (`0`, `123`, `-123` ns, and `null`) with millisecond-truncated JSON stats | `read.rs::timestamp_nanos/timestamp_nanos_stats_skipping_scan_file_count` |
 | `timestamp-partitioned-table` | data/timestamp-partitioned-table.tar.zst | `id: long, x: double, s: string, time: timestamp` partitioned by `time` | v3/v7 | r:`deletionVectors` w:`deletionVectors,invariants,appendOnly`, `enableDeletionVectors=true` | Table partitioned by timestamp column | `read.rs::timestamp_partitioned_table` |
 | `kernel-timestamp-int96` | golden_data/ | `id: long, tsNtz: timestamp` | v1/v2 | Timestamps stored as INT96 | `golden_tables.rs::golden_test!` |
 | `kernel-timestamp-pst` | golden_data/ | `id: long, tsNtz: timestamp` | v1/v2 | Timestamps in PST timezone | `golden_tables.rs::golden_test!` |
