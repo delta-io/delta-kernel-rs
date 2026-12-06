@@ -196,7 +196,7 @@ snapshot build's operation and correlation IDs.
 | `StorageReadCompleted` | `duration`, `num_files`, `bytes_read` | A storage read call. `bytes_read` is the total on-disk size. |
 | `StorageCopyCompleted` | `duration` | A storage copy/rename call. |
 | `JsonReadCompleted` | `num_files`, `bytes_read` | One `JsonHandler::read_json_files` call completed. `bytes_read` is the sum of on-disk file sizes. |
-| `ParquetReadCompleted` | `num_files`, `bytes_read` | One `ParquetHandler::read_parquet_files` call completed. `bytes_read` is the sum of on-disk file sizes. |
+| `ParquetReadCompleted` | `num_files`, `bytes_read` | One Parquet data read completed, including exact reads. `bytes_read` is the sum of on-disk file sizes. |
 | `CrcReadSuccess` | `ctx.operation_id`, `ctx.correlation_id`, `duration`, `bytes_read` | One CRC file read and parsed successfully. `bytes_read` is the raw byte count from storage. |
 | `CrcReadFailure` | `ctx.operation_id`, `ctx.correlation_id`, `reason` | An attempted CRC read failed. The reason distinguishes missing files, empty files, parsing or validation failures, storage errors, and cancellation. An unset or unrecognized reason reports `error`. Non-cancellation failures allow log replay. |
 
