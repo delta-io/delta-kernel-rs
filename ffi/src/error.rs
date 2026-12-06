@@ -89,6 +89,9 @@ pub enum FFIKernelError {
     TableAlreadyExistsAtPath = 54,
     CommitRangeError = 55,
     InvalidIntervalError = 56,
+    UnsupportedFileUriError = 57,
+    UnsupportedReferencedFilePathError = 58,
+    OriginalCommitsUnavailable = 59,
 }
 
 impl From<KernelError> for FFIKernelError {
@@ -126,6 +129,9 @@ impl From<&KernelError> for FFIKernelError {
             KernelError::MissingData(_) => FFIKernelError::MissingDataError,
             KernelError::EmptyLog => FFIKernelError::EmptyLogError,
             KernelError::MissingVersion(_) => FFIKernelError::MissingVersionError,
+            KernelError::OriginalCommitsUnavailable { .. } => {
+                FFIKernelError::OriginalCommitsUnavailable
+            }
             KernelError::StartVersionNotFound { .. } => FFIKernelError::StartVersionNotFound,
             KernelError::UnpublishedVersion(_) => FFIKernelError::UnpublishedVersionError,
             KernelError::DeletionVector(_) => FFIKernelError::DeletionVectorError,
@@ -147,6 +153,10 @@ impl From<&KernelError> for FFIKernelError {
             KernelError::InvalidTableLocation(_) => FFIKernelError::InvalidTableLocationError,
             KernelError::InvalidDecimal(_) => FFIKernelError::InvalidDecimalError,
             KernelError::InvalidInterval(_) => FFIKernelError::InvalidIntervalError,
+            KernelError::UnsupportedFileUri(_) => FFIKernelError::UnsupportedFileUriError,
+            KernelError::UnsupportedReferencedFilePath(_) => {
+                FFIKernelError::UnsupportedReferencedFilePathError
+            }
             KernelError::InvalidGeoParams(_) => FFIKernelError::InvalidGeoParamsError,
             KernelError::InvalidStructData(_) => FFIKernelError::InvalidStructDataError,
             KernelError::InternalError(_) => FFIKernelError::InternalError,
@@ -344,6 +354,10 @@ impl From<EngineExecError> for KernelError {
             FFIKernelError::InvalidTableLocationError => KernelError::InvalidTableLocation(message),
             FFIKernelError::InvalidDecimalError => KernelError::InvalidDecimal(message),
             FFIKernelError::InvalidIntervalError => KernelError::InvalidInterval(message),
+            FFIKernelError::UnsupportedFileUriError => KernelError::UnsupportedFileUri(message),
+            FFIKernelError::UnsupportedReferencedFilePathError => {
+                KernelError::UnsupportedReferencedFilePath(message)
+            }
             FFIKernelError::InvalidGeoParamsError => KernelError::InvalidGeoParams(message),
             FFIKernelError::InvalidStructDataError => KernelError::InvalidStructData(message),
             FFIKernelError::InvalidExpression => KernelError::InvalidExpressionEvaluation(message),
@@ -398,6 +412,7 @@ impl From<EngineExecError> for KernelError {
             | FFIKernelError::RowTrackingChangeFeedUnsupported
             | FFIKernelError::LogHistoryError
             | FFIKernelError::MissingVersionError
+            | FFIKernelError::OriginalCommitsUnavailable
             | FFIKernelError::UnpublishedVersionError
             | FFIKernelError::StartVersionNotFound) => {
                 KernelError::generic(format!("engine execution error ({code:?}): {message}"))
@@ -455,6 +470,17 @@ mod error_code_tests {
 
     #[test]
     fn log_segment_errors_have_stable_ffi_mappings() {
+        // Given a missing-original-commit error with an inclusive version range.
+        let originals_unavailable = KernelError::OriginalCommitsUnavailable {
+            start_version: 5,
+            end_version: 7,
+        };
+        // When mapped to FFI, then its enum variant and numeric code remain stable.
+        assert_eq!(
+            FFIKernelError::from(originals_unavailable),
+            FFIKernelError::OriginalCommitsUnavailable
+        );
+        assert_eq!(FFIKernelError::OriginalCommitsUnavailable as i32, 59);
         let missing_version = KernelError::MissingVersion(7);
         assert_eq!(
             missing_version.to_string(),
@@ -569,6 +595,42 @@ mod error_code_tests {
             err,
             KernelError::TableAlreadyExistsAtPath(path) if path == "memory:///table"
         ));
+    }
+
+    #[test]
+    fn unsupported_file_uri_error_has_stable_ffi_mapping() {
+        assert_eq!(
+            FFIKernelError::from(KernelError::UnsupportedFileUri("invalid".to_string())),
+            FFIKernelError::UnsupportedFileUriError
+        );
+        assert_eq!(FFIKernelError::UnsupportedFileUriError as i32, 57);
+
+        let err: KernelError =
+            exec_error(FFIKernelError::UnsupportedFileUriError, "invalid").into();
+        assert!(matches!(err, KernelError::UnsupportedFileUri(message) if message == "invalid"));
+    }
+
+    #[test]
+    fn unsupported_referenced_file_path_error_has_stable_ffi_mapping() {
+        assert_eq!(
+            FFIKernelError::from(KernelError::UnsupportedReferencedFilePath(
+                "invalid".to_string()
+            )),
+            FFIKernelError::UnsupportedReferencedFilePathError
+        );
+        assert_eq!(
+            FFIKernelError::UnsupportedReferencedFilePathError as i32,
+            58
+        );
+
+        let err: KernelError = exec_error(
+            FFIKernelError::UnsupportedReferencedFilePathError,
+            "invalid",
+        )
+        .into();
+        assert!(
+            matches!(err, KernelError::UnsupportedReferencedFilePath(message) if message == "invalid")
+        );
     }
 
     #[test]

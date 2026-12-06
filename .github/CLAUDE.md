@@ -2,6 +2,11 @@
 
 Workflow-authoring rules for GitHub Actions.
 
+## Test AI reviewer changes before merge
+
+For changes to `ai-review.yml`, reviewer helpers, instructions or dependencies, follow the
+[pre-merge testing guide](omnigent/TESTING.md). Automatic reviews use the default branch's reviewer.
+
 ## Triggers: restrict `push` to long-lived branches
 
 The CI trigger events:
@@ -33,6 +38,17 @@ on:
   merge_group:
 ```
 
+## Merge queue result reuse
+
+[ci_reuse.py](scripts/ci_reuse.py) defines which PR job results the queue can reuse.
+[CI_RESULT_REUSE.md](CI_RESULT_REUSE.md) covers rollout and monitoring. Preserve existing matrix
+check names. The required `format` job runs the verifier and workflow tests. To run them locally:
+
+```bash
+python3 -m pip install --no-deps PyYAML==6.0.3
+python3 -m unittest discover -s .github/scripts/tests
+```
+
 ## Never `paths`/`paths-ignore` a workflow whose jobs are required checks
 
 Do NOT add `paths` or `paths-ignore` filters to a workflow whose jobs are required
@@ -54,8 +70,8 @@ setup).
 ## Rust API checks
 
 Result alias and public signature changes need doctests and user-guide example compilation in
-addition to workspace checks. Root workspace commands exclude `datafusion-executor` and
-`integration-tests`. Validate those workspaces separately with their supported Arrow features.
+addition to workspace checks. Root workspace commands exclude `integration-tests`.
+Validate that workspace separately with its supported Arrow features.
 
 ## Action safety
 

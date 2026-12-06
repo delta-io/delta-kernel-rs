@@ -7,6 +7,11 @@ on:
   pull_request:
   merge_group:
 
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
 concurrency:
   # A new push to a PR cancels that PR's in-flight run. On push to main/release, head_ref
   # is empty, so run_id (always unique) is used and those runs never cancel each other.
@@ -57,8 +62,100 @@ env:
 # that issue is resolved and we've bumped to a fixed version. Skipping this cache is
 # essentially free for us: all cargo tools (cargo-nextest, cargo-msrv, cargo-llvm-cov)
 # are installed via taiki-e/install-action, which fetches prebuilt binaries.
+#
+# rust-cache must be 2.9.2 or newer. Cargo 1.100 and newer keep each package's compiled output
+# and fingerprints in `build/<package>/<hash>/`. Older rust-cache versions expect
+# `build/<package>-<hash>/`: before saving, they cut `build/proc-macro2/` at the last `-`, find
+# no crate named `proc`, and delete the directory. Cargo then rebuilds that crate and its
+# dependents after each restore.
+#
+# prefix-key starts every cache key and defaults to `v0-rust`. `v1-rust` is that default with
+# the number raised, which makes these jobs ignore every entry saved under `v0-rust`. Raise it
+# again, in every rust-cache step, to abandon bad entries: rust-cache does not save after an
+# exact key match, so a bad entry otherwise stays in use until its key changes.
 
 jobs:
+  unified-kernel-changes:
+    if: github.event.deleted != true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.filter.outputs.unified }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 2
+          sparse-checkout: .github/workflows
+      - uses: dorny/paths-filter@de90cc6fb38fc0963ad72b210f1f284cd68cea36 # v3.0.2
+        id: filter
+        with:
+          # Use git for PRs, including those above the API's changed-file limit.
+          token: ''
+          # PRs use their event base SHA. Pushes compare with the previous tip of the pushed ref.
+          base: ${{ github.event.merge_group.base_sha || (github.event_name == 'push' && github.ref) || '' }}
+          filters: |
+            unified:
+              - 'unified-kernel/**'
+
+  unified-kernel:
+    needs: unified-kernel-changes
+    if: needs.unified-kernel-changes.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: unified-kernel
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          # build-native.sh archives the pinned Rust commit, which can predate this checkout.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@150fca883cd4034361b621bd4e6a9d34e5143606
+        with:
+          cache: false
+      - uses: actions/setup-java@17f84c3641ba7b8f6deff6309fc4c864478f5d62 # v3.14.1
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Build native libraries and run C ABI tests
+        run: ./build-native.sh
+      - name: Test and package Java bindings
+        run: mvn --batch-mode --no-transfer-progress verify
+      - name: Load the packaged native libraries
+        run: ./verify-jar.sh
+
+  ci-reuse:
+    name: Find reusable PR build
+    if: github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      source: ${{ steps.proof.outputs.source }}
+    steps:
+      # Run the verifier from the queue base so PR changes cannot authorize skipping tests.
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ github.event.merge_group.base_sha }}
+          persist-credentials: false
+      - name: Find a matching successful PR build
+        id: proof
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f .github/scripts/ci_reuse.py ]; then
+            python3 -I .github/scripts/ci_reuse.py prepare --workflow build.yml
+          else
+            echo 'CI result reuse: {"decision":"run_fresh","reason":"no_base_verifier"}'
+            echo "source=" >> "$GITHUB_OUTPUT"
+          fi
+      # The post-merge reporter reads step conclusions. A successful lookup can return no source.
+      - name: "Verified PR build: ${{ vars.CI_REUSE_MODE == 'enforce' && 'enforce' || 'observe' }}"
+        if: steps.proof.outcome == 'success' && steps.proof.outputs.source != ''
+        run: 'true'
+
   benchmark-scripts:
     runs-on: ubuntu-latest
     permissions:
@@ -107,6 +204,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
       - name: Install nightly with rustfmt
         uses: actions-rust-lang/setup-rust-toolchain@150fca883cd4034361b621bd4e6a9d34e5143606 # v1.15.4
         with:
@@ -115,10 +214,13 @@ jobs:
           components: rustfmt
       - name: format
         run: cargo +nightly fmt -- --check
-      # Separate workspace; the root fmt above does not reach it. See datafusion-executor/Cargo.toml.
-      - name: format datafusion-executor
-        working-directory: datafusion-executor
-        run: cargo +nightly fmt -- --check
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12"
+      - name: Install workflow test dependencies
+        run: python -m pip install --no-deps PyYAML==6.0.3
+      - name: Test CI result verification and workflow guards
+        run: python -m unittest discover --start-directory .github/scripts/tests --pattern 'test_*.py'
 
   msrv:
     runs-on: ubuntu-latest
@@ -128,8 +230,9 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@150fca883cd4034361b621bd4e6a9d34e5143606 # v1.15.4
         with:
           cache: false
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          prefix-key: v1-rust
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@7bc99eee1f1b8902a125006cf790a1f4c8461e63 # v2.69.8
@@ -149,8 +252,9 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@150fca883cd4034361b621bd4e6a9d34e5143606 # v1.15.4
         with:
           cache: false
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          prefix-key: v1-rust
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@7bc99eee1f1b8902a125006cf790a1f4c8461e63 # v2.69.8
@@ -172,20 +276,70 @@ jobs:
           cargo +$(cargo msrv show --output-format minimal) nextest run --locked
           cargo +$(cargo msrv show --output-format minimal) test --doc
   docs:
+    name: &docs-job-name docs
+    needs: ci-reuse
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     env:
       RUSTDOCFLAGS: -D warnings
+      RUSTUP_TOOLCHAIN: stable
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
       - name: Install minimal stable
         uses: actions-rust-lang/setup-rust-toolchain@150fca883cd4034361b621bd4e6a9d34e5143606 # v1.15.4
         with:
           cache: false
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+          toolchain: stable
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - name: Check for a matching job result
+        id: ci-reuse
+        # Windows searches the launching process's directory when locating executables.
+        working-directory: &probe-directory ${{ runner.temp }}
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        continue-on-error: true
+        timeout-minutes: 1
+        shell: bash
+        env:
+          CI_JOB_NAME: *docs-job-name
+          GITHUB_TOKEN: ${{ github.token }}
+          CI_REUSE_SOURCE: &reuse-source ${{ needs.ci-reuse.result == 'success' && needs.ci-reuse.outputs.source || '' }}
+          CI_PYTHON: &hosted-python ${{ runner.os == 'Windows' && 'python' || 'python3' }}
+        run: >-
+          "$CI_PYTHON" -I "$GITHUB_WORKSPACE/.github/scripts/ci_reuse.py" job
+          --job-name "$CI_JOB_NAME" --toolchain stable
+      # This name is recorded by Actions before caches or PR commands can execute.
+      - &record-identity
+        name: CI result identity ${{ steps.ci-reuse.outputs.identity }}
+        if: steps.ci-reuse.outcome == 'success' && steps.ci-reuse.outputs.identity != ''
+        shell: bash
+        run: ':'
+      - &verified-match
+        name: Would reuse verified PR job
+        id: verified-match
+        if: >-
+          github.event_name == 'merge_group'
+          && needs.ci-reuse.result == 'success'
+          && needs.ci-reuse.outputs.source != ''
+          && steps.ci-reuse.outcome == 'success'
+          && steps.ci-reuse.outputs.reuse == 'true'
+        shell: bash
+        run: ':'
+      # Observe matches by default. Only enforcement may skip the original validation.
+      - &authorize-reuse
+        name: Reuse verified PR job
+        id: reused
+        if: steps.verified-match.outcome == 'success' && vars.CI_REUSE_MODE == 'enforce'
+        shell: bash
+        run: ':'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: &run-fresh ${{ steps.reused.outcome != 'success' }}
         with:
+          prefix-key: v1-rust
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/cache-dat-workloads
+        if: *run-fresh
       - name: build docs
+        if: *run-fresh
         run: cargo doc --locked --workspace --all-features --no-deps
 
   # When we run cargo { build, clippy } --no-default-features, we want to build/lint the kernel to
@@ -209,6 +363,11 @@ jobs:
   # 3. build the default engine by itself with defaults off and an explicit Arrow feature.
   # 4. lint the remaining packages that only have no-feature kernel dependency.
   build:
+    name: &build-job-name build (${{ matrix.os }})
+    needs: ci-reuse
+    if: ${{ !cancelled() }}
+    env:
+      RUSTUP_TOOLCHAIN: stable
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
@@ -218,42 +377,78 @@ jobs:
           - ubuntu-latest
           - windows-latest
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
       - name: Install minimal stable with clippy
         uses: actions-rust-lang/setup-rust-toolchain@150fca883cd4034361b621bd4e6a9d34e5143606 # v1.15.4
         with:
           cache: false
+          toolchain: stable
           components: clippy
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - name: Check for a matching job result
+        id: ci-reuse
+        working-directory: *probe-directory
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        continue-on-error: true
+        timeout-minutes: 1
+        shell: bash
+        env:
+          CI_JOB_NAME: *build-job-name
+          GITHUB_TOKEN: ${{ github.token }}
+          CI_REUSE_SOURCE: *reuse-source
+          CI_PYTHON: *hosted-python
+        run: >-
+          "$CI_PYTHON" -I "$GITHUB_WORKSPACE/.github/scripts/ci_reuse.py" job
+          --job-name "$CI_JOB_NAME" --toolchain stable --component clippy
+      - *record-identity
+      - *verified-match
+      - *authorize-reuse
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: *run-fresh
         with:
+          prefix-key: v1-rust
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/cache-dat-workloads
+        if: *run-fresh
       - name: build and lint with clippy
+        if: *run-fresh
         run: cargo clippy --locked --benches --tests --all-features -- -D warnings
       - name: lint without default features - packages which depend on kernel with features enabled
+        if: *run-fresh
         run: cargo clippy-no-default-kernel-dependents
       - name: check without default features - kernel
+        if: *run-fresh
         run: cargo check-no-default-kernel
       # TODO(#3871): Consolidate minimal kernel feature checks into a shared configuration list.
       - name: check kernel test-utils feature-only build
+        if: *run-fresh
         run: cargo check --locked -p delta_kernel --lib --no-default-features --features test-utils
       - name: check kernel test-utils with declarative-plans build
+        if: *run-fresh
         run: cargo check --locked -p delta_kernel --lib --no-default-features --features test-utils,declarative-plans,vendored-protoc
       - name: check without default features - default engine
+        if: *run-fresh
         run: cargo check-no-default-engine
       - name: lint without default features - packages which don't depend on kernel with features enabled
+        if: *run-fresh
         run: cargo clippy-no-default-kernel-leaves
       - name: check kernel declarative-plans feature-only build
+        if: *run-fresh
         run: cargo check --locked -p delta_kernel --no-default-features --features declarative-plans,vendored-protoc
       - name: lint kernel declarative-plans feature-only build
+        if: *run-fresh
         run: cargo clippy --locked -p delta_kernel --no-default-features --features declarative-plans,vendored-protoc --tests -- -D warnings
       - name: check kernel builds with default-engine-native-tls
+        if: *run-fresh
         run: cargo build --locked -p feature_tests --features default-engine-native-tls
       - name: test native-tls backend has no crypto provider conflict
+        if: *run-fresh
         run: cargo test --locked -p feature_tests --features default-engine-native-tls
       - name: check kernel builds with default-engine-rustls
+        if: *run-fresh
         run: cargo build --locked -p feature_tests --features default-engine-rustls
       - name: test rustls TLS backend feature-tests
+        if: *run-fresh
         run: cargo test --locked -p feature_tests --features default-engine-rustls
   # Runs the test suite under two feature configurations, one per matrix leg, so they build and
   # run in parallel: `all-features` is the full workspace suite; `no-declarative-plans` runs
@@ -262,7 +457,12 @@ jobs:
   # keeps the all-features leg reporting as `test (<os>)` so it stays the same required status
   # check, and the cache `key` keeps each configuration's target dir in its own cache entry.
   test:
-    name: test (${{ matrix.os }}${{ matrix.config == 'no-declarative-plans' && ', no-decl' || '' }})
+    needs: ci-reuse
+    if: ${{ !cancelled() }}
+    name: &native-test-name >-
+      test (${{ matrix.os }}${{ matrix.config == 'no-declarative-plans' && ', no-decl' || '' }})
+    env:
+      RUSTUP_TOOLCHAIN: stable
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
@@ -275,34 +475,63 @@ jobs:
           - all-features
           - no-declarative-plans
     steps:
+      - name: Install minimal stable with clippy and rustfmt
+        uses: actions-rust-lang/setup-rust-toolchain@150fca883cd4034361b621bd4e6a9d34e5143606 # v1.15.4
+        with:
+          cache: false
+          toolchain: stable
+      - uses: taiki-e/install-action@98ec31d284eb962f41c14065e9391a955aa810cf # nextest
+        with:
+          tool: cargo-nextest@0.9.132
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
       - uses: dorny/paths-filter@de90cc6fb38fc0963ad72b210f1f284cd68cea36 # v3.0.2
         id: filter
+        if: matrix.config == 'all-features'
         with:
           filters: |
             ffi:
               - 'ffi/src/handle.rs'
               - 'ffi-proc-macros/**'
-      - name: Install minimal stable with clippy and rustfmt
-        uses: actions-rust-lang/setup-rust-toolchain@150fca883cd4034361b621bd4e6a9d34e5143606 # v1.15.4
+      - name: Check for a matching job result
+        id: ci-reuse
+        working-directory: *probe-directory
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        continue-on-error: true
+        timeout-minutes: 1
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CI_REUSE_SOURCE: *reuse-source
+          CI_PYTHON: *hosted-python
+          CI_JOB_NAME: *native-test-name
+          FFI_CHANGED: ${{ matrix.config == 'no-declarative-plans' && 'false' || steps.filter.outputs.ffi }}
+        run: >-
+          "$CI_PYTHON" -I "$GITHUB_WORKSPACE/.github/scripts/ci_reuse.py" job
+          --job-name "$CI_JOB_NAME" --toolchain stable --nextest
+          --require-ffi-selection --ffi-changed "$FFI_CHANGED"
+      - *record-identity
+      - *verified-match
+      - *authorize-reuse
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: *run-fresh
         with:
-          cache: false
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-        with:
+          prefix-key: v1-rust
           cache-bin: false
           key: ${{ matrix.config }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@98ec31d284eb962f41c14065e9391a955aa810cf # nextest
+      - uses: ./.github/actions/cache-dat-workloads
+        if: *run-fresh
         with:
-          tool: cargo-nextest@0.9.132
+          benchmarks: ${{ matrix.config == 'all-features' }}
       - name: Record test runner
+        if: *run-fresh
         continue-on-error: true
         shell: bash
         run: |
           mkdir -p target/ci-telemetry
           bash .github/scripts/runner-info.sh | tee target/ci-telemetry/runner-info.txt
       - name: all-features tests
-        if: matrix.config == 'all-features'
+        if: ${{ steps.reused.outcome != 'success' && matrix.config == 'all-features' }}
         shell: bash
         env:
           FFI_CHANGED: ${{ steps.filter.outputs.ffi }}
@@ -316,16 +545,17 @@ jobs:
           grep -q 'invalid_field' <<< "$output"
           grep -q 'Invalid uuid' <<< "$output"
       - name: no-declarative-plans tests
-        if: matrix.config == 'no-declarative-plans'
+        if: ${{ steps.reused.outcome != 'success' && matrix.config == 'no-declarative-plans' }}
         shell: bash
         run: |
           cargo nextest run --locked -p delta_kernel -p acceptance --no-default-features --features internal-api,prettyprint,test-utils,integration-test,arrow,arrow-conversion,arrow-expression,schema-diff,check-constraints-in-dev,adaptive-metadata-in-dev,default-engine-base -E 'not test(read_table_version_hdfs) and not test(invalid_handle_code)'
           cargo test --locked -p delta_kernel -p acceptance --no-default-features --features internal-api,prettyprint,test-utils,integration-test,arrow,arrow-conversion,arrow-expression,schema-diff,check-constraints-in-dev,adaptive-metadata-in-dev,default-engine-base --doc
       - name: Check test timing report
+        if: *run-fresh
         shell: bash
         run: test -s target/nextest/default/junit.xml
       - name: Upload test timings and runner information
-        if: always()
+        if: ${{ always() && steps.reused.outcome != 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: tests-${{ matrix.os }}-${{ matrix.config }}-${{ github.run_attempt }}
@@ -344,8 +574,9 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@150fca883cd4034361b621bd4e6a9d34e5143606 # v1.15.4
         with:
           cache: false
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          prefix-key: v1-rust
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: trybuild tests
@@ -396,10 +627,14 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@150fca883cd4034361b621bd4e6a9d34e5143606 # v1.15.4
         with:
           cache: false
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          prefix-key: v1-rust
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/cache-dat-workloads
+        with:
+          benchmarks: false
       - name: Set output on fail
         run: echo "CTEST_OUTPUT_ON_FAILURE=1" >> "$GITHUB_ENV"
       - name: Build kernel
@@ -477,32 +712,68 @@ jobs:
           make
           make test
   miri:
-    name: "Miri (shard ${{ matrix.partition }}/3)"
+    needs: ci-reuse
+    if: ${{ !cancelled() }}
+    name: &miri-job-name "Miri (shard ${{ matrix.partition }}/5)"
     runs-on: ubuntu-latest
+    env:
+      # Use the latest nightly so CI gets Miri fixes and new checks without manual pin updates.
+      # Each new nightly changes the rust-cache key, so PR and merge-queue runs rebuild
+      # dependencies until a successful shard-1 job on main saves a cache entry for that nightly.
+      RUSTUP_TOOLCHAIN: nightly
     strategy:
       matrix:
-        partition: [1, 2, 3]
+        partition: [1, 2, 3, 4, 5]
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
       - name: Install Miri
-        run: |
-          rustup toolchain install nightly --component miri
-          rustup override set nightly
-          cargo miri setup
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-        with:
-          cache-bin: false
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --component miri
       - uses: taiki-e/install-action@98ec31d284eb962f41c14065e9391a955aa810cf # nextest
         with:
           tool: cargo-nextest@0.9.132
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - name: Check for a matching job result
+        id: ci-reuse
+        working-directory: *probe-directory
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        continue-on-error: true
+        timeout-minutes: 1
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CI_REUSE_SOURCE: *reuse-source
+          CI_PYTHON: *hosted-python
+          CI_JOB_NAME: *miri-job-name
+        run: >-
+          "$CI_PYTHON" -I "$GITHUB_WORKSPACE/.github/scripts/ci_reuse.py" job
+          --job-name "$CI_JOB_NAME" --toolchain "$RUSTUP_TOOLCHAIN" --component miri --nextest
+      - *record-identity
+      - *verified-match
+      - *authorize-reuse
+      # Fresh rust-src timestamps make Miri rebuild its sysroot after a toolchain install.
+      - name: Prepare Miri sysroot
+        if: *run-fresh
+        run: cargo miri setup
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: *run-fresh
+        with:
+          prefix-key: v1-rust
+          cache-bin: false
+          # All shards restore this cache; only shard 1 saves it, to avoid uploading it five times.
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.partition == 1 }}
+      # rust-cache runs `cargo metadata` without `--locked`, which can rewrite Cargo.lock. Fail
+      # here because the later `--locked` test command would accept the rewritten lockfile.
+      - name: Check cache setup preserved Cargo.lock
+        if: *run-fresh
+        run: git diff --exit-code -- Cargo.lock
       - name: Record Miri runner
+        if: *run-fresh
         continue-on-error: true
         shell: bash
         run: |
           mkdir -p target/ci-telemetry
           bash .github/scripts/runner-info.sh | tee target/ci-telemetry/runner-info.txt
       - name: Test with Miri
+        if: *run-fresh
         env:
           # rust-cache sets CARGO_INCREMENTAL=0; re-enable it so nextest's separate Miri
           # processes can reuse compiler queries (rust-lang/rust#160760).
@@ -516,11 +787,12 @@ jobs:
           printf 'CARGO_INCREMENTAL=%s\n' "$CARGO_INCREMENTAL" \
             | tee target/ci-telemetry/miri-settings.txt
           pushd ffi
-          MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-provenance-gc=1000000" cargo miri nextest run --locked --features default-engine-rustls,delta-kernel-unity-catalog,declarative-plans,vendored-protoc,geo-type-in-dev --partition slice:${{ matrix.partition }}/3
+          MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-provenance-gc=1000000" cargo miri nextest run --locked --features default-engine-rustls,delta-kernel-unity-catalog,declarative-plans,vendored-protoc,geo-type-in-dev --partition slice:${{ matrix.partition }}/5
       - name: Check Miri timing report
+        if: *run-fresh
         run: test -s target/nextest/default-miri/junit.xml
       - name: Upload Miri timings and runner information
-        if: always()
+        if: ${{ always() && steps.reused.outcome != 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: miri-${{ matrix.partition }}-${{ github.run_attempt }}
@@ -539,10 +811,12 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@150fca883cd4034361b621bd4e6a9d34e5143606 # v1.15.4
         with:
           cache: false
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          prefix-key: v1-rust
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/cache-dat-workloads
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@2d15d02e710b40b6332201aba6af30d595b5cd96 # cargo-llvm-cov
         with:
@@ -556,34 +830,3 @@ jobs:
           fail_ci_if_error: true
         env:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
-
-  # Separate workspace; the --workspace jobs above never touch it. See datafusion-executor/Cargo.toml.
-  datafusion-executor:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-      - name: Install minimal stable with clippy
-        uses: actions-rust-lang/setup-rust-toolchain@150fca883cd4034361b621bd4e6a9d34e5143606 # v1.15.4
-        with:
-          cache: false
-          components: clippy
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-        with:
-          workspaces: datafusion-executor
-          cache-bin: false
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@98ec31d284eb962f41c14065e9391a955aa810cf # nextest
-      - name: build and lint with clippy
-        working-directory: datafusion-executor
-        run: cargo clippy --locked --benches --tests --all-features -- -D warnings
-      - name: build docs
-        working-directory: datafusion-executor
-        env:
-          RUSTDOCFLAGS: -D warnings
-        run: cargo doc --locked --all-features --no-deps
-      - name: test
-        working-directory: datafusion-executor
-        run: cargo nextest run --locked --all-features
-      - name: doc tests
-        working-directory: datafusion-executor
-        run: cargo test --locked --all-features --doc

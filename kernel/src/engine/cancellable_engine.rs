@@ -153,7 +153,7 @@ macro_rules! forward_methods {
 impl StorageHandler for ReadHandler<dyn StorageHandler> {
     cancellable_read_pair! {
         /// Lists files using a per-call token or the default token.
-        fn list_from, list_from_with_cancellation(path: &Url)
+        fn list_from, list_from_with_cancellation(path: &Url, end: Option<&Url>)
             -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>>;
     }
 
@@ -161,6 +161,12 @@ impl StorageHandler for ReadHandler<dyn StorageHandler> {
         /// Reads byte ranges using a per-call token or the default token.
         fn read_files, read_files_with_cancellation(files: Vec<FileSlice>)
             -> KernelResult<Box<dyn KernelResultIterator<Bytes>>>;
+    }
+
+    cancellable_read_pair! {
+        /// Reads one complete file using a per-call token or the default token.
+        fn read_small_file, read_small_file_with_cancellation(file: FileSlice)
+            -> KernelResult<Bytes>;
     }
 
     /// Returns file metadata after checking the default token for cancellation.

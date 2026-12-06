@@ -3,6 +3,8 @@
 pub mod column_mapping_fixtures;
 pub mod counting_reporter;
 pub mod engine_contract;
+pub mod json_read_capture;
+pub mod log_compaction;
 pub mod table_builder;
 
 /// Helper macro to extract a typed column from a RecordBatch or StructArray.
@@ -129,10 +131,12 @@ macro_rules! define_sweeps {
 }
 
 define_sweeps! {
-    // TODO: Log compaction (needs LogState::with_compaction_at, #2337).
     // TODO: Schema history (add/drop/rename) (needs schema-evolution support).
     log_state_values = (
         commits_only(),
+        compaction_at_end(),
+        interior_compactions(),
+        compaction_after_checkpoint(),
         checkpoint_at_end(),
         checkpoint_at_end_no_hint(),
         checkpoint_mid(),
@@ -220,6 +224,7 @@ use delta_kernel::committer::{
 use delta_kernel::engine::DelegatingEngine;
 use delta_kernel::engine::arrow_conversion::{TryFromKernel, TryIntoArrow};
 use delta_kernel::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
+pub use delta_kernel::engine::{CountingEngine, CountingHandler};
 use delta_kernel::expressions::Scalar;
 use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::object_store::memory::InMemory;
@@ -251,6 +256,7 @@ use delta_kernel_default_engine::executor::tokio::{
 use delta_kernel_default_engine::storage::store_from_url;
 use delta_kernel_default_engine::{DefaultEngine, DefaultEngineBuilder};
 use itertools::Itertools;
+pub use json_read_capture::JsonReadCapture;
 use serde_json::{Deserializer, json, to_vec};
 use tracing::subscriber::DefaultGuard;
 use tracing_subscriber::layer::SubscriberExt;
@@ -1215,10 +1221,10 @@ pub async fn setup_test_tables(
     ])
 }
 
-pub fn read_scan(scan: &Scan, engine: Arc<dyn Engine>) -> KernelResult<Vec<RecordBatch>> {
+pub fn read_scan(scan: &Scan, engine: Arc<dyn Engine>) -> Result<Vec<RecordBatch>> {
     let scan_results = scan.execute(engine)?;
     scan_results
-        .map(EngineDataArrowExt::try_into_record_batch)
+        .map(|batch| batch.and_then(|batch| batch.try_into_record_batch().map_err(Into::into)))
         .try_collect()
 }
 
@@ -2260,9 +2266,7 @@ pub fn remove_all_and_get_remove_actions(
     engine: &impl Engine,
 ) -> Result<Vec<serde_json::Value>> {
     let scan = snapshot.clone().scan_builder().build()?;
-    let all_scan_metadata: Vec<_> = scan
-        .scan_metadata(engine)?
-        .collect::<KernelResult<Vec<_>>>()?;
+    let all_scan_metadata: Vec<_> = scan.scan_metadata(engine)?.collect::<Result<Vec<_>>>()?;
 
     let mut txn = snapshot
         .clone()

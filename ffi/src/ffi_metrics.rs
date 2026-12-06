@@ -9,9 +9,11 @@
 //! - Operation ids are UUIDs in kernel (see [`MetricId`]). Here we report the raw 16 bytes of the
 //!   UUID.
 
+mod scan_plan;
 use delta_kernel::metrics as kernel;
+pub use scan_plan::*;
 
-use crate::{KernelStringSlice, kernel_string_slice};
+use crate::{KernelStringSlice, OptionalValue, kernel_string_slice};
 
 /// The 16 raw bytes of an operation's UUID, used to correlate events from the same operation.
 #[repr(C)]
@@ -23,6 +25,31 @@ impl From<kernel::MetricId> for MetricId {
     fn from(id: kernel::MetricId) -> Self {
         Self {
             bytes: id.as_bytes(),
+        }
+    }
+}
+
+/// Callback-scoped view of an event's metric context. Copy retained strings before returning.
+/// Optional strings distinguish an absent value from a present empty string.
+#[repr(C)]
+pub struct MetricContext {
+    /// Identifier of the Kernel operation that produced this event.
+    pub operation_id: MetricId,
+    /// Opaque identifier supplied by the caller, when set.
+    pub correlation_id: OptionalValue<KernelStringSlice>,
+    /// Delta table identifier from `Metadata.id`, when known.
+    pub table_id: OptionalValue<KernelStringSlice>,
+    /// Table-root URL, when known.
+    pub table_path: OptionalValue<KernelStringSlice>,
+}
+
+impl From<&kernel::MetricContext> for MetricContext {
+    fn from(ctx: &kernel::MetricContext) -> Self {
+        Self {
+            operation_id: ctx.operation_id.into(),
+            correlation_id: optional_string_slice(ctx.correlation_id.as_deref()),
+            table_id: optional_string_slice(ctx.table_id.as_deref()),
+            table_path: optional_string_slice(ctx.table_path.as_deref()),
         }
     }
 }
@@ -245,8 +272,7 @@ impl From<kernel::SnapshotLoadType> for SnapshotLoadType {
 /// A log segment was loaded.
 #[repr(C)]
 pub struct LogSegmentLoadSuccess {
-    pub operation_id: MetricId,
-    pub correlation_id: KernelStringSlice,
+    pub ctx: MetricContext,
     pub table_type: TableType,
     pub load_type: LogSegmentLoadType,
     pub duration_ns: u64,
@@ -263,10 +289,11 @@ pub struct LogSegmentLoadSuccess {
 /// Listing the log segment failed.
 #[repr(C)]
 pub struct LogSegmentLoadFailure {
-    pub operation_id: MetricId,
-    pub correlation_id: KernelStringSlice,
+    pub ctx: MetricContext,
     pub table_type: TableType,
     pub load_type: LogSegmentLoadType,
+    /// Elapsed wall-clock time before failure, in nanoseconds.
+    pub duration_ns: u64,
 }
 
 /// How a snapshot load resolved Protocol and Metadata.
@@ -296,8 +323,7 @@ impl From<kernel::ProtocolMetadataSource> for ProtocolMetadataSource {
 /// Protocol and metadata actions were read from the log.
 #[repr(C)]
 pub struct ProtocolMetadataLoadSuccess {
-    pub operation_id: MetricId,
-    pub correlation_id: KernelStringSlice,
+    pub ctx: MetricContext,
     pub table_type: TableType,
     pub load_type: LogSegmentLoadType,
     pub source: ProtocolMetadataSource,
@@ -307,17 +333,17 @@ pub struct ProtocolMetadataLoadSuccess {
 /// Reading protocol and metadata from the log failed.
 #[repr(C)]
 pub struct ProtocolMetadataLoadFailure {
-    pub operation_id: MetricId,
-    pub correlation_id: KernelStringSlice,
+    pub ctx: MetricContext,
     pub table_type: TableType,
     pub load_type: LogSegmentLoadType,
+    /// Elapsed wall-clock time before failure, in nanoseconds.
+    pub duration_ns: u64,
 }
 
 /// A snapshot was built successfully.
 #[repr(C)]
 pub struct SnapshotBuildSuccess {
-    pub operation_id: MetricId,
-    pub correlation_id: KernelStringSlice,
+    pub ctx: MetricContext,
     pub table_type: TableType,
     pub load_type: SnapshotLoadType,
     pub version: u64,
@@ -327,19 +353,18 @@ pub struct SnapshotBuildSuccess {
 /// Building a snapshot failed.
 #[repr(C)]
 pub struct SnapshotBuildFailure {
-    pub operation_id: MetricId,
-    pub correlation_id: KernelStringSlice,
+    pub ctx: MetricContext,
     pub table_type: TableType,
     pub load_type: SnapshotLoadType,
+    /// Elapsed wall-clock time before failure, in nanoseconds.
+    pub duration_ns: u64,
 }
 
-/// A transaction was committed successfully. `operation` and `correlation_id` are slices into
-/// engine-supplied data that are only valid for the duration of the callback; an empty slice means
-/// the value was unset.
+/// A transaction was committed successfully. `operation` is a slice into engine-supplied data
+/// that is only valid for the callback; an empty slice means the operation was unset.
 #[repr(C)]
 pub struct TransactionCommitSuccess {
-    pub operation_id: MetricId,
-    pub correlation_id: KernelStringSlice,
+    pub ctx: MetricContext,
     pub table_type: TableType,
     pub commit_version: u64,
     pub num_add_files: u64,
@@ -359,15 +384,20 @@ pub struct TransactionCommitSuccess {
 /// terminal errors.
 #[repr(C)]
 pub struct TransactionCommitFailure {
-    pub operation_id: MetricId,
-    pub correlation_id: KernelStringSlice,
+    pub ctx: MetricContext,
     pub table_type: TableType,
     pub reason: CommitFailureReason,
 }
 
 /// A [`delta_kernel::Snapshot::checkpoint`] call returned successfully.
+///
+/// Written checkpoints report completed processing and output. An early AlreadyExists reports zero
+/// processing and output values; later AlreadyExists returns retain the work performed.
 #[repr(C)]
 pub struct CheckpointWriteSuccess {
+    pub ctx: MetricContext,
+    /// Snapshot version being checkpointed.
+    pub version: u64,
     /// Whether the call wrote a checkpoint or found one already present.
     pub outcome: CheckpointWriteOutcome,
     /// Selected checkpoint write mode.
@@ -375,38 +405,126 @@ pub struct CheckpointWriteSuccess {
     /// API entry through checkpoint data completion, or an earlier return, in nanoseconds.
     /// Excludes `_last_checkpoint` publication and returned snapshot construction.
     pub duration_ns: u64,
+    /// Work performed while producing checkpoint batches, including on an AlreadyExists return.
+    pub processing_stats: CheckpointProcessingStats,
+    /// Output work performed, including on an AlreadyExists return after writing starts.
+    pub output_stats: CheckpointOutputStats,
 }
 
 /// A [`delta_kernel::Snapshot::checkpoint`] call returned an error, including after data writes.
+///
+/// Processing and output metrics retain work performed before the error. Preflight failures report
+/// zero values. Hint publication or snapshot construction failures retain completed measurements.
 #[repr(C)]
 pub struct CheckpointWriteFailure {
+    pub ctx: MetricContext,
+    /// Snapshot version being checkpointed.
+    pub version: u64,
     /// Selected write mode, preserved when the call fails.
     pub mode: CheckpointWriteMode,
     /// API entry through checkpoint data completion, or an earlier error, in nanoseconds.
     /// Excludes `_last_checkpoint` publication and returned snapshot construction.
     pub duration_ns: u64,
+    /// Work performed before the error.
+    pub processing_stats: CheckpointProcessingStats,
+    /// Output work performed before the error, including successful writes before verification
+    /// fails.
+    pub output_stats: CheckpointOutputStats,
 }
 
-/// Size and action counts from a successful checkpoint write.
+/// Checkpoint processing times and input action counts. Timings measure elapsed time, including
+/// waits, and exclude pulls from preceding stages. They cover only the instrumented pipeline.
+/// Action counts include discarded actions and partial work on errors. See
+/// [`delta_kernel::metrics::CheckpointProcessingStats`] for the timing and counting boundaries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct CheckpointProcessingStats {
+    /// Time setting up and consuming original commit input, in nanoseconds.
+    /// Includes reads, decoding, waits, and final or failing iterator calls.
+    pub log_tail_input_duration_ns: u64,
+    /// Time setting up and consuming the previous checkpoint and its sidecars, in nanoseconds.
+    /// Includes schema/footer reads, sidecar-reference extraction, decoding, waits, and final
+    /// or failing iterator calls, including for JSON main checkpoints.
+    pub checkpoint_input_duration_ns: u64,
+    /// Time reconciling actions and constructing selection vectors, in nanoseconds.
+    pub reconciliation_duration_ns: u64,
+    /// Time evaluating statistics and partition-value transforms for checkpoint output,
+    /// in nanoseconds. Reuses or converts existing statistics.
+    pub stats_transform_duration_ns: u64,
+    /// Time applying selection vectors to transformed batches, in nanoseconds.
+    /// With sidecars, also includes projecting and filtering file and non-file actions into
+    /// separate batches, and buffering non-file batches for the main checkpoint.
+    pub output_preparation_duration_ns: u64,
+    /// Input Delta log actions from original commit files after the previous checkpoint,
+    /// or from version zero when there is no previous checkpoint.
+    pub num_actions_from_log_tail: u64,
+    /// Input Delta log actions from the previous checkpoint and its sidecars.
+    /// Zero when there is no previous checkpoint.
+    pub num_actions_from_checkpoint: u64,
+}
+
+impl From<kernel::CheckpointProcessingStats> for CheckpointProcessingStats {
+    fn from(stats: kernel::CheckpointProcessingStats) -> Self {
+        Self {
+            log_tail_input_duration_ns: duration_ns(stats.log_tail_input_duration),
+            checkpoint_input_duration_ns: duration_ns(stats.checkpoint_input_duration),
+            reconciliation_duration_ns: duration_ns(stats.reconciliation_duration),
+            stats_transform_duration_ns: duration_ns(stats.stats_transform_duration),
+            output_preparation_duration_ns: duration_ns(stats.output_preparation_duration),
+            num_actions_from_log_tail: stats.num_actions_from_log_tail,
+            num_actions_from_checkpoint: stats.num_actions_from_checkpoint,
+        }
+    }
+}
+
+/// Output work retained on failures and AlreadyExists returns. Byte and sidecar counts include
+/// successful Parquet calls even if verification fails; they exclude bytes from failing calls.
+/// See [`delta_kernel::metrics::CheckpointOutputStats`] for the accounting boundaries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct CheckpointOutputStats {
+    /// Parquet writer time excluding input iterator pulls, in nanoseconds. Includes failing calls.
+    pub parquet_write_duration_ns: u64,
+    /// Time querying metadata and verifying written file sizes, in nanoseconds. Includes failures.
+    pub verification_duration_ns: u64,
+    /// Sizes returned by successful Parquet writes of the main checkpoint and new sidecars.
+    pub bytes_written: u64,
+    /// Sidecars whose Parquet writes returned successfully.
+    pub num_sidecars_written: u64,
+}
+
+impl From<kernel::CheckpointOutputStats> for CheckpointOutputStats {
+    fn from(stats: kernel::CheckpointOutputStats) -> Self {
+        Self {
+            parquet_write_duration_ns: duration_ns(stats.parquet_write_duration),
+            verification_duration_ns: duration_ns(stats.verification_duration),
+            bytes_written: stats.bytes_written,
+            num_sidecars_written: stats.num_sidecars_written,
+        }
+    }
+}
+
+/// Contents of a completed checkpoint, including referenced sidecars.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct CheckpointWriteStats {
-    /// Main checkpoint and all sidecar bytes, excluding `_last_checkpoint`.
-    pub bytes_written: u64,
-    /// Active Add-file actions written after reconciliation.
+    /// Main checkpoint size plus every referenced sidecar's size, excluding `_last_checkpoint`.
+    pub size_in_bytes: u64,
+    /// Active Add actions across the completed checkpoint.
     pub num_add_files: u64,
-    /// Retained Remove-file actions written, excluding expired tombstones.
+    /// Retained Remove actions across the completed checkpoint.
     pub num_remove_files: u64,
-    /// All emitted actions, including metadata and V2 sidecar references.
+    /// Action rows across the main checkpoint and referenced sidecars, including sidecar
+    /// references.
     pub num_actions: u64,
-    /// Actual sidecar files written; zero means none were produced.
+    /// Total sidecars referenced by the completed checkpoint.
     pub num_sidecars: u64,
 }
 
 impl From<kernel::CheckpointWriteStats> for CheckpointWriteStats {
     fn from(stats: kernel::CheckpointWriteStats) -> Self {
         Self {
-            bytes_written: stats.bytes_written,
+            size_in_bytes: stats.size_in_bytes,
             num_add_files: stats.num_add_files,
             num_remove_files: stats.num_remove_files,
             num_actions: stats.num_actions,
@@ -415,9 +533,16 @@ impl From<kernel::CheckpointWriteStats> for CheckpointWriteStats {
     }
 }
 
+/// Identity of a failed domain metadata or set-transaction load.
+#[repr(C)]
+pub struct ReadFailure {
+    pub ctx: MetricContext,
+}
+
 /// A domain metadata load completed.
 #[repr(C)]
 pub struct DomainMetadataLoadSuccess {
+    pub ctx: MetricContext,
     pub from_cache: bool,
     pub num_domains_returned: u64,
     pub duration_ns: u64,
@@ -426,6 +551,7 @@ pub struct DomainMetadataLoadSuccess {
 /// A `SetTransaction` (app id) load completed.
 #[repr(C)]
 pub struct SetTransactionLoadSuccess {
+    pub ctx: MetricContext,
     pub from_cache: bool,
     pub found: bool,
     pub duration_ns: u64,
@@ -434,13 +560,53 @@ pub struct SetTransactionLoadSuccess {
 /// A CRC file was read and parsed successfully.
 #[repr(C)]
 pub struct CrcReadSuccess {
+    pub ctx: MetricContext,
     pub bytes_read: u64,
     pub duration_ns: u64,
+}
+
+/// Why a CRC file could not be read or parsed.
+///
+/// cbindgen:prefix-with-name=true
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub enum CrcReadFailureReason {
+    /// The read failed with FileNotFoundError.
+    NotFound,
+    /// The file was empty.
+    Empty,
+    /// The CRC contents could not be parsed or validated.
+    Parsing,
+    /// The read failed for another reason.
+    Error,
+    /// The read was cancelled.
+    Cancelled,
+}
+
+impl From<kernel::CrcReadFailureReason> for CrcReadFailureReason {
+    fn from(reason: kernel::CrcReadFailureReason) -> Self {
+        match reason {
+            kernel::CrcReadFailureReason::NotFound => Self::NotFound,
+            kernel::CrcReadFailureReason::Empty => Self::Empty,
+            kernel::CrcReadFailureReason::Parsing => Self::Parsing,
+            kernel::CrcReadFailureReason::Cancelled => Self::Cancelled,
+            _ => Self::Error,
+        }
+    }
+}
+
+/// A CRC file read or parse failed. Non-cancellation failures allow log replay.
+#[repr(C)]
+pub struct CrcReadFailure {
+    pub ctx: MetricContext,
+    /// Why the CRC could not be used.
+    pub reason: CrcReadFailureReason,
 }
 
 /// A [`delta_kernel::Snapshot::write_checksum`] call succeeded.
 #[repr(C)]
 pub struct ChecksumWriteSuccess {
+    pub ctx: MetricContext,
     /// Whether this call wrote a new CRC or the CRC already existed.
     pub outcome: ChecksumWriteOutcome,
     /// CRC construction path selected during this call.
@@ -454,6 +620,7 @@ pub struct ChecksumWriteSuccess {
 /// Storage may already contain the CRC if constructing the returned snapshot failed.
 #[repr(C)]
 pub struct ChecksumWriteFailure {
+    pub ctx: MetricContext,
     /// CRC construction path selected before the error.
     pub resolution_mode: ChecksumWriteResolutionMode,
     /// Wall-clock time from API entry to return.
@@ -498,6 +665,7 @@ impl From<kernel::LastCheckpointReadOutcome> for LastCheckpointReadOutcome {
 /// A `_last_checkpoint` read attempt completed.
 #[repr(C)]
 pub struct LastCheckpointReadCompleted {
+    pub ctx: MetricContext,
     /// Result of reading and validating the hint.
     pub outcome: LastCheckpointReadOutcome,
     /// Wall-clock time from entry through return, including parsing and validation, in
@@ -508,6 +676,7 @@ pub struct LastCheckpointReadCompleted {
 /// A `JsonHandler::read_json_files` call completed.
 #[repr(C)]
 pub struct JsonReadCompleted {
+    pub ctx: MetricContext,
     pub num_files: u64,
     pub bytes_read: u64,
 }
@@ -515,6 +684,7 @@ pub struct JsonReadCompleted {
 /// A `ParquetHandler::read_parquet_files` call completed.
 #[repr(C)]
 pub struct ParquetReadCompleted {
+    pub ctx: MetricContext,
     pub num_files: u64,
     pub bytes_read: u64,
 }
@@ -523,8 +693,7 @@ pub struct ParquetReadCompleted {
 /// field semantics.
 #[repr(C)]
 pub struct ScanMetadataCompleted {
-    pub operation_id: MetricId,
-    pub correlation_id: KernelStringSlice,
+    pub ctx: MetricContext,
     pub table_type: TableType,
     pub scan_type: ScanType,
     pub duration_ns: u64,
@@ -544,6 +713,7 @@ pub struct ScanMetadataCompleted {
 /// A storage list operation completed.
 #[repr(C)]
 pub struct StorageListCompleted {
+    pub ctx: MetricContext,
     pub duration_ns: u64,
     pub num_files: u64,
 }
@@ -551,6 +721,7 @@ pub struct StorageListCompleted {
 /// A storage read operation completed.
 #[repr(C)]
 pub struct StorageReadCompleted {
+    pub ctx: MetricContext,
     pub duration_ns: u64,
     pub num_files: u64,
     pub bytes_read: u64,
@@ -559,6 +730,7 @@ pub struct StorageReadCompleted {
 /// A storage copy or rename operation completed.
 #[repr(C)]
 pub struct StorageCopyCompleted {
+    pub ctx: MetricContext,
     pub duration_ns: u64,
 }
 
@@ -577,11 +749,11 @@ pub enum MetricEvent {
     TransactionCommitSuccess(TransactionCommitSuccess),
     TransactionCommitFailure(TransactionCommitFailure),
     DomainMetadataLoadSuccess(DomainMetadataLoadSuccess),
-    DomainMetadataLoadFailure,
+    DomainMetadataLoadFailure(ReadFailure),
     SetTransactionLoadSuccess(SetTransactionLoadSuccess),
-    SetTransactionLoadFailure,
+    SetTransactionLoadFailure(ReadFailure),
     CrcReadSuccess(CrcReadSuccess),
-    CrcReadFailure,
+    CrcReadFailure(CrcReadFailure),
     JsonReadCompleted(JsonReadCompleted),
     ParquetReadCompleted(ParquetReadCompleted),
     ScanMetadataCompleted(ScanMetadataCompleted),
@@ -593,30 +765,30 @@ pub enum MetricEvent {
     ChecksumWriteSuccess(ChecksumWriteSuccess),
     ChecksumWriteFailure(ChecksumWriteFailure),
     LastCheckpointReadCompleted(LastCheckpointReadCompleted),
+    /// Scan-plan report with callback-scoped borrowed fields.
+    ScanPlanGenerationCompleted(ScanPlanReport),
 }
 
-/// Borrow the caller-supplied correlation id as a [`KernelStringSlice`], or an empty slice when
-/// unset. The slice is valid only as long as the source kernel event is alive.
-fn correlation_id_slice(correlation_id: Option<&str>) -> KernelStringSlice {
-    match correlation_id {
-        // Safety: the borrowed str lives as long as the source event, which outlives both the FFI
-        // event and the callback it is passed to.
-        Some(id) => unsafe { KernelStringSlice::new_unsafe(id) },
-        None => KernelStringSlice::empty(),
-    }
+fn duration_ns(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Borrow an optional string for the lifetime of its source kernel event.
+fn optional_string_slice(value: Option<&str>) -> OptionalValue<KernelStringSlice> {
+    value.map(|value| kernel_string_slice!(value)).into()
 }
 
 impl MetricEvent {
     /// Build an FFI event from a kernel event. Note that this event is only valid as long as the
     /// passed argument is still alive, since we might make `KernelStringSlices` out of some
     /// fields.
-    pub(crate) fn from_kernel(event: &kernel::MetricEvent) -> Self {
+    /// Scan-plan events need temporary backing storage and are handled by `with_ffi_event`.
+    pub(crate) fn from_kernel(event: &kernel::MetricEvent) -> Option<Self> {
         use kernel::MetricEvent as K;
-        let ns = |d: std::time::Duration| d.as_nanos() as u64;
-        match event {
+        Some(match event {
+            K::ScanPlanGenerationCompleted(_) => return None,
             K::LogSegmentLoadSuccess(kernel::LogSegmentLoadSuccess {
-                operation_id,
-                correlation_id,
+                ctx,
                 table_type,
                 load_type,
                 num_commit_files,
@@ -625,11 +797,10 @@ impl MetricEvent {
                 crc_versions_behind,
                 duration,
             }) => Self::LogSegmentLoadSuccess(LogSegmentLoadSuccess {
-                operation_id: (*operation_id).into(),
-                correlation_id: correlation_id_slice(correlation_id.as_deref()),
+                ctx: ctx.into(),
                 table_type: (*table_type).into(),
                 load_type: (*load_type).into(),
-                duration_ns: ns(*duration),
+                duration_ns: duration_ns(*duration),
                 num_commit_files: *num_commit_files,
                 num_checkpoint_files: *num_checkpoint_files,
                 num_compaction_files: *num_compaction_files,
@@ -638,71 +809,66 @@ impl MetricEvent {
                 crc_versions_behind: crc_versions_behind.unwrap_or(0),
             }),
             K::LogSegmentLoadFailure(kernel::LogSegmentLoadFailure {
-                operation_id,
-                correlation_id,
+                ctx,
                 table_type,
                 load_type,
+                duration,
             }) => Self::LogSegmentLoadFailure(LogSegmentLoadFailure {
-                operation_id: (*operation_id).into(),
-                correlation_id: correlation_id_slice(correlation_id.as_deref()),
+                ctx: ctx.into(),
                 table_type: (*table_type).into(),
                 load_type: (*load_type).into(),
+                duration_ns: duration_ns(*duration),
             }),
             K::ProtocolMetadataLoadSuccess(kernel::ProtocolMetadataLoadSuccess {
-                operation_id,
-                correlation_id,
+                ctx,
                 table_type,
                 load_type,
                 source,
                 duration,
             }) => Self::ProtocolMetadataLoadSuccess(ProtocolMetadataLoadSuccess {
-                operation_id: (*operation_id).into(),
-                correlation_id: correlation_id_slice(correlation_id.as_deref()),
+                ctx: ctx.into(),
                 table_type: (*table_type).into(),
                 load_type: (*load_type).into(),
                 source: (*source).into(),
-                duration_ns: ns(*duration),
+                duration_ns: duration_ns(*duration),
             }),
             K::ProtocolMetadataLoadFailure(kernel::ProtocolMetadataLoadFailure {
-                operation_id,
-                correlation_id,
+                ctx,
                 table_type,
                 load_type,
+                duration,
             }) => Self::ProtocolMetadataLoadFailure(ProtocolMetadataLoadFailure {
-                operation_id: (*operation_id).into(),
-                correlation_id: correlation_id_slice(correlation_id.as_deref()),
+                ctx: ctx.into(),
                 table_type: (*table_type).into(),
                 load_type: (*load_type).into(),
+                duration_ns: duration_ns(*duration),
             }),
             K::SnapshotBuildSuccess(kernel::SnapshotBuildSuccess {
-                operation_id,
-                correlation_id,
+                ctx,
                 table_type,
                 load_type,
                 version,
                 duration,
             }) => Self::SnapshotBuildSuccess(SnapshotBuildSuccess {
-                operation_id: (*operation_id).into(),
-                correlation_id: correlation_id_slice(correlation_id.as_deref()),
+                ctx: ctx.into(),
                 table_type: (*table_type).into(),
                 load_type: (*load_type).into(),
                 version: *version,
-                duration_ns: ns(*duration),
+                duration_ns: duration_ns(*duration),
             }),
             K::SnapshotBuildFailure(kernel::SnapshotBuildFailure {
-                operation_id,
-                correlation_id,
+                ctx,
                 table_type,
                 load_type,
+                duration,
             }) => Self::SnapshotBuildFailure(SnapshotBuildFailure {
-                operation_id: (*operation_id).into(),
-                correlation_id: correlation_id_slice(correlation_id.as_deref()),
+                ctx: ctx.into(),
                 table_type: (*table_type).into(),
                 load_type: (*load_type).into(),
+                duration_ns: duration_ns(*duration),
             }),
             K::TransactionCommitSuccess(kernel::TransactionCommitSuccess {
-                operation_id,
-                correlation_id,
+                ctx,
                 table_type,
                 commit_version,
                 num_add_files,
@@ -722,8 +888,7 @@ impl MetricEvent {
                     None => KernelStringSlice::empty(),
                 };
                 Self::TransactionCommitSuccess(TransactionCommitSuccess {
-                    operation_id: (*operation_id).into(),
-                    correlation_id: correlation_id_slice(correlation_id.as_deref()),
+                    ctx: ctx.into(),
                     table_type: (*table_type).into(),
                     commit_version: *commit_version,
                     num_add_files: *num_add_files,
@@ -734,90 +899,112 @@ impl MetricEvent {
                     is_blind_append: *is_blind_append,
                     data_change: *data_change,
                     operation,
-                    prepare_duration_ns: ns(*prepare_duration),
-                    committer_duration_ns: ns(*committer_duration),
-                    total_duration_ns: ns(*total_duration),
+                    prepare_duration_ns: duration_ns(*prepare_duration),
+                    committer_duration_ns: duration_ns(*committer_duration),
+                    total_duration_ns: duration_ns(*total_duration),
                 })
             }
             K::TransactionCommitFailure(kernel::TransactionCommitFailure {
-                operation_id,
-                correlation_id,
+                ctx,
                 table_type,
                 reason,
             }) => Self::TransactionCommitFailure(TransactionCommitFailure {
-                operation_id: (*operation_id).into(),
-                correlation_id: correlation_id_slice(correlation_id.as_deref()),
+                ctx: ctx.into(),
                 table_type: (*table_type).into(),
                 reason: (*reason).into(),
             }),
             K::DomainMetadataLoadSuccess(kernel::DomainMetadataLoadSuccess {
+                ctx,
                 from_cache,
                 num_domains_returned,
                 duration,
             }) => Self::DomainMetadataLoadSuccess(DomainMetadataLoadSuccess {
+                ctx: ctx.into(),
                 from_cache: *from_cache,
                 num_domains_returned: *num_domains_returned,
-                duration_ns: ns(*duration),
+                duration_ns: duration_ns(*duration),
             }),
-            K::DomainMetadataLoadFailure => Self::DomainMetadataLoadFailure,
+            K::DomainMetadataLoadFailure { ctx } => {
+                Self::DomainMetadataLoadFailure(ReadFailure { ctx: ctx.into() })
+            }
             K::SetTransactionLoadSuccess(kernel::SetTransactionLoadSuccess {
+                ctx,
                 from_cache,
                 found,
                 duration,
             }) => Self::SetTransactionLoadSuccess(SetTransactionLoadSuccess {
+                ctx: ctx.into(),
                 from_cache: *from_cache,
                 found: *found,
-                duration_ns: ns(*duration),
+                duration_ns: duration_ns(*duration),
             }),
-            K::SetTransactionLoadFailure => Self::SetTransactionLoadFailure,
+            K::SetTransactionLoadFailure { ctx } => {
+                Self::SetTransactionLoadFailure(ReadFailure { ctx: ctx.into() })
+            }
             K::CrcReadSuccess(kernel::CrcReadSuccess {
+                ctx,
                 bytes_read,
                 duration,
             }) => Self::CrcReadSuccess(CrcReadSuccess {
+                ctx: ctx.into(),
                 bytes_read: *bytes_read,
-                duration_ns: ns(*duration),
+                duration_ns: duration_ns(*duration),
             }),
-            K::CrcReadFailure => Self::CrcReadFailure,
+            K::CrcReadFailure(kernel::CrcReadFailure { ctx, reason }) => {
+                Self::CrcReadFailure(CrcReadFailure {
+                    ctx: ctx.into(),
+                    reason: (*reason).into(),
+                })
+            }
             K::LastCheckpointReadCompleted(kernel::LastCheckpointReadCompleted {
+                ctx,
                 outcome,
                 duration,
             }) => Self::LastCheckpointReadCompleted(LastCheckpointReadCompleted {
+                ctx: ctx.into(),
                 outcome: (*outcome).into(),
-                duration_ns: ns(*duration),
+                duration_ns: duration_ns(*duration),
             }),
             K::ChecksumWriteSuccess(kernel::ChecksumWriteSuccess {
+                ctx,
                 outcome,
                 resolution_mode,
                 duration,
             }) => Self::ChecksumWriteSuccess(ChecksumWriteSuccess {
+                ctx: ctx.into(),
                 outcome: (*outcome).into(),
                 resolution_mode: (*resolution_mode).into(),
-                duration_ns: ns(*duration),
+                duration_ns: duration_ns(*duration),
             }),
             K::ChecksumWriteFailure(kernel::ChecksumWriteFailure {
+                ctx,
                 resolution_mode,
                 duration,
             }) => Self::ChecksumWriteFailure(ChecksumWriteFailure {
+                ctx: ctx.into(),
                 resolution_mode: (*resolution_mode).into(),
-                duration_ns: ns(*duration),
+                duration_ns: duration_ns(*duration),
             }),
             K::JsonReadCompleted(kernel::JsonReadCompleted {
+                ctx,
                 num_files,
                 bytes_read,
             }) => Self::JsonReadCompleted(JsonReadCompleted {
+                ctx: ctx.into(),
                 num_files: *num_files,
                 bytes_read: *bytes_read,
             }),
             K::ParquetReadCompleted(kernel::ParquetReadCompleted {
+                ctx,
                 num_files,
                 bytes_read,
             }) => Self::ParquetReadCompleted(ParquetReadCompleted {
+                ctx: ctx.into(),
                 num_files: *num_files,
                 bytes_read: *bytes_read,
             }),
             K::ScanMetadataCompleted(kernel::ScanMetadataCompleted {
-                operation_id,
-                correlation_id,
+                ctx,
                 table_type,
                 scan_type,
                 duration,
@@ -833,11 +1020,10 @@ impl MetricEvent {
                 action_transform_time,
                 predicate_eval_time,
             }) => Self::ScanMetadataCompleted(ScanMetadataCompleted {
-                operation_id: (*operation_id).into(),
-                correlation_id: correlation_id_slice(correlation_id.as_deref()),
+                ctx: ctx.into(),
                 table_type: (*table_type).into(),
                 scan_type: (*scan_type).into(),
-                duration_ns: ns(*duration),
+                duration_ns: duration_ns(*duration),
                 num_add_files_seen: *num_add_files_seen,
                 num_add_files_seen_from_delta_files: *num_add_files_seen_from_delta_files,
                 num_selected_add_files: *num_selected_add_files,
@@ -846,56 +1032,81 @@ impl MetricEvent {
                 num_non_file_actions: *num_non_file_actions,
                 num_predicate_filtered: *num_predicate_filtered,
                 peak_hash_set_size: *peak_hash_set_size as u64, // note usize -> u64 cast
-                dedup_visitor_time_ns: ns(*dedup_visitor_time),
-                action_transform_time_ns: ns(*action_transform_time),
-                predicate_eval_time_ns: ns(*predicate_eval_time),
+                dedup_visitor_time_ns: duration_ns(*dedup_visitor_time),
+                action_transform_time_ns: duration_ns(*action_transform_time),
+                predicate_eval_time_ns: duration_ns(*predicate_eval_time),
             }),
             K::StorageListCompleted(kernel::StorageListCompleted {
+                ctx,
                 duration,
                 num_files,
             }) => Self::StorageListCompleted(StorageListCompleted {
-                duration_ns: ns(*duration),
+                ctx: ctx.into(),
+                duration_ns: duration_ns(*duration),
                 num_files: *num_files,
             }),
             K::StorageReadCompleted(kernel::StorageReadCompleted {
+                ctx,
                 duration,
                 num_files,
                 bytes_read,
             }) => Self::StorageReadCompleted(StorageReadCompleted {
-                duration_ns: ns(*duration),
+                ctx: ctx.into(),
+                duration_ns: duration_ns(*duration),
                 num_files: *num_files,
                 bytes_read: *bytes_read,
             }),
-            K::StorageCopyCompleted(kernel::StorageCopyCompleted { duration }) => {
+            K::StorageCopyCompleted(kernel::StorageCopyCompleted { ctx, duration }) => {
                 Self::StorageCopyCompleted(StorageCopyCompleted {
-                    duration_ns: ns(*duration),
+                    ctx: ctx.into(),
+                    duration_ns: duration_ns(*duration),
                 })
             }
             K::CheckpointWriteSuccess(kernel::CheckpointWriteSuccess {
+                ctx,
+                version,
                 outcome,
                 mode,
                 duration,
+                processing_stats,
+                output_stats,
             }) => Self::CheckpointWriteSuccess(CheckpointWriteSuccess {
+                ctx: ctx.into(),
+                version: *version,
                 outcome: (*outcome).into(),
                 mode: (*mode).into(),
-                duration_ns: ns(*duration),
+                duration_ns: duration_ns(*duration),
+                processing_stats: (*processing_stats).into(),
+                output_stats: (*output_stats).into(),
             }),
-            K::CheckpointWriteFailure(kernel::CheckpointWriteFailure { mode, duration }) => {
-                Self::CheckpointWriteFailure(CheckpointWriteFailure {
-                    mode: (*mode).into(),
-                    duration_ns: ns(*duration),
-                })
-            }
-        }
+            K::CheckpointWriteFailure(kernel::CheckpointWriteFailure {
+                ctx,
+                version,
+                mode,
+                duration,
+                processing_stats,
+                output_stats,
+            }) => Self::CheckpointWriteFailure(CheckpointWriteFailure {
+                ctx: ctx.into(),
+                version: *version,
+                mode: (*mode).into(),
+                duration_ns: duration_ns(*duration),
+                processing_stats: (*processing_stats).into(),
+                output_stats: (*output_stats).into(),
+            }),
+        })
     }
 }
 
 /// Invoke `f` with the FFI [`MetricEvent`] built from `event`.
-pub(crate) fn with_ffi_event<R>(
-    event: &kernel::MetricEvent,
-    f: impl FnOnce(MetricEvent) -> R,
-) -> R {
-    f(MetricEvent::from_kernel(event))
+///
+/// If scan-plan checkpoint conversion fails, log a warning without invoking `f`.
+pub(crate) fn with_ffi_event(event: &kernel::MetricEvent, f: impl FnOnce(MetricEvent)) {
+    if let kernel::MetricEvent::ScanPlanGenerationCompleted(report) = event {
+        scan_plan::with_event(report, f);
+    } else if let Some(event) = MetricEvent::from_kernel(event) {
+        f(event);
+    }
 }
 
 #[cfg(test)]
@@ -907,6 +1118,59 @@ mod tests {
 
     use super::*;
     use crate::TryFromStringSlice;
+
+    #[rstest]
+    #[case(kernel::CrcReadFailureReason::NotFound, CrcReadFailureReason::NotFound)]
+    #[case(kernel::CrcReadFailureReason::Empty, CrcReadFailureReason::Empty)]
+    #[case(kernel::CrcReadFailureReason::Parsing, CrcReadFailureReason::Parsing)]
+    #[case(kernel::CrcReadFailureReason::Error, CrcReadFailureReason::Error)]
+    #[case(
+        kernel::CrcReadFailureReason::Cancelled,
+        CrcReadFailureReason::Cancelled
+    )]
+    fn crc_read_failure_conversion_preserves_reason(
+        #[case] reason: kernel::CrcReadFailureReason,
+        #[case] expected: CrcReadFailureReason,
+        #[values(
+            (None, None, None),
+            (Some(""), Some(""), Some("")),
+            (Some("request"), Some("table-id"), Some("memory:///table/"))
+        )]
+        context: (Option<&str>, Option<&str>, Option<&str>),
+    ) {
+        // GIVEN: a CRC failure with absent, empty, or distinct context strings.
+        let ctx = kernel::MetricContext {
+            correlation_id: context.0.map(Into::into),
+            table_id: context.1.map(Into::into),
+            table_path: context.2.map(Into::into),
+            ..kernel::MetricContext::new(kernel::MetricId::new())
+        };
+        let event = kernel::MetricEvent::CrcReadFailure(kernel::CrcReadFailure {
+            ctx: ctx.clone(),
+            reason,
+        });
+        // WHEN: the failure is delivered through the FFI callback.
+        with_ffi_event(&event, |event| {
+            let MetricEvent::CrcReadFailure(event) = event else {
+                panic!("expected CrcReadFailure");
+            };
+            // THEN: the reason, operation ID, and optional strings retain their values and
+            // presence.
+            assert_eq!(event.reason, expected);
+            assert_eq!(event.ctx.operation_id.bytes, ctx.operation_id.as_bytes());
+            for (slice, expected) in [
+                (&event.ctx.correlation_id, ctx.correlation_id.as_deref()),
+                (&event.ctx.table_id, ctx.table_id.as_deref()),
+                (&event.ctx.table_path, ctx.table_path.as_deref()),
+            ] {
+                let slice: Option<&KernelStringSlice> = slice.into();
+                // SAFETY: each slice borrows the live source event for this callback.
+                let actual: Option<&str> = slice
+                    .map(|slice| unsafe { TryFromStringSlice::try_from_slice(slice).unwrap() });
+                assert_eq!(actual, expected);
+            }
+        });
+    }
 
     #[rstest]
     #[case(
@@ -933,8 +1197,14 @@ mod tests {
         #[case] outcome: kernel::LastCheckpointReadOutcome,
         #[case] expected: LastCheckpointReadOutcome,
     ) {
+        let operation_id = kernel::MetricId::new();
         let event =
             kernel::MetricEvent::LastCheckpointReadCompleted(kernel::LastCheckpointReadCompleted {
+                ctx: kernel::MetricContext {
+                    correlation_id: Some("lookup".into()),
+                    ..kernel::MetricContext::new(operation_id)
+                },
+
                 outcome,
                 duration: Duration::from_nanos(17),
             });
@@ -944,6 +1214,105 @@ mod tests {
             };
             assert_eq!(event.outcome, expected);
             assert_eq!(event.duration_ns, 17);
+            assert_eq!(event.ctx.operation_id.bytes, operation_id.as_bytes());
+            let correlation = Option::from(&event.ctx.correlation_id)
+                .map(|slice| unsafe { String::try_from_slice(slice).unwrap() });
+            assert_eq!(correlation.as_deref(), Some("lookup"));
+        });
+    }
+
+    #[rstest]
+    #[case::crc_success("crc", false)]
+    #[case::crc_failure("crc", true)]
+    #[case::domain_success("domain", false)]
+    #[case::domain_failure("domain", true)]
+    #[case::set_transaction_success("set_transaction", false)]
+    #[case::set_transaction_failure("set_transaction", true)]
+    fn read_metric_conversion_preserves_context(
+        #[case] kind: &str,
+        #[case] failed: bool,
+        #[values(Some("request"), None)] request: Option<&str>,
+    ) {
+        use kernel::MetricEvent as K;
+
+        let operation_id = kernel::MetricId::new();
+        let correlation_id = request.map(Into::into);
+        let event = match (kind, failed) {
+            ("crc", false) => K::CrcReadSuccess(kernel::CrcReadSuccess {
+                ctx: kernel::MetricContext {
+                    correlation_id,
+                    ..kernel::MetricContext::new(operation_id)
+                },
+                bytes_read: 42,
+                duration: Duration::ZERO,
+            }),
+            ("crc", true) => K::CrcReadFailure(kernel::CrcReadFailure {
+                ctx: kernel::MetricContext {
+                    correlation_id,
+                    ..kernel::MetricContext::new(operation_id)
+                },
+                reason: kernel::CrcReadFailureReason::Parsing,
+            }),
+            ("domain", false) => K::DomainMetadataLoadSuccess(kernel::DomainMetadataLoadSuccess {
+                ctx: kernel::MetricContext {
+                    correlation_id,
+                    ..kernel::MetricContext::new(operation_id)
+                },
+                from_cache: false,
+                num_domains_returned: 0,
+                duration: Duration::ZERO,
+            }),
+            ("domain", true) => K::DomainMetadataLoadFailure {
+                ctx: kernel::MetricContext {
+                    correlation_id,
+                    ..kernel::MetricContext::new(operation_id)
+                },
+            },
+            ("set_transaction", false) => {
+                K::SetTransactionLoadSuccess(kernel::SetTransactionLoadSuccess {
+                    ctx: kernel::MetricContext {
+                        correlation_id,
+                        ..kernel::MetricContext::new(operation_id)
+                    },
+                    from_cache: false,
+                    found: true,
+                    duration: Duration::ZERO,
+                })
+            }
+            ("set_transaction", true) => K::SetTransactionLoadFailure {
+                ctx: kernel::MetricContext {
+                    correlation_id,
+                    ..kernel::MetricContext::new(operation_id)
+                },
+            },
+            _ => panic!("unknown read kind"),
+        };
+        with_ffi_event(&event, |event| {
+            let (id, correlation) = match (kind, failed, event) {
+                ("crc", false, MetricEvent::CrcReadSuccess(read)) => {
+                    (read.ctx.operation_id, read.ctx.correlation_id)
+                }
+                ("domain", false, MetricEvent::DomainMetadataLoadSuccess(read)) => {
+                    (read.ctx.operation_id, read.ctx.correlation_id)
+                }
+                ("crc", true, MetricEvent::CrcReadFailure(read)) => {
+                    (read.ctx.operation_id, read.ctx.correlation_id)
+                }
+                ("domain", true, MetricEvent::DomainMetadataLoadFailure(read)) => {
+                    (read.ctx.operation_id, read.ctx.correlation_id)
+                }
+                ("set_transaction", false, MetricEvent::SetTransactionLoadSuccess(read)) => {
+                    (read.ctx.operation_id, read.ctx.correlation_id)
+                }
+                ("set_transaction", true, MetricEvent::SetTransactionLoadFailure(read)) => {
+                    (read.ctx.operation_id, read.ctx.correlation_id)
+                }
+                _ => panic!("unexpected read metric"),
+            };
+            let correlation = Option::from(&correlation)
+                .map(|slice| unsafe { String::try_from_slice(slice).unwrap() });
+            assert_eq!(id.bytes, operation_id.as_bytes());
+            assert_eq!(correlation.as_deref(), request);
         });
     }
 
@@ -962,6 +1331,14 @@ mod tests {
         #[case] expected_mode: CheckpointWriteMode,
         #[values(false, true)] zero_stats: bool,
     ) {
+        let operation_id = kernel::MetricId::new();
+        let (processing_stats, expected_processing) = checkpoint_processing_stats();
+        let output_stats = kernel::CheckpointOutputStats {
+            parquet_write_duration: Duration::from_nanos(7),
+            verification_duration: Duration::from_nanos(8),
+            bytes_written: 9,
+            num_sidecars_written: 10,
+        };
         let (bytes, adds, removes, actions, sidecars) = if zero_stats {
             (0, 0, 0, 0, 0)
         } else {
@@ -969,9 +1346,11 @@ mod tests {
             (101, 3, 5, 11 + sidecars, sidecars)
         };
         let event = kernel::MetricEvent::CheckpointWriteSuccess(kernel::CheckpointWriteSuccess {
+            ctx: kernel::MetricContext::new(operation_id),
+            version: 42,
             outcome: kernel::CheckpointWriteOutcome::Written {
                 stats: kernel::CheckpointWriteStats {
-                    bytes_written: bytes,
+                    size_in_bytes: bytes,
                     num_add_files: adds,
                     num_remove_files: removes,
                     num_actions: actions,
@@ -980,6 +1359,8 @@ mod tests {
             },
             mode,
             duration: Duration::from_nanos(123),
+            processing_stats,
+            output_stats,
         });
 
         with_ffi_event(&event, |ffi| {
@@ -987,12 +1368,24 @@ mod tests {
                 panic!("expected CheckpointWriteSuccess");
             };
             assert_eq!(e.mode, expected_mode);
+            assert_eq!(e.ctx.operation_id.bytes, operation_id.as_bytes());
+            assert_eq!(e.version, 42);
+            assert_eq!(e.processing_stats, expected_processing);
+            assert_eq!(
+                e.output_stats,
+                CheckpointOutputStats {
+                    parquet_write_duration_ns: 7,
+                    verification_duration_ns: 8,
+                    bytes_written: 9,
+                    num_sidecars_written: 10,
+                }
+            );
             assert_eq!(e.duration_ns, 123);
             assert_eq!(
                 e.outcome,
                 CheckpointWriteOutcome::Written {
                     stats: CheckpointWriteStats {
-                        bytes_written: bytes,
+                        size_in_bytes: bytes,
                         num_add_files: adds,
                         num_remove_files: removes,
                         num_actions: actions,
@@ -1016,34 +1409,106 @@ mod tests {
         #[case] mode: kernel::CheckpointWriteMode,
         #[case] expected_mode: CheckpointWriteMode,
         #[values(false, true)] failed: bool,
-        #[values(0u64, 456)] duration_ns: u64,
+        #[values(
+            (Duration::ZERO, 0),
+            (Duration::from_nanos(456), 456),
+            (Duration::from_nanos(u64::MAX), u64::MAX),
+            (Duration::from_nanos(u64::MAX) + Duration::from_nanos(1), u64::MAX)
+        )]
+        durations: (Duration, u64),
     ) {
-        let duration = Duration::from_nanos(duration_ns);
+        let operation_id = kernel::MetricId::new();
+        let (processing_stats, expected_processing) = checkpoint_processing_stats();
+        let (duration, duration_ns) = durations;
+        let output_stats = kernel::CheckpointOutputStats {
+            parquet_write_duration: duration,
+            verification_duration: duration.saturating_add(Duration::from_nanos(1)),
+            bytes_written: 9,
+            num_sidecars_written: 10,
+        };
         let event = if failed {
             kernel::MetricEvent::CheckpointWriteFailure(kernel::CheckpointWriteFailure {
+                ctx: kernel::MetricContext::new(operation_id),
+                version: 42,
                 mode,
                 duration,
+                processing_stats,
+                output_stats,
             })
         } else {
             kernel::MetricEvent::CheckpointWriteSuccess(kernel::CheckpointWriteSuccess {
+                ctx: kernel::MetricContext::new(operation_id),
+                version: 42,
                 outcome: kernel::CheckpointWriteOutcome::AlreadyExists,
                 mode,
                 duration,
+                processing_stats,
+                output_stats,
             })
         };
 
         with_ffi_event(&event, |ffi| {
-            let (mode, duration) = match ffi {
-                MetricEvent::CheckpointWriteFailure(e) if failed => (e.mode, e.duration_ns),
+            let (mode, duration, id, version, processing_stats, output_stats) = match ffi {
+                MetricEvent::CheckpointWriteFailure(e) if failed => (
+                    e.mode,
+                    e.duration_ns,
+                    e.ctx.operation_id,
+                    e.version,
+                    e.processing_stats,
+                    e.output_stats,
+                ),
                 MetricEvent::CheckpointWriteSuccess(e) if !failed => {
                     assert_eq!(e.outcome, CheckpointWriteOutcome::AlreadyExists);
-                    (e.mode, e.duration_ns)
+                    (
+                        e.mode,
+                        e.duration_ns,
+                        e.ctx.operation_id,
+                        e.version,
+                        e.processing_stats,
+                        e.output_stats,
+                    )
                 }
                 _ => panic!("expected checkpoint success or failure matching the kernel event"),
             };
             assert_eq!(mode, expected_mode);
             assert_eq!(duration, duration_ns);
+            assert_eq!(id.bytes, operation_id.as_bytes());
+            assert_eq!(version, 42);
+            assert_eq!(processing_stats, expected_processing);
+            assert_eq!(
+                output_stats,
+                CheckpointOutputStats {
+                    parquet_write_duration_ns: duration_ns,
+                    verification_duration_ns: duration_ns.saturating_add(1),
+                    bytes_written: 9,
+                    num_sidecars_written: 10,
+                }
+            );
         });
+    }
+
+    fn checkpoint_processing_stats()
+    -> (kernel::CheckpointProcessingStats, CheckpointProcessingStats) {
+        (
+            kernel::CheckpointProcessingStats {
+                log_tail_input_duration: Duration::from_nanos(1),
+                checkpoint_input_duration: Duration::from_nanos(7),
+                reconciliation_duration: Duration::from_nanos(2),
+                stats_transform_duration: Duration::from_nanos(3),
+                output_preparation_duration: Duration::from_nanos(4),
+                num_actions_from_log_tail: 5,
+                num_actions_from_checkpoint: 6,
+            },
+            CheckpointProcessingStats {
+                log_tail_input_duration_ns: 1,
+                checkpoint_input_duration_ns: 7,
+                reconciliation_duration_ns: 2,
+                stats_transform_duration_ns: 3,
+                output_preparation_duration_ns: 4,
+                num_actions_from_log_tail: 5,
+                num_actions_from_checkpoint: 6,
+            },
+        )
     }
 
     #[test]
@@ -1051,8 +1516,10 @@ mod tests {
         let id = kernel::MetricId::new();
         let event =
             kernel::MetricEvent::TransactionCommitSuccess(kernel::TransactionCommitSuccess {
-                operation_id: id,
-                correlation_id: Some("req-7".into()),
+                ctx: kernel::MetricContext {
+                    correlation_id: Some("req-7".into()),
+                    ..kernel::MetricContext::new(id)
+                },
                 table_type: kernel::TableType::CatalogManaged,
                 commit_version: 7,
                 num_add_files: 2,
@@ -1071,7 +1538,7 @@ mod tests {
             let MetricEvent::TransactionCommitSuccess(e) = ffi else {
                 panic!("expected TransactionCommitSuccess");
             };
-            assert_eq!(e.operation_id.bytes, id.as_bytes());
+            assert_eq!(e.ctx.operation_id.bytes, id.as_bytes());
             assert!(matches!(e.table_type, TableType::CatalogManaged));
             assert_eq!(e.commit_version, 7);
             assert_eq!(e.num_dv_updates, 4);
@@ -1081,9 +1548,9 @@ mod tests {
             assert_eq!(e.total_duration_ns, 30);
             let op: &str = unsafe { TryFromStringSlice::try_from_slice(&e.operation).unwrap() };
             assert_eq!(op, "WRITE");
-            let cid: &str =
-                unsafe { TryFromStringSlice::try_from_slice(&e.correlation_id).unwrap() };
-            assert_eq!(cid, "req-7");
+            let cid = Option::from(&e.ctx.correlation_id)
+                .map(|slice| unsafe { String::try_from_slice(slice).unwrap() });
+            assert_eq!(cid.as_deref(), Some("req-7"));
         });
     }
 
@@ -1091,8 +1558,10 @@ mod tests {
     fn from_kernel_transaction_commit_success_unset_operation_is_empty_slice() {
         let event =
             kernel::MetricEvent::TransactionCommitSuccess(kernel::TransactionCommitSuccess {
-                operation_id: kernel::MetricId::new(),
-                correlation_id: None,
+                ctx: kernel::MetricContext {
+                    correlation_id: None,
+                    ..kernel::MetricContext::new(kernel::MetricId::new())
+                },
                 table_type: kernel::TableType::PathBased,
                 commit_version: 1,
                 num_add_files: 0,
@@ -1114,9 +1583,7 @@ mod tests {
             assert!(matches!(e.table_type, TableType::PathBased));
             let op: &str = unsafe { TryFromStringSlice::try_from_slice(&e.operation).unwrap() };
             assert_eq!(op, "");
-            let cid: &str =
-                unsafe { TryFromStringSlice::try_from_slice(&e.correlation_id).unwrap() };
-            assert_eq!(cid, "");
+            assert!(matches!(e.ctx.correlation_id, OptionalValue::None));
         });
     }
 
@@ -1125,8 +1592,10 @@ mod tests {
         let id = kernel::MetricId::new();
         let failure =
             kernel::MetricEvent::TransactionCommitFailure(kernel::TransactionCommitFailure {
-                operation_id: id,
-                correlation_id: Some("req-fail".into()),
+                ctx: kernel::MetricContext {
+                    correlation_id: Some("req-fail".into()),
+                    ..kernel::MetricContext::new(id)
+                },
                 table_type: kernel::TableType::CatalogManaged,
                 reason: kernel::CommitFailureReason::Conflict,
             });
@@ -1136,10 +1605,10 @@ mod tests {
             };
             assert!(matches!(e.reason, CommitFailureReason::Conflict));
             assert!(matches!(e.table_type, TableType::CatalogManaged));
-            assert_eq!(e.operation_id.bytes, id.as_bytes());
-            let cid: &str =
-                unsafe { TryFromStringSlice::try_from_slice(&e.correlation_id).unwrap() };
-            assert_eq!(cid, "req-fail");
+            assert_eq!(e.ctx.operation_id.bytes, id.as_bytes());
+            let cid = Option::from(&e.ctx.correlation_id)
+                .map(|slice| unsafe { String::try_from_slice(slice).unwrap() });
+            assert_eq!(cid.as_deref(), Some("req-fail"));
         });
     }
 
@@ -1185,6 +1654,7 @@ mod tests {
         let (mode, expected_mode) = modes;
         let (duration, expected_duration_ns) = durations;
         let event = kernel::MetricEvent::ChecksumWriteSuccess(kernel::ChecksumWriteSuccess {
+            ctx: kernel::MetricContext::new(delta_kernel::metrics::MetricId::new()),
             outcome,
             resolution_mode: mode,
             duration,
@@ -1227,6 +1697,7 @@ mod tests {
         let (mode, expected_mode) = modes;
         let (duration, expected_duration_ns) = durations;
         let event = kernel::MetricEvent::ChecksumWriteFailure(kernel::ChecksumWriteFailure {
+            ctx: kernel::MetricContext::new(delta_kernel::metrics::MetricId::new()),
             resolution_mode: mode,
             duration,
         });
@@ -1243,8 +1714,10 @@ mod tests {
     fn from_kernel_scan_metadata_completed_maps_all_fields() {
         let id = kernel::MetricId::new();
         let event = kernel::MetricEvent::ScanMetadataCompleted(kernel::ScanMetadataCompleted {
-            operation_id: id,
-            correlation_id: Some("scan-req".into()),
+            ctx: kernel::MetricContext {
+                correlation_id: Some("scan-req".into()),
+                ..kernel::MetricContext::new(id)
+            },
             table_type: kernel::TableType::CatalogManaged,
             scan_type: kernel::ScanType::ParallelPhase,
             duration: Duration::from_nanos(13),
@@ -1264,11 +1737,11 @@ mod tests {
             let MetricEvent::ScanMetadataCompleted(e) = ffi else {
                 panic!("expected ScanMetadataCompleted");
             };
-            assert_eq!(e.operation_id.bytes, id.as_bytes());
+            assert_eq!(e.ctx.operation_id.bytes, id.as_bytes());
             assert!(matches!(e.table_type, TableType::CatalogManaged));
-            let cid: &str =
-                unsafe { TryFromStringSlice::try_from_slice(&e.correlation_id).unwrap() };
-            assert_eq!(cid, "scan-req");
+            let cid = Option::from(&e.ctx.correlation_id)
+                .map(|slice| unsafe { String::try_from_slice(slice).unwrap() });
+            assert_eq!(cid.as_deref(), Some("scan-req"));
             assert_eq!(
                 discriminant(&e.scan_type),
                 discriminant(&ScanType::ParallelPhase)
@@ -1293,8 +1766,10 @@ mod tests {
         let id = kernel::MetricId::new();
         let event =
             kernel::MetricEvent::ProtocolMetadataLoadSuccess(kernel::ProtocolMetadataLoadSuccess {
-                operation_id: id,
-                correlation_id: Some("pm-req".into()),
+                ctx: kernel::MetricContext {
+                    correlation_id: Some("pm-req".into()),
+                    ..kernel::MetricContext::new(id)
+                },
                 table_type: kernel::TableType::CatalogManaged,
                 load_type: kernel::LogSegmentLoadType::Incremental,
                 source: kernel::ProtocolMetadataSource::CrcAdvancedByReplay,
@@ -1304,12 +1779,12 @@ mod tests {
             let MetricEvent::ProtocolMetadataLoadSuccess(e) = ffi else {
                 panic!("expected ProtocolMetadataLoadSuccess");
             };
-            assert_eq!(e.operation_id.bytes, id.as_bytes());
+            assert_eq!(e.ctx.operation_id.bytes, id.as_bytes());
             assert_eq!(e.table_type, TableType::CatalogManaged);
             assert_eq!(e.load_type, LogSegmentLoadType::Incremental);
-            let cid: &str =
-                unsafe { TryFromStringSlice::try_from_slice(&e.correlation_id).unwrap() };
-            assert_eq!(cid, "pm-req");
+            let cid = Option::from(&e.ctx.correlation_id)
+                .map(|slice| unsafe { String::try_from_slice(slice).unwrap() });
+            assert_eq!(cid.as_deref(), Some("pm-req"));
             assert_eq!(
                 discriminant(&e.source),
                 discriminant(&ProtocolMetadataSource::CrcAdvancedByReplay)
@@ -1322,8 +1797,10 @@ mod tests {
     fn from_kernel_log_segment_load_success_carries_correlation_id_and_table_type() {
         let id = kernel::MetricId::new();
         let event = kernel::MetricEvent::LogSegmentLoadSuccess(kernel::LogSegmentLoadSuccess {
-            operation_id: id,
-            correlation_id: Some("req-42".into()),
+            ctx: kernel::MetricContext {
+                correlation_id: Some("req-42".into()),
+                ..kernel::MetricContext::new(id)
+            },
             table_type: kernel::TableType::CatalogManaged,
             load_type: kernel::LogSegmentLoadType::Full,
             num_commit_files: 3,
@@ -1336,7 +1813,7 @@ mod tests {
             let MetricEvent::LogSegmentLoadSuccess(e) = ffi else {
                 panic!("expected LogSegmentLoadSuccess");
             };
-            assert_eq!(e.operation_id.bytes, id.as_bytes());
+            assert_eq!(e.ctx.operation_id.bytes, id.as_bytes());
             assert_eq!(e.table_type, TableType::CatalogManaged);
             assert_eq!(e.duration_ns, 61);
             assert_eq!(e.load_type, LogSegmentLoadType::Full);
@@ -1345,17 +1822,19 @@ mod tests {
             assert_eq!(e.num_compaction_files, 2);
             assert!(e.has_crc);
             assert_eq!(e.crc_versions_behind, 5);
-            let cid: &str =
-                unsafe { TryFromStringSlice::try_from_slice(&e.correlation_id).unwrap() };
-            assert_eq!(cid, "req-42");
+            let cid = Option::from(&e.ctx.correlation_id)
+                .map(|slice| unsafe { String::try_from_slice(slice).unwrap() });
+            assert_eq!(cid.as_deref(), Some("req-42"));
         });
     }
 
     #[test]
     fn from_kernel_snapshot_hint_load_type_maps_to_appended_ffi_variant() {
         let event = kernel::MetricEvent::SnapshotBuildSuccess(kernel::SnapshotBuildSuccess {
-            operation_id: kernel::MetricId::new(),
-            correlation_id: None,
+            ctx: kernel::MetricContext {
+                correlation_id: None,
+                ..kernel::MetricContext::new(kernel::MetricId::new())
+            },
             table_type: kernel::TableType::PathBased,
             load_type: kernel::SnapshotLoadType::SnapshotHint,
             version: 7,
@@ -1370,19 +1849,61 @@ mod tests {
         });
     }
 
-    #[test]
-    fn from_kernel_snapshot_hint_failure_maps_to_appended_ffi_variant() {
-        let event = kernel::MetricEvent::SnapshotBuildFailure(kernel::SnapshotBuildFailure {
-            operation_id: kernel::MetricId::new(),
-            correlation_id: None,
+    #[rstest]
+    fn from_kernel_snapshot_lifecycle_failures_preserve_duration(
+        #[values(0u64, 53, u64::MAX)] duration_ns: u64,
+    ) {
+        let id = kernel::MetricId::new();
+        let duration = Duration::from_nanos(duration_ns);
+        let snapshot = kernel::MetricEvent::SnapshotBuildFailure(kernel::SnapshotBuildFailure {
+            ctx: kernel::MetricContext {
+                correlation_id: None,
+                ..kernel::MetricContext::new(id)
+            },
             table_type: kernel::TableType::PathBased,
             load_type: kernel::SnapshotLoadType::SnapshotHint,
+            duration,
         });
-        with_ffi_event(&event, |ffi| {
-            let MetricEvent::SnapshotBuildFailure(e) = ffi else {
-                panic!("expected SnapshotBuildFailure");
-            };
-            assert_eq!(e.load_type, SnapshotLoadType::SnapshotHint);
+        with_ffi_event(&snapshot, |ffi| {
+            assert!(matches!(
+                ffi,
+                MetricEvent::SnapshotBuildFailure(e)
+                    if e.load_type == SnapshotLoadType::SnapshotHint && e.duration_ns == duration_ns
+            ));
+        });
+
+        let log_segment =
+            kernel::MetricEvent::LogSegmentLoadFailure(kernel::LogSegmentLoadFailure {
+                ctx: kernel::MetricContext {
+                    correlation_id: None,
+                    ..kernel::MetricContext::new(id)
+                },
+                table_type: kernel::TableType::PathBased,
+                load_type: kernel::LogSegmentLoadType::Full,
+                duration,
+            });
+        with_ffi_event(&log_segment, |ffi| {
+            assert!(matches!(
+                ffi,
+                MetricEvent::LogSegmentLoadFailure(e) if e.duration_ns == duration_ns
+            ));
+        });
+
+        let protocol_metadata =
+            kernel::MetricEvent::ProtocolMetadataLoadFailure(kernel::ProtocolMetadataLoadFailure {
+                ctx: kernel::MetricContext {
+                    correlation_id: None,
+                    ..kernel::MetricContext::new(id)
+                },
+                table_type: kernel::TableType::PathBased,
+                load_type: kernel::LogSegmentLoadType::Full,
+                duration,
+            });
+        with_ffi_event(&protocol_metadata, |ffi| {
+            assert!(matches!(
+                ffi,
+                MetricEvent::ProtocolMetadataLoadFailure(e) if e.duration_ns == duration_ns
+            ));
         });
     }
 
@@ -1407,10 +1928,12 @@ mod tests {
     }
 
     #[test]
-    fn from_kernel_log_segment_load_success_unset_correlation_id_is_empty_slice() {
+    fn from_kernel_log_segment_load_success_unset_correlation_id_is_none() {
         let event = kernel::MetricEvent::LogSegmentLoadSuccess(kernel::LogSegmentLoadSuccess {
-            operation_id: kernel::MetricId::new(),
-            correlation_id: None,
+            ctx: kernel::MetricContext {
+                correlation_id: None,
+                ..kernel::MetricContext::new(kernel::MetricId::new())
+            },
             table_type: kernel::TableType::PathBased,
             load_type: kernel::LogSegmentLoadType::Full,
             num_commit_files: 0,
@@ -1425,9 +1948,7 @@ mod tests {
             };
             assert_eq!(e.table_type, TableType::PathBased);
             assert!(!e.has_crc);
-            let cid: &str =
-                unsafe { TryFromStringSlice::try_from_slice(&e.correlation_id).unwrap() };
-            assert_eq!(cid, "");
+            assert!(matches!(e.ctx.correlation_id, OptionalValue::None));
         });
     }
 
@@ -1436,6 +1957,7 @@ mod tests {
         // from_cache and found are adjacent bools that are trivial to swap; assert distinct values.
         let event =
             kernel::MetricEvent::SetTransactionLoadSuccess(kernel::SetTransactionLoadSuccess {
+                ctx: kernel::MetricContext::new(delta_kernel::metrics::MetricId::new()),
                 from_cache: true,
                 found: false,
                 duration: Duration::from_nanos(53),

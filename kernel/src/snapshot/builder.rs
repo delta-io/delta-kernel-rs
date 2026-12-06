@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
-use tracing::{info, instrument};
+use tracing::{debug, info, instrument};
 
 use crate::cancellation::CancellationTokenRef;
 use crate::engine::CancellableEngine;
@@ -173,6 +173,8 @@ impl SnapshotBuilder<FromTableRoot> {
     /// Catalog-version, table-root URI, protocol, and metadata failures retain their Kernel error
     /// variants, so a local table root that does not exist is
     /// [`KernelError::InvalidTableLocation`].
+    /// Hints that omit original commits on adaptive metadata tables return
+    /// [`KernelError::Unsupported`].
     #[allow(dead_code)]
     #[internal_api]
     pub(crate) fn with_snapshot_hint(mut self, hint: impl Into<Box<SnapshotHint>>) -> Self {
@@ -401,6 +403,11 @@ impl<Mode> SnapshotBuilder<Mode> {
         };
 
         let snapshot = if let Some(snapshot_hint) = snapshot_hint {
+            debug!(
+                ?version,
+                ?table_root,
+                "Attempting hint restore without storage reads"
+            );
             snapshot_hint.build(
                 table_root,
                 version,
@@ -429,6 +436,12 @@ impl<Mode> SnapshotBuilder<Mode> {
             let built_as_latest = version.is_none() || version == max_catalog_version;
 
             if let Some(table_root) = table_root {
+                debug!(
+                    ?effective_version,
+                    ?incremental_replay,
+                    ?table_root,
+                    "Loading snapshot from storage"
+                );
                 let table_url = try_parse_uri(&table_root)
                     .map_err(|error| classify_table_root_error(&table_root, error))?;
                 let log_segment = LogSegment::for_snapshot(
@@ -459,6 +472,13 @@ impl<Mode> SnapshotBuilder<Mode> {
                     )
                     .into());
                 };
+                debug!(
+                    from_version = existing_snapshot.version(),
+                    ?effective_version,
+                    ?incremental_replay,
+                    ?checkpoint_handling,
+                    "Updating existing snapshot"
+                );
                 Snapshot::try_new_from(
                     existing_snapshot,
                     log_tail,
@@ -1207,6 +1227,22 @@ pub(super) mod tests {
         // The build event and its snapshot-load child events must all carry the id, since they
         // ride the same SnapshotLoadMetricContext.
         let events = reporter.events();
+        let build = events
+            .iter()
+            .find_map(|e| match e {
+                MetricEvent::SnapshotBuildSuccess(s) => Some(s),
+                _ => None,
+            })
+            .unwrap();
+        let hint = events
+            .iter()
+            .find_map(|e| match e {
+                MetricEvent::LastCheckpointReadCompleted(h) => Some(h),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(hint.ctx.operation_id, build.ctx.operation_id);
+        assert_eq!(hint.ctx.correlation_id.as_deref(), correlation_id);
         let id_of = |pick: fn(&MetricEvent) -> Option<&Option<Arc<str>>>| {
             events
                 .iter()
@@ -1216,15 +1252,15 @@ pub(super) mod tests {
                 .map(str::to_string)
         };
         let build_id = id_of(|e| match e {
-            MetricEvent::SnapshotBuildSuccess(s) => Some(&s.correlation_id),
+            MetricEvent::SnapshotBuildSuccess(s) => Some(&s.ctx.correlation_id),
             _ => None,
         });
         let segment_id = id_of(|e| match e {
-            MetricEvent::LogSegmentLoadSuccess(s) => Some(&s.correlation_id),
+            MetricEvent::LogSegmentLoadSuccess(s) => Some(&s.ctx.correlation_id),
             _ => None,
         });
         let metadata_id = id_of(|e| match e {
-            MetricEvent::ProtocolMetadataLoadSuccess(s) => Some(&s.correlation_id),
+            MetricEvent::ProtocolMetadataLoadSuccess(s) => Some(&s.ctx.correlation_id),
             _ => None,
         });
         let expected = correlation_id.map(str::to_string);

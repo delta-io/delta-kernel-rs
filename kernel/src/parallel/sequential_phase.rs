@@ -21,7 +21,7 @@ use crate::scan::log_replay::ScanLogReplayProcessor;
 use crate::scan::{COMMIT_READ_SCHEMA, ScanMetadata};
 use crate::schema::SchemaRef;
 use crate::utils::require;
-use crate::{Engine, FileMeta, KernelError, KernelResult, KernelResultIterator};
+use crate::{Engine, Error, FileMeta, KernelError, KernelResult, KernelResultIterator, Result};
 
 /// Sequential log replay processor for parallel execution.
 ///
@@ -36,8 +36,9 @@ use crate::{Engine, FileMeta, KernelError, KernelResult, KernelResultIterator};
 /// # Example
 ///
 /// ```ignore
-/// let mut sequential =
-///     SequentialPhase::try_new(processor, log_segment, engine, checkpoint_read_schema)?;
+/// let mut sequential = SequentialPhase::try_new(
+///     processor, log_segment, engine, checkpoint_read_schema, use_compactions,
+/// )?;
 ///
 /// // Iterate over sequential batches
 /// for batch in sequential.by_ref() {
@@ -99,16 +100,21 @@ impl SequentialPhase {
     /// - `log_segment`: The log segment to process
     /// - `engine`: Engine for reading files
     /// - `checkpoint_read_schema`: Schema for checkpoint manifests and leaf files
+    /// - `use_compactions`: Whether the table permits reading compacted commits
     #[internal_api]
     pub(crate) fn try_new(
         processor: ScanLogReplayProcessor,
         log_segment: &LogSegment,
         engine: Arc<dyn Engine>,
         checkpoint_read_schema: SchemaRef,
+        use_compactions: bool,
     ) -> KernelResult<Self> {
-        let commit_phase: Option<Box<dyn KernelResultIterator<ActionsBatch>>> = Some(Box::new(
-            log_segment.read_commit_actions(engine.as_ref(), COMMIT_READ_SCHEMA.clone())?,
-        ));
+        let commit_phase: Option<Box<dyn KernelResultIterator<ActionsBatch>>> =
+            Some(Box::new(log_segment.read_scan_commit_actions(
+                engine.as_ref(),
+                COMMIT_READ_SCHEMA.clone(),
+                use_compactions,
+            )?));
 
         // Concurrently start reading the checkpoint manifest. Only create a checkpoint manifest
         // reader if the checkpoint is single-part.
@@ -184,7 +190,7 @@ impl SequentialPhase {
 }
 
 impl Iterator for SequentialPhase {
-    type Item = KernelResult<ScanMetadata>;
+    type Item = Result<ScanMetadata>;
 
     fn next(&mut self) -> Option<Self::Item> {
         let next = self
@@ -201,14 +207,17 @@ impl Iterator for SequentialPhase {
             return None;
         };
 
-        Some(result.and_then(|batch| self.processor.process_actions_batch_sequential(batch)))
+        Some(
+            result
+                .map_err(Error::Kernel)
+                .and_then(|batch| self.processor.process_actions_batch_sequential(batch)),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Result;
     use crate::scan::{AfterSequentialScanMetadata, StatsOptions};
     use crate::unit_test_utils::{assert_result_error_with_message, load_test_table};
 

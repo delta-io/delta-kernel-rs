@@ -34,7 +34,7 @@ impl StatsColumnVerifier {
 
     /// Verify that all files in the provided batches have required statistics.
     #[cfg_attr(not(feature = "internal-api"), allow(unreachable_pub))]
-    pub fn verify(&self, add_files: &[Box<dyn crate::EngineData>]) -> KernelResult<()> {
+    pub fn verify(&self, add_files: &[impl AsRef<dyn crate::EngineData>]) -> KernelResult<()> {
         if self.required_columns.is_empty() {
             return Ok(());
         }
@@ -47,7 +47,7 @@ impl StatsColumnVerifier {
 
         for batch in add_files {
             for (column_names, validator) in &mut validators {
-                batch.visit_rows(column_names, validator)?;
+                batch.as_ref().visit_rows(column_names, validator)?;
             }
         }
 
@@ -110,7 +110,7 @@ impl ColumnStatsValidator {
 }
 
 /// Build a stat column path: `stats.{category}.{column_path}`.
-fn build_stat_path(column: &ColumnName, category: &str) -> ColumnName {
+pub(super) fn build_stat_path(column: &ColumnName, category: &str) -> ColumnName {
     let mut path = vec!["stats".to_string(), category.to_string()];
     path.extend(column.iter().map(|s| s.to_string()));
     ColumnName::new(path)
@@ -181,7 +181,7 @@ static NUM_RECORDS_TYPES: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
 });
 
 /// Select the predefined static type array for a given column data type.
-fn column_types_for(dt: &DataType) -> KernelResult<&'static ColumnNamesAndTypes> {
+pub(super) fn column_types_for(dt: &DataType) -> KernelResult<&'static ColumnNamesAndTypes> {
     match dt {
         #[cfg(feature = "udt-in-dev")]
         DataType::UserDefined(_) => Err(KernelError::unsupported("UDT min/max statistics")),
@@ -318,14 +318,16 @@ impl RowVisitor for ColumnStatsValidator {
 /// Verify that every `add` action has `stats.numRecords` populated. Short-circuits on the first
 /// violation and returns an error containing the `add.path`.
 #[cfg_attr(not(feature = "internal-api"), allow(unreachable_pub))]
-pub fn verify_num_records_present(add_files: &[Box<dyn crate::EngineData>]) -> KernelResult<()> {
+pub fn verify_num_records_present(
+    add_files: &[impl AsRef<dyn crate::EngineData>],
+) -> KernelResult<()> {
     let column_names = vec![column_name!("path"), column_name!("stats", NUM_RECORDS)];
     let mut first_missing: Option<String> = None;
     for batch in add_files {
         let mut visitor = NumRecordsValidator {
             first_missing: &mut first_missing,
         };
-        batch.visit_rows(&column_names, &mut visitor)?;
+        batch.as_ref().visit_rows(&column_names, &mut visitor)?;
         if first_missing.is_some() {
             break;
         }

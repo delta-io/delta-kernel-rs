@@ -1,0 +1,234 @@
+"""Tests for expanding shared instruction blocks into a runnable reviewer bundle."""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+import re
+import tempfile
+import unittest
+
+REVIEWER_DIR = Path(__file__).parents[1] / "reviewer"
+
+
+def _load_prepare_reviewer():
+    path = Path(__file__).parents[1] / "prepare_reviewer.py"
+    spec = importlib.util.spec_from_file_location("prepare_reviewer", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class PrepareReviewerTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.prepare_reviewer = _load_prepare_reviewer()
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.source = self.root / "reviewer"
+        self.shared = self.source / "shared"
+        self.shared.mkdir(parents=True)
+        (self.shared / "review_rules.md").write_text("## Rules\n\nShared rule.\n", encoding="utf-8")
+
+    def _expand(self, text: str) -> str:
+        return self.prepare_reviewer.expand_instructions(text, self.shared)
+
+    def test_placeholder_line_becomes_the_shared_block(self) -> None:
+        self.assertEqual(
+            self._expand("Role text.\n\n${review_rules}\n\nMore role text.\n"),
+            "Role text.\n\n## Rules\n\nShared rule.\n\nMore role text.\n",
+        )
+
+    def test_text_that_is_not_a_whole_line_placeholder_is_unchanged(self) -> None:
+        for text in (
+            "Run `echo ${review_rules}` in a shell.\n",
+            "${review_rules} trailing words\n",
+            "Costs $5 and uses $HOME.\n",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self._expand(text), text)
+
+    def test_line_that_only_resembles_a_placeholder_is_rejected(self) -> None:
+        for text in ("  ${review_rules}\n", "${review_rules} \n", "${Review-Rules}\n", "${}\n"):
+            with self.subTest(text=text):
+                with self.assertRaisesRegex(ValueError, "not a valid placeholder line"):
+                    self._expand(text)
+
+    def test_placeholder_without_a_shared_block_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "missing_block"):
+            self._expand("${missing_block}\n")
+
+    def test_shared_block_that_contains_a_placeholder_is_rejected(self) -> None:
+        (self.shared / "outer.md").write_text("${review_rules}\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "outer.md"):
+            self._expand("${outer}\n")
+
+    def test_prepared_bundle_has_complete_instructions_and_leaves_the_source_unchanged(
+        self,
+    ) -> None:
+        child = self.source / "agents" / "example-reviewer"
+        child.mkdir(parents=True)
+        (self.source / "REVIEW.md").write_text("Parent.\n\n${review_rules}\n", encoding="utf-8")
+        (child / "REVIEW.md").write_text("${review_rules}\n\nChild.\n", encoding="utf-8")
+        (child / "config.yaml").write_text("instructions: REVIEW.md\n", encoding="utf-8")
+        destination = self.root / "prepared"
+
+        self.prepare_reviewer.prepare_bundle(destination, self.source)
+
+        self.assertEqual(
+            (destination / "REVIEW.md").read_text(encoding="utf-8"),
+            "Parent.\n\n## Rules\n\nShared rule.\n",
+        )
+        self.assertEqual(
+            (destination / "agents" / "example-reviewer" / "REVIEW.md").read_text(encoding="utf-8"),
+            "## Rules\n\nShared rule.\n\nChild.\n",
+        )
+        self.assertEqual(
+            (destination / "agents" / "example-reviewer" / "config.yaml").read_text(
+                encoding="utf-8"
+            ),
+            "instructions: REVIEW.md\n",
+        )
+        self.assertEqual(
+            (child / "REVIEW.md").read_text(encoding="utf-8"), "${review_rules}\n\nChild.\n"
+        )
+        with self.assertRaises(FileExistsError):
+            self.prepare_reviewer.prepare_bundle(destination, self.source)
+
+    def test_ci_and_skill_entrypoints_share_canonical_prompt_and_rule_files(self) -> None:
+        # GIVEN: The configured CI roster and the published skill share canonical sources.
+        repository = REVIEWER_DIR.parents[2]
+        skill = repository / ".agents/skills/delta-kernel-review"
+        references = skill / "references"
+        rules = repository / ".agents/rules"
+        configured_roles = sorted((REVIEWER_DIR / "agents").glob("*/config.yaml"))
+        self.assertTrue(configured_roles)
+        entrypoints = {REVIEWER_DIR / "REVIEW.md": references / "orchestrator.md"}
+        entrypoints.update({
+            config.with_name("REVIEW.md"): references / f"{config.parent.name}.md"
+            for config in configured_roles
+        })
+
+        # WHEN: Resolve each CI entrypoint and each link published by the skill.
+        for entrypoint, canonical in entrypoints.items():
+            with self.subTest(entrypoint=str(entrypoint)):
+                self.assertTrue(entrypoint.is_symlink())
+                self.assertEqual(entrypoint.resolve(strict=True), canonical.resolve(strict=True))
+        shared = REVIEWER_DIR / "shared"
+        self.assertTrue(shared.is_symlink())
+        self.assertEqual(shared.resolve(strict=True), (references / "shared").resolve(strict=True))
+        discovery = repository / ".claude/skills/delta-kernel-review"
+        self.assertTrue(discovery.is_symlink())
+        self.assertEqual(discovery.resolve(strict=True), skill.resolve(strict=True))
+        skill_links = re.findall(r"\]\((references/[^)]+\.md)\)", (skill / "SKILL.md").read_text())
+        linked_prompts = [(skill / link).resolve(strict=True) for link in skill_links]
+
+        # THEN: The skill roster matches CI exactly, and rule includes cannot become copies.
+        expected_prompts = {path.resolve(strict=True) for path in entrypoints.values()}
+        self.assertEqual(set(linked_prompts), expected_prompts)
+        self.assertEqual(len(linked_prompts), len(expected_prompts))
+        self.assertEqual(
+            {path.resolve(strict=True) for path in references.glob("*.md")}, expected_prompts
+        )
+        canonical_rules = sorted(path for path in rules.glob("*.md") if path.name != "README.md")
+        self.assertTrue(canonical_rules)
+        for rule in canonical_rules:
+            with self.subTest(rule=rule.name):
+                include = references / "shared" / rule.name
+                self.assertTrue(include.is_symlink())
+                self.assertEqual(include.resolve(strict=True), rule.resolve(strict=True))
+
+    def test_every_checked_in_instruction_file_expands_completely(self) -> None:
+        # GIVEN: The checked-in CI paths link to canonical skill and rule files.
+        sources = {
+            path: path.read_bytes()
+            for path in [
+                *REVIEWER_DIR.rglob("REVIEW.md"), *(REVIEWER_DIR / "shared").glob("*.md")
+            ]
+        }
+        destination = self.root / "prepared"
+        # WHEN: Prepare the real bundle, dereferencing links before expanding placeholders.
+        self.prepare_reviewer.prepare_bundle(destination)
+        # THEN: The bundle contains independent files and leaves every source unchanged.
+        self.assertFalse(any(path.is_symlink() for path in destination.rglob("*")))
+        for path, original in sources.items():
+            self.assertEqual(path.read_bytes(), original, str(path))
+        instruction_files = sorted(destination.rglob("REVIEW.md"))
+        self.assertEqual(
+            [path.relative_to(destination) for path in instruction_files],
+            [path.relative_to(REVIEWER_DIR) for path in sorted(REVIEWER_DIR.rglob("REVIEW.md"))],
+        )
+        for path in instruction_files:
+            with self.subTest(instructions=str(path.relative_to(destination))):
+                text = path.read_text(encoding="utf-8")
+                self.assertTrue(text.strip())
+                self.assertNotRegex(text, r"(?m)^\$\{")
+
+    def test_every_shared_block_is_used_by_an_instruction_file(self) -> None:
+        instructions = "".join(
+            path.read_text(encoding="utf-8") for path in REVIEWER_DIR.rglob("REVIEW.md")
+        )
+        for block in sorted((REVIEWER_DIR / "shared").glob("*.md")):
+            with self.subTest(block=block.name):
+                self.assertIn(f"${{{block.stem}}}\n", instructions)
+
+    def test_rules_have_matching_ids_and_complete_sections(self) -> None:
+        rules = sorted((REVIEWER_DIR / "shared").glob("rule_*.md"))
+        self.assertTrue(rules, "no rule files found")
+        for rule in rules:
+            with self.subTest(rule=rule.name):
+                self.assertRegex(rule.stem, r"^rule_[0-9]{2,}$")
+                text = rule.read_text(encoding="utf-8")
+                headings = re.findall(r"(?m)^### (rule_[0-9]{2,}): .+$", text)
+                self.assertEqual(headings, [rule.stem])
+                self.assertTrue(text.startswith(f"### {rule.stem}: "))
+                for section in (
+                    "Applies when", "Question", "A finding must show", "Do not flag",
+                    "Example input (illustrative)", "Incorrect", "Correct", "Basis",
+                ):
+                    self.assertIn(f"**{section}:**", text)
+
+    def test_rules_have_one_logical_owner_and_shared_application_instructions(self) -> None:
+        # GIVEN: Both Maintainer entrypoints represent the same logical owner.
+        reviewer_owners = {
+            "delta-protocol-reviewer": "protocol",
+            "maintainer-claude-reviewer": "maintainer",
+            "maintainer-codex-reviewer": "maintainer",
+            "architecture-reviewer": "architecture",
+            "test-coverage-reviewer": "tests",
+            "docs-reviewer": "docs",
+        }
+        owners = {
+            rule.stem: set() for rule in (REVIEWER_DIR / "shared").glob("rule_*.md")
+        }
+        # WHEN: Collect the rule assignments from each reviewer entrypoint.
+        for path in sorted(REVIEWER_DIR.rglob("REVIEW.md")):
+            with self.subTest(instructions=str(path.relative_to(REVIEWER_DIR))):
+                text = path.read_text(encoding="utf-8")
+                includes = re.findall(
+                    r"(?m)^\$\{(rule_[^}\n]+)\}$", text
+                )
+                self.assertEqual(len(includes), len(set(includes)), "duplicate rule include")
+                if includes:
+                    self.assertIn(path.parent.name, reviewer_owners)
+                    lines = text.splitlines()
+                    self.assertEqual(lines.count("${applying_rules}"), 1)
+                    self.assertLess(
+                        lines.index("${applying_rules}"), lines.index(f"${{{includes[0]}}}")
+                    )
+                for rule_id in includes:
+                    self.assertIn(rule_id, owners)
+                    owners[rule_id].add(reviewer_owners[path.parent.name])
+        # THEN: Every rule belongs to exactly one logical owner.
+        for rule_id, assigned in owners.items():
+            with self.subTest(rule=rule_id):
+                self.assertEqual(len(assigned), 1, assigned)
+
+    def test_maintainer_reviewers_share_one_instruction_text(self) -> None:
+        claude, codex = (
+            (REVIEWER_DIR / "agents" / name / "REVIEW.md").read_text(encoding="utf-8")
+            for name in ("maintainer-claude-reviewer", "maintainer-codex-reviewer")
+        )
+        self.assertEqual(claude, codex)
+        self.assertIn("${maintainer}\n", claude)

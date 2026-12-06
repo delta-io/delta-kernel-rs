@@ -46,9 +46,9 @@ For example:
 ```rust,no_run
 # extern crate delta_kernel;
 # use delta_kernel::scan::state::ScanFile;
-# use delta_kernel::{KernelResult, Engine};
+# use delta_kernel::{Result, Engine};
 # fn perform_read(_chunk: &[ScanFile]) {}
-# fn example(scan: &delta_kernel::scan::Scan, engine: &dyn Engine) -> KernelResult<()> {
+# fn example(scan: &delta_kernel::scan::Scan, engine: &dyn Engine) -> Result<()> {
 fn collect_files(files: &mut Vec<ScanFile>, file: ScanFile) {
     files.push(file);
 }
@@ -284,15 +284,27 @@ of parsing the string map per file. The raw string map is still present.
 By default, offset-less `TIMESTAMP` partition strings are interpreted in UTC. Use
 `PartitionValuesOptions::with_timestamp_timezone` with a recognized IANA timezone or a normalized
 `+HH:MM[:SS]` or `-HH:MM[:SS]` fixed offset (`Z` means UTC) to interpret offset-less partition
-values in another timezone. The configured timezone must match the timezone used when they were
-written. An explicit offset in a partition value takes precedence. When Kernel parses the partition
-string map, this setting affects both partition pruning and returned parsed partition values.
+values in another timezone. The exact uppercase IDs `EST`, `MST`, and `HST` use fixed offsets
+`-05:00`, `-07:00`, and `-10:00`; full IANA region names preserve historical clock transitions.
+A short ID embedded in a partition value follows its IANA region. The configured timezone must
+match the timezone used when the value was written. An offset or timezone in a partition value
+takes precedence. When Kernel parses the partition string map, this setting affects both partition
+pruning and returned parsed partition values.
 
 When a checkpoint stores compatible `partitionValues_parsed`, Kernel uses those values directly
 instead of reparsing the offset-less `TIMESTAMP` partition strings with the supplied timezone. The
 `TIMESTAMP` values in that column already represent timezone-independent instants. Each value
 represents an integer number of microseconds since the Unix epoch; for example, `0` represents
 `1970-01-01T00:00:00Z` (UTC).
+
+To see whether a batch's `partitionValues_parsed` came from the checkpoint or from the string map,
+call `ScanMetadata::partition_values_source`. It returns `None` when the batch has no
+`partitionValues_parsed` column. Checkpoint values are fixed instants; derived values of
+offset-less `TIMESTAMP` strings change with the timezone. The source also depends on the scan
+configuration, because a predicate-only scan emits only the partition fields the predicate
+references. If you cache parsed partition values across scans that use different timezones, reuse a
+cached checkpoint value only when the current batch also reports a checkpoint source for the same
+emitted fields.
 
 Kernel doesn't yet support timezone-aware row transforms for `TIMESTAMP` partitions.
 `PartitionValuesOptions::with_timestamp_timezone` omits per-file row transforms when the table has
@@ -330,7 +342,8 @@ let scan = snapshot
     .build()?;
 
 for metadata in scan.scan_metadata(engine)? {
-    let metadata = metadata?; // may yield Err(KernelError::Cancelled) if cancellation stops replay
+    // Cancellation may stop replay with Error::Kernel(KernelError::Cancelled).
+    let metadata = metadata?;
     // ... process the batch ...
 }
 ```
@@ -342,7 +355,7 @@ flight.
 
 Cancellation can race with successful completion. Work already initiated may complete and its
 results may still be returned. If cancellation stops replay before completion, it surfaces as
-`KernelError::Cancelled` rather than a partial result that appears complete.
+`Error::Kernel(KernelError::Cancelled)` rather than a partial result that appears complete.
 
 Without a scan token, Kernel leaves I/O cancellation to your engine's handlers, and it does
 not check cancellation while consuming cached metadata passed to `scan_metadata_from`.

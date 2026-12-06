@@ -4,7 +4,7 @@ use std::iter;
 
 use super::action_projector::ActionProjector;
 use super::checkpoint_sidecar::read_sidecar_actions;
-use super::reader::{ReadContext, StatsRead, read_add_actions_from_amt};
+use super::reader::{AmtStatsRequest, ReadContext, StatsRead, read_add_actions_from_amt};
 use crate::actions::{
     ADD_NAME, CheckpointAction, DOMAIN_METADATA_NAME, LOG_DOMAIN_METADATA_SCHEMA,
     LOG_METADATA_SCHEMA, LOG_PROTOCOL_SCHEMA, LOG_TXN_SCHEMA, METADATA_NAME, PROTOCOL_NAME,
@@ -13,7 +13,7 @@ use crate::actions::{
 use crate::expressions::Scalar;
 use crate::log_replay::ActionsBatch;
 use crate::path::LogRoot;
-use crate::schema::{SchemaRef, StructType};
+use crate::schema::SchemaRef;
 use crate::utils::require;
 use crate::{Engine, KernelError, KernelResult, KernelResultIterator, Result};
 
@@ -35,15 +35,14 @@ const CHECKPOINT_ACTION_KINDS: &[&str] = &[
 /// itself, and `txn` and `domainMetadata` rows from the action and its sidecars of that kind. A
 /// checkpoint holds reconciled state, so `remove` rows are never produced.
 ///
-/// `stats_schema` is the physical Delta stats schema to read from the content tree's
-/// `content_stats` as `add.stats_parsed` (see [`StatsRead::try_new`] for its requirements), or
-/// `None` to read no stats.
+/// `stats_request` asks for the Delta stats to read from the content tree's `content_stats` as
+/// `add.stats_parsed` and the leaf manifests to skip, or is `None` to read no stats.
 pub(crate) fn read_checkpoint_action(
     engine: &dyn Engine,
     checkpoint: &CheckpointAction,
     log_root: &LogRoot,
     read_schema: SchemaRef,
-    stats_schema: Option<&StructType>,
+    stats_request: Option<&AmtStatsRequest<'_>>,
 ) -> Result<Box<dyn KernelResultIterator<ActionsBatch>>> {
     if let Some(other) = read_schema
         .fields()
@@ -64,7 +63,7 @@ pub(crate) fn read_checkpoint_action(
                 checkpoint,
                 log_root,
                 read_schema.clone(),
-                stats_schema,
+                stats_request,
             )?,
             PROTOCOL_NAME => inline_actions(
                 engine,
@@ -114,7 +113,7 @@ fn read_tree_adds(
     checkpoint: &CheckpointAction,
     log_root: &LogRoot,
     read_schema: SchemaRef,
-    stats_schema: Option<&StructType>,
+    stats_request: Option<&AmtStatsRequest<'_>>,
 ) -> Result<Box<dyn KernelResultIterator<ActionsBatch>>> {
     // TODO(#3320): the content tree does not yet carry partition values, so its adds would read
     // with empty `partitionValues`.
@@ -132,8 +131,8 @@ fn read_tree_adds(
         // TODO(#2866): inherit each file's commit timestamp instead of a non-zero constant.
         modification_time: 1,
         data_change: false,
-        stats: stats_schema
-            .map(|schema| StatsRead::try_new(checkpoint, schema.clone()))
+        stats: stats_request
+            .map(|request| StatsRead::try_new(checkpoint, request))
             .transpose()?,
     };
     let projector = ActionProjector::try_new(engine, ADD_NAME, ctx.add_schema(), read_schema)?;
@@ -217,7 +216,7 @@ mod tests {
         create_adaptive_metadata_table, write_sidecar,
     };
     use crate::unit_test_utils::{
-        Action, TestCancellationToken, assert_result_error_with_message, create_log_path_with_size,
+        Action, TestCancellationToken, assert_result_error_with_message,
         test_schema_flat_with_column_mapping,
     };
     use crate::{CancellationTokenRef, Error, Version};
@@ -286,7 +285,7 @@ mod tests {
                 commit_schema,
                 checkpoint_schema,
                 None,
-                false,
+                None,
             )?
             .actions
             .map(|batch| {
@@ -336,8 +335,6 @@ mod tests {
         assert_eq!(batches, commit_then_tree_batches());
     }
 
-    /// A compacted delta that starts at or before the checkpoint action's version spans it and is
-    /// never read; one that starts after it is.
     #[rstest]
     #[case::spans_checkpoint_version(
         TWO_ADDS_VERSION,
@@ -348,12 +345,13 @@ mod tests {
         TWO_ADDS_VERSION - 1,
         TWO_ADDS_VERSION,
         vec![
-            (true, strings(&["compacted.parquet"]), vec![]),
+            (true, strings(&["c.parquet"]), strings(&["a.parquet"])),
+            (true, strings(&["b.parquet"]), vec![]),
             (false, strings(&["a.parquet", "b.parquet"]), vec![]),
         ]
     )]
     #[tokio::test]
-    async fn compacted_delta_is_read_only_when_it_starts_after_checkpoint_version(
+    async fn checkpoint_action_replay_ignores_compactions(
         #[case] checkpoint_version: Version,
         #[case] compaction_start: Version,
         #[case] expected: Vec<BatchPaths>,
@@ -376,15 +374,8 @@ mod tests {
         .unwrap();
         let path = Path::from(format!("_delta_log/{name}"));
         store.put(&path, compacted.clone().into()).await.unwrap();
-        let mut log_segment = latest_log_segment(&table_root(), &engine);
-        // Listing skips compacted deltas while log compaction is disabled (#2337).
-        log_segment
-            .listed
-            .ascending_compaction_files
-            .push(create_log_path_with_size(
-                log_root().log_root().join(&name).unwrap().as_str(),
-                compacted.len() as u64,
-            ));
+        let log_segment = latest_log_segment(&table_root(), &engine);
+        assert_eq!(log_segment.listed.ascending_compaction_files.len(), 1);
 
         let batches = read_paths(
             &engine,
@@ -400,7 +391,7 @@ mod tests {
 
     #[test]
     fn tree_adds_have_constant_modification_time_and_no_data_change() {
-        let engine = SyncEngine::new_with_store(Arc::new(InMemory::new()));
+        let engine = SyncEngine::in_memory();
         let checkpoint =
             checkpoint_with_tree(&engine, &[added_data_entry("a.parquet", 1, 1, 0, 0)], 1);
 
@@ -427,7 +418,7 @@ mod tests {
 
     #[test]
     fn tree_adds_read_null_stats_and_stats_parsed() {
-        let engine = SyncEngine::new_with_store(Arc::new(InMemory::new()));
+        let engine = SyncEngine::in_memory();
         let checkpoint =
             checkpoint_with_tree(&engine, &[added_data_entry("a.parquet", 1, 5, 0, 0)], 1);
         let read_schema = schema_ref! {
@@ -537,7 +528,7 @@ mod tests {
 
     #[test]
     fn tree_adds_project_onto_a_subset_read_schema_with_removes() {
-        let engine = SyncEngine::new_with_store(Arc::new(InMemory::new()));
+        let engine = SyncEngine::in_memory();
         let checkpoint = checkpoint_with_tree(&engine, &tree_with_deleted_entry(), 1);
         let read_schema = schema_ref! {
             nullable ADD_NAME: { ..(ADD_SCHEMA.fields().filter(|f| f.name() != "stats")) },
@@ -570,7 +561,7 @@ mod tests {
 
     #[test]
     fn cancelled_read_stops() {
-        let engine = SyncEngine::new_with_store(Arc::new(InMemory::new()));
+        let engine = SyncEngine::in_memory();
         let checkpoint = checkpoint_with_tree(&engine, &tree_with_deleted_entry(), 1);
         let token: CancellationTokenRef = Arc::new(TestCancellationToken::cancelled());
         let result = read_checkpoint_action(
@@ -585,7 +576,7 @@ mod tests {
 
     #[test]
     fn partitioned_checkpoint_action_rejects_add_reads() {
-        let engine = SyncEngine::new_with_store(Arc::new(InMemory::new()));
+        let engine = SyncEngine::in_memory();
         let (_, metadata) = adaptive_metadata_pm(test_schema_flat_with_column_mapping(), &["id"]);
         let checkpoint = CheckpointAction {
             metadata,
@@ -606,7 +597,7 @@ mod tests {
 
     #[test]
     fn protocol_and_metadata_come_from_the_checkpoint_action() {
-        let engine = SyncEngine::new_with_store(Arc::new(InMemory::new()));
+        let engine = SyncEngine::in_memory();
         // The root manifest does not exist, so reading it would fail.
         let checkpoint = checkpoint_action_with_root(ROOT_PATH, 1, 1).unwrap();
         let read_schema = get_commit_schema()
@@ -696,7 +687,7 @@ mod tests {
         #[case] set_actions: SetActions,
         #[case] sidecar_row: fn(&str) -> Scalar,
     ) {
-        let engine = SyncEngine::new_with_store(Arc::new(InMemory::new()));
+        let engine = SyncEngine::in_memory();
         // The root manifest does not exist, so reading it would fail.
         let mut checkpoint = checkpoint_action_with_root(ROOT_PATH, 1, 1).unwrap();
         let sidecar = write_sidecar(
@@ -723,7 +714,7 @@ mod tests {
 
     #[test]
     fn unsupported_action_kind_errors() {
-        let engine = SyncEngine::new_with_store(Arc::new(InMemory::new()));
+        let engine = SyncEngine::in_memory();
         let checkpoint = checkpoint_action_with_root(ROOT_PATH, 1, 1).unwrap();
         let schema = get_commit_schema()
             .project(&[ADD_NAME, COMMIT_INFO_NAME])

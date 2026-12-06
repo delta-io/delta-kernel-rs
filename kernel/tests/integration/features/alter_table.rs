@@ -3,7 +3,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use delta_kernel::KernelError;
 use delta_kernel::arrow::array::{Array, Int32Array, StringArray, new_null_array};
 use delta_kernel::arrow::datatypes::DataType as ArrowDataType;
 use delta_kernel::arrow::record_batch::RecordBatch;
@@ -20,6 +19,7 @@ use delta_kernel::table_features::ColumnMappingMode;
 use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
+use delta_kernel::{Error, KernelError};
 use rstest::rstest;
 use serde_json::json;
 use test_utils::{
@@ -1185,17 +1185,31 @@ async fn empty_create_then_add_column(
     assert_eq!(v0.schema().num_fields(), 0);
     assert_eq!(max_column_id(&v0), cm_mode.map(|_| 0));
 
-    // Scans and blind appends against the empty-schema snapshot are blocked with
-    // friendly errors that point users at ALTER TABLE ADD COLUMN.
     let scan_err = v0
         .clone()
         .scan_builder()
         .build()
         .expect_err("scan_builder().build() must reject empty-schema snapshots");
+    let Error::Delta(scan_err) = scan_err else {
+        panic!("expected empty-table Delta error");
+    };
+    assert_eq!(scan_err.name(), "DELTA_READ_TABLE_WITHOUT_COLUMNS");
+    assert_eq!(scan_err.sql_state(), Some("428GU"));
+    assert_eq!(
+        scan_err
+            .parameters()
+            .iter()
+            .map(|parameter| (parameter.name(), parameter.value()))
+            .collect::<Vec<_>>(),
+        [("tableName", v0.table_root().as_str())]
+    );
+    let source = std::error::Error::source(&scan_err)
+        .unwrap()
+        .downcast_ref::<KernelError>()
+        .unwrap();
     assert!(
-        scan_err.to_string().contains("empty schema")
-            && scan_err.to_string().contains("ALTER TABLE ADD COLUMN"),
-        "scan error must point at ALTER TABLE ADD COLUMN, got: {scan_err}"
+        matches!(source.without_backtrace(), KernelError::Generic(message)
+        if message.contains("ALTER TABLE ADD COLUMN"))
     );
     let write_state_err = v0
         .clone()
@@ -2053,5 +2067,170 @@ async fn add_column_on_stale_table_leaves_schema_untouched(
         schema.field("added").unwrap().column_mapping_id(),
         expected_added_cm_id
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn alter_table_property_only_round_trips_user_and_config_props() -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let snapshot = create_table_and_load_snapshot(
+        &table_path,
+        simple_schema(),
+        engine.as_ref(),
+        &[("app.seed", "keep-me")],
+    )?;
+
+    snapshot
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .with_table_properties_added([("app.owner", "kernel"), ("DELTA.checkpointInterval", "7")])
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_committed();
+
+    let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    let props = reloaded.table_properties();
+    assert_eq!(
+        props.unknown_properties.get("app.seed").map(String::as_str),
+        Some("keep-me")
+    );
+    assert_eq!(
+        props
+            .unknown_properties
+            .get("app.owner")
+            .map(String::as_str),
+        Some("kernel")
+    );
+    assert_eq!(props.checkpoint_interval.map(|v| v.get()), Some(7));
+    Ok(())
+}
+
+#[tokio::test]
+async fn alter_table_combines_add_column_and_property_add() -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let snapshot =
+        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
+
+    snapshot
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .add_column(StructField::nullable("country", DataType::STRING))
+        .with_table_properties_added([("app.owner", "kernel")])
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_committed();
+
+    let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    assert!(reloaded.schema().contains("country"));
+    assert_eq!(
+        reloaded
+            .table_properties()
+            .unknown_properties
+            .get("app.owner")
+            .map(String::as_str),
+        Some("kernel")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn write_with_property_add_emits_metadata() -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let snapshot =
+        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
+    let mut transaction = snapshot
+        .update_table(UpdateTableOperation::Write, "test-engine", true)
+        .with_table_properties_added([("app.owner", "kernel")])
+        .build(engine.as_ref(), committer())?;
+
+    let write_context = transaction.write_state()?.write_context_builder().build()?;
+    let batch = RecordBatch::try_new(
+        Arc::new(
+            write_context
+                .logical_data_schema()
+                .as_ref()
+                .try_into_arrow()
+                .map_err(KernelError::from)?,
+        ),
+        vec![
+            Arc::new(Int32Array::from(vec![1])),
+            Arc::new(StringArray::from(vec!["a"])),
+        ],
+    )
+    .map_err(KernelError::from)?;
+    let add_metadata = engine
+        .write_parquet(&ArrowEngineData::new(batch), &write_context)
+        .await?;
+    transaction.add_files(add_metadata);
+    let post = transaction
+        .commit(engine.as_ref())?
+        .unwrap_post_commit_snapshot();
+
+    let metadata_actions = read_actions_from_commit(post.table_root(), 1, "metaData")?;
+    assert_eq!(metadata_actions.len(), 1);
+    assert_eq!(metadata_actions[0]["configuration"]["app.owner"], "kernel");
+    Ok(())
+}
+
+#[tokio::test]
+async fn alter_table_rejects_feature_enabling_property() -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let snapshot =
+        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
+
+    let result = snapshot
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .with_table_properties_added([("delta.enableChangeDataFeed", "true")])
+        .build(engine.as_ref(), committer());
+
+    assert_result_error_with_message(result, "Cannot modify the table property");
+    Ok(())
+}
+
+#[tokio::test]
+async fn alter_table_property_removal_round_trips() -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let snapshot = create_table_and_load_snapshot(
+        &table_path,
+        simple_schema(),
+        engine.as_ref(),
+        &[("app.owner", "kernel"), ("app.team", "delta")],
+    )?;
+
+    snapshot
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .with_table_properties_removed(["app.owner"])
+        .with_table_properties_added([("app.region", "eu")])
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_committed();
+
+    let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    let props = reloaded.table_properties();
+    assert!(!props.unknown_properties.contains_key("app.owner"));
+    assert_eq!(
+        props.unknown_properties.get("app.team").map(String::as_str),
+        Some("delta")
+    );
+    assert_eq!(
+        props
+            .unknown_properties
+            .get("app.region")
+            .map(String::as_str),
+        Some("eu")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn alter_table_rejects_removing_delta_property() -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let snapshot =
+        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
+
+    let result = snapshot
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .with_table_properties_removed(["DELTA.enableTypeWidening"])
+        .build(engine.as_ref(), committer());
+
+    assert_result_error_with_message(result, "Unsetting 'delta.' table properties");
     Ok(())
 }

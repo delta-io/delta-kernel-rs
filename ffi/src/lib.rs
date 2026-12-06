@@ -33,6 +33,8 @@ use {
     std::collections::HashMap, std::num::NonZero,
 };
 
+use crate::panic::catch_panic;
+
 // cbindgen doesn't understand our use of feature flags here, and by default it parses `mod handle`
 // twice. So we tell it to ignore one of the declarations to avoid double-definition errors.
 /// cbindgen:ignore
@@ -49,16 +51,19 @@ use handle::Handle;
 extern crate self as delta_kernel_ffi;
 
 mod alloc_stats;
+mod panic;
 
-#[cfg(feature = "declarative-plans")]
 pub mod checkpoint;
 pub mod column_default;
 pub mod commit_range;
 pub mod delta_types;
 mod domain_metadata;
 pub use domain_metadata::{
-    ROW_TRACKING_INITIAL_HIGH_WATER_MARK, get_domain_metadata,
-    snapshot_row_tracking_high_water_mark,
+    ClusteringColumnVisitor, ROW_TRACKING_INITIAL_HIGH_WATER_MARK, get_domain_metadata,
+    get_domain_metadata_with_correlation_id, snapshot_row_tracking_high_water_mark,
+    snapshot_row_tracking_high_water_mark_with_correlation_id, visit_clustering_columns,
+    visit_clustering_columns_with_correlation_id, visit_domain_metadata,
+    visit_domain_metadata_with_correlation_id,
 };
 pub mod engine_data;
 pub mod engine_funcs;
@@ -90,8 +95,9 @@ pub use snapshot::hint as snapshot_hint;
 pub use snapshot::{
     ExclusiveSnapshotBuilder, FfiIncrementalReplay, FfiSnapshotBuilder, free_snapshot_builder,
     get_snapshot_builder, get_snapshot_builder_from, snapshot_builder_build,
-    snapshot_builder_with_incremental_crc_replay, snapshot_builder_with_log_tail,
-    snapshot_builder_with_max_catalog_version, snapshot_builder_with_version,
+    snapshot_builder_with_correlation_id, snapshot_builder_with_incremental_crc_replay,
+    snapshot_builder_with_log_tail, snapshot_builder_with_max_catalog_version,
+    snapshot_builder_with_version,
 };
 
 #[cfg(test)]
@@ -299,7 +305,6 @@ impl KernelStringSlice {
         Ok(value.to_string())
     }
 
-    #[cfg(feature = "tracing")]
     pub(crate) fn empty() -> Self {
         KernelStringSlice {
             ptr: NonNull::<u8>::dangling().as_ptr().cast(),
@@ -1325,13 +1330,15 @@ pub unsafe extern "C" fn checkpoint_snapshot(
     engine: Handle<SharedExternEngine>,
     spec: Option<&FfiCheckpointSpec>,
 ) -> ExternResult<FfiCheckpointWriteResult> {
-    let engine_ref = unsafe { engine.as_ref() };
-    let snapshot_ref: SnapshotRef = unsafe { snapshot.clone_as_arc() };
-    let kernel_spec = spec.map(|s| s.to_kernel());
-    let result = snapshot_ref
-        .checkpoint(engine_ref.engine().as_ref(), kernel_spec.as_ref())
-        .map(|(result, updated)| FfiCheckpointWriteResult::from_kernel(result, updated));
-    unsafe { result.into_extern_result(&engine_ref) }
+    let result = catch_panic(|| {
+        let engine_ref = unsafe { engine.as_ref() };
+        let snapshot_ref: SnapshotRef = unsafe { snapshot.clone_as_arc() };
+        let kernel_spec = spec.map(|s| s.to_kernel());
+        snapshot_ref
+            .checkpoint(engine_ref.engine().as_ref(), kernel_spec.as_ref())
+            .map(|(result, updated)| FfiCheckpointWriteResult::from_kernel(result, updated))
+    });
+    unsafe { result.into_extern_result(&engine.as_ref()) }
 }
 
 /// Publish unpublished catalog commits on a catalog-managed snapshot.
@@ -1357,11 +1364,13 @@ pub unsafe extern "C" fn snapshot_publish_with_committer(
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<Handle<SharedSnapshot>> {
     let engine_ref = unsafe { engine.as_ref() };
-    let snapshot_ref: SnapshotRef = unsafe { snapshot.clone_as_arc() };
     let committer = unsafe { committer.into_inner() };
-    let result = snapshot_ref
-        .publish(engine_ref.engine().as_ref(), committer.as_ref())
-        .map(|updated| updated.into());
+    let result = catch_panic(move || {
+        let snapshot_ref: SnapshotRef = unsafe { snapshot.clone_as_arc() };
+        snapshot_ref
+            .publish(engine_ref.engine().as_ref(), committer.as_ref())
+            .map(|updated| updated.into())
+    });
     unsafe { result.into_extern_result(&engine_ref) }
 }
 
@@ -1393,24 +1402,27 @@ pub unsafe extern "C" fn snapshot_timestamp(
     snapshot: Handle<SharedSnapshot>,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<i64> {
-    let engine_ref = unsafe { engine.as_ref() };
-    let snapshot = unsafe { snapshot.as_ref() };
-    let result = snapshot
-        .reader()
-        .get_timestamp(engine_ref.engine().as_ref());
-    unsafe { result.into_extern_result(&engine_ref) }
+    let result = catch_panic(|| {
+        let engine_ref = unsafe { engine.as_ref() };
+        let snapshot = unsafe { snapshot.as_ref() };
+        snapshot
+            .reader()
+            .get_timestamp(engine_ref.engine().as_ref())
+    });
+    unsafe { result.into_extern_result(&engine.as_ref()) }
 }
 
-/// Statistics for the commit files selected to replay a snapshot's log segment.
+/// Statistics for the original commit files in a snapshot's log segment.
 ///
-/// Includes published and staged commits, and selected compactions in place of covered commits.
-/// Excludes checkpoints, sidecars, CRCs, and commits retained only for timestamp lookup.
+/// Includes published and staged commits after the checkpoint. Excludes log compactions, even
+/// when scans read them in place of the commits they cover, as well as checkpoints, sidecars,
+/// CRCs, and commits retained only for timestamp lookup.
 #[derive(Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct FfiLogSegmentStats {
-    /// Number of selected commit files, counting each selected compaction as one file.
+    /// Number of original commit files.
     pub num_commit_files: u64,
-    /// Sum of the selected commit file sizes in bytes.
+    /// Sum of the original commit file sizes in bytes.
     pub total_commit_file_bytes: u64,
 }
 
@@ -1423,7 +1435,7 @@ impl From<LogSegmentStats> for FfiLogSegmentStats {
     }
 }
 
-/// Returns selected replay commit file statistics from `snapshot` without I/O.
+/// Returns original commit file statistics from `snapshot` without I/O.
 ///
 /// Borrows both handles. Uses `engine` only to allocate errors. The returned value needs no
 /// release. Returns zero counts and bytes when a checkpoint covers the entire snapshot.
@@ -1431,6 +1443,8 @@ impl From<LogSegmentStats> for FfiLogSegmentStats {
 /// # Errors
 ///
 /// Returns an error if the total commit file size exceeds `u64::MAX`.
+/// Returns [`OriginalCommitsUnavailable`](crate::error::FFIKernelError::OriginalCommitsUnavailable)
+/// when the hint omits required original commits.
 ///
 /// # Safety
 ///
@@ -1440,10 +1454,11 @@ pub unsafe extern "C" fn snapshot_log_segment_stats(
     snapshot: Handle<SharedSnapshot>,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<FfiLogSegmentStats> {
-    let engine_ref = unsafe { engine.as_ref() };
-    let snapshot = unsafe { snapshot.as_ref() };
-    let result = snapshot.log_segment_stats().map(FfiLogSegmentStats::from);
-    unsafe { result.into_extern_result(&engine_ref) }
+    let result = catch_panic(|| {
+        let snapshot = unsafe { snapshot.as_ref() };
+        snapshot.log_segment_stats().map(FfiLogSegmentStats::from)
+    });
+    unsafe { result.into_extern_result(&engine.as_ref()) }
 }
 
 /// File-level statistics for a snapshot, sourced from the snapshot's CRC.

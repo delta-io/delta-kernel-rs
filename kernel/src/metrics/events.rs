@@ -25,6 +25,7 @@ use tracing::span::Attributes;
 use tracing::warn;
 use uuid::Uuid;
 
+use super::ScanPlanReport;
 use crate::log_segment::LogSegment;
 
 // ====================================================================
@@ -89,6 +90,42 @@ impl fmt::Display for MetricId {
 // MetricEvent
 // ====================================================================
 
+/// Context attached to a metric event, owned independently of the emitting thread.
+///
+/// The operation ID identifies a Kernel operation. A caller-supplied correlation ID joins it to
+/// the caller's request; handler operations without caller context leave it unset. Table identity
+/// is optional when the operation does not know the table or fails before reading its metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetricContext {
+    /// Identifier of the Kernel operation that produced this event.
+    pub operation_id: MetricId,
+    /// Opaque identifier supplied by the caller.
+    pub correlation_id: Option<Arc<str>>,
+    /// Delta table identifier from `Metadata.id`, when known.
+    pub table_id: Option<Arc<str>>,
+    /// Table-root URL, when known.
+    pub table_path: Option<Arc<str>>,
+}
+
+impl MetricContext {
+    /// Create a context for an operation, without caller or table identifiers.
+    pub fn new(operation_id: MetricId) -> Self {
+        Self {
+            operation_id,
+            correlation_id: None,
+            table_id: None,
+            table_path: None,
+        }
+    }
+
+    pub(crate) fn from_attrs(attrs: &Attributes<'_>) -> Self {
+        Self {
+            correlation_id: correlation_id_from_attrs(attrs),
+            ..Self::new(MetricId::from_attrs(attrs))
+        }
+    }
+}
+
 /// Metric events emitted during Delta Kernel operations.
 #[derive(Debug, Clone)]
 pub enum MetricEvent {
@@ -101,11 +138,17 @@ pub enum MetricEvent {
     TransactionCommitSuccess(TransactionCommitSuccess),
     TransactionCommitFailure(TransactionCommitFailure),
     DomainMetadataLoadSuccess(DomainMetadataLoadSuccess),
-    DomainMetadataLoadFailure,
+    DomainMetadataLoadFailure {
+        /// Context of the failed read.
+        ctx: MetricContext,
+    },
     SetTransactionLoadSuccess(SetTransactionLoadSuccess),
-    SetTransactionLoadFailure,
+    SetTransactionLoadFailure {
+        /// Context of the failed lookup.
+        ctx: MetricContext,
+    },
     CrcReadSuccess(CrcReadSuccess),
-    CrcReadFailure,
+    CrcReadFailure(CrcReadFailure),
     LastCheckpointReadCompleted(LastCheckpointReadCompleted),
     CheckpointWriteSuccess(CheckpointWriteSuccess),
     CheckpointWriteFailure(CheckpointWriteFailure),
@@ -114,17 +157,52 @@ pub enum MetricEvent {
     JsonReadCompleted(JsonReadCompleted),
     ParquetReadCompleted(ParquetReadCompleted),
     ScanMetadataCompleted(ScanMetadataCompleted),
+    ScanPlanGenerationCompleted(ScanPlanReport),
     StorageListCompleted(StorageListCompleted),
     StorageReadCompleted(StorageReadCompleted),
     StorageCopyCompleted(StorageCopyCompleted),
 }
 
 impl MetricEvent {
+    /// Return the context carried by this event, including failure outcomes.
+    pub fn context(&self) -> &MetricContext {
+        match self {
+            Self::LogSegmentLoadSuccess(event) => &event.ctx,
+            Self::LogSegmentLoadFailure(event) => &event.ctx,
+            Self::ProtocolMetadataLoadSuccess(event) => &event.ctx,
+            Self::ProtocolMetadataLoadFailure(event) => &event.ctx,
+            Self::SnapshotBuildSuccess(event) => &event.ctx,
+            Self::SnapshotBuildFailure(event) => &event.ctx,
+            Self::TransactionCommitSuccess(event) => &event.ctx,
+            Self::TransactionCommitFailure(event) => &event.ctx,
+            Self::DomainMetadataLoadSuccess(event) => &event.ctx,
+            Self::SetTransactionLoadSuccess(event) => &event.ctx,
+            Self::CrcReadSuccess(event) => &event.ctx,
+            Self::CrcReadFailure(event) => &event.ctx,
+            Self::LastCheckpointReadCompleted(event) => &event.ctx,
+            Self::CheckpointWriteSuccess(event) => &event.ctx,
+            Self::CheckpointWriteFailure(event) => &event.ctx,
+            Self::ChecksumWriteSuccess(event) => &event.ctx,
+            Self::ChecksumWriteFailure(event) => &event.ctx,
+            Self::JsonReadCompleted(event) => &event.ctx,
+            Self::ParquetReadCompleted(event) => &event.ctx,
+            Self::ScanMetadataCompleted(event) => &event.ctx,
+            Self::ScanPlanGenerationCompleted(event) => &event.ctx,
+            Self::StorageListCompleted(event) => &event.ctx,
+            Self::StorageReadCompleted(event) => &event.ctx,
+            Self::StorageCopyCompleted(event) => &event.ctx,
+            Self::DomainMetadataLoadFailure { ctx } | Self::SetTransactionLoadFailure { ctx } => {
+                ctx
+            }
+        }
+    }
+
     /// Set the wall-clock duration on lifecycle events.
     pub(crate) fn set_duration_if_applicable(&mut self, d: Duration) {
         match self {
             // Lifecycle events receive elapsed time from the tracing layer.
             Self::SnapshotBuildSuccess(e) => e.set_duration(d),
+            Self::SnapshotBuildFailure(e) => e.duration = d,
             Self::TransactionCommitSuccess(e) => e.set_duration(d),
             Self::DomainMetadataLoadSuccess(e) => e.set_duration(d),
             Self::SetTransactionLoadSuccess(e) => e.set_duration(d),
@@ -135,23 +213,23 @@ impl MetricEvent {
             Self::ChecksumWriteSuccess(e) => e.duration = d,
             Self::ChecksumWriteFailure(e) => e.duration = d,
 
-            // Emit-based success events set their duration as a creation attribute, so the
-            // span-close hook must not overwrite it.
+            // Emit-based events already carry their duration, so the span-close hook must not
+            // overwrite it.
             Self::LogSegmentLoadSuccess(_)
+            | Self::LogSegmentLoadFailure(_)
             | Self::ProtocolMetadataLoadSuccess(_)
+            | Self::ProtocolMetadataLoadFailure(_)
             | Self::ScanMetadataCompleted(_)
+            | Self::ScanPlanGenerationCompleted(_)
             | Self::StorageListCompleted(_)
             | Self::StorageReadCompleted(_)
             | Self::StorageCopyCompleted(_) => {}
 
             // These failure events carry no duration.
-            Self::LogSegmentLoadFailure(_)
-            | Self::ProtocolMetadataLoadFailure(_)
-            | Self::SnapshotBuildFailure(_)
-            | Self::TransactionCommitFailure(_)
-            | Self::DomainMetadataLoadFailure
-            | Self::SetTransactionLoadFailure
-            | Self::CrcReadFailure => {}
+            Self::TransactionCommitFailure(_)
+            | Self::DomainMetadataLoadFailure { .. }
+            | Self::SetTransactionLoadFailure { .. }
+            | Self::CrcReadFailure(_) => {}
 
             // Read events have no duration field.
             Self::JsonReadCompleted(_) | Self::ParquetReadCompleted(_) => {}
@@ -172,6 +250,7 @@ impl MetricEvent {
             Self::ProtocolMetadataLoadSuccess(_) => Err(ProtocolMetadataLoadSuccess::SPAN_NAME),
             Self::SetTransactionLoadSuccess(_) => Err(SetTransactionLoadSuccess::SPAN_NAME),
             Self::LastCheckpointReadCompleted(_) => Err(LastCheckpointReadCompleted::SPAN_NAME),
+            Self::ScanPlanGenerationCompleted(_) => Err(ScanPlanReport::SPAN_NAME),
             Self::ScanMetadataCompleted(_) => Err(ScanMetadataCompleted::SPAN_NAME),
             Self::JsonReadCompleted(_) => Err(JsonReadCompleted::SPAN_NAME),
             Self::ParquetReadCompleted(_) => Err(ParquetReadCompleted::SPAN_NAME),
@@ -184,9 +263,9 @@ impl MetricEvent {
             Self::ProtocolMetadataLoadFailure(_) => Err(ProtocolMetadataLoadSuccess::SPAN_NAME),
             Self::SnapshotBuildFailure(_) => Err(SnapshotBuildSuccess::SPAN_NAME),
             Self::TransactionCommitFailure(_) => Err(TransactionCommitSuccess::SPAN_NAME),
-            Self::DomainMetadataLoadFailure => Err(DomainMetadataLoadSuccess::SPAN_NAME),
-            Self::SetTransactionLoadFailure => Err(SetTransactionLoadSuccess::SPAN_NAME),
-            Self::CrcReadFailure => Err(CrcReadSuccess::SPAN_NAME),
+            Self::DomainMetadataLoadFailure { .. } => Err(DomainMetadataLoadSuccess::SPAN_NAME),
+            Self::SetTransactionLoadFailure { .. } => Err(SetTransactionLoadSuccess::SPAN_NAME),
+            Self::CrcReadFailure(_) => Err(CrcReadSuccess::SPAN_NAME),
             Self::CheckpointWriteFailure(_) => Err(CheckpointWriteSuccess::SPAN_NAME),
             Self::ChecksumWriteFailure(_) => Err(ChecksumWriteSuccess::SPAN_NAME),
         }
@@ -207,6 +286,7 @@ impl MetricEvent {
             Self::LastCheckpointReadCompleted(_) => Err(LastCheckpointReadCompleted::SPAN_NAME),
             Self::CheckpointWriteSuccess(_) => Err(CheckpointWriteSuccess::SPAN_NAME),
             Self::ChecksumWriteSuccess(_) => Err(ChecksumWriteSuccess::SPAN_NAME),
+            Self::ScanPlanGenerationCompleted(_) => Err(ScanPlanReport::SPAN_NAME),
             Self::ScanMetadataCompleted(_) => Err(ScanMetadataCompleted::SPAN_NAME),
             Self::JsonReadCompleted(_) => Err(JsonReadCompleted::SPAN_NAME),
             Self::ParquetReadCompleted(_) => Err(ParquetReadCompleted::SPAN_NAME),
@@ -219,9 +299,9 @@ impl MetricEvent {
             Self::ProtocolMetadataLoadFailure(_) => Err(ProtocolMetadataLoadSuccess::SPAN_NAME),
             Self::SnapshotBuildFailure(_) => Err(SnapshotBuildSuccess::SPAN_NAME),
             Self::TransactionCommitFailure(_) => Err(TransactionCommitSuccess::SPAN_NAME),
-            Self::DomainMetadataLoadFailure => Err(DomainMetadataLoadSuccess::SPAN_NAME),
-            Self::SetTransactionLoadFailure => Err(SetTransactionLoadSuccess::SPAN_NAME),
-            Self::CrcReadFailure => Err(CrcReadSuccess::SPAN_NAME),
+            Self::DomainMetadataLoadFailure { .. } => Err(DomainMetadataLoadSuccess::SPAN_NAME),
+            Self::SetTransactionLoadFailure { .. } => Err(SetTransactionLoadSuccess::SPAN_NAME),
+            Self::CrcReadFailure(_) => Err(CrcReadSuccess::SPAN_NAME),
             Self::CheckpointWriteFailure(_) => Err(CheckpointWriteSuccess::SPAN_NAME),
             Self::ChecksumWriteFailure(_) => Err(ChecksumWriteSuccess::SPAN_NAME),
         }
@@ -232,14 +312,26 @@ impl MetricEvent {
             return e.record_str(name, value);
         }
         if name == "failure_reason" {
+            let crc_ids = match self {
+                Self::CrcReadSuccess(e) => Some(e.ctx.clone()),
+                Self::CrcReadFailure(e) => Some(e.ctx.clone()),
+                _ => None,
+            };
+            if let Some(ctx) = crc_ids {
+                let reason = value.parse::<CrcReadFailureReason>();
+                *self = Self::CrcReadFailure(CrcReadFailure {
+                    ctx,
+                    reason: reason.unwrap_or(CrcReadFailureReason::Error),
+                });
+                return reason.map(|_| ()).map_err(|_| CrcReadSuccess::SPAN_NAME);
+            }
             if let Self::TransactionCommitSuccess(e) = self {
-                let operation_id = e.operation_id;
+                let ctx = e.ctx.clone();
                 let table_type = e.table_type;
-                let correlation_id = e.correlation_id.take();
+
                 *self = Self::TransactionCommitFailure(TransactionCommitFailure {
-                    operation_id,
+                    ctx,
                     table_type,
-                    correlation_id,
                     reason: value.parse().unwrap_or_else(|e| {
                         warn!("Invalid failure_reason '{value}' on span: {e}. Using Error.");
                         CommitFailureReason::Error
@@ -260,36 +352,38 @@ impl MetricEvent {
     pub(crate) fn into_failure(self) -> Self {
         match self {
             Self::LogSegmentLoadSuccess(e) => Self::LogSegmentLoadFailure(LogSegmentLoadFailure {
-                operation_id: e.operation_id,
+                ctx: e.ctx,
                 table_type: e.table_type,
-                correlation_id: e.correlation_id,
                 load_type: e.load_type,
+                duration: e.duration,
             }),
             Self::ProtocolMetadataLoadSuccess(e) => {
                 Self::ProtocolMetadataLoadFailure(ProtocolMetadataLoadFailure {
-                    operation_id: e.operation_id,
+                    ctx: e.ctx,
                     table_type: e.table_type,
-                    correlation_id: e.correlation_id,
                     load_type: e.load_type,
+                    duration: e.duration,
                 })
             }
             Self::SnapshotBuildSuccess(e) => Self::SnapshotBuildFailure(SnapshotBuildFailure {
-                operation_id: e.operation_id,
+                ctx: e.ctx,
                 table_type: e.table_type,
-                correlation_id: e.correlation_id,
                 load_type: e.load_type,
+                duration: e.duration,
             }),
             Self::TransactionCommitSuccess(e) => {
                 Self::TransactionCommitFailure(TransactionCommitFailure {
-                    operation_id: e.operation_id,
+                    ctx: e.ctx,
                     table_type: e.table_type,
-                    correlation_id: e.correlation_id,
                     reason: CommitFailureReason::Error,
                 })
             }
-            Self::DomainMetadataLoadSuccess(_) => Self::DomainMetadataLoadFailure,
-            Self::SetTransactionLoadSuccess(_) => Self::SetTransactionLoadFailure,
-            Self::CrcReadSuccess(_) => Self::CrcReadFailure,
+            Self::DomainMetadataLoadSuccess(e) => Self::DomainMetadataLoadFailure { ctx: e.ctx },
+            Self::SetTransactionLoadSuccess(e) => Self::SetTransactionLoadFailure { ctx: e.ctx },
+            Self::CrcReadSuccess(e) => Self::CrcReadFailure(CrcReadFailure {
+                ctx: e.ctx,
+                reason: CrcReadFailureReason::Error,
+            }),
             Self::LastCheckpointReadCompleted(mut e) => {
                 if e.outcome == LastCheckpointReadOutcome::Unknown {
                     e.outcome = LastCheckpointReadOutcome::Error;
@@ -298,11 +392,16 @@ impl MetricEvent {
             }
             Self::CheckpointWriteSuccess(e) => {
                 Self::CheckpointWriteFailure(CheckpointWriteFailure {
+                    ctx: e.ctx,
+                    version: e.version,
                     mode: e.mode,
                     duration: e.duration,
+                    processing_stats: e.processing_stats,
+                    output_stats: e.output_stats,
                 })
             }
             Self::ChecksumWriteSuccess(e) => Self::ChecksumWriteFailure(ChecksumWriteFailure {
+                ctx: e.ctx,
                 resolution_mode: e.resolution_mode,
                 duration: e.duration,
             }),
@@ -313,14 +412,15 @@ impl MetricEvent {
             | Self::ProtocolMetadataLoadFailure(_)
             | Self::SnapshotBuildFailure(_)
             | Self::TransactionCommitFailure(_)
-            | Self::DomainMetadataLoadFailure
-            | Self::SetTransactionLoadFailure
-            | Self::CrcReadFailure
+            | Self::DomainMetadataLoadFailure { .. }
+            | Self::SetTransactionLoadFailure { .. }
+            | Self::CrcReadFailure(_)
             | Self::CheckpointWriteFailure(_)
             | Self::ChecksumWriteFailure(_)
             | Self::JsonReadCompleted(_)
             | Self::ParquetReadCompleted(_)
             | Self::ScanMetadataCompleted(_)
+            | Self::ScanPlanGenerationCompleted(_)
             | Self::StorageListCompleted(_)
             | Self::StorageReadCompleted(_)
             | Self::StorageCopyCompleted(_)) => e,
@@ -340,11 +440,17 @@ impl fmt::Display for MetricEvent {
             Self::TransactionCommitSuccess(e) => e.fmt(f),
             Self::TransactionCommitFailure(e) => e.fmt(f),
             Self::DomainMetadataLoadSuccess(e) => e.fmt(f),
-            Self::DomainMetadataLoadFailure => f.write_str("DomainMetadataLoadFailure"),
+            Self::DomainMetadataLoadFailure { ctx } => {
+                write!(
+                    f,
+                    "DomainMetadataLoadFailure(operation_id={}, correlation_id={:?})",
+                    ctx.operation_id, ctx.correlation_id
+                )
+            }
             Self::SetTransactionLoadSuccess(e) => e.fmt(f),
-            Self::SetTransactionLoadFailure => f.write_str("SetTransactionLoadFailure"),
+            Self::SetTransactionLoadFailure { .. } => f.write_str("SetTransactionLoadFailure"),
             Self::CrcReadSuccess(e) => e.fmt(f),
-            Self::CrcReadFailure => f.write_str("CrcReadFailure"),
+            Self::CrcReadFailure(e) => e.fmt(f),
             Self::LastCheckpointReadCompleted(e) => e.fmt(f),
             Self::CheckpointWriteSuccess(e) => e.fmt(f),
             Self::CheckpointWriteFailure(e) => e.fmt(f),
@@ -353,6 +459,7 @@ impl fmt::Display for MetricEvent {
             Self::JsonReadCompleted(e) => e.fmt(f),
             Self::ParquetReadCompleted(e) => e.fmt(f),
             Self::ScanMetadataCompleted(e) => e.fmt(f),
+            Self::ScanPlanGenerationCompleted(e) => write!(f, "ScanPlanGenerationCompleted({e})"),
             Self::StorageListCompleted(e) => e.fmt(f),
             Self::StorageReadCompleted(e) => e.fmt(f),
             Self::StorageCopyCompleted(e) => e.fmt(f),
@@ -376,7 +483,7 @@ pub enum CheckpointWriteOutcome {
 /// Checkpoint format and sidecar-writing mode selected during a checkpoint call.
 ///
 /// The mode is retained if preparation or writing fails. It describes the selected work;
-/// [`CheckpointWriteStats::num_sidecars`] reports how many sidecars were actually written.
+/// [`CheckpointOutputStats::num_sidecars_written`] reports how many sidecar writes succeeded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, EnumString, StrumDisplay, AsRefStr, IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
 pub enum CheckpointWriteMode {
@@ -392,8 +499,15 @@ pub enum CheckpointWriteMode {
 }
 
 /// A [`crate::Snapshot::checkpoint`] call wrote a checkpoint or reported that one already exists.
+///
+/// [`CheckpointWriteOutcome::Written`] reports completed processing and output. An early
+/// [`CheckpointWriteOutcome::AlreadyExists`] reports zero processing and output values;
+/// an `AlreadyExists` return after processing starts retains the work performed.
 #[derive(Debug, Clone)]
 pub struct CheckpointWriteSuccess {
+    pub ctx: MetricContext,
+    /// Snapshot version being checkpointed.
+    pub version: u64,
     /// Whether the call wrote checkpoint data or reported that a checkpoint already exists.
     pub outcome: CheckpointWriteOutcome,
     /// Selected write mode, or [`CheckpointWriteMode::NotAttempted`] for an early return.
@@ -403,61 +517,179 @@ pub struct CheckpointWriteSuccess {
     /// Hint publication and returned snapshot construction are excluded. Calls that return
     /// before checkpoint data completion report elapsed time through that return.
     pub duration: Duration,
+    /// Work performed while producing checkpoint batches, including on an AlreadyExists return.
+    pub processing_stats: CheckpointProcessingStats,
+    /// Output work performed, including on an AlreadyExists return after writing starts.
+    pub output_stats: CheckpointOutputStats,
 }
 
 /// A [`crate::Snapshot::checkpoint`] call returned an error.
 ///
-/// Checkpoint data may have been written before hint publication or snapshot construction failed.
+/// Processing and output metrics retain work performed before the error and are zero for
+/// preflight failures. If hint publication or returned snapshot construction fails after checkpoint
+/// data completion, the failure event retains the completed processing and output metrics.
 #[derive(Debug, Clone)]
 pub struct CheckpointWriteFailure {
+    pub ctx: MetricContext,
+    /// Snapshot version being checkpointed.
+    pub version: u64,
     /// Selected write mode, preserved through the failure.
     pub mode: CheckpointWriteMode,
     /// Elapsed time through checkpoint data completion or an earlier error.
     ///
     /// Uses the same timing boundary as [`CheckpointWriteSuccess::duration`].
     pub duration: Duration,
+    /// Work performed before the error.
+    pub processing_stats: CheckpointProcessingStats,
+    /// Output work performed before the error, including successful writes before verification
+    /// fails.
+    pub output_stats: CheckpointOutputStats,
 }
 
-/// Size and action counts from a successful checkpoint write, excluding `_last_checkpoint`.
+/// Processing times and input action counts for one [`crate::Snapshot::checkpoint`] attempt.
+///
+/// Timers follow batch processing order: input, reconciliation, statistics transforms, then output
+/// preparation. Each measures elapsed time, including engine work and waits, but excludes pulls
+/// from earlier stages. Background prefetch may overlap these stages.
+///
+/// These timings exclude Parquet encoding, output writes, and `_last_checkpoint` publication.
+/// Their sum does not represent the total checkpoint duration. Unreached stages report zero;
+/// failures retain measurements accumulated before the error.
+///
+/// Action counts are taken before reconciliation and include discarded actions. If processing
+/// fails, counts include the entire received batch. Counts exclude actions generated for the new
+/// checkpoint, such as checkpoint metadata and sidecar references.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CheckpointProcessingStats {
+    /// Time setting up and consuming input from original commit files.
+    /// Includes reads, decoding, waits, and final or failing iterator calls.
+    pub log_tail_input_duration: Duration,
+
+    /// Time setting up and consuming the previous checkpoint and its sidecars.
+    /// Includes schema/footer reads, sidecar-reference extraction, decoding, waits, and final
+    /// or failing iterator calls. Includes JSON main checkpoints as well as Parquet input.
+    pub checkpoint_input_duration: Duration,
+
+    /// Time reconciling input actions and building selection vectors.
+    pub reconciliation_duration: Duration,
+
+    /// Time evaluating statistics and partition-value transforms for checkpoint output.
+    /// Reuses or converts existing statistics.
+    pub stats_transform_duration: Duration,
+
+    /// Time applying selection vectors to transformed batches.
+    ///
+    /// With sidecars, also includes projecting and filtering file and non-file actions into
+    /// separate batches, and buffering non-file batches for the main checkpoint.
+    pub output_preparation_duration: Duration,
+
+    /// Input Delta log actions from original commit files after the previous checkpoint,
+    /// or from version zero when there is no previous checkpoint.
+    pub num_actions_from_log_tail: u64,
+
+    /// Input Delta log actions from the previous checkpoint and its sidecars.
+    /// Zero when there is no previous checkpoint.
+    pub num_actions_from_checkpoint: u64,
+}
+
+/// Output work performed by one checkpoint attempt, retained on failures and AlreadyExists returns.
+///
+/// Timings measure elapsed time, including waits. They exclude `_last_checkpoint` publication.
+/// Byte and sidecar counts include only successful Parquet write calls, even if size verification
+/// subsequently fails. Bytes uploaded by a failing call are not available from the engine API.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CheckpointOutputStats {
+    /// Parquet writer time, excluding pulls from its input iterator. Includes failing write calls.
+    pub parquet_write_duration: Duration,
+    /// Time querying storage metadata and verifying written file sizes, including failures.
+    pub verification_duration: Duration,
+    /// Sum of sizes returned by successful Parquet writes of the main checkpoint and new sidecars.
+    pub bytes_written: u64,
+    /// Sidecars whose Parquet write calls returned successfully.
+    pub num_sidecars_written: u64,
+}
+
+/// Contents of a completed checkpoint, including referenced sidecars and excluding
+/// `_last_checkpoint`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CheckpointWriteStats {
-    /// Combined byte size of the main checkpoint and all sidecar files.
-    pub bytes_written: u64,
-    /// Active Add-file actions written after reconciliation.
+    /// Main checkpoint size plus every referenced sidecar's size.
+    pub size_in_bytes: u64,
+    /// Active Add actions across the completed checkpoint.
     pub num_add_files: u64,
-    /// Retained Remove-file tombstones written, excluding expired tombstones.
+    /// Retained Remove actions across the completed checkpoint.
     pub num_remove_files: u64,
-    /// All emitted actions across the main checkpoint and sidecars, including metadata and
+    /// Action rows across the main checkpoint and referenced sidecars, including metadata and
     /// sidecar references. This is not the sum of Add and Remove counts.
     pub num_actions: u64,
-    /// Actual sidecar files written; zero when none were produced.
+    /// Total sidecars referenced by the completed checkpoint.
     pub num_sidecars: u64,
 }
 
 impl CheckpointWriteSuccess {
     pub(crate) const SPAN_NAME: &'static str = "snap.checkpoint";
 
-    pub(crate) fn from_attrs(_attrs: &Attributes<'_>) -> Self {
-        Self {
+    pub(crate) fn from_attrs(attrs: &Attributes<'_>) -> Self {
+        let mut event = Self {
+            ctx: MetricContext {
+                ..MetricContext::new(MetricId::nil())
+            },
+            version: 0,
             outcome: CheckpointWriteOutcome::Written {
                 stats: CheckpointWriteStats::default(),
             },
             mode: CheckpointWriteMode::NotAttempted,
             duration: Duration::ZERO,
-        }
+            processing_stats: CheckpointProcessingStats::default(),
+            output_stats: CheckpointOutputStats::default(),
+        };
+        attrs.record(&mut event);
+        event
     }
 
     fn record_u64(&mut self, name: &str, value: u64) -> Result<(), &'static str> {
-        if name == "duration_ns" {
-            self.duration = Duration::from_nanos(value);
-            return Ok(());
+        match name {
+            "version" => self.version = value,
+            "duration_ns" => self.duration = Duration::from_nanos(value),
+            "log_tail_input_duration_ns" => {
+                self.processing_stats.log_tail_input_duration = Duration::from_nanos(value)
+            }
+            "checkpoint_input_duration_ns" => {
+                self.processing_stats.checkpoint_input_duration = Duration::from_nanos(value)
+            }
+            "reconciliation_duration_ns" => {
+                self.processing_stats.reconciliation_duration = Duration::from_nanos(value)
+            }
+            "stats_transform_duration_ns" => {
+                self.processing_stats.stats_transform_duration = Duration::from_nanos(value)
+            }
+            "output_preparation_duration_ns" => {
+                self.processing_stats.output_preparation_duration = Duration::from_nanos(value)
+            }
+            "num_actions_from_log_tail" => self.processing_stats.num_actions_from_log_tail = value,
+            "num_actions_from_checkpoint" => {
+                self.processing_stats.num_actions_from_checkpoint = value
+            }
+            "parquet_write_duration_ns" => {
+                self.output_stats.parquet_write_duration = Duration::from_nanos(value)
+            }
+            "verification_duration_ns" => {
+                self.output_stats.verification_duration = Duration::from_nanos(value)
+            }
+            "bytes_written" => self.output_stats.bytes_written = value,
+            "num_sidecars_written" => self.output_stats.num_sidecars_written = value,
+            _ => return self.record_write_stats(name, value),
         }
+        Ok(())
+    }
+
+    fn record_write_stats(&mut self, name: &str, value: u64) -> Result<(), &'static str> {
         let mut stats = match self.outcome {
             CheckpointWriteOutcome::Written { stats } => stats,
             _ => CheckpointWriteStats::default(),
         };
         match name {
-            "bytes_written" => stats.bytes_written = value,
+            "size_in_bytes" => stats.size_in_bytes = value,
             "num_add_files" => stats.num_add_files = value,
             "num_remove_files" => stats.num_remove_files = value,
             "num_actions" => stats.num_actions = value,
@@ -480,12 +712,33 @@ impl CheckpointWriteSuccess {
     }
 }
 
+impl Visit for CheckpointWriteSuccess {
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        if field.name() == "version" {
+            self.version = value;
+        }
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        if let Some(id) = record_operation_id(field, value, Self::SPAN_NAME) {
+            self.ctx.operation_id = id;
+        }
+    }
+}
+
 impl fmt::Display for CheckpointWriteSuccess {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "CheckpointWriteSuccess(outcome={}, mode={}, duration={:?}",
-            self.outcome, self.mode, self.duration,
+            "CheckpointWriteSuccess(id={}, version={}, outcome={}, mode={}, \
+             duration={:?}, processing_stats={:?}, output_stats={:?}",
+            self.ctx.operation_id,
+            self.version,
+            self.outcome,
+            self.mode,
+            self.duration,
+            self.processing_stats,
+            self.output_stats,
         )?;
         if let CheckpointWriteOutcome::Written { stats } = self.outcome {
             write!(f, ", stats={stats:?}")?;
@@ -498,8 +751,14 @@ impl fmt::Display for CheckpointWriteFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "CheckpointWriteFailure(mode={}, duration={:?})",
-            self.mode, self.duration,
+            "CheckpointWriteFailure(id={}, version={}, mode={}, \
+             duration={:?}, processing_stats={:?}, output_stats={:?})",
+            self.ctx.operation_id,
+            self.version,
+            self.mode,
+            self.duration,
+            self.processing_stats,
+            self.output_stats,
         )
     }
 }
@@ -593,10 +852,7 @@ where
 /// All fields are set at emit time (creation attrs).
 #[derive(Debug, Clone)]
 pub struct LogSegmentLoadSuccess {
-    pub operation_id: MetricId,
-    /// Opaque, caller-supplied id for joining this operation's metric events to the caller's
-    /// own request or operation id.
-    pub correlation_id: Option<Arc<str>>,
+    pub ctx: MetricContext,
     pub table_type: TableType,
     pub load_type: LogSegmentLoadType,
     pub num_commit_files: u64,
@@ -625,8 +881,10 @@ impl LogSegmentLoadSuccess {
     /// The default seed [`Self::from_attrs`] populates from span fields.
     fn empty() -> Self {
         Self {
-            operation_id: MetricId::nil(),
-            correlation_id: None,
+            ctx: MetricContext {
+                correlation_id: None,
+                ..MetricContext::new(MetricId::nil())
+            },
             table_type: TableType::from_catalog_managed(false),
             load_type: LogSegmentLoadType::default(),
             num_commit_files: 0,
@@ -653,7 +911,9 @@ impl Visit for LogSegmentLoadSuccess {
 
     fn record_str(&mut self, field: &Field, value: &str) {
         match field.name() {
-            CORRELATION_ID_FIELD if !value.is_empty() => self.correlation_id = Some(value.into()),
+            CORRELATION_ID_FIELD if !value.is_empty() => {
+                self.ctx.correlation_id = Some(value.into())
+            }
             "load_type" => self.load_type = LogSegmentLoadType::parse_or_unknown(value),
             _ => {}
         }
@@ -677,7 +937,7 @@ impl Visit for LogSegmentLoadSuccess {
 
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
         if let Some(id) = record_operation_id(field, value, Self::SPAN_NAME) {
-            self.operation_id = id;
+            self.ctx.operation_id = id;
         }
     }
 }
@@ -685,9 +945,13 @@ impl Visit for LogSegmentLoadSuccess {
 impl fmt::Display for LogSegmentLoadSuccess {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
-            operation_id,
+            ctx:
+                MetricContext {
+                    operation_id,
+                    correlation_id,
+                    ..
+                },
             table_type,
-            correlation_id,
             load_type,
             duration,
             num_commit_files,
@@ -709,20 +973,24 @@ impl fmt::Display for LogSegmentLoadSuccess {
 /// Listing the log segment for a snapshot failed.
 #[derive(Debug, Clone)]
 pub struct LogSegmentLoadFailure {
-    pub operation_id: MetricId,
-    /// Opaque, caller-supplied id for joining this operation's metric events to the caller's
-    /// own request or operation id.
-    pub correlation_id: Option<Arc<str>>,
+    pub ctx: MetricContext,
     pub table_type: TableType,
     pub load_type: LogSegmentLoadType,
+    /// Elapsed wall-clock time before the operation failed.
+    pub duration: Duration,
 }
 
 impl fmt::Display for LogSegmentLoadFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "LogSegmentLoadFailure(id={}, table_type={}, correlation_id={:?}, load_type={})",
-            self.operation_id, self.table_type, self.correlation_id, self.load_type
+            "LogSegmentLoadFailure(id={}, table_type={}, correlation_id={:?}, \
+             load_type={}, duration={:?})",
+            self.ctx.operation_id,
+            self.table_type,
+            self.ctx.correlation_id,
+            self.load_type,
+            self.duration
         )
     }
 }
@@ -770,10 +1038,7 @@ impl ProtocolMetadataSource {
 /// All fields are set at emit time (creation attrs).
 #[derive(Debug, Clone)]
 pub struct ProtocolMetadataLoadSuccess {
-    pub operation_id: MetricId,
-    /// Opaque, caller-supplied id for joining this operation's metric events to the caller's
-    /// own request or operation id.
-    pub correlation_id: Option<Arc<str>>,
+    pub ctx: MetricContext,
     pub table_type: TableType,
     pub load_type: LogSegmentLoadType,
     pub source: ProtocolMetadataSource,
@@ -787,8 +1052,10 @@ impl ProtocolMetadataLoadSuccess {
     /// here is the value used when its span field is absent.
     fn empty() -> Self {
         Self {
-            operation_id: MetricId::nil(),
-            correlation_id: None,
+            ctx: MetricContext {
+                correlation_id: None,
+                ..MetricContext::new(MetricId::nil())
+            },
             table_type: TableType::from_catalog_managed(false),
             load_type: LogSegmentLoadType::default(),
             source: ProtocolMetadataSource::Unknown,
@@ -812,7 +1079,9 @@ impl Visit for ProtocolMetadataLoadSuccess {
 
     fn record_str(&mut self, field: &Field, value: &str) {
         match field.name() {
-            CORRELATION_ID_FIELD if !value.is_empty() => self.correlation_id = Some(value.into()),
+            CORRELATION_ID_FIELD if !value.is_empty() => {
+                self.ctx.correlation_id = Some(value.into())
+            }
             "load_type" => self.load_type = LogSegmentLoadType::parse_or_unknown(value),
             "pm_source" => self.source = ProtocolMetadataSource::parse_or_unknown(value),
             _ => {}
@@ -827,7 +1096,7 @@ impl Visit for ProtocolMetadataLoadSuccess {
 
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
         if let Some(id) = record_operation_id(field, value, Self::SPAN_NAME) {
-            self.operation_id = id;
+            self.ctx.operation_id = id;
         }
     }
 }
@@ -835,9 +1104,13 @@ impl Visit for ProtocolMetadataLoadSuccess {
 impl fmt::Display for ProtocolMetadataLoadSuccess {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
-            operation_id,
+            ctx:
+                MetricContext {
+                    operation_id,
+                    correlation_id,
+                    ..
+                },
             table_type,
-            correlation_id,
             load_type,
             source,
             duration,
@@ -854,12 +1127,11 @@ impl fmt::Display for ProtocolMetadataLoadSuccess {
 /// Reading protocol and metadata from the log failed.
 #[derive(Debug, Clone)]
 pub struct ProtocolMetadataLoadFailure {
-    pub operation_id: MetricId,
-    /// Opaque, caller-supplied id for joining this operation's metric events to the caller's
-    /// own request or operation id.
-    pub correlation_id: Option<Arc<str>>,
+    pub ctx: MetricContext,
     pub table_type: TableType,
     pub load_type: LogSegmentLoadType,
+    /// Elapsed wall-clock time before the operation failed.
+    pub duration: Duration,
 }
 
 impl fmt::Display for ProtocolMetadataLoadFailure {
@@ -867,8 +1139,12 @@ impl fmt::Display for ProtocolMetadataLoadFailure {
         write!(
             f,
             "ProtocolMetadataLoadFailure(id={}, table_type={}, correlation_id={:?}, \
-             load_type={})",
-            self.operation_id, self.table_type, self.correlation_id, self.load_type
+             load_type={}, duration={:?})",
+            self.ctx.operation_id,
+            self.table_type,
+            self.ctx.correlation_id,
+            self.load_type,
+            self.duration
         )
     }
 }
@@ -882,11 +1158,7 @@ pub(crate) const SNAPSHOT_COMPLETED_SPAN: &str = "snap.build";
 /// A snapshot was built successfully.
 #[derive(Debug, Clone)]
 pub struct SnapshotBuildSuccess {
-    // === Set on span creation ===
-    pub operation_id: MetricId,
-    /// Opaque, caller-supplied id for joining this operation's metric events to the caller's
-    /// own request or operation id.
-    pub correlation_id: Option<Arc<str>>,
+    pub ctx: MetricContext,
     pub table_type: TableType,
     pub load_type: SnapshotLoadType,
 
@@ -902,9 +1174,8 @@ impl SnapshotBuildSuccess {
 
     pub(crate) fn from_attrs(attrs: &Attributes<'_>) -> Self {
         Self {
-            operation_id: MetricId::from_attrs(attrs),
+            ctx: MetricContext::from_attrs(attrs),
             table_type: TableType::from_catalog_managed(read_is_catalog_managed(attrs)),
-            correlation_id: correlation_id_from_attrs(attrs),
             load_type: load_type_from_attrs(attrs),
             version: 0,
             duration: Duration::default(),
@@ -927,9 +1198,13 @@ impl SnapshotBuildSuccess {
 impl fmt::Display for SnapshotBuildSuccess {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
-            operation_id,
+            ctx:
+                MetricContext {
+                    operation_id,
+                    correlation_id,
+                    ..
+                },
             table_type,
-            correlation_id,
             load_type,
             version,
             duration,
@@ -950,20 +1225,24 @@ impl fmt::Display for SnapshotBuildSuccess {
 /// Building a snapshot failed.
 #[derive(Debug, Clone)]
 pub struct SnapshotBuildFailure {
-    pub operation_id: MetricId,
-    /// Opaque, caller-supplied id for joining this operation's metric events to the caller's
-    /// own request or operation id.
-    pub correlation_id: Option<Arc<str>>,
+    pub ctx: MetricContext,
     pub table_type: TableType,
     pub load_type: SnapshotLoadType,
+    /// Elapsed wall-clock time before the operation failed.
+    pub duration: Duration,
 }
 
 impl fmt::Display for SnapshotBuildFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "SnapshotBuildFailure(id={}, table_type={}, correlation_id={:?}, load_type={})",
-            self.operation_id, self.table_type, self.correlation_id, self.load_type
+            "SnapshotBuildFailure(id={}, table_type={}, correlation_id={:?}, \
+             load_type={}, duration={:?})",
+            self.ctx.operation_id,
+            self.table_type,
+            self.ctx.correlation_id,
+            self.load_type,
+            self.duration
         )
     }
 }
@@ -977,11 +1256,7 @@ pub(crate) const TRANSACTION_COMMIT_SPAN: &str = "txn.commit";
 /// A transaction was committed successfully.
 #[derive(Debug, Clone)]
 pub struct TransactionCommitSuccess {
-    // === Set on span creation ===
-    pub operation_id: MetricId,
-    /// Opaque, caller-supplied id for joining this operation's metric events to the caller's
-    /// own request or operation id.
-    pub correlation_id: Option<Arc<str>>,
+    pub ctx: MetricContext,
     pub table_type: TableType,
     pub commit_version: u64,
 
@@ -1010,9 +1285,8 @@ impl TransactionCommitSuccess {
         let mut v = TransactionCommitAttrs::default();
         attrs.record(&mut v);
         Self {
-            operation_id: MetricId::from_attrs(attrs),
+            ctx: MetricContext::from_attrs(attrs),
             table_type: TableType::from_catalog_managed(read_is_catalog_managed(attrs)),
-            correlation_id: correlation_id_from_attrs(attrs),
             commit_version: v.commit_version,
             num_add_files: 0,
             num_remove_files: 0,
@@ -1067,9 +1341,13 @@ impl TransactionCommitSuccess {
 impl fmt::Display for TransactionCommitSuccess {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
-            operation_id,
+            ctx:
+                MetricContext {
+                    operation_id,
+                    correlation_id,
+                    ..
+                },
             table_type,
-            correlation_id,
             commit_version,
             num_add_files,
             num_remove_files,
@@ -1114,10 +1392,7 @@ pub enum CommitFailureReason {
 /// terminal errors.
 #[derive(Debug, Clone)]
 pub struct TransactionCommitFailure {
-    pub operation_id: MetricId,
-    /// Opaque, caller-supplied id for joining this operation's metric events to the caller's
-    /// own request or operation id.
-    pub correlation_id: Option<Arc<str>>,
+    pub ctx: MetricContext,
     pub table_type: TableType,
     pub reason: CommitFailureReason,
 }
@@ -1125,9 +1400,13 @@ pub struct TransactionCommitFailure {
 impl fmt::Display for TransactionCommitFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
-            operation_id,
+            ctx:
+                MetricContext {
+                    operation_id,
+                    correlation_id,
+                    ..
+                },
             table_type,
-            correlation_id,
             reason,
         } = self;
         write!(
@@ -1164,6 +1443,7 @@ pub(crate) const DOMAIN_METADATA_LOADED_SPAN: &str = "snap.get_domain_metadata";
 /// system (`delta.*`) domains such as clustering or row tracking.
 #[derive(Debug, Clone)]
 pub struct DomainMetadataLoadSuccess {
+    pub ctx: MetricContext,
     // === Set during span lifetime ===
     pub from_cache: bool,
     pub num_domains_returned: u64,
@@ -1175,8 +1455,9 @@ pub struct DomainMetadataLoadSuccess {
 impl DomainMetadataLoadSuccess {
     pub(crate) const SPAN_NAME: &'static str = DOMAIN_METADATA_LOADED_SPAN;
 
-    pub(crate) fn from_attrs(_attrs: &Attributes<'_>) -> Self {
+    pub(crate) fn from_attrs(attrs: &Attributes<'_>) -> Self {
         Self {
+            ctx: MetricContext::from_attrs(attrs),
             from_cache: false,
             num_domains_returned: 0,
             duration: Duration::default(),
@@ -1207,13 +1488,20 @@ impl DomainMetadataLoadSuccess {
 impl fmt::Display for DomainMetadataLoadSuccess {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
+            ctx:
+                MetricContext {
+                    operation_id,
+                    correlation_id,
+                    ..
+                },
             from_cache,
             num_domains_returned,
             duration,
         } = self;
         write!(
             f,
-            "DomainMetadataLoadSuccess(duration={duration:?}, from_cache={from_cache}, \
+            "DomainMetadataLoadSuccess(operation_id={operation_id}, \
+             correlation_id={correlation_id:?}, duration={duration:?}, from_cache={from_cache}, \
              num_domains_returned={num_domains_returned})"
         )
     }
@@ -1230,6 +1518,7 @@ pub(crate) const SET_TRANSACTION_LOADED_SPAN: &str = "snap.get_app_id_version";
 /// transaction version, false when none exists or the existing one is expired.
 #[derive(Debug, Clone)]
 pub struct SetTransactionLoadSuccess {
+    pub ctx: MetricContext,
     // === Set during span lifetime ===
     pub from_cache: bool,
     pub found: bool,
@@ -1241,8 +1530,9 @@ pub struct SetTransactionLoadSuccess {
 impl SetTransactionLoadSuccess {
     pub(crate) const SPAN_NAME: &'static str = SET_TRANSACTION_LOADED_SPAN;
 
-    pub(crate) fn from_attrs(_attrs: &Attributes<'_>) -> Self {
+    pub(crate) fn from_attrs(attrs: &Attributes<'_>) -> Self {
         Self {
+            ctx: MetricContext::from_attrs(attrs),
             from_cache: false,
             found: false,
             duration: Duration::default(),
@@ -1266,6 +1556,7 @@ impl SetTransactionLoadSuccess {
 impl fmt::Display for SetTransactionLoadSuccess {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
+            ctx: MetricContext { .. },
             from_cache,
             found,
             duration,
@@ -1286,6 +1577,7 @@ pub(crate) const CRC_READ_COMPLETED_SPAN: &str = "crc_read_completed";
 /// A CRC file was read and parsed successfully. `bytes_read` is the raw byte count from storage.
 #[derive(Debug, Clone)]
 pub struct CrcReadSuccess {
+    pub ctx: MetricContext,
     // === Set during span lifetime ===
     pub bytes_read: u64,
 
@@ -1296,8 +1588,9 @@ pub struct CrcReadSuccess {
 impl CrcReadSuccess {
     pub(crate) const SPAN_NAME: &'static str = CRC_READ_COMPLETED_SPAN;
 
-    pub(crate) fn from_attrs(_attrs: &Attributes<'_>) -> Self {
+    pub(crate) fn from_attrs(attrs: &Attributes<'_>) -> Self {
         Self {
+            ctx: MetricContext::from_attrs(attrs),
             bytes_read: 0,
             duration: Duration::default(),
         }
@@ -1319,12 +1612,65 @@ impl CrcReadSuccess {
 impl fmt::Display for CrcReadSuccess {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
+            ctx:
+                MetricContext {
+                    operation_id,
+                    correlation_id,
+                    ..
+                },
             duration,
             bytes_read,
         } = self;
         write!(
             f,
-            "CrcReadSuccess(duration={duration:?}, bytes={bytes_read})"
+            "CrcReadSuccess(operation_id={operation_id}, correlation_id={correlation_id:?}, \
+             duration={duration:?}, bytes={bytes_read})"
+        )
+    }
+}
+
+/// Why an attempted CRC read could not provide a usable checksum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumString, StrumDisplay, AsRefStr, IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+#[non_exhaustive]
+pub enum CrcReadFailureReason {
+    /// The read failed with [`crate::KernelError::FileNotFound`].
+    NotFound,
+    /// The file was empty.
+    Empty,
+    /// The file could not be decoded or failed CRC validation.
+    Parsing,
+    /// The read failed for another reason.
+    Error,
+    /// The read was cancelled; cancellation propagates instead of falling back.
+    Cancelled,
+}
+
+/// An attempted CRC read failed. Non-cancellation failures allow the caller to replay the log.
+///
+/// An absent CRC in a log listing does not cause a read attempt or emit this event.
+#[derive(Debug, Clone)]
+pub struct CrcReadFailure {
+    pub ctx: MetricContext,
+    /// The reason the CRC could not be used.
+    pub reason: CrcReadFailureReason,
+}
+
+impl fmt::Display for CrcReadFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            ctx:
+                MetricContext {
+                    operation_id,
+                    correlation_id,
+                    ..
+                },
+            reason,
+        } = self;
+        write!(
+            f,
+            "CrcReadFailure(operation_id={operation_id}, correlation_id={correlation_id:?}, \
+             reason={reason})"
         )
     }
 }
@@ -1346,8 +1692,6 @@ pub enum LastCheckpointReadOutcome {
     /// The hint was parsed and retained. It may still name a checkpoint the caller cannot use.
     Success,
     /// Storage reported that the hint file was absent.
-    ///
-    /// An iterator-level file-not-found returns no hint; a top-level storage error propagates.
     NotFound,
     /// The hint was empty, malformed, or discarded by hint validation.
     Invalid,
@@ -1364,6 +1708,7 @@ pub enum LastCheckpointReadOutcome {
 /// and invalid hints normally allow the caller to fall back to listing the log.
 #[derive(Debug, Clone)]
 pub struct LastCheckpointReadCompleted {
+    pub ctx: MetricContext,
     /// Result of reading and validating the hint.
     pub outcome: LastCheckpointReadOutcome,
     /// Wall-clock time from entry through return, including storage access, parsing, and
@@ -1374,8 +1719,9 @@ pub struct LastCheckpointReadCompleted {
 impl LastCheckpointReadCompleted {
     pub(crate) const SPAN_NAME: &'static str = LAST_CHECKPOINT_READ_SPAN;
 
-    pub(crate) fn from_attrs(_attrs: &Attributes<'_>) -> Self {
+    pub(crate) fn from_attrs(attrs: &Attributes<'_>) -> Self {
         Self {
+            ctx: MetricContext::from_attrs(attrs),
             outcome: LastCheckpointReadOutcome::Unknown,
             duration: Duration::ZERO,
         }
@@ -1400,10 +1746,20 @@ impl LastCheckpointReadCompleted {
 
 impl fmt::Display for LastCheckpointReadCompleted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { outcome, duration } = self;
+        let Self {
+            ctx:
+                MetricContext {
+                    operation_id,
+                    correlation_id,
+                    ..
+                },
+            outcome,
+            duration,
+        } = self;
         write!(
             f,
-            "LastCheckpointReadCompleted(outcome={outcome}, duration={duration:?})"
+            "LastCheckpointReadCompleted(operation_id={operation_id}, \
+             correlation_id={correlation_id:?}, outcome={outcome}, duration={duration:?})"
         )
     }
 }
@@ -1448,6 +1804,7 @@ pub enum ChecksumWriteResolutionMode {
 /// present.
 #[derive(Debug, Clone)]
 pub struct ChecksumWriteSuccess {
+    pub ctx: MetricContext,
     /// Final result returned by the API.
     pub outcome: ChecksumWriteOutcome,
     /// CRC construction path selected during this call.
@@ -1459,8 +1816,9 @@ pub struct ChecksumWriteSuccess {
 impl ChecksumWriteSuccess {
     pub(crate) const SPAN_NAME: &'static str = CHECKSUM_WRITE_SPAN;
 
-    pub(crate) fn from_attrs(_attrs: &Attributes<'_>) -> Self {
+    pub(crate) fn from_attrs(attrs: &Attributes<'_>) -> Self {
         Self {
+            ctx: MetricContext::from_attrs(attrs),
             outcome: ChecksumWriteOutcome::Written { bytes_written: 0 },
             resolution_mode: ChecksumWriteResolutionMode::NotAttempted,
             duration: Duration::default(),
@@ -1496,6 +1854,7 @@ impl ChecksumWriteSuccess {
 impl fmt::Display for ChecksumWriteSuccess {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
+            ctx: MetricContext { .. },
             outcome,
             resolution_mode,
             duration,
@@ -1517,6 +1876,7 @@ impl fmt::Display for ChecksumWriteSuccess {
 /// The CRC may have been written before construction of the returned snapshot failed.
 #[derive(Debug, Clone)]
 pub struct ChecksumWriteFailure {
+    pub ctx: MetricContext,
     /// CRC construction path selected before the error.
     pub resolution_mode: ChecksumWriteResolutionMode,
     /// Wall-clock time from API entry to return.
@@ -1526,6 +1886,7 @@ pub struct ChecksumWriteFailure {
 impl fmt::Display for ChecksumWriteFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
+            ctx: MetricContext { .. },
             resolution_mode,
             duration,
         } = self;
@@ -1545,6 +1906,7 @@ impl fmt::Display for ChecksumWriteFailure {
 /// deserialized payload size.
 #[derive(Debug, Clone)]
 pub struct JsonReadCompleted {
+    pub ctx: MetricContext,
     // === Set on span creation ===
     pub num_files: u64,
     pub bytes_read: u64,
@@ -1557,6 +1919,7 @@ impl JsonReadCompleted {
         let mut v = FileReadAttrs::default();
         attrs.record(&mut v);
         Self {
+            ctx: MetricContext::from_attrs(attrs),
             num_files: v.num_files,
             bytes_read: v.bytes_read,
         }
@@ -1566,6 +1929,7 @@ impl JsonReadCompleted {
 impl fmt::Display for JsonReadCompleted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
+            ctx: MetricContext { .. },
             num_files,
             bytes_read,
         } = self;
@@ -1585,6 +1949,7 @@ impl fmt::Display for JsonReadCompleted {
 /// deserialized payload size.
 #[derive(Debug, Clone)]
 pub struct ParquetReadCompleted {
+    pub ctx: MetricContext,
     // === Set on span creation ===
     pub num_files: u64,
     pub bytes_read: u64,
@@ -1597,6 +1962,7 @@ impl ParquetReadCompleted {
         let mut v = FileReadAttrs::default();
         attrs.record(&mut v);
         Self {
+            ctx: MetricContext::from_attrs(attrs),
             num_files: v.num_files,
             bytes_read: v.bytes_read,
         }
@@ -1606,6 +1972,7 @@ impl ParquetReadCompleted {
 impl fmt::Display for ParquetReadCompleted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
+            ctx: MetricContext { .. },
             num_files,
             bytes_read,
         } = self;
@@ -1810,12 +2177,7 @@ pub(crate) fn load_type_from_attrs(attrs: &Attributes<'_>) -> SnapshotLoadType {
 /// phase-local, while `peak_hash_set_size` is the whole-scan high-water mark.
 #[derive(Debug, Clone)]
 pub struct ScanMetadataCompleted {
-    // === Set on span creation ===
-    /// Unique ID to correlate this scan with other events.
-    pub operation_id: MetricId,
-    /// Opaque, caller-supplied id for joining this operation's metric events to the caller's
-    /// own request or operation id.
-    pub correlation_id: Option<Arc<str>>,
+    pub ctx: MetricContext,
     /// Whether the scanned table is path-based or catalog-managed.
     pub table_type: TableType,
     /// Which scan execution path produced this event.
@@ -1858,9 +2220,11 @@ impl ScanMetadataCompleted {
         let mut v = ScanMetadataCompletedAttrs::default();
         attrs.record(&mut v);
         Self {
-            operation_id: MetricId(v.operation_id),
+            ctx: MetricContext {
+                correlation_id: v.correlation_id,
+                ..MetricContext::new(MetricId(v.operation_id))
+            },
             table_type: TableType::from_catalog_managed(v.is_catalog_managed),
-            correlation_id: v.correlation_id,
             scan_type: ScanType::parse_lenient(&v.scan_type),
             duration: Duration::from_nanos(v.duration_ns),
             num_add_files_seen: v.num_add_files_seen,
@@ -1881,9 +2245,13 @@ impl ScanMetadataCompleted {
 impl fmt::Display for ScanMetadataCompleted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
-            operation_id,
+            ctx:
+                MetricContext {
+                    operation_id,
+                    correlation_id,
+                    ..
+                },
             table_type,
-            correlation_id,
             scan_type,
             duration,
             num_add_files_seen,
@@ -1998,15 +2366,18 @@ pub(crate) fn storage_metric_from_attrs(attrs: &Attributes<'_>) -> Option<Metric
     let duration = Duration::from_nanos(v.duration_ns);
     match v.kind {
         StorageKind::List => Some(MetricEvent::StorageListCompleted(StorageListCompleted {
+            ctx: MetricContext::from_attrs(attrs),
             duration,
             num_files: v.num_files,
         })),
         StorageKind::Read => Some(MetricEvent::StorageReadCompleted(StorageReadCompleted {
+            ctx: MetricContext::from_attrs(attrs),
             duration,
             num_files: v.num_files,
             bytes_read: v.bytes_read,
         })),
         StorageKind::Copy => Some(MetricEvent::StorageCopyCompleted(StorageCopyCompleted {
+            ctx: MetricContext::from_attrs(attrs),
             duration,
         })),
         StorageKind::Unknown => None,
@@ -2064,6 +2435,7 @@ impl Visit for StorageAttrs {
 /// A storage list operation completed.
 #[derive(Debug, Clone)]
 pub struct StorageListCompleted {
+    pub ctx: MetricContext,
     // === Set on span creation ===
     pub duration: Duration,
     pub num_files: u64,
@@ -2076,6 +2448,7 @@ impl StorageListCompleted {
 impl fmt::Display for StorageListCompleted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
+            ctx: MetricContext { .. },
             duration,
             num_files,
         } = self;
@@ -2093,6 +2466,7 @@ impl fmt::Display for StorageListCompleted {
 /// A storage read operation completed.
 #[derive(Debug, Clone)]
 pub struct StorageReadCompleted {
+    pub ctx: MetricContext,
     // === Set on span creation ===
     pub duration: Duration,
     pub num_files: u64,
@@ -2106,6 +2480,7 @@ impl StorageReadCompleted {
 impl fmt::Display for StorageReadCompleted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
+            ctx: MetricContext { .. },
             duration,
             num_files,
             bytes_read,
@@ -2124,6 +2499,7 @@ impl fmt::Display for StorageReadCompleted {
 /// A storage copy or rename operation completed.
 #[derive(Debug, Clone)]
 pub struct StorageCopyCompleted {
+    pub ctx: MetricContext,
     // === Set on span creation ===
     pub duration: Duration,
 }
@@ -2134,7 +2510,10 @@ impl StorageCopyCompleted {
 
 impl fmt::Display for StorageCopyCompleted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { duration } = self;
+        let Self {
+            ctx: MetricContext { .. },
+            duration,
+        } = self;
         write!(f, "StorageCopyCompleted(duration={duration:?})")
     }
 }
@@ -2150,12 +2529,13 @@ impl fmt::Display for StorageCopyCompleted {
 /// Emit a [`MetricEvent::JsonReadCompleted`] via a tracing span.
 ///
 /// Call once per [`crate::JsonHandler::read_json_files`] invocation, at iterator exhaustion or
-/// drop.
-pub fn emit_json_read_completed(num_files: u64, bytes_read: u64) {
+/// drop. Create `operation_id` when the read begins and retain it with the iterator.
+pub fn emit_json_read_completed(operation_id: MetricId, num_files: u64, bytes_read: u64) {
     let _span = tracing::span!(
         tracing::Level::INFO,
         JsonReadCompleted::SPAN_NAME,
         report = tracing::field::Empty,
+        operation_id = %operation_id,
         num_files,
         bytes_read,
     );
@@ -2163,12 +2543,14 @@ pub fn emit_json_read_completed(num_files: u64, bytes_read: u64) {
 
 /// Emit a [`MetricEvent::ParquetReadCompleted`] via a tracing span.
 ///
-/// Call once per Parquet data read, including exact reads, at iterator exhaustion or drop.
-pub fn emit_parquet_read_completed(num_files: u64, bytes_read: u64) {
+/// Call once per Parquet data read at iterator exhaustion or drop. Create `operation_id` when
+/// the read begins and retain it with the iterator.
+pub fn emit_parquet_read_completed(operation_id: MetricId, num_files: u64, bytes_read: u64) {
     let _span = tracing::span!(
         tracing::Level::INFO,
         ParquetReadCompleted::SPAN_NAME,
         report = tracing::field::Empty,
+        operation_id = %operation_id,
         num_files,
         bytes_read,
     );
@@ -2181,9 +2563,9 @@ pub(crate) fn emit_scan_metadata_completed(e: &ScanMetadataCompleted) {
         tracing::Level::INFO,
         ScanMetadataCompleted::SPAN_NAME,
         report = tracing::field::Empty,
-        operation_id = %e.operation_id,
+        operation_id = %e.ctx.operation_id,
         is_catalog_managed = e.table_type.is_catalog_managed(),
-        correlation_id = e.correlation_id.as_deref().unwrap_or(""),
+        correlation_id = e.ctx.correlation_id.as_deref().unwrap_or(""),
         scan_type = %e.scan_type,
         duration_ns = e.duration.as_nanos() as u64,
         num_add_files_seen = e.num_add_files_seen,
@@ -2226,7 +2608,9 @@ pub(crate) fn emit_log_segment_load(
 }
 
 /// Emit a [`MetricEvent::LogSegmentLoadFailure`]. Call once per log-segment load, on failure.
-pub(crate) fn emit_log_segment_load_failure(ctx: &SnapshotLoadMetricContext) {
+///
+/// Pass the elapsed time of the failed operation; it is preserved when the helper span closes.
+pub(crate) fn emit_log_segment_load_failure(ctx: &SnapshotLoadMetricContext, duration: Duration) {
     let span = tracing::span!(
         tracing::Level::INFO,
         LogSegmentLoadSuccess::SPAN_NAME,
@@ -2235,6 +2619,7 @@ pub(crate) fn emit_log_segment_load_failure(ctx: &SnapshotLoadMetricContext) {
         is_catalog_managed = ctx.is_catalog_managed,
         correlation_id = ctx.correlation_id.as_deref().unwrap_or(""),
         load_type = ctx.load_type.as_ref(),
+        duration_ns = duration.as_nanos() as u64,
     );
     let _enter = span.enter();
     tracing::info!(error = tracing::field::debug("log segment load failed"));
@@ -2262,7 +2647,12 @@ pub(crate) fn emit_protocol_metadata_load(
 
 /// Emit a [`MetricEvent::ProtocolMetadataLoadFailure`]. Call once per snapshot load on the P&M
 /// resolution path, on failure.
-pub(crate) fn emit_protocol_metadata_load_failure(ctx: &SnapshotLoadMetricContext) {
+///
+/// Pass the elapsed time of the failed operation; it is preserved when the helper span closes.
+pub(crate) fn emit_protocol_metadata_load_failure(
+    ctx: &SnapshotLoadMetricContext,
+    duration: Duration,
+) {
     let span = tracing::span!(
         tracing::Level::INFO,
         ProtocolMetadataLoadSuccess::SPAN_NAME,
@@ -2271,6 +2661,7 @@ pub(crate) fn emit_protocol_metadata_load_failure(ctx: &SnapshotLoadMetricContex
         is_catalog_managed = ctx.is_catalog_managed,
         correlation_id = ctx.correlation_id.as_deref().unwrap_or(""),
         load_type = ctx.load_type.as_ref(),
+        duration_ns = duration.as_nanos() as u64,
     );
     let _enter = span.enter();
     tracing::info!(error = tracing::field::debug("protocol/metadata load failed"));
@@ -2284,9 +2675,11 @@ mod tests {
 
     fn commit_success(operation_id: MetricId) -> TransactionCommitSuccess {
         TransactionCommitSuccess {
-            operation_id,
+            ctx: MetricContext {
+                correlation_id: None,
+                ..MetricContext::new(operation_id)
+            },
             table_type: TableType::PathBased,
-            correlation_id: None,
             commit_version: 1,
             num_add_files: 0,
             num_remove_files: 0,
@@ -2317,7 +2710,7 @@ mod tests {
         let MetricEvent::TransactionCommitFailure(failure) = event else {
             panic!("expected TransactionCommitFailure");
         };
-        assert_eq!(failure.operation_id, id);
+        assert_eq!(failure.ctx.operation_id, id);
         assert_eq!(failure.reason, expected);
     }
 
@@ -2330,18 +2723,27 @@ mod tests {
     fn last_checkpoint_outcome_has_stable_label(
         #[case] label: &str,
         #[case] outcome: LastCheckpointReadOutcome,
+        #[values(None, Some("snapshot-request"))] correlation_id: Option<&str>,
     ) {
         let static_label: &'static str = outcome.into();
         assert_eq!(static_label, label);
         assert_eq!(label.parse::<LastCheckpointReadOutcome>().unwrap(), outcome);
+        let operation_id = MetricId::new();
         let mut event = MetricEvent::LastCheckpointReadCompleted(LastCheckpointReadCompleted {
+            ctx: MetricContext {
+                correlation_id: correlation_id.map(Arc::from),
+                ..MetricContext::new(operation_id)
+            },
             outcome,
             duration: Duration::ZERO,
         });
         event.set_duration_if_applicable(Duration::from_nanos(17));
         assert_eq!(
             event.to_string(),
-            format!("LastCheckpointReadCompleted(outcome={label}, duration=17ns)")
+            format!(
+                "LastCheckpointReadCompleted(operation_id={operation_id}, \
+                 correlation_id={correlation_id:?}, outcome={label}, duration=17ns)"
+            )
         );
         assert_eq!(
             event.record_u64("outcome", 1),
@@ -2355,6 +2757,41 @@ mod tests {
             event.record_str("failure_reason", "error"),
             Err(LastCheckpointReadCompleted::SPAN_NAME)
         );
+    }
+
+    #[rstest]
+    fn read_event_display_includes_ids(
+        #[values(None, Some("read-request"))] correlation_id: Option<&str>,
+    ) {
+        let operation_id = MetricId::new();
+        let crc = MetricEvent::CrcReadSuccess(CrcReadSuccess {
+            ctx: MetricContext {
+                correlation_id: correlation_id.map(Arc::from),
+                ..MetricContext::new(operation_id)
+            },
+            bytes_read: 12,
+            duration: Duration::ZERO,
+        });
+        let domain = MetricEvent::DomainMetadataLoadSuccess(DomainMetadataLoadSuccess {
+            ctx: MetricContext {
+                correlation_id: correlation_id.map(Arc::from),
+                ..MetricContext::new(operation_id)
+            },
+            from_cache: false,
+            num_domains_returned: 1,
+            duration: Duration::ZERO,
+        });
+        for (name, event) in [
+            ("CrcReadSuccess", crc.clone()),
+            ("CrcReadFailure", crc.into_failure()),
+            ("DomainMetadataLoadSuccess", domain.clone()),
+            ("DomainMetadataLoadFailure", domain.into_failure()),
+        ] {
+            let text = event.to_string();
+            let prefix =
+                format!("{name}(operation_id={operation_id}, correlation_id={correlation_id:?}");
+            assert!(text.starts_with(&prefix), "{text}");
+        }
     }
 
     #[test]
@@ -2398,7 +2835,7 @@ mod tests {
     #[case::written_nonzero(
         CheckpointWriteOutcome::Written {
             stats: CheckpointWriteStats {
-                bytes_written: 50,
+                size_in_bytes: 50,
                 num_add_files: 1,
                 num_remove_files: 2,
                 num_actions: 7,
@@ -2547,6 +2984,63 @@ mod tests {
         assert_eq!(ProtocolMetadataSource::parse_or_unknown(value), expected);
     }
 
+    #[rstest]
+    fn snapshot_load_failure_display_includes_context_and_duration(
+        #[values(Duration::ZERO, Duration::from_nanos(73))] duration: Duration,
+        #[values(None, Some("snapshot-request"))] correlation_id: Option<&str>,
+    ) {
+        let operation_id = MetricId::new();
+        let correlation_id = correlation_id.map(Arc::<str>::from);
+        let table_type = TableType::CatalogManaged;
+        let events = [
+            (
+                "LogSegmentLoadFailure",
+                MetricEvent::LogSegmentLoadFailure(LogSegmentLoadFailure {
+                    ctx: MetricContext {
+                        correlation_id: correlation_id.clone(),
+                        ..MetricContext::new(operation_id)
+                    },
+                    table_type,
+                    load_type: LogSegmentLoadType::Incremental,
+                    duration,
+                }),
+            ),
+            (
+                "ProtocolMetadataLoadFailure",
+                MetricEvent::ProtocolMetadataLoadFailure(ProtocolMetadataLoadFailure {
+                    ctx: MetricContext {
+                        correlation_id: correlation_id.clone(),
+                        ..MetricContext::new(operation_id)
+                    },
+                    table_type,
+                    load_type: LogSegmentLoadType::Incremental,
+                    duration,
+                }),
+            ),
+            (
+                "SnapshotBuildFailure",
+                MetricEvent::SnapshotBuildFailure(SnapshotBuildFailure {
+                    ctx: MetricContext {
+                        correlation_id: correlation_id.clone(),
+                        ..MetricContext::new(operation_id)
+                    },
+                    table_type,
+                    load_type: SnapshotLoadType::Incremental,
+                    duration,
+                }),
+            ),
+        ];
+        for (name, event) in events {
+            assert_eq!(
+                event.to_string(),
+                format!(
+                    "{name}(id={operation_id}, table_type=catalog_managed, \
+                     correlation_id={correlation_id:?}, load_type=incremental, duration={duration:?})"
+                )
+            );
+        }
+    }
+
     #[test]
     fn into_failure_maps_commit_success_to_error_reason() {
         let id = MetricId::new();
@@ -2554,48 +3048,126 @@ mod tests {
         let MetricEvent::TransactionCommitFailure(failure) = failure else {
             panic!("expected TransactionCommitFailure");
         };
-        assert_eq!(failure.operation_id, id);
+        assert_eq!(failure.ctx.operation_id, id);
         assert_eq!(failure.reason, CommitFailureReason::Error);
     }
 
     #[test]
     fn record_str_failure_reason_flip_preserves_correlation_id() {
         let mut success = commit_success(MetricId::new());
-        success.correlation_id = Some("commit-req-1".into());
+        success.ctx.correlation_id = Some("commit-req-1".into());
         let mut event = MetricEvent::TransactionCommitSuccess(success);
         event.record_str("failure_reason", "conflict").unwrap();
         let MetricEvent::TransactionCommitFailure(failure) = event else {
             panic!("expected TransactionCommitFailure");
         };
-        assert_eq!(failure.correlation_id.as_deref(), Some("commit-req-1"));
+        assert_eq!(failure.ctx.correlation_id.as_deref(), Some("commit-req-1"));
     }
 
-    #[test]
-    fn into_failure_preserves_correlation_id() {
+    #[rstest]
+    fn into_failure_preserves_context(#[values(false, true)] with_table: bool) {
+        // GIVEN: a commit with caller context and optional table identifiers.
         let mut success = commit_success(MetricId::new());
-        success.correlation_id = Some("commit-req-2".into());
+        success.ctx.correlation_id = Some("commit-req-2".into());
+        success.ctx.table_id = with_table.then(|| "table-test".into());
+        success.ctx.table_path = with_table.then(|| "memory:///table/".into());
+        let ctx = success.ctx.clone();
+
+        // WHEN: the successful commit is converted to a failure.
         let MetricEvent::TransactionCommitFailure(failure) =
             MetricEvent::TransactionCommitSuccess(success).into_failure()
         else {
             panic!("expected TransactionCommitFailure");
         };
-        assert_eq!(failure.correlation_id.as_deref(), Some("commit-req-2"));
 
+        // THEN: the failure retains every context field.
+        assert_eq!(failure.ctx.correlation_id.as_deref(), Some("commit-req-2"));
+        assert_eq!(failure.ctx, ctx);
+
+        // GIVEN: the other success variants carry the same context.
+        let events = [
+            MetricEvent::LogSegmentLoadSuccess(LogSegmentLoadSuccess {
+                ctx: ctx.clone(),
+                ..LogSegmentLoadSuccess::empty()
+            }),
+            MetricEvent::ProtocolMetadataLoadSuccess(ProtocolMetadataLoadSuccess {
+                ctx: ctx.clone(),
+                ..ProtocolMetadataLoadSuccess::empty()
+            }),
+            MetricEvent::CheckpointWriteSuccess(CheckpointWriteSuccess {
+                ctx: ctx.clone(),
+                version: 3,
+                outcome: CheckpointWriteOutcome::AlreadyExists,
+                mode: CheckpointWriteMode::NotAttempted,
+                duration: Duration::from_millis(4),
+                processing_stats: CheckpointProcessingStats::default(),
+                output_stats: CheckpointOutputStats::default(),
+            }),
+            MetricEvent::DomainMetadataLoadSuccess(DomainMetadataLoadSuccess {
+                ctx: ctx.clone(),
+                from_cache: false,
+                num_domains_returned: 0,
+                duration: Duration::ZERO,
+            }),
+            MetricEvent::SetTransactionLoadSuccess(SetTransactionLoadSuccess {
+                ctx: ctx.clone(),
+                from_cache: false,
+                found: false,
+                duration: Duration::ZERO,
+            }),
+            MetricEvent::CrcReadSuccess(CrcReadSuccess {
+                ctx: ctx.clone(),
+                bytes_read: 0,
+                duration: Duration::ZERO,
+            }),
+            MetricEvent::ChecksumWriteSuccess(ChecksumWriteSuccess {
+                ctx: ctx.clone(),
+                outcome: ChecksumWriteOutcome::AlreadyExists,
+                resolution_mode: ChecksumWriteResolutionMode::Cached,
+                duration: Duration::ZERO,
+            }),
+        ];
+        for event in events {
+            assert_eq!(event.context(), &ctx);
+
+            // WHEN: each event is converted to a failure.
+            let mut failure = event.into_failure();
+
+            // THEN: both the conversion and a repeated conversion preserve the context.
+            assert_eq!(failure.context(), &ctx);
+            assert_eq!(failure.clone().into_failure().context(), &ctx);
+            if let MetricEvent::CrcReadFailure(_) = failure {
+                // WHEN: the CRC failure is reclassified.
+                failure.record_str("failure_reason", "not_found").unwrap();
+
+                // THEN: changing its reason also retains the context.
+                assert_eq!(failure.context(), &ctx);
+            }
+        }
+
+        // GIVEN: a snapshot build with request context and incremental-load measurements.
         let snapshot = SnapshotBuildSuccess {
-            operation_id: MetricId::new(),
+            ctx: MetricContext {
+                correlation_id: Some("snap-req-3".into()),
+                ..MetricContext::new(MetricId::new())
+            },
             table_type: TableType::PathBased,
-            correlation_id: Some("snap-req-3".into()),
             load_type: SnapshotLoadType::Incremental,
             version: 0,
-            duration: Duration::default(),
+            duration: Duration::from_nanos(37),
         };
+
+        // WHEN: the snapshot success is converted to a failure.
         let MetricEvent::SnapshotBuildFailure(failure) =
             MetricEvent::SnapshotBuildSuccess(snapshot).into_failure()
         else {
             panic!("expected SnapshotBuildFailure");
         };
-        assert_eq!(failure.correlation_id.as_deref(), Some("snap-req-3"));
+
+        // THEN: the failure retains the request and completed measurements.
+        assert_eq!(failure.ctx.correlation_id.as_deref(), Some("snap-req-3"));
         assert_eq!(failure.load_type, SnapshotLoadType::Incremental);
+        assert_eq!(failure.duration, Duration::from_nanos(37));
     }
 
     #[rstest]
@@ -2636,6 +3208,7 @@ mod tests {
     ) {
         let duration = Duration::from_millis(42);
         let event = MetricEvent::ChecksumWriteSuccess(ChecksumWriteSuccess {
+            ctx: MetricContext::new(MetricId::new()),
             outcome: ChecksumWriteOutcome::Written { bytes_written: 100 },
             resolution_mode: mode,
             duration,

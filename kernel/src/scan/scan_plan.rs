@@ -24,7 +24,7 @@ use crate::actions::{ADD_NAME, STATS_PARSED};
 #[cfg(test)]
 use crate::actions::{ADD_SCHEMA, REMOVE_NAME};
 #[cfg(test)]
-use crate::checkpoint::CheckpointShape;
+use crate::checkpoint::CheckpointInfo;
 use crate::expressions::{ColumnName, Predicate, lit};
 #[cfg(test)]
 use crate::expressions::{Expression as Expr, expr};
@@ -59,20 +59,24 @@ impl<'a> MetadataPlanner<'a> {
             .flatten();
 
         let adds_actions = ActionSet::live_adds();
-        Ok(Self::new(scan.snapshot.log_segment(), adds_actions)
-            .with_stats(scan.stats.clone())
-            .with_stats_schemas(
-                scan.stats
-                    .json_synthesis_schema(scan.snapshot.table_configuration())?
-                    .or_else(|| scan.state_info.physical_stats_read_schema().cloned()),
-                scan.state_info.physical_stats_output_schema().cloned(),
-            )
-            .with_partition_values(
-                scan.partition_values_options.clone(),
-                parsed_partition_schema.cloned(),
-            )
-            .with_read_collations(scan.needs_collation_stats_schema())
-            .with_stats_filter(stats_filter))
+        Ok(Self::new(
+            scan.snapshot.log_segment(),
+            adds_actions,
+            !scan.snapshot.has_adaptive_metadata(),
+        )
+        .with_stats(scan.stats.clone())
+        .with_stats_schemas(
+            scan.stats
+                .json_synthesis_schema(scan.snapshot.table_configuration())?
+                .or_else(|| scan.state_info.physical_stats_read_schema().cloned()),
+            scan.state_info.physical_stats_output_schema().cloned(),
+        )
+        .with_partition_values(
+            scan.partition_values_options.clone(),
+            parsed_partition_schema.cloned(),
+        )
+        .with_read_collations(scan.needs_collation_stats_schema())
+        .with_stats_filter(stats_filter))
     }
 }
 
@@ -89,7 +93,7 @@ impl Scan {
     pub(super) fn build_metadata_scan_plan_with(
         &self,
         base: MetadataReplayBase,
-        mut planner: MetadataPlanner<'_>,
+        planner: &mut MetadataPlanner<'_>,
     ) -> KernelResult<Option<Plan>> {
         let state = &self.state_info;
         if state.physical_predicate == PhysicalPredicate::StaticSkipAll {
@@ -99,8 +103,8 @@ impl Scan {
         let base_version = base.version();
         let checkpoint = match base {
             MetadataReplayBase::Crc { version, files } => planner.crc_adds(version, files),
-            MetadataReplayBase::Checkpoint { shape, .. } => {
-                planner = planner.with_checkpoint_shape(shape);
+            MetadataReplayBase::Checkpoint { info, .. } => {
+                planner.checkpoint_info = info;
                 planner.checkpoint_actions()
             }
         }?;
@@ -115,14 +119,14 @@ impl Scan {
     #[cfg(test)]
     fn build_metadata_scan_plan<'a>(
         &self,
-        shape: impl Into<Option<&'a CheckpointShape>>,
+        shape: impl Into<Option<&'a CheckpointInfo>>,
         planner: &MetadataPlanner<'_>,
     ) -> KernelResult<Option<Plan>> {
         let base = MetadataReplayBase::Checkpoint {
             version: self.snapshot.log_segment().checkpoint_version,
-            shape: shape.into().cloned().map(Arc::new),
+            info: shape.into().cloned().map(Arc::new),
         };
-        self.build_metadata_scan_plan_with(base, planner.clone())
+        self.build_metadata_scan_plan_with(base, &mut planner.clone())
     }
 }
 // === Helpers ===
@@ -199,35 +203,54 @@ mod execution_tests;
 #[cfg(test)]
 mod tests {
     use ::test_utils::record_batch_to_bytes;
+    use delta_kernel_derive::{ToSchema, TryFromStructData};
     use serde_json::json;
     use url::Url;
 
     use super::execution_tests::{declarative_metadata, metadata_row_count};
     use super::*;
     use crate::actions::LOG_ADD_SCHEMA;
-    use crate::arrow::array::{AsArray as _, StringArray, StructArray};
+    use crate::arrow::array::{Array as _, AsArray as _, StringArray, StructArray};
     use crate::checkpoint::CheckpointKind;
     use crate::checkpoint::collation_stats::source_collation_stats;
     use crate::crc::Crc;
-    use crate::engine::arrow_data::EngineDataArrowExt as _;
     use crate::engine::arrow_utils::parse_json_impl;
     use crate::engine::sync::SyncEngine;
+    use crate::expressions::col;
     use crate::log_segment::LogSegment;
     use crate::log_segment_files::LogSegmentFiles;
     use crate::object_store::ObjectStoreExt as _;
     use crate::object_store::memory::InMemory;
     use crate::object_store::path::Path;
-    use crate::plans::Operation as PlanOperation;
-    use crate::plans::ir::nodes::{FileType, Operator};
+    use crate::plans::PlanExecutorExt as _;
+    use crate::plans::ir::nodes::{FileType, Operator, Project};
+    use crate::plans::ir::plan::PlanNode;
     use crate::scan::data_skipping::stats_schema::expected_stats_schema;
     use crate::scan::{PartitionValuesOptions, StatsOptions};
-    use crate::schema::StructType;
+    use crate::schema::{StructType, ToSchema as _};
     use crate::snapshot::Snapshot;
     use crate::table_features::TableFeature;
     use crate::unit_test_utils::{
         MockProtocolBuilder, MockTableConfigurationBuilder, create_log_path,
     };
     use crate::{Engine as _, KernelError, KernelResult, Result};
+
+    #[derive(ToSchema, TryFromStructData)]
+    struct AddPath {
+        path: String,
+    }
+
+    fn project_paths(mut plan: Plan) -> Plan {
+        plan.schema = AddPath::schema_ref().clone();
+        plan.nodes.push(PlanNode::new(
+            Project {
+                expr: Expr::struct_from([col!(ADD_NAME, "path")]).into(),
+                schema: plan.schema.clone(),
+            },
+            vec![plan.nodes.len() - 1],
+        ));
+        plan
+    }
 
     fn mock_snapshot(log_segment: LogSegment) -> Result<Arc<Snapshot>> {
         let table_configuration = MockTableConfigurationBuilder::new()
@@ -290,8 +313,9 @@ mod tests {
         }
     }
 
-    fn shape(kind: CheckpointKind, parsed_stats: Option<SchemaRef>) -> CheckpointShape {
-        CheckpointShape {
+    fn shape(kind: CheckpointKind, parsed_stats: Option<SchemaRef>) -> CheckpointInfo {
+        CheckpointInfo {
+            checkpoint_type: crate::checkpoint::SelectedCheckpointType::V2,
             leaf_checkpoint_schema: parquet_read_schema(parsed_stats.as_ref(), None).unwrap(),
             sidecars: if kind == CheckpointKind::Manifest {
                 Arc::from([crate::FileMeta {
@@ -437,7 +461,7 @@ mod tests {
     #[case::manifest(shape(CheckpointKind::Manifest, None), FileType::Parquet,
         vec!["scan_parquet", "filter", "project", "semi_join", "project"])]
     #[case::checkpoint_without_add(
-        CheckpointShape {
+        CheckpointInfo {
             leaf_checkpoint_schema: schema_ref! {},
             ..shape(CheckpointKind::Inline, None)
         },
@@ -445,7 +469,7 @@ mod tests {
         vec!["scan_parquet", "filter", "project", "semi_join", "project"]
     )]
     fn metadata_plan_checkpoint_arm_shape(
-        #[case] shape: CheckpointShape,
+        #[case] shape: CheckpointInfo,
         #[case] file_type: FileType,
         #[case] checkpoint_arm_tags: Vec<&'static str>,
     ) -> Result<()> {
@@ -487,7 +511,7 @@ mod tests {
             .with_predicate(Arc::new(Predicate::from_expr(expr!(col("x") > 5i64))))
             .with_partition_values(partition_values)
             .build()?;
-        let shape = CheckpointShape {
+        let shape = CheckpointInfo {
             leaf_checkpoint_schema: parquet_read_schema(
                 parsed_stats.as_ref(),
                 parsed_partitions.as_ref(),
@@ -568,13 +592,14 @@ mod tests {
         let leaf_checkpoint_schema = SchemaStructPatchBuilder::new()
             .drop_at([ADD_NAME], STATS)
             .build(&checkpoint_schema)?;
-        let shape = CheckpointShape {
+        let shape = CheckpointInfo {
             leaf_checkpoint_schema: Arc::new(leaf_checkpoint_schema),
             ..shape(kind, None)
         };
-        let plan = scan
-            .build_metadata_scan_plan(&shape, &MetadataPlanner::try_from_scan(&scan)?)?
-            .unwrap();
+        let planner = MetadataPlanner::try_from_scan(&scan)?;
+        assert_eq!(planner.report().read_collations, preserve_json);
+        assert!(!planner.report().has_filter);
+        let plan = scan.build_metadata_scan_plan(&shape, &planner)?.unwrap();
         let read_schema = leaf_read_schema(&plan);
         assert_eq!(source_collation_stats(read_schema).is_some(), preserve_json);
         assert_eq!(
@@ -612,7 +637,7 @@ mod tests {
     #[case::manifest(shape(CheckpointKind::Manifest, None), FileType::Parquet,
         vec!["scan_parquet", "filter", "project", "project", "project"])]
     #[case::checkpoint_without_add(
-        CheckpointShape {
+        CheckpointInfo {
             leaf_checkpoint_schema: schema_ref! {},
             ..shape(CheckpointKind::Inline, None)
         },
@@ -620,7 +645,7 @@ mod tests {
         vec!["scan_parquet", "filter", "project", "project", "project"]
     )]
     fn metadata_plan_checkpoint_only(
-        #[case] shape: CheckpointShape,
+        #[case] shape: CheckpointInfo,
         #[case] file_type: FileType,
         #[case] checkpoint_arm_tags: Vec<&'static str>,
     ) -> Result<()> {
@@ -768,48 +793,66 @@ mod tests {
                 .any(|node| matches!(node.op, Operator::Values(_))),
             base == "crc"
         );
-        let batches = engine
-            .plan_executor()
-            .unwrap()
-            .execute_op(PlanOperation::QueryPlan(plan))?
-            .into_data()?;
-        let mut actual_paths = vec![];
-        for batch in batches {
-            let batch = batch?.try_into_record_batch()?;
-            let add = batch
-                .column_by_name(ADD_NAME)
-                .expect("add column")
-                .as_struct();
-            let paths = add
-                .column_by_name("path")
-                .expect("add.path")
-                .as_string::<i32>();
-            actual_paths.extend(paths.iter().map(|path| path.unwrap().to_owned()));
-        }
+        let executor = engine.plan_executor().unwrap();
+        let adds: Vec<AddPath> = executor.execute_plan_into(project_paths(plan))?;
+        let mut actual_paths: Vec<_> = adds.into_iter().map(|add| add.path).collect();
         actual_paths.sort_unstable();
         assert_eq!(actual_paths, expected_paths);
         Ok(())
     }
 
     #[rstest::rstest]
-    #[case::date(DataType::DATE, DataType::INTEGER, "1970-01-02", "1970-01-02")]
+    #[case::date(
+        DataType::DATE,
+        DataType::INTEGER,
+        "1970-01-02",
+        "1970-01-02",
+        None,
+        false,
+        StatsOptions::all()
+    )]
     #[case::timestamp(
         DataType::TIMESTAMP,
         DataType::LONG,
         "1970-01-01T00:00:00.000Z",
-        "1970-01-01T00:00:00.000001Z"
+        "1970-01-01T00:00:00.000001Z",
+        None,
+        false,
+        StatsOptions::all()
     )]
     #[case::timestamp_ntz(
         DataType::TIMESTAMP_NTZ,
         DataType::LONG,
         "1970-01-01T00:00:00.000",
-        "1970-01-01T00:00:00.000001"
+        "1970-01-01T00:00:00.000001",
+        None,
+        false,
+        StatsOptions::all()
+    )]
+    #[case::json_only_uses_source_json(
+        DataType::DATE, DataType::INTEGER, "1970-01-02", "1970-01-02",
+        Some(json!({"numRecords":2})), false, StatsOptions::json_only(),
+    )]
+    #[case::json_and_parsed_outputs_keep_distinct_sources(
+        DataType::DATE, DataType::INTEGER, "1970-01-02", "1970-01-02",
+        Some(json!({"numRecords":2})), false, StatsOptions::all(),
+    )]
+    #[case::json_null_stays_null(
+        DataType::DATE, DataType::INTEGER, "1970-01-02", "1970-01-02",
+        Some(json!(null)), false, StatsOptions::all(),
+    )]
+    #[case::parsed_null_stays_null(
+        DataType::DATE, DataType::INTEGER, "1970-01-02", "1970-01-02",
+        Some(json!({"numRecords":2})), true, StatsOptions::all(),
     )]
     fn metadata_plan_synthesizes_json_with_table_stats_types(
         #[case] logical_type: DataType,
         #[case] native_type: DataType,
         #[case] expected: &str,
         #[case] expected_native: &str,
+        #[case] source_json: Option<serde_json::Value>,
+        #[case] native_is_null: bool,
+        #[case] output_stats: StatsOptions,
     ) -> Result<()> {
         let features = [TableFeature::TimestampWithoutTimezone];
         let config = MockTableConfigurationBuilder::new()
@@ -819,7 +862,7 @@ mod tests {
         let stats_schema = config.stats_schema_builder().build()?;
         let file_schema = schema_ref! {
             nullable ADD_NAME: {
-                ..(ADD_SCHEMA.fields().filter(|field| field.name() != STATS)),
+                ..(ADD_SCHEMA.fields().filter(|field| field.name() != STATS || source_json.is_some())),
                 nullable STATS_PARSED: (expected_stats_schema(
                     &schema! { nullable "x": (native_type) },
                     &Default::default(), None, None,
@@ -836,9 +879,11 @@ mod tests {
         };
         let store = Arc::new(InMemory::new());
         let engine = SyncEngine::new_with_store(store.clone());
-        let add = serde_json::json!({ "add": {
+        let add = json!({ "add": {
             "path": "a.parquet", "partitionValues": {}, "size": 1,
-            "modificationTime": 1, "dataChange": true, "stats_parsed": stats(1.into()),
+            "modificationTime": 1, "dataChange": true,
+            "stats": source_json.as_ref().filter(|value| !value.is_null()).map(ToString::to_string),
+            "stats_parsed": (!native_is_null).then(|| stats(1.into())),
         }});
         let batch = parse_json_impl(&StringArray::from(vec![add.to_string()]), file_schema)?;
         futures::executor::block_on(store.put(
@@ -849,7 +894,7 @@ mod tests {
         let segment = log_segment(log_root(), &[], Some(checkpoint_path(FileType::Parquet)));
         let scan = Arc::new(Snapshot::new(segment, config)?)
             .scan_builder()
-            .with_stats(StatsOptions::all())
+            .with_stats(output_stats.clone())
             .build()?;
         let batches = declarative_metadata(&scan, &engine)?;
         assert_eq!(metadata_row_count(&batches), 1);
@@ -857,15 +902,26 @@ mod tests {
         let expected_native = StructArray::from(parse_json_impl(&native, stats_schema)?);
         for batch in batches {
             let json = batch.column_by_name(STATS).unwrap().as_string::<i32>();
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(json.value(0))
-                    .map_err(KernelError::from)?,
-                stats(expected.into())
-            );
-            assert_eq!(
-                batch.column_by_name(STATS_PARSED).unwrap().as_struct(),
-                &expected_native,
-            );
+            if source_json.as_ref().is_some_and(serde_json::Value::is_null) {
+                assert!(json.is_null(0));
+            } else {
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(json.value(0))
+                        .map_err(KernelError::from)?,
+                    source_json
+                        .clone()
+                        .unwrap_or_else(|| stats(expected.into())),
+                );
+            }
+            if output_stats != StatsOptions::json_only() {
+                let parsed = batch.column_by_name(STATS_PARSED).unwrap().as_struct();
+                if native_is_null {
+                    assert!(parsed.is_null(0));
+                    assert!(parsed.column_by_name("numRecords").unwrap().is_null(0));
+                } else {
+                    assert_eq!(parsed, &expected_native);
+                }
+            }
         }
         Ok(())
     }
@@ -885,7 +941,7 @@ mod tests {
         let planner = MetadataPlanner::try_from_scan(&scan)?;
         let file_shape = shape(CheckpointKind::Inline, planner.stats_schema.clone());
         let plan = planner
-            .with_checkpoint_shape(Arc::new(file_shape))
+            .with_checkpoint_info(Arc::new(file_shape))
             .checkpoint_actions()?
             .build()?;
         assert_eq!(tags(&plan), ["values"]);
@@ -893,29 +949,39 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::keeps_matching_file(StatsOptions::all_struct(), 5, 1)]
-    #[case::prunes_non_matching_file(StatsOptions::all_struct(), 20, 0)]
-    #[case::json_ignores_predicate(StatsOptions::json_only(), 20, 1)]
+    #[case::keeps_matching_file(StatsOptions::all_struct(), 5, 1, false)]
+    #[case::prunes_non_matching_file(StatsOptions::all_struct(), 20, 0, false)]
+    #[case::json_ignores_predicate(StatsOptions::json_only(), 20, 1, false)]
+    #[case::compatible_native_without_num_records(StatsOptions::all_struct(), 5, 1, true)]
     fn metadata_planner_falls_back_to_json_for_incompatible_stats(
         #[case] stats: StatsOptions,
         #[case] lower_bound: i64,
         #[case] expected_rows: usize,
+        #[case] compatible_types: bool,
     ) -> Result<()> {
         let stats_json =
             r#"{"numRecords":1,"minValues":{"x":10},"maxValues":{"x":10},"nullCount":{"x":0}}"#;
+        let (native_type, native_value) = if compatible_types {
+            (DataType::LONG, json!(1))
+        } else {
+            (DataType::STRING, json!("incompatible"))
+        };
         let file_schema = schema_ref! {
             nullable ADD_NAME: {
                 ..(ADD_SCHEMA.fields()),
-                nullable STATS_PARSED: { nullable "minValues": { nullable "x": STRING } },
+                nullable STATS_PARSED: {
+                    ..((!compatible_types).then(|| StructField::nullable("numRecords", DataType::LONG))),
+                    nullable "minValues": { nullable "x": (native_type) },
+                },
             },
         };
         let add = serde_json::json!({ "add": {
             "path": "a.parquet", "partitionValues": {}, "size": 1,
             "modificationTime": 1, "dataChange": true, "stats": stats_json,
-            "stats_parsed": { "minValues": { "x": "incompatible" } },
+            "stats_parsed": { "numRecords": 1, "minValues": { "x": native_value } },
         }});
         let json = StringArray::from(vec![add.to_string()]);
-        let batch = parse_json_impl(&json, file_schema.clone())?;
+        let batch = parse_json_impl(&json, file_schema)?;
         let store = Arc::new(InMemory::new());
         futures::executor::block_on(store.put(
             &Path::from("_delta_log/00000000000000000000.checkpoint.parquet"),
@@ -934,15 +1000,6 @@ mod tests {
                 col("x") > lit(lower_bound)
             ))))
             .build()?;
-        let file_shape = CheckpointShape {
-            leaf_checkpoint_schema: file_schema,
-            ..shape(CheckpointKind::Inline, None)
-        };
-        let plan = MetadataPlanner::try_from_scan(&scan)?
-            .with_checkpoint_shape(Arc::new(file_shape.clone()))
-            .checkpoint_actions()?
-            .build()?;
-        assert_eq!(add_struct(leaf_read_schema(&plan)), &*ADD_SCHEMA);
         let batches = declarative_metadata(&scan, &SyncEngine::new_with_store(store))?;
         assert_eq!(metadata_row_count(&batches), expected_rows);
         for batch in batches {
@@ -997,15 +1054,9 @@ mod tests {
             .expect("non-empty");
 
         let engine = SyncEngine::new_with_store(store);
-        let mut batches = engine
-            .plan_executor()
-            .unwrap()
-            .execute_op(PlanOperation::QueryPlan(plan))?
-            .into_data()?;
-        let actual_rows = batches.try_fold(0, |rows, batch| {
-            Ok::<_, crate::KernelError>(rows + batch?.try_into_record_batch()?.num_rows())
-        })?;
-        assert_eq!(actual_rows, expected_rows);
+        let executor = engine.plan_executor().unwrap();
+        let adds: Vec<AddPath> = executor.execute_plan_into(project_paths(plan))?;
+        assert_eq!(adds.len(), expected_rows);
         Ok(())
     }
 }

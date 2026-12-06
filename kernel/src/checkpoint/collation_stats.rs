@@ -75,7 +75,7 @@ pub(crate) fn build_collation_stats_read_transform(
     );
     let json = Expression::coalesce([
         col!("add.stats"),
-        Expression::unary(UnaryExpressionOp::ToJson, col!("add.stats_parsed")),
+        Expression::unary(UnaryExpressionOp::TO_JSON, col!("add.stats_parsed")),
     ]);
     let mut patch = ProjectionStructPatchBuilder::new(&read_schema).replace_expr_at(
         ["add"],
@@ -353,7 +353,8 @@ mod tests {
     ) -> Result<()> {
         let (_, engine, snapshot) = checkpoint_table(write_json, false).await?;
         let writer = checkpoint_writer(snapshot, &engine)?;
-        let (batches, output_schema) = writer.checkpoint_data_with_schema(&engine)?;
+        let (batches, output_schema) =
+            writer.checkpoint_data_with_schema(&engine, Default::default())?;
         let bound_schema = schema! {
             nullable "physical.with.dot": { nullable "a": STRING, nullable "b": STRING },
         };
@@ -410,9 +411,9 @@ mod tests {
             let snapshot = Snapshot::builder_for("memory:///").build(&engine)?;
             let writer = checkpoint_writer(snapshot, &engine)?;
             let written = if sidecars {
-                writer.write_v2_checkpoint_with_sidecars(&engine, 1)?
+                writer.write_v2_checkpoint_with_sidecars(&engine, 1, Default::default())?
             } else {
-                writer.write_checkpoint_without_sidecars(&engine)?
+                writer.write_checkpoint_without_sidecars(&engine, Default::default())?
             };
             writer.finalize(&engine, &written.last_checkpoint_stats)?;
             let reloaded = Snapshot::builder_for("memory:///").build(&engine)?;
@@ -420,7 +421,9 @@ mod tests {
             let scan = reloaded.scan_builder().build()?;
             let rows = sample_rows_by_path(json_rows(
                 scan.scan_metadata(&engine)?
-                    .map(|batch| Ok(batch?.scan_files)),
+                    .collect::<Result<Vec<_>>>()?
+                    .into_iter()
+                    .map(|batch| Ok(batch.scan_files)),
             )?);
             for (path, bounds) in samples() {
                 let stats = serde_json::from_str(rows[path]["stats"].as_str().unwrap())
@@ -572,7 +575,7 @@ mod tests {
 
     #[rstest]
     #[case::struct_only_source(false)]
-    #[case::existing_json_wins(true)]
+    #[case::both_representations(true)]
     #[tokio::test]
     async fn read_adds_only_collations_to_the_ordinary_stats_projection(
         #[case] has_json: bool,
@@ -636,7 +639,9 @@ mod tests {
         let scan = snapshot.scan_builder().with_stats(stats).build()?;
         let rows = json_rows(
             scan.scan_metadata(&engine)?
-                .map(|batch| Ok(batch?.scan_files)),
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .map(|batch| Ok(batch.scan_files)),
         )?;
         assert_eq!(rows.len(), 1);
         let stats_json = rows[0]["stats"].as_str().unwrap();
@@ -667,18 +672,24 @@ mod tests {
             assert_eq!(actual.len(), 1);
             let stats_json = actual[0]["add"]["stats"].as_str().unwrap();
             assert_eq!(
-                serde_json::from_str::<Value>(stats_json).map_err(KernelError::from)?,
-                if has_json {
-                    expected.clone()
-                } else {
-                    source_stats
-                }
+                &serde_json::from_str::<Value>(stats_json).map_err(KernelError::from)?,
+                if has_json { &expected } else { &source_stats }
             );
             if has_json {
                 assert_eq!(stats_json, expected.to_string());
             }
             if parsed {
-                assert_eq!(actual[0]["add"]["stats_parsed"], rows[0]["stats_parsed"]);
+                assert_eq!(
+                    actual[0]["add"]["stats_parsed"],
+                    json!({
+                        "numRecords":2, "minValues":{"indexed":3}, "tightBounds":false,
+                    })
+                );
+                assert!(
+                    actual[0]["add"]["stats_parsed"]
+                        .get(COLLATION_STATS)
+                        .is_none()
+                );
             }
         }
         Ok(())

@@ -84,7 +84,8 @@ use std::time::SystemTime;
 use bytes::Bytes;
 use url::Url;
 
-use self::schema::{DataType, SchemaRef};
+use self::expressions::StructData;
+use self::schema::{ColumnNamesAndTypes, DataType, SchemaRef, ToSchema};
 
 mod action_reconciliation;
 pub mod actions;
@@ -103,11 +104,13 @@ pub(crate) mod crc;
 pub mod engine_data;
 pub mod error;
 pub mod expressions;
+mod file_uri;
 pub mod incremental_scan;
 mod log_compaction;
 mod log_path;
 mod log_reader;
 pub mod metrics;
+pub(crate) mod mumbling;
 pub mod parquet_read;
 pub mod partition;
 pub(crate) mod path_encoding;
@@ -123,6 +126,7 @@ pub mod table_features;
 pub mod table_properties;
 pub mod transaction;
 pub mod transforms;
+pub(crate) mod uri_reference;
 
 pub use crc::{FileSizeHistogram, FileStats};
 pub use log_path::LogPath;
@@ -201,13 +205,14 @@ pub use engine_data::{
 };
 pub use error::{
     BoxedError, DeltaError, DeltaErrorCondition, DeltaErrorParameter, Error, KernelError,
-    KernelResult, KernelResultIterator, Result,
+    KernelResult, KernelResultIterator, Result, ResultIterator,
 };
 use expressions::Scalar;
 pub use expressions::{Expression, ExpressionRef, Predicate, PredicateRef};
+pub use file_uri::{ReferencedFilePath, resolve_file_uri};
 pub use log_compaction::{LogCompactionWriter, should_compact};
 #[cfg(feature = "declarative-plans")]
-pub use plans::{IoOperation, Operation, PlanBuilder, PlanExecutor, PlanResult};
+pub use plans::{IoOperation, Operation, PlanBuilder, PlanExecutor, PlanExecutorExt, PlanResult};
 use schema::StructField;
 pub use snapshot::{Snapshot, SnapshotReader, SnapshotRef};
 
@@ -251,6 +256,10 @@ pub type FileDataReadResult = (FileMeta, Box<dyn EngineData>);
 pub type FileDataReadResultIterator = Box<dyn KernelResultIterator<Box<dyn EngineData>>>;
 
 /// The metadata that describes an object.
+///
+/// Struct and scalar conversions validate the URL and reject negative file sizes.
+/// Their schema has non-null `location` (string), `size` (long), and `lastModified` (long) fields.
+/// File-write results use `last_modified`; rename it to `lastModified` before typed decoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileMeta {
     /// The fully qualified path to the object
@@ -315,6 +324,45 @@ impl FileMeta {
         i64::try_from(self.size)
             .map_err(|_| KernelError::generic(format!("file size {} exceeds i64::MAX", self.size)))
     }
+}
+
+impl ToSchema for FileMeta {
+    fn schema_ref() -> &'static SchemaRef {
+        FileMetaRaw::schema_ref()
+    }
+
+    fn leaf_columns() -> &'static ColumnNamesAndTypes {
+        FileMetaRaw::leaf_columns()
+    }
+}
+
+impl TryFrom<StructData> for FileMeta {
+    type Error = KernelError;
+
+    fn try_from(value: StructData) -> KernelResult<Self> {
+        let raw = FileMetaRaw::try_from(value)?;
+        let location = Url::parse(&raw.location).map_err(|err| {
+            KernelError::internal_error(format!("Invalid written file URL: {err}"))
+        })?;
+        let size = u64::try_from(raw.size)
+            .map_err(|_| KernelError::internal_error("Write returned negative file size"))?;
+        Ok(Self::new(location, raw.last_modified, size))
+    }
+}
+
+impl TryFrom<Scalar> for FileMeta {
+    type Error = KernelError;
+
+    fn try_from(value: Scalar) -> KernelResult<Self> {
+        StructData::try_from(value)?.try_into()
+    }
+}
+
+#[derive(delta_kernel_derive::ToSchema, delta_kernel_derive::TryFromStructData)]
+struct FileMetaRaw {
+    location: String,
+    size: i64,
+    last_modified: i64,
 }
 
 /// Extension trait that makes it easier to work with traits objects that implement [`Any`],
@@ -462,11 +510,16 @@ impl<T: PartialEq + AsAny> DynPartialEq for T {
 /// Connectors can implement this trait to optimize the evaluation using the
 /// connector specific capabilities.
 pub trait ExpressionEvaluator: AsAny {
-    /// Evaluate the expression on a given EngineData.
+    /// Evaluates the expression on `batch`.
     ///
-    /// Produces one value for each row of the input.
-    /// The data type of the output is same as the type output of the expression this evaluator is
-    /// using.
+    /// Produces one value for each input row using the evaluator's output type. If the output is a
+    /// struct, its fields become output columns. A NULL struct row produces NULL in every output
+    /// column without changing the row count.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if evaluation fails, including when a NULL struct row would put NULL in a
+    /// non-nullable output column.
     fn evaluate(&self, batch: &dyn EngineData) -> KernelResult<Box<dyn EngineData>>;
 }
 
@@ -588,7 +641,17 @@ pub trait StorageHandler: AsAny {
     ///   contains all files at or below that directory.
     /// - Otherwise, the parent is the directory containing `path`, and only files (at any depth
     ///   under that parent) whose full path sorts strictly greater than `path` are returned.
-    fn list_from(&self, path: &Url) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>>;
+    ///
+    /// When `end` is present, every yielded location must sort strictly before it by
+    /// percent-decoded URL path (UTF-8 byte order). That is the same space engines use for the
+    /// listing offset derived from `path`, so a bound built with `Url::join` still matches listed
+    /// locations even when the caller's URL percent-encodes unreserved characters. Stream errors
+    /// are preserved and are not a stop signal.
+    fn list_from(
+        &self,
+        path: &Url,
+        end: Option<&Url>,
+    ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>>;
 
     /// Cancellation-aware variant of [`list_from`].
     ///
@@ -601,14 +664,17 @@ pub trait StorageHandler: AsAny {
     fn list_from_with_cancellation(
         &self,
         path: &Url,
+        end: Option<&Url>,
         cancellation_token: Option<CancellationTokenRef>,
     ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
         check_cancelled(cancellation_token.as_ref())?;
-        let iter = self.list_from(path)?;
+        let iter = self.list_from(path, end)?;
         Ok(Box::new(CancellableIterator::new(iter, cancellation_token)))
     }
 
     /// Read data specified by the start and end offset from the file.
+    ///
+    /// If a file does not exist, its result must be an `Err` with [`KernelError::FileNotFound`].
     fn read_files(
         &self,
         files: Vec<FileSlice>,
@@ -632,6 +698,44 @@ pub trait StorageHandler: AsAny {
         Ok(Box::new(CancellableIterator::new(iter, cancellation_token)))
     }
 
+    /// Reads one complete file or byte range.
+    ///
+    /// If the file does not exist, this must fail with [`KernelError::FileNotFound`].
+    ///
+    /// The default implementation delegates to [`read_files`](Self::read_files). It fails unless
+    /// that call yields exactly one result.
+    fn read_small_file(&self, file: FileSlice) -> KernelResult<Bytes> {
+        let mut reads = self.read_files(vec![file])?.fuse();
+        let Some(data) = reads.next().transpose()? else {
+            return Err(KernelError::internal_error(
+                "single-file read returned no result",
+            ));
+        };
+        if reads.next().is_some() {
+            return Err(KernelError::internal_error(
+                "single-file read returned more than one result",
+            ));
+        }
+        Ok(data)
+    }
+
+    /// Cancellation-aware variant of [`read_small_file`].
+    ///
+    /// Implementations must follow the [Engine operation cancellation contract]. The provided
+    /// implementation checks before delegating to [`read_small_file`] but cannot interrupt the read
+    /// after it starts.
+    ///
+    /// [`read_small_file`]: Self::read_small_file
+    /// [Engine operation cancellation contract]: crate::cancellation#engine-operation-contract
+    fn read_small_file_with_cancellation(
+        &self,
+        file: FileSlice,
+        cancellation_token: Option<CancellationTokenRef>,
+    ) -> KernelResult<Bytes> {
+        check_cancelled(cancellation_token.as_ref())?;
+        self.read_small_file(file)
+    }
+
     /// Copy a file atomically from source to destination. If the destination file already exists,
     /// it must return Err(KernelError::FileAlreadyExists).
     fn copy_atomic(&self, src: &Url, dest: &Url) -> KernelResult<()>;
@@ -652,6 +756,94 @@ pub trait StorageHandler: AsAny {
     /// This operation is idempotent: deleting a path that does not exist should return `Ok(())`.
     /// For any other error, this must propagate the corresponding error.
     fn delete(&self, path: &Url) -> KernelResult<()>;
+}
+
+/// Whether a listing item should be yielded given an exclusive URL upper bound.
+///
+/// Errors are never a stop signal. When `end` is `Some`, an `Ok` item is kept only if its
+/// percent-decoded path sorts strictly before `end`'s. This helper percent-decodes both paths
+/// itself; pass URLs as produced by listing or `Url::join`, not pre-decoded strings.
+///
+/// Engines that list and then filter can use this as the `take_while` / `filter` predicate when
+/// implementing [`StorageHandler::list_from`]. `take_while` is valid only when the stream is
+/// already sorted in that same decoded-path order.
+pub fn keep_listing(item: &KernelResult<FileMeta>, end: Option<&Url>) -> bool {
+    match item {
+        Ok(meta) => end.is_none_or(|end| {
+            path_encoding::uri_decode_path(meta.location.path())
+                .zip(path_encoding::uri_decode_path(end.path()))
+                .is_none_or(|(location, end)| location.as_ref() < end.as_ref())
+        }),
+        Err(_) => true,
+    }
+}
+
+#[cfg(test)]
+mod keep_listing_tests {
+    use super::*;
+
+    fn meta(url: &str) -> FileMeta {
+        FileMeta::new(Url::parse(url).unwrap(), 0, 0)
+    }
+
+    #[test]
+    fn keeps_errors_and_unbounded_listings() {
+        let err = Err(KernelError::generic("boom"));
+        assert!(keep_listing(&err, None));
+        assert!(keep_listing(
+            &err,
+            Some(&Url::parse("s3://bucket/table/_delta_log/:").unwrap())
+        ));
+        assert!(keep_listing(
+            &Ok(meta("s3://bucket/table/_delta_log/1.json")),
+            None
+        ));
+    }
+
+    #[test]
+    fn compares_percent_decoded_paths() {
+        let end = Url::parse("s3://bucket/t%61ble/_delta_log/:").unwrap();
+        // Listed locations rebuild the object key with path_segments_mut, so unreserved escapes
+        // become literal characters while the caller-built bound may still contain %61.
+        assert!(keep_listing(
+            &Ok(meta(
+                "s3://bucket/table/_delta_log/00000000000000000000.json"
+            )),
+            Some(&end)
+        ));
+        assert!(!keep_listing(
+            &Ok(meta("s3://bucket/table/_delta_log/_staged_commits/x.json")),
+            Some(&end)
+        ));
+        assert!(!keep_listing(
+            &Ok(meta("s3://bucket/table/_delta_log/:")),
+            Some(&end)
+        ));
+    }
+
+    #[test]
+    fn compares_unicode_by_decoded_utf8_order() {
+        // Native/object-store order is z then é. URL-string order puts %C3%A9 before m and z.
+        let end_m = Url::parse("s3://bucket/dir/m").unwrap();
+        assert!(!keep_listing(
+            &Ok(meta("s3://bucket/dir/z.json")),
+            Some(&end_m)
+        ));
+        assert!(!keep_listing(
+            &Ok(meta("s3://bucket/dir/%C3%A9.json")),
+            Some(&end_m)
+        ));
+
+        let end_tilde = Url::parse("s3://bucket/dir/~").unwrap();
+        assert!(keep_listing(
+            &Ok(meta("s3://bucket/dir/z.json")),
+            Some(&end_tilde)
+        ));
+        assert!(!keep_listing(
+            &Ok(meta("s3://bucket/dir/%C3%A9.json")),
+            Some(&end_tilde)
+        ));
+    }
 }
 
 /// Provides JSON handling functionality to Delta Kernel.
@@ -1169,6 +1361,48 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::schema::schema_ref;
+    use crate::unit_test_utils::assert_result_error_with_message;
+
+    #[rstest]
+    #[case::valid("memory:///file", 12, None)]
+    #[case::empty_file("memory:///file", 0, None)]
+    #[case::large_file("memory:///file", i64::MAX, None)]
+    #[case::invalid_url("not a URL", 12, Some("Invalid written file URL"))]
+    #[case::negative_size("memory:///file", -1, Some("Write returned negative file size"))]
+    fn file_meta_decodes_struct_rows(
+        #[case] location: &str,
+        #[case] size: i64,
+        #[case] error: Option<&str>,
+        #[values(false, true)] wrapped: bool,
+    ) -> KernelResult<()> {
+        // GIVEN: a row with the derived metadata field names and types.
+        let schema = schema_ref! {
+            not_null "location": STRING,
+            not_null "size": LONG,
+            not_null "lastModified": LONG,
+        };
+        assert_eq!(FileMeta::schema_ref(), &schema);
+        let data = StructData::try_new(schema, vec![location.into(), size.into(), 7i64.into()])?;
+
+        // WHEN: metadata is decoded through either scalar conversion entry point.
+        let result = if wrapped {
+            FileMeta::try_from(Scalar::Struct(data))
+        } else {
+            FileMeta::try_from(data)
+        };
+
+        // THEN: domain validation is preserved while the wire path becomes a URL.
+        if let Some(error) = error {
+            assert_result_error_with_message(result, error);
+        } else {
+            assert_eq!(
+                result?,
+                FileMeta::new(Url::parse(location)?, 7, size as u64)
+            );
+        }
+        Ok(())
+    }
 
     #[rstest]
     #[case::zero(0, Some(0))]

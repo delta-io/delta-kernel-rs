@@ -2,6 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use ::test_utils::table_builder::{DataLayoutConfig, LogState, TableConfig, TestTableBuilder};
 use ::test_utils::{assert_result_error_with_message, get_column, load_test_data};
 use bytes::Bytes;
 use rstest::rstest;
@@ -27,6 +28,7 @@ use crate::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use crate::parquet::arrow::arrow_writer::ArrowWriter;
 use crate::scan::data_skipping::{all_referenced_columns, as_checkpoint_skipping_predicate};
 use crate::scan::state::ScanFile;
+use crate::scan::state_info::tests::get_state_info_with_stats;
 use crate::schema::{
     self, ColumnMetadataKey, DataType, MetadataColumnSpec, StructField, StructType, schema,
     schema_ref,
@@ -36,9 +38,9 @@ use crate::transaction::data_layout::DataLayout;
 use crate::unit_test_utils::TestCancellationToken;
 use crate::unit_test_utils::recording_reads::{Read, RecordingReads};
 use crate::{
-    CancellationTokenRef, Engine, EngineData, FileDataReadResultIterator, FileMeta, FileSize,
-    KernelError, KernelResult, KernelResultIterator, ParquetFooter, ParquetHandler, PredicateRef,
-    Result, Snapshot,
+    CancellationTokenRef, Engine, EngineData, Error, FileDataReadResultIterator, FileMeta,
+    FileSize, KernelError, KernelResult, KernelResultIterator, ParquetFooter, ParquetHandler,
+    PredicateRef, Result, Snapshot,
 };
 
 #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -373,6 +375,100 @@ fn test_physical_predicate_case_insensitive(
     assert_eq!(result, expected);
 }
 
+#[rstest]
+#[case::missing(vec!["s", "absent"], false)]
+#[case::quoted_missing(vec!["s", "missing'\\\""], false)]
+#[case::scalar_prefix(vec!["s", "id", "child"], true)]
+#[case::quoted_prefix(vec!["quote'\\\"", "child"], true)]
+fn column_lookup_catalog_metadata(
+    #[case] path: Vec<&str>,
+    #[case] non_struct: bool,
+    #[values(false, true)] predicate: bool,
+) {
+    // GIVEN: a logical column path in a nested schema, including names needing quoting.
+    let schema = schema_ref! {
+        nullable "s": { nullable "id": LONG },
+        nullable "quote'\\\"": LONG,
+    };
+    let column = ColumnName::new(path.clone());
+    // WHEN: a predicate or requested statistics lookup cannot resolve that path.
+    let error = if predicate {
+        PhysicalPredicate::try_new(
+            &Expr::column(path).is_not_null(),
+            &schema,
+            ColumnMappingMode::None,
+        )
+        .unwrap_err()
+    } else {
+        get_state_info_with_stats(
+            schema.clone(),
+            vec![],
+            None,
+            &[],
+            HashMap::new(),
+            vec![],
+            StatsOptions::struct_columns(vec![column.clone()]),
+        )
+        .expect_err("invalid requested column")
+    };
+    // THEN: the condition identifies the lookup failure and retains its path, schema, and Kernel
+    // cause.
+    let Error::Delta(error) = error else {
+        panic!("expected lookup Delta error")
+    };
+    assert_eq!(
+        error.sql_state(),
+        Some(if non_struct { "42704" } else { "42703" })
+    );
+    let parameters = error
+        .parameters()
+        .iter()
+        .map(|p| (p.name(), p.value()))
+        .collect::<Vec<_>>();
+    let column_text = column.to_string();
+    let schema_text = schema.to_string();
+    if non_struct {
+        let prefix =
+            ColumnName::new(column.path()[..column.path().len() - 1].iter().cloned()).to_string();
+        assert_eq!(error.name(), "DELTA_COLUMN_PATH_NOT_NESTED");
+        assert_eq!(
+            parameters,
+            vec![
+                ("columnPath", prefix.as_str()),
+                ("other", "long"),
+                ("column", column_text.as_str()),
+                ("schema", schema_text.as_str())
+            ]
+        );
+    } else {
+        assert_eq!(error.name(), "DELTA_COLUMN_NOT_FOUND_IN_SCHEMA");
+        assert_eq!(
+            parameters,
+            vec![
+                ("columnName", column_text.as_str()),
+                ("tableSchema", schema_text.as_str())
+            ]
+        );
+    }
+    assert!(
+        std::error::Error::source(&error)
+            .unwrap()
+            .downcast_ref::<KernelError>()
+            .is_some()
+    );
+}
+
+#[rstest]
+#[case::empty_path(vec![])]
+#[case::resolved_path(vec!["id"])]
+fn lookup_classification_preserves_unrelated_kernel_errors(#[case] path: Vec<&str>) {
+    let schema = schema! { nullable "id": LONG };
+    let source = KernelError::Schema("missing mapping annotation".into());
+    let error = column_lookup_error(source, &schema, &ColumnName::new(path), false);
+    assert!(matches!(error, Error::Kernel(KernelError::Schema(message))
+        if message == "missing mapping annotation"));
+}
+
 /// Unknown column still fails even with case-insensitive matching.
 #[test]
 fn test_physical_predicate_case_insensitive_unknown_column() {
@@ -455,7 +551,7 @@ fn test_scan_builder_rejects_predicate_on_projection_only_metadata_column() {
         .expect_err("build should reject predicate referencing a projection-only metadata column");
     let msg = err.to_string();
     assert!(
-        msg.contains("Predicate references unknown column") && msg.contains("my_row_index"),
+        msg.contains("Couldn't find column my_row_index"),
         "unexpected error: {msg}"
     );
 }
@@ -645,7 +741,7 @@ fn test_without_row_transforms_scan_metadata_surfaces_deletion_vectors() {
     );
 }
 
-fn get_files_for_scan(scan: Scan, engine: &dyn Engine) -> KernelResult<Vec<String>> {
+fn get_files_for_scan(scan: Scan, engine: &dyn Engine) -> Result<Vec<String>> {
     let scan_metadata_iter = scan.scan_metadata(engine)?;
     fn scan_metadata_callback(paths: &mut Vec<String>, scan_file: ScanFile) {
         paths.push(scan_file.path.to_string());
@@ -706,15 +802,7 @@ fn test_scan_metadata_from_same_version() {
     let files: Vec<_> = scan
         .scan_metadata(engine.as_ref())
         .unwrap()
-        .map_ok(|ScanMetadata { scan_files, .. }| {
-            let (underlying_data, selection_vector) = scan_files.into_parts();
-            let batch: RecordBatch = ArrowEngineData::try_from_engine_data(underlying_data)
-                .unwrap()
-                .into();
-            let filtered_batch =
-                filter_record_batch(&batch, &BooleanArray::from(selection_vector)).unwrap();
-            Box::new(ArrowEngineData::from(filtered_batch)) as Box<dyn EngineData>
-        })
+        .map_ok(selected_scan_files)
         .try_collect()
         .unwrap();
     let new_files: Vec<_> = scan
@@ -726,6 +814,95 @@ fn test_scan_metadata_from_same_version() {
     assert_eq!(new_files.len(), 1);
 }
 
+/// `scan_metadata_from` derives `partitionValues_parsed` from the string map, both for cached
+/// metadata at the same version and for cached metadata plus newer commits. Cached metadata from
+/// before the checkpoint falls back to a full scan, where the checkpoint batch reports its native
+/// column. Each case returns the same files as a full latest scan.
+#[rstest]
+#[case::before_checkpoint(0, &[ParsedColumnSource::Checkpoint, ParsedColumnSource::Derived])]
+#[case::at_checkpoint(1, &[ParsedColumnSource::Derived])]
+#[case::at_latest(2, &[ParsedColumnSource::Derived])]
+fn scan_metadata_from_reports_partition_values_source(
+    #[case] existing_version: Version,
+    #[case] expected_sources: &[ParsedColumnSource],
+) {
+    let table = TestTableBuilder::new()
+        .with_log_state(LogState::with_latest_version(2).with_checkpoint_at([1]))
+        .with_table_config(TableConfig::new().write_stats_as_struct(true))
+        .with_data_layout(DataLayoutConfig::PartitionedAllTypes)
+        .build()
+        .unwrap();
+    let engine = SyncEngine::new_with_store(table.store().clone());
+    let cached: Vec<_> = Snapshot::builder_for(table.table_root())
+        .at_version(existing_version)
+        .build(&engine)
+        .unwrap()
+        .scan_builder()
+        .build()
+        .unwrap()
+        .scan_metadata(&engine)
+        .unwrap()
+        .map_ok(selected_scan_files)
+        .try_collect()
+        .unwrap();
+    let scan = Snapshot::builder_for(table.table_root())
+        .build(&engine)
+        .unwrap()
+        .scan_builder()
+        .with_partition_values(PartitionValuesOptions::with_struct())
+        .build()
+        .unwrap();
+
+    let batches: Vec<_> = scan
+        .scan_metadata_from(&engine, existing_version, cached, None)
+        .unwrap()
+        .try_collect()
+        .unwrap();
+
+    let mut actual_sources = Vec::new();
+    let mut actual_paths = Vec::new();
+    for batch in batches {
+        if batch.scan_files.selection_vector().contains(&true) {
+            let source = batch.partition_values_source().unwrap();
+            if !actual_sources.contains(&source) {
+                actual_sources.push(source);
+            }
+        }
+        actual_paths = batch
+            .visit_scan_files(actual_paths, |paths, file| {
+                paths.push(file.path.to_string())
+            })
+            .unwrap();
+    }
+    assert_eq!(
+        actual_sources.len(),
+        expected_sources.len(),
+        "{actual_sources:?}"
+    );
+    assert!(
+        expected_sources.iter().all(|s| actual_sources.contains(s)),
+        "{actual_sources:?}"
+    );
+
+    let mut expected_paths = get_files_for_scan(scan, &engine).unwrap();
+    assert!(!expected_paths.is_empty());
+    actual_paths.sort();
+    expected_paths.sort();
+    assert_eq!(actual_paths, expected_paths);
+}
+
+/// Keeps only the selected rows of a batch, in the form `scan_metadata_from` accepts as cached
+/// metadata.
+fn selected_scan_files(ScanMetadata { scan_files, .. }: ScanMetadata) -> Box<dyn EngineData> {
+    let (underlying_data, selection_vector) = scan_files.into_parts();
+    let batch: RecordBatch = ArrowEngineData::try_from_engine_data(underlying_data)
+        .unwrap()
+        .into();
+    let filtered_batch =
+        filter_record_batch(&batch, &BooleanArray::from(selection_vector)).unwrap();
+    Box::new(ArrowEngineData::from(filtered_batch))
+}
+
 #[rstest]
 fn scan_metadata_from_requires_timezone_support_only_for_timestamp_partitions(
     #[values("UTC", "America/Los_Angeles", "+05:30")] timezone: &str,
@@ -733,7 +910,7 @@ fn scan_metadata_from_requires_timezone_support_only_for_timestamp_partitions(
     #[values(false, true)] timestamp_partition: bool,
 ) {
     let table_root = "memory:///test_table/";
-    let engine = SyncEngine::new_with_store(Arc::new(InMemory::new()));
+    let engine = SyncEngine::in_memory();
     let partition_type = if timestamp_partition {
         DataType::TIMESTAMP
     } else {
@@ -800,7 +977,10 @@ fn scan_metadata_from_cancels_cached_metadata_consumption() {
         .unwrap();
 
     token.cancel();
-    assert!(matches!(metadata.next(), Some(Err(KernelError::Cancelled))));
+    assert!(matches!(
+        metadata.next(),
+        Some(Err(Error::Kernel(KernelError::Cancelled)))
+    ));
 }
 
 #[rstest]
@@ -869,8 +1049,11 @@ fn scan_metadata_from_binds_token_to_new_reads(
 
     if pre_cancelled {
         let cancelled = match result {
-            Err(KernelError::Cancelled) => true,
-            Ok(mut metadata) => matches!(metadata.next(), Some(Err(KernelError::Cancelled))),
+            Err(Error::Kernel(KernelError::Cancelled)) => true,
+            Ok(mut metadata) => matches!(
+                metadata.next(),
+                Some(Err(Error::Kernel(KernelError::Cancelled)))
+            ),
             Err(_) => false,
         };
         assert!(cancelled, "pre-cancelled scan must report cancellation");
@@ -1113,7 +1296,7 @@ fn test_scan_metadata_with_stats_columns() {
     let scan_metadata_results: Vec<_> = scan
         .scan_metadata(engine.as_ref())
         .unwrap()
-        .collect::<KernelResult<Vec<_>>>()
+        .collect::<Result<Vec<_>>>()
         .unwrap();
 
     assert!(
@@ -2048,7 +2231,7 @@ fn test_all_struct_parses_json_commit_stats() {
     for scan_metadata in scan
         .scan_metadata(engine.as_ref())
         .unwrap()
-        .collect::<KernelResult<Vec<_>>>()
+        .collect::<Result<Vec<_>>>()
         .unwrap()
     {
         let (underlying_data, selection_vector) = scan_metadata.scan_files.into_parts();
@@ -2137,7 +2320,7 @@ fn test_skip_stats_disables_data_skipping() {
     let scan_metadata_results: Vec<_> = scan
         .scan_metadata(engine.as_ref())
         .unwrap()
-        .collect::<KernelResult<Vec<_>>>()
+        .collect::<Result<Vec<_>>>()
         .unwrap();
 
     let mut selected_file_count = 0;
@@ -2171,7 +2354,7 @@ fn test_with_stats_last_call_wins() {
     for scan_metadata in scan
         .scan_metadata(engine.as_ref())
         .unwrap()
-        .collect::<KernelResult<Vec<_>>>()
+        .collect::<Result<Vec<_>>>()
         .unwrap()
     {
         let (underlying_data, _) = scan_metadata.scan_files.into_parts();
@@ -2202,7 +2385,7 @@ fn test_default_stats_options_no_struct_output() {
     let scan_metadata_results: Vec<_> = scan
         .scan_metadata(engine.as_ref())
         .unwrap()
-        .collect::<KernelResult<Vec<_>>>()
+        .collect::<Result<Vec<_>>>()
         .unwrap();
 
     assert!(
@@ -2418,7 +2601,7 @@ fn test_scan_metadata_with_nonexistent_stats_columns() {
         })
         .build();
 
-    assert_result_error_with_message(result, "Could not resolve column 'nonexistent_column'");
+    assert_result_error_with_message(result, "Couldn't find column nonexistent_column");
 }
 
 #[test]
@@ -2987,7 +3170,7 @@ mod scan_metadata_completed_tests {
         let MetricEvent::ScanMetadataCompleted(e) = get_scan_event(&reporter) else {
             panic!("expected ScanMetadataCompleted");
         };
-        assert_eq!(e.correlation_id.as_deref(), correlation_id);
+        assert_eq!(e.ctx.correlation_id.as_deref(), correlation_id);
     }
 
     #[test]
