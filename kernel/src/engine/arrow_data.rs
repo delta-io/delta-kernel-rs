@@ -7,16 +7,18 @@ use tracing::trace;
 
 use crate::arrow::array::cast::AsArray;
 use crate::arrow::array::types::{
-    Date32Type, Decimal128Type, Float32Type, Float64Type, GenericStringType, Int8Type, Int16Type,
-    Int32Type, Int64Type, TimestampMicrosecondType,
+    ArrowDictionaryKeyType, Date32Type, Decimal128Type, Float32Type, Float64Type,
+    GenericStringType, Int8Type, Int16Type, Int32Type, Int64Type, TimestampMicrosecondType,
+    UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use crate::arrow::array::{
-    Array, ArrayRef, GenericByteArray, OffsetSizeTrait, RecordBatch, RunArray, StringViewArray,
-    StructArray,
+    Array, ArrayRef, DictionaryArray, GenericByteArray, OffsetSizeTrait, RecordBatch, RunArray,
+    StringViewArray, StructArray,
 };
 use crate::arrow::compute::filter_record_batch;
 use crate::arrow::datatypes::{
-    DataType as ArrowDataType, Field as ArrowField, FieldRef, Schema as ArrowSchema,
+    ArrowNativeType as _, DataType as ArrowDataType, Field as ArrowField, FieldRef,
+    Schema as ArrowSchema,
 };
 use crate::engine::arrow_conversion::TryIntoArrow as _;
 pub use crate::engine::arrow_utils::fix_nested_null_masks;
@@ -137,9 +139,75 @@ impl StringArrayAccessor for StringViewArray {
     }
 }
 
-/// Downcast an Arrow array to a [`StringArrayAccessor`], trying Utf8, LargeUtf8, and
-/// Utf8View in order. Returns `None` if the array is not a string type.
+/// A dictionary-encoded string array resolves each row through its dictionary, so a value
+/// repeated across rows is held, and returned borrowed, once.
+///
+/// Only arrays accepted by [`as_string_accessor`] reach this impl, so the dictionary's values are
+/// known to be strings.
+impl<K: ArrowDictionaryKeyType> StringArrayAccessor for DictionaryArray<K> {
+    fn len(&self) -> usize {
+        Array::len(self)
+    }
+    fn value(&self, index: usize) -> &str {
+        let key = self.keys().value(index).as_usize();
+        dictionary_values(self).map_or("", |values| values.value(key))
+    }
+    fn is_valid(&self, index: usize) -> bool {
+        self.keys().is_valid(index)
+            && dictionary_values(self)
+                .is_some_and(|values| values.is_valid(self.keys().value(index).as_usize()))
+    }
+}
+
+/// The string values of a dictionary array, or `None` if they are not strings.
+fn dictionary_values<K: ArrowDictionaryKeyType>(
+    array: &DictionaryArray<K>,
+) -> Option<&dyn StringArrayAccessor> {
+    plain_string_accessor(array.values().as_ref())
+}
+
+/// Downcasts a dictionary array whose values are strings, for any integer key type.
+fn as_string_dictionary(array: &dyn Array) -> Option<&dyn StringArrayAccessor> {
+    fn typed<K: ArrowDictionaryKeyType>(array: &dyn Array) -> Option<&dyn StringArrayAccessor> {
+        let dictionary = array.as_dictionary_opt::<K>()?;
+        plain_string_accessor(dictionary.values().as_ref())?;
+        Some(dictionary)
+    }
+    match array.data_type() {
+        ArrowDataType::Dictionary(key, _) => match key.as_ref() {
+            ArrowDataType::Int8 => typed::<Int8Type>(array),
+            ArrowDataType::Int16 => typed::<Int16Type>(array),
+            ArrowDataType::Int32 => typed::<Int32Type>(array),
+            ArrowDataType::Int64 => typed::<Int64Type>(array),
+            ArrowDataType::UInt8 => typed::<UInt8Type>(array),
+            ArrowDataType::UInt16 => typed::<UInt16Type>(array),
+            ArrowDataType::UInt32 => typed::<UInt32Type>(array),
+            ArrowDataType::UInt64 => typed::<UInt64Type>(array),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether `data_type` is a string type, or a dictionary whose values are one.
+pub(crate) fn is_string_like(data_type: &ArrowDataType) -> bool {
+    match data_type {
+        ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View => true,
+        ArrowDataType::Dictionary(_, values) => matches!(
+            values.as_ref(),
+            ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View
+        ),
+        _ => false,
+    }
+}
+
+/// Downcast an Arrow array to a [`StringArrayAccessor`], trying Utf8, LargeUtf8, Utf8View, and
+/// dictionaries of those in order. Returns `None` if the array is not a string type.
 pub(crate) fn as_string_accessor(array: &dyn Array) -> Option<&dyn StringArrayAccessor> {
+    plain_string_accessor(array).or_else(|| as_string_dictionary(array))
+}
+
+fn plain_string_accessor(array: &dyn Array) -> Option<&dyn StringArrayAccessor> {
     if let Some(a) = array.as_string_opt::<i32>() {
         Some(a)
     } else if let Some(a) = array.as_string_opt::<i64>() {
@@ -412,18 +480,36 @@ impl ArrowEngineData {
         }
     }
 
+    /// Extracts a dictionary-encoded string column, for any integer key type. Rows resolve
+    /// through the dictionary and borrow from it.
+    fn try_extract_string_dictionary<'a>(col: &'a dyn Array) -> Option<&'a dyn GetData<'a>> {
+        fn typed<'a, K: ArrowDictionaryKeyType>(col: &'a dyn Array) -> Option<&'a dyn GetData<'a>> {
+            let dictionary = col.as_dictionary_opt::<K>()?;
+            plain_string_accessor(dictionary.values().as_ref())?;
+            Some(dictionary)
+        }
+        match col.data_type() {
+            ArrowDataType::Dictionary(key, _) => match key.as_ref() {
+                ArrowDataType::Int8 => typed::<Int8Type>(col),
+                ArrowDataType::Int16 => typed::<Int16Type>(col),
+                ArrowDataType::Int32 => typed::<Int32Type>(col),
+                ArrowDataType::Int64 => typed::<Int64Type>(col),
+                ArrowDataType::UInt8 => typed::<UInt8Type>(col),
+                ArrowDataType::UInt16 => typed::<UInt16Type>(col),
+                ArrowDataType::UInt32 => typed::<UInt32Type>(col),
+                ArrowDataType::UInt64 => typed::<UInt64Type>(col),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     fn extract_leaf_column<'a>(
         path: &[String],
         data_type: &DataType,
         col: &'a dyn Array,
     ) -> KernelResult<&'a dyn GetData<'a>> {
-        // TODO: Replace with `ArrowDataType::is_string()` once we bump arrow-schema past 57.2.0
-        let is_string_type = |dt: &ArrowDataType| {
-            matches!(
-                dt,
-                ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View
-            )
-        };
+        let is_string_type = is_string_like;
         let is_struct_type = |dt: &ArrowDataType| matches!(dt, ArrowDataType::Struct(_));
         // All four list flavors share one getter; only the element predicate distinguishes a
         // string list from an array-of-structs.
@@ -464,6 +550,7 @@ impl ArrowEngineData {
                     .or_else(|| col.as_string_opt::<i64>().map(|a| a as _))
                     .or_else(|| col.as_string_view_opt().map(|a| a as _))
                     .or_else(|| Self::try_extract_with_ree(col))
+                    .or_else(|| Self::try_extract_string_dictionary(col))
                     .ok_or("string")
             }
             &DataType::BINARY => {
@@ -2192,5 +2279,244 @@ mod tests {
         let data = string_array_to_engine_data(StringArray::from(vec!["a", "b"]));
         let result = data.apply_selection_vector(vec![true, true, true]);
         assert_result_error_with_message(result, "Selection vector is larger than data length");
+    }
+}
+
+#[cfg(test)]
+mod dictionary_tests {
+    use std::sync::{Arc, LazyLock};
+
+    use rstest::rstest;
+
+    use super::ArrowEngineData;
+    use crate::arrow::array::types::{Int8Type, Int32Type, UInt16Type};
+    use crate::arrow::array::{
+        Array, ArrayRef, DictionaryArray, Int32Array, ListArray, MapArray, RecordBatch,
+        StringArray, StructArray,
+    };
+    use crate::arrow::buffer::OffsetBuffer;
+    use crate::arrow::datatypes::{DataType as ArrowDataType, Field as ArrowField, Fields};
+    use crate::engine::arrow_utils::to_json_bytes;
+    use crate::engine_data::{FilteredEngineData, GetData, RowVisitor};
+    use crate::schema::{ArrayType, ColumnName, ColumnNamesAndTypes, DataType, MapType};
+    use crate::{EngineData, KernelResult};
+
+    /// Collects a string column `s`, a string-to-string map `m` (key `k`, and every non-null
+    /// entry), and a string list `l`.
+    #[derive(Default)]
+    struct Collect {
+        strings: Vec<Option<String>>,
+        map_k: Vec<Option<String>>,
+        maps: Vec<Option<Vec<(String, String)>>>,
+        lists: Vec<Option<Vec<String>>>,
+    }
+
+    impl RowVisitor for Collect {
+        fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+            static NT: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
+                (
+                    vec![
+                        ColumnName::new(["s"]),
+                        ColumnName::new(["m"]),
+                        ColumnName::new(["l"]),
+                    ],
+                    vec![
+                        DataType::STRING,
+                        MapType::new(DataType::STRING, DataType::STRING, true).into(),
+                        ArrayType::new(DataType::STRING, true).into(),
+                    ],
+                )
+                    .into()
+            });
+            NT.as_ref()
+        }
+
+        fn visit<'a>(
+            &mut self,
+            row_count: usize,
+            getters: &[&'a dyn GetData<'a>],
+        ) -> KernelResult<()> {
+            for i in 0..row_count {
+                self.strings
+                    .push(getters[0].get_str(i, "s")?.map(str::to_string));
+                let map = getters[1].get_map(i, "m")?;
+                self.map_k
+                    .push(map.as_ref().and_then(|m| m.get("k")).map(str::to_string));
+                self.maps.push(map.map(|m| {
+                    let mut entries: Vec<_> = m.materialize().into_iter().collect();
+                    entries.sort();
+                    entries
+                }));
+                self.lists
+                    .push(getters[2].get_list(i, "l")?.map(|l| l.materialize()));
+            }
+            Ok(())
+        }
+    }
+
+    fn dictionary(keys: Vec<Option<i32>>, values: Vec<Option<&str>>) -> ArrayRef {
+        Arc::new(
+            DictionaryArray::<Int32Type>::try_new(
+                Int32Array::from(keys),
+                Arc::new(StringArray::from(values)),
+            )
+            .unwrap(),
+        )
+    }
+
+    /// Three rows over two-entry dictionaries: row 0 `a`, row 1 `a` again, row 2 null. The map's
+    /// keys and values and the list's elements are dictionaries too.
+    fn batch() -> RecordBatch {
+        let strings = dictionary(vec![Some(0), Some(0), None], vec![Some("a"), Some("b")]);
+
+        // Map rows: {k: v1, x: null}, {k: v1}, {}.
+        let keys = dictionary(vec![Some(0), Some(1), Some(0)], vec![Some("k"), Some("x")]);
+        let values = dictionary(
+            vec![Some(0), None, Some(0)],
+            vec![Some("v1"), Some("unused")],
+        );
+        let entry_fields = Fields::from(vec![
+            ArrowField::new("key", keys.data_type().clone(), false),
+            ArrowField::new("value", values.data_type().clone(), true),
+        ]);
+        let entries = StructArray::new(entry_fields.clone(), vec![keys, values], None);
+        let map = MapArray::new(
+            Arc::new(ArrowField::new(
+                "entries",
+                ArrowDataType::Struct(entry_fields),
+                false,
+            )),
+            OffsetBuffer::new(vec![0, 2, 3, 3].into()),
+            entries,
+            None,
+            false,
+        );
+
+        // List rows: [p, q], [p], [].
+        let elements = dictionary(vec![Some(0), Some(1), Some(0)], vec![Some("p"), Some("q")]);
+        let list = ListArray::new(
+            Arc::new(ArrowField::new("item", elements.data_type().clone(), true)),
+            OffsetBuffer::new(vec![0, 2, 3, 3].into()),
+            elements,
+            None,
+        );
+
+        RecordBatch::try_from_iter([
+            ("s", strings),
+            ("m", Arc::new(map) as ArrayRef),
+            ("l", Arc::new(list) as ArrayRef),
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn visitor_reads_dictionary_strings_maps_and_lists() {
+        let data = ArrowEngineData::new(batch());
+        let mut visitor = Collect::default();
+        visitor.visit_rows_of(&data).unwrap();
+
+        assert_eq!(visitor.strings, [Some("a".into()), Some("a".into()), None]);
+        assert_eq!(visitor.map_k, [Some("v1".into()), Some("v1".into()), None]);
+        let entry = |k: &str, v: &str| (k.to_string(), v.to_string());
+        assert_eq!(
+            visitor.maps,
+            [
+                Some(vec![entry("k", "v1")]),
+                Some(vec![entry("k", "v1")]),
+                Some(vec![])
+            ]
+        );
+        assert_eq!(
+            visitor.lists,
+            [
+                Some(vec!["p".into(), "q".into()]),
+                Some(vec!["p".into()]),
+                Some(vec![])
+            ]
+        );
+    }
+
+    #[test]
+    fn dictionary_value_is_borrowed_from_the_dictionary() {
+        let batch = batch();
+        let column = batch.column(0);
+        let dictionary = column
+            .as_any()
+            .downcast_ref::<DictionaryArray<Int32Type>>()
+            .unwrap();
+        let first = dictionary.get_str(0, "s").unwrap().unwrap();
+        let second = dictionary.get_str(1, "s").unwrap().unwrap();
+        // Both rows resolve to the same bytes in the dictionary's value buffer.
+        assert_eq!(first.as_ptr(), second.as_ptr());
+    }
+
+    #[rstest]
+    #[case::int8(Arc::new(DictionaryArray::<Int8Type>::try_new(
+        vec![Some(1), None].into(),
+        Arc::new(StringArray::from(vec!["x", "y"])),
+    ).unwrap()) as ArrayRef)]
+    #[case::uint16(Arc::new(DictionaryArray::<UInt16Type>::try_new(
+        vec![Some(1), None].into(),
+        Arc::new(StringArray::from(vec!["x", "y"])),
+    ).unwrap()) as ArrayRef)]
+    #[case::null_dictionary_value(dictionary(vec![Some(0), Some(1)], vec![Some("y"), None]))]
+    fn visitor_reads_any_integer_key_type(#[case] column: ArrayRef) {
+        struct One(Vec<Option<String>>);
+        impl RowVisitor for One {
+            fn selected_column_names_and_types(
+                &self,
+            ) -> (&'static [ColumnName], &'static [DataType]) {
+                static NT: LazyLock<ColumnNamesAndTypes> =
+                    LazyLock::new(|| (vec![ColumnName::new(["s"])], vec![DataType::STRING]).into());
+                NT.as_ref()
+            }
+            fn visit<'a>(
+                &mut self,
+                row_count: usize,
+                getters: &[&'a dyn GetData<'a>],
+            ) -> KernelResult<()> {
+                for i in 0..row_count {
+                    self.0.push(getters[0].get_str(i, "s")?.map(str::to_string));
+                }
+                Ok(())
+            }
+        }
+        let batch = RecordBatch::try_from_iter([("s", column)]).unwrap();
+        let mut visitor = One(vec![]);
+        visitor.visit_rows_of(&ArrowEngineData::new(batch)).unwrap();
+        assert_eq!(visitor.0, [Some("y".into()), None]);
+    }
+
+    #[test]
+    fn dictionary_of_non_strings_is_not_a_string_column() {
+        let ints = Arc::new(
+            DictionaryArray::<Int32Type>::try_new(
+                Int32Array::from(vec![0]),
+                Arc::new(Int32Array::from(vec![7])),
+            )
+            .unwrap(),
+        ) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("s", ints)]).unwrap();
+        let mut visitor = Collect::default();
+        let result = visitor.visit_rows_of(&ArrowEngineData::new(batch));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn json_writer_writes_dictionary_columns_as_their_values() {
+        let data: Box<dyn EngineData> = Box::new(ArrowEngineData::new(batch()));
+        let bytes = to_json_bytes(std::iter::once(Ok(
+            FilteredEngineData::with_all_rows_selected(data),
+        )))
+        .unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines[0]["s"], "a");
+        assert_eq!(lines[0]["m"]["k"], "v1");
+        assert_eq!(lines[0]["l"], serde_json::json!(["p", "q"]));
+        assert_eq!(lines[1]["s"], "a");
     }
 }
