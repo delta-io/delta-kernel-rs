@@ -7,7 +7,7 @@ use std::sync::RwLock;
 use super::UpdateTableClient;
 use crate::error::{Error, Result};
 use crate::models::{
-    Commit, LoadTableResponse, TableIdentifier, TableMetadata, UpdateTableRequest,
+    Commit, DeltaTableUpdate, LoadTableResponse, TableIdentifier, TableMetadata, UpdateTableRequest,
 };
 
 // ============================================================================
@@ -39,10 +39,34 @@ impl TableData {
     fn update_table(&mut self, request: &UpdateTableRequest) -> Result<()> {
         let backfilled = request.latest_backfilled_version();
 
-        let commit = request.staged_commit().cloned().ok_or_else(|| {
-            Error::UnsupportedOperation("add-commit update is required".to_string())
-        })?;
+        let mut commits = request.updates.iter().filter_map(|update| match update {
+            DeltaTableUpdate::AddCommit { commit } => Some(commit),
+            _ => None,
+        });
+        let commit = match (commits.next(), commits.next()) {
+            (Some(commit), None) => commit,
+            _ => {
+                return Err(Error::UnsupportedOperation(
+                    "exactly one add-commit update is required".to_string(),
+                ));
+            }
+        };
 
+        if let Some(accepted) = self
+            .catalog_commits
+            .iter()
+            .find(|entry| entry.version == commit.version)
+        {
+            if accepted.file_name == commit.file_name {
+                if let Some(v) = backfilled {
+                    self.cleanup_published_commits(v);
+                }
+                return Ok(());
+            }
+            return Err(Error::CommitVersionAlreadyExists {
+                version: commit.version,
+            });
+        }
         let expected_version = self.max_ratified_version + 1;
         if commit.version != expected_version {
             return Err(Error::UnsupportedOperation(format!(
@@ -59,7 +83,7 @@ impl TableData {
             self.cleanup_published_commits(v);
         }
 
-        self.catalog_commits.push(commit);
+        self.catalog_commits.push(commit.clone());
         self.max_ratified_version = expected_version;
 
         Ok(())
@@ -181,10 +205,86 @@ impl UpdateTableClient for InMemoryUpdateTableClient {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
-    use crate::models::{DeltaTableRequirement, DeltaTableUpdate};
+    use crate::models::DeltaTableRequirement;
 
     const TABLE_ID: &str = "test-table-id";
+
+    #[rstest]
+    #[tokio::test]
+    async fn occupied_version_distinguishes_replay_from_another_commit(
+        #[values(false, true)] replay: bool,
+        #[values(None, Some(1))] latest_backfilled_version: Option<i64>,
+    ) {
+        // GIVEN: version 1 is already accepted and retained by the catalog.
+        let client = InMemoryUpdateTableClient::new();
+        client.create_table(TABLE_ID).unwrap();
+        client
+            .update_table(&target(), commit_request(1, None))
+            .await
+            .unwrap();
+        let before = client.load_table_response(TABLE_ID, "memory:///tbl/").unwrap();
+        let mut request = commit_request(1, latest_backfilled_version);
+        if !replay {
+            let DeltaTableUpdate::AddCommit { commit } = &mut request.updates[0] else {
+                panic!("add commit expected")
+            };
+            commit.file_name = "different-proposal.json".to_string();
+        }
+
+        // WHEN: a request proposes the occupied version again.
+        let result = client.update_table(&target(), request).await;
+
+        // THEN: replay applies backfill without a new commit; a conflicting proposal changes
+        // nothing.
+        if replay {
+            result.unwrap();
+        } else {
+            assert!(matches!(
+                result,
+                Err(Error::CommitVersionAlreadyExists { version: 1 })
+            ));
+        }
+        let after = client.load_table_response(TABLE_ID, "memory:///tbl/").unwrap();
+        assert_eq!(after.latest_table_version, before.latest_table_version);
+        if replay && latest_backfilled_version.is_some() {
+            assert!(after.commits.is_empty());
+        } else {
+            assert_eq!(after.commits, before.commits);
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_with_multiple_add_commits_is_rejected_without_changing_history() {
+        // GIVEN: version 1 is accepted and a request replays it alongside another commit and
+        // backfill.
+        let client = InMemoryUpdateTableClient::new();
+        client.create_table(TABLE_ID).unwrap();
+        client
+            .update_table(&target(), commit_request(1, None))
+            .await
+            .unwrap();
+        let before = client.load_table_response(TABLE_ID, "memory:///tbl/").unwrap();
+        let mut request = commit_request(1, Some(1));
+        request.updates.push(DeltaTableUpdate::AddCommit {
+            commit: make_commit(2),
+        });
+
+        // WHEN: public fields bypass the request constructor's singleton checks.
+        let result = client.update_table(&target(), request).await;
+
+        // THEN: the entire request is rejected without accepting a commit or cleaning up history.
+        assert!(matches!(
+            result,
+            Err(Error::UnsupportedOperation(message))
+                if message == "exactly one add-commit update is required"
+        ));
+        let after = client.load_table_response(TABLE_ID, "memory:///tbl/").unwrap();
+        assert_eq!(after.latest_table_version, before.latest_table_version);
+        assert_eq!(after.commits, before.commits);
+    }
 
     fn make_commit(version: i64) -> Commit {
         Commit::new(

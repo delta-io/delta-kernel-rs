@@ -182,10 +182,7 @@ async fn update_table_reports_full_commit_queue() {
     )
     .await;
 
-    assert!(matches!(
-        error,
-        ApiError::MaxUnpublishedCommitsExceeded(None)
-    ));
+    assert!(matches!(error, ApiError::MaxUnpublishedCommitsExceeded(None)));
 }
 
 #[rstest]
@@ -199,6 +196,26 @@ async fn update_table_reports_full_commit_queue() {
 #[case::non_json(429, "Too many requests")]
 #[case::malformed_json(429, "{\"error\":")]
 #[case::wrong_status(400, r#"{"error":{"type":"ResourceExhaustedException"}}"#)]
+#[case::requirement_conflict(409, r#"{"error":{"type":"UpdateRequirementConflictException"}}"#)]
+#[case::generic_conflict(409, r#"{"error":{"type":"AlreadyExistsException"}}"#)]
+#[case::wrong_conflict_status(
+    400,
+    r#"{"error":{"type":"CommitVersionConflictException","code":409}}"#
+)]
+#[case::missing_conflict_type(409, r#"{"error":{"message":"CommitVersionConflictException"}}"#)]
+#[case::invalid_conflict_type(409, r#"{"error":{"type":409}}"#)]
+#[case::malformed_conflict(409, "not JSON")]
+#[case::positional_inner(409, r#"{"error":["CommitVersionConflictException"]}"#)]
+#[case::positional_outer(409, r#"[{"type":"CommitVersionConflictException"}]"#)]
+#[case::positional_both(409, r#"[["CommitVersionConflictException"]]"#)]
+#[case::duplicate_error(
+    409,
+    r#"{"error":{"type":"Other"},"error":{"type":"CommitVersionConflictException"}}"#
+)]
+#[case::duplicate_type(
+    409,
+    r#"{"error":{"type":"Other","type":"CommitVersionConflictException"}}"#
+)]
 #[tokio::test]
 async fn update_table_preserves_unrecognized_error(#[case] status: u16, #[case] body: &str) {
     let error = update_table_error(status, body).await;
@@ -207,6 +224,99 @@ async fn update_table_preserves_unrecognized_error(#[case] status: u16, #[case] 
         error,
         ApiError::Generic(message) if message == format!("HTTP error (status {status}): {body}")
     ));
+}
+
+async fn update_table_error(status: u16, body: &str) -> ApiError {
+    update_table_error_with_updates(
+        status,
+        body,
+        vec![DeltaTableUpdate::AddCommit {
+            commit: Commit::new(1, 100, "commit.json", 10, 100),
+        }],
+    )
+    .await
+}
+
+#[rstest]
+#[tokio::test]
+async fn version_conflict_uses_submitted_version_without_reading_history(
+    #[values(false, true)] include_backfill: bool,
+) {
+    // GIVEN: a ratification request may also report published commits.
+    let mut updates = vec![DeltaTableUpdate::AddCommit {
+        commit: Commit::new(7, 100, "commit.json", 10, 100),
+    }];
+    if include_backfill {
+        updates.push(DeltaTableUpdate::SetLatestBackfilledVersion {
+            latest_published_version: 5,
+        });
+    }
+
+    // WHEN: UC rejects the requested version with a version conflict.
+    let error = update_table_error_with_updates(
+        409,
+        r#"{"error":{"type":"CommitVersionConflictException","message":"opaque"}}"#,
+        updates,
+    )
+    .await;
+
+    // THEN: the backfill update does not affect which version conflicted.
+    assert!(matches!(
+        error,
+        ApiError::CommitVersionAlreadyExists { version: 7 }
+    ));
+}
+
+#[rstest]
+#[case::no_commit(vec![])]
+#[case::ambiguous_commits(vec![1, 2])]
+#[tokio::test]
+async fn conflict_without_one_submitted_version_remains_unclassified(
+    #[case] versions: Vec<i64>,
+) {
+    let updates = versions
+        .into_iter()
+        .map(|version| DeltaTableUpdate::AddCommit {
+            commit: Commit::new(version, 100, "commit.json", 10, 100),
+        })
+        .collect();
+    let error = update_table_error_with_updates(
+        409,
+        r#"{"error":{"type":"CommitVersionConflictException"}}"#,
+        updates,
+    )
+    .await;
+    assert!(matches!(error, ApiError::Generic(_)));
+}
+
+async fn update_table_error_with_updates(
+    status: u16,
+    body: &str,
+    updates: Vec<DeltaTableUpdate>,
+) -> ApiError {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(
+            "/api/2.1/unity-catalog/delta/v1/catalogs/main/schemas/default/tables/table",
+        ))
+        .respond_with(ResponseTemplate::new(status).set_body_string(body))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let config = ClientConfig::build(server.uri(), "test-token")
+        .build()
+        .unwrap();
+    let client = UCDeltaTableClient::new(config).unwrap();
+    let request = UpdateTableRequest {
+        requirements: vec![],
+        updates,
+    };
+
+    client
+        .update_table(&TableIdentifier::new("main", "default", "table"), request)
+        .await
+        .unwrap_err()
 }
 
 #[rstest]
@@ -266,31 +376,3 @@ async fn table_loads_retry_but_ratification_requests_do_not(
     ));
 }
 
-async fn update_table_error(status: u16, body: &str) -> ApiError {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path(
-            "/api/2.1/unity-catalog/delta/v1/catalogs/main/schemas/default/tables/table",
-        ))
-        .respond_with(ResponseTemplate::new(status).set_body_string(body))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    let config = ClientConfig::build(server.uri(), "test-token")
-        .build()
-        .unwrap();
-    let client = UCDeltaTableClient::new(config).unwrap();
-    let request = UpdateTableRequest::new(
-        vec![],
-        vec![DeltaTableUpdate::AddCommit {
-            commit: Commit::new(1, 100, "commit.json", 10, 100),
-        }],
-    )
-    .unwrap();
-
-    client
-        .update_table(&TableIdentifier::new("main", "default", "table"), request)
-        .await
-        .unwrap_err()
-}
