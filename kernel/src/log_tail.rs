@@ -67,7 +67,7 @@ impl LogTail {
         let log_root = LogRoot::new(table_root.clone())?;
         let table_root = log_root.table_root();
         if start_version > end_version {
-            return Err(KernelError::invalid_transaction_state(
+            return Err(KernelError::invalid_log_segment(
                 "Log tail ends before its start version",
             ));
         }
@@ -76,7 +76,7 @@ impl LogTail {
             .first()
             .filter(|commit| commit.version < start_version)
         {
-            return Err(KernelError::invalid_transaction_state(format!(
+            return Err(KernelError::invalid_log_segment(format!(
                 "Log tail starts at version {}, expected {start_version}",
                 first_commit.version,
             )));
@@ -85,7 +85,7 @@ impl LogTail {
             .last()
             .is_some_and(|commit| commit.version > end_version)
         {
-            return Err(KernelError::invalid_transaction_state(
+            return Err(KernelError::invalid_log_segment(
                 "Log tail extends beyond its observed end version",
             ));
         }
@@ -149,7 +149,7 @@ fn validate_commit_paths(
         .iter()
         .map(|commit| {
             let log_path = commit.log_path.as_ref().ok_or_else(|| {
-                KernelError::invalid_transaction_state(format!(
+                KernelError::invalid_log_path(format!(
                     "Log tail commit at version {} has no log path",
                     commit.version,
                 ))
@@ -178,6 +178,8 @@ fn validate_commit_paths(
 
 #[cfg(test)]
 mod tests {
+    use std::mem::discriminant;
+
     use rstest::rstest;
     use test_utils::assert_result_error_with_message;
 
@@ -266,28 +268,38 @@ mod tests {
         let root = Url::parse("memory:///table/").unwrap();
         let commits = vec![CommitAt::new(11, 123)];
         let result = LogTail::try_new(&root, 11, 11, commits);
+        assert!(matches!(
+            result.as_ref().unwrap_err().without_backtrace(),
+            KernelError::InvalidLogPath(_)
+        ));
         assert_result_error_with_message(result, "Log tail commit at version 11 has no log path");
     }
 
     #[rstest]
     #[case::complete(11, 12, &[11, 12], None)]
-    #[case::missing_end(11, 13, &[11, 12], Some("Table version 13 is missing"))]
+    #[case::missing_end(11, 13, &[11, 12], Some(KernelError::MissingVersion(13)))]
     #[case::past_end(
-        11, 11, &[11, 12], Some("Log tail extends beyond its observed end version")
+        11, 11, &[11, 12],
+        Some(KernelError::invalid_log_segment("Log tail extends beyond its observed end version"))
     )]
     #[case::before_start(
-        11, 12, &[10, 11, 12], Some("Log tail starts at version 10, expected 11")
+        11, 12, &[10, 11, 12],
+        Some(KernelError::invalid_log_segment("Log tail starts at version 10, expected 11"))
     )]
-    #[case::descending(11, 12, &[11, 12, 10], Some("ascending_commit_files is not sorted"))]
+    #[case::descending(
+        11, 12, &[11, 12, 10],
+        Some(KernelError::invalid_log_segment("ascending_commit_files is not sorted"))
+    )]
     #[case::reversed_bounds(
-        12, 11, &[12], Some("Log tail ends before its start version")
+        12, 11, &[12],
+        Some(KernelError::invalid_log_segment("Log tail ends before its start version"))
     )]
     #[case::maximum_version(Version::MAX, Version::MAX, &[Version::MAX], None)]
     fn validates_observed_version_bounds(
         #[case] start: Version,
         #[case] end: Version,
         #[case] versions: &[Version],
-        #[case] expected_error: Option<&str>,
+        #[case] expected_error: Option<KernelError>,
     ) {
         // GIVEN: individual commit descriptors and requested inclusive version bounds.
         let root = Url::parse("memory:///table/").unwrap();
@@ -311,8 +323,12 @@ mod tests {
         // WHEN: the descriptors are validated as winning history.
         let result = LogTail::try_new(&root, start, end, commits);
         // THEN: invalid descriptors report the corresponding range or ordering error.
-        if let Some(message) = expected_error {
-            assert_result_error_with_message(result, message);
+        if let Some(expected) = expected_error {
+            assert_eq!(
+                discriminant(result.as_ref().unwrap_err().without_backtrace()),
+                discriminant(&expected)
+            );
+            assert_result_error_with_message(result, &expected.to_string());
             return;
         }
         let history = result.unwrap();
