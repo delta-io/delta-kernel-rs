@@ -11,6 +11,8 @@ use crate::actions::{
     ADD_NAME, ADD_SCHEMA, COMMIT_INFO_NAME, DOMAIN_METADATA_NAME, DomainMetadata, METADATA_NAME,
     NUM_RECORDS, PROTOCOL_NAME, REMOVE_NAME, SET_TRANSACTION_NAME, get_commit_schema,
 };
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::actions::{CHECKPOINT_ACTION_NAME, CheckpointAction};
 use crate::expressions::{Expression, Scalar, UnaryExpressionOp, col, column_name, lit, null_lit};
 use crate::plans::ir::nodes::Agg;
 use crate::plans::{PlanBuilder, PlanExecutorExt, RelationRef, ScopedPlanExecutor};
@@ -29,6 +31,8 @@ use crate::{Engine, KernelError, KernelResult, Version, version_as_i64};
 pub(super) struct CommitBatches {
     pub(super) actions: Vec<RelationRef>,
     pub(super) domain_metadata_changes: Vec<DomainMetadata>,
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    pub(super) checkpoint_action: Option<CheckpointAction>,
 }
 
 impl<S> Transaction<S, Declarative> {
@@ -39,11 +43,6 @@ impl<S> Transaction<S, Declarative> {
         executor: &dyn ScopedPlanExecutor,
         nonfile: &NonfileCommitActions,
     ) -> KernelResult<CommitBatches> {
-        if self.is_adaptive_metadata_enabled() {
-            return Err(KernelError::unsupported(
-                "Declarative adaptive metadata actions",
-            ));
-        }
         // Prepare row tracking metadata
         let row_tracking_info =
             self.prepare_row_tracking(engine, executor, nonfile.commit_version)?;
@@ -63,6 +62,7 @@ impl<S> Transaction<S, Declarative> {
                 matches,
                 self.commit_timestamp,
                 self.data_change,
+                self.is_adaptive_metadata_enabled(),
             )?);
         }
         let domain_metadata_changes = self.generate_domain_metadata_actions(
@@ -81,12 +81,25 @@ impl<S> Transaction<S, Declarative> {
                 domain_metadata_changes.iter().cloned(),
             )?,
         ]);
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        let checkpoint_action = self.generate_checkpoint_action(
+            engine,
+            nonfile.commit_version,
+            &domain_metadata_changes,
+        )?;
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        if let Some(checkpoint) = &checkpoint_action {
+            action_plans.push(actions_as_values(
+                CHECKPOINT_ACTION_NAME,
+                [checkpoint.clone().try_into_scalar()?],
+            )?);
+        }
         for relation in &self.staged_data_changes.remove_files {
             let remove = build_remove_action_projection(
                 self.commit_timestamp,
                 self.data_change,
                 relation.schema().contains(STATS_PARSED_NAME),
-                false, // adaptive_metadata_enabled
+                self.is_adaptive_metadata_enabled(),
             );
             let remove_plan = project_to_actions(
                 PlanBuilder::relation_source(relation.clone()),
@@ -134,6 +147,8 @@ impl<S> Transaction<S, Declarative> {
         Ok(CommitBatches {
             actions,
             domain_metadata_changes,
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            checkpoint_action,
         })
     }
 

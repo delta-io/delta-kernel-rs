@@ -47,7 +47,6 @@ impl<S> Transaction<S, Declarative> {
     /// The write collects incremental CRC statistics for the post-commit snapshot. If the
     /// executor returns invalid statistics, the commit succeeds without a snapshot.
     /// Connector-supplied commit info requires [`ScopedPlanExecutor::retain_data`].
-    /// Adaptive metadata is unsupported.
     #[instrument(
         parent = &self.span,
         name = TRANSACTION_COMMIT_SPAN,
@@ -96,6 +95,8 @@ impl<S> Transaction<S, Declarative> {
         let CommitBatches {
             actions,
             domain_metadata_changes: dm_changes,
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            checkpoint_action,
         } = self.assemble_commit_batches(engine, executor, &nonfile)?;
         let NonfileCommitActions {
             commit_version,
@@ -123,7 +124,7 @@ impl<S> Transaction<S, Declarative> {
             dm_changes,
             num_dv_updates: dv_updates.count,
             #[cfg(feature = "adaptive-metadata-in-dev")]
-            checkpoint_action: None,
+            checkpoint_action,
         };
         self.translate_commit_result(
             commit_response,

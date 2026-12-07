@@ -203,13 +203,14 @@ pub(super) fn actions(
     matches: &RelationRef,
     timestamp: i64,
     data_change: bool,
+    adaptive_metadata: bool,
 ) -> KernelResult<[PlanBuilder; 2]> {
     let input = PlanBuilder::relation_source(matches.clone());
     let remove_input = input.clone().project(col!("file"), scan_row_schema())?;
     let remove = project_to_actions(
         remove_input,
         REMOVE_NAME,
-        build_remove_action_projection(timestamp, data_change, false, false),
+        build_remove_action_projection(timestamp, data_change, false, adaptive_metadata),
     )?;
     let add = Expression::struct_from(ADD_SCHEMA.fields().map(
         |field| match field.name().as_str() {
