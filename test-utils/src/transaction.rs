@@ -50,15 +50,17 @@ impl<M: TransactionTestHelper> CommitMode<M> {
 
     /// Creates a scope for local table URLs.
     pub fn local() -> Self {
-        let helper = M::default();
-        let state = helper.new_state(None);
-        Self { helper, state }
+        Self::with_store(None)
     }
 
     /// Creates a new scope that accesses the same object store as the test engine.
     pub fn for_store(&self, store: Arc<DynObjectStore>) -> Self {
+        Self::with_store(Some(store))
+    }
+
+    pub(crate) fn with_store(store: Option<Arc<DynObjectStore>>) -> Self {
         let helper = M::default();
-        let state = helper.new_state(Some(store));
+        let state = helper.new_state(store);
         Self { helper, state }
     }
 
