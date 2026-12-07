@@ -1603,17 +1603,78 @@ async fn test_write_checksum_from_table_state_derives_deletion_vector_totals(
 
     // WHEN: the CRC is resolved from a full replay or the checkpoint, and written.
     let snapshot = built.snapshot_latest_with_replay(IncrementalReplay::Unlimited);
-    let (_, snapshot) = snapshot.write_checksum(&built.engine).unwrap();
+    snapshot.write_checksum(&built.engine).unwrap();
 
-    // THEN: the resolved CRC carries the totals of the live files.
+    // THEN: the written CRC carries the totals of the live files.
+    let written = built.read_crc_at(snapshot.version()).unwrap();
     let expected = if with_tail {
         (Some(2), Some(7))
     } else {
         (Some(1), Some(5))
     };
+    assert_eq!(deletion_vector_totals(&written), expected);
+}
+
+#[tokio::test]
+async fn test_deletion_vector_totals_survive_advance_and_write() {
+    // GIVEN: at v1 file `a` has a 5-row DV and `b` has none. Later commits replace `a`'s DV,
+    // give `b` a DV, change only a set transaction, and remove `a`.
+    let built = CrcReadTest::new()
+        .commit(0, create_dv_table_actions())
+        .commit(
+            1,
+            [
+                commit_info("WRITE", None),
+                add_with_dv("a", 100, 5),
+                add("b", 200),
+            ],
+        )
+        .commit(
+            2,
+            [
+                commit_info("DELETE", None),
+                remove_extended("a", 100, Some(5)),
+                add_with_dv("a", 100, 7),
+            ],
+        )
+        .commit(
+            3,
+            [
+                commit_info("UPDATE", None),
+                remove_extended("b", 200, None),
+                add_with_dv("b", 200, 2),
+            ],
+        )
+        .commit(4, [commit_info("WRITE", None), set_txn("app", 1, None)])
+        .commit(
+            5,
+            [
+                commit_info("DELETE", None),
+                remove_extended("a", 100, Some(7)),
+            ],
+        )
+        .build()
+        .await;
+
+    // WHEN: the v1 CRC is written from a full replay.
+    let (snapshot_v1, _) = built.snapshot_at(Some(1));
+    snapshot_v1.write_checksum(&built.engine).unwrap();
+
+    // THEN: it carries the v1 totals.
     assert_eq!(
-        deletion_vector_totals(snapshot.crc_at_version().unwrap()),
-        expected
+        deletion_vector_totals(&built.read_crc_at(1).unwrap()),
+        (Some(1), Some(5))
+    );
+
+    // WHEN: the latest snapshot advances the v1 CRC over v2..=v5 and writes the v5 CRC.
+    let snapshot = built.snapshot_latest_with_replay(IncrementalReplay::Unlimited);
+    assert_eq!(snapshot.crc_at_version().map(|crc| crc.version), Some(5));
+    snapshot.write_checksum(&built.engine).unwrap();
+
+    // THEN: the v5 CRC read back from disk carries `b`'s 2-row DV only.
+    assert_eq!(
+        deletion_vector_totals(&built.read_crc_at(5).unwrap()),
+        (Some(1), Some(2))
     );
 }
 
