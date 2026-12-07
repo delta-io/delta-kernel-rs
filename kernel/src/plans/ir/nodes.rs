@@ -1454,6 +1454,30 @@ impl JoinKey {
     pub fn key_type(&self) -> &JoinKeyType {
         &self.key_type
     }
+
+    /// Pairs `probe_keys[i]` with `build_keys[i]` into one [`JoinKey`] each.
+    ///
+    /// Produces an error when the key counts differ or a pair does not form a [`JoinKey`].
+    pub(crate) fn try_new_pairs(
+        probe_keys: Vec<ColumnName>,
+        build_keys: Vec<ColumnName>,
+        probe_schema: &StructType,
+        build_schema: &StructType,
+    ) -> KernelResult<Vec<Self>> {
+        if probe_keys.len() != build_keys.len() {
+            return Err(KernelError::schema(format!(
+                "join: {} probe key(s) {probe_keys:?} but {} build key(s) {build_keys:?}, they \
+                 must match in length",
+                probe_keys.len(),
+                build_keys.len(),
+            )));
+        }
+        probe_keys
+            .into_iter()
+            .zip(build_keys)
+            .map(|(probe, build)| Self::try_new(probe, build, probe_schema, build_schema))
+            .collect()
+    }
 }
 
 /// The type of a [`JoinKey`]: a boolean, integer, or string, or a struct of join key types. Every
@@ -1570,22 +1594,11 @@ impl InnerJoin {
         build_keys: impl IntoIterator<Item = ColumnName>,
     ) -> KernelResult<Self> {
         let probe_keys = Vec::from_iter(probe_keys);
-        let build_keys = Vec::from_iter(build_keys);
         if probe_keys.is_empty() {
             return Err(KernelError::schema("inner join: requires at least one key"));
         }
-        if probe_keys.len() != build_keys.len() {
-            return Err(KernelError::schema(format!(
-                "inner join: {} probe key(s) {probe_keys:?} but {} build key(s) {build_keys:?}",
-                probe_keys.len(),
-                build_keys.len(),
-            )));
-        }
-        let keys = probe_keys
-            .into_iter()
-            .zip(build_keys)
-            .map(|(probe, build)| JoinKey::try_new(probe, build, probe_schema, build_schema))
-            .collect::<KernelResult<_>>()?;
+        let build_keys = Vec::from_iter(build_keys);
+        let keys = JoinKey::try_new_pairs(probe_keys, build_keys, probe_schema, build_schema)?;
         let schema = Arc::new(probe_schema.add(build_schema.fields().cloned())?);
         Ok(Self { keys, schema })
     }

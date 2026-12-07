@@ -30,11 +30,15 @@ pub(super) fn eval_inner_join(
     probe: &[RecordBatch],
     build: &[RecordBatch],
 ) -> KernelResult<Vec<RecordBatch>> {
+    if join.keys.is_empty() {
+        return Err(KernelError::schema("InnerJoin requires at least one key"));
+    }
     let probe_keys = Vec::from_iter(join.keys.iter().map(|key| key.probe().clone()));
     let build_keys = Vec::from_iter(join.keys.iter().map(|key| key.build().clone()));
     let build_index = index_rows_by_key(build, &build_keys, &join.schema)?;
-    let build_batches = Vec::from_iter(build);
     let output_schema = Arc::new(ArrowSchema::try_from_kernel(&join.schema)?);
+    let build_batches = to_declared_build_layout(build, &output_schema)?;
+    let build_batches = Vec::from_iter(&build_batches);
     let mut probe_keys_seen = HashSet::new();
     let mut output = Vec::with_capacity(probe.len());
     for batch in probe {
@@ -55,12 +59,37 @@ pub(super) fn eval_inner_join(
         }
         let probe_rows = take_record_batch(batch, &UInt32Array::from(probe_matches))?;
         let build_rows = interleave_record_batch(&build_batches, &build_matches)?;
-        // Inputs may use another Arrow layout of a declared type, such as `Utf8View` for STRING.
         let columns = [probe_rows.columns(), build_rows.columns()].concat();
         let columns = coerce_columns_to_schema(columns, &output_schema)?;
         output.push(RecordBatch::try_new(Arc::clone(&output_schema), columns)?);
     }
     Ok(output)
+}
+
+/// Casts each `build` batch to the build fields at the end of `output_schema`.
+///
+/// Inputs may use another Arrow layout of a declared type, such as `Utf8View` for STRING, and
+/// `interleave` requires all build batches to share one layout.
+fn to_declared_build_layout(
+    build: &[RecordBatch],
+    output_schema: &ArrowSchema,
+) -> KernelResult<Vec<RecordBatch>> {
+    let build_field_count = build.first().map_or(0, RecordBatch::num_columns);
+    let output_fields = output_schema.fields();
+    let first_build_field = output_fields
+        .len()
+        .checked_sub(build_field_count)
+        .ok_or_else(|| KernelError::schema("InnerJoin build input has too many columns"))?;
+    let build_schema = Arc::new(ArrowSchema::new(
+        output_fields[first_build_field..].to_vec(),
+    ));
+    build
+        .iter()
+        .map(|batch| {
+            let columns = coerce_columns_to_schema(batch.columns().to_vec(), &build_schema)?;
+            Ok(RecordBatch::try_new(Arc::clone(&build_schema), columns)?)
+        })
+        .collect()
 }
 
 /// Maps each key of `input` to the position of its row. Returns an error on a duplicate key.
@@ -227,8 +256,7 @@ mod tests {
         #[case] build: Vec<RecordBatch>,
     ) -> KernelResult<()> {
         let output = join_path_with_file(&probe, &build)?;
-        let rows: usize = output.iter().map(RecordBatch::num_rows).sum();
-        assert_eq!(rows, 0);
+        assert!(output.is_empty());
         Ok(())
     }
 
@@ -419,6 +447,42 @@ mod tests {
         assert_eq!(output[0].column(0).data_type(), &ArrowDataType::Utf8);
         assert_eq!(output[0].column(3).data_type(), &ArrowDataType::Utf8);
         Ok(())
+    }
+
+    #[test]
+    fn inner_join_accepts_build_batches_with_different_layouts() -> KernelResult<()> {
+        // GIVEN: two build batches where only the second uses `Utf8View` for its STRING columns.
+        let probe_batch = probe(&[Some("a"), Some("b")], &[10, 20]);
+        let utf8_build = build(&[Some("a")], &["x"]);
+        let view_build = with_string_views(build(&[Some("b")], &["y"]));
+
+        // WHEN: the join gathers matching build rows from both batches.
+        let output = join_path_with_file(&[probe_batch], &[utf8_build, view_build])?;
+
+        // THEN: rows from both build batches are emitted in the declared `Utf8` layout.
+        let expected = "\
++------+------+------+----+
+| path | size | file | dv |
++------+------+------+----+
+| a    | 10   | a    | x  |
+| b    | 20   | b    | y  |
++------+------+------+----+";
+        assert_eq!(pretty(&output), expected);
+        assert_eq!(output[0].column(3).data_type(), &ArrowDataType::Utf8);
+        Ok(())
+    }
+
+    #[test]
+    fn inner_join_rejects_node_without_keys() {
+        let join = InnerJoin {
+            keys: vec![],
+            schema: probe_schema(),
+        };
+        let probe_batch = probe(&[Some("a")], &[10]);
+
+        let result = eval_inner_join(&join, &[probe_batch], &[]);
+
+        assert_result_error_with_message(result, "requires at least one key");
     }
 
     #[rstest]

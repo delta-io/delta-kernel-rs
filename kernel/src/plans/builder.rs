@@ -674,25 +674,11 @@ impl PlanBuilder {
     ) -> KernelResult<Self> {
         let probe_keys = Vec::from_iter(probe_keys);
         let build_keys = Vec::from_iter(build_keys);
-        if probe_keys.len() != build_keys.len() {
-            return Err(KernelError::generic(format!(
-                "join: {} probe key(s) {probe_keys:?} but {} build key(s) {build_keys:?}; \
-                 they must match in length.",
-                probe_keys.len(),
-                build_keys.len(),
-            )));
-        }
         // Resolve the keys first so a missing column names its side and lists that side's schema;
-        // `JoinKey::try_new` then checks the key types.
+        // `JoinKey::try_new_pairs` then checks the key counts and types.
         check_columns_resolve(self.schema(), &probe_keys, "join probe")?;
         check_columns_resolve(build.schema(), &build_keys, "join build")?;
-        let keys = probe_keys
-            .into_iter()
-            .zip(build_keys)
-            .map(|(probe_key, build_key)| {
-                JoinKey::try_new(probe_key, build_key, self.schema(), build.schema())
-            })
-            .collect::<KernelResult<_>>()?;
+        let keys = JoinKey::try_new_pairs(probe_keys, build_keys, self.schema(), build.schema())?;
         // An uninhabited probe always produces an uninhabited result; forward it unchanged.
         let PlanBuilderRoot::Present(probe) = self.0 else {
             return Ok(self);
