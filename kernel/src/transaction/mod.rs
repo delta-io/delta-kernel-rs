@@ -486,6 +486,35 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         self
     }
 
+    /// Set the content of the commitInfo action for this transaction. Note that kernel will
+    /// _always_ write a commitInfo, this function simply allows engines to add their own data
+    /// into that action if they wish. Kernel overrides the following fields if they are set in
+    /// `engine_commit_info`, so connectors should not set them:
+    ///
+    /// - `timestamp`
+    /// - `inCommitTimestamp`
+    /// - `operation`
+    /// - `operationParameters`
+    /// - `operationMetrics`
+    /// - `kernelVersion`
+    /// - `isBlindAppend`
+    /// - `engineInfo`
+    /// - `txnId`
+    /// - `dataChange` and `lastManifestCommit` (adaptiveMetadata)
+    ///
+    /// Kernel merges the following field if it is set:
+    ///
+    /// - `tags`: When a connector tag has the same key as a Kernel-provided tag, Kernel's value
+    ///   takes precedence. Otherwise, the connector-provided tag is preserved.
+    pub fn with_commit_info(
+        mut self,
+        engine_commit_info: Box<dyn EngineData>,
+        commit_info_schema: SchemaRef,
+    ) -> Self {
+        self.engine_commit_info = Some((engine_commit_info.into(), commit_info_schema));
+        self
+    }
+
     /// Set domain metadata to be written to the Delta log.
     /// Note that each domain can only appear once per transaction. That is, multiple configurations
     /// of the same domain are disallowed in a single transaction, as well as setting and removing

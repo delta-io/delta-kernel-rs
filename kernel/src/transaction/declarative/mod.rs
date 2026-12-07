@@ -46,7 +46,8 @@ impl<S> Transaction<S, Declarative> {
     ///
     /// The write collects incremental CRC statistics for the post-commit snapshot. If the
     /// executor returns invalid statistics, the commit succeeds without a snapshot.
-    /// Adaptive metadata and connector-supplied commit info are unsupported.
+    /// Connector-supplied commit info requires [`ScopedPlanExecutor::retain_data`].
+    /// Adaptive metadata is unsupported.
     #[instrument(
         parent = &self.span,
         name = TRANSACTION_COMMIT_SPAN,
@@ -946,7 +947,7 @@ mod tests {
 
     #[rstest]
     #[case::relation("relation", "relation")]
-    #[case::commit_info("commit_info", "EngineData commit info")]
+    #[case::commit_info("commit_info", "exactly one row")]
     fn preparation_errors_never_submit(
         #[case] failure: &str,
         #[case] expected: &str,

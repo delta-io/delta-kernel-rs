@@ -27,7 +27,7 @@ use crate::arrow::compute::filter_record_batch;
 use crate::arrow::datatypes::Schema as ArrowSchema;
 use crate::arrow::row::{OwnedRow, RowConverter, SortField};
 use crate::engine::arrow_conversion::{TryFromArrow as _, TryIntoArrow as _};
-use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
+use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt, extract_record_batch};
 use crate::engine::arrow_expression::evaluate_expression::extract_column_ref;
 use crate::engine::arrow_expression::{ArrowEvaluationHandler, extract_column};
 use crate::engine::arrow_utils::{
@@ -135,6 +135,15 @@ impl PlanExecutor for ScopedSyncPlanExecutor {
 }
 
 impl ScopedPlanExecutor for ScopedSyncPlanExecutor {
+    fn retain_data(
+        &self,
+        name: &str,
+        schema: SchemaRef,
+        data: &dyn crate::EngineData,
+    ) -> KernelResult<RelationRef> {
+        self.create_ref(name, schema, extract_record_batch(data)?.clone())
+    }
+
     fn execute_and_retain(&self, name: &str, plan: Plan) -> KernelResult<RelationRef> {
         let schema = Arc::clone(&plan.schema);
         let batches = self.executor.eval_plan(plan, Some(&self.relation_store))?;
