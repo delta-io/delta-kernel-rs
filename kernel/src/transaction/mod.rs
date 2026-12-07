@@ -66,6 +66,8 @@ mod domain_metadata;
 mod exec_mode;
 mod imperative;
 mod operation;
+#[cfg(any(test, all(feature = "test-utils", feature = "default-engine-base")))]
+pub mod test_modes;
 #[cfg(test)]
 mod test_utils;
 pub(crate) use operation::CommitOperation;

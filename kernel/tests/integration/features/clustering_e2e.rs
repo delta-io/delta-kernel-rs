@@ -17,19 +17,22 @@ use delta_kernel::transaction::CommitResult;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use rstest::rstest;
+use test_utils::rstest_reuse::apply;
+use test_utils::transaction::prelude::*;
 use test_utils::{
-    IntoArray, generate_batch, read_add_infos, read_scan, test_table_setup_mt, write_batch_to_table,
+    IntoArray, commit_modes, generate_batch, read_add_infos, read_scan, test_table_setup_mt,
 };
 
 /// Full lifecycle: create a clustered table, write data, verify stats include clustering columns,
 /// checkpoint, and verify clustering metadata and data survive. When `use_fresh_snapshot` is true,
 /// the write happens via a fresh snapshot (simulating a separate session that did not create the
 /// table).
-#[rstest]
+#[apply(commit_modes)]
 #[case::post_commit_snapshot(false)]
 #[case::fresh_snapshot(true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_clustered_table_write_and_checkpoint(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] use_fresh_snapshot: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
@@ -45,8 +48,12 @@ async fn test_clustered_table_write_and_checkpoint(
         .with_data_layout(DataLayout::Clustered {
             columns: expected_clustering.clone(),
         })
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, engine.as_ref())?;
 
     let snapshot = if use_fresh_snapshot {
         // Open a fresh snapshot (as if a different process is writing)
@@ -71,7 +78,9 @@ async fn test_clustered_table_write_and_checkpoint(
             vec!["seattle", "portland", "seattle"].into_arrow_array(),
         ),
     ])?;
-    let snapshot = write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new()).await?;
+    let snapshot = txn_mode
+        .write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new())
+        .await?;
     assert_eq!(snapshot.version(), 1);
 
     // Second write: 2 more rows
@@ -80,7 +89,9 @@ async fn test_clustered_table_write_and_checkpoint(
         ("name", vec!["dave", "eve"].into_arrow_array()),
         ("city", vec!["austin", "portland"].into_arrow_array()),
     ])?;
-    let snapshot = write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new()).await?;
+    let snapshot = txn_mode
+        .write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new())
+        .await?;
     assert_eq!(snapshot.version(), 2);
 
     // Verify stats include all clustering columns
@@ -145,8 +156,11 @@ async fn test_clustered_table_write_and_checkpoint(
 /// `collect_stats` emits null-valued min/max entries for all-null columns, allowing
 /// `StatsColumnVerifier` to find the field and confirm `nullCount == numRecords`. The JSON
 /// serializer omits null fields on disk, matching Spark's `ignoreNullFields` behavior.
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_clustered_table_write_all_null_clustering_column() {
+async fn test_clustered_table_write_all_null_clustering_column(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) {
     let (_temp_dir, table_path, engine) = test_table_setup_mt().unwrap();
     let schema = schema_ref! {
         nullable "category": STRING,
@@ -158,9 +172,13 @@ async fn test_clustered_table_write_all_null_clustering_column() {
         .with_data_layout(DataLayout::Clustered {
             columns: vec![column_name!("category"), column_name!("region_id")],
         })
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )
         .unwrap()
-        .commit(engine.as_ref())
+        .commit_in(&txn_mode, engine.as_ref())
         .unwrap();
 
     let snapshot = create_result
@@ -178,7 +196,8 @@ async fn test_clustered_table_write_all_null_clustering_column() {
     ])
     .unwrap();
 
-    let snapshot = write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new())
+    let snapshot = txn_mode
+        .write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new())
         .await
         .unwrap();
     assert_eq!(snapshot.version(), 1);

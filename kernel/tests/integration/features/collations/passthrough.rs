@@ -27,9 +27,11 @@ use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::create_table;
 use rstest::rstest;
 use serde_json::{Value, json};
+use test_utils::rstest_reuse::apply;
+use test_utils::transaction::prelude::*;
 use test_utils::{
-    add_commit, assert_result_error_with_message, read_add_infos, read_scan, test_table_setup,
-    test_table_setup_mt, write_batch_to_table,
+    add_commit, assert_result_error_with_message, commit_modes, read_add_infos, read_scan,
+    test_table_setup, test_table_setup_mt,
 };
 
 use super::{
@@ -77,9 +79,10 @@ fn assert_annotations(logical: &StructType, physical: &StructType, mapped: bool)
 }
 
 /// Preserves mapped annotations and bounds (RFC: "Specifying collations in the table schema").
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test]
 async fn reads_all_collation_bounds_and_annotations(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(false, true)] nested: bool,
     #[values("none", "name", "id")] mapping: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -91,6 +94,7 @@ async fn reads_all_collation_bounds_and_annotations(
     };
     let fixture = generated_table(nested, fields);
     let snapshot = create_fixture(
+        &txn_mode,
         &path,
         engine.as_ref(),
         &fixture,
@@ -158,9 +162,10 @@ async fn reads_all_collation_bounds_and_annotations(
 }
 
 /// Uses binary predicates on collated fields (RFC: "Reader Requirements for Collations").
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test]
 async fn predicates_use_binary_semantics_on_collated_columns(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(false, true)] nested: bool,
     #[values("none", "name", "id")] mapping: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -174,6 +179,7 @@ async fn predicates_use_binary_semantics_on_collated_columns(
         },
     );
     let snapshot = create_fixture(
+        &txn_mode,
         &path,
         engine.as_ref(),
         &fixture,
@@ -212,7 +218,7 @@ async fn predicates_use_binary_semantics_on_collated_columns(
 }
 
 /// Enables stable features and keeps preview on append (RFC: "Collations Table Feature").
-#[rstest]
+#[apply(commit_modes)]
 #[case::automatic(None, TableFeature::Collations, TableFeature::CollationsPreview)]
 #[case::stable(
     Some("collations"),
@@ -222,6 +228,7 @@ async fn predicates_use_binary_semantics_on_collated_columns(
 #[case::existing_preview(None, TableFeature::CollationsPreview, TableFeature::Collations)]
 #[tokio::test]
 async fn create_stable_tables_and_preserve_existing_features_on_append(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] signal: Option<&str>,
     #[case] feature: TableFeature,
     #[case] absent: TableFeature,
@@ -244,7 +251,8 @@ async fn create_stable_tables_and_preserve_existing_features_on_append(
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
-    let mut snapshot = create_fixture(&path, engine.as_ref(), &fixture, &properties).await?;
+    let mut snapshot =
+        create_fixture(&txn_mode, &path, engine.as_ref(), &fixture, &properties).await?;
     if feature == TableFeature::CollationsPreview {
         rewrite_as_preview_table(&path)?;
         snapshot = Snapshot::builder_for(&path).build(engine.as_ref())?;
@@ -262,13 +270,14 @@ async fn create_stable_tables_and_preserve_existing_features_on_append(
     );
     let protocol = snapshot.table_configuration().protocol().clone();
     let schema = snapshot.schema();
-    let snapshot = write_batch_to_table(
-        &snapshot,
-        engine.as_ref(),
-        fixture.files[0].0.clone(),
-        HashMap::new(),
-    )
-    .await?;
+    let snapshot = txn_mode
+        .write_batch_to_table(
+            &snapshot,
+            engine.as_ref(),
+            fixture.files[0].0.clone(),
+            HashMap::new(),
+        )
+        .await?;
     let reloaded = Snapshot::builder_for(&path).build(engine.as_ref())?;
     assert_eq!(reloaded.version(), snapshot.version());
     assert_eq!(reloaded.schema(), schema);
@@ -303,12 +312,13 @@ async fn create_stable_tables_and_preserve_existing_features_on_append(
 }
 
 /// Round-trips field annotations via Arrow (RFC: "Specifying collations in the table schema").
-#[rstest]
+#[apply(commit_modes)]
 #[case::string(DataType::STRING, "value")]
 #[case::array(ArrayType::new(DataType::STRING, true).into(), "value.element")]
 #[case::map(MapType::new(DataType::STRING, DataType::STRING, true).into(), "value.value")]
 #[tokio::test]
 async fn arrow_round_trip_schema_can_create_table(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] data_type: DataType,
     #[case] target: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -318,8 +328,8 @@ async fn arrow_round_trip_schema_can_create_table(
     let recovered = Arc::new(StructType::try_from_arrow(&arrow)?);
     assert_eq!(schema, recovered);
     let snapshot = create_table(&path, recovered, "test", false)
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build_in(&txn_mode, engine.as_ref(), committer())?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_post_commit_snapshot();
     assert_eq!(snapshot.schema(), schema);
     assert!(
@@ -331,12 +341,13 @@ async fn arrow_round_trip_schema_can_create_table(
 }
 
 /// Requires declared features and preserves ALTER annotations (RFC: "Collations Table Feature").
-#[rstest]
+#[apply(commit_modes)]
 #[case::missing_feature(None, false)]
 #[case::stable(Some("collations"), true)]
 #[case::preview(Some("collations-preview"), true)]
 #[tokio::test]
 async fn alter_requires_existing_feature_without_upgrade(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] signal: Option<&str>,
     #[case] supported: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -346,8 +357,8 @@ async fn alter_requires_existing_feature_without_upgrade(
         builder = builder.with_table_properties([("delta.feature.collations", "supported")]);
     }
     let mut snapshot = builder
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build_in(&txn_mode, engine.as_ref(), committer())?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_post_commit_snapshot();
     if signal == Some("collations-preview") {
         rewrite_as_preview_table(&path)?;
@@ -359,10 +370,10 @@ async fn alter_requires_existing_feature_without_upgrade(
         .clone()
         .update_table(UpdateTableOperation::AlterTable, "test", false)
         .add_column(collated_field.clone())
-        .build(engine.as_ref(), committer());
+        .build_in(&txn_mode, engine.as_ref(), committer());
     if supported {
         let updated = result?
-            .commit(engine.as_ref())?
+            .commit_in(&txn_mode, engine.as_ref())?
             .unwrap_post_commit_snapshot();
         let reloaded = Snapshot::builder_for(&path).build(engine.as_ref())?;
         assert_eq!(reloaded.version(), updated.version());
@@ -390,7 +401,7 @@ async fn alter_requires_existing_feature_without_upgrade(
     let error = snapshot
         .update_table(UpdateTableOperation::AlterTable, "test", false)
         .add_column(malformed)
-        .build(engine.as_ref(), committer())
+        .build_in(&txn_mode, engine.as_ref(), committer())
         .err()
         .unwrap();
     assert!(error.to_string().contains("STRING target"));
@@ -398,7 +409,7 @@ async fn alter_requires_existing_feature_without_upgrade(
 }
 
 /// Detects annotations in container structs (RFC: "Specifying collations in the table schema").
-#[rstest]
+#[apply(commit_modes)]
 #[case::array(DataType::from(ArrayType::new(
     schema_ref! { (annotated_field("name", DataType::STRING, "name", "test.ASCII_CI")) }.as_ref().clone(),
     true,
@@ -410,6 +421,7 @@ async fn alter_requires_existing_feature_without_upgrade(
 )))]
 #[tokio::test]
 async fn annotations_inside_container_structs_auto_enable_feature(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] container: DataType,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (_temp, path, engine) = test_table_setup()?;
@@ -422,8 +434,8 @@ async fn annotations_inside_container_structs_auto_enable_feature(
             .is_none()
     );
     let snapshot = create_table(&path, schema.clone(), "test", false)
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build_in(&txn_mode, engine.as_ref(), committer())?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_post_commit_snapshot();
     assert_eq!(snapshot.schema(), schema);
     assert!(
@@ -440,14 +452,15 @@ async fn annotations_inside_container_structs_auto_enable_feature(
 }
 
 /// Preserves schema and protocol through CRC reloads and time travel (RFC: "Collations").
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test]
 async fn crc_and_time_travel_keep_schema_and_protocol_at_each_version(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(false, true)] nested: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (_temp, path, engine) = test_table_setup()?;
     let fixture = generated_table(nested, &[]);
-    let before = create_fixture(&path, engine.as_ref(), &fixture, &[]).await?;
+    let before = create_fixture(&txn_mode, &path, engine.as_ref(), &fixture, &[]).await?;
     let old_schema = before.schema();
     let old_protocol = before.table_configuration().protocol().clone();
     assert!(
@@ -526,7 +539,7 @@ async fn crc_and_time_travel_keep_schema_and_protocol_at_each_version(
 }
 
 /// Preserves hints through append, ALTER, checkpoints and CRCs (RFC: "Collation versions").
-#[rstest]
+#[apply(commit_modes)]
 #[case::v1(CheckpointSpec::V1, false)]
 #[case::v2_inline(CheckpointSpec::V2(V2CheckpointConfig::NoSidecar), true)]
 #[case::v2_sidecars(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
@@ -534,6 +547,7 @@ async fn crc_and_time_travel_keep_schema_and_protocol_at_each_version(
 }), true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn collation_domain_hints_survive_append_alter_checkpoint_and_crc(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] spec: CheckpointSpec,
     #[case] v2: bool,
     #[values(false, true)] preview: bool,
@@ -551,26 +565,27 @@ async fn collation_domain_hints_survive_append_alter_checkpoint_and_crc(
         builder = builder.with_table_properties([("delta.feature.v2Checkpoint", "supported")]);
     }
     let mut seeded = builder
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build_in(&txn_mode, engine.as_ref(), committer())?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_post_commit_snapshot();
     if preview {
         rewrite_as_preview_table(&path)?;
         seeded = Snapshot::builder_for(&path).build(engine.as_ref())?;
     }
-    let appended = write_batch_to_table(
-        &seeded,
-        engine.as_ref(),
-        fixture.files[0].0.clone(),
-        HashMap::new(),
-    )
-    .await?;
+    let appended = txn_mode
+        .write_batch_to_table(
+            &seeded,
+            engine.as_ref(),
+            fixture.files[0].0.clone(),
+            HashMap::new(),
+        )
+        .await?;
     let altered = appended
         .clone()
         .update_table(UpdateTableOperation::AlterTable, "test", false)
         .add_column(StructField::nullable("extra", DataType::INTEGER))
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build_in(&txn_mode, engine.as_ref(), committer())?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_post_commit_snapshot();
     for snapshot in [seeded, appended, altered.clone()] {
         let reloaded = Snapshot::builder_for(&path)
@@ -620,13 +635,14 @@ async fn collation_domain_hints_survive_append_alter_checkpoint_and_crc(
 }
 
 /// Rejects invalid CREATE/ALTER annotations (RFC: "Specifying collations in the table schema").
-#[rstest]
+#[apply(commit_modes)]
 #[case::text(json!("test.ASCII_CI"), "JSON object")]
 #[case::non_string(json!({ "bad": 1 }), "string identifier")]
 #[case::bad_identifier(json!({ "bad": "ASCII_CI" }), "invalid identifier")]
 #[case::wrong_path(json!({ "other": "test.ASCII_CI" }), "STRING target")]
 #[tokio::test]
 async fn malformed_annotations_rejected_before_create_and_alter(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] metadata: Value,
     #[case] message: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -635,18 +651,21 @@ async fn malformed_annotations_rejected_before_create_and_alter(
         ColumnMetadataKey::Collations.as_ref(),
         MetadataValue::Other(metadata),
     )]);
-    let create = create_table(&path, schema_ref! { (invalid.clone()) }, "test", false)
-        .build(engine.as_ref(), committer());
+    let create = create_table(&path, schema_ref! { (invalid.clone()) }, "test", false).build_in(
+        &txn_mode,
+        engine.as_ref(),
+        committer(),
+    );
     assert_result_error_with_message(create, message);
     let snapshot = create_table(&path, schema_ref! { nullable "id": INTEGER }, "test", false)
         .with_table_properties([("delta.feature.collations", "supported")])
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build_in(&txn_mode, engine.as_ref(), committer())?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_post_commit_snapshot();
     let alter = snapshot
         .update_table(UpdateTableOperation::AlterTable, "test", false)
         .add_column(invalid)
-        .build(engine.as_ref(), committer());
+        .build_in(&txn_mode, engine.as_ref(), committer());
     assert_result_error_with_message(alter, message);
     assert_eq!(
         Snapshot::builder_for(&path)
@@ -658,7 +677,7 @@ async fn malformed_annotations_rejected_before_create_and_alter(
 }
 
 /// Validates annotations on snapshot load (RFC: "Specifying collations in the table schema").
-#[rstest]
+#[apply(commit_modes)]
 #[case::non_object(json!("test.ASCII_CI"), "JSON object")]
 #[case::non_string(json!({ "name": 1 }), "string identifier")]
 #[case::invalid_identifier(json!({ "name": "ASCII_CI" }), "invalid identifier")]
@@ -667,6 +686,7 @@ async fn malformed_annotations_rejected_before_create_and_alter(
 #[case::stale_path(json!({ "other": "test.ASCII_CI" }), "STRING target")]
 #[tokio::test]
 async fn snapshot_loading_rejects_malformed_collation_annotations(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] annotation: Value,
     #[case] message: &str,
     #[values("collations", "collations-preview")] feature: &str,
@@ -679,8 +699,8 @@ async fn snapshot_loading_rejects_malformed_collation_annotations(
         false,
     )
     .with_table_properties([("delta.feature.collations", "supported")])
-    .build(engine.as_ref(), committer())?
-    .commit(engine.as_ref())?
+    .build_in(&txn_mode, engine.as_ref(), committer())?
+    .commit_in(&txn_mode, engine.as_ref())?
     .unwrap_committed();
     if feature == "collations-preview" {
         rewrite_as_preview_table(&path)?;
@@ -706,7 +726,7 @@ async fn snapshot_loading_rejects_malformed_collation_annotations(
 }
 
 /// Rejects annotated schemas without the writer feature (RFC: "Collations Table Feature").
-#[rstest]
+#[apply(commit_modes)]
 #[case::legacy(json!({ "minReaderVersion": 1, "minWriterVersion": 2 }))]
 #[case::writer_features(json!({
     "minReaderVersion": 3, "minWriterVersion": 7,
@@ -714,6 +734,7 @@ async fn snapshot_loading_rejects_malformed_collation_annotations(
 }))]
 #[tokio::test]
 async fn snapshot_loading_requires_collation_feature_for_annotated_schema(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] protocol: Value,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (_temp, path, engine) = test_table_setup()?;
@@ -723,8 +744,8 @@ async fn snapshot_loading_requires_collation_feature_for_annotated_schema(
         "test",
         false,
     )
-    .build(engine.as_ref(), committer())?
-    .commit(engine.as_ref())?
+    .build_in(&txn_mode, engine.as_ref(), committer())?
+    .commit_in(&txn_mode, engine.as_ref())?
     .unwrap_committed();
     let schema = schema_ref! {
         (annotated_field("name", DataType::STRING, "name", "test.ASCII_CI"))
@@ -750,7 +771,7 @@ async fn snapshot_loading_requires_collation_feature_for_annotated_schema(
 }
 
 /// Preserves sparse, versioned bounds through checkpoints (RFC: "Per-file Statistics").
-#[rstest]
+#[apply(commit_modes)]
 #[case::v1(CheckpointSpec::V1, false)]
 #[case::v2_inline(CheckpointSpec::V2(V2CheckpointConfig::NoSidecar), true)]
 #[case::v2_sidecars(CheckpointSpec::V2(V2CheckpointConfig::WithSidecar {
@@ -758,6 +779,7 @@ async fn snapshot_loading_requires_collation_feature_for_annotated_schema(
 }), true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkpoint_repeatedly_preserves_multiple_identifiers_and_sparse_bounds(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] spec: CheckpointSpec,
     #[case] v2: bool,
     #[values("none", "name", "id")] mapping: &str,
@@ -780,7 +802,8 @@ async fn checkpoint_repeatedly_preserves_multiple_identifiers_and_sparse_bounds(
     if v2 {
         properties.push(("delta.feature.v2Checkpoint", "supported"));
     }
-    let mut snapshot = create_fixture(&path, engine.as_ref(), &fixture, &properties).await?;
+    let mut snapshot =
+        create_fixture(&txn_mode, &path, engine.as_ref(), &fixture, &properties).await?;
     let leaf = physical_path(&snapshot, &column_name!("name.first"));
     for version in 1..=snapshot.version() {
         rewrite_commit(&path, version, |action| {
@@ -840,8 +863,8 @@ async fn checkpoint_repeatedly_preserves_multiple_identifiers_and_sparse_bounds(
             snapshot = snapshot
                 .update_table(UpdateTableOperation::AlterTable, "test", false)
                 .set_nullable(column_name!("id"))
-                .build(engine.as_ref(), committer())?
-                .commit(engine.as_ref())?
+                .build_in(&txn_mode, engine.as_ref(), committer())?
+                .commit_in(&txn_mode, engine.as_ref())?
                 .unwrap_post_commit_snapshot();
         }
     }

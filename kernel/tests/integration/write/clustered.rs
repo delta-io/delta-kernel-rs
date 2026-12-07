@@ -21,16 +21,18 @@ use delta_kernel::transaction::{
 };
 use delta_kernel::{EngineData as _, Snapshot};
 use itertools::Itertools;
+use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::tokio::{
     TokioBackgroundExecutor, TokioMultiThreadExecutor,
 };
+use test_utils::rstest_reuse::apply;
+use test_utils::transaction::prelude::*;
 use test_utils::{
-    assert_result_error_with_message, create_add_files_metadata, create_default_engine_mt_executor,
+    assert_result_error_with_message, commit_modes, create_default_engine_mt_executor,
     into_record_batch, nested_batches, nested_schema, read_actions_from_commit, test_table_setup,
-    write_batch_to_table,
 };
 use url::Url;
 
@@ -115,7 +117,8 @@ struct ClusteredTableSetup {
 }
 
 /// Creates a clustered table with column mapping and sets table properties.
-fn setup_clustered_table(
+fn setup_clustered_table<M: TransactionTestHelper>(
+    txn_mode: &CommitMode<M>,
     cm_mode: &str,
     schema: Arc<StructType>,
     clustering_cols: Vec<ColumnName>,
@@ -130,8 +133,12 @@ fn setup_clustered_table(
         .with_data_layout(DataLayout::Clustered {
             columns: clustering_cols,
         })
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build_in(
+            txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(txn_mode, engine.as_ref())?;
 
     let snapshot = set_table_properties(
         &table_path,
@@ -153,18 +160,20 @@ fn setup_clustered_table(
 /// E2E test: create a clustered table with column mapping, write data, and verify that
 /// add.stats in the commit log contains min/max statistics for the clustering columns
 /// (including a nested column).
-#[rstest::rstest]
+#[apply(commit_modes)]
 #[case::cm_none("none")]
 #[case::cm_name("name")]
 #[case::cm_id("id")]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_clustered_table_write_has_stats(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] cm_mode: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let _ = tracing_subscriber::fmt::try_init();
 
     let clustering_cols = vec![column_name!("row_number"), column_name!("address.street")];
     let setup = setup_clustered_table(
+        &txn_mode,
         cm_mode,
         nested_schema()?,
         clustering_cols.clone(),
@@ -173,7 +182,9 @@ async fn test_clustered_table_write_has_stats(
     let engine = &setup.engine;
     let mut snapshot = setup.snapshot;
     for batch in nested_batches()? {
-        snapshot = write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new()).await?;
+        snapshot = txn_mode
+            .write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new())
+            .await?;
     }
 
     let cm = assert_column_mapping_mode(&snapshot, cm_mode);
@@ -237,18 +248,20 @@ async fn test_clustered_table_write_has_stats(
 
 /// E2E test: create a clustered table with column mapping, enable writeStatsAsStruct,
 /// write data, checkpoint, and verify stats_parsed.
-#[rstest::rstest]
+#[apply(commit_modes)]
 #[case::cm_none("none")]
 #[case::cm_name("name")]
 #[case::cm_id("id")]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_clustered_table_write_has_stats_parsed(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] cm_mode: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let _ = tracing_subscriber::fmt::try_init();
 
     let clustering_cols = vec![column_name!("row_number"), column_name!("address.street")];
     let setup = setup_clustered_table(
+        &txn_mode,
         cm_mode,
         nested_schema()?,
         clustering_cols.clone(),
@@ -260,7 +273,9 @@ async fn test_clustered_table_write_has_stats_parsed(
     let engine = &setup.engine;
     let mut snapshot = setup.snapshot;
     for batch in nested_batches()? {
-        snapshot = write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new()).await?;
+        snapshot = txn_mode
+            .write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new())
+            .await?;
     }
 
     let cm = assert_column_mapping_mode(&snapshot, cm_mode);
@@ -354,20 +369,21 @@ async fn test_clustered_table_write_has_stats_parsed(
     Ok(())
 }
 
-struct NewFilesSetup {
+struct NewFilesSetup<M: TransactionTestHelper> {
     _tmp_dir: TempDir,
     table_url: Url,
     engine: Arc<DefaultEngine<TokioBackgroundExecutor>>,
-    txn: Transaction,
+    txn: Transaction<delta_kernel::transaction::UpdateTable, M>,
     add_files_metadata: RecordBatch,
 }
 
 /// Creates a table clustered on `id` and writes one data file per entry of `file_ids`.
 /// Returns the transaction and its file metadata without staging the files.
-async fn write_new_files_to_clustered_table(
+async fn write_new_files_to_clustered_table<M: TransactionTestHelper>(
+    txn_mode: &CommitMode<M>,
     row_tracking: bool,
     file_ids: Vec<Vec<i32>>,
-) -> Result<NewFilesSetup, Box<dyn std::error::Error>> {
+) -> Result<NewFilesSetup<M>, Box<dyn std::error::Error>> {
     let (_tmp_dir, table_path, engine) = test_table_setup()?;
     let table_url = Url::from_directory_path(&table_path).unwrap();
     let schema = get_simple_schema();
@@ -381,13 +397,21 @@ async fn write_new_files_to_clustered_table(
         .with_data_layout(DataLayout::Clustered {
             columns: vec![column_name!("id")],
         })
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build_in(
+            txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(txn_mode, engine.as_ref())?
         .unwrap_post_commit_snapshot();
 
     let txn = snapshot
         .update_table(UpdateTableOperation::Write, "Test/1.0", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        .build_in(
+            txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?;
     let write_state = txn.write_state()?;
     let write_context = write_state.write_context_builder().build()?;
     let mut file_metadata = Vec::new();
@@ -406,9 +430,10 @@ async fn write_new_files_to_clustered_table(
     })
 }
 
-#[rstest::rstest]
+#[apply(commit_modes)]
 #[tokio::test]
 async fn test_add_file_tags_and_clustering_provider_written_to_add_actions(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(false, true)] row_tracking: bool,
     #[values(false, true)] tags: bool,
     #[values(false, true)] clustering_provider: bool,
@@ -419,8 +444,12 @@ async fn test_add_file_tags_and_clustering_provider_written_to_add_actions(
         engine,
         mut txn,
         add_files_metadata,
-    } = write_new_files_to_clustered_table(row_tracking, vec![vec![1, 2], vec![3], vec![4]])
-        .await?;
+    } = write_new_files_to_clustered_table(
+        &txn_mode,
+        row_tracking,
+        vec![vec![1, 2], vec![3], vec![4]],
+    )
+    .await?;
 
     let mut fields = Vec::new();
     let mut columns = Vec::new();
@@ -457,13 +486,16 @@ async fn test_add_file_tags_and_clustering_provider_written_to_add_actions(
         )?);
     }
     let add_files_metadata = ArrowEngineData::new(add_files_metadata);
-    txn.add_files(if fields.is_empty() {
-        Box::new(add_files_metadata)
-    } else {
-        add_files_metadata.append_columns(Arc::new(StructType::try_new(fields)?), columns)?
-    });
+    txn.add_files_in(
+        &txn_mode,
+        if fields.is_empty() {
+            Box::new(add_files_metadata)
+        } else {
+            add_files_metadata.append_columns(Arc::new(StructType::try_new(fields)?), columns)?
+        },
+    )?;
     let version = txn
-        .commit(engine.as_ref())?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed()
         .commit_version();
 
@@ -500,9 +532,10 @@ async fn test_add_file_tags_and_clustering_provider_written_to_add_actions(
     Ok(())
 }
 
-#[rstest::rstest]
+#[apply(commit_modes)]
 #[tokio::test]
 async fn test_add_files_with_mixed_optional_columns(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(false, true)] row_tracking: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let NewFilesSetup {
@@ -511,8 +544,12 @@ async fn test_add_files_with_mixed_optional_columns(
         engine,
         mut txn,
         add_files_metadata,
-    } = write_new_files_to_clustered_table(row_tracking, vec![vec![1], vec![2], vec![3], vec![4]])
-        .await?;
+    } = write_new_files_to_clustered_table(
+        &txn_mode,
+        row_tracking,
+        vec![vec![1], vec![2], vec![3], vec![4]],
+    )
+    .await?;
 
     let shapes = [(false, false), (true, false), (false, true), (true, true)];
     for (row, (tags, provider)) in shapes.into_iter().enumerate() {
@@ -540,14 +577,17 @@ async fn test_add_files_with_mixed_optional_columns(
                 [Scalar::from("liquid")],
             )?);
         }
-        txn.add_files(if fields.is_empty() {
-            Box::new(metadata)
-        } else {
-            metadata.append_columns(Arc::new(StructType::try_new(fields)?), columns)?
-        });
+        txn.add_files_in(
+            &txn_mode,
+            if fields.is_empty() {
+                Box::new(metadata)
+            } else {
+                metadata.append_columns(Arc::new(StructType::try_new(fields)?), columns)?
+            },
+        )?;
     }
     let version = txn
-        .commit(engine.as_ref())?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed()
         .commit_version();
     let adds = read_actions_from_commit(&table_url, version, "add")?;
@@ -574,12 +614,13 @@ async fn test_add_files_with_mixed_optional_columns(
     Ok(())
 }
 
-#[rstest::rstest]
+#[apply(commit_modes)]
 #[case::absent(None)]
 #[case::null(Some([None, None]))]
 #[case::populated(Some([None, Some("liquid")]))]
 #[case::empty_string(Some([None, Some("")]))]
 fn test_add_file_clustering_provider_on_unclustered_table(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(false, true)] create_transaction: bool,
     #[values(false, true)] row_tracking: bool,
     #[case] providers: Option<[Option<&str>; 2]>,
@@ -593,14 +634,15 @@ fn test_add_file_clustering_provider_on_unclustered_table(
     };
     let mut create = create_table_txn(table_url.as_str(), get_simple_schema(), "Test/1.0", true)
         .with_table_properties(properties)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
-    let mut metadata = create_add_files_metadata(
-        create.add_files_schema(),
-        vec![
-            ("one.parquet", 10, 0, Some(1)),
-            ("two.parquet", 10, 0, Some(1)),
-        ],
-    )?;
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?;
+    let mut metadata = create.add_file_metadata(vec![
+        ("one.parquet", 10, 0, Some(1)),
+        ("two.parquet", 10, 0, Some(1)),
+    ])?;
     let tags_type = MapType::new(DataType::STRING, DataType::STRING, true);
     metadata = metadata.append_columns(
         schema_ref! { nullable TAGS_NAME: { STRING => nullable STRING } },
@@ -624,19 +666,23 @@ fn test_add_file_clustering_provider_on_unclustered_table(
     }
 
     let result = if create_transaction {
-        create.add_files(metadata);
+        create.add_files_in(&txn_mode, metadata)?;
         create
-            .commit(engine.as_ref())
+            .commit_in(&txn_mode, engine.as_ref())
             .map(|result| result.unwrap_committed().commit_version())
     } else {
         let snapshot = create
-            .commit(engine.as_ref())?
+            .commit_in(&txn_mode, engine.as_ref())?
             .unwrap_post_commit_snapshot();
         let mut txn = snapshot
             .update_table(UpdateTableOperation::Write, "Test/1.0", true)
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
-        txn.add_files(metadata);
-        txn.commit(engine.as_ref())
+            .build_in(
+                &txn_mode,
+                engine.as_ref(),
+                Box::new(FileSystemCommitter::new()),
+            )?;
+        txn.add_files_in(&txn_mode, metadata)?;
+        txn.commit_in(&txn_mode, engine.as_ref())
             .map(|result| result.unwrap_committed().commit_version())
     };
     if providers.is_some_and(|values| values.iter().any(Option::is_some)) {
@@ -655,9 +701,10 @@ fn test_add_file_clustering_provider_on_unclustered_table(
     Ok(())
 }
 
-#[rstest::rstest]
+#[apply(commit_modes)]
 #[tokio::test]
-async fn test_add_file_reversed_optional_columns_rejected_at_commit(
+async fn test_add_file_with_reversed_optional_columns(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(false, true)] row_tracking: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let NewFilesSetup {
@@ -666,7 +713,7 @@ async fn test_add_file_reversed_optional_columns_rejected_at_commit(
         mut txn,
         add_files_metadata,
         ..
-    } = write_new_files_to_clustered_table(row_tracking, vec![vec![1]]).await?;
+    } = write_new_files_to_clustered_table(&txn_mode, row_tracking, vec![vec![1]]).await?;
     let schema = schema_ref! {
         nullable CLUSTERING_PROVIDER_NAME: STRING,
         nullable TAGS_NAME: { STRING => nullable STRING },
@@ -681,15 +728,21 @@ async fn test_add_file_reversed_optional_columns_rejected_at_commit(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let metadata = ArrowEngineData::new(add_files_metadata).append_columns(schema, columns)?;
-    txn.add_files(metadata);
-    assert_result_error_with_message(
-        txn.commit(engine.as_ref()),
-        "Expected schema field 'clusteringProvider' is out of order",
-    );
+    txn.add_files_in(&txn_mode, metadata)?;
+    let result = txn.commit_in(&txn_mode, engine.as_ref());
+    if txn_mode.uses_relations() {
+        // Relation columns are selected by name.
+        result?.unwrap_committed();
+    } else {
+        assert_result_error_with_message(
+            result,
+            "Expected schema field 'clusteringProvider' is out of order",
+        );
+    }
     Ok(())
 }
 
-#[rstest::rstest]
+#[apply(commit_modes)]
 #[case::tags_not_map(TAGS_NAME, DataType::STRING)]
 #[case::provider_not_string(CLUSTERING_PROVIDER_NAME, DataType::LONG)]
 #[case::tags_key_not_string(
@@ -702,6 +755,7 @@ async fn test_add_file_reversed_optional_columns_rejected_at_commit(
 )]
 #[tokio::test]
 async fn test_add_file_optional_column_wrong_type_rejected(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(false, true)] row_tracking: bool,
     #[case] name: &str,
     #[case] data_type: DataType,
@@ -712,7 +766,7 @@ async fn test_add_file_optional_column_wrong_type_rejected(
         mut txn,
         add_files_metadata,
         ..
-    } = write_new_files_to_clustered_table(row_tracking, vec![vec![1]]).await?;
+    } = write_new_files_to_clustered_table(&txn_mode, row_tracking, vec![vec![1]]).await?;
     let metadata = ArrowEngineData::new(add_files_metadata).append_columns(
         Arc::new(StructType::try_new([StructField::nullable(
             name,
@@ -723,10 +777,15 @@ async fn test_add_file_optional_column_wrong_type_rejected(
             [Scalar::Null(data_type)],
         )?],
     )?;
-    txn.add_files(metadata);
-    assert!(
-        txn.commit(engine.as_ref()).is_err(),
-        "accepted wrong type for {name}"
-    );
+    let staged = txn.add_files_in(&txn_mode, metadata);
+    if txn_mode.uses_relations() {
+        assert_result_error_with_message(staged, "Unexpected staged schema");
+    } else {
+        staged?;
+        assert!(
+            txn.commit_in(&txn_mode, engine.as_ref()).is_err(),
+            "accepted wrong type for {name}"
+        );
+    }
     Ok(())
 }

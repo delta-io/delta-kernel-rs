@@ -33,9 +33,11 @@ use delta_kernel::{Engine, ReferencedFilePath, resolve_file_uri};
 use rstest::rstest;
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
+use test_utils::rstest_reuse::apply;
+use test_utils::transaction::prelude::*;
 use test_utils::{
-    add_commit, create_table_and_load_snapshot, read_actions_from_commit, read_add_infos,
-    read_scan, test_table_setup, test_table_setup_mt, write_batch_to_table,
+    add_commit, commit_modes, read_actions_from_commit, read_add_infos, read_scan,
+    test_table_setup, test_table_setup_mt,
 };
 use url::Url;
 
@@ -163,13 +165,15 @@ type WrittenTable = (
 );
 
 /// Creates a table with columns `id` and `c` in `cm_mode` and writes one batch holding `column`.
-async fn write_table(
+async fn write_table<M: TransactionTestHelper>(
+    txn_mode: &CommitMode<M>,
     cm_mode: &str,
     data_type: DataType,
     column: ArrayRef,
 ) -> Result<WrittenTable, Box<dyn std::error::Error>> {
     let ids: ArrayRef = Arc::new(Int32Array::from_iter_values(0..column.len() as i32));
     write_columns(
+        txn_mode,
         vec![
             (StructField::nullable("id", DataType::INTEGER), ids),
             (StructField::nullable("c", data_type), column),
@@ -180,18 +184,25 @@ async fn write_table(
 }
 
 /// Creates a table with `columns` and `properties` and writes one batch holding their values.
-async fn write_columns(
+async fn write_columns<M: TransactionTestHelper>(
+    txn_mode: &CommitMode<M>,
     columns: Vec<(StructField, ArrayRef)>,
     properties: &[(&str, &str)],
 ) -> Result<WrittenTable, Box<dyn std::error::Error>> {
     let (fields, arrays): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
     let schema = Arc::new(StructType::try_new(fields)?);
     let (tmp_dir, table_path, engine) = test_table_setup_mt()?;
-    let snapshot =
-        create_table_and_load_snapshot(&table_path, schema.clone(), engine.as_ref(), properties)?;
+    let snapshot = txn_mode.create_table_and_load_snapshot(
+        &table_path,
+        schema.clone(),
+        engine.as_ref(),
+        properties,
+    )?;
     let arrow_schema: ArrowSchema = schema.as_ref().try_into_arrow()?;
     let batch = RecordBatch::try_new(Arc::new(arrow_schema), arrays)?;
-    let result = write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new()).await;
+    let result = txn_mode
+        .write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new())
+        .await;
     Ok((tmp_dir, table_path, engine, result))
 }
 
@@ -234,15 +245,16 @@ fn stats_columns(stats: &serde_json::Value, kind: &str) -> Vec<String> {
 
 /// A `file` column at top level, in a struct, as an array element, or as a map value is written as
 /// a `FILE`-annotated group whose sub-field ids follow its own id, and reads back unchanged.
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_write_and_read_nested_file_column(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values("top_level", "in_struct", "array_element", "map_value")] layout: &str,
     #[values("none", "id", "name")] cm_mode: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (data_type, column) = file_column(layout, file_values(), None);
     let (_tmp_dir, table_path, engine, snapshot) =
-        write_table(cm_mode, data_type, column.clone()).await?;
+        write_table(&txn_mode, cm_mode, data_type, column.clone()).await?;
     let snapshot = snapshot?;
 
     let add_files = read_add_infos(&snapshot, engine.as_ref())?;
@@ -307,7 +319,7 @@ async fn test_write_and_read_nested_file_column(
 
 /// The default writer rejects an invalid `file` value before writing a data file, wherever the
 /// column appears.
-#[rstest]
+#[apply(commit_modes)]
 #[case::no_referent((None, None, None, None), "neither `uri` nor `inline` is set")]
 #[case::offset_without_uri((None, Some(4), Some(10), Some(b"x".as_slice())), "`offset` is set without `uri`")]
 #[case::offset_without_size((Some("s3://b/a"), Some(4), None, None), "`offset` is set without `size`")]
@@ -318,13 +330,15 @@ async fn test_write_and_read_nested_file_column(
 #[case::uri_unparseable_absolute((Some("http://[bad/a.png"), None, None, None), "an absolute uri must parse as a URL")]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_write_rejects_invalid_file_value(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] value: Value<'static>,
     #[case] problem: &str,
     #[values("top_level", "in_struct", "array_element", "map_value")] layout: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let files = file_array(&[Some((Some("s3://b/a"), None, None, None)), Some(value)]);
     let (data_type, column) = file_column(layout, files, None);
-    let (_tmp_dir, table_path, _engine, result) = write_table("none", data_type, column).await?;
+    let (_tmp_dir, table_path, _engine, result) =
+        write_table(&txn_mode, "none", data_type, column).await?;
 
     let error = result
         .expect_err("an invalid `file` value is rejected")
@@ -340,15 +354,19 @@ async fn test_write_rejects_invalid_file_value(
 }
 
 /// The default writer rejects a `file` value whose `checksum` is malformed, writing no data file.
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_write_rejects_malformed_checksum() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_write_rejects_malformed_checksum(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let (fields, mut columns, nulls) =
         file_array(&[Some((Some("s3://b/a"), None, None, None))]).into_parts();
     let index = fields.iter().position(|f| f.name() == "checksum").unwrap();
     columns[index] = Arc::new(StringArray::from(vec![Some("MD5:xyz")]));
     let files = StructArray::try_new(fields, columns, nulls)?;
     let (data_type, column) = file_column("top_level", files, None);
-    let (_tmp_dir, table_path, _engine, result) = write_table("none", data_type, column).await?;
+    let (_tmp_dir, table_path, _engine, result) =
+        write_table(&txn_mode, "none", data_type, column).await?;
 
     let error = result
         .expect_err("a malformed checksum is rejected")
@@ -364,24 +382,28 @@ async fn test_write_rejects_malformed_checksum() -> Result<(), Box<dyn std::erro
 }
 
 /// A `file` value under a null struct is not validated, as on reads.
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_write_ignores_file_value_under_null_struct() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn test_write_ignores_file_value_under_null_struct(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let files = file_array(&[
         Some((Some("s3://b/a"), None, None, None)),
         Some((None, None, None, None)),
     ]);
     let struct_nulls = Some(NullBuffer::from(vec![true, false]));
     let (data_type, column) = file_column("in_struct", files, struct_nulls);
-    let (_tmp_dir, _table_path, _engine, result) = write_table("none", data_type, column).await?;
+    let (_tmp_dir, _table_path, _engine, result) =
+        write_table(&txn_mode, "none", data_type, column).await?;
     result?;
     Ok(())
 }
 
 /// IcebergCompat V2 and V3 do not allow the `file` type, so creating a table with a `file` column
 /// and either of them fails, wherever the column appears.
-#[rstest]
+#[apply(commit_modes)]
 fn test_create_table_with_iceberg_compat_rejects_file_column(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values("top_level", "in_struct", "array_element", "map_value")] layout: &str,
     #[values("delta.enableIcebergCompatV2", "delta.enableIcebergCompatV3")] property: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -391,14 +413,15 @@ fn test_create_table_with_iceberg_compat_rejects_file_column(
         StructField::nullable("c", data_type),
     ])?);
     let (_tmp_dir, table_path, engine) = test_table_setup()?;
-    let error = create_table_and_load_snapshot(
-        &table_path,
-        schema,
-        engine.as_ref(),
-        &[(property, "true"), ("delta.columnMapping.mode", "name")],
-    )
-    .expect_err("IcebergCompat does not allow `file`")
-    .to_string();
+    let error = txn_mode
+        .create_table_and_load_snapshot(
+            &table_path,
+            schema,
+            engine.as_ref(),
+            &[(property, "true"), ("delta.columnMapping.mode", "name")],
+        )
+        .expect_err("IcebergCompat does not allow `file`")
+        .to_string();
     assert!(
         error.contains("does not support type at column") && error.contains("file"),
         "got: {error}"
@@ -429,14 +452,16 @@ fn file_stats_columns(prefix: &str, null_count: bool) -> Vec<String> {
 /// A `file` column gets `nullCount` for all six sub-fields and `minValues`/`maxValues` for all but
 /// `checksum` and `inline`, at top level or in a struct. In an array or a map it is part of a
 /// single leaf that gets only `nullCount`, as for any array or map.
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_write_collects_stats_for_file_column(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values("top_level", "in_struct", "array_element", "map_value")] layout: &str,
     #[values("none", "id", "name")] cm_mode: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (data_type, column) = file_column(layout, file_values(), None);
-    let (_tmp_dir, _table_path, engine, snapshot) = write_table(cm_mode, data_type, column).await?;
+    let (_tmp_dir, _table_path, engine, snapshot) =
+        write_table(&txn_mode, cm_mode, data_type, column).await?;
     let snapshot = snapshot?;
     let stats = data_file_stats(&snapshot, engine.as_ref())?;
 
@@ -506,8 +531,11 @@ async fn test_write_collects_stats_for_file_column(
 
 /// A sub-field's `nullCount` also counts rows whose whole `file` value is null, even when the
 /// sub-field's own array holds a value at that row, as the `file` RFC requires.
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_write_null_count_counts_null_file_values() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_write_null_count_counts_null_file_values(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> Result<(), Box<dyn std::error::Error>> {
     // The second value is null, but its sub-field arrays still hold values.
     let (fields, columns, _) = file_array(&[
         Some((Some("s3://b/a"), None, Some(10), None)),
@@ -518,7 +546,7 @@ async fn test_write_null_count_counts_null_file_values() -> Result<(), Box<dyn s
     let nulls = NullBuffer::from(vec![true, false, true]);
     let files = StructArray::try_new(fields, columns, Some(nulls))?;
     let (_tmp_dir, _table_path, engine, snapshot) =
-        write_table("none", DataType::file_type(), Arc::new(files)).await?;
+        write_table(&txn_mode, "none", DataType::file_type(), Arc::new(files)).await?;
     let stats = data_file_stats(&snapshot?, engine.as_ref())?;
 
     // Rows without the sub-field plus the null `file` value.
@@ -541,7 +569,7 @@ async fn test_write_null_count_counts_null_file_values() -> Result<(), Box<dyn s
 
 /// Each `file` sub-field takes one slot against `delta.dataSkippingNumIndexedCols`, and
 /// `delta.dataSkippingStatsColumns` selects a whole `file` column or single sub-fields.
-#[rstest]
+#[apply(commit_modes)]
 #[case::num_indexed_cols(("delta.dataSkippingNumIndexedCols", "2"), &["c.offset", "c.uri"], &["c.offset", "c.uri"])]
 #[case::whole_column(
     ("delta.dataSkippingStatsColumns", "c,x"),
@@ -551,12 +579,14 @@ async fn test_write_null_count_counts_null_file_values() -> Result<(), Box<dyn s
 #[case::sub_fields(("delta.dataSkippingStatsColumns", "c.size,c.checksum"), &["c.size"], &["c.checksum", "c.size"])]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_write_file_column_with_stats_column_settings(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] property: (&str, &str),
     #[case] min_max: &[&str],
     #[case] null_count: &[&str],
 ) -> Result<(), Box<dyn std::error::Error>> {
     let ints = || Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef;
     let (_tmp_dir, _table_path, engine, snapshot) = write_columns(
+        &txn_mode,
         vec![
             (
                 StructField::nullable("c", DataType::file_type()),
@@ -591,12 +621,13 @@ fn clustering_test_schema() -> Arc<StructType> {
 
 /// Builds the creation of a table at `table_path` clustered on `column`, which indexes statistics
 /// for only one column.
-fn create_clustered_table(
+fn create_clustered_table<M: TransactionTestHelper>(
+    txn_mode: &CommitMode<M>,
     table_path: &str,
     engine: &dyn Engine,
     cm_mode: &str,
     column: ColumnName,
-) -> delta_kernel::Result<CreateTableTransaction> {
+) -> delta_kernel::Result<CreateTableTransaction<M>> {
     create_table(table_path, clustering_test_schema(), "Test/1.0", true)
         .with_table_properties([
             ("delta.columnMapping.mode", cm_mode),
@@ -605,17 +636,20 @@ fn create_clustered_table(
         .with_data_layout(DataLayout::Clustered {
             columns: vec![column],
         })
-        .build(engine, Box::new(FileSystemCommitter::new()))
+        .build_in(txn_mode, engine, Box::new(FileSystemCommitter::new()))
 }
 
 /// `checksum` and `inline` have no min/max statistics, so clustering on either is rejected.
-#[rstest]
+#[apply(commit_modes)]
 fn test_clustering_on_null_count_only_file_sub_field_is_rejected(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values("c.checksum", "c.inline")] column: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (_tmp_dir, table_path, engine) = test_table_setup()?;
     let column = ColumnName::from_naive_str_split(column);
-    let Err(error) = create_clustered_table(&table_path, engine.as_ref(), "none", column) else {
+    let Err(error) =
+        create_clustered_table(&txn_mode, &table_path, engine.as_ref(), "none", column)
+    else {
         panic!("clustering on a null-count-only sub-field should be rejected");
     };
     let error = error.to_string();
@@ -625,19 +659,21 @@ fn test_clustering_on_null_count_only_file_sub_field_is_rejected(
 
 /// A table can be clustered on a `file` sub-field with min/max statistics, named in any case, and
 /// its data files then carry statistics for it, even past `delta.dataSkippingNumIndexedCols`.
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_clustering_on_file_sub_field(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values("none", "id", "name")] cm_mode: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
     let _ = create_clustered_table(
+        &txn_mode,
         &table_path,
         engine.as_ref(),
         cm_mode,
         column_name!("c.Size"),
     )?
-    .commit(engine.as_ref())?;
+    .commit_in(&txn_mode, engine.as_ref())?;
     let snapshot = Snapshot::builder_for(Url::from_directory_path(&table_path).unwrap())
         .build(engine.as_ref())?;
     let arrow_schema: ArrowSchema = clustering_test_schema().as_ref().try_into_arrow()?;
@@ -648,7 +684,9 @@ async fn test_clustering_on_file_sub_field(
             Arc::new(file_values()),
         ],
     )?;
-    let snapshot = write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new()).await?;
+    let snapshot = txn_mode
+        .write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new())
+        .await?;
     let stats = data_file_stats(&snapshot, engine.as_ref())?;
     let c = match snapshot
         .schema()
@@ -685,7 +723,8 @@ fn scan_file_count(
 /// Writes a table with columns `id` and `c` as two data files, the first from [`file_values`] and
 /// the second with one file `s3://bucket/b.png` of size 1000, and checkpoints it with
 /// `checkpoint` if given.
-async fn write_file_skipping_table(
+async fn write_file_skipping_table<M: TransactionTestHelper>(
+    txn_mode: &CommitMode<M>,
     properties: &[(&str, &str)],
     checkpoint: Option<CheckpointSpec>,
 ) -> Result<
@@ -698,6 +737,7 @@ async fn write_file_skipping_table(
 > {
     let ids: ArrayRef = Arc::new(Int32Array::from_iter_values(0..3));
     let (tmp_dir, _table_path, engine, snapshot) = write_columns(
+        txn_mode,
         vec![
             (StructField::nullable("id", DataType::INTEGER), ids),
             (
@@ -719,8 +759,9 @@ async fn write_file_skipping_table(
         Arc::new(schema),
         vec![Arc::new(Int32Array::from(vec![10])), Arc::new(files)],
     )?;
-    let mut snapshot =
-        write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new()).await?;
+    let mut snapshot = txn_mode
+        .write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new())
+        .await?;
     if let Some(spec) = checkpoint {
         snapshot.checkpoint(engine.as_ref(), Some(&spec))?;
         snapshot = Snapshot::builder_for(snapshot.table_root().clone()).build(engine.as_ref())?;
@@ -730,9 +771,10 @@ async fn write_file_skipping_table(
 
 /// A predicate on a `file` sub-field also skips data files in an incremental scan, a parallel
 /// scan, and a Change Data Feed scan. Only the second data file has a file larger than 100.
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_predicate_on_file_sub_field_skips_files_in_other_scans(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values("incremental", "parallel", "change_data_feed")] scan: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // An incremental scan and a Change Data Feed scan read commits. A parallel scan reads file
@@ -746,7 +788,8 @@ async fn test_predicate_on_file_sub_field_skips_files_in_other_scans(
         ),
         _ => (&[("delta.enableChangeDataFeed", "true")][..], None),
     };
-    let (_tmp_dir, engine, snapshot) = write_file_skipping_table(properties, checkpoint).await?;
+    let (_tmp_dir, engine, snapshot) =
+        write_file_skipping_table(&txn_mode, properties, checkpoint).await?;
     let predicate = || Arc::new(Pred::from_expr(expr!(col("c.size") > 100i64)));
     let kept = match scan {
         "incremental" => {
@@ -815,7 +858,7 @@ async fn test_predicate_on_file_sub_field_skips_files_in_other_scans(
 ///
 /// (Predicates resolve only leaf columns, so a predicate on the whole `file` column, like one on a
 /// whole struct, is rejected when the scan is built.)
-#[rstest]
+#[apply(commit_modes)]
 #[case::uri_eq(Pred::from_expr(expr!(col("c.uri") == "s3://bucket/b.png")), 1)]
 #[case::uri_missing(Pred::from_expr(expr!(col("c.uri") == "s3://bucket/missing.png")), 0)]
 #[case::size_gt(Pred::from_expr(expr!(col("c.size") > 100i64)), 1)]
@@ -830,6 +873,7 @@ async fn test_predicate_on_file_sub_field_skips_files_in_other_scans(
 #[case::checksum_eq(Pred::from_expr(expr!(col("c.checksum") == "MD5:x")), 2)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_predicate_on_file_sub_field_skips_files(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] predicate: Pred,
     #[case] expected: usize,
     #[values("none", "id", "name")] cm_mode: &str,
@@ -842,7 +886,8 @@ async fn test_predicate_on_file_sub_field_skips_files(
         ("delta.checkpoint.writeStatsAsJson", "false"),
     ];
     let checkpoint = checkpoint.then_some(CheckpointSpec::V1);
-    let (_tmp_dir, engine, snapshot) = write_file_skipping_table(&properties, checkpoint).await?;
+    let (_tmp_dir, engine, snapshot) =
+        write_file_skipping_table(&txn_mode, &properties, checkpoint).await?;
     let files = scan_file_count(&snapshot, engine.as_ref(), predicate.clone())?;
     assert_eq!(files, expected, "{predicate:?}");
     Ok(())
@@ -851,7 +896,7 @@ async fn test_predicate_on_file_sub_field_skips_files(
 /// Kernel reads statistics for `file` sub-fields written by other engines, keyed by the `file`
 /// column and the sub-field name, and skips data files with them. `a.parquet` and `b.parquet`
 /// differ only in their `uri` and `size` (10 and 20).
-#[rstest]
+#[apply(commit_modes)]
 #[case::uri_eq(Pred::from_expr(expr!(col("c.uri") == "b.parquet")), 1)]
 #[case::offset_gt(Pred::from_expr(expr!(col("c.offset") > 100i64)), 0)]
 #[case::size_lt(Pred::from_expr(expr!(col("c.size") < 15i64)), 1)]
@@ -862,6 +907,7 @@ async fn test_predicate_on_file_sub_field_skips_files(
 #[case::checksum_not_null(Pred::from_expr(expr!(is_not_null(col("c.checksum")))), 2)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_predicate_on_file_sub_field_uses_written_stats(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] predicate: Pred,
     #[case] expected: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -870,7 +916,7 @@ async fn test_predicate_on_file_sub_field_uses_written_stats(
         StructField::nullable("c", DataType::file_type()),
     ])?);
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
-    create_table_and_load_snapshot(&table_path, schema, engine.as_ref(), &[])?;
+    txn_mode.create_table_and_load_snapshot(&table_path, schema, engine.as_ref(), &[])?;
     let add = |path: &str, size: i64| {
         let stats = serde_json::json!({
             "numRecords": 1,
@@ -901,7 +947,8 @@ async fn test_predicate_on_file_sub_field_uses_written_stats(
 }
 
 /// Returns a new referenced-file path from a write context of `snapshot`.
-fn new_referenced_file_path(
+fn new_referenced_file_path<M: TransactionTestHelper>(
+    txn_mode: &CommitMode<M>,
     snapshot: &SnapshotRef,
     engine: &dyn Engine,
     extension: Option<&str>,
@@ -909,7 +956,7 @@ fn new_referenced_file_path(
     let txn = snapshot
         .clone()
         .update_table(UpdateTableOperation::Write, "test", true)
-        .build(engine, Box::new(FileSystemCommitter::new()))?;
+        .build_in(txn_mode, engine, Box::new(FileSystemCommitter::new()))?;
     Ok(txn
         .write_state()?
         .write_context_builder()
@@ -924,18 +971,25 @@ fn new_referenced_file_path(
 ///
 /// [`BoundWriteContext::new_referenced_file_path`]:
 ///     delta_kernel::transaction::BoundWriteContext::new_referenced_file_path
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_write_and_read_bytes_of_referenced_files() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_write_and_read_bytes_of_referenced_files(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let schema = Arc::new(StructType::try_new([StructField::nullable(
         "c",
         DataType::file_type(),
     )])?);
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
-    let snapshot =
-        create_table_and_load_snapshot(&table_path, schema.clone(), engine.as_ref(), &[])?;
+    let snapshot = txn_mode.create_table_and_load_snapshot(
+        &table_path,
+        schema.clone(),
+        engine.as_ref(),
+        &[],
+    )?;
 
     // A new file under `_files`, referenced by a byte range.
-    let referenced = new_referenced_file_path(&snapshot, engine.as_ref(), Some("png"))?;
+    let referenced = new_referenced_file_path(&txn_mode, &snapshot, engine.as_ref(), Some("png"))?;
     assert!(
         referenced.uri().starts_with("_files/"),
         "{}",
@@ -957,7 +1011,9 @@ async fn test_write_and_read_bytes_of_referenced_files() -> Result<(), Box<dyn s
     ]);
     let arrow_schema: ArrowSchema = schema.as_ref().try_into_arrow()?;
     let batch = RecordBatch::try_new(Arc::new(arrow_schema), vec![Arc::new(files)])?;
-    let snapshot = write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new()).await?;
+    let snapshot = txn_mode
+        .write_batch_to_table(&snapshot, engine.as_ref(), batch, HashMap::new())
+        .await?;
 
     let scan = snapshot.scan_builder().build()?;
     let batches = read_scan(&scan, engine.clone())?;
@@ -1011,11 +1067,12 @@ async fn set_write_location(
 
 /// New referenced files go to the location set by `delta.fileType.writeLocation`: under its
 /// `_files` prefix with a relative `uri`, or outside the table root with an absolute `uri`.
-#[rstest]
+#[apply(commit_modes)]
 #[case::files_prefix(false)]
 #[case::outside_table_root(true)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_new_referenced_file_path_uses_write_location(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] absolute: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let schema = Arc::new(StructType::try_new([StructField::nullable(
@@ -1023,7 +1080,7 @@ async fn test_new_referenced_file_path_uses_write_location(
         DataType::file_type(),
     )])?);
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
-    create_table_and_load_snapshot(&table_path, schema, engine.as_ref(), &[])?;
+    txn_mode.create_table_and_load_snapshot(&table_path, schema, engine.as_ref(), &[])?;
     let external_dir = tempfile::tempdir()?;
     let value = if absolute {
         Url::from_directory_path(external_dir.path())
@@ -1034,7 +1091,7 @@ async fn test_new_referenced_file_path_uses_write_location(
     };
     let snapshot = set_write_location(&table_path, engine.as_ref(), &value).await?;
 
-    let referenced = new_referenced_file_path(&snapshot, engine.as_ref(), None)?;
+    let referenced = new_referenced_file_path(&txn_mode, &snapshot, engine.as_ref(), None)?;
     let expected_prefix = if absolute {
         value.clone()
     } else {
@@ -1063,11 +1120,12 @@ async fn test_new_referenced_file_path_uses_write_location(
 }
 
 /// A writer must not write files at an invalid `delta.fileType.writeLocation`.
-#[rstest]
+#[apply(commit_modes)]
 #[case::relative_outside_files("data/p1", "must be under `_files`")]
 #[case::absolute_inside_table_root("TABLE_ROOT/_files/p1", "outside the table root")]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_new_referenced_file_path_rejects_invalid_write_location(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] value: &str,
     #[case] reason: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1076,13 +1134,14 @@ async fn test_new_referenced_file_path_rejects_invalid_write_location(
         DataType::file_type(),
     )])?);
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
-    let snapshot = create_table_and_load_snapshot(&table_path, schema, engine.as_ref(), &[])?;
+    let snapshot =
+        txn_mode.create_table_and_load_snapshot(&table_path, schema, engine.as_ref(), &[])?;
     // The snapshot's table root, which may differ from the raw temp path, as on Windows (8.3
     // short names) and macOS (`/var` links to `/private/var`).
     let value = value.replace("TABLE_ROOT/", snapshot.table_root().as_str());
     let snapshot = set_write_location(&table_path, engine.as_ref(), &value).await?;
 
-    let err = new_referenced_file_path(&snapshot, engine.as_ref(), None)
+    let err = new_referenced_file_path(&txn_mode, &snapshot, engine.as_ref(), None)
         .unwrap_err()
         .to_string();
     assert!(err.contains(reason), "{err}");
@@ -1090,22 +1149,25 @@ async fn test_new_referenced_file_path_rejects_invalid_write_location(
 }
 
 /// Users cannot set the internal `delta.fileType.writeLocation` property through kernel.
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_create_table_rejects_write_location_property()
--> Result<(), Box<dyn std::error::Error>> {
+async fn test_create_table_rejects_write_location_property(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let schema = Arc::new(StructType::try_new([StructField::nullable(
         "c",
         DataType::file_type(),
     )])?);
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
-    let err = create_table_and_load_snapshot(
-        &table_path,
-        schema,
-        engine.as_ref(),
-        &[("delta.fileType.writeLocation", "_files/p1")],
-    )
-    .unwrap_err()
-    .to_string();
+    let err = txn_mode
+        .create_table_and_load_snapshot(
+            &table_path,
+            schema,
+            engine.as_ref(),
+            &[("delta.fileType.writeLocation", "_files/p1")],
+        )
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("delta.fileType.writeLocation"), "{err}");
     Ok(())
 }

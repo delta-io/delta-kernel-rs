@@ -9,17 +9,20 @@ use delta_kernel::metrics::TableType;
 use delta_kernel::scan::{AfterSequentialScanMetadata, ParallelScanMetadata};
 use delta_kernel::{Engine, Snapshot};
 use rstest::rstest;
+use test_utils::rstest_reuse::apply;
+use test_utils::transaction::prelude::*;
 use test_utils::{
-    CapturingReporter, insert_data_with, install_thread_local_metrics_reporter, test_table_setup_mt,
+    CapturingReporter, commit_modes, install_thread_local_metrics_reporter, test_table_setup_mt,
 };
 
 use super::table_type::{assert_table_types, create_simple_table, make_committer};
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::path_based(false)]
 #[case::catalog_managed(true)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_parallel_scan_metadata_events_carry_table_type(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] catalog_managed: bool,
 ) -> delta_kernel::Result<()> {
     let (_tmp, table_path, engine) = test_table_setup_mt()?;
@@ -35,18 +38,19 @@ async fn test_parallel_scan_metadata_events_carry_table_type(
     };
 
     // Given: a table with one appended row.
-    create_simple_table(engine.as_ref(), &table_path, catalog_managed)?;
-    insert_data_with(
-        build_snapshot(0)?,
-        &engine,
-        vec![Arc::new(Int32Array::from(vec![1]))],
-        make_committer(catalog_managed),
-        "WRITE",
-        /* data_change */ true,
-        /* is_blind_append */ false,
-    )
-    .await?
-    .unwrap_committed();
+    create_simple_table(&txn_mode, engine.as_ref(), &table_path, catalog_managed)?;
+    txn_mode
+        .insert_data_with(
+            build_snapshot(0)?,
+            &engine,
+            vec![Arc::new(Int32Array::from(vec![1]))],
+            make_committer(catalog_managed),
+            "WRITE",
+            /* data_change */ true,
+            /* is_blind_append */ false,
+        )
+        .await?
+        .unwrap_committed();
 
     // When: the table is scanned via the parallel (sequential + optional distributed) path.
     let reporter = Arc::new(CapturingReporter::default());

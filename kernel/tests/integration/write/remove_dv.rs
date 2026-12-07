@@ -40,12 +40,12 @@ use rstest::rstest;
 use rstest_reuse::{apply, template};
 use serde_json::Deserializer;
 use tempfile::tempdir;
+use test_utils::transaction::prelude::*;
 use test_utils::{
-    AddActionRowTracking, assert_result_error_with_message, begin_transaction,
-    begin_transaction_with, copy_directory, create_add_files_metadata, create_default_engine,
-    create_default_engine_mt_executor, create_table_with_column_mapping_mode,
-    deletion_vector_array, engine_store_setup, insert_data, into_record_batch,
-    load_and_begin_transaction_with, read_actions_from_commit, replace_array_row, replace_column,
+    AddActionRowTracking, assert_result_error_with_message, commit_modes, copy_directory,
+    create_default_engine, create_default_engine_mt_executor,
+    create_table_with_column_mapping_mode, deletion_vector_array, engine_store_setup,
+    into_record_batch, read_actions_from_commit, replace_array_row, replace_column,
     setup_test_table_p37, setup_test_tables, test_table_setup,
 };
 use url::Url;
@@ -61,7 +61,7 @@ enum AppendOnlyWrite {
     DeletionVectorUpdate,
 }
 
-#[rstest::rstest]
+#[apply(commit_modes)]
 #[case::no_data_change_all_selected(
     false, /* data_change */
     &[true, true, true], /* selection_vector */
@@ -89,6 +89,7 @@ enum AppendOnlyWrite {
 )]
 #[tokio::test]
 async fn append_only_enforces_data_change_for_file_actions(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(AppendOnlyWrite::Remove, AppendOnlyWrite::DeletionVectorUpdate)]
     operation: AppendOnlyWrite,
     #[values(0, 1)] batch_index: usize,
@@ -105,10 +106,14 @@ async fn append_only_enforces_data_change_for_file_actions(
             ("delta.appendOnly", "true"),
             ("delta.enableDeletionVectors", "true"),
         ])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_post_commit_snapshot();
-    let mut txn = begin_transaction_with(
+    let mut txn = txn_mode.begin_transaction_with(
         snapshot,
         engine.as_ref(),
         UpdateTableOperation::Write,
@@ -132,24 +137,30 @@ async fn append_only_enforces_data_change_for_file_actions(
             )
             .map_err(KernelError::from)?,
         );
-        txn.add_files(engine.write_parquet(&data, &write_context).await?);
+        txn.add_files_in(
+            &txn_mode,
+            engine.write_parquet(&data, &write_context).await?,
+        )?;
     }
-    let snapshot = txn.commit(engine.as_ref())?.unwrap_post_commit_snapshot();
+    let snapshot = txn
+        .commit_in(&txn_mode, engine.as_ref())?
+        .unwrap_post_commit_snapshot();
 
+    let scan_files = selected_scan_file_batch(snapshot.clone(), engine.as_ref())?;
+    let batch = into_record_batch(scan_files.apply_selection_vector()?);
+    assert_eq!(batch.num_rows(), selection_vector.len());
+    let selected_paths = selected_file_paths(&batch, selection_vector);
     let staged_batches = (0..2)
         .map(|index| {
-            let scan_files = selected_scan_file_batch(snapshot.clone(), engine.as_ref())?;
-            let (data, _) = scan_files.into_parts();
-            assert_eq!(data.len(), selection_vector.len());
-            let selection_vector = if index == batch_index {
+            let selected = if index == batch_index {
                 selection_vector.to_vec()
             } else {
-                vec![false; data.len()]
+                vec![false; batch.num_rows()]
             };
-            Ok(FilteredEngineData::try_new(data, selection_vector)?)
+            FilteredEngineData::try_new(Box::new(ArrowEngineData::new(batch.clone())), selected)
         })
-        .collect::<delta_kernel::Result<Vec<_>>>()?;
-    let mut txn = begin_transaction_with(
+        .collect::<KernelResult<Vec<_>>>()?;
+    let mut txn = txn_mode.begin_transaction_with(
         snapshot,
         engine.as_ref(),
         UpdateTableOperation::Delete,
@@ -162,22 +173,15 @@ async fn append_only_enforces_data_change_for_file_actions(
     let commit_result = match operation {
         AppendOnlyWrite::Remove => {
             for scan_files in staged_batches {
-                txn.remove_files(scan_files);
+                txn.remove_files_in(&txn_mode, scan_files)?;
             }
-            txn.commit(engine.as_ref())
+            txn.commit_in(&txn_mode, engine.as_ref())
         }
         AppendOnlyWrite::DeletionVectorUpdate => {
-            let add_actions = read_actions_from_commit(&table_url, 1, "add")?;
-            let dv_map = add_actions
-                .iter()
-                .zip(selection_vector)
+            let dv_map = selected_paths
+                .into_iter()
                 .enumerate()
-                .filter(|(_, (_, selected))| **selected)
-                .map(|(index, (add, _))| {
-                    let path = add["path"]
-                        .as_str()
-                        .expect("add path should be present")
-                        .to_string();
+                .map(|(index, path)| {
                     let dv = DeletionVectorDescriptor {
                         storage_type: DeletionVectorStorageType::PersistedRelative,
                         path_or_inline_dv: format!("dv-{index}.bin"),
@@ -188,8 +192,8 @@ async fn append_only_enforces_data_change_for_file_actions(
                     (path, dv)
                 })
                 .collect();
-            txn.update_deletion_vectors(dv_map, staged_batches.into_iter().map(Ok))?;
-            txn.commit(engine.as_ref())
+            txn.update_deletion_vectors_in(&txn_mode, dv_map, staged_batches.into_iter().map(Ok))?;
+            txn.commit_in(&txn_mode, engine.as_ref())
         }
     };
 
@@ -244,7 +248,7 @@ fn selected_scan_file_batch(
     )))
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::valid(FileActionUniquenessCase::valid())]
 #[case::dedup_disabled(FileActionUniquenessCase {
     adds: [
@@ -389,11 +393,13 @@ fn selected_scan_file_batch(
 })]
 #[tokio::test]
 async fn commit_validates_file_action_uniqueness(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] case: FileActionUniquenessCase,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
     // === Initialize table with files ===
     let schema = schema_ref! { nullable "id": INTEGER };
-    let (_store, engine, table_url, _) = create_dv_table_with_files(
+    let (store, engine, table_url, _) = create_dv_table_with_files(
+        &txn_mode,
         "file_action_uniqueness",
         schema,
         &[],
@@ -405,6 +411,7 @@ async fn commit_validates_file_action_uniqueness(
         ],
     )
     .await?;
+    let txn_mode = txn_mode.for_store(store.clone());
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
     let scan_files = get_scan_files(snapshot.clone(), engine.as_ref())?;
     let batches = scan_files
@@ -413,7 +420,7 @@ async fn commit_validates_file_action_uniqueness(
         .collect::<KernelResult<Vec<_>>>()?;
     let batch = concat_batches(&batches[0].schema(), &batches)?;
     let base_row = batch.slice(0, 1);
-    let mut txn = begin_transaction_with(
+    let mut txn = txn_mode.begin_transaction_with(
         snapshot,
         engine.as_ref(),
         UpdateTableOperation::Write,
@@ -429,27 +436,32 @@ async fn commit_validates_file_action_uniqueness(
     )?;
 
     // === Stage AddFiles ===
-    txn.add_files(create_add_files_metadata(
-        txn.add_files_schema(),
-        case.adds
-            .iter()
-            .map(|file| {
-                (
-                    file.path,
-                    1, /* size */
-                    1, /* modification_time */
-                    Some(1),
-                )
-            })
-            .collect(),
-    )?);
+    txn.add_files_in(
+        &txn_mode,
+        txn.add_file_metadata(
+            case.adds
+                .iter()
+                .map(|file| {
+                    (
+                        file.path,
+                        1, /* size */
+                        1, /* modification_time */
+                        Some(1),
+                    )
+                })
+                .collect(),
+        )?,
+    )?;
 
     // === Stage RemoveFiles ===
     let removes = apply_path_dv(&base_row, &case.removes.rows)?;
-    txn.remove_files(FilteredEngineData::try_new(
-        Box::new(ArrowEngineData::new(removes)),
-        case.removes.selection_vector.to_vec(),
-    )?);
+    txn.remove_files_in(
+        &txn_mode,
+        FilteredEngineData::try_new(
+            Box::new(ArrowEngineData::new(removes)),
+            case.removes.selection_vector.to_vec(),
+        )?,
+    )?;
 
     // === Stage DV updates ===
     let scan_file = apply_path_dv(&base_row, &case.dv_updates.rows)?;
@@ -476,7 +488,8 @@ async fn commit_validates_file_action_uniqueness(
             (file.path.to_string(), descriptor)
         })
         .collect();
-    txn.update_deletion_vectors(
+    txn.update_deletion_vectors_in(
+        &txn_mode,
         descriptors,
         std::iter::once(Ok(FilteredEngineData::try_new(
             Box::new(ArrowEngineData::new(scan_file)),
@@ -485,7 +498,7 @@ async fn commit_validates_file_action_uniqueness(
     )?;
 
     // === Commit and assert the result ===
-    let result = txn.commit(engine.as_ref());
+    let result = txn.commit_in(&txn_mode, engine.as_ref());
     if let Some(expected_error) = case.expected_error {
         assert_result_error_with_message(result, expected_error);
     } else {
@@ -615,7 +628,7 @@ impl StagedRemoveFileModification {
     }
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::missing_path(
     StagedRemoveFileModification::modify_value("path", None, 0 /* modified_row_index */),
     &[true, true, true],
@@ -685,19 +698,21 @@ impl StagedRemoveFileModification {
 )]
 #[tokio::test]
 async fn commit_validates_staged_remove_fields(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] modification: StagedRemoveFileModification,
     #[case] selection_vector: &[bool],
     #[case] expected_error: Option<&str>,
 ) -> delta_kernel::Result<()> {
     // === Create table ===
     let schema = get_simple_int_schema();
-    let (table_url, engine, _store, _table_name) =
+    let (table_url, engine, store, _table_name) =
         setup_test_table_p37(schema, &[], None, "remove_required_field_table").await?;
+    let txn_mode = txn_mode.for_store(store.clone());
     let engine = Arc::new(engine);
 
     // === Insert files ===
     let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
-    let mut txn = begin_transaction_with(
+    let mut txn = txn_mode.begin_transaction_with(
         snapshot,
         engine.as_ref(),
         UpdateTableOperation::Write,
@@ -705,16 +720,14 @@ async fn commit_validates_staged_remove_fields(
         true,
         |builder| builder,
     )?;
-    let adds = create_add_files_metadata(
-        txn.add_files_schema(),
-        vec![
-            ("file-1.parquet", 1, 1, Some(1)),
-            ("file-2.parquet", 2, 2, Some(1)),
-            ("file-3.parquet", 3, 3, Some(1)),
-        ],
-    )?;
-    txn.add_files(adds);
-    txn.commit(engine.as_ref())?.unwrap_committed();
+    let adds = txn.add_file_metadata(vec![
+        ("file-1.parquet", 1, 1, Some(1)),
+        ("file-2.parquet", 2, 2, Some(1)),
+        ("file-3.parquet", 3, 3, Some(1)),
+    ])?;
+    txn.add_files_in(&txn_mode, adds)?;
+    txn.commit_in(&txn_mode, engine.as_ref())?
+        .unwrap_committed();
 
     // === Modify staged remove metadata ===
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
@@ -744,12 +757,15 @@ async fn commit_validates_staged_remove_fields(
     let corrupted = modify_staged_remove_file(&batch, modification).map_err(KernelError::from)?;
 
     // === Commit and assert ===
-    let mut txn = begin_transaction(snapshot, engine.as_ref())?;
-    txn.remove_files(FilteredEngineData::try_new(
-        Box::new(ArrowEngineData::new(corrupted)),
-        selection_vector.to_vec(),
-    )?);
-    let result = txn.commit(engine.as_ref());
+    let mut txn = txn_mode.begin_transaction(snapshot, engine.as_ref())?;
+    txn.remove_files_in(
+        &txn_mode,
+        FilteredEngineData::try_new(
+            Box::new(ArrowEngineData::new(corrupted)),
+            selection_vector.to_vec(),
+        )?,
+    )?;
+    let result = txn.commit_in(&txn_mode, engine.as_ref());
     if let Some(expected_error) = expected_error {
         assert_result_error_with_message(result, expected_error);
     } else {
@@ -776,8 +792,11 @@ async fn commit_validates_staged_remove_fields(
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn test_remove_files_adds_expected_entries() -> delta_kernel::Result<()> {
+async fn test_remove_files_adds_expected_entries(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     // This test verifies that Remove actions generated from scan metadata contain all expected
     // fields from the Remove struct (defined in kernel/src/actions/mod.rs).
     //
@@ -794,7 +813,11 @@ async fn test_remove_files_adds_expected_entries() -> delta_kernel::Result<()> {
     let mut txn = snapshot
         .clone()
         .update_table(UpdateTableOperation::Write, "test engine", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?;
 
     let scan = snapshot.scan_builder().build()?;
     let scan_metadata = scan.scan_metadata(engine.as_ref())?.next().unwrap()?;
@@ -802,9 +825,9 @@ async fn test_remove_files_adds_expected_entries() -> delta_kernel::Result<()> {
     let (data, selection_vector) = scan_metadata.scan_files.into_parts();
     let remove_metadata = FilteredEngineData::try_new(data, selection_vector)?;
 
-    txn.remove_files(remove_metadata);
+    txn.remove_files_in(&txn_mode, remove_metadata)?;
 
-    let result = txn.commit(engine.as_ref())?;
+    let result = txn.commit_in(&txn_mode, engine.as_ref())?;
 
     match result {
         CommitResult::Committed(committed) => {
@@ -941,12 +964,20 @@ async fn test_remove_files_adds_expected_entries() -> delta_kernel::Result<()> {
 /// `extendedFileMetadata` is true. Outside adaptiveMetadata,
 /// `test_remove_files_adds_expected_entries` covers the timestamped, conditionally-extended shape.
 #[cfg(feature = "adaptive-metadata-in-dev")]
+#[apply(commit_modes)]
 #[tokio::test]
-async fn remove_on_adaptive_metadata_table_nulls_deletion_timestamp_and_forces_extended_metadata()
--> delta_kernel::Result<()> {
+async fn remove_on_adaptive_metadata_table_nulls_deletion_timestamp_and_forces_extended_metadata(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     // v1: create a `number: INTEGER` adaptiveMetadata table and append a data file.
-    let (_tmp_dir, table_url, engine, snapshot) =
-        create_number_table(vec!["adaptiveMetadata-preview"], vec![], "id", true).await?;
+    let (_tmp_dir, table_url, engine, snapshot) = create_number_table(
+        &txn_mode,
+        vec!["adaptiveMetadata-preview"],
+        vec![],
+        "id",
+        true,
+    )
+    .await?;
 
     // v2: remove the file.
     let scan_files = snapshot
@@ -957,7 +988,7 @@ async fn remove_on_adaptive_metadata_table_nulls_deletion_timestamp_and_forces_e
         .next()
         .expect("one scan-metadata batch")?
         .scan_files;
-    let mut txn = begin_transaction_with(
+    let mut txn = txn_mode.begin_transaction_with(
         snapshot,
         engine.as_ref(),
         UpdateTableOperation::Write,
@@ -965,10 +996,10 @@ async fn remove_on_adaptive_metadata_table_nulls_deletion_timestamp_and_forces_e
         true,
         |builder| builder,
     )?;
-    txn.remove_files(scan_files);
+    txn.remove_files_in(&txn_mode, scan_files)?;
     txn.ack_row_tracking_preservation();
     let version = txn
-        .commit(engine.as_ref())?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed()
         .commit_version();
 
@@ -992,7 +1023,7 @@ async fn remove_on_adaptive_metadata_table_nulls_deletion_timestamp_and_forces_e
 ///
 /// `Transaction::remove_files` requires `size`, so only `partitionValues` may be missing from that
 /// pair.
-#[rstest::rstest]
+#[apply(commit_modes)]
 #[case::all_present(&[], true)]
 #[case::missing_partition_values(&[ExtendedMetadataField::PartitionValues], false)]
 #[case::missing_tags(&[ExtendedMetadataField::Tags], true)]
@@ -1002,14 +1033,15 @@ async fn remove_on_adaptive_metadata_table_nulls_deletion_timestamp_and_forces_e
 ], false)]
 #[tokio::test]
 async fn test_remove_scanned_file_sets_extended_metadata(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] missing_fields: &[ExtendedMetadataField],
     #[case] expected_extended_file_metadata: bool,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_url, engine, snapshot) =
-        create_number_table(vec![], vec![], "none", true).await?;
+        create_number_table(&txn_mode, vec![], vec![], "none", true).await?;
 
     let scan = snapshot.clone().scan_builder().build()?;
-    let mut txn = begin_transaction_with(
+    let mut txn = txn_mode.begin_transaction_with(
         snapshot,
         engine.as_ref(),
         UpdateTableOperation::Write,
@@ -1018,13 +1050,16 @@ async fn test_remove_scanned_file_sets_extended_metadata(
         |builder| builder,
     )?;
     for scan_metadata in scan.scan_metadata(engine.as_ref())? {
-        txn.remove_files(with_missing_extended_metadata_fields(
-            engine.as_ref(),
-            scan_metadata?.scan_files,
-            missing_fields,
-        )?);
+        txn.remove_files_in(
+            &txn_mode,
+            with_missing_extended_metadata_fields(
+                engine.as_ref(),
+                scan_metadata?.scan_files,
+                missing_fields,
+            )?,
+        )?;
     }
-    let commit_result = txn.commit(engine.as_ref());
+    let commit_result = txn.commit_in(&txn_mode, engine.as_ref());
     commit_result?.unwrap_committed();
     let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
 
@@ -1057,9 +1092,10 @@ async fn test_remove_scanned_file_sets_extended_metadata(
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test]
 async fn test_update_deletion_vectors_adds_expected_entries(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(false, true)] data_change: bool,
 ) -> delta_kernel::Result<()> {
     // This test verifies that deletion vector updates write proper Remove and Add actions
@@ -1094,7 +1130,11 @@ async fn test_update_deletion_vectors_adds_expected_entries(
     let mut txn = snapshot
         .clone()
         .update_table(UpdateTableOperation::Update, "test engine", data_change)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?;
 
     // Build scan and collect all scan metadata
     let scan = snapshot.clone().scan_builder().build()?;
@@ -1123,10 +1163,10 @@ async fn test_update_deletion_vectors_adds_expected_entries(
     dv_map.insert(file_path.to_string(), new_dv);
 
     // Call update_deletion_vectors to exercise the API
-    txn.update_deletion_vectors(dv_map, scan_files.into_iter().map(Ok))?;
+    txn.update_deletion_vectors_in(&txn_mode, dv_map, scan_files.into_iter().map(Ok))?;
 
     // Commit the transaction
-    let result = txn.commit(engine.as_ref())?;
+    let result = txn.commit_in(&txn_mode, engine.as_ref())?;
 
     match result {
         CommitResult::Committed(committed) => {
@@ -1379,7 +1419,7 @@ struct ScanFileModification {
     row_id: usize,
 }
 
-#[rstest::rstest]
+#[apply(commit_modes)]
 #[case::missing_path(
     ScanFileModification {
         field_name: "path",
@@ -1449,6 +1489,7 @@ struct ScanFileModification {
 )]
 #[tokio::test]
 async fn test_update_deletion_vectors_rejects_corrupted_scan_files(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] modification: ScanFileModification,
     #[case] expected_error: &str,
     #[values(0, 1, 2)] invalid_batch_index: usize,
@@ -1459,7 +1500,8 @@ async fn test_update_deletion_vectors_rejects_corrupted_scan_files(
         nullable "id": INTEGER,
         nullable "part": STRING,
     };
-    let (_store, engine, table_url, file_paths) = create_dv_table_with_files(
+    let (store, engine, table_url, _) = create_dv_table_with_files(
+        &txn_mode,
         "test_table",
         schema,
         &[("part", Some("value"))],
@@ -1467,14 +1509,15 @@ async fn test_update_deletion_vectors_rejects_corrupted_scan_files(
     )
     .await?;
 
+    let txn_mode = txn_mode.for_store(store);
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
     let scan_file = get_scan_files(snapshot.clone(), engine.as_ref())?
         .into_iter()
         .next()
         .expect("table should contain one scan-file batch");
-    let scan_files =
+    let (paths, scan_files) =
         make_scan_file_batches(scan_file, &modification, invalid_batch_index, BATCH_COUNT);
-    let mut txn = begin_transaction_with(
+    let mut txn = txn_mode.begin_transaction_with(
         snapshot,
         engine.as_ref(),
         UpdateTableOperation::Write,
@@ -1482,24 +1525,18 @@ async fn test_update_deletion_vectors_rejects_corrupted_scan_files(
         true,
         |builder| builder,
     )?;
-    let mut descriptors = sequential_dv_descriptors(&file_paths);
-    if modification.field_name == "path" {
-        if modification.value.is_null(0) {
-            assert_result_error_with_message(
-                txn.update_deletion_vectors(descriptors, scan_files.into_iter().map(Ok)),
-                expected_error,
-            );
-            return Ok(());
-        }
+    let mut descriptors = sequential_dv_descriptors(&paths);
+    if modification.field_name == "path" && !modification.value.is_null(0) {
         let path = modification.value.as_string::<i32>().value(0);
         let descriptor = descriptors
-            .remove(&file_paths[0])
+            .remove(&paths[modification.row_id])
             .expect("descriptor for the original path modified by this test");
         descriptors.insert(path.to_string(), descriptor);
     }
-    txn.update_deletion_vectors(descriptors, scan_files.into_iter().map(Ok))?;
-
-    assert_result_error_with_message(txn.commit(engine.as_ref()), expected_error);
+    let result = txn
+        .update_deletion_vectors_in(&txn_mode, descriptors, scan_files.into_iter().map(Ok))
+        .and_then(|()| txn.commit_in(&txn_mode, engine.as_ref()));
+    assert_result_error_with_message(result, expected_error);
     Ok(())
 }
 
@@ -1508,10 +1545,11 @@ fn make_scan_file_batches(
     modification: &ScanFileModification,
     invalid_batch_index: usize,
     batch_count: usize,
-) -> Vec<FilteredEngineData> {
+) -> (Vec<String>, Vec<FilteredEngineData>) {
     let (data, selection_vector) = scan_file.into_parts();
     let batch = into_record_batch(data);
-    (0..batch_count)
+    let paths = selected_file_paths(&batch, &selection_vector);
+    let batches = (0..batch_count)
         .map(|batch_index| {
             let selection_vector = if batch_index == invalid_batch_index {
                 selection_vector.clone()
@@ -1529,7 +1567,8 @@ fn make_scan_file_batches(
                 scan_file
             }
         })
-        .collect()
+        .collect();
+    (paths, batches)
 }
 
 fn modify_scan_file(
@@ -1618,11 +1657,12 @@ fn string_map_array(values: &[(&str, Option<&str>)]) -> ArrayRef {
     Arc::new(builder.finish())
 }
 
-#[rstest::rstest]
+#[apply(commit_modes)]
 #[case::unpartitioned(&[])]
 #[case::partitioned(&[("value", Some("partition"))])]
 #[tokio::test]
 async fn test_update_deletion_vectors_multiple_files(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] partition_values: &[(&str, Option<&str>)],
 ) -> delta_kernel::Result<()> {
     // This test verifies that update_deletion_vectors can update multiple files
@@ -1636,25 +1676,36 @@ async fn test_update_deletion_vectors_multiple_files(
 
     // Setup: Create table with 3 files
     let file_names = &["file0.parquet", "file1.parquet", "file2.parquet"];
-    let (store, engine, table_url, file_paths) =
-        create_dv_table_with_files("test_table", schema, partition_values, file_names).await?;
+    let (store, engine, table_url, file_paths) = create_dv_table_with_files(
+        &txn_mode,
+        "test_table",
+        schema,
+        partition_values,
+        file_names,
+    )
+    .await?;
+    let txn_mode = txn_mode.for_store(store.clone());
 
     // Create DV update transaction
     let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
     let mut txn = snapshot
         .clone()
         .update_table(UpdateTableOperation::Update, "test engine", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?;
 
     let mut scan_files = get_scan_files(snapshot.clone(), engine.as_ref())?;
 
     // Update deletion vectors for all 3 files in a single call
     let dv_map = sequential_dv_descriptors(&file_paths);
 
-    txn.update_deletion_vectors(dv_map, scan_files.drain(..).map(Ok))?;
+    txn.update_deletion_vectors_in(&txn_mode, dv_map, scan_files.drain(..).map(Ok))?;
 
     // Commit the transaction
-    let result = txn.commit(engine.as_ref())?;
+    let result = txn.commit_in(&txn_mode, engine.as_ref())?;
 
     match result {
         CommitResult::Committed(committed) => {
@@ -1750,7 +1801,7 @@ async fn test_update_deletion_vectors_multiple_files(
     Ok(())
 }
 
-#[rstest::rstest]
+#[apply(commit_modes)]
 #[case::target_in_explicit_prefix(&[true, true], &[0], false)]
 #[case::target_in_implicit_tail(&[true, true], &[3], false)]
 #[case::multiple_targets(&[true, true], &[0, 3], false)]
@@ -1761,6 +1812,7 @@ async fn test_update_deletion_vectors_multiple_files(
 #[case::no_updates_empty_selection_vector(&[], &[], false)]
 #[tokio::test]
 async fn test_update_deletion_vectors_respects_selection_vector(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] selection_vector: &[bool],
     #[case] target_indexes: &[usize],
     #[case] expect_mismatch: bool,
@@ -1777,35 +1829,49 @@ async fn test_update_deletion_vectors_respects_selection_vector(
         "file3.parquet",
     ];
     let (store, engine, table_url, file_paths) =
-        create_dv_table_with_files("test_table", schema, &[], file_names).await?;
+        create_dv_table_with_files(&txn_mode, "test_table", schema, &[], file_names).await?;
+    let txn_mode = txn_mode.for_store(store.clone());
 
     // Attach DV to all files first, if later DV updates incorrectly remove the existing DV,
     // the test will fail.
     let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
-    let mut setup_txn = begin_transaction(snapshot.clone(), engine.as_ref())?;
+    let mut setup_txn = txn_mode.begin_transaction(snapshot.clone(), engine.as_ref())?;
     let initial_dvs = sequential_dv_descriptors(&file_paths);
     let initial_dv_ids: HashMap<_, _> = initial_dvs
         .iter()
         .map(|(path, dv)| Ok((path.clone(), dv.unique_id_for(&snapshot)?)))
         .collect::<KernelResult<_>>()?;
-    setup_txn.update_deletion_vectors(
+    setup_txn.update_deletion_vectors_in(
+        &txn_mode,
         initial_dvs,
         get_scan_files(snapshot, engine.as_ref())?
             .into_iter()
             .map(Ok),
     )?;
-    setup_txn.commit(engine.as_ref())?.unwrap_committed();
+    setup_txn
+        .commit_in(&txn_mode, engine.as_ref())?
+        .unwrap_committed();
 
-    let targeted: Vec<String> = target_indexes
-        .iter()
-        .map(|&index| file_paths[index].clone())
-        .collect();
     let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
     let mut txn = snapshot
         .clone()
         .update_table(UpdateTableOperation::Update, "test engine", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?;
 
+    let batches = get_scan_files(snapshot.clone(), engine.as_ref())?
+        .into_iter()
+        .map(|scan_files| scan_files.apply_selection_vector().map(into_record_batch))
+        .collect::<KernelResult<Vec<_>>>()?;
+    let batch = concat_batches(&batches[0].schema(), &batches).map_err(KernelError::from)?;
+    let paths = batch.column_by_name("path").unwrap().as_string::<i32>();
+    let targeted: Vec<_> = target_indexes
+        .iter()
+        .map(|&index| paths.value(index).to_owned())
+        .collect();
     let dv_map: HashMap<String, DeletionVectorDescriptor> = targeted
         .iter()
         .map(|path| {
@@ -1826,26 +1892,32 @@ async fn test_update_deletion_vectors_respects_selection_vector(
         .map(|(path, dv)| Ok((path.clone(), dv.unique_id_for(&snapshot)?)))
         .collect::<KernelResult<_>>()?;
 
-    let batches = get_scan_files(snapshot, engine.as_ref())?
-        .into_iter()
-        .map(|scan_files| scan_files.apply_selection_vector().map(into_record_batch))
-        .collect::<KernelResult<Vec<_>>>()?;
-    let batch = concat_batches(&batches[0].schema(), &batches).map_err(KernelError::from)?;
     let scan_files = FilteredEngineData::try_new(
         Box::new(ArrowEngineData::new(batch)),
         selection_vector.to_vec(),
     )?;
 
-    let update_result = txn.update_deletion_vectors(dv_map, std::iter::once(Ok(scan_files)));
+    let update_result =
+        txn.update_deletion_vectors_in(&txn_mode, dv_map, std::iter::once(Ok(scan_files)));
     if expect_mismatch {
-        assert_result_error_with_message(
-            update_result,
-            "Number of matched DV files does not match number of new DV descriptors",
-        );
+        let expected_error =
+            "Number of matched DV files does not match number of new DV descriptors";
+        if update_result.is_ok() {
+            assert_result_error_with_message(
+                txn.commit_in(&txn_mode, engine.as_ref()),
+                expected_error,
+            );
+            let latest = Snapshot::builder_for(table_url).build(engine.as_ref())?;
+            assert_eq!(latest.version(), snapshot.version());
+            return Ok(());
+        }
+        assert_result_error_with_message(update_result, expected_error);
     } else {
         update_result?;
     }
-    let committed = txn.commit(engine.as_ref())?.unwrap_committed();
+    let committed = txn
+        .commit_in(&txn_mode, engine.as_ref())?
+        .unwrap_committed();
     let version = committed.commit_version();
 
     // Read the commit directly from the (in-memory) store.
@@ -1937,8 +2009,11 @@ async fn test_update_deletion_vectors_respects_selection_vector(
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn test_remove_files_verify_files_excluded_from_scan() -> delta_kernel::Result<()> {
+async fn test_remove_files_verify_files_excluded_from_scan(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     // Adds and then removes files and then verifies they don't appear in the scan.
 
     // setup tracing
@@ -1947,13 +2022,20 @@ async fn test_remove_files_verify_files_excluded_from_scan() -> delta_kernel::Re
     // create a simple table: one int column named 'number'
     let schema = get_simple_int_schema();
 
-    for (table_url, engine, _store, _table_name) in
+    for (table_url, engine, store, _table_name) in
         setup_test_tables(schema.clone(), &[], None, "test_table").await?
     {
+        let txn_mode = txn_mode.for_store(store.clone());
         // First, add some files to the table
         let engine = Arc::new(engine);
-        write_data_and_check_result_and_stats(table_url.clone(), schema.clone(), engine.clone(), 1)
-            .await?;
+        write_data_and_check_result_and_stats(
+            &txn_mode,
+            table_url.clone(),
+            schema.clone(),
+            engine.clone(),
+            1,
+        )
+        .await?;
 
         // Get initial file count
         let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
@@ -1965,7 +2047,7 @@ async fn test_remove_files_verify_files_excluded_from_scan() -> delta_kernel::Re
         assert!(initial_file_count > 0);
 
         // Now create a transaction to remove files
-        let mut txn = begin_transaction(snapshot.clone(), engine.as_ref())?;
+        let mut txn = txn_mode.begin_transaction(snapshot.clone(), engine.as_ref())?;
 
         // Create a new scan to get file metadata for removal
         let scan2 = snapshot.scan_builder().build()?;
@@ -1983,10 +2065,10 @@ async fn test_remove_files_verify_files_excluded_from_scan() -> delta_kernel::Re
         assert!(file_remove_count > 0);
 
         // Add remove files to transaction
-        txn.remove_files(scan_metadata2.scan_files);
+        txn.remove_files_in(&txn_mode, scan_metadata2.scan_files)?;
 
         // Commit the transaction
-        let result = txn.commit(engine.as_ref());
+        let result = txn.commit_in(&txn_mode, engine.as_ref());
 
         match result? {
             CommitResult::Committed(committed) => {
@@ -2065,8 +2147,11 @@ fn with_missing_extended_metadata_fields(
     FilteredEngineData::try_new(data, selection_vector)
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn test_remove_files_with_modified_selection_vector() -> delta_kernel::Result<()> {
+async fn test_remove_files_with_modified_selection_vector(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     // This test verifies that we can selectively remove files by:
     // 1. Calling remove_files multiple times with different subsets
     // 2. Modifying the selection vector to choose which files to remove
@@ -2075,14 +2160,16 @@ async fn test_remove_files_with_modified_selection_vector() -> delta_kernel::Res
 
     let schema = get_simple_int_schema();
 
-    for (table_url, engine, _store, _table_name) in
+    for (table_url, engine, store, _table_name) in
         setup_test_tables(schema.clone(), &[], None, "test_table").await?
     {
+        let txn_mode = txn_mode.for_store(store.clone());
         let engine = Arc::new(engine);
 
         // Write data multiple times to create multiple files
         for i in 1..=5 {
             write_data_and_check_result_and_stats(
+                &txn_mode,
                 table_url.clone(),
                 schema.clone(),
                 engine.clone(),
@@ -2115,7 +2202,11 @@ async fn test_remove_files_with_modified_selection_vector() -> delta_kernel::Res
         let mut txn = snapshot
             .clone()
             .update_table(UpdateTableOperation::Delete, "selective remove test", true)
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+            .build_in(
+                &txn_mode,
+                engine.as_ref(),
+                Box::new(FileSystemCommitter::new()),
+            )?;
 
         // First batch: Remove only the first file
         let scan2 = snapshot.clone().scan_builder().build()?;
@@ -2138,7 +2229,10 @@ async fn test_remove_files_with_modified_selection_vector() -> delta_kernel::Res
             first_batch_removed, 1,
             "Should remove exactly 1 file in first batch"
         );
-        txn.remove_files(FilteredEngineData::try_new(data, selection_vector)?);
+        txn.remove_files_in(
+            &txn_mode,
+            FilteredEngineData::try_new(data, selection_vector)?,
+        )?;
 
         // Second batch: Remove only the last file
         let scan3 = snapshot.clone().scan_builder().build()?;
@@ -2165,10 +2259,13 @@ async fn test_remove_files_with_modified_selection_vector() -> delta_kernel::Res
             second_batch_removed, 1,
             "Should remove exactly 1 file in second batch"
         );
-        txn.remove_files(FilteredEngineData::try_new(data2, selection_vector2)?);
+        txn.remove_files_in(
+            &txn_mode,
+            FilteredEngineData::try_new(data2, selection_vector2)?,
+        )?;
 
         // Commit the transaction
-        let result = txn.commit(engine.as_ref())?;
+        let result = txn.commit_in(&txn_mode, engine.as_ref())?;
 
         match result {
             CommitResult::Committed(committed) => {
@@ -2219,7 +2316,7 @@ async fn test_remove_files_with_modified_selection_vector() -> delta_kernel::Res
 ///   JSON string. Scan rows from that checkpoint have `stats=null` but `stats_parsed` non-null. The
 ///   remove action's `stats` is produced via `coalesce(null, to_json(stats_parsed))`, which
 ///   exercises the coalesce path in the fix.
-#[rstest::rstest]
+#[apply(commit_modes)]
 #[case(false, false)]
 #[case(false, true)]
 #[case(true, false)]
@@ -2230,6 +2327,7 @@ async fn test_remove_files_with_modified_selection_vector() -> delta_kernel::Res
 // which avoids the deadlock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_remove_files_after_predicate_scan_includes_stats_parsed(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] use_struct_stats_checkpoint: bool,
     #[case] use_predicate: bool,
 ) -> delta_kernel::Result<()> {
@@ -2247,8 +2345,14 @@ async fn test_remove_files_after_predicate_scan_includes_stats_parsed(
         let engine = Arc::new(engine);
 
         // Write data (two parquet files with numbers [1,2,3] and [4,5,6]).
-        write_data_and_check_result_and_stats(table_url.clone(), schema.clone(), engine.clone(), 1)
-            .await?;
+        write_data_and_check_result_and_stats(
+            &txn_mode,
+            table_url.clone(),
+            schema.clone(),
+            engine.clone(),
+            1,
+        )
+        .await?;
 
         // When use_struct_stats_checkpoint=true, update table properties so the checkpoint
         // omits the stats JSON string (writeStatsAsJson=false) but stores stats as a struct
@@ -2292,7 +2396,7 @@ async fn test_remove_files_after_predicate_scan_includes_stats_parsed(
         }
         let scan = scan_builder.build()?;
 
-        let mut txn = begin_transaction_with(
+        let mut txn = txn_mode.begin_transaction_with(
             snapshot,
             engine.as_ref(),
             UpdateTableOperation::Write,
@@ -2304,10 +2408,12 @@ async fn test_remove_files_after_predicate_scan_includes_stats_parsed(
         // Pass scan metadata (which contains stats_parsed) directly to remove_files.
         // This previously failed with "Too few fields in output schema".
         for scan_metadata in scan.scan_metadata(engine.as_ref())? {
-            txn.remove_files(scan_metadata?.scan_files);
+            txn.remove_files_in(&txn_mode, scan_metadata?.scan_files)?;
         }
 
-        let committed = txn.commit(engine.as_ref())?.unwrap_committed();
+        let committed = txn
+            .commit_in(&txn_mode, engine.as_ref())?
+            .unwrap_committed();
         assert_eq!(committed.commit_version(), expected_commit_version);
 
         let remove_actions =
@@ -2343,7 +2449,7 @@ async fn test_remove_files_after_predicate_scan_includes_stats_parsed(
 /// - partition values only: `partitionValues_parsed` only.
 ///
 /// `expected_partitions` lists the `country` values expected across the generated Remove actions.
-#[rstest::rstest]
+#[apply(commit_modes)]
 #[case::no_predicate(
     StatsOptions::all(),
     PartitionValuesOptions::string_map_only(),
@@ -2374,6 +2480,7 @@ async fn test_remove_files_after_predicate_scan_includes_stats_parsed(
 )]
 #[tokio::test]
 async fn test_remove_files_partitioned_with_parsed_columns(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] stats: StatsOptions,
     #[case] partition_values: PartitionValuesOptions,
     #[case] predicate: Option<Pred>,
@@ -2405,7 +2512,7 @@ async fn test_remove_files_partitioned_with_parsed_columns(
         let engine = Arc::new(engine);
 
         // Write two partitions: country="usa" and country="japan".
-        let mut txn = load_and_begin_transaction_with(
+        let mut txn = txn_mode.load_and_begin_transaction_with(
             table_url.clone(),
             engine.as_ref(),
             UpdateTableOperation::Write,
@@ -2430,9 +2537,10 @@ async fn test_remove_files_partitioned_with_parsed_columns(
                 )]))
                 .build()?;
             let add_meta = engine.write_parquet(data?.as_ref(), &ctx).await?;
-            txn.add_files(add_meta);
+            txn.add_files_in(&txn_mode, add_meta)?;
         }
-        txn.commit(engine.as_ref())?.unwrap_committed();
+        txn.commit_in(&txn_mode, engine.as_ref())?
+            .unwrap_committed();
 
         let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
         let mut scan_builder = snapshot
@@ -2445,7 +2553,7 @@ async fn test_remove_files_partitioned_with_parsed_columns(
         }
         let scan = scan_builder.build()?;
 
-        let mut txn = begin_transaction_with(
+        let mut txn = txn_mode.begin_transaction_with(
             snapshot,
             engine.as_ref(),
             UpdateTableOperation::Write,
@@ -2454,9 +2562,11 @@ async fn test_remove_files_partitioned_with_parsed_columns(
             |builder| builder,
         )?;
         for scan_metadata in scan.scan_metadata(engine.as_ref())? {
-            txn.remove_files(scan_metadata?.scan_files);
+            txn.remove_files_in(&txn_mode, scan_metadata?.scan_files)?;
         }
-        let committed = txn.commit(engine.as_ref())?.unwrap_committed();
+        let committed = txn
+            .commit_in(&txn_mode, engine.as_ref())?
+            .unwrap_committed();
         assert_eq!(committed.commit_version(), 2);
 
         let remove_actions = read_actions_from_commit(&table_url, 2, "remove")?;
@@ -2562,12 +2672,20 @@ fn setup_table_with_dv_small() -> delta_kernel::Result<DvSmallTableSetup> {
 /// same DV file as `'u'`: the file drops out of the scan, and the incremental scan reports the
 /// remove under the id that [`DeletionVectorDescriptor::unique_id_for`] derives for the add's DV.
 #[cfg(feature = "adaptive-metadata-in-dev")]
+#[apply(commit_modes)]
 #[tokio::test]
-async fn adaptive_metadata_remove_cancels_add_across_dv_storage_types()
--> std::result::Result<(), Box<dyn std::error::Error>> {
+async fn adaptive_metadata_remove_cancels_add_across_dv_storage_types(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
     // v1: create an adaptiveMetadata table with one data file.
-    let (_tmp_dir, table_url, engine, snapshot) =
-        create_number_table(vec!["adaptiveMetadata-preview"], vec![], "id", true).await?;
+    let (_tmp_dir, table_url, engine, snapshot) = create_number_table(
+        &txn_mode,
+        vec!["adaptiveMetadata-preview"],
+        vec![],
+        "id",
+        true,
+    )
+    .await?;
     let path = read_actions_from_commit(&table_url, 1, "add")?[0]["path"]
         .as_str()
         .expect("add path should be present")
@@ -2581,7 +2699,7 @@ async fn adaptive_metadata_remove_cancels_add_across_dv_storage_types()
         size_in_bytes: 40,
         cardinality: 1,
     };
-    let mut txn = begin_transaction_with(
+    let mut txn = txn_mode.begin_transaction_with(
         snapshot.clone(),
         engine.as_ref(),
         UpdateTableOperation::Update,
@@ -2589,17 +2707,20 @@ async fn adaptive_metadata_remove_cancels_add_across_dv_storage_types()
         true,
         |builder| builder,
     )?;
-    txn.update_deletion_vectors(
+    txn.update_deletion_vectors_in(
+        &txn_mode,
         HashMap::from([(path.clone(), u_dv.clone())]),
         get_scan_files(snapshot, engine.as_ref())?
             .into_iter()
             .map(Ok),
     )?;
     txn.ack_row_tracking_preservation();
-    let snapshot = txn.commit(engine.as_ref())?.unwrap_post_commit_snapshot();
+    let snapshot = txn
+        .commit_in(&txn_mode, engine.as_ref())?
+        .unwrap_post_commit_snapshot();
 
     // v3: remove the file, then rewrite the remove's DV to the equivalent `'r'` encoding.
-    let mut txn = begin_transaction_with(
+    let mut txn = txn_mode.begin_transaction_with(
         snapshot.clone(),
         engine.as_ref(),
         UpdateTableOperation::Delete,
@@ -2608,11 +2729,11 @@ async fn adaptive_metadata_remove_cancels_add_across_dv_storage_types()
         |builder| builder,
     )?;
     for scan_files in get_scan_files(snapshot, engine.as_ref())? {
-        txn.remove_files(scan_files);
+        txn.remove_files_in(&txn_mode, scan_files)?;
     }
     txn.ack_row_tracking_preservation();
     let version = txn
-        .commit(engine.as_ref())?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed()
         .commit_version();
     let commit_path = table_url
@@ -2652,7 +2773,8 @@ async fn adaptive_metadata_remove_cancels_add_across_dv_storage_types()
 ///
 /// Returns `(temp_dir, table_url, engine, snapshot)` with `snapshot` at version 1 (post-append).
 /// Backed by a local filesystem store so callers can use `read_actions_from_commit`.
-async fn create_number_table(
+async fn create_number_table<M: TransactionTestHelper>(
+    txn_mode: &CommitMode<M>,
     reader_features: Vec<&str>,
     writer_features: Vec<&str>,
     column_mapping_mode: &str,
@@ -2677,18 +2799,19 @@ async fn create_number_table(
     .await?;
 
     let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
-    let snapshot = insert_data(
-        snapshot,
-        &engine,
-        vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
-    )
-    .await?
-    .unwrap_post_commit_snapshot();
+    let snapshot = txn_mode
+        .insert_data(
+            snapshot,
+            &engine,
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
+        )
+        .await?
+        .unwrap_post_commit_snapshot();
     Ok((temp_dir, table_url, engine, snapshot))
 }
 
 #[template]
-#[rstest]
+#[apply(commit_modes)]
 #[case::enabled_selected(RowTrackingMetadataCase {
     row_tracking_state: RowTrackingState::Enabled,
     selection_vector: &[true, true, true],
@@ -2750,6 +2873,7 @@ fn row_tracking_metadata_cases(
 #[apply(row_tracking_metadata_cases)]
 #[tokio::test]
 async fn commit_validates_remove_row_tracking_metadata(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     case: RowTrackingMetadataCase,
     value: Option<i64>,
     field: &'static str,
@@ -2761,7 +2885,8 @@ async fn commit_validates_remove_row_tracking_metadata(
         expected_error,
     } = case;
     // === Given a table with row tracking in the requested state ===
-    let (_temp_dir, engine, snapshot) = create_row_tracking_table(row_tracking_state, cm_mode)?;
+    let (_temp_dir, engine, snapshot) =
+        create_row_tracking_table(&txn_mode, row_tracking_state, cm_mode)?;
     let (original, corrupted) = batch_with_invalid_row_tracking_meta(
         snapshot.clone(),
         engine.as_ref(),
@@ -2782,10 +2907,10 @@ async fn commit_validates_remove_row_tracking_metadata(
         Box::new(ArrowEngineData::new(corrupted)),
         selection_vector.to_vec(),
     )?;
-    let mut txn = begin_transaction(snapshot, engine.as_ref())?;
+    let mut txn = txn_mode.begin_transaction(snapshot, engine.as_ref())?;
     txn.ack_row_tracking_preservation();
-    txn.remove_files(corrupted);
-    let result = txn.commit(engine.as_ref());
+    txn.remove_files_in(&txn_mode, corrupted)?;
+    let result = txn.commit_in(&txn_mode, engine.as_ref());
 
     // === Expect a validation error or the exact surviving file metadata ===
     if let Some(expected_error) = expected_error {
@@ -2803,6 +2928,7 @@ async fn commit_validates_remove_row_tracking_metadata(
 #[apply(row_tracking_metadata_cases)]
 #[tokio::test]
 async fn commit_validates_dv_row_tracking_metadata(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     case: RowTrackingMetadataCase,
     value: Option<i64>,
     field: &'static str,
@@ -2814,7 +2940,8 @@ async fn commit_validates_dv_row_tracking_metadata(
         expected_error,
     } = case;
     // === Given a table with row tracking in the requested state ===
-    let (_temp_dir, engine, snapshot) = create_row_tracking_table(row_tracking_state, cm_mode)?;
+    let (_temp_dir, engine, snapshot) =
+        create_row_tracking_table(&txn_mode, row_tracking_state, cm_mode)?;
     let (original, corrupted) = batch_with_invalid_row_tracking_meta(
         snapshot.clone(),
         engine.as_ref(),
@@ -2836,13 +2963,14 @@ async fn commit_validates_dv_row_tracking_metadata(
         Box::new(ArrowEngineData::new(corrupted)),
         selection_vector.to_vec(),
     )?;
-    let mut txn = begin_transaction(snapshot, engine.as_ref())?;
+    let mut txn = txn_mode.begin_transaction(snapshot, engine.as_ref())?;
     txn.ack_row_tracking_preservation();
-    txn.update_deletion_vectors(
+    txn.update_deletion_vectors_in(
+        &txn_mode,
         sequential_dv_descriptors(&selected_paths),
         std::iter::once(Ok(corrupted)),
     )?;
-    let result = txn.commit(engine.as_ref());
+    let result = txn.commit_in(&txn_mode, engine.as_ref());
 
     // === Expect a validation error or the exact surviving file metadata ===
     if let Some(expected_error) = expected_error {
@@ -2874,7 +3002,8 @@ enum RowTrackingState {
 
 type RowTrackingTableSetup = (tempfile::TempDir, Arc<dyn Engine>, Arc<Snapshot>);
 
-fn create_row_tracking_table(
+fn create_row_tracking_table<M: TransactionTestHelper>(
+    txn_mode: &CommitMode<M>,
     row_tracking_state: RowTrackingState,
     cm_mode: &str,
 ) -> std::result::Result<RowTrackingTableSetup, Box<dyn std::error::Error>> {
@@ -2897,19 +3026,25 @@ fn create_row_tracking_table(
         true,
     )
     .with_table_properties(properties)
-    .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-    .commit(engine.as_ref())?
+    .build_in(
+        txn_mode,
+        engine.as_ref(),
+        Box::new(FileSystemCommitter::new()),
+    )?
+    .commit_in(txn_mode, engine.as_ref())?
     .unwrap_post_commit_snapshot();
-    let mut txn = begin_transaction(snapshot, engine.as_ref())?;
-    txn.add_files(create_add_files_metadata(
-        txn.add_files_schema(),
-        vec![
+    let mut txn = txn_mode.begin_transaction(snapshot, engine.as_ref())?;
+    txn.add_files_in(
+        txn_mode,
+        txn.add_file_metadata(vec![
             ("file0.parquet", 10, 1, Some(3)),
             ("file1.parquet", 10, 1, Some(3)),
             ("file2.parquet", 10, 1, Some(3)),
-        ],
-    )?);
-    let snapshot = txn.commit(engine.as_ref())?.unwrap_post_commit_snapshot();
+        ])?,
+    )?;
+    let snapshot = txn
+        .commit_in(txn_mode, engine.as_ref())?
+        .unwrap_post_commit_snapshot();
     // Create-table does not support suspension; suspend after assigning the original metadata.
     let snapshot = if row_tracking_state == RowTrackingState::Suspended {
         let table_url = Url::from_directory_path(&table_path).unwrap();

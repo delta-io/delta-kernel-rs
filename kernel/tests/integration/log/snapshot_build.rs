@@ -18,10 +18,12 @@ use rstest::rstest;
 use serde_json::json;
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::TaskExecutor;
+use test_utils::rstest_reuse::apply;
 use test_utils::table_builder::{LogState, TestTableBuilder};
+use test_utils::transaction::prelude::*;
 use test_utils::{
-    TestCatalogCommitter, add_commit, assert_result_error_with_message, engine_store_setup,
-    insert_data_with, read_scan, test_table_setup_mt,
+    TestCatalogCommitter, add_commit, assert_result_error_with_message, commit_modes,
+    engine_store_setup, read_scan, test_table_setup_mt,
 };
 
 /// The newest version of the table built by [`setup_multi_version_table`].
@@ -53,30 +55,33 @@ fn maybe_attach_max_catalog_version<Mode>(
     }
 }
 
-async fn append_row<E: TaskExecutor>(
+async fn append_row<M: TransactionTestHelper, E: TaskExecutor>(
+    txn_mode: &CommitMode<M>,
     snapshot: Arc<Snapshot>,
     engine: &Arc<DefaultEngine<E>>,
     kind: TableKind,
     value: i32,
 ) -> delta_kernel::Result<Arc<Snapshot>> {
     let column: ArrayRef = Arc::new(Int32Array::from(vec![value]));
-    Ok(insert_data_with(
-        snapshot,
-        engine,
-        vec![column],
-        kind.committer(),
-        "WRITE",
-        true,  /* data_change */
-        false, /* is_blind_append */
-    )
-    .await?
-    .unwrap_post_commit_snapshot())
+    Ok(txn_mode
+        .insert_data_with(
+            snapshot,
+            engine,
+            vec![column],
+            kind.committer(),
+            "WRITE",
+            true,  /* data_change */
+            false, /* is_blind_append */
+        )
+        .await?
+        .unwrap_post_commit_snapshot())
 }
 
 /// Builds a table of the given kind at versions 0..=3 (create-table + three appends) and persists
 /// a version-0 CRC so a later build with [`IncrementalReplay::Unlimited`] can resolve an in-memory
 /// CRC and exercise `write_checksum`. The latest version is 3.
-async fn setup_multi_version_table<E: TaskExecutor>(
+async fn setup_multi_version_table<M: TransactionTestHelper, E: TaskExecutor>(
+    txn_mode: &CommitMode<M>,
     engine: &Arc<DefaultEngine<E>>,
     table_path: &str,
     kind: TableKind,
@@ -91,8 +96,8 @@ async fn setup_multi_version_table<E: TaskExecutor>(
         ]),
     };
     let create_snapshot = builder
-        .build(engine.as_ref(), kind.committer())?
-        .commit(engine.as_ref())?
+        .build_in(txn_mode, engine.as_ref(), kind.committer())?
+        .commit_in(txn_mode, engine.as_ref())?
         .unwrap_post_commit_snapshot();
 
     // The create-table snapshot is built as latest (version 0 is necessarily the latest).
@@ -102,7 +107,7 @@ async fn setup_multi_version_table<E: TaskExecutor>(
     let mut snap = maybe_attach_max_catalog_version(Snapshot::builder_for(table_path), 0, kind)
         .build(engine.as_ref())?;
     for value in 1..=LATEST_VERSION as i32 {
-        snap = append_row(snap, engine, kind, value).await?;
+        snap = append_row(txn_mode, snap, engine, kind, value).await?;
     }
     Ok(())
 }
@@ -213,7 +218,7 @@ async fn snapshot_schema_without_field_metadata(
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::supported(SnapshotLoadProtocolCase {
     min_reader_version: 3,
     reader_features: &["deletionVectors"],
@@ -261,19 +266,21 @@ async fn snapshot_schema_without_field_metadata(
 )]
 #[tokio::test]
 async fn snapshot_load_validates_reader_protocol(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] case: SnapshotLoadProtocolCase,
     #[values(false, true)] incremental: bool,
     #[values(false, true)] time_travel: bool,
 ) -> delta_kernel::Result<()> {
     let (store, engine, table_url) = engine_store_setup("snapshot_feature_validation", None);
+    let txn_mode = txn_mode.for_store(store.clone());
     create_table(
         table_url.as_str(),
         schema_ref! { nullable "id": INTEGER },
         "test_engine",
         true,
     )
-    .build(&engine, Box::new(FileSystemCommitter::new()))?
-    .commit(&engine)?
+    .build_in(&txn_mode, &engine, Box::new(FileSystemCommitter::new()))?
+    .commit_in(&txn_mode, &engine)?
     .unwrap_committed();
     let base = Snapshot::builder_for(table_url.as_str()).build(&engine)?;
     assert_eq!(base.version(), 0);
@@ -312,7 +319,7 @@ async fn snapshot_load_validates_reader_protocol(
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[case(None, None, false)]
 #[case(None, Some(false), false)]
 #[case(None, Some(true), false)]
@@ -324,6 +331,7 @@ async fn snapshot_load_validates_reader_protocol(
 #[case(Some(true), Some(true), true)]
 #[tokio::test]
 async fn row_tracking_configuration_rejects_only_enabled_and_suspended(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] enabled: Option<bool>,
     #[case] suspended: Option<bool>,
     #[case] expect_error: bool,
@@ -340,10 +348,11 @@ async fn row_tracking_configuration_rejects_only_enabled_and_suspended(
     // === Create version 0 with row-tracking support ===
     let schema = schema_ref! { nullable "value": INTEGER };
     let (store, engine, table_url) = engine_store_setup("row_tracking_configuration", None);
+    let txn_mode = txn_mode.for_store(store.clone());
     create_table(&table_url, schema, "test_engine", true)
         .with_table_properties([("delta.feature.rowTracking", "supported")])
-        .build(&engine, Box::new(FileSystemCommitter::new()))?
-        .commit(&engine)?
+        .build_in(&txn_mode, &engine, Box::new(FileSystemCommitter::new()))?
+        .commit_in(&txn_mode, &engine)?
         .unwrap_committed();
 
     let base = Snapshot::builder_for(&table_url).build(&engine)?;
@@ -372,14 +381,15 @@ async fn row_tracking_configuration_rejects_only_enabled_and_suspended(
 
 /// The version-preserving derivations `checkpoint`, `write_checksum`, and `publish` inherit the
 /// source snapshot's `built_as_latest`, while a post-commit advance is always latest.
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn built_as_latest_is_inherited_by_derived_snapshots(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(true, false)] base_snap_time_travel_to_latest: bool,
     #[values(TableKind::FileSystem, TableKind::CatalogManaged)] kind: TableKind,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
-    setup_multi_version_table(&engine, &table_path, kind).await?;
+    setup_multi_version_table(&txn_mode, &engine, &table_path, kind).await?;
 
     let mut builder =
         maybe_attach_max_catalog_version(Snapshot::builder_for(&table_path), LATEST_VERSION, kind)
@@ -410,21 +420,22 @@ async fn built_as_latest_is_inherited_by_derived_snapshots(
     }
 
     // A post-commit snapshot is latest.
-    let post_commit = append_row(base, &engine, kind, 4).await?;
+    let post_commit = append_row(&txn_mode, base, &engine, kind, 4).await?;
     assert_eq!(post_commit.version(), 4);
     assert!(post_commit.is_built_as_latest());
 
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn built_as_latest_on_fresh_and_incremental_build(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(None, Some(1), Some(3))] time_travel_version: Option<Version>,
     #[values(TableKind::FileSystem, TableKind::CatalogManaged)] kind: TableKind,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
-    setup_multi_version_table(&engine, &table_path, kind).await?;
+    setup_multi_version_table(&txn_mode, &engine, &table_path, kind).await?;
 
     let pins_catalog_latest =
         kind == TableKind::CatalogManaged && time_travel_version == Some(LATEST_VERSION);

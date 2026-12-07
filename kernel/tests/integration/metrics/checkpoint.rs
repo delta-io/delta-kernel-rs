@@ -28,13 +28,15 @@ use futures::TryStreamExt;
 use rstest::rstest;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
+use test_utils::rstest_reuse::apply;
 use test_utils::table_builder::{FeatureSet, LogState, TestTable, TestTableBuilder};
-use test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
+use test_utils::transaction::prelude::*;
+use test_utils::{CapturingReporter, commit_modes, install_thread_local_metrics_reporter};
 use url::Url;
 
 use crate::common::write_utils::get_scan_files;
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::default_v1(false, None, CheckpointWriteMode::V1, 0)]
 #[case::explicit_v1(false, Some(CheckpointSpec::V1), CheckpointWriteMode::V1, 0)]
 #[case::default_v2(true, None, CheckpointWriteMode::V2WithoutSidecars, 0)]
@@ -54,6 +56,7 @@ use crate::common::write_utils::get_scan_files;
 )]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkpoint_reports_reconciled_counts_and_stored_bytes(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] v2: bool,
     #[case] spec: Option<CheckpointSpec>,
     #[case] mode: CheckpointWriteMode,
@@ -74,6 +77,7 @@ async fn checkpoint_reports_reconciled_counts_and_stored_bytes(
         )
         .with_data(1, 1)
         .build()?;
+    let txn_mode = txn_mode.for_store(table.store().clone());
     let reporter = Arc::new(CapturingReporter::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
     let engine = checkpoint_engine(&table, batch_size);
@@ -83,12 +87,16 @@ async fn checkpoint_reports_reconciled_counts_and_stored_bytes(
     let snapshot = Snapshot::builder_for(table.table_root()).build(engine.as_ref())?;
     let mut transaction = snapshot
         .update_table(UpdateTableOperation::Write, "checkpoint-metrics-test", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?;
     for files in get_scan_files(first_data, engine.as_ref())? {
-        transaction.remove_files(files);
+        transaction.remove_files_in(&txn_mode, files)?;
     }
     let snapshot = transaction
-        .commit(engine.as_ref())?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_post_commit_snapshot();
 
     let (result, checkpointed) = snapshot.checkpoint(engine.as_ref(), spec.as_ref())?;
@@ -741,9 +749,10 @@ async fn checkpoint_output_includes_writes_before_verification_failure(
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn json_checkpoint_input_is_accounted_by_source_role(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(false, true)] fail_setup: bool,
 ) -> delta_kernel::Result<()> {
     let name = "v2-checkpoints-json-with-sidecars";
@@ -756,8 +765,12 @@ async fn json_checkpoint_input_is_accounted_by_source_role(
     let snapshot = Snapshot::builder_for(table_root).build(inner.as_ref())?;
     let snapshot = snapshot
         .update_table(UpdateTableOperation::Write, "checkpoint-metrics-test", true)
-        .build(inner.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(inner.as_ref())?
+        .build_in(
+            &txn_mode,
+            inner.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, inner.as_ref())?
         .unwrap_post_commit_snapshot();
     let mut engine =
         ControlledCheckpointEngine::new(inner, Duration::ZERO, None, Duration::ZERO, false);

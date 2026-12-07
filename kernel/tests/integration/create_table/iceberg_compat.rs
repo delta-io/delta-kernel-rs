@@ -10,7 +10,9 @@ use delta_kernel::table_features::{ColumnMappingMode, TableFeature};
 use delta_kernel::transaction::create_table::create_table;
 use rstest::rstest;
 use serde_json::json;
-use test_utils::{assert_result_error_with_message, test_table_setup};
+use test_utils::rstest_reuse::apply;
+use test_utils::transaction::prelude::*;
+use test_utils::{assert_result_error_with_message, commit_modes, test_table_setup};
 
 /// V3 create-table negative paths: enabling V3 alongside an incompatible property must fail at
 /// `.build(...)` with a clear error.
@@ -22,7 +24,7 @@ use test_utils::{assert_result_error_with_message, test_table_setup};
 /// `delta.enableIcebergCompatV1` as `recognized(...)`, which CREATE TABLE does not accept. Keep it
 /// here so that in the future when we support that property for create table, we will remember to
 /// update this test.
-#[rstest]
+#[apply(commit_modes)]
 #[case::cm_mode_none(
     &[("delta.columnMapping.mode", "none")],
     "to be 'name' or 'id', got 'none'",
@@ -40,6 +42,7 @@ use test_utils::{assert_result_error_with_message, test_table_setup};
     "IcebergCompatV2 cannot be enabled together with 'delta.enableIcebergCompatV3'",
 )]
 fn v3_create_table_rejects_incompatible_props(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] extra_props: &[(&str, &str)],
     #[case] err_substring: &str,
 ) -> KernelResult<()> {
@@ -49,7 +52,11 @@ fn v3_create_table_rejects_incompatible_props(
 
     let err = create_table(&table_path, super::simple_schema()?, "Test/1.0", true)
         .with_table_properties(props)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )
         .unwrap_err()
         .to_string();
     assert!(
@@ -63,7 +70,7 @@ fn v3_create_table_rejects_incompatible_props(
 /// allowlist (delta-spark cannot consume a void column), so enabling V3 alongside a void column
 /// must fail at `.build(...)` regardless of where the void sits. `create_table` itself does not
 /// reject void placements, so the V3 allowlist (#2587) is the sole rejection point here.
-#[rstest]
+#[apply(commit_modes)]
 #[case::top_level(StructField::nullable("maybe", DataType::VOID))]
 #[case::in_struct(StructField::nullable(
     "s",
@@ -74,7 +81,10 @@ fn v3_create_table_rejects_incompatible_props(
     "m",
     MapType::new(DataType::STRING, DataType::VOID, true),
 ))]
-fn v3_create_table_rejects_void_column(#[case] void_field: StructField) -> KernelResult<()> {
+fn v3_create_table_rejects_void_column(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+    #[case] void_field: StructField,
+) -> KernelResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = schema_ref! {
         nullable "id": LONG,
@@ -83,7 +93,11 @@ fn v3_create_table_rejects_void_column(#[case] void_field: StructField) -> Kerne
 
     let err = create_table(&table_path, schema, "Test/1.0", true)
         .with_table_properties([("delta.enableIcebergCompatV3", "true")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )
         .unwrap_err()
         .to_string();
     assert!(
@@ -95,8 +109,9 @@ fn v3_create_table_rejects_void_column(#[case] void_field: StructField) -> Kerne
 
 /// IcebergV3 has no interval type, so icebergCompatV3 omits intervals from
 /// its type allowlist. Enabling V3 alongside an interval column must fail at `.build(...)`.
-#[rstest]
+#[apply(commit_modes)]
 fn v3_create_table_rejects_interval_column(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(DataType::INTERVAL_YEAR_MONTH, DataType::INTERVAL_DAY_TIME)] interval: DataType,
     #[values(false, true)] nested: bool,
 ) -> KernelResult<()> {
@@ -113,7 +128,11 @@ fn v3_create_table_rejects_interval_column(
 
     let err = create_table(&table_path, schema, "Test/1.0", true)
         .with_table_properties([("delta.enableIcebergCompatV3", "true")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )
         .unwrap_err()
         .to_string();
     assert!(
@@ -126,8 +145,11 @@ fn v3_create_table_rejects_interval_column(
 /// TODO(#3769): Stricter than the spec, which only requires column mapping to be supported when
 /// IcebergCompatV3 is supported. CREATE runs the write path checks, which require the
 /// requirements of every listed writer feature to hold.
-#[test]
-fn v3_supported_but_not_enabled_requires_column_mapping() -> KernelResult<()> {
+#[apply(commit_modes)]
+
+fn v3_supported_but_not_enabled_requires_column_mapping(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> KernelResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = schema_ref! {
         nullable "data": { INTEGER => nullable [nullable INTEGER] },
@@ -136,7 +158,11 @@ fn v3_supported_but_not_enabled_requires_column_mapping() -> KernelResult<()> {
     assert_result_error_with_message(
         create_table(&table_path, schema, "Test/1.0", true)
             .with_table_properties([("delta.feature.icebergCompatV3", "supported")])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new())),
+            .build_in(
+                &txn_mode,
+                engine.as_ref(),
+                Box::new(FileSystemCommitter::new()),
+            ),
         "Feature 'icebergCompatV3' requires 'columnMapping' to be enabled",
     );
     Ok(())
@@ -146,8 +172,11 @@ fn v3_supported_but_not_enabled_requires_column_mapping() -> KernelResult<()> {
 /// loadable table that lists IcebergCompatV2 + ColumnMapping, defaults column mapping to `name`,
 /// and — critically — assigns `delta.columnMapping.nested.ids` to a Map column (regression guard
 /// for the nested-id gate that previously keyed only on V3).
-#[test]
-fn v2_create_table_enables_column_mapping_and_nested_ids() -> delta_kernel::Result<()> {
+#[apply(commit_modes)]
+
+fn v2_create_table_enables_column_mapping_and_nested_ids(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = schema_ref! {
         nullable "id": LONG,
@@ -156,8 +185,12 @@ fn v2_create_table_enables_column_mapping_and_nested_ids() -> delta_kernel::Resu
 
     let _ = create_table(&table_path, schema, "Test/1.0", true)
         .with_table_properties([("delta.enableIcebergCompatV2", "true")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, engine.as_ref())?;
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
 
     // 1. IcebergCompatV2 and ColumnMapping are in the protocol; V2 did not pull in RowTracking.
@@ -195,8 +228,11 @@ fn v2_create_table_enables_column_mapping_and_nested_ids() -> delta_kernel::Resu
     Ok(())
 }
 
-#[test]
-fn v2_create_table_rejects_active_deletion_vectors() -> KernelResult<()> {
+#[apply(commit_modes)]
+
+fn v2_create_table_rejects_active_deletion_vectors(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> KernelResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let err = create_table(&table_path, super::simple_schema()?, "Test/1.0", true)
@@ -204,7 +240,11 @@ fn v2_create_table_rejects_active_deletion_vectors() -> KernelResult<()> {
             ("delta.enableIcebergCompatV2", "true"),
             ("delta.enableDeletionVectors", "true"),
         ])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )
         .unwrap_err()
         .to_string();
     assert!(
@@ -214,8 +254,11 @@ fn v2_create_table_rejects_active_deletion_vectors() -> KernelResult<()> {
     Ok(())
 }
 
-#[test]
-fn v2_create_table_allows_supported_inactive_deletion_vectors() -> KernelResult<()> {
+#[apply(commit_modes)]
+
+fn v2_create_table_allows_supported_inactive_deletion_vectors(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> KernelResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     create_table(&table_path, super::simple_schema()?, "Test/1.0", true)
@@ -223,13 +266,20 @@ fn v2_create_table_allows_supported_inactive_deletion_vectors() -> KernelResult<
             ("delta.enableIcebergCompatV2", "true"),
             ("delta.feature.deletionVectors", "supported"),
         ])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )
         .unwrap();
     Ok(())
 }
 
-#[test]
-fn v2_create_table_rejects_unsupported_type_change() -> KernelResult<()> {
+#[apply(commit_modes)]
+
+fn v2_create_table_rejects_unsupported_type_change(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> KernelResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let widened = StructField::nullable("value", DataType::DOUBLE).add_metadata([(
         ColumnMetadataKey::TypeChanges.as_ref(),
@@ -246,7 +296,11 @@ fn v2_create_table_rejects_unsupported_type_change() -> KernelResult<()> {
             ("delta.enableIcebergCompatV2", "true"),
             ("delta.enableTypeWidening", "true"),
         ])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        );
     let err = result.expect_err("V2 CREATE should reject the type change");
     assert!(
         err.to_string()

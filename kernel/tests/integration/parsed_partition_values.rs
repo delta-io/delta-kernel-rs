@@ -32,12 +32,14 @@ use rstest::rstest;
 #[cfg(feature = "declarative-plans")]
 use test_utils::CapturingReporter;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
+use test_utils::rstest_reuse::apply;
 use test_utils::table_builder::{
     DataLayoutConfig, FeatureSet, LogState, TableConfig, TestTableBuilder, partitioned,
     unpartitioned, version_latest,
 };
+use test_utils::transaction::prelude::*;
 use test_utils::{
-    CountingReporter, add_commit, assert_result_error_with_message,
+    CountingReporter, add_commit, assert_result_error_with_message, commit_modes,
     create_default_engine_mt_executor, get_column, install_thread_local_metrics_reporter,
     test_context, test_table_setup_mt,
 };
@@ -568,7 +570,7 @@ async fn empty_string_partition_pruning(#[values(false, true)] native_checkpoint
     );
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::default_utc(None, "2024-01-15 12:30:45.123456", "2024-01-15T12:30:45.123456Z")]
 #[case::explicit_utc(
     Some("UTC"),
@@ -617,6 +619,7 @@ async fn empty_string_partition_pruning(#[values(false, true)] native_checkpoint
 #[case::panama_historical(Some("America/Panama"), "1900-01-01 00:00:00", "1900-01-01T05:19:36Z")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] tz: Option<&str>,
     #[case] timestamp: &str,
     #[values("none", "id", "name")] cm_mode: &str,
@@ -626,6 +629,7 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
     // === Init a table with one file in a checkpoint and one in JSON ===
     let (_temp_dir, table_path, engine) = test_table_setup_mt().unwrap();
     let snapshot = create_timestamp_partition_table_with_parsed_partition(
+        &txn_mode,
         &table_path,
         engine.as_ref(),
         cm_mode,
@@ -742,7 +746,7 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
     );
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::utc_before(
     Predicate::from_expr(expr!(
         col("p_ts") < lit(Scalar::Timestamp(timestamp_micros("2024-01-15T16:00:00Z")))
@@ -836,6 +840,7 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
 )]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offset_less_timestamp_partition_predicates_with_json_and_checkpoint(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] predicate: Predicate,
     #[case] tz: Option<&str>,
     #[case] timestamps: (&str, &str),
@@ -846,6 +851,7 @@ async fn offset_less_timestamp_partition_predicates_with_json_and_checkpoint(
 ) {
     let (_temp_dir, table_path, engine) = test_table_setup_mt().unwrap();
     let snapshot = create_timestamp_partition_table_with_parsed_partition(
+        &txn_mode,
         &table_path,
         engine.as_ref(),
         cm_mode,
@@ -1125,17 +1131,19 @@ fn scan_metadata_ignores_invalid_timestamp_timezone_for_unpartitioned_table() {
     assert_eq!(file_count, 1);
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::invalid_zone("2024-01-15 12:30:45", "Not/AZone", "Not/AZone")]
 #[case::invalid_timestamp("not a timestamp", "America/Los_Angeles", "not a timestamp")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn timezone_aware_parsed_partition_values_report_invalid_input(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] raw_timestamp: &str,
     #[case] timestamp_timezone: &str,
     #[case] expected_error: &str,
 ) {
     let (_temp_dir, table_path, engine) = test_table_setup_mt().unwrap();
-    let snapshot = create_timestamp_partition_table(&table_path, engine.as_ref(), "none");
+    let snapshot =
+        create_timestamp_partition_table(&txn_mode, &table_path, engine.as_ref(), "none");
     insert_raw_timestamp_partitions(
         &snapshot,
         &[TimestampPartitionFile {
@@ -1169,17 +1177,19 @@ async fn timezone_aware_parsed_partition_values_report_invalid_input(
     assert!(error.to_string().contains(expected_error), "{error}");
 }
 
-fn create_timestamp_partition_table(
+fn create_timestamp_partition_table<M: TransactionTestHelper>(
+    txn_mode: &CommitMode<M>,
     table_path: &str,
     engine: &dyn Engine,
     cm_mode: &str,
 ) -> SnapshotRef {
     create_timestamp_partition_table_with_parsed_partition(
-        table_path, engine, cm_mode, true, /* write_parsed_partition */
+        txn_mode, table_path, engine, cm_mode, true, /* write_parsed_partition */
     )
 }
 
-fn create_timestamp_partition_table_with_parsed_partition(
+fn create_timestamp_partition_table_with_parsed_partition<M: TransactionTestHelper>(
+    txn_mode: &CommitMode<M>,
     table_path: &str,
     engine: &dyn Engine,
     cm_mode: &str,
@@ -1204,9 +1214,9 @@ fn create_timestamp_partition_table_with_parsed_partition(
                 },
             ),
         ])
-        .build(engine, Box::new(FileSystemCommitter::new()))
+        .build_in(txn_mode, engine, Box::new(FileSystemCommitter::new()))
         .unwrap()
-        .commit(engine)
+        .commit_in(txn_mode, engine)
         .unwrap()
         .unwrap_post_commit_snapshot()
 }

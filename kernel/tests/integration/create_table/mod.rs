@@ -1,5 +1,8 @@
 //! Integration tests for the CreateTable API
 
+use test_utils::commit_modes;
+use test_utils::rstest_reuse::apply;
+use test_utils::transaction::prelude::*;
 mod clustering;
 mod column_mapping;
 mod ctas;
@@ -50,8 +53,11 @@ pub(crate) fn partition_test_schema() -> KernelResult<Arc<StructType>> {
     })
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn test_create_simple_table() -> delta_kernel::Result<()> {
+async fn test_create_simple_table(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     // Create schema for an events table
@@ -65,8 +71,12 @@ async fn test_create_simple_table() -> delta_kernel::Result<()> {
 
     // Create table using new API
     let _ = create_table(&table_path, schema.clone(), "DeltaKernel-RS/0.17.0", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, engine.as_ref())?;
 
     // Verify table was created
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
@@ -107,11 +117,12 @@ async fn test_create_simple_table() -> delta_kernel::Result<()> {
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::cdf_enabled(Some("true"), Some("reserved for Change Data Feed"))]
 #[case::cdf_supported_only(None, None)]
 #[tokio::test]
 async fn create_table_validates_cdf_column_names(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] cdf_enabled: Option<&str>,
     #[case] expected_error: Option<&str>,
     #[values(
@@ -136,13 +147,17 @@ async fn create_table_validates_cdf_column_names(
     }
     let result = create_table(&table_path, schema, "test", true)
         .with_table_properties(properties)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        );
 
     if let Some(expected_error) = expected_error {
         assert_result_error_with_message(result, expected_error);
     } else {
         let snapshot = result?
-            .commit(engine.as_ref())?
+            .commit_in(&txn_mode, engine.as_ref())?
             .unwrap_post_commit_snapshot();
         assert!(snapshot.schema().contains(column_name));
         assert_eq!(
@@ -153,7 +168,7 @@ async fn create_table_validates_cdf_column_names(
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::name_cdf_enabled("name", true, Some("has physical name"))]
 #[case::id_cdf_enabled("id", true, Some("has physical name"))]
 #[case::none_cdf_enabled("none", true, None)]
@@ -162,6 +177,7 @@ async fn create_table_validates_cdf_column_names(
 #[case::none_cdf_supported_only("none", false, None)]
 #[tokio::test]
 async fn create_table_validates_cdf_reserved_physical_column_names(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] cm_mode: &str,
     #[case] cdf_enabled: bool,
     #[case] expected_error: Option<&str>,
@@ -181,13 +197,17 @@ async fn create_table_validates_cdf_reserved_physical_column_names(
     }
     let result = create_table(&table_path, schema, "test", true)
         .with_table_properties(properties)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        );
 
     if let Some(expected_error) = expected_error {
         assert_result_error_with_message(result, expected_error);
     } else {
         let snapshot = result?
-            .commit(engine.as_ref())?
+            .commit_in(&txn_mode, engine.as_ref())?
             .unwrap_post_commit_snapshot();
         let expected_physical_name =
             (cm_mode != "none").then(|| MetadataValue::String("_change_type".into()));
@@ -203,8 +223,11 @@ async fn create_table_validates_cdf_reserved_physical_column_names(
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn test_create_table_with_user_domain_metadata() -> delta_kernel::Result<()> {
+async fn test_create_table_with_user_domain_metadata(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = simple_schema()?;
@@ -212,7 +235,11 @@ async fn test_create_table_with_user_domain_metadata() -> delta_kernel::Result<(
     // Create table with domainMetadata feature enabled
     let txn = create_table(&table_path, schema, "Test/1.0", true)
         .with_table_properties([("delta.feature.domainMetadata", "supported")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?;
 
     // Add user domain metadata during table creation
     let domain = "app.settings";
@@ -220,7 +247,7 @@ async fn test_create_table_with_user_domain_metadata() -> delta_kernel::Result<(
 
     let _ = txn
         .with_domain_metadata(domain.to_string(), config.to_string())
-        .commit(engine.as_ref())?;
+        .commit_in(&txn_mode, engine.as_ref())?;
 
     // Load snapshot and verify domain metadata was persisted
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
@@ -259,8 +286,11 @@ async fn test_create_table_with_user_domain_metadata() -> delta_kernel::Result<(
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn test_create_table_already_exists() -> delta_kernel::Result<()> {
+async fn test_create_table_already_exists(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     // Create schema for a user profiles table
@@ -279,8 +309,12 @@ async fn test_create_table_already_exists() -> delta_kernel::Result<()> {
         "UserManagementService/1.2.0",
         true,
     )
-    .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-    .commit(engine.as_ref())?;
+    .build_in(
+        &txn_mode,
+        engine.as_ref(),
+        Box::new(FileSystemCommitter::new()),
+    )?
+    .commit_in(&txn_mode, engine.as_ref())?;
 
     // Try to create again - should fail at build time (table already exists)
     let result = create_table(
@@ -289,7 +323,11 @@ async fn test_create_table_already_exists() -> delta_kernel::Result<()> {
         "UserManagementService/1.2.0",
         true,
     )
-    .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+    .build_in(
+        &txn_mode,
+        engine.as_ref(),
+        Box::new(FileSystemCommitter::new()),
+    );
 
     assert!(matches!(
         result,
@@ -299,8 +337,11 @@ async fn test_create_table_already_exists() -> delta_kernel::Result<()> {
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn test_create_table_empty_schema_succeeds() -> delta_kernel::Result<()> {
+async fn test_create_table_empty_schema_succeeds(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     // CREATE TABLE with no columns is a valid Delta operation; users may add columns
@@ -308,8 +349,12 @@ async fn test_create_table_empty_schema_succeeds() -> delta_kernel::Result<()> {
     let schema = schema_ref! {};
 
     create_table(&table_path, schema, "EmptySchemaApp/0.1.0", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
 
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
@@ -324,12 +369,13 @@ async fn test_create_table_empty_schema_succeeds() -> delta_kernel::Result<()> {
 /// schema is a corner the writer can plausibly mishandle. This test creates an empty
 /// table, checkpoints immediately, then reloads from scratch to confirm the schema
 /// survives the round-trip across all column-mapping modes.
-#[rstest]
+#[apply(commit_modes)]
 #[case::no_cm(None)]
 #[case::cm_name(Some("name"))]
 #[case::cm_id(Some("id"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_create_table_empty_schema_checkpoint_round_trip(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] cm_mode: Option<&str>,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
@@ -340,8 +386,12 @@ async fn test_create_table_empty_schema_checkpoint_round_trip(
         builder = builder.with_table_properties([("delta.columnMapping.mode", mode)]);
     }
     builder
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
 
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
@@ -362,11 +412,12 @@ async fn test_create_table_empty_schema_checkpoint_round_trip(
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::partitioned_empty(DataLayout::partitioned::<_, &str>([]), "at least one column")]
 #[case::clustered_missing_column(DataLayout::clustered(["foo"]), "not found in schema")]
 #[tokio::test]
 async fn test_create_table_empty_schema_layout_errors(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] layout: DataLayout,
     #[case] expected_err: &str,
 ) -> KernelResult<()> {
@@ -375,7 +426,11 @@ async fn test_create_table_empty_schema_layout_errors(
     let schema = schema_ref! {};
     let result = create_table(&table_path, schema, "EmptySchemaApp/0.1.0", true)
         .with_data_layout(layout)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        );
 
     assert_result_error_with_message(result, expected_err);
 
@@ -400,17 +455,22 @@ fn nested_non_null_schema() -> Arc<StructType> {
 /// CREATE TABLE with non-null columns succeeds and auto-enables the `invariants`
 /// writer feature in the protocol. Delta-Spark treats non-null schema columns as
 /// implicit invariants and requires the feature to be declared.
-#[rstest]
+#[apply(commit_modes)]
 #[case::top_level_non_null(top_level_non_null_schema())]
 #[case::nested_non_null(nested_non_null_schema())]
 fn test_create_table_with_non_null_columns_auto_enables_invariants(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] schema: Arc<StructType>,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let _ = create_table(&table_path, schema, "Test/1.0", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, engine.as_ref())?;
 
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     let protocol = snapshot.table_configuration().protocol();
@@ -436,8 +496,11 @@ fn test_create_table_with_non_null_columns_auto_enables_invariants(
 /// the feature and the explicit signal also tries to enable it; both paths firing
 /// together must not duplicate the entry. This also verifies users can pre-enable the
 /// feature so a later ALTER TABLE ADD COLUMN NOT NULL does not need a protocol upgrade.
+#[apply(commit_modes)]
 #[tokio::test]
-async fn test_create_table_with_invariants_feature_signal_allowed() -> delta_kernel::Result<()> {
+async fn test_create_table_with_invariants_feature_signal_allowed(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     // Non-null schema auto-enables Invariants; the feature signal also tries to add it.
     // Both code paths firing together must produce exactly one Invariants entry.
@@ -445,8 +508,12 @@ async fn test_create_table_with_invariants_feature_signal_allowed() -> delta_ker
 
     let _ = create_table(&table_path, schema, "Test/1.0", true)
         .with_table_properties([("delta.feature.invariants", "supported")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, engine.as_ref())?;
 
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     let protocol = snapshot.table_configuration().protocol();
@@ -473,8 +540,11 @@ async fn test_create_table_with_invariants_feature_signal_allowed() -> delta_ker
 
 /// CREATE TABLE rejects any schema with `delta.invariants` metadata annotations
 /// because kernel cannot evaluate SQL expression invariants.
+#[apply(commit_modes)]
 #[tokio::test]
-async fn test_create_table_rejects_delta_invariants_metadata() -> KernelResult<()> {
+async fn test_create_table_rejects_delta_invariants_metadata(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> KernelResult<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let mut field = StructField::nullable("x", DataType::INTEGER);
@@ -484,19 +554,23 @@ async fn test_create_table_rejects_delta_invariants_metadata() -> KernelResult<(
     );
     let schema = schema_ref! { (field) };
 
-    let result = create_table(&table_path, schema, "Test/1.0", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+    let result = create_table(&table_path, schema, "Test/1.0", true).build_in(
+        &txn_mode,
+        engine.as_ref(),
+        Box::new(FileSystemCommitter::new()),
+    );
 
     assert_result_error_with_message(result, "delta.invariants");
 
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::builder_metrics(false)]
 #[case::transaction_metrics_replace_builder_metrics(true)]
 #[tokio::test]
 async fn test_create_table_log_actions(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] replace_metrics_after_build: bool,
     #[values("AuditService/2.1.0", "")] engine_info: &str,
 ) -> delta_kernel::Result<()> {
@@ -516,11 +590,15 @@ async fn test_create_table_log_actions(
         } else {
             [("numFiles", Some("0"))]
         })
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?;
     if replace_metrics_after_build {
         txn = txn.with_operation_metrics([("numFiles", Some("0"))]);
     }
-    let _ = txn.commit(engine.as_ref())?;
+    let _ = txn.commit_in(&txn_mode, engine.as_ref())?;
 
     // Read the actual Delta log file
     let log_file_path = format!("{table_path}/_delta_log/00000000000000000000.json");
@@ -632,9 +710,11 @@ async fn test_create_table_log_actions(
 }
 
 /// Helper to create a `CreateTableTransaction` for tests.
-fn create_test_create_table_txn() -> delta_kernel::Result<(
+fn create_test_create_table_txn<M: TransactionTestHelper>(
+    txn_mode: &CommitMode<M>,
+) -> delta_kernel::Result<(
     Arc<impl delta_kernel::Engine>,
-    CreateTableTransaction,
+    CreateTableTransaction<M>,
     tempfile::TempDir,
 )> {
     let (tempdir, table_path, engine) = test_table_setup()?;
@@ -642,14 +722,20 @@ fn create_test_create_table_txn() -> delta_kernel::Result<(
         nullable "id": INTEGER,
         nullable "name": STRING,
     };
-    let txn = create_table(&table_path, schema, "test_engine", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+    let txn = create_table(&table_path, schema, "test_engine", true).build_in(
+        txn_mode,
+        engine.as_ref(),
+        Box::new(FileSystemCommitter::new()),
+    )?;
     Ok((engine, txn, tempdir))
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn test_create_table_txn_debug() -> delta_kernel::Result<()> {
-    let (_engine, txn, _tempdir) = create_test_create_table_txn()?;
+async fn test_create_table_txn_debug(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
+    let (_engine, txn, _tempdir) = create_test_create_table_txn(&txn_mode)?;
     let debug_str = format!("{txn:?}");
     assert!(
         debug_str.contains("Transaction") && debug_str.contains("create_table"),
@@ -658,7 +744,7 @@ async fn test_create_table_txn_debug() -> delta_kernel::Result<()> {
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 // ReaderWriter features (AlwaysIfSupported)
 #[case(
     "vacuumProtocolCheck",
@@ -688,6 +774,7 @@ async fn test_create_table_txn_debug() -> delta_kernel::Result<()> {
     false
 )]
 fn test_create_table_with_feature_signal(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] feature_name: &str,
     #[case] feature: TableFeature,
     #[case] is_reader_writer: bool,
@@ -699,8 +786,12 @@ fn test_create_table_with_feature_signal(
     let property_key = format!("delta.feature.{feature_name}");
     let _ = create_table(&table_path, simple_schema()?, "Test/1.0", true)
         .with_table_properties([(property_key.as_str(), "supported")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, engine.as_ref())?;
 
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     let table_config = snapshot.table_configuration();
@@ -737,8 +828,9 @@ fn test_create_table_with_feature_signal(
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 fn create_table_rejects_preview_feature_signals(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(
         "collations-preview",
         "typeWidening-preview",
@@ -753,7 +845,11 @@ fn create_table_rejects_preview_feature_signals(
     let key = format!("delta.feature.{feature_name}");
     let result = create_table(&table_path, simple_schema()?, "Test/1.0", false)
         .with_table_properties([(key.as_str(), "supported")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        );
     assert_result_error_with_message(
         result,
         &format!(
@@ -763,7 +859,7 @@ fn create_table_rejects_preview_feature_signals(
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::plain(&[], DataLayout::None, false)]
 #[case::row_tracking_property(&[("delta.enableRowTracking", "true")], DataLayout::None, true)]
 #[case::row_tracking_dependency(&[("delta.enableIcebergCompatV3", "true")], DataLayout::None, true)]
@@ -774,6 +870,7 @@ fn create_table_rejects_preview_feature_signals(
     true
 )]
 fn create_resolves_domain_metadata_after_all_feature_selection(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] properties: &[(&str, &str)],
     #[case] layout: DataLayout,
     #[case] expects_domain_metadata: bool,
@@ -782,8 +879,12 @@ fn create_resolves_domain_metadata_after_all_feature_selection(
     let snapshot = create_table(&table_path, simple_schema()?, "test", true)
         .with_table_properties(properties.iter().copied())
         .with_data_layout(layout)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_post_commit_snapshot();
     let features = snapshot
         .table_configuration()
@@ -800,8 +901,11 @@ fn create_resolves_domain_metadata_after_all_feature_selection(
     Ok(())
 }
 
-#[test]
-fn test_create_table_with_variant_shredding_has_variant_feature() -> delta_kernel::Result<()> {
+#[apply(commit_modes)]
+
+fn test_create_table_with_variant_shredding_has_variant_feature(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = schema_ref! {
         nullable "id": INTEGER,
@@ -809,8 +913,12 @@ fn test_create_table_with_variant_shredding_has_variant_feature() -> delta_kerne
 
     let _ = create_table(&table_path, schema, "Test/1.0", true)
         .with_table_properties([("delta.feature.variantShredding", "supported")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, engine.as_ref())?;
 
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     let protocol = snapshot.table_configuration().protocol();
@@ -829,10 +937,11 @@ fn test_create_table_with_variant_shredding_has_variant_feature() -> delta_kerne
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::v2("v2", true)]
 #[case::classic("classic", false)]
 fn test_create_table_checkpoint_policy_auto_enables_v2_checkpoint(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] policy: &str,
     #[case] expect_v2_checkpoint: bool,
 ) -> delta_kernel::Result<()> {
@@ -840,8 +949,12 @@ fn test_create_table_checkpoint_policy_auto_enables_v2_checkpoint(
 
     let _ = create_table(&table_path, simple_schema()?, "Test/1.0", true)
         .with_table_properties([("delta.checkpointPolicy", policy)])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, engine.as_ref())?;
 
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     let table_config = snapshot.table_configuration();
@@ -868,8 +981,9 @@ fn test_create_table_checkpoint_policy_auto_enables_v2_checkpoint(
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 fn test_create_table_with_checkpoint_stats_properties(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(true, false)] write_stats_as_json: bool,
     #[values(true, false)] write_stats_as_struct: bool,
 ) -> delta_kernel::Result<()> {
@@ -883,8 +997,12 @@ fn test_create_table_with_checkpoint_stats_properties(
             ("delta.checkpoint.writeStatsAsJson", json_val.as_str()),
             ("delta.checkpoint.writeStatsAsStruct", struct_val.as_str()),
         ])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, engine.as_ref())?;
 
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     let tp = snapshot.table_properties();
@@ -897,7 +1015,7 @@ fn test_create_table_with_checkpoint_stats_properties(
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::zstd("zstd", ParquetCompressionCodec::Zstd)]
 #[case::uncompressed("uncompressed", ParquetCompressionCodec::Uncompressed)]
 #[case::none_alias("none", ParquetCompressionCodec::Uncompressed)]
@@ -909,6 +1027,7 @@ fn test_create_table_with_checkpoint_stats_properties(
 #[case::uppercase("ZSTD", ParquetCompressionCodec::Zstd)]
 #[case::uppercase_none_alias("NONE", ParquetCompressionCodec::Uncompressed)]
 fn create_table_compression_codec_round_trips(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] codec: &str,
     #[case] expected: ParquetCompressionCodec,
 ) -> delta_kernel::Result<()> {
@@ -918,8 +1037,12 @@ fn create_table_compression_codec_round_trips(
 
     create_table(&table_path, simple_schema()?, "test", true)
         .with_table_properties([(property, value.as_str())])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
 
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -939,8 +1062,9 @@ fn create_table_compression_codec_round_trips(
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 fn create_table_rejects_invalid_compression_codec(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(
         "brotli", "BROTLI", "lzo", "LZO", "foobar", "FOOBAR", "", " zstd", "zstd "
     )]
@@ -949,7 +1073,11 @@ fn create_table_rejects_invalid_compression_codec(
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let result = create_table(&table_path, simple_schema()?, "test", true)
         .with_table_properties([("delta.parquet.compression.codec", codec)])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        );
 
     assert_result_error_with_message(
         result,
@@ -958,7 +1086,7 @@ fn create_table_rejects_invalid_compression_codec(
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 // ReaderWriter features
 #[case("delta.enableDeletionVectors", TableFeature::DeletionVectors, true)]
 #[case("delta.enableTypeWidening", TableFeature::TypeWidening, true)]
@@ -967,6 +1095,7 @@ fn create_table_rejects_invalid_compression_codec(
 #[case("delta.appendOnly", TableFeature::AppendOnly, false)]
 #[case("delta.enableRowTracking", TableFeature::RowTracking, false)]
 fn test_create_table_with_enablement_property(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] property: &str,
     #[case] feature: TableFeature,
     #[case] is_reader_writer: bool,
@@ -977,8 +1106,12 @@ fn test_create_table_with_enablement_property(
 
     let _ = create_table(&table_path, simple_schema()?, "Test/1.0", true)
         .with_table_properties([(property, value.as_str())])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, engine.as_ref())?;
 
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     let table_config = snapshot.table_configuration();
@@ -1014,10 +1147,11 @@ fn test_create_table_with_enablement_property(
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::without_cm(false)]
 #[case::with_cm(true)]
 fn test_create_table_special_char_column_name(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] cm_enabled: bool,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
@@ -1031,11 +1165,15 @@ fn test_create_table_special_char_column_name(
     if cm_enabled {
         builder = builder.with_table_properties([("delta.columnMapping.mode", "name")]);
     }
-    let result = builder.build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+    let result = builder.build_in(
+        &txn_mode,
+        engine.as_ref(),
+        Box::new(FileSystemCommitter::new()),
+    );
 
     if cm_enabled {
         let txn = result?;
-        let _ = txn.commit(engine.as_ref())?;
+        let _ = txn.commit_in(&txn_mode, engine.as_ref())?;
 
         let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
         assert_eq!(snapshot.version(), 0);

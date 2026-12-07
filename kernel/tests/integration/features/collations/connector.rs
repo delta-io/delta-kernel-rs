@@ -13,7 +13,9 @@ use delta_kernel::expressions::{Predicate, col, column_name, lit};
 use delta_kernel::schema::{DataType, schema_ref};
 use rstest::rstest;
 use serde_json::{Value, json};
-use test_utils::{read_add_infos, read_scan, test_table_setup};
+use test_utils::rstest_reuse::apply;
+use test_utils::transaction::prelude::*;
+use test_utils::{commit_modes, read_add_infos, read_scan, test_table_setup};
 
 use super::{CollationStats, CollationTable, annotated_field, create_fixture, simple_batch};
 
@@ -119,7 +121,7 @@ fn missing_required_minimum_retains_file() {
 }
 
 /// Skips only with the operation's exact collation (RFC: "Reader Requirements for Collations").
-#[rstest]
+#[apply(commit_modes)]
 #[case::matching(Some(SYNTHETIC_ID), true)]
 #[case::missing(None, false)]
 #[case::version_mismatch(Some("test.ASCII_CI.2"), false)]
@@ -127,13 +129,14 @@ fn missing_required_minimum_retains_file() {
 #[case::name_mismatch(Some("test.ASCII_CS.1"), false)]
 #[tokio::test]
 async fn connector_uses_only_exact_operation_collation_stats(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] stats_id: Option<&'static str>,
     #[case] matching: bool,
     #[values(Operation::Equal, Operation::Greater)] operation: Operation,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (_temp, path, engine) = test_table_setup()?;
     let fixture = synthetic_fixture(stats_id, operation);
-    let snapshot = create_fixture(&path, engine.as_ref(), &fixture, &[]).await?;
+    let snapshot = create_fixture(&txn_mode, &path, engine.as_ref(), &fixture, &[]).await?;
     let adds = read_add_infos(&snapshot, engine.as_ref())?;
     let selected: Vec<_> = adds
         .iter()
@@ -224,7 +227,7 @@ fn compound(and: bool) -> Filter {
 }
 
 /// Preserves matches through AND/OR/NOT pushdown (RFC: "Reader Requirements for Collations").
-#[rstest]
+#[apply(commit_modes)]
 #[case::comparison(Filter::CaseInsensitiveEqual("alice"), 4)]
 #[case::and(compound(true), 2)]
 #[case::or(compound(false), 4)]
@@ -233,12 +236,13 @@ fn compound(and: bool) -> Filter {
 #[case::not_or(Filter::Not(Box::new(compound(false))), 2)]
 #[tokio::test]
 async fn conservative_predicates_prune_files_without_losing_original_matches(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] original: Filter,
     #[case] expected_candidates: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (_temp, path, engine) = test_table_setup()?;
     let fixture = synthetic_fixture(Some(SYNTHETIC_ID), Operation::Equal);
-    let snapshot = create_fixture(&path, engine.as_ref(), &fixture, &[]).await?;
+    let snapshot = create_fixture(&txn_mode, &path, engine.as_ref(), &fixture, &[]).await?;
     let safe = original.conservative_predicate(false);
     assert!(!safe.references().contains(&column_name!("name")));
     let scan = snapshot

@@ -6,6 +6,8 @@ pub mod engine_contract;
 pub mod json_read_capture;
 pub mod log_compaction;
 pub mod table_builder;
+pub mod transaction;
+pub use transaction::commit_modes;
 
 /// Helper macro to extract a typed column from a RecordBatch or StructArray.
 #[macro_export]
@@ -204,9 +206,7 @@ pub use counting_reporter::{
     ensure_metrics_compatible_global_subscriber, install_thread_local_metrics_reporter,
 };
 use delta_kernel::actions::deletion_vector::DeletionVectorDescriptor;
-use delta_kernel::actions::{
-    LOG_ADD_SCHEMA, MAX_VALUES, MIN_VALUES, NULL_COUNT, NUM_RECORDS, TIGHT_BOUNDS,
-};
+use delta_kernel::actions::{LOG_ADD_SCHEMA, NUM_RECORDS, TIGHT_BOUNDS};
 use delta_kernel::arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, Float64Array, Int32Array, Int64Array, MapArray,
     MapBuilder, RecordBatch, StringArray, StringBuilder, StructArray,
@@ -1266,16 +1266,9 @@ pub async fn insert_data<E: TaskExecutor>(
     engine: &Arc<DefaultEngine<E>>,
     columns: Vec<ArrayRef>,
 ) -> Result<CommitResult> {
-    insert_data_with(
-        snapshot,
-        engine,
-        columns,
-        Box::new(FileSystemCommitter::new()),
-        "WRITE",
-        /* data_change */ true,
-        /* is_blind_append */ false,
-    )
-    .await
+    transaction::CommitMode::<delta_kernel::transaction::Imperative>::local()
+        .insert_data(snapshot, engine, columns)
+        .await
 }
 
 /// Like [`insert_data`] but with the `committer` and the commit's `operation`, `data_change`, and
@@ -1290,36 +1283,17 @@ pub async fn insert_data_with<E: TaskExecutor>(
     data_change: bool,
     is_blind_append: bool,
 ) -> Result<CommitResult> {
-    let arrow_schema = TryFromKernel::try_from_kernel(snapshot.schema().as_ref())
-        .map_err(delta_kernel::KernelError::from)?;
-    let batch = RecordBatch::try_new(Arc::new(arrow_schema), columns)
-        .map_err(|e| delta_kernel::KernelError::generic(e.to_string()))?;
-    let operation = match operation {
-        "WRITE" => UpdateTableOperation::Write,
-        "STREAMING UPDATE" => UpdateTableOperation::StreamingUpdate,
-        "ALTER TABLE" => UpdateTableOperation::AlterTable,
-        "DELETE" => UpdateTableOperation::Delete,
-        "UPDATE" => UpdateTableOperation::Update,
-        "MERGE" => UpdateTableOperation::Merge,
-        "OPTIMIZE" => UpdateTableOperation::Optimize,
-        "REORG" => UpdateTableOperation::Reorg,
-        operation => UpdateTableOperation::Custom(operation.to_string()),
-    };
-    let mut builder = snapshot.update_table(operation, "test-utils", data_change);
-    if is_blind_append {
-        builder = builder.with_blind_append();
-    }
-    let mut txn = builder.build(engine.as_ref(), committer)?;
-    txn.ack_column_defaults();
-
-    let write_state = txn.write_state()?;
-    let write_context = write_state.write_context_builder().build()?;
-    let add_files_metadata = engine
-        .write_parquet(&ArrowEngineData::new(batch), &write_context)
-        .await?;
-    txn.add_files(add_files_metadata);
-
-    txn.commit(engine.as_ref())
+    transaction::CommitMode::<delta_kernel::transaction::Imperative>::local()
+        .insert_data_with(
+            snapshot,
+            engine,
+            columns,
+            committer,
+            operation,
+            data_change,
+            is_blind_append,
+        )
+        .await
 }
 
 /// Starts a `WRITE` transaction using the passed snapshot and a [`FileSystemCommitter`].
@@ -1370,6 +1344,15 @@ impl Committer for TestCatalogCommitter {
         Ok(CommitResponse::Committed {
             file_meta: FileMeta::new(path, commit_metadata.in_commit_timestamp(), written_size),
         })
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    fn commit_declarative(
+        &self,
+        metadata: CommitMetadata,
+        write: delta_kernel::committer::CommitFileWriter<'_>,
+    ) -> KernelResult<CommitResponse> {
+        FileSystemCommitter::new().commit_declarative(metadata, write)
     }
 
     fn is_catalog_committer(&self) -> bool {
@@ -1722,50 +1705,46 @@ pub fn create_add_files_metadata(
         false,
     ));
 
-    // Build stats struct with all fields: numRecords, nullCount, minValues, maxValues, tightBounds
-    // nullCount, minValues, maxValues are empty structs (structure depends on data schema)
-    let empty_struct_fields: delta_kernel::arrow::datatypes::Fields =
-        Vec::<Arc<Field>>::new().into();
-    let empty_struct = StructArray::new_empty_fields(num_files, None);
-    let tight_bounds_array = BooleanArray::from(vec![true; num_files]);
-
-    let stats_struct = StructArray::from(vec![
-        (
-            Arc::new(Field::new(NUM_RECORDS, ArrowDataType::Int64, true)),
-            Arc::new(num_records_array) as ArrayRef,
-        ),
-        (
-            Arc::new(Field::new(
-                NULL_COUNT,
-                ArrowDataType::Struct(empty_struct_fields.clone()),
-                true,
-            )),
-            Arc::new(empty_struct.clone()) as ArrayRef,
-        ),
-        (
-            Arc::new(Field::new(
-                MIN_VALUES,
-                ArrowDataType::Struct(empty_struct_fields.clone()),
-                true,
-            )),
-            Arc::new(empty_struct.clone()) as ArrayRef,
-        ),
-        (
-            Arc::new(Field::new(
-                MAX_VALUES,
-                ArrowDataType::Struct(empty_struct_fields),
-                true,
-            )),
-            Arc::new(empty_struct) as ArrayRef,
-        ),
-        (
-            Arc::new(Field::new(TIGHT_BOUNDS, ArrowDataType::Boolean, true)),
-            Arc::new(tight_bounds_array) as ArrayRef,
-        ),
-    ]);
+    let schema: delta_kernel::arrow::datatypes::Schema =
+        add_files_schema.as_ref().try_into_arrow()?;
+    let ArrowDataType::Struct(stats_fields) = schema.field_with_name("stats")?.data_type() else {
+        return Err(delta_kernel::KernelError::generic(
+            "expected a stats struct",
+        ));
+    };
+    let stats_columns = stats_fields
+        .iter()
+        .map(|field| -> KernelResult<ArrayRef> {
+            Ok(match field.name().as_str() {
+                NUM_RECORDS => Arc::new(num_records_array.clone()),
+                TIGHT_BOUNDS => Arc::new(BooleanArray::from(vec![true; num_files])),
+                _ => {
+                    let ArrowDataType::Struct(fields) = field.data_type() else {
+                        return Err(delta_kernel::KernelError::generic(
+                            "expected per-column stats",
+                        ));
+                    };
+                    let columns = fields
+                        .iter()
+                        .map(|child| {
+                            delta_kernel::arrow::array::new_null_array(child.data_type(), num_files)
+                        })
+                        .collect();
+                    Arc::new(StructArray::try_new_with_length(
+                        fields.clone(),
+                        columns,
+                        None,
+                        num_files,
+                    )?)
+                }
+            })
+        })
+        .collect::<KernelResult<Vec<_>>>()?;
+    let stats_struct =
+        StructArray::try_new_with_length(stats_fields.clone(), stats_columns, None, num_files)?;
 
     let batch = RecordBatch::try_new(
-        Arc::new(TryFromKernel::try_from_kernel(add_files_schema.as_ref())?),
+        Arc::new(schema),
         vec![
             Arc::new(path_array) as ArrayRef,
             partition_values_array as ArrayRef,
@@ -1786,35 +1765,9 @@ pub async fn write_batch_to_table(
     data: RecordBatch,
     partition_values: HashMap<String, Scalar>,
 ) -> Result<Arc<Snapshot>> {
-    let mut txn = snapshot
-        .clone()
-        .update_table(UpdateTableOperation::Write, "DefaultEngine", true)
-        .build(engine, Box::new(FileSystemCommitter::new()))?;
-    txn.ack_column_defaults();
-    let write_state = txn.write_state()?;
-    let write_context = if txn.logical_partition_columns().is_empty() {
-        assert!(
-            partition_values.is_empty(),
-            "partition_values should be empty for unpartitioned tables"
-        );
-        write_state.write_context_builder().build()?
-    } else {
-        write_state
-            .write_context_builder()
-            .with_partition_values(partition_values)
-            .build()?
-    };
-    let add_meta = engine
-        .write_parquet(&ArrowEngineData::new(data), &write_context)
-        .await?;
-    txn.add_files(add_meta);
-    match txn.commit(engine)? {
-        delta_kernel::transaction::CommitResult::Committed(c) => Ok(c
-            .post_commit_snapshot()
-            .expect("Failed to get post_commit_snapshot")
-            .clone()),
-        _ => panic!("Write commit should succeed"),
-    }
+    transaction::CommitMode::<delta_kernel::transaction::Imperative>::local()
+        .write_batch_to_table(snapshot, engine, data, partition_values)
+        .await
 }
 
 /// An add info extracted from the log segment.
@@ -2086,16 +2039,8 @@ pub fn create_table_and_load_snapshot(
     engine: &dyn Engine,
     properties: &[(&str, &str)],
 ) -> delta_kernel::Result<Arc<Snapshot>> {
-    use delta_kernel::committer::FileSystemCommitter;
-    use delta_kernel::transaction::create_table::create_table;
-
-    let _ = create_table(table_path, schema, "Test/1.0", true)
-        .with_table_properties(properties.to_vec())
-        .build(engine, Box::new(FileSystemCommitter::new()))?
-        .commit(engine)?;
-
-    let table_url = delta_kernel::try_parse_uri(table_path)?;
-    Snapshot::builder_for(table_url).build(engine)
+    transaction::CommitMode::<delta_kernel::transaction::Imperative>::local()
+        .create_table_and_load_snapshot(table_path, schema, engine, properties)
 }
 
 // Writer that captures log output into a shared buffer for test assertions
@@ -2254,25 +2199,8 @@ pub fn remove_all_and_get_remove_actions(
     table_url: &Url,
     engine: &impl Engine,
 ) -> Result<Vec<serde_json::Value>> {
-    let scan = snapshot.clone().scan_builder().build()?;
-    let all_scan_metadata: Vec<_> = scan.scan_metadata(engine)?.collect::<Result<Vec<_>>>()?;
-
-    let mut txn = snapshot
-        .clone()
-        .update_table(UpdateTableOperation::Write, "DefaultEngine", true)
-        .build(engine, Box::new(FileSystemCommitter::new()))?;
-    for sm in all_scan_metadata {
-        txn.remove_files(sm.scan_files);
-    }
-    let committed = match txn.commit(engine)? {
-        CommitResult::Committed(c) => c,
-        _ => panic!("Transaction should be committed"),
-    };
-    Ok(read_actions_from_commit(
-        table_url,
-        committed.commit_version(),
-        "remove",
-    )?)
+    transaction::CommitMode::<delta_kernel::transaction::Imperative>::local()
+        .remove_all_and_get_remove_actions(snapshot, table_url, engine)
 }
 
 /// Build a `serde_json::Value` mapping nested dot-paths to ids.

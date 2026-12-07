@@ -16,7 +16,9 @@ use delta_kernel_unity_catalog::{
     snapshot_builder_from_load_table,
 };
 use rstest::rstest;
-use test_utils::{insert_data_with, read_scan};
+use test_utils::rstest_reuse::apply;
+use test_utils::transaction::prelude::*;
+use test_utils::{commit_modes, read_scan};
 use unity_catalog_delta_client_api::{
     Commit, InMemoryUpdateTableClient, TableData, TableIdentifier,
 };
@@ -120,7 +122,8 @@ fn uc_committer(
 }
 
 /// Commits an empty transaction and returns the post-commit snapshot.
-fn commit(
+fn commit<M: TransactionTestHelper>(
+    txn_mode: &CommitMode<M>,
     snapshot: &Arc<Snapshot>,
     update_table_client: &Arc<InMemoryUpdateTableClient>,
     engine: &DefaultEngine<TokioMultiThreadExecutor>,
@@ -128,8 +131,12 @@ fn commit(
     Ok(snapshot
         .clone()
         .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .build(engine, Box::new(uc_committer(update_table_client)))?
-        .commit(engine)?
+        .build_in(
+            txn_mode,
+            engine,
+            Box::new(uc_committer(update_table_client)),
+        )?
+        .commit_in(txn_mode, engine)?
         .unwrap_post_commit_snapshot())
 }
 
@@ -177,12 +184,13 @@ async fn test_scan_returns_fixture_rows() -> Result<(), TestError> {
 /// `published_names[i]` selects whether the catalog names version `i + 1` by its published or
 /// staged filename. Every version up to the last published name also gets a published file,
 /// matching in-order backfill.
-#[rstest]
+#[apply(commit_modes)]
 #[case::published_prefix(&[true, false])]
 #[case::published_suffix(&[false, true])]
 #[case::all_published(&[true, true])]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_snapshot_from_catalog_response_with_published_commits(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] published_names: &[bool],
     #[values(0, 1)] base_version: u64,
 ) -> Result<(), TestError> {
@@ -297,7 +305,7 @@ async fn test_snapshot_from_catalog_response_with_published_commits(
     assert_eq!(range.end_version(), 2);
 
     // Checkpointing a new commit requires publishing it on top of the mixed log tail.
-    commit(&snapshot, &client, &engine)?
+    commit(&txn_mode, &snapshot, &client, &engine)?
         .publish(engine.as_ref(), &uc_committer(&client))?
         .checkpoint(engine.as_ref(), None)?;
     let snapshot = Snapshot::builder_for(table_uri)
@@ -366,8 +374,11 @@ async fn test_catalog_response_rejects_duplicate_commit_versions(
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_insert_without_publish_hits_limit() -> Result<(), TestError> {
+async fn test_insert_without_publish_hits_limit(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> Result<(), TestError> {
     let TestSetup {
         update_table_client,
         engine,
@@ -379,7 +390,7 @@ async fn test_insert_without_publish_hits_limit() -> Result<(), TestError> {
     // Start with 2 unpublished (v1, v2). Insert up to MAX, then the next should fail.
     let max = TableData::MAX_UNPUBLISHED_COMMITS as u64;
     for _ in 3..=max {
-        snapshot = commit(&snapshot, &update_table_client, &engine)?;
+        snapshot = commit(&txn_mode, &snapshot, &update_table_client, &engine)?;
     }
     assert_eq!(snapshot.version(), max);
 
@@ -388,8 +399,8 @@ async fn test_insert_without_publish_hits_limit() -> Result<(), TestError> {
     let err = snapshot
         .clone()
         .update_table(UpdateTableOperation::Write, "test-engine", true)
-        .build(&engine, committer)?
-        .commit(&engine)
+        .build_in(&txn_mode, &engine, committer)?
+        .commit_in(&txn_mode, &engine)
         .unwrap_err();
     assert!(
         matches!(err, delta_kernel::Error::Kernel(delta_kernel::KernelError::Generic(msg)) if msg.contains("Max unpublished commits"))
@@ -397,8 +408,11 @@ async fn test_insert_without_publish_hits_limit() -> Result<(), TestError> {
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_checkpoint_after_publish() -> Result<(), TestError> {
+async fn test_checkpoint_after_publish(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> Result<(), TestError> {
     let TestSetup {
         update_table_client,
         engine,
@@ -407,7 +421,7 @@ async fn test_checkpoint_after_publish() -> Result<(), TestError> {
         _tmp_dir,
     } = setup().await?;
 
-    commit(&snapshot, &update_table_client, &engine)?
+    commit(&txn_mode, &snapshot, &update_table_client, &engine)?
         .publish(&engine, &uc_committer(&update_table_client))?
         .checkpoint(&engine, None)?;
 
@@ -613,8 +627,11 @@ async fn test_publish_retries_after_partial_copy_failure() -> Result<(), TestErr
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_cannot_checkpoint_unpublished_snapshot() -> Result<(), TestError> {
+async fn test_cannot_checkpoint_unpublished_snapshot(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> Result<(), TestError> {
     let TestSetup {
         update_table_client,
         engine,
@@ -623,7 +640,7 @@ async fn test_cannot_checkpoint_unpublished_snapshot() -> Result<(), TestError> 
         ..
     } = setup().await?;
 
-    let snapshot = commit(&snapshot, &update_table_client, &engine)?;
+    let snapshot = commit(&txn_mode, &snapshot, &update_table_client, &engine)?;
     let err = snapshot.checkpoint(&engine, None).unwrap_err();
     assert!(matches!(
         err,
@@ -632,8 +649,11 @@ async fn test_cannot_checkpoint_unpublished_snapshot() -> Result<(), TestError> 
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_append_scan_back_and_incremental_read() -> Result<(), TestError> {
+async fn test_append_scan_back_and_incremental_read(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> Result<(), TestError> {
     let tmp = tempfile::tempdir()?;
     let table_uri = url::Url::from_directory_path(tmp.path()).map_err(|_| "invalid path")?;
 
@@ -657,8 +677,8 @@ async fn test_append_scan_back_and_incremental_read() -> Result<(), TestError> {
     // v0 create: writes 000.json directly to storage, does not call the catalog.
     create_table(table_uri.as_str(), schema, "delta-kernel-uc-test", true)
         .with_table_properties(get_required_properties_for_disk(TABLE_ID))
-        .build(engine.as_ref(), Box::new(uc_committer(&client)))?
-        .commit(engine.as_ref())?
+        .build_in(&txn_mode, engine.as_ref(), Box::new(uc_committer(&client)))?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
     client.create_table(TABLE_ID)?;
 
@@ -674,17 +694,18 @@ async fn test_append_scan_back_and_incremental_read() -> Result<(), TestError> {
     // v1 append: 3 rows.
     let id_col: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
     let val_col: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c"]));
-    insert_data_with(
-        snap_v0,
-        &engine,
-        vec![id_col, val_col],
-        Box::new(uc_committer(&client)),
-        "WRITE",
-        true,
-        false,
-    )
-    .await?
-    .unwrap_committed();
+    txn_mode
+        .insert_data_with(
+            snap_v0,
+            &engine,
+            vec![id_col, val_col],
+            Box::new(uc_committer(&client)),
+            "WRITE",
+            true,
+            false,
+        )
+        .await?
+        .unwrap_committed();
 
     let snap_v1 = build_snapshot(&client, &engine, &table_uri)?;
     assert_eq!(snap_v1.version(), 1);
@@ -711,17 +732,18 @@ async fn test_append_scan_back_and_incremental_read() -> Result<(), TestError> {
     // Append 2 rows. A scan at v2 should see 5 rows.
     let id_col: ArrayRef = Arc::new(Int32Array::from(vec![4, 5]));
     let val_col: ArrayRef = Arc::new(StringArray::from(vec!["d", "e"]));
-    insert_data_with(
-        snap_v1,
-        &engine,
-        vec![id_col, val_col],
-        Box::new(uc_committer(&client)),
-        "WRITE",
-        true,
-        false,
-    )
-    .await?
-    .unwrap_committed();
+    txn_mode
+        .insert_data_with(
+            snap_v1,
+            &engine,
+            vec![id_col, val_col],
+            Box::new(uc_committer(&client)),
+            "WRITE",
+            true,
+            false,
+        )
+        .await?
+        .unwrap_committed();
 
     let snap_v2 = build_snapshot(&client, &engine, &table_uri)?;
     assert_eq!(snap_v2.version(), 2);

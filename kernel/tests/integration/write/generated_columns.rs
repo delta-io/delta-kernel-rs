@@ -11,10 +11,9 @@ use delta_kernel::transaction::{Transaction, UpdateTableOperation};
 use delta_kernel::{KernelError, KernelResult, Snapshot};
 use rstest::rstest;
 use serde_json::json;
-use test_utils::{
-    add_commit, begin_transaction, begin_transaction_with, create_add_files_metadata, create_table,
-    test_table_setup, test_table_setup_mt,
-};
+use test_utils::rstest_reuse::apply;
+use test_utils::transaction::prelude::*;
+use test_utils::{add_commit, commit_modes, create_table, test_table_setup, test_table_setup_mt};
 use url::Url;
 
 use crate::common::write_utils::get_scan_files;
@@ -83,12 +82,12 @@ async fn write_table(
     .await
 }
 
-fn stage_one_file(txn: &mut Transaction) -> KernelResult<()> {
-    let add = create_add_files_metadata(
-        txn.add_files_schema(),
-        vec![("part-00000.parquet", 1024, 1_000_000, Some(1))],
-    )?;
-    txn.add_files(add);
+fn stage_one_file<M: TransactionTestHelper>(
+    txn_mode: &CommitMode<M>,
+    txn: &mut Transaction<delta_kernel::transaction::UpdateTable, M>,
+) -> KernelResult<()> {
+    let add = txn.add_file_metadata(vec![("part-00000.parquet", 1024, 1_000_000, Some(1))])?;
+    txn.add_files_in(txn_mode, add)?;
     Ok(())
 }
 
@@ -113,9 +112,10 @@ fn generated_column_pairs(generated_columns: &[GeneratedColumn]) -> Vec<(&str, &
         .collect()
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread")]
 async fn snapshot_and_transaction_return_stored_generated_columns_in_schema_order(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(false, true)] checkpoint: bool,
 ) -> delta_kernel::Result<()> {
     let (_tmp, table_path, engine) = test_table_setup_mt()?;
@@ -136,19 +136,20 @@ async fn snapshot_and_transaction_return_stored_generated_columns_in_schema_orde
     let from_snapshot = generated_column_pairs(&snapshot_columns);
     assert_eq!(from_snapshot, EXAMPLE_GENERATED_COLUMNS);
 
-    let mut txn = begin_transaction(snapshot, engine.as_ref())?;
+    let mut txn = txn_mode.begin_transaction(snapshot, engine.as_ref())?;
     let txn_columns = txn.generated_columns()?;
     let from_txn = generated_column_pairs(&txn_columns);
     assert_eq!(from_txn, EXAMPLE_GENERATED_COLUMNS);
 
-    stage_one_file(&mut txn)?;
-    assert_gate_error(txn.commit(engine.as_ref()));
+    stage_one_file(&txn_mode, &mut txn)?;
+    assert_gate_error(txn.commit_in(&txn_mode, engine.as_ref()));
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test]
 async fn column_mapped_and_partitioned_tables_return_logical_names_and_require_ack_for_write_state(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(true, false)] column_mapping: bool,
     #[values(true, false)] partitioned: bool,
 ) -> delta_kernel::Result<()> {
@@ -176,14 +177,15 @@ async fn column_mapped_and_partitioned_tables_return_logical_names_and_require_a
     let from_snapshot = generated_column_pairs(&generated_columns);
     assert_eq!(from_snapshot, EVENT_YEAR);
 
-    let txn = begin_transaction(snapshot, engine.as_ref())?;
+    let txn = txn_mode.begin_transaction(snapshot, engine.as_ref())?;
     assert_gate_error(txn.write_state().map_err(Into::into));
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test]
 async fn write_state_and_commits_require_ack_only_on_tables_with_generated_columns(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(
         GatedOp::CommitWithData,
         GatedOp::RemoveOnlyCommit,
@@ -205,15 +207,15 @@ async fn write_state_and_commits_require_ack_only_on_tables_with_generated_colum
 
     let mut snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
     if op == GatedOp::RemoveOnlyCommit {
-        let mut seed_txn = begin_transaction(snapshot, engine.as_ref())?;
+        let mut seed_txn = txn_mode.begin_transaction(snapshot, engine.as_ref())?;
         seed_txn.ack_generated_columns();
-        stage_one_file(&mut seed_txn)?;
+        stage_one_file(&txn_mode, &mut seed_txn)?;
         snapshot = seed_txn
-            .commit(engine.as_ref())?
+            .commit_in(&txn_mode, engine.as_ref())?
             .unwrap_post_commit_snapshot();
     }
 
-    let mut txn = begin_transaction(snapshot.clone(), engine.as_ref())?;
+    let mut txn = txn_mode.begin_transaction(snapshot.clone(), engine.as_ref())?;
     // Discovery alone must not count as an acknowledgement.
     if discover_first {
         let _generated_columns = txn.generated_columns()?;
@@ -226,13 +228,13 @@ async fn write_state_and_commits_require_ack_only_on_tables_with_generated_colum
         .with_operation_metrics([("numFiles", Some("1"))]);
 
     match op {
-        GatedOp::CommitWithData => stage_one_file(&mut txn)?,
+        GatedOp::CommitWithData => stage_one_file(&txn_mode, &mut txn)?,
         GatedOp::RemoveOnlyCommit => {
             let scan_files = get_scan_files(snapshot, engine.as_ref())?;
             let found_files = !scan_files.is_empty();
             assert!(found_files);
             for scan_file in scan_files {
-                txn.remove_files(scan_file);
+                txn.remove_files_in(&txn_mode, scan_file)?;
             }
         }
         GatedOp::MetadataOnlyCommit | GatedOp::WriteState => {}
@@ -242,7 +244,7 @@ async fn write_state_and_commits_require_ack_only_on_tables_with_generated_colum
             .map(|_write_state| ())
             .map_err(delta_kernel::Error::from)
     } else {
-        txn.commit(engine.as_ref()).map(|committed| {
+        txn.commit_in(&txn_mode, engine.as_ref()).map(|committed| {
             let _committed = committed.unwrap_committed();
         })
     };
@@ -254,9 +256,11 @@ async fn write_state_and_commits_require_ack_only_on_tables_with_generated_colum
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn expressions_without_feature_define_no_generated_columns_and_writes_need_no_ack()
--> delta_kernel::Result<()> {
+async fn expressions_without_feature_define_no_generated_columns_and_writes_need_no_ack(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_tmp, table_path, engine) = test_table_setup()?;
     let table_url = write_table(&table_path, &[], EVENT_YEAR).await?;
 
@@ -264,16 +268,20 @@ async fn expressions_without_feature_define_no_generated_columns_and_writes_need
     let generated_columns = snapshot.generated_columns()?;
     assert!(generated_columns.is_empty());
 
-    let mut txn = begin_transaction(snapshot, engine.as_ref())?;
+    let mut txn = txn_mode.begin_transaction(snapshot, engine.as_ref())?;
     let _write_state = txn.write_state()?;
-    stage_one_file(&mut txn)?;
-    let _committed = txn.commit(engine.as_ref())?.unwrap_committed();
+    stage_one_file(&txn_mode, &mut txn)?;
+    let _committed = txn
+        .commit_in(&txn_mode, engine.as_ref())?
+        .unwrap_committed();
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn protocol_upgrade_turns_existing_expressions_into_generated_columns_that_require_ack()
--> delta_kernel::Result<()> {
+async fn protocol_upgrade_turns_existing_expressions_into_generated_columns_that_require_ack(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_tmp, table_path, engine) = test_table_setup()?;
     let table_url = write_table(&table_path, &[], EVENT_YEAR).await?;
     let before_upgrade = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
@@ -302,17 +310,18 @@ async fn protocol_upgrade_turns_existing_expressions_into_generated_columns_that
     let time_travel_columns = time_travel.generated_columns()?;
     assert!(time_travel_columns.is_empty());
 
-    let mut txn = begin_transaction(incremental, engine.as_ref())?;
-    stage_one_file(&mut txn)?;
-    assert_gate_error(txn.commit(engine.as_ref()));
+    let mut txn = txn_mode.begin_transaction(incremental, engine.as_ref())?;
+    stage_one_file(&txn_mode, &mut txn)?;
+    assert_gate_error(txn.commit_in(&txn_mode, engine.as_ref()));
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::alter_table(UpdateTableOperation::AlterTable, false)]
 #[case::write_with_schema_evolution(UpdateTableOperation::Write, true)]
 #[tokio::test]
 async fn schema_changes_fail_only_on_tables_with_generated_columns(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] operation: UpdateTableOperation,
     #[case] data_change: bool,
     #[values(true, false)] lists_feature: bool,
@@ -328,7 +337,7 @@ async fn schema_changes_fail_only_on_tables_with_generated_columns(
     let table_url = write_table(&table_path, writer_features, generated).await?;
 
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
-    let result = begin_transaction_with(
+    let result = txn_mode.begin_transaction_with(
         snapshot,
         engine.as_ref(),
         operation,
@@ -347,11 +356,12 @@ async fn schema_changes_fail_only_on_tables_with_generated_columns(
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::alter_table(UpdateTableOperation::AlterTable, false)]
 #[case::write_with_schema_evolution(UpdateTableOperation::Write, true)]
 #[tokio::test]
 async fn adding_a_column_with_a_generation_expression_fails(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] operation: UpdateTableOperation,
     #[case] data_change: bool,
     #[values(true, false)] nested: bool,
@@ -375,7 +385,7 @@ async fn adding_a_column_with_a_generation_expression_fails(
     };
 
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
-    let result = begin_transaction_with(
+    let result = txn_mode.begin_transaction_with(
         snapshot,
         engine.as_ref(),
         operation,

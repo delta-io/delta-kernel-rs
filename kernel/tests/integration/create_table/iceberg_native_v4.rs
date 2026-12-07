@@ -10,12 +10,17 @@ use delta_kernel::snapshot::Snapshot;
 use delta_kernel::table_features::{ColumnMappingMode, TableFeature};
 use delta_kernel::transaction::UpdateTableOperation;
 use delta_kernel::transaction::create_table::create_table;
-use test_utils::{read_actions_from_commit, test_table_setup};
+use rstest::rstest;
+use test_utils::rstest_reuse::apply;
+use test_utils::transaction::prelude::*;
+use test_utils::{commit_modes, read_actions_from_commit, test_table_setup};
 use url::Url;
 
-#[test]
-fn test_create_table_iceberg_native_v4_then_commit_root_manifest_only()
--> Result<(), Box<dyn std::error::Error>> {
+#[apply(commit_modes)]
+
+fn test_create_table_iceberg_native_v4_then_commit_root_manifest_only(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = schema_ref! {
         nullable "id": LONG,
@@ -24,8 +29,12 @@ fn test_create_table_iceberg_native_v4_then_commit_root_manifest_only()
 
     create_table(&table_path, schema, "Test/1.0", true)
         .with_table_properties([("delta.enableIcebergNativeV4", "true")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
 
     let snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -83,9 +92,13 @@ fn test_create_table_iceberg_native_v4_then_commit_root_manifest_only()
     };
     let committed = snapshot
         .update_table(UpdateTableOperation::Write, "Test/1.0", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
         .with_root_manifest_file(root_manifest.clone())?
-        .commit(engine.as_ref())?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
     assert_eq!(committed.commit_version(), 1);
 

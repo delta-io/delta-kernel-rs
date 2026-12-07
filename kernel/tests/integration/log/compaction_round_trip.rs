@@ -31,11 +31,13 @@ use serde_json::json;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
 use test_utils::log_compaction::write_compaction_from_commits;
+use test_utils::rstest_reuse::apply;
 use test_utils::table_builder::{FeatureSet, LogState, TestTableBuilder, all_features_cm_name};
+use test_utils::transaction::prelude::*;
 #[cfg(feature = "declarative-plans")]
 use test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
 use test_utils::{
-    JsonReadCapture, add_commit, assert_result_error_with_message, begin_transaction,
+    JsonReadCapture, add_commit, assert_result_error_with_message, commit_modes,
     compacted_log_path_for_versions, into_record_batch, load_test_data, read_scan,
 };
 use url::Url;
@@ -161,9 +163,10 @@ async fn snapshot_replay_and_non_amt_scans_use_compactions(
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread")]
 async fn partial_compaction_preserves_suppression(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(false, true)] checkpoint_prefix: bool,
     #[values(None, Some(1))] deletion_timestamp: Option<i64>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -175,6 +178,7 @@ async fn partial_compaction_preserves_suppression(
                 .with_property("delta.setTransactionRetentionDuration", "interval 1 day"),
         )
         .build()?;
+    let txn_mode = txn_mode.for_store(table.store().clone());
     let (engine, reads) = test_engine(table.store().clone(), 1);
     let files = table.store().list(None).try_collect::<Vec<_>>().await?;
     let data_path = &files
@@ -187,8 +191,12 @@ async fn partial_compaction_preserves_suppression(
         .update_table(UpdateTableOperation::Write, "test", true)
         .with_domain_metadata("test", "old")
         .with_transaction_id("app", 1)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_post_commit_snapshot();
     if checkpoint_prefix {
         prefix.checkpoint(engine.as_ref(), None)?;
@@ -499,12 +507,16 @@ async fn checkpoint_hint_behavior_with_compaction(
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn compaction_cannot_advance_latest_version() -> Result<(), Box<dyn std::error::Error>> {
+async fn compaction_cannot_advance_latest_version(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(3))
         .with_schema(schema_ref! { nullable "id": INTEGER })
         .build()?;
+    let txn_mode = txn_mode.for_store(table.store().clone());
     let (engine, reads) = test_engine(table.store().clone(), 1);
     let baseline = Snapshot::builder_for(table.table_root()).build(engine.as_ref())?;
     let expected = scan_results(baseline.clone(), engine.clone())?;
@@ -525,8 +537,9 @@ async fn compaction_cannot_advance_latest_version() -> Result<(), Box<dyn std::e
             .iter()
             .any(|p| p.path().ends_with(".compacted.json"))
     );
-    let committed = begin_transaction(snapshot, engine.as_ref())?
-        .commit(engine.as_ref())?
+    let committed = txn_mode
+        .begin_transaction(snapshot, engine.as_ref())?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
     assert_eq!(committed.commit_version(), 4);
     assert_eq!(
@@ -540,9 +553,10 @@ async fn compaction_cannot_advance_latest_version() -> Result<(), Box<dyn std::e
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread")]
 async fn compaction_without_adds_preserves_state(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values("domain", "transaction", "removal", "empty")] action: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let table = TestTableBuilder::new()
@@ -550,10 +564,11 @@ async fn compaction_without_adds_preserves_state(
         .with_schema(schema_ref! { nullable "id": INTEGER })
         .with_features(FeatureSet::new().domain_metadata())
         .build()?;
+    let txn_mode = txn_mode.for_store(table.store().clone());
     let (engine, reads) = test_engine(table.store().clone(), 1);
     let mut snapshot = Snapshot::builder_for(table.table_root()).build(engine.as_ref())?;
     for version in 1..=3 {
-        let mut txn = begin_transaction(snapshot.clone(), engine.as_ref())?;
+        let mut txn = txn_mode.begin_transaction(snapshot.clone(), engine.as_ref())?;
         match action {
             "transaction" => txn = txn.with_transaction_id("app".into(), version),
             "domain" => txn = txn.with_domain_metadata("app.config".into(), version.to_string()),
@@ -563,13 +578,15 @@ async fn compaction_without_adds_preserves_state(
                     .build()?
                     .scan_metadata(engine.as_ref())?
                 {
-                    txn.remove_files(batch?.scan_files);
+                    txn.remove_files_in(&txn_mode, batch?.scan_files)?;
                 }
             }
             "empty" => (),
             _ => panic!("unknown action"),
         }
-        snapshot = txn.commit(engine.as_ref())?.unwrap_post_commit_snapshot();
+        snapshot = txn
+            .commit_in(&txn_mode, engine.as_ref())?
+            .unwrap_post_commit_snapshot();
     }
     let expected_rows = scan_results(snapshot.clone(), engine.clone())?;
     if action == "removal" {
@@ -751,9 +768,10 @@ async fn commit_consumers_preserve_history_with_compaction()
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread")]
 async fn compaction_preserves_schema_changes(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values("none", "name", "id")] column_mapping: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let table = TestTableBuilder::new()
@@ -761,6 +779,7 @@ async fn compaction_preserves_schema_changes(
         .with_features(FeatureSet::new().column_mapping(column_mapping))
         .with_schema(schema_ref! { nullable "id": INTEGER })
         .build()?;
+    let txn_mode = txn_mode.for_store(table.store().clone());
     let (engine, reads) = test_engine(table.store().clone(), 1);
     let old = Snapshot::builder_for(table.table_root()).build(engine.as_ref())?;
     let mut latest = old.clone();
@@ -771,8 +790,12 @@ async fn compaction_preserves_schema_changes(
         latest = latest
             .update_table(UpdateTableOperation::AlterTable, "test", false)
             .add_column(field)
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-            .commit(engine.as_ref())?
+            .build_in(
+                &txn_mode,
+                engine.as_ref(),
+                Box::new(FileSystemCommitter::new()),
+            )?
+            .commit_in(&txn_mode, engine.as_ref())?
             .unwrap_post_commit_snapshot();
     }
     let expected = scan_results(latest.clone(), engine.clone())?;

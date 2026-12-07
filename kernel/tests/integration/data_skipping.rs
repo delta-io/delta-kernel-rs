@@ -38,10 +38,11 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
+use test_utils::rstest_reuse::apply;
+use test_utils::transaction::prelude::*;
 use test_utils::{
-    CapturingReporter, add_commit, create_table_and_load_snapshot,
-    install_thread_local_metrics_reporter, into_record_batch, test_table_setup_mt,
-    write_batch_to_table,
+    CapturingReporter, add_commit, commit_modes, install_thread_local_metrics_reporter,
+    into_record_batch, test_table_setup_mt,
 };
 use url::Url;
 
@@ -82,16 +83,21 @@ fn long_batch(schema: &SchemaRef, c0_start: i64, rows: i64) -> RecordBatch {
 /// Creates a fresh table with `dataSkippingNumIndexedCols=2`, writes three add-files with
 /// disjoint `c0`/`c1` ranges, then checkpoints. Returns `(temp_dir, table_path, engine)`.
 /// The `temp_dir` keeps the on-disk table alive for the duration of the test.
-async fn build_capped_table_with_checkpoint()
--> Result<(tempfile::TempDir, String, Arc<TestEngine>), Box<dyn std::error::Error>> {
+async fn build_capped_table_with_checkpoint<M: TransactionTestHelper>(
+    txn_mode: &CommitMode<M>,
+) -> Result<(tempfile::TempDir, String, Arc<TestEngine>), Box<dyn std::error::Error>> {
     let schema = capped_schema();
     let (tmp_dir, table_path, engine) = test_table_setup_mt()?;
     let table_url = Url::from_directory_path(&table_path)
         .map_err(|_| "table_path should be a valid file URL")?;
     // `create_table_and_load_snapshot` rejects `delta.dataSkippingNumIndexedCols` at CREATE
     // TABLE time, so backfill it via a v0-rewrite metadata commit.
-    let snapshot =
-        create_table_and_load_snapshot(&table_path, schema.clone(), engine.as_ref(), &[])?;
+    let snapshot = txn_mode.create_table_and_load_snapshot(
+        &table_path,
+        schema.clone(),
+        engine.as_ref(),
+        &[],
+    )?;
     let mut snapshot = set_table_properties(
         &table_path,
         &table_url,
@@ -104,13 +110,14 @@ async fn build_capped_table_with_checkpoint()
     // file B: c0 in [50, 59], c1 in [150, 159]
     // file C: c0 in [100, 109], c1 in [200, 209]
     for c0_start in [10, 50, 100] {
-        snapshot = write_batch_to_table(
-            &snapshot,
-            engine.as_ref(),
-            long_batch(&schema, c0_start, 10),
-            HashMap::new(),
-        )
-        .await?;
+        snapshot = txn_mode
+            .write_batch_to_table(
+                &snapshot,
+                engine.as_ref(),
+                long_batch(&schema, c0_start, 10),
+                HashMap::new(),
+            )
+            .await?;
     }
 
     snapshot.checkpoint(engine.as_ref(), None)?;
@@ -203,45 +210,49 @@ fn surviving_paths(
 //   file C: c0 in [100, 109], c1 in [200, 209]
 //   c2/c3/c4: past-cap, no stats.
 
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn all_in_cap_prunes(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(false, true)] use_parallel: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (_tmp_dir, table_path, engine) = build_capped_table_with_checkpoint().await?;
+    let (_tmp_dir, table_path, engine) = build_capped_table_with_checkpoint(&txn_mode).await?;
     let pred = Arc::new(Pred::from_expr(expr!(col("c0") > 60i64)));
     assert_eq!(surviving_files(&table_path, engine, pred, use_parallel)?, 1);
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn all_in_cap_keeps_all(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(false, true)] use_parallel: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (_tmp_dir, table_path, engine) = build_capped_table_with_checkpoint().await?;
+    let (_tmp_dir, table_path, engine) = build_capped_table_with_checkpoint(&txn_mode).await?;
     let pred = Arc::new(Pred::from_expr(expr!(col("c0") > 0i64)));
     assert_eq!(surviving_files(&table_path, engine, pred, use_parallel)?, 3);
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn all_past_cap_keeps_all(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(false, true)] use_parallel: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (_tmp_dir, table_path, engine) = build_capped_table_with_checkpoint().await?;
+    let (_tmp_dir, table_path, engine) = build_capped_table_with_checkpoint(&txn_mode).await?;
     let pred = Arc::new(Pred::from_expr(expr!(col("c4") > 1_000_000i64)));
     assert_eq!(surviving_files(&table_path, engine, pred, use_parallel)?, 3);
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mixed_and_in_cap_prunes(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(false, true)] use_parallel: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (_tmp_dir, table_path, engine) = build_capped_table_with_checkpoint().await?;
+    let (_tmp_dir, table_path, engine) = build_capped_table_with_checkpoint(&txn_mode).await?;
     // c0 > 60 prunes files A and B; c4 > 50 is past-cap and folds to NULL.
     // AND(false, NULL) = false keeps the prune; AND(true, NULL) = NULL keeps file C.
     let pred = Arc::new(Pred::from_expr(expr!(and(
@@ -252,12 +263,13 @@ async fn mixed_and_in_cap_prunes(
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mixed_or_keeps_all(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(false, true)] use_parallel: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (_tmp_dir, table_path, engine) = build_capped_table_with_checkpoint().await?;
+    let (_tmp_dir, table_path, engine) = build_capped_table_with_checkpoint(&txn_mode).await?;
     // c0 > 1000 would prune all 3 by max; c4 > 50 is past-cap and folds to NULL.
     // OR(false, NULL) = NULL keeps every file.
     let pred = Arc::new(Pred::from_expr(expr!(or(
@@ -268,12 +280,13 @@ async fn mixed_or_keeps_all(
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn boundary_c1_prunes_all(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(false, true)] use_parallel: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (_tmp_dir, table_path, engine) = build_capped_table_with_checkpoint().await?;
+    let (_tmp_dir, table_path, engine) = build_capped_table_with_checkpoint(&txn_mode).await?;
     // c1 max across files is 209 < 250 so the in-cap arm rules out everything.
     // c2 > 50 is past-cap and folds to NULL; AND(false, NULL) = false everywhere.
     let pred = Arc::new(Pred::from_expr(expr!(and(
@@ -289,24 +302,30 @@ async fn boundary_c1_prunes_all(
 /// Files are written under the default cap, then the read cap is lowered. With `checkpoint`, a
 /// checkpoint is written after lowering the cap: the default `writeStatsAsJson` preserves the
 /// original `add.stats` verbatim, so the past-cap stats survive into the checkpoint.
-async fn build_table_with_past_cap_stats(
+async fn build_table_with_past_cap_stats<M: TransactionTestHelper>(
+    txn_mode: &CommitMode<M>,
     checkpoint: bool,
 ) -> Result<(tempfile::TempDir, String, Arc<TestEngine>), Box<dyn std::error::Error>> {
     let schema = capped_schema();
     let (tmp_dir, table_path, engine) = test_table_setup_mt()?;
     let table_url = Url::from_directory_path(&table_path)
         .map_err(|_| "table_path should be a valid file URL")?;
-    let mut snapshot =
-        create_table_and_load_snapshot(&table_path, schema.clone(), engine.as_ref(), &[])?;
+    let mut snapshot = txn_mode.create_table_and_load_snapshot(
+        &table_path,
+        schema.clone(),
+        engine.as_ref(),
+        &[],
+    )?;
     // Write c2 values 10, 50, and 100 while the default cap records all column stats.
     for c0_start in [10, 50, 100] {
-        snapshot = write_batch_to_table(
-            &snapshot,
-            engine.as_ref(),
-            long_batch(&schema, c0_start, 10),
-            HashMap::new(),
-        )
-        .await?;
+        snapshot = txn_mode
+            .write_batch_to_table(
+                &snapshot,
+                engine.as_ref(),
+                long_batch(&schema, c0_start, 10),
+                HashMap::new(),
+            )
+            .await?;
     }
     // Lower the read cap without rewriting the existing Add stats.
     let snapshot = set_table_properties(
@@ -410,7 +429,7 @@ fn read_stats_parsed_output(
 }
 
 /// Verifies that `stats_parsed` contains a past-cap column and its per-file values.
-#[rstest]
+#[apply(commit_modes)]
 #[case::extra_only_via_all(
     StatsOptions::all_struct_with_extra_indexed(vec![column_name!("c2")]),
     &["c0", "c1", "c2"],
@@ -425,10 +444,11 @@ fn read_stats_parsed_output(
 )]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn past_cap_column_surfaces_in_stats_parsed_output(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] stats: StatsOptions,
     #[case] expected_min_fields: &[&str],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (_tmp_dir, table_path, engine) = build_table_with_past_cap_stats(false).await?;
+    let (_tmp_dir, table_path, engine) = build_table_with_past_cap_stats(&txn_mode, false).await?;
     let url = delta_kernel::try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(url).build(engine.as_ref())?;
     let scan = snapshot.scan_builder().with_stats(stats).build()?;
@@ -440,11 +460,12 @@ async fn past_cap_column_surfaces_in_stats_parsed_output(
 }
 
 /// The checkpoint case verifies JSON recovery when struct stats omit the past-cap column.
-#[rstest]
+#[apply(commit_modes)]
 #[case::json_commits(false)]
 #[case::checkpoint(true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn past_cap_stats_column_enables_pruning(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] checkpoint: bool,
     #[values(false, true)] use_parallel: bool,
     // Both entry points add requested physical stats columns: `All`'s
@@ -455,7 +476,8 @@ async fn past_cap_stats_column_enables_pruning(
     )]
     bypass_stats: StatsOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (_tmp_dir, table_path, engine) = build_table_with_past_cap_stats(checkpoint).await?;
+    let (_tmp_dir, table_path, engine) =
+        build_table_with_past_cap_stats(&txn_mode, checkpoint).await?;
     let predicate = || Arc::new(Pred::from_expr(expr!(col("c2") > 60i64)));
 
     let default_survivors = surviving_paths_with_stats(
@@ -481,26 +503,32 @@ async fn past_cap_stats_column_enables_pruning(
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn extra_indexed_file_missing_the_stat_is_never_pruned(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(false, true)] use_parallel: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let schema = capped_schema();
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
     let table_url = Url::from_directory_path(&table_path)
         .map_err(|_| "table_path should be a valid file URL")?;
-    let mut snapshot =
-        create_table_and_load_snapshot(&table_path, schema.clone(), engine.as_ref(), &[])?;
+    let mut snapshot = txn_mode.create_table_and_load_snapshot(
+        &table_path,
+        schema.clone(),
+        engine.as_ref(),
+        &[],
+    )?;
     // Write two files while c2 remains indexed.
     for c0_start in [10, 100] {
-        snapshot = write_batch_to_table(
-            &snapshot,
-            engine.as_ref(),
-            long_batch(&schema, c0_start, 10),
-            HashMap::new(),
-        )
-        .await?;
+        snapshot = txn_mode
+            .write_batch_to_table(
+                &snapshot,
+                engine.as_ref(),
+                long_batch(&schema, c0_start, 10),
+                HashMap::new(),
+            )
+            .await?;
     }
     // Lower the cap before the third write so that file omits c2 stats.
     snapshot = set_table_properties(
@@ -510,13 +538,14 @@ async fn extra_indexed_file_missing_the_stat_is_never_pruned(
         snapshot.version(),
         &[("delta.dataSkippingNumIndexedCols", "2")],
     )?;
-    write_batch_to_table(
-        &snapshot,
-        engine.as_ref(),
-        long_batch(&schema, 10, 10),
-        HashMap::new(),
-    )
-    .await?;
+    txn_mode
+        .write_batch_to_table(
+            &snapshot,
+            engine.as_ref(),
+            long_batch(&schema, 10, 10),
+            HashMap::new(),
+        )
+        .await?;
 
     let survivors = surviving_paths_with_stats(
         &table_path,
@@ -550,7 +579,8 @@ fn timestamp_stats_schema() -> SchemaRef {
 /// Creates a `timestamp_stats_schema` table and returns the pieces needed to inject raw commits:
 /// `(tmp_dir, table_path, engine, table_url, store)`.
 #[allow(clippy::type_complexity)]
-fn timestamp_stats_table_setup(
+fn timestamp_stats_table_setup<M: TransactionTestHelper>(
+    txn_mode: &CommitMode<M>,
     properties: &[(&str, &str)],
 ) -> Result<
     (
@@ -563,7 +593,7 @@ fn timestamp_stats_table_setup(
     Box<dyn std::error::Error>,
 > {
     let (tmp_dir, table_path, engine) = test_table_setup_mt()?;
-    create_table_and_load_snapshot(
+    txn_mode.create_table_and_load_snapshot(
         &table_path,
         timestamp_stats_schema(),
         engine.as_ref(),
@@ -618,12 +648,14 @@ fn commit_with_remove(version: u64, path: &str, deletion_timestamp: i64) -> Stri
     format!("{commit_info}\n{remove}")
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn extended_year_timestamp_stats_dont_collapse_skipping(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(false, true)] use_parallel: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (_tmp_dir, table_path, engine, table_url, store) = timestamp_stats_table_setup(&[])?;
+    let (_tmp_dir, table_path, engine, table_url, store) =
+        timestamp_stats_table_setup(&txn_mode, &[])?;
     let table_url_string = table_url.to_string();
 
     // Co-locate the malformed `file_B` with a valid `file_D` (Sep 2024, out of predicate
@@ -746,15 +778,18 @@ async fn extended_year_timestamp_stats_dont_collapse_skipping(
 ///           bad stats had blanked the whole v1 batch during checkpoint write.
 ///   file_C: would-survive predicate via JSON `parse_json`, but the v3 Remove suppresses
 ///           it during log replay.
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn extended_year_timestamp_round_trip_via_checkpoint_and_remove(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(false, true)] use_parallel: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // writeStatsAsStruct makes the checkpoint materialize stats_parsed, the column where the
     // safe-cast result lands.
-    let (_tmp_dir, table_path, engine, table_url, store) =
-        timestamp_stats_table_setup(&[("delta.checkpoint.writeStatsAsStruct", "true")])?;
+    let (_tmp_dir, table_path, engine, table_url, store) = timestamp_stats_table_setup(
+        &txn_mode,
+        &[("delta.checkpoint.writeStatsAsStruct", "true")],
+    )?;
     let table_url_string = table_url.to_string();
 
     // v1: file_A + file_B + file_E in one commit. The shared batch is what makes the
@@ -860,7 +895,7 @@ async fn extended_year_timestamp_round_trip_via_checkpoint_and_remove(
 /// The lower-bound cases are the ones that exercise `adjust_scalar_for_max_stat_truncation`: a
 /// `>=` bound between the stored (truncated) max `.307000` and the real max `.307735` compares
 /// against the max stat, and without the 999us widening the file is wrongly pruned.
-#[rstest]
+#[apply(commit_modes)]
 // Upper bound inside the truncated range.
 #[case::upper_bound_within_range(timestamp_pred(Pred::le, 1_783_007_755_299_000), 1)]
 // Upper bound in the tail below the real max but above the truncated min.
@@ -876,11 +911,13 @@ async fn extended_year_timestamp_round_trip_via_checkpoint_and_remove(
 #[case::lower_bound_past_tail(timestamp_pred(Pred::ge, 1_783_007_755_400_000), 0)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn millisecond_truncated_timestamp_stats_dont_overprune(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] predicate: PredicateRef,
     #[case] expected_survivors: usize,
     #[values(false, true)] use_parallel: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (_tmp_dir, table_path, engine, table_url, store) = timestamp_stats_table_setup(&[])?;
+    let (_tmp_dir, table_path, engine, table_url, store) =
+        timestamp_stats_table_setup(&txn_mode, &[])?;
 
     // Real values span [.298677, .307735]; a protocol-conforming writer floors the stats to
     // [.298, .307].
@@ -913,7 +950,7 @@ async fn millisecond_truncated_timestamp_stats_dont_overprune(
 
 /// Replace table may change partition and data column types. A scan after replacement should
 /// remain compatible with the old addFiles.
-#[rstest]
+#[apply(commit_modes)]
 #[case::partition(
     Arc::new(Pred::from_expr(expr!(col("part") == 1i64))),
     &["new-1.parquet"],
@@ -934,6 +971,7 @@ async fn millisecond_truncated_timestamp_stats_dont_overprune(
 )]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scan_with_replace_table_schema_change(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] predicate: PredicateRef,
     #[case] expected_paths: &[&str],
     #[case] expected_active_files: u64,
@@ -951,8 +989,12 @@ async fn scan_with_replace_table_schema_change(
     create_table(&table_path, old_schema, "Test/1.0", true)
         .with_data_layout(DataLayout::partitioned(["part"]))
         .with_table_properties([("delta.feature.v2Checkpoint", "supported")])
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_post_commit_snapshot();
 
     let store: Arc<delta_kernel::object_store::DynObjectStore> = Arc::new(LocalFileSystem::new());
@@ -1219,9 +1261,10 @@ fn commit_with_ts_partitioned_adds(version: u64, adds: &[(&str, &str)]) -> Strin
     lines.join("\n")
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn partition_pruning_honors_rfc3339_offset_partition_values(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(false, true)] use_parallel: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
@@ -1231,8 +1274,12 @@ async fn partition_pruning_honors_rfc3339_offset_partition_values(
     };
     create_table(&table_path, schema, "Test/1.0", true)
         .with_data_layout(DataLayout::partitioned(["ts"]))
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
 
     // v1: adds in the style of an offset-emitting foreign writer. Pruning never opens data
@@ -1278,7 +1325,7 @@ async fn partition_pruning_honors_rfc3339_offset_partition_values(
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::year_month(
     DataType::INTERVAL_YEAR_MONTH,
     Scalar::interval_year_month(12, IntervalYearToMonthType::IntervalYearToMonth).unwrap(),
@@ -1359,6 +1406,7 @@ async fn partition_pruning_honors_rfc3339_offset_partition_values(
 )]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interval_partition_values_do_not_prune_files(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] interval: DataType,
     #[case] predicate_value: Scalar,
     #[case] first_value: Scalar,
@@ -1372,28 +1420,34 @@ async fn interval_partition_values_do_not_prune_files(
     };
     let mut snapshot = create_table(&table_path, schema, "Test/1.0", true)
         .with_data_layout(DataLayout::partitioned(["period"]))
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_post_commit_snapshot();
     let data_schema = schema! { nullable "v": LONG };
     let batch = RecordBatch::try_new(
         Arc::new((&data_schema).try_into_arrow()?),
         vec![Arc::new(Int64Array::from(vec![1]))],
     )?;
-    snapshot = write_batch_to_table(
-        &snapshot,
-        engine.as_ref(),
-        batch.clone(),
-        HashMap::from([("period".to_string(), first_value)]),
-    )
-    .await?;
-    let _snapshot = write_batch_to_table(
-        &snapshot,
-        engine.as_ref(),
-        batch,
-        HashMap::from([("period".to_string(), second_value)]),
-    )
-    .await?;
+    snapshot = txn_mode
+        .write_batch_to_table(
+            &snapshot,
+            engine.as_ref(),
+            batch.clone(),
+            HashMap::from([("period".to_string(), first_value)]),
+        )
+        .await?;
+    let _snapshot = txn_mode
+        .write_batch_to_table(
+            &snapshot,
+            engine.as_ref(),
+            batch,
+            HashMap::from([("period".to_string(), second_value)]),
+        )
+        .await?;
 
     let predicate = Arc::new(Pred::from_expr(expr!(
         col("period") == lit(predicate_value)
@@ -1447,7 +1501,7 @@ fn value_stats_json(num_records: i64, null_count: i64, bounds: Option<(i64, i64)
     )
 }
 
-#[rstest]
+#[apply(commit_modes)]
 // Two representative operators: `=` exercises the direct null-intolerant arm of
 // `eval_sql_where` and `!=` the NOT-wrapped arm. The not-all-null guard is operator-agnostic, and
 // the unit test `test_all_null_pruning_all_comparison_ops` covers all six operators at the rewrite
@@ -1456,6 +1510,7 @@ fn value_stats_json(num_records: i64, null_count: i64, bounds: Option<(i64, i64)
 #[case::ne(Pred::from_expr(expr!(col("value") != 5i64)))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn all_null_files_pruned_regardless_of_source(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] predicate: Pred,
     #[values(
         AllNullSource::CommitOnly,
@@ -1480,7 +1535,12 @@ async fn all_null_files_pruned_regardless_of_source(
         ],
         AllNullSource::CommitOnly | AllNullSource::CheckpointJsonStats => &[],
     };
-    let _ = create_table_and_load_snapshot(&table_path, schema, engine.as_ref(), table_properties)?;
+    let _ = txn_mode.create_table_and_load_snapshot(
+        &table_path,
+        schema,
+        engine.as_ref(),
+        table_properties,
+    )?;
     let store: Arc<delta_kernel::object_store::DynObjectStore> = Arc::new(LocalFileSystem::new());
     let table_url = Url::from_directory_path(&table_path)
         .map_err(|_| "table_path should be a valid file URL")?;

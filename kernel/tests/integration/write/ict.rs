@@ -11,10 +11,13 @@ use delta_kernel::object_store::path::Path;
 use delta_kernel::object_store::{DynObjectStore, ObjectStoreExt as _};
 use delta_kernel::schema::SchemaRef;
 use delta_kernel::transaction::CommitResult;
+use rstest::rstest;
 use tempfile::TempDir;
 use test_utils::delta_kernel_default_engine::DefaultEngine;
 use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
-use test_utils::{engine_store_setup, load_and_begin_transaction_with};
+use test_utils::rstest_reuse::apply;
+use test_utils::transaction::prelude::*;
+use test_utils::{commit_modes, engine_store_setup};
 use url::Url;
 
 use crate::common::write_utils::get_simple_int_schema;
@@ -54,8 +57,9 @@ async fn get_ict_at_version(
 
 /// Helper function to generate a simple data file and add it to the transaction
 /// This simplifies repetitive data generation in tests
-async fn generate_and_add_data_file(
-    txn: &mut delta_kernel::transaction::Transaction,
+async fn generate_and_add_data_file<M: TransactionTestHelper>(
+    txn_mode: &CommitMode<M>,
+    txn: &mut delta_kernel::transaction::Transaction<delta_kernel::transaction::UpdateTable, M>,
     engine: &DefaultEngine<TokioBackgroundExecutor>,
     schema: SchemaRef,
     values: Vec<i32>,
@@ -69,12 +73,15 @@ async fn generate_and_add_data_file(
     let file_meta = engine
         .write_parquet(&ArrowEngineData::new(data), &write_context)
         .await?;
-    txn.add_files(file_meta);
+    txn.add_files_in(txn_mode, file_meta)?;
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn test_ict_commit_e2e() -> Result<(), Box<dyn std::error::Error>> {
+async fn test_ict_commit_e2e(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let _ = tracing_subscriber::fmt::try_init();
 
     // create a simple table: one int column named 'number' with ICT enabled
@@ -108,7 +115,7 @@ async fn test_ict_commit_e2e() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    let mut txn = load_and_begin_transaction_with(
+    let mut txn = txn_mode.load_and_begin_transaction_with(
         table_url.clone(),
         &engine,
         delta_kernel::transaction::UpdateTableOperation::Write,
@@ -118,10 +125,10 @@ async fn test_ict_commit_e2e() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     // Add some data
-    generate_and_add_data_file(&mut txn, &engine, schema.clone(), vec![1, 2, 3]).await?;
+    generate_and_add_data_file(&txn_mode, &mut txn, &engine, schema.clone(), vec![1, 2, 3]).await?;
 
     // First commit
-    let commit_result = txn.commit(&engine)?;
+    let commit_result = txn.commit_in(&txn_mode, &engine)?;
     match commit_result {
         CommitResult::Committed(committed) => {
             assert_eq!(
@@ -159,7 +166,7 @@ async fn test_ict_commit_e2e() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    let mut txn2 = load_and_begin_transaction_with(
+    let mut txn2 = txn_mode.load_and_begin_transaction_with(
         table_url.clone(),
         &engine,
         delta_kernel::transaction::UpdateTableOperation::Write,
@@ -169,10 +176,10 @@ async fn test_ict_commit_e2e() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     // Add more data
-    generate_and_add_data_file(&mut txn2, &engine, schema, vec![4, 5, 6]).await?;
+    generate_and_add_data_file(&txn_mode, &mut txn2, &engine, schema, vec![4, 5, 6]).await?;
 
     // Second commit
-    let commit_result2 = txn2.commit(&engine)?;
+    let commit_result2 = txn2.commit_in(&txn_mode, &engine)?;
     match commit_result2 {
         CommitResult::Committed(committed) => {
             assert_eq!(

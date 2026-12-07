@@ -29,11 +29,13 @@ use delta_kernel::{KernelError, KernelResult, Snapshot};
 use rstest::rstest;
 use serde_json::json;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
+use test_utils::rstest_reuse::apply;
 #[cfg(feature = "internal-api")]
 use test_utils::table_builder::{FeatureSet, LastCheckpointHintState};
+use test_utils::transaction::prelude::*;
 use test_utils::{
-    CapturingReporter, CountingReporter, SnapshotCompletionStatus, delta_path_for_version,
-    insert_data, install_thread_local_metrics_reporter, test_table_setup, test_table_setup_mt,
+    CapturingReporter, CountingReporter, SnapshotCompletionStatus, commit_modes, delta_path_for_version,
+    install_thread_local_metrics_reporter, test_table_setup, test_table_setup_mt,
 };
 use url::Url;
 
@@ -469,8 +471,11 @@ fn snapshot_at_checkpoint_tip_emits_expected_metrics() -> delta_kernel::Result<(
 // ============================================================================
 
 /// Snapshot loading reads the listed compaction in place of the commits it covers.
+#[apply(commit_modes)]
 #[tokio::test]
-async fn snapshot_with_log_compaction_emits_expected_metrics() -> delta_kernel::Result<()> {
+async fn snapshot_with_log_compaction_emits_expected_metrics(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let table = TestTableBuilder::new()
         .with_log_state(LogState::with_latest_version(2).with_compaction_ranges([(0, 2)]))
         .with_schema(simple_schema())
@@ -481,7 +486,8 @@ async fn snapshot_with_log_compaction_emits_expected_metrics() -> delta_kernel::
     let setup_engine = Arc::new(DefaultEngineBuilder::new(store.clone()).build());
 
     // commit 3: tail commit after the compaction
-    insert_rows(&table_url, &setup_engine, 3, 1).await?;
+    let txn_mode = txn_mode.for_store(store.clone());
+    insert_rows(&txn_mode, &table_url, &setup_engine, 3, 1).await?;
 
     let (engine, reporter, _guard) = measuring_engine(store);
     let _snap = Snapshot::builder_for(table.table_root()).build(&engine)?;
@@ -561,11 +567,12 @@ async fn snapshot_with_crc_at_target_version_skips_json_replay() -> delta_kernel
 ///
 /// `write_checksum` needs stats from a post-commit snapshot, so this uses `create_table` ->
 /// `post_commit_snapshot` -> `write_checksum` to write the CRC at v0.
-#[rstest]
+#[apply(commit_modes)]
 #[case::disabled(IncrementalReplay::Disabled, None)]
 #[case::unlimited(IncrementalReplay::Unlimited, Some(2))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn crc_at_prior_version_roots_replay_at_crc_for_both_modes(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] mode: IncrementalReplay,
     #[case] expected_crc_version: Option<u64>,
 ) -> delta_kernel::Result<()> {
@@ -574,8 +581,12 @@ async fn crc_at_prior_version_roots_replay_at_crc_for_both_modes(
 
     // commit 0: create table, then write its CRC (write_checksum needs the post-commit CRC).
     let create_committed = create_table(&table_path, simple_schema(), "Test/1.0", true)
-        .build(setup_engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(setup_engine.as_ref())?
+        .build_in(
+            &txn_mode,
+            setup_engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, setup_engine.as_ref())?
         .unwrap_committed();
     create_committed
         .post_commit_snapshot()
@@ -589,13 +600,14 @@ async fn crc_at_prior_version_roots_replay_at_crc_for_both_modes(
         .expect("post-commit snapshot")
         .clone();
     for val in [1i32, 2] {
-        let c = insert_data(
-            snap,
-            &setup_engine,
-            vec![Arc::new(Int32Array::from(vec![val]))],
-        )
-        .await?
-        .unwrap_committed();
+        let c = txn_mode
+            .insert_data(
+                snap,
+                &setup_engine,
+                vec![Arc::new(Int32Array::from(vec![val]))],
+            )
+            .await?
+            .unwrap_committed();
         snap = c
             .post_commit_snapshot()
             .expect("post-commit snapshot")
@@ -704,7 +716,8 @@ fn get_domain_metadata_when_no_latest_crc_incurs_additional_log_replay() -> delt
 
 // Creates a table with clustering and rowTracking enabled (two system domain metadatas), plus a
 // user domain metadata and a SetTransaction.
-async fn setup_table_with_dms_and_set_txns(
+async fn setup_table_with_dms_and_set_txns<M: TransactionTestHelper>(
+    txn_mode: &CommitMode<M>,
     write_crc: bool,
 ) -> delta_kernel::Result<(Url, tempfile::TempDir)> {
     let (temp_dir, table_path, engine) = test_table_setup()?;
@@ -715,16 +728,16 @@ async fn setup_table_with_dms_and_set_txns(
     let snap_v0 = create_table(&table_path, simple_schema(), "Test/1.0", true)
         .with_table_properties(properties)
         .with_data_layout(DataLayout::clustered(["id"]))
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build_in(txn_mode, engine.as_ref(), committer())?
+        .commit_in(txn_mode, engine.as_ref())?
         .unwrap_post_commit_snapshot();
 
     let snap_v1 = snap_v0
         .update_table(UpdateTableOperation::Write, "test-engine", true)
         .with_domain_metadata("myapp.config".to_string(), "v1".to_string())
         .with_transaction_id("my-app", 1)
-        .build(engine.as_ref(), committer())?
-        .commit(engine.as_ref())?
+        .build_in(txn_mode, engine.as_ref(), committer())?
+        .commit_in(txn_mode, engine.as_ref())?
         .unwrap_post_commit_snapshot();
 
     if write_crc {
@@ -733,14 +746,15 @@ async fn setup_table_with_dms_and_set_txns(
     Ok((table_url, temp_dir))
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::log_replay(false)]
 #[case::crc_cache(true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn write_transaction_loads_domain_metadata_internally(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] with_crc: bool,
 ) -> delta_kernel::Result<()> {
-    let (table_url, _temp_dir) = setup_table_with_dms_and_set_txns(with_crc).await?;
+    let (table_url, _temp_dir) = setup_table_with_dms_and_set_txns(&txn_mode, with_crc).await?;
 
     let (engine, reporter, _guard) = measuring_engine(Arc::new(LocalFileSystem::new()));
     let engine = Arc::new(engine);
@@ -748,7 +762,8 @@ async fn write_transaction_loads_domain_metadata_internally(
 
     // Isolate the transaction's internal loads from the snapshot build.
     reporter.reset();
-    insert_data(snap, &engine, vec![Arc::new(Int32Array::from(vec![1]))])
+    txn_mode
+        .insert_data(snap, &engine, vec![Arc::new(Int32Array::from(vec![1]))])
         .await?
         .unwrap_post_commit_snapshot();
 
@@ -763,14 +778,15 @@ async fn write_transaction_loads_domain_metadata_internally(
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::log_replay(false)]
 #[case::crc_cache(true)]
 #[tokio::test]
 async fn get_app_id_version_load_emits_loaded_metric(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] with_crc: bool,
 ) -> delta_kernel::Result<()> {
-    let (table_url, _temp_dir) = setup_table_with_dms_and_set_txns(with_crc).await?;
+    let (table_url, _temp_dir) = setup_table_with_dms_and_set_txns(&txn_mode, with_crc).await?;
 
     let (engine, reporter, _guard) = measuring_engine(Arc::new(LocalFileSystem::new()));
     let snap = Snapshot::builder_for(table_url).build(&engine)?;
@@ -799,14 +815,15 @@ async fn get_app_id_version_load_emits_loaded_metric(
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::log_replay(false)]
 #[case::crc_cache(true)]
 #[tokio::test]
 async fn get_domain_metadata_load_emits_loaded_metric(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] with_crc: bool,
 ) -> delta_kernel::Result<()> {
-    let (table_url, _temp_dir) = setup_table_with_dms_and_set_txns(with_crc).await?;
+    let (table_url, _temp_dir) = setup_table_with_dms_and_set_txns(&txn_mode, with_crc).await?;
 
     let (engine, reporter, _guard) = measuring_engine(Arc::new(LocalFileSystem::new()));
     let snap = Snapshot::builder_for(table_url).build(&engine)?;
@@ -837,9 +854,12 @@ async fn get_domain_metadata_load_emits_loaded_metric(
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn failed_loads_emit_failure_metric() -> delta_kernel::Result<()> {
-    let (table_url, _temp_dir) = setup_table_with_dms_and_set_txns(false).await?;
+async fn failed_loads_emit_failure_metric(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
+    let (table_url, _temp_dir) = setup_table_with_dms_and_set_txns(&txn_mode, false).await?;
 
     let (engine, reporter, _guard) = measuring_engine(Arc::new(LocalFileSystem::new()));
     let snap = Snapshot::builder_for(table_url.clone()).build(&engine)?;

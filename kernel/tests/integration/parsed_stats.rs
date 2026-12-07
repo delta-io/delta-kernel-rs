@@ -20,10 +20,10 @@ use delta_kernel::table_features::ColumnMappingMode;
 use rstest::rstest;
 use serde_json::json;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
+use test_utils::rstest_reuse::apply;
 use test_utils::table_builder::{FeatureSet, LogState, TableConfig, unpartitioned, version_latest};
-use test_utils::{
-    add_commit, create_table_and_load_snapshot, get_column, test_context, test_table_setup_mt,
-};
+use test_utils::transaction::prelude::*;
+use test_utils::{add_commit, commit_modes, get_column, test_context, test_table_setup_mt};
 use url::Url;
 
 use crate::common::read_utils::read_parquet_file;
@@ -238,14 +238,17 @@ fn scan_metadata_with_stats_columns_kernel_written(
     assert_eq!(total_num_records, 10, "Should have exactly 10 numRecords");
 }
 
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn checkpoint_preserves_missing_empty_and_populated_stats_shapes()
--> Result<(), Box<dyn std::error::Error>> {
+async fn checkpoint_preserves_missing_empty_and_populated_stats_shapes(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let (_tmp_dir, table_path, engine) = test_table_setup_mt()?;
     let table_url = Url::from_directory_path(&table_path)
         .map_err(|_| "table path should be a valid directory URL")?;
     let schema = schema_ref! { nullable "id": LONG };
-    let snapshot = create_table_and_load_snapshot(&table_path, schema, engine.as_ref(), &[])?;
+    let snapshot =
+        txn_mode.create_table_and_load_snapshot(&table_path, schema, engine.as_ref(), &[])?;
     let snapshot = set_table_properties(
         &table_path,
         &table_url,

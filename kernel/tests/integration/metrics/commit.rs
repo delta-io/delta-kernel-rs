@@ -15,9 +15,11 @@ use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::{CommitResult, UpdateTableOperation};
 use rstest::rstest;
 use test_utils::delta_kernel_default_engine::DefaultEngineBuilder;
+use test_utils::rstest_reuse::apply;
+use test_utils::transaction::prelude::*;
 use test_utils::{
-    assert_result_error_with_message, begin_transaction_with, create_add_files_metadata,
-    insert_data, insert_data_with, install_thread_local_metrics_reporter, test_table_setup_mt,
+    assert_result_error_with_message, commit_modes, install_thread_local_metrics_reporter,
+    test_table_setup_mt,
 };
 use url::Url;
 
@@ -50,44 +52,52 @@ impl LastCommitSuccess {
     }
 }
 
-fn setup_empty_table() -> delta_kernel::Result<(tempfile::TempDir, Url)> {
+fn setup_empty_table<M: TransactionTestHelper>(
+    txn_mode: &CommitMode<M>,
+) -> delta_kernel::Result<(tempfile::TempDir, Url)> {
     let (temp_dir, table_path, setup_engine) = test_table_setup_mt()?;
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
     create_table(&table_path, simple_schema(), "Test/1.0", true)
-        .build(setup_engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(setup_engine.as_ref())?
+        .build_in(
+            txn_mode,
+            setup_engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(txn_mode, setup_engine.as_ref())?
         .unwrap_committed();
     Ok((temp_dir, table_url))
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::write_append("WRITE", true, false)]
 #[case::custom_insert("INSERT", true, false)]
 #[case::blind_append("WRITE", true, true)]
 #[case::optimize_no_data_change("OPTIMIZE", false, false)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn commit_append_emits_success_metrics(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] operation: &str,
     #[case] data_change: bool,
     #[case] is_blind_append: bool,
 ) -> delta_kernel::Result<()> {
-    let (_temp_dir, table_url) = setup_empty_table()?;
+    let (_temp_dir, table_url) = setup_empty_table(&txn_mode)?;
     let reporter = Arc::new(LastCommitSuccess::default());
     let engine = Arc::new(DefaultEngineBuilder::new(Arc::new(LocalFileSystem::new())).build());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
     let snap = Snapshot::builder_for(table_url).build(engine.as_ref())?;
 
-    insert_data_with(
-        snap,
-        &engine,
-        vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
-        Box::new(FileSystemCommitter::new()),
-        operation,
-        data_change,
-        is_blind_append,
-    )
-    .await?
-    .unwrap_committed();
+    txn_mode
+        .insert_data_with(
+            snap,
+            &engine,
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
+            Box::new(FileSystemCommitter::new()),
+            operation,
+            data_change,
+            is_blind_append,
+        )
+        .await?
+        .unwrap_committed();
 
     let success = reporter.take_success();
     assert_eq!(success.table_type, TableType::PathBased);
@@ -103,13 +113,14 @@ async fn commit_append_emits_success_metrics(
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn empty_update_commit_preserves_explicit_data_change(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(false, true)] data_change: bool,
     #[values(false, true)] schema_change: bool,
 ) -> delta_kernel::Result<()> {
-    let (_temp_dir, table_url) = setup_empty_table()?;
+    let (_temp_dir, table_url) = setup_empty_table(&txn_mode)?;
     let reporter = Arc::new(LastCommitSuccess::default());
     let engine = Arc::new(DefaultEngineBuilder::new(Arc::new(LocalFileSystem::new())).build());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
@@ -120,8 +131,12 @@ async fn empty_update_commit_preserves_explicit_data_change(
         builder = builder.add_column(StructField::nullable("added", DataType::STRING));
     }
     builder
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
 
     let success = reporter.take_success();
@@ -135,17 +150,20 @@ async fn empty_update_commit_preserves_explicit_data_change(
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn commit_reports_added_file_count_not_batch_count() -> delta_kernel::Result<()> {
+async fn commit_reports_added_file_count_not_batch_count(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     // num_add_files counts added FILES, not add_files() batches: two batches of two files each
     // must report 4. A regression to add_files_metadata.len() (a batch count) would report 2.
-    let (_temp_dir, table_url) = setup_empty_table()?;
+    let (_temp_dir, table_url) = setup_empty_table(&txn_mode)?;
     let reporter = Arc::new(LastCommitSuccess::default());
     let engine = Arc::new(DefaultEngineBuilder::new(Arc::new(LocalFileSystem::new())).build());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
     let snap = Snapshot::builder_for(table_url).build(engine.as_ref())?;
 
-    let mut txn = begin_transaction_with(
+    let mut txn = txn_mode.begin_transaction_with(
         snap,
         engine.as_ref(),
         delta_kernel::transaction::UpdateTableOperation::Write,
@@ -153,7 +171,7 @@ async fn commit_reports_added_file_count_not_batch_count() -> delta_kernel::Resu
         true,
         |builder| builder,
     )?;
-    let add_files_schema = txn.add_files_schema();
+
     // Two separate add_files() calls -> two batches, four files total.
     let batches = vec![
         vec![
@@ -166,11 +184,13 @@ async fn commit_reports_added_file_count_not_batch_count() -> delta_kernel::Resu
         ],
     ];
     for batch in batches {
-        let metadata = create_add_files_metadata(add_files_schema, batch)
+        let metadata = txn
+            .add_file_metadata(batch)
             .map_err(|e| delta_kernel::KernelError::generic(e.to_string()))?;
-        txn.add_files(metadata);
+        txn.add_files_in(&txn_mode, metadata)?;
     }
-    txn.commit(engine.as_ref())?.unwrap_committed();
+    txn.commit_in(&txn_mode, engine.as_ref())?
+        .unwrap_committed();
 
     let success = reporter.take_success();
     assert_eq!(success.num_add_files, 4);
@@ -178,16 +198,23 @@ async fn commit_reports_added_file_count_not_batch_count() -> delta_kernel::Resu
 }
 
 /// Sets the correlation id on the create-table builder and checks it reaches the commit metric.
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn commit_success_carries_correlation_id() -> delta_kernel::Result<()> {
+async fn commit_success_carries_correlation_id(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, setup_engine) = test_table_setup_mt()?;
     let reporter = Arc::new(LastCommitSuccess::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
 
     create_table(&table_path, simple_schema(), "Test/1.0", true)
         .with_correlation_id("commit-req-1")
-        .build(setup_engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(setup_engine.as_ref())?
+        .build_in(
+            &txn_mode,
+            setup_engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, setup_engine.as_ref())?
         .unwrap_committed();
 
     let success = reporter.take_success();
@@ -199,12 +226,13 @@ async fn commit_success_carries_correlation_id() -> delta_kernel::Result<()> {
 /// A correlation id set on the create-table *builder* (rather than on the `Transaction` it
 /// produces) reaches the commit metric event, and an empty id is treated as unset. This is the
 /// builder-level setter added in issue #2833.
-#[rstest]
+#[apply(commit_modes)]
 #[case::with_id(Some("create-req-1"), Some("create-req-1"))]
 #[case::without_id(None, None)]
 #[case::empty_id_is_unset(Some(""), None)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_table_builder_carries_correlation_id(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] correlation_id: Option<&str>,
     #[case] expected: Option<&str>,
 ) -> delta_kernel::Result<()> {
@@ -217,8 +245,12 @@ async fn create_table_builder_carries_correlation_id(
         builder = builder.with_correlation_id(id);
     }
     builder
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
 
     let success = reporter.take_success();
@@ -229,19 +261,24 @@ async fn create_table_builder_carries_correlation_id(
 
 /// A correlation id set before schema operations reaches the ALTER commit metric event.
 /// An empty id is treated as unset.
-#[rstest]
+#[apply(commit_modes)]
 #[case::with_id(Some("alter-req-1"), Some("alter-req-1"))]
 #[case::without_id(None, None)]
 #[case::empty_id_is_unset(Some(""), None)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn alter_table_builder_carries_correlation_id(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] correlation_id: Option<&str>,
     #[case] expected: Option<&str>,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     create_table(&table_path, simple_schema(), "Test/1.0", true)
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
 
     // Install the reporter after the create commit so the captured event is the alter commit.
@@ -256,8 +293,12 @@ async fn alter_table_builder_carries_correlation_id(
     }
     builder
         .add_column(StructField::nullable("extra", DataType::STRING))
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
 
     let success = reporter.take_success();
@@ -267,25 +308,31 @@ async fn alter_table_builder_carries_correlation_id(
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn commit_conflict_emits_conflict_metric() -> delta_kernel::Result<()> {
+async fn commit_conflict_emits_conflict_metric(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     // GIVEN a table at v0 (00.json) and a snapshot pinned to it.
-    let (_temp_dir, table_url) = setup_empty_table()?;
+    let (_temp_dir, table_url) = setup_empty_table(&txn_mode)?;
     let (engine, reporter, _guard) = measuring_engine(Arc::new(LocalFileSystem::new()));
     let engine = Arc::new(engine);
     let snap = Snapshot::builder_for(table_url).build(engine.as_ref())?;
 
     reporter.reset();
     // WHEN a first append commits against that snapshot, advancing the table to v1 (01.json).
-    insert_data(
-        snap.clone(),
-        &engine,
-        vec![Arc::new(Int32Array::from(vec![1]))],
-    )
-    .await?
-    .unwrap_committed();
+    txn_mode
+        .insert_data(
+            snap.clone(),
+            &engine,
+            vec![Arc::new(Int32Array::from(vec![1]))],
+        )
+        .await?
+        .unwrap_committed();
     // AND a second append reuses the SAME v0 snapshot, so it also targets v1 (already written).
-    let result = insert_data(snap, &engine, vec![Arc::new(Int32Array::from(vec![2]))]).await?;
+    let result = txn_mode
+        .insert_data(snap, &engine, vec![Arc::new(Int32Array::from(vec![2]))])
+        .await?;
 
     // THEN the second commit conflicts and emits exactly one conflict metric.
     assert!(matches!(result, CommitResult::Conflicted(_)));
@@ -295,16 +342,17 @@ async fn commit_conflict_emits_conflict_metric() -> delta_kernel::Result<()> {
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::path_based(false)]
 #[case::catalog_managed(true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn commit_success_carries_table_type(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] catalog_managed: bool,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
-    create_simple_table(engine.as_ref(), &table_path, catalog_managed)?;
+    create_simple_table(&txn_mode, engine.as_ref(), &table_path, catalog_managed)?;
 
     let reporter = Arc::new(LastCommitSuccess::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
@@ -316,17 +364,18 @@ async fn commit_success_carries_table_type(
         builder
     };
     let snapshot = builder.build(engine.as_ref())?;
-    insert_data_with(
-        snapshot,
-        &engine,
-        vec![Arc::new(Int32Array::from(vec![1]))],
-        make_committer(catalog_managed),
-        "WRITE",
-        /* data_change */ true,
-        /* is_blind_append */ false,
-    )
-    .await?
-    .unwrap_committed();
+    txn_mode
+        .insert_data_with(
+            snapshot,
+            &engine,
+            vec![Arc::new(Int32Array::from(vec![1]))],
+            make_committer(catalog_managed),
+            "WRITE",
+            /* data_change */ true,
+            /* is_blind_append */ false,
+        )
+        .await?
+        .unwrap_committed();
 
     let success = reporter.take_success();
     assert_eq!(
@@ -336,8 +385,11 @@ async fn commit_success_carries_table_type(
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn commit_dv_update_reports_updated_file_count_not_batch_count() -> delta_kernel::Result<()> {
+async fn commit_dv_update_reports_updated_file_count_not_batch_count(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     // Three files get a new deletion vector in a single update_deletion_vectors call.
     // num_dv_updates must be the count of updated FILES (3), not the number of scan-metadata
     // batches they arrive in -- a single batch carrying all three would otherwise report 1.
@@ -346,46 +398,60 @@ async fn commit_dv_update_reports_updated_file_count_not_batch_count() -> delta_
         nullable "value": STRING,
     };
     let file_names = &["file0.parquet", "file1.parquet", "file2.parquet"];
-    let (_store, engine, table_url, file_paths) =
-        create_dv_table_with_files("dv_metrics_table", schema, &[], file_names).await?;
+    let (store, engine, table_url, file_paths) =
+        create_dv_table_with_files(&txn_mode, "dv_metrics_table", schema, &[], file_names).await?;
+    let txn_mode = txn_mode.for_store(store.clone());
 
     let reporter = Arc::new(LastCommitSuccess::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
 
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
-    let mut txn = begin_transaction_with(
-        snapshot.clone(),
-        engine.as_ref(),
-        delta_kernel::transaction::UpdateTableOperation::Update,
-        "test-engine",
-        true,
-        |builder| builder,
-    )?;
+    let begin = || {
+        txn_mode.begin_transaction_with(
+            snapshot.clone(),
+            engine.as_ref(),
+            delta_kernel::transaction::UpdateTableOperation::Update,
+            "test-engine",
+            true,
+            |builder| builder,
+        )
+    };
+    let mut txn = begin()?;
 
     let mut paths_with_unmatched = file_paths.clone();
     paths_with_unmatched.push("missing.parquet".to_string());
     let mut scan_files = get_scan_files(snapshot.clone(), engine.as_ref())?;
-    assert_result_error_with_message(
-        txn.update_deletion_vectors(
-            sequential_dv_descriptors(&paths_with_unmatched),
-            scan_files.drain(..).map(Ok),
-        ),
-        "Number of matched DV files does not match number of new DV descriptors: 3 != 4",
+    let staged = txn.update_deletion_vectors_in(
+        &txn_mode,
+        sequential_dv_descriptors(&paths_with_unmatched),
+        scan_files.drain(..).map(Ok),
     );
+    let mismatch = "Number of matched DV files does not match number of new DV descriptors";
+    if txn_mode.uses_relations() {
+        staged?;
+        assert_result_error_with_message(txn.commit_in(&txn_mode, engine.as_ref()), mismatch);
+        txn = begin()?;
+    } else {
+        assert_result_error_with_message(staged, mismatch);
+    }
 
     // A failed call with an unmatched path must not contribute its three matched files.
     let mut scan_files = get_scan_files(snapshot, engine.as_ref())?;
     let dv_map = sequential_dv_descriptors(&file_paths);
-    txn.update_deletion_vectors(dv_map, scan_files.drain(..).map(Ok))?;
-    txn.commit(engine.as_ref())?.unwrap_committed();
+    txn.update_deletion_vectors_in(&txn_mode, dv_map, scan_files.drain(..).map(Ok))?;
+    txn.commit_in(&txn_mode, engine.as_ref())?
+        .unwrap_committed();
 
     let success = reporter.take_success();
     assert_eq!(success.num_dv_updates, 3);
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn commit_dv_update_accumulates_file_count_across_calls() -> delta_kernel::Result<()> {
+async fn commit_dv_update_accumulates_file_count_across_calls(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     // num_dv_updates must accumulate (`+=`) across multiple update_deletion_vectors calls on one
     // transaction: two calls updating one file each must report 2, not the last call's 1.
     let schema = schema_ref! {
@@ -393,14 +459,21 @@ async fn commit_dv_update_accumulates_file_count_across_calls() -> delta_kernel:
         nullable "value": STRING,
     };
     let file_names = &["file0.parquet", "file1.parquet"];
-    let (_store, engine, table_url, file_paths) =
-        create_dv_table_with_files("dv_metrics_multi_call_table", schema, &[], file_names).await?;
+    let (store, engine, table_url, file_paths) = create_dv_table_with_files(
+        &txn_mode,
+        "dv_metrics_multi_call_table",
+        schema,
+        &[],
+        file_names,
+    )
+    .await?;
+    let txn_mode = txn_mode.for_store(store.clone());
 
     let reporter = Arc::new(LastCommitSuccess::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
 
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
-    let mut txn = begin_transaction_with(
+    let mut txn = txn_mode.begin_transaction_with(
         snapshot.clone(),
         engine.as_ref(),
         delta_kernel::transaction::UpdateTableOperation::Update,
@@ -415,9 +488,10 @@ async fn commit_dv_update_accumulates_file_count_across_calls() -> delta_kernel:
     for path in &file_paths {
         let mut scan_files = get_scan_files(snapshot.clone(), engine.as_ref())?;
         let dv_map = std::iter::once((path.clone(), all_descriptors[path].clone())).collect();
-        txn.update_deletion_vectors(dv_map, scan_files.drain(..).map(Ok))?;
+        txn.update_deletion_vectors_in(&txn_mode, dv_map, scan_files.drain(..).map(Ok))?;
     }
-    txn.commit(engine.as_ref())?.unwrap_committed();
+    txn.commit_in(&txn_mode, engine.as_ref())?
+        .unwrap_committed();
 
     let success = reporter.take_success();
     assert_eq!(success.num_dv_updates, 2);

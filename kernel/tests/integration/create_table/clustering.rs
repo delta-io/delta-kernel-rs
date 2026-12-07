@@ -11,7 +11,9 @@ use delta_kernel::table_features::TableFeature;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use rstest::rstest;
-use test_utils::{assert_result_error_with_message, test_table_setup};
+use test_utils::rstest_reuse::apply;
+use test_utils::transaction::prelude::*;
+use test_utils::{assert_result_error_with_message, commit_modes, test_table_setup};
 
 use super::simple_schema;
 
@@ -38,7 +40,7 @@ fn clustering_test_schema() -> KernelResult<Arc<StructType>> {
     })
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::top_level(vec![vec!["id"]])]
 #[case::nested_2(vec![vec!["address", "city"]])]
 #[case::mismatched_casing(vec![vec!["ID"]])]
@@ -46,6 +48,7 @@ fn clustering_test_schema() -> KernelResult<Arc<StructType>> {
 #[case::mixed(vec![vec!["id"], vec!["name"], vec!["address", "city"], vec!["address", "zip"], vec!["l1", "l2", "l3", "l4", "value"]])]
 #[tokio::test]
 async fn test_create_clustered_table(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] col_paths: Vec<Vec<&str>>,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
@@ -64,7 +67,11 @@ async fn test_create_clustered_table(
         .with_data_layout(DataLayout::Clustered {
             columns: input_cols,
         })
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?;
 
     let stats_cols = txn.stats_columns();
     for col in &expected_cols {
@@ -74,7 +81,7 @@ async fn test_create_clustered_table(
         );
     }
 
-    let _ = txn.commit(engine.as_ref())?;
+    let _ = txn.commit_in(&txn_mode, engine.as_ref())?;
 
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
     let snapshot = Snapshot::builder_for(table_url).build(engine.as_ref())?;
@@ -103,8 +110,11 @@ async fn test_create_clustered_table(
 /// This tests the edge case where a user provides `delta.feature.domainMetadata=supported`
 /// AND uses `DataLayout::Clustered`. Both would try to add DomainMetadata, but we should
 /// only have it once in the feature lists.
+#[apply(commit_modes)]
 #[tokio::test]
-async fn test_clustering_with_explicit_feature_signal_no_duplicates() -> delta_kernel::Result<()> {
+async fn test_clustering_with_explicit_feature_signal_no_duplicates(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let schema = simple_schema()?;
@@ -113,8 +123,12 @@ async fn test_clustering_with_explicit_feature_signal_no_duplicates() -> delta_k
     let _ = create_table(&table_path, schema, "Test/1.0", true)
         .with_table_properties([("delta.feature.domainMetadata", "supported")])
         .with_data_layout(DataLayout::clustered(["id"]))
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
-        .commit(engine.as_ref())?;
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, engine.as_ref())?;
 
     // Read back using kernel APIs and verify no duplicate features
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
@@ -144,8 +158,11 @@ async fn test_clustering_with_explicit_feature_signal_no_duplicates() -> delta_k
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn test_clustering_stats_columns_within_limit() -> delta_kernel::Result<()> {
+async fn test_clustering_stats_columns_within_limit(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     // Build schema with 10 columns (cluster on column 5, within default 32 limit)
@@ -157,7 +174,11 @@ async fn test_clustering_stats_columns_within_limit() -> delta_kernel::Result<()
     // Create clustered table on col5
     let txn = create_table(&table_path, schema, "Test/1.0", true)
         .with_data_layout(DataLayout::clustered(["col5"]))
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?;
 
     // Verify stats_columns includes the clustering column
     let stats_cols = txn.stats_columns();
@@ -169,8 +190,11 @@ async fn test_clustering_stats_columns_within_limit() -> delta_kernel::Result<()
     Ok(())
 }
 
+#[apply(commit_modes)]
 #[tokio::test]
-async fn test_clustering_stats_columns_beyond_limit() -> delta_kernel::Result<()> {
+async fn test_clustering_stats_columns_beyond_limit(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     // Build schema with 40 columns (cluster on column 35, beyond default 32 limit)
@@ -182,7 +206,11 @@ async fn test_clustering_stats_columns_beyond_limit() -> delta_kernel::Result<()
     // Create clustered table on col35 (position > 32)
     let txn = create_table(&table_path, schema, "Test/1.0", true)
         .with_data_layout(DataLayout::clustered(["col35"]))
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?;
 
     // Verify stats_columns includes the clustering column even beyond limit
     let stats_cols = txn.stats_columns();
@@ -202,12 +230,13 @@ async fn test_clustering_stats_columns_beyond_limit() -> delta_kernel::Result<()
     Ok(())
 }
 
-#[rstest]
+#[apply(commit_modes)]
 #[case::not_in_schema(vec!["nonexistent"], "not found in schema")]
 #[case::nested_not_found(vec!["l1", "l2", "l3", "l4", "missing"], "not found in schema")]
 #[case::struct_as_leaf(vec!["address"], "unsupported type")]
 #[tokio::test]
 async fn test_clustering_column_error(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] col_path: Vec<&str>,
     #[case] expected_error: &str,
 ) -> KernelResult<()> {
@@ -218,7 +247,11 @@ async fn test_clustering_column_error(
         .with_data_layout(DataLayout::Clustered {
             columns: vec![ColumnName::new(col_path.iter().copied())],
         })
-        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        );
 
     assert_result_error_with_message(result, expected_error);
 
