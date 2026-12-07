@@ -711,9 +711,9 @@ impl PlanBuilder {
         Ok(Self::present(schema, node, vec![probe, build]))
     }
 
-    /// Inner join: emit one row per non-NULL key present in both `self` (probe) and `build`,
-    /// holding the probe columns followed by the build columns. Inputs are recorded as
-    /// `[probe, build]`. See [`InnerJoin`] for the unique-key contract and NULL key semantics.
+    /// Inner join: emit one row per key present in both `self` (probe) and `build`, holding the
+    /// probe columns followed by the build columns. Inputs are recorded as `[probe, build]`. See
+    /// [`InnerJoin`] for the unique-key contract and NULL key semantics.
     ///
     /// Joining with an absent input yields an absent result with the joined schema.
     ///

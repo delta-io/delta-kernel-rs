@@ -4,8 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::plan::encode_arrays_as_rows;
-use crate::arrow::array::{Array as _, ArrayRef, AsArray as _, RecordBatch, UInt32Array};
-use crate::arrow::buffer::NullBuffer;
+use crate::arrow::array::{RecordBatch, UInt32Array};
 use crate::arrow::compute::{
     CastOptions, cast_with_options, interleave_record_batch, take_record_batch,
 };
@@ -13,7 +12,7 @@ use crate::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
 use crate::arrow::row::OwnedRow;
 use crate::engine::arrow_conversion::TryFromKernel as _;
 use crate::engine::arrow_expression::extract_column;
-use crate::engine::arrow_utils::coerce_columns_to_schema;
+use crate::engine::arrow_utils::{coerce_columns_to_schema, fix_record_batch_nested_null_masks};
 use crate::expressions::ColumnName;
 use crate::plans::ir::nodes::InnerJoin;
 use crate::schema::StructType;
@@ -24,8 +23,8 @@ type RowPosition = (usize, usize);
 
 /// Evaluates an [`InnerJoin`] as a hash join that indexes `build` and looks up each `probe` row.
 ///
-/// Emits one batch per probe batch with at least one match, in probe row order. Rows with a NULL
-/// key part never match. Returns an error if either input has a duplicate non-NULL key.
+/// Emits one batch per probe batch with at least one match, in probe row order. NULL keys match
+/// each other. Returns an error if either input has a duplicate key.
 pub(super) fn eval_inner_join(
     join: &InnerJoin,
     probe: &[RecordBatch],
@@ -41,11 +40,8 @@ pub(super) fn eval_inner_join(
     for batch in probe {
         let mut probe_matches = Vec::new();
         let mut build_matches = Vec::new();
-        let keys = encode_non_null_keys(batch, &probe_keys, &join.schema)?;
+        let keys = encode_keys(batch, &probe_keys, &join.schema)?;
         for (row_idx, key) in keys.into_iter().enumerate() {
-            let Some(key) = key else {
-                continue;
-            };
             if let Some(&build_row) = build_index.get(&key) {
                 probe_matches.push(u32::try_from(row_idx).map_err(KernelError::internal_error)?);
                 build_matches.push(build_row);
@@ -67,8 +63,7 @@ pub(super) fn eval_inner_join(
     Ok(output)
 }
 
-/// Maps each non-NULL key of `input` to the position of its row. Returns an error on a duplicate
-/// key.
+/// Maps each key of `input` to the position of its row. Returns an error on a duplicate key.
 fn index_rows_by_key(
     input: &[RecordBatch],
     keys: &[ColumnName],
@@ -76,11 +71,10 @@ fn index_rows_by_key(
 ) -> KernelResult<HashMap<OwnedRow, RowPosition>> {
     let mut rows = HashMap::new();
     for (batch_idx, batch) in input.iter().enumerate() {
-        let encoded = encode_non_null_keys(batch, keys, join_schema)?;
-        for (row_idx, key) in encoded.into_iter().enumerate() {
-            let Some(key) = key else {
-                continue;
-            };
+        for (row_idx, key) in encode_keys(batch, keys, join_schema)?
+            .into_iter()
+            .enumerate()
+        {
             if rows.insert(key, (batch_idx, row_idx)).is_some() {
                 return Err(duplicate_key_error("build", keys));
             }
@@ -89,55 +83,28 @@ fn index_rows_by_key(
     Ok(rows)
 }
 
-/// Encodes the `keys` of each row of `batch`, or `None` for a row with a NULL key part.
+/// Encodes the `keys` of each row of `batch` so that NULL keys compare equal.
 ///
-/// A key has a NULL part when its column, any struct on its path, or any field within a struct key
-/// is NULL. Arrow does not fold a struct's NULLs into its children, so every level is checked.
-///
-/// Each key is cast to its type in `join_schema`, so both inputs encode keys with the same Arrow
-/// layout.
-fn encode_non_null_keys(
+/// Arrow does not fold a struct's NULLs into its children, so the parent NULLs are pushed down
+/// first: a nested key under a NULL struct is then NULL. Each key is cast to its type in
+/// `join_schema`, so both inputs encode keys with the same Arrow layout.
+fn encode_keys(
     batch: &RecordBatch,
     keys: &[ColumnName],
     join_schema: &StructType,
-) -> KernelResult<Vec<Option<OwnedRow>>> {
-    let mut key_nulls: Option<NullBuffer> = None;
+) -> KernelResult<Vec<OwnedRow>> {
+    let batch = fix_record_batch_nested_null_masks(batch.clone())?;
+    let options = CastOptions {
+        safe: false,
+        ..Default::default()
+    };
     let mut key_arrays = Vec::with_capacity(keys.len());
     for key in keys {
-        for depth in 1..key.path().len() {
-            let parent = extract_column(batch, &key.path()[..depth])?;
-            key_nulls = NullBuffer::union(key_nulls.as_ref(), parent.logical_nulls().as_ref());
-        }
-        let array = extract_column(batch, key.path())?;
-        key_nulls = NullBuffer::union(key_nulls.as_ref(), nulls_within(&array).as_ref());
+        let array = extract_column(&batch, key.path())?;
         let key_type = ArrowDataType::try_from_kernel(join_schema.field_at(key)?.data_type())?;
-        let options = CastOptions {
-            safe: false,
-            ..Default::default()
-        };
         key_arrays.push(cast_with_options(&array, &key_type, &options)?);
     }
-    let encoded = encode_arrays_as_rows(&key_arrays)?;
-    let is_valid = |row_idx| {
-        key_nulls
-            .as_ref()
-            .is_none_or(|nulls| nulls.is_valid(row_idx))
-    };
-    let keys = encoded.into_iter().enumerate();
-    Ok(keys
-        .map(|(row_idx, key)| is_valid(row_idx).then_some(key))
-        .collect())
-}
-
-/// Returns the rows where `array` or any field nested within it is NULL.
-fn nulls_within(array: &ArrayRef) -> Option<NullBuffer> {
-    let nulls = array.logical_nulls();
-    let Some(fields) = array.as_struct_opt() else {
-        return nulls;
-    };
-    fields.columns().iter().fold(nulls, |nulls, field| {
-        NullBuffer::union(nulls.as_ref(), nulls_within(field).as_ref())
-    })
+    encode_arrays_as_rows(&key_arrays)
 }
 
 fn duplicate_key_error(side: &str, keys: &[ColumnName]) -> KernelError {
@@ -151,7 +118,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::arrow::array::{Int64Array, StringArray, StructArray};
+    use crate::arrow::array::{ArrayRef, Int64Array, StringArray, StructArray};
     use crate::arrow::buffer::NullBuffer;
     use crate::arrow::compute::cast;
     use crate::arrow::util::pretty::pretty_format_batches;
@@ -215,14 +182,14 @@ mod tests {
 | b    | 20   | b    | x  |
 +------+------+------+----+"
     )]
-    #[case::repeated_null_keys_never_match(
-        vec![probe(&[None, Some("a"), None], &[10, 20, 30])],
-        vec![build(&[None, None, Some("a")], &["x", "y", "z"])],
+    #[case::null_keys_match_each_other(
+        vec![probe(&[None, Some("a")], &[10, 20])],
+        vec![build(&[Some("b"), None], &["x", "y"])],
         "\
 +------+------+------+----+
 | path | size | file | dv |
 +------+------+------+----+
-| a    | 20   | a    | z  |
+|      | 10   |      | y  |
 +------+------+------+----+"
     )]
     #[case::multiple_batches_on_both_sides(
@@ -293,12 +260,13 @@ mod tests {
         // WHEN: the join runs.
         let output = eval_inner_join(&join, &[probe], &[build])?;
 
-        // THEN: only `(a, 2)` matches. A key with a NULL part never matches.
+        // THEN: `(a, 2)` and `(a, NULL)` match, since NULL key parts match each other.
         let expected = "\
 +------+---------+------+--------+
 | path | version | file | commit |
 +------+---------+------+--------+
 | a    | 2       | a    | 2      |
+| a    |         | a    |        |
 +------+---------+------+--------+";
         assert_eq!(pretty(&output), expected);
         Ok(())
@@ -307,7 +275,7 @@ mod tests {
     #[test]
     fn inner_join_matches_nested_key() -> KernelResult<()> {
         // GIVEN: a probe input keyed by the nested `add.path`, where the NULL third `add` struct
-        // hides the child path `c`, and a build input keyed by `file`.
+        // hides the child path `c`, and a build input keyed by `file` with `c` and NULL.
         let add_schema = schema! { not_null "path": STRING };
         let probe_schema = schema_ref! { nullable "add": (add_schema.clone()) };
         let add_fields = ArrowSchema::try_from_kernel(&add_schema)?.fields().clone();
@@ -315,7 +283,7 @@ mod tests {
         let add_validity = Some(NullBuffer::from(vec![true, true, false]));
         let add = StructArray::try_new(add_fields, vec![paths], add_validity)?;
         let probe_batch = batch(&probe_schema, vec![Arc::new(add)]);
-        let build_batch = build(&[Some("b"), Some("c")], &["x", "y"]);
+        let build_batch = build(&[Some("b"), Some("c"), None], &["x", "y", "z"]);
         let join = InnerJoin::try_new(
             &probe_schema,
             &build_schema(),
@@ -326,21 +294,21 @@ mod tests {
         // WHEN: the join runs.
         let output = eval_inner_join(&join, &[probe_batch], &[build_batch])?;
 
-        // THEN: only the row with a non-NULL nested path that matches is emitted.
+        // THEN: the key under the NULL struct is NULL, so it matches the NULL build key, not `c`.
         let expected = "\
 +-----------+------+----+
 | add       | file | dv |
 +-----------+------+----+
 | {path: b} | b    | x  |
+|           |      | z  |
 +-----------+------+----+";
         assert_eq!(pretty(&output), expected);
         Ok(())
     }
 
     #[test]
-    fn inner_join_on_struct_key_skips_keys_with_null_fields() -> KernelResult<()> {
-        // GIVEN: struct keys `{a, b}` where some rows have a NULL field or a NULL struct, and the
-        // build side repeats `{1, NULL}`.
+    fn inner_join_on_struct_key_matches_null_fields_and_null_structs() -> KernelResult<()> {
+        // GIVEN: struct keys `{a, b}` with a NULL field and a NULL struct on both sides.
         let key_schema = schema! { nullable "a": LONG, nullable "b": STRING };
         let probe_schema =
             schema_ref! { nullable "k": (key_schema.clone()), not_null "size": LONG };
@@ -365,11 +333,11 @@ mod tests {
             vec![probe_keys, Arc::new(Int64Array::from(vec![10, 20, 30]))],
         );
         let build_keys = struct_key(
-            vec![Some(1), Some(1), Some(1)],
-            vec![Some("x"), None, None],
-            vec![true, true, true],
+            vec![Some(1), Some(1), Some(9)],
+            vec![Some("x"), None, Some("z")],
+            vec![true, true, false],
         );
-        let tags = Arc::new(StringArray::from(vec!["match", "null-a", "null-b"]));
+        let tags = Arc::new(StringArray::from(vec!["x", "null-field", "null-struct"]));
         let build_batch = batch(&build_schema, vec![build_keys, tags]);
         let join = InnerJoin::try_new(
             &probe_schema,
@@ -381,13 +349,15 @@ mod tests {
         // WHEN: the join runs.
         let output = eval_inner_join(&join, &[probe_batch], &[build_batch])?;
 
-        // THEN: only `{1, x}` matches, and the repeated `{1, NULL}` key is not a duplicate.
+        // THEN: all three keys match, whatever values hide under the NULL structs.
         let expected = "\
-+--------------+------+--------------+-------+
-| k            | size | j            | tag   |
-+--------------+------+--------------+-------+
-| {a: 1, b: x} | 10   | {a: 1, b: x} | match |
-+--------------+------+--------------+-------+";
++--------------+------+--------------+-------------+
+| k            | size | j            | tag         |
++--------------+------+--------------+-------------+
+| {a: 1, b: x} | 10   | {a: 1, b: x} | x           |
+| {a: 1, b: }  | 20   | {a: 1, b: }  | null-field  |
+|              | 30   |              | null-struct |
++--------------+------+--------------+-------------+";
         assert_eq!(pretty(&output), expected);
         Ok(())
     }
@@ -461,6 +431,16 @@ mod tests {
     #[case::build_across_batches(
         vec![probe(&[Some("b")], &[10])],
         vec![build(&[Some("a")], &["x"]), build(&[Some("a")], &["y"])],
+        "build input has a duplicate key"
+    )]
+    #[case::probe_null_keys(
+        vec![probe(&[None, None], &[10, 20])],
+        vec![build(&[Some("a")], &["x"])],
+        "probe input has a duplicate key"
+    )]
+    #[case::build_null_keys(
+        vec![probe(&[Some("a")], &[10])],
+        vec![build(&[None, None], &["x", "y"])],
         "build input has a duplicate key"
     )]
     fn inner_join_rejects_duplicate_keys(

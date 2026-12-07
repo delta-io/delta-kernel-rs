@@ -1365,7 +1365,8 @@ impl PrefixSum {
 ///
 /// The output schema is the same as the probe input's schema.
 ///
-/// A probe row matches a build row when the two columns of every [`JoinKey`] are equal.
+/// A probe row matches a build row when the two columns of every [`JoinKey`] are equal. Keys
+/// compare with null-safe equality: a NULL key matches a NULL key, like SQL `IS NOT DISTINCT FROM`.
 ///
 /// # Example
 ///
@@ -1520,19 +1521,18 @@ impl JoinKeyType {
 /// # Key semantics
 ///
 /// - A probe row matches a build row when the two columns of every [`JoinKey`] are equal.
-/// - Keys compare with SQL equality (`=`): a row whose key has a NULL part never matches, even a
-///   NULL key on the other side. A key has a NULL part when its column, any struct on its path, or
-///   any field within a struct key is NULL. Such rows are dropped from the output. To match keys
-///   with nullable parts, such as a deletion vector id that is NULL for files without one, project
-///   the NULLs to a non-NULL value first.
+/// - Keys compare with null-safe equality, as in [`SemiJoin`]: a NULL key matches a NULL key, like
+///   SQL `IS NOT DISTINCT FROM`. Struct keys compare field by field with the same rule, and a
+///   nested key under a NULL struct is NULL. To drop NULL keys as SQL `=` does, filter them out
+///   before the join.
 /// - Key columns from both sides stay in the output.
 ///
 /// # Implementation Contract
 ///
-/// Each input has at most one row per non-NULL key, so the output never has more rows than either
-/// input. The plan producer guarantees this. Rows with a NULL key part never match, so any number
-/// of them is allowed. A duplicate non-NULL key on either side is a contract violation. Executors
-/// should return an error for it, as the reference executor does.
+/// Each input has at most one row per key, so the output never has more rows than either input.
+/// The plan producer guarantees this. NULL is a key value, so each side has at most one row with a
+/// NULL key. A duplicate key on either side is a contract violation. Executors should return an
+/// error for it, as the reference executor does.
 ///
 /// # Example
 ///
@@ -1546,10 +1546,11 @@ impl JoinKeyType {
 ///  b   |  20           c   | y
 /// NULL |  30          NULL | z
 ///
-/// output (non-NULL keys present on both sides):
+/// output (keys present on both sides, NULL matches NULL):
 /// path | size | file | dv
 /// -----+------+------+----
 ///  b   |  20  |  b   | x
+/// NULL |  30  | NULL | z
 /// ```
 #[derive(Debug, Clone)]
 pub struct InnerJoin {
