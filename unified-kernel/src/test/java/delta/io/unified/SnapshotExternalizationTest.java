@@ -23,6 +23,7 @@ import delta.io.unified.internal.ffi.FfiRuntime;
 import delta.io.unified.internal.ffi.EngineImpl;
 import delta.io.unified.exceptions.RustException;
 import delta.io.unified.exceptions.RustKernelException;
+import delta.io.unified.exceptions.KernelError;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import jnr.ffi.Pointer;
@@ -37,6 +38,45 @@ class SnapshotExternalizationTest {
         ObjectNode crc = (ObjectNode) JSON.readTree(Files.readString(path));
         edit.accept(crc);
         Files.writeString(path, crc.toString());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void compactedHintsPreserveMissingOriginalErrors(boolean externalize) throws Exception {
+        // GIVEN: a hint containing a compaction without its original commit inventory or CRC.
+        String table = SnapshotTestUtils.createTwoVersionTable(tempDir);
+        Path log = tempDir.resolve("table/_delta_log");
+        Files.delete(log.resolve("00000000000000000001.crc"));
+        Path compaction = log.resolve("00000000000000000000.00000000000000000001.compacted.json");
+        Files.writeString(compaction,
+            Files.readString(log.resolve("00000000000000000000.json"))
+                + Files.readString(log.resolve("00000000000000000001.json")));
+        try (Engine engine = Engine.defaultEngine(Map.of());
+             Snapshot source = Snapshot.load(engine, table)) {
+            var exported = source.toSnapshotHint();
+            var hint = new SnapshotHint(1, exported.getFreshness(), List.of(new FileMeta(
+                compaction.toUri().toString(), 99, Files.size(compaction))),
+                exported.getProtocol(), exported.getMetadata(), Optional.empty(),
+                Optional.empty());
+            try (var builder = SnapshotBuilder.forTable(engine, table);
+                 var snapshot = builder.withSnapshotHint(hint).build()) {
+                var retained = snapshot.toSnapshotHint();
+                // WHEN: metadata getters run before or after externalizing the snapshot.
+                if (externalize) assertTrue(snapshot.externalize());
+                for (Executable read : List.<Executable>of(
+                        snapshot::timestamp,
+                        snapshot::logSegmentStats,
+                        snapshot::domainMetadata,
+                        () -> snapshot.domainMetadata("user.domain"),
+                        () -> snapshot.transactionVersion("app"))) {
+                    // THEN: the native error survives without rediscovering original commits.
+                    var error = assertThrows(RustKernelException.class, read);
+                    assertEquals(KernelError.OriginalCommitsUnavailable, error.kind());
+                }
+                assertEquals(1, snapshot.version());
+                SnapshotTestUtils.assertHintFieldsEqual(retained, snapshot.toSnapshotHint());
+            }
+        }
     }
 
     @Test

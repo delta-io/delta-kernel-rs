@@ -138,7 +138,8 @@ public interface Snapshot extends AutoCloseable {
      * to format values above {@link Long#MAX_VALUE}.
      *
      * @return original commit count and byte total; both are zero for checkpoint-only replay
-     * @throws delta.io.unified.exceptions.RustKernelException if the byte total overflows u64
+     * @throws delta.io.unified.exceptions.RustKernelException if original commit metadata is
+     *     incomplete or the byte total overflows u64
      * @throws IllegalStateException if this snapshot is closed, or reconstruction needs a
      *     closed engine
      */

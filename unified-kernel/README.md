@@ -93,6 +93,10 @@ When adding a mixed-language operation, identify the outer downcall, every possi
 owner of every pointer at each arrow in the diagram before writing code. Tests must cover normal
 return, Rust failure, Java callback failure, and cleanup after each ownership transfer.
 
+Compaction-covered hints preserve kernel-rs semantics: operations requiring omitted original
+commits return `OriginalCommitsUnavailable`. Unified Kernel does not rediscover those commits
+automatically. A caller can explicitly build a fresh snapshot when it needs a complete inventory.
+
 ## Known kernel-rs parity gaps
 
 Use the [target Rust revision](rust-kernel-revision) and the features in `build-native.sh`
