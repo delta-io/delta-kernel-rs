@@ -289,7 +289,10 @@ fn build_input(
         let row = Expression::struct_from([
             add,
             remove,
-            col!("file.deletionVector.storageType"),
+            remove_dv_has_path(
+                col!("file.deletionVector.storageType"),
+                col!("file.deletionVector.pathOrInlineDv"),
+            ),
             null_lit(DataType::STRING),
             col!("newDv.storageType"),
             col!("file.fileConstantValues.baseRowId"),
