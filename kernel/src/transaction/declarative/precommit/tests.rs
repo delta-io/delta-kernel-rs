@@ -74,22 +74,44 @@ fn file_action_uniqueness(
     )
 }
 
-#[test]
-fn add_without_dv_can_replace_remove_with_dv() -> KernelResult<()> {
+#[rstest]
+#[case::valid(Some("old"))]
+#[case::missing_path(None)]
+fn add_without_dv_can_replace_remove_with_dv(
+    #[case] old_dv_path: Option<&str>,
+    #[values(false, true)] check_uniqueness: bool,
+) -> KernelResult<()> {
     let executor = SyncPlanExecutor::default().get_scoped();
     let add = make_ref(&executor, &[add(Some("part"), Some(1), Some(1))])?;
+    // A connector may return null in a required field; allow Arrow to represent the malformed row.
+    let scan_schema = SchemaStructPatchBuilder::new()
+        .replace_at(
+            ["deletionVector"],
+            "pathOrInlineDv",
+            StructField::nullable("pathOrInlineDv", DataType::STRING),
+        )
+        .build(&scan_row_schema())?;
     let remove = stage_rows(
         &executor,
-        scan_row_schema(),
+        Arc::new(scan_schema),
         [json!({
             "path": "part", "size": 1, "deletionVector": {
-                "storageType": "i", "pathOrInlineDv": "old", "sizeInBytes": 3, "cardinality": 1
+                "storageType": "i", "pathOrInlineDv": old_dv_path, "sizeInBytes": 3, "cardinality": 1
             }
         })],
     )?;
-    let checks: CheckList = vec![Box::new(FileActionUniquenessCheck)];
+    let mut checks: CheckList = vec![Box::new(RemoveFileFieldsCheck)];
+    if check_uniqueness {
+        checks.push(Box::new(FileActionUniquenessCheck));
+    }
     let plan = build_plan(&[add], &[remove], &checks, &STATS_SCHEMA)?;
-    validate_result(executor.execute_plan_into(plan)?, &checks)
+    let result = validate_result(executor.execute_plan_into(plan)?, &checks);
+    if old_dv_path.is_none() && check_uniqueness {
+        assert_result_error_with_message(result, "missing required field 'pathOrInlineDv'");
+        Ok(())
+    } else {
+        result
+    }
 }
 
 #[rstest]

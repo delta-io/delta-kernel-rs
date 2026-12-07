@@ -231,18 +231,21 @@ fn build_input(
                 Expression::struct_from([
                     add_values.clone(),
                     null_lit(remove_type.clone()),
-                    null_lit(DataType::STRING),
+                    null_lit(DataType::BOOLEAN),
                 ])
             } else {
-                let storage_type = if relation.schema().contains("deletionVector") {
-                    col!("deletionVector.storageType")
+                let dv_has_path = if relation.schema().contains("deletionVector") {
+                    remove_dv_has_path(
+                        col!("deletionVector.storageType"),
+                        col!("deletionVector.pathOrInlineDv"),
+                    )
                 } else {
-                    null_lit(DataType::STRING)
+                    null_lit(DataType::BOOLEAN)
                 };
                 Expression::struct_from([
                     null_lit(add_type.clone()),
                     remove_values.clone(),
-                    storage_type,
+                    dv_has_path,
                 ])
             };
             inputs
@@ -254,6 +257,17 @@ fn build_input(
     } else {
         PlanBuilder::union_all(inputs)
     }
+}
+
+// A null storage type identifies a file without a DV. A present DV must supply its path.
+fn remove_dv_has_path(storage_type: Expression, path: Expression) -> Expression {
+    Expression::case_when(
+        [(
+            storage_type.is_not_null(),
+            Expression::from(path.is_not_null()),
+        )],
+        null_lit(DataType::BOOLEAN),
+    )
 }
 
 fn invalid_summary(message: impl AsRef<str>) -> KernelError {
@@ -276,7 +290,7 @@ static INPUT_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
         nullable "path": STRING,
         nullable "size": LONG,
     },
-    nullable "removeDvStorageType": STRING,
+    nullable "removeDvHasPath": BOOLEAN,
 };
 
 #[cfg(test)]
