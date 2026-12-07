@@ -1652,7 +1652,7 @@ impl Scan {
                     checkpoint_schema,
                     checkpoint_options,
                     amt_stats_request,
-                    None,
+                    self.snapshot.file_metadata_ids_from_crc(),
                 );
         }
         // Checkpoints already represent reconciled state, so scans project only Add actions. This
