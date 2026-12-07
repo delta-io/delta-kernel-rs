@@ -356,11 +356,12 @@ impl TryFrom<Scalar> for FileMeta {
     }
 }
 
+/// Raw file metadata decoded from declarative plan results.
 #[derive(delta_kernel_derive::ToSchema, delta_kernel_derive::TryFromStructData)]
-struct FileMetaRaw {
-    location: String,
-    size: i64,
-    last_modified: i64,
+pub(crate) struct FileMetaRaw {
+    pub(crate) location: String,
+    pub(crate) size: i64,
+    pub(crate) last_modified: i64,
 }
 
 /// Extension trait that makes it easier to work with traits objects that implement [`Any`],

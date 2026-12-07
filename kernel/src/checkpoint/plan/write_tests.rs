@@ -209,6 +209,24 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
         with_hint.log_segment().checkpoint_version,
         Some(snapshot.version())
     );
+    let known_writer = with_hint.create_checkpoint_writer(&engine)?;
+    let counted = Arc::new(CountingEngine::new(Arc::new(SyncEngine::new_with_store(
+        table.store().clone(),
+    ))));
+    let no_executor = DelegatingEngine::new(counted.clone()).without_plan_executor();
+    // WHEN: the snapshot knows its checkpoint, executor availability still takes precedence.
+    ::test_utils::assert_result_error_with_message(
+        known_writer.write_declarative_checkpoint(&no_executor),
+        "does not provide a PlanExecutor",
+    );
+    let error = known_writer
+        .write_declarative_checkpoint(counted.as_ref())
+        .unwrap_err();
+    // THEN: the known checkpoint is rejected without planning I/O or executor operations.
+    assert!(matches!(error, Error::Kernel(error)
+        if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_))));
+    counted.assert_no_io();
+
     storage.delete(&hint_path)?;
     let reloaded = Snapshot::builder_for(snapshot.table_root()).build(&engine)?;
     assert_eq!(reloaded.version(), snapshot.version());
@@ -246,14 +264,26 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     Ok(())
 }
 
-#[test]
-fn checkpoint_rejects_v2_output_without_io() -> Result<(), Box<dyn std::error::Error>> {
+#[rstest]
+#[case::without_checkpoint(false)]
+#[case::with_checkpoint(true)]
+fn checkpoint_rejects_v2_output_without_io(
+    #[case] checkpoint_exists: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN: a V2 writer and the files stored before checkpointing.
     let table = TestTableBuilder::new()
         .with_features(FeatureSet::new().v2_checkpoint())
+        .with_log_state(
+            LogState::with_latest_version(0)
+                .maybe_with_checkpoint_at(checkpoint_exists.then_some(0)),
+        )
         .build()?;
     let engine = SyncEngine::new_with_store(table.store().clone());
     let snapshot = Snapshot::builder_for(table.table_root()).build(&engine)?;
+    assert_eq!(
+        snapshot.log_segment().checkpoint_version,
+        checkpoint_exists.then_some(0)
+    );
     let log = snapshot.log_segment().log_root.clone();
     let before = engine
         .storage_handler()

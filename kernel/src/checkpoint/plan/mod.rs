@@ -14,7 +14,9 @@ use crate::plans::{IoOperation, Operation, Plan, PlanBuilder, PlanExecutor, Plan
 use crate::scan::{PartitionValuesOptions, StatsOptions};
 use crate::schema::{SchemaRef, ToSchema};
 use crate::struct_patch::ProjectionStructPatchBuilder;
-use crate::{DeltaError, Engine, FileMeta, KernelError, KernelResult, Result, Version};
+use crate::{
+    DeltaError, Engine, FileMeta, FileMetaRaw, KernelError, KernelResult, Result, Version,
+};
 
 // Maximum allowed checkpoint schema size in UTF-16 code units.
 const CHECKPOINT_SCHEMA_THRESHOLD: usize = 20_000;
@@ -28,10 +30,19 @@ impl CheckpointWriter {
     /// Writes and validates a V1 checkpoint, then atomically publishes its `_last_checkpoint` hint
     /// unless this writer's snapshot records a newer checkpoint.
     ///
-    /// Uses this writer's statistics and partition settings. Fails if the checkpoint file exists.
+    /// Uses this writer's statistics and partition settings.
+    /// Fails if this version is checkpointed or the target file exists.
     /// The executor must write hints atomically. If the hint write fails, the checkpoint remains.
     pub fn write_declarative_checkpoint(&self, engine: &dyn Engine) -> Result<()> {
         let executor = engine.require_plan_executor()?;
+        if !self.schema_context.is_v2
+            && let Some(checkpoint) = self.snapshot.log_segment().listed.checkpoint_parts.first()
+            && checkpoint.version == self.snapshot.version()
+        {
+            return Err(
+                KernelError::FileAlreadyExists(checkpoint.location.location.to_string()).into(),
+            );
+        }
         let (plan, checkpoint_schema) = self.checkpoint_plan(engine)?;
         let checkpoint_result: CheckpointResult = executor.execute_plan_into(plan)?;
         let statistics =
@@ -168,13 +179,6 @@ impl CheckpointWriter {
                 ),
         )
     }
-}
-
-#[derive(delta_kernel_derive::ToSchema, delta_kernel_derive::TryFromStructData)]
-struct FileMetaRaw {
-    location: String,
-    size: i64,
-    last_modified: i64,
 }
 
 #[derive(Debug, delta_kernel_derive::ToSchema, delta_kernel_derive::TryFromStructData)]
