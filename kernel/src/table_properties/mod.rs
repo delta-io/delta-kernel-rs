@@ -641,8 +641,7 @@ mod tests {
 
     #[test]
     fn column_mapping_mode_invalid_falls_through_to_unknown() {
-        let properties =
-            HashMap::from([(COLUMN_MAPPING_MODE.to_string(), "custom".to_string())]);
+        let properties = HashMap::from([(COLUMN_MAPPING_MODE.to_string(), "custom".to_string())]);
         let parsed = TableProperties::from(properties.iter());
         assert_eq!(parsed.column_mapping_mode, None);
         assert_eq!(parsed.unknown_properties, properties);
