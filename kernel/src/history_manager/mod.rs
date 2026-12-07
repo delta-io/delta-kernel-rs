@@ -41,30 +41,13 @@ pub(crate) mod search;
 
 pub mod error;
 
+pub use crate::CommitAt;
+
 /// A timestamp representing milliseconds since the Unix epoch (1970-01-01 00:00:00 UTC).
 ///
 /// This type is used throughout the history_manager module for timestamp-to-version conversion.
 /// All timestamp values should be specified in milliseconds, not seconds or nanoseconds.
 pub type Timestamp = i64;
-
-/// A commit located by a timestamp query: the commit [`Version`] paired with its timestamp.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CommitAt {
-    /// The commit version.
-    pub version: Version,
-    /// Timestamp (milliseconds since the Unix epoch) associated with this commit.
-    ///
-    /// This is the commit's in-commit timestamp (ICT) when ICT is enabled, otherwise the
-    /// commit's file modification time.
-    pub timestamp: Timestamp,
-}
-
-impl CommitAt {
-    /// Creates a [`CommitAt`] pairing a commit `version` with its `timestamp`.
-    pub fn new(version: Version, timestamp: Timestamp) -> Self {
-        Self { version, timestamp }
-    }
-}
 
 /// Determines the search strategy for timestamp-to-version conversion based on ICT enablement.
 #[derive(Debug, PartialEq, Eq)]

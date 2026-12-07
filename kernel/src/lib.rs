@@ -109,6 +109,7 @@ pub mod incremental_scan;
 mod log_compaction;
 mod log_path;
 mod log_reader;
+mod log_tail;
 pub mod metrics;
 pub(crate) mod mumbling;
 pub mod partition;
@@ -129,6 +130,7 @@ pub(crate) mod uri_reference;
 
 pub use crc::{FileSizeHistogram, FileStats};
 pub use log_path::LogPath;
+pub use log_tail::{CommitAt, LogTail};
 pub use row_tracking::ROW_TRACKING_INITIAL_HIGH_WATER_MARK;
 
 // Public under test-utils so integration tests can call get_high_water_mark via snapshot.

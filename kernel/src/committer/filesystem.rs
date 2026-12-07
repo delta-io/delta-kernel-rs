@@ -6,13 +6,13 @@ use url::Url;
 use super::commit_types::{CommitMetadata, CommitResponse};
 use super::publish_types::PublishMetadata;
 use super::{Committer, list_published_commits_and_merge_ratified_tail};
-use crate::committer::WinningCommits;
 #[cfg(feature = "declarative-plans")]
 use crate::committer::write_commit_json_declarative;
 #[cfg(feature = "declarative-plans")]
 use crate::plans::{RelationRef, ScopedPlanExecutor};
 use crate::{
-    Engine, FileMeta, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Version,
+    Engine, FileMeta, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, LogTail,
+    Version,
 };
 
 /// The `FileSystemCommitter` is an internal implementation of the `Committer` trait which
@@ -106,7 +106,7 @@ impl Committer for FileSystemCommitter {
         engine: &dyn Engine,
         table_root: &Url,
         conflict_version: Version,
-    ) -> crate::Result<WinningCommits> {
+    ) -> crate::Result<LogTail> {
         Ok(list_published_commits_and_merge_ratified_tail(
             engine,
             table_root,
