@@ -623,6 +623,31 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::name_lower("name", ColumnMappingMode::Name)]
+    #[case::name_capitalized("Name", ColumnMappingMode::Name)]
+    #[case::name_upper("NAME", ColumnMappingMode::Name)]
+    #[case::id_capitalized("Id", ColumnMappingMode::Id)]
+    #[case::none_upper("NONE", ColumnMappingMode::None)]
+    fn column_mapping_mode_parses_case_insensitively(
+        #[case] value: &str,
+        #[case] expected: ColumnMappingMode,
+    ) {
+        let properties = HashMap::from([(COLUMN_MAPPING_MODE.to_string(), value.to_string())]);
+        let parsed = TableProperties::from(properties.iter());
+        assert_eq!(parsed.column_mapping_mode, Some(expected));
+        assert!(parsed.unknown_properties.is_empty());
+    }
+
+    #[test]
+    fn column_mapping_mode_invalid_falls_through_to_unknown() {
+        let properties =
+            HashMap::from([(COLUMN_MAPPING_MODE.to_string(), "custom".to_string())]);
+        let parsed = TableProperties::from(properties.iter());
+        assert_eq!(parsed.column_mapping_mode, None);
+        assert_eq!(parsed.unknown_properties, properties);
+    }
+
     #[test]
     fn column_mapping_max_column_id_zero_is_valid() {
         let properties =

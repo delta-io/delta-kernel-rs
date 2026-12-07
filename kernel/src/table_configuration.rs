@@ -1086,10 +1086,10 @@ impl TableConfiguration {
                             .metadata
                             .configuration()
                             .get(COLUMN_MAPPING_MODE)
-                            .filter(|mode| mode.as_str() != "id")
+                            .filter(|mode| !mode.eq_ignore_ascii_case("id"))
                     {
                         // The dependency check runs before the mode check. Read the stored value
-                        // here because property parsing omits unrecognized mode strings.
+                        // here because property parsing leaves unrecognized mode strings unset.
                         return Err(DeltaError::adaptive_metadata_mapping_mode(
                             mode,
                             Some(Box::new(KernelError::invalid_protocol(format!(
