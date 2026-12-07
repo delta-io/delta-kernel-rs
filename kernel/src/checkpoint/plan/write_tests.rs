@@ -383,24 +383,33 @@ async fn incremental_snapshot_reuses_published_hint_and_can_publish_its_own()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn checkpoint_replaces_cached_multipart_hint_at_same_version()
+async fn checkpoint_preserves_cached_multipart_hint_when_checkpoint_is_known()
 -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN: a snapshot using a multipart checkpoint at its own version.
     let (url, _table) = copy_test_table("v1-multi-part-struct-stats-only")?;
-    let engine = SyncEngine::new();
-    let snapshot = Snapshot::builder_for(url).build(&engine)?;
+    let engine = Arc::new(SyncEngine::new());
+    let snapshot = Snapshot::builder_for(url).build(engine.as_ref())?;
     assert_eq!(snapshot.last_checkpoint_hint().unwrap().parts, Some(3));
+    let original_hint = snapshot.last_checkpoint_hint().cloned();
     let original_segment = snapshot.log_segment().clone();
-    let writer = snapshot.clone().create_checkpoint_writer(&engine)?;
+    let existing_part = &original_segment.listed.checkpoint_parts[0]
+        .location
+        .location;
+    let hint_path = LastCheckpointHint::path(&original_segment.log_root)?;
+    let original_bytes = file_bytes(engine.as_ref(), &hint_path)?;
+    let writer = snapshot.clone().create_checkpoint_writer(engine.as_ref())?;
+    let counted = CountingEngine::new(engine.clone());
 
-    // WHEN: it publishes a single-part checkpoint at that same version.
-    writer.write_declarative_checkpoint(&engine)?;
+    // WHEN: the public writer sees that the snapshot's version is already checkpointed.
+    let error = writer.write_declarative_checkpoint(&counted).unwrap_err();
 
-    // THEN: the cached hint matches publication while replay retains its original checkpoint.
-    let path = LastCheckpointHint::path(&snapshot.log_segment().log_root)?;
-    let published: LastCheckpointHint = serde_json::from_slice(&file_bytes(&engine, &path)?)?;
-    assert_eq!(published.parts, None);
-    assert_eq!(snapshot.last_checkpoint_hint(), Some(&published));
+    // THEN: it identifies the existing part without I/O or changing the cached hint or replay.
+    assert!(matches!(error, Error::Kernel(error)
+        if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(path)
+            if path == existing_part.as_str())));
+    counted.assert_no_io();
+    assert_eq!(snapshot.last_checkpoint_hint(), original_hint.as_ref());
     assert_eq!(snapshot.log_segment(), &original_segment);
+    assert_eq!(file_bytes(engine.as_ref(), &hint_path)?, original_bytes);
     Ok(())
 }
