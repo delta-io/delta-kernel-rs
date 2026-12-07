@@ -309,6 +309,12 @@ impl From<&Agg> for proto_plan::Agg {
             Agg::Sum(value) => proto_agg::Func::Sum(proto_plan::SumAgg {
                 value: Some(value.into()),
             }),
+            Agg::FileSizeHistogram { size, boundaries } => {
+                proto_agg::Func::FileSizeHistogram(proto_plan::FileSizeHistogramAgg {
+                    size: Some(size.into()),
+                    boundaries: boundaries.clone(),
+                })
+            }
             Agg::Count(value) => proto_agg::Func::Count(proto_plan::CountAgg {
                 value: Some(value.into()),
             }),
@@ -1857,6 +1863,7 @@ mod tests {
     #[case(Agg::sum(column_name!("a")), "sum")]
     #[case(Agg::count(column_name!("a")), "count")]
     #[case(Agg::count_star(), "count_star")]
+    #[case(Agg::FileSizeHistogram { size: column_name!("add.size"), boundaries: vec![0, 7] }, "file_size_histogram")]
     #[case(Agg::first_non_null(column_name!("a")), "first_non_null")]
     #[case(Agg::min_non_null_by(column_name!("a"), column_name!("s"), column_name!("k")), "min_non_null_by")]
     #[case(Agg::max_non_null_by(column_name!("a"), column_name!("s"), column_name!("k")), "max_non_null_by")]
@@ -1869,6 +1876,11 @@ mod tests {
             Func::Sum(_) => "sum",
             Func::Count(_) => "count",
             Func::CountStar(_) => "count_star",
+            Func::FileSizeHistogram(agg) => {
+                assert_eq!(agg.size.unwrap().path, ["add", "size"]);
+                assert_eq!(agg.boundaries, [0, 7]);
+                "file_size_histogram"
+            }
             Func::FirstNonNull(agg) => {
                 assert_eq!(agg.value.unwrap().path, ["a"]);
                 "first_non_null"

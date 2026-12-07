@@ -66,6 +66,10 @@ const DEFAULT_BIN_BOUNDARIES: [i64; 95] = [
 /// See the [Delta protocol spec] for the full schema definition.
 ///
 /// [Delta protocol spec]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#file-size-histogram-schema
+#[cfg_attr(
+    feature = "declarative-plans",
+    derive(delta_kernel_derive::ToSchema, delta_kernel_derive::IntoStructData)
+)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileSizeHistogram {
@@ -203,8 +207,16 @@ impl FileSizeHistogram {
             ))
         );
         let idx = self.get_bin_index(file_size);
-        self.file_counts[idx] += 1;
-        self.total_bytes[idx] += file_size;
+        let count = self.file_counts[idx]
+            .checked_add(1)
+            .ok_or_else(|| KernelError::generic("File size histogram count exceeds LONG range"))?;
+        let bytes = self.total_bytes[idx]
+            .checked_add(file_size)
+            .ok_or_else(|| {
+                KernelError::generic("File size histogram byte total exceeds LONG range")
+            })?;
+        self.file_counts[idx] = count;
+        self.total_bytes[idx] = bytes;
         Ok(())
     }
 

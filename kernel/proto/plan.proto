@@ -147,6 +147,11 @@ message MaxNonNullByAgg {
   delta.kernel.expressions.ColumnName key = 3;
 }
 
+message FileSizeHistogramAgg {
+  delta.kernel.expressions.ColumnName size = 1;
+  repeated int64 boundaries = 2;
+}
+
 message Agg {
   oneof func {
     MinAgg min = 1;
@@ -157,6 +162,7 @@ message Agg {
     CountAgg count = 6;
     CountStarAgg count_star = 7;
     FirstNonNullAgg first_non_null = 8;
+    FileSizeHistogramAgg file_size_histogram = 9;
   }
 }
 

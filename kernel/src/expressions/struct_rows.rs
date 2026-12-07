@@ -76,14 +76,19 @@ pub(crate) trait TryFromStructRows: Sized {
         let mut state = Self::new_state();
         batches.try_for_each(|batch| {
             let batch = batch?;
-            engine_rows::StructVisitor::<Self> {
-                batch: batch.as_ref(),
-                state: &mut state,
-            }
-            .visit_rows_of(batch.as_ref())
+            push_batch::<Self>(&mut state, batch.as_ref())
         })?;
         Self::finish(state)
     }
+}
+
+/// Decodes one batch into an existing result collector using its selected fields.
+#[cfg(feature = "declarative-plans")]
+pub(crate) fn push_batch<T: TryFromStructRows>(
+    state: &mut T::State,
+    batch: &dyn EngineData,
+) -> KernelResult<()> {
+    engine_rows::StructVisitor::<T> { batch, state }.visit_rows_of(batch)
 }
 
 macro_rules! impl_row_result {

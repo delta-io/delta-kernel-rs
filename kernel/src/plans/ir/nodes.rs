@@ -11,6 +11,7 @@ use strum::Display;
 use url::Url;
 
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
+use crate::crc::FileSizeHistogram;
 use crate::expressions::{ColumnName, ExpressionRef, PredicateRef, Scalar, StructData};
 use crate::schema::{
     DataType, PrimitiveType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref,
@@ -932,6 +933,15 @@ pub enum Agg {
     Max(ColumnName),
     /// Operand for [`Agg::sum`].
     Sum(ColumnName),
+    /// Computes a [`FileSizeHistogram`] of the non-null LONG file sizes. Sizes must be
+    /// non-negative. Each boundary is an inclusive lower bound and the final bin is unbounded.
+    /// Empty and all-null groups have zero counts and bytes in every bin.
+    FileSizeHistogram {
+        /// Input column containing file sizes in bytes.
+        size: ColumnName,
+        /// Strictly increasing lower bounds starting at zero, with at least two bins.
+        boundaries: Vec<i64>,
+    },
     /// Operand for [`Agg::count`].
     Count(ColumnName),
     /// [`Agg::count_star`] has no operands.
@@ -1128,6 +1138,15 @@ impl Agg {
                     return Err(KernelError::schema("SUM requires a LONG operand"));
                 }
                 resolve(value, Some(DataType::LONG), true)
+            }
+            Agg::FileSizeHistogram { size, boundaries } => {
+                if input_schema.field_at(size)?.data_type() != &DataType::LONG {
+                    return Err(KernelError::schema(
+                        "File size histogram requires a LONG operand",
+                    ));
+                }
+                FileSizeHistogram::create_empty_with_boundaries(boundaries.clone())?;
+                resolve(size, Some(FileSizeHistogram::to_schema().into()), false)
             }
             Agg::Count(value) => resolve(value, Some(DataType::LONG), false),
             Agg::CountStar => Ok(StructField::not_null(

@@ -11,11 +11,12 @@ use crate::arrow::array::{Array, ArrayRef, Int64Array, RecordBatch, new_null_arr
 use crate::arrow::compute::interleave;
 use crate::arrow::datatypes::DataType as ArrowDataType;
 use crate::arrow::row::OwnedRow;
+use crate::crc::FileSizeHistogram;
 use crate::engine::arrow_conversion::TryIntoArrow as _;
 use crate::engine::arrow_expression::evaluate_expression::{extract_column, extract_column_ref};
-use crate::expressions::ColumnName;
+use crate::expressions::{ArrayData, ColumnName, Scalar};
 use crate::plans::ir::nodes::{Agg, Aggregate, NonNullByOperands};
-use crate::schema::DataType;
+use crate::schema::{ArrayType, DataType, ToSchema};
 use crate::{KernelError, KernelResult};
 
 /// A specific row of input: `(batch index, row index)`.
@@ -118,11 +119,64 @@ fn bind_aggregate(agg: &Agg, output_type: &DataType) -> KernelResult<Box<dyn Bou
             LongAccumulatorAgg::try_new(value, output_type, op)
         }
         Agg::Sum(value) => LongAccumulatorAgg::try_new(value, output_type, LongAccumulator::Sum),
+        Agg::FileSizeHistogram { size, boundaries } => Ok(Box::new(FileSizeAgg {
+            size: size.clone(),
+            empty: FileSizeHistogram::create_empty_with_boundaries(boundaries.clone())?,
+        })),
         Agg::Count(value) => CountAgg::try_new(Some(value), output_type),
         Agg::CountStar => CountAgg::try_new(None, output_type),
         Agg::FirstNonNull(column) => Ok(Box::new(FirstNonNullAgg::try_new(column, output_type)?)),
         Agg::MinNonNullBy(ops) => NonNullByAgg::try_new(ops, output_type, Comparison::Min),
         Agg::MaxNonNullBy(ops) => NonNullByAgg::try_new(ops, output_type, Comparison::Max),
+    }
+}
+
+struct FileSizeAgg {
+    size: ColumnName,
+    empty: FileSizeHistogram,
+}
+
+impl BoundAggregate for FileSizeAgg {
+    fn init_state(&self) -> Box<dyn Any> {
+        Box::new(self.empty.clone())
+    }
+
+    fn prepare<'a>(&'a self, batch: &'a RecordBatch) -> KernelResult<Box<dyn AggUpdater + 'a>> {
+        Ok(Box::new(FileSizeUpdater(super::extract_long_column(
+            batch, &self.size,
+        )?)))
+    }
+
+    fn finalize(&self, states: &[&dyn Any], _input: &[RecordBatch]) -> KernelResult<ArrayRef> {
+        let values = states
+            .iter()
+            .map(|state| {
+                Ok(Scalar::from(
+                    downcast_state::<FileSizeHistogram>(*state)?.clone(),
+                ))
+            })
+            .collect::<KernelResult<Vec<_>>>()?;
+        let array = ArrayData::try_new(
+            ArrayType::new(FileSizeHistogram::to_schema(), false),
+            values,
+        )?;
+        let column = Scalar::Array(array).to_array(1)?;
+        let list = column
+            .as_any()
+            .downcast_ref::<crate::arrow::array::ListArray>()
+            .ok_or_else(|| KernelError::internal_error("Expected histogram array"))?;
+        Ok(list.values().clone())
+    }
+}
+
+struct FileSizeUpdater<'a>(&'a Int64Array);
+
+impl AggUpdater for FileSizeUpdater<'_> {
+    fn update(&self, state: &mut dyn Any, (_, row): InputRow) -> KernelResult<()> {
+        if self.0.is_valid(row) {
+            downcast_state_mut::<FileSizeHistogram>(state)?.insert(self.0.value(row))?;
+        }
+        Ok(())
     }
 }
 

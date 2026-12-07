@@ -1,4 +1,5 @@
 mod dv;
+mod file_stats;
 mod precommit;
 mod prepare;
 #[cfg(test)]
@@ -21,8 +22,8 @@ use super::{
 };
 #[cfg(doc)]
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
-use crate::committer::{CommitMetadata, CommitResponse, write_commit_json_declarative};
-use crate::crc::FileStatsDelta;
+use crate::committer::{CommitMetadata, CommitResponse};
+use crate::crc::{FileSizeHistogram, FileStatsDelta};
 use crate::metrics::events::TRANSACTION_COMMIT_SPAN;
 use crate::plans::{PlanExecutorExt as _, RelationRef, ScopedPlanExecutor};
 use crate::scan::log_replay::{
@@ -43,14 +44,15 @@ impl<S> Transaction<S, Declarative> {
     /// Keep that scope alive to reuse staged relations after a recoverable failure. `engine`
     /// reads table metadata needed to prepare the commit.
     ///
-    /// Declarative commits return no post-commit snapshot and do not update CRC statistics.
-    /// Load a new snapshot to read the committed table. Adaptive metadata and connector-supplied
-    /// `EngineData` commit info are unsupported.
+    /// The write collects incremental CRC statistics for the post-commit snapshot. If the
+    /// executor returns invalid statistics, the commit succeeds without a snapshot.
+    /// Adaptive metadata and connector-supplied commit info are unsupported.
     #[instrument(
         parent = &self.span,
         name = TRANSACTION_COMMIT_SPAN,
         skip_all,
         fields(
+            report,
             operation_id = %self.operation_id,
             is_catalog_managed = self.effective_table_config.is_catalog_managed(),
             correlation_id = self.correlation_id.as_deref().unwrap_or(""),
@@ -111,7 +113,7 @@ impl<S> Transaction<S, Declarative> {
             dm_changes.clone(),
         )?;
         let prepare_duration = commit_start.elapsed();
-        let (commit_response, committer_duration) =
+        let (commit_response, committer_duration, file_stats) =
             self.perform_commit(executor, actions, commit_metadata);
 
         // === Result translation ===
@@ -127,7 +129,7 @@ impl<S> Transaction<S, Declarative> {
             post_commit_inputs,
             prepare_duration,
             committer_duration,
-            |txn| txn.compute_file_stats(executor),
+            |_| Ok(file_stats),
         )
     }
 
@@ -166,22 +168,30 @@ impl<S> Transaction<S, Declarative> {
         executor: &dyn ScopedPlanExecutor,
         actions: Vec<RelationRef>,
         commit_metadata: CommitMetadata,
-    ) -> (KernelResult<CommitResponse>, Duration) {
+    ) -> (
+        KernelResult<CommitResponse>,
+        Duration,
+        Option<FileStatsDelta>,
+    ) {
+        let boundaries = self
+            .read_snapshot_opt
+            .as_ref()
+            .and_then(|snapshot| snapshot.get_file_stats_if_present())
+            .and_then(|stats| stats.file_size_histogram)
+            .unwrap_or_else(FileSizeHistogram::create_default)
+            .sorted_bin_boundaries;
+        let mut file_stats = None;
         let committer_start = Instant::now();
-        let commit_response = self.committer.commit_declarative(
+        let response = self.committer.commit_declarative(
             commit_metadata,
-            Box::new(|path| write_commit_json_declarative(executor, actions, path.clone())),
+            Box::new(|path| {
+                let (file_meta, stats) =
+                    file_stats::write_commit(executor, actions, path, &boundaries)?;
+                file_stats = stats;
+                Ok(file_meta)
+            }),
         );
-        (commit_response, committer_start.elapsed())
-    }
-
-    fn compute_file_stats(
-        &self,
-        _executor: &dyn ScopedPlanExecutor,
-    ) -> KernelResult<Option<FileStatsDelta>> {
-        // TODO: Compute declarative file statistics for CRC updates and enable the report field
-        // on the commit span. A post-commit snapshot requires these statistics.
-        Ok(None)
+        (response, committer_start.elapsed(), file_stats)
     }
 
     /// Performs validation against this transaction's staged file actions by executing a
@@ -854,7 +864,7 @@ mod tests {
     }
 
     #[test]
-    fn successful_commits_return_maintenance_counts_without_a_snapshot() -> Result<()> {
+    fn successful_commits_return_file_statistics_and_maintenance_counts() -> Result<()> {
         // GIVEN: A declarative create-table transaction with no staged data files.
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let engine = SyncEngine::new();
@@ -873,9 +883,11 @@ mod tests {
             .commit_declarative(&engine, &executor)?
             .unwrap_committed();
 
-        // THEN: The result has initial maintenance counts and no post-commit snapshot.
+        // THEN: The empty table starts with zero active files and the initial maintenance counts.
         assert_eq!(committed.commit_version(), 0);
-        assert!(committed.post_commit_snapshot().is_none());
+        let snapshot = committed.post_commit_snapshot().unwrap();
+        assert_eq!(snapshot.version(), committed.commit_version());
+        assert_eq!(snapshot.get_file_stats_if_present().unwrap().num_files(), 0);
         assert_eq!(committed.post_commit_stats().commits_since_checkpoint, 1);
         assert_eq!(
             committed.post_commit_stats().commits_since_log_compaction,
@@ -883,27 +895,43 @@ mod tests {
         );
 
         // GIVEN: A declarative update built from the persisted table's snapshot.
-        let snapshot =
-            crate::Snapshot::builder_for(tempdir.path().to_string_lossy()).build(&engine)?;
+        let snapshot = snapshot.clone();
         let expected_checkpoint_count = snapshot.log_segment().commits_since_checkpoint() + 1;
         let expected_compaction_count = snapshot
             .log_segment()
             .commits_since_log_compaction_or_checkpoint()
             + 1;
         let expected_version = snapshot.version() + 1;
-        let txn = snapshot
+        let mut txn = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
             .with_execution_mode::<Declarative>()
             .build(&engine, Box::new(FileSystemCommitter::new()))?;
 
-        // WHEN: The existing-table transaction commits.
+        let schema = schema_ref! {
+            ..(txn.add_files_schema().fields().filter(|field| field.name() != "stats")),
+            nullable "stats": (txn.stats_schema()?),
+        };
+        let add = |path, size| json!({"path":path, "size":size, "modificationTime":1, "partitionValues":{}});
+        txn.add_files_ref(stage_rows(
+            &executor,
+            schema,
+            [add("a", 0), add("b", 8191), add("c", 8192)],
+        )?)?;
+
+        // WHEN: The existing-table transaction commits files on both sides of a bin boundary.
         let committed = txn
             .commit_declarative(&engine, &executor)?
             .unwrap_committed();
 
-        // THEN: Both maintenance counts advance from the read snapshot, without returning one.
+        // THEN: The snapshot has the written file counts and bytes in each half-open bin.
         assert_eq!(committed.commit_version(), expected_version);
-        assert!(committed.post_commit_snapshot().is_none());
+        let snapshot = committed.post_commit_snapshot().unwrap();
+        let stats = snapshot.get_file_stats_if_present().unwrap();
+        assert_eq!(stats.num_files(), 3);
+        assert_eq!(stats.table_size_bytes(), 16383);
+        let histogram = stats.file_size_histogram().unwrap();
+        assert_eq!(&histogram.file_counts()[..2], &[2, 1]);
+        assert_eq!(&histogram.total_bytes()[..2], &[8191, 8192]);
         assert_eq!(
             committed.post_commit_stats().commits_since_checkpoint,
             expected_checkpoint_count,
