@@ -11,6 +11,13 @@ pub enum Error {
     #[error("Table not found: {0}")]
     TableNotFound(String),
 
+    /// The catalog rejected a ratification request because the commit version was already ratified.
+    #[error("Commit version {version} already exists")]
+    CommitVersionAlreadyExists {
+        /// The submitted version rejected by the catalog.
+        version: i64,
+    },
+
     /// The unpublished commit limit has been reached.
     /// The caller must publish pending commits before retrying.
     /// The payload is the maximum allowed when the backend supplies it.
