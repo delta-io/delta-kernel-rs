@@ -77,12 +77,12 @@ fn file_action_uniqueness(
 #[rstest]
 #[case::valid(Some("old"))]
 #[case::missing_path(None)]
-fn add_without_dv_can_replace_remove_with_dv(
+fn replace_file_with_existing_deletion_vector(
     #[case] old_dv_path: Option<&str>,
     #[values(false, true)] check_uniqueness: bool,
+    #[values(false, true)] dv_update: bool,
 ) -> KernelResult<()> {
     let executor = SyncPlanExecutor::default().get_scoped();
-    let add = make_ref(&executor, &[add(Some("part"), Some(1), Some(1))])?;
     // A connector may return null in a required field; allow Arrow to represent the malformed row.
     let scan_schema = SchemaStructPatchBuilder::new()
         .replace_at(
@@ -91,20 +91,30 @@ fn add_without_dv_can_replace_remove_with_dv(
             StructField::nullable("pathOrInlineDv", DataType::STRING),
         )
         .build(&scan_row_schema())?;
-    let remove = stage_rows(
-        &executor,
-        Arc::new(scan_schema),
-        [json!({
-            "path": "part", "size": 1, "deletionVector": {
-                "storageType": "i", "pathOrInlineDv": old_dv_path, "sizeInBytes": 3, "cardinality": 1
-            }
-        })],
-    )?;
+    let file = json!({
+        "path": "part", "size": 1, "deletionVector": {
+            "storageType": "i", "pathOrInlineDv": old_dv_path, "sizeInBytes": 3, "cardinality": 1
+        }
+    });
     let mut checks: CheckList = vec![Box::new(RemoveFileFieldsCheck)];
     if check_uniqueness {
         checks.push(Box::new(FileActionUniquenessCheck));
     }
-    let plan = build_plan(&[add], &[remove], None, &checks, &STATS_SCHEMA)?;
+    let plan = if dv_update {
+        let matches = stage_rows(
+            &executor,
+            schema_ref! {
+                nullable "file": (scan_schema),
+                nullable "newDv": { nullable "storageType": STRING },
+            },
+            [json!({"file": file, "newDv": {"storageType": "i"}})],
+        )?;
+        build_plan(&[], &[], Some(&matches), &checks, &STATS_SCHEMA)?
+    } else {
+        let add = make_ref(&executor, &[add(Some("part"), Some(1), Some(1))])?;
+        let remove = stage_rows(&executor, Arc::new(scan_schema), [file])?;
+        build_plan(&[add], &[remove], None, &checks, &STATS_SCHEMA)?
+    };
     let result = validate_result(executor.execute_plan_into(plan)?, &checks);
     if old_dv_path.is_none() && check_uniqueness {
         assert_result_error_with_message(result, "missing required field 'pathOrInlineDv'");
