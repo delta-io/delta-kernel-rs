@@ -1000,6 +1000,14 @@ impl From<TableFeature> for Scalar {
     }
 }
 
+impl TryFrom<Scalar> for TableFeature {
+    type Error = KernelError;
+
+    fn try_from(value: Scalar) -> KernelResult<Self> {
+        Ok(String::try_from(value)?.into())
+    }
+}
+
 #[cfg(test)] // currently only used in tests
 impl TableFeature {
     pub(crate) fn unknown(s: impl ToString) -> Self {

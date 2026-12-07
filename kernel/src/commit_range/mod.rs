@@ -27,8 +27,8 @@
 //! the table's schema and partition columns, the schema changes it made, whether it changed data,
 //! how many files it added and removed, and the operation and metrics its writer recorded. Prefer
 //! it to [`CommitRange::commits`] when a connector needs these facts for many commits and its
-//! engine provides a [`PlanExecutor`](crate::plans::PlanExecutor): the executor can read the
-//! commit files in parallel, where the iterator reads them one at a time.
+//! engine provides a `PlanExecutor`: the executor can read the commit files in parallel, where
+//! the iterator reads them one at a time.
 //!
 //! Kernel builds a declarative plan over the commit files, has the engine's plan executor run
 //! it, validates every commit in ascending version order, and returns the summaries in the

@@ -37,6 +37,8 @@ use crate::checkpoint::{
     SelectedCheckpointType, V2CheckpointConfig, ensure_standalone_checkpoint_supported,
 };
 use crate::clustering::{CLUSTERING_DOMAIN_NAME, ClusteringColumnInfo, parse_clustering_columns};
+#[cfg(feature = "declarative-cdf-in-dev")]
+use crate::commit_range::TableState;
 use crate::committer::{Committer, PublishMetadata};
 use crate::crc::{
     Crc, CrcDelta, DomainMetadataState, FileSizeHistogram, FileStats, SetTransactionState,
@@ -973,6 +975,14 @@ impl Snapshot {
     /// a string.
     pub fn generated_columns(&self) -> KernelResult<Vec<GeneratedColumn>> {
         self.table_configuration().generated_columns()
+    }
+
+    /// The state of this snapshot's table as of the snapshot's version, which
+    /// [`CommitRange::commit_summaries`](crate::commit_range::CommitRange::commit_summaries)
+    /// takes as the state before a range.
+    #[cfg(feature = "declarative-cdf-in-dev")]
+    pub fn table_state(&self) -> TableState {
+        TableState::new(self.version(), Arc::new(self.table_configuration().clone()))
     }
 
     /// Returns the protocol-derived table properties as a map of key-value pairs.

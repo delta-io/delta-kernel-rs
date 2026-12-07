@@ -19,7 +19,6 @@ use crate::amt_path_util::amt_manifest_filemeta;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::expressions::ArrayData;
 use crate::expressions::{Scalar, StructData};
-use crate::schema::derive_macro_utils::StructDataFields;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::schema::{ArrayType, DataType, schema};
 use crate::schema::{
@@ -590,10 +589,9 @@ impl Metadata {
 /// Raw form of [`Metadata`] that a typed plan result decodes from a commit's `metaData` action.
 /// Unlike the schema of [`Metadata`], its schema lets `format.options` and `configuration` be
 /// null. Both read as empty, like in [`visitors::visit_metadata_at`].
+#[cfg(feature = "declarative-cdf-in-dev")]
 #[derive(Debug, ToSchema, TryFromStructData)]
 #[cfg_attr(test, derive(Default))]
-#[internal_api]
-#[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
 pub(crate) struct MetadataRaw {
     id: String,
     name: Option<String>,
@@ -606,6 +604,7 @@ pub(crate) struct MetadataRaw {
 }
 
 /// Raw form of [`Format`] within a [`MetadataRaw`].
+#[cfg(feature = "declarative-cdf-in-dev")]
 #[derive(Debug, ToSchema, TryFromStructData)]
 #[cfg_attr(test, derive(Default))]
 struct FormatRaw {
@@ -614,6 +613,7 @@ struct FormatRaw {
 }
 
 /// Like [`Metadata::try_new_from_data`], this does not validate the result as table state.
+#[cfg(feature = "declarative-cdf-in-dev")]
 impl From<MetadataRaw> for Metadata {
     fn from(metadata: MetadataRaw) -> Self {
         Self {
@@ -658,10 +658,10 @@ pub struct Protocol {
     writer_features: Option<Vec<TableFeature>>,
 }
 
-/// Raw, unvalidated form of [`Protocol`] that serde reads before validation. Deserialize-only
-/// (never serialized): `Protocol`'s `#[serde(try_from)]` converts it via [`Protocol::try_new`],
-/// so every deserialization is validated.
-#[derive(Deserialize)]
+/// Raw, unvalidated form of [`Protocol`] that serde and struct rows decode before validation. It
+/// is never serialized: `Protocol`'s `#[serde(try_from)]` and its `TryFrom<StructData>` convert
+/// it via [`Protocol::try_new`], so every deserialization and every decoded row is validated.
+#[derive(Deserialize, ToSchema, TryFromStructData)]
 #[serde(rename_all = "camelCase")]
 struct ProtocolRaw {
     min_reader_version: i32,
@@ -939,23 +939,12 @@ impl Protocol {
 }
 
 /// Decodes a `protocol` action from a struct row with the schema of [`Protocol`] and validates
-/// it with [`Protocol::try_new`], like the JSON-replay path.
+/// it with `Protocol::try_new`, like the JSON-replay path.
 impl TryFrom<StructData> for Protocol {
     type Error = KernelError;
 
     fn try_from(value: StructData) -> KernelResult<Self> {
-        let mut fields = StructDataFields::try_new(value, Self::schema_ref())?;
-        let min_reader_version = fields.take_field("minReaderVersion")?;
-        let min_writer_version = fields.take_field("minWriterVersion")?;
-        let reader_features: Option<Vec<String>> = fields.take_field("readerFeatures")?;
-        let writer_features: Option<Vec<String>> = fields.take_field("writerFeatures")?;
-        fields.finish()?;
-        Self::try_new(
-            min_reader_version,
-            min_writer_version,
-            reader_features,
-            writer_features,
-        )
+        ProtocolRaw::try_from(value)?.try_into()
     }
 }
 
@@ -3059,6 +3048,25 @@ mod tests {
                 Err(KernelError::InvalidProtocol(_)),
             ));
         }
+    }
+
+    #[test]
+    fn raw_protocol_has_the_schema_of_protocol() {
+        // The summary plan scans with the schema of `Protocol`, and its rows decode through
+        // `ProtocolRaw`.
+        assert_eq!(ProtocolRaw::to_schema(), Protocol::to_schema());
+    }
+
+    #[test]
+    fn struct_row_with_unknown_feature_names_decodes_them_as_unknown_features() {
+        let protocol = Protocol::try_new_modern(["futureFeature"], ["futureFeature"]).unwrap();
+        let row: StructData = protocol.clone().into();
+
+        let decoded = Protocol::try_from(row).unwrap();
+
+        let unknown = vec![TableFeature::unknown("futureFeature")];
+        assert_eq!(decoded.reader_features(), Some(unknown.as_slice()));
+        assert_eq!(decoded, protocol);
     }
 
     #[rstest]
