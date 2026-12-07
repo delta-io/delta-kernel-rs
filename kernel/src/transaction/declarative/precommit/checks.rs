@@ -54,7 +54,7 @@ impl StagedDataCheck for AddFileFieldsCheck {
         )
     }
 
-    fn build_error(&self, sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
         let context = file_context(sample.path.as_deref());
         let Some(path) = sample.path.as_deref() else {
             return Ok(KernelError::invalid_transaction_state(format!(
@@ -122,7 +122,7 @@ impl StagedDataCheck for RemoveFileFieldsCheck {
         )
     }
 
-    fn build_error(&self, sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
         let context = file_context(sample.path.as_deref());
         let Some(path) = sample.path.as_deref() else {
             return Ok(KernelError::invalid_transaction_state(format!(
@@ -174,7 +174,7 @@ impl StagedDataCheck for AppendOnlyCheck {
         )
     }
 
-    fn build_error(&self, sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
         Ok(KernelError::invalid_transaction_state(format!(
             "Append-only table cannot remove file {} when data_change is true",
             file_context(sample.path.as_deref())
@@ -216,7 +216,7 @@ impl StagedDataCheck for NumRecordsCheck {
         )
     }
 
-    fn build_error(&self, sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
         match sample.num_records {
             None => Ok(KernelError::invalid_transaction_state(format!(
                 "AddFile {} is missing required statistics 'numRecords'",
@@ -322,7 +322,7 @@ impl StagedDataCheck for ClusteringStatsCheck {
         Expression::coalesce(self.columns.iter().map(Self::project_column_error))
     }
 
-    fn build_error(&self, sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
         let nr = sample.num_records;
         let nc = sample.null_count;
         let column = &sample.column;
@@ -358,10 +358,11 @@ pub(in crate::transaction::declarative) struct PartitionValuesCheck {
     columns: Vec<String>,
 }
 
-/// The add rejected by the partition values check.
+/// The rejected add's path and the expected physical partition column names.
 #[derive(ToSchema, TryFromStructData)]
 pub(in crate::transaction::declarative) struct PartitionValuesError {
     path: Option<String>,
+    expected_columns: Option<String>,
 }
 
 impl PartitionValuesCheck {
@@ -409,15 +410,18 @@ impl StagedDataCheck for PartitionValuesCheck {
             Predicate::is_not_null(col!("add")),
             Predicate::or_from(mismatches),
         );
-        Expression::struct_with_nullability_from([col!("add.path")], Expression::from(is_failed))
+        Expression::struct_with_nullability_from(
+            [col!("add.path"), lit(self.columns.join(", "))],
+            Expression::from(is_failed),
+        )
     }
 
-    fn build_error(&self, sample: &PartitionValuesError) -> KernelResult<KernelError> {
+    fn build_error(sample: &PartitionValuesError) -> KernelResult<KernelError> {
         let context = file_context(sample.path.as_deref());
+        let expected = sample.expected_columns.as_deref().unwrap_or("");
         Ok(KernelError::invalid_partition_values(format!(
             "AddFile {context} has partitionValues that do not match the table's physical \
-             partition columns [{}]",
-            self.columns.join(", ")
+             partition columns [{expected}]"
         )))
     }
 }

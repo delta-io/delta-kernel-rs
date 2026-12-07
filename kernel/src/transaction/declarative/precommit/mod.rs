@@ -74,7 +74,7 @@ pub(super) trait StagedDataCheck {
     /// Returns a null error struct for a passing row or a present error struct for a failing row.
     fn project_error(&self) -> Expression;
     /// Constructs an error from this check's typed failure payload.
-    fn build_error(&self, sample: &Self::ErrorInfo) -> KernelResult<KernelError>;
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError>;
     /// Selects this check's typed failure payload.
     fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo>;
 }
@@ -100,9 +100,7 @@ impl<C: StagedDataCheck> DynStagedDataCheck for C {
     }
 
     fn error(&self, results: &CheckResults) -> KernelResult<Option<KernelError>> {
-        C::slot(results)
-            .map(|sample| self.build_error(sample))
-            .transpose()
+        C::slot(results).map(C::build_error).transpose()
     }
 }
 
