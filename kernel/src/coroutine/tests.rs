@@ -83,6 +83,41 @@ async fn async_generator_resumes_after_cross_task_reply() {
     assert_eq!(output, 8);
 }
 
+#[rstest]
+#[case::single(1)]
+#[case::concurrent(2)]
+fn selectively_polled_yields_resume_after_delivery(#[case] count: u32) {
+    // GIVEN: A producer whose scheduler polls pending children only when they wake.
+    let mut coroutine = static_coroutine!(Request, async move |channel| {
+        let mut children = FuturesUnordered::new();
+        for item in 0..count {
+            children.push(channel.yield_item(item));
+        }
+        while let Some(result) = children.next().await {
+            result?;
+        }
+        Ok(())
+    });
+
+    // WHEN: The driver takes one item from each child.
+    let mut items = Vec::new();
+    for _ in 0..count {
+        let CoroutineStep::Yield(item) = coroutine.try_advance().unwrap() else {
+            panic!("expected a yielded item");
+        };
+        items.push(item);
+    }
+
+    // THEN: Each child yielded once, and all children can finish on the next step.
+    items.sort_unstable();
+    let expected: Vec<_> = (0..count).collect();
+    assert_eq!(items, expected);
+    assert!(matches!(
+        coroutine.try_advance().unwrap(),
+        CoroutineStep::Done(())
+    ));
+}
+
 #[test]
 fn concurrent_yields_are_drained_before_generator_resumes() {
     // GIVEN: A coroutine that offers two yields before it can resume.

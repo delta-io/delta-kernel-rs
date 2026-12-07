@@ -18,7 +18,7 @@ use std::future::{Future, poll_fn};
 use std::ops::{AsyncFnOnce, Deref};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::task::{Context, Poll, ready};
+use std::task::{Context, Poll, Waker, ready};
 
 use delta_kernel_derive::internal_api;
 use tracing::{Instrument as _, Span, error};
@@ -384,7 +384,7 @@ pub(crate) struct GeneratorChannel<'a, P: Send + 'static, Y: Send> {
 
 #[doc(hidden)]
 #[internal_api]
-pub(crate) struct YieldQueue<Y>(Mutex<VecDeque<Y>>);
+pub(crate) struct YieldQueue<Y>(Mutex<VecDeque<(Y, Waker)>>);
 
 impl<Y> Default for YieldQueue<Y> {
     fn default() -> Self {
@@ -393,16 +393,21 @@ impl<Y> Default for YieldQueue<Y> {
 }
 
 impl<Y> YieldQueue<Y> {
-    fn push(&self, item: Y) -> KernelResult<()> {
-        self.lock()?.push_back(item);
+    fn push(&self, item: Y, waker: Waker) -> KernelResult<()> {
+        self.lock()?.push_back((item, waker));
         Ok(())
     }
 
     fn pop(&self) -> KernelResult<Option<Y>> {
-        Ok(self.lock()?.pop_front())
+        let entry = self.lock()?.pop_front();
+        // A waker can invoke executor code, so release the queue lock before calling it.
+        Ok(entry.map(|(item, waker)| {
+            waker.wake();
+            item
+        }))
     }
 
-    fn lock(&self) -> KernelResult<MutexGuard<'_, VecDeque<Y>>> {
+    fn lock(&self) -> KernelResult<MutexGuard<'_, VecDeque<(Y, Waker)>>> {
         self.0
             .lock()
             .map_err(|_| KernelError::internal_error("generator yield queue lock poisoned"))
@@ -418,11 +423,11 @@ impl<'a, P: Send + 'static, Y: Send> GeneratorChannel<'a, P, Y> {
     #[internal_api]
     pub(crate) async fn yield_item(&self, item: Y) -> KernelResult<()> {
         let mut item = Some(item);
-        poll_fn(|_| {
+        poll_fn(|context| {
             let Some(item) = item.take() else {
                 return Poll::Ready(Ok(()));
             };
-            match self.yields.push(item) {
+            match self.yields.push(item, context.waker().clone()) {
                 Ok(()) => Poll::Pending,
                 Err(err) => Poll::Ready(Err(err)),
             }
