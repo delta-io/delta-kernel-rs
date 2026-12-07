@@ -29,7 +29,7 @@ use unity_catalog_delta_rest_client::{ClientConfig, UCDeltaTableClient, UCClient
 
 let config = ClientConfig::build("my-workspace.cloud.databricks.com", token).with_additional_user_agent([("MyConnector", "1.0")]).build()?;
 let uc_client = UCDeltaTableClient::new(config.clone())?;
-let uc_table_client = Arc::new(UCClientAdapter::new(
+let uc_table_client = Arc::new(UCClientAdapter::with_clients(
     uc_client.clone(),
     UCUpdateTableRestClient::new(config)?,
 ));
@@ -268,7 +268,7 @@ use unity_catalog_delta_rest_client::{ClientConfig, UCDeltaTableClient, UCClient
 // 1. Set up clients
 let config = ClientConfig::build("my-workspace.cloud.databricks.com", token).with_additional_user_agent([("MyConnector", "1.0")]).build()?;
 let uc_client = UCDeltaTableClient::new(config.clone())?;
-let uc_table_client = Arc::new(UCClientAdapter::new(
+let uc_table_client = Arc::new(UCClientAdapter::with_clients(
     uc_client.clone(),
     UCUpdateTableRestClient::new(config)?,
 ));

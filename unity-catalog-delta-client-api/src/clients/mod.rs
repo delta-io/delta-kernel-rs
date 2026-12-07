@@ -27,7 +27,7 @@ pub trait UpdateTableClient: Send + Sync {
 pub trait LoadTableClient: Send + Sync {
     /// Loads table metadata and commits tracked by UC.
     ///
-    /// Catalog clients resolve `target` by name. `expected_table_uuid` is the identity the caller
+    /// `target` selects the table by name. `expected_table_uuid` is the identity the caller
     /// opened. Return the actual identity in the response metadata; callers must compare it with
     /// the expected UUID and reject a replaced table before using its commits.
     async fn load_table(

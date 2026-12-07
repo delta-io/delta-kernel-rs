@@ -1,4 +1,4 @@
-//! In-memory implementation of [`UpdateTableClient`] for testing.
+//! In-memory implementation of [`LoadTableClient`] and [`UpdateTableClient`] for testing.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -76,16 +76,20 @@ impl TableData {
 // InMemoryUpdateTableClient
 // ============================================================================
 
-/// An in-memory implementation of [`UpdateTableClient`] for testing.
+/// An in-memory implementation of [`LoadTableClient`] and [`UpdateTableClient`] for testing.
+///
+/// Register names with [`Self::register_table_name`] before loading tables by name.
 pub struct InMemoryUpdateTableClient {
     // table id -> table data
     tables: RwLock<HashMap<String, TableData>>,
+    table_ids_by_name: RwLock<HashMap<TableIdentifier, String>>,
 }
 
 impl InMemoryUpdateTableClient {
     pub fn new() -> Self {
         Self {
             tables: RwLock::new(HashMap::new()),
+            table_ids_by_name: RwLock::new(HashMap::new()),
         }
     }
 
@@ -109,6 +113,23 @@ impl InMemoryUpdateTableClient {
             .write()
             .unwrap()
             .insert(table_id.into(), table_data);
+    }
+
+    /// Maps a table name to an existing UUID. Register a different UUID to model table replacement.
+    pub fn register_table_name(
+        &self,
+        target: TableIdentifier,
+        table_id: impl Into<String>,
+    ) -> Result<()> {
+        let table_id = table_id.into();
+        if !self.tables.read().unwrap().contains_key(&table_id) {
+            return Err(Error::TableNotFound(table_id));
+        }
+        self.table_ids_by_name
+            .write()
+            .unwrap()
+            .insert(target, table_id);
+        Ok(())
     }
 
     /// Build a `LoadTableResponse` for the given table id. Lets tests stand in
@@ -153,11 +174,17 @@ impl Default for InMemoryUpdateTableClient {
 impl LoadTableClient for InMemoryUpdateTableClient {
     async fn load_table(
         &self,
-        _target: &TableIdentifier,
-        expected_table_uuid: &str,
+        target: &TableIdentifier,
+        _expected_table_uuid: &str,
     ) -> Result<LoadTableResponse> {
-        // This test registry uses UUID keys and does not track storage locations.
-        self.load_table_response(expected_table_uuid, "memory:///")
+        let table_id = self
+            .table_ids_by_name
+            .read()
+            .unwrap()
+            .get(target)
+            .cloned()
+            .ok_or_else(|| Error::TableNotFound(target.to_string()))?;
+        self.load_table_response(&table_id, "memory:///")
     }
 }
 
@@ -217,6 +244,7 @@ mod tests {
                 catalog_commits: retained_commits.clone(),
             },
         );
+        client.register_table_name(target(), TABLE_ID).unwrap();
 
         let history = client.load_table(&target(), TABLE_ID).await.unwrap();
 
@@ -226,12 +254,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn history_of_missing_table_returns_table_not_found() {
+    async fn unregistered_name_does_not_resolve_by_expected_uuid() {
+        // GIVEN: the expected UUID exists, but the requested name is not registered.
         let client = InMemoryUpdateTableClient::new();
+        client.create_table(TABLE_ID).unwrap();
+
+        // WHEN: the caller tries loading the name with that UUID as its expectation.
+        let result = client.load_table(&target(), TABLE_ID).await;
+
+        // THEN: the UUID cannot select a table in place of the requested name.
         assert!(matches!(
-            client.load_table(&target(), TABLE_ID).await,
-            Err(Error::TableNotFound(table_id)) if table_id == TABLE_ID
+            result,
+            Err(Error::TableNotFound(name)) if name == target().to_string()
         ));
+    }
+
+    #[tokio::test]
+    async fn replaced_name_returns_actual_uuid_and_history() {
+        // GIVEN: a name resolves to the table the caller originally opened.
+        let client = InMemoryUpdateTableClient::new();
+        client.create_table(TABLE_ID).unwrap();
+        client.register_table_name(target(), TABLE_ID).unwrap();
+        let original = client.load_table(&target(), TABLE_ID).await.unwrap();
+        assert_eq!(original.metadata.table_uuid, TABLE_ID);
+
+        // WHEN: a replacement table takes the same name and the caller keeps its old UUID.
+        let replacement_id = "replacement-table-id";
+        let replacement_commits = vec![make_commit(7)];
+        client.insert_table(
+            replacement_id,
+            TableData {
+                max_ratified_version: 7,
+                catalog_commits: replacement_commits.clone(),
+            },
+        );
+        client
+            .register_table_name(target(), replacement_id)
+            .unwrap();
+        let replacement = client.load_table(&target(), TABLE_ID).await.unwrap();
+
+        // THEN: the response identifies the replacement and contains only its history.
+        assert_eq!(replacement.metadata.table_uuid, replacement_id);
+        assert_eq!(replacement.latest_table_version, Some(7));
+        assert_eq!(replacement.commits, replacement_commits);
     }
 
     fn make_commit(version: i64) -> Commit {
