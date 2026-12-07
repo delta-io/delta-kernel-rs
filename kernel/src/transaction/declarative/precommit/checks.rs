@@ -353,7 +353,7 @@ impl StagedDataCheck for ClusteringStatsCheck {
 
 /// Requires every staged add to have a non-null `partitionValues` map with the table's physical
 /// partition columns as keys. A key with a NULL value still counts as present. The materialized
-/// error contains the add `path`.
+/// error contains the add `path` and the expected partition column names.
 pub(in crate::transaction::declarative) struct PartitionValuesCheck {
     columns: Vec<String>,
 }
@@ -390,11 +390,22 @@ impl StagedDataCheck for PartitionValuesCheck {
         results.partition_values.as_ref()
     }
 
+    /// Fails an add when its `partitionValues` map is NULL, has a different number of entries than
+    /// the table has partition columns, or is missing one of the partition columns as a key:
+    ///
+    /// ```text
+    /// add IS NOT NULL AND OR(
+    ///     add.partitionValues IS NULL,
+    ///     MAP_LEN(add.partitionValues) != N,
+    ///     NOT MAP_HAS_KEY(add.partitionValues, column_1), ...)
+    /// ```
+    ///
+    /// A map with exactly N entries that contains all N columns has no other keys, so this also
+    /// rejects extra and duplicate keys.
     fn project_error(&self) -> Expression {
         let partition_values = || col!("add.partitionValues");
         // `new` checks that the column count fits in an i32.
         let num_columns = self.columns.len() as i32;
-        // Equal length and all expected keys ensure the map has the correct keys.
         let mut mismatches = vec![
             // `MAP_LEN` and `MAP_HAS_KEY` return NULL for a NULL map.
             Predicate::is_null(partition_values()),
