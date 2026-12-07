@@ -7,7 +7,7 @@ use std::sync::RwLock;
 use super::UpdateTableClient;
 use crate::error::{Error, Result};
 use crate::models::{
-    Commit, DeltaTableUpdate, LoadTableResponse, TableIdentifier, TableMetadata, UpdateTableRequest,
+    Commit, LoadTableResponse, TableIdentifier, TableMetadata, UpdateTableRequest,
 };
 
 // ============================================================================
@@ -39,18 +39,9 @@ impl TableData {
     fn update_table(&mut self, request: &UpdateTableRequest) -> Result<()> {
         let backfilled = request.latest_backfilled_version();
 
-        let mut commits = request.updates.iter().filter_map(|update| match update {
-            DeltaTableUpdate::AddCommit { commit } => Some(commit),
-            _ => None,
-        });
-        let commit = match (commits.next(), commits.next()) {
-            (Some(commit), None) => commit,
-            _ => {
-                return Err(Error::UnsupportedOperation(
-                    "exactly one add-commit update is required".to_string(),
-                ));
-            }
-        };
+        let commit = request.sole_staged_commit()?.ok_or_else(|| {
+            Error::UnsupportedOperation("exactly one add-commit update is required".to_string())
+        })?;
 
         if let Some(accepted) = self
             .catalog_commits
@@ -208,7 +199,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::models::DeltaTableRequirement;
+    use crate::models::{DeltaTableRequirement, DeltaTableUpdate};
 
     const TABLE_ID: &str = "test-table-id";
 
@@ -221,6 +212,7 @@ mod tests {
         // GIVEN: version 1 is already accepted and retained by the catalog.
         let client = InMemoryUpdateTableClient::new();
         client.create_table(TABLE_ID).unwrap();
+        client.register_table_name(target(), TABLE_ID).unwrap();
         client
             .update_table(&target(), commit_request(1, None))
             .await
@@ -262,6 +254,7 @@ mod tests {
         // backfill.
         let client = InMemoryUpdateTableClient::new();
         client.create_table(TABLE_ID).unwrap();
+        client.register_table_name(target(), TABLE_ID).unwrap();
         client
             .update_table(&target(), commit_request(1, None))
             .await
@@ -278,8 +271,8 @@ mod tests {
         // THEN: the entire request is rejected without accepting a commit or cleaning up history.
         assert!(matches!(
             result,
-            Err(Error::UnsupportedOperation(message))
-                if message == "exactly one add-commit update is required"
+            Err(Error::Generic(message))
+                if message == "update_table request must not contain more than one AddCommit update"
         ));
         let after = client.load_table_response(TABLE_ID, "memory:///tbl/").unwrap();
         assert_eq!(after.latest_table_version, before.latest_table_version);
