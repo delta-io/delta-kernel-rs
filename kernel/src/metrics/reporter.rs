@@ -956,7 +956,7 @@ mod tests {
         let correlation_id: Option<Arc<str>> = correlation_id.map(Into::into);
         emit_checkpoint_action_computed(&CheckpointActionComputed {
             ctx: MetricContext {
-                operation_id: id.clone(),
+                operation_id: id,
                 correlation_id: correlation_id.clone(),
                 table_id: None,
                 table_path: None,
