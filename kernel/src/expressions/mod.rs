@@ -1,9 +1,10 @@
 //! Definitions and functions to create and manipulate kernel expressions
 
 use std::collections::HashSet;
-use std::fmt::{Display, Formatter};
+use std::fmt::{Debug, Display, Formatter};
 use std::sync::Arc;
 
+use bytes::Bytes;
 use delta_kernel_derive::internal_api;
 use derive_more::From;
 use itertools::Itertools;
@@ -25,6 +26,7 @@ use crate::kernel_predicates::{
     DirectDataSkippingPredicateEvaluator, DirectPredicateEvaluator,
     IndirectDataSkippingPredicateEvaluator,
 };
+use crate::mumbling::MumblingBitmap;
 use crate::schema::SchemaRef;
 pub use crate::struct_patch::{ExpressionFieldPatch, ExpressionStructPatch};
 use crate::transforms::{ExpressionTransform, transform_output_type};
@@ -529,6 +531,27 @@ pub enum CastMode {
     Strict,
 }
 
+/// A predicate that is TRUE when a serialized Iceberg Mumbling bitmap contains `value`, a LONG.
+///
+/// The bitmap (for example an adaptiveMetadata manifest deletion vector) is parsed when the
+/// predicate is built. The predicate is NULL when `value` is NULL, and FALSE for a `value` outside
+/// 0 to 2,097,151, the values a Mumbling bitmap can hold.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MumblingBitmapContainsPredicate {
+    bitmap: ParsedMumblingBitmap,
+    value: Box<Expression>,
+}
+
+/// A serialized Mumbling bitmap and its parse. Serializes as its bytes and parses them again on
+/// deserialization.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(try_from = "Vec<u8>", into = "Vec<u8>")]
+struct ParsedMumblingBitmap {
+    bytes: Bytes,
+    #[cfg_attr(not(feature = "default-engine-base"), allow(dead_code))]
+    parsed: Arc<MumblingBitmap>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct JunctionPredicate {
     /// The operator.
@@ -713,6 +736,9 @@ pub enum Predicate {
     Binary(BinaryPredicate),
     /// A junction operation (AND/OR).
     Junction(JunctionPredicate),
+    /// Whether a serialized Mumbling bitmap contains a value. See
+    /// [`MumblingBitmapContainsPredicate`].
+    MumblingBitmapContains(MumblingBitmapContainsPredicate),
     /// A predicate that the engine defines and implements. Kernel interacts with the predicate
     /// only through methods provided by the [`OpaquePredicateOp`] trait.
     #[serde(serialize_with = "fail_serialize_opaque_predicate")]
@@ -994,6 +1020,83 @@ impl CastMode {
         *self == CastMode::Safe
     }
 }
+
+impl MumblingBitmapContainsPredicate {
+    pub(crate) fn try_new(
+        bitmap: impl Into<Bytes>,
+        value: impl Into<Expression>,
+    ) -> KernelResult<Self> {
+        Ok(Self {
+            bitmap: ParsedMumblingBitmap::try_new(bitmap.into())?,
+            value: Box::new(value.into()),
+        })
+    }
+
+    /// The parsed bitmap.
+    #[cfg_attr(not(feature = "default-engine-base"), allow(dead_code))]
+    pub(crate) fn bitmap(&self) -> &MumblingBitmap {
+        &self.bitmap.parsed
+    }
+
+    /// The value to look up.
+    pub(crate) fn value(&self) -> &Expression {
+        &self.value
+    }
+
+    /// This lookup with `value` replaced, keeping the parsed bitmap.
+    pub(crate) fn with_value(&self, value: impl Into<Expression>) -> Self {
+        Self {
+            bitmap: self.bitmap.clone(),
+            value: Box::new(value.into()),
+        }
+    }
+}
+
+impl ParsedMumblingBitmap {
+    fn try_new(bytes: Bytes) -> KernelResult<Self> {
+        let parsed = MumblingBitmap::deserialize(bytes.clone()).map_err(|e| {
+            KernelError::invalid_expression(format!(
+                "MUMBLING_BITMAP_CONTAINS bitmap does not parse: {e}"
+            ))
+        })?;
+        Ok(Self {
+            bytes,
+            parsed: Arc::new(parsed),
+        })
+    }
+}
+
+impl TryFrom<Vec<u8>> for ParsedMumblingBitmap {
+    type Error = KernelError;
+
+    fn try_from(bytes: Vec<u8>) -> KernelResult<Self> {
+        Self::try_new(bytes.into())
+    }
+}
+
+impl From<ParsedMumblingBitmap> for Vec<u8> {
+    fn from(bitmap: ParsedMumblingBitmap) -> Self {
+        bitmap.bytes.to_vec()
+    }
+}
+
+impl PartialEq for ParsedMumblingBitmap {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl Debug for ParsedMumblingBitmap {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "MumblingBitmap({} bytes)", self.bytes.len())
+    }
+}
+
+/// The name a [`Predicate::MumblingBitmapContains`] is lowered to where a boundary has no node for
+/// it and must pass it as [`Predicate::Unknown`].
+#[internal_api]
+#[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+pub(crate) const MUMBLING_BITMAP_CONTAINS_NAME: &str = "mumbling_bitmap_contains";
 
 impl JunctionPredicate {
     pub(crate) fn new(op: JunctionPredicateOp, preds: Vec<Predicate>) -> Self {
@@ -1310,6 +1413,18 @@ impl Predicate {
         Self::binary(BinaryPredicateOp::MapHasKey, map, key)
     }
 
+    /// Creates a predicate that is TRUE when the serialized Mumbling bitmap `bitmap` contains
+    /// `value`, failing if `bitmap` does not parse. See [`MumblingBitmapContainsPredicate`].
+    #[internal_api]
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    pub(crate) fn try_mumbling_bitmap_contains(
+        bitmap: impl Into<Bytes>,
+        value: impl Into<Expression>,
+    ) -> KernelResult<Self> {
+        let lookup = MumblingBitmapContainsPredicate::try_new(bitmap, value)?;
+        Ok(Self::MumblingBitmapContains(lookup))
+    }
+
     /// Create a new predicate `self AND other`
     pub fn and(a: impl Into<Self>, b: impl Into<Self>) -> Self {
         Self::and_from([a.into(), b.into()])
@@ -1566,6 +1681,10 @@ impl Display for Predicate {
                 };
                 write!(f, "{op}({})", format_child_list(preds))
             }
+            MumblingBitmapContains(MumblingBitmapContainsPredicate { bitmap, value }) => {
+                let len = bitmap.bytes.len();
+                write!(f, "MUMBLING_BITMAP_CONTAINS(<{len} bytes>, {value})")
+            }
             Opaque(OpaquePredicate { op, exprs }) => {
                 write!(f, "{op:?}({})", format_child_list(exprs))
             }
@@ -1802,6 +1921,7 @@ mod tests {
             ExpressionStructPatchBuilder, MapToStructOptions, Predicate, Scalar, UnaryExpressionOp,
             col, column_name, expr, lit, null_lit,
         };
+        use crate::mumbling::tests::encode_positions;
         use crate::schema::{ArrayType, DataType, DecimalType, MapType, schema_ref};
         use crate::unit_test_utils::assert_result_error_with_message;
 
@@ -1933,6 +2053,34 @@ mod tests {
                 let expr = Expression::binary(op, col!("a"), lit(10));
                 assert_roundtrip(&expr);
             }
+        }
+
+        #[test]
+        fn test_mumbling_bitmap_contains_roundtrip_and_display() {
+            let bitmap = encode_positions(&[1]);
+            let pred =
+                Predicate::try_mumbling_bitmap_contains(bitmap.clone(), col!("value")).unwrap();
+            assert_roundtrip(&pred);
+            assert_eq!(
+                pred.to_string(),
+                format!(
+                    "MUMBLING_BITMAP_CONTAINS(<{} bytes>, Column(value))",
+                    bitmap.len()
+                )
+            );
+        }
+
+        #[test]
+        fn test_mumbling_bitmap_contains_rejects_unparseable_bitmap() {
+            assert_result_error_with_message(
+                Predicate::try_mumbling_bitmap_contains(vec![1, 2, 3], col!("value")),
+                "Invalid expression evaluation: MUMBLING_BITMAP_CONTAINS bitmap does not parse",
+            );
+            let pred = Predicate::try_mumbling_bitmap_contains(encode_positions(&[1]), col!("v"));
+            let mut json = serde_json::to_value(pred.unwrap()).unwrap();
+            json["MumblingBitmapContains"]["bitmap"] = serde_json::json!([1, 2, 3]);
+            let err = serde_json::from_value::<Predicate>(json).unwrap_err();
+            assert!(err.to_string().contains("bitmap does not parse"), "{err}");
         }
 
         #[test]

@@ -366,7 +366,7 @@ class ReviewScopeTest(unittest.TestCase):
                         f"<!-- AI_REVIEW_END_{marker} -->\n"
                     )
                     (root / "review_scope.json").write_text(json.dumps({
-                        "incremental": False, "truncated": False,
+                        "incremental": False,
                     }))
                     result = subprocess.run(
                         [sys.executable, "-c", script.replace("/tmp/", f"{root}/")],
@@ -396,6 +396,7 @@ class ReviewScopeTest(unittest.TestCase):
                     )
 
     def test_workflow_diff_and_all_reviewer_prompts_use_the_resolved_scope(self) -> None:
+        # GIVEN: full, stacked, and incremental scopes with patches up to one megabyte.
         repo_root = Path(__file__).resolve().parents[3]
         workflow = yaml.safe_load((repo_root / ".github/workflows/ai-review.yml").read_text())
         context_step = next(
@@ -410,9 +411,8 @@ class ReviewScopeTest(unittest.TestCase):
             ("", GITHUB_BASE, 0, False, False),
             ("", GITHUB_BASE, 80_000, False, False),
             ("", GITHUB_BASE, 80_001, False, False),
-            ("A" * 4096, GITHUB_BASE, 0, False, False),
-            ("A" * 4097, GITHUB_BASE, 0, False, False),
-            ("A" * 4097, GITHUB_BASE, 80_001, False, False),
+            ("", GITHUB_BASE, 1_000_000, False, False),
+            ("A" * 10_000 + "end of description", GITHUB_BASE, 1_000_000, False, False),
             (
                 _stack_body(f"[parent]({PR_URL}/1)", PARENT) + "\n---------\n" + "A" * 5000,
                 PARENT, 0, False, False,
@@ -483,6 +483,7 @@ class ReviewScopeTest(unittest.TestCase):
                     f"    print(json.dumps(json.loads({responses!r})[sys.argv[2]]))\n"
                 )
                 gh.chmod(0o700)
+                # WHEN: the actual workflow resolves the range and builds both reviewer tasks.
                 result = subprocess.run(
                     ["bash", "-euo", "pipefail", "-c", script.replace("/tmp/", f"{temp}/")],
                     cwd=repo_root,
@@ -499,6 +500,7 @@ class ReviewScopeTest(unittest.TestCase):
                     capture_output=True,
                     text=True,
                 )
+                # THEN: invalid scopes fail; valid scopes deliver their complete selected patches.
                 if review_base is None:
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("::error::Cannot select", result.stdout)
@@ -556,27 +558,16 @@ class ReviewScopeTest(unittest.TestCase):
                 output = (temp / "github-output").read_text()
                 self.assertIn(f"base_sha={GITHUB_BASE}\n", output)
                 self.assertIn(f"review_base_sha={review_base}\n", output)
-                patch_size = len((temp / "review_diff.txt").read_bytes())
-                patch_limit = 50_000 if incremental else 80_000
-                truncated = patch_size > patch_limit
-                notice = (
-                    f"Only {patch_limit:,} of {patch_size:,} patch bytes were included initially."
-                    if truncated else ""
-                )
+                selected_diff = (temp / "review_diff.txt").read_text()
                 description = body.split("\n---------\n", 1)[-1]
-                if len(description) > 4096:
-                    notice = (notice + " " if notice else "") + (
-                        f"The AI review received the first 4,096 of {len(description):,} "
-                        "characters of the PR description. It may miss context from the remaining text."
-                    )
-                self.assertIn(f"input_truncation_notice={notice}\n", output)
                 for name in ("orchestrator_task.md", "child_task_pr_data.md"):
                     prompt = (temp / name).read_text()
-                    self.assertIn("## PR Description\n" + description[:4096], prompt)
-                    self.assertEqual("[PR description truncated" in prompt, len(description) > 4096)
+                    self.assertIn("## PR Description\n" + description, prompt)
+                    self.assertNotIn("[PR description truncated", prompt)
                     if "\n---------\n" in body:
                         self.assertNotIn("## Stacked PR", prompt)
-                    self.assertEqual("[Diff truncated" in prompt, truncated)
+                    self.assertNotIn("[Diff truncated", prompt)
+                    self.assertIn(selected_diff, prompt)
                     self.assertIn(f"**Review base SHA:** {review_base}", prompt)
                     self.assertIn(f"**GitHub base SHA:** {GITHUB_BASE}", prompt)
                     self.assertNotIn("**Stats:**", prompt)
@@ -596,18 +587,17 @@ class ReviewScopeTest(unittest.TestCase):
                         self.assertIn("Incremental review", prompt)
                         self.assertIn("+followup_change();", prompt)
                         self.assertIn("Complete PR diff for title and description", prompt)
+                        self.assertIn((temp / "pr_diff.txt").read_text(), prompt)
                     self.assertIn("+child_change();", prompt)
-                    if name == "orchestrator_task.md":
-                        self.assertLessEqual(len(prompt.encode("utf-8")), 120_000)
                     if large:
-                        self.assertIn("Diff truncated at 50000 bytes", prompt)
-                        self.assertIn("Complete PR diff truncated", prompt)
+                        self.assertGreater(len(prompt.encode("utf-8")), 120_000)
+                    self.assertNotIn("Complete PR diff truncated", prompt)
                     if review_base != GITHUB_BASE:
                         self.assertNotIn("+ancestor_change();", prompt)
                 self.assertIn("+ancestor_change();", (temp / "github_pr_diff.txt").read_text())
                 self.assertNotIn("+followup_change();", (temp / "pr_diff.txt").read_text())
                 self.assertEqual(json.loads((temp / "review_scope.json").read_text()), {
-                    "incremental": incremental, "truncated": truncated,
+                    "incremental": incremental,
                 })
 
 

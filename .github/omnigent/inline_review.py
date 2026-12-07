@@ -8,6 +8,8 @@ from typing import Any
 
 INLINE_FINDING_FIELDS = ("id", "path", "line", "side", "body")
 INLINE_FINDING_SIDES = ("LEFT", "RIGHT")
+RULE_CITATION_RE = re.compile(r"Rule: rule_[0-9]{2,}")
+RULE_CITATION_EXAMPLE = "Rule: rule_01"
 _HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
@@ -91,6 +93,10 @@ exactly once in the Markdown report and exactly once in the JSON block. Use Mark
 `### Blocker 1`, `### Should Fix 1` or `### Nit 1`, numbering from 1 within each severity.
 Use compact JSON IDs such as `Blocker1`, `ShouldFix1` or `Nit1`; pair each Markdown finding
 with its JSON entry by severity and number.
+Preserve a reviewer's rule citation, such as `{RULE_CITATION_EXAMPLE}`, in both the Markdown
+finding and JSON body.
+The citation is body text; keep the existing five JSON fields. It does not set severity or replace
+evidence, reviewer attribution, the suggested fix, or required checking.
 Keep the Summary to an overall assessment rather than repeating finding details.
 Do not add an entry for the Summary. Use the repository-relative path with no
 backticks. Use {INLINE_FINDING_SIDES[1]} and the head-file line

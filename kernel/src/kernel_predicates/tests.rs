@@ -6,6 +6,7 @@ use crate::expressions::{
     ScalarExpressionEvaluator, StructData, col, column_name, column_pred, expr, lit, null_lit,
 };
 use crate::kernel_predicates::parquet_stats_skipping::ParquetStatsProvider;
+use crate::mumbling::tests::encode_positions;
 use crate::scan::data_skipping::as_data_skipping_predicate;
 use crate::schema::{ArrayType, schema_ref};
 use crate::{DataType, KernelResult};
@@ -765,6 +766,13 @@ fn test_eval_map_has_key_operand_shapes(
     let filter = DefaultKernelPredicateEvaluator::from(Scalar::String("1".to_string()));
     let result = filter.eval_pred_binary(BinaryPredicateOp::MapHasKey, &left, &right, inverted);
     assert_eq!(result, None);
+}
+
+#[test]
+fn test_mumbling_bitmap_contains_is_never_evaluated_for_skipping() {
+    let filter = DefaultKernelPredicateEvaluator::from(Scalar::Long(1));
+    let pred = Pred::try_mumbling_bitmap_contains(encode_positions(&[1]), col!("pos")).unwrap();
+    assert_eq!(filter.eval(&pred), None);
 }
 
 #[derive(Debug, PartialEq)]

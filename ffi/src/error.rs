@@ -91,6 +91,7 @@ pub enum FFIKernelError {
     InvalidIntervalError = 56,
     UnsupportedFileUriError = 57,
     UnsupportedReferencedFilePathError = 58,
+    OriginalCommitsUnavailable = 59,
 }
 
 impl From<KernelError> for FFIKernelError {
@@ -128,6 +129,9 @@ impl From<&KernelError> for FFIKernelError {
             KernelError::MissingData(_) => FFIKernelError::MissingDataError,
             KernelError::EmptyLog => FFIKernelError::EmptyLogError,
             KernelError::MissingVersion(_) => FFIKernelError::MissingVersionError,
+            KernelError::OriginalCommitsUnavailable { .. } => {
+                FFIKernelError::OriginalCommitsUnavailable
+            }
             KernelError::StartVersionNotFound { .. } => FFIKernelError::StartVersionNotFound,
             KernelError::UnpublishedVersion(_) => FFIKernelError::UnpublishedVersionError,
             KernelError::DeletionVector(_) => FFIKernelError::DeletionVectorError,
@@ -408,6 +412,7 @@ impl From<EngineExecError> for KernelError {
             | FFIKernelError::RowTrackingChangeFeedUnsupported
             | FFIKernelError::LogHistoryError
             | FFIKernelError::MissingVersionError
+            | FFIKernelError::OriginalCommitsUnavailable
             | FFIKernelError::UnpublishedVersionError
             | FFIKernelError::StartVersionNotFound) => {
                 KernelError::generic(format!("engine execution error ({code:?}): {message}"))
@@ -465,6 +470,17 @@ mod error_code_tests {
 
     #[test]
     fn log_segment_errors_have_stable_ffi_mappings() {
+        // Given a missing-original-commit error with an inclusive version range.
+        let originals_unavailable = KernelError::OriginalCommitsUnavailable {
+            start_version: 5,
+            end_version: 7,
+        };
+        // When mapped to FFI, then its enum variant and numeric code remain stable.
+        assert_eq!(
+            FFIKernelError::from(originals_unavailable),
+            FFIKernelError::OriginalCommitsUnavailable
+        );
+        assert_eq!(FFIKernelError::OriginalCommitsUnavailable as i32, 59);
         let missing_version = KernelError::MissingVersion(7);
         assert_eq!(
             missing_version.to_string(),

@@ -1,7 +1,5 @@
 //! Typed plan result conversion through the existing row visitor interface.
 
-mod nested;
-
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::{Arc, LazyLock};
@@ -38,6 +36,9 @@ macro_rules! result_row {
         $vis struct $name { $($fields)* }
     };
 }
+
+mod nested;
+mod variants;
 
 result_row! { struct TestRow { id: i32, label: Option<String> } }
 result_row! { #[derive(Default)] struct PrimitiveRow {
@@ -284,6 +285,10 @@ fn custom_decoder_errors_stop_collection(
 ])]
 #[case::nested(nested::rows(false))]
 #[case::nested_populated(nested::rows(true))]
+#[case::enum_variants(vec![
+    variants::Action::Add(variants::Add { id: 4 }),
+    variants::Action::Remove(variants::Remove { id: 5 }),
+])]
 fn rows_round_trip_through_values_and_executor<T>(#[case] expected: Vec<T>) -> KernelResult<()>
 where
     T: ToSchema
@@ -431,6 +436,27 @@ where
     Ok(())
 }
 
+#[rstest]
+#[case::empty(vec![], HashMap::new())]
+#[case::all_null(vec![("null", None)], HashMap::from([("null".into(), None)]))]
+#[case::mixed(
+    vec![("key", Some("value")), ("empty", Some("")), ("null", None)],
+    HashMap::from([
+        ("key".into(), Some("value".into())),
+        ("empty".into(), Some("".into())),
+        ("null".into(), None),
+    ])
+)]
+fn nullable_maps_preserve_null_values(
+    #[case] entries: Vec<(&str, Option<&str>)>,
+    #[case] expected: HashMap<String, Option<String>>,
+) -> KernelResult<()> {
+    let batch = generate_batch([("value", string_map(&entries)?)])?;
+    let rows: Vec<NullableMap> = execute_rows(vec![Ok(batch)])?;
+    assert_eq!(rows, vec![NullableMap { value: expected }]);
+    Ok(())
+}
+
 fn hidden_strings(values: Vec<&str>, validity: Vec<bool>) -> KernelResult<ArrayRef> {
     let array = StringArray::from(values)
         .to_data()
@@ -494,7 +520,7 @@ fn string_lists_reject_null_elements_with_hidden_bytes(
 #[case::nested_map(execute_rows::<Vec<NestedMap>>, None)]
 #[case::nullable_list_elements(execute_rows::<Vec<NullableList>>, None)]
 #[case::nullable_struct(execute_rows::<Vec<NestedStruct>>, Some(empty_batch::<NestedStruct> as fn() -> _))]
-#[case::nullable_map_values(execute_rows::<Vec<NullableMap>>, None)]
+#[case::nullable_map_values(execute_rows::<Vec<NullableMap>>, Some(empty_batch::<NullableMap> as fn() -> _))]
 #[case::unsupported_descendant(execute_rows::<Vec<nested::UnsupportedDescendant>>, None)]
 #[case::nested_zero_field_struct(execute_rows::<Vec<NestedEmptyStruct>>, None)]
 fn schema_support_controls_empty_results_and_stream_errors<T: Debug>(

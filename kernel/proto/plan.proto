@@ -162,16 +162,52 @@ message AggregateNode {
   delta.kernel.schema.StructType schema = 3;
 }
 
+enum JoinKeyPrimitiveType {
+  JOIN_KEY_PRIMITIVE_TYPE_UNSPECIFIED = 0;
+  JOIN_KEY_PRIMITIVE_TYPE_BOOLEAN = 1;
+  JOIN_KEY_PRIMITIVE_TYPE_BYTE = 2;
+  JOIN_KEY_PRIMITIVE_TYPE_SHORT = 3;
+  JOIN_KEY_PRIMITIVE_TYPE_INTEGER = 4;
+  JOIN_KEY_PRIMITIVE_TYPE_LONG = 5;
+  JOIN_KEY_PRIMITIVE_TYPE_STRING = 6;
+}
+
+message JoinKeyField {
+  string name = 1;
+  JoinKeyType key_type = 2;
+}
+
+// Fields are compared in order; nullability is not part of a join key type.
+message JoinKeyStructType {
+  repeated JoinKeyField fields = 1;
+}
+
+message JoinKeyType {
+  oneof kind {
+    JoinKeyPrimitiveType primitive = 1;
+    JoinKeyStructType struct = 2;
+  }
+}
+
+// A probe column and a build column compared for equality. Both have type `key_type`.
+message JoinKey {
+  delta.kernel.expressions.ColumnName probe = 1;
+  delta.kernel.expressions.ColumnName build = 2;
+  JoinKeyType key_type = 3;
+}
+
 message SemiJoinNode {
   bool inverted = 1;
-  repeated delta.kernel.expressions.ColumnName probe_keys = 2;
-  repeated delta.kernel.expressions.ColumnName build_keys = 3;
+  reserved 2, 3;
+  reserved "probe_keys", "build_keys";
+  repeated JoinKey keys = 4;
 }
 
 message PrefixSumNode {
   delta.kernel.expressions.ColumnName input = 1;
   string output = 2;
   delta.kernel.schema.StructType schema = 3;
+  int64 start = 4;
 }
 
 // ============================================================================

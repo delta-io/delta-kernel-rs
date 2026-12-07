@@ -11,6 +11,7 @@ use syn::{
     Lit, Meta, PathArguments, Token, Type, Visibility, parse_macro_input,
 };
 
+mod enum_derives;
 mod expr_macro;
 mod schema_macro;
 
@@ -124,7 +125,7 @@ fn validate_single_segment(segment: &str, span: Span) -> Result<(), Error> {
     Ok(())
 }
 
-/// Derive a `delta_kernel::schemas::ToSchema` implementation for the annotated struct. The actual
+/// Derive a `delta_kernel::schemas::ToSchema` implementation for a struct or enum. The actual
 /// field names in the schema (and therefore of the struct members) are all mandated by the Delta
 /// spec, and so the user of this macro is responsible for ensuring that
 /// e.g. `Metadata::schema_string` is the snake_case-ified version of `schemaString` from [Delta's
@@ -132,10 +133,11 @@ fn validate_single_segment(segment: &str, span: Span) -> Result<(), Error> {
 /// action (this macro allows the use of standard rust snake_case, and will convert to the correct
 /// delta schema camelCase version).
 ///
-/// Supported struct attributes:
-/// - `#[schema_snake_case]`: Keeps the snake_case Rust field names as schema field names instead of
-///   converting them to camelCase, for formats such as Iceberg that name fields in snake_case.
-///   `IntoStructData` and `TryFromStructData` derived on the same struct follow it.
+/// `#[schema_snake_case]` keeps a struct's Rust field names instead of converting them to
+/// camelCase. `IntoStructData` and `TryFromStructData` derived on the same struct follow it.
+///
+/// `#[schema_rename = "name"]` overrides an enum variant's lower-camel field name.
+/// Enum variants each wrap one struct, with one nullable schema field per variant.
 ///
 /// Supported field attributes:
 /// - `#[field_id = N]`: Sets the Parquet field ID for this field. `N` must be in `0..=i32::MAX`
@@ -159,17 +161,26 @@ fn validate_single_segment(segment: &str, span: Span) -> Result<(), Error> {
         field_id,
         nested_field_id,
         schema_snake_case,
-        skip_schema
+        skip_schema,
+        schema_rename
     )
 )]
 pub fn derive_to_schema(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    let struct_ident = input.ident;
-
-    let snake_case = has_schema_snake_case(&input.attrs);
-    let schema_fields = match gen_schema_fields(&input.data, struct_ident.span(), snake_case) {
-        Ok(tokens) => tokens,
-        Err(e) => return e.to_compile_error().into(),
+    let struct_ident = &input.ident;
+    let schema_fields = match &input.data {
+        Data::Enum(_) => {
+            enum_derives::variants(&input).map(|variants| enum_derives::schema_fields(&variants))
+        }
+        _ => gen_schema_fields(
+            &input.data,
+            struct_ident.span(),
+            has_schema_snake_case(&input.attrs),
+        ),
+    };
+    let schema_fields = match schema_fields {
+        Ok(fields) => fields,
+        Err(error) => return error.into_compile_error().into(),
     };
     let output = quote! {
         #[automatically_derived]
@@ -199,13 +210,17 @@ pub fn derive_to_schema(input: proc_macro::TokenStream) -> proc_macro::TokenStre
     proc_macro::TokenStream::from(output)
 }
 
-// turn our struct name into the schema name, goes from snake_case to camelCase unless `snake_case`
-// (the struct's `#[schema_snake_case]`) is set
-fn get_schema_name(name: &Ident, snake_case: bool) -> Ident {
-    let snake_name = name.to_string();
+fn schema_field_name(name: &Ident, snake_case: bool) -> Ident {
     if snake_case {
-        return Ident::new(&snake_name, name.span());
+        name.clone()
+    } else {
+        get_schema_name(name)
     }
+}
+
+// Convert Rust snake_case names to Delta schema camelCase names.
+fn get_schema_name(name: &Ident) -> Ident {
+    let snake_name = name.to_string();
     let mut next_caps = false;
     let ret: String = snake_name
         .chars()
@@ -303,7 +318,7 @@ fn has_named_attr(attrs: &[Attribute], name: &str) -> bool {
 }
 
 fn gen_schema_field(field: &Field, snake_case: bool) -> TokenStream {
-    let name = get_schema_name(field.ident.as_ref().unwrap(), snake_case);
+    let name = schema_field_name(field.ident.as_ref().unwrap(), snake_case);
     let have_schema_null = has_named_attr(&field.attrs, "allow_null_container_values");
 
     match field.ty {
@@ -445,15 +460,6 @@ fn try_from_struct_data_fields<'a>(
             "TryFromStructData does not support #[skip_schema] fields",
         ));
     }
-    if let Some(field) = fields
-        .iter()
-        .find(|field| has_named_attr(&field.attrs, "allow_null_container_values"))
-    {
-        return Err(Error::new(
-            field.span(),
-            "TryFromStructData does not support #[allow_null_container_values] fields",
-        ));
-    }
     Ok(fields)
 }
 
@@ -463,7 +469,7 @@ fn gen_schema_fields(data: &Data, span: Span, snake_case: bool) -> Result<TokenS
     Ok(quote! { #(#fields),* })
 }
 
-/// Derive `From` conversions into `StructData` and `Scalar` for a rust struct.
+/// Derive `From` conversions into `StructData` and `Scalar` for a Rust struct or enum.
 ///
 /// Emits both:
 /// - `From<Self> for StructData` — field values via `.into()`, schema from `ToSchema`
@@ -472,9 +478,23 @@ fn gen_schema_fields(data: &Data, span: Span, snake_case: bool) -> Result<TokenS
 /// Honors `#[skip_schema]`, producing the same field set as `ToSchema`, and
 /// `#[allow_null_container_values]`, preserving nullable map values in the scalar type. Every
 /// schema field type must implement `Into<Scalar>` (and the struct must implement `ToSchema`).
-#[proc_macro_derive(IntoStructData, attributes(allow_null_container_values, skip_schema))]
+/// Enum variants each wrap one struct; inactive variants become typed nulls.
+#[proc_macro_derive(
+    IntoStructData,
+    attributes(
+        allow_null_container_values,
+        skip_schema,
+        schema_rename,
+        schema_snake_case
+    )
+)]
 pub fn into_struct_data_derive(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
+    if matches!(input.data, Data::Enum(_)) {
+        return enum_derives::into_struct_data(&input)
+            .unwrap_or_else(Error::into_compile_error)
+            .into();
+    }
     let struct_name = &input.ident;
 
     let fields = match schema_fields(&input.data, "IntoStructData", struct_name.span()) {
@@ -495,18 +515,28 @@ pub fn into_struct_data_derive(input: proc_macro::TokenStream) -> proc_macro::To
         }
     });
 
-    let expanded = quote! {
+    let bounds = quote! { #(#field_types: Into<delta_kernel::expressions::Scalar>,)* };
+    let values = quote! { vec![ #(#field_values),* ] };
+    let output = struct_data_encoder(struct_name, bounds, values);
+    output.into()
+}
+
+fn struct_data_encoder(
+    struct_name: &Ident,
+    bounds: TokenStream,
+    values: TokenStream,
+) -> TokenStream {
+    quote! {
         #[automatically_derived]
         impl From<#struct_name> for delta_kernel::expressions::StructData
         where
             #struct_name: delta_kernel::schema::ToSchema,
-            #(#field_types: Into<delta_kernel::expressions::Scalar>,)*
+            #bounds
         {
             fn from(value: #struct_name) -> Self {
-                Self::from_values_unchecked(
-                    <#struct_name as delta_kernel::schema::ToSchema>::schema_ref().clone(),
-                    vec![ #(#field_values),* ],
-                )
+                let schema = <#struct_name as delta_kernel::schema::ToSchema>::schema_ref().clone();
+                let values = #values;
+                Self::from_values_unchecked(schema, values)
             }
         }
 
@@ -519,13 +549,11 @@ pub fn into_struct_data_derive(input: proc_macro::TokenStream) -> proc_macro::To
                 Self::Struct(value.into())
             }
         }
-    };
-
-    proc_macro::TokenStream::from(expanded)
+    }
 }
 
 /// Derive the inverse of [`IntoStructData`](macro@IntoStructData): `TryFrom` conversions from
-/// `StructData` and `Scalar` for a rust struct.
+/// `StructData` and `Scalar` for a Rust struct or enum.
 ///
 /// Emits both:
 /// - `TryFrom<StructData> for Self` — values matched by schema field name and converted via each
@@ -535,11 +563,17 @@ pub fn into_struct_data_derive(input: proc_macro::TokenStream) -> proc_macro::To
 /// Missing, duplicate, and unknown fields are errors. Every field type must implement
 /// `TryFrom<Scalar, Error = KernelError>`. `#[skip_schema]` is rejected because the reverse
 /// conversion cannot infer a value or schema for a field omitted by `ToSchema`.
-/// `#[allow_null_container_values]` is rejected because its map scalar type cannot be converted
-/// by the standard `HashMap` conversion.
+/// `#[allow_null_container_values]` permits nullable map values and drops null entries when
+/// constructing the native map, preserving an absent optional map as `None`.
+/// Enum variants each wrap one struct, and exactly one variant must be non-null.
 #[proc_macro_derive(
     TryFromStructData,
-    attributes(allow_null_container_values, schema_snake_case, skip_schema)
+    attributes(
+        allow_null_container_values,
+        schema_snake_case,
+        skip_schema,
+        schema_rename
+    )
 )]
 pub fn try_from_struct_data_derive(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -549,23 +583,154 @@ pub fn try_from_struct_data_derive(input: proc_macro::TokenStream) -> proc_macro
 }
 
 fn try_from_struct_data_impl(input: &DeriveInput) -> Result<TokenStream, Error> {
+    if matches!(input.data, Data::Enum(_)) {
+        let variants = enum_derives::variants(input)?;
+        let output = enum_derives::try_from_struct_data(&input.ident, &variants);
+        return Ok(output);
+    }
     let struct_name = &input.ident;
     let fields = try_from_struct_data_fields(&input.data, "TryFromStructData", struct_name.span())?;
-    let (field_idents, field_types): (Vec<_>, Vec<_>) =
-        fields.into_iter().map(|f| (&f.ident, &f.ty)).unzip();
     let snake_case = has_schema_snake_case(&input.attrs);
-    let schema_field_names: Vec<_> = field_idents
+    let field_idents = fields.iter().map(|field| &field.ident);
+    let fields_binding = quote! { fields };
+    let (field_types, field_values): (Vec<_>, Vec<_>) = fields
         .iter()
-        .map(|ident| Some(get_schema_name(ident.as_ref()?, snake_case)))
-        .collect::<Option<_>>()
-        .ok_or_else(|| {
-            Error::new(
-                struct_name.span(),
-                "TryFromStructData can only be derived for structs with named fields",
-            )
-        })?;
+        .map(|field| {
+            let name = field
+                .ident
+                .as_ref()
+                .map(|ident| schema_field_name(ident, snake_case));
+            let ty = &field.ty;
+            let drop_nulls = has_named_attr(&field.attrs, "allow_null_container_values");
+            let conversion_type = if drop_nulls {
+                quote! { <#ty as delta_kernel::schema::derive_macro_utils::FromNullableContainer>::Nullable }
+            } else {
+                quote! { #ty }
+            };
+            let value = quote_spanned! { field.span() =>
+                #fields_binding.take_field::<#conversion_type>(stringify!(#name))?
+            };
+            let value = if drop_nulls {
+                quote! {
+                    <#ty as delta_kernel::schema::derive_macro_utils::FromNullableContainer>::from_nullable(#value)
+                }
+            } else {
+                value
+            };
+            (conversion_type, value)
+        })
+        .unzip();
 
-    Ok(quote! {
+    let result = quote! { Self { #(#field_idents: #field_values,)* } };
+    let output = struct_data_decoder(struct_name, field_types, result);
+    Ok(output)
+}
+
+/// Derives collection of mixed rows into a struct with named payload fields.
+///
+/// Field names become camelCase schema names. Each field is collected independently:
+/// `T` requires exactly one row, `Option<T>` allows at most one, and `Vec<T>` accepts any count.
+/// Every input row must contain exactly one non-null payload.
+///
+/// The derive generates an internal input row type whose schema is cached through `ToSchema`.
+/// Collector structs must use concrete field types. Payload rows need both struct and scalar
+/// conversions, as generated by `TryFromStructData`.
+#[proc_macro_derive(TryFromStructRows)]
+pub fn try_from_struct_rows_derive(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    try_from_struct_rows_impl(&input)
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
+
+fn try_from_struct_rows_impl(input: &DeriveInput) -> Result<TokenStream, Error> {
+    let name = &input.ident;
+    if !input.generics.params.is_empty() {
+        return Err(Error::new_spanned(
+            &input.generics,
+            "TryFromStructRows requires a concrete collector without generic parameters",
+        ));
+    }
+    let fields = try_from_struct_data_fields(&input.data, "TryFromStructRows", name.span())?;
+    let (idents, types): (Vec<_>, Vec<_>) =
+        fields.iter().map(|field| (&field.ident, &field.ty)).unzip();
+    let names: Vec<_> = fields
+        .iter()
+        .map(|field| field.ident.as_ref().map(get_schema_name))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    for field in names.iter().flatten() {
+        if !seen.insert(field.to_string().to_lowercase()) {
+            return Err(Error::new(field.span(), "duplicate schema field name"));
+        }
+    }
+
+    let row_name = format_ident!("__{}Row", name);
+    let indices: Vec<_> = (0..fields.len()).map(syn::Index::from).collect();
+    let where_clause = &input.generics.where_clause;
+    let output = quote! {
+        const _: () = {
+            #[doc(hidden)]
+            #[allow(dead_code)]
+            #[derive(
+                delta_kernel::delta_kernel_derive::ToSchema,
+                delta_kernel::delta_kernel_derive::TryFromStructData,
+            )]
+            pub struct #row_name {
+                #(#idents: ::std::option::Option<
+                    <#types as delta_kernel::expressions::TryFromStructRows>::Row
+                >,)*
+            }
+
+            #[automatically_derived]
+            impl delta_kernel::expressions::TryFromStructRows for #name #where_clause {
+                type Row = #row_name;
+                type State = (#(<#types as delta_kernel::expressions::TryFromStructRows>::State,)*);
+
+                fn new_state() -> Self::State {
+                    (#(<#types as delta_kernel::expressions::TryFromStructRows>::new_state(),)*)
+                }
+
+                fn push(
+                    state: &mut Self::State,
+                    row: delta_kernel::expressions::StructData,
+                ) -> delta_kernel::KernelResult<()> {
+                    let mut fields = delta_kernel::schema::derive_macro_utils::StructDataFields::try_new(
+                        row,
+                        <Self::Row as delta_kernel::schema::ToSchema>::schema_ref(),
+                    )?;
+                    let (index, name, value) = fields.take_variant()?;
+                    match index {
+                        #(#indices => value.try_into().and_then(|row| {
+                            <#types as delta_kernel::expressions::TryFromStructRows>::push(
+                                &mut state.#indices, row,
+                            )
+                        }),)*
+                        _ => Err(delta_kernel::KernelError::internal_error("Unknown variant field index")),
+                    }.map_err(|error| delta_kernel::error::add_scalar_path_context(error, name))?;
+                    fields.finish()
+                }
+
+                fn finish(state: Self::State) -> delta_kernel::KernelResult<Self> {
+                    let (#(#idents,)*) = state;
+                    Ok(Self {
+                        #(#idents: <#types as delta_kernel::expressions::TryFromStructRows>::finish(#idents)
+                            .map_err(|error| delta_kernel::error::add_scalar_path_context(error, stringify!(#names)))?,)*
+                    })
+                }
+            }
+        };
+    };
+    Ok(output)
+}
+
+fn struct_data_decoder(
+    struct_name: &Ident,
+    field_types: impl IntoIterator<Item = impl quote::ToTokens>,
+    result: TokenStream,
+) -> TokenStream {
+    let field_types = field_types.into_iter();
+    quote! {
         #[automatically_derived]
         impl TryFrom<delta_kernel::expressions::StructData> for #struct_name
         where
@@ -581,11 +746,9 @@ fn try_from_struct_data_impl(input: &DeriveInput) -> Result<TokenStream, Error> 
                 let mut fields =
                     delta_kernel::schema::derive_macro_utils::StructDataFields::try_new(
                         value,
-                        <#struct_name as delta_kernel::schema::ToSchema>::schema_ref().clone(),
+                        <#struct_name as delta_kernel::schema::ToSchema>::schema_ref(),
                     )?;
-                let result = Self {
-                    #(#field_idents: fields.take_field(stringify!(#schema_field_names))?,)*
-                };
+                let result = #result;
                 fields.finish()?;
                 Ok(result)
             }
@@ -610,7 +773,7 @@ fn try_from_struct_data_impl(input: &DeriveInput) -> Result<TokenStream, Error> 
                 }
             }
         }
-    })
+    }
 }
 
 /// Expose a `macro_rules!` declaration as a public macro at its declaration site.
@@ -825,6 +988,24 @@ mod tests {
     use syn::parse_quote;
 
     use super::*;
+
+    #[rstest]
+    #[case::generic(
+        "struct Rows<T> { values: Vec<T> }",
+        "TryFromStructRows requires a concrete collector without generic parameters"
+    )]
+    #[case::normalized_casefold_collision(
+        "struct Rows { a_b: Vec<i32>, ab: Vec<i32> }",
+        "duplicate schema field name"
+    )]
+    fn try_from_struct_rows_rejects_invalid_collectors(
+        #[case] source: &str,
+        #[case] expected: &str,
+    ) {
+        let input = syn::parse_str::<DeriveInput>(source).unwrap();
+        let error = try_from_struct_rows_impl(&input).unwrap_err();
+        assert_eq!(error.to_string(), expected);
+    }
 
     fn implementation_name(input: &Item) -> Ident {
         let Item::Macro(item) = input else {
@@ -1045,10 +1226,6 @@ mod tests {
     #[case::skipped(
         "#[skip_schema]",
         "TryFromStructData does not support #[skip_schema] fields"
-    )]
-    #[case::nullable_container_values(
-        "#[allow_null_container_values]",
-        "TryFromStructData does not support #[allow_null_container_values] fields"
     )]
     fn try_from_struct_data_rejects_unsupported_field(
         #[case] attribute: &str,

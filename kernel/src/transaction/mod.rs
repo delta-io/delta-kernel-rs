@@ -55,6 +55,7 @@ use builder::TransactionBuilderState;
 pub use builder::update_table::UpdateTableTransactionBuilder;
 pub use builder::{TransactionBuilder, TransactionType};
 use commit_info::collect_operation_metadata;
+mod actions;
 mod bound_write_context;
 mod commit_info;
 #[cfg(feature = "declarative-plans")]
@@ -99,8 +100,7 @@ use root_manifest_file::RootManifestFile;
 pub use write_state::{BoundWriteContextBuilder, RowTrackingMetadataColumns, WriteState};
 
 /// Type alias for an iterator of [`EngineData`] results.
-pub(crate) type EngineDataResultIterator<'a> =
-    Box<dyn KernelResultIterator<Box<dyn EngineData>> + 'a>;
+pub(crate) type EngineDataResultIterator = Box<dyn KernelResultIterator<Box<dyn EngineData>>>;
 
 /// The static instance referenced by [`add_files_schema`] that doesn't contain the dataChange
 /// column.
@@ -304,7 +304,7 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     operation_parameters: Option<HashMap<String, Option<String>>>,
     operation_metrics: Option<HashMap<String, Option<String>>>,
     engine_info: String,
-    engine_commit_info: Option<(Box<dyn EngineData>, SchemaRef)>,
+    engine_commit_info: Option<(Arc<dyn EngineData>, SchemaRef)>,
     staged_data_changes: MODE,
     skip_dedup_validation: bool,
     // NB: hashmap would require either duplicating the appid or splitting SetTransaction
@@ -1784,7 +1784,8 @@ mod tests {
         let expected_metrics = HashMap::from([("numFiles".into(), Some("3".into()))]);
         let expected_domains = vec![DomainMetadata::new("app.domain".into(), "{}".into())];
         let expected_commit_info_schema = schema_ref! { nullable "tag": STRING };
-        let commit_info = string_array_to_engine_data(StringArray::from(vec!["connector-tag"]));
+        let commit_info: Arc<dyn EngineData> =
+            string_array_to_engine_data(StringArray::from(vec!["connector-tag"])).into();
         let expected_commit_info = std::ptr::from_ref(commit_info.as_ref());
         let expected_commit_timestamp = 5678;
 
@@ -2677,7 +2678,7 @@ mod tests {
             .expect_err("DV updates should require delta.enableDeletionVectors=true");
 
         assert!(
-            matches!(err, KernelError::Unsupported(_)),
+            matches!(err, Error::Kernel(KernelError::Unsupported(_))),
             "unexpected error: {err}"
         );
         assert!(
@@ -2718,9 +2719,7 @@ mod tests {
         let (engine, snapshot) = setup_dv_enabled_table();
         let mut txn = create_dv_transaction(snapshot.clone(), &engine)?;
         let scan = snapshot.scan_builder().build()?;
-        let scan_metadata = scan
-            .scan_metadata(&engine)?
-            .collect::<KernelResult<Vec<_>>>()?;
+        let scan_metadata = scan.scan_metadata(&engine)?.collect::<Result<Vec<_>>>()?;
 
         let mut paths = Vec::new();
         for metadata in &scan_metadata {
@@ -2761,16 +2760,14 @@ mod tests {
     fn test_update_deletion_vectors_iter_error_does_not_mutate_transaction() -> Result<()> {
         let (engine, snapshot) = setup_dv_enabled_table();
         let mut txn = create_dv_transaction(snapshot.clone(), &engine)?;
-        txn.staged_data_changes
-            .dv_matched_files
-            .push(FilteredEngineData::with_all_rows_selected(
-                string_array_to_engine_data(StringArray::from(vec!["sentinel"])),
-            ));
+        txn.staged_data_changes.dv_matched_files.push(Arc::new(
+            FilteredEngineData::with_all_rows_selected(string_array_to_engine_data(
+                StringArray::from(vec!["sentinel"]),
+            )),
+        ));
         let staged_len_before = txn.staged_data_changes.dv_matched_files.len();
         let scan = snapshot.scan_builder().build()?;
-        let scan_metadata = scan
-            .scan_metadata(&engine)?
-            .collect::<KernelResult<Vec<_>>>()?;
+        let scan_metadata = scan.scan_metadata(&engine)?.collect::<Result<Vec<_>>>()?;
 
         let mut paths = Vec::new();
         for metadata in &scan_metadata {
@@ -2790,9 +2787,9 @@ mod tests {
             scan_metadata
                 .into_iter()
                 .map(|metadata| Ok(metadata.scan_files))
-                .chain(std::iter::once(Err(KernelError::generic(
+                .chain(std::iter::once(Err(Error::Kernel(KernelError::generic(
                     "simulated scan metadata failure",
-                )))),
+                ))))),
         );
 
         assert!(result.is_err(), "iterator error should propagate");
@@ -2860,7 +2857,7 @@ mod tests {
     // ============================================================================
     // validate_blind_append tests
     // ============================================================================
-    fn add_dummy_file<STATE>(txn: &mut Transaction<STATE>) {
+    fn add_dummy_file<STATE: 'static>(txn: &mut Transaction<STATE>) {
         let batch = create_valid_add_file_batch(false /* all_nullable */);
         txn.add_files(Box::new(ArrowEngineData::new(batch)));
     }
@@ -3050,7 +3047,9 @@ mod tests {
         let dv_data = FilteredEngineData::with_all_rows_selected(string_array_to_engine_data(
             StringArray::from(vec!["dv"]),
         ));
-        txn.staged_data_changes.dv_matched_files.push(dv_data);
+        txn.staged_data_changes
+            .dv_matched_files
+            .push(dv_data.into());
         let result = txn.validate_blind_append_semantics();
         assert!(matches!(
             result,

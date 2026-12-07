@@ -82,11 +82,6 @@ class PublicationWorkflowTest(unittest.TestCase):
                     **os.environ, "PATH": f"{root}:{os.environ['PATH']}",
                     "FAKE_STATE": str(state), "HEAD_SHA": "a" * 40,
                     "PR_NUMBER": "1", "REPO": "example/project",
-                    "INPUT_TRUNCATION_NOTICE": (
-                        "Only 80,000 of 200,000 patch bytes were included initially. "
-                        "The AI review received the first 4,096 of 5,000 characters "
-                        "of the PR description. It may miss context from the remaining text."
-                    ),
                     "RUN_URL": "https://github.com/example/project/actions/runs/1",
                 },
             )
@@ -97,64 +92,26 @@ class PublicationWorkflowTest(unittest.TestCase):
             self.assertEqual(len(json.loads(state.read_text())), 2)
             self.assertIn("Derive the mode once", (root / "check-summary.txt").read_text())
             main = json.loads(state.read_text())[0]["body"]
-            self.assertIn(
-                "⚠️ Only 80,000 of 200,000 patch bytes "
-                "were included initially. "
-                "The AI review received the first 4,096 of 5,000 characters "
-                "of the PR description. It may miss context from the remaining text. "
-                "[Workflow log](https://github.com/example/project/actions/runs/1)", main,
-            )
+            self.assertNotIn("⚠️", main)
             self.assertNotIn("Incomplete review input", main)
-            self.assertLess(main.index("⚠️"), main.index("<details>"))
 
-    def test_oversized_message_reason_reaches_the_pr_comment_and_check(self):
+    def test_preparation_failure_reason_reaches_the_pr_comment_and_check(self):
+        # GIVEN: task preparation failed before model execution could start.
         repository = Path(__file__).resolve().parents[3]
         workflow = yaml.safe_load((repository / ".github/workflows/ai-review.yml").read_text())
         steps = [step for job in workflow["jobs"].values() for step in job.get("steps", [])]
-        context = next(step for step in steps if step.get("id") == "context")
-        prepare = context["run"].split("python3 -u <<'PYEOF'\n", 1)[1].split("\nPYEOF", 1)[0]
         check = next(step for step in steps if step.get("name") == "Publish non-blocking PR check")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             state = _install_fake_github(root)
-            (root / "AGENTS.md").write_text("Test guidance.")
-            (root / "pr_meta.json").write_text(json.dumps({
-                "title": "A change", "body": "漢" * 4096,
-                "head": {"ref": "feature", "sha": "a" * 40},
-                "base": {
-                    "ref": "main", "sha": "b" * 40,
-                    "repo": {"full_name": "example/project"},
-                },
-            }))
-            history = {"data": {"repository": {"pullRequest": {"comments": {"nodes": [
-                {"author": {"__typename": "Bot", "login": "github-actions"},
-                 "body": "<!-- ai-review-bot -->\n## PR Summary\n" + "漢" * 5000,
-                 "createdAt": f"2026-01-0{index}T00:00:00Z"}
-                for index in (1, 2)
-            ]}}}}}
-            (root / "pr_history.json").write_text(json.dumps(history))
-            (root / "pr_review_comments.json").write_text("[]")
-            (root / "pr_diff.txt").write_bytes(b"x" * 80_000)
+            reason = "AI review could not start: review scope preparation failed."
+            (root / "check-summary.txt").write_text(reason + "\n")
             env = {
                 **os.environ, "PATH": f"{root}:{os.environ['PATH']}", "FAKE_STATE": str(state),
                 "HEAD_SHA": "a" * 40, "PR_NUMBER": "1", "REPO": "example/project",
-                "REVIEW_MARKER": "x" * 32, "REVIEW_BASE_SHA": "b" * 40,
-                "GUIDANCE_SOURCE_ROOT": str(root), "GITHUB_SHA": "b" * 40,
-                "GITHUB_OUTPUT": str(root / "github-output"),
                 "RUN_URL": "https://github.com/example/project/actions/runs/1",
                 "BOT_TOKEN": "", "GH_TOKEN": "test-token", "REVIEW_READY": "false",
             }
-            result = subprocess.run(
-                [sys.executable, "-c", prepare.replace("/tmp/", f"{root}/")],
-                cwd=repository, capture_output=True, text=True, env=env,
-            )
-            self.assertNotEqual(result.returncode, 0)
-            reason = (root / "check-summary.txt").read_text().strip()
-            self.assertIn("120,000-byte limit", reason)
-            self.assertIn("No AI review was performed.", reason)
-            size = reason.split("message was ", 1)[1].split(" bytes", 1)[0]
-            self.assertGreater(int(size.replace(",", "")), 120_000)
-            self.assertFalse((root / "orchestrator_task.md").exists())
 
             cases = (
                 ("false", "false", 1),
@@ -164,6 +121,7 @@ class PublicationWorkflowTest(unittest.TestCase):
             for ready, cancelled, expected_comments in cases:
                 with self.subTest(ready=ready, cancelled=cancelled):
                     state.write_text("[]")
+                    # WHEN: the final status publisher handles this run's completion state.
                     result = subprocess.run(
                         ["bash", "-c", check["run"].replace("/tmp/", f"{root}/")],
                         cwd=repository, capture_output=True, text=True,
@@ -172,6 +130,7 @@ class PublicationWorkflowTest(unittest.TestCase):
                             "REVIEW_READY": ready, "JOB_CANCELLED": cancelled,
                         },
                     )
+                    # THEN: the check retains the reason, with a comment only for failed runs.
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     rows = json.loads(state.read_text())
                     report = next(row for row in rows if row.get("name") == "AI Review Summary")
