@@ -4,8 +4,8 @@
 //! version. [`FileStatsDelta`] captures the net changes from a single commit as a single delta
 //! [`FileSizeHistogram`] (adds minus removes).
 //!
-//! [`FileStatsDelta`] captures how many files were added/removed and their total sizes. It can be
-//! produced from either:
+//! [`FileStatsDelta`] captures how many files were added/removed, their total sizes, and the net
+//! change in deletion-vector totals. It can be produced from either:
 //! 1. In-memory transaction data via [`FileStatsDelta::try_compute_for_txn`]
 //! 2. A parsed .json commit file
 
@@ -14,10 +14,13 @@ use std::sync::LazyLock;
 
 use delta_kernel_derive::internal_api;
 
-use super::FileSizeHistogram;
-use crate::engine_data::{FilteredEngineData, GetData, TypedGetData as _};
+use super::{DeletedRecordCountsHistogram, FileSizeHistogram};
+use crate::engine_data::{
+    FilteredEngineData, FilteredRowVisitor, GetData, RowIndexIterator, TypedGetData as _,
+};
 use crate::expressions::column_name;
 use crate::schema::{ColumnName, ColumnNamesAndTypes, DataType};
+use crate::transaction::NEW_DELETION_VECTOR_NAME;
 use crate::utils::require;
 use crate::{EngineData, KernelError, KernelResult, RowVisitor};
 
@@ -91,7 +94,8 @@ impl FileStats {
     }
 }
 
-/// Gross file-change totals from a single commit, plus an optional net file-size histogram.
+/// Gross file-change totals from a single commit, plus an optional net file-size histogram and
+/// net deletion-vector totals.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct FileStatsDelta {
     pub(crate) gross_add_files: u64,
@@ -102,6 +106,101 @@ pub(crate) struct FileStatsDelta {
     /// values in bins where more files were removed than added. `None` when the delta source
     /// does not provide histogram data.
     pub(crate) net_histogram: Option<FileSizeHistogram>,
+    /// Net change in deletion-vector totals. `None` when the contribution of some file action is
+    /// unknown, which makes the resulting CRC totals unknown. The default is `None`, so a producer
+    /// that does not track deletion vectors cannot report wrong totals.
+    pub(crate) deletion_vector_stats: Option<DeletionVectorStatsDelta>,
+}
+
+/// Net change in the CRC `numDeletionVectorsOpt` and `numDeletedRecordsOpt` totals and the
+/// `deletedRecordCountsHistogramOpt` bins.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DeletionVectorStatsDelta {
+    /// Net change in the number of live files that carry a deletion vector.
+    pub(crate) net_deletion_vectors: i64,
+    /// Net change in the sum of deletion-vector cardinalities over live files.
+    pub(crate) net_deleted_records: i64,
+    /// Net change in the number of live files in each deleted-record bin. A file without a
+    /// deletion vector counts in bin 0.
+    pub(crate) net_histogram: [i64; DELETED_RECORD_BINS],
+}
+
+const DELETED_RECORD_BINS: usize = DeletedRecordCountsHistogram::BIN_BOUNDARIES.len();
+
+impl DeletionVectorStatsDelta {
+    /// Adds (or, for a remove, subtracts) one file's deletion vector. Returns `None` when the
+    /// file's contribution is unknown or the totals overflow.
+    fn checked_with_file(
+        self,
+        deletion_vector: FileDeletionVector,
+        is_remove: bool,
+    ) -> Option<Self> {
+        let (has_deletion_vector, cardinality) = match deletion_vector {
+            FileDeletionVector::Absent => (false, 0),
+            FileDeletionVector::Present { cardinality } if cardinality >= 0 => (true, cardinality),
+            FileDeletionVector::Present { .. } | FileDeletionVector::Unknown => return None,
+        };
+        let sign = if is_remove { -1 } else { 1 };
+        let mut net_histogram = self.net_histogram;
+        let bin = &mut net_histogram[DeletedRecordCountsHistogram::bin_index(cardinality)];
+        *bin = bin.checked_add(sign)?;
+        Some(Self {
+            net_deletion_vectors: self
+                .net_deletion_vectors
+                .checked_add(sign * i64::from(has_deletion_vector))?,
+            net_deleted_records: self.net_deleted_records.checked_add(sign * cardinality)?,
+            net_histogram,
+        })
+    }
+
+    /// Adds `count` files without a deletion vector.
+    fn checked_with_files_without_deletion_vector(mut self, count: u64) -> Option<Self> {
+        let count = i64::try_from(count).ok()?;
+        self.net_histogram[0] = self.net_histogram[0].checked_add(count)?;
+        Some(self)
+    }
+
+    fn checked_accumulate(self, other: Self) -> Option<Self> {
+        let mut net_histogram = self.net_histogram;
+        for (bin, change) in net_histogram.iter_mut().zip(other.net_histogram) {
+            *bin = bin.checked_add(change)?;
+        }
+        Some(Self {
+            net_deletion_vectors: self
+                .net_deletion_vectors
+                .checked_add(other.net_deletion_vectors)?,
+            net_deleted_records: self
+                .net_deleted_records
+                .checked_add(other.net_deleted_records)?,
+            net_histogram,
+        })
+    }
+}
+
+/// What a file action says about its file's deletion vector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileDeletionVector {
+    /// The file has no deletion vector.
+    Absent,
+    /// The file has a deletion vector that marks `cardinality` rows as deleted.
+    Present { cardinality: i64 },
+    /// The action does not determine the file's deletion vector.
+    Unknown,
+}
+
+impl FileDeletionVector {
+    /// Classifies a possibly-null deletion-vector descriptor from its required `storageType` and
+    /// `cardinality` leaves. A descriptor with only one of them is malformed and thus `Unknown`.
+    pub(crate) fn from_descriptor_leaves(
+        storage_type: Option<&str>,
+        cardinality: Option<i64>,
+    ) -> Self {
+        match (storage_type, cardinality) {
+            (None, None) => Self::Absent,
+            (Some(_), Some(cardinality)) => Self::Present { cardinality },
+            _ => Self::Unknown,
+        }
+    }
 }
 
 /// How a commit's file actions contribute to incremental statistics.
@@ -193,18 +292,41 @@ impl FileStatsDelta {
         } else {
             self.net_histogram = None;
         }
+        self.deletion_vector_stats = self
+            .deletion_vector_stats
+            .zip(source.deletion_vector_stats)
+            .and_then(|(target, source)| target.checked_accumulate(source));
     }
 
-    /// Clears counters and histogram bins while retaining boundaries and allocations.
+    /// An empty delta: zero counters, known-zero deletion-vector totals, and `net_histogram`.
+    pub(crate) fn empty(net_histogram: Option<FileSizeHistogram>) -> Self {
+        Self {
+            net_histogram,
+            deletion_vector_stats: Some(DeletionVectorStatsDelta::default()),
+            ..Default::default()
+        }
+    }
+
+    /// Clears counters and histogram bins while retaining boundaries and allocations. The
+    /// deletion-vector totals restart as a known zero.
     pub(crate) fn clear(&mut self) {
         if let Some(histogram) = self.net_histogram.as_mut() {
             histogram.file_counts.fill(0);
             histogram.total_bytes.fill(0);
         }
-        *self = Self {
-            net_histogram: self.net_histogram.take(),
-            ..Default::default()
-        };
+        *self = Self::empty(self.net_histogram.take());
+    }
+
+    /// Adds (or, for a remove, subtracts) one file action's deletion vector. An unknown
+    /// contribution makes the deletion-vector totals unknown.
+    pub(crate) fn record_deletion_vector(
+        &mut self,
+        deletion_vector: FileDeletionVector,
+        is_remove: bool,
+    ) {
+        self.deletion_vector_stats = self
+            .deletion_vector_stats
+            .and_then(|stats| stats.checked_with_file(deletion_vector, is_remove));
     }
 
     /// Net change in file count (added minus removed).
@@ -226,8 +348,11 @@ impl FileStatsDelta {
     ///   (3) DV update actions (which contain both a Remove and an Add for the same file at
     ///       the same size).
     ///
-    /// Only the first two need visiting -- DV updates have a net-zero effect on file counts,
-    /// sizes, and histograms.
+    /// DV updates have a net-zero effect on file counts, sizes, and histograms, so only the first
+    /// two feed those. Deletion-vector totals subtract each removed file's `deletionVector` and,
+    /// for DV updates, also add its `newDeletionVector`; a remove batch without a
+    /// `deletionVector` column makes them unknown. Added files carry no deletion vector: the
+    /// add-files schema has no `deletionVector` column.
     ///
     /// `bin_boundaries` specifies the histogram bin boundaries to use. When `Some`, the
     /// delta histogram is built with those boundaries (matching the previous CRC's histogram).
@@ -236,6 +361,7 @@ impl FileStatsDelta {
     pub(crate) fn try_compute_for_txn(
         add_files_metadata: &[impl AsRef<dyn EngineData>],
         remove_files_metadata: &[impl Borrow<FilteredEngineData>],
+        dv_update_files_metadata: &[impl Borrow<FilteredEngineData>],
         bin_boundaries: Option<&[i64]>,
     ) -> KernelResult<Self> {
         let mut histogram = match bin_boundaries {
@@ -267,13 +393,41 @@ impl FileStatsDelta {
             gross_remove_bytes += visitor.total_size;
         }
 
-        Ok(FileStatsDelta {
+        let mut delta = FileStatsDelta {
             gross_add_files,
             gross_remove_files,
             gross_add_bytes,
             gross_remove_bytes,
-            net_histogram: Some(histogram),
-        })
+            ..Self::empty(Some(histogram))
+        };
+        // Added files carry no deletion vector, so they count in deleted-record bin 0.
+        delta.deletion_vector_stats = delta
+            .deletion_vector_stats
+            .and_then(|stats| stats.checked_with_files_without_deletion_vector(gross_add_files));
+        delta.record_removed_deletion_vectors(remove_files_metadata, false)?;
+        delta.record_removed_deletion_vectors(dv_update_files_metadata, true)?;
+        Ok(delta)
+    }
+
+    fn record_removed_deletion_vectors(
+        &mut self,
+        batches: &[impl Borrow<FilteredEngineData>],
+        is_dv_update: bool,
+    ) -> KernelResult<()> {
+        for batch in batches {
+            let batch = batch.borrow();
+            // Removed files are only known to lack a deletion vector when the column exists.
+            if !batch.data().has_field(&column_name!("deletionVector")) {
+                self.deletion_vector_stats = None;
+                continue;
+            }
+            DeletionVectorStatsVisitor {
+                is_dv_update,
+                delta: self,
+            }
+            .visit_rows_of(batch)?;
+        }
+        Ok(())
     }
 }
 
@@ -363,17 +517,139 @@ impl RowVisitor for FileStatsVisitor<'_, '_> {
     }
 }
 
+/// Visitor that records the deletion vectors of selected file-metadata rows (scan-row shaped) into
+/// a [`FileStatsDelta`]. Each row's `deletionVector` is the removed file's current deletion vector.
+/// A DV-update row also carries the `newDeletionVector` its generated Add writes.
+struct DeletionVectorStatsVisitor<'a> {
+    is_dv_update: bool,
+    delta: &'a mut FileStatsDelta,
+}
+
+impl FilteredRowVisitor for DeletionVectorStatsVisitor<'_> {
+    fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
+        static REMOVED: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
+            (
+                vec![
+                    column_name!("deletionVector.storageType"),
+                    column_name!("deletionVector.cardinality"),
+                ],
+                vec![DataType::STRING, DataType::LONG],
+            )
+                .into()
+        });
+        static DV_UPDATED: LazyLock<ColumnNamesAndTypes> = LazyLock::new(|| {
+            (
+                vec![
+                    column_name!("deletionVector.storageType"),
+                    column_name!("deletionVector.cardinality"),
+                    column_name!(NEW_DELETION_VECTOR_NAME, "storageType"),
+                    column_name!(NEW_DELETION_VECTOR_NAME, "cardinality"),
+                ],
+                vec![
+                    DataType::STRING,
+                    DataType::LONG,
+                    DataType::STRING,
+                    DataType::LONG,
+                ],
+            )
+                .into()
+        });
+        if self.is_dv_update {
+            DV_UPDATED.as_ref()
+        } else {
+            REMOVED.as_ref()
+        }
+    }
+
+    fn visit_filtered<'a>(
+        &mut self,
+        getters: &[&'a dyn GetData<'a>],
+        rows: RowIndexIterator<'_>,
+    ) -> KernelResult<()> {
+        let expected_getters = if self.is_dv_update { 4 } else { 2 };
+        require!(
+            getters.len() == expected_getters,
+            KernelError::InternalError(format!(
+                "Wrong number of DeletionVectorStatsVisitor getters: {}",
+                getters.len()
+            ))
+        );
+        // The first descriptor is removed; a DV update's second descriptor is added.
+        let (descriptors, _) = getters.as_chunks::<2>();
+        for row in rows {
+            for ([storage_type, cardinality], is_remove) in descriptors.iter().zip([true, false]) {
+                let storage_type: Option<&str> =
+                    storage_type.get_opt(row, "deletionVector.storageType")?;
+                let cardinality: Option<i64> =
+                    cardinality.get_opt(row, "deletionVector.cardinality")?;
+                self.delta.record_deletion_vector(
+                    FileDeletionVector::from_descriptor_leaves(storage_type, cardinality),
+                    is_remove,
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
+    use serde_json::{Value, json};
     use test_utils::{IntoArray, generate_batch};
 
     use super::*;
+    use crate::Engine as _;
+    use crate::arrow::array::StringArray;
     use crate::engine::arrow_data::ArrowEngineData;
+    use crate::engine::sync::SyncEngine;
+    use crate::schema::schema_ref;
+    use crate::unit_test_utils::string_array_to_engine_data;
+
+    const NO_ADDS: [Box<dyn EngineData>; 0] = [];
+    const NO_DV_UPDATES: [FilteredEngineData; 0] = [];
 
     fn size_batch(sizes: Vec<i64>) -> Box<dyn EngineData> {
         let batch = generate_batch(vec![("size", sizes.into_arrow_array())]).unwrap();
         Box::new(ArrowEngineData::new(batch))
+    }
+
+    /// Scan-row-shaped file metadata with the columns the file-stats visitors read.
+    fn file_rows(rows: &[Value]) -> Box<dyn EngineData> {
+        let schema = schema_ref! {
+            nullable "size": LONG,
+            nullable "deletionVector": { nullable "storageType": STRING, nullable "cardinality": LONG },
+            nullable NEW_DELETION_VECTOR_NAME: {
+                nullable "storageType": STRING,
+                nullable "cardinality": LONG,
+            },
+        };
+        let json: StringArray = rows.iter().map(Value::to_string).map(Some).collect();
+        SyncEngine::new()
+            .json_handler()
+            .parse_json(string_array_to_engine_data(json), schema)
+            .unwrap()
+    }
+
+    fn dv(cardinality: i64) -> Value {
+        json!({"storageType": "u", "cardinality": cardinality})
+    }
+
+    /// A DV change with `bins` as `(bin, net files)` pairs; other bins are unchanged.
+    fn dv_stats(
+        net_deletion_vectors: i64,
+        net_deleted_records: i64,
+        bins: &[(usize, i64)],
+    ) -> DeletionVectorStatsDelta {
+        let mut net_histogram = [0; DELETED_RECORD_BINS];
+        for (bin, change) in bins {
+            net_histogram[*bin] = *change;
+        }
+        DeletionVectorStatsDelta {
+            net_deletion_vectors,
+            net_deleted_records,
+            net_histogram,
+        }
     }
 
     struct TryComputeCase {
@@ -421,7 +697,8 @@ mod tests {
             .into_iter()
             .map(|sizes| FilteredEngineData::with_all_rows_selected(size_batch(sizes)))
             .collect();
-        let stats = FileStatsDelta::try_compute_for_txn(&adds, &removes, None).unwrap();
+        let stats =
+            FileStatsDelta::try_compute_for_txn(&adds, &removes, &NO_DV_UPDATES, None).unwrap();
         assert_eq!(stats.net_files(), case.expected_net_files);
         assert_eq!(stats.net_bytes(), case.expected_net_bytes);
     }
@@ -437,7 +714,8 @@ mod tests {
             FilteredEngineData::try_new(size_batch(vec![600, 700, 800]), vec![false, true, true])
                 .unwrap(),
         ];
-        let stats = FileStatsDelta::try_compute_for_txn(&adds, &removes, None).unwrap();
+        let stats =
+            FileStatsDelta::try_compute_for_txn(&adds, &removes, &NO_DV_UPDATES, None).unwrap();
         // adds: 3 files, 600 bytes (100 + 200 + 300)
         // removes: 4 files, 2400 bytes (400 + 500 + 700 + 800)
         assert_eq!(stats.net_files(), -1); // 3 - 4
@@ -454,7 +732,8 @@ mod tests {
         let removes = vec![FilteredEngineData::with_all_rows_selected(size_batch(
             vec![500, 700],
         ))];
-        let stats = FileStatsDelta::try_compute_for_txn(&adds, &removes, None).unwrap();
+        let stats =
+            FileStatsDelta::try_compute_for_txn(&adds, &removes, &NO_DV_UPDATES, None).unwrap();
 
         // All sizes < 8KB so they all land in bin 0. Net: 3 adds - 2 removes = 1 file,
         // 600 - 1200 = -600 bytes.
@@ -464,10 +743,115 @@ mod tests {
     }
 
     #[test]
+    fn try_compute_tracks_deletion_vectors_of_removes_and_dv_updates() {
+        // GIVEN: removes of a file with a 3-row DV and a file without a DV (a deselected row has
+        // a DV), plus DV updates that replace a 2-row DV with a 5-row DV and give a file its
+        // first DV of 4 rows.
+        let removes = vec![
+            FilteredEngineData::try_new(
+                file_rows(&[
+                    json!({"size": 10, "deletionVector": dv(3)}),
+                    json!({"size": 20}),
+                    json!({"size": 30, "deletionVector": dv(100)}),
+                ]),
+                vec![true, true, false],
+            )
+            .unwrap(),
+        ];
+        let dv_updates = vec![FilteredEngineData::with_all_rows_selected(file_rows(&[
+            json!({"size": 40, "deletionVector": dv(2), "newDeletionVector": dv(5)}),
+            json!({"size": 50, "newDeletionVector": dv(4)}),
+        ]))];
+
+        // WHEN: computing the transaction's file stats
+        let stats =
+            FileStatsDelta::try_compute_for_txn(&NO_ADDS, &removes, &dv_updates, None).unwrap();
+
+        // THEN: DVs net to -1 (removed) + 0 (replaced) + 1 (first DV) = 0, and deleted records
+        // to -3 + (5 - 2) + 4 = 4. DV updates leave file counts unchanged. In the histogram, the
+        // two removes leave bins 1 and 0, the replaced DV stays in bin 1, and the first DV moves
+        // its file from bin 0 to bin 1.
+        assert_eq!(
+            stats.deletion_vector_stats,
+            Some(dv_stats(0, 4, &[(0, -2), (1, 0)]))
+        );
+        assert_eq!(stats.net_files(), -2);
+    }
+
+    #[rstest]
+    #[case::no_removes(vec![], Some(dv_stats(0, 0, &[(0, 1)])))]
+    #[case::remove_batch_without_deletion_vector_column(vec![vec![100]], None)]
+    fn try_compute_deletion_vector_totals_without_dv_columns(
+        #[case] remove_batches: Vec<Vec<i64>>,
+        #[case] expected: Option<DeletionVectorStatsDelta>,
+    ) {
+        let adds = vec![size_batch(vec![100])];
+        let removes: Vec<_> = remove_batches
+            .into_iter()
+            .map(|sizes| FilteredEngineData::with_all_rows_selected(size_batch(sizes)))
+            .collect();
+        let stats =
+            FileStatsDelta::try_compute_for_txn(&adds, &removes, &NO_DV_UPDATES, None).unwrap();
+        assert_eq!(stats.deletion_vector_stats, expected);
+    }
+
+    #[rstest]
+    #[case::absent(FileDeletionVector::Absent, Some(dv_stats(0, 0, &[(0, -1)])))]
+    #[case::present(
+        FileDeletionVector::Present { cardinality: 3 },
+        Some(dv_stats(-1, -3, &[(1, -1)]))
+    )]
+    #[case::negative_cardinality(FileDeletionVector::Present { cardinality: -1 }, None)]
+    #[case::unknown(FileDeletionVector::Unknown, None)]
+    fn record_removed_deletion_vector(
+        #[case] deletion_vector: FileDeletionVector,
+        #[case] expected: Option<DeletionVectorStatsDelta>,
+    ) {
+        let mut delta = FileStatsDelta::empty(None);
+        delta.record_deletion_vector(deletion_vector, true);
+        assert_eq!(delta.deletion_vector_stats, expected);
+    }
+
+    #[rstest]
+    #[case::absent(None, None, FileDeletionVector::Absent)]
+    #[case::present(Some("u"), Some(3), FileDeletionVector::Present { cardinality: 3 })]
+    #[case::missing_cardinality(Some("u"), None, FileDeletionVector::Unknown)]
+    #[case::missing_storage_type(None, Some(3), FileDeletionVector::Unknown)]
+    fn deletion_vector_from_descriptor_leaves(
+        #[case] storage_type: Option<&str>,
+        #[case] cardinality: Option<i64>,
+        #[case] expected: FileDeletionVector,
+    ) {
+        assert_eq!(
+            FileDeletionVector::from_descriptor_leaves(storage_type, cardinality),
+            expected
+        );
+    }
+
+    #[test]
+    fn unknown_deletion_vector_change_propagates_through_accumulate_until_clear() {
+        let mut total = FileStatsDelta::empty(None);
+        total.record_deletion_vector(FileDeletionVector::Present { cardinality: 3 }, true);
+        total.record_deletion_vector(FileDeletionVector::Present { cardinality: 5 }, false);
+        assert_eq!(total.deletion_vector_stats, Some(dv_stats(0, 2, &[])));
+
+        let mut unknown = FileStatsDelta::empty(None);
+        unknown.record_deletion_vector(FileDeletionVector::Unknown, true);
+        total.accumulate(&unknown);
+        assert_eq!(total.deletion_vector_stats, None);
+        total.record_deletion_vector(FileDeletionVector::Absent, false);
+        assert_eq!(total.deletion_vector_stats, None);
+
+        total.clear();
+        assert_eq!(total.deletion_vector_stats, Some(dv_stats(0, 0, &[])));
+    }
+
+    #[test]
     fn try_compute_empty_batches_produce_zero_histogram() {
         let adds: [Box<dyn EngineData>; 0] = [];
         let removes: [FilteredEngineData; 0] = [];
-        let stats = FileStatsDelta::try_compute_for_txn(&adds, &removes, None).unwrap();
+        let stats =
+            FileStatsDelta::try_compute_for_txn(&adds, &removes, &NO_DV_UPDATES, None).unwrap();
         let delta = stats.net_histogram.unwrap();
         assert!(delta.file_counts.iter().all(|&c| c == 0));
         assert!(delta.total_bytes.iter().all(|&b| b == 0));
@@ -483,7 +867,8 @@ mod tests {
             )
             .unwrap(),
         ];
-        let stats = FileStatsDelta::try_compute_for_txn(&adds, &removes, None).unwrap();
+        let stats =
+            FileStatsDelta::try_compute_for_txn(&adds, &removes, &NO_DV_UPDATES, None).unwrap();
 
         // Net bin 0: 2 adds - 2 removes = 0 files, 300 - 800 = -500 bytes
         let delta = stats.net_histogram.unwrap();
@@ -499,7 +884,9 @@ mod tests {
         let removes = vec![FilteredEngineData::with_all_rows_selected(size_batch(
             vec![100, 500],
         ))];
-        let stats = FileStatsDelta::try_compute_for_txn(&adds, &removes, Some(boundaries)).unwrap();
+        let stats =
+            FileStatsDelta::try_compute_for_txn(&adds, &removes, &NO_DV_UPDATES, Some(boundaries))
+                .unwrap();
 
         let delta = stats.net_histogram.unwrap();
         assert_eq!(delta.sorted_bin_boundaries, vec![0, 200, 1000]);
@@ -522,7 +909,8 @@ mod tests {
             vec![150],
         ))];
         let stats =
-            FileStatsDelta::try_compute_for_txn(&adds, &removes, Some(&boundaries)).unwrap();
+            FileStatsDelta::try_compute_for_txn(&adds, &removes, &NO_DV_UPDATES, Some(&boundaries))
+                .unwrap();
 
         let delta = stats.net_histogram.unwrap();
         let merged = base.try_apply_delta(&delta).unwrap();

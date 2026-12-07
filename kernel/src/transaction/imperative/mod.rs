@@ -43,6 +43,7 @@ use crate::{
 };
 
 mod update_table;
+pub(crate) use update_table::NEW_DELETION_VECTOR_NAME;
 mod write_validation;
 
 /// The encoded commit actions, plus the state the post-commit CRC and snapshot are built from.
@@ -233,6 +234,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
                 let file_stats = FileStatsDelta::try_compute_for_txn(
                     &self.staged_data_changes.add_files_metadata,
                     &self.staged_data_changes.remove_files_metadata,
+                    &self.staged_data_changes.dv_matched_files,
                     bin_boundaries.as_deref(),
                 )?;
                 self.record_commit_success_metrics(
