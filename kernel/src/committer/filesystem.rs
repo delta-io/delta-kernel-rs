@@ -5,9 +5,13 @@ use url::Url;
 
 use super::Committer;
 use super::commit_types::{CommitMetadata, CommitResponse};
+#[cfg(feature = "declarative-plans")]
+use super::declarative::write_commit_json_declarative_with_channel;
 use super::publish_types::PublishMetadata;
 #[cfg(feature = "declarative-plans")]
-use crate::committer::write_commit_json_declarative;
+use crate::coroutine::kernel::{
+    Channel, StaticWorkflow, drive_with_plan_executor, static_workflow,
+};
 #[cfg(feature = "declarative-plans")]
 use crate::plans::RelationRef;
 use crate::{
@@ -51,6 +55,38 @@ impl FileSystemCommitter {
             Err(e) => Err(e),
         }
     }
+
+    /// Returns a lazy workflow that writes a declarative path-based commit.
+    ///
+    /// Supply action handles in commit order. The connector must execute the plan in the scope
+    /// that owns those relations.
+    #[cfg(feature = "declarative-plans")]
+    pub fn commit_declarative_workflow(
+        actions: Vec<RelationRef>,
+        commit_metadata: CommitMetadata,
+    ) -> StaticWorkflow<CommitResponse> {
+        static_workflow!(|channel| {
+            Self::commit_declarative_with_channel(channel, actions, commit_metadata)
+        })
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[instrument(
+        name = "fs_committer.commit_declarative",
+        skip_all,
+        fields(version = commit_metadata.version()),
+        err
+    )]
+    async fn commit_declarative_with_channel(
+        channel: &Channel,
+        actions: Vec<RelationRef>,
+        commit_metadata: CommitMetadata,
+    ) -> KernelResult<CommitResponse> {
+        let version = commit_metadata.version();
+        let path = commit_metadata.published_commit_path()?;
+        let result = write_commit_json_declarative_with_channel(channel, actions, path).await;
+        Self::commit_response(result, version)
+    }
 }
 
 impl Committer for FileSystemCommitter {
@@ -83,12 +119,6 @@ impl Committer for FileSystemCommitter {
     }
 
     #[cfg(feature = "declarative-plans")]
-    #[instrument(
-        name = "fs_committer.commit_declarative",
-        skip_all,
-        fields(version = commit_metadata.version()),
-        err
-    )]
     fn commit_declarative(
         &self,
         engine: &dyn Engine,
@@ -96,10 +126,8 @@ impl Committer for FileSystemCommitter {
         commit_metadata: CommitMetadata,
     ) -> KernelResult<CommitResponse> {
         let executor = engine.require_plan_executor()?;
-        let version = commit_metadata.version();
-        let path = commit_metadata.published_commit_path()?;
-        let result = write_commit_json_declarative(executor.as_ref(), actions, path);
-        Self::commit_response(result, version)
+        let workflow = Self::commit_declarative_workflow(Vec::from_iter(actions), commit_metadata);
+        drive_with_plan_executor(executor.as_ref(), workflow)
     }
 
     fn get_winning_commits(

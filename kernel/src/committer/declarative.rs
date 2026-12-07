@@ -36,7 +36,7 @@ pub(crate) fn write_commit_json_declarative_workflow(
     static_workflow!(|channel| write_commit_json_declarative_with_channel(channel, actions, path))
 }
 
-async fn write_commit_json_declarative_with_channel(
+pub(super) async fn write_commit_json_declarative_with_channel(
     channel: &Channel,
     actions: impl IntoIterator<Item = RelationRef>,
     path: Url,
