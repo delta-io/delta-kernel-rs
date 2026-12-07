@@ -29,23 +29,23 @@
 mod commit_types;
 #[cfg(feature = "declarative-plans")]
 mod declarative;
-mod discovery;
 mod filesystem;
 mod publish_types;
-mod winning_commits;
+mod util;
 
 pub use commit_types::{CommitMetadata, CommitProtocolMetadata, CommitResponse, CommitType};
 #[cfg(feature = "declarative-plans")]
 pub use declarative::write_commit_json_declarative;
-pub use discovery::list_published_commits_and_merge_ratified_tail;
 pub use filesystem::FileSystemCommitter;
 pub use publish_types::{CatalogCommit, PublishMetadata};
 use url::Url;
-pub use winning_commits::{WinningCommit, WinningCommits};
+pub use util::list_published_commits_and_merge_ratified_tail;
 
 #[cfg(feature = "declarative-plans")]
 use crate::plans::{RelationRef, ScopedPlanExecutor};
-use crate::{Engine, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Version};
+use crate::{
+    Engine, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, LogTail, Version,
+};
 
 /// A Committer is the system by which transactions are committed to a table. Transactions are
 /// effectively a collection of actions performed on the table at a specific version. The kernel
@@ -109,7 +109,7 @@ pub trait Committer: Send {
         _engine: &dyn Engine,
         _table_root: &Url,
         _conflict_version: Version,
-    ) -> crate::Result<WinningCommits> {
+    ) -> crate::Result<LogTail> {
         Err(
             KernelError::unsupported("This committer does not support winning commit discovery")
                 .into(),
@@ -157,4 +157,46 @@ pub trait Committer: Send {
     ///
     /// [`is_catalog_committer`]: Committer::is_catalog_committer
     fn publish(&self, engine: &dyn Engine, publish_metadata: PublishMetadata) -> KernelResult<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::engine::CountingEngine;
+    use crate::engine::sync::SyncEngine;
+
+    struct CommitterWithoutHistory;
+
+    impl Committer for CommitterWithoutHistory {
+        fn commit(
+            &self,
+            _engine: &dyn Engine,
+            _actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
+            _commit_metadata: CommitMetadata,
+        ) -> KernelResult<CommitResponse> {
+            Err(KernelError::unsupported("Commits unavailable"))
+        }
+
+        fn is_catalog_committer(&self) -> bool {
+            false
+        }
+
+        fn publish(&self, _engine: &dyn Engine, _metadata: PublishMetadata) -> KernelResult<()> {
+            Err(KernelError::unsupported("Publishing unavailable"))
+        }
+    }
+
+    #[test]
+    fn committer_without_history_support_returns_unsupported() {
+        let table_root = Url::parse("memory:///table/").unwrap();
+        let engine = CountingEngine::new_no_io(Arc::new(SyncEngine::in_memory()));
+        let result = CommitterWithoutHistory.get_winning_commits(&engine, &table_root, 1);
+        assert!(matches!(
+            result,
+            Err(crate::Error::Kernel(error))
+                if matches!(error.without_backtrace(), KernelError::Unsupported(_))
+        ));
+    }
 }

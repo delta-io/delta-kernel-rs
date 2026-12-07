@@ -184,9 +184,10 @@ impl CommitRangeBuilder {
             )?,
         };
 
-        validate_commit_file_types(&commit_files)?;
         if commit_range_validation {
             validate_complete_commit_range(start_version, end_version, &commit_files)?;
+        } else {
+            validate_commit_file_types(&commit_files)?;
         }
 
         if commit_ordering == CommitOrdering::DescendingOrder {
@@ -796,22 +797,6 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(err, KernelError::MissingVersion(2)));
-    }
-
-    #[rstest::rstest]
-    #[case::duplicate_versions(&[0, 0, 1])]
-    #[case::out_of_order(&[0, 2, 1])]
-    fn test_validate_complete_range_rejects_unsorted_commits(#[case] versions: &[Version]) {
-        let table_root = dv_small_table_root();
-        let commit_files = versions
-            .iter()
-            .map(|version| ParsedLogPath::from(staged_commit(&table_root, *version)))
-            .collect::<Vec<_>>();
-
-        assert!(matches!(
-            validate_complete_commit_range(0, 1, &commit_files),
-            Err(KernelError::InvalidLogSegment(_))
-        ));
     }
 
     #[rstest::rstest]

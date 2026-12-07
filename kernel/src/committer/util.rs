@@ -1,22 +1,21 @@
-//! Lists published commits and merges ratified catalog history after a confirmed conflict.
+//! Lists published commits and merges ratified catalog history for an inclusive version range.
 
 use url::Url;
 
-use super::{WinningCommit, WinningCommits};
 use crate::log_segment::{validate_catalog_managed_log_tail, validate_catalog_version_bounds};
 use crate::log_segment_files::LogSegmentFiles;
 use crate::path::{LogRoot, ParsedLogPath};
 use crate::utils::require;
-use crate::{Engine, KernelError, KernelResult, LogPath, Version};
+use crate::{CommitAt, Engine, KernelError, KernelResult, LogPath, LogTail, Version};
 
-/// Lists published commits and merges a ratified tail into validated winning history.
+/// Lists published commits and merges the supplied ratified catalog commits.
 ///
-/// The result is ascending and starts at `conflict_version`. `max_catalog_version` sets the
+/// The result is ascending and starts at `start_version`. `max_catalog_version` sets the
 /// inclusive end; `None` uses the last merged commit. Tail entries replace published files from
 /// the tail's first version onward.
 ///
 /// ```text
-/// conflict_version = 10, max_catalog_version = Some(12)
+/// start_version = 10, max_catalog_version = Some(12)
 /// Published files:       10  11  12  13
 /// Ratified catalog tail:     11  12
 /// Returned versions:     10  11  12  (catalog paths for 11 and 12)
@@ -29,14 +28,14 @@ use crate::{Engine, KernelError, KernelResult, LogPath, Version};
 pub fn list_published_commits_and_merge_ratified_tail(
     engine: &dyn Engine,
     table_root: &Url,
-    conflict_version: Version,
+    start_version: Version,
     ratified_commit_tail: Vec<LogPath>,
     max_catalog_version: Option<Version>,
-) -> KernelResult<WinningCommits> {
+) -> KernelResult<LogTail> {
     let log_root = LogRoot::new(table_root.clone())?;
     let ratified_commit_tail: Vec<ParsedLogPath> =
         ratified_commit_tail.into_iter().map(Into::into).collect();
-    validate_catalog_version_bounds(Some(conflict_version), max_catalog_version, None)?;
+    validate_catalog_version_bounds(Some(start_version), max_catalog_version, None)?;
     validate_catalog_managed_log_tail(None, max_catalog_version, &ratified_commit_tail)?;
     for commit_path in &ratified_commit_tail {
         // A parsed log path can still belong to a different table.
@@ -61,7 +60,7 @@ pub fn list_published_commits_and_merge_ratified_tail(
         engine.storage_handler().as_ref(),
         log_root.log_root(),
         ratified_commit_tail,
-        Some(conflict_version),
+        Some(start_version),
         max_catalog_version,
     )?
     .ascending_commit_files;
@@ -71,13 +70,14 @@ pub fn list_published_commits_and_merge_ratified_tail(
     let commits = commit_files
         .into_iter()
         .map(|commit_path| {
-            Ok(WinningCommit {
+            Ok(CommitAt {
                 version: commit_path.version,
-                log_path: LogPath::try_new(commit_path.location)?,
+                timestamp: commit_path.location.last_modified,
+                log_path: Some(LogPath::try_new(commit_path.location)?),
             })
         })
         .collect::<KernelResult<_>>()?;
-    WinningCommits::try_new(table_root, conflict_version, observed_end_version, commits)
+    LogTail::try_new(table_root, start_version, observed_end_version, commits)
 }
 
 #[cfg(test)]
@@ -101,7 +101,7 @@ mod tests {
     fn discovers_catalog_tail_with_actual_paths(
         #[case] published_versions: &[Version],
         #[case] catalog_versions: &[Version],
-        #[case] conflict_version: Version,
+        #[case] start_version: Version,
         #[case] use_staged_paths: bool,
         #[case] max_catalog_version: Option<Version>,
     ) {
@@ -129,7 +129,7 @@ mod tests {
         let winners = list_published_commits_and_merge_ratified_tail(
             &engine,
             &root,
-            conflict_version,
+            start_version,
             ratified_commit_tail.clone(),
             max_catalog_version,
         )
@@ -141,16 +141,17 @@ mod tests {
                 .iter()
                 .map(|commit| commit.version)
                 .collect::<Vec<_>>(),
-            (conflict_version..=2).collect::<Vec<_>>()
+            (start_version..=2).collect::<Vec<_>>()
         );
         for winner in winners {
             if let Some(index) = catalog_versions
                 .iter()
                 .position(|version| *version == winner.version)
             {
-                assert_eq!(winner.log_path, ratified_commit_tail[index]);
+                assert_eq!(winner.log_path, Some(ratified_commit_tail[index].clone()));
+                assert_eq!(winner.timestamp, 42);
             } else {
-                let actual: ParsedLogPath = winner.log_path.into();
+                let actual: ParsedLogPath = winner.log_path.unwrap().into();
                 assert_eq!(
                     actual.location.location,
                     root.join(&format!("_delta_log/{:020}.json", winner.version))

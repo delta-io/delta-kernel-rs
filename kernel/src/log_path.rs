@@ -11,7 +11,7 @@ use crate::{FileMeta, FileSize, KernelError, KernelResult, Version};
 ///
 /// Today, a `LogPath` is a file in the `_delta_log` directory of a Delta table; in the future,
 /// this will expand to support providing inline data in the log path itself.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogPath(ParsedLogPath);
 
 impl From<LogPath> for ParsedLogPath {
