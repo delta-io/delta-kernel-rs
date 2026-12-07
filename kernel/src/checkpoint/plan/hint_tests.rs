@@ -212,19 +212,25 @@ fn checkpoint_schema_respects_length_limit(
 }
 
 #[rstest]
-#[case::invalid_counts(false)]
-#[case::late_stream_error(true)]
+#[case::invalid_counts(false, None, "received protocol=2")]
+#[case::null_protocol(false, Some("protocol"), "protocol payload present=false")]
+#[case::null_metadata(false, Some("metaData"), "metadata payload present=false")]
+#[case::late_stream_error(true, None, "")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkpoint_invalid_result_leaves_hint_unchanged(
     #[case] late_stream_error: bool,
+    #[case] null_payload: Option<&str>,
+    #[case] expected_integrity_error: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // GIVEN: an existing hint and an executor with invalid counts or a late result-stream error.
+    // GIVEN: an existing hint and an executor with invalid payloads or a late result-stream error.
     let (_table, snapshot, inner) = checkpoint_table("predecessor", None)?;
     let writer = snapshot.create_checkpoint_writer(&inner)?;
     let hint_path = LastCheckpointHint::path(&writer.snapshot.log_segment().log_root)?;
     let previous = file_bytes(&inner, &hint_path)?;
     let mut rows = result_rows(&writer)?;
-    if !late_stream_error {
+    if let Some(field) = null_payload {
+        rows[0][field] = Value::Null;
+    } else if !late_stream_error {
         rows[0]["numProtocols"] = json!(2);
     }
     let executor = Arc::new(InvalidCheckpointResult {
@@ -249,7 +255,11 @@ async fn checkpoint_invalid_result_leaves_hint_unchanged(
             "{error}"
         );
     } else {
-        assert_checkpoint_integrity_error(error, writer.snapshot.version(), "received protocol=2");
+        assert_checkpoint_integrity_error(
+            error,
+            writer.snapshot.version(),
+            expected_integrity_error,
+        );
     }
     assert_eq!(executor.hint_writes.load(Ordering::SeqCst), 0);
     assert_eq!(file_bytes(&engine, &hint_path)?, previous);
