@@ -1646,10 +1646,12 @@ mod tests {
         assert_eq!(output_schema, Some((&expected).into()));
         assert_eq!(
             stats,
-            Vec::from_iter(with_stats.then(|| proto_plan::write_parquet_node::StatsAgg {
-                name: "row_count".into(),
-                agg: Some((&Agg::CountStar).into()),
-            }))
+            Vec::from_iter(
+                with_stats.then(|| proto_plan::write_parquet_node::StatsAgg {
+                    name: "row_count".into(),
+                    agg: Some((&Agg::CountStar).into()),
+                })
+            )
         );
         assert_eq!(dest, path.as_str());
         assert_eq!(replace, overwrite);

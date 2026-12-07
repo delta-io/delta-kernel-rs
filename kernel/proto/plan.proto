@@ -77,7 +77,9 @@ message WriteJsonNode {
   delta.kernel.schema.StructType schema = 2;
   bool overwrite = 3;
   bool ordered = 4;
+  // Statistics over all written rows, in output-column order after the file metadata.
   repeated WriteParquetNode.StatsAgg stats_agg = 5;
+  // If omitted, the result contains only location, size and last_modified.
   delta.kernel.schema.StructType output_schema = 6;
 }
 
