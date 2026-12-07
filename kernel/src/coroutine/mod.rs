@@ -7,7 +7,7 @@
 //! must implement.
 //!
 //! A Kernel coroutine instead combines a future with a typed request channel. When Kernel needs
-//! connector work, it posts a request through that channel and awaits its
+//! connector work, it posts a [`Request`](kernel::Request) through that channel and awaits its
 //! [`Reply`]. The request surfaces to the connector as an output of driving the coroutine, instead
 //! of as an argument to a connector function kernel invokes. Each request carries a single-use
 //! [`Reply`] tied to its originating await point. Sending or dropping the reply makes that point
@@ -62,6 +62,25 @@
 //! [`drive_workflow!`] expands a one-request-at-a-time loop around [`Workflow::try_advance`].
 //! [`drive_workflow_async!`] does the same with [`Workflow::advance`], expanding the handler in
 //! the caller's async context.
+//!
+//! # Pagination
+//!
+//! Operations that may produce large or unbounded results, such as query output, use
+//! a paginated request model. Kernel consumes a logical stream of results while the connector
+//! controls in-flight memory and can terminate the operation if resource limits are hit.
+//!
+//! Paged operations have two phases:
+//!
+//! - [`PageRequest::Prepare`] initializes an operation and returns a [`Cursor`] without producing a
+//!   first page. This lets the connector begin work in the background while waiting for the first
+//!   [`PageRequest::Next`] from kernel.
+//! - [`PageRequest::Next`] consumes a cursor and returns the next [`Page`] of output, with
+//!   `Some(cursor)` when more pages remain.
+//!
+//! [`PageRequest::Next`] returns a [`Page`]: payload plus an optional [`Cursor`]. `None` ends
+//! pagination; an empty page with a live cursor does not. Connectors choose page boundaries and
+//! cursor representation; cursor payloads are opaque to kernel, forwarded blindly back to the
+//! connector with each continuation request (or dropped if kernel abandoned the operation).
 //!
 //! # Error handling
 //!
@@ -407,14 +426,19 @@ pub use self::channel::Reply;
 #[doc(inline)]
 #[internal_api]
 pub(crate) use self::channel::{Channel, ChannelExchange, KernelFuture};
+pub use self::pagination::{Cursor, Page, PageRequest, PagedOperation};
 #[doc(hidden)]
 #[internal_api]
 pub(crate) use self::workflow::BodyFn;
 
 mod channel;
+mod pagination;
 mod witness;
 #[cfg_attr(not(any(feature = "internal-api", test)), expect(dead_code))]
 mod workflow;
+
+/// cbindgen:ignore
+pub mod kernel;
 
 #[cfg(test)]
 mod tests;

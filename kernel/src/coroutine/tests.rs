@@ -667,3 +667,15 @@ fn reporting_span_marks_never_polled_workflow_abandoned() {
         "expected one CrcReadFailure; got: {events:?}"
     );
 }
+
+struct NumberPages;
+
+impl PagedOperation for NumberPages {
+    type Page = Vec<i32>;
+}
+
+#[test]
+fn cursor_rejects_wrong_state_type() {
+    let wrong_type = Cursor::<NumberPages>::new(0_usize);
+    assert!(wrong_type.into_inner::<String>().is_err());
+}

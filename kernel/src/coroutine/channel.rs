@@ -160,7 +160,6 @@ impl<In: Send + 'static> Drop for Reply<In> {
 /// # Ok::<_, delta_kernel::KernelError>(())
 /// ```
 #[internal_api]
-#[cfg_attr(not(any(feature = "internal-api", test)), expect(dead_code))]
 pub(crate) trait ChannelExchange<P: Send + 'static> {
     /// Create a lazy request/reply exchange.
     ///
