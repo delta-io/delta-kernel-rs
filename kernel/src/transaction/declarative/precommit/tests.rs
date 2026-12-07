@@ -9,7 +9,7 @@ use crate::expressions::{MapData, Scalar, col, lit};
 use crate::plans::{Operation, PlanExecutor, PlanExecutorExt as _, PlanResult, ScopedPlanExecutor};
 use crate::schema::{MapType, SchemaStructPatchBuilder, schema_ref};
 use crate::transaction::declarative::test_utils::{
-    PartitionValues, STATS_SCHEMA, StagedAction, Stats, add, add_input, add_with_stats,
+    STATS_SCHEMA, StagedAction, Stats, add, add_input, add_with_partition_values, add_with_stats,
     fields_input, make_ref, remove,
 };
 use crate::unit_test_utils::assert_result_error_with_message;
@@ -30,9 +30,7 @@ fn run_checks(checks: CheckList, actions: &[StagedAction]) -> KernelResult<()> {
     for action in actions {
         let relation = make_ref(&executor, std::slice::from_ref(action))?;
         match action {
-            StagedAction::Add { .. } | StagedAction::AddWithPartitionValues(..) => {
-                adds.push(relation)
-            }
+            StagedAction::Add { .. } => adds.push(relation),
             StagedAction::Remove { .. } => removes.push(relation),
         }
     }
@@ -179,35 +177,31 @@ fn clustering_statistics(
     assert_result(run_checks(vec![Box::new(check)], actions), error)
 }
 
-fn add_pv(path: &'static str, partition_values: PartitionValues) -> StagedAction {
-    StagedAction::AddWithPartitionValues(path, partition_values)
-}
-
 #[rstest]
 #[case::exact_match(&["p1", "p2"],
-    &[add_pv("part", Some(&[("p1", Some("a")), ("p2", Some("b"))]))], None)]
+    &[add_with_partition_values("part", Some(&[("p1", Some("a")), ("p2", Some("b"))]))], None)]
 #[case::reordered_keys(&["p1", "p2"],
-    &[add_pv("part", Some(&[("p2", Some("b")), ("p1", Some("a"))]))], None)]
+    &[add_with_partition_values("part", Some(&[("p2", Some("b")), ("p1", Some("a"))]))], None)]
 #[case::null_value_is_present(&["p1", "p2"],
-    &[add_pv("part", Some(&[("p1", Some("a")), ("p2", None)]))], None)]
+    &[add_with_partition_values("part", Some(&[("p1", Some("a")), ("p2", None)]))], None)]
 #[case::missing_key(&["p1", "p2"],
-    &[add_pv("part", Some(&[("p1", Some("a"))]))], Some("columns [p1, p2]"))]
+    &[add_with_partition_values("part", Some(&[("p1", Some("a"))]))], Some("columns [p1, p2]"))]
 #[case::extra_key(&["p1"],
-    &[add_pv("part", Some(&[("p1", Some("a")), ("p2", Some("b"))]))], Some("columns [p1]"))]
+    &[add_with_partition_values("part", Some(&[("p1", Some("a")), ("p2", Some("b"))]))], Some("columns [p1]"))]
 #[case::wrong_key(&["p1", "p2"],
-    &[add_pv("part", Some(&[("p1", Some("a")), ("p3", Some("b"))]))], Some("columns [p1, p2]"))]
-#[case::duplicate_key(&["p1", "p2"], &[add_pv("part",
+    &[add_with_partition_values("part", Some(&[("p1", Some("a")), ("p3", Some("b"))]))], Some("columns [p1, p2]"))]
+#[case::duplicate_key(&["p1", "p2"], &[add_with_partition_values("part",
     Some(&[("p1", Some("a")), ("p1", Some("b")), ("p2", Some("c"))]))], Some("columns [p1, p2]"))]
-#[case::null_map(&["p1"], &[add_pv("part", None)], Some("AddFile for 'part'"))]
-#[case::unpartitioned_empty_map(&[], &[add_pv("part", Some(&[]))], None)]
+#[case::null_map(&["p1"], &[add_with_partition_values("part", None)], Some("AddFile for 'part'"))]
+#[case::unpartitioned_empty_map(&[], &[add_with_partition_values("part", Some(&[]))], None)]
 #[case::unpartitioned_non_empty_map(&[],
-    &[add_pv("part", Some(&[("stray", Some("x"))]))], Some("columns []"))]
-#[case::unpartitioned_null_map(&[], &[add_pv("part", None)], Some("AddFile for 'part'"))]
+    &[add_with_partition_values("part", Some(&[("stray", Some("x"))]))], Some("columns []"))]
+#[case::unpartitioned_null_map(&[], &[add_with_partition_values("part", None)], Some("AddFile for 'part'"))]
 #[case::ignores_removes(&["p1"], &[remove(Some("part"), Some(1))], None)]
 #[case::first_failure(&["p1"], &[
-    add_pv("good", Some(&[("p1", Some("a"))])),
-    add_pv("missing-key", Some(&[])),
-    add_pv("null-map", None),
+    add_with_partition_values("good", Some(&[("p1", Some("a"))])),
+    add_with_partition_values("missing-key", Some(&[])),
+    add_with_partition_values("null-map", None),
 ], Some("AddFile for 'missing-key'"))]
 fn partition_values_match_partition_columns(
     #[case] columns: &[&str],
@@ -234,8 +228,8 @@ fn partition_values_match_partition_columns(
 fn partition_values_check_validates_all_rows_in_a_batch() -> KernelResult<()> {
     let executor = SyncPlanExecutor::default().get_scoped();
     let actions = [
-        add_pv("valid", Some(&[("p1", Some("a"))])),
-        add_pv("invalid", Some(&[])),
+        add_with_partition_values("valid", Some(&[("p1", Some("a"))])),
+        add_with_partition_values("invalid", Some(&[])),
     ];
     let adds = vec![make_ref(&executor, &actions)?];
     let checks: CheckList = vec![Box::new(PartitionValuesCheck::new(["p1".to_string()])?)];
