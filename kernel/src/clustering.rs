@@ -13,7 +13,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::actions::DomainMetadata;
 use crate::expressions::ColumnName;
-use crate::scan::data_skipping::stats_schema::is_skipping_eligible_datatype;
 use crate::schema::{DataType, StructType, is_null_count_only_file_sub_field};
 use crate::{KernelError, KernelResult};
 
@@ -109,7 +108,7 @@ pub(crate) fn validate_clustering_columns(
         }
         let field = schema.field_at(col)?;
         match field.data_type() {
-            DataType::Primitive(ptype) if is_skipping_eligible_datatype(ptype) => {}
+            DataType::Primitive(ptype) if ptype.has_scalar_min_max_stats() => {}
             dt => {
                 return Err(KernelError::generic(format!(
                     "Clustering column '{col}' has unsupported type '{dt}'. \
