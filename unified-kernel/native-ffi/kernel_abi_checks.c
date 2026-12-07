@@ -254,12 +254,17 @@ ASSERT_OFFSET(FfiSliceKernelStringSlice, ptr, 0);
 ASSERT_OFFSET(FfiSliceKernelStringSlice, len, 8);
 ASSERT_ENUM_VALUE(InvalidIntervalError, 56);
 ASSERT_ENUM_VALUE(UnsupportedFileUriError, 57);
-ASSERT_LAYOUT(LogSegmentLoadFailure, 48, 8);
-ASSERT_OFFSET(LogSegmentLoadFailure, duration_ns, 40);
-ASSERT_LAYOUT(ProtocolMetadataLoadFailure, 48, 8);
-ASSERT_OFFSET(ProtocolMetadataLoadFailure, duration_ns, 40);
-ASSERT_LAYOUT(SnapshotBuildFailure, 48, 8);
-ASSERT_OFFSET(SnapshotBuildFailure, duration_ns, 40);
+ASSERT_LAYOUT(MetricContext, 88, 8);
+ASSERT_OFFSET(MetricContext, operation_id, 0);
+ASSERT_OFFSET(MetricContext, correlation_id, 16);
+ASSERT_OFFSET(MetricContext, table_id, 40);
+ASSERT_OFFSET(MetricContext, table_path, 64);
+ASSERT_LAYOUT(LogSegmentLoadFailure, 104, 8);
+ASSERT_OFFSET(LogSegmentLoadFailure, duration_ns, 96);
+ASSERT_LAYOUT(ProtocolMetadataLoadFailure, 104, 8);
+ASSERT_OFFSET(ProtocolMetadataLoadFailure, duration_ns, 96);
+ASSERT_LAYOUT(SnapshotBuildFailure, 104, 8);
+ASSERT_OFFSET(SnapshotBuildFailure, duration_ns, 96);
 ASSERT_SIGNATURE(allocate_kernel_string,
                  ExternResultHandleExclusiveRustString (*)(KernelStringSlice,
                                                            const ErrorAllocators*));
