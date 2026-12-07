@@ -24,6 +24,16 @@ mod tests;
 #[cfg(feature = "declarative-plans")]
 pub(super) mod view;
 
+/// The `commitInfo.tags` key that marks a `metaData` action as identity-only.
+#[cfg(any(test, feature = "internal-api"))]
+pub(super) const IDENTITY_TAG: &str = "delta.identity.schemaUpdate";
+/// The value of [`IDENTITY_TAG`] that marks an identity-only `metaData` action.
+#[cfg(any(test, feature = "internal-api"))]
+pub(super) const IDENTITY_TAG_VALUE: &str = "true";
+/// The top-level action of a manifest commit.
+#[cfg(any(test, feature = "internal-api"))]
+pub(super) const CHECKPOINT_NAME: &str = "checkpoint";
+
 impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
     /// Lists the commits that won the conflict, from [`Self::conflict_version`] through the latest
     /// version that the committer observes.

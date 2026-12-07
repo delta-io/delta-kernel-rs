@@ -98,6 +98,8 @@ pub use bound_write_context::BoundWriteContext;
 pub(crate) use conflict::facts::TxnFacts;
 #[cfg(feature = "declarative-plans")]
 pub use conflict::view::{ConflictView, conflict_view};
+#[cfg(all(feature = "declarative-plans", any(test, feature = "test-utils")))]
+pub use conflict::view::{WinnerRelations, winner_relations};
 #[cfg(feature = "declarative-plans")]
 pub use exec_mode::Declarative;
 pub use exec_mode::{ExecutionMode, Imperative};

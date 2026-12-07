@@ -42,6 +42,8 @@ arrow-60 = ["delta_kernel/arrow-60"]
 arrow-59 = ["delta_kernel/arrow-59"]
 native-tls = ["reqwest/native-tls"]
 rustls = ["reqwest/rustls", "dep:rustls-native-certs"]
+# Default optimistic concurrency control (`occ` module). Needs the declarative plan executor.
+occ = ["delta_kernel/declarative-plans"]
 
 [dev-dependencies]
 delta_kernel_default_engine_test_utils = { path = "./test-utils" }

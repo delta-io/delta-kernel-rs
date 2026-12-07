@@ -21,12 +21,10 @@ use crate::path::ParsedLogPath;
 use crate::plans::PlanBuilder;
 use crate::plans::ir::nodes::ScanFile;
 use crate::schema::{DataType, SchemaRef, StructField, StructType, lazy_schema_ref};
+use crate::transaction::conflict::{CHECKPOINT_NAME, IDENTITY_TAG, IDENTITY_TAG_VALUE};
 use crate::{KernelError, KernelResult, Version};
 
 const KEY: &str = "key";
-const CHECKPOINT_NAME: &str = "checkpoint";
-const IDENTITY_TAG: &str = "delta.identity.schemaUpdate";
-const IDENTITY_TAG_VALUE: &str = "true";
 const IDENTITY_TAG_COLUMN: &str = "identity_tag";
 const COMMIT_INFO_MARKER: &str = "commit_info";
 const ACTION_MARKER: &str = "action";
@@ -344,6 +342,38 @@ pub(super) fn winner_app_ids(winners: &WinningCommits) -> KernelResult<PlanBuild
             Expression::struct_from([col!(VERSION), col!(SET_TRANSACTION_NAME, APP_ID_FIELD)]),
             WINNER_APP_IDS_SCHEMA.clone(),
         )
+}
+
+// === Test helper ===
+
+/// The winner relations of `ConflictView`, as the view builds them for one set of winners.
+#[cfg(any(test, feature = "test-utils"))]
+pub struct WinnerRelations {
+    /// One row for each winner. See `ConflictView::winner_commits`.
+    pub commits: PlanBuilder,
+    /// One row for each file action of a winner. See `ConflictView::winner_file_changes`.
+    pub files: PlanBuilder,
+    /// One row for each domain action of a winner. See `ConflictView::winner_domain_changes`.
+    pub domains: PlanBuilder,
+    /// One row for each `txn` action of a winner. See `ConflictView::winner_app_ids`.
+    pub app_ids: PlanBuilder,
+}
+
+/// Builds the winner relations of `winners`. `partition` is the value of
+/// `ConflictView::partition_schema`, with nullable fields. `options` parses the partition values as
+/// `ConflictView::winner_file_changes` does.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn winner_relations(
+    winners: &WinningCommits,
+    partition: Option<&StructType>,
+    options: MapToStructOptions,
+) -> KernelResult<WinnerRelations> {
+    Ok(WinnerRelations {
+        commits: winner_commits(winners)?,
+        files: winner_file_changes(winners, partition, options)?,
+        domains: winner_domain_changes(winners)?,
+        app_ids: winner_app_ids(winners)?,
+    })
 }
 
 // === Helpers ===

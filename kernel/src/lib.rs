@@ -128,6 +128,8 @@ pub(crate) mod uri_reference;
 
 pub use crc::{FileSizeHistogram, FileStats};
 pub use log_path::LogPath;
+#[cfg(feature = "internal-api")]
+pub use row_tracking::ROW_TRACKING_DOMAIN_NAME;
 pub use row_tracking::ROW_TRACKING_INITIAL_HIGH_WATER_MARK;
 
 // Public under test-utils so integration tests can call get_high_water_mark via snapshot.

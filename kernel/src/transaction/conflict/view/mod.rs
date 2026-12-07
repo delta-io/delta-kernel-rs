@@ -6,6 +6,9 @@ mod winners;
 
 use std::sync::LazyLock;
 
+#[cfg(any(test, feature = "test-utils"))]
+pub use winners::{WinnerRelations, winner_relations};
+
 use self::conflict_view::column::{KIND, PATH};
 use self::conflict_view::kind;
 use crate::committer::WinningCommits;
