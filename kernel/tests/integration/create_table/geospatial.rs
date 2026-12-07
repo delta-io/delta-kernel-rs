@@ -4,7 +4,6 @@
 //! `geospatial` feature to the protocol, and that geospatial columns are rejected as partition
 //! and clustering columns.
 
-use delta_kernel::KernelResult;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::schema::{
     DataType, EdgeInterpolationAlgorithm, GeographyType, GeometryType, SchemaRef, schema_ref,
@@ -70,9 +69,8 @@ fn assert_geospatial_protocol(snapshot: &Snapshot) {
     assert!(protocol.min_writer_version() >= TABLE_FEATURES_MIN_WRITER_VERSION);
 }
 
-/// Geospatial columns auto-enable the feature across schema shapes and column mapping modes.
 #[rstest]
-fn test_create_table_with_geospatial(
+fn test_create_table_with_geo_column_auto_enables_geospatial(
     #[values(geometry(), geography())] geo: DataType,
     #[values(top_level_schema, nested_struct_schema, array_schema, map_value_schema)]
     make_schema: fn(DataType) -> SchemaRef,
@@ -99,9 +97,8 @@ fn test_create_table_with_geospatial(
     Ok(())
 }
 
-/// The explicit feature signal enables geospatial on a table that has no geospatial columns yet.
 #[test]
-fn test_create_table_geospatial_feature_signal() -> delta_kernel::Result<()> {
+fn test_create_table_with_geospatial_feature_signal_enables_feature() -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = schema_ref! { nullable "id": INTEGER };
 
@@ -116,9 +113,8 @@ fn test_create_table_geospatial_feature_signal() -> delta_kernel::Result<()> {
     Ok(())
 }
 
-/// A schema without geospatial columns does not add the feature.
 #[test]
-fn test_create_table_no_geospatial_no_feature() -> delta_kernel::Result<()> {
+fn test_create_table_without_geo_column_omits_geospatial_feature() -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let schema = schema_ref! { nullable "id": INTEGER };
 
@@ -136,11 +132,10 @@ fn test_create_table_no_geospatial_no_feature() -> delta_kernel::Result<()> {
     Ok(())
 }
 
-/// The Delta protocol defines no partition-value serialization for geospatial types.
 #[rstest]
-fn test_create_table_geospatial_partition_rejected(
+fn test_create_table_with_partition_geo_column_rejected(
     #[values(geometry(), geography())] geo: DataType,
-) -> KernelResult<()> {
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let result = create_table(&table_path, top_level_schema(geo), "Test/1.0", true)
@@ -151,11 +146,10 @@ fn test_create_table_geospatial_partition_rejected(
     Ok(())
 }
 
-/// Clustering requires min/max statistics, which kernel does not collect for geospatial types.
 #[rstest]
-fn test_create_table_geospatial_clustering_rejected(
+fn test_create_table_with_clustering_geo_column_rejected(
     #[values(geometry(), geography())] geo: DataType,
-) -> KernelResult<()> {
+) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
     let result = create_table(&table_path, top_level_schema(geo), "Test/1.0", true)
