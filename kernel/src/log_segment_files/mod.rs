@@ -615,8 +615,8 @@ impl LogSegmentFiles {
         })
     }
 
-    /// List all commit and checkpoint files with versions above the provided `start_version`
-    /// (inclusive). If successful, this returns a `LogSegmentFiles`.
+    /// Returns the replay files in the inclusive version range and the published commit copies
+    /// found in storage at versions shadowed by `log_tail`.
     ///
     /// The `log_tail` is an optional sequence of commits provided by the caller, e.g. via
     /// [`SnapshotBuilder::with_log_tail`]. It may contain either published or staged commits. The
@@ -646,6 +646,7 @@ impl LogSegmentFiles {
         )
     }
 
+    /// Like [`Self::list`], with explicit control over checkpoint selection.
     pub(crate) fn list_with_checkpoint_handling(
         storage: &dyn StorageHandler,
         log_root: &Url,
@@ -667,9 +668,8 @@ impl LogSegmentFiles {
         )
     }
 
-    /// List all commit and checkpoint files after the provided checkpoint. It is guaranteed that
-    /// all the returned [`ParsedLogPath`]s will have a version less than or equal to the
-    /// `end_version`.
+    /// Lists replay files and published copies as in [`Self::list`], starting at the hinted
+    /// checkpoint version. When supplied, `end_version` is an inclusive upper bound.
     ///
     /// The hint only tells us where to start listing; it never influences which checkpoint is
     /// selected at a version. A hint that turns out to describe a different checkpoint than the one
@@ -741,8 +741,9 @@ impl LogSegmentFiles {
         Ok((listed_files, published_commits))
     }
 
-    /// Returns a [`LogSegmentFiles`] ending at `end_version`, rooted at the most recent complete
-    /// checkpoint at or before `end_version`, or rooted at version 0 if no checkpoint is found.
+    /// Returns the replay files through `end_version` and the published copies shadowed by
+    /// `log_tail`. Replay starts at the most recent complete checkpoint at or before
+    /// `end_version`, or at version 0 if no checkpoint is found.
     ///
     /// To find the checkpoint without a full forward listing from version 0, this scans backward
     /// from `end_version` in windows of size [`BACKWARD_SCAN_WINDOW_SIZE`], stopping as soon as

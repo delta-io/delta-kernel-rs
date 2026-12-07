@@ -752,6 +752,7 @@ pub trait StorageHandler: AsAny {
     /// Reads file metadata in input order, yielding one result per path on success.
     /// A missing file yields [`KernelError::FileNotFound`] at its position. Engines may issue the
     /// requests concurrently. The default calls [`Self::head`] as results are consumed.
+    /// Wrapping handlers should forward the full slice to preserve the inner handler's batching.
     fn head_files<'a>(
         &'a self,
         paths: &'a [Url],
