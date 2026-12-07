@@ -141,7 +141,22 @@ impl ScopedPlanExecutor for ScopedSyncPlanExecutor {
         schema: SchemaRef,
         data: &dyn crate::EngineData,
     ) -> KernelResult<RelationRef> {
-        self.create_ref(name, schema, extract_record_batch(data)?.clone())
+        let batch = extract_record_batch(data)?;
+        if StructType::try_from_arrow(batch.schema())? != *schema {
+            return Err(KernelError::schema(
+                "Connector batch differs from its declared schema",
+            ));
+        }
+        // Arrow permits alternate field names inside map and list containers. Bind the retained
+        // batch to the canonical Arrow representation of the relation's Kernel schema.
+        let target = Arc::new(schema.as_ref().try_into_arrow()?);
+        let columns = coerce_columns_to_schema(batch.columns().to_vec(), &target)?;
+        let batch = RecordBatch::try_new_with_options(
+            target,
+            columns,
+            &crate::arrow::array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+        )?;
+        self.create_ref(name, schema, batch)
     }
 
     fn execute_and_retain(&self, name: &str, plan: Plan) -> KernelResult<RelationRef> {
