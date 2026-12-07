@@ -72,17 +72,12 @@ message FilterNode {
 
 message UnionAllNode {}
 
-message StatsAgg {
-  string name = 1;
-  Agg agg = 2;
-}
-
 message WriteJsonNode {
   string file_path = 1;
   delta.kernel.schema.StructType schema = 2;
   bool overwrite = 3;
   bool ordered = 4;
-  repeated StatsAgg stats_agg = 5;
+  repeated WriteParquetNode.StatsAgg stats_agg = 5;
   delta.kernel.schema.StructType output_schema = 6;
 }
 
@@ -92,6 +87,10 @@ message WriteParquetNode {
   delta.kernel.schema.StructType write_schema = 2;
   bool overwrite = 3;
   bool ordered = 4;
+  message StatsAgg {
+    string name = 1;
+    Agg agg = 2;
+  }
   // Named aggregates over all input rows; output columns follow file metadata.
   repeated StatsAgg stats_agg = 5;
   // Output schema of the relation containing file descriptors (location, size, last_modified)

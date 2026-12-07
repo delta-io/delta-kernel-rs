@@ -229,7 +229,7 @@ impl From<&Project> for proto_plan::ProjectNode {
     }
 }
 
-impl From<&StatsAgg> for proto_plan::StatsAgg {
+impl From<&StatsAgg> for proto_plan::write_parquet_node::StatsAgg {
     fn from(stats: &StatsAgg) -> Self {
         Self {
             name: stats.name.clone(),
@@ -1646,7 +1646,7 @@ mod tests {
         assert_eq!(output_schema, Some((&expected).into()));
         assert_eq!(
             stats,
-            Vec::from_iter(with_stats.then(|| proto_plan::StatsAgg {
+            Vec::from_iter(with_stats.then(|| proto_plan::write_parquet_node::StatsAgg {
                 name: "row_count".into(),
                 agg: Some((&Agg::CountStar).into()),
             }))
