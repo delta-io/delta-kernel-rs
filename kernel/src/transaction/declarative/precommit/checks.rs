@@ -307,6 +307,38 @@ impl StagedDataCheck for NumRecordsCheck {
     }
 }
 
+/// Rejects a non-null clustering provider when the clustering writer feature is absent.
+pub(in crate::transaction::declarative) struct ClusteringProviderCheck;
+
+#[derive(ToSchema, TryFromStructData)]
+pub(in crate::transaction::declarative) struct ClusteringProviderError {
+    provider: String,
+}
+
+impl StagedDataCheck for ClusteringProviderCheck {
+    type ErrorInfo = ClusteringProviderError;
+
+    const NAME: &'static str = "clusteringProviderError";
+
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
+        results.clustering_provider_error.as_ref()
+    }
+
+    fn project_error(&self) -> Expression {
+        Expression::struct_with_nullability_from(
+            [col!("clusteringProvider")],
+            Expression::from(col!("clusteringProvider").is_not_null()),
+        )
+    }
+
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+        Ok(KernelError::invalid_transaction_state(format!(
+            "clusteringProvider requires the 'clustering' writer feature; got '{}'",
+            sample.provider
+        )))
+    }
+}
+
 /// Requires `nullCount` for every physical clustering column on each staged add. When `numRecords`
 /// is missing or differs from `nullCount`, it also requires both `minValues` and `maxValues`.
 /// The error retains one failing file/column pair: `path`, `num_records`, the physical `column`
