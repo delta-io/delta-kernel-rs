@@ -136,30 +136,15 @@ success; on error, it drops the builder. The caller must pass the final returned
 `free_commit_range` and the commits iterator with `free_commit_actions_iter`. Each
 `SharedCommitAction` handed to the visitor must be released with `free_commit_action`.
 
-With the `declarative-cdf-in-dev` feature, a range can also summarize its commits
-(`ffi/src/commit_range/summary.rs`). Kernel reads the commits through a declarative plan, which
-the engine's plan executor runs, and validates the result itself:
-
-```
-snapshot_table_state(snapshot)                       // -> SharedTableState
-commit_range_visit_commit_summaries(range, engine, state, context, visitor)
-     // or commit_range_visit_commit_summaries_from_version_zero(range, engine, context, visitor)
-  -> visitor(context, summaries)                     // one call, every summary
-  // returns the SharedTableState at the range's end version
-```
-
-The commits of the range apply to the state of the table at the version before the range. A
-range that starts at version 0 has no version before it: use the `_from_version_zero` variant,
-which takes no state. A range that starts above version 0 cannot be summarized without the state
-before it. That state comes from a snapshot, or from summarizing the range before: each call
-returns the state after the commit at its range's end version, whatever the range's ordering,
-so consecutive ranges need a snapshot only for the first of them.
-
-The call computes every summary and its C representation before it invokes the visitor, so the
-visitor runs exactly once on success and never on error. It receives a slice of
-`FfiCommitSummary` records in the range's ordering; the records and everything that they address
-are borrowed until the visitor returns. The caller owns every table state, which borrows from
-neither the snapshot nor the call that it comes from, and releases it with `free_table_state`.
+With the `declarative-cdf-in-dev` feature, a range can also summarize its commits with
+`commit_range_visit_commit_summaries`, or with its `_from_version_zero` variant for a range that
+starts at version 0. Kernel reads the commits through a declarative plan, which the engine's plan
+executor runs, validates the whole range, and then calls the visitor once per summary.
+`commit_range_visit_commit_summaries` takes the table state before the range, which comes from
+`snapshot_table_state` or from the call for the range before; the `_from_version_zero` variant takes
+none. Both return the state at the range's end version. Release every table state with
+`free_table_state`. The module-level docs in `ffi/src/commit_range/summary.rs` are the source of
+truth for the call sequence, the callback and error contract, and the ownership of table states.
 
 ## Incremental Scan Flow
 

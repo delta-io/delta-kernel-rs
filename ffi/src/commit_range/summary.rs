@@ -4,10 +4,18 @@
 //! snapshot_table_state(snapshot)                       // -> SharedTableState
 //! commit_range_visit_commit_summaries(range, engine, state, context, visitor)
 //!     // or commit_range_visit_commit_summaries_from_version_zero(range, engine, context, visitor)
-//!   -> visitor(context, summaries)                     // one call, every summary
+//!   -> visitor(context, summary)                       // once per summary, in the range's ordering
 //!   // returns the SharedTableState at the range's end version, the state before the next range
 //! free_table_state(state)
 //! ```
+//!
+//! The commits of a range apply to the state of the table at the version before the range. A
+//! range that starts at version 0 has no version before it: use
+//! [`commit_range_visit_commit_summaries_from_version_zero`], which takes no state. A range that
+//! starts above version 0 cannot be summarized without the state before it. That state comes
+//! from [`snapshot_table_state`], or from summarizing the range before: each call returns the
+//! state after the commit at its range's end version, so consecutive ranges need a snapshot only
+//! for the first of them.
 
 use std::sync::Arc;
 
@@ -17,7 +25,7 @@ use delta_kernel::{Engine, KernelError, KernelResult, Result};
 use delta_kernel_ffi_macros::handle_descriptor;
 
 use super::SharedCommitRange;
-use crate::delta_types::{FfiStringArray, FfiStringMap, FfiStringMapEntry};
+use crate::delta_types::{FfiColumnName, FfiStringArray, FfiStringMap, FfiStringMapEntry};
 use crate::handle::Handle;
 use crate::panic::catch_panic;
 use crate::{
@@ -47,7 +55,9 @@ pub struct FfiCommitSummary {
     pub timestamp: i64,
     /// The logical names of the table's partition columns as of the commit.
     pub partition_columns: FfiStringArray,
-    /// Whether the commit changed the partition columns: their names or their order.
+    /// Whether the commit changed the partition columns: their names or their order. Under
+    /// column mapping, the change may be a rename of a partition column, which leaves the layout
+    /// of the data files as it was.
     pub partition_columns_changed: bool,
     /// Whether row tracking is enabled on the table as of the commit.
     pub row_tracking_enabled: bool,
@@ -55,11 +65,18 @@ pub struct FfiCommitSummary {
     /// earlier data files may no longer be readable as the table's columns after the commit, it
     /// reports every top-level column as dropped and added.
     pub schema_changes: FfiSlice<FfiSchemaChange>,
-    /// Whether the commit changed the table's data.
+    /// Whether the commit changed the table's data: it added or removed a file that does. On a
+    /// table with adaptive metadata as of the commit, the commit itself records it, and this is
+    /// `None` if the commit does not. On any other table, this is never `None`.
     pub has_data_change: OptionalValue<bool>,
-    /// The number of files the commit added, whether or not they change the table's data.
+    /// The number of files the commit added, whether or not they change the table's data. This
+    /// is `None` only on a table with adaptive metadata as of the commit, for a commit whose
+    /// `commitInfo` points at a manifest commit with its content root at the commit's own
+    /// version. Such a commit records its file changes only in the table's adaptive metadata
+    /// tree, which Kernel does not read for a summary.
     pub num_added_files: OptionalValue<i64>,
-    /// The number of files the commit removed, whether or not they change the table's data.
+    /// The number of files the commit removed, whether or not they change the table's data, or
+    /// `None` under the same condition as `num_added_files`.
     pub num_removed_files: OptionalValue<i64>,
     /// The commit's operation name as its writer recorded it.
     pub operation: OptionalValue<KernelStringSlice>,
@@ -81,9 +98,9 @@ pub enum FfiSchemaChangeKind {
     RenameColumn = 2,
     /// The type of a field, array element, map key, or map value changed.
     ChangeColumnType = 3,
-    /// A field became nullable.
+    /// A field, array element, or map value became nullable.
     SetNullable = 4,
-    /// A field became not nullable.
+    /// A field, array element, or map value became not nullable.
     SetNotNull = 5,
 }
 
@@ -97,7 +114,7 @@ pub struct FfiSchemaChange {
     /// `AddColumn` it is the path of the struct that received the field, followed by the name
     /// of the added field. The path segments `element`, `key`, and `value` address the element
     /// of an array and the key and value of a map.
-    pub column: FfiStringArray,
+    pub column: FfiColumnName,
     /// The field's name after a `RenameColumn`.
     pub new_name: OptionalValue<KernelStringSlice>,
     /// The type before a `ChangeColumnType` as Delta type JSON.
@@ -108,10 +125,12 @@ pub struct FfiSchemaChange {
     pub nullable: OptionalValue<bool>,
 }
 
-/// Receives every summary once, in the range's ordering. Before returning, copy any values needed
-/// after the callback.
-pub type CommitSummariesVisitor =
-    extern "C" fn(context: NullableCvoid, summaries: FfiSlice<FfiCommitSummary>);
+/// Receives one summary of a range; the visitor is called once per summary, in the range's
+/// ordering. `summary` is never null. The record and everything that it addresses are borrowed
+/// until the callback returns: copy what is needed afterwards. The callback must not free the
+/// handles passed to the call that invokes it or unwind across the FFI boundary.
+pub type CommitSummaryVisitor =
+    extern "C" fn(context: NullableCvoid, summary: *const FfiCommitSummary);
 
 /// Returns the state of the table of `snapshot` as of the snapshot's version.
 ///
@@ -129,7 +148,7 @@ pub unsafe extern "C" fn snapshot_table_state(
 }
 
 /// Summarizes the commits of `commit_range`, which apply to `state_before_start`, and passes
-/// every summary to `visitor` in one call, in the range's ordering.
+/// each summary to `visitor`, in the range's ordering.
 ///
 /// `state_before_start` must be the state of the range's table at the version before the
 /// range's start version, whatever the range's ordering. A range cannot be summarized without
@@ -138,15 +157,17 @@ pub unsafe extern "C" fn snapshot_table_state(
 /// [`commit_range_visit_commit_summaries_from_version_zero`].
 ///
 /// Kernel reads the commits through a declarative plan, which the plan executor of `engine`
-/// runs. All summaries are computed and converted before the callback, which runs exactly once
-/// if this call succeeds and not at all otherwise. `context` is passed unchanged to `visitor` and
-/// may be null. Everything that the callback receives is borrowed and expires when it returns:
-/// copy what is needed afterwards.
+/// runs. It computes and validates the summaries of the whole range before the first callback,
+/// so a range that cannot be summarized never calls `visitor`. It then converts each summary to
+/// its C record and calls `visitor` once with it. A conversion error can follow earlier
+/// callbacks: if this call returns an error, discard every summary that `visitor` received from
+/// it. `context` is passed unchanged to `visitor` and may be null. Each record and everything
+/// that it addresses are borrowed until its callback returns: copy what is needed afterwards.
 ///
-/// Returns the state of the table after the commit at the range's end version, its highest
-/// version, whatever the range's ordering. That is the state before the next range. It borrows
-/// from none of the inputs; the caller owns it and must release it with [`free_table_state`].
-/// Returns `None` only if the range has no summary.
+/// On success, returns the state of the table after the commit at the range's end version, its
+/// highest version, whatever the range's ordering. That is the state before the next range. It
+/// borrows from none of the inputs; the caller owns it and must release it with
+/// [`free_table_state`]. Returns `None` only if the range has no summary.
 ///
 /// Returns a `CommitRangeError` if the range was built with commit range validation disabled,
 /// if it starts at version 0, if the state belongs to another table or version, or if the
@@ -164,7 +185,7 @@ pub unsafe extern "C" fn commit_range_visit_commit_summaries(
     engine: Handle<SharedExternEngine>,
     state_before_start: Handle<SharedTableState>,
     context: NullableCvoid,
-    visitor: CommitSummariesVisitor,
+    visitor: CommitSummaryVisitor,
 ) -> ExternResult<OptionalValue<Handle<SharedTableState>>> {
     let result = catch_panic(|| {
         let commit_range = unsafe { commit_range.as_ref() };
@@ -193,7 +214,7 @@ pub unsafe extern "C" fn commit_range_visit_commit_summaries_from_version_zero(
     commit_range: Handle<SharedCommitRange>,
     engine: Handle<SharedExternEngine>,
     context: NullableCvoid,
-    visitor: CommitSummariesVisitor,
+    visitor: CommitSummaryVisitor,
 ) -> ExternResult<OptionalValue<Handle<SharedTableState>>> {
     let result = catch_panic(|| {
         let commit_range = unsafe { commit_range.as_ref() };
@@ -218,104 +239,69 @@ fn visit_commit_summaries_impl(
     engine: &dyn Engine,
     state_before_start: Option<&TableState>,
     context: NullableCvoid,
-    visitor: CommitSummariesVisitor,
+    visitor: CommitSummaryVisitor,
 ) -> Result<OptionalValue<Handle<SharedTableState>>> {
+    // The whole range is computed and validated before the first callback.
     let summaries = commit_range.commit_summaries(engine, state_before_start)?;
-    let backing = CommitSummariesBacking::try_new(&summaries)?;
     // The end version is the highest one, whichever end of the range's ordering it is at.
     let state_at_end = summaries
         .iter()
-        .max_by_key(|summary| summary.version())
-        .map(|summary| summary.table_state().clone());
-    // `summaries` and `backing` own everything that the records borrow until the callback
-    // returns.
-    visitor(context, unsafe { FfiSlice::new_unsafe(&backing.records) });
-    Ok(state_at_end.map(|state| Arc::new(state).into()).into())
-}
-
-/// Owns the C-layout records of a list of summaries, and the arrays that the records address,
-/// while borrowing the summaries' payloads.
-struct CommitSummariesBacking<'a> {
-    records: Vec<FfiCommitSummary>,
-    /// Keeps the arrays that `records` address alive.
-    _summaries: Vec<SummaryBacking<'a>>,
-}
-
-impl<'a> CommitSummariesBacking<'a> {
-    fn try_new(summaries: &'a [CommitSummary]) -> KernelResult<Self> {
-        let summaries: Vec<_> = summaries
-            .iter()
-            .map(SummaryBacking::try_new)
-            .collect::<KernelResult<_>>()?;
-        Ok(Self {
-            records: summaries.iter().map(SummaryBacking::as_ffi).collect(),
-            _summaries: summaries,
-        })
+        .find(|summary| summary.version() == commit_range.end_version())
+        .map(|summary| Arc::new(summary.table_state().clone()));
+    for summary in &summaries {
+        visit_summary(summary, context, visitor)?;
     }
+    // The state becomes a handle only on success; on an error, it is dropped here.
+    Ok(state_at_end.map(Handle::from).into())
 }
 
-/// Owns the arrays that the record of one summary addresses.
-struct SummaryBacking<'a> {
-    source: &'a CommitSummary,
-    partition_columns: Vec<KernelStringSlice>,
-    operation_metrics: Option<Vec<FfiStringMapEntry>>,
-    schema_changes: Vec<FfiSchemaChange>,
-    /// Keeps the paths and types that `schema_changes` address alive.
-    _schema_change_backing: Vec<SchemaChangeBacking<'a>>,
-}
-
-impl<'a> SummaryBacking<'a> {
-    fn try_new(source: &'a CommitSummary) -> KernelResult<Self> {
-        let backing: Vec<_> = source
-            .schema_changes()
-            .iter()
-            .map(SchemaChangeBacking::try_new)
-            .collect::<KernelResult<_>>()?;
-        let schema_changes = backing
-            .iter()
-            .map(SchemaChangeBacking::as_ffi)
-            .collect::<KernelResult<_>>()?;
-        let partition_columns = source.table_state().partition_columns();
-        Ok(Self {
-            source,
-            partition_columns: partition_columns
-                .iter()
-                .map(|column| kernel_string_slice!(column))
-                .collect(),
-            // The retained source reference keeps the borrowed map payloads alive.
-            operation_metrics: source
-                .operation_metrics()
-                .map(|metrics| unsafe { FfiStringMapEntry::from_map_unsafe(metrics) }),
-            schema_changes,
-            _schema_change_backing: backing,
-        })
-    }
-
-    /// Returns a record borrowing this backing storage and its source.
-    fn as_ffi(&self) -> FfiCommitSummary {
-        let state = self.source.table_state();
-        FfiCommitSummary {
-            version: self.source.version(),
-            timestamp: self.source.timestamp(),
-            partition_columns: unsafe { FfiSlice::new_unsafe(&self.partition_columns) },
-            partition_columns_changed: self.source.partition_columns_changed(),
-            row_tracking_enabled: state.is_row_tracking_enabled(),
-            schema_changes: unsafe { FfiSlice::new_unsafe(&self.schema_changes) },
-            has_data_change: self.source.has_data_change().into(),
-            num_added_files: self.source.num_added_files().into(),
-            num_removed_files: self.source.num_removed_files().into(),
-            operation: self
-                .source
-                .operation()
-                .map(|operation| kernel_string_slice!(operation))
-                .into(),
-            operation_metrics: self
-                .operation_metrics
-                .as_deref()
-                .map(|metrics| unsafe { FfiSlice::new_unsafe(metrics) })
-                .into(),
-        }
-    }
+/// Converts `summary` to its C record and passes the record to `visitor`.
+fn visit_summary(
+    summary: &CommitSummary,
+    context: NullableCvoid,
+    visitor: CommitSummaryVisitor,
+) -> KernelResult<()> {
+    let state = summary.table_state();
+    let partition_columns: Vec<_> = state
+        .partition_columns()
+        .iter()
+        .map(|column| kernel_string_slice!(column))
+        .collect();
+    // `summary` outlives the entries that borrow its metrics.
+    let operation_metrics = summary
+        .operation_metrics()
+        .map(|metrics| unsafe { FfiStringMapEntry::from_map_unsafe(metrics) });
+    let schema_change_backing: Vec<_> = summary
+        .schema_changes()
+        .iter()
+        .map(SchemaChangeBacking::try_new)
+        .collect::<KernelResult<_>>()?;
+    let schema_changes: Vec<_> = schema_change_backing
+        .iter()
+        .map(SchemaChangeBacking::as_ffi)
+        .collect::<KernelResult<_>>()?;
+    // `summary` and the local arrays outlive the callback that borrows them.
+    let record = FfiCommitSummary {
+        version: summary.version(),
+        timestamp: summary.timestamp(),
+        partition_columns: unsafe { FfiSlice::new_unsafe(&partition_columns) },
+        partition_columns_changed: summary.partition_columns_changed(),
+        row_tracking_enabled: state.is_row_tracking_enabled(),
+        schema_changes: unsafe { FfiSlice::new_unsafe(&schema_changes) },
+        has_data_change: summary.has_data_change().into(),
+        num_added_files: summary.num_added_files().into(),
+        num_removed_files: summary.num_removed_files().into(),
+        operation: summary
+            .operation()
+            .map(|operation| kernel_string_slice!(operation))
+            .into(),
+        operation_metrics: operation_metrics
+            .as_deref()
+            .map(|entries| unsafe { FfiSlice::new_unsafe(entries) })
+            .into(),
+    };
+    visitor(context, &record);
+    Ok(())
 }
 
 /// Owns what the record of one schema change addresses and the change does not hold itself.
@@ -374,7 +360,9 @@ impl<'a> SchemaChangeBacking<'a> {
         let data_types = self.data_types.as_ref();
         Ok(FfiSchemaChange {
             kind,
-            column: unsafe { FfiSlice::new_unsafe(&self.column) },
+            column: FfiColumnName {
+                path: unsafe { FfiSlice::new_unsafe(&self.column) },
+            },
             new_name: new_name.into(),
             old_data_type: data_types
                 .map(|(old_type, _)| kernel_string_slice!(old_type))
@@ -421,6 +409,16 @@ mod tests {
         "\n",
         r#"{"add":{"path":"a","partitionValues":{},"size":1,"modificationTime":1,"dataChange":true}}"#,
     );
+
+    /// Creates a table partitioned by `p` with row tracking enabled.
+    const CREATE_PARTITIONED_WITH_ROW_TRACKING: &str = concat!(
+        r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":7,"writerFeatures":["rowTracking","domainMetadata"]}}"#,
+        "\n",
+        r#"{"metaData":{"id":"00000000-0000-0000-0000-000000000000","format":{"provider":"parquet","options":{}},"schemaString":"{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}},{\"name\":\"p\",\"type\":\"string\",\"nullable\":true,\"metadata\":{}}]}","partitionColumns":["p"],"configuration":{"delta.enableRowTracking":"true"},"createdTime":1000}}"#,
+    );
+    const WRITE_PARTITION: &str = r#"{"add":{"path":"p=x/a","partitionValues":{"p":"x"},"size":1,"modificationTime":1,"dataChange":true}}"#;
+    /// Removes the partition column `p` from the partition columns and disables row tracking.
+    const UNPARTITION_WITHOUT_ROW_TRACKING: &str = r#"{"metaData":{"id":"00000000-0000-0000-0000-000000000000","format":{"provider":"parquet","options":{}},"schemaString":"{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}},{\"name\":\"p\",\"type\":\"string\",\"nullable\":true,\"metadata\":{}}]}","partitionColumns":[],"configuration":{},"createdTime":1000}}"#;
 
     /// An engine with a plan executor over a table whose commits are `commits`, and the range
     /// from `start_version` to the last of them.
@@ -471,7 +469,8 @@ mod tests {
     }
 
     /// Summarizes `range`, whose commits apply to `state` or, without one, start at version 0,
-    /// and releases `state`. Returns the result and what the visitor received.
+    /// and releases `state`. Returns the result and a copy of every record that the visitor
+    /// received, in the order of the callbacks.
     fn summarize(
         range: &Handle<SharedCommitRange>,
         engine: &Handle<SharedExternEngine>,
@@ -490,7 +489,7 @@ mod tests {
                         engine.shallow_copy(),
                         state.shallow_copy(),
                         context,
-                        copy_summaries,
+                        copy_summary,
                     );
                     free_table_state(state);
                     result
@@ -499,27 +498,25 @@ mod tests {
                     range.shallow_copy(),
                     engine.shallow_copy(),
                     context,
-                    copy_summaries,
+                    copy_summary,
                 ),
             }
         };
         (result, visits)
     }
 
-    /// Summarizes `range` like [`summarize`], which must succeed. Returns a copy of what the
-    /// visitor received in its one call and the state at the range's end version.
+    /// Summarizes `range` like [`summarize`], which must succeed. Returns a copy of every record
+    /// that the visitor received and the state at the range's end version.
     fn visit(
         range: &Handle<SharedCommitRange>,
         engine: &Handle<SharedExternEngine>,
         state: Option<Handle<SharedTableState>>,
     ) -> (Vec<VisitedSummary>, Handle<SharedTableState>) {
-        let (result, mut visits) = summarize(range, engine, state);
+        let (result, visits) = summarize(range, engine, state);
         let OptionalValue::Some(state_at_end) = ok_or_panic(result) else {
             panic!("a range with summaries has a state at its end version");
         };
-        // The visitor receives every summary in a single call.
-        assert_eq!(visits.calls.len(), 1);
-        (visits.calls.remove(0), state_at_end)
+        (visits.summaries, state_at_end)
     }
 
     fn version(state: &Handle<SharedTableState>) -> u64 {
@@ -573,10 +570,10 @@ mod tests {
         operation_metrics: Option<Vec<(String, String)>>,
     }
 
-    /// What a visitor received: a copy of the records of every call.
+    /// What a visitor received: a copy of the record of every call, in the order of the calls.
     #[derive(Default)]
     struct Visits {
-        calls: Vec<Vec<VisitedSummary>>,
+        summaries: Vec<VisitedSummary>,
     }
 
     fn string(slice: &KernelStringSlice) -> String {
@@ -598,44 +595,42 @@ mod tests {
         let old_data_type = option(&change.old_data_type, string);
         VisitedChange {
             kind: change.kind,
-            column: strings(&change.column),
+            column: strings(&change.column.path),
             new_name: option(&change.new_name, string),
             data_types: old_data_type.zip(option(&change.new_data_type, string)),
             nullable: option(&change.nullable, |value| *value),
         }
     }
 
-    /// Copies the summaries of this call into the [`Visits`] that `context` points at.
-    extern "C" fn copy_summaries(context: NullableCvoid, summaries: FfiSlice<FfiCommitSummary>) {
+    /// Copies the summary of this call into the [`Visits`] that `context` points at.
+    extern "C" fn copy_summary(context: NullableCvoid, summary: *const FfiCommitSummary) {
         let visits = unsafe { context.unwrap().cast::<Visits>().as_mut() };
-        let mut visited = Vec::new();
-        for summary in unsafe { summaries.as_ref() } {
-            let schema_changes = unsafe { summary.schema_changes.as_ref() };
-            visited.push(VisitedSummary {
-                version: summary.version,
-                timestamp: summary.timestamp,
-                partition_columns: strings(&summary.partition_columns),
-                partition_columns_changed: summary.partition_columns_changed,
-                row_tracking_enabled: summary.row_tracking_enabled,
-                schema_changes: schema_changes.iter().map(visited_change).collect(),
-                has_data_change: option(&summary.has_data_change, |value| *value),
-                num_added_files: option(&summary.num_added_files, |value| *value),
-                num_removed_files: option(&summary.num_removed_files, |value| *value),
-                operation: option(&summary.operation, string),
-                operation_metrics: option(&summary.operation_metrics, |metrics| {
-                    let entries = unsafe { metrics.as_ref() }.iter();
-                    Vec::from_iter(entries.map(|entry| (string(&entry.key), string(&entry.value))))
-                }),
-            });
-        }
-        visits.calls.push(visited);
+        let summary = unsafe { summary.as_ref() }.unwrap();
+        let schema_changes = unsafe { summary.schema_changes.as_ref() };
+        visits.summaries.push(VisitedSummary {
+            version: summary.version,
+            timestamp: summary.timestamp,
+            partition_columns: strings(&summary.partition_columns),
+            partition_columns_changed: summary.partition_columns_changed,
+            row_tracking_enabled: summary.row_tracking_enabled,
+            schema_changes: schema_changes.iter().map(visited_change).collect(),
+            has_data_change: option(&summary.has_data_change, |value| *value),
+            num_added_files: option(&summary.num_added_files, |value| *value),
+            num_removed_files: option(&summary.num_removed_files, |value| *value),
+            operation: option(&summary.operation, string),
+            operation_metrics: option(&summary.operation_metrics, |metrics| {
+                let entries = unsafe { metrics.as_ref() }.iter();
+                Vec::from_iter(entries.map(|entry| (string(&entry.key), string(&entry.value))))
+            }),
+        });
     }
 
     #[tokio::test]
     async fn visitor_receives_one_summary_per_commit() {
+        // GIVEN: the range over versions 1 and 2 of a table whose version 1 adds a column and
+        // whose version 2 writes a file. The commits have no in-commit timestamp, so their
+        // timestamps are those of their files, which the Rust API reports.
         let (engine, range) = setup(&[CREATE, ADD_COLUMN, WRITE], 1).await;
-        // The commits have no in-commit timestamp, so their timestamps are those of their files,
-        // which the Rust API reports.
         let timestamps = {
             let engine = unsafe { engine.as_ref() }.engine();
             let snapshot = Snapshot::builder_for(TABLE_ROOT).at_version(0);
@@ -645,10 +640,12 @@ mod tests {
             Vec::from_iter(summaries.unwrap().iter().map(CommitSummary::timestamp))
         };
 
+        // WHEN: the range is summarized with the state at version 0
         let (visited, state_at_end) = visit(&range, &engine, Some(state_at(&engine, 0)));
 
-        // The first commit of the range adds a column, which the state before the range tells.
-        // The second changes nothing. The table has neither partition columns nor row tracking.
+        // THEN: the visitor receives one record per commit, in the range's order. The first
+        // commit of the range adds a column, which the state before the range tells. The second
+        // changes nothing. The table has neither partition columns nor row tracking.
         let added = VisitedChange::added(&["value"]);
         let expected = [
             VisitedSummary {
@@ -690,19 +687,23 @@ mod tests {
 
     #[tokio::test]
     async fn state_at_the_end_of_a_range_is_the_state_before_the_next_range() {
+        // GIVEN: the state returned by summarizing the range over version 1, which adds a
+        // column. The range and the engine of that call are released: the state borrows from
+        // none of the inputs of the call that returned it. The second range starts after the
+        // first one, on a table with one more commit.
         let (engine, first) = setup(&[CREATE, ADD_COLUMN], 1).await;
         let (_, state) = visit(&first, &engine, Some(state_at(&engine, 0)));
-        // The state borrows from none of the inputs of the call that returned it.
         unsafe {
             free_commit_range(first);
             free_engine(engine);
         }
-        // The second range starts after the first one, on a table with one more commit.
         let (engine, second) = setup(&[CREATE, ADD_COLUMN, WRITE], 2).await;
 
+        // WHEN: the second range is summarized with that state
         let (visited, state_at_end) = visit(&second, &engine, Some(state));
 
-        // The column that the first range added is part of the state, so it is not added again.
+        // THEN: the column that the first range added is part of the state, so it is not added
+        // again, and the call returns the state at the second range's end version
         assert_eq!(visited.len(), 1);
         assert_eq!(visited[0].version, 2);
         assert_eq!(visited[0].schema_changes, []);
@@ -717,9 +718,10 @@ mod tests {
 
     #[tokio::test]
     async fn descending_range_returns_the_state_at_its_end_version() {
+        // GIVEN: the descending range over versions 1 and 2. The FFI builder has no ordering
+        // option, so the Rust API builds it.
         let (engine, ascending) = setup(&[CREATE, ADD_COLUMN, WRITE], 1).await;
         unsafe { free_commit_range(ascending) };
-        // The FFI builder has no ordering option, so the Rust API builds the descending range.
         let range: Handle<SharedCommitRange> = {
             let engine = unsafe { engine.as_ref() }.engine();
             let builder = CommitRange::builder_for(TABLE_ROOT, 1)
@@ -728,9 +730,11 @@ mod tests {
             Arc::new(builder.build(engine.as_ref()).unwrap()).into()
         };
 
+        // WHEN: the range is summarized with the state at version 0
         let (visited, state_at_end) = visit(&range, &engine, Some(state_at(&engine, 0)));
 
-        // The summary of the end version comes first, and its state is the one returned.
+        // THEN: the visitor receives the summary of the end version first, and its state is the
+        // one returned
         let versions = Vec::from_iter(visited.iter().map(|summary| summary.version));
         assert_eq!(versions, [2, 1]);
         assert_eq!(version(&state_at_end), 2);
@@ -744,22 +748,26 @@ mod tests {
 
     #[tokio::test]
     async fn range_from_version_zero_reports_the_columns_that_the_first_commit_creates() {
+        // GIVEN: the range over versions 0 and 1 of a table whose version 1 adds a column
         let (engine, range) = setup(&[CREATE, ADD_COLUMN], 0).await;
 
-        // No version precedes version 0, so the state at version 0 cannot be the one before the
-        // range. The call fails before it calls the visitor.
+        // WHEN: the range is summarized with the state at version 0
         let (with_state, visits) = summarize(&range, &engine, Some(state_at(&engine, 0)));
-        assert!(visits.calls.is_empty());
+
+        // THEN: no version precedes version 0, so that state cannot be the one before the range.
+        // The call fails before it calls the visitor.
+        assert!(visits.summaries.is_empty());
         assert_extern_result_error_contains(
             with_state,
             FFIKernelError::CommitRangeError,
             "a commit range that starts at version 0 has no version before it",
         );
 
+        // WHEN: the range is summarized without a state
         let (visited, state_at_end) = visit(&range, &engine, None);
 
-        // The first commit adds the column that it creates the table with, and the second
-        // commit adds one more.
+        // THEN: the first commit adds the column that it creates the table with, and the second
+        // commit adds one more
         let added = |name: &str| vec![VisitedChange::added(&[name])];
         let changes = Vec::from_iter(visited.into_iter().map(|summary| summary.schema_changes));
         assert_eq!(changes, [added("id"), added("value")]);
@@ -779,13 +787,80 @@ mod tests {
         let (without_state, visits) = summarize(&range, &engine, None);
 
         // The call fails before it calls the visitor.
-        assert!(visits.calls.is_empty());
+        assert!(visits.summaries.is_empty());
         assert_extern_result_error_contains(
             without_state,
             FFIKernelError::CommitRangeError,
             "a commit range that starts at version 1 needs the table state at version 0",
         );
         unsafe {
+            free_commit_range(range);
+            free_engine(engine);
+        }
+    }
+
+    #[tokio::test]
+    async fn range_with_an_invalid_later_commit_calls_no_visitor() {
+        // GIVEN: the range over versions 1 and 2, whose version 1 is valid and whose version 2
+        // holds two metaData actions
+        let invalid = [ADD_COLUMN, ADD_COLUMN].join("\n");
+        let (engine, range) = setup(&[CREATE, WRITE, &invalid], 1).await;
+
+        // WHEN: the range is summarized
+        let (result, visits) = summarize(&range, &engine, Some(state_at(&engine, 0)));
+
+        // THEN: the whole range is validated before the first callback, so the visitor does not
+        // receive the summary of version 1 either
+        assert!(visits.summaries.is_empty());
+        assert_extern_result_error_contains(
+            result,
+            FFIKernelError::InvalidProtocolError,
+            "commit v=2: found 2 metaData actions",
+        );
+        unsafe {
+            free_commit_range(range);
+            free_engine(engine);
+        }
+    }
+
+    #[tokio::test]
+    async fn every_commit_reports_its_partition_columns_and_row_tracking() {
+        // GIVEN: a table that is created partitioned by `p` with row tracking enabled, then
+        // writes a file, then drops the partition column and disables row tracking. Versions 1
+        // and 2 report different values for whether the partition columns changed and whether
+        // row tracking is enabled.
+        let commits = [
+            CREATE_PARTITIONED_WITH_ROW_TRACKING,
+            WRITE_PARTITION,
+            UNPARTITION_WITHOUT_ROW_TRACKING,
+        ];
+        let (engine, range) = setup(&commits, 0).await;
+
+        // WHEN: the range over all commits is summarized
+        let (visited, state_at_end) = visit(&range, &engine, None);
+
+        // THEN: every record carries the partition columns, whether they changed, and whether
+        // row tracking is enabled, as of its commit
+        let reported = Vec::from_iter(visited.into_iter().map(|summary| {
+            (
+                summary.version,
+                summary.partition_columns,
+                summary.partition_columns_changed,
+                summary.row_tracking_enabled,
+            )
+        }));
+        let p = || vec!["p".to_string()];
+        assert_eq!(
+            reported,
+            [
+                (0, p(), true, true),
+                (1, p(), false, true),
+                (2, vec![], true, false)
+            ]
+        );
+
+        unsafe {
+            free_table_state(state_at_end);
             free_commit_range(range);
             free_engine(engine);
         }
