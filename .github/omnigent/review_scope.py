@@ -120,7 +120,7 @@ def resolve_review_base(
 
 
 def strip_stack_navigation(body: str) -> str:
-    """Remove a complete generated leading GitStack block before taking a description excerpt.
+    """Remove a complete generated leading GitStack block before building review tasks.
 
     Preserve the original description if the block contains unrecognized text or has no divider.
     Commit-range selection uses the original description separately.

@@ -1330,14 +1330,19 @@ async fn latest_checkpoint_action_follows_commit_info_pointer(
 async fn read_last_checkpoint_action_from_pointer_rejects_commit_outside_segment(
     #[case] pointer_version: i64,
 ) {
+    // Given a segment retaining only version 1.
     let (store, table_root) =
         manifest_commit_table(&[checkpoint_commit(1, &[], one_column_schema())]).await;
 
     let engine = non_plan_engine(store);
-    let log_segment = latest_log_segment(&table_root, &engine).segment_after_version(0);
+    let log_segment = latest_log_segment(&table_root, &engine)
+        .segment_after_version(0)
+        .unwrap();
 
+    // When a checkpoint pointer names a commit outside the segment.
     let pointer = pointer(pointer_version, pointer_version);
     let result = log_segment.read_last_checkpoint_action_from_pointer(&engine, &pointer);
+    // Then the pointer is rejected rather than resolved through another commit.
     assert_result_error_with_message(result, "this log segment does not list that commit");
 }
 

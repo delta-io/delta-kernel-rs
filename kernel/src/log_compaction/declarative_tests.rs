@@ -402,6 +402,8 @@ fn compaction_requires_interval_after_checkpoint(
 #[case::missing_start(0, 4, &[0], false)]
 #[case::missing_middle(0, 4, &[1], false)]
 #[case::missing_selected_commit(0, 3, &[1], false)]
+#[case::missing_compaction_start(1, 4, &[1], false)]
+#[case::missing_compaction_end(0, 3, &[3], false)]
 #[case::missing_end(0, 4, &[4], false)]
 #[case::empty(0, 4, &[0, 1, 2, 3, 4], false)]
 #[tokio::test]
@@ -411,9 +413,13 @@ async fn compaction_validates_published_interval(
     #[case] missing: &[Version],
     #[case] valid: bool,
     #[values(false, true)] staged_tail: bool,
+    #[values(false, true)] with_compaction_commit: bool,
 ) -> Result<()> {
     let table = TestTableBuilder::new()
-        .with_log_state(LogState::with_latest_version(4))
+        .with_log_state(
+            LogState::with_latest_version(4)
+                .with_compaction_ranges(with_compaction_commit.then_some((1, 3))),
+        )
         .with_data(0, 0)
         .build()
         .unwrap();
@@ -434,6 +440,22 @@ async fn compaction_validates_published_interval(
             .with_max_catalog_version(4);
     }
     let snapshot = builder.build(&engine).unwrap();
+    let snapshot = if with_compaction_commit {
+        let mut segment = snapshot.log_segment().clone();
+        segment
+            .listed
+            .ascending_commit_files
+            .retain(|file| !missing.contains(&file.version));
+        Arc::new(Snapshot::new_with_crc(
+            segment,
+            snapshot.table_configuration().clone(),
+            None,
+            true,
+            false,
+        )?)
+    } else {
+        snapshot
+    };
     for &version in missing {
         table
             .store()
@@ -442,7 +464,8 @@ async fn compaction_validates_published_interval(
             .map_err(KernelError::from)?;
     }
     let result = snapshot.compact_log(&engine, start, end);
-    let staged_interval = staged_tail && end == 4;
+    let staged_interval =
+        staged_tail && end == 4 && !(with_compaction_commit && missing.contains(&4));
     if valid && !staged_interval {
         let meta = result?;
         assert_eq!(engine.storage_handler().head(&meta.location)?, meta);
@@ -455,15 +478,19 @@ async fn compaction_validates_published_interval(
         assert!(matches!(error, Error::Kernel(_)));
     } else {
         let Error::Delta(error) = error else {
-            panic!("expected DELTA_TRUNCATED_TRANSACTION_LOG: {error:?}");
+            panic!("expected missing original commits error: {error:?}");
         };
-        assert_eq!(error.name(), "DELTA_TRUNCATED_TRANSACTION_LOG");
-        assert!(missing.iter().any(|version| {
-            error.parameters()[0]
-                .value()
-                .ends_with(&format!("/{version:020}.json"))
-        }));
-        assert_eq!(error.parameters()[1].value(), end.to_string());
+        if with_compaction_commit {
+            assert_eq!(error.name(), "DELTA_VERSIONS_NOT_CONTIGUOUS");
+        } else {
+            assert_eq!(error.name(), "DELTA_TRUNCATED_TRANSACTION_LOG");
+            assert!(missing.iter().any(|version| {
+                error.parameters()[0]
+                    .value()
+                    .ends_with(&format!("/{version:020}.json"))
+            }));
+            assert_eq!(error.parameters()[1].value(), end.to_string());
+        }
     }
     let path = ParsedLogPath::new_log_compaction(snapshot.table_root(), start, end)?.location;
     assert!(engine.storage_handler().head(&path).is_err());

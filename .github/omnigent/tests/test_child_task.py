@@ -61,7 +61,6 @@ class ReviewTaskTest(unittest.TestCase):
             body="PR description supplied by its author",
             diff="+Proposed replacement rules",
             review_history="Previous review data",
-            truncation_note="\n[Diff truncated]",
         )
         self.pr_data_path = self.root / "pr-data.md"
         self.pr_data_path.write_text(self.pr_data, encoding="utf-8")
@@ -116,7 +115,7 @@ class ReviewTaskTest(unittest.TestCase):
                     "Previous review data", "PR description supplied by its author",
                     "**Head SHA:** pr-head", "**GitHub base SHA:** pr-base",
                     "**Review base SHA:** parent-head", "feature -> main",
-                    "+Proposed replacement rules", "[Diff truncated]",
+                    "+Proposed replacement rules",
                 ):
                     self.assertIn(data, task)
 

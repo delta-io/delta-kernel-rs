@@ -173,6 +173,8 @@ impl SnapshotBuilder<FromTableRoot> {
     /// Catalog-version, table-root URI, protocol, and metadata failures retain their Kernel error
     /// variants, so a local table root that does not exist is
     /// [`KernelError::InvalidTableLocation`].
+    /// Hints that omit original commits on adaptive metadata tables return
+    /// [`KernelError::Unsupported`].
     #[allow(dead_code)]
     #[internal_api]
     pub(crate) fn with_snapshot_hint(mut self, hint: impl Into<Box<SnapshotHint>>) -> Self {
@@ -1239,8 +1241,8 @@ pub(super) mod tests {
                 _ => None,
             })
             .unwrap();
-        assert_eq!(hint.operation_id, build.operation_id);
-        assert_eq!(hint.correlation_id.as_deref(), correlation_id);
+        assert_eq!(hint.ctx.operation_id, build.ctx.operation_id);
+        assert_eq!(hint.ctx.correlation_id.as_deref(), correlation_id);
         let id_of = |pick: fn(&MetricEvent) -> Option<&Option<Arc<str>>>| {
             events
                 .iter()
@@ -1250,15 +1252,15 @@ pub(super) mod tests {
                 .map(str::to_string)
         };
         let build_id = id_of(|e| match e {
-            MetricEvent::SnapshotBuildSuccess(s) => Some(&s.correlation_id),
+            MetricEvent::SnapshotBuildSuccess(s) => Some(&s.ctx.correlation_id),
             _ => None,
         });
         let segment_id = id_of(|e| match e {
-            MetricEvent::LogSegmentLoadSuccess(s) => Some(&s.correlation_id),
+            MetricEvent::LogSegmentLoadSuccess(s) => Some(&s.ctx.correlation_id),
             _ => None,
         });
         let metadata_id = id_of(|e| match e {
-            MetricEvent::ProtocolMetadataLoadSuccess(s) => Some(&s.correlation_id),
+            MetricEvent::ProtocolMetadataLoadSuccess(s) => Some(&s.ctx.correlation_id),
             _ => None,
         });
         let expected = correlation_id.map(str::to_string);

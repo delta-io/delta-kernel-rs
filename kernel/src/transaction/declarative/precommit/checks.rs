@@ -1,6 +1,6 @@
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
-use super::{StagedDataCheck, invalid_summary};
+use super::{CheckResults, StagedDataCheck, invalid_summary};
 use crate::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT};
 use crate::expressions::{ColumnName, Expression, Predicate, col, lit};
 use crate::schema::DataType;
@@ -26,7 +26,11 @@ pub(in crate::transaction::declarative) struct AddFileFieldsError {
 impl StagedDataCheck for AddFileFieldsCheck {
     type ErrorInfo = AddFileFieldsError;
 
-    const NAME: &'static str = "add_fields";
+    const NAME: &'static str = "addFields";
+
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
+        results.add_fields.as_ref()
+    }
 
     fn project_error(&self) -> Expression {
         let is_failed = Predicate::and(
@@ -49,7 +53,7 @@ impl StagedDataCheck for AddFileFieldsCheck {
         )
     }
 
-    fn build_error(&self, sample: AddFileFieldsError) -> KernelResult<KernelError> {
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
         let context = file_context(sample.path.as_deref());
         let Some(path) = sample.path.as_deref() else {
             return Ok(KernelError::invalid_transaction_state(format!(
@@ -95,7 +99,11 @@ pub(in crate::transaction::declarative) struct RemoveFileFieldsError {
 impl StagedDataCheck for RemoveFileFieldsCheck {
     type ErrorInfo = RemoveFileFieldsError;
 
-    const NAME: &'static str = "remove_fields";
+    const NAME: &'static str = "removeFields";
+
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
+        results.remove_fields.as_ref()
+    }
 
     fn project_error(&self) -> Expression {
         let is_failed = Predicate::and(
@@ -113,7 +121,7 @@ impl StagedDataCheck for RemoveFileFieldsCheck {
         )
     }
 
-    fn build_error(&self, sample: RemoveFileFieldsError) -> KernelResult<KernelError> {
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
         let context = file_context(sample.path.as_deref());
         let Some(path) = sample.path.as_deref() else {
             return Ok(KernelError::invalid_transaction_state(format!(
@@ -152,7 +160,11 @@ pub(in crate::transaction::declarative) struct AppendOnlyError {
 impl StagedDataCheck for AppendOnlyCheck {
     type ErrorInfo = AppendOnlyError;
 
-    const NAME: &'static str = "append_only_no_removes";
+    const NAME: &'static str = "appendOnly";
+
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
+        results.append_only.as_ref()
+    }
 
     fn project_error(&self) -> Expression {
         Expression::struct_with_nullability_from(
@@ -161,7 +173,7 @@ impl StagedDataCheck for AppendOnlyCheck {
         )
     }
 
-    fn build_error(&self, sample: AppendOnlyError) -> KernelResult<KernelError> {
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
         Ok(KernelError::invalid_transaction_state(format!(
             "Append-only table cannot remove file {} when data_change is true",
             file_context(sample.path.as_deref())
@@ -183,7 +195,11 @@ pub(in crate::transaction::declarative) struct NumRecordsError {
 impl StagedDataCheck for NumRecordsCheck {
     type ErrorInfo = NumRecordsError;
 
-    const NAME: &'static str = "add_num_records_present";
+    const NAME: &'static str = "numRecords";
+
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
+        results.num_records.as_ref()
+    }
 
     fn project_error(&self) -> Expression {
         let is_failed = Predicate::and(
@@ -199,7 +215,7 @@ impl StagedDataCheck for NumRecordsCheck {
         )
     }
 
-    fn build_error(&self, sample: NumRecordsError) -> KernelResult<KernelError> {
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
         match sample.num_records {
             None => Ok(KernelError::invalid_transaction_state(format!(
                 "AddFile {} is missing required statistics 'numRecords'",
@@ -294,17 +310,21 @@ impl ClusteringStatsCheck {
 impl StagedDataCheck for ClusteringStatsCheck {
     type ErrorInfo = ClusteringStatsError;
 
-    const NAME: &'static str = "add_clustering_stats";
+    const NAME: &'static str = "clusteringStats";
+
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
+        results.clustering_stats.as_ref()
+    }
 
     fn project_error(&self) -> Expression {
         // All columns share one fixed error shape, with the failing column carried as data.
         Expression::coalesce(self.columns.iter().map(Self::project_column_error))
     }
 
-    fn build_error(&self, sample: ClusteringStatsError) -> KernelResult<KernelError> {
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
         let nr = sample.num_records;
         let nc = sample.null_count;
-        let column = sample.column;
+        let column = &sample.column;
         let mut missing = Vec::new();
         if nc.is_none() {
             missing.push("nullCount");
