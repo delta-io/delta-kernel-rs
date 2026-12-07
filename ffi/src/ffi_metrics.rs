@@ -2095,8 +2095,11 @@ mod tests {
     #[test]
     fn from_kernel_checkpoint_action_computed_maps_all_fields() {
         let id = kernel::MetricId::new();
+        let mut ctx = kernel::MetricContext::new(id.clone());
+        ctx.correlation_id = Some("commit-req".into());
         let event =
             kernel::MetricEvent::CheckpointActionComputed(kernel::CheckpointActionComputed {
+                ctx,
                 operation_id: id,
                 correlation_id: Some("commit-req".into()),
                 table_type: kernel::TableType::CatalogManaged,
