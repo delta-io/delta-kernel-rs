@@ -8,7 +8,7 @@ use std::sync::Arc;
 use rstest::rstest;
 
 use crate::arrow::array::StringArray;
-use crate::checkpoint::SelectedCheckpointType::{self, V1, V2};
+use crate::checkpoint::CheckpointType::{self, V1, V2};
 use crate::engine::CountingEngine;
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::sync::SyncEngine;
@@ -241,7 +241,7 @@ fn valid_checkpoint_is_classified_by_its_contents(
     #[case] v2_feature: bool,
     #[case] naming: Naming,
     #[case] contents: Contents,
-    #[case] expected: SelectedCheckpointType,
+    #[case] expected: CheckpointType,
 ) {
     // Given a valid checkpoint.
     let store = write_table(v2_feature, naming, contents, false);
@@ -279,8 +279,8 @@ fn checkpoint_breaking_a_writer_rule_is_read_without_error(
     #[case] v2_feature: bool,
     #[case] naming: Naming,
     #[case] contents: Contents,
-    #[case] known_without_io: Option<SelectedCheckpointType>,
-    #[case] discovered: SelectedCheckpointType,
+    #[case] known_without_io: Option<CheckpointType>,
+    #[case] discovered: CheckpointType,
 ) {
     // Given a checkpoint that breaks a writer requirement but can still be read correctly.
     let store = write_table(v2_feature, naming, contents, false);
@@ -331,7 +331,7 @@ fn checkpoint_kernel_cannot_read_correctly_fails_discovery(
 fn stale_last_checkpoint_schema_is_ignored(
     #[case] naming: Naming,
     #[case] contents: Contents,
-    #[case] expected: SelectedCheckpointType,
+    #[case] expected: CheckpointType,
     #[case] files: usize,
 ) {
     // Given a `_last_checkpoint` schema that omits checkpointMetadata and sidecar, as an earlier
@@ -387,8 +387,8 @@ fn snapshot_hint_type_is_ignored_when_naming_or_protocol_decide(
     #[case] naming: Naming,
     #[case] contents: Contents,
     #[case] v2_feature: bool,
-    #[case] hinted_type: SelectedCheckpointType,
-    #[case] expected: SelectedCheckpointType,
+    #[case] hinted_type: CheckpointType,
+    #[case] expected: CheckpointType,
 ) {
     // Given a snapshot hint whose type disagrees with the checkpoint's naming or table protocol.
     let store = write_table(v2_feature, naming, contents, false);

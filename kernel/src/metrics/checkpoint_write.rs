@@ -14,7 +14,7 @@ use super::checkpoint::checkpoint_info_json;
 use super::checkpoint::{record_checkpoint_text, record_checkpoint_u64};
 use super::{CheckpointMetrics, MetricContext, MetricId};
 use crate::Version;
-use crate::checkpoint::SelectedCheckpointType;
+use crate::checkpoint::CheckpointType;
 
 /// Terminal result of a declarative checkpoint attempt, identifying the failed stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, AsRefStr, StrumDisplay, EnumString, IntoStaticStr)]
@@ -59,7 +59,7 @@ pub struct CheckpointWriteReport {
     /// Snapshot version being checkpointed.
     pub version: Version,
     /// Requested checkpoint specification, retained when the attempt fails.
-    pub checkpoint_type: SelectedCheckpointType,
+    pub checkpoint_type: CheckpointType,
     /// Final API result, with the first failed stage on error.
     pub outcome: CheckpointWriteReportOutcome,
     /// Wall time from API entry through hint handling or an earlier error, excluding reporting.
@@ -107,7 +107,7 @@ impl CheckpointWriteReport {
     pub(crate) fn new(
         ctx: MetricContext,
         version: Version,
-        checkpoint_type: SelectedCheckpointType,
+        checkpoint_type: CheckpointType,
     ) -> Self {
         Self {
             ctx,
@@ -138,7 +138,7 @@ impl CheckpointWriteReport {
         let mut report = Self::new(
             MetricContext::new(MetricId::from_attrs(attrs)),
             0,
-            SelectedCheckpointType::V1,
+            CheckpointType::V1,
         );
         attrs.record(&mut report);
         report
@@ -157,8 +157,8 @@ pub(crate) fn emit_checkpoint_write_completed(report: &CheckpointWriteReport) {
         correlation_id = report.ctx.correlation_id.as_deref(),
         version = report.version,
         checkpoint_type = match report.checkpoint_type {
-            SelectedCheckpointType::V1 => "v1",
-            SelectedCheckpointType::V2 => "v2",
+            CheckpointType::V1 => "v1",
+            CheckpointType::V2 => "v2",
         },
         outcome = report.outcome.as_ref(),
         duration_ns = report.duration_ns,
@@ -237,8 +237,8 @@ impl CheckpointWriteReport {
             "outcome" => self.outcome = value.parse().map_err(|_| ())?,
             "checkpoint_type" => {
                 self.checkpoint_type = match value {
-                    "v1" => SelectedCheckpointType::V1,
-                    "v2" => SelectedCheckpointType::V2,
+                    "v1" => CheckpointType::V1,
+                    "v2" => CheckpointType::V2,
                     _ => return Err(()),
                 };
             }

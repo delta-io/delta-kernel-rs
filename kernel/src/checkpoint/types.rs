@@ -10,14 +10,14 @@ use crate::table_features::TableFeature;
 /// policy. With `declarative-plans`, [`crate::snapshot::SnapshotReader`] resolves it through
 /// `get_checkpoint_type` or returns it as part of complete checkpoint information.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SelectedCheckpointType {
+pub enum CheckpointType {
     /// The checkpoint follows the V1 specification.
     V1,
     /// The checkpoint follows the V2 specification, with or without sidecars.
     V2,
 }
 
-impl SelectedCheckpointType {
+impl CheckpointType {
     /// The type the Delta protocol fixes without reading the checkpoint, or `None` when its
     /// contents decide.
     ///
@@ -60,7 +60,7 @@ mod tests {
     #[cfg(feature = "declarative-plans")]
     use test_utils::table_builder::{FeatureSet, LogState, TestTableBuilder};
 
-    use super::SelectedCheckpointType::{V1, V2};
+    use super::CheckpointType::{V1, V2};
     use super::*;
     use crate::FileMeta;
     #[cfg(feature = "declarative-plans")]
@@ -109,12 +109,10 @@ mod tests {
     fn naming_and_protocol_decide_type_without_reading(
         #[case] filename: &str,
         #[case] v2_checkpoint: bool,
-        #[case] expected: Option<SelectedCheckpointType>,
+        #[case] expected: Option<CheckpointType>,
     ) {
-        let actual = SelectedCheckpointType::from_naming_and_protocol(
-            &path(filename),
-            &protocol(v2_checkpoint),
-        );
+        let actual =
+            CheckpointType::from_naming_and_protocol(&path(filename), &protocol(v2_checkpoint));
         assert_eq!(actual, expected);
     }
 
@@ -127,22 +125,21 @@ mod tests {
     fn contents_decide_classic_checkpoint_type(
         #[case] filename: &str,
         #[case] has_checkpoint_metadata: bool,
-        #[case] expected: SelectedCheckpointType,
+        #[case] expected: CheckpointType,
     ) {
-        let actual =
-            SelectedCheckpointType::from_contents(&path(filename), has_checkpoint_metadata);
+        let actual = CheckpointType::from_contents(&path(filename), has_checkpoint_metadata);
         assert_eq!(actual, expected);
     }
 
     #[cfg(feature = "declarative-plans")]
     #[rstest]
-    #[case::classic(FeatureSet::empty(), false, SelectedCheckpointType::V1)]
-    #[case::v2_inline(FeatureSet::new().v2_checkpoint(), false, SelectedCheckpointType::V2)]
-    #[case::v2_sidecars(FeatureSet::new().v2_checkpoint(), true, SelectedCheckpointType::V2)]
+    #[case::classic(FeatureSet::empty(), false, CheckpointType::V1)]
+    #[case::v2_inline(FeatureSet::new().v2_checkpoint(), false, CheckpointType::V2)]
+    #[case::v2_sidecars(FeatureSet::new().v2_checkpoint(), true, CheckpointType::V2)]
     fn checkpoint_type_is_shared_by_discovery_planning_and_hints(
         #[case] features: FeatureSet,
         #[case] sidecars: bool,
-        #[case] written_type: SelectedCheckpointType,
+        #[case] written_type: CheckpointType,
         #[values(false, true)] with_crc: bool,
         #[values(false, true)] getter_first: bool,
     ) {
@@ -171,7 +168,7 @@ mod tests {
             .unwrap();
         let reader = snapshot.reader();
         let expected = Some(written_type);
-        let early_type = (written_type == SelectedCheckpointType::V1).then_some(written_type);
+        let early_type = (written_type == CheckpointType::V1).then_some(written_type);
         assert_eq!(snapshot.known_checkpoint_type(), early_type);
         assert!(snapshot.cached_checkpoint_info().is_none());
         if early_type.is_some() {

@@ -1,8 +1,8 @@
 //! C-compatible checkpoint format types.
 
-use delta_kernel::checkpoint::SelectedCheckpointType;
+use delta_kernel::checkpoint::CheckpointType;
 
-/// The selected checkpoint's specification. See [`SelectedCheckpointType`].
+/// The selected checkpoint's specification. See [`CheckpointType`].
 ///
 /// cbindgen:prefix-with-name=true
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -14,16 +14,16 @@ pub enum FfiSelectedCheckpointType {
     V2 = 2,
 }
 
-impl From<SelectedCheckpointType> for FfiSelectedCheckpointType {
-    fn from(value: SelectedCheckpointType) -> Self {
+impl From<CheckpointType> for FfiSelectedCheckpointType {
+    fn from(value: CheckpointType) -> Self {
         match value {
-            SelectedCheckpointType::V1 => Self::V1,
-            SelectedCheckpointType::V2 => Self::V2,
+            CheckpointType::V1 => Self::V1,
+            CheckpointType::V2 => Self::V2,
         }
     }
 }
 
-impl From<FfiSelectedCheckpointType> for SelectedCheckpointType {
+impl From<FfiSelectedCheckpointType> for CheckpointType {
     fn from(value: FfiSelectedCheckpointType) -> Self {
         match value {
             FfiSelectedCheckpointType::V1 => Self::V1,

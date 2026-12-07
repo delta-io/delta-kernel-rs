@@ -6,7 +6,7 @@ use rstest::rstest;
 use url::Url;
 
 use super::CHECKPOINT_SCHEMA_THRESHOLD;
-use crate::checkpoint::SelectedCheckpointType;
+use crate::checkpoint::CheckpointType;
 use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::sync::SyncEngine;
@@ -239,7 +239,7 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
         panic!("expected a successful write and failed retry: {events:?}")
     };
     assert_eq!(report.version, snapshot.version());
-    assert_eq!(report.checkpoint_type, SelectedCheckpointType::V1);
+    assert_eq!(report.checkpoint_type, CheckpointType::V1);
     assert_eq!(report.outcome, CheckpointWriteReportOutcome::Success);
     assert_eq!(report.num_actions, expected.len().try_into().ok());
     assert_eq!(report.num_add_files, expected_adds.try_into().ok());
@@ -328,6 +328,62 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     assert!(matches!(error, Error::Kernel(error)
         if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_))));
     counted.assert_no_io();
+    let events = checkpoint_write_events(&reporter);
+    let [
+        MetricEvent::DeclarativeCheckpointWriteCompleted(_),
+        MetricEvent::DeclarativeCheckpointWriteFailed(_),
+        MetricEvent::DeclarativeCheckpointWriteFailed(no_executor),
+        MetricEvent::DeclarativeCheckpointWriteFailed(known_checkpoint),
+    ] = events.as_slice()
+    else {
+        panic!("expected one report for each of four write attempts: {events:?}")
+    };
+    assert_ne!(
+        no_executor.ctx.operation_id,
+        known_checkpoint.ctx.operation_id
+    );
+    for report in [no_executor, known_checkpoint] {
+        assert_eq!(report.version, snapshot.version());
+        assert_eq!(report.checkpoint_type, CheckpointType::V1);
+        assert_eq!(report.outcome, CheckpointWriteReportOutcome::PlanningError);
+        assert_eq!(report.num_plan_nodes, 0);
+        assert!(report.checkpoint.is_none());
+        assert_eq!(
+            (
+                report.total_json_bytes,
+                report.total_parquet_bytes,
+                report.commit_total_size_bytes
+            ),
+            (None, None, None)
+        );
+        assert_eq!(
+            (report.commit_start_version, report.commit_end_version),
+            (None, None)
+        );
+        assert!(
+            [
+                report.planning_duration_ns,
+                report.execution_duration_ns,
+                report.validation_duration_ns,
+                report.hint_duration_ns
+            ]
+            .into_iter()
+            .all(|duration| duration.is_none())
+        );
+        assert_eq!(
+            (
+                report.num_actions,
+                report.num_add_files,
+                report.size_in_bytes
+            ),
+            (None, None, None)
+        );
+        assert_eq!(
+            report.hint_outcome,
+            CheckpointHintWriteOutcome::NotAttempted
+        );
+        assert!(report.hint_serialized_size_bytes.is_none());
+    }
 
     storage.delete(&hint_path)?;
     let reloaded = Snapshot::builder_for(snapshot.table_root()).build(&engine)?;
@@ -432,7 +488,7 @@ fn checkpoint_rejects_v2_output_without_io(
     );
     assert!(planning.planning_duration_ns.is_some());
     for report in [executor, planning] {
-        assert_eq!(report.checkpoint_type, SelectedCheckpointType::V2);
+        assert_eq!(report.checkpoint_type, CheckpointType::V2);
         assert!(report.total_json_bytes.is_none());
         assert!(report.total_parquet_bytes.is_none());
         assert!(report.commit_total_size_bytes.is_none());

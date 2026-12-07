@@ -363,7 +363,7 @@ mod tests {
 
     use super::{LoggingMetricsReporter, MetricsReporter as _, ReportGeneratorLayer};
     use crate::FileMeta;
-    use crate::checkpoint::{CheckpointInfo, SelectedCheckpointType};
+    use crate::checkpoint::{CheckpointInfo, CheckpointType};
     use crate::expressions::column_name;
     use crate::metrics::events::{
         SNAPSHOT_COMPLETED_SPAN, SnapshotLoadMetricContext, emit_log_segment_load_failure,
@@ -500,8 +500,7 @@ mod tests {
         #[case] outcome: CheckpointWriteReportOutcome,
         #[case] hint: CheckpointHintWriteOutcome,
         #[case] stage: u8,
-        #[values(SelectedCheckpointType::V1, SelectedCheckpointType::V2)]
-        checkpoint_type: SelectedCheckpointType,
+        #[values(CheckpointType::V1, CheckpointType::V2)] checkpoint_type: CheckpointType,
         #[values(false, true)] accepted: bool,
         #[values(false, true)] reload_wrapped: bool,
         #[values(false, true)] span_only: bool,
@@ -544,7 +543,7 @@ mod tests {
             source: Some(CheckpointSource::Resolved),
             info: (stage >= 2).then(|| {
                 Arc::new(CheckpointInfo {
-                    checkpoint_type: SelectedCheckpointType::V1,
+                    checkpoint_type: CheckpointType::V1,
                     leaf_checkpoint_schema: schema_ref! { nullable "private_schema_field": STRING },
                     sidecars: vec![FileMeta {
                         location: Url::parse("memory:///private-sidecar.parquet").unwrap(),
@@ -675,7 +674,7 @@ mod tests {
             checkpoint: with_checkpoint.then(|| CheckpointMetrics {
                 version: 0,
                 info: Some(Arc::new(CheckpointInfo {
-                    checkpoint_type: SelectedCheckpointType::V2,
+                    checkpoint_type: CheckpointType::V2,
                     leaf_checkpoint_schema: leaf_schema,
                     sidecars: vec![FileMeta {
                         location: Url::parse("memory:///sidecar.parquet").unwrap(),

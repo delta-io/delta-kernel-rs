@@ -152,7 +152,7 @@ pub(super) fn with_event(
 
 #[cfg(test)]
 mod tests {
-    use delta_kernel::checkpoint::SelectedCheckpointType;
+    use delta_kernel::checkpoint::CheckpointType;
     use rstest::rstest;
 
     use super::*;
@@ -187,8 +187,7 @@ mod tests {
     fn callback_preserves_partial_groups_and_present_zeroes(
         #[case] outcome: kernel::CheckpointWriteReportOutcome,
         #[case] expected_outcome: CheckpointWriteReportOutcome,
-        #[values(SelectedCheckpointType::V1, SelectedCheckpointType::V2)]
-        checkpoint_type: SelectedCheckpointType,
+        #[values(CheckpointType::V1, CheckpointType::V2)] checkpoint_type: CheckpointType,
         #[values(false, true)] present: bool,
         #[values(
             (kernel::CheckpointHintWriteOutcome::NotAttempted, CheckpointHintWriteOutcome::NotAttempted),
@@ -337,7 +336,7 @@ mod tests {
         let report = kernel::CheckpointWriteReport {
             ctx: kernel::MetricContext::new(kernel::MetricId::new()),
             version: 0,
-            checkpoint_type: SelectedCheckpointType::V2,
+            checkpoint_type: CheckpointType::V2,
             outcome: if failed {
                 kernel::CheckpointWriteReportOutcome::HintError
             } else {
@@ -397,7 +396,8 @@ mod tests {
         });
         drop(event);
 
-        // THEN: owned copies retain the fixture metadata after all source report storage is dropped.
+        // THEN: owned copies retain the fixture metadata after all source report storage is
+        // dropped.
         assert_eq!(calls, 1);
         let (schema, hint) = copied.unwrap();
         assert_eq!(schema, r#"{"type":"struct","fields":[]}"#);

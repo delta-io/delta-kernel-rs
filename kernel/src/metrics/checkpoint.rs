@@ -10,7 +10,7 @@ use tracing::field::Field;
 #[cfg(any(feature = "declarative-plans", test))]
 use tracing::warn;
 
-use crate::checkpoint::{CheckpointInfo, SelectedCheckpointType};
+use crate::checkpoint::{CheckpointInfo, CheckpointType};
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::schema::SchemaRef;
 use crate::{FileMeta, Version};
@@ -99,7 +99,7 @@ pub(super) fn checkpoint_info_json(info: &CheckpointInfo) -> Option<String> {
         .map(|file| (&file.location, file.last_modified, file.size))
         .collect();
     json_field(&(
-        info.checkpoint_type() == SelectedCheckpointType::V2,
+        info.checkpoint_type() == CheckpointType::V2,
         info.leaf_schema(),
         sidecars,
         info.size_in_bytes(),
@@ -122,9 +122,9 @@ fn checkpoint_info_from_json(value: &str) -> serde_json::Result<CheckpointInfo> 
     deserializer.end()?;
     Ok(CheckpointInfo {
         checkpoint_type: if v2 {
-            SelectedCheckpointType::V2
+            CheckpointType::V2
         } else {
-            SelectedCheckpointType::V1
+            CheckpointType::V1
         },
         leaf_checkpoint_schema,
         sidecars: sidecars

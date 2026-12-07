@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use url::Url;
 
-use super::{CheckpointWriter, SelectedCheckpointType};
+use super::{CheckpointType, CheckpointWriter};
 use crate::action_reconciliation::RetentionCalculator as _;
 use crate::action_reconciliation::plan::action_set::ActionSet;
 use crate::action_reconciliation::plan::{MetadataPlanner, VERSION};
@@ -53,12 +53,14 @@ impl CheckpointWriter {
         self.with_checkpoint_write_report(|report| {
             let executor = engine.require_plan_executor()?;
             if !self.schema_context.is_v2
-                && let Some(checkpoint) = self.snapshot.log_segment().listed.checkpoint_parts.first()
+                && let Some(checkpoint) =
+                    self.snapshot.log_segment().listed.checkpoint_parts.first()
                 && checkpoint.version == self.snapshot.version()
             {
-                return Err(
-                    KernelError::FileAlreadyExists(checkpoint.location.location.to_string()).into(),
-                );
+                return Err(KernelError::FileAlreadyExists(
+                    checkpoint.location.location.to_string(),
+                )
+                .into());
             }
             let (plan, checkpoint_schema) = self.checkpoint_plan(engine, report)?;
             let result = Self::execute_checkpoint_plan(executor.as_ref(), plan, report)?;
@@ -79,7 +81,7 @@ impl CheckpointWriter {
         let mut report = CheckpointWriteReport::new(
             MetricContext::new(MetricId::new()),
             self.snapshot.version(),
-            SelectedCheckpointType::V1,
+            CheckpointType::V1,
         );
         self.checkpoint_actions(engine, &mut report)?.build()
     }
@@ -99,9 +101,9 @@ impl CheckpointWriter {
             metric_context,
             self.snapshot.version(),
             if self.schema_context.is_v2 {
-                SelectedCheckpointType::V2
+                CheckpointType::V2
             } else {
-                SelectedCheckpointType::V1
+                CheckpointType::V1
             },
         );
         let result = write(&mut report);

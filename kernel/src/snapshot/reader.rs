@@ -8,7 +8,7 @@ use delta_kernel_derive::internal_api;
 use super::Snapshot;
 use crate::actions::DomainMetadata;
 #[cfg(feature = "declarative-plans")]
-use crate::checkpoint::{CheckpointInfo, SelectedCheckpointType};
+use crate::checkpoint::{CheckpointInfo, CheckpointType};
 use crate::clustering::ClusteringColumnInfo;
 use crate::engine::CancellableEngine;
 use crate::expressions::ColumnName;
@@ -81,10 +81,7 @@ impl<'a> SnapshotReader<'a> {
     /// a snapshot hint or the writer is not checked against the checkpoint until it is read.
     /// Adaptive-metadata tables are unsupported.
     #[cfg(feature = "declarative-plans")]
-    pub fn get_checkpoint_type(
-        &self,
-        engine: &dyn Engine,
-    ) -> KernelResult<Option<SelectedCheckpointType>> {
+    pub fn get_checkpoint_type(&self, engine: &dyn Engine) -> KernelResult<Option<CheckpointType>> {
         self.ensure_checkpoint_info_supported()?;
         if let Some(checkpoint_type) = self.snapshot.known_checkpoint_type() {
             return Ok(Some(checkpoint_type));
