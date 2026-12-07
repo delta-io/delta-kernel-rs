@@ -145,7 +145,8 @@ impl ScopedPlanExecutor for ScopedSyncPlanExecutor {
         // Arrow permits different names for the children of map and list containers.
         // Compare canonical schemas so compatible batches may also relax field nullability.
         let target: Arc<ArrowSchema> = Arc::new(schema.as_ref().try_into_arrow()?);
-        let actual: ArrowSchema = (&StructType::try_from_arrow(batch.schema())?).try_into_arrow()?;
+        let actual: ArrowSchema =
+            (&StructType::try_from_arrow(batch.schema())?).try_into_arrow()?;
         if !target.contains(&actual) {
             return Err(KernelError::schema(
                 "Connector batch differs from its declared schema",
