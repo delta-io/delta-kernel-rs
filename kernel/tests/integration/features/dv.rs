@@ -12,14 +12,16 @@ use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::object_store::{ObjectStore, ObjectStoreExt as _};
+use delta_kernel::path::ParsedLogPath;
 use delta_kernel::scan::StatsOptions;
 use delta_kernel::schema::schema_ref;
-use delta_kernel::snapshot::SnapshotRef;
+use delta_kernel::snapshot::{IncrementalReplay, SnapshotRef};
 use delta_kernel::transaction::{CommitResult, UpdateTableOperation};
 use delta_kernel::{
-    Engine, EngineData, KernelError, KernelResult, Result, ResultIterator, Snapshot,
+    Engine, EngineData, KernelError, KernelResult, Result, ResultIterator, Snapshot, Version,
 };
 use itertools::Itertools;
+use serde_json::{Value, json};
 use tempfile::tempdir;
 use test_utils::{
     IntoArray, add_commit, create_add_files_metadata, create_default_engine_mt_executor,
@@ -375,9 +377,23 @@ fn deletion_vector_totals(snapshot: &SnapshotRef) -> (Option<i64>, Option<i64>) 
     (crc.num_deletion_vectors(), crc.num_deleted_records())
 }
 
+/// The `(numDeletionVectorsOpt, numDeletedRecordsOpt)` fields of the CRC file at `version`.
+fn written_deletion_vector_totals(table_url: &url::Url, version: Version) -> (Value, Value) {
+    let path = ParsedLogPath::new_crc(table_url, version)
+        .unwrap()
+        .location
+        .to_file_path()
+        .unwrap();
+    let crc: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    (
+        crc["numDeletionVectorsOpt"].clone(),
+        crc["numDeletedRecordsOpt"].clone(),
+    )
+}
+
 #[tokio::test]
 async fn test_crc_tracks_deletion_vector_totals_across_commits() -> delta_kernel::Result<()> {
-    // GIVEN: a DV-enabled table with two 10-row files and a v1 CRC resolved from table state.
+    // GIVEN: a DV-enabled table with two 10-row files and a v1 CRC written from table state.
     let schema = schema_ref! { nullable "id": INTEGER };
     let temp_dir = tempdir().map_err(KernelError::from)?;
     let base_url = url::Url::from_directory_path(temp_dir.path()).unwrap();
@@ -413,13 +429,17 @@ async fn test_crc_tracks_deletion_vector_totals_across_commits() -> delta_kernel
         .update_table(UpdateTableOperation::Write, "test engine", true)
         .build(&engine, Box::new(FileSystemCommitter::new()))?;
     txn.add_files(new_files(&txn, &[(&path_1, len_1), (&path_2, len_2)])?);
-    let (_, snapshot) = txn
-        .commit(&engine)?
+    txn.commit(&engine)?
         .unwrap_post_commit_snapshot()
         .write_checksum(&engine)?;
-    assert_eq!(deletion_vector_totals(&snapshot), (Some(0), Some(0)));
+    assert_eq!(
+        written_deletion_vector_totals(&table_url, 1),
+        (json!(0), json!(0))
+    );
 
     // WHEN: v2 deletes 3 rows of file 1.
+    let snapshot = Snapshot::builder_for(table_url.clone()).build(&engine)?;
+    assert_eq!(deletion_vector_totals(&snapshot), (Some(0), Some(0)));
     let snapshot =
         commit_deletion_vectors(&store, &engine, &snapshot, &[(&path_1, &[2, 5, 7])]).await?;
     // THEN: the post-commit CRC counts file 1's DV.
@@ -443,20 +463,39 @@ async fn test_crc_tracks_deletion_vector_totals_across_commits() -> delta_kernel
         .build(&engine, Box::new(FileSystemCommitter::new()))?;
     txn.add_files(new_files(&txn, &[(&path_3, len_3)])?);
     let snapshot = txn.commit(&engine)?.unwrap_post_commit_snapshot();
-    // THEN: the totals are unchanged.
+    // THEN: the totals are unchanged, and replaying the log from the v1 CRC agrees.
     assert_eq!(deletion_vector_totals(&snapshot), (Some(2), Some(6)));
+    let replayed = Snapshot::builder_for(table_url.clone())
+        .with_incremental_crc_replay(IncrementalReplay::Unlimited)
+        .build(&engine)?;
+    assert_eq!(deletion_vector_totals(&replayed), (Some(2), Some(6)));
+
+    // WHEN: the v4 CRC is written and read back.
+    snapshot.write_checksum(&engine)?;
+    let reloaded = Snapshot::builder_for(table_url.clone()).build(&engine)?;
+    // THEN: both totals survive the round trip.
+    assert_eq!(
+        written_deletion_vector_totals(&table_url, 4),
+        (json!(2), json!(6))
+    );
+    assert_eq!(deletion_vector_totals(&reloaded), (Some(2), Some(6)));
 
     // WHEN: v5 removes every file.
-    let mut txn = snapshot
+    let mut txn = reloaded
         .clone()
         .update_table(UpdateTableOperation::Delete, "test engine", true)
         .build(&engine, Box::new(FileSystemCommitter::new()))?;
-    for scan_files in get_scan_files(snapshot, &engine)? {
+    for scan_files in get_scan_files(reloaded, &engine)? {
         txn.remove_files(scan_files);
     }
     let snapshot = txn.commit(&engine)?.unwrap_post_commit_snapshot();
-    // THEN: the removed files' DVs are subtracted, leaving known zeros.
+    snapshot.write_checksum(&engine)?;
+    // THEN: the removed files' DVs are subtracted and the known zeros are written.
     assert_eq!(deletion_vector_totals(&snapshot), (Some(0), Some(0)));
+    assert_eq!(
+        written_deletion_vector_totals(&table_url, 5),
+        (json!(0), json!(0))
+    );
     Ok(())
 }
 
