@@ -4,7 +4,7 @@
 //! snapshot_table_state(snapshot)                       // -> SharedTableState
 //! commit_range_visit_commit_summaries(range, engine, state, context, visitor)
 //!     // or commit_range_visit_commit_summaries_from_version_zero(range, engine, context, visitor)
-//!   -> visitor(context, summary)                       // once per summary, in the range's ordering
+//!   -> visitor(context, summaries)                     // one call, every summary
 //!   // returns the SharedTableState at the range's end version, the state before the next range
 //! free_table_state(state)
 //! ```
@@ -125,12 +125,10 @@ pub struct FfiSchemaChange {
     pub nullable: OptionalValue<bool>,
 }
 
-/// Receives one summary of a range; the visitor is called once per summary, in the range's
-/// ordering. `summary` is never null. The record and everything that it addresses are borrowed
-/// until the callback returns: copy what is needed afterwards. The callback must not free the
-/// handles passed to the call that invokes it or unwind across the FFI boundary.
-pub type CommitSummaryVisitor =
-    extern "C" fn(context: NullableCvoid, summary: *const FfiCommitSummary);
+/// Receives every summary once, in the range's ordering. Before returning, copy any values needed
+/// after the callback.
+pub type CommitSummariesVisitor =
+    extern "C" fn(context: NullableCvoid, summaries: FfiSlice<FfiCommitSummary>);
 
 /// Returns the state of the table of `snapshot` as of the snapshot's version.
 ///
@@ -148,7 +146,7 @@ pub unsafe extern "C" fn snapshot_table_state(
 }
 
 /// Summarizes the commits of `commit_range`, which apply to `state_before_start`, and passes
-/// each summary to `visitor`, in the range's ordering.
+/// every summary to `visitor` in one call, in the range's ordering.
 ///
 /// `state_before_start` must be the state of the range's table at the version before the
 /// range's start version, whatever the range's ordering. A range cannot be summarized without
@@ -157,12 +155,10 @@ pub unsafe extern "C" fn snapshot_table_state(
 /// [`commit_range_visit_commit_summaries_from_version_zero`].
 ///
 /// Kernel reads the commits through a declarative plan, which the plan executor of `engine`
-/// runs. It computes and validates the summaries of the whole range before the first callback,
-/// so a range that cannot be summarized never calls `visitor`. It then converts each summary to
-/// its C record and calls `visitor` once with it. A conversion error can follow earlier
-/// callbacks: if this call returns an error, discard every summary that `visitor` received from
-/// it. `context` is passed unchanged to `visitor` and may be null. Each record and everything
-/// that it addresses are borrowed until its callback returns: copy what is needed afterwards.
+/// runs. All summaries are computed and converted before the callback, which runs exactly once
+/// if this call succeeds and not at all otherwise. `context` is passed unchanged to `visitor` and
+/// may be null. Everything that the callback receives is borrowed and expires when it returns:
+/// copy what is needed afterwards.
 ///
 /// On success, returns the state of the table after the commit at the range's end version, its
 /// highest version, whatever the range's ordering. That is the state before the next range. It
@@ -185,7 +181,7 @@ pub unsafe extern "C" fn commit_range_visit_commit_summaries(
     engine: Handle<SharedExternEngine>,
     state_before_start: Handle<SharedTableState>,
     context: NullableCvoid,
-    visitor: CommitSummaryVisitor,
+    visitor: CommitSummariesVisitor,
 ) -> ExternResult<OptionalValue<Handle<SharedTableState>>> {
     let result = catch_panic(|| {
         let commit_range = unsafe { commit_range.as_ref() };
@@ -214,7 +210,7 @@ pub unsafe extern "C" fn commit_range_visit_commit_summaries_from_version_zero(
     commit_range: Handle<SharedCommitRange>,
     engine: Handle<SharedExternEngine>,
     context: NullableCvoid,
-    visitor: CommitSummaryVisitor,
+    visitor: CommitSummariesVisitor,
 ) -> ExternResult<OptionalValue<Handle<SharedTableState>>> {
     let result = catch_panic(|| {
         let commit_range = unsafe { commit_range.as_ref() };
@@ -239,69 +235,104 @@ fn visit_commit_summaries_impl(
     engine: &dyn Engine,
     state_before_start: Option<&TableState>,
     context: NullableCvoid,
-    visitor: CommitSummaryVisitor,
+    visitor: CommitSummariesVisitor,
 ) -> Result<OptionalValue<Handle<SharedTableState>>> {
-    // The whole range is computed and validated before the first callback.
     let summaries = commit_range.commit_summaries(engine, state_before_start)?;
+    let backing = CommitSummariesBacking::try_new(&summaries)?;
     // The end version is the highest one, whichever end of the range's ordering it is at.
     let state_at_end = summaries
         .iter()
         .find(|summary| summary.version() == commit_range.end_version())
         .map(|summary| Arc::new(summary.table_state().clone()));
-    for summary in &summaries {
-        visit_summary(summary, context, visitor)?;
-    }
-    // The state becomes a handle only on success; on an error, it is dropped here.
+    // `summaries` and `backing` own everything that the records borrow until the callback
+    // returns.
+    visitor(context, unsafe { FfiSlice::new_unsafe(&backing.records) });
     Ok(state_at_end.map(Handle::from).into())
 }
 
-/// Converts `summary` to its C record and passes the record to `visitor`.
-fn visit_summary(
-    summary: &CommitSummary,
-    context: NullableCvoid,
-    visitor: CommitSummaryVisitor,
-) -> KernelResult<()> {
-    let state = summary.table_state();
-    let partition_columns: Vec<_> = state
-        .partition_columns()
-        .iter()
-        .map(|column| kernel_string_slice!(column))
-        .collect();
-    // `summary` outlives the entries that borrow its metrics.
-    let operation_metrics = summary
-        .operation_metrics()
-        .map(|metrics| unsafe { FfiStringMapEntry::from_map_unsafe(metrics) });
-    let schema_change_backing: Vec<_> = summary
-        .schema_changes()
-        .iter()
-        .map(SchemaChangeBacking::try_new)
-        .collect::<KernelResult<_>>()?;
-    let schema_changes: Vec<_> = schema_change_backing
-        .iter()
-        .map(SchemaChangeBacking::as_ffi)
-        .collect::<KernelResult<_>>()?;
-    // `summary` and the local arrays outlive the callback that borrows them.
-    let record = FfiCommitSummary {
-        version: summary.version(),
-        timestamp: summary.timestamp(),
-        partition_columns: unsafe { FfiSlice::new_unsafe(&partition_columns) },
-        partition_columns_changed: summary.partition_columns_changed(),
-        row_tracking_enabled: state.is_row_tracking_enabled(),
-        schema_changes: unsafe { FfiSlice::new_unsafe(&schema_changes) },
-        has_data_change: summary.has_data_change().into(),
-        num_added_files: summary.num_added_files().into(),
-        num_removed_files: summary.num_removed_files().into(),
-        operation: summary
-            .operation()
-            .map(|operation| kernel_string_slice!(operation))
-            .into(),
-        operation_metrics: operation_metrics
-            .as_deref()
-            .map(|entries| unsafe { FfiSlice::new_unsafe(entries) })
-            .into(),
-    };
-    visitor(context, &record);
-    Ok(())
+/// Owns the C-layout records of a list of summaries, and the arrays that the records address,
+/// while borrowing the summaries' payloads.
+struct CommitSummariesBacking<'a> {
+    records: Vec<FfiCommitSummary>,
+    /// Keeps the arrays that `records` address alive.
+    _summaries: Vec<SummaryBacking<'a>>,
+}
+
+impl<'a> CommitSummariesBacking<'a> {
+    fn try_new(summaries: &'a [CommitSummary]) -> KernelResult<Self> {
+        let summaries: Vec<_> = summaries
+            .iter()
+            .map(SummaryBacking::try_new)
+            .collect::<KernelResult<_>>()?;
+        Ok(Self {
+            records: summaries.iter().map(SummaryBacking::as_ffi).collect(),
+            _summaries: summaries,
+        })
+    }
+}
+
+/// Owns the arrays that the record of one summary addresses.
+struct SummaryBacking<'a> {
+    source: &'a CommitSummary,
+    partition_columns: Vec<KernelStringSlice>,
+    operation_metrics: Option<Vec<FfiStringMapEntry>>,
+    schema_changes: Vec<FfiSchemaChange>,
+    /// Keeps the paths and types that `schema_changes` address alive.
+    _schema_change_backing: Vec<SchemaChangeBacking<'a>>,
+}
+
+impl<'a> SummaryBacking<'a> {
+    fn try_new(source: &'a CommitSummary) -> KernelResult<Self> {
+        let backing: Vec<_> = source
+            .schema_changes()
+            .iter()
+            .map(SchemaChangeBacking::try_new)
+            .collect::<KernelResult<_>>()?;
+        let schema_changes = backing
+            .iter()
+            .map(SchemaChangeBacking::as_ffi)
+            .collect::<KernelResult<_>>()?;
+        let partition_columns = source.table_state().partition_columns();
+        Ok(Self {
+            source,
+            partition_columns: partition_columns
+                .iter()
+                .map(|column| kernel_string_slice!(column))
+                .collect(),
+            // The retained source reference keeps the borrowed map payloads alive.
+            operation_metrics: source
+                .operation_metrics()
+                .map(|metrics| unsafe { FfiStringMapEntry::from_map_unsafe(metrics) }),
+            schema_changes,
+            _schema_change_backing: backing,
+        })
+    }
+
+    /// Returns a record borrowing this backing storage and its source.
+    fn as_ffi(&self) -> FfiCommitSummary {
+        let state = self.source.table_state();
+        FfiCommitSummary {
+            version: self.source.version(),
+            timestamp: self.source.timestamp(),
+            partition_columns: unsafe { FfiSlice::new_unsafe(&self.partition_columns) },
+            partition_columns_changed: self.source.partition_columns_changed(),
+            row_tracking_enabled: state.is_row_tracking_enabled(),
+            schema_changes: unsafe { FfiSlice::new_unsafe(&self.schema_changes) },
+            has_data_change: self.source.has_data_change().into(),
+            num_added_files: self.source.num_added_files().into(),
+            num_removed_files: self.source.num_removed_files().into(),
+            operation: self
+                .source
+                .operation()
+                .map(|operation| kernel_string_slice!(operation))
+                .into(),
+            operation_metrics: self
+                .operation_metrics
+                .as_deref()
+                .map(|metrics| unsafe { FfiSlice::new_unsafe(metrics) })
+                .into(),
+        }
+    }
 }
 
 /// Owns what the record of one schema change addresses and the change does not hold itself.
@@ -469,8 +500,7 @@ mod tests {
     }
 
     /// Summarizes `range`, whose commits apply to `state` or, without one, start at version 0,
-    /// and releases `state`. Returns the result and a copy of every record that the visitor
-    /// received, in the order of the callbacks.
+    /// and releases `state`. Returns the result and what the visitor received.
     fn summarize(
         range: &Handle<SharedCommitRange>,
         engine: &Handle<SharedExternEngine>,
@@ -489,7 +519,7 @@ mod tests {
                         engine.shallow_copy(),
                         state.shallow_copy(),
                         context,
-                        copy_summary,
+                        copy_summaries,
                     );
                     free_table_state(state);
                     result
@@ -498,25 +528,27 @@ mod tests {
                     range.shallow_copy(),
                     engine.shallow_copy(),
                     context,
-                    copy_summary,
+                    copy_summaries,
                 ),
             }
         };
         (result, visits)
     }
 
-    /// Summarizes `range` like [`summarize`], which must succeed. Returns a copy of every record
-    /// that the visitor received and the state at the range's end version.
+    /// Summarizes `range` like [`summarize`], which must succeed. Returns a copy of what the
+    /// visitor received in its one call and the state at the range's end version.
     fn visit(
         range: &Handle<SharedCommitRange>,
         engine: &Handle<SharedExternEngine>,
         state: Option<Handle<SharedTableState>>,
     ) -> (Vec<VisitedSummary>, Handle<SharedTableState>) {
-        let (result, visits) = summarize(range, engine, state);
+        let (result, mut visits) = summarize(range, engine, state);
         let OptionalValue::Some(state_at_end) = ok_or_panic(result) else {
             panic!("a range with summaries has a state at its end version");
         };
-        (visits.summaries, state_at_end)
+        // The visitor receives every summary in a single call.
+        assert_eq!(visits.calls.len(), 1);
+        (visits.calls.remove(0), state_at_end)
     }
 
     fn version(state: &Handle<SharedTableState>) -> u64 {
@@ -570,10 +602,10 @@ mod tests {
         operation_metrics: Option<Vec<(String, String)>>,
     }
 
-    /// What a visitor received: a copy of the record of every call, in the order of the calls.
+    /// What a visitor received: a copy of the records of every call.
     #[derive(Default)]
     struct Visits {
-        summaries: Vec<VisitedSummary>,
+        calls: Vec<Vec<VisitedSummary>>,
     }
 
     fn string(slice: &KernelStringSlice) -> String {
@@ -602,27 +634,30 @@ mod tests {
         }
     }
 
-    /// Copies the summary of this call into the [`Visits`] that `context` points at.
-    extern "C" fn copy_summary(context: NullableCvoid, summary: *const FfiCommitSummary) {
+    /// Copies the summaries of this call into the [`Visits`] that `context` points at.
+    extern "C" fn copy_summaries(context: NullableCvoid, summaries: FfiSlice<FfiCommitSummary>) {
         let visits = unsafe { context.unwrap().cast::<Visits>().as_mut() };
-        let summary = unsafe { summary.as_ref() }.unwrap();
-        let schema_changes = unsafe { summary.schema_changes.as_ref() };
-        visits.summaries.push(VisitedSummary {
-            version: summary.version,
-            timestamp: summary.timestamp,
-            partition_columns: strings(&summary.partition_columns),
-            partition_columns_changed: summary.partition_columns_changed,
-            row_tracking_enabled: summary.row_tracking_enabled,
-            schema_changes: schema_changes.iter().map(visited_change).collect(),
-            has_data_change: option(&summary.has_data_change, |value| *value),
-            num_added_files: option(&summary.num_added_files, |value| *value),
-            num_removed_files: option(&summary.num_removed_files, |value| *value),
-            operation: option(&summary.operation, string),
-            operation_metrics: option(&summary.operation_metrics, |metrics| {
-                let entries = unsafe { metrics.as_ref() }.iter();
-                Vec::from_iter(entries.map(|entry| (string(&entry.key), string(&entry.value))))
-            }),
-        });
+        let mut visited = Vec::new();
+        for summary in unsafe { summaries.as_ref() } {
+            let schema_changes = unsafe { summary.schema_changes.as_ref() };
+            visited.push(VisitedSummary {
+                version: summary.version,
+                timestamp: summary.timestamp,
+                partition_columns: strings(&summary.partition_columns),
+                partition_columns_changed: summary.partition_columns_changed,
+                row_tracking_enabled: summary.row_tracking_enabled,
+                schema_changes: schema_changes.iter().map(visited_change).collect(),
+                has_data_change: option(&summary.has_data_change, |value| *value),
+                num_added_files: option(&summary.num_added_files, |value| *value),
+                num_removed_files: option(&summary.num_removed_files, |value| *value),
+                operation: option(&summary.operation, string),
+                operation_metrics: option(&summary.operation_metrics, |metrics| {
+                    let entries = unsafe { metrics.as_ref() }.iter();
+                    Vec::from_iter(entries.map(|entry| (string(&entry.key), string(&entry.value))))
+                }),
+            });
+        }
+        visits.calls.push(visited);
     }
 
     #[tokio::test]
@@ -756,7 +791,7 @@ mod tests {
 
         // THEN: no version precedes version 0, so that state cannot be the one before the range.
         // The call fails before it calls the visitor.
-        assert!(visits.summaries.is_empty());
+        assert!(visits.calls.is_empty());
         assert_extern_result_error_contains(
             with_state,
             FFIKernelError::CommitRangeError,
@@ -787,7 +822,7 @@ mod tests {
         let (without_state, visits) = summarize(&range, &engine, None);
 
         // The call fails before it calls the visitor.
-        assert!(visits.summaries.is_empty());
+        assert!(visits.calls.is_empty());
         assert_extern_result_error_contains(
             without_state,
             FFIKernelError::CommitRangeError,
@@ -809,9 +844,9 @@ mod tests {
         // WHEN: the range is summarized
         let (result, visits) = summarize(&range, &engine, Some(state_at(&engine, 0)));
 
-        // THEN: the whole range is validated before the first callback, so the visitor does not
-        // receive the summary of version 1 either
-        assert!(visits.summaries.is_empty());
+        // THEN: the call fails before it calls the visitor, which does not receive the summary
+        // of version 1 either
+        assert!(visits.calls.is_empty());
         assert_extern_result_error_contains(
             result,
             FFIKernelError::InvalidProtocolError,

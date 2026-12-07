@@ -139,7 +139,7 @@ success; on error, it drops the builder. The caller must pass the final returned
 With the `declarative-cdf-in-dev` feature, a range can also summarize its commits with
 `commit_range_visit_commit_summaries`, or with its `_from_version_zero` variant for a range that
 starts at version 0. Kernel reads the commits through a declarative plan, which the engine's plan
-executor runs, validates the whole range, and then calls the visitor once per summary.
+executor runs, validates the whole range, and then calls the visitor once with every summary.
 `commit_range_visit_commit_summaries` takes the table state before the range, which comes from
 `snapshot_table_state` or from the call for the range before; the `_from_version_zero` variant takes
 none. Both return the state at the range's end version. Release every table state with
