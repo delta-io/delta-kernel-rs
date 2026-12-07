@@ -46,10 +46,10 @@ use span-close timing.
 `CheckpointWriteReport` reports one `write_declarative_checkpoint` attempt through
 `DeclarativeCheckpointWriteCompleted` on success or `DeclarativeCheckpointWriteFailed` on error.
 The error channel converts the event without changing the report or the returned error. The report
-retains the failed stage and any partial state. Planning reuses `MetadataPlanningReport` and
-checkpoint lookup metrics; selected input sizes describe the plan, not measured reads. Optional
-stage times separate unattempted work from failed work. Total elapsed time includes hint handling
-and stops before report encoding and callback delivery.
+retains the failed stage and any partial state. Planning copies selected input sizes and the commit
+range from `MetadataPlanningReport` and retains checkpoint lookup metrics. Those input sizes describe
+the plan, not measured reads. Optional stage times separate unattempted work from failed work. Total
+elapsed time includes hint handling and stops before report encoding and callback delivery.
 
 Output counts and bytes appear only after result validation and survive hint failures or newer-hint
 skips. Hint payload size means prepared JSON bytes, not bytes confirmed written; skipped hints have

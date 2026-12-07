@@ -84,7 +84,7 @@ pub(super) fn record_checkpoint_text(
 pub(super) fn json_field<T: Serialize + ?Sized>(value: &T) -> Option<String> {
     serde_json::to_string(value)
         .map_err(|error| {
-            warn!(%error, "Failed to encode scan-plan metric field");
+            warn!(%error, "Failed to encode metric JSON field");
         })
         .ok()
 }

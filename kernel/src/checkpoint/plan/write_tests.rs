@@ -258,16 +258,15 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
         Some(snapshot.table_root().as_str())
     );
     assert!(report.ctx.correlation_id.is_none());
-    assert!(
-        [
-            report.planning_duration_ns,
-            report.execution_duration_ns,
-            report.validation_duration_ns,
-            report.hint_duration_ns,
-        ]
-        .into_iter()
-        .all(|duration| duration.is_some())
-    );
+    let stage_duration_ns = [
+        report.planning_duration_ns.unwrap(),
+        report.execution_duration_ns.unwrap(),
+        report.validation_duration_ns.unwrap(),
+        report.hint_duration_ns.unwrap(),
+    ]
+    .into_iter()
+    .sum::<u64>();
+    assert!(report.duration_ns >= stage_duration_ns);
     assert!(report.num_plan_nodes > 0);
     assert_eq!(report.total_json_bytes, Some(expected_commit_bytes));
     assert_eq!(report.total_parquet_bytes, Some(expected_checkpoint_bytes));
@@ -532,12 +531,20 @@ async fn checkpoint_report_retains_failed_input_checkpoint_lookup()
         .checkpoint_parts
         .first()
         .unwrap();
+    let expected_path =
+        crate::object_store::path::Path::from_url_path(input.location.location.path())?.to_string();
     engine.storage_handler().delete(&input.location.location)?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
     let reporter = Arc::new(CapturingReporter::default());
     let _guard = install_thread_local_metrics_reporter(reporter.clone());
     // WHEN: discovery cannot resolve the missing input checkpoint.
-    assert!(writer.write_declarative_checkpoint(&engine).is_err());
+    let error = writer.write_declarative_checkpoint(&engine).unwrap_err();
+    assert!(
+        matches!(&error, Error::Kernel(error)
+            if matches!(error.without_backtrace(), KernelError::FileNotFound(path)
+                if path == &expected_path)),
+        "expected missing input checkpoint {expected_path}, got {error}"
+    );
     // THEN: lookup metrics survive without constructing a planner or attempting execution.
     let events = checkpoint_write_events(&reporter);
     let [MetricEvent::DeclarativeCheckpointWriteFailed(report)] = events.as_slice() else {
