@@ -25,10 +25,9 @@ use crate::{FileMeta, KernelError, KernelResult};
 /// Plan node operators, grouped below by input arity. Each variant wraps a payload struct
 /// documenting that operator's semantics, invariants, and output shape.
 ///
-/// An operator that reshapes its rows carries a `schema` field holding its output schema. Sources,
-/// projections, and file scans take it from the caller. Aggregations, inner joins, and prefix sums
-/// derive it from their inputs when they are built. File writes emit [`FILE_META_SCHEMA`] followed
-/// by any configured statistics; see [`WriteParquet`].
+/// An operator that reshapes its rows (a source, projection, aggregation, inner join, or file
+/// scan) carries a `schema` field holding its output schema. File writes emit
+/// [`FILE_META_SCHEMA`] followed by any configured statistics; see [`WriteParquet`].
 /// The remaining operators inherit an input's schema; each payload's docs name which input.
 #[derive(Debug, Clone, Display, From)]
 #[strum(serialize_all = "snake_case")]
@@ -1525,7 +1524,6 @@ impl JoinKeyType {
 ///   SQL `IS NOT DISTINCT FROM`. Struct keys compare field by field with the same rule, and a
 ///   nested key under a NULL struct is NULL. To drop NULL keys as SQL `=` does, filter them out
 ///   before the join.
-/// - Key columns from both sides stay in the output.
 ///
 /// # Implementation Contract
 ///
@@ -1555,7 +1553,6 @@ impl JoinKeyType {
 #[derive(Debug, Clone)]
 pub struct InnerJoin {
     pub keys: Vec<JoinKey>,
-    /// Probe input schema followed by the build input schema.
     pub schema: SchemaRef,
 }
 

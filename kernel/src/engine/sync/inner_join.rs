@@ -12,7 +12,7 @@ use crate::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
 use crate::arrow::row::OwnedRow;
 use crate::engine::arrow_conversion::TryFromKernel as _;
 use crate::engine::arrow_expression::extract_column;
-use crate::engine::arrow_utils::{coerce_columns_to_schema, fix_record_batch_nested_null_masks};
+use crate::engine::arrow_utils::coerce_columns_to_schema;
 use crate::expressions::ColumnName;
 use crate::plans::ir::nodes::InnerJoin;
 use crate::schema::StructType;
@@ -85,22 +85,20 @@ fn index_rows_by_key(
 
 /// Encodes the `keys` of each row of `batch` so that NULL keys compare equal.
 ///
-/// Arrow does not fold a struct's NULLs into its children, so the parent NULLs are pushed down
-/// first: a nested key under a NULL struct is then NULL. Each key is cast to its type in
-/// `join_schema`, so both inputs encode keys with the same Arrow layout.
+/// Each key is cast to its type in `join_schema`, so both inputs encode keys with the same Arrow
+/// layout.
 fn encode_keys(
     batch: &RecordBatch,
     keys: &[ColumnName],
     join_schema: &StructType,
 ) -> KernelResult<Vec<OwnedRow>> {
-    let batch = fix_record_batch_nested_null_masks(batch.clone())?;
     let options = CastOptions {
         safe: false,
         ..Default::default()
     };
     let mut key_arrays = Vec::with_capacity(keys.len());
     for key in keys {
-        let array = extract_column(&batch, key.path())?;
+        let array = extract_column(batch, key.path())?;
         let key_type = ArrowDataType::try_from_kernel(join_schema.field_at(key)?.data_type())?;
         key_arrays.push(cast_with_options(&array, &key_type, &options)?);
     }
@@ -282,17 +280,28 @@ mod tests {
         let paths = Arc::new(StringArray::from(vec!["a", "b", "c"])) as ArrayRef;
         let add_validity = Some(NullBuffer::from(vec![true, true, false]));
         let add = StructArray::try_new(add_fields, vec![paths], add_validity)?;
-        let probe_batch = batch(&probe_schema, vec![Arc::new(add)]);
-        let build_batch = build(&[Some("b"), Some("c"), None], &["x", "y", "z"]);
-        let join = InnerJoin::try_new(
-            &probe_schema,
-            &build_schema(),
-            [column_name!("add.path")],
-            [column_name!("file")],
+        let scoped = SyncPlanExecutor::default().get_scoped();
+        let probe_ref = scoped.create_ref(
+            "probe",
+            probe_schema.clone(),
+            batch(&probe_schema, vec![Arc::new(add)]),
         )?;
+        let build_batch = build(&[Some("b"), Some("c"), None], &["x", "y", "z"]);
+        let build_ref = scoped.create_ref("build", build_schema(), build_batch)?;
+        let plan = PlanBuilder::relation_source(probe_ref)
+            .inner_join(
+                PlanBuilder::relation_source(build_ref),
+                [column_name!("add.path")],
+                [column_name!("file")],
+            )?
+            .build()?;
 
-        // WHEN: the join runs.
-        let output = eval_inner_join(&join, &[probe_batch], &[build_batch])?;
+        // WHEN: the executor runs the plan, which applies parent NULLs to nested columns.
+        let output = scoped
+            .execute_op(Operation::QueryPlan(plan))?
+            .into_data()?
+            .map(|data| data.try_into_record_batch())
+            .collect::<KernelResult<Vec<_>>>()?;
 
         // THEN: the key under the NULL struct is NULL, so it matches the NULL build key, not `c`.
         let expected = "\
