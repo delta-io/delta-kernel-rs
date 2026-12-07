@@ -1396,8 +1396,8 @@ pub struct SemiJoin {
     pub keys: Vec<JoinKey>,
 }
 
-/// A probe column and a build column of a [`SemiJoin`] that are compared for equality. Both
-/// columns have the same [`JoinKeyType`], which [`JoinKey::try_new`] checks.
+/// A probe column and a build column of a [`SemiJoin`] or [`InnerJoin`] that are compared for
+/// equality. Both columns have the same [`JoinKeyType`], which [`JoinKey::try_new`] checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JoinKey {
     probe: ColumnName,
@@ -1509,25 +1509,22 @@ impl JoinKeyType {
 
 /// Joins two inputs one to one on equal keys.
 ///
-/// The child nodes are `[left, right]` in this order, so `inputs.len() == 2`. The join emits one
-/// row for each key present on both sides, built from the left row followed by the right row. This
-/// is analogous to a SQL `INNER JOIN` on unique keys.
+/// The child nodes are `[probe, build]` in this order, so `inputs.len() == 2`. The join emits one
+/// row for each key present on both sides, built from the probe row followed by the build row.
+/// This is analogous to a SQL `INNER JOIN` on unique keys.
 ///
-/// The output `schema` lists all left fields followed by all right fields.
+/// The output `schema` lists all probe fields followed by all build fields.
 /// [`InnerJoin::try_new`] derives it and rejects inputs that share a top-level field name
 /// (case-insensitive), so callers project away or rename clashing columns first.
 ///
 /// # Key semantics
 ///
-/// - Keys match pairwise: `left_keys[i]` is compared with `right_keys[i]`. Key columns may be
-///   nested inside structs. Each key must have a primitive type, and paired keys must have the same
-///   type.
+/// - A probe row matches a build row when the two columns of every [`JoinKey`] are equal.
 /// - Keys compare with SQL equality (`=`): a row whose key has a NULL part never matches, even a
-///   NULL key on the other side. A nested key is NULL when its leaf or any struct on its path is
-///   NULL. Such rows are dropped from the output. To match keys with nullable parts, such as a
-///   deletion vector id that is NULL for files without one, project the NULLs to a non-NULL value
-///   first.
-/// - Float keys are normalized as in Spark: `0.0` matches `-0.0`, and all NaNs match each other.
+///   NULL key on the other side. A key has a NULL part when its column, any struct on its path, or
+///   any field within a struct key is NULL. Such rows are dropped from the output. To match keys
+///   with nullable parts, such as a deletion vector id that is NULL for files without one, project
+///   the NULLs to a non-NULL value first.
 /// - Key columns from both sides stay in the output.
 ///
 /// # Implementation Contract
@@ -1540,9 +1537,9 @@ impl JoinKeyType {
 /// # Example
 ///
 /// ```text
-/// InnerJoin { left_keys: ["path"], right_keys: ["file"] }
+/// InnerJoin { keys: [JoinKey { probe: "path", build: "file", key_type: String }] }
 ///
-/// left                right
+/// probe               build
 /// path | size         file | dv
 /// -----+-----         -----+----
 ///  a   |  10           b   | x
@@ -1556,56 +1553,43 @@ impl JoinKeyType {
 /// ```
 #[derive(Debug, Clone)]
 pub struct InnerJoin {
-    /// Key columns of the left input.
-    pub left_keys: Vec<ColumnName>,
-    /// Key columns of the right input, matched pairwise with [`Self::left_keys`].
-    pub right_keys: Vec<ColumnName>,
-    /// Left input schema followed by the right input schema.
+    pub keys: Vec<JoinKey>,
+    /// Probe input schema followed by the build input schema.
     pub schema: SchemaRef,
 }
 
 impl InnerJoin {
-    /// Builds an [`InnerJoin`] of `left_schema` and `right_schema` on the paired keys.
+    /// Builds an [`InnerJoin`] of `probe_schema` and `build_schema` on the paired keys.
     ///
     /// # Errors
     ///
-    /// Returns [`KernelError::Schema`] if no keys are given, the key counts differ, a key is absent
-    /// from its input schema, a key is not primitive, paired keys have different types, or both
-    /// inputs have a top-level field with the same name (case-insensitive).
+    /// Returns an error if no keys are given, the key counts differ, a key does not form a
+    /// [`JoinKey`], or both inputs have a top-level field with the same name (case-insensitive).
     pub fn try_new(
-        left_schema: &StructType,
-        right_schema: &StructType,
-        left_keys: impl IntoIterator<Item = ColumnName>,
-        right_keys: impl IntoIterator<Item = ColumnName>,
+        probe_schema: &StructType,
+        build_schema: &StructType,
+        probe_keys: impl IntoIterator<Item = ColumnName>,
+        build_keys: impl IntoIterator<Item = ColumnName>,
     ) -> KernelResult<Self> {
-        let left_keys = Vec::from_iter(left_keys);
-        let right_keys = Vec::from_iter(right_keys);
-        if left_keys.is_empty() {
+        let probe_keys = Vec::from_iter(probe_keys);
+        let build_keys = Vec::from_iter(build_keys);
+        if probe_keys.is_empty() {
             return Err(KernelError::schema("inner join: requires at least one key"));
         }
-        if left_keys.len() != right_keys.len() {
+        if probe_keys.len() != build_keys.len() {
             return Err(KernelError::schema(format!(
-                "inner join: {} left key(s) {left_keys:?} but {} right key(s) {right_keys:?}",
-                left_keys.len(),
-                right_keys.len(),
+                "inner join: {} probe key(s) {probe_keys:?} but {} build key(s) {build_keys:?}",
+                probe_keys.len(),
+                build_keys.len(),
             )));
         }
-        for (left_key, right_key) in left_keys.iter().zip(&right_keys) {
-            let left_type = key_type(left_schema, left_key, "left")?;
-            let right_type = key_type(right_schema, right_key, "right")?;
-            if left_type != right_type {
-                return Err(KernelError::schema(format!(
-                    "inner join: left key `{left_key}` has type {left_type} but right key \
-                     `{right_key}` has type {right_type}"
-                )));
-            }
-        }
-        let schema = Arc::new(left_schema.add(right_schema.fields().cloned())?);
-        Ok(Self {
-            left_keys,
-            right_keys,
-            schema,
-        })
+        let keys = probe_keys
+            .into_iter()
+            .zip(build_keys)
+            .map(|(probe, build)| JoinKey::try_new(probe, build, probe_schema, build_schema))
+            .collect::<KernelResult<_>>()?;
+        let schema = Arc::new(probe_schema.add(build_schema.fields().cloned())?);
+        Ok(Self { keys, schema })
     }
 }
 
@@ -1644,27 +1628,6 @@ impl InnerJoin {
 /// ```
 #[derive(Debug, Clone)]
 pub struct UnionAll;
-
-/// Returns the primitive type of the `key` column in `schema`. `side` names the join input in
-/// errors.
-fn key_type<'a>(
-    schema: &'a StructType,
-    key: &ColumnName,
-    side: &str,
-) -> KernelResult<&'a PrimitiveType> {
-    let field = schema.field_at(key).map_err(|_| {
-        KernelError::schema(format!(
-            "inner join: {side} key `{key}` not found, schema has {:?}",
-            Vec::from_iter(schema.fields().map(|f| f.name())),
-        ))
-    })?;
-    match field.data_type() {
-        DataType::Primitive(primitive) => Ok(primitive),
-        other => Err(KernelError::schema(format!(
-            "inner join: {side} key `{key}` has type {other}, keys must have a primitive type"
-        ))),
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -1964,15 +1927,15 @@ mod tests {
     }
 
     #[test]
-    fn inner_join_schema_keeps_left_then_right_fields() {
-        let left = schema! {
+    fn inner_join_schema_keeps_probe_then_build_fields() {
+        let probe = schema! {
             not_null "add": (schema! { not_null "path": STRING, nullable "size": LONG }),
         };
-        let right = schema! { nullable "file": STRING, nullable "dv": STRING };
+        let build = schema! { nullable "file": STRING, nullable "dv": STRING };
 
         let join = InnerJoin::try_new(
-            &left,
-            &right,
+            &probe,
+            &build,
             [column_name!("add.path")],
             [column_name!("file")],
         )
@@ -1988,11 +1951,11 @@ mod tests {
 
     #[test]
     fn inner_join_rejects_field_names_that_differ_only_in_case() {
-        let left = schema! { not_null "path": STRING };
-        let right = schema! { not_null "PATH": STRING };
+        let probe = schema! { not_null "path": STRING };
+        let build = schema! { not_null "PATH": STRING };
         let result = InnerJoin::try_new(
-            &left,
-            &right,
+            &probe,
+            &build,
             [column_name!("path")],
             [column_name!("PATH")],
         );

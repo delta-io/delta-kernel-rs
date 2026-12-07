@@ -20,9 +20,9 @@ use crate::expressions::{
     UnaryPredicate, UnaryPredicateOp, VariadicExpression, VariadicExpressionOp,
 };
 use crate::plans::ir::nodes::{
-    Agg, Aggregate, DynamicScan, FileType, Filter, InnerJoin, JoinKey, JoinKeyField, JoinKeyType, Operator,
-    PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, Values, WriteJson,
-    WriteParquet,
+    Agg, Aggregate, DynamicScan, FileType, Filter, InnerJoin, JoinKey, JoinKeyField, JoinKeyType,
+    Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, Values,
+    WriteJson, WriteParquet,
 };
 use crate::plans::ir::plan::{Plan, PlanNode};
 use crate::plans::{IoOperation, Operation};
@@ -383,8 +383,7 @@ impl From<&JoinKeyField> for proto_plan::JoinKeyField {
 impl From<&InnerJoin> for proto_plan::InnerJoinNode {
     fn from(node: &InnerJoin) -> Self {
         proto_plan::InnerJoinNode {
-            left_keys: convert_vec(&node.left_keys),
-            right_keys: convert_vec(&node.right_keys),
+            keys: convert_vec(&node.keys),
             schema: Some(node.schema.as_ref().into()),
         }
     }
@@ -1202,9 +1201,9 @@ mod tests {
     };
     use crate::mumbling::tests::encode_positions;
     use crate::plans::ir::nodes::{
-        Agg, Aggregate, DynamicScan, FILE_META_SCHEMA, FileType, Filter, InnerJoin, JoinKey, JoinKeyField,
-        JoinKeyType, Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet,
-        SemiJoin, StatsAgg, UnionAll, Values, WriteJson, WriteParquet,
+        Agg, Aggregate, DynamicScan, FILE_META_SCHEMA, FileType, Filter, InnerJoin, JoinKey,
+        JoinKeyField, JoinKeyType, Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson,
+        ScanParquet, SemiJoin, StatsAgg, UnionAll, Values, WriteJson, WriteParquet,
     };
     use crate::plans::ir::plan::{Plan, PlanNode};
     use crate::plans::proto::expressions::expression::Kind as ExprKind;
@@ -1556,11 +1555,7 @@ mod tests {
         "semi_join"
     )]
     #[case(
-        Operator::InnerJoin(InnerJoin {
-            left_keys: vec![],
-            right_keys: vec![],
-            schema: sample_schema(),
-        }),
+        Operator::InnerJoin(InnerJoin { keys: vec![], schema: sample_schema() }),
         "inner_join"
     )]
     #[case(
@@ -1976,25 +1971,27 @@ mod tests {
     }
 
     #[test]
-    fn from_inner_join() {
-        let left = schema! { not_null "path": STRING, nullable "size": LONG };
-        let right = schema! { not_null "file": STRING, nullable "dv": STRING };
+    fn from_inner_join() -> KernelResult<()> {
+        let probe = schema! { not_null "path": STRING, nullable "size": LONG };
+        let build = schema! { not_null "file": STRING, nullable "dv": STRING };
         let node = InnerJoin::try_new(
-            &left,
-            &right,
+            &probe,
+            &build,
             [column_name!("path")],
             [column_name!("file")],
-        )
-        .unwrap();
+        )?;
 
         let proto = proto_plan::InnerJoinNode::from(&node);
 
-        let left_keys = Vec::from_iter(proto.left_keys.iter().map(|key| key.path.clone()));
-        let right_keys = Vec::from_iter(proto.right_keys.iter().map(|key| key.path.clone()));
-        let schema = StructType::try_from(proto.schema.unwrap()).unwrap();
-        assert_eq!(left_keys, [["path"]]);
-        assert_eq!(right_keys, [["file"]]);
+        let expected_key = proto_plan::JoinKey {
+            probe: Some((&column_name!("path")).into()),
+            build: Some((&column_name!("file")).into()),
+            key_type: Some(proto_join_key_primitive(JoinKeyPrimitive::String)),
+        };
+        let schema = StructType::try_from(proto.schema.unwrap())?;
+        assert_eq!(proto.keys, [expected_key]);
         assert_eq!(schema, *node.schema);
+        Ok(())
     }
 
     #[rstest]

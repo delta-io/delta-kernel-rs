@@ -204,9 +204,8 @@ message SemiJoinNode {
 }
 
 message InnerJoinNode {
-  repeated delta.kernel.expressions.ColumnName left_keys = 1;
-  repeated delta.kernel.expressions.ColumnName right_keys = 2;
-  delta.kernel.schema.StructType schema = 3;
+  repeated JoinKey keys = 1;
+  delta.kernel.schema.StructType schema = 2;
 }
 
 message PrefixSumNode {

@@ -43,9 +43,9 @@ use delta_kernel_derive::internal_api;
 use url::Url;
 
 use super::ir::nodes::{
-    Aggregate, AggregateBuilder, DynamicScan, FILE_META_SCHEMA, FileType, Filter, InnerJoin, JoinKey,
-    Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, UnionAll,
-    Values, WriteJson, WriteParquet,
+    Aggregate, AggregateBuilder, DynamicScan, FILE_META_SCHEMA, FileType, Filter, InnerJoin,
+    JoinKey, Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin,
+    UnionAll, Values, WriteJson, WriteParquet,
 };
 use super::ir::plan::{Plan, PlanNode};
 use crate::expressions::{
@@ -711,9 +711,9 @@ impl PlanBuilder {
         Ok(Self::present(schema, node, vec![probe, build]))
     }
 
-    /// Inner join: emit one row per non-NULL key present in both `self` (left) and `right`, holding
-    /// the left columns followed by the right columns. Inputs are recorded as `[left, right]`. See
-    /// [`InnerJoin`] for the unique-key contract and NULL key semantics.
+    /// Inner join: emit one row per non-NULL key present in both `self` (probe) and `build`,
+    /// holding the probe columns followed by the build columns. Inputs are recorded as
+    /// `[probe, build]`. See [`InnerJoin`] for the unique-key contract and NULL key semantics.
     ///
     /// Joining with an absent input yields an absent result with the joined schema.
     ///
@@ -739,15 +739,19 @@ impl PlanBuilder {
     /// ```
     pub fn inner_join(
         self,
-        right: PlanBuilder,
-        left_keys: impl IntoIterator<Item = ColumnName>,
-        right_keys: impl IntoIterator<Item = ColumnName>,
+        build: PlanBuilder,
+        probe_keys: impl IntoIterator<Item = ColumnName>,
+        build_keys: impl IntoIterator<Item = ColumnName>,
     ) -> KernelResult<Self> {
-        let join = InnerJoin::try_new(self.schema(), right.schema(), left_keys, right_keys)?;
+        let probe_keys = Vec::from_iter(probe_keys);
+        let build_keys = Vec::from_iter(build_keys);
+        check_columns_resolve(self.schema(), &probe_keys, "inner join probe")?;
+        check_columns_resolve(build.schema(), &build_keys, "inner join build")?;
+        let join = InnerJoin::try_new(self.schema(), build.schema(), probe_keys, build_keys)?;
         let schema = Arc::clone(&join.schema);
-        match (self.0, right.0) {
-            (PlanBuilderRoot::Present(left), PlanBuilderRoot::Present(right)) => {
-                Ok(Self::present(schema, join, vec![left, right]))
+        match (self.0, build.0) {
+            (PlanBuilderRoot::Present(probe), PlanBuilderRoot::Present(build)) => {
+                Ok(Self::present(schema, join, vec![probe, build]))
             }
             _ => Ok(Self::absent(schema)),
         }
@@ -1331,9 +1335,9 @@ mod tests {
         absent_src().semi_join(vals(id_schema()), [column_name!("id")], [column_name!("id")]))]
     #[case::anti_join_absent_probe(
         absent_src().anti_join(vals(id_schema()), [column_name!("id")], [column_name!("id")]))]
-    #[case::inner_join_absent_left(
+    #[case::inner_join_absent_probe(
         absent_src().inner_join(vals(key_schema()), [column_name!("id")], [column_name!("key")]))]
-    #[case::inner_join_absent_right(vals(id_schema())
+    #[case::inner_join_absent_build(vals(id_schema())
         .inner_join(absent_over(key_schema()), [column_name!("id")], [column_name!("key")]))]
     #[case::union_all_of_absent(PlanBuilder::union_all([absent_src(), absent_src()]))]
     fn collapses_to_absent(#[case] builder: KernelResult<PlanBuilder>) -> KernelResult<()> {
@@ -1678,16 +1682,16 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn inner_join_appends_right_schema(
-        #[values(false, true)] right_absent: bool,
+    fn inner_join_appends_build_schema(
+        #[values(false, true)] build_absent: bool,
     ) -> KernelResult<()> {
-        let right = if right_absent {
+        let build = if build_absent {
             absent_over(key_schema())
         } else {
             vals(key_schema())
         };
         let joined =
-            vals(id_schema()).inner_join(right, [column_name!("id")], [column_name!("key")])?;
+            vals(id_schema()).inner_join(build, [column_name!("id")], [column_name!("key")])?;
         let expected_schema = schema_ref! { nullable "id": STRING, nullable "key": STRING };
         assert_eq!(joined.schema(), &expected_schema);
         Ok(())
@@ -1707,8 +1711,8 @@ mod tests {
         let Operator::InnerJoin(node) = &plan.nodes[2].op else {
             panic!("expected InnerJoin");
         };
-        assert_eq!(node.left_keys, [column_name!("id")]);
-        assert_eq!(node.right_keys, [column_name!("key")]);
+        let keys = Vec::from_iter(node.keys.iter().map(|key| (key.probe(), key.build())));
+        assert_eq!(keys, [(&column_name!("id"), &column_name!("key"))]);
         Ok(())
     }
 
@@ -1961,20 +1965,20 @@ mod tests {
         || absent_over(schema_ref! { nullable "k": FLOAT }).semi_join(
             vals(schema_ref! { nullable "k": FLOAT }), [column_name!("k")], [column_name!("k")]))]
     // inner-join keys and output schema
-    #[case::inner_join_unknown_left_key("left key `nope` not found",
+    #[case::inner_join_unknown_probe_key("inner join probe: column `nope`",
         || vals(id_schema()).inner_join(vals(key_schema()), [column_name!("nope")], [column_name!("key")]))]
-    #[case::inner_join_unknown_right_key("right key `nope` not found",
+    #[case::inner_join_unknown_build_key("inner join build: column `nope`",
         || vals(id_schema()).inner_join(vals(key_schema()), [column_name!("id")], [column_name!("nope")]))]
-    #[case::inner_join_key_arity("1 left key(s)",
+    #[case::inner_join_key_arity("1 probe key(s)",
         || vals(id_schema()).inner_join(vals(key_schema()), [column_name!("id")], [column_name!("key"), column_name!("key")]))]
     #[case::inner_join_no_keys("at least one key",
         || vals(id_schema()).inner_join(vals(key_schema()), [], []))]
-    #[case::inner_join_key_type_mismatch("has type string but right key `x` has type long",
+    #[case::inner_join_key_type_mismatch("key types must match exactly",
         || vals(id_schema()).inner_join(vals(x_schema()), [column_name!("id")], [column_name!("x")]))]
-    #[case::inner_join_non_primitive_key("keys must have a primitive type", || {
-        let left = schema_ref! { nullable "add": (schema! { nullable "path": STRING }) };
-        let right = schema_ref! { nullable "file": (schema! { nullable "path": STRING }) };
-        vals(left).inner_join(vals(right), [column_name!("add")], [column_name!("file")])
+    #[case::inner_join_unsupported_key_type("double is not a supported join key type", || {
+        let probe = schema_ref! { nullable "a": DOUBLE };
+        let build = schema_ref! { nullable "b": DOUBLE };
+        vals(probe).inner_join(vals(build), [column_name!("a")], [column_name!("b")])
     })]
     #[case::inner_join_duplicate_output_name("Duplicate field name",
         || vals(id_schema()).inner_join(vals(id_schema()), [column_name!("id")], [column_name!("id")]))]
