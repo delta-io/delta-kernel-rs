@@ -147,6 +147,10 @@ functions are omitted because their ownership requirement is covered by the asso
 
 ### ABI and representation gaps
 
+- Native `MetricContext` table identity fields are not exposed by Java metric events. The adapter
+  preserves operation and correlation IDs; absent and empty correlation IDs both appear as an empty
+  Java string.
+
 - Kernel's year-month and day-time interval qualifiers are erased by the pinned FFI schema
   visitor callbacks. Unified Kernel exposes their full-range primitive types; checkpoint schema
   JSON and snapshot-hint schema JSON retain the original qualifiers. Interval scalar constructors

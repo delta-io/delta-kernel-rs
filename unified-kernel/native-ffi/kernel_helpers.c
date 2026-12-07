@@ -1661,6 +1661,12 @@ enum MetricCallbackState {
 
 static _Atomic enum MetricCallbackState callback_state = MetricCallbacksUnregistered;
 
+static KernelStringSlice metric_correlation_id(const MetricContext* ctx) {
+  return ctx->correlation_id.tag == SomeKernelStringSlice
+             ? ctx->correlation_id.some
+             : (KernelStringSlice){0};
+}
+
 static void kernel_metrics_trampoline(struct MetricEvent event) {
   if (atomic_load_explicit(&callback_state, memory_order_acquire) != MetricCallbacksRegistered) {
     return;
@@ -1672,43 +1678,43 @@ static void kernel_metrics_trampoline(struct MetricEvent event) {
       callbacks.log_segment_load_success(metric->table_type, metric->load_type, metric->duration_ns,
                                          metric->num_commit_files, metric->num_checkpoint_files,
                                          metric->num_compaction_files, metric->has_crc ? 1 : 0,
-                                         metric->crc_versions_behind, &metric->operation_id,
-                                         metric->correlation_id.ptr, metric->correlation_id.len);
+                                         metric->crc_versions_behind, &metric->ctx.operation_id,
+                                         metric_correlation_id(&metric->ctx).ptr, metric_correlation_id(&metric->ctx).len);
       return;
     }
     case MetricEventLogSegmentLoadFailure: {
       const LogSegmentLoadFailure* metric = &event.log_segment_load_failure;
       callbacks.log_segment_load_failure(metric->table_type, metric->load_type, metric->duration_ns,
-                                         &metric->operation_id, metric->correlation_id.ptr,
-                                         metric->correlation_id.len);
+                                         &metric->ctx.operation_id, metric_correlation_id(&metric->ctx).ptr,
+                                         metric_correlation_id(&metric->ctx).len);
       return;
     }
     case MetricEventProtocolMetadataLoadSuccess: {
       const ProtocolMetadataLoadSuccess* metric = &event.protocol_metadata_load_success;
       callbacks.protocol_metadata_load_success(
           metric->table_type, metric->load_type, metric->source, metric->duration_ns,
-          &metric->operation_id, metric->correlation_id.ptr, metric->correlation_id.len);
+          &metric->ctx.operation_id, metric_correlation_id(&metric->ctx).ptr, metric_correlation_id(&metric->ctx).len);
       return;
     }
     case MetricEventProtocolMetadataLoadFailure: {
       const ProtocolMetadataLoadFailure* metric = &event.protocol_metadata_load_failure;
       callbacks.protocol_metadata_load_failure(
-          metric->table_type, metric->load_type, metric->duration_ns, &metric->operation_id,
-          metric->correlation_id.ptr, metric->correlation_id.len);
+          metric->table_type, metric->load_type, metric->duration_ns, &metric->ctx.operation_id,
+          metric_correlation_id(&metric->ctx).ptr, metric_correlation_id(&metric->ctx).len);
       return;
     }
     case MetricEventSnapshotBuildSuccess: {
       const SnapshotBuildSuccess* metric = &event.snapshot_build_success;
       callbacks.snapshot_build_success(metric->table_type, metric->load_type, metric->duration_ns,
-                                       metric->version, &metric->operation_id,
-                                       metric->correlation_id.ptr, metric->correlation_id.len);
+                                       metric->version, &metric->ctx.operation_id,
+                                       metric_correlation_id(&metric->ctx).ptr, metric_correlation_id(&metric->ctx).len);
       return;
     }
     case MetricEventSnapshotBuildFailure: {
       const SnapshotBuildFailure* metric = &event.snapshot_build_failure;
       callbacks.snapshot_build_failure(metric->table_type, metric->load_type, metric->duration_ns,
-                                       &metric->operation_id, metric->correlation_id.ptr,
-                                       metric->correlation_id.len);
+                                       &metric->ctx.operation_id, metric_correlation_id(&metric->ctx).ptr,
+                                       metric_correlation_id(&metric->ctx).len);
       return;
     }
     case MetricEventTransactionCommitSuccess: {
@@ -1728,13 +1734,13 @@ static void kernel_metrics_trampoline(struct MetricEvent event) {
       const DomainMetadataLoadSuccess* metric = &event.domain_metadata_load_success;
       callbacks.domain_metadata_load_success(
           metric->from_cache ? 1 : 0, metric->num_domains_returned, metric->duration_ns,
-          &metric->operation_id, metric->correlation_id.ptr, metric->correlation_id.len);
+          &metric->ctx.operation_id, metric_correlation_id(&metric->ctx).ptr, metric_correlation_id(&metric->ctx).len);
       return;
     }
     case MetricEventDomainMetadataLoadFailure:
-      callbacks.domain_metadata_load_failure(&event.domain_metadata_load_failure.operation_id,
-                                             event.domain_metadata_load_failure.correlation_id.ptr,
-                                             event.domain_metadata_load_failure.correlation_id.len);
+      callbacks.domain_metadata_load_failure(&event.domain_metadata_load_failure.ctx.operation_id,
+                                             metric_correlation_id(&event.domain_metadata_load_failure.ctx).ptr,
+                                             metric_correlation_id(&event.domain_metadata_load_failure.ctx).len);
       return;
     case MetricEventSetTransactionLoadSuccess: {
       const SetTransactionLoadSuccess* metric = &event.set_transaction_load_success;
@@ -1774,20 +1780,20 @@ static void kernel_metrics_trampoline(struct MetricEvent event) {
       callbacks.last_checkpoint_read_completed(
           event.last_checkpoint_read_completed.outcome,
           event.last_checkpoint_read_completed.duration_ns,
-          &event.last_checkpoint_read_completed.operation_id,
-          event.last_checkpoint_read_completed.correlation_id.ptr,
-          event.last_checkpoint_read_completed.correlation_id.len);
+          &event.last_checkpoint_read_completed.ctx.operation_id,
+          metric_correlation_id(&event.last_checkpoint_read_completed.ctx).ptr,
+          metric_correlation_id(&event.last_checkpoint_read_completed.ctx).len);
       return;
     case MetricEventCrcReadSuccess: {
       const CrcReadSuccess* metric = &event.crc_read_success;
-      callbacks.crc_read_success(metric->bytes_read, metric->duration_ns, &metric->operation_id,
-                                 metric->correlation_id.ptr, metric->correlation_id.len);
+      callbacks.crc_read_success(metric->bytes_read, metric->duration_ns, &metric->ctx.operation_id,
+                                 metric_correlation_id(&metric->ctx).ptr, metric_correlation_id(&metric->ctx).len);
       return;
     }
     case MetricEventCrcReadFailure:
-      callbacks.crc_read_failure(&event.crc_read_failure.operation_id,
-                                 event.crc_read_failure.correlation_id.ptr,
-                                 event.crc_read_failure.correlation_id.len);
+      callbacks.crc_read_failure(&event.crc_read_failure.ctx.operation_id,
+                                 metric_correlation_id(&event.crc_read_failure.ctx).ptr,
+                                 metric_correlation_id(&event.crc_read_failure.ctx).len);
       return;
     case MetricEventJsonReadCompleted: {
       const JsonReadCompleted* metric = &event.json_read_completed;
@@ -1807,16 +1813,16 @@ static void kernel_metrics_trampoline(struct MetricEvent event) {
           metric->selected_add_files_bytes, metric->num_remove_files_seen_from_delta_files,
           metric->num_non_file_actions, metric->num_predicate_filtered, metric->peak_hash_set_size,
           metric->dedup_visitor_time_ns, metric->action_transform_time_ns,
-          metric->predicate_eval_time_ns, &metric->operation_id, metric->correlation_id.ptr,
-          metric->correlation_id.len);
+          metric->predicate_eval_time_ns, &metric->ctx.operation_id, metric_correlation_id(&metric->ctx).ptr,
+          metric_correlation_id(&metric->ctx).len);
       return;
     }
     case MetricEventScanPlanGenerationCompleted: {
       const ScanPlanReport* metric = &event.scan_plan_generation_completed;
       callbacks.scan_plan_generation_completed(
           metric->outcome, metric->duration_ns, metric->num_plan_nodes, metric->total_json_bytes,
-          metric->total_parquet_bytes, &metric->operation_id, metric->correlation_id.ptr,
-          metric->correlation_id.len);
+          metric->total_parquet_bytes, &metric->ctx.operation_id, metric_correlation_id(&metric->ctx).ptr,
+          metric_correlation_id(&metric->ctx).len);
       return;
     }
     case MetricEventStorageListCompleted: {
