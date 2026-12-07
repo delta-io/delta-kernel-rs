@@ -33,7 +33,7 @@ use crate::row_tracking::{RowTrackingDomainMetadata, RowTrackingVisitor};
 use crate::scan::data_skipping::stats_schema::schema_with_all_fields_nullable;
 use crate::scan::log_replay::{CLUSTERING_PROVIDER_NAME, STATS_PARSED_NAME, TAGS_NAME};
 use crate::scan::scan_row_schema;
-use crate::schema::{ArrayType, SchemaRef, schema_ref};
+use crate::schema::{ArrayType, schema_ref};
 use crate::table_features::TableFeature;
 use crate::utils::require;
 use crate::{
@@ -146,35 +146,6 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
             committer_duration,
             Self::compute_file_stats,
         )
-    }
-
-    /// Set the content of the commitInfo action for this transaction. Note that kernel will
-    /// _always_ write a commitInfo, this function simply allows engines to add their own data
-    /// into that action if they wish. Kernel overrides the following fields if they are set in
-    /// `engine_commit_info`, so connectors should not set them:
-    ///
-    /// - `timestamp`
-    /// - `inCommitTimestamp`
-    /// - `operation`
-    /// - `operationParameters`
-    /// - `operationMetrics`
-    /// - `kernelVersion`
-    /// - `isBlindAppend`
-    /// - `engineInfo`
-    /// - `txnId`
-    /// - `dataChange` and `lastManifestCommit` (adaptiveMetadata)
-    ///
-    /// Kernel merges the following field if it is set:
-    ///
-    /// - `tags`: When a connector tag has the same key as a Kernel-provided tag, Kernel's value
-    ///   takes precedence. Otherwise, the connector-provided tag is preserved.
-    pub fn with_commit_info(
-        mut self,
-        engine_commit_info: Box<dyn EngineData>,
-        commit_info_schema: SchemaRef,
-    ) -> Self {
-        self.engine_commit_info = Some((engine_commit_info.into(), commit_info_schema));
-        self
     }
 
     /// Add files to include in this transaction. This API generally enables the engine to
@@ -685,7 +656,7 @@ mod tests {
     use crate::scan::log_replay::{
         FILE_CONSTANT_VALUES_NAME, PARTITION_VALUES_NAME, PATH_NAME, SIZE_NAME,
     };
-    use crate::schema::{MapType, StructField, column_name};
+    use crate::schema::{MapType, SchemaRef, StructField, column_name};
     use crate::table_configuration::TableConfiguration;
     use crate::table_properties::APPEND_ONLY;
     use crate::transaction::create_table::create_table;

@@ -43,9 +43,8 @@ impl<S> Transaction<S, Declarative> {
     /// Keep that scope alive to reuse staged relations after a recoverable failure. `engine`
     /// reads table metadata needed to prepare the commit.
     ///
-    /// Declarative commits return no post-commit snapshot and do not update CRC statistics.
-    /// Load a new snapshot to read the committed table. Adaptive metadata and connector-supplied
-    /// `EngineData` commit info are unsupported.
+    /// Declarative commits return no post-commit snapshot. Load a new snapshot to read the
+    /// committed table. Adaptive metadata is unsupported.
     #[instrument(
         parent = &self.span,
         name = TRANSACTION_COMMIT_SPAN,
@@ -933,7 +932,7 @@ mod tests {
 
     #[rstest]
     #[case::relation("relation", "relation")]
-    #[case::commit_info("commit_info", "EngineData commit info")]
+    #[case::commit_info("commit_info", "exactly one row")]
     fn preparation_errors_never_submit(
         #[case] failure: &str,
         #[case] expected: &str,
