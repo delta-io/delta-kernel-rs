@@ -132,9 +132,8 @@ impl<S> Transaction<S, Declarative> {
     /// by [`Transaction::stats_schema`] and optional nullable `tags` and `clusteringProvider`
     /// columns as described in [`Transaction::add_files_schema`]. Schema errors leave the staged
     /// relations unchanged. Field order is ignored, including within nested structs.
-    /// All add relations staged in a transaction must have identical schemas, including optional
-    /// columns and the structure of `stats`. The `partitionValues` keys of each row must match
-    /// the table's physical partition column names.
+    /// Each relation may supply its own optional columns. The `partitionValues` keys of each
+    /// row must match the table's physical partition column names.
     ///
     /// Staging does not execute the relation or validate its rows. See [`Declarative`] for
     /// relation lifetime requirements.
@@ -238,6 +237,9 @@ impl<S> Transaction<S, Declarative> {
             checks.push(Box::new(NumRecordsCheck));
         }
 
+        if self.staged_data_changes.add_files.is_empty() {
+            return Ok(checks);
+        }
         let physical_schema = self.effective_table_config.physical_schema();
         let columns = self
             .physical_clustering_columns
@@ -692,6 +694,18 @@ mod tests {
             expected.push("clusteringProviderError");
         }
         expected.push("fileActionUniqueness");
+        assert_eq!(
+            txn.file_action_checks()?
+                .iter()
+                .map(|check| check.name())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let source_schema = schema_ref! {
+            ..(txn.add_files_schema().fields().filter(|field| field.name() != "stats")),
+            nullable "stats": (txn.stats_schema()?),
+        };
+        txn.add_files_ref(RelationRef::new("adds", source_schema))?;
         if !columns.is_empty() {
             expected.push("clusteringStats");
         }
@@ -700,11 +714,6 @@ mod tests {
             checks.iter().map(|check| check.name()).collect::<Vec<_>>(),
             expected
         );
-        let source_schema = schema_ref! {
-            ..(txn.add_files_schema().fields().filter(|field| field.name() != "stats")),
-            nullable "stats": (txn.stats_schema()?),
-        };
-        txn.add_files_ref(RelationRef::new("adds", source_schema))?;
         precommit::build_plan(
             &txn.staged_data_changes.add_files,
             &txn.staged_data_changes.remove_files,

@@ -122,7 +122,7 @@ fn clustering_provider(
     #[case] provider: Option<&str>,
     #[case] include_field: bool,
 ) -> KernelResult<()> {
-    let executor = SyncPlanExecutor::default().get_scoped();
+    let executor = SyncPlanExecutor::default();
     let base = fields_input(Some("a"), Some(1), Some(1))?;
     let input = if include_field {
         base.project_patch(|patch| {
