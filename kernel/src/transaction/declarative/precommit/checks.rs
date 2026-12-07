@@ -171,6 +171,7 @@ impl StagedDataCheck for FileActionUniquenessCheck {
 
     fn path_aggregates(&self) -> Vec<(&'static str, Agg)> {
         vec![
+            ("updates", Agg::count(column_name!("newDvStorageType"))),
             ("adds", Agg::count(column_name!("add.path"))),
             ("removes", Agg::count(column_name!("remove.path"))),
             (
@@ -186,6 +187,7 @@ impl StagedDataCheck for FileActionUniquenessCheck {
             col!("adds").gt(lit(0i64)),
             col!("removes").gt(lit(0i64)),
             col!("removeDvHasPath").is_null(),
+            col!("updates").eq(lit(0i64)),
         ]);
         let failed = Predicate::or_from([
             col!("adds").gt(lit(1i64)),
@@ -221,6 +223,68 @@ impl StagedDataCheck for FileActionUniquenessCheck {
             )
         };
         Ok(KernelError::invalid_transaction_state(message))
+    }
+}
+
+/// Requires the existing row IDs and default commit version on removes and DV replacements.
+pub(in crate::transaction::declarative) struct RowTrackingFieldsCheck;
+
+#[derive(ToSchema, TryFromStructData)]
+pub(in crate::transaction::declarative) struct RowTrackingFieldsError {
+    path: Option<String>,
+    base_row_id: Option<i64>,
+    default_row_commit_version: Option<i64>,
+}
+
+impl StagedDataCheck for RowTrackingFieldsCheck {
+    type ErrorInfo = RowTrackingFieldsError;
+    const NAME: &'static str = "rowTrackingFields";
+
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
+        results.row_tracking_fields.as_ref()
+    }
+
+    fn project_error(&self) -> Expression {
+        let invalid =
+            |value: Expression| Predicate::or(value.clone().is_null(), value.lt(lit(0i64)));
+        let failed = Predicate::and(
+            col!("remove").is_not_null(),
+            Predicate::or(
+                invalid(col!("baseRowId")),
+                invalid(col!("defaultRowCommitVersion")),
+            ),
+        );
+        Expression::struct_with_nullability_from(
+            [
+                col!("remove.path"),
+                col!("baseRowId"),
+                col!("defaultRowCommitVersion"),
+            ],
+            Expression::from(failed),
+        )
+    }
+
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+        let path = sample.path.as_deref().unwrap_or("<null>");
+        for (name, value) in [
+            ("baseRowId", sample.base_row_id),
+            ("defaultRowCommitVersion", sample.default_row_commit_version),
+        ] {
+            match value {
+                None => {
+                    return Ok(KernelError::missing_data(format!(
+                        "File '{path}' is missing required row-tracking field '{name}' when row tracking is enabled"
+                    )));
+                }
+                Some(v) if v < 0 => {
+                    return Ok(KernelError::invalid_transaction_state(format!(
+                        "File '{path}' has negative row-tracking field '{name}': {v}; {name} must be non-negative"
+                    )));
+                }
+                _ => (),
+            }
+        }
+        Err(invalid_summary("Row-tracking fields passed their check"))
     }
 }
 
@@ -280,7 +344,10 @@ impl StagedDataCheck for NumRecordsCheck {
 
     fn project_error(&self) -> Expression {
         let is_failed = Predicate::and(
-            Predicate::is_not_null(col!("add")),
+            Predicate::and(
+                col!("add").is_not_null(),
+                col!("newDvStorageType").is_null(),
+            ),
             Predicate::or(
                 Predicate::is_null(col!("add.stats.numRecords")),
                 Predicate::lt(col!("add.stats.numRecords"), lit(0i64)),
@@ -396,7 +463,10 @@ impl ClusteringStatsCheck {
             Predicate::is_null(stat(MAX_VALUES)),
         );
         let is_failed = Predicate::and(
-            Predicate::is_not_null(col!("add")),
+            Predicate::and(
+                col!("add").is_not_null(),
+                col!("newDvStorageType").is_null(),
+            ),
             Predicate::or(
                 Predicate::is_null(stat(NULL_COUNT)),
                 Predicate::and(needs_bounds, missing_bounds),

@@ -1,5 +1,7 @@
 //! Code relating to parsing and using deletion vectors
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -855,6 +857,37 @@ fn normalized_absolute_marker_and_path(
         Some(relative) => ("r", relative),
         None => ("p", original.to_string()),
     }
+}
+
+/// Widens DV file statistics while retaining unknown members and exact numeric values.
+pub(crate) fn widen_file_stats(stats: &str) -> KernelResult<Cow<'_, str>> {
+    let mut object = serde_json::from_str::<BTreeMap<String, &serde_json::value::RawValue>>(stats)
+        .map_err(|error| {
+            if error.is_data() {
+                KernelError::generic("stats is not a JSON object")
+            } else {
+                KernelError::generic(format!("stats is not valid JSON: {error}"))
+            }
+        })?;
+    if !object
+        .get(super::NUM_RECORDS)
+        .is_some_and(|v| serde_json::from_str::<u64>(v.get()).is_ok())
+    {
+        return Err(KernelError::generic(
+            "stats is missing numRecords or it is not a non-negative integer",
+        ));
+    }
+    if object
+        .get(super::TIGHT_BOUNDS)
+        .is_some_and(|v| v.get() == "false")
+    {
+        return Ok(Cow::Borrowed(stats));
+    }
+    object.insert(
+        super::TIGHT_BOUNDS.to_owned(),
+        serde_json::value::RawValue::FALSE,
+    );
+    Ok(Cow::Owned(serde_json::to_string(&object)?))
 }
 
 #[cfg(test)]

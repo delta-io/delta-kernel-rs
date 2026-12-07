@@ -487,7 +487,7 @@ impl From<&UnaryExpression> for proto_expr::UnaryExpression {
                     full_precision_timestamps,
                 } => full_precision_timestamps,
                 UnaryExpressionOp::UriEncodeFileLocation => false,
-                UnaryExpressionOp::MapLen => false,
+                UnaryExpressionOp::MapLen | UnaryExpressionOp::WidenFileStats => false,
             },
         }
     }
@@ -629,6 +629,7 @@ impl From<UnaryExpressionOp> for proto_expr::UnaryExpressionOp {
                 proto_expr::UnaryExpressionOp::UriEncodeFileLocation
             }
             UnaryExpressionOp::MapLen => proto_expr::UnaryExpressionOp::MapLen,
+            UnaryExpressionOp::WidenFileStats => proto_expr::UnaryExpressionOp::WidenFileStats,
         }
     }
 }
@@ -2299,6 +2300,10 @@ mod tests {
     // === Expression and predicate operators ===
 
     #[rstest]
+    #[case(
+        UnaryExpressionOp::WidenFileStats,
+        proto_expr::UnaryExpressionOp::WidenFileStats
+    )]
     #[case(UnaryExpressionOp::TO_JSON, proto_expr::UnaryExpressionOp::ToJson)]
     #[case(
         UnaryExpressionOp::UriEncodeFileLocation,

@@ -9,8 +9,8 @@ use tracing::instrument;
 use super::{Imperative, Transaction, UpdateTable};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::BackReference;
-use crate::actions::deletion_vector::DeletionVectorDescriptor;
-use crate::actions::{LOG_ADD_SCHEMA, NUM_RECORDS, TIGHT_BOUNDS};
+use crate::actions::deletion_vector::{DeletionVectorDescriptor, widen_file_stats};
+use crate::actions::{LOG_ADD_SCHEMA, NUM_RECORDS};
 use crate::engine_data::{
     FilteredEngineData, FilteredRowVisitor, GetData, RowIndexIterator, TypedGetData,
 };
@@ -24,7 +24,6 @@ use crate::scan::data_skipping::stats_schema::schema_with_all_fields_nullable;
 use crate::scan::log_replay::get_scan_metadata_transform_expr;
 use crate::scan::{ScanMetadata, restored_add_schema, scan_row_schema};
 use crate::schema::{ArrayType, SchemaRef, ToSchema, lazy_schema_ref};
-use crate::table_features::TableFeature;
 use crate::{
     DataType, Engine, Error, Expression, KernelResult, KernelResultIterator, Result, ResultIterator,
 };
@@ -244,22 +243,6 @@ impl Transaction<UpdateTable, Imperative> {
             .dv_matched_files
             .extend(matched_files.into_iter().map(Arc::new));
         self.staged_data_changes.num_dv_updates += matched_dv_files;
-        Ok(())
-    }
-
-    /// Verify the table has deletion vectors *enabled* (feature supported in both reader and
-    /// writer features AND the `delta.enableDeletionVectors` table property set to `true`).
-    fn ensure_deletion_vectors_enabled(&self) -> KernelResult<()> {
-        if !self
-            .effective_table_config
-            .is_feature_enabled(&TableFeature::DeletionVectors)
-        {
-            return Err(KernelError::unsupported(
-                "Deletion vector writes require reader version 3, writer version 7, the \
-                 'deletionVectors' feature in both reader and writer features, and the \
-                 `delta.enableDeletionVectors` table property set to `true`",
-            ));
-        }
         Ok(())
     }
 }
@@ -556,43 +539,9 @@ impl FilteredRowVisitor for DvMatchVisitor<'_> {
                          deletion vectors require an accurate {NUM_RECORDS}"
                     ))
                 })?;
-                let mut parsed: serde_json::Value = serde_json::from_str(&stats).map_err(|e| {
-                    KernelError::generic(format!(
-                        "update_deletion_vectors: stats for {path} is not valid JSON: {e}"
-                    ))
+                let new_stats = widen_file_stats(&stats).map_err(|error| {
+                    KernelError::generic(format!("update_deletion_vectors: file {path}: {error}"))
                 })?;
-                let stats_obj = parsed.as_object_mut().ok_or_else(|| {
-                    KernelError::generic(format!(
-                        "update_deletion_vectors: stats for {path} is not a JSON object"
-                    ))
-                })?;
-                if stats_obj
-                    .get(NUM_RECORDS)
-                    .and_then(serde_json::Value::as_u64)
-                    .is_none()
-                {
-                    return Err(KernelError::generic(format!(
-                        "update_deletion_vectors: stats for {path} is missing {NUM_RECORDS} \
-                         or it is not a non-negative integer"
-                    )));
-                }
-
-                // Widen tightBounds to false (unless already false) instead of recomputing the
-                // stats.
-                let already_wide = stats_obj
-                    .get(TIGHT_BOUNDS)
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(false);
-                let new_stats = if already_wide {
-                    stats
-                } else {
-                    stats_obj.insert(TIGHT_BOUNDS.to_string(), serde_json::Value::Bool(false));
-                    serde_json::to_string(&parsed).map_err(|e| {
-                        KernelError::generic(format!(
-                            "update_deletion_vectors: failed to re-serialize stats for {path}: {e}"
-                        ))
-                    })?
-                };
                 let deletion_vector = Scalar::Struct(StructData::try_new(
                     DeletionVectorDescriptor::schema_ref().clone(),
                     vec![
@@ -605,7 +554,7 @@ impl FilteredRowVisitor for DvMatchVisitor<'_> {
                 )?);
                 self.new_entries.push(DvUpdateEntry {
                     deletion_vector,
-                    stats: Scalar::from(new_stats),
+                    stats: Scalar::from(new_stats.into_owned()),
                 });
                 self.matched_file_indexes.push(row_index);
             } else {

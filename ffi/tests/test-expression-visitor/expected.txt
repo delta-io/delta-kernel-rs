@@ -107,6 +107,8 @@ StructExpression
   Unknown(strict_cast_to_integer)
   MapLen
     Column(m)
+  WidenFileStats
+    Column(stats)
   MapToStruct
     Column(pv)
   MapToStruct(timestamp_timezone=America/Los_Angeles)
