@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use itertools::Itertools;
 
-use super::plan::encode_keys_as_rows;
+use super::encode_keys_as_rows;
 use crate::arrow::array::{Array, ArrayRef, Int64Array, RecordBatch, new_null_array};
 use crate::arrow::compute::interleave;
 use crate::arrow::datatypes::DataType as ArrowDataType;
@@ -15,33 +15,14 @@ use crate::engine::arrow_conversion::TryIntoArrow as _;
 use crate::engine::arrow_expression::evaluate_expression::{extract_column, extract_column_ref};
 use crate::expressions::ColumnName;
 use crate::plans::ir::nodes::{Agg, Aggregate, NonNullByOperands};
-use crate::schema::DataType;
+use crate::schema::{DataType, StructType};
 use crate::{KernelError, KernelResult};
-
-/// A specific row of input: `(batch index, row index)`.
-type InputRow = (usize, usize);
-
-/// Batch-scoped row updater produced by [`BoundAggregate::prepare`].
-trait AggUpdater {
-    /// Applies `row` to the agg's `state`
-    fn update(&self, state: &mut dyn Any, row: InputRow) -> KernelResult<()>;
-}
-
-/// Bound aggregate operator: init/prepare/materialize with type-erased per-group state.
-trait BoundAggregate {
-    /// Creates a new agg state (i.e. NULL for MIN, 0 for COUNT)
-    fn init_state(&self) -> Box<dyn Any>;
-    /// Creates an `AggUpdater` for processing the rows of `batch`
-    fn prepare<'a>(&'a self, batch: &'a RecordBatch) -> KernelResult<Box<dyn AggUpdater + 'a>>;
-    /// Finalize agg states and write them to a single output column
-    fn finalize(&self, states: &[&dyn Any], input: &[RecordBatch]) -> KernelResult<ArrayRef>;
-}
 
 /// Evaluates an [`Aggregate`].
 /// `MIN`, `MAX`, and `SUM` require LONG operands. `MIN_NON_NULL_BY` and `MAX_NON_NULL_BY`
 /// require LONG keys, but accept any value and sentinel type. `COUNT` and `FIRST_NON_NULL`
 /// accept any operand type, including structs.
-pub(super) fn eval_aggregate(
+pub(in crate::engine) fn eval_aggregate(
     aggregate: &Aggregate,
     input: &[RecordBatch],
 ) -> KernelResult<Vec<RecordBatch>> {
@@ -49,7 +30,7 @@ pub(super) fn eval_aggregate(
         .aggs
         .iter()
         .zip(aggregate.schema.fields().skip(aggregate.group_by.len()))
-        .map(|(agg, field)| bind_aggregate(agg, field.data_type()))
+        .map(|(agg, field)| bind_aggregate(agg, field.data_type(), None))
         .try_collect()?;
 
     // Each group tracks a representative input row and per-agg states as we route rows to it.
@@ -90,7 +71,64 @@ pub(super) fn eval_aggregate(
         output_arrays.push(op.finalize(&states, input)?);
     }
 
-    Ok(vec![RecordBatch::try_new(output_schema, output_arrays)?])
+    Ok(vec![RecordBatch::try_new_with_options(
+        output_schema,
+        output_arrays,
+        &crate::arrow::array::RecordBatchOptions::new().with_row_count(Some(aggs_by_group.len())),
+    )?])
+}
+
+pub(super) fn validate_aggregate(aggregate: &Aggregate, input: &StructType) -> KernelResult<()> {
+    if aggregate
+        .schema
+        .num_fields()
+        .checked_sub(aggregate.group_by.len())
+        != Some(aggregate.aggs.len())
+    {
+        return Err(KernelError::schema(
+            "Aggregate output field count does not match its operands",
+        ));
+    }
+    let fields = aggregate
+        .group_by
+        .iter()
+        .map(|key| {
+            Ok(crate::arrow::row::SortField::new(
+                input.field_at(key)?.data_type().try_into_arrow()?,
+            ))
+        })
+        .collect::<KernelResult<Vec<_>>>()?;
+    let _ = crate::arrow::row::RowConverter::new(fields).map_err(|error| {
+        KernelError::unsupported(format!("SyncQueryExecutor grouping key types: {error}"))
+    })?;
+    for (agg, field) in aggregate
+        .aggs
+        .iter()
+        .zip(aggregate.schema.fields().skip(aggregate.group_by.len()))
+    {
+        let _ = agg.output_field(input, None)?;
+        let _ = bind_aggregate(agg, field.data_type(), Some(input))?;
+    }
+    Ok(())
+}
+
+/// A specific row of input: `(batch index, row index)`.
+type InputRow = (usize, usize);
+
+/// Batch-scoped row updater produced by [`BoundAggregate::prepare`].
+trait AggUpdater {
+    /// Applies `row` to the agg's `state`
+    fn update(&self, state: &mut dyn Any, row: InputRow) -> KernelResult<()>;
+}
+
+/// Bound aggregate operator: init/prepare/materialize with type-erased per-group state.
+trait BoundAggregate {
+    /// Creates a new agg state (i.e. NULL for MIN, 0 for COUNT)
+    fn init_state(&self) -> Box<dyn Any>;
+    /// Creates an `AggUpdater` for processing the rows of `batch`
+    fn prepare<'a>(&'a self, batch: &'a RecordBatch) -> KernelResult<Box<dyn AggUpdater + 'a>>;
+    /// Finalize agg states and write them to a single output column
+    fn finalize(&self, states: &[&dyn Any], input: &[RecordBatch]) -> KernelResult<ArrayRef>;
 }
 
 // Extracts the named column from each of the input batches
@@ -107,22 +145,47 @@ fn interleave_column_values(arrays: &[ArrayRef], indices: &[InputRow]) -> Kernel
     Ok(interleave(&refs, indices)?)
 }
 
-fn bind_aggregate(agg: &Agg, output_type: &DataType) -> KernelResult<Box<dyn BoundAggregate>> {
+fn bind_aggregate(
+    agg: &Agg,
+    output_type: &DataType,
+    input: Option<&StructType>,
+) -> KernelResult<Box<dyn BoundAggregate>> {
     match agg {
         Agg::Min(value) => {
+            if let Some(input) = input {
+                super::require_long_column(input, value)?;
+            }
             let op = LongAccumulator::MinMax(Comparison::Min);
             LongAccumulatorAgg::try_new(value, output_type, op)
         }
         Agg::Max(value) => {
+            if let Some(input) = input {
+                super::require_long_column(input, value)?;
+            }
             let op = LongAccumulator::MinMax(Comparison::Max);
             LongAccumulatorAgg::try_new(value, output_type, op)
         }
-        Agg::Sum(value) => LongAccumulatorAgg::try_new(value, output_type, LongAccumulator::Sum),
+        Agg::Sum(value) => {
+            if let Some(input) = input {
+                super::require_long_column(input, value)?;
+            }
+            LongAccumulatorAgg::try_new(value, output_type, LongAccumulator::Sum)
+        }
         Agg::Count(value) => CountAgg::try_new(Some(value), output_type),
         Agg::CountStar => CountAgg::try_new(None, output_type),
         Agg::FirstNonNull(column) => Ok(Box::new(FirstNonNullAgg::try_new(column, output_type)?)),
-        Agg::MinNonNullBy(ops) => NonNullByAgg::try_new(ops, output_type, Comparison::Min),
-        Agg::MaxNonNullBy(ops) => NonNullByAgg::try_new(ops, output_type, Comparison::Max),
+        Agg::MinNonNullBy(ops) => {
+            if let Some(input) = input {
+                super::require_long_column(input, &ops.key)?;
+            }
+            NonNullByAgg::try_new(ops, output_type, Comparison::Min)
+        }
+        Agg::MaxNonNullBy(ops) => {
+            if let Some(input) = input {
+                super::require_long_column(input, &ops.key)?;
+            }
+            NonNullByAgg::try_new(ops, output_type, Comparison::Max)
+        }
     }
 }
 

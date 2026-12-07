@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
+#[cfg(feature = "declarative-plans")]
+use delta_kernel_derive::internal_api;
 use derive_more::Constructor;
 use tracing::debug;
 
@@ -150,6 +152,7 @@ impl<'a> ListItem<'a> {
 
     /// Iterates over this list's elements, preserving nulls.
     #[cfg(feature = "declarative-plans")]
+    #[internal_api]
     pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = Option<&'a str>> + use<'a> {
         let values = self.values;
         self.offsets
@@ -206,6 +209,23 @@ impl<'a> MapItem<'a> {
             .clone()
             .filter(move |&index| values.is_valid(index))
             .map(move |index| (keys.value(index), values.value(index)))
+    }
+
+    /// Iterates over entries in storage order, preserving duplicate keys and nulls.
+    ///
+    /// Null keys remain observable so validation can report malformed engine data.
+    #[cfg(feature = "declarative-plans")]
+    #[internal_api]
+    pub(crate) fn iter_nullable(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (Option<&'a str>, Option<&'a str>)> + use<'a> {
+        let (keys, values) = (self.keys, self.values);
+        self.offsets.clone().map(move |index| {
+            (
+                keys.is_valid(index).then(|| keys.value(index)),
+                values.is_valid(index).then(|| values.value(index)),
+            )
+        })
     }
 
     pub fn materialize(&self) -> HashMap<String, String> {
@@ -940,6 +960,27 @@ mod tests {
             map.materialize(),
             HashMap::from([("a".to_string(), "1".to_string())])
         );
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[rstest]
+    #[case::slice(
+        1..4,
+        vec![(Some("a"), Some("1")), (None, Some("2")), (Some("a"), None)]
+    )]
+    #[case::empty(2..2, Vec::new())]
+    fn map_item_nullable_iteration_preserves_entries(
+        #[case] offsets: Range<usize>,
+        #[case] expected: Vec<(Option<&str>, Option<&str>)>,
+    ) {
+        // GIVEN: a sliced map contains a repeated key, a null key and a null value.
+        let keys = StringArray::from(vec![Some("outside"), Some("a"), None, Some("a")]);
+        let values = StringArray::from(vec![Some("outside"), Some("1"), Some("2"), None]);
+        let map = MapItem::new(&keys, &values, offsets);
+        // WHEN: a consumer visits entries without materializing a map.
+        let observed: Vec<_> = map.iter_nullable().collect();
+        // THEN: original order, duplicate occurrences, nulls and slice limits are preserved.
+        assert_eq!(observed, expected);
     }
 
     #[test]

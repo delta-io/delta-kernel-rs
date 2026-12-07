@@ -9,7 +9,7 @@ use delta_kernel_derive::internal_api;
 
 use super::deletion_vector::DeletionVectorDescriptor;
 use super::*;
-use crate::engine_data::{GetData, RowVisitor, TypedGetData as _};
+use crate::engine_data::{GetData, MapItem, RowVisitor, TypedGetData as _};
 use crate::log_segment::DomainMetadataMap;
 use crate::schema::{
     ColumnName, ColumnNamesAndTypes, DataType, Schema, SchemaRef, column_name, lazy_schema_ref,
@@ -116,6 +116,12 @@ pub(crate) struct AddVisitor {
 
 #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
 impl AddVisitor {
+    /// Returns every decoded add in visitation order, including semantic negatives.
+    #[internal_api]
+    pub(crate) fn into_adds(self) -> Vec<Add> {
+        self.adds
+    }
+
     #[internal_api]
     fn visit_add<'a>(
         row_index: usize,
@@ -140,7 +146,12 @@ impl AddVisitor {
         let data_change: bool = getters[4].get(row_index, "add.dataChange")?;
         let stats: Option<String> = getters[5].get_opt(row_index, "add.stats")?;
 
-        // TODO(nick) extract tags if we ever need them at getters[6]
+        let tags: Option<MapItem<'_>> = getters[6].get_opt(row_index, "add.tags")?;
+        let tags = tags.map(|map| {
+            map.keys()
+                .map(|key| (key.to_owned(), map.get(key).map(str::to_owned)))
+                .collect()
+        });
 
         let deletion_vector = visit_deletion_vector_at(row_index, &getters[7..])?;
 
@@ -160,7 +171,7 @@ impl AddVisitor {
             modification_time,
             data_change,
             stats,
-            tags: None,
+            tags,
             deletion_vector,
             base_row_id,
             default_row_commit_version,
@@ -200,6 +211,12 @@ pub(crate) struct RemoveVisitor {
 
 #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
 impl RemoveVisitor {
+    /// Returns every decoded remove in visitation order, including semantic negatives.
+    #[internal_api]
+    pub(crate) fn into_removes(self) -> Vec<Remove> {
+        self.removes
+    }
+
     #[internal_api]
     pub(crate) fn visit_remove<'a>(
         row_index: usize,
@@ -229,7 +246,7 @@ impl RemoveVisitor {
 
         let size: Option<i64> = getters[5].get_opt(row_index, "remove.size")?;
         let stats: Option<String> = getters[6].get_opt(row_index, "remove.stats")?;
-        // TODO(nick) tags are skipped in getters[7]
+        let tags: Option<HashMap<String, String>> = getters[7].get_opt(row_index, "remove.tags")?;
 
         let deletion_vector = visit_deletion_vector_at(row_index, &getters[8..])?;
 
@@ -248,7 +265,7 @@ impl RemoveVisitor {
             partition_values,
             size,
             stats,
-            tags: None,
+            tags,
             deletion_vector,
             base_row_id,
             default_row_commit_version,
@@ -1519,6 +1536,56 @@ mod tests {
         };
         assert_eq!(parsed, expected);
         Ok(())
+    }
+
+    #[test]
+    fn canonical_file_visitors_preserve_tags_null_partitions_and_semantic_negatives() {
+        // GIVEN: complete wire actions with nullable map values and invalid semantic ranges.
+        let input: StringArray = vec![
+            concat!(
+                r#"{"add":{"path":"a","partitionValues":{"p":null,"q":"v"},"#,
+                r#""size":-5,"modificationTime":-7,"dataChange":false,"#,
+                r#""tags":{"nullable":null,"value":"tag"}}}"#
+            ),
+            concat!(
+                r#"{"remove":{"path":"a","dataChange":false,"size":-11,"#,
+                r#""partitionValues":{"p":null},"tags":{"nullable":null,"value":"tag"},"#,
+                r#""deletionVector":{"storageType":"i","pathOrInlineDv":"","#,
+                r#""sizeInBytes":-3,"cardinality":-1}}}"#
+            ),
+        ]
+        .into();
+        let batch = parse_json_batch(input);
+        let mut adds = AddVisitor::default();
+        let mut removes = RemoveVisitor::default();
+        // WHEN: the canonical visitors construct actions without applying table invariants.
+        adds.visit_rows_of(batch.as_ref()).unwrap();
+        removes.visit_rows_of(batch.as_ref()).unwrap();
+        let adds = adds.into_adds();
+        let removes = removes.into_removes();
+        // THEN: canonical null-map semantics and every other payload survive construction.
+        assert_eq!(adds.len(), 1);
+        assert_eq!(adds[0].size(), -5);
+        assert_eq!(adds[0].modification_time(), -7);
+        assert_eq!(
+            adds[0].partition_values(),
+            &HashMap::from([("q".into(), "v".into())])
+        );
+        assert_eq!(
+            adds[0].tags,
+            Some(HashMap::from([
+                ("nullable".into(), None),
+                ("value".into(), Some("tag".into()))
+            ]))
+        );
+        assert_eq!(removes.len(), 1);
+        assert_eq!(removes[0].size(), Some(-11));
+        assert_eq!(
+            removes[0].tags,
+            Some(HashMap::from([("value".into(), "tag".into())]))
+        );
+        let dv = removes[0].deletion_vector().unwrap();
+        assert_eq!((dv.size_in_bytes, dv.cardinality), (-3, -1));
     }
 
     #[test]

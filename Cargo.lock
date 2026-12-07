@@ -1529,6 +1529,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "delta_integrity"
+version = "0.30.1"
+dependencies = [
+ "bytes",
+ "clap",
+ "crc32fast",
+ "delta_kernel",
+ "md-5 0.10.6",
+ "parquet 60.0.0",
+ "percent-encoding",
+ "roaring",
+ "rstest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlparser",
+ "tar",
+ "tempfile",
+ "test_utils",
+ "url",
+ "z85",
+ "zstd 0.13.3",
+]
+
+[[package]]
 name = "delta_kernel"
 version = "0.30.1"
 dependencies = [
@@ -3460,6 +3485,7 @@ dependencies = [
  "brotli 9.0.0",
  "bytes",
  "chrono",
+ "crc32fast",
  "flate2",
  "futures",
  "half",

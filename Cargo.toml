@@ -6,6 +6,7 @@ members = [
     "default-engine/test-utils",
     "derive-macros",
     "ffi",
+    "integrity",
     "kernel",
     "kernel/examples/*",
     "test-utils",

@@ -839,6 +839,7 @@ impl Protocol {
 
     /// Create a new Protocol by visiting the EngineData and extracting the first protocol row into
     /// a Protocol instance. If no protocol row is found, returns Ok(None).
+    #[internal_api]
     pub(crate) fn try_new_from_data(data: &dyn EngineData) -> KernelResult<Option<Protocol>> {
         let mut visitor = ProtocolVisitor::default();
         visitor.visit_rows_of(data)?;
@@ -1321,6 +1322,29 @@ pub(crate) struct Remove {
     #[cfg(feature = "adaptive-metadata-in-dev")]
     #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
     pub(crate) back_reference: Option<BackReference>,
+}
+
+impl Remove {
+    /// Whether this removal changes the table's logical records.
+    #[internal_api]
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    pub(crate) fn data_change(&self) -> bool {
+        self.data_change
+    }
+
+    /// Returns this remove's deletion vector descriptor, when present.
+    #[internal_api]
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    pub(crate) fn deletion_vector(&self) -> Option<&DeletionVectorDescriptor> {
+        self.deletion_vector.as_ref()
+    }
+
+    /// Returns the recorded file size, including a negative value if one was recorded.
+    #[internal_api]
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    pub(crate) fn size(&self) -> Option<i64> {
+        self.size
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, ToSchema)]

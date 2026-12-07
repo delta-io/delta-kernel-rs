@@ -7,47 +7,46 @@
 // TODO: The `IoOperation` paths will eventually be used to replace SyncEngine with an
 // PlanBasedEngine (backed by this PlanExecutor)
 
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use itertools::Itertools;
 
-use super::aggs::eval_aggregate;
 use super::json::try_create_from_json;
 use super::parquet::{parquet_footer, try_create_from_parquet};
-use super::prefix_sum::eval_prefix_sum;
 use super::storage::SyncStorageHandler;
 use super::{put_bytes, read_files_arrow};
-use crate::arrow::array::{
-    Array, ArrayRef, BooleanArray, Int64Array, ListArray, RecordBatch, StringArray,
-};
-use crate::arrow::compute::filter_record_batch;
+use crate::arrow::array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray};
 use crate::arrow::datatypes::Schema as ArrowSchema;
-use crate::arrow::row::{OwnedRow, RowConverter, SortField};
 use crate::engine::arrow_conversion::{TryFromArrow as _, TryIntoArrow as _};
-use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
+use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::arrow_expression::evaluate_expression::extract_column_ref;
-use crate::engine::arrow_expression::{ArrowEvaluationHandler, extract_column};
+use crate::engine::arrow_expression::extract_column;
 use crate::engine::arrow_utils::{
-    coerce_columns_to_schema, fix_record_batch_nested_null_masks, to_json_bytes, to_parquet_bytes,
-    validate_file_values_for_write,
+    coerce_columns_to_schema, to_json_bytes, to_parquet_bytes, validate_file_values_for_write,
 };
 use crate::engine::data_file_writer_options;
-use crate::expressions::{ArrayData, ColumnName, PredicateRef, Scalar};
+use crate::engine::plans::query::aggs::eval_aggregate;
+use crate::engine::plans::query::{self, RelationStore, retain_relation, values_to_record_batch};
+use crate::expressions::Scalar;
 use crate::object_store::DynObjectStore;
 use crate::plans::ir::nodes::{
-    DynamicScan, FILE_META_SCHEMA, FileType, Operator, Project, RelationId, RelationRef, ScanFile,
-    ScanJson, ScanParquet, SemiJoin, Values, WriteJson, WriteParquet,
+    DynamicScan, FILE_META_SCHEMA, FileType, Operator, RelationRef, ScanFile, ScanJson,
+    ScanParquet, Values, WriteJson, WriteParquet,
 };
-use crate::plans::ir::plan::{Plan, PlanNode};
+use crate::plans::ir::plan::Plan;
 use crate::plans::{IoOperation, Operation, PlanExecutor, PlanResult, ScopedPlanExecutor};
-use crate::schema::{ArrayType, DataType, SchemaRef, StructType};
+use crate::schema::{DataType, SchemaRef, StructType};
 use crate::{
-    EvaluationHandler as _, FileMeta, FilteredEngineData, KernelError, KernelResult,
-    KernelResultIterator, StorageHandler as _,
+    FileMeta, FilteredEngineData, KernelError, KernelResult, KernelResultIterator,
+    StorageHandler as _,
 };
+
+#[cfg(test)]
+use crate::engine::arrow_data::EngineDataArrowExt;
+#[cfg(test)]
+use crate::engine::plans::query::encode_keys_as_rows;
 
 /// A synchronous, test-only [`PlanExecutor`].
 ///
@@ -64,20 +63,10 @@ pub struct SyncPlanExecutor {
     storage: Arc<SyncStorageHandler>,
 }
 
-// Distinct IDs prevent a ref from another scope from resolving to a local relation.
-static NEXT_RELATION_ID: AtomicU64 = AtomicU64::new(0);
-
 /// A synchronous plan executor that retains relations for its own lifetime.
 pub struct ScopedSyncPlanExecutor {
     executor: SyncPlanExecutor,
     relation_store: RelationStore,
-}
-
-type RelationStore = Mutex<HashMap<RelationId, RetainedRelation>>;
-
-struct RetainedRelation {
-    schema: SchemaRef,
-    batches: Vec<RecordBatch>,
 }
 
 impl SyncPlanExecutor {
@@ -197,18 +186,12 @@ impl SyncPlanExecutor {
         }
     }
 
-    /// Evaluates `query` by materializing each node's output in slice (topological) order, then
-    /// streams the terminal (last) node's batches to the caller.
     fn execute_query(
         &self,
         query: Plan,
         relation_store: Option<&RelationStore>,
     ) -> KernelResult<PlanResult> {
-        let terminal = self.eval_plan(query, relation_store)?;
-        let batches = terminal
-            .into_iter()
-            .map(|batch| Ok(Box::new(ArrowEngineData::new(batch)) as _));
-        Ok(PlanResult::Data(Box::new(batches)))
+        Ok(query::data_result(self.eval_plan(query, relation_store)?))
     }
 
     fn eval_plan(
@@ -216,33 +199,7 @@ impl SyncPlanExecutor {
         plan: Plan,
         relation_store: Option<&RelationStore>,
     ) -> KernelResult<Vec<RecordBatch>> {
-        let mut outputs: Vec<Vec<RecordBatch>> = Vec::with_capacity(plan.nodes.len());
-        for node in plan.nodes {
-            let output = self.eval_node(node, &outputs, relation_store)?;
-            // Every consumer, including the caller of the final node, sees nested children with
-            // their ancestors' null masks applied. Project can introduce new nullable structs.
-            outputs.push(
-                output
-                    .into_iter()
-                    .map(fix_record_batch_nested_null_masks)
-                    .try_collect()?,
-            );
-        }
-        outputs
-            .pop()
-            .ok_or_else(|| KernelError::generic("plan has no nodes"))
-    }
-
-    /// Evaluates a single plan node. `node.inputs` are indices into `outputs`, the
-    /// already-materialized results of every prior node, in the node's declared input order.
-    fn eval_node(
-        &self,
-        node: PlanNode,
-        results: &[Vec<RecordBatch>],
-        relation_store: Option<&RelationStore>,
-    ) -> KernelResult<Vec<RecordBatch>> {
-        let PlanNode { op, inputs } = node;
-        match op {
+        query::eval_plan(plan, relation_store, |op, inputs, results| match op {
             Operator::ScanJson(ScanJson {
                 files,
                 file_constant_columns,
@@ -253,30 +210,19 @@ impl SyncPlanExecutor {
                 file_constant_columns,
                 schema,
             }) => self.eval_scan(FileType::Parquet, files, file_constant_columns, schema),
-            Operator::Values(values) => Ok(vec![values_to_record_batch(values)?]),
-            Operator::RelationSource(relation_ref) => {
-                self.eval_relation_source(&relation_ref, relation_store)
-            }
-            Operator::UnionAll(_) => Ok(Vec::from_iter(
-                inputs.iter().flat_map(|&i| results[i].iter().cloned()),
-            )),
-            Operator::Project(project) => eval_project(project, &results[inputs[0]]),
-            Operator::Filter(filter) => eval_filter(filter.predicate, &results[inputs[0]]),
             Operator::DynamicScan(dynamic_scan) => {
                 self.eval_dynamic_scan(dynamic_scan, &results[inputs[0]])
             }
-            Operator::Aggregate(aggregate) => eval_aggregate(&aggregate, &results[inputs[0]]),
-            Operator::PrefixSum(prefix_sum) => eval_prefix_sum(&prefix_sum, &results[inputs[0]]),
             Operator::WriteJson(write) => {
                 self.eval_write_json(&write, inputs.iter().flat_map(|&i| results[i].iter()))
             }
             Operator::WriteParquet(write) => {
                 self.eval_write_parquet(&write, inputs.iter().flat_map(|&i| results[i].iter()))
             }
-            Operator::SemiJoin(join) => {
-                eval_semi_join(join, &results[inputs[0]], &results[inputs[1]])
-            }
-        }
+            op => Err(KernelError::internal_error(format!(
+                "unexpected I/O leaf {op}"
+            ))),
+        })
     }
 
     fn eval_write_json<'a>(
@@ -448,70 +394,6 @@ impl SyncPlanExecutor {
             dynamic_scan.schema,
         )
     }
-
-    fn eval_relation_source(
-        &self,
-        relation_ref: &RelationRef,
-        relation_store: Option<&RelationStore>,
-    ) -> KernelResult<Vec<RecordBatch>> {
-        let relation_store = relation_store.ok_or_else(|| {
-            KernelError::unsupported("RelationSource requires an executor that can store relations")
-        })?;
-        let retained_relations = relation_store
-            .lock()
-            .map_err(|_| KernelError::internal_error("retained relations mutex poisoned"))?;
-        let retained = retained_relations.get(relation_ref.id()).ok_or_else(|| {
-            KernelError::generic(format!(
-                "RelationSource references unknown relation id {}",
-                relation_ref.id()
-            ))
-        })?;
-        // TODO(#3485): schema equality currently does not consider field order.
-        if &retained.schema != relation_ref.schema() {
-            return Err(KernelError::generic(format!(
-                "RelationSource schema does not match retained relation id {}",
-                relation_ref.id()
-            )));
-        }
-        // RecordBatch clones share their Arrow arrays and is relatively cheap.
-        Ok(retained.batches.clone())
-    }
-}
-
-fn retain_relation(
-    relation_store: &RelationStore,
-    name: &str,
-    schema: SchemaRef,
-    batches: Vec<RecordBatch>,
-) -> KernelResult<RelationRef> {
-    validate_relation_batches(&schema, &batches)?;
-    let counter = NEXT_RELATION_ID
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-        .map_err(|_| KernelError::internal_error("relation id space exhausted"))?;
-    let id = format!("{name}-{counter}");
-    relation_store
-        .lock()
-        .map_err(|_| KernelError::internal_error("retained relations mutex poisoned"))?
-        .insert(
-            id.clone(),
-            RetainedRelation {
-                schema: schema.clone(),
-                batches,
-            },
-        );
-    Ok(RelationRef::new(id, schema))
-}
-
-fn validate_relation_batches(schema: &SchemaRef, batches: &[RecordBatch]) -> KernelResult<()> {
-    let arrow_schema: ArrowSchema = schema.as_ref().try_into_arrow()?;
-    for batch in batches {
-        if batch.schema().as_ref() != &arrow_schema {
-            return Err(KernelError::generic(
-                "record batch schema does not match relation schema",
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn dynamic_scan_files(
@@ -607,73 +489,6 @@ fn dynamic_scan_files(
     Ok(files)
 }
 
-fn eval_project(project: Project, input: &[RecordBatch]) -> KernelResult<Vec<RecordBatch>> {
-    let Some(first_batch) = input.first() else {
-        return Ok(vec![]);
-    };
-    let input_schema = Arc::new(StructType::try_from_arrow(first_batch.schema().as_ref())?);
-    let evaluator = ArrowEvaluationHandler.new_expression_evaluator(
-        input_schema,
-        project.expr,
-        project.schema.as_ref().clone().into(),
-    )?;
-    input
-        .iter()
-        .map(|batch| {
-            evaluator
-                .evaluate(&ArrowEngineData::new(batch.clone()))?
-                .try_into_record_batch()
-        })
-        .collect()
-}
-
-fn eval_filter(predicate: PredicateRef, input: &[RecordBatch]) -> KernelResult<Vec<RecordBatch>> {
-    let Some(first_batch) = input.first() else {
-        return Ok(vec![]);
-    };
-    let input_schema = Arc::new(StructType::try_from_arrow(first_batch.schema().as_ref())?);
-    let evaluator = ArrowEvaluationHandler.new_predicate_evaluator(input_schema, predicate)?;
-    input
-        .iter()
-        .map(|batch| {
-            let mask = evaluator
-                .evaluate(&ArrowEngineData::new(batch.clone()))?
-                .try_into_record_batch()?;
-            let mask = mask
-                .column(0)
-                .as_any()
-                .downcast_ref::<BooleanArray>()
-                .ok_or_else(|| {
-                    KernelError::generic("Filter predicate did not produce a boolean array")
-                })?;
-            Ok(filter_record_batch(batch, mask)?)
-        })
-        .collect()
-}
-
-fn eval_semi_join(
-    join: SemiJoin,
-    probe: &[RecordBatch],
-    build: &[RecordBatch],
-) -> KernelResult<Vec<RecordBatch>> {
-    let probe_columns = Vec::from_iter(join.keys.iter().map(|key| key.probe().clone()));
-    let build_columns = Vec::from_iter(join.keys.iter().map(|key| key.build().clone()));
-    let mut build_keys = HashSet::new();
-    for batch in build {
-        build_keys.extend(encode_keys_as_rows(batch, &build_columns)?);
-    }
-
-    probe
-        .iter()
-        .map(|batch| {
-            let keep = encode_keys_as_rows(batch, &probe_columns)?
-                .into_iter()
-                .map(|key| join.inverted != build_keys.contains(&key));
-            Ok(filter_record_batch(batch, &BooleanArray::from_iter(keep))?)
-        })
-        .collect()
-}
-
 /// Builds output columns in `schema` order: each column named in `file_constant_columns` is
 /// broadcast from `constants` (at the matching slot), and every other column is drained in turn
 /// from `batch`, which holds exactly the non-constant columns in schema order.
@@ -698,32 +513,6 @@ fn splice_file_constants(
         .collect()
 }
 
-/// Encodes `columns` of `batch` as one comparable/hashable [`OwnedRow`] key per input row.
-///
-/// Empty `columns` (e.g. ungrouped aggregation) yields a vec of empty keys that self-compare equal
-pub(super) fn encode_keys_as_rows(
-    batch: &RecordBatch,
-    columns: &[ColumnName],
-) -> KernelResult<Vec<OwnedRow>> {
-    if columns.is_empty() {
-        let key = RowConverter::new(vec![])?.parser().parse(&[]).owned();
-        return Ok(vec![key; batch.num_rows()]);
-    }
-    let arrays: Vec<_> = columns
-        .iter()
-        .map(|name| extract_column(batch, name))
-        .try_collect()?;
-    // Constructing RowConverter requires a `SortField`. We initialize default, unsorted field for
-    // each column.
-    let sort_fields = arrays
-        .iter()
-        .map(|array| SortField::new(array.data_type().clone()))
-        .collect();
-    let converter = RowConverter::new(sort_fields)?;
-    let rows = converter.convert_columns(&arrays)?;
-    Ok(rows.iter().map(|row| row.owned()).collect())
-}
-
 fn scalar_value(array: &dyn Array, row: usize) -> KernelResult<Scalar> {
     if array.is_null(row) {
         return Ok(Scalar::Null(DataType::try_from_arrow(array.data_type())?));
@@ -740,32 +529,6 @@ fn scalar_value(array: &dyn Array, row: usize) -> KernelResult<Scalar> {
     )))
 }
 
-/// Materialize a [`Values`] node's literal rows into a [`RecordBatch`]. An empty relation (the
-/// [`PlanBuilder::build`] output for an absent input) yields zero-row data.
-///
-/// [`PlanBuilder::build`]: crate::plans::PlanBuilder::build
-fn values_to_record_batch(values: Values) -> KernelResult<RecordBatch> {
-    let Values { schema, rows } = values;
-    let columns: Vec<ArrayRef> = schema
-        .fields()
-        .enumerate()
-        .map(|(col, field)| -> KernelResult<ArrayRef> {
-            let element_type = ArrayType::new(field.data_type().clone(), true);
-            let column = ArrayData::try_new(element_type, rows.iter().map(|row| row[col].clone()))?;
-            // This produces a single array row. The array contains n elements, one for each
-            // attribute of the column.
-            let list = Scalar::Array(column).to_array(1)?;
-            let list = list.as_any().downcast_ref::<ListArray>().ok_or_else(|| {
-                KernelError::generic("Values: Scalar::Array did not lower to a ListArray")
-            })?;
-            let (_field, _offsets, values, _nulls) = list.clone().into_parts();
-            Ok(values)
-        })
-        .try_collect()?;
-    let schema = Arc::new(schema.as_ref().try_into_arrow()?);
-    Ok(RecordBatch::try_new(schema, columns)?)
-}
-
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
@@ -774,7 +537,7 @@ mod tests {
 
     use super::*;
     use crate::actions::deletion_vector::DeletionVectorDescriptor;
-    use crate::arrow::array::{AsArray, StructArray};
+    use crate::arrow::array::{AsArray, BooleanArray, StructArray};
     use crate::arrow::buffer::{BooleanBuffer, NullBuffer};
     use crate::arrow::datatypes::{DataType as ArrowDataType, Field, Int64Type};
     use crate::engine::arrow_utils::parse_json_impl;
@@ -788,7 +551,9 @@ mod tests {
     use crate::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use crate::plans::ir::nodes::{Agg, StatsAgg};
     use crate::plans::{PlanBuilder, file_meta_from_batches};
-    use crate::schema::{MapType, MetadataValue, StructField, ToSchema as _, schema, schema_ref};
+    use crate::schema::{
+        ArrayType, MapType, MetadataValue, StructField, ToSchema as _, schema, schema_ref,
+    };
 
     fn write_plan(
         inputs: impl IntoIterator<Item = PlanBuilder>,

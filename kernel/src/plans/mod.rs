@@ -148,6 +148,10 @@ pub enum PlanExecutorCapabilities {
     /// This includes single-node JSON and Parquet scans and empty [`ir::nodes::Values`] plans
     /// produced for empty reads.
     IoOnly,
+    /// Supports recursive file listing and raw byte reads, including byte ranges.
+    ///
+    /// Other I/O operations and relational plans may return an unsupported error.
+    RawReadOnly,
 }
 
 /// Provides the ability to execute declarative plans to the Delta Kernel.

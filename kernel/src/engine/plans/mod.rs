@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 pub mod json;
 pub mod parquet;
+pub mod query;
 pub mod storage;
 
 use json::PlanBasedJsonHandler;

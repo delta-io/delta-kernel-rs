@@ -1,0 +1,37 @@
+[package]
+name = "delta_integrity"
+description = "Read-only Delta transaction log integrity checks for writer tests."
+publish = false
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+version.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bytes = "1"
+crc32fast = "1.5.0"
+clap = { version = "4", features = ["derive"] }
+delta_kernel = { path = "../kernel", features = ["internal-api", "declarative-plans", "default-engine-base", "arrow-60"] }
+md-5 = "0.10.6"
+parquet = { version = "60", features = ["crc"] }
+percent-encoding = "2"
+roaring = "0.11.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlparser = "0.55"
+url = "2"
+z85 = "3.0.6"
+
+[dev-dependencies]
+delta_kernel = { path = "../kernel", features = ["test-utils"] }
+rstest = "0.23"
+sha2 = "0.10"
+tar = "0.4"
+tempfile = "3"
+test_utils = { path = "../test-utils" }
+zstd = "0.13"
+
+[package.metadata.release]
+release = false
