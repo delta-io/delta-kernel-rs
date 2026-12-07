@@ -142,6 +142,7 @@ pub(crate) fn is_io_event(event: &MetricEvent) -> bool {
         | MetricEvent::CrcReadSuccess(_)
         | MetricEvent::CrcReadFailure(_)
         | MetricEvent::LastCheckpointReadCompleted(_)
+        | MetricEvent::PublishCompleted(_)
         | MetricEvent::ChecksumWriteSuccess(_)
         | MetricEvent::ChecksumWriteFailure(_)
         | MetricEvent::ScanPlanGenerationCompleted(_)

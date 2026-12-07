@@ -89,6 +89,12 @@ variants can carry success-only statistics or a failure-only reason without opti
 Existing success/failure event pairs also express that distinction; changing them requires an
 explicit compatibility decision.
 
+`PublishCompleted` reports every `Snapshot::publish()` call, including errors and no-ops. Its
+optional committer and snapshot-reference-update phases retain their own durations and outcomes
+when a later phase fails. Submitted commits count the requested batch, not successfully copied
+files. Metadata lookups count actual HEAD attempts, including the failing attempt and excluding
+metadata reuse. See the event's rustdoc for timing boundaries and count semantics.
+
 ## Warnings inside layer callbacks
 
 Tracing layer callbacks must not emit tracing events directly. Calling `warn!()` or

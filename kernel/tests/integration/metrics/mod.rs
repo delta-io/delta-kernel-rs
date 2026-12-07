@@ -27,6 +27,7 @@ use url::Url;
 mod checkpoint;
 mod commit;
 mod parallel_scan;
+mod publish;
 mod scan;
 mod snapshot_load;
 mod table_type;
