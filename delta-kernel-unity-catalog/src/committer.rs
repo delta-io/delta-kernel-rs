@@ -2,12 +2,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 #[cfg(feature = "declarative-plans")]
-use delta_kernel::committer::write_commit_json_declarative;
+use delta_kernel::committer::CommitFileWriter;
 use delta_kernel::committer::{
     CommitMetadata, CommitResponse, CommitType, Committer, PublishMetadata,
 };
-#[cfg(feature = "declarative-plans")]
-use delta_kernel::plans::{RelationRef, ScopedPlanExecutor};
 use delta_kernel::{
     Engine, FileMeta, FilteredEngineData, KernelError as DeltaError, KernelResult,
     KernelResultIterator,
@@ -285,18 +283,13 @@ impl<C: UpdateTableClient + 'static> Committer for UCCommitter<C> {
     #[cfg(feature = "declarative-plans")]
     fn commit_declarative(
         &self,
-        executor: &dyn ScopedPlanExecutor,
-        actions: Box<dyn Iterator<Item = RelationRef> + '_>,
         commit_metadata: CommitMetadata,
+        write: CommitFileWriter<'_>,
     ) -> KernelResult<CommitResponse> {
         if commit_metadata.version() == 0 {
-            return self.commit_version_0(&commit_metadata, |path| {
-                write_commit_json_declarative(executor, actions, path.clone())
-            });
+            return self.commit_version_0(&commit_metadata, write);
         }
-        self.commit_version_non_zero(commit_metadata, |path| {
-            write_commit_json_declarative(executor, actions, path.clone())
-        })
+        self.commit_version_non_zero(commit_metadata, write)
     }
 
     fn is_catalog_committer(&self) -> bool {
@@ -344,6 +337,8 @@ mod tests {
     use std::sync::Mutex;
 
     use delta_kernel::arrow::array::{Array, RecordBatch, StringArray};
+    #[cfg(feature = "declarative-plans")]
+    use delta_kernel::committer::write_commit_json_declarative;
     use delta_kernel::committer::{CatalogCommit, CommitMetadata};
     use delta_kernel::engine::arrow_data::ArrowEngineData;
     #[cfg(feature = "declarative-plans")]
@@ -459,9 +454,10 @@ mod tests {
                     })
                     .collect::<delta_kernel::KernelResult<Vec<_>>>()?;
                 committer.commit_declarative(
-                    &executor,
-                    Box::new(actions.into_iter()),
                     commit_metadata,
+                    Box::new(|path| {
+                        write_commit_json_declarative(&executor, actions, path.clone())
+                    }),
                 )
             }
         }

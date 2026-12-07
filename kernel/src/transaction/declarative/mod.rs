@@ -21,7 +21,7 @@ use super::{
 };
 #[cfg(doc)]
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
-use crate::committer::{CommitMetadata, CommitResponse};
+use crate::committer::{CommitMetadata, CommitResponse, write_commit_json_declarative};
 use crate::crc::FileStatsDelta;
 use crate::metrics::events::TRANSACTION_COMMIT_SPAN;
 use crate::plans::{PlanExecutorExt as _, RelationRef, ScopedPlanExecutor};
@@ -169,9 +169,8 @@ impl<S> Transaction<S, Declarative> {
     ) -> (KernelResult<CommitResponse>, Duration) {
         let committer_start = Instant::now();
         let commit_response = self.committer.commit_declarative(
-            executor,
-            Box::new(actions.into_iter()),
             commit_metadata,
+            Box::new(|path| write_commit_json_declarative(executor, actions, path.clone())),
         );
         (commit_response, committer_start.elapsed())
     }

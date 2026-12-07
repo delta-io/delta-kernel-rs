@@ -3651,9 +3651,8 @@ mod tests {
         #[cfg(feature = "declarative-plans")]
         fn commit_declarative(
             &self,
-            _executor: &dyn crate::plans::ScopedPlanExecutor,
-            _actions: Box<dyn Iterator<Item = crate::plans::RelationRef> + '_>,
             commit_metadata: CommitMetadata,
+            _write: crate::committer::CommitFileWriter<'_>,
         ) -> KernelResult<CommitResponse> {
             *self.captured.lock().unwrap() = Some(commit_metadata.in_commit_timestamp());
             Ok(CommitResponse::Conflict {

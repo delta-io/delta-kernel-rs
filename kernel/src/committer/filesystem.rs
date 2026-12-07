@@ -6,9 +6,7 @@ use super::Committer;
 use super::commit_types::{CommitMetadata, CommitResponse};
 use super::publish_types::PublishMetadata;
 #[cfg(feature = "declarative-plans")]
-use crate::committer::write_commit_json_declarative;
-#[cfg(feature = "declarative-plans")]
-use crate::plans::{RelationRef, ScopedPlanExecutor};
+use crate::committer::CommitFileWriter;
 use crate::{
     Engine, FileMeta, FilteredEngineData, KernelError, KernelResult, KernelResultIterator,
 };
@@ -89,13 +87,12 @@ impl Committer for FileSystemCommitter {
     )]
     fn commit_declarative(
         &self,
-        executor: &dyn ScopedPlanExecutor,
-        actions: Box<dyn Iterator<Item = RelationRef> + '_>,
         commit_metadata: CommitMetadata,
+        write: CommitFileWriter<'_>,
     ) -> KernelResult<CommitResponse> {
         let version = commit_metadata.version();
         let path = commit_metadata.published_commit_path()?;
-        let result = write_commit_json_declarative(executor, actions, path);
+        let result = write(&path);
         Self::commit_response(result, version)
     }
 
@@ -125,6 +122,8 @@ mod tests {
 
     use super::*;
     use crate::actions::{LOG_METADATA_SCHEMA, Metadata, Protocol};
+    #[cfg(feature = "declarative-plans")]
+    use crate::committer::write_commit_json_declarative;
     use crate::committer::{CommitProtocolMetadata, CommitType};
     #[cfg(feature = "declarative-plans")]
     use crate::engine::arrow_data::ArrowEngineData;
@@ -170,9 +169,10 @@ mod tests {
                 let actions =
                     scoped.create_ref("commit-actions", LOG_METADATA_SCHEMA.clone(), batch)?;
                 committer.commit_declarative(
-                    &scoped,
-                    Box::new(std::iter::once(actions)),
                     commit_metadata,
+                    Box::new(|path| {
+                        write_commit_json_declarative(&scoped, [actions], path.clone())
+                    }),
                 )
             }
         }

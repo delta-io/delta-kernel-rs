@@ -9,7 +9,7 @@
 //! [`Transaction`] is to be committed to the table. This means writing the changes (we call these
 //! actions) in the transaction as a new version of the table. The [`Committer`] trait exposes
 //! [`commit`] for engine data actions and, with declarative plans, `commit_declarative` for ordered
-//! relation references. Both take [`CommitMetadata`] (which includes critical commit metadata like
+//! commit-file writes. Both take [`CommitMetadata`] (which includes critical commit metadata like
 //! the version to commit) to allow different catalogs to define what it means to 'commit' the
 //! actions to a table.
 //! For some, this may mean writing staged commits to object storage and retaining an in-memory list
@@ -40,9 +40,12 @@ pub use publish_types::{CatalogCommit, PublishMetadata};
 
 #[cfg(feature = "declarative-plans")]
 use crate::KernelError;
-#[cfg(feature = "declarative-plans")]
-use crate::plans::{RelationRef, ScopedPlanExecutor};
 use crate::{Engine, FilteredEngineData, KernelResult, KernelResultIterator};
+
+/// Writes the transaction's ordered actions to the supplied destination with atomic create
+/// semantics. The callback returns the written file's metadata and can be called once per attempt.
+#[cfg(feature = "declarative-plans")]
+pub type CommitFileWriter<'a> = Box<dyn FnOnce(&url::Url) -> KernelResult<crate::FileMeta> + 'a>;
 
 /// A Committer is the system by which transactions are committed to a table. Transactions are
 /// effectively a collection of actions performed on the table at a specific version. The kernel
@@ -75,18 +78,16 @@ pub trait Committer: Send {
         commit_metadata: CommitMetadata,
     ) -> KernelResult<CommitResponse>;
 
-    /// Commits `actions`, at the version in `commit_metadata`, using a declarative plan `executor`.
+    /// Commits the transaction at the version in `commit_metadata`.
     ///
-    /// `actions` provides an *ordered* collection of RelationRefs that should be committed.
-    /// Each relation must have the same schema and remain valid within the provided `executor`
-    /// until this method returns.
-    /// Implementations must also provide the same atomicity and conflict behavior as `commit`.
+    /// Choose the published or staged destination, then invoke `write` to execute the kernel's
+    /// write plan. Return success only after the write and any required catalog ratification
+    /// succeed. A conflict detected before writing may return immediately.
     #[cfg(feature = "declarative-plans")]
     fn commit_declarative(
         &self,
-        _executor: &dyn ScopedPlanExecutor,
-        _actions: Box<dyn Iterator<Item = RelationRef> + '_>,
         _commit_metadata: CommitMetadata,
+        _write: CommitFileWriter<'_>,
     ) -> KernelResult<CommitResponse> {
         Err(KernelError::unsupported(
             "This committer does not support declarative commits",

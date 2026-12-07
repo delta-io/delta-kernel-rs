@@ -379,11 +379,10 @@ impl Committer for FailingCommitter {
     #[cfg(feature = "declarative-plans")]
     fn commit_declarative(
         &self,
-        executor: &dyn crate::plans::ScopedPlanExecutor,
-        actions: Box<dyn Iterator<Item = RelationRef> + '_>,
         metadata: CommitMetadata,
+        write: crate::committer::CommitFileWriter<'_>,
     ) -> KernelResult<CommitResponse> {
-        self.submit(|| FileSystemCommitter::new().commit_declarative(executor, actions, metadata))
+        self.submit(|| FileSystemCommitter::new().commit_declarative(metadata, write))
     }
 
     fn is_catalog_committer(&self) -> bool {
