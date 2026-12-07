@@ -4,6 +4,7 @@ use unity_catalog_delta_client_api::{
 };
 
 use super::{UCDeltaTableClient, UCUpdateTableRestClient};
+use crate::config::ClientConfig;
 
 /// Combines REST clients for table loads and ratification requests.
 #[derive(Debug)]
@@ -13,10 +14,18 @@ pub struct UCClientAdapter {
 }
 
 impl UCClientAdapter {
+    /// Creates table-load and ratification clients using the same configuration.
+    pub fn new(config: ClientConfig) -> crate::error::Result<Self> {
+        Ok(Self::with_clients(
+            UCDeltaTableClient::new(config.clone())?,
+            UCUpdateTableRestClient::new(config)?,
+        ))
+    }
+
     /// Creates an adapter that preserves each client's configuration.
     ///
     /// Both clients must address the same catalog with the intended credentials.
-    pub fn new(
+    pub fn with_clients(
         load_table_client: UCDeltaTableClient,
         update_table_client: UCUpdateTableRestClient,
     ) -> Self {
@@ -55,7 +64,6 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
-    use crate::config::ClientConfig;
 
     #[rstest]
     #[case::complete(Some(7))]
@@ -99,10 +107,7 @@ mod tests {
             .with_max_retries(0)
             .build()
             .unwrap();
-        let client = UCClientAdapter::new(
-            UCDeltaTableClient::new(config.clone()).unwrap(),
-            UCUpdateTableRestClient::new(config).unwrap(),
-        );
+        let client = UCClientAdapter::new(config).unwrap();
 
         Mock::given(method("POST"))
             .and(path(
@@ -144,7 +149,7 @@ mod tests {
     #[case::malformed_success(200, "not JSON")]
     #[case::missing_table(404, "Table missing")]
     #[tokio::test]
-    async fn load_table_errors_are_returned_without_retry(#[case] status: u16, #[case] body: &str) {
+    async fn load_table_errors_map_to_api_errors(#[case] status: u16, #[case] body: &str) {
         // GIVEN: a table endpoint returns a server error, malformed JSON, or a missing table.
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -156,7 +161,7 @@ mod tests {
             .with_max_retries(0)
             .build()
             .unwrap();
-        let client = UCClientAdapter::new(
+        let client = UCClientAdapter::with_clients(
             UCDeltaTableClient::new(config.clone()).unwrap(),
             UCUpdateTableRestClient::new(config).unwrap(),
         );

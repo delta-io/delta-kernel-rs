@@ -40,9 +40,7 @@ use test_utils::{insert_data_with, read_scan};
 use unity_catalog_delta_client_api::{
     CreateStagingTableRequest, LoadTableResponse, TableIdentifier,
 };
-use unity_catalog_delta_rest_client::{
-    ClientConfig, UCClientAdapter, UCDeltaTableClient, UCUpdateTableRestClient,
-};
+use unity_catalog_delta_rest_client::{ClientConfig, UCClientAdapter, UCDeltaTableClient};
 use url::Url;
 
 /// Returns `(server_url, token)` from the environment, or `None` to signal the caller to skip.
@@ -194,10 +192,7 @@ async fn live_create_table() {
     let mut disk_props = get_required_properties_for_disk(&resp.table_id);
     disk_props.insert("delta.enableRowTracking".to_string(), "true".to_string());
     let committer = Box::new(UCCommitter::new(
-        Arc::new(UCClientAdapter::new(
-            client(&url, &token),
-            UCUpdateTableRestClient::new(client_config(&url, &token)).expect("update client"),
-        )),
+        Arc::new(UCClientAdapter::new(client_config(&url, &token)).expect("table clients")),
         resp.table_id.clone(),
         TableIdentifier::new(catalog.clone(), schema_name.clone(), name.to_string()),
     ));
@@ -292,10 +287,7 @@ async fn live_create_table() {
         ),
     ]));
     let append_committer = Box::new(UCCommitter::new(
-        Arc::new(UCClientAdapter::new(
-            client(&url, &token),
-            UCUpdateTableRestClient::new(client_config(&url, &token)).expect("update client"),
-        )),
+        Arc::new(UCClientAdapter::new(client_config(&url, &token)).expect("table clients")),
         resp.table_id.clone(),
         TableIdentifier::new(catalog.clone(), schema_name.clone(), name.to_string()),
     ));

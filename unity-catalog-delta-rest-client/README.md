@@ -47,14 +47,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 To combine table loads and ratification requests in one client:
 
 ```rust,no_run
-# use unity_catalog_delta_rest_client::{ClientConfig, UCClientAdapter, UCDeltaTableClient, UCUpdateTableRestClient};
-# fn example(config: ClientConfig) -> unity_catalog_delta_rest_client::Result<()> {
-let client = UCClientAdapter::new(
-    UCDeltaTableClient::new(config.clone())?,
-    UCUpdateTableRestClient::new(config)?,
-);
-# Ok(())
-# }
-```
+use unity_catalog_delta_rest_client::{ClientConfig, UCClientAdapter};
 
-Each ratification request is sent once.
+fn example(config: ClientConfig) -> unity_catalog_delta_rest_client::Result<()> {
+    let client = UCClientAdapter::new(config)?;
+    Ok(())
+}
+```
