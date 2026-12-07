@@ -15,7 +15,6 @@ use crate::expressions::{
 use crate::kernel_predicates::{
     DataSkippingPredicateEvaluator, KernelPredicateEvaluator, KernelPredicateEvaluatorDefaults,
 };
-use crate::scan::data_skipping::stats_schema::is_skipping_eligible_datatype;
 use crate::scan::log_replay::PARTITION_VALUES_PARSED_NAME;
 use crate::scan::metrics::ScanMetrics;
 use crate::schema::{DataType, PrimitiveType, SchemaRef, StructType, lazy_schema_ref, schema_ref};
@@ -320,7 +319,7 @@ impl DataSkippingFilter {
                         matches!(
                             f.data_type(),
                             DataType::Primitive(primitive)
-                                if is_skipping_eligible_datatype(primitive)
+                                if primitive.has_scalar_min_max_stats()
                                     || matches!(
                                         primitive,
                                         PrimitiveType::Boolean | PrimitiveType::Binary
@@ -528,7 +527,7 @@ fn is_partition_value_reference(expr: &Expr) -> bool {
 /// to min/max fields the stats schema doesn't contain. Accepting less is fine: a caller may admit
 /// a VARIANT leaf to the schema, but no kernel predicate can reference it.
 fn has_min_max_stats(data_type: &DataType) -> bool {
-    matches!(data_type, DataType::Primitive(ptype) if is_skipping_eligible_datatype(ptype))
+    matches!(data_type, DataType::Primitive(ptype) if ptype.has_scalar_min_max_stats())
 }
 
 /// Column metadata shared by the data-skipping predicate creators.

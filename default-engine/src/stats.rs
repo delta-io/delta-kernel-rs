@@ -903,15 +903,8 @@ fn truncate_stats_bound(bound: &ArrayRef, agg: Agg) -> KernelResult<Option<Array
     }))
 }
 
-fn is_interval_type(data_type: &KernelDataType) -> bool {
-    let KernelDataType::Primitive(primitive_type) = data_type else {
-        return false;
-    };
-    primitive_type.is_interval()
-}
-
-/// Returns the `stats_columns` that get only `nullCount`: intervals, and the `file` sub-fields
-/// without min/max statistics (`checksum` and `inline`).
+/// Selects file sub-fields and primitive columns for which the table statistics schema omits
+/// bounds.
 fn null_count_only_column_names(
     schema: &StructType,
     stats_columns: &[ColumnName],
@@ -923,7 +916,7 @@ fn null_count_only_column_names(
                 is_null_count_only_file_sub_field(&path)
                     || path
                         .last()
-                        .is_some_and(|leaf| is_interval_type(leaf.data_type()))
+                        .is_some_and(|leaf| matches!(leaf.data_type(), KernelDataType::Primitive(p) if !p.has_scalar_min_max_stats()))
             })
         })
         .cloned()
@@ -2981,6 +2974,8 @@ mod tests {
     #[test]
     fn test_null_count_only_column_names() {
         let schema = StructType::try_new([
+            StructField::nullable("flag", KernelDataType::BOOLEAN),
+            StructField::nullable("bytes", KernelDataType::BINARY),
             StructField::nullable("span", KernelDataType::INTERVAL_DAY_TIME),
             StructField::nullable("f", KernelDataType::file_type()),
             StructField::nullable(
@@ -2996,6 +2991,8 @@ mod tests {
         ])
         .unwrap();
         let columns: Vec<_> = [
+            "flag",
+            "bytes",
             "span",
             "f.uri",
             "f.offset",
@@ -3012,6 +3009,8 @@ mod tests {
         .map(ColumnName::from_naive_str_split)
         .collect();
         let expected: Vec<_> = [
+            "flag",
+            "bytes",
             "span",
             "f.checksum",
             "f.inline",
