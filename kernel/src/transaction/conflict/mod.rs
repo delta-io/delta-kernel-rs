@@ -21,6 +21,8 @@ pub(super) mod facts;
 mod rebase;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "declarative-plans")]
+pub(super) mod view;
 
 impl<STATE, MODE: ExecutionMode> ConflictedTransaction<STATE, MODE> {
     /// Lists the commits that won the conflict, from [`Self::conflict_version`] through the latest

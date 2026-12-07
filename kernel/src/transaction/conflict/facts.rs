@@ -13,35 +13,90 @@ use crate::transaction::{
 };
 use crate::{EngineData, KernelError, KernelResult, Version};
 
-/// The facts that Kernel knows about a conflicted transaction T. Returned by
-/// [`ConflictedTransaction::txn_facts`].
+/// The facts that Kernel knows about a conflicted transaction T. Returned by `ConflictView::txn`.
 ///
-/// The reads of T are not part of these facts. Consumers destructure the struct without `..`, so a
-/// new fact fails to compile there.
+/// The reads of T are not part of these facts. See `ConflictView::reads`.
 #[internal_api]
 #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TxnFacts {
-    /// The version of the snapshot that T was built on.
-    pub read_version: Version,
-    /// The table's `delta.isolationLevel`, or Serializable when the property is unset.
-    pub isolation_level: IsolationLevel,
-    /// T is a manifest commit (adaptiveMetadata).
-    pub is_manifest_commit: bool,
-    /// T's file actions have `dataChange=true`.
-    pub has_data_change: bool,
+    pub(crate) read_version: Version,
+    pub(crate) isolation_level: IsolationLevel,
+    pub(crate) is_manifest_commit: bool,
+    pub(crate) has_data_change: bool,
+    pub(crate) operation: UpdateTableOperation,
+    pub(crate) changes_metadata: bool,
+    pub(crate) has_other_actions: bool,
+    pub(crate) rewrites_files: bool,
+    pub(crate) written_domains: Vec<String>,
+    pub(crate) written_app_ids: Vec<String>,
+}
+
+#[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+impl TxnFacts {
+    /// The version of the snapshot that T read.
+    #[internal_api]
+    pub(crate) fn read_version(&self) -> Version {
+        self.read_version
+    }
+
+    /// The table's `delta.isolationLevel`. Serializable when the property is unset.
+    #[internal_api]
+    pub(crate) fn isolation_level(&self) -> IsolationLevel {
+        self.isolation_level
+    }
+
+    /// Whether T writes a top-level `checkpoint` action.
+    #[internal_api]
+    pub(crate) fn is_manifest_commit(&self) -> bool {
+        self.is_manifest_commit
+    }
+
+    /// Whether T stages a file action with `dataChange` true. False when T stages no file action.
+    /// In Declarative mode, a staged relation counts as a file action, even when it is empty.
+    /// `dataChange` must also be true.
+    #[internal_api]
+    pub(crate) fn has_data_change(&self) -> bool {
+        self.has_data_change
+    }
+
     /// The operation of T.
-    pub operation: UpdateTableOperation,
-    /// T writes a `metaData` action.
-    pub changes_metadata: bool,
-    /// T writes a `protocol`, `txn` or `checkpoint` action.
-    pub has_other_actions: bool,
-    /// T removes a file or updates a deletion vector, so it rewrites files.
-    pub rewrites_files: bool,
-    /// The domains that T writes, including the domains of its removal tombstones.
-    pub written_domains: Vec<String>,
+    #[internal_api]
+    pub(crate) fn operation(&self) -> &UpdateTableOperation {
+        &self.operation
+    }
+
+    /// Whether T writes a `metaData` action.
+    #[internal_api]
+    pub(crate) fn changes_metadata(&self) -> bool {
+        self.changes_metadata
+    }
+
+    /// Whether T writes a `protocol`, `txn` or `checkpoint` action.
+    #[internal_api]
+    pub(crate) fn has_other_actions(&self) -> bool {
+        self.has_other_actions
+    }
+
+    /// Whether T removes a file or updates a deletion vector. In Declarative mode, a staged remove
+    /// or deletion-vector relation counts, even when it is empty.
+    #[internal_api]
+    pub(crate) fn rewrites_files(&self) -> bool {
+        self.rewrites_files
+    }
+
+    /// The domains that T writes, including the domains of its removals. The list can name a
+    /// domain that the table doesn't have. Such a removal only adds conflicts.
+    #[internal_api]
+    pub(crate) fn written_domains(&self) -> &[String] {
+        &self.written_domains
+    }
+
     /// The app IDs of the `txn` actions that T writes.
-    pub written_app_ids: Vec<String>,
+    #[internal_api]
+    pub(crate) fn written_app_ids(&self) -> &[String] {
+        &self.written_app_ids
+    }
 }
 
 impl<MODE: ExecutionMode> ConflictedTransaction<UpdateTable, MODE> {

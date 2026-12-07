@@ -93,9 +93,11 @@ mod update_table;
 mod write_state;
 
 pub use bound_write_context::BoundWriteContext;
+#[cfg(feature = "declarative-plans")]
 #[internal_api]
-#[cfg_attr(not(feature = "internal-api"), allow(unused_imports))]
 pub(crate) use conflict::facts::TxnFacts;
+#[cfg(feature = "declarative-plans")]
+pub use conflict::view::{ConflictView, conflict_view};
 #[cfg(feature = "declarative-plans")]
 pub use exec_mode::Declarative;
 pub use exec_mode::{ExecutionMode, Imperative};

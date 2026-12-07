@@ -28,9 +28,10 @@ use crate::transaction::data_layout::DataLayout;
 use crate::transaction::exec_mode::StagedDataChanges as _;
 #[cfg(feature = "declarative-plans")]
 use crate::transaction::test_utils::{TransactionTestHelper, add_dummy_file};
+use crate::transaction::conflict::facts::TxnFacts;
 use crate::transaction::{
     CommitResult, ConflictedTransaction, ReadFiles, ReadScope, Reads, SchemaOperation, Transaction,
-    TxnFacts, UpdateTableOperation,
+    UpdateTableOperation,
 };
 use crate::unit_test_utils::{
     assert_result_error_with_message, copy_test_table, nullable_add_files,
@@ -293,7 +294,7 @@ fn commit_winner(engine: &dyn Engine, url: &Url) -> Result<Version> {
 
 /// Writes one raw commit file for each entry of `winners`, from version 1, with one action per
 /// line. `OWN` in an action is replaced with `txn_id`.
-fn write_raw_winners(url: &Url, winners: &[Vec<&str>], txn_id: &str) {
+pub(super) fn write_raw_winners(url: &Url, winners: &[Vec<&str>], txn_id: &str) {
     let log_dir = url.to_file_path().unwrap().join("_delta_log");
     for (version, actions) in (1u64..).zip(winners) {
         let body = actions.join("\n").replace("OWN", txn_id);
@@ -335,9 +336,9 @@ fn write_protocol_only_winner(url: &Url) {
 }
 
 /// Stages a remove of every file of the transaction's read snapshot.
-fn remove_all_files(engine: &dyn Engine, txn: &mut Transaction) -> Result<()> {
+pub(super) fn remove_all_files(engine: &dyn Engine, txn: &mut Transaction) -> Result<()> {
     txn.ack_row_tracking_preservation();
-    let snapshot = txn.read_snapshot_opt.clone().unwrap();
+    let snapshot = txn.read_snapshot()?.clone();
     for metadata in snapshot.scan_builder().build()?.scan_metadata(engine)? {
         txn.remove_files(metadata?.scan_files);
     }
@@ -1250,7 +1251,7 @@ fn txn_facts_derives_a_data_change_from_a_staged_add() -> Result<()> {
 }
 
 /// Stages a deletion-vector update of the first file of the read snapshot of `txn`.
-fn update_first_dv(engine: &dyn Engine, txn: &mut Transaction) -> Result<()> {
+pub(super) fn update_first_dv(engine: &dyn Engine, txn: &mut Transaction) -> Result<()> {
     let snapshot = txn.read_snapshot()?.clone();
     let scan = snapshot.scan_builder().build()?;
     let mut paths = Vec::new();
@@ -1569,7 +1570,7 @@ fn set_reads_checks_the_partition_schema_of_the_read_files(
 }
 
 /// The `path` of each file that a scan of `snapshot` returns.
-fn scan_paths(engine: &dyn Engine, snapshot: &SnapshotRef) -> Result<Vec<String>> {
+pub(super) fn scan_paths(engine: &dyn Engine, snapshot: &SnapshotRef) -> Result<Vec<String>> {
     let mut paths = Vec::new();
     for metadata in snapshot
         .clone()
