@@ -1533,10 +1533,17 @@ async fn test_update_deletion_vectors_rejects_corrupted_scan_files(
             .expect("descriptor for the original path modified by this test");
         descriptors.insert(path.to_string(), descriptor);
     }
-    let result = txn
-        .update_deletion_vectors_in(&txn_mode, descriptors, scan_files.into_iter().map(Ok))
-        .and_then(|()| txn.commit_in(&txn_mode, engine.as_ref()));
-    assert_result_error_with_message(result, expected_error);
+    let staged =
+        txn.update_deletion_vectors_in(&txn_mode, descriptors, scan_files.into_iter().map(Ok));
+    if !txn_mode.uses_relations()
+        && modification.field_name == "path"
+        && modification.value.is_null(0)
+    {
+        assert_result_error_with_message(staged, expected_error);
+    } else {
+        staged?;
+        assert_result_error_with_message(txn.commit_in(&txn_mode, engine.as_ref()), expected_error);
+    }
     Ok(())
 }
 
@@ -1902,7 +1909,8 @@ async fn test_update_deletion_vectors_respects_selection_vector(
     if expect_mismatch {
         let expected_error =
             "Number of matched DV files does not match number of new DV descriptors";
-        if update_result.is_ok() {
+        if txn_mode.uses_relations() {
+            update_result?;
             assert_result_error_with_message(
                 txn.commit_in(&txn_mode, engine.as_ref()),
                 expected_error,

@@ -751,8 +751,7 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
     Predicate::from_expr(expr!(
         col("p_ts") < lit(Scalar::Timestamp(timestamp_micros("2024-01-15T16:00:00Z")))
     )),
-    None,
-    ("2024-01-15 12:30:45.123456", "2024-01-15T18:30:45.123456Z"),
+    (None, "2024-01-15 12:30:45.123456", "2024-01-15T18:30:45.123456Z"),
     &[
         ("offset-less-in-checkpoint.parquet", "2024-01-15T12:30:45.123456Z"),
         ("offset-less-in-json.parquet", "2024-01-15T12:30:45.123456Z"),
@@ -763,8 +762,7 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
     Predicate::from_expr(expr!(
         col("p_ts") > lit(Scalar::Timestamp(timestamp_micros("2024-01-15T16:00:00Z")))
     )),
-    None,
-    ("2024-01-15 12:30:45.123456", "2024-01-15T18:30:45.123456Z"),
+    (None, "2024-01-15 12:30:45.123456", "2024-01-15T18:30:45.123456Z"),
     &[
         ("utc-in-checkpoint.parquet", "2024-01-15T18:30:45.123456Z"),
         ("utc-in-json.parquet", "2024-01-15T18:30:45.123456Z"),
@@ -775,8 +773,7 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
     Predicate::from_expr(expr!(
         col("p_ts") < lit(Scalar::Timestamp(timestamp_micros("2024-01-15T16:00:00Z")))
     )),
-    Some("America/Los_Angeles"),
-    ("2024-01-15 12:30:45.123456", "2024-01-15T18:30:45.123456Z"),
+    (Some("America/Los_Angeles"), "2024-01-15 12:30:45.123456", "2024-01-15T18:30:45.123456Z"),
     &[("offset-less-in-checkpoint.parquet", "2024-01-15T12:30:45.123456Z")],
     true /* write_parsed_partition */
 )]
@@ -784,8 +781,7 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
     Predicate::from_expr(expr!(
         col("p_ts") > lit(Scalar::Timestamp(timestamp_micros("2024-01-15T16:00:00Z")))
     )),
-    Some("America/Los_Angeles"),
-    ("2024-01-15 12:30:45.123456", "2024-01-15T18:30:45.123456Z"),
+    (Some("America/Los_Angeles"), "2024-01-15 12:30:45.123456", "2024-01-15T18:30:45.123456Z"),
     &[
         ("offset-less-in-json.parquet", "2024-01-15T20:30:45.123456Z"),
         ("utc-in-checkpoint.parquet", "2024-01-15T18:30:45.123456Z"),
@@ -797,8 +793,7 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
     Predicate::from_expr(expr!(
         col("p_ts") < lit(Scalar::Timestamp(timestamp_micros("2024-01-15T16:00:00Z")))
     )),
-    Some("America/Los_Angeles"),
-    ("2024-01-15 12:30:45.123456", "2024-01-15T18:30:45.123456Z"),
+    (Some("America/Los_Angeles"), "2024-01-15 12:30:45.123456", "2024-01-15T18:30:45.123456Z"),
     &[],
     false /* write_parsed_partition */
 )]
@@ -806,8 +801,7 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
     Predicate::from_expr(expr!(
         col("p_ts") == lit(Scalar::Timestamp(timestamp_micros("1940-01-01T10:00:00Z")))
     )),
-    Some("HST"),
-    ("1940-01-01 00:00:00", "1940-01-01T10:30:00Z"),
+    (Some("HST"), "1940-01-01 00:00:00", "1940-01-01T10:30:00Z"),
     &[
         ("offset-less-in-checkpoint.parquet", "1940-01-01T10:00:00Z"),
         ("offset-less-in-json.parquet", "1940-01-01T10:00:00Z"),
@@ -818,8 +812,7 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
     Predicate::from_expr(expr!(
         col("p_ts") == lit(Scalar::Timestamp(timestamp_micros("1943-07-01T07:00:00Z")))
     )),
-    Some("MST"),
-    ("1943-07-01 00:00:00", "1943-07-01T06:00:00Z"),
+    (Some("MST"), "1943-07-01 00:00:00", "1943-07-01T06:00:00Z"),
     &[
         ("offset-less-in-checkpoint.parquet", "1943-07-01T07:00:00Z"),
         ("offset-less-in-json.parquet", "1943-07-01T07:00:00Z"),
@@ -830,8 +823,7 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
     Predicate::from_expr(expr!(
         col("p_ts") == lit(Scalar::Timestamp(timestamp_micros("1900-01-01T05:00:00Z")))
     )),
-    Some("EST"),
-    ("1900-01-01 00:00:00", "1900-01-01T05:19:36Z"),
+    (Some("EST"), "1900-01-01 00:00:00", "1900-01-01T05:19:36Z"),
     &[
         ("offset-less-in-checkpoint.parquet", "1900-01-01T05:00:00Z"),
         ("offset-less-in-json.parquet", "1900-01-01T05:00:00Z"),
@@ -842,13 +834,13 @@ async fn offset_less_timestamp_partition_read_with_json_and_checkpoint(
 async fn offset_less_timestamp_partition_predicates_with_json_and_checkpoint(
     txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] predicate: Predicate,
-    #[case] tz: Option<&str>,
-    #[case] timestamps: (&str, &str),
+    #[case] partition_timestamps: (Option<&str>, &str, &str),
     #[case] expected_files_and_timestamps: &[(&str, &str)],
     #[case] write_parsed_partition: bool,
     #[values(false, true)] parsed_struct_on_scan: bool,
     #[values("none", "id", "name")] cm_mode: &str,
 ) {
+    let (tz, offset_less, utc) = partition_timestamps;
     let (_temp_dir, table_path, engine) = test_table_setup_mt().unwrap();
     let snapshot = create_timestamp_partition_table_with_parsed_partition(
         &txn_mode,
@@ -863,11 +855,11 @@ async fn offset_less_timestamp_partition_predicates_with_json_and_checkpoint(
         &[
             TimestampPartitionFile {
                 filename: "offset-less-in-checkpoint.parquet",
-                timestamp: timestamps.0,
+                timestamp: offset_less,
             },
             TimestampPartitionFile {
                 filename: "utc-in-checkpoint.parquet",
-                timestamp: timestamps.1,
+                timestamp: utc,
             },
         ],
     )
@@ -882,11 +874,11 @@ async fn offset_less_timestamp_partition_predicates_with_json_and_checkpoint(
         &[
             TimestampPartitionFile {
                 filename: "offset-less-in-json.parquet",
-                timestamp: timestamps.0,
+                timestamp: offset_less,
             },
             TimestampPartitionFile {
                 filename: "utc-in-json.parquet",
-                timestamp: timestamps.1,
+                timestamp: utc,
             },
         ],
     )
