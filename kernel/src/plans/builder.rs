@@ -44,8 +44,8 @@ use url::Url;
 
 use super::ir::nodes::{
     Aggregate, AggregateBuilder, DynamicScan, FILE_META_SCHEMA, FileType, Filter, JoinKey,
-    Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, UnionAll,
-    Values, WriteJson, WriteParquet,
+    Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, StatsAgg,
+    UnionAll, Values, WriteJson, WriteParquet,
 };
 use super::ir::plan::{Plan, PlanNode};
 use crate::expressions::{
@@ -295,6 +295,18 @@ impl PlanBuilder {
         overwrite: bool,
         ordered: bool,
     ) -> KernelResult<Self> {
+        Self::write_json_with_stats(inputs, file_path, overwrite, ordered, [])
+    }
+
+    /// Writes newline-delimited JSON with the same schema and ordering contract as
+    /// [`Self::write_json`]. Appends the named aggregate results to the file metadata row.
+    pub fn write_json_with_stats(
+        inputs: impl IntoIterator<Item = PlanBuilder>,
+        file_path: Url,
+        overwrite: bool,
+        ordered: bool,
+        stats_agg: impl CollectInto<Vec<StatsAgg>>,
+    ) -> KernelResult<Self> {
         let inputs = Vec::from_iter(inputs);
         let Some(schema) = inputs.first().map(|input| input.schema().clone()) else {
             return Err(KernelError::generic(
@@ -320,9 +332,13 @@ impl PlanBuilder {
                 "WriteJson requires at least one input row",
             ));
         }
+        let stats_agg = stats_agg.collect_into();
+        let output_schema = write_output_schema(&stats_agg, &schema)?;
         Ok(Self::present(
-            FILE_META_SCHEMA.clone(),
+            output_schema.clone(),
             WriteJson {
+                stats_agg,
+                output_schema,
                 schema,
                 file_path,
                 overwrite,
@@ -372,29 +388,20 @@ impl PlanBuilder {
                 "WriteParquet requires at least one input row",
             ));
         }
-        let stats_schema = write
-            .stats_agg
-            .iter()
-            .fold(
-                Aggregate::ungrouped(present[0].schema.clone()),
-                |builder, stats| builder.aggregate_as(stats.agg.clone(), &stats.name),
-            )
-            .build()?
-            .schema;
+        write.output_schema = write_output_schema(&write.stats_agg, &present[0].schema)?;
         // Input field metadata may differ, but statistics must have identical output metadata.
         for input in &present[1..] {
-            for (stats, output) in write.stats_agg.iter().zip(stats_schema.fields()) {
+            for stats in &write.stats_agg {
                 let field = stats
                     .agg
                     .output_field(&input.schema, Some(stats.name.clone()))?;
-                if &field != output {
+                if write.output_schema.field(&stats.name) != Some(&field) {
                     return Err(KernelError::schema(
                         "WriteParquet statistics must match every input",
                     ));
                 }
             }
         }
-        write.output_schema = Arc::new(FILE_META_SCHEMA.add(stats_schema.fields().cloned())?);
         Ok(Self::present(write.output_schema.clone(), write, present))
     }
 
@@ -826,6 +833,18 @@ impl From<Values> for PlanBuilder {
             false => Self::present(values.schema.clone(), values, vec![]),
         }
     }
+}
+
+fn write_output_schema(stats: &[StatsAgg], input: &SchemaRef) -> KernelResult<SchemaRef> {
+    let aggregate = stats
+        .iter()
+        .fold(Aggregate::ungrouped(input.clone()), |builder, stats| {
+            builder.aggregate_as(stats.agg.clone(), &stats.name)
+        })
+        .build()?;
+    Ok(Arc::new(
+        FILE_META_SCHEMA.add(aggregate.schema.fields().cloned())?,
+    ))
 }
 
 /// Error if any of `cols` fails to resolve against `schema` (nested paths supported).

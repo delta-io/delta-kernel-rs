@@ -65,9 +65,9 @@ pub static FILE_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null "last_modified": LONG,
 };
 
-/// Writes all rows from one or more input relations to a single newline-delimited JSON file at
-/// `file_path`.
-/// Outputs exactly one row matching [`FILE_META_SCHEMA`] after the write succeeds.
+/// Writes all rows from its inputs to one newline-delimited JSON file at `file_path`.
+/// Returns one row containing [`FILE_META_SCHEMA`] followed by the named `stats_agg` results in
+/// order. Statistics cover all written rows using the usual [`Agg`] null semantics.
 ///
 /// # Implementation Contract
 ///
@@ -109,6 +109,10 @@ pub static FILE_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 /// - [`KernelError::FileAlreadyExists`] if the destination exists and `overwrite` is false.
 #[derive(Debug, Clone)]
 pub struct WriteJson {
+    /// File metadata followed by the resolved aggregate result fields.
+    pub output_schema: SchemaRef,
+    /// Named aggregate statistics over all input rows, in output-column order.
+    pub stats_agg: Vec<StatsAgg>,
     /// Declared schema for the output rows.
     pub schema: SchemaRef,
     /// Fully qualified URL of the destination file.
@@ -119,6 +123,13 @@ pub struct WriteJson {
     /// unspecified. For example, Delta uses this to write the `commitInfo` action before other
     /// actions in a commit.
     pub ordered: bool,
+}
+
+impl WriteJson {
+    /// Builds an ungrouped aggregate from the statistics and resolved output schema.
+    pub fn to_aggregate(&self) -> KernelResult<Aggregate> {
+        StatsAgg::to_aggregate(&self.stats_agg, &self.output_schema)
+    }
 }
 
 /// Writes all input rows to one Parquet file and returns file metadata and aggregate statistics.
@@ -186,20 +197,11 @@ impl WriteParquet {
 
     /// Builds an ungrouped aggregate from the statistics and resolved output schema.
     pub fn to_aggregate(&self) -> KernelResult<Aggregate> {
-        let (names, aggs): (Vec<_>, Vec<_>) = self
-            .stats_agg
-            .iter()
-            .map(|stats| (stats.name.as_str(), stats.agg.clone()))
-            .unzip();
-        Ok(Aggregate {
-            group_by: vec![],
-            aggs,
-            schema: self.output_schema.project(&names)?,
-        })
+        StatsAgg::to_aggregate(&self.stats_agg, &self.output_schema)
     }
 }
 
-/// A named aggregate statistic produced by [`WriteParquet`].
+/// A named aggregate statistic produced by a file write.
 #[derive(Debug, Clone)]
 pub struct StatsAgg {
     /// Output column name.
@@ -215,6 +217,21 @@ impl StatsAgg {
             name: name.into(),
             agg,
         }
+    }
+
+    pub(crate) fn to_aggregate(
+        stats: &[Self],
+        output_schema: &SchemaRef,
+    ) -> KernelResult<Aggregate> {
+        let (names, aggs): (Vec<_>, Vec<_>) = stats
+            .iter()
+            .map(|stats| (stats.name.as_str(), stats.agg.clone()))
+            .unzip();
+        Ok(Aggregate {
+            group_by: vec![],
+            aggs,
+            schema: output_schema.project(&names)?,
+        })
     }
 }
 
