@@ -46,6 +46,8 @@ pub(crate) struct CrcDelta {
     pub(crate) is_incremental_safe: bool,
     /// Unsupported operation, when known, if `is_incremental_safe` is false.
     pub(crate) unsupported_operation: Option<String>,
+    /// Why a file action's statistics are invalid, when that made `is_incremental_safe` false.
+    pub(crate) invalid_file_stats: Option<String>,
 }
 
 impl CrcDelta {
@@ -89,6 +91,7 @@ impl CrcDelta {
         } else {
             FileStatsState::Indeterminate {
                 unsupported_operation: self.unsupported_operation,
+                invalid_file_stats: self.invalid_file_stats,
             }
         };
         Some(Crc {
@@ -161,6 +164,7 @@ impl Crc {
             &delta.file_stats,
             delta.is_incremental_safe,
             delta.unsupported_operation,
+            delta.invalid_file_stats,
         );
 
         // These fields describe one exact table version and are not maintained by incremental
@@ -199,6 +203,7 @@ fn transition_file_stats(
     delta: &FileStatsDelta,
     is_incremental_safe: bool,
     unsupported_operation: Option<String>,
+    invalid_file_stats: Option<String>,
 ) -> FileStatsState {
     match current {
         // Indeterminate is terminal in incremental replay. A future full add/remove dedup
@@ -208,6 +213,7 @@ fn transition_file_stats(
         // reconciliation can recover.
         _ if !is_incremental_safe => FileStatsState::Indeterminate {
             unsupported_operation,
+            invalid_file_stats,
         },
         FileStatsState::Complete(stats) => {
             // Counts and bytes have no non-negative check.
@@ -218,6 +224,7 @@ fn transition_file_stats(
                 warn!("File count or size overflows, file stats are indeterminate");
                 return FileStatsState::Indeterminate {
                     unsupported_operation: None,
+                    invalid_file_stats: None,
                 };
             };
             FileStatsState::Complete(FileStats {
@@ -439,7 +446,8 @@ mod tests {
         assert_eq!(
             crc.file_stats_state,
             FileStatsState::Indeterminate {
-                unsupported_operation: None
+                unsupported_operation: None,
+                invalid_file_stats: None,
             }
         );
     }
@@ -455,6 +463,7 @@ mod tests {
         };
         let expected = FileStatsState::Indeterminate {
             unsupported_operation: unsupported_operation.map(str::to_owned),
+            invalid_file_stats: None,
         };
         let crc = base_crc().apply(unsafe_change, 1);
         assert_eq!(crc.file_stats_state, expected);
@@ -704,6 +713,7 @@ mod tests {
             crc.file_stats_state,
             FileStatsState::Indeterminate {
                 unsupported_operation: unsupported_operation.map(str::to_owned),
+                invalid_file_stats: None,
             }
         );
     }

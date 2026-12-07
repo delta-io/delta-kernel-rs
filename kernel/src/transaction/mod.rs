@@ -1595,6 +1595,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             is_incremental_safe,
             unsupported_operation: (!is_incremental_safe)
                 .then(|| self.operation.as_str().to_string()),
+            invalid_file_stats: None,
         })
     }
 
