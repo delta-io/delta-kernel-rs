@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use precommit::{
-    AddFileFieldsCheck, AppendOnlyCheck, CheckList, ClusteringStatsCheck,
+    AddFileFieldsCheck, AppendOnlyCheck, CheckList, ClusteringProviderCheck, ClusteringStatsCheck,
     FileActionUniquenessCheck, NumRecordsCheck, PartitionValuesCheck, RemoveFileFieldsCheck,
 };
 use prepare::CommitBatches;
@@ -211,6 +211,12 @@ impl<S> Transaction<S, Declarative> {
             )?),
         ];
 
+        if !self
+            .effective_table_config
+            .is_feature_supported(&TableFeature::ClusteredTable)
+        {
+            checks.push(Box::new(ClusteringProviderCheck));
+        }
         if !self.skip_dedup_validation {
             checks.push(Box::new(FileActionUniquenessCheck));
         }
@@ -641,6 +647,7 @@ mod tests {
             "addFields",
             "removeFields",
             "partitionValues",
+            "clusteringProviderError",
             "fileActionUniqueness",
         ];
         if append_only && data_change {
@@ -682,12 +689,11 @@ mod tests {
         .with_data_layout(layout)
         .with_execution_mode::<Declarative>()
         .build(&SyncEngine::new(), Box::new(FileSystemCommitter::new()))?;
-        let mut expected = vec![
-            "addFields",
-            "removeFields",
-            "partitionValues",
-            "fileActionUniqueness",
-        ];
+        let mut expected = vec!["addFields", "removeFields", "partitionValues"];
+        if columns.is_empty() {
+            expected.push("clusteringProviderError");
+        }
+        expected.push("fileActionUniqueness");
         if !columns.is_empty() {
             expected.push("clusteringStats");
         }

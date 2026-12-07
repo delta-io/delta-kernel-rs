@@ -13,12 +13,12 @@ mod checks;
 use std::sync::{Arc, LazyLock};
 
 pub(super) use checks::{
-    AddFileFieldsCheck, AppendOnlyCheck, ClusteringStatsCheck, FileActionUniquenessCheck,
-    NumRecordsCheck, PartitionValuesCheck, RemoveFileFieldsCheck,
+    AddFileFieldsCheck, AppendOnlyCheck, ClusteringProviderCheck, ClusteringStatsCheck,
+    FileActionUniquenessCheck, NumRecordsCheck, PartitionValuesCheck, RemoveFileFieldsCheck,
 };
 use checks::{
-    AddFileFieldsError, AppendOnlyError, ClusteringStatsError, FileActionUniquenessError,
-    NumRecordsError, PartitionValuesError, RemoveFileFieldsError,
+    AddFileFieldsError, AppendOnlyError, ClusteringProviderError, ClusteringStatsError,
+    FileActionUniquenessError, NumRecordsError, PartitionValuesError, RemoveFileFieldsError,
 };
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
@@ -41,6 +41,7 @@ pub(super) struct CheckResults {
     partition_values: Option<PartitionValuesError>,
     file_action_uniqueness: Option<FileActionUniquenessError>,
     append_only: Option<AppendOnlyError>,
+    clustering_provider_error: Option<ClusteringProviderError>,
     num_records: Option<NumRecordsError>,
     clustering_stats: Option<ClusteringStatsError>,
 }
@@ -232,6 +233,11 @@ fn build_input(
                     add_values.clone(),
                     null_lit(remove_type.clone()),
                     null_lit(DataType::BOOLEAN),
+                    if relation.schema().contains("clusteringProvider") {
+                        col!("clusteringProvider")
+                    } else {
+                        null_lit(DataType::STRING)
+                    },
                 ])
             } else {
                 let dv_has_path = if relation.schema().contains("deletionVector") {
@@ -246,6 +252,7 @@ fn build_input(
                     null_lit(add_type.clone()),
                     remove_values.clone(),
                     dv_has_path,
+                    null_lit(DataType::STRING),
                 ])
             };
             inputs
@@ -291,6 +298,7 @@ static INPUT_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
         nullable "size": LONG,
     },
     nullable "removeDvHasPath": BOOLEAN,
+    nullable "clusteringProvider": STRING,
 };
 
 #[cfg(test)]
