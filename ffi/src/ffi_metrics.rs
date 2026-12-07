@@ -1304,9 +1304,13 @@ impl MetricEvent {
                 num_txn_sidecars_read,
                 num_domain_metadata_sidecars_read,
                 duration,
+                ..
             }) => Self::CheckpointActionComputed(CheckpointActionComputed {
                 operation_id: (*operation_id).into(),
-                correlation_id: correlation_id_slice(correlation_id.as_deref()),
+                correlation_id: match correlation_id.as_deref() {
+                    Some(id) => kernel_string_slice!(id),
+                    None => KernelStringSlice::empty(),
+                },
                 table_type: (*table_type).into(),
                 commit_version: *commit_version,
                 txn_source: (*txn_source).into(),
