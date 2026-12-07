@@ -9,6 +9,7 @@ use itertools::Itertools;
 use tracing::warn;
 
 use super::timestamp_timezone::TimestampTimezone;
+use crate::actions::deletion_vector::widen_file_stats;
 use crate::arrow::array::types::*;
 use crate::arrow::array::{
     self as arrow_array, Array, ArrayBuilder, ArrayData, ArrayRef, AsArray, BooleanArray, Datum,
@@ -324,7 +325,7 @@ pub fn evaluate_expression(
         ))),
         (Unary(UnaryExpression { op, expr }), result_type) => {
             let output_type = match op {
-                ToJson { .. } | UriEncodeFileLocation => DataType::STRING,
+                ToJson { .. } | UriEncodeFileLocation | WidenFileStats => DataType::STRING,
                 MapLen => DataType::INTEGER,
             };
             if let Some(expected) = result_type
@@ -347,6 +348,22 @@ pub fn evaluate_expression(
                     Ok(to_json_with_timestamp_formats(&input, formats)?)
                 }
                 UriEncodeFileLocation => map_changed_strings(&input, op, uri_encode_location),
+                WidenFileStats => {
+                    if !matches!(
+                        input.data_type(),
+                        ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View
+                    ) {
+                        return Err(KernelError::invalid_expression(
+                            "WIDEN_FILE_STATS requires a STRING input",
+                        ));
+                    }
+                    let input = cast(&input, &ArrowDataType::LargeUtf8)?;
+                    let mut output = LargeStringBuilder::new();
+                    for row in input.as_string::<i64>() {
+                        output.append_option(row.and_then(|stats| widen_file_stats(stats).ok()));
+                    }
+                    Ok(cast(&output.finish(), &ArrowDataType::Utf8)?)
+                }
                 MapLen => {
                     as_map_array(&input, "MapLen")?;
                     Ok(length(&input)?)

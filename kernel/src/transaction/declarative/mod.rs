@@ -1,3 +1,4 @@
+mod dv;
 mod precommit;
 mod prepare;
 #[cfg(test)]
@@ -9,6 +10,7 @@ use std::time::{Duration, Instant};
 use precommit::{
     AddFileFieldsCheck, AppendOnlyCheck, CheckList, ClusteringProviderCheck, ClusteringStatsCheck,
     FileActionUniquenessCheck, NumRecordsCheck, PartitionValuesCheck, RemoveFileFieldsCheck,
+    RowTrackingFieldsCheck,
 };
 use prepare::CommitBatches;
 use tracing::instrument;
@@ -42,10 +44,8 @@ impl<S> Transaction<S, Declarative> {
     /// reads table metadata needed to prepare the commit.
     ///
     /// Declarative commits return no post-commit snapshot and do not update CRC statistics.
-    /// Load a new snapshot to read the committed table. Deletion-vector updates, adaptive metadata,
-    /// and connector-supplied `EngineData` commit info are unsupported.
-    // TODO: Make this public once all required pre-commit validations are implemented.
-    #[cfg_attr(not(test), allow(dead_code))] // No production callers until validation is complete.
+    /// Load a new snapshot to read the committed table. Adaptive metadata and connector-supplied
+    /// `EngineData` commit info are unsupported.
     #[instrument(
         parent = &self.span,
         name = TRANSACTION_COMMIT_SPAN,
@@ -69,8 +69,8 @@ impl<S> Transaction<S, Declarative> {
         ),
         err
     )]
-    pub(crate) fn commit_declarative(
-        self,
+    pub fn commit_declarative(
+        mut self,
         engine: &dyn Engine,
         executor: &dyn ScopedPlanExecutor,
     ) -> Result<CommitResult<S, Declarative>> {
@@ -78,6 +78,13 @@ impl<S> Transaction<S, Declarative> {
 
         // === Pre-commit validation ===
         self.validate_operation_compatibility()?;
+        let (matches, num_dv_updates) = dv::match_updates(
+            executor,
+            &self.staged_data_changes.dv_updates,
+            !self.skip_dedup_validation,
+        )?;
+        self.staged_data_changes.dv_matches = matches;
+        self.staged_data_changes.num_dv_updates = Some(num_dv_updates);
         self.validate_commit()?;
         self.validate_file_actions(executor)?;
 
@@ -111,7 +118,7 @@ impl<S> Transaction<S, Declarative> {
         let post_commit_inputs = PostCommitInputs {
             commit_info: kernel_commit_info,
             dm_changes,
-            num_dv_updates: 0,
+            num_dv_updates,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             checkpoint_action: None,
         };
@@ -182,17 +189,11 @@ impl<S> Transaction<S, Declarative> {
     /// declarative plan (containing the needed set of validations). See `precommit` module for
     /// plan-based check logic.
     fn validate_file_actions(&self, executor: &dyn ScopedPlanExecutor) -> KernelResult<()> {
-        // TODO: DV updates is not yet supported
-        if !self.staged_data_changes.dv_updates.is_empty() {
-            return Err(KernelError::unsupported(
-                "Declarative validation of staged DV updates",
-            ));
-        }
-
         let checks = self.file_action_checks()?;
         let plan = precommit::build_plan(
             &self.staged_data_changes.add_files,
             &self.staged_data_changes.remove_files,
+            self.staged_data_changes.dv_matches.as_ref(),
             &checks,
             self.stats_schema()?.as_ref(),
         )?;
@@ -237,6 +238,12 @@ impl<S> Transaction<S, Declarative> {
             checks.push(Box::new(NumRecordsCheck));
         }
 
+        if self
+            .effective_table_config
+            .is_feature_enabled(&TableFeature::RowTracking)
+        {
+            checks.push(Box::new(RowTrackingFieldsCheck));
+        }
         if self.staged_data_changes.add_files.is_empty() {
             return Ok(checks);
         }
@@ -273,11 +280,7 @@ impl Transaction<UpdateTable, Declarative> {
     /// does not execute the relation or validate its rows.
     pub fn remove_files_ref(&mut self, remove_metadata: RelationRef) -> KernelResult<()> {
         let actual = remove_metadata.schema();
-        let expected = scan_row_schema_with_parsed_columns(
-            parsed_column_schema(actual, STATS_PARSED_NAME)?,
-            parsed_column_schema(actual, PARTITION_VALUES_PARSED_NAME)?,
-        )?;
-        validate_staged_schema(actual, &expected)?;
+        validate_scan_schema(actual)?;
         self.staged_data_changes.remove_files.push(remove_metadata);
         Ok(())
     }
@@ -291,9 +294,9 @@ impl Transaction<UpdateTable, Declarative> {
     /// # Arguments
     ///
     /// * `new_dv_descriptors` - A relation with a string `path` column and a `deletionVector`
-    ///   column containing the new [`DeletionVectorDescriptor`] for each file.
+    ///   column (both non-nullable) containing the new [`DeletionVectorDescriptor`] for each file.
     /// * `existing_data_files` - Scan file metadata using [`scan_row_schema`], covering every path
-    ///   in `new_dv_descriptors`. Every row in `existing_data_files` must have an accurate
+    ///   in `new_dv_descriptors` exactly once. Each matched row must have an accurate
     ///   `stats.numRecords` value.
     ///
     /// Both relations must remain available in the executor passed to `commit_declarative` until
@@ -302,11 +305,24 @@ impl Transaction<UpdateTable, Declarative> {
         &mut self,
         new_dv_descriptors: RelationRef,
         existing_data_files: RelationRef,
-    ) {
+    ) -> KernelResult<()> {
+        self.ensure_deletion_vectors_enabled()?;
+        validate_staged_schema(new_dv_descriptors.schema(), &dv::DESCRIPTOR_SCHEMA)?;
+        validate_scan_schema(existing_data_files.schema())?;
         self.staged_data_changes
             .dv_updates
             .push((new_dv_descriptors, existing_data_files));
+        self.staged_data_changes.num_dv_updates = None;
+        Ok(())
     }
+}
+
+fn validate_scan_schema(actual: &StructType) -> KernelResult<()> {
+    let expected = scan_row_schema_with_parsed_columns(
+        parsed_column_schema(actual, STATS_PARSED_NAME)?,
+        parsed_column_schema(actual, PARTITION_VALUES_PARSED_NAME)?,
+    )?;
+    validate_staged_schema(actual, &expected)
 }
 
 fn validate_staged_schema(actual: &StructType, expected: &StructType) -> KernelResult<()> {
@@ -658,6 +674,12 @@ mod tests {
         if requires_num_records {
             expected.push("numRecords");
         }
+        if txn
+            .effective_table_config
+            .is_feature_enabled(&TableFeature::RowTracking)
+        {
+            expected.push("rowTrackingFields");
+        }
         assert_eq!(
             checks.iter().map(|check| check.name()).collect::<Vec<_>>(),
             expected
@@ -719,6 +741,7 @@ mod tests {
         precommit::build_plan(
             &txn.staged_data_changes.add_files,
             &txn.staged_data_changes.remove_files,
+            None,
             &checks,
             txn.stats_schema()?.as_ref(),
         )?;
@@ -796,7 +819,7 @@ mod tests {
         #[values(false, true)] remove_files: bool,
         #[values(false, true)] update_dvs: bool,
     ) -> Result<()> {
-        let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
+        let (engine, snapshot, _tempdir) = load_test_table("table-with-dv-small")?;
         let mut txn = snapshot
             .update_table(UpdateTableOperation::Write, "test-engine", true)
             .with_execution_mode::<Declarative>()
@@ -821,7 +844,7 @@ mod tests {
                     },
                 ),
                 RelationRef::new("files", scan_row_schema()),
-            );
+            )?;
         }
 
         assert_eq!(txn.staged_data_changes.has_adds(), add_files);

@@ -15,10 +15,12 @@ use std::sync::{Arc, LazyLock};
 pub(super) use checks::{
     AddFileFieldsCheck, AppendOnlyCheck, ClusteringProviderCheck, ClusteringStatsCheck,
     FileActionUniquenessCheck, NumRecordsCheck, PartitionValuesCheck, RemoveFileFieldsCheck,
+    RowTrackingFieldsCheck,
 };
 use checks::{
     AddFileFieldsError, AppendOnlyError, ClusteringProviderError, ClusteringStatsError,
     FileActionUniquenessError, NumRecordsError, PartitionValuesError, RemoveFileFieldsError,
+    RowTrackingFieldsError,
 };
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
@@ -42,6 +44,7 @@ pub(super) struct CheckResults {
     file_action_uniqueness: Option<FileActionUniquenessError>,
     append_only: Option<AppendOnlyError>,
     clustering_provider_error: Option<ClusteringProviderError>,
+    row_tracking_fields: Option<RowTrackingFieldsError>,
     num_records: Option<NumRecordsError>,
     clustering_stats: Option<ClusteringStatsError>,
 }
@@ -107,6 +110,7 @@ impl<C: StagedDataCheck> DynStagedDataCheck for C {
 pub(super) fn build_plan(
     adds: &[RelationRef],
     removes: &[RelationRef],
+    dv_matches: Option<&RelationRef>,
     checks: &[Box<dyn DynStagedDataCheck>],
     stats_schema: &StructType,
 ) -> KernelResult<Plan> {
@@ -115,7 +119,7 @@ pub(super) fn build_plan(
             "Pre-commit validation requires checks",
         ));
     }
-    let input = build_input(adds, removes, stats_schema)?;
+    let input = build_input(adds, removes, dv_matches, stats_schema)?;
 
     let schema = CheckResults::schema_ref();
     for check in checks {
@@ -189,6 +193,7 @@ pub(super) fn validate_result(
 fn build_input(
     adds: &[RelationRef],
     removes: &[RelationRef],
+    dv_matches: Option<&RelationRef>,
     stats_schema: &StructType,
 ) -> KernelResult<PlanBuilder> {
     let schema = Arc::new(
@@ -238,6 +243,9 @@ fn build_input(
                     } else {
                         null_lit(DataType::STRING)
                     },
+                    null_lit(DataType::STRING),
+                    null_lit(DataType::LONG),
+                    null_lit(DataType::LONG),
                 ])
             } else {
                 let dv_has_path = if relation.schema().contains("deletionVector") {
@@ -248,16 +256,46 @@ fn build_input(
                 } else {
                     null_lit(DataType::BOOLEAN)
                 };
+                let file_constant = |field| {
+                    if relation.schema().contains("fileConstantValues") {
+                        Expression::column(["fileConstantValues", field])
+                    } else {
+                        null_lit(DataType::LONG)
+                    }
+                };
                 Expression::struct_from([
                     null_lit(add_type.clone()),
                     remove_values.clone(),
                     dv_has_path,
                     null_lit(DataType::STRING),
+                    null_lit(DataType::STRING),
+                    file_constant("baseRowId"),
+                    file_constant("defaultRowCommitVersion"),
                 ])
             };
             inputs
                 .push(PlanBuilder::relation_source(relation.clone()).project(row, schema.clone())?);
         }
+    }
+    if let Some(matches) = dv_matches {
+        let add = Expression::struct_from([
+            col!("file.path"),
+            col!("file.fileConstantValues.partitionValues"),
+            col!("file.size"),
+            col!("file.modificationTime"),
+            null_lit(stats_schema.clone()),
+        ]);
+        let remove = Expression::struct_from([col!("file.path"), col!("file.size")]);
+        let row = Expression::struct_from([
+            add,
+            remove,
+            col!("file.deletionVector.storageType"),
+            null_lit(DataType::STRING),
+            col!("newDv.storageType"),
+            col!("file.fileConstantValues.baseRowId"),
+            col!("file.fileConstantValues.defaultRowCommitVersion"),
+        ]);
+        inputs.push(PlanBuilder::relation_source(matches.clone()).project(row, schema.clone())?);
     }
     if inputs.is_empty() {
         PlanBuilder::values(schema, vec![])
@@ -299,6 +337,9 @@ static INPUT_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     },
     nullable "removeDvHasPath": BOOLEAN,
     nullable "clusteringProvider": STRING,
+    nullable "newDvStorageType": STRING,
+    nullable "baseRowId": LONG,
+    nullable "defaultRowCommitVersion": LONG,
 };
 
 #[cfg(test)]

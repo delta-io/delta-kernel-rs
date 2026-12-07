@@ -38,9 +38,6 @@ impl<S> Transaction<S, Declarative> {
         executor: &dyn ScopedPlanExecutor,
         nonfile: &NonfileCommitActions,
     ) -> KernelResult<CommitBatches> {
-        if !self.staged_data_changes.dv_updates.is_empty() {
-            return Err(KernelError::unsupported("Declarative DV update actions"));
-        }
         if self.is_adaptive_metadata_enabled() {
             return Err(KernelError::unsupported(
                 "Declarative adaptive metadata actions",
@@ -64,6 +61,13 @@ impl<S> Transaction<S, Declarative> {
                 staged_adds,
                 self.data_change,
                 row_tracking_info.as_ref(),
+            )?);
+        }
+        if let Some(matches) = &self.staged_data_changes.dv_matches {
+            action_plans.extend(super::dv::actions(
+                matches,
+                self.commit_timestamp,
+                self.data_change,
             )?);
         }
         let domain_metadata_changes = self.generate_domain_metadata_actions(
@@ -176,7 +180,7 @@ fn actions_as_values(
 }
 
 // Projects the input actions (with the given name) into the actions schema
-fn project_to_actions(
+pub(super) fn project_to_actions(
     input: PlanBuilder,
     name: &str,
     action: Expression,

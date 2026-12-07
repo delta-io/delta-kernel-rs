@@ -317,6 +317,8 @@ pub struct EngineExpressionVisitor {
         result_list_id: usize,
         else_list_id: usize,
     ),
+    /// Visits [`UnaryExpressionOp::WidenFileStats`] with its statistics STRING operand.
+    pub visit_widen_file_stats: VisitUnaryFn,
 }
 
 /// Visit the expression of the passed [`SharedExpression`] Handle using the provided `visitor`.
@@ -709,6 +711,9 @@ fn visit_expression_impl(
                     sibling_list_id,
                     child_list_id,
                 ),
+                UnaryExpressionOp::WidenFileStats => {
+                    (visitor.visit_widen_file_stats)(visitor.data, sibling_list_id, child_list_id)
+                }
                 UnaryExpressionOp::MapLen => {
                     (visitor.visit_map_len)(visitor.data, sibling_list_id, child_list_id)
                 }
@@ -1040,6 +1045,7 @@ mod tests {
             visit_to_json: ignore_to_json,
             visit_uri_encode_file_location: ignore_child_list,
             visit_map_len: ignore_child_list,
+            visit_widen_file_stats: ignore_child_list,
             visit_parse_json: ignore_parse_json,
             visit_map_to_struct,
             visit_lt: ignore_child_list,

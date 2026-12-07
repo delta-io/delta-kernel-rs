@@ -50,6 +50,8 @@ pub struct Declarative {
     pub(super) remove_files: Vec<RelationRef>,
     // Each pair holds the new DV descriptors and the existing scan files to match against.
     pub(super) dv_updates: Vec<(RelationRef, RelationRef)>,
+    pub(super) dv_matches: Option<RelationRef>,
+    pub(super) num_dv_updates: Option<u64>,
 }
 
 impl ExecutionMode for Imperative {}
@@ -90,7 +92,8 @@ impl StagedDataChanges for Declarative {
 
     fn has_dv_updates(&self) -> bool {
         // Relation match counts are unknown until execution.
-        self.has_dv_inputs()
+        self.num_dv_updates
+            .map_or_else(|| self.has_dv_inputs(), |count| count > 0)
     }
 }
 
