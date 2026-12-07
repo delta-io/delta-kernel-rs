@@ -3,13 +3,35 @@
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 use url::Url;
 
-use crate::crc::{FileSizeHistogram, FileStatsDelta};
+use crate::crc::{FileSizeHistogram, FileStatsDelta, checked_sum, size_to_u64};
 use crate::expressions::struct_rows::{TryFromStructRows, push_batch};
 use crate::expressions::{Expression, UnaryExpressionOp, col, column_name};
 use crate::plans::ir::nodes::{Agg, StatsAgg};
 use crate::plans::{PlanBuilder, RelationRef, ScopedPlanExecutor};
 use crate::schema::{ToSchema as _, schema_ref};
 use crate::{EngineData, FileMeta, KernelError, KernelResult, KernelResultIterator};
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct FileTotals {
+    pub(super) count: u64,
+    pub(super) bytes: u64,
+}
+
+impl FileTotals {
+    fn excluding(self, other: Self) -> KernelResult<Self> {
+        let totals = self
+            .count
+            .checked_sub(other.count)
+            .zip(self.bytes.checked_sub(other.bytes));
+        totals
+            .map(|(count, bytes)| Self { count, bytes })
+            .ok_or_else(|| {
+                KernelError::invalid_struct_data(
+                    "Commit file statistics are smaller than the matched DV updates",
+                )
+            })
+    }
+}
 
 #[derive(ToSchema, TryFromStructData)]
 struct Histograms {
@@ -23,6 +45,7 @@ pub(super) fn write_commit(
     actions: Vec<RelationRef>,
     path: &Url,
     boundaries: &[i64],
+    dv_updates: FileTotals,
 ) -> KernelResult<(FileMeta, Option<FileStatsDelta>)> {
     let stats = [
         ("adds", column_name!("add.size")),
@@ -57,12 +80,17 @@ pub(super) fn write_commit(
         schema_ref! { ..(FileMeta::schema_ref().fields()), ..(Histograms::schema_ref().fields()) },
     )?
     .build()?;
-    read_write_result(executor.execute_plan(plan)?.into_data()?, boundaries)
+    read_write_result(
+        executor.execute_plan(plan)?.into_data()?,
+        boundaries,
+        dv_updates,
+    )
 }
 
 fn read_write_result(
     batches: impl KernelResultIterator<Box<dyn EngineData>>,
     boundaries: &[i64],
+    dv_updates: FileTotals,
 ) -> KernelResult<(FileMeta, Option<FileStatsDelta>)> {
     let mut file = FileMeta::new_state();
     let mut histograms = Ok(Histograms::new_state());
@@ -79,16 +107,23 @@ fn read_write_result(
     // atomic write into a retry or prevent the catalog from ratifying the file.
     let stats = histograms
         .and_then(Histograms::finish)
-        .and_then(|histograms| histogram_delta(histograms, boundaries))
+        .and_then(|histograms| histogram_delta(histograms, boundaries, dv_updates))
         .inspect_err(|err| tracing::warn!(%err, "Ignoring invalid commit file statistics"))
         .ok();
     Ok((file, stats))
 }
 
-fn histogram_delta(result: Histograms, boundaries: &[i64]) -> KernelResult<FileStatsDelta> {
-    let (mut adds, gross_add_files, gross_add_bytes) = histogram_totals(&result.adds, boundaries)?;
-    let (removes, gross_remove_files, gross_remove_bytes) =
-        histogram_totals(&result.removes, boundaries)?;
+fn histogram_delta(
+    result: Histograms,
+    boundaries: &[i64],
+    dv_updates: FileTotals,
+) -> KernelResult<FileStatsDelta> {
+    let (mut adds, added) = histogram_totals(&result.adds, boundaries)?;
+    let (removes, removed) = histogram_totals(&result.removes, boundaries)?;
+    // A DV replacement emits an add and remove for the same bytes. It has its own metric and
+    // cancels in the net histogram.
+    let added = added.excluding(dv_updates)?;
+    let removed = removed.excluding(dv_updates)?;
     for (added, removed) in adds.file_counts.iter_mut().zip(removes.file_counts) {
         *added -= removed;
     }
@@ -96,15 +131,15 @@ fn histogram_delta(result: Histograms, boundaries: &[i64]) -> KernelResult<FileS
         *added -= removed;
     }
     Ok(FileStatsDelta {
-        gross_add_files,
-        gross_remove_files,
-        gross_add_bytes,
-        gross_remove_bytes,
+        gross_add_files: added.count,
+        gross_remove_files: removed.count,
+        gross_add_bytes: added.bytes,
+        gross_remove_bytes: removed.bytes,
         net_histogram: Some(adds),
     })
 }
 
-fn histogram_totals(json: &str, expected: &[i64]) -> KernelResult<(FileSizeHistogram, u64, u64)> {
+fn histogram_totals(json: &str, expected: &[i64]) -> KernelResult<(FileSizeHistogram, FileTotals)> {
     let histogram: FileSizeHistogram = serde_json::from_str(json).map_err(|err| {
         KernelError::invalid_struct_data(format!("Invalid commit file size histogram: {err}"))
     })?;
@@ -116,24 +151,27 @@ fn histogram_totals(json: &str, expected: &[i64]) -> KernelResult<(FileSizeHisto
             "Commit file size histogram has unexpected bins",
         ));
     }
-    let total = |bins: &[i64]| {
-        bins.iter().try_fold(0u64, |total, &value| {
-            total
-                .checked_add(u64::try_from(value).map_err(|_| {
-                    KernelError::invalid_struct_data("Negative commit file size histogram bin")
-                })?)
-                .ok_or_else(|| {
-                    KernelError::invalid_struct_data("Commit file size histogram total overflow")
-                })
-        })
-    };
-    let files = total(&histogram.file_counts)?;
-    let bytes = total(&histogram.total_bytes)?;
-    Ok((histogram, files, bytes))
+    let histogram = histogram.check_non_negative()?;
+    let files = size_to_u64(checked_sum(
+        "commit file count",
+        histogram.file_counts.iter().copied(),
+    )?)?;
+    let bytes = size_to_u64(checked_sum(
+        "commit file size",
+        histogram.total_bytes.iter().copied(),
+    )?)?;
+    Ok((
+        histogram,
+        FileTotals {
+            count: files,
+            bytes,
+        },
+    ))
 }
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
     use serde_json::json;
 
     use super::*;
@@ -157,7 +195,8 @@ mod tests {
             },
             [json!({"add":{"size":i64::MAX}}), json!({"add":{"size":8}})],
         )?;
-        let error = write_commit(&executor, vec![rows], &path, &[0, 8]).unwrap_err();
+        let error =
+            write_commit(&executor, vec![rows], &path, &[0, 8], FileTotals::default()).unwrap_err();
         assert!(
             error.to_string().contains("byte total exceeds LONG"),
             "{error}"
@@ -166,14 +205,27 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn invalid_histograms_preserve_the_written_file_metadata() -> KernelResult<()> {
+    #[rstest]
+    #[case::malformed("malformed")]
+    #[case::overflow_across_bins(
+        r#"{"sortedBinBoundaries":[0,8],"fileCounts":[1,1],"totalBytes":[1,9223372036854775807]}"#
+    )]
+    fn invalid_histograms_preserve_the_written_file_metadata(
+        #[case] adds: &str,
+    ) -> KernelResult<()> {
         let executor = SyncPlanExecutor::default().get_scoped();
         let plan = PlanBuilder::values(
             schema_ref! { ..(FileMeta::schema_ref().fields()), ..(Histograms::schema_ref().fields()) },
-            vec![vec!["memory:///commit.json".into(), 42i64.into(), 7i64.into(), "malformed".into(), "{}".into()]],
+            vec![vec![
+                "memory:///commit.json".into(), 42i64.into(), 7i64.into(), adds.into(),
+                r#"{"sortedBinBoundaries":[0,8],"fileCounts":[0,0],"totalBytes":[0,0]}"#.into(),
+            ]],
         )?.build()?;
-        let (file, stats) = read_write_result(executor.execute_plan(plan)?.into_data()?, &[0, 8])?;
+        let (file, stats) = read_write_result(
+            executor.execute_plan(plan)?.into_data()?,
+            &[0, 8],
+            FileTotals::default(),
+        )?;
         assert_eq!(
             file,
             FileMeta::new(Url::parse("memory:///commit.json")?, 7, 42)
@@ -203,7 +255,13 @@ mod tests {
         )?;
 
         // WHEN: The write evaluates both histograms over the actions it persists.
-        let (file, stats) = write_commit(&executor, vec![rows], &path, &[0, 8, 32])?;
+        let (file, stats) = write_commit(
+            &executor,
+            vec![rows],
+            &path,
+            &[0, 8, 32],
+            FileTotals::default(),
+        )?;
 
         // THEN: Gross counters include every action, and bins with only removes have negative
         // deltas.

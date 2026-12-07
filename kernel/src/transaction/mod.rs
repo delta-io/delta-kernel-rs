@@ -1617,10 +1617,6 @@ pub struct CommittedTransaction {
     commit_version: Version,
     /// The [`PostCommitStats`] for this transaction.
     post_commit_stats: PostCommitStats,
-    /// The [`SnapshotRef`] of the table after this transaction was committed.
-    ///
-    /// This is optional to allow incremental development of new features (e.g., table creation,
-    /// transaction retries) without blocking on implementing post-commit snapshot support.
     post_commit_snapshot: Option<SnapshotRef>,
 }
 
@@ -1635,7 +1631,7 @@ impl CommittedTransaction {
         &self.post_commit_stats
     }
 
-    /// The [`SnapshotRef`] of the table after this transaction was committed.
+    /// Returns the snapshot after this commit, if the writer supplied valid file statistics.
     pub fn post_commit_snapshot(&self) -> Option<&SnapshotRef> {
         self.post_commit_snapshot.as_ref()
     }

@@ -80,13 +80,13 @@ impl<S> Transaction<S, Declarative> {
 
         // === Pre-commit validation ===
         self.validate_operation_compatibility()?;
-        let (matches, num_dv_updates) = dv::match_updates(
+        let (matches, dv_updates) = dv::match_updates(
             executor,
             &self.staged_data_changes.dv_updates,
             !self.skip_dedup_validation,
         )?;
         self.staged_data_changes.dv_matches = matches;
-        self.staged_data_changes.num_dv_updates = Some(num_dv_updates);
+        self.staged_data_changes.num_dv_updates = Some(dv_updates.count);
         self.validate_commit()?;
         self.validate_file_actions(executor)?;
 
@@ -114,13 +114,13 @@ impl<S> Transaction<S, Declarative> {
         )?;
         let prepare_duration = commit_start.elapsed();
         let (commit_response, committer_duration, file_stats) =
-            self.perform_commit(executor, actions, commit_metadata);
+            self.perform_commit(executor, actions, commit_metadata, dv_updates);
 
         // === Result translation ===
         let post_commit_inputs = PostCommitInputs {
             commit_info: kernel_commit_info,
             dm_changes,
-            num_dv_updates,
+            num_dv_updates: dv_updates.count,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             checkpoint_action: None,
         };
@@ -168,6 +168,7 @@ impl<S> Transaction<S, Declarative> {
         executor: &dyn ScopedPlanExecutor,
         actions: Vec<RelationRef>,
         commit_metadata: CommitMetadata,
+        dv_updates: file_stats::FileTotals,
     ) -> (
         KernelResult<CommitResponse>,
         Duration,
@@ -186,7 +187,7 @@ impl<S> Transaction<S, Declarative> {
             commit_metadata,
             Box::new(|path| {
                 let (file_meta, stats) =
-                    file_stats::write_commit(executor, actions, path, &boundaries)?;
+                    file_stats::write_commit(executor, actions, path, &boundaries, dv_updates)?;
                 file_stats = stats;
                 Ok(file_meta)
             }),

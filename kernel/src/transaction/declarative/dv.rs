@@ -4,9 +4,11 @@ use std::sync::LazyLock;
 
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
+use super::file_stats::FileTotals;
 use super::prepare::project_to_actions;
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::actions::{ADD_NAME, ADD_SCHEMA, REMOVE_NAME};
+use crate::crc::size_to_u64;
 use crate::expressions::{
     Expression, Predicate, UnaryExpressionOp, col, column_name, lit, null_lit,
 };
@@ -27,9 +29,9 @@ pub(super) fn match_updates(
     executor: &dyn ScopedPlanExecutor,
     updates: &[(RelationRef, RelationRef)],
     check_uniqueness: bool,
-) -> KernelResult<(Option<RelationRef>, u64)> {
+) -> KernelResult<(Option<RelationRef>, FileTotals)> {
     if updates.is_empty() {
-        return Ok((None, 0));
+        return Ok((None, FileTotals::default()));
     }
     let inputs = updates
         .iter()
@@ -40,10 +42,14 @@ pub(super) fn match_updates(
 
     let summary = PlanBuilder::relation_source(matches.clone())
         .project(
-            Expression::struct_from([MatchError::project(check_uniqueness)]),
-            schema_ref! { nullable "error": (MatchError::to_schema()) },
+            Expression::struct_from([MatchError::project(check_uniqueness), col!("file.size")]),
+            schema_ref! { nullable "error": (MatchError::to_schema()), nullable "size": LONG },
         )?
-        .aggregate_ungrouped(|agg| agg.count_star().first_non_null(column_name!("error")))?
+        .aggregate_ungrouped(|agg| {
+            agg.count_star()
+                .first_non_null(column_name!("error"))
+                .sum(column_name!("size"))
+        })?
         .build()?;
     let summary: MatchSummary = executor.execute_plan_into(summary)?;
     if let Some(error) = summary.error {
@@ -51,13 +57,15 @@ pub(super) fn match_updates(
     }
     let count = u64::try_from(summary.count)
         .map_err(|_| KernelError::internal_error("Negative DV update count"))?;
-    Ok(((count > 0).then_some(matches), count))
+    let bytes = size_to_u64(summary.size.unwrap_or_default())?;
+    Ok(((count > 0).then_some(matches), FileTotals { count, bytes }))
 }
 
 #[derive(ToSchema, TryFromStructData)]
 struct MatchSummary {
     count: i64,
     error: Option<MatchError>,
+    size: Option<i64>,
 }
 
 #[derive(ToSchema, TryFromStructData)]
@@ -224,6 +232,8 @@ pub(super) fn actions(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use rstest::rstest;
     use serde_json::json;
     use test_utils::read_actions_from_commit;
@@ -233,9 +243,11 @@ mod tests {
     use crate::committer::FileSystemCommitter;
     use crate::engine::sync::SyncEngine;
     use crate::engine::sync::plan::SyncPlanExecutor;
+    use crate::metrics::MetricEvent;
     use crate::transaction::create_table::create_table;
     use crate::transaction::declarative::test_utils::stage_rows;
     use crate::transaction::{Declarative, UpdateTableOperation};
+    use crate::unit_test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
     use crate::{Result, Snapshot};
 
     const NEW_DV: (&str, &str) = ("i", "new");
@@ -286,6 +298,8 @@ mod tests {
         .commit(&engine)?
         .unwrap_committed();
         let snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let mut txn = snapshot
             .update_table(UpdateTableOperation::Write, "test", true)
             .with_execution_mode::<Declarative>()
@@ -328,6 +342,20 @@ mod tests {
             );
         } else {
             let version = result?.unwrap_committed().commit_version();
+            let metrics = reporter
+                .events()
+                .into_iter()
+                .find_map(|event| match event {
+                    MetricEvent::TransactionCommitSuccess(metrics) => Some(metrics),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(metrics.num_dv_updates, 1);
+            assert_eq!((metrics.num_add_files, metrics.num_remove_files), (0, 0));
+            assert_eq!(
+                (metrics.add_files_bytes, metrics.remove_files_bytes),
+                (0, 0)
+            );
             let adds = read_actions_from_commit(&url, version, "add").unwrap();
             let removes = read_actions_from_commit(&url, version, "remove").unwrap();
             assert_eq!(adds.len(), 1);
