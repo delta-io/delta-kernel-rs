@@ -115,6 +115,35 @@ fn add_without_dv_can_replace_remove_with_dv(
 }
 
 #[rstest]
+#[case::absent(None, false)]
+#[case::null(None, true)]
+#[case::present(Some("liquid"), true)]
+fn clustering_provider(
+    #[case] provider: Option<&str>,
+    #[case] include_field: bool,
+) -> KernelResult<()> {
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let base = fields_input(Some("a"), Some(1), Some(1))?;
+    let input = if include_field {
+        base.project_patch(|patch| {
+            patch.append(
+                StructField::nullable("clusteringProvider", DataType::STRING),
+                lit(Scalar::from(provider.map(str::to_owned))),
+            )
+        })?
+    } else {
+        base
+    };
+    let source = executor.execute_and_retain("add", input.build()?)?;
+    let checks: CheckList = vec![Box::new(ClusteringProviderCheck)];
+    let plan = build_plan(&[source], &[], &checks, &STATS_SCHEMA)?;
+    assert_result(
+        validate_result(executor.execute_plan_into(plan)?, &checks),
+        provider.map(|_| "clusteringProvider requires the 'clustering' writer feature"),
+    )
+}
+
+#[rstest]
 #[case::empty(&[], None)]
 #[case::valid(&[add(Some("part"), Some(0), Some(-1))], None)]
 #[case::missing_path(&[add(None, Some(1), Some(1))], Some("missing required field 'path'"))]
