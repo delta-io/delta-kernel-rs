@@ -635,6 +635,7 @@ FFI-specific ownership, conversion, and engine support code can use its own modu
 - `src/column_default.rs` -- column-default (`allowColumnDefaults`) reads and the write-path ack
 - `src/scan.rs` -- scan FFI interface
 - `src/schema_visitor.rs` -- visitor pattern for schema traversal
+- `src/type_descriptor.rs` -- shared C-compatible data type descriptor for FFI callbacks
 - `src/ffi_tracing.rs` -- log, metrics, and frame callback registration
   (`#[cfg(feature = "tracing")]`)
 - `src/ffi_metrics.rs` -- `repr(C)` mirror of kernel `MetricEvent` types (`#[cfg(feature = "tracing")]`)
@@ -712,8 +713,8 @@ The C API signatures do not expose reader state or a cancellation token.
 Domain-metadata reads live in `ffi/src/domain_metadata.rs`: `get_domain_metadata` /
 `visit_domain_metadata` for user domains, and `visit_clustering_columns`, which reports one
 descriptor per clustering column -- logical name, physical name (what per-file stats are keyed on),
-and a `NullableType` -- without exposing the guarded `delta.*` domain JSON directly. See the
-[`NullableType` Rustdoc](src/expressions/kernel_visitor.rs) for its variants and payload semantics.
+and a `FfiTypeDescriptor` -- without exposing the guarded `delta.*` domain JSON directly. See the
+[`FfiTypeDescriptor` Rustdoc](src/type_descriptor.rs) for its variants and payload semantics.
 The function returns `OptionalValue<usize>`: `None` means not clustered, `Some(0)` means clustered
 on no columns.
 

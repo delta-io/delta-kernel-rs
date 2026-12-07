@@ -1128,7 +1128,7 @@ mod tests {
                 partition_value::partition_value_map_insert_null(
                     partition_values.shallow_copy(),
                     kernel_string_slice!(part_name),
-                    crate::NullableType::Integer,
+                    crate::FfiTypeDescriptor::Integer,
                     engine.shallow_copy(),
                 )
             });

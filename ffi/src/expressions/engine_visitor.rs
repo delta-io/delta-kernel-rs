@@ -11,13 +11,12 @@ use delta_kernel::expressions::{
     UnaryExpressionOp, UnaryPredicate, UnaryPredicateOp, VariadicExpression, VariadicExpressionOp,
 };
 
-use super::kernel_visitor::NullableType;
 use crate::expressions::{
     FfiMapToStructOptions, SharedExpression, SharedOpaqueExpressionOp, SharedOpaquePredicateOp,
     SharedPredicate,
 };
 use crate::handle::Handle;
-use crate::{KernelStringSlice, SharedSchema, kernel_string_slice};
+use crate::{FfiTypeDescriptor, KernelStringSlice, SharedSchema, kernel_string_slice};
 
 type VisitLiteralFn<T> = extern "C" fn(data: *mut c_void, sibling_list_id: usize, value: T);
 type VisitUnaryFn = extern "C" fn(data: *mut c_void, sibling_list_id: usize, child_list_id: usize);
@@ -157,10 +156,10 @@ pub struct EngineExpressionVisitor {
     ///
     /// `nullable_type` carries decimal parameters and identifies the interval family, but does not
     /// preserve an individual interval qualifier.
-    /// `NullableType::NonPrimitive` reports types that require a schema visitor or opaque
+    /// `FfiTypeDescriptor::NonPrimitive` reports types that require a schema visitor or opaque
     /// expression for reconstruction.
     pub visit_literal_null:
-        extern "C" fn(data: *mut c_void, sibling_list_id: usize, nullable_type: NullableType),
+        extern "C" fn(data: *mut c_void, sibling_list_id: usize, nullable_type: FfiTypeDescriptor),
     /// Visits an `and` expression belonging to the list identified by `sibling_list_id`.
     /// The sub-expressions of the array are in a list identified by `child_list_id`
     pub visit_and: VisitJunctionFn,
@@ -642,7 +641,7 @@ fn visit_expression_scalar(
             )
         }
         Scalar::Null(data_type) => {
-            let nullable_type = NullableType::from_data_type(data_type);
+            let nullable_type = FfiTypeDescriptor::from_data_type(data_type);
             call!(visitor, visit_literal_null, sibling_list_id, nullable_type)
         }
         Scalar::IntervalYearMonth(val) => {
@@ -851,10 +850,9 @@ fn visit_predicate_internal(predicate: &Predicate, visitor: &mut EngineExpressio
 
 #[cfg(test)]
 mod tests {
-    use delta_kernel::expressions::{Expression, MapToStructOptions, Scalar, col, lit};
+    use delta_kernel::expressions::{Expression, MapToStructOptions, Scalar, col, lit, null_lit};
     use delta_kernel::schema::{
         DataType, IntervalDayToSecondType, IntervalYearToMonthType, MapType, PrimitiveType,
-    };
     };
     use rstest::rstest;
 
@@ -874,7 +872,7 @@ mod tests {
         },
         Null {
             sibling_list_id: usize,
-            nullable_type: NullableType,
+            nullable_type: FfiTypeDescriptor,
         },
         Column {
             sibling_list_id: usize,
@@ -948,7 +946,7 @@ mod tests {
     extern "C" fn visit_literal_null(
         data: *mut c_void,
         sibling_list_id: usize,
-        nullable_type: NullableType,
+        nullable_type: FfiTypeDescriptor,
     ) {
         let builder = unsafe { &mut *(data as *mut TestExpressionBuilder) };
         builder.events.push(LiteralEvent::Null {
@@ -1191,31 +1189,31 @@ mod tests {
     }
 
     #[rstest]
-    #[case::integer(lit(Scalar::Null(DataType::INTEGER)), NullableType::Integer)]
-    #[case::long(lit(Scalar::Null(DataType::LONG)), NullableType::Long)]
+    #[case::integer(null_lit(DataType::INTEGER), FfiTypeDescriptor::Integer)]
+    #[case::long(null_lit(DataType::LONG), FfiTypeDescriptor::Long)]
     #[case::decimal(
-        lit(Scalar::Null(DataType::decimal(10, 2).unwrap())),
-        NullableType::Decimal { precision: 10, scale: 2 }
+        null_lit(DataType::decimal(10, 2).unwrap()),
+        FfiTypeDescriptor::Decimal { precision: 10, scale: 2 }
     )]
     #[case::year_month_interval(
-        lit(Scalar::Null(DataType::Primitive(PrimitiveType::interval_year_month(
+        null_lit(DataType::Primitive(PrimitiveType::interval_year_month(
             IntervalYearToMonthType::IntervalYear
-        )))),
-        NullableType::IntervalYearMonth
+        ))),
+        FfiTypeDescriptor::IntervalYearMonth
     )]
     #[case::day_time_interval(
-        lit(Scalar::Null(DataType::Primitive(PrimitiveType::interval_day_time(
+        null_lit(DataType::Primitive(PrimitiveType::interval_day_time(
             IntervalDayToSecondType::IntervalHourToMinute
-        )))),
-        NullableType::IntervalDayTime
+        ))),
+        FfiTypeDescriptor::IntervalDayTime
     )]
     #[case::variant(
-        lit(Scalar::Null(DataType::unshredded_variant())),
-        NullableType::NonPrimitive
+        null_lit(DataType::unshredded_variant()),
+        FfiTypeDescriptor::NonPrimitive
     )]
     fn visit_expression_passes_nullable_type_to_null_callback(
         #[case] expression: Expression,
-        #[case] expected: NullableType,
+        #[case] expected: FfiTypeDescriptor,
     ) {
         let mut builder = TestExpressionBuilder::default();
         let mut visitor = test_visitor(&mut builder);

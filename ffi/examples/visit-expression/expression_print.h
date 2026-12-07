@@ -40,33 +40,33 @@ void print_opaque_op_name(void* op_type, KernelStringSlice name) {
 }
 
 static const char* nullable_type_name(
-    struct NullableType nullable_type, char* name_buffer, size_t name_buffer_size) {
+    struct FfiTypeDescriptor nullable_type, char* name_buffer, size_t name_buffer_size) {
   switch (nullable_type.tag) {
-    case NullableTypeBoolean:
+    case FfiTypeDescriptorBoolean:
       return "Boolean";
-    case NullableTypeByte:
+    case FfiTypeDescriptorByte:
       return "Byte";
-    case NullableTypeShort:
+    case FfiTypeDescriptorShort:
       return "Short";
-    case NullableTypeInteger:
+    case FfiTypeDescriptorInteger:
       return "Integer";
-    case NullableTypeLong:
+    case FfiTypeDescriptorLong:
       return "Long";
-    case NullableTypeFloat:
+    case FfiTypeDescriptorFloat:
       return "Float";
-    case NullableTypeDouble:
+    case FfiTypeDescriptorDouble:
       return "Double";
-    case NullableTypeString:
+    case FfiTypeDescriptorString:
       return "String";
-    case NullableTypeBinary:
+    case FfiTypeDescriptorBinary:
       return "Binary";
-    case NullableTypeDate:
+    case FfiTypeDescriptorDate:
       return "Date";
-    case NullableTypeTimestamp:
+    case FfiTypeDescriptorTimestamp:
       return "Timestamp";
-    case NullableTypeTimestampNtz:
+    case FfiTypeDescriptorTimestampNtz:
       return "TimestampNtz";
-    case NullableTypeDecimal:
+    case FfiTypeDescriptorDecimal:
       snprintf(
           name_buffer,
           name_buffer_size,
@@ -74,11 +74,11 @@ static const char* nullable_type_name(
           (unsigned int)nullable_type.decimal.precision,
           (unsigned int)nullable_type.decimal.scale);
       return name_buffer;
-    case NullableTypeIntervalYearMonth:
+    case FfiTypeDescriptorIntervalYearMonth:
       return "IntervalYearMonth";
-    case NullableTypeIntervalDayTime:
+    case FfiTypeDescriptorIntervalDayTime:
       return "IntervalDayTime";
-    case NullableTypeNonPrimitive:
+    case FfiTypeDescriptorNonPrimitive:
       return "NonPrimitive";
   }
   return "Unknown";
@@ -257,7 +257,7 @@ void print_tree_helper(ExpressionItem ref, int depth) {
         }
         case Null: {
           struct NullTypeInfo* nt = &lit->value.null_type;
-          const struct NullableType nullable_type = nt->nullable_type;
+          const struct FfiTypeDescriptor nullable_type = nt->nullable_type;
           char name_buffer[32];
           const char* name = nullable_type_name(nullable_type, name_buffer, sizeof(name_buffer));
           printf("Null(%s)\n", name);

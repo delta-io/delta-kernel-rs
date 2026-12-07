@@ -9,7 +9,6 @@ use delta_kernel::expressions::{
     BinaryExpressionOp, BinaryPredicateOp, ColumnName, Expression, JunctionPredicateOp, Predicate,
     Scalar, UnaryPredicateOp, lit, null_lit,
 };
-use delta_kernel::schema::{DataType, PrimitiveType};
 
 #[cfg(feature = "default-engine-base")]
 use crate::expressions::FfiOpaquePredicateOp;
@@ -20,8 +19,8 @@ use crate::handle::Handle;
 use crate::panic::catch_panic;
 use crate::scan::{EngineExpression, EnginePredicate};
 use crate::{
-    EngineIterator, ErrorAllocators, ExternResult, IntoExternResult, KernelStringSlice,
-    ReferenceSet, TryFromStringSlice,
+    EngineIterator, ErrorAllocators, ExternResult, FfiTypeDescriptor, IntoExternResult,
+    KernelStringSlice, ReferenceSet, TryFromStringSlice,
 };
 
 pub(crate) enum ExpressionOrPredicate {
@@ -469,130 +468,20 @@ fn visit_expression_literal_decimal_impl(
     Ok(wrap_expression(state, lit(decimal)))
 }
 
-/// C-compatible type descriptor for a typed null literal or clustering column.
-///
-/// The decimal variant carries its precision and scale. The C representation is a tagged union,
-/// so only the payload selected by `tag` is active. `NonPrimitive` reports a type that this
-/// descriptor cannot reconstruct.
-///
-/// cbindgen:prefix-with-name=true
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NullableType {
-    /// Boolean type.
-    Boolean,
-    /// Byte type (8-bit signed integer).
-    Byte,
-    /// Short type (16-bit signed integer).
-    Short,
-    /// Integer type (32-bit signed integer).
-    Integer,
-    /// Long type (64-bit signed integer).
-    Long,
-    /// Float type (32-bit IEEE 754).
-    Float,
-    /// Double type (64-bit IEEE 754).
-    Double,
-    /// String type.
-    String,
-    /// Binary type.
-    Binary,
-    /// Date type (days since epoch).
-    Date,
-    /// Timestamp type (microseconds since epoch, UTC-adjusted).
-    Timestamp,
-    /// Timestamp without time zone type (microseconds since epoch).
-    TimestampNtz,
-    /// Decimal type with its precision and scale.
-    Decimal { precision: u8, scale: u8 },
-    /// Year-month interval type.
-    IntervalYearMonth,
-    /// Day-time interval type.
-    IntervalDayTime,
-    /// A type this descriptor cannot reconstruct, such as a struct, array, map, variant, void,
-    /// geometry, or geography.
-    NonPrimitive,
-}
-
-impl NullableType {
-    /// Convert a [`DataType`] to its C-compatible descriptor.
-    pub(crate) fn from_data_type(data_type: &DataType) -> Self {
-        match data_type {
-            DataType::Primitive(primitive) => match primitive {
-                PrimitiveType::Boolean => Self::Boolean,
-                PrimitiveType::Byte => Self::Byte,
-                PrimitiveType::Short => Self::Short,
-                PrimitiveType::Integer => Self::Integer,
-                PrimitiveType::Long => Self::Long,
-                PrimitiveType::Float => Self::Float,
-                PrimitiveType::Double => Self::Double,
-                PrimitiveType::String => Self::String,
-                PrimitiveType::Binary => Self::Binary,
-                PrimitiveType::Date => Self::Date,
-                PrimitiveType::Timestamp => Self::Timestamp,
-                PrimitiveType::TimestampNtz => Self::TimestampNtz,
-                PrimitiveType::IntervalYearMonth(_) => Self::IntervalYearMonth,
-                PrimitiveType::IntervalDayTime(_) => Self::IntervalDayTime,
-                PrimitiveType::Decimal(decimal) => Self::Decimal {
-                    precision: decimal.precision(),
-                    scale: decimal.scale(),
-                },
-                PrimitiveType::Void => Self::NonPrimitive,
-                #[cfg(feature = "geo-type-in-dev")]
-                PrimitiveType::Geometry(_) | PrimitiveType::Geography(_) => Self::NonPrimitive,
-            },
-            _ => Self::NonPrimitive,
-        }
-    }
-
-    /// Reconstruct the [`DataType`] represented by this descriptor.
-    ///
-    /// Returns an error for [`NonPrimitive`](Self::NonPrimitive), which does not contain enough
-    /// information to reconstruct the type.
-    pub(crate) fn to_data_type(self) -> KernelResult<DataType> {
-        let data_type = match self {
-            Self::Boolean => DataType::BOOLEAN,
-            Self::Byte => DataType::BYTE,
-            Self::Short => DataType::SHORT,
-            Self::Integer => DataType::INTEGER,
-            Self::Long => DataType::LONG,
-            Self::Float => DataType::FLOAT,
-            Self::Double => DataType::DOUBLE,
-            Self::String => DataType::STRING,
-            Self::Binary => DataType::BINARY,
-            Self::Date => DataType::DATE,
-            Self::Timestamp => DataType::TIMESTAMP,
-            Self::TimestampNtz => DataType::TIMESTAMP_NTZ,
-            Self::Decimal { precision, scale } => {
-                DataType::Primitive(PrimitiveType::decimal(precision, scale)?)
-            }
-            Self::IntervalYearMonth => DataType::INTERVAL_YEAR_MONTH,
-            Self::IntervalDayTime => DataType::INTERVAL_DAY_TIME,
-            Self::NonPrimitive => {
-                return Err(delta_kernel::KernelError::generic(
-                    "Non-primitive types cannot be reconstructed from NullableType. \
-                     Use opaque expressions or a schema visitor instead.",
-                ));
-            }
-        };
-        Ok(data_type)
-    }
-}
-
 /// Visit a typed null literal expression.
 ///
 /// The `nullable_type` identifies the null's data type and carries decimal parameters when needed.
 ///
-/// Returns an error for [`NullableType::NonPrimitive`] or invalid decimal precision and scale.
+/// Returns an error for [`FfiTypeDescriptor::NonPrimitive`] or invalid decimal precision and scale.
 /// # Safety
 ///
 /// `error_allocators` must point to an initialized [`ErrorAllocators`] for this call. Its context
 /// and callbacks must remain valid for the call and support concurrency when shared.
-/// `nullable_type` must be a valid [`NullableType`] value with an initialized active payload.
+/// `nullable_type` must be a valid [`FfiTypeDescriptor`] value with an initialized active payload.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn visit_expression_literal_null(
     state: &mut KernelExpressionVisitorState,
-    nullable_type: NullableType,
+    nullable_type: FfiTypeDescriptor,
     error_allocators: *const ErrorAllocators,
 ) -> ExternResult<usize> {
     let result = catch_panic(|| visit_expression_literal_null_impl(state, nullable_type));
@@ -601,7 +490,7 @@ pub unsafe extern "C" fn visit_expression_literal_null(
 
 fn visit_expression_literal_null_impl(
     state: &mut KernelExpressionVisitorState,
-    nullable_type: NullableType,
+    nullable_type: FfiTypeDescriptor,
 ) -> KernelResult<usize> {
     let data_type = nullable_type.to_data_type()?;
     Ok(wrap_expression(state, null_lit(data_type)))
@@ -865,7 +754,8 @@ mod tests {
 
     use delta_kernel::expressions::{MapToStructOptions, Scalar, col, lit};
     use delta_kernel::schema::{
-        ArrayType, DataType, IntervalDayToSecondType, IntervalYearToMonthType, MapType, schema,
+        ArrayType, DataType, IntervalDayToSecondType, IntervalYearToMonthType, MapType,
+        PrimitiveType, schema,
     };
     use rstest::rstest;
 
@@ -917,145 +807,148 @@ mod tests {
     }
 
     // ============================================================================
-    // NullableType conversion and null construction
+    // FfiTypeDescriptor conversion and null construction
     // ============================================================================
 
     #[rstest]
-    #[case(DataType::BOOLEAN, NullableType::Boolean)]
-    #[case(DataType::BYTE, NullableType::Byte)]
-    #[case(DataType::SHORT, NullableType::Short)]
-    #[case(DataType::INTEGER, NullableType::Integer)]
-    #[case(DataType::LONG, NullableType::Long)]
-    #[case(DataType::FLOAT, NullableType::Float)]
-    #[case(DataType::DOUBLE, NullableType::Double)]
-    #[case(DataType::STRING, NullableType::String)]
-    #[case(DataType::BINARY, NullableType::Binary)]
-    #[case(DataType::DATE, NullableType::Date)]
-    #[case(DataType::TIMESTAMP, NullableType::Timestamp)]
-    #[case(DataType::TIMESTAMP_NTZ, NullableType::TimestampNtz)]
-    #[case(DataType::decimal(18, 5).unwrap(), NullableType::Decimal { precision: 18, scale: 5 })]
+    #[case(DataType::BOOLEAN, FfiTypeDescriptor::Boolean)]
+    #[case(DataType::BYTE, FfiTypeDescriptor::Byte)]
+    #[case(DataType::SHORT, FfiTypeDescriptor::Short)]
+    #[case(DataType::INTEGER, FfiTypeDescriptor::Integer)]
+    #[case(DataType::LONG, FfiTypeDescriptor::Long)]
+    #[case(DataType::FLOAT, FfiTypeDescriptor::Float)]
+    #[case(DataType::DOUBLE, FfiTypeDescriptor::Double)]
+    #[case(DataType::STRING, FfiTypeDescriptor::String)]
+    #[case(DataType::BINARY, FfiTypeDescriptor::Binary)]
+    #[case(DataType::DATE, FfiTypeDescriptor::Date)]
+    #[case(DataType::TIMESTAMP, FfiTypeDescriptor::Timestamp)]
+    #[case(DataType::TIMESTAMP_NTZ, FfiTypeDescriptor::TimestampNtz)]
+    #[case(DataType::decimal(18, 5).unwrap(), FfiTypeDescriptor::Decimal { precision: 18, scale: 5 })]
     #[case(
         DataType::Primitive(PrimitiveType::interval_year_month(
             IntervalYearToMonthType::IntervalYear
         )),
-        NullableType::IntervalYearMonth
+        FfiTypeDescriptor::IntervalYearMonth
     )]
     #[case(
         DataType::Primitive(PrimitiveType::interval_year_month(
             IntervalYearToMonthType::IntervalMonth
         )),
-        NullableType::IntervalYearMonth
+        FfiTypeDescriptor::IntervalYearMonth
     )]
     #[case(
         DataType::Primitive(PrimitiveType::interval_year_month(
             IntervalYearToMonthType::IntervalYearToMonth
         )),
-        NullableType::IntervalYearMonth
+        FfiTypeDescriptor::IntervalYearMonth
     )]
     #[case(
         DataType::Primitive(PrimitiveType::interval_day_time(
             IntervalDayToSecondType::IntervalDay
         )),
-        NullableType::IntervalDayTime
+        FfiTypeDescriptor::IntervalDayTime
     )]
     #[case(
         DataType::Primitive(PrimitiveType::interval_day_time(
             IntervalDayToSecondType::IntervalHour
         )),
-        NullableType::IntervalDayTime
+        FfiTypeDescriptor::IntervalDayTime
     )]
     #[case(
         DataType::Primitive(PrimitiveType::interval_day_time(
             IntervalDayToSecondType::IntervalMinute
         )),
-        NullableType::IntervalDayTime
+        FfiTypeDescriptor::IntervalDayTime
     )]
     #[case(
         DataType::Primitive(PrimitiveType::interval_day_time(
             IntervalDayToSecondType::IntervalSecond
         )),
-        NullableType::IntervalDayTime
+        FfiTypeDescriptor::IntervalDayTime
     )]
     #[case(
         DataType::Primitive(PrimitiveType::interval_day_time(
             IntervalDayToSecondType::IntervalDayToHour
         )),
-        NullableType::IntervalDayTime
+        FfiTypeDescriptor::IntervalDayTime
     )]
     #[case(
         DataType::Primitive(PrimitiveType::interval_day_time(
             IntervalDayToSecondType::IntervalDayToMinute
         )),
-        NullableType::IntervalDayTime
+        FfiTypeDescriptor::IntervalDayTime
     )]
     #[case(
         DataType::Primitive(PrimitiveType::interval_day_time(
             IntervalDayToSecondType::IntervalDayToSecond
         )),
-        NullableType::IntervalDayTime
+        FfiTypeDescriptor::IntervalDayTime
     )]
     #[case(
         DataType::Primitive(PrimitiveType::interval_day_time(
             IntervalDayToSecondType::IntervalHourToMinute
         )),
-        NullableType::IntervalDayTime
+        FfiTypeDescriptor::IntervalDayTime
     )]
     #[case(
         DataType::Primitive(PrimitiveType::interval_day_time(
             IntervalDayToSecondType::IntervalHourToSecond
         )),
-        NullableType::IntervalDayTime
+        FfiTypeDescriptor::IntervalDayTime
     )]
     #[case(
         DataType::Primitive(PrimitiveType::interval_day_time(
             IntervalDayToSecondType::IntervalMinuteToSecond
         )),
-        NullableType::IntervalDayTime
+        FfiTypeDescriptor::IntervalDayTime
     )]
-    fn nullable_type_maps_to_data_type_family_and_null_expression(
+    fn ffi_type_descriptor_maps_to_data_type_family_and_null_expression(
         #[case] data_type: DataType,
-        #[case] nullable_type: NullableType,
+        #[case] type_descriptor: FfiTypeDescriptor,
     ) {
-        assert_eq!(NullableType::from_data_type(&data_type), nullable_type);
-        let reconstructed_type = match nullable_type {
-            NullableType::IntervalYearMonth => DataType::INTERVAL_YEAR_MONTH,
-            NullableType::IntervalDayTime => DataType::INTERVAL_DAY_TIME,
+        assert_eq!(
+            FfiTypeDescriptor::from_data_type(&data_type),
+            type_descriptor
+        );
+        let reconstructed_type = match type_descriptor {
+            FfiTypeDescriptor::IntervalYearMonth => DataType::INTERVAL_YEAR_MONTH,
+            FfiTypeDescriptor::IntervalDayTime => DataType::INTERVAL_DAY_TIME,
             _ => data_type,
         };
-        assert_eq!(nullable_type.to_data_type().unwrap(), reconstructed_type);
+        assert_eq!(type_descriptor.to_data_type().unwrap(), reconstructed_type);
 
         let mut state = KernelExpressionVisitorState::default();
-        let id = visit_expression_literal_null_impl(&mut state, nullable_type).unwrap();
+        let id = visit_expression_literal_null_impl(&mut state, type_descriptor).unwrap();
         assert_eq!(
             unwrap_kernel_expression(&mut state, id).unwrap(),
             null_lit(reconstructed_type)
         );
     }
 
+    #[rstest]
+    #[case::struct_type(DataType::from(schema! { not_null "a": INTEGER }))]
+    #[case::array(DataType::from(ArrayType::new(DataType::INTEGER, false)))]
+    #[case::map(DataType::from(MapType::new(DataType::STRING, DataType::INTEGER, false)))]
+    #[case::variant(DataType::unshredded_variant())]
+    #[case::void(DataType::Primitive(PrimitiveType::Void))]
+    fn ffi_type_descriptor_marks_non_primitive_types(#[case] data_type: DataType) {
+        assert_eq!(
+            FfiTypeDescriptor::from_data_type(&data_type),
+            FfiTypeDescriptor::NonPrimitive
+        );
+    }
+
     #[test]
-    fn nullable_type_non_primitive_types_cannot_be_reconstructed() {
-        let struct_type = DataType::from(schema! { not_null "a": INTEGER });
-        let array_type = DataType::from(ArrayType::new(DataType::INTEGER, false));
-        let map_type = DataType::from(MapType::new(DataType::STRING, DataType::INTEGER, false));
-        let variant_type = DataType::unshredded_variant();
-        let void_type = DataType::Primitive(PrimitiveType::Void);
-
-        for data_type in [struct_type, array_type, map_type, variant_type, void_type] {
-            assert_eq!(
-                NullableType::from_data_type(&data_type),
-                NullableType::NonPrimitive
-            );
-        }
-
-        let result = NullableType::NonPrimitive.to_data_type();
+    fn ffi_type_descriptor_non_primitive_cannot_be_reconstructed() {
+        let result = FfiTypeDescriptor::NonPrimitive.to_data_type();
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("Non-primitive"));
     }
 
     #[test]
-    fn nullable_type_decimal_rejects_invalid_parameters() {
+    fn ffi_type_descriptor_decimal_rejects_invalid_parameters() {
         assert!(
-            NullableType::Decimal {
+            FfiTypeDescriptor::Decimal {
                 precision: 0,
                 scale: 0,
             }
@@ -1063,7 +956,7 @@ mod tests {
             .is_err()
         );
         assert!(
-            NullableType::Decimal {
+            FfiTypeDescriptor::Decimal {
                 precision: 5,
                 scale: 10,
             }
@@ -1075,7 +968,7 @@ mod tests {
         assert!(
             visit_expression_literal_null_impl(
                 &mut state,
-                NullableType::Decimal {
+                FfiTypeDescriptor::Decimal {
                     precision: 0,
                     scale: 0,
                 }

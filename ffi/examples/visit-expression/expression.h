@@ -166,7 +166,7 @@ struct MapData {
   ExpressionItemList vals;
 };
 struct NullTypeInfo {
-  struct NullableType nullable_type;
+  struct FfiTypeDescriptor nullable_type;
 };
 struct Literal {
   enum LitType type;
@@ -313,7 +313,7 @@ void visit_expr_struct_literal(void* data,
 void visit_expr_null_literal(
     void* data,
     uintptr_t sibling_id_list,
-    struct NullableType nullable_type) {
+    struct FfiTypeDescriptor nullable_type) {
   struct Literal* literal = malloc(sizeof(struct Literal));
   literal->type = Null;
   literal->value.null_type.nullable_type = nullable_type;

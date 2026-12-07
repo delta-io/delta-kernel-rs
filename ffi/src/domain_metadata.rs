@@ -5,8 +5,8 @@ use crate::error::{ExternResult, IntoExternResult};
 use crate::handle::Handle;
 use crate::panic::catch_panic;
 use crate::{
-    AllocateStringFn, ExternEngine, KernelStringSlice, NullableCvoid, NullableType, OptionalValue,
-    SharedExternEngine, SharedSnapshot, TryFromStringSlice, kernel_string_slice,
+    AllocateStringFn, ExternEngine, FfiTypeDescriptor, KernelStringSlice, NullableCvoid,
+    OptionalValue, SharedExternEngine, SharedSnapshot, TryFromStringSlice, kernel_string_slice,
 };
 
 fn reader_for_request(snapshot: &Snapshot, correlation_id: String) -> SnapshotReader<'_> {
@@ -141,9 +141,9 @@ pub unsafe extern "C" fn snapshot_row_tracking_high_water_mark_with_correlation_
 ///     enabled this is the logical name, not the physical identifier stored in the domain.
 ///   - `physical_column`: the column path as stored in the domain. Use this to correlate a
 ///     clustering column with per-file statistics, which are keyed on physical names.
-///   - `nullable_type`: the column's data type, including decimal parameters. Interval values are
-///     reported by family without their individual qualifier. `NullableType::NonPrimitive` reports
-///     a type that needs a schema visitor for full details.
+///   - `type_descriptor`: the column's data type, including decimal parameters. Interval values are
+///     reported by family without their individual qualifier. `FfiTypeDescriptor::NonPrimitive`
+///     reports a type that needs a schema visitor for full details.
 ///
 /// Both column paths are dotted strings with individual fields backtick-escaped when they
 /// contain special characters, losslessly parseable back into a multi-part column reference.
@@ -157,7 +157,7 @@ pub type ClusteringColumnVisitor = extern "C" fn(
     engine_context: NullableCvoid,
     logical_column: KernelStringSlice,
     physical_column: KernelStringSlice,
-    nullable_type: NullableType,
+    type_descriptor: FfiTypeDescriptor,
 );
 
 /// Visit the table's clustering columns, invoking `visitor` once per column. See
@@ -231,7 +231,7 @@ fn visit_clustering_columns_impl(
             engine_context,
             kernel_string_slice!(logical),
             kernel_string_slice!(physical),
-            NullableType::from_data_type(&info.data_type),
+            FfiTypeDescriptor::from_data_type(&info.data_type),
         );
     }
     Ok(OptionalValue::Some(infos.len()))
@@ -597,8 +597,8 @@ mod tests {
             .join("\n")
     }
 
-    /// One visited clustering column: `(logical, physical, nullable_type)`.
-    type VisitedColumn = (String, String, NullableType);
+    /// One visited clustering column: `(logical, physical, type_descriptor)`.
+    type VisitedColumn = (String, String, FfiTypeDescriptor);
 
     /// Drive `visit_clustering_columns`, collecting every visited column. Returns the count the
     /// FFI symbol reported alongside the visited descriptors.
@@ -613,7 +613,7 @@ mod tests {
             state: NullableCvoid,
             logical_column: KernelStringSlice,
             physical_column: KernelStringSlice,
-            nullable_type: NullableType,
+            type_descriptor: FfiTypeDescriptor,
         ) {
             let ptr: *mut Vec<VisitedColumn> = state.unwrap().as_ptr().cast();
             let columns = unsafe { &mut *ptr };
@@ -621,7 +621,7 @@ mod tests {
                 unsafe { TryFromStringSlice::try_from_slice(&logical_column) };
             let physical: KernelResult<String> =
                 unsafe { TryFromStringSlice::try_from_slice(&physical_column) };
-            columns.push((logical.unwrap(), physical.unwrap(), nullable_type));
+            columns.push((logical.unwrap(), physical.unwrap(), type_descriptor));
         }
 
         let count: Option<usize> = ok_or_panic(unsafe {
@@ -714,12 +714,12 @@ mod tests {
         Ok(())
     }
 
-    const TYPE_INTEGER: NullableType = NullableType::Integer;
-    const TYPE_STRING: NullableType = NullableType::String;
+    const TYPE_INTEGER: FfiTypeDescriptor = FfiTypeDescriptor::Integer;
+    const TYPE_STRING: FfiTypeDescriptor = FfiTypeDescriptor::String;
 
     // `follow_up` is an optional second `delta.clustering` write `(config, removed)`, letting
     // one case exercise tombstone and latest-write-wins reconciliation. Expectations are
-    // `(logical, physical, nullable_type)`; without column mapping logical == physical.
+    // `(logical, physical, type_descriptor)`; without column mapping logical == physical.
     #[rstest]
     #[case::clustered_single_column(
         true,
@@ -794,7 +794,7 @@ mod tests {
         #[case] clustering_feature: bool,
         #[case] domain_config: Option<&str>,
         #[case] follow_up: Option<(&str, bool)>,
-        #[case] expected: Option<Vec<(&str, &str, NullableType)>>,
+        #[case] expected: Option<Vec<(&str, &str, FfiTypeDescriptor)>>,
         #[case] table_root: &str,
     ) -> KernelResult<()> {
         let follow_up_commits: Vec<serde_json::Value> = follow_up
@@ -815,8 +815,8 @@ mod tests {
             Some(want) => {
                 let want: Vec<VisitedColumn> = want
                     .into_iter()
-                    .map(|(logical, physical, nullable_type)| {
-                        (logical.to_string(), physical.to_string(), nullable_type)
+                    .map(|(logical, physical, type_descriptor)| {
+                        (logical.to_string(), physical.to_string(), type_descriptor)
                     })
                     .collect();
                 assert_eq!(count, Some(want.len()));
@@ -834,11 +834,11 @@ mod tests {
         Ok(())
     }
 
-    // Decimal is the only `NullableType` variant with a payload, so pin its parameters.
+    // Decimal is the only `FfiTypeDescriptor` variant with a payload, so pin its parameters.
     #[tokio::test]
     async fn test_visit_clustering_columns_decimal_reports_precision_and_scale() -> KernelResult<()>
     {
-        const TYPE_DECIMAL: NullableType = NullableType::Decimal {
+        const TYPE_DECIMAL: FfiTypeDescriptor = FfiTypeDescriptor::Decimal {
             precision: 12,
             scale: 3,
         };
@@ -965,7 +965,7 @@ mod tests {
             _: NullableCvoid,
             _: KernelStringSlice,
             _: KernelStringSlice,
-            _: NullableType,
+            _: FfiTypeDescriptor,
         ) {
         }
         let res = unsafe {

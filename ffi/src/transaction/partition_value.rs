@@ -16,7 +16,7 @@ use delta_kernel_ffi_macros::handle_descriptor;
 use crate::error::{ExternResult, IntoExternResult};
 use crate::handle::Handle;
 use crate::panic::catch_panic;
-use crate::{KernelStringSlice, NullableType, SharedExternEngine, TryFromStringSlice};
+use crate::{FfiTypeDescriptor, KernelStringSlice, SharedExternEngine, TryFromStringSlice};
 
 /// Owns a map from a partition column's logical name to its [`Scalar`] value. Engines build the
 /// map with the `partition_value_map_insert_*` functions and pass it to
@@ -369,19 +369,19 @@ pub unsafe extern "C" fn partition_value_map_insert_decimal(
 
 /// Insert a typed `null` partition value under `name`.
 ///
-/// Returns an error for [`NullableType::NonPrimitive`] or invalid decimal precision and scale. A
-/// null partition value is only legal for a nullable partition column; the kernel rejects it
+/// Returns an error for [`FfiTypeDescriptor::NonPrimitive`] or invalid decimal precision and scale.
+/// A null partition value is only legal for a nullable partition column; the kernel rejects it
 /// otherwise when the write context is built.
 ///
 /// # Safety
 ///
 /// Caller must pass valid handles and a valid `name` slice.
-/// `nullable_type` must be a valid [`NullableType`] value with an initialized active payload.
+/// `nullable_type` must be a valid [`FfiTypeDescriptor`] value with an initialized active payload.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn partition_value_map_insert_null(
     mut map: Handle<ExclusivePartitionValueMap>,
     name: KernelStringSlice,
-    nullable_type: NullableType,
+    nullable_type: FfiTypeDescriptor,
     engine: Handle<SharedExternEngine>,
 ) -> ExternResult<bool> {
     let engine = unsafe { engine.as_ref() };
@@ -455,7 +455,7 @@ mod tests {
         let mut map = PartitionValueMap {
             inner: HashMap::new(),
         };
-        let scalar = NullableType::Integer.to_data_type().map(Scalar::Null);
+        let scalar = FfiTypeDescriptor::Integer.to_data_type().map(Scalar::Null);
         partition_value_map_insert_impl(&mut map, Ok("p"), scalar).unwrap();
         assert_eq!(
             map.inner.get("p"),
@@ -629,7 +629,7 @@ mod tests {
                 partition_value_map_insert_null(
                     map.shallow_copy(),
                     kernel_string_slice!(n),
-                    NullableType::Decimal {
+                    FfiTypeDescriptor::Decimal {
                         precision: 10,
                         scale: 2,
                     },
@@ -653,7 +653,7 @@ mod tests {
                 partition_value_map_insert_null(
                     map.shallow_copy(),
                     kernel_string_slice!(n),
-                    NullableType::NonPrimitive,
+                    FfiTypeDescriptor::NonPrimitive,
                     engine.shallow_copy(),
                 )
             });
@@ -662,7 +662,7 @@ mod tests {
                 partition_value_map_insert_null(
                     map.shallow_copy(),
                     kernel_string_slice!(n),
-                    NullableType::Decimal {
+                    FfiTypeDescriptor::Decimal {
                         precision: 5,
                         scale: 10,
                     },
