@@ -115,8 +115,16 @@ impl UpdateTableRequest {
         requirements: Vec<DeltaTableRequirement>,
         updates: Vec<DeltaTableUpdate>,
     ) -> crate::error::Result<Self> {
+        let request = Self {
+            requirements,
+            updates,
+        };
         let num_requirements = |is_variant: fn(&DeltaTableRequirement) -> bool| {
-            requirements.iter().filter(|r| is_variant(r)).count()
+            request
+                .requirements
+                .iter()
+                .filter(|r| is_variant(r))
+                .count()
         };
         if num_requirements(|r| matches!(r, DeltaTableRequirement::AssertTableUuid { .. })) > 1 {
             return Err(crate::error::Error::Generic(
@@ -130,14 +138,10 @@ impl UpdateTableRequest {
                     .to_string(),
             ));
         }
+        request.sole_staged_commit()?;
         let num_updates = |is_variant: fn(&DeltaTableUpdate) -> bool| {
-            updates.iter().filter(|u| is_variant(u)).count()
+            request.updates.iter().filter(|u| is_variant(u)).count()
         };
-        if num_updates(|u| matches!(u, DeltaTableUpdate::AddCommit { .. })) > 1 {
-            return Err(crate::error::Error::Generic(
-                "update_table request must not contain more than one AddCommit update".to_string(),
-            ));
-        }
         if num_updates(|u| matches!(u, DeltaTableUpdate::SetLatestBackfilledVersion { .. })) > 1 {
             return Err(crate::error::Error::Generic(
                 "update_table request must not contain more than one SetLatestBackfilledVersion \
@@ -145,10 +149,7 @@ impl UpdateTableRequest {
                     .to_string(),
             ));
         }
-        Ok(Self {
-            requirements,
-            updates,
-        })
+        Ok(request)
     }
 
     /// The table UUID asserted by this request's `AssertTableUuid` requirement, if present.
@@ -160,12 +161,28 @@ impl UpdateTableRequest {
         })
     }
 
-    /// The `AddCommit` staged-commit reference in this request's updates, if present.
+    /// Returns the first `AddCommit` staged-commit reference, if present.
     pub fn staged_commit(&self) -> Option<&Commit> {
         self.updates.iter().find_map(|u| match u {
             DeltaTableUpdate::AddCommit { commit } => Some(commit),
             _ => None,
         })
+    }
+
+    /// Returns the staged commit, or `None` if there is no `AddCommit` update.
+    ///
+    /// Returns an error if more than one `AddCommit` update is present.
+    pub fn sole_staged_commit(&self) -> crate::error::Result<Option<&Commit>> {
+        let mut commits = self.updates.iter().filter_map(|update| match update {
+            DeltaTableUpdate::AddCommit { commit } => Some(commit),
+            _ => None,
+        });
+        match (commits.next(), commits.next()) {
+            (commit, None) => Ok(commit),
+            _ => Err(crate::error::Error::Generic(
+                "update_table request must not contain more than one AddCommit update".to_string(),
+            )),
+        }
     }
 
     /// The latest backfilled (published) version in this request's updates, if present.

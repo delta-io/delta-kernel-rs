@@ -4,7 +4,7 @@ use serde::Deserialize;
 use tracing::instrument;
 use unity_catalog_delta_client_api::{
     CatalogConfig, CommitReport, CreateStagingTableRequest, CreateStagingTableResponse,
-    CreateTableRequest, CredentialsResponse, DeltaTableUpdate, LoadTableClient, LoadTableResponse, MetricsReport,
+    CreateTableRequest, CredentialsResponse, LoadTableClient, LoadTableResponse, MetricsReport,
     Operation, ReportMetricsRequest, TableIdentifier, UpdateTableClient, UpdateTableRequest,
 };
 use url::Url;
@@ -218,14 +218,7 @@ impl UpdateTableClient for UCDeltaTableClient {
         target: &TableIdentifier,
         request: UpdateTableRequest,
     ) -> unity_catalog_delta_client_api::Result<()> {
-        let mut submitted_versions = request.updates.iter().filter_map(|update| match update {
-            DeltaTableUpdate::AddCommit { commit } => Some(commit.version),
-            _ => None,
-        });
-        let submitted_version = match (submitted_versions.next(), submitted_versions.next()) {
-            (Some(version), None) => Some(version),
-            _ => None,
-        };
+        let submitted_version = request.sole_staged_commit()?.map(|commit| commit.version);
         let result: crate::error::Result<()> = async {
             let path = format!(
                 "delta/v1/catalogs/{}/schemas/{}/tables/{}",

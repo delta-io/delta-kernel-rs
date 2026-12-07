@@ -103,7 +103,7 @@ async fn update_table_preserves_unrecognized_error(#[case] status: u16, #[case] 
 }
 
 async fn update_table_error(status: u16, body: &str) -> ApiError {
-    update_table_error_with_updates(
+    update_table_with_updates(
         status,
         body,
         vec![DeltaTableUpdate::AddCommit {
@@ -111,6 +111,7 @@ async fn update_table_error(status: u16, body: &str) -> ApiError {
         }],
     )
     .await
+    .unwrap_err()
 }
 
 #[rstest]
@@ -129,12 +130,13 @@ async fn version_conflict_uses_submitted_version_without_reading_history(
     }
 
     // WHEN: UC rejects the requested version with a version conflict.
-    let error = update_table_error_with_updates(
+    let error = update_table_with_updates(
         409,
         r#"{"error":{"type":"CommitVersionConflictException","message":"opaque"}}"#,
         updates,
     )
-    .await;
+    .await
+    .unwrap_err();
 
     // THEN: the backfill update does not affect which version conflicted.
     assert!(matches!(
@@ -143,33 +145,80 @@ async fn version_conflict_uses_submitted_version_without_reading_history(
     ));
 }
 
-#[rstest]
-#[case::no_commit(vec![])]
-#[case::ambiguous_commits(vec![1, 2])]
 #[tokio::test]
-async fn conflict_without_one_submitted_version_remains_unclassified(
-    #[case] versions: Vec<i64>,
-) {
-    let updates = versions
-        .into_iter()
-        .map(|version| DeltaTableUpdate::AddCommit {
-            commit: Commit::new(version, 100, "commit.json", 10, 100),
-        })
-        .collect();
-    let error = update_table_error_with_updates(
+async fn conflict_without_a_submitted_commit_remains_unclassified() {
+    let error = update_table_with_updates(
         409,
         r#"{"error":{"type":"CommitVersionConflictException"}}"#,
-        updates,
+        vec![],
     )
-    .await;
+    .await
+    .unwrap_err();
     assert!(matches!(error, ApiError::Generic(_)));
 }
 
-async fn update_table_error_with_updates(
+#[tokio::test]
+async fn backfill_only_request_succeeds() {
+    update_table_with_updates(
+        200,
+        "",
+        vec![DeltaTableUpdate::SetLatestBackfilledVersion {
+            latest_published_version: 5,
+        }],
+    )
+    .await
+    .unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn multiple_add_commits_are_rejected_before_http_request(
+    #[values(1, 2)] second_version: i64,
+) {
+    // GIVEN: a malformed request bypasses the constructor's singleton checks.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let config = ClientConfig::build(server.uri(), "test-token")
+        .build()
+        .unwrap();
+    let client = UCDeltaTableClient::new(config).unwrap();
+    let request = UpdateTableRequest {
+        requirements: vec![],
+        updates: vec![
+            DeltaTableUpdate::AddCommit {
+                commit: Commit::new(1, 100, "first.json", 10, 100),
+            },
+            DeltaTableUpdate::SetLatestBackfilledVersion {
+                latest_published_version: 1,
+            },
+            DeltaTableUpdate::AddCommit {
+                commit: Commit::new(second_version, 100, "second.json", 10, 100),
+            },
+        ],
+    };
+
+    // WHEN: the client receives multiple commits, even if their versions match.
+    let result = client
+        .update_table(&TableIdentifier::new("main", "default", "table"), request)
+        .await;
+
+    // THEN: it rejects the request locally without sending it to UC.
+    assert!(matches!(
+        result,
+        Err(ApiError::Generic(message))
+            if message == "update_table request must not contain more than one AddCommit update"
+    ));
+}
+
+async fn update_table_with_updates(
     status: u16,
     body: &str,
     updates: Vec<DeltaTableUpdate>,
-) -> ApiError {
+) -> unity_catalog_delta_client_api::Result<()> {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path(
@@ -192,7 +241,6 @@ async fn update_table_error_with_updates(
     client
         .update_table(&TableIdentifier::new("main", "default", "table"), request)
         .await
-        .unwrap_err()
 }
 
 #[rstest]
