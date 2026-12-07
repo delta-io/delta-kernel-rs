@@ -153,10 +153,9 @@ pub struct BuilderDefaultMode;
 #[cfg(not(feature = "declarative-plans"))]
 pub struct ModeSelectionRequiresDeclarativePlans;
 
-// TODO: Change compile_fail to no_run once commit_declarative is public.
-/// Declarative transactions stage relation handles, but committing is internal.
+/// Stages adds and removes by relation handle and commits them with the scoped executor.
 ///
-/// ```compile_fail,E0624
+/// ```no_run
 /// use delta_kernel::committer::FileSystemCommitter;
 /// use delta_kernel::plans::{RelationRef, ScopedPlanExecutor};
 /// use delta_kernel::snapshot::SnapshotRef;
@@ -177,16 +176,15 @@ pub struct ModeSelectionRequiresDeclarativePlans;
 ///         .build(engine, Box::new(FileSystemCommitter::new()))?;
 ///     txn.add_files_ref(adds)?;
 ///     txn.remove_files_ref(removes)?;
-///     Ok(txn.commit_declarative(engine, executor)?)
+///     txn.commit_declarative(engine, executor)
 /// }
 /// ```
 #[cfg(feature = "declarative-plans")]
 pub struct DeclarativeCommit;
 
-// TODO: Change compile_fail to no_run once commit_declarative is public.
-/// Create-table builders support declarative mode, but committing is internal.
+/// Creates a table and commits its initial add relation with the scoped executor.
 ///
-/// ```compile_fail,E0624
+/// ```no_run
 /// use delta_kernel::committer::FileSystemCommitter;
 /// use delta_kernel::plans::{RelationRef, ScopedPlanExecutor};
 /// use delta_kernel::schema::SchemaRef;
@@ -205,7 +203,7 @@ pub struct DeclarativeCommit;
 ///         .with_table_properties([("app.version", "1")])
 ///         .build(engine, Box::new(FileSystemCommitter::new()))?;
 ///     txn.add_files_ref(adds)?;
-///     Ok(txn.commit_declarative(engine, executor)?)
+///     txn.commit_declarative(engine, executor)
 /// }
 /// ```
 #[cfg(feature = "declarative-plans")]
