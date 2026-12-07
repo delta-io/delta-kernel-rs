@@ -19,7 +19,7 @@ use crate::engine::DelegatingEngine;
 use crate::engine::arrow_conversion::TryIntoArrow as _;
 use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::sync::SyncEngine;
-use crate::expressions::{Predicate as Pred, col, collated_comparison, column_name, expr};
+use crate::expressions::{Predicate as Pred, column_name, expr};
 use crate::metrics::{CheckpointSource, ReplayBase, ScanPlanOutcome};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::object_store::ObjectStoreExt as _;
@@ -1118,7 +1118,7 @@ fn declarative_metadata_data_skipping(
 }
 
 #[rstest]
-fn declarative_metadata_keeps_every_file_for_a_collated_comparison(
+fn declarative_metadata_skips_the_same_files_with_collation_stats_requested(
     #[values(
         StatsOptions::none(),
         StatsOptions::json_only(),
@@ -1128,14 +1128,20 @@ fn declarative_metadata_keeps_every_file_for_a_collated_comparison(
     stats: StatsOptions,
 ) -> Result<()> {
     let (engine, snapshot, _tempdir) = load_test_table("v1-multi-part-struct-stats-only")?;
-    let predicate = collated_comparison("test.ASCII_CI.1", col!("value").eq(lit("x")));
-    let scan = snapshot
-        .scan_builder()
-        .with_predicate(Arc::new(predicate))
-        .with_stats(stats)
-        .build()?;
-    let metadata = declarative_metadata(&scan, engine.as_ref())?;
-    assert_eq!(metadata_row_count(&metadata), 5);
+    let kept_files = |stats: StatsOptions| -> Result<usize> {
+        let scan = snapshot
+            .clone()
+            .scan_builder()
+            .with_predicate(Arc::new(Pred::from_expr(expr!(col("id") == 2i64))))
+            .with_stats(stats)
+            .build()?;
+        let metadata = declarative_metadata(&scan, engine.as_ref())?;
+        Ok(metadata_row_count(&metadata))
+    };
+    let requested = stats
+        .clone()
+        .with_collation_stats("test.ASCII_CI.1", [column_name!("value")]);
+    assert_eq!(kept_files(requested)?, kept_files(stats)?);
     Ok(())
 }
 

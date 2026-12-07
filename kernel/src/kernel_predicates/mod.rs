@@ -895,6 +895,29 @@ pub trait DataSkippingPredicateEvaluator {
     /// Retrieves the maximum value of a column, if it exists and has the requested type.
     fn get_max_stat(&self, col: &ColumnName, data_type: &DataType) -> Option<Self::ColumnStat>;
 
+    /// Retrieves the minimum value of a STRING column under `collation`, if it exists.
+    ///
+    /// `collation` is the `provider.name.version` identifier that writers record the bound under.
+    /// The bound exists only in a scan that requested it with
+    /// [`StatsOptions::with_collation_stats`](crate::scan::StatsOptions::with_collation_stats).
+    fn get_min_stat_with_collation(
+        &self,
+        _col: &ColumnName,
+        _collation: &str,
+    ) -> Option<Self::ColumnStat> {
+        None
+    }
+
+    /// Retrieves the maximum value of a STRING column under `collation`, if it exists. See
+    /// [`Self::get_min_stat_with_collation`].
+    fn get_max_stat_with_collation(
+        &self,
+        _col: &ColumnName,
+        _collation: &str,
+    ) -> Option<Self::ColumnStat> {
+        None
+    }
+
     /// Retrieves the null count of a column, if it exists.
     fn get_nullcount_stat(&self, col: &ColumnName) -> Option<Self::ColumnStat>;
 

@@ -3,31 +3,37 @@
 //! Covers exact provider/name/version matching, missing-bound fallback and conservative AND/OR/NOT
 //! pushdown followed by the original row filter, per the [collation RFC]'s reader requirements.
 //! Skipping is exercised both in the connector, from returned statistics, and in Kernel, from a
-//! collated comparison that the engine evaluates.
+//! connector-defined opaque predicate over the collation bounds that the scan requests.
 //!
 //! [collation RFC]: https://github.com/delta-io/delta/blob/master/protocol_rfcs/collated-string-type.md
 
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use delta_kernel::arrow::array::{Int32Array, RecordBatch, StringArray, new_null_array};
+use delta_kernel::arrow::array::{
+    AsArray as _, BooleanArray, Int32Array, RecordBatch, StringArray,
+};
+use delta_kernel::arrow::compute::cast;
 use delta_kernel::arrow::datatypes::DataType as ArrowDataType;
 use delta_kernel::checkpoint::{CheckpointSpec, V2CheckpointConfig};
-use delta_kernel::engine::DelegatingEngine;
-use delta_kernel::engine::arrow_expression::collation::{
-    AsciiCaseInsensitive, CollationEvaluationHandler,
+use delta_kernel::engine::arrow_expression::evaluate_expression::evaluate_expression;
+use delta_kernel::engine::arrow_expression::opaque::{
+    ArrowOpaquePredicate as _, ArrowOpaquePredicateOp,
 };
-use delta_kernel::expressions::{Predicate, col, collated_comparison, column_name, lit};
+use delta_kernel::expressions::{
+    Expression, Predicate, Scalar, ScalarExpressionEvaluator, col, column_name, lit,
+};
+use delta_kernel::kernel_predicates::{
+    DirectDataSkippingPredicateEvaluator, DirectPredicateEvaluator,
+    IndirectDataSkippingPredicateEvaluator,
+};
 use delta_kernel::scan::StatsOptions;
 use delta_kernel::schema::{DataType, schema_ref};
 use delta_kernel::table_changes::TableChanges;
-use delta_kernel::{Engine, Snapshot};
+use delta_kernel::{KernelError, KernelResult, Snapshot};
 use rstest::rstest;
 use serde_json::{Value, json};
-use test_utils::{
-    IntoArray as _, assert_result_error_with_message, generate_batch, read_add_infos, read_scan,
-    test_table_setup, test_table_setup_mt,
-};
+use test_utils::{read_add_infos, read_scan, test_table_setup, test_table_setup_mt};
 
 use super::{
     CollationStats, CollationTable, annotated_field, create_fixture, generated_table, simple_batch,
@@ -36,10 +42,122 @@ use crate::common::read_utils::collect_scan_paths;
 
 const SYNTHETIC_ID: &str = "test.ASCII_CI.1";
 
-/// Wraps `engine` so that it evaluates comparisons under `collation` ASCII case-insensitively.
-fn with_collator(engine: Arc<dyn Engine>, collation: &'static str) -> Arc<dyn Engine> {
-    let handler = CollationEvaluationHandler::new(Arc::new(AsciiCaseInsensitive(collation)));
-    Arc::new(DelegatingEngine::new(engine).with_evaluation_handler(Arc::new(handler)))
+/// A connector-defined `value <ordering> literal` that ignores ASCII case. An equality on a
+/// column skips files using the bounds that writers record for that column under `collation`.
+#[derive(Debug, PartialEq)]
+struct AsciiCaseInsensitive {
+    collation: &'static str,
+    ordering: Ordering,
+}
+
+impl AsciiCaseInsensitive {
+    fn predicate(
+        collation: &'static str,
+        ordering: Ordering,
+        value: Expression,
+        literal: Expression,
+    ) -> Predicate {
+        Predicate::arrow_opaque(
+            Self {
+                collation,
+                ordering,
+            },
+            [value, literal],
+        )
+    }
+
+    fn matches(&self, value: &str, literal: &str) -> bool {
+        let ordering = value
+            .to_ascii_lowercase()
+            .cmp(&literal.to_ascii_lowercase());
+        ordering == self.ordering
+    }
+}
+
+impl ArrowOpaquePredicateOp for AsciiCaseInsensitive {
+    fn name(&self) -> &str {
+        "ascii_case_insensitive"
+    }
+
+    fn eval_pred(
+        &self,
+        args: &[Expression],
+        batch: &RecordBatch,
+        inverted: bool,
+    ) -> KernelResult<BooleanArray> {
+        let [value, Expression::Literal(Scalar::String(literal))] = args else {
+            return Err(KernelError::generic(
+                "Expected a value and a STRING literal",
+            ));
+        };
+        let values = evaluate_expression(value, batch, Some(&DataType::STRING))?;
+        let values = cast(&values, &ArrowDataType::Utf8)?;
+        let matches = |value| self.matches(value, literal) != inverted;
+        Ok(values
+            .as_string::<i32>()
+            .iter()
+            .map(|value| value.map(matches))
+            .collect())
+    }
+
+    fn eval_pred_scalar(
+        &self,
+        eval_expr: &ScalarExpressionEvaluator<'_>,
+        _eval_pred: &DirectPredicateEvaluator<'_>,
+        exprs: &[Expression],
+        inverted: bool,
+    ) -> KernelResult<Option<bool>> {
+        let [value, Expression::Literal(Scalar::String(literal))] = exprs else {
+            return Err(KernelError::generic(
+                "Expected a value and a STRING literal",
+            ));
+        };
+        Ok(match eval_expr(value) {
+            Some(Scalar::String(value)) => Some(self.matches(&value, literal) != inverted),
+            _ => None,
+        })
+    }
+
+    // Parquet footer statistics are ordered by UTF-8 bytes, so they cannot bound this comparison.
+    fn eval_as_data_skipping_predicate(
+        &self,
+        _evaluator: &DirectDataSkippingPredicateEvaluator<'_>,
+        _exprs: &[Expression],
+        _inverted: bool,
+    ) -> Option<bool> {
+        None
+    }
+
+    fn as_data_skipping_predicate(
+        &self,
+        evaluator: &IndirectDataSkippingPredicateEvaluator<'_>,
+        exprs: &[Expression],
+        inverted: bool,
+    ) -> Option<Predicate> {
+        let [Expression::Column(column), literal] = exprs else {
+            return None;
+        };
+        if self.ordering != Ordering::Equal {
+            return None;
+        }
+        let min = evaluator.get_min_stat_with_collation(column, self.collation)?;
+        let max = evaluator.get_max_stat_with_collation(column, self.collation)?;
+        let compare =
+            |ordering, bound| Self::predicate(self.collation, ordering, bound, literal.clone());
+        Some(if inverted {
+            // `!=` matches a row unless every value equals the literal.
+            Predicate::not(Predicate::and(
+                compare(Ordering::Equal, min),
+                compare(Ordering::Equal, max),
+            ))
+        } else {
+            // `=` matches a row only if the literal lies within the bounds.
+            Predicate::and(
+                Predicate::not(compare(Ordering::Greater, min)),
+                Predicate::not(compare(Ordering::Less, max)),
+            )
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -235,12 +353,16 @@ impl Filter {
         }
     }
 
-    /// The filter as a Kernel predicate with the same structure, compared under [`SYNTHETIC_ID`].
+    /// The filter as a Kernel predicate with the same structure, whose comparisons of `name` skip
+    /// files using its [`SYNTHETIC_ID`] bounds.
     fn kernel_predicate(&self) -> Predicate {
         match self {
-            Self::CaseInsensitiveEqual(literal) => {
-                collated_comparison(SYNTHETIC_ID, col!("name").eq(lit(*literal)))
-            }
+            Self::CaseInsensitiveEqual(literal) => AsciiCaseInsensitive::predicate(
+                SYNTHETIC_ID,
+                Ordering::Equal,
+                col!("name"),
+                lit(*literal),
+            ),
             Self::IdAtLeast(min) => col!("id").ge(lit(*min)),
             Self::And(left, right) => {
                 Predicate::and(left.kernel_predicate(), right.kernel_predicate())
@@ -322,17 +444,19 @@ async fn conservative_predicates_prune_files_without_losing_original_matches(
     "test.ASCII_CI.2"
 )]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn collated_predicates_prune_files_without_losing_matches(
+async fn opaque_predicates_prune_files_by_requested_collation_bounds_without_losing_matches(
     #[case] mapping: &str,
     #[case] checkpoint: Option<CheckpointSpec>,
     #[case] struct_stats: bool,
     #[case] stats_id: &'static str,
     #[values(StatsOptions::json_only(), StatsOptions::all_struct())] stats: StatsOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: one-row files with bounds under `stats_id`, a file without collation bounds, and a
+    // file whose collation bounds include a value that its binary bounds exclude.
     let (_temp, path, engine) = test_table_setup_mt()?;
     let mut fixture = synthetic_fixture(Some(stats_id), Operation::Equal);
-    // A file without collation bounds is kept by every collated comparison. It is the oldest
-    // file, because a checkpoint samples the collations of its struct stats from the newest.
+    // The file without bounds is the oldest, because a checkpoint samples the collations of its
+    // struct stats from the newest.
     fixture
         .files
         .insert(0, (simple_batch(vec![8], vec!["ALICE"]), None));
@@ -365,24 +489,33 @@ async fn collated_predicates_prune_files_without_losing_matches(
         snapshot.checkpoint(engine.as_ref(), Some(checkpoint))?;
     }
     let snapshot = Snapshot::builder_for(&path).build(engine.as_ref())?;
-    let engine = with_collator(engine, SYNTHETIC_ID);
     let all_rows = rows(&read_scan(
         &snapshot.clone().scan_builder().build()?,
         engine.clone(),
     )?);
+    let requested = |stats: &StatsOptions| {
+        stats
+            .clone()
+            .with_collation_stats(SYNTHETIC_ID, [column_name!("name")])
+    };
     let candidate_rows =
-        |stats: &StatsOptions, predicate: Predicate| -> Result<_, Box<dyn std::error::Error>> {
+        |stats: StatsOptions, predicate: Predicate| -> Result<_, Box<dyn std::error::Error>> {
             let scan = snapshot
                 .clone()
                 .scan_builder()
-                .with_stats(stats.clone())
+                .with_stats(stats)
                 .with_predicate(Arc::new(predicate))
                 .build()?;
             Ok(rows(&read_scan(&scan, engine.clone())?))
         };
-    // With stats disabled, the scan skips no files, whatever bounds they record.
-    let alice = Filter::CaseInsensitiveEqual("alice").kernel_predicate();
-    assert_eq!(candidate_rows(&StatsOptions::none(), alice)?, all_rows);
+
+    // WHEN: stats are disabled, or the scan does not request the bounds.
+    // THEN: no file is skipped, whatever bounds it records.
+    let alice = || Filter::CaseInsensitiveEqual("alice").kernel_predicate();
+    let disabled = requested(&StatsOptions::none());
+    assert_eq!(candidate_rows(disabled, alice())?, all_rows);
+    assert_eq!(candidate_rows(stats.clone(), alice())?, all_rows);
+
     let not = |filter| Filter::Not(Box::new(filter));
     for (original, kept_rows) in [
         (Filter::CaseInsensitiveEqual("alice"), 3),
@@ -393,14 +526,17 @@ async fn collated_predicates_prune_files_without_losing_matches(
         (not(compound(true)), 7),
         (not(compound(false)), 1),
     ] {
-        let candidates = candidate_rows(&stats, original.kernel_predicate())?;
-        // With bounds under another identifier, only the binary `id` comparison can skip.
+        // WHEN: the scan requests the bounds that the predicate's comparisons read.
+        let candidates = candidate_rows(requested(&stats), original.kernel_predicate())?;
+        // THEN: it keeps only the files whose bounds admit a match. With bounds under another
+        // identifier, only the binary `id` comparison can skip.
         let expected_candidates = if stats_id == SYNTHETIC_ID {
             kept_rows
         } else {
-            candidate_rows(&stats, original.conservative_predicate(false))?.len()
+            candidate_rows(stats.clone(), original.conservative_predicate(false))?.len()
         };
         assert_eq!(candidates.len(), expected_candidates, "{original:?}");
+        // THEN: every row that matches the original filter is kept.
         let matching = |rows: &[(i32, String)]| -> Vec<_> {
             rows.iter()
                 .filter(|(id, name)| original.matches(*id, name))
@@ -416,7 +552,7 @@ async fn collated_predicates_prune_files_without_losing_matches(
 /// `Charlie`, would skip it.
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn collated_predicate_on_a_nested_column_prunes_files_by_its_nested_bounds(
+async fn opaque_predicate_on_a_nested_column_prunes_files_by_its_nested_bounds(
     #[values("none", "name", "id")] mapping: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     const LCASE: &str = "spark.UTF8_LCASE.75.1";
@@ -424,47 +560,25 @@ async fn collated_predicate_on_a_nested_column_prunes_files_by_its_nested_bounds
     let fixture = generated_table(true, &["first", "last", "email"]);
     let properties = [("delta.columnMapping.mode", mapping)];
     let snapshot = create_fixture(&path, engine.as_ref(), &fixture, &properties).await?;
-    let predicate = collated_comparison(LCASE, col!("name.first").eq(lit("charlie")));
+    let first_name = column_name!("name.first");
+    let predicate = AsciiCaseInsensitive::predicate(
+        LCASE,
+        Ordering::Equal,
+        first_name.clone().into(),
+        lit("charlie"),
+    );
     let scan = snapshot
         .scan_builder()
+        .with_stats(StatsOptions::json_only().with_collation_stats(LCASE, [first_name]))
         .with_predicate(Arc::new(predicate))
         .build()?;
-    let batches = read_scan(&scan, with_collator(engine, LCASE))?;
+    let batches = read_scan(&scan, engine)?;
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
     Ok(())
 }
 
-#[rstest]
-#[tokio::test]
-async fn collated_predicate_skips_a_file_whose_column_holds_only_nulls(
-    #[values(false, true)] negated: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let (_temp, path, engine) = test_table_setup()?;
-    let mut fixture = synthetic_fixture(Some(SYNTHETIC_ID), Operation::Equal);
-    let null_names = generate_batch(vec![
-        ("id", vec![5].into_arrow_array()),
-        ("name", new_null_array(&ArrowDataType::Utf8, 1)),
-    ])?;
-    fixture.files.push((null_names, None));
-    let snapshot = create_fixture(&path, engine.as_ref(), &fixture, &[]).await?;
-    let filter = Filter::CaseInsensitiveEqual("alice");
-    let filter = if negated {
-        Filter::Not(Box::new(filter))
-    } else {
-        filter
-    };
-    let scan = snapshot
-        .scan_builder()
-        .with_predicate(Arc::new(filter.kernel_predicate()))
-        .build()?;
-    // Two of the four named files match either way, and a null matches neither.
-    let kept = collect_scan_paths(&scan, with_collator(engine, SYNTHETIC_ID), false)?;
-    assert_eq!(kept.len(), 2);
-    Ok(())
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn collated_predicates_prune_the_same_sidecar_files_in_sequential_and_parallel_scan_metadata()
+async fn opaque_predicates_prune_the_same_sidecar_files_in_sequential_and_parallel_scan_metadata()
 -> Result<(), Box<dyn std::error::Error>> {
     let (_temp, path, engine) = test_table_setup_mt()?;
     let fixture = synthetic_fixture(Some(SYNTHETIC_ID), Operation::Equal);
@@ -474,14 +588,16 @@ async fn collated_predicates_prune_the_same_sidecar_files_in_sequential_and_para
         file_actions_per_sidecar_hint: Some(1),
     });
     snapshot.checkpoint(engine.as_ref(), Some(&sidecars))?;
+    let stats =
+        StatsOptions::json_only().with_collation_stats(SYNTHETIC_ID, [column_name!("name")]);
     let scan = Snapshot::builder_for(&path)
         .build(engine.as_ref())?
         .scan_builder()
+        .with_stats(stats)
         .with_predicate(Arc::new(
             Filter::CaseInsensitiveEqual("alice").kernel_predicate(),
         ))
         .build()?;
-    let engine = with_collator(engine, SYNTHETIC_ID);
     let mut sequential = collect_scan_paths(&scan, engine.clone(), false)?;
     let mut parallel = collect_scan_paths(&scan, engine, true)?;
     sequential.sort();
@@ -491,22 +607,15 @@ async fn collated_predicates_prune_the_same_sidecar_files_in_sequential_and_para
     Ok(())
 }
 
-/// These scans read no collation bounds, so they never hand the engine a collated comparison.
-#[rstest]
+/// These scans read no collation bounds, so the predicate has none to skip files with.
 #[tokio::test]
-async fn collated_predicate_keeps_every_file_in_table_changes_and_incremental_scans(
-    #[values(false, true)] collator: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn opaque_predicate_keeps_every_file_in_table_changes_and_incremental_scans()
+-> Result<(), Box<dyn std::error::Error>> {
     let (_temp, path, engine) = test_table_setup()?;
     let fixture = synthetic_fixture(Some(SYNTHETIC_ID), Operation::Equal);
     let properties = [("delta.enableChangeDataFeed", "true")];
     let snapshot = create_fixture(&path, engine.as_ref(), &fixture, &properties).await?;
-    let engine: Arc<dyn Engine> = if collator {
-        with_collator(engine, SYNTHETIC_ID)
-    } else {
-        engine
-    };
-    // A table scan skips two of the four files for this predicate.
+    // A table scan that requests the bounds skips two of the four files for this predicate.
     let predicate = Arc::new(Filter::CaseInsensitiveEqual("alice").kernel_predicate());
 
     let changes = TableChanges::try_new(&path, engine.as_ref(), 0, None)?
@@ -527,30 +636,5 @@ async fn collated_predicate_keeps_every_file_in_table_changes_and_incremental_sc
         .ok_or("the snapshot does not list every commit")?
         .into_listing()?;
     assert_eq!(listing.summary.live_adds.len(), fixture.files.len());
-    Ok(())
-}
-
-#[rstest]
-#[case::no_collator(None, "Unsupported opaque predicate")]
-#[case::collator_rejects_the_collation(Some("test.ASCII_CI.2"), "Unknown collation")]
-#[tokio::test]
-async fn collated_predicate_fails_the_scan_when_the_engine_cannot_evaluate_it(
-    #[case] collation: Option<&'static str>,
-    #[case] message: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let (_temp, path, engine) = test_table_setup()?;
-    let fixture = synthetic_fixture(Some(SYNTHETIC_ID), Operation::Equal);
-    let snapshot = create_fixture(&path, engine.as_ref(), &fixture, &[]).await?;
-    let scan = snapshot
-        .scan_builder()
-        .with_predicate(Arc::new(
-            Filter::CaseInsensitiveEqual("alice").kernel_predicate(),
-        ))
-        .build()?;
-    let engine: Arc<dyn Engine> = match collation {
-        Some(collation) => with_collator(engine, collation),
-        None => engine,
-    };
-    assert_result_error_with_message(read_scan(&scan, engine), message);
     Ok(())
 }

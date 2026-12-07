@@ -304,8 +304,7 @@ fn build_data_skipping_schemas(
 }
 
 /// Resolves logical column names best-effort, warning and omitting names that cannot be resolved.
-/// Used for predicate references.
-fn resolve_physical_columns(
+pub(super) fn resolve_physical_columns(
     table_configuration: &TableConfiguration,
     logical: &[ColumnName],
 ) -> Vec<ColumnName> {
@@ -631,6 +630,7 @@ impl StateInfo {
         let physical_stats_read_schema = super::collation_stats::extend_read_schema(
             table_configuration,
             physical_stats_read_schema,
+            stats,
             &physical_predicate,
         )?;
         let physical_stats_output_schema =

@@ -1,11 +1,8 @@
-use std::sync::Arc;
-
 use derive_more::Deref;
 
 use crate::arrow::array::{ArrayRef, BooleanArray, RecordBatch};
 use crate::expressions::{
-    Expression, OpaqueExpressionOp, OpaquePredicate, OpaquePredicateOp, Predicate, Scalar,
-    ScalarExpressionEvaluator,
+    Expression, OpaqueExpressionOp, OpaquePredicateOp, Predicate, Scalar, ScalarExpressionEvaluator,
 };
 use crate::kernel_predicates::{
     DirectDataSkippingPredicateEvaluator, DirectPredicateEvaluator,
@@ -121,17 +118,8 @@ impl ArrowOpaquePredicate for Predicate {
         op: T,
         exprs: impl IntoIterator<Item = Expression>,
     ) -> Predicate {
-        Predicate::Opaque(new_arrow_opaque_predicate(op, exprs))
+        Predicate::opaque(ArrowOpaquePredicateOpAdaptor(Box::new(op)), exprs)
     }
-}
-
-/// Creates the opaque predicate behind [`ArrowOpaquePredicate::arrow_opaque`].
-pub(super) fn new_arrow_opaque_predicate(
-    op: impl ArrowOpaquePredicateOp,
-    exprs: impl IntoIterator<Item = Expression>,
-) -> OpaquePredicate {
-    let op = ArrowOpaquePredicateOpAdaptor(Box::new(op));
-    OpaquePredicate::new(Arc::new(op), exprs)
 }
 
 /// Adaptor that implements [`OpaquePredicateOp`] on behalf of all [`ArrowOpaqueExpressionOp`], and

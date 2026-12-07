@@ -35,7 +35,7 @@
 //! connector workflow with projection, predicates, and execution examples.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
@@ -188,6 +188,10 @@ pub struct StatsOptions {
     /// [`Self::with_geometry_min_max_stats`].
     #[cfg(feature = "geo-type-in-dev")]
     pub(crate) geometry_min_max: bool,
+
+    /// Columns whose collation bounds are read, by collation identifier. See
+    /// [`Self::with_collation_stats`].
+    pub(crate) collation_stats: BTreeMap<String, Vec<ColumnName>>,
 }
 
 /// Controls which struct stats columns appear in `stats_parsed`.
@@ -229,6 +233,7 @@ impl Default for StatsOptions {
             variant_min_max: false,
             #[cfg(feature = "geo-type-in-dev")]
             geometry_min_max: false,
+            collation_stats: BTreeMap::new(),
         }
     }
 }
@@ -370,6 +375,31 @@ impl StatsOptions {
     #[internal_api]
     pub(crate) fn with_geometry_min_max_stats(mut self, include: bool) -> Self {
         self.geometry_min_max = include;
+        self
+    }
+
+    /// Reads the min/max bounds that writers recorded for `columns` under `collation`, so that an
+    /// opaque predicate can skip files with them. `collation` is the exact
+    /// `provider.name.version` identifier of the bounds, such as `icu.UNICODE_CI.75.1`.
+    ///
+    /// Kernel compares strings by their UTF-8 bytes and never skips files with these bounds
+    /// itself. An [`OpaquePredicateOp`] reaches them in its `as_data_skipping_predicate`, through
+    /// `get_min_stat_with_collation` and `get_max_stat_with_collation` of the
+    /// [`DataSkippingPredicateEvaluator`]. A scan without a predicate reads none, and scan
+    /// metadata does not return them.
+    ///
+    /// Only non-partition STRING columns have such bounds. Any other column is ignored, and a
+    /// file that records no bounds under `collation` reads them as NULL.
+    ///
+    /// [`OpaquePredicateOp`]: crate::expressions::OpaquePredicateOp
+    /// [`DataSkippingPredicateEvaluator`]: crate::kernel_predicates::DataSkippingPredicateEvaluator
+    pub fn with_collation_stats(
+        mut self,
+        collation: impl Into<String>,
+        columns: impl IntoIterator<Item = ColumnName>,
+    ) -> Self {
+        let requested = self.collation_stats.entry(collation.into()).or_default();
+        requested.extend(columns);
         self
     }
 
@@ -601,11 +631,13 @@ impl ScanBuilder {
     /// to the engine by default. Use [`with_stats`](Self::with_stats) if the engine
     /// also wants stats in the scan metadata output.
     ///
-    /// Ordinary string comparisons use UTF-8 binary semantics, including on columns with
-    /// `__COLLATIONS`. For a collation-aware comparison, pass a
-    /// [`collated_comparison`](crate::expressions::collated_comparison) to skip files using that
-    /// collation's bounds, or derive a conservative predicate whose TRUE rows include every match
-    /// of the original filter. Apply the original filter after reading in both cases.
+    /// String comparisons use UTF-8 binary semantics, including on columns with `__COLLATIONS`.
+    /// Kernel's own pruning ignores `statsWithCollation`. For collation-aware queries, the
+    /// connector must derive a conservative predicate whose TRUE rows include every match of the
+    /// original filter, and apply the original filter after reading. Unsupported comparisons must
+    /// not discard rows through Kernel or underlying-reader pushdown. To skip files using a
+    /// collation's bounds, pass an opaque predicate and request the bounds with
+    /// [`StatsOptions::with_collation_stats`].
     ///
     /// [`StructType::add_metadata_column`]: crate::schema::StructType::add_metadata_column
     pub fn with_predicate(mut self, predicate: impl Into<Option<PredicateRef>>) -> Self {

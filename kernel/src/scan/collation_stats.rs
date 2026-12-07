@@ -1,43 +1,35 @@
-//! Derives the collation bounds a scan reads from the collated comparisons of its predicate.
+//! Adds the collation bounds a scan requests to the stats it reads.
 
-use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use super::PhysicalPredicate;
+use super::state_info::resolve_physical_columns;
+use super::{PhysicalPredicate, StatsOptions};
 use crate::KernelResult;
 use crate::actions::{COLLATION_STATS, MAX_VALUES, MIN_VALUES};
 use crate::checkpoint::collation_stats::set_collation_stats;
-use crate::expressions::collation::CollatedComparison;
-use crate::expressions::{ColumnName, OpaquePredicate};
 use crate::schema::{DataType, SchemaRef, StructField, StructType};
 use crate::table_configuration::TableConfiguration;
-use crate::transforms::{ExpressionTransform, transform_output_type};
 
-/// Adds to `read` the `statsWithCollation` min/max bounds of each non-partition STRING column
-/// that `predicate` compares under a collation, one entry per collation.
+/// Adds to `read` the `statsWithCollation` min/max bounds that `stats` requests, one entry per
+/// collation, for the requested non-partition STRING columns. Only a predicate reads them.
 pub(super) fn extend_read_schema(
     table: &TableConfiguration,
     read: Option<SchemaRef>,
+    stats: &StatsOptions,
     predicate: &PhysicalPredicate,
 ) -> KernelResult<Option<SchemaRef>> {
-    let PhysicalPredicate::Some(predicate, _) = predicate else {
+    if stats.collation_stats.is_empty() || !matches!(predicate, PhysicalPredicate::Some(..)) {
         return Ok(read);
-    };
-    let mut collated = CollatedColumns::default();
-    collated.transform_pred(predicate);
+    }
     let data_schema = table.physical_data_schema_without_partition_columns();
-    let mut bounds = Vec::with_capacity(collated.0.len());
-    let mut identifiers = HashSet::with_capacity(collated.0.len());
-    for (collation, columns) in collated.0 {
-        let columns: Vec<ColumnName> = columns
-            .into_iter()
-            .filter(|column| {
-                data_schema
-                    .field_at(column)
-                    .is_ok_and(|field| field.data_type() == &DataType::STRING)
-            })
-            .cloned()
-            .collect();
+    let mut bounds = Vec::with_capacity(stats.collation_stats.len());
+    for (collation, columns) in &stats.collation_stats {
+        let mut columns = resolve_physical_columns(table, columns);
+        columns.retain(|column| {
+            data_schema
+                .field_at(column)
+                .is_ok_and(|field| field.data_type() == &DataType::STRING)
+        });
         if columns.is_empty() {
             continue;
         }
@@ -50,12 +42,8 @@ pub(super) fn extend_read_schema(
         let (Some(min), Some(max)) = (stats.field(MIN_VALUES), stats.field(MAX_VALUES)) else {
             continue;
         };
-        // Field names are unique ignoring case, so of the identifiers that differ only by case,
-        // only the first has its bounds read.
-        if identifiers.insert(collation.to_lowercase()) {
-            let min_max = StructType::try_new([min.clone(), max.clone()])?;
-            bounds.push(StructField::nullable(collation, min_max));
-        }
+        let min_max = StructType::try_new([min.clone(), max.clone()])?;
+        bounds.push(StructField::nullable(collation, min_max));
     }
     if bounds.is_empty() {
         return Ok(read);
@@ -65,126 +53,87 @@ pub(super) fn extend_read_schema(
     Ok(Some(Arc::new(read)))
 }
 
-/// Collects the physical columns that collated comparisons compare to a literal, by collation.
-#[derive(Default)]
-struct CollatedColumns<'a>(BTreeMap<&'a str, HashSet<&'a ColumnName>>);
-
-impl<'a> ExpressionTransform<'a> for CollatedColumns<'a> {
-    transform_output_type!(|'a, T| ());
-
-    fn transform_pred_opaque(&mut self, predicate: &'a OpaquePredicate) {
-        if let Some(collated) = predicate.op.any_ref().downcast_ref::<CollatedComparison>()
-            && let Some((column, _)) = CollatedComparison::compared_column(&predicate.exprs)
-        {
-            self.0
-                .entry(collated.collation())
-                .or_default()
-                .insert(column);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::expressions::{Expression, Predicate, col, collated_comparison, lit};
-    use crate::scan::StatsOptions;
+    use crate::expressions::{ColumnName, Predicate, col, column_name, lit};
+    use crate::scan::state_info::StateInfo;
     use crate::scan::state_info::tests::get_state_info_with_stats;
     use crate::schema::schema_ref;
     use crate::table_features::TableFeature;
 
     const COLLATION: &str = "test.ASCII_CI.1";
 
-    /// The stats schema that a scan with `predicate` reads, over a table with a LONG `id`, a
-    /// STRING `name`, a nested STRING `nested.child`, and a file-type `file` column.
-    fn read_schema(
+    /// The state of a scan that requests the bounds of `columns` under [`COLLATION`], over a
+    /// table with a LONG `id`, a STRING `name`, a nested STRING `nested.child`, and a file-type
+    /// `file` column.
+    fn state_info(
         partitions: Vec<String>,
-        predicate: Predicate,
+        predicate: Option<Predicate>,
         stats: StatsOptions,
-        stats_columns: Option<&str>,
-    ) -> Option<SchemaRef> {
+        columns: impl IntoIterator<Item = ColumnName>,
+    ) -> StateInfo {
         let schema = schema_ref! {
             nullable "id": LONG,
             nullable "name": STRING,
             nullable "nested": { nullable "child": STRING },
             (StructField::nullable("file", DataType::file_type())),
         };
-        let properties = stats_columns
-            .map(|columns| {
-                (
-                    "delta.dataSkippingStatsColumns".to_string(),
-                    columns.to_string(),
-                )
-            })
-            .into_iter()
-            .collect();
         get_state_info_with_stats(
             schema,
             partitions,
-            Some(Arc::new(predicate)),
+            predicate.map(Arc::new),
             &[TableFeature::FileType],
-            properties,
+            Default::default(),
             vec![],
-            stats,
+            stats.with_collation_stats(COLLATION, columns),
         )
         .unwrap()
-        .physical_stats_read_schema()
-        .cloned()
-    }
-
-    /// `column = 'bob'` under `collation`.
-    fn equals(column: Expression, collation: &str) -> Predicate {
-        collated_comparison(collation, column.eq(lit("bob")))
     }
 
     #[rstest]
-    fn scan_reads_the_bounds_of_each_collated_comparison(
+    fn scan_reads_the_requested_bounds_of_each_collation(
         #[values(StatsOptions::json_only(), StatsOptions::all_struct())] stats: StatsOptions,
-        #[values(None, Some("id"))] stats_columns: Option<&str>,
     ) {
-        let predicate = Predicate::and_from([
-            equals(col!("name"), COLLATION),
-            Predicate::not(equals(col!("nested.child"), COLLATION)),
-            equals(col!("name"), "test.ASCII_CI.2"),
-            col!("id").gt(lit(10i64)),
-        ]);
-        let read = read_schema(vec![], predicate, stats, stats_columns).unwrap();
+        let stats = stats.with_collation_stats("test.ASCII_CI.2", [column_name!("name")]);
+        let columns = [column_name!("name"), column_name!("nested.child")];
+        let predicate = col!("id").gt(lit(10i64));
+        let state = state_info(vec![], Some(predicate), stats, columns);
+        let read = state.physical_stats_read_schema().unwrap();
         for bound in [MIN_VALUES, MAX_VALUES] {
             assert!(read.contains_col([bound, "id"]));
             assert!(read.contains_col([COLLATION_STATS, COLLATION, bound, "name"]));
             assert!(read.contains_col([COLLATION_STATS, COLLATION, bound, "nested", "child"]));
             assert!(read.contains_col([COLLATION_STATS, "test.ASCII_CI.2", bound, "name"]));
             assert!(!read.contains_col([COLLATION_STATS, "test.ASCII_CI.2", bound, "nested"]));
-            assert!(!read.contains_col([COLLATION_STATS, COLLATION, bound, "id"]));
         }
+        let output = state.physical_stats_output_schema();
+        assert!(output.is_none_or(|output| output.field(COLLATION_STATS).is_none()));
     }
 
     #[rstest]
-    #[case::non_string(vec![], equals(col!("id"), COLLATION))]
-    #[case::partition(vec!["name".to_string()], equals(col!("name"), COLLATION))]
-    #[case::not_a_column(vec![], equals(lit("bob"), COLLATION))]
-    #[case::string_without_bounds(vec![], equals(col!("file.checksum"), COLLATION))]
-    fn scan_reads_no_bounds_for_a_comparison_it_cannot_skip_with(
+    #[case::non_string(vec![], column_name!("id"))]
+    #[case::partition(vec!["name".to_string()], column_name!("name"))]
+    #[case::unknown(vec![], column_name!("missing"))]
+    #[case::string_without_bounds(vec![], column_name!("file.checksum"))]
+    fn scan_reads_no_bounds_for_a_column_that_records_none(
         #[case] partitions: Vec<String>,
-        #[case] predicate: Predicate,
+        #[case] column: ColumnName,
     ) {
-        let read = read_schema(partitions, predicate, StatsOptions::all_struct(), None);
-        assert!(read.is_none_or(|read| read.field(COLLATION_STATS).is_none()));
+        let predicate = col!("id").gt(lit(10i64));
+        let stats = StatsOptions::all_struct();
+        let state = state_info(partitions, Some(predicate), stats, [column]);
+        let read = state.physical_stats_read_schema().unwrap();
+        assert!(read.field(COLLATION_STATS).is_none());
     }
 
     #[test]
-    fn scan_reads_the_bounds_of_one_of_the_collations_that_differ_only_by_case() {
-        // The first identifier in order has no bounds to read, so the second is the one kept.
-        let predicate = Predicate::and_from([
-            equals(col!("file.checksum"), "TEST.ASCII_CI.1"),
-            equals(col!("name"), "TEST.ascii_ci.1"),
-            equals(col!("name"), COLLATION),
-        ]);
-        let read = read_schema(vec![], predicate, StatsOptions::all_struct(), None).unwrap();
-        assert!(read.contains_col([COLLATION_STATS, "TEST.ascii_ci.1", MIN_VALUES, "name"]));
-        assert!(!read.contains_col([COLLATION_STATS, "TEST.ASCII_CI.1"]));
-        assert!(!read.contains_col([COLLATION_STATS, COLLATION]));
+    fn scan_without_a_predicate_reads_no_collation_bounds() {
+        let stats = StatsOptions::all_struct();
+        let state = state_info(vec![], None, stats, [column_name!("name")]);
+        let read = state.physical_stats_read_schema().unwrap();
+        assert!(read.field(COLLATION_STATS).is_none());
     }
 }
