@@ -157,6 +157,7 @@ pub(in crate::transaction::declarative) struct FileActionUniquenessError {
     path: String,
     adds: i64,
     removes: i64,
+    remove_dv_has_path: Option<bool>,
 }
 
 impl StagedDataCheck for FileActionUniquenessCheck {
@@ -173,8 +174,8 @@ impl StagedDataCheck for FileActionUniquenessCheck {
             ("adds", Agg::count(column_name!("add.path"))),
             ("removes", Agg::count(column_name!("remove.path"))),
             (
-                "removeDv",
-                Agg::first_non_null(column_name!("removeDvStorageType")),
+                "removeDvHasPath",
+                Agg::first_non_null(column_name!("removeDvHasPath")),
             ),
         ]
     }
@@ -184,20 +185,31 @@ impl StagedDataCheck for FileActionUniquenessCheck {
         let same_identity = Predicate::and_from([
             col!("adds").gt(lit(0i64)),
             col!("removes").gt(lit(0i64)),
-            col!("removeDv").is_null(),
+            col!("removeDvHasPath").is_null(),
         ]);
         let failed = Predicate::or_from([
             col!("adds").gt(lit(1i64)),
             col!("removes").gt(lit(1i64)),
             same_identity,
+            col!("removeDvHasPath").eq(lit(false)),
         ]);
         Expression::struct_with_nullability_from(
-            [col!("path"), col!("adds"), col!("removes")],
+            [
+                col!("path"),
+                col!("adds"),
+                col!("removes"),
+                col!("removeDvHasPath"),
+            ],
             Expression::from(failed),
         )
     }
 
     fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+        if sample.remove_dv_has_path == Some(false) {
+            return Ok(KernelError::missing_data(
+                "DeletionVector is missing required field 'pathOrInlineDv'",
+            ));
+        }
         let path = &sample.path;
         let message = if sample.adds > 1 {
             format!("Transaction contains multiple AddFile actions for path '{path}'")
