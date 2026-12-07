@@ -93,6 +93,8 @@ pub(crate) struct SnapshotHint {
     /// `latest_crc_file` identifies the latest CRC present in storage and may be older than
     /// `version`.
     log_segment_files: LogSegmentFiles,
+    /// Published destinations copied from the source snapshot. This map is empty for connector
+    /// hints.
     listed_published_commits: ListedPublishedCommits,
     /// The table protocol at `version`.
     protocol: Protocol,
@@ -160,15 +162,14 @@ impl SnapshotHint {
         parsed_paths
             .sort_unstable_by(|a, b| (a.version, &a.filename).cmp(&(b.version, &b.filename)));
         let parsed_paths = parsed_paths.into_iter().map(Ok);
-        let (mut log_segment_files, listed_published_commits) =
-            LogSegmentFiles::build_log_segment_files(
-                &log_root,
-                parsed_paths,
-                Vec::new(),
-                0,
-                None,
-                CheckpointHandling::Adopt,
-            )?;
+        let (mut log_segment_files, _) = LogSegmentFiles::build_log_segment_files(
+            &log_root,
+            parsed_paths,
+            Vec::new(),
+            0,
+            None,
+            CheckpointHandling::Adopt,
+        )?;
         match publication_watermark {
             PublicationWatermark::InferFromLogPaths => {}
             PublicationWatermark::NoPublishedCommits => {
@@ -181,7 +182,7 @@ impl SnapshotHint {
         Ok(Self {
             version,
             log_segment_files,
-            listed_published_commits,
+            listed_published_commits: Default::default(),
             protocol,
             metadata,
             last_checkpoint_hint,
@@ -2464,6 +2465,10 @@ mod tests {
             !downgrade
         );
         assert_eq!(hinted.log_segment().listed, source.log_segment().listed);
+        assert_eq!(
+            hinted.log_segment().listed_published_commits,
+            source.log_segment().listed_published_commits
+        );
         assert!(!reporter.events().iter().any(is_io_event));
         Ok(())
     }

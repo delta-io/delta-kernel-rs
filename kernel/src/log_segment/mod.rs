@@ -651,22 +651,6 @@ impl LogSegment {
         self
     }
 
-    fn prune_listed_published_commits(&mut self) {
-        let commits = &self.listed.ascending_commit_files;
-        let latest_staged = self
-            .listed
-            .latest_commit_file
-            .as_ref()
-            .filter(|file| file.file_type == StagedCommit)
-            .map(|file| file.version);
-        self.listed_published_commits.retain(|version, _| {
-            Some(*version) == latest_staged
-                || commits
-                    .binary_search_by_key(version, |f| f.version)
-                    .is_ok_and(|i| commits[i].file_type == StagedCommit)
-        });
-    }
-
     /// Validates a snapshot's replay files with its selected checkpoint and target version.
     /// Requires original commits for listed snapshots and classifies missing-history errors.
     /// Shared log consumers use `try_new` to retain their Kernel error contracts.
@@ -2224,6 +2208,22 @@ impl LogSegment {
 
         debug!("Checkpoint schema has compatible partitionValues_parsed for partition pruning");
         true
+    }
+
+    fn prune_listed_published_commits(&mut self) {
+        let commits = &self.listed.ascending_commit_files;
+        let latest_staged = self
+            .listed
+            .latest_commit_file
+            .as_ref()
+            .filter(|file| file.file_type == StagedCommit)
+            .map(|file| file.version);
+        self.listed_published_commits.retain(|version, _| {
+            Some(*version) == latest_staged
+                || commits
+                    .binary_search_by_key(version, |f| f.version)
+                    .is_ok_and(|i| commits[i].file_type == StagedCommit)
+        });
     }
 
     /// The earliest retained original or compaction commit's start version, or `None` for an

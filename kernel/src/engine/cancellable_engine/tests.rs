@@ -341,6 +341,7 @@ fn nested_reads_override_tokens_but_head_checks_each_wrapper_and_writes_stay_uns
 
 #[test]
 fn batched_heads_stop_at_cancellation() -> KernelResult<()> {
+    // GIVEN: the first path exists and the second path is missing.
     let engine = SyncEngine::in_memory();
     let token = Arc::new(TestCancellationToken::default());
     let scoped = CancellableEngine::new(&engine, token.clone());
@@ -351,6 +352,7 @@ fn batched_heads_stop_at_cancellation() -> KernelResult<()> {
     ];
     storage.put(&paths[0], Bytes::from_static(b"data"), false)?;
 
+    // WHEN: the caller cancels after reading the first result.
     let mut heads = storage.head_files(&paths)?;
     assert_eq!(
         heads.next().unwrap()?,
@@ -358,6 +360,7 @@ fn batched_heads_stop_at_cancellation() -> KernelResult<()> {
     );
     token.cancel();
 
+    // THEN: the batch ends with Cancelled and a new batch fails immediately.
     assert!(matches!(heads.next(), Some(Err(KernelError::Cancelled))));
     assert!(heads.next().is_none());
     assert!(matches!(
