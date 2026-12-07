@@ -3,6 +3,7 @@ package delta.io.unified;
 import static org.junit.jupiter.api.Assertions.*;
 
 import delta.io.unified.engine.Engine;
+import delta.io.unified.exceptions.DeltaException;
 import delta.io.unified.exceptions.KernelError;
 import delta.io.unified.exceptions.RustKernelException;
 import delta.io.unified.expressions.Expression;
@@ -153,7 +154,12 @@ class StatsOptionsTest {
                 try (ScanBuilder builder = snapshot.scanBuilder()) {
                     assertDoesNotThrow(() -> builder.withStats(
                         StatsOptions.structColumns(List.of(path))));
-                    assertThrows(RustKernelException.class, builder::build);
+                    if (path.isEmpty()) {
+                        assertThrows(RustKernelException.class, builder::build);
+                    } else {
+                        DeltaException error = assertThrows(DeltaException.class, builder::build);
+                        assertEquals("DELTA_COLUMN_NOT_FOUND_IN_SCHEMA", error.condition());
+                    }
                     assertThrows(IllegalStateException.class,
                         () -> builder.withStats(StatsOptions.allStruct()));
                 }
