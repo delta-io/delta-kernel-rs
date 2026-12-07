@@ -363,8 +363,8 @@ impl StagedDataCheck for NumRecordsCheck {
 
     fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
         match sample.num_records {
-            None => Ok(KernelError::invalid_transaction_state(format!(
-                "AddFile {} is missing required statistics 'numRecords'",
+            None => Ok(KernelError::stats_validation(format!(
+                "'stats.numRecords' is required for this table but is missing {}",
                 file_context(sample.path.as_deref())
             ))),
             Some(count) if count < 0 => Ok(KernelError::invalid_transaction_state(format!(
