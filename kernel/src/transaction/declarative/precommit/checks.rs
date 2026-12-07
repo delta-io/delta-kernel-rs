@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
 use super::{CheckResults, StagedDataCheck, invalid_summary};
@@ -63,9 +65,9 @@ impl StagedDataCheck for AddFileFieldsCheck {
             )));
         };
         if path.is_empty() {
-            return Ok(KernelError::invalid_transaction_state(format!(
-                "AddFile {context} has an empty path"
-            )));
+            return Ok(KernelError::invalid_transaction_state(
+                "AddFile path must not be empty",
+            ));
         }
         let Some(size) = sample.size else {
             return Ok(KernelError::invalid_transaction_state(format!(
@@ -131,9 +133,9 @@ impl StagedDataCheck for RemoveFileFieldsCheck {
             )));
         };
         if path.is_empty() {
-            return Ok(KernelError::invalid_transaction_state(format!(
-                "RemoveFile {context} has an empty path"
-            )));
+            return Ok(KernelError::invalid_transaction_state(
+                "RemoveFile path must not be empty",
+            ));
         }
         let Some(size) = sample.size else {
             return Ok(KernelError::invalid_transaction_state(format!(
@@ -316,7 +318,7 @@ impl StagedDataCheck for AppendOnlyCheck {
 
     fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
         Ok(KernelError::invalid_transaction_state(format!(
-            "Append-only table cannot remove file {} when data_change is true",
+            "Append-only tables cannot remove files or update deletion vectors when data_change is true: file {}",
             file_context(sample.path.as_deref())
         )))
     }
@@ -540,6 +542,8 @@ pub(in crate::transaction::declarative) struct PartitionValuesCheck {
 #[derive(ToSchema, TryFromStructData)]
 pub(in crate::transaction::declarative) struct PartitionValuesError {
     path: Option<String>,
+    partition_values: Option<HashMap<String, Option<String>>>,
+    num_entries: Option<i32>,
     expected_columns: Option<String>,
 }
 
@@ -600,7 +604,12 @@ impl StagedDataCheck for PartitionValuesCheck {
             Predicate::or_from(mismatches),
         );
         Expression::struct_with_nullability_from(
-            [col!("add.path"), lit(self.columns.join(", "))],
+            [
+                col!("add.path"),
+                partition_values(),
+                partition_values().map_len(),
+                lit(self.columns.join(", ")),
+            ],
             Expression::from(is_failed),
         )
     }
@@ -608,9 +617,23 @@ impl StagedDataCheck for PartitionValuesCheck {
     fn build_error(sample: &PartitionValuesError) -> KernelResult<KernelError> {
         let context = file_context(sample.path.as_deref());
         let expected = sample.expected_columns.as_deref().unwrap_or("");
+        let Some(values) = &sample.partition_values else {
+            return Ok(KernelError::invalid_partition_values(format!(
+                "AddFile {context} is missing required field 'partitionValues'"
+            )));
+        };
+        // Decoding the map into a HashMap collapses duplicate keys. The plan counts all entries.
+        let count = sample
+            .num_entries
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| invalid_summary("Missing partition map length"))?;
+        let reason = if count != values.len() {
+            "has duplicate partition column names in partitionValues"
+        } else {
+            "has partitionValues keys that do not match the table"
+        };
         Ok(KernelError::invalid_partition_values(format!(
-            "AddFile {context} has partitionValues that do not match the table's physical \
-             partition columns [{expected}]"
+            "AddFile {context} {reason}; expected physical partition columns [{expected}]"
         )))
     }
 }

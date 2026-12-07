@@ -148,7 +148,7 @@ fn clustering_provider(
 #[case::valid(&[add(Some("part"), Some(0), Some(-1))], None)]
 #[case::missing_path(&[add(None, Some(1), Some(1))], Some("missing required field 'path'"))]
 #[case::all_null(&[add(None, None, None)], Some("missing required field 'path'"))]
-#[case::empty_path(&[add(Some(""), Some(1), Some(1))], Some("empty path"))]
+#[case::empty_path(&[add(Some(""), Some(1), Some(1))], Some("path must not be empty"))]
 #[case::missing_size(&[add(Some("part"), None, Some(1))], Some("missing required field 'size'"))]
 #[case::negative_size(&[add(Some("part"), Some(-1), Some(1))], Some("negative size -1"))]
 #[case::missing_modified(&[add(Some("part"), Some(1), None)],
@@ -179,7 +179,7 @@ fn add_file_fields(
 #[case::valid(&[remove(Some("part"), Some(0))], None)]
 #[case::missing_path(&[remove(None, Some(1))], Some("missing required field 'path'"))]
 #[case::all_null(&[remove(None, None)], Some("missing required field 'path'"))]
-#[case::empty_path(&[remove(Some(""), Some(1))], Some("empty path"))]
+#[case::empty_path(&[remove(Some(""), Some(1))], Some("path must not be empty"))]
 #[case::missing_size(&[remove(Some("part"), None)], Some("missing required field 'size'"))]
 #[case::negative_size(&[remove(Some("part"), Some(-1))], Some("negative size -1"))]
 #[case::ignores_adds(&[add(None, None, None)], None)]
@@ -199,10 +199,10 @@ fn remove_file_fields(
 #[case::empty(&[], None)]
 #[case::adds(&[add(Some("part"), Some(1), Some(1))], None)]
 #[case::ignores_invalid_adds(&[add(None, None, None)], None)]
-#[case::removes(&[remove(Some("part"), Some(0))], Some("cannot remove file for 'part'"))]
-#[case::missing_path(&[remove(None, None)], Some("cannot remove file with missing path"))]
+#[case::removes(&[remove(Some("part"), Some(0))], Some("Append-only tables cannot remove files"))]
+#[case::missing_path(&[remove(None, None)], Some("file with missing path"))]
 #[case::mixed(&[add(Some("added"), Some(1), Some(1)), remove(Some("part"), Some(1))],
-    Some("cannot remove file for 'part'"))]
+    Some("Append-only tables cannot remove files"))]
 fn append_only(#[case] actions: &[StagedAction], #[case] error: Option<&str>) -> KernelResult<()> {
     assert_result(run_checks(vec![Box::new(AppendOnlyCheck)], actions), error)
 }
