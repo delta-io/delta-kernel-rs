@@ -1,0 +1,56 @@
+{
+  "kind": "literal-source-backup",
+  "complete_checkout": false,
+  "source_state": "accepted aggregate source at frozen54-v4",
+  "source_manifest_sha256": "45375b87d786be60a7bb0055afed0642dc3a8bcfb3628117e79a6456fdcdef1a",
+  "files": [
+    {
+      "path": "integrity/src/lint/visit/aggregate/mod.rs",
+      "bytes": 7264,
+      "lines": 205,
+      "sha256": "bc83d21e75e8d281300637e521188a3aececf384c18ea91e5f2d80596a11897f"
+    },
+    {
+      "path": "integrity/src/lint/visit/aggregate/output.rs",
+      "bytes": 2868,
+      "lines": 72,
+      "sha256": "8ee905cf990c234b020ae79c72780ae23633065cab9681a8a4ef83e9bfa273b1"
+    },
+    {
+      "path": "integrity/src/lint/visit/aggregate/assertions.rs",
+      "bytes": 8349,
+      "lines": 240,
+      "sha256": "3158156b64e588bca7c7d683157b3dff62cbcbae2d345166aca0e499e777194b"
+    },
+    {
+      "path": "integrity/src/lint/visit/aggregate/input.rs",
+      "bytes": 20887,
+      "lines": 552,
+      "sha256": "cfdf58bc71bd64adecf4d661c6a73c79d2de9a81efefe8bd3906a770c8649010"
+    },
+    {
+      "path": "integrity/src/lint/visit/aggregate/jobs.rs",
+      "bytes": 16344,
+      "lines": 403,
+      "sha256": "ace8c725836cd84fcd380995e1c8cd5f507c40f24128e51644c58725f7a699c1"
+    },
+    {
+      "path": "integrity/src/lint/content/data_change.rs",
+      "bytes": 5995,
+      "lines": 181,
+      "sha256": "23a2f606a3cd0f942f0a1730c289872221dbda0db406d26514329e7d30d95554"
+    },
+    {
+      "path": "integrity/src/lint/log.rs",
+      "bytes": 4923,
+      "lines": 161,
+      "sha256": "9727cd2c6095f5c0b83e1abb3cf2a136bdce1c1c3e4654ad64873d778b96f631"
+    },
+    {
+      "path": "integrity/src/lint/visit/aggregate/tests.rs",
+      "bytes": 48027,
+      "lines": 1378,
+      "sha256": "5277be6fa32456d53a8ec27d81a54beca1cb393b7432ec3033880ec970409202"
+    }
+  ]
+}
