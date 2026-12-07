@@ -38,7 +38,9 @@ use crate::{KernelError, KernelResult};
 /// Checks selected from the transaction's effective configuration, in validation order.
 pub(super) type CheckList = Vec<Box<dyn DynStagedDataCheck>>;
 
-/// One optional failure per check; several checks may fail in the same summary.
+const TOTAL_ADD_RECORDS: &str = "totalAddRecords";
+
+/// One optional failure per check and the physical record total for fresh row ID assignment.
 #[derive(ToSchema, TryFromStructData)]
 pub(super) struct CheckResults {
     add_fields: Option<AddFileFieldsError>,
@@ -50,6 +52,7 @@ pub(super) struct CheckResults {
     row_tracking_fields: Option<RowTrackingFieldsError>,
     num_records: Option<NumRecordsError>,
     clustering_stats: Option<ClusteringStatsError>,
+    pub(super) total_add_records: Option<i64>,
 }
 
 /// Defines a pre-commit rule over the shared input schema.
@@ -116,6 +119,7 @@ pub(super) fn build_plan(
     dv_matches: Option<&PlanBuilder>,
     checks: &[Box<dyn DynStagedDataCheck>],
     stats_schema: &StructType,
+    count_add_records: bool,
 ) -> KernelResult<PlanBuilder> {
     if checks.is_empty() {
         return Err(KernelError::internal_error(
@@ -133,7 +137,7 @@ pub(super) fn build_plan(
     let mut row_errors = Vec::new();
     let mut path_aggregates = Vec::new();
     let mut summary_fields = Vec::new();
-    for field in schema.fields() {
+    for field in schema.fields().filter(|f| f.name() != TOTAL_ADD_RECORDS) {
         let Some(check) = checks.iter().find(|check| check.name() == field.name()) else {
             summary_fields.push(null_lit(field.data_type().clone()));
             continue;
@@ -153,7 +157,15 @@ pub(super) fn build_plan(
         }
         patch
     })?;
+    let mut record_count = col!("add.stats.numRecords");
     if !path_aggregates.is_empty() {
+        if count_add_records {
+            path_aggregates.push((
+                TOTAL_ADD_RECORDS,
+                Agg::sum(column_name!("add.stats.numRecords")),
+            ));
+            record_count = col!(TOTAL_ADD_RECORDS);
+        }
         input = input.project_patch(|patch| {
             patch.append(
                 StructField::nullable("path", DataType::STRING),
@@ -170,12 +182,23 @@ pub(super) fn build_plan(
             aggregate
         })?;
     }
+    summary_fields.push(if count_add_records {
+        record_count
+    } else {
+        null_lit(DataType::LONG)
+    });
     let input = input.project(Expression::struct_from(summary_fields), schema.clone())?;
 
     let mut aggregate = Aggregate::ungrouped(schema.clone());
     for field in schema.fields() {
         let name = field.name();
-        aggregate = aggregate.aggregate_as(Agg::first_non_null(ColumnName::new([name])), name);
+        let column = ColumnName::new([name]);
+        let agg = if name == TOTAL_ADD_RECORDS {
+            Agg::sum(column)
+        } else {
+            Agg::first_non_null(column)
+        };
+        aggregate = aggregate.aggregate_as(agg, name);
     }
     input.aggregate(aggregate)
 }
@@ -263,11 +286,11 @@ impl TryFromStructRows for ValidationResult {
 
 /// Returns the first failing check in selection order.
 pub(super) fn validate_result(
-    result: CheckResults,
+    result: &CheckResults,
     checks: &[Box<dyn DynStagedDataCheck>],
 ) -> KernelResult<()> {
     for check in checks {
-        if let Some(error) = check.error(&result)? {
+        if let Some(error) = check.error(result)? {
             return Err(error);
         }
     }

@@ -1,9 +1,9 @@
 //! Prepares commit action relations for declarative transactions.
 
+use std::sync::Arc;
+
 #[cfg(test)]
 mod tests;
-
-use std::sync::Arc;
 
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
@@ -15,8 +15,7 @@ use crate::actions::{
 use crate::expressions::{
     Expression, Scalar, TryFromStructRows, UnaryExpressionOp, col, column_name, lit, null_lit,
 };
-use crate::plans::ir::nodes::Agg;
-use crate::plans::{PlanBuilder, PlanExecutorExt, RelationRef, ScopedPlanExecutor};
+use crate::plans::{PlanBuilder, RelationRef, ScopedPlanExecutor};
 use crate::row_tracking::{ROW_TRACKING_INITIAL_HIGH_WATER_MARK, RowTrackingDomainMetadata};
 use crate::scan::log_replay::STATS_PARSED_NAME;
 use crate::schema::{
@@ -45,6 +44,7 @@ impl<S> Transaction<S, Declarative> {
         executor: &dyn ScopedPlanExecutor,
         nonfile: &NonfileCommitActions,
         dv_matches: Option<PlanBuilder>,
+        total_add_records: Option<i64>,
     ) -> KernelResult<CommitBatches> {
         if self.is_adaptive_metadata_enabled() {
             return Err(KernelError::unsupported(
@@ -53,7 +53,7 @@ impl<S> Transaction<S, Declarative> {
         }
         // Prepare row tracking metadata
         let row_tracking_info =
-            self.prepare_row_tracking(engine, executor, nonfile.commit_version)?;
+            self.prepare_row_tracking(engine, total_add_records, nonfile.commit_version)?;
 
         // Convert all staged changes into action relations
         let mut action_plans = Vec::new();
@@ -138,7 +138,7 @@ impl<S> Transaction<S, Declarative> {
     fn prepare_row_tracking(
         &self,
         engine: &dyn Engine,
-        executor: &dyn ScopedPlanExecutor,
+        total_add_records: Option<i64>,
         commit_version: Version,
     ) -> KernelResult<Option<RowTrackingInfo>> {
         if !self
@@ -148,10 +148,7 @@ impl<S> Transaction<S, Declarative> {
             return Ok(None);
         }
 
-        // TODO: Move the record-count aggregation into the pre-commit plan.
-        let num_records = if let Some(num_records) =
-            count_add_records(executor, &self.staged_data_changes.add_files)?
-        {
+        let num_records = if let Some(num_records) = total_add_records {
             num_records
         } else if self.is_create_table() {
             // Initialize the row-tracking domain for an empty create.
@@ -330,47 +327,6 @@ fn prepare_add_files(
         },
     ));
     project_to_actions(adds, ADD_NAME, add)
-}
-
-/// Returns the total physical rows across all staged adds, or None when there are no adds.
-fn count_add_records(
-    executor: &dyn ScopedPlanExecutor,
-    staged_adds: &[RelationRef],
-) -> KernelResult<Option<i64>> {
-    if staged_adds.is_empty() {
-        return Ok(None);
-    }
-    let schema = schema_ref! { nullable NUM_RECORDS: LONG };
-    let projection = Arc::new(Expression::struct_from([col!("stats", NUM_RECORDS)]));
-    let inputs = staged_adds
-        .iter()
-        .map(|relation| {
-            PlanBuilder::relation_source(relation.clone())
-                .project(projection.clone(), schema.clone())
-        })
-        .collect::<KernelResult<Vec<_>>>()?;
-    let plan = PlanBuilder::union_all(inputs)?
-        .aggregate_ungrouped(|agg| {
-            agg.count_star()
-                .aggregate_as(Agg::sum(column_name!(NUM_RECORDS)), "totalRecords")
-        })?
-        .build()?;
-    let AddRecordCount {
-        count,
-        total_records,
-    } = executor.execute_plan_into(plan)?;
-    if count == 0 {
-        return Ok(None);
-    }
-    total_records
-        .map(Some)
-        .ok_or_else(|| KernelError::internal_error("Missing row tracking record total"))
-}
-
-#[derive(ToSchema, TryFromStructData)]
-struct AddRecordCount {
-    count: i64,
-    total_records: Option<i64>,
 }
 
 fn row_id_overflow() -> KernelError {

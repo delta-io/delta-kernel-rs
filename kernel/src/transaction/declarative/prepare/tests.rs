@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use rstest::rstest;
 use serde_json::json;
 use test_utils::{assert_batches_sorted_eq, read_actions_from_commit};
@@ -14,7 +16,7 @@ use crate::expressions::{ArrayData, DecimalData, MapData, Predicate, StructData}
 use crate::plans::{Operation, PlanExecutor};
 use crate::row_tracking::{ROW_TRACKING_DOMAIN_NAME, parse_row_tracking_high_water_mark};
 use crate::scan::log_replay::scan_row_schema_with_parsed_columns;
-use crate::schema::{ArrayType, ColumnName, DecimalType, StructType};
+use crate::schema::{ArrayType, ColumnName, DecimalType, StructType, schema_ref};
 use crate::transaction::UpdateTableOperation;
 use crate::transaction::create_table::create_table;
 use crate::transaction::declarative::test_utils::{
@@ -320,6 +322,7 @@ fn assembles_create_actions_with_commit_info_first(
         &executor,
         &txn.prepare_nonfile_actions(&engine)?,
         None,
+        txn.validate_precommit(&executor, None)?.total_add_records,
     )?;
     // THEN: CommitInfo comes first, adds preserve their stats, and row ID ranges are contiguous.
     assert_eq!(batches.actions.len(), 2);
@@ -437,6 +440,7 @@ fn assembles_add_relations_with_different_optional_columns(
         &executor,
         &txn.prepare_nonfile_actions(&engine)?,
         None,
+        txn.validate_precommit(&executor, None)?.total_add_records,
     )?;
     assert_batches_sorted_eq!(
         vec![
@@ -471,6 +475,7 @@ fn assembles_append_without_row_tracking_fields() -> Result<()> {
         &executor,
         &txn.prepare_nonfile_actions(engine.as_ref())?,
         None,
+        txn.validate_precommit(&executor, None)?.total_add_records,
     )?;
     assert!(batches.domain_metadata_changes.is_empty());
     assert_batches_sorted_eq!(
@@ -553,6 +558,7 @@ fn assembles_only_one_relation_for_a_commit_with_no_other_actions() -> Result<()
         &executor,
         &txn.prepare_nonfile_actions(engine.as_ref())?,
         None,
+        txn.validate_precommit(&executor, None)?.total_add_records,
     )?;
 
     assert_eq!(batches.actions.len(), 1);
@@ -652,6 +658,7 @@ fn assembles_domain_tombstones_and_preserves_remove_metadata(
         &executor,
         &txn.prepare_nonfile_actions(&engine)?,
         None,
+        txn.validate_precommit(&executor, None)?.total_add_records,
     )?;
     // THEN: Domain tombstones and removes preserve their metadata and adds use fresh row IDs.
     assert_eq!(batches.actions.len(), 2);

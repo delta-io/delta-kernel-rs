@@ -35,6 +35,11 @@ use crate::schema::{DataType, SchemaRef, SchemaStructPatchBuilder, StructField, 
 use crate::table_features::TableFeature;
 use crate::{Engine, KernelError, KernelResult, Result};
 
+struct PreCommitStats {
+    num_dv_updates: u64,
+    total_add_records: Option<i64>,
+}
+
 impl<S> Transaction<S, Declarative> {
     /// Consume the transaction and commit it to the table.
     ///
@@ -86,7 +91,10 @@ impl<S> Transaction<S, Declarative> {
                 self.stats_schema()?,
             )?)
         };
-        let num_dv_updates = self.validate_precommit(executor, matches.as_ref())?;
+        let PreCommitStats {
+            num_dv_updates,
+            total_add_records,
+        } = self.validate_precommit(executor, matches.as_ref())?;
 
         // === Action generation ===
         let nonfile = self.prepare_nonfile_actions(engine)?;
@@ -98,6 +106,7 @@ impl<S> Transaction<S, Declarative> {
             executor,
             &nonfile,
             matches.filter(|_| num_dv_updates > 0),
+            total_add_records,
         )?;
         let NonfileCommitActions {
             commit_version,
@@ -190,12 +199,12 @@ impl<S> Transaction<S, Declarative> {
         Ok(None)
     }
 
-    /// Validates staged changes and returns the number of matched deletion-vector updates.
+    /// Validates staged changes and returns the file counts needed for action generation.
     fn validate_precommit(
         &self,
         executor: &dyn ScopedPlanExecutor,
         matches: Option<&PlanBuilder>,
-    ) -> KernelResult<u64> {
+    ) -> KernelResult<PreCommitStats> {
         // Empty DV selections do not require row-tracking acknowledgment or trigger CDF checks.
         // With no staged DV relations, transaction-level checks can run before any plan executes.
         if matches.is_none() {
@@ -208,14 +217,19 @@ impl<S> Transaction<S, Declarative> {
             matches,
             &checks,
             self.stats_schema()?.as_ref(),
+            self.effective_table_config
+                .should_assign_fresh_row_tracking_metadata(),
         )?;
         let (summary, count) =
             precommit::execute(executor, plan, matches, !self.skip_dedup_validation)?;
         if matches.is_some() {
             self.validate_commit(count > 0)?;
         }
-        precommit::validate_result(summary, &checks)?;
-        Ok(count)
+        precommit::validate_result(&summary, &checks)?;
+        Ok(PreCommitStats {
+            num_dv_updates: count,
+            total_add_records: summary.total_add_records,
+        })
     }
 
     /// Selects which pre-commit check should be run (based on the effective table configuration
@@ -759,6 +773,7 @@ mod tests {
             None,
             &checks,
             txn.stats_schema()?.as_ref(),
+            false,
         )?;
         Ok(())
     }
