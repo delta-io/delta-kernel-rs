@@ -214,6 +214,7 @@ mod tests {
     use std::sync::Arc;
 
     use rstest::rstest;
+    use serde_json::json;
 
     use super::*;
     use crate::Result;
@@ -228,7 +229,7 @@ mod tests {
     use crate::transaction::UpdateTableOperation;
     use crate::transaction::create_table::create_table;
     use crate::transaction::data_layout::DataLayout;
-    use crate::transaction::declarative::test_utils::add_input;
+    use crate::transaction::declarative::test_utils::stage_rows;
     use crate::transaction::exec_mode::StagedDataChanges;
     use crate::unit_test_utils::{assert_result_error_with_message, load_test_table};
 
@@ -615,16 +616,20 @@ mod tests {
         } else {
             "part".to_owned()
         };
-        let adds = add_input(
-            txn.stats_schema()?,
-            Some("part"),
-            Some(1),
-            Some(1),
-            Some(&[(key.as_str(), Some("a"))]),
-        )?
-        .build()?;
+        let schema = Arc::new(
+            SchemaStructPatchBuilder::new()
+                .replace("stats", StructField::nullable("stats", txn.stats_schema()?))
+                .build(txn.add_files_schema())?,
+        );
+        let row = json!({
+            "path": "part",
+            "partitionValues": { (key): "a" },
+            "size": 1,
+            "modificationTime": 1,
+        });
         let executor = SyncPlanExecutor::default().get_scoped();
-        txn.add_files_ref(executor.execute_and_retain("adds", adds)?);
+        let adds = stage_rows(&executor, schema, [row])?;
+        txn.add_files_ref(adds)?;
 
         // WHEN: the transaction validates its staged file actions.
         let result = txn.validate_file_actions(&executor);

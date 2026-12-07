@@ -152,10 +152,6 @@ pub(super) fn make_ref(
     executor: &ScopedSyncPlanExecutor,
     actions: &[StagedAction],
 ) -> KernelResult<RelationRef> {
-    if let [StagedAction::AddWithPartitionValues(path, partition_values)] = actions {
-        let input = add_input(STATS_SCHEMA.clone(), Some(path), Some(1), Some(1), *partition_values)?;
-        return executor.execute_and_retain("adds", input.build()?);
-    }
     let first = actions
         .first()
         .expect("A staged relation needs at least one action");
@@ -166,6 +162,25 @@ pub(super) fn make_ref(
             schema,
             "Staged actions must have matching schemas"
         );
+    }
+    if matches!(first, StagedAction::AddWithPartitionValues(..)) {
+        let rows = actions
+            .iter()
+            .map(|action| {
+                let StagedAction::AddWithPartitionValues(path, partition_values) = action else {
+                    panic!("Expected partition values adds");
+                };
+                Ok(vec![
+                    (*path).into(),
+                    partition_values_scalar(*partition_values)?,
+                    1i64.into(),
+                    1i64.into(),
+                    Scalar::Null(DataType::from(STATS_SCHEMA.clone())),
+                ])
+            })
+            .collect::<KernelResult<Vec<_>>>()?;
+        let input = PlanBuilder::values(schema, rows)?;
+        return executor.execute_and_retain("adds", input.build()?);
     }
     let rows = actions.iter().map(|action| match action {
         StagedAction::Add {

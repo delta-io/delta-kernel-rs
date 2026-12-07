@@ -30,7 +30,9 @@ fn run_checks(checks: CheckList, actions: &[StagedAction]) -> KernelResult<()> {
     for action in actions {
         let relation = make_ref(&executor, std::slice::from_ref(action))?;
         match action {
-            StagedAction::Add { .. } | StagedAction::AddWithPartitionValues(..) => adds.push(relation),
+            StagedAction::Add { .. } | StagedAction::AddWithPartitionValues(..) => {
+                adds.push(relation)
+            }
             StagedAction::Remove { .. } => removes.push(relation),
         }
     }
@@ -225,6 +227,26 @@ fn partition_values_match_partition_columns(
     assert!(is_partition_values_error, "{error}");
     let message = error.to_string();
     assert!(message.contains(expected_error), "{message}");
+    Ok(())
+}
+
+#[test]
+fn partition_values_check_validates_all_rows_in_a_batch() -> KernelResult<()> {
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let actions = [
+        add_pv("valid", Some(&[("p1", Some("a"))])),
+        add_pv("invalid", Some(&[])),
+    ];
+    let adds = vec![make_ref(&executor, &actions)?];
+    let checks: CheckList = vec![Box::new(PartitionValuesCheck::new(["p1".to_string()])?)];
+    let plan = build_plan(&adds, &[], &checks, &STATS_SCHEMA)?;
+    let summary = executor.execute_plan_into(plan)?;
+    let error = validate_result(summary, &checks).unwrap_err();
+    let is_partition_values_error = matches!(
+        error.without_backtrace(),
+        KernelError::InvalidPartitionValues(_)
+    );
+    assert!(is_partition_values_error, "{error}");
     Ok(())
 }
 

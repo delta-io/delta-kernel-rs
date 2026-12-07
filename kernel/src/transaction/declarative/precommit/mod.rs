@@ -100,7 +100,9 @@ impl<C: StagedDataCheck> DynStagedDataCheck for C {
     }
 
     fn error(&self, results: &CheckResults) -> KernelResult<Option<KernelError>> {
-        C::slot(results).map(|sample| self.build_error(sample)).transpose()
+        C::slot(results)
+            .map(|sample| self.build_error(sample))
+            .transpose()
     }
 }
 
