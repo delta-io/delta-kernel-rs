@@ -177,6 +177,8 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     }
 
     let bytes = file_bytes(&engine, &hint_path)?;
+    let hint_json: serde_json::Value = serde_json::from_slice(&bytes)?;
+    assert!(!hint_json.as_object().unwrap().contains_key("checksum"));
     let oversized_schema = state == "oversized_schema" && structured_stats == Some(true);
     let hint: LastCheckpointHint = serde_json::from_slice(&bytes)?;
     assert_eq!(hint.version, snapshot.version());

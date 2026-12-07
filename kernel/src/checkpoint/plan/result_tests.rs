@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use rstest::rstest;
 use serde_json::{Value, json};
+use url::Url;
 
 use super::CheckpointResult;
 use crate::actions::Protocol;
@@ -73,8 +74,6 @@ fn result_batches(
 #[case::missing_root_location(|rows: &mut Vec<Value>| rows[0]["root"]["location"] = Value::Null, "cannot be null")]
 #[case::missing_root_size(|rows: &mut Vec<Value>| rows[0]["root"]["size"] = Value::Null, "cannot be null")]
 #[case::missing_root_time(|rows: &mut Vec<Value>| rows[0]["root"]["lastModified"] = Value::Null, "cannot be null")]
-#[case::missing_protocol(|rows: &mut Vec<Value>| rows[0]["protocol"] = Value::Null, "cannot be null")]
-#[case::missing_metadata(|rows: &mut Vec<Value>| rows[0]["metaData"] = Value::Null, "cannot be null")]
 #[case::missing_protocol_count(|rows: &mut Vec<Value>| rows[0]["numProtocols"] = Value::Null, "cannot be null")]
 #[case::missing_metadata_count(|rows: &mut Vec<Value>| rows[0]["numMetadata"] = Value::Null, "cannot be null")]
 fn checkpoint_result_rejects_invalid_payloads(
@@ -133,7 +132,7 @@ fn checkpoint_result_requires_one_complete_row(
 #[case("metaData")]
 fn checkpoint_result_rejects_hidden_children_of_null_payload(
     #[case] field: &str,
-) -> KernelResult<()> {
+) -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN: a NULL required payload whose children still contain values.
     let batch = result_batch(&result_rows()?)?;
     let index = batch.schema().index_of(field)?;
@@ -145,9 +144,19 @@ fn checkpoint_result_rejects_hidden_children_of_null_payload(
         Some(crate::arrow::buffer::NullBuffer::new_null(1)),
     ));
     let batch = RecordBatch::try_new(batch.schema(), columns)?;
-    // WHEN: the descriptor is decoded.
+    // WHEN: the descriptor is decoded and its payloads are validated.
     let result = CheckpointResult::collect_batches(result_batches(batch, 1));
     // THEN: child values cannot hide the required parent's NULL.
-    ::test_utils::assert_result_error_with_message(result, "cannot be null");
+    if matches!(field, "protocol" | "metaData") {
+        let result = result?;
+        let expected_root = Url::parse(&result.root.location)?;
+        super::hint_tests::assert_checkpoint_integrity_error(
+            result.validate(0, &expected_root).unwrap_err(),
+            0,
+            "payload present=false",
+        );
+    } else {
+        ::test_utils::assert_result_error_with_message(result, "cannot be null");
+    }
     Ok(())
 }

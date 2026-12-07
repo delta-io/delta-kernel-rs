@@ -30,7 +30,7 @@ impl CheckpointWriter {
     /// Writes and validates a V1 checkpoint, then atomically publishes its `_last_checkpoint` hint
     /// unless this writer's snapshot records a newer checkpoint.
     ///
-    /// Uses this writer's statistics and partition settings.
+    /// Uses the table's checkpoint statistics settings and partition schema.
     /// Fails if this version is checkpointed or the target file exists.
     /// The executor must write hints atomically. If the hint write fails, the checkpoint remains.
     pub fn write_declarative_checkpoint(&self, engine: &dyn Engine) -> Result<()> {
@@ -91,6 +91,7 @@ impl CheckpointWriter {
         Ok((plan, checkpoint_schema))
     }
 
+    /// Publishes the hint unless this snapshot records a newer checkpoint.
     fn write_checkpoint_hint(
         &self,
         executor: &dyn PlanExecutor,
@@ -112,7 +113,7 @@ impl CheckpointWriter {
             .execute_op(Operation::IoOperation(IoOperation::write_bytes(
                 LastCheckpointHint::path(&self.snapshot.log_segment().log_root)?,
                 bytes.into(),
-                true,
+                /* overwrite */ true,
             )))?
             .into_unit()?;
         // TODO(#4354): Update Snapshot's cached last-checkpoint hint after successful publication.
@@ -192,21 +193,28 @@ struct CheckpointStatistics {
 struct CheckpointResult {
     statistics: CheckpointStatistics,
     root: FileMetaRaw,
-    protocol: Protocol,
-    meta_data: Metadata,
+    protocol: Option<Protocol>,
+    meta_data: Option<Metadata>,
     num_protocols: i64,
     num_metadata: i64,
 }
 
 impl CheckpointResult {
     fn validate(self, version: Version, expected_root: &Url) -> Result<CheckpointStatistics> {
-        let _ = (&self.protocol, &self.meta_data);
-        if self.num_protocols != 1 || self.num_metadata != 1 {
+        if self.num_protocols != 1
+            || self.num_metadata != 1
+            || self.protocol.is_none()
+            || self.meta_data.is_none()
+        {
             return Err(DeltaError::log_failed_integrity(
                 version,
                 &format!(
-                    "Expected one protocol and one metadata action; received protocol={}, metadata={}",
-                    self.num_protocols, self.num_metadata,
+                    "Expected one protocol and one metadata action; received protocol={}, metadata={} \
+                     (protocol payload present={}, metadata payload present={})",
+                    self.num_protocols,
+                    self.num_metadata,
+                    self.protocol.is_some(),
+                    self.meta_data.is_some(),
                 ),
             )
             .into());

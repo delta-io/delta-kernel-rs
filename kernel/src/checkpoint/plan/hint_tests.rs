@@ -145,22 +145,31 @@ fn checkpoint_statistics_decoder_rejects_invalid_root(
 }
 
 #[rstest]
-#[case::missing_protocol(0, 1)]
-#[case::duplicate_protocol(2, 1)]
-#[case::missing_metadata(1, 0)]
-#[case::duplicate_metadata(1, 2)]
+#[case::missing_protocol(0, 1, Some("protocol"))]
+#[case::duplicate_protocol(2, 1, None)]
+#[case::missing_metadata(1, 0, Some("metaData"))]
+#[case::duplicate_metadata(1, 2, None)]
+#[case::null_protocol(1, 1, Some("protocol"))]
+#[case::null_metadata(1, 1, Some("metaData"))]
 fn checkpoint_result_requires_one_protocol_and_metadata(
     #[case] num_protocols: i64,
     #[case] num_metadata: i64,
+    #[case] null_payload: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: aggregate counts with absent payloads or duplicate actions.
     let (_table, snapshot, engine) = checkpoint_table("empty", None)?;
     let writer = snapshot.create_checkpoint_writer(&engine)?;
     let mut rows = result_rows(&writer)?;
     rows[0]["numProtocols"] = json!(num_protocols);
     rows[0]["numMetadata"] = json!(num_metadata);
+    if let Some(field) = null_payload {
+        rows[0][field] = Value::Null;
+    }
+    // WHEN: the typed result is decoded and validated.
     let error = checkpoint_result(rows)?
         .validate(writer.snapshot.version(), &writer.checkpoint_path()?)
         .unwrap_err();
+    // THEN: each inconsistency reports checkpoint integrity with the actual counts.
     assert_checkpoint_integrity_error(
         error,
         writer.snapshot.version(),
