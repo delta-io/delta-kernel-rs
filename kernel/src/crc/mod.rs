@@ -32,7 +32,8 @@ pub use file_size_histogram::FileSizeHistogram;
 pub use file_stats::FileStats;
 #[allow(unused)]
 pub(crate) use file_stats::{
-    FileStatsDelta, FileStatsPolicy, is_incremental_safe_operation, size_to_u64,
+    DeletionVectorStatsDelta, FileDeletionVector, FileStatsDelta, FileStatsPolicy,
+    is_incremental_safe_operation, size_to_u64,
 };
 pub(crate) use reader::read_crc_file_or_none;
 #[cfg(test)]
@@ -105,9 +106,11 @@ pub struct Crc {
     // ===== Extended optional fields =====
     /// A unique identifier for the transaction that produced this commit.
     pub(crate) txn_id: Option<String>,
-    /// Number of records deleted through Deletion Vectors in this table version.
+    /// Sum of deletion-vector cardinalities over the live files in this table version, or `None`
+    /// when unknown.
     pub(crate) num_deleted_records_opt: Option<i64>,
-    /// Number of Deletion Vectors active in this table version.
+    /// Number of live files in this table version that carry a deletion vector, or `None` when
+    /// unknown.
     pub(crate) num_deletion_vectors_opt: Option<i64>,
     /// Distribution of deleted record counts across files.
     pub(crate) deleted_record_counts_histogram_opt: Option<DeletedRecordCountsHistogram>,
@@ -119,6 +122,8 @@ pub struct Crc {
 
 impl Crc {
     /// Reconstructs CRC state from its in-memory fields.
+    ///
+    /// When `all_files` is present, it determines any deletion-vector total passed as `None`.
     ///
     /// Returns an error when fields violate CRC invariants or contain inconsistent file,
     /// deletion-vector, histogram, or in-commit-timestamp aggregates.
@@ -142,6 +147,18 @@ impl Crc {
             LastManifestCommit,
         >,
     ) -> KernelResult<Self> {
+        let (num_deleted_records_opt, num_deletion_vectors_opt) = match &all_files {
+            Some(files)
+                if num_deleted_records_opt.is_none() || num_deletion_vectors_opt.is_none() =>
+            {
+                let derived = DerivedDeletionStats::try_from(files.as_slice())?;
+                (
+                    num_deleted_records_opt.or(Some(derived.deleted_records)),
+                    num_deletion_vectors_opt.or(Some(derived.deletion_vectors)),
+                )
+            }
+            _ => (num_deleted_records_opt, num_deletion_vectors_opt),
+        };
         let crc = Self {
             version,
             metadata,
@@ -662,6 +679,35 @@ impl TryFrom<DeletedRecordCountsHistogramRaw> for DeletedRecordCountsHistogram {
 }
 
 impl DeletedRecordCountsHistogram {
+    /// The lower bound of each bin, in bin order.
+    pub(crate) const BIN_BOUNDARIES: [i64; 10] = [
+        0,
+        1,
+        10,
+        100,
+        1_000,
+        10_000,
+        100_000,
+        1_000_000,
+        10_000_000,
+        i32::MAX as i64,
+    ];
+
+    /// A histogram with no files.
+    pub(crate) fn empty() -> Self {
+        Self {
+            deleted_record_counts: vec![0; Self::BIN_BOUNDARIES.len()],
+        }
+    }
+
+    /// The bin of a file whose deletion vector marks `cardinality` rows as deleted; a file without
+    /// a deletion vector falls in bin 0.
+    pub(crate) fn bin_index(cardinality: i64) -> usize {
+        Self::BIN_BOUNDARIES
+            .partition_point(|lower| *lower <= cardinality)
+            .saturating_sub(1)
+    }
+
     /// Returns the file counts in the deletion-count bins.
     #[internal_api]
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
@@ -682,26 +728,14 @@ impl DeletedRecordCountsHistogram {
     }
 
     fn try_from_cardinalities(cardinalities: impl IntoIterator<Item = i64>) -> KernelResult<Self> {
-        let mut bins = vec![0; 10];
+        let mut bins = vec![0; Self::BIN_BOUNDARIES.len()];
         for cardinality in cardinalities {
             if cardinality < 0 {
                 return Err(KernelError::generic(format!(
                     "allFiles contains negative deletion-vector cardinality {cardinality}"
                 )));
             }
-            let bin = match cardinality {
-                0 => 0,
-                1..=9 => 1,
-                10..=99 => 2,
-                100..=999 => 3,
-                1_000..=9_999 => 4,
-                10_000..=99_999 => 5,
-                100_000..=999_999 => 6,
-                1_000_000..=9_999_999 => 7,
-                10_000_000..=2_147_483_646 => 8,
-                _ => 9,
-            };
-            bins[bin] += 1;
+            bins[Self::bin_index(cardinality)] += 1;
         }
         Self::try_new(bins)
     }
@@ -1595,6 +1629,42 @@ mod tests {
                 "unexpected field {field}: {json}"
             );
         }
+    }
+
+    #[rstest]
+    #[case::both_missing(None, None)]
+    #[case::one_missing(Some(7), None)]
+    #[case::both_present(Some(7), Some(1))]
+    fn de_all_files_determines_missing_deletion_vector_totals(
+        #[case] num_deleted_records: Option<i64>,
+        #[case] num_deletion_vectors: Option<i64>,
+    ) {
+        let mut crc: serde_json::Value =
+            serde_json::from_str(&crc_json_with_counts(10, 2, 1, 1)).unwrap();
+        crc["allFiles"] = serde_json::json!([
+            {
+                "path": "a.parquet", "partitionValues": {}, "size": 5,
+                "modificationTime": 0, "dataChange": false,
+                "deletionVector": {
+                    "storageType": "u", "pathOrInlineDv": "ab^-aqEH.-t@S}K{vb[*k^",
+                    "offset": 1, "sizeInBytes": 36, "cardinality": 7
+                }
+            },
+            {
+                "path": "b.parquet", "partitionValues": {}, "size": 5,
+                "modificationTime": 0, "dataChange": false
+            }
+        ]);
+        if let Some(value) = num_deleted_records {
+            crc["numDeletedRecordsOpt"] = value.into();
+        }
+        if let Some(value) = num_deletion_vectors {
+            crc["numDeletionVectorsOpt"] = value.into();
+        }
+
+        let crc = Crc::try_from_json_bytes(crc.to_string().as_bytes(), 0).unwrap();
+        assert_eq!(crc.num_deleted_records(), Some(7));
+        assert_eq!(crc.num_deletion_vectors(), Some(1));
     }
 
     #[rstest]

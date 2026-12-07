@@ -207,6 +207,59 @@ fn remove(path: &str, size: Option<i64>) -> serde_json::Value {
     obj
 }
 
+fn deletion_vector(cardinality: i64) -> serde_json::Value {
+    json!({
+        "storageType": "u",
+        "pathOrInlineDv": "ab^-aqEH.-t@S}K{vb[*k^",
+        "offset": 1,
+        "sizeInBytes": 36,
+        "cardinality": cardinality,
+    })
+}
+
+fn add_with_dv(path: &str, size: i64, cardinality: i64) -> serde_json::Value {
+    let mut action = add(path, size);
+    action["add"]["deletionVector"] = deletion_vector(cardinality);
+    action
+}
+
+/// A Remove with `extendedFileMetadata`, as Delta writers emit it, so it carries the removed file's
+/// deletion vector, if any.
+fn remove_extended(path: &str, size: i64, cardinality: Option<i64>) -> serde_json::Value {
+    let mut action = remove(path, Some(size));
+    action["remove"]["extendedFileMetadata"] = json!(true);
+    action["remove"]["partitionValues"] = json!({});
+    if let Some(cardinality) = cardinality {
+        action["remove"]["deletionVector"] = deletion_vector(cardinality);
+    }
+    action
+}
+
+fn create_dv_table_actions() -> Vec<serde_json::Value> {
+    vec![
+        commit_info("CREATE", None),
+        protocol(protocol_b()),
+        metadata(metadata_dv_enabled()),
+    ]
+}
+
+/// [`metadata_a`] with deletion vectors enabled, so the CRC tracks DV statistics.
+fn metadata_dv_enabled() -> Metadata {
+    Metadata::new_unchecked(
+        "aaa",
+        None,
+        None,
+        Format::default(),
+        SCHEMA_STRING,
+        vec![],
+        Some(1587968585495),
+        HashMap::from([(
+            "delta.enableDeletionVectors".to_string(),
+            "true".to_string(),
+        )]),
+    )
+}
+
 fn domain_metadata(domain: &str, configuration: &str) -> serde_json::Value {
     json!({"domainMetadata": {
         "domain": domain,
@@ -274,6 +327,7 @@ enum Op {
         version: u64,
         protocol: Protocol,
         metadata: Metadata,
+        actions: Vec<serde_json::Value>,
     },
     Commit {
         version: u64,
@@ -302,11 +356,23 @@ impl CrcReadTest {
         Self { ops: vec![] }
     }
 
-    fn v2_checkpoint(mut self, version: u64, protocol: Protocol, metadata: Metadata) -> Self {
+    fn v2_checkpoint(self, version: u64, protocol: Protocol, metadata: Metadata) -> Self {
+        self.v2_checkpoint_with_actions(version, protocol, metadata, [])
+    }
+
+    /// Write a V2 checkpoint that also holds `actions`, such as the live Add actions.
+    fn v2_checkpoint_with_actions(
+        mut self,
+        version: u64,
+        protocol: Protocol,
+        metadata: Metadata,
+        actions: impl IntoIterator<Item = serde_json::Value>,
+    ) -> Self {
         self.ops.push(Op::V2Checkpoint {
             version,
             protocol,
             metadata,
+            actions: actions.into_iter().collect(),
         });
         self
     }
@@ -445,15 +511,17 @@ impl CrcReadTest {
                     version,
                     protocol: p,
                     metadata: m,
+                    actions,
                 } => {
                     const V2_CKPT_SUFFIX: &str =
                         "checkpoint.00000000-0000-0000-0000-000000000000.json";
-                    let content = format!(
-                        "{}\n{}\n{}",
-                        protocol(p),
-                        metadata(m),
-                        json!({"checkpointMetadata": {"version": 2}})
-                    );
+                    let content = [protocol(p), metadata(m)]
+                        .into_iter()
+                        .chain(actions)
+                        .chain([json!({"checkpointMetadata": {"version": 2}})])
+                        .map(|action| action.to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n");
                     put(&store, version, V2_CKPT_SUFFIX, &content).await;
                 }
             }
@@ -1392,6 +1460,160 @@ async fn test_trips_indeterminate(#[case] v1_actions: Vec<Value>) {
     assert_eq!(
         crc.set_transaction_state.expect_complete()["app"].version,
         5
+    );
+}
+
+// === Deletion-vector totals ===
+
+/// Base totals: one live file, `a`, carries a 5-row deletion vector.
+const BASE_DV_TOTALS: (Option<i64>, Option<i64>) = (Some(1), Some(5));
+
+fn deletion_vector_totals(crc: &Crc) -> (Option<i64>, Option<i64>) {
+    (crc.num_deletion_vectors(), crc.num_deleted_records())
+}
+
+#[rstest]
+#[case::no_dv_change(vec![commit_info("WRITE", None), add("b", 100)], BASE_DV_TOTALS)]
+#[case::no_file_actions(vec![commit_info("UNKNOWN", None), set_txn("app", 1, None)], BASE_DV_TOTALS)]
+#[case::new_file_with_dv(
+    vec![commit_info("WRITE", None), add_with_dv("b", 100, 3)],
+    (Some(2), Some(8))
+)]
+#[case::remove_file_with_dv(
+    vec![commit_info("DELETE", None), remove_extended("a", 100, Some(5))],
+    (Some(0), Some(0))
+)]
+#[case::remove_file_without_dv(
+    vec![commit_info("DELETE", None), remove_extended("c", 100, None)],
+    BASE_DV_TOTALS
+)]
+#[case::dv_replaced_on_same_path(
+    vec![
+        commit_info("DELETE", None),
+        remove_extended("a", 100, Some(5)),
+        add_with_dv("a", 100, 7),
+    ],
+    (Some(1), Some(7))
+)]
+#[case::first_dv_on_existing_file(
+    vec![
+        commit_info("DELETE", None),
+        remove_extended("c", 100, None),
+        add_with_dv("c", 100, 2),
+    ],
+    (Some(2), Some(7))
+)]
+#[case::stats_only_readd_is_ignored(
+    vec![commit_info("COMPUTE STATS", None), add_with_dv("a", 100, 5)],
+    BASE_DV_TOTALS
+)]
+#[case::dv_tombstone_removes_are_ignored(
+    vec![commit_info("Deletion Vector Tombstones", None), remove("dv.bin", None)],
+    BASE_DV_TOTALS
+)]
+#[case::remove_without_extended_file_metadata(
+    vec![commit_info("DELETE", None), remove("a", Some(100))],
+    (None, None)
+)]
+#[case::malformed_dv(
+    vec![commit_info("WRITE", None), json!({"add": {
+        "path": "b", "size": 100, "partitionValues": {}, "modificationTime": 0,
+        "dataChange": true, "deletionVector": {"storageType": "u"},
+    }})],
+    (None, None)
+)]
+#[case::unsafe_operation(
+    vec![commit_info("ANALYZE STATS", None), add_with_dv("b", 100, 3)],
+    (None, None)
+)]
+#[tokio::test]
+async fn test_replay_advances_deletion_vector_totals(
+    #[case] v1_actions: Vec<Value>,
+    #[case] expected: (Option<i64>, Option<i64>),
+) {
+    let base = Crc {
+        num_deletion_vectors_opt: BASE_DV_TOTALS.0,
+        num_deleted_records_opt: BASE_DV_TOTALS.1,
+        ..crc_complete_empty_dm_set_txn()
+    };
+    let crc = CrcReadTest::new()
+        .commit(0, create_dv_table_actions())
+        .commit(1, v1_actions)
+        .build()
+        .await
+        .incrementally_build_crc(&base)
+        .unwrap();
+    assert_eq!(deletion_vector_totals(&crc), expected);
+}
+
+#[tokio::test]
+async fn test_missing_deletion_vector_baseline_is_not_written_as_zero() {
+    // GIVEN: an on-disk CRC without deletion-vector totals, then a commit that adds a DV file.
+    let built = CrcReadTest::new()
+        .commit(0, create_dv_table_actions())
+        .crc(0, protocol_b(), metadata_a(), None)
+        .commit(1, [commit_info("WRITE", None), add_with_dv("a", 100, 5)])
+        .build()
+        .await;
+
+    // WHEN: the latest snapshot advances that CRC and writes the next one.
+    let snapshot = built.snapshot_latest_with_replay(IncrementalReplay::Unlimited);
+    snapshot.write_checksum(&built.engine).unwrap();
+
+    // THEN: the totals stay unknown and are omitted from the written CRC.
+    assert_eq!(
+        deletion_vector_totals(snapshot.crc_at_version().unwrap()),
+        (None, None)
+    );
+    let written = built.read_crc_at(1).unwrap();
+    assert_eq!(deletion_vector_totals(&written), (None, None));
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_write_checksum_from_table_state_derives_deletion_vector_totals(
+    #[values(false, true)] from_checkpoint: bool,
+    #[values(false, true)] with_tail: bool,
+) {
+    // GIVEN: at v1 file `a` has a 5-row DV and `b` has none, optionally in a v1 checkpoint. The
+    // optional v2 gives `b` a 2-row DV.
+    let v1_files = [add_with_dv("a", 100, 5), add("b", 200)];
+    let mut test = CrcReadTest::new()
+        .commit(0, create_dv_table_actions())
+        .commit(
+            1,
+            [commit_info("WRITE", None)]
+                .into_iter()
+                .chain(v1_files.clone()),
+        );
+    if from_checkpoint {
+        test = test.v2_checkpoint_with_actions(1, protocol_b(), metadata_dv_enabled(), v1_files);
+    }
+    if with_tail {
+        test = test.commit(
+            2,
+            [
+                commit_info("DELETE", None),
+                remove_extended("b", 200, None),
+                add_with_dv("b", 200, 2),
+            ],
+        );
+    }
+    let built = test.build().await;
+
+    // WHEN: the CRC is resolved from a full replay or the checkpoint, and written.
+    let snapshot = built.snapshot_latest_with_replay(IncrementalReplay::Unlimited);
+    let (_, snapshot) = snapshot.write_checksum(&built.engine).unwrap();
+
+    // THEN: the resolved CRC carries the totals of the live files.
+    let expected = if with_tail {
+        (Some(2), Some(7))
+    } else {
+        (Some(1), Some(5))
+    };
+    assert_eq!(
+        deletion_vector_totals(snapshot.crc_at_version().unwrap()),
+        expected
     );
 }
 
