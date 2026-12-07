@@ -13,7 +13,7 @@ use super::actions::{ensure_commit_readable, resolve_commit_timestamp};
 use super::schema_changes::{SchemaChange, diff_schemas};
 use super::{CommitOrdering, CommitRange, add_version_context};
 use crate::actions::{
-    ADD_NAME, COMMIT_INFO_NAME, METADATA_NAME, Metadata, MetadataRaw, PROTOCOL_FIELD,
+    ADD_NAME, COMMIT_INFO_NAME, METADATA_FIELD, METADATA_NAME, Metadata, PROTOCOL_FIELD,
     PROTOCOL_NAME, Protocol, REMOVE_NAME,
 };
 use crate::expressions::{Expression, Predicate, Scalar, col, column_name, lit, null_lit};
@@ -274,15 +274,14 @@ impl CommitRange {
         );
 
         let before = before.map(|state| &state.table_config);
-        let metadata = row.meta_data.map(Metadata::from);
         let (table_config, schema_changes, partition_columns_changed) = match before {
             // The commit left the protocol and the metadata as they were.
-            Some(before) if row.protocol.is_none() && metadata.is_none() => {
+            Some(before) if row.protocol.is_none() && row.meta_data.is_none() => {
                 (Arc::clone(before), Vec::new(), false)
             }
             Some(before) => {
                 let after =
-                    TableConfiguration::try_new_from(before, metadata, row.protocol, version)?;
+                    TableConfiguration::try_new_from(before, row.meta_data, row.protocol, version)?;
                 ensure_commit_readable(Some(&after), None)?;
                 let schema_changes = diff_schemas(
                     before.logical_schema_ref(),
@@ -296,7 +295,7 @@ impl CommitRange {
             }
             // The first commit of a table creates it, so it adds every column of its schema.
             None => {
-                let (Some(metadata), Some(protocol)) = (metadata, row.protocol) else {
+                let (Some(metadata), Some(protocol)) = (row.meta_data, row.protocol) else {
                     return Err(KernelError::InvalidProtocol(
                         "the first commit of a table must hold a protocol and a metaData action"
                             .to_string(),
@@ -567,8 +566,7 @@ impl CommitSummary {
 struct SummaryPlanRow {
     version: i64,
     protocol: Option<Protocol>,
-    /// A `metaData` action without `format.options` or `configuration` is read with empty ones.
-    meta_data: Option<MetadataRaw>,
+    meta_data: Option<Metadata>,
     commit_info: Option<SummaryCommitInfo>,
     num_protocol_actions: i64,
     num_metadata_actions: i64,
@@ -622,7 +620,7 @@ const CHANGES_DATA_MARKER: &str = "changesDataMarker";
 /// version.
 static SCAN_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     (&PROTOCOL_FIELD),
-    (summary_metadata_field()),
+    (&METADATA_FIELD),
     (summary_commit_info_field()),
     nullable ADD_NAME: {
         nullable "path": STRING,
@@ -634,11 +632,6 @@ static SCAN_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     },
     not_null VERSION: LONG,
 };
-
-/// The `metaData` field of the summary plan, with the schema of [`MetadataRaw`].
-fn summary_metadata_field() -> StructField {
-    StructField::nullable(METADATA_NAME, MetadataRaw::to_schema())
-}
 
 /// The `commitInfo` field of the summary plan, with the fields of [`SummaryCommitInfo`].
 fn summary_commit_info_field() -> StructField {

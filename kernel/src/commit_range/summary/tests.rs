@@ -443,16 +443,41 @@ async fn every_commit_reports_whether_row_tracking_is_enabled_as_of_it() {
     assert_eq!(row_tracking, [true, true, false, true]);
 }
 
+#[rstest]
+#[case::without_format_options(
+    r#"{"metaData":{"id":"id","format":{"provider":"parquet"},"schemaString":"{\"type\":\"struct\",\"fields\":[]}","partitionColumns":[],"configuration":{}}}"#,
+    "\"options\""
+)]
+#[case::without_configuration(
+    r#"{"metaData":{"id":"id","format":{"provider":"parquet","options":{}},"schemaString":"{\"type\":\"struct\",\"fields\":[]}","partitionColumns":[]}}"#,
+    "\"configuration\""
+)]
 #[tokio::test]
-async fn metadata_without_format_options_or_configuration_is_read_with_empty_ones() {
-    // `CommitRange::commits` reads such an action, so a summary does too.
-    let metadata = r#"{"metaData":{"id":"id","format":{"provider":"parquet"},"schemaString":"{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}}]}","partitionColumns":[]}}"#;
-    let create = [VALID_PROTOCOL_LINE, metadata].join("\n");
+async fn metadata_without_format_options_or_configuration_is_rejected(
+    #[case] metadata: &str,
+    #[case] missing_field: &str,
+) {
+    // GIVEN: a table whose version 1 sets a metaData action without one of the maps that the
+    // Delta protocol requires
+    let create = [VALID_PROTOCOL_LINE, VALID_METADATA_LINE].join("\n");
+    let (engine, table_root) = engine_with_commits(&[(0, &create), (1, metadata)]).await;
+    let range = range_over(engine.as_ref(), table_root, 0, 1);
 
-    let summaries = summarize_commits(&[(0, &create)], 0, 0).await.unwrap();
+    // WHEN: the range is summarized, and its commits are read through `CommitRange::commits`
+    let summary_error = summarize(&range, engine.as_ref(), None)
+        .unwrap_err()
+        .to_string();
+    let commits: Result<Vec<_>> = range
+        .commits(engine.clone(), None, &[DeltaAction::Add])
+        .unwrap()
+        .collect();
 
-    let id = StructField::nullable("id", DataType::LONG);
-    assert_eq!(summaries[0].schema_changes(), [added(id)]);
+    // THEN: the default engine's JSON reader rejects the action on both paths, because the
+    // schema of `Metadata` requires both maps. Only the error of `commits` names the commit.
+    assert!(summary_error.contains("whilst decoding field 'metaData'"));
+    assert!(summary_error.contains(missing_field));
+    assert!(!summary_error.contains("commit v=1"));
+    assert_result_error_with_message(commits, "commit v=1: Json error");
 }
 
 #[tokio::test]
@@ -708,7 +733,7 @@ fn first_commit_that_does_not_create_the_table_is_rejected(#[case] mut row: Summ
     // GIVEN: the row of a first commit that lacks a protocol, a metaData action, or both
     let table_config = MockTableConfigurationBuilder::new().build();
     if row.num_metadata_actions == 1 {
-        row.meta_data = Some(MetadataRaw::default());
+        row.meta_data = Some(Metadata::default());
     }
     if row.num_protocol_actions == 1 {
         row.protocol = Some(table_config.protocol().clone());

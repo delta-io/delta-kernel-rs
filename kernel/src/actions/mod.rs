@@ -340,7 +340,16 @@ impl Default for Format {
 // downstream in `TableConfiguration::try_new` via `parse_schema()`. Caching the parsed schema
 // on `Metadata` would eliminate the round-trip.
 #[derive(
-    Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema, IntoStructData,
+    Debug,
+    Default,
+    Clone,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ToSchema,
+    IntoStructData,
+    TryFromStructData,
 )]
 #[serde(rename_all = "camelCase")]
 pub struct Metadata {
@@ -586,52 +595,6 @@ impl Metadata {
     }
 }
 
-/// Raw form of [`Metadata`] that a typed plan result decodes from a commit's `metaData` action.
-/// Unlike the schema of [`Metadata`], its schema lets `format.options` and `configuration` be
-/// null. Both read as empty, like in [`visitors::visit_metadata_at`].
-#[cfg(feature = "declarative-cdf-in-dev")]
-#[derive(Debug, ToSchema, TryFromStructData)]
-#[cfg_attr(test, derive(Default))]
-pub(crate) struct MetadataRaw {
-    id: String,
-    name: Option<String>,
-    description: Option<String>,
-    format: FormatRaw,
-    schema_string: String,
-    partition_columns: Vec<String>,
-    created_time: Option<i64>,
-    configuration: Option<HashMap<String, String>>,
-}
-
-/// Raw form of [`Format`] within a [`MetadataRaw`].
-#[cfg(feature = "declarative-cdf-in-dev")]
-#[derive(Debug, ToSchema, TryFromStructData)]
-#[cfg_attr(test, derive(Default))]
-struct FormatRaw {
-    provider: String,
-    options: Option<HashMap<String, String>>,
-}
-
-/// Like [`Metadata::try_new_from_data`], this does not validate the result as table state.
-#[cfg(feature = "declarative-cdf-in-dev")]
-impl From<MetadataRaw> for Metadata {
-    fn from(metadata: MetadataRaw) -> Self {
-        Self {
-            id: metadata.id,
-            name: metadata.name,
-            description: metadata.description,
-            format: Format {
-                provider: metadata.format.provider,
-                options: metadata.format.options.unwrap_or_default(),
-            },
-            schema_string: Arc::new(metadata.schema_string),
-            partition_columns: metadata.partition_columns,
-            created_time: metadata.created_time,
-            configuration: metadata.configuration.unwrap_or_default(),
-        }
-    }
-}
-
 #[derive(
     Default, Debug, Clone, PartialEq, Eq, ToSchema, IntoStructData, Serialize, Deserialize,
 )]
@@ -658,9 +621,8 @@ pub struct Protocol {
     writer_features: Option<Vec<TableFeature>>,
 }
 
-/// Raw, unvalidated form of [`Protocol`] that serde and struct rows decode before validation. It
-/// is never serialized: `Protocol`'s `#[serde(try_from)]` and its `TryFrom<StructData>` convert
-/// it via [`Protocol::try_new`], so every deserialization and every decoded row is validated.
+/// Raw protocol fields decoded by serde and typed plan results before [`Protocol::try_new`]
+/// validates the feature and version requirements.
 #[derive(Deserialize, ToSchema, TryFromStructData)]
 #[serde(rename_all = "camelCase")]
 struct ProtocolRaw {
@@ -668,6 +630,22 @@ struct ProtocolRaw {
     min_writer_version: i32,
     reader_features: Option<Vec<TableFeature>>,
     writer_features: Option<Vec<TableFeature>>,
+}
+
+impl TryFrom<StructData> for Protocol {
+    type Error = KernelError;
+
+    fn try_from(data: StructData) -> KernelResult<Self> {
+        ProtocolRaw::try_from(data)?.try_into()
+    }
+}
+
+impl TryFrom<Scalar> for Protocol {
+    type Error = KernelError;
+
+    fn try_from(value: Scalar) -> KernelResult<Self> {
+        Self::try_from(StructData::try_from(value)?)
+    }
 }
 
 impl TryFrom<ProtocolRaw> for Protocol {
@@ -935,24 +913,6 @@ impl Protocol {
             reader_features,
             writer_features,
         }
-    }
-}
-
-/// Decodes a `protocol` action from a struct row with the schema of [`Protocol`] and validates
-/// it with `Protocol::try_new`, like the JSON-replay path.
-impl TryFrom<StructData> for Protocol {
-    type Error = KernelError;
-
-    fn try_from(value: StructData) -> KernelResult<Self> {
-        ProtocolRaw::try_from(value)?.try_into()
-    }
-}
-
-impl TryFrom<Scalar> for Protocol {
-    type Error = KernelError;
-
-    fn try_from(value: Scalar) -> KernelResult<Self> {
-        StructData::try_from(value)?.try_into()
     }
 }
 
