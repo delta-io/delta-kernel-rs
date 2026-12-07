@@ -959,12 +959,12 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         )?;
         emit_checkpoint_action_computed(&CheckpointActionComputed {
             ctx: MetricContext {
-                operation_id: self.operation_id.clone(),
+                operation_id: self.operation_id,
                 correlation_id: self.correlation_id.clone(),
                 table_id: None,
                 table_path: None,
             },
-            operation_id: self.operation_id.clone(),
+            operation_id: self.operation_id,
             correlation_id: self.correlation_id.clone(),
             table_type: TableType::from_catalog_managed(
                 self.effective_table_config.is_catalog_managed(),
