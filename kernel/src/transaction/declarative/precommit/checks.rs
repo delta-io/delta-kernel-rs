@@ -2,7 +2,8 @@ use delta_kernel_derive::{ToSchema, TryFromStructData};
 
 use super::{CheckResults, StagedDataCheck, invalid_summary};
 use crate::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT};
-use crate::expressions::{ColumnName, Expression, Predicate, col, lit};
+use crate::expressions::{ColumnName, Expression, Predicate, col, column_name, lit};
+use crate::plans::ir::nodes::Agg;
 use crate::schema::DataType;
 use crate::transaction::stats_verifier::{self, column_types_for};
 use crate::utils::require;
@@ -145,6 +146,69 @@ impl StagedDataCheck for RemoveFileFieldsCheck {
             )));
         }
         Err(invalid_summary("Field sample satisfies its check"))
+    }
+}
+
+/// Rejects duplicate adds, duplicate removes, and an add/remove pair with the same file identity.
+pub(in crate::transaction::declarative) struct FileActionUniquenessCheck;
+
+#[derive(ToSchema, TryFromStructData)]
+pub(in crate::transaction::declarative) struct FileActionUniquenessError {
+    path: String,
+    adds: i64,
+    removes: i64,
+}
+
+impl StagedDataCheck for FileActionUniquenessCheck {
+    type ErrorInfo = FileActionUniquenessError;
+
+    const NAME: &'static str = "fileActionUniqueness";
+
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
+        results.file_action_uniqueness.as_ref()
+    }
+
+    fn path_aggregates(&self) -> Vec<(&'static str, Agg)> {
+        vec![
+            ("adds", Agg::count(column_name!("add.path"))),
+            ("removes", Agg::count(column_name!("remove.path"))),
+            (
+                "removeDv",
+                Agg::first_non_null(column_name!("removeDvStorageType")),
+            ),
+        ]
+    }
+
+    fn project_error(&self) -> Expression {
+        // Plain staged adds have no deletion vector. They can replace a remove with a DV.
+        let same_identity = Predicate::and_from([
+            col!("adds").gt(lit(0i64)),
+            col!("removes").gt(lit(0i64)),
+            col!("removeDv").is_null(),
+        ]);
+        let failed = Predicate::or_from([
+            col!("adds").gt(lit(1i64)),
+            col!("removes").gt(lit(1i64)),
+            same_identity,
+        ]);
+        Expression::struct_with_nullability_from(
+            [col!("path"), col!("adds"), col!("removes")],
+            Expression::from(failed),
+        )
+    }
+
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+        let path = &sample.path;
+        let message = if sample.adds > 1 {
+            format!("Transaction contains multiple AddFile actions for path '{path}'")
+        } else if sample.removes > 1 {
+            format!("Transaction contains multiple RemoveFile actions for path '{path}'")
+        } else {
+            format!(
+                "Transaction contains AddFile and RemoveFile actions for path '{path}' without a deletion vector"
+            )
+        };
+        Ok(KernelError::invalid_transaction_state(message))
     }
 }
 
