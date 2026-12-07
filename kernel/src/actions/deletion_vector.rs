@@ -860,6 +860,7 @@ fn normalized_absolute_marker_and_path(
 }
 
 /// Widens DV file statistics while retaining unknown members and exact numeric values.
+#[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
 pub(crate) fn widen_file_stats(stats: &str) -> KernelResult<Cow<'_, str>> {
     let mut object = serde_json::from_str::<BTreeMap<String, &serde_json::value::RawValue>>(stats)
         .map_err(|error| {
