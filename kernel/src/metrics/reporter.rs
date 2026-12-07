@@ -350,16 +350,19 @@ mod tests {
     use uuid::Uuid;
 
     use super::{LoggingMetricsReporter, MetricsReporter as _, ReportGeneratorLayer};
+    use crate::Snapshot;
     use crate::checkpoint::{CheckpointInfo, SelectedCheckpointType};
+    use crate::engine::sync::SyncEngine;
     use crate::metrics::events::{
         SNAPSHOT_COMPLETED_SPAN, SnapshotLoadMetricContext, emit_log_segment_load_failure,
         emit_protocol_metadata_load_failure,
     };
     use crate::metrics::{
-        CheckpointOutputStats, CheckpointProcessingStats, CheckpointWriteMode,
-        CheckpointWriteOutcome, CheckpointWriteStats, CrcReadFailureReason,
-        LastCheckpointReadOutcome, MetricContext, MetricEvent, MetricId, ScanPlanOutcome,
-        ScanPlanReport, WithMetricsReporterLayer as _, emit_scan_plan_completed,
+        CheckpointMetrics, CheckpointOutputStats, CheckpointProcessingStats, CheckpointSource,
+        CheckpointWriteMode, CheckpointWriteOutcome, CheckpointWriteStats, CrcReadFailure,
+        CrcReadFailureReason, JsonReadCompleted, LastCheckpointReadOutcome, MetadataPlanningReport,
+        MetricContext, MetricEvent, MetricId, ReplayBase, ScanPlanOutcome, ScanPlanReport,
+        WithMetricsReporterLayer as _, emit_scan_plan_completed,
     };
     use crate::scan::{PartitionValuesOptions, StatsOptions};
     use crate::schema::schema_ref;
@@ -432,6 +435,69 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    fn read_failure_retains_late_identity_updates(
+        #[values(false, true)] snapshot: bool,
+        #[values(false, true)] clear_identity: bool,
+    ) {
+        // GIVEN: a read span whose identity is populated before failure.
+        let reporter = Arc::new(CapturingReporter::default());
+        let _guard = install_thread_local_metrics_reporter(reporter.clone());
+        let operation_id = MetricId::new();
+        {
+            let span = if snapshot {
+                info_span!("snap.build", report = Empty, operation_id = %operation_id,
+                    correlation_id = "read-request", table_id = Empty, table_path = Empty)
+            } else {
+                info_span!("crc_read_completed", report = Empty, operation_id = %operation_id,
+                    correlation_id = "read-request", table_id = Empty, table_path = Empty,
+                    failure_reason = Empty)
+            };
+            let _entered = span.enter();
+            span.record("table_id", "initial-table");
+            span.record("table_path", "memory:///initial/");
+            info!(error = %"injected failure");
+            // WHEN: attribution is updated or cleared after the span has failed.
+            span.record(
+                "table_id",
+                if clear_identity { "" } else { "resolved-table" },
+            );
+            span.record(
+                "table_path",
+                if clear_identity {
+                    ""
+                } else {
+                    "memory:///resolved/"
+                },
+            );
+            if !snapshot {
+                span.record("failure_reason", "cancelled");
+            }
+        }
+        // THEN: the failure retains the final attribution and request context.
+        let events = reporter.events();
+        let [event] = events.as_slice() else {
+            panic!("expected one failed read: {events:?}");
+        };
+        if snapshot {
+            assert!(matches!(event, MetricEvent::SnapshotBuildFailure(_)));
+        } else {
+            assert!(matches!(event, MetricEvent::CrcReadFailure(e)
+                if e.reason == CrcReadFailureReason::Cancelled));
+        }
+        assert_eq!(
+            event.table_id(),
+            (!clear_identity).then_some("resolved-table")
+        );
+        assert_eq!(
+            event.table_path(),
+            (!clear_identity).then_some("memory:///resolved/")
+        );
+        let ctx = event.context();
+        assert_eq!(ctx.operation_id, operation_id);
+        assert_eq!(ctx.correlation_id.as_deref(), Some("read-request"));
+    }
+
     #[test]
     fn crc_invalid_reason_warns_after_releasing_extension_lock() {
         let logs = capture_logs(|| {
@@ -500,7 +566,7 @@ mod tests {
             outcome: ScanPlanOutcome::Plan,
             duration_ns: 17,
             num_plan_nodes: 3,
-            checkpoint: with_checkpoint.then(|| crate::metrics::CheckpointMetrics {
+            checkpoint: with_checkpoint.then(|| CheckpointMetrics {
                 version: 0,
                 info: Some(Arc::new(CheckpointInfo {
                     checkpoint_type: SelectedCheckpointType::V2,
@@ -519,19 +585,19 @@ mod tests {
                         .unwrap(),
                     ),
                 })),
-                source: Some(crate::metrics::CheckpointSource::Resolved),
+                source: Some(CheckpointSource::Resolved),
                 root_footer_calls: 2,
                 sidecar_footer_calls: 3,
                 metadata_query_calls: 4,
                 duration_ns: 5,
             }),
-            metadata_planning: crate::metrics::MetadataPlanningReport {
+            metadata_planning: MetadataPlanningReport {
                 stats,
                 partition_values: PartitionValuesOptions::with_struct()
                     .with_timestamp_timezone("UTC"),
                 read_collations: true,
                 has_filter: true,
-                replay_base: Some(crate::metrics::ReplayBase::Checkpoint),
+                replay_base: Some(ReplayBase::Checkpoint),
                 base_version: Some(0),
                 commit_start_version: Some(1),
                 commit_end_version: Some(2),
@@ -547,9 +613,17 @@ mod tests {
         let events = reporter.events();
         match (accepted, events.as_slice()) {
             (false, []) => {}
-            (true, [MetricEvent::ScanPlanGenerationCompleted(actual)]) => {
-                assert_eq!(events[0].context(), &report.ctx);
+            (true, [event @ MetricEvent::ScanPlanGenerationCompleted(actual)]) => {
+                assert_eq!(event.context(), &report.ctx);
                 assert_eq!(format!("{actual:?}"), format!("{report:?}"));
+                assert_eq!(event.table_id(), report.ctx.table_id.as_deref());
+                assert_eq!(event.table_path(), report.ctx.table_path.as_deref());
+                let ctx = event.context();
+                assert_eq!(ctx.operation_id, report.ctx.operation_id);
+                assert_eq!(
+                    ctx.correlation_id.as_deref(),
+                    report.ctx.correlation_id.as_deref()
+                );
             }
             _ => panic!("unexpected scan-plan completions: {events:?}"),
         }
@@ -617,6 +691,12 @@ mod tests {
     #[case::read(|id, n, b| crate::metrics::emit_storage_span(id, "read_completed", Duration::ZERO, n, b), false)]
     #[case::copy(|id, n, b| crate::metrics::emit_storage_span(id, "copy_completed", Duration::ZERO, n, b), false)]
     #[case::copy_with_context(|id, n, b| crate::metrics::emit_storage_span(id, "copy_completed", Duration::ZERO, n, b), true)]
+    #[case::snapshot_reads(|_, _, _| {
+        Snapshot::builder_for("tests/data/crc-full")
+            .with_correlation_id("request-1")
+            .build(&SyncEngine::new())
+            .unwrap();
+    }, false)]
     fn handler_events_and_logging_preserve_context(
         #[case] emit: fn(MetricId, u64, u64),
         #[case] with_context: bool,
@@ -629,14 +709,60 @@ mod tests {
         )]
         level: tracing::Level,
     ) {
-        // GIVEN: a handler emits a completion carrying the ID created when its call began.
+        // GIVEN: handler completions or snapshot reads with full, partial, and absent context.
         let reporter = Arc::new(CapturingReporter::default());
         let _guard = install_thread_local_metrics_reporter(reporter.clone());
         let operation_id = MetricId::new();
         emit(operation_id, 2, 37);
         let mut events = reporter.events();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].context().operation_id, operation_id);
+        if let Some(ctx) = events.iter().find_map(|event| match event {
+            MetricEvent::SnapshotBuildSuccess(event) => Some(event.ctx.clone()),
+            _ => None,
+        }) {
+            assert!(ctx.table_id.is_some());
+            assert!(ctx.table_path.is_some());
+            for kind in [
+                "LastCheckpointReadCompleted",
+                "LogSegmentLoadSuccess",
+                "CrcReadSuccess",
+                "ProtocolMetadataLoadSuccess",
+                "SnapshotBuildSuccess",
+            ] {
+                let event = events
+                    .iter()
+                    .find(|event| event.to_string().starts_with(kind))
+                    .unwrap_or_else(|| panic!("missing {kind} metric: {events:?}"));
+                assert_eq!(event.context().operation_id, ctx.operation_id);
+                assert_eq!(event.context().correlation_id.as_deref(), Some("request-1"));
+                let early =
+                    kind == "LastCheckpointReadCompleted" || kind == "LogSegmentLoadSuccess";
+                assert_eq!(
+                    event.table_id(),
+                    if early { None } else { ctx.table_id.as_deref() }
+                );
+                assert_eq!(event.table_path(), ctx.table_path.as_deref());
+            }
+            events.extend([
+                MetricEvent::CrcReadFailure(CrcReadFailure {
+                    ctx: ctx.clone(),
+                    reason: CrcReadFailureReason::Parsing,
+                }),
+                MetricEvent::DomainMetadataLoadFailure {
+                    ctx: MetricContext {
+                        table_id: ctx.table_id,
+                        ..MetricContext::new(MetricId::new())
+                    },
+                },
+                MetricEvent::JsonReadCompleted(JsonReadCompleted {
+                    ctx: MetricContext::new(MetricId::new()),
+                    num_files: 1,
+                    bytes_read: 17,
+                }),
+            ]);
+        } else {
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].context().operation_id, operation_id);
+        }
         if with_context {
             // Copy events omit context from Display, so only structured fields can expose it.
             let MetricEvent::StorageCopyCompleted(event) = &mut events[0] else {
@@ -647,23 +773,41 @@ mod tests {
             event.ctx.table_path = Some("memory:///copy-table/".into());
         }
 
-        // WHEN: the reporter writes the metric at the configured level.
-        let logs = capture_logs(|| LoggingMetricsReporter::new(level).report(events[0].clone()));
+        // WHEN: one reporter writes the sequence at the configured level.
+        let logs = capture_logs(|| {
+            let reporter = LoggingMetricsReporter::new(level);
+            for event in &events {
+                reporter.report(event.clone());
+            }
+        });
 
-        // THEN: structured fields retain the operation ID and each optional context value.
-        assert!(
-            logs.contains(&format!("operation_id={operation_id}")),
-            "{logs}"
-        );
-        for (field, expected) in [
-            ("correlation_id", "copy-request"),
-            ("table_id", "copy-table-id"),
-            ("table_path", "memory:///copy-table/"),
-        ] {
-            if with_context {
-                assert!(logs.contains(&format!("{field}=\"{expected}\"")), "{logs}");
-            } else {
-                assert!(!logs.contains(&format!("{field}=")), "{logs}");
+        // THEN: each log carries its event's context without leaking fields between events.
+        for event in &events {
+            let ctx = event.context();
+            let message = event.to_string();
+            let operation_id = format!("operation_id={}", ctx.operation_id);
+            let line = logs
+                .lines()
+                .find(|line| line.contains(&message) && line.contains(&operation_id))
+                .unwrap_or_else(|| panic!("missing {message} with {operation_id} in {logs}"));
+            for (field, expected) in [
+                ("correlation_id", ctx.correlation_id.as_deref()),
+                ("table_id", ctx.table_id.as_deref()),
+                ("table_path", ctx.table_path.as_deref()),
+            ] {
+                if let Some(expected) = expected {
+                    assert!(line.contains(&format!("{field}={expected:?}")), "{line}");
+                } else {
+                    // Domain failure Display includes correlation_id=None in the message.
+                    let suffix = if field == "correlation_id"
+                        && matches!(event, MetricEvent::DomainMetadataLoadFailure { .. })
+                    {
+                        "=\""
+                    } else {
+                        "="
+                    };
+                    assert!(!line.contains(&format!("{field}{suffix}")), "{line}");
+                }
             }
         }
     }

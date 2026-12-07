@@ -1379,7 +1379,7 @@ mod tests {
         ActionsBatch, FileActionKey, HasSelectionVector, ParallelLogReplayProcessor,
     };
     use crate::log_segment::CheckpointReadInfo;
-    use crate::metrics::{MetricId, ScanType};
+    use crate::metrics::{MetricContext, MetricId, ScanType};
     use crate::scan::state::ScanFile;
     use crate::scan::state_info::StateInfo;
     use crate::scan::state_info::tests::{
@@ -1702,9 +1702,8 @@ mod tests {
         // Confirm both attempts ran and their deterministic delays were accumulated in the event.
         assert_eq!(calls.load(Ordering::Relaxed), 2);
         let event = processor.get_metrics().to_event(
-            MetricId::new(),
+            MetricContext::new(MetricId::new()),
             false,
-            None,
             ScanType::Full,
             Duration::ZERO,
         );

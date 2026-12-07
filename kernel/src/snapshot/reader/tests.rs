@@ -165,36 +165,90 @@ fn reader_no_io_getters_can_succeed_after_cancellation() {
     );
 }
 
-#[test]
-fn domain_reads_use_the_current_request_on_a_shared_snapshot() {
-    let reporter = Arc::new(CapturingReporter::default());
-    let _guard = install_thread_local_metrics_reporter(reporter.clone());
-    let engine = SyncEngine::new();
-    let snapshot = Snapshot::builder_for("tests/data/app-txn-no-checkpoint")
-        .with_correlation_id("initial-build")
-        .build(&engine)
-        .unwrap();
-    for request in ["first", "second"] {
-        snapshot
-            .reader()
-            .with_correlation_id(request)
-            .get_domain_metadata("missing", &engine)
-            .unwrap();
-    }
-    let reads: Vec<_> = reporter
-        .events()
-        .into_iter()
-        .filter_map(|event| match event {
-            MetricEvent::DomainMetadataLoadSuccess(read) => {
-                Some((read.ctx.operation_id, read.ctx.correlation_id))
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(reads.len(), 2);
-    assert_ne!(reads[0].0, reads[1].0);
-    assert_eq!(reads[0].1.as_deref(), Some("first"));
-    assert_eq!(reads[1].1.as_deref(), Some("second"));
+#[rstest]
+fn domain_reads_use_the_current_request_on_a_shared_snapshot(#[values(false, true)] hinted: bool) {
+    // GIVEN: concurrent builds for two tables and readers with independent request contexts.
+    let barrier = std::sync::Barrier::new(2);
+    let identities = std::thread::scope(|scope| {
+        let handles = ["tests/data/crc-full", "tests/data/app-txn-no-checkpoint"].map(|root| {
+            let barrier = &barrier;
+            scope.spawn(move || {
+                let engine = SyncEngine::new();
+                let source = Snapshot::builder_for(root).build(&engine).unwrap();
+                let expected_id = source.table_configuration().metadata().id().to_owned();
+                let expected_path = source.table_root().to_string();
+                let builder = if hinted {
+                    Snapshot::builder_for(root)
+                        .with_snapshot_hint(source.to_snapshot_hint().unwrap())
+                } else {
+                    Snapshot::builder_for(root)
+                };
+                let reporter = Arc::new(CapturingReporter::default());
+                let _guard = install_thread_local_metrics_reporter(reporter.clone());
+                barrier.wait();
+                let snapshot = builder
+                    .with_correlation_id("initial-build")
+                    .build(&engine)
+                    .unwrap();
+                let inherited = Snapshot::builder_from(snapshot.clone())
+                    .build(&engine)
+                    .unwrap();
+                let read = |request: &str, view: &Snapshot| {
+                    view.reader()
+                        .with_correlation_id(request)
+                        .get_domain_metadata("missing", &engine)
+                        .unwrap();
+                };
+
+                // WHEN: requests share and inherit snapshots, then a reader changes threads.
+                for (request, view) in [
+                    ("first", &snapshot),
+                    ("second", &snapshot),
+                    ("inherited", &inherited),
+                ] {
+                    read(request, view);
+                }
+                let dispatch = tracing::dispatcher::get_default(Clone::clone);
+                std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            tracing::dispatcher::with_default(&dispatch, || read(root, &snapshot))
+                        })
+                        .join()
+                        .unwrap();
+                });
+
+                // THEN: reads retain their own requests and every event stays with its table.
+                let events = reporter.events();
+                for event in &events {
+                    if let Some(path) = event.table_path() {
+                        assert_eq!(path, expected_path);
+                    }
+                    if let Some(id) = event.table_id() {
+                        assert_eq!(id, expected_id);
+                    }
+                }
+                let reads = events
+                    .iter()
+                    .filter_map(|event| match event {
+                        MetricEvent::DomainMetadataLoadSuccess(read) => Some(read),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(reads.len(), 4);
+                assert_ne!(reads[0].ctx.operation_id, reads[1].ctx.operation_id);
+                for (read, request) in reads.iter().zip(["first", "second", "inherited", root]) {
+                    assert_eq!(read.ctx.correlation_id.as_deref(), Some(request));
+                    assert_eq!(read.ctx.table_id.as_deref(), Some(expected_id.as_str()));
+                    assert_eq!(read.ctx.table_path.as_deref(), Some(expected_path.as_str()));
+                }
+                (expected_id, expected_path)
+            })
+        });
+        handles.map(|h| h.join().unwrap())
+    });
+    assert_ne!(identities[0].0, identities[1].0);
+    assert_ne!(identities[0].1, identities[1].1);
 }
 
 /// Reader delegation preserves metadata success/failure metrics and validation errors.
@@ -237,8 +291,14 @@ fn reader_preserves_metadata_metrics_and_errors(#[values(false, true)] cancelled
                 assert!(e.found);
                 false
             }
-            MetricEvent::DomainMetadataLoadFailure { .. }
-            | MetricEvent::SetTransactionLoadFailure { .. } => true,
+            MetricEvent::DomainMetadataLoadFailure { ctx } => {
+                assert_eq!(
+                    ctx.table_id.as_deref(),
+                    Some(snapshot.table_configuration().metadata().id())
+                );
+                true
+            }
+            MetricEvent::SetTransactionLoadFailure { .. } => true,
             _ => continue,
         };
         assert_ne!(event.context().operation_id.as_bytes(), [0; 16]);

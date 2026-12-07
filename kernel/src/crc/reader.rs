@@ -30,6 +30,8 @@ use crate::{Engine, KernelError, KernelResult};
         failure_reason,
         operation_id = %metric_context.operation_id,
         correlation_id = metric_context.correlation_id.as_deref().unwrap_or(""),
+        table_id = metric_context.table_id().unwrap_or(""),
+        table_path = metric_context.table_path.as_deref().unwrap_or(""),
         path = ?crc_path.location.location
     )
 )]
@@ -44,13 +46,17 @@ pub(crate) fn try_read_crc_file(
         .read_small_file((url, None))
         .inspect_err(record_storage_failure)?;
     tracing::Span::current().record("bytes_read", data.len() as u64);
-    Crc::try_from_json_bytes(&data, crc_path.version).inspect_err(|_| {
-        record_failure_reason(if data.is_empty() {
-            CrcReadFailureReason::Empty
-        } else {
-            CrcReadFailureReason::Parsing
-        });
-    })
+    Crc::try_from_json_bytes(&data, crc_path.version)
+        .inspect(|crc| {
+            tracing::Span::current().record("table_id", crc.metadata.id());
+        })
+        .inspect_err(|_| {
+            record_failure_reason(if data.is_empty() {
+                CrcReadFailureReason::Empty
+            } else {
+                CrcReadFailureReason::Parsing
+            });
+        })
 }
 
 /// Read an optional CRC, propagating cancellation and ignoring other read failures.
@@ -97,7 +103,7 @@ mod tests {
     use crate::actions::{Format, Metadata, Protocol};
     use crate::engine::sync::SyncEngine;
     use crate::engine::{CancellableEngine, DelegatingEngine};
-    use crate::metrics::{MetricEvent, MetricId};
+    use crate::metrics::{MetricContext, MetricEvent, MetricId, SnapshotLoadType};
     use crate::path::ParsedLogPath;
     use crate::table_features::TableFeature;
     use crate::unit_test_utils::recording_reads::RecordingReads;
@@ -152,8 +158,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_read_crc_file() {
+    #[rstest]
+    fn test_read_crc_file(#[values(None, Some("stale"))] table_id: Option<&str>) {
         let reporter = Arc::new(CapturingReporter::default());
         let _guard = install_thread_local_metrics_reporter(reporter.clone());
 
@@ -161,7 +167,16 @@ mod tests {
         let table_root = test_table_root("./tests/data/crc-full/");
         let crc_path = ParsedLogPath::create_parsed_crc(&table_root, 0);
 
-        let context = crc_read_context();
+        let context = SnapshotLoadMetricContext::new(
+            MetricContext {
+                operation_id: MetricId::new(),
+                correlation_id: Some("snapshot-read".into()),
+                table_id: table_id.map(Into::into),
+                table_path: Some("/tables/example".into()),
+            },
+            false,
+            SnapshotLoadType::default(),
+        );
         // Read and parse the CRC file
         let crc = try_read_crc_file(&engine, &crc_path, &context).unwrap();
 
@@ -282,6 +297,8 @@ mod tests {
             .filter(|e| matches!(e, MetricEvent::CrcReadSuccess(_)))
             .collect();
         assert_eq!(crc_events.len(), 1);
+        assert_eq!(crc_events[0].table_id(), Some(crc.metadata.id()));
+        assert_eq!(crc_events[0].table_path(), context.table_path.as_deref());
         assert!(
             matches!(&crc_events[0], MetricEvent::CrcReadSuccess(e) if e.bytes_read > 0 && e.ctx.operation_id == context.operation_id && e.ctx.correlation_id == context.correlation_id)
         );
@@ -354,11 +371,16 @@ mod tests {
     }
 
     fn crc_read_context() -> SnapshotLoadMetricContext {
-        SnapshotLoadMetricContext {
-            operation_id: MetricId::new(),
-            correlation_id: Some("snapshot-read".into()),
-            ..SnapshotLoadMetricContext::for_test()
-        }
+        SnapshotLoadMetricContext::new(
+            MetricContext {
+                operation_id: MetricId::new(),
+                correlation_id: Some("snapshot-read".into()),
+                table_id: Some("stale".into()),
+                table_path: Some("/tables/example".into()),
+            },
+            false,
+            SnapshotLoadType::default(),
+        )
     }
 
     fn assert_failure_reason(
@@ -370,7 +392,9 @@ mod tests {
         assert!(
             matches!(events.as_slice(), [MetricEvent::CrcReadFailure(event)] if event.reason == expected
                 && event.ctx.operation_id == context.operation_id
-                && event.ctx.correlation_id == context.correlation_id),
+                && event.ctx.correlation_id == context.correlation_id
+                && event.ctx.table_id.as_deref() == context.table_id()
+                && event.ctx.table_path == context.table_path),
             "expected one CRC failure with reason {expected}: {events:?}"
         );
     }
