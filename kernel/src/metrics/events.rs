@@ -2733,7 +2733,7 @@ impl CheckpointActionComputed {
     pub(crate) fn from_attrs(attrs: &Attributes<'_>) -> Self {
         let mut event = Self::empty();
         attrs.record(&mut event);
-        event.ctx = MetricContext::new(event.operation_id.clone());
+        event.ctx = MetricContext::new(event.operation_id);
         event.ctx.correlation_id = event.correlation_id.clone();
         event
     }
