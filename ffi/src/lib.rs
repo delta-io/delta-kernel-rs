@@ -1813,8 +1813,9 @@ pub unsafe extern "C" fn free_protocol(protocol: Handle<SharedProtocol>) {
 /// - `visit_feature`: called once per feature with `(context, is_reader, feature_name)`.
 ///   `is_reader` is `true` for reader features, `false` for writer features. If the protocol uses
 ///   legacy versioning (no explicit feature lists), the `visit_feature` callback will not fire.
-///   `feature_name` is the name as written in the protocol, including names this kernel does not
-///   recognize.
+///   `feature_name` is the canonical protocol name of a recognized feature (for example, the
+///   `timestampWithoutTimezone` alias is reported as `timestampNtz`), or the name as written in
+///   the protocol for a feature this kernel does not recognize.
 ///
 /// # Safety
 /// Caller is responsible for providing a valid protocol handle, a valid `context` pointer, and
@@ -3958,7 +3959,11 @@ mod tests {
         assert!(state.reader_features.is_empty());
         assert_eq!(
             state.writer_features,
-            vec!["icebergWriterCompatV3", "appendOnly", "icebergWriterCompatV1"]
+            vec![
+                "icebergWriterCompatV3",
+                "appendOnly",
+                "icebergWriterCompatV1"
+            ]
         );
 
         unsafe { free_snapshot(snap) };

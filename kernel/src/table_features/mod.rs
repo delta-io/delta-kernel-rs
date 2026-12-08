@@ -213,8 +213,9 @@ pub(crate) enum TableFeature {
     GeospatialType,
 
     /// A feature this kernel does not recognize, holding the name as written in the protocol.
-    /// `transparent` makes `as_ref()` return that name rather than the variant name.
+    /// `as_ref()` and `Display` return this name.
     #[serde(untagged)]
+    // `transparent` makes `AsRefStr` return the payload; `default` alone yields "unknown".
     #[strum(default, transparent)]
     Unknown(String),
 }

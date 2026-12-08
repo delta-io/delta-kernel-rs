@@ -822,6 +822,7 @@ fn typed_array_rejects_null_nonempty_pointer() {
 
 #[test]
 fn protocol_backing_preserves_unknown_feature_names() {
+    // GIVEN: a kernel protocol imported from FFI arrays that mix recognized and unrecognized names
     let reader = [slice("deletionVectors"), slice("futureReaderFeature")];
     let writer = [
         slice("deletionVectors"),
@@ -843,13 +844,19 @@ fn protocol_backing_preserves_unknown_feature_names() {
     };
     let protocol = unsafe { input.try_to_kernel() }.unwrap();
 
+    // WHEN: the protocol is exported back through `ProtocolBacking`
     let backing = ProtocolBacking::new(&protocol);
     let exported = backing.as_ffi();
+
+    // THEN: every name is reported as written, and the export converts back to an equal protocol
     let features = |value: &OptionalValue<FfiStringArray>| match value {
         OptionalValue::Some(array) => unsafe { array.try_to_strings() }.unwrap(),
         OptionalValue::None => panic!("expected a feature list"),
     };
-    assert_eq!(features(&exported.reader_features), ["deletionVectors", "futureReaderFeature"]);
+    assert_eq!(
+        features(&exported.reader_features),
+        ["deletionVectors", "futureReaderFeature"]
+    );
     let expected_writer = [
         "deletionVectors",
         "futureReaderFeature",
