@@ -1211,7 +1211,10 @@ mod tests {
             Predicate::TRUE
         })?;
         let inputs = [first, input(if different_metadata { "B" } else { "A" })?];
-        let stats = [StatsAgg::new("peak", Agg::max(column_name!("score")))];
+        let stats = [
+            StatsAgg::new("peak", Agg::max(column_name!("score"))),
+            StatsAgg::new("first_id", Agg::min(column_name!("id"))),
+        ];
         let write = match file_type {
             FileType::Json => PlanBuilder::write_json_with_stats(inputs, path.clone(), false, false, stats),
             FileType::Parquet => PlanBuilder::write_parquet(inputs,
@@ -1222,14 +1225,24 @@ mod tests {
             assert!(matches!(write, Err(KernelError::Schema(_))));
             assert!(executor.storage.head(&path).is_err());
         } else {
+            let plan = write?.build()?;
+            let aggregate = match &plan.nodes.last().unwrap().op {
+                Operator::WriteJson(write) => write.to_aggregate()?,
+                Operator::WriteParquet(write) => write.to_aggregate()?,
+                _ => panic!("expected a file write"),
+            };
+            assert!(aggregate.group_by.is_empty());
+            assert_eq!(aggregate.schema, plan.schema.project(&["peak", "first_id"])?);
+            assert!(matches!(aggregate.aggs.as_slice(), [Agg::Max(score), Agg::Min(id)]
+                if score == &column_name!("score") && id == &column_name!("id")));
             let expected_stats = &[
-                "+------+",
-                "| peak |",
-                "+------+",
-                "| 7    |",
-                "+------+",
+                "+------+----------+",
+                "| peak | first_id |",
+                "+------+----------+",
+                "| 7    | 1        |",
+                "+------+----------+",
             ];
-            write_and_check_output(&executor.get_scoped(), write?.build()?, expected_rows, expected_stats)?;
+            write_and_check_output(&executor.get_scoped(), plan, expected_rows, expected_stats)?;
         }
         Ok(())
     }
