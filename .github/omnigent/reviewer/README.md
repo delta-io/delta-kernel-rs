@@ -154,7 +154,10 @@ or public fallible APIs also select
 It traces errors through constructors, conversions, and affected callers, checks the pinned Delta
 error catalog, and returns an `error-validity.md` report as text with per-site verdicts and coverage
 gaps. Like the other CI reviewers, it writes no files and sends candidates through the shared
-disprove gate. It uses the configured default Claude model, like the other specialist reviewers.
+disprove gate. Delta error adoption is non-blocking by itself. A specific Kernel error is allowed
+when adoption would require disproportionate migration of otherwise unaffected public APIs and
+callers. `AGENTS.md` and the result-alias rustdoc describe the same migration exception.
+It uses the configured default Claude model, like the other specialist reviewers.
 Before returning an orchestrator report for publication, it must receive completed
 results from at least one maintainer and one other Reviewer subagent.
 A failed reviewer gets one retry after the other in-flight reviewers finish.

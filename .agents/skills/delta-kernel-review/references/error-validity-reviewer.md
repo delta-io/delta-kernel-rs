@@ -44,32 +44,40 @@ error exists merely because Kernel has not implemented it.
  required meanings. An existing Delta error is an entry already defined in that catalog, even
  if it is not yet in Kernel's allowlist or implemented in Rust. Adding a matching Delta error
  to the allowlist in `kernel/error_catalog/` and adding the Rust support needed to use it is
- allowed and encouraged.
-2. **If the error site cannot use `DeltaError`, attempt to reuse a specific pre-existing error.**
- If no existing Delta error fits, prefer an existing error type defined by the affected module
- or a `KernelError` variant that describes the same failure. Avoid broadening an existing
- identifier to cover an unrelated failure.
-3. **Add new errors only when neither `DeltaError` nor an existing error applies to the site.**
+ allowed and encouraged. If adoption would require a disproportionate migration of otherwise
+ unaffected public signatures and callers to `Result<T>`, allow a specific `KernelError` and
+ treat Delta error adoption as a non-blocking follow-up. Identify the affected signatures and
+ callers rather than assuming that migration is broad. DeltaError adoption alone must not
+ block a PR.
+2. **Reuse a specific pre-existing error when no Delta error fits or adoption is disproportionate.**
+ Prefer an existing error type defined by the affected module or a `KernelError` variant that
+ describes the same failure. Avoid broadening an existing identifier to cover an unrelated
+ failure. Apply the migration exception in Rule 1 before requiring Delta error adoption.
+3. **Add new errors only when no suitable error can be reused within the change's scope.**
  New errors should have descriptive names and typed fields for relevant context. To justify a
-new error, identify the Delta error definitions, module error types, and `KernelError`
- variants considered, and explain why they do not fit.
+ new error, identify the Delta error definitions, module error types, and `KernelError`
+ variants considered. Explain why they do not fit, or why adopting a matching Delta error would
+ require the disproportionate migration described in Rule 1. The migration exception does not
+ justify adding a variant when a specific existing Kernel error fits.
 4. **Check caller conversions before flagging a helper's error type.** A helper may return
  `KernelError` when a caller uses context the helper lacks to convert it to the appropriate
  `DeltaError`. Verify that conversion on the affected call paths rather than requiring the
  helper itself to return `DeltaError`.
 5. **Reject catchall errors.** Flag `Generic`, `Other`, arbitrary strings, or renamed equivalents
  used instead of a specific failure type.
-6. **Require `Result<T>` for new public fallible APIs.** New public Kernel functions and methods
- must return Kernel's `Result<T>` alias rather than `KernelResult<T>`, unless there is a strong,
- concrete reason based on the API contract or its callers. For an exception, explain why
- `Result<T>` cannot satisfy that requirement. Existing usage elsewhere or currently returning
- only `KernelError` is not enough. Check imports and type aliases to verify the actual return
- type, along with the required error conversions and affected callers.
+6. **Prefer `Result<T>` for new public fallible APIs.** New public Kernel functions and methods
+ should default to Kernel's `Result<T>` alias rather than `KernelResult<T>`. Concrete API
+ contract or caller requirements, or a disproportionate migration of otherwise unaffected
+ public APIs and callers, can justify retaining `KernelResult<T>`. Explain the requirement or
+ migration scope rather than requiring proof that `Result<T>` is impossible. Existing usage
+ elsewhere or returning only `KernelError` is not enough by itself. Check imports and type
+ aliases to verify the actual return type, required conversions, and affected callers.
 7. **Suggest `Result<T>` when modifying an existing public API.** If a modified public Kernel
- function or method already returns `KernelResult<T>`, suggest switching it to `Result<T>` as
- a **Should Fix**, not a required change or a Blocker. Check the required error conversions and
- affected callers so the suggestion explains its scope. Retaining `KernelResult<T>` alone
- does not make that error site INVALID.
+ function or method already returns `KernelResult<T>`, consider switching it to `Result<T>` as
+ a non-blocking **Should Fix** when the benefit and migration scope justify it. Check the
+ required conversions and affected callers. If the migration is disproportionate, allow
+ retaining `KernelResult<T>` and describe adoption as a follow-up rather than a required PR
+ change. Retaining `KernelResult<T>` alone does not make that error site INVALID.
 
 ## Output
 
@@ -82,14 +90,16 @@ Return an `error-validity.md` report as text to the orchestrator. Do not write
 - Source evidence, including the definitions supporting the verdict.
 - One verdict:
   - **VALID:** the inspected path satisfies the required rules. An optional Should Fix suggestion
-  for an existing API's return type may remain.
+  or a deferred Delta error adoption may remain, including when the migration exception applies.
   - **INVALID:** evidence shows a specific rule violation.
   - **UNVERIFIED:** missing evidence prevents a decision. Name the source or caller needed.
 
 List coverage gaps separately. Return actionable candidate findings using the shared workflow's
 format and finding budget. Use `Blocker`, `Should Fix`, or `Nit`, and classify scope independently
-of the site's verdict. A rule violation alone does not justify a Blocker. Convention-only
-findings remain non-blocking and share the workflow's limit of three across the entire review.
+of the site's verdict. A Blocker must identify a concrete correctness, diagnostic-loss, or
+compatibility problem, not an error-type preference alone. Delta error adoption and return-type
+preferences are non-blocking by themselves. Convention-only findings share the workflow's limit
+of three across the entire review.
 Use `Raised by: error-validity-reviewer` and include the offending code, the relevant rule from
 this prompt, concrete impact, evidence, and fix. These rules are local to this reviewer, not
 `rule_NN` citations from the shared numbered rule set.

@@ -285,8 +285,12 @@ class InlineReviewTest(unittest.TestCase):
             "Prefer `DeltaError`",
             "Check caller conversions",
             "Reject catchall errors",
-            "Require `Result<T>` for new public fallible APIs",
+            "Prefer `Result<T>` for new public fallible APIs",
             "Suggest `Result<T>` when modifying an existing public API",
+            "allow a specific `KernelError`",
+            "non-blocking follow-up",
+            "a concrete correctness, diagnostic-loss, or",
+            "preferences are non-blocking by themselves",
             "**VALID:**",
             "**INVALID:**",
             "**UNVERIFIED:**",
@@ -296,6 +300,22 @@ class InlineReviewTest(unittest.TestCase):
         ):
             with self.subTest(requirement=requirement):
                 self.assertIn(requirement, instructions)
+
+    def test_error_guidance_allows_disproportionate_migrations_without_proving_impossibility(
+        self,
+    ) -> None:
+        repository = Path(__file__).parents[3]
+        paths = (
+            repository / "AGENTS.md",
+            repository / "kernel/src/error.rs",
+            repository / ".agents/skills/delta-kernel-review/references/error-validity-reviewer.md",
+        )
+        for path in paths:
+            with self.subTest(path=path.relative_to(repository)):
+                guidance = path.read_text()
+                self.assertIn("disproportionate migration", " ".join(guidance.split()))
+                self.assertNotIn("cannot be satisfied", guidance)
+                self.assertNotIn("`Result<T>` cannot satisfy", guidance)
 
     def test_every_reviewer_config_sets_reasoning_effort_valid_for_its_harness(
         self,

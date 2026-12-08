@@ -111,8 +111,24 @@ pub type BoxedError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 /// A result whose error is the top-level [`Error`].
 ///
-/// APIs that can fail with a [`DeltaError`] return this type. Other kernel APIs return
-/// [`KernelResult`]; `?` converts their errors into [`Error::Kernel`].
+/// Use this type for new public fallible Kernel APIs, even when they return only
+/// [`KernelError`]. It allows an API to report a [`DeltaError`] without changing its return type.
+/// Concrete API contract or caller requirements, or a disproportionate migration of otherwise
+/// unaffected public APIs and callers, can justify retaining [`KernelResult`]. Consider the
+/// affected signatures and conversions rather than requiring that this type be impossible to
+/// use. Existing signatures or returning only implementation errors are not enough by themselves.
+/// A narrow change may retain a specific [`KernelError`] and defer Delta error adoption rather
+/// than require that broader migration.
+///
+/// Existing public APIs returning [`KernelResult`] remain supported. When modifying one,
+/// consider migrating it to this type, but migration is optional. The aliases have different
+/// error types, so such a change can break callers. Check affected conversions and callers
+/// before changing the signature. Defer a disproportionate migration to a separate change.
+///
+/// Functions that produce or propagate a [`DeltaError`] return this type. `?` converts
+/// [`KernelError`] into [`Error::Kernel`]. Preserve the top-level error rather than converting
+/// it back into a [`KernelError`]. Foreign errors with a conversion to [`KernelError`] need
+/// `.map_err(KernelError::from)?` because `?` applies only one conversion.
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// A `Send` iterator of [`Result<T>`] items.
@@ -136,6 +152,12 @@ pub trait ResultIterator<T>: Iterator<Item = Result<T>> + Send {}
 impl<T, I> ResultIterator<T> for I where I: Iterator<Item = Result<T>> + Send {}
 
 /// A result whose error defaults to [`KernelError`].
+///
+/// Internal helpers that do not produce or propagate [`DeltaError`] can use this type, including
+/// helpers whose callers add context to construct a Delta error. New public fallible APIs use
+/// [`Result`] by default. Contract or caller requirements, or a disproportionate migration, can
+/// justify retaining this type. See [`Result`] for return-type selection and compatibility
+/// considerations for existing APIs.
 pub type KernelResult<T, E = KernelError> = std::result::Result<T, E>;
 
 /// A `Send` iterator of [`KernelResult<T>`] items.
