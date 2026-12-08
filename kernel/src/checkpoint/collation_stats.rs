@@ -22,19 +22,6 @@ use crate::struct_patch::ProjectionStructPatchBuilder;
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::{KernelError, KernelResult, Snapshot};
 
-/// Returns `stats` with `collation_stats` as its collation stats field, replacing any it holds.
-/// Without `stats`, the result holds only the file-level stats and the collation stats.
-pub(crate) fn set_collation_stats(
-    stats: Option<&StructType>,
-    collation_stats: StructField,
-) -> KernelResult<StructType> {
-    let file_level = schema! { nullable NUM_RECORDS: LONG, nullable TIGHT_BOUNDS: BOOLEAN };
-    SchemaStructPatchBuilder::new()
-        .drop_if_exists(COLLATION_STATS)
-        .append(collation_stats)
-        .build(stats.unwrap_or(&file_level))
-}
-
 /// Returns the source collation stats field, if present in parsed checkpoint stats.
 pub(crate) fn source_collation_stats(schema: &StructType) -> Option<&StructField> {
     schema
@@ -73,9 +60,13 @@ pub(crate) fn build_collation_stats_read_transform(
         },
         None => None,
     };
-    let stats = target.map(|(_, stats)| stats);
-    let raw_field =
-        StructField::nullable("stats_parsed", set_collation_stats(stats, source.clone())?);
+    let file_level = schema! { nullable NUM_RECORDS: LONG, nullable TIGHT_BOUNDS: BOOLEAN };
+    // The requested stats can already hold collation bounds, which the full source replaces.
+    let stats = SchemaStructPatchBuilder::new()
+        .drop_if_exists(COLLATION_STATS)
+        .append(source.clone())
+        .build(target.map_or(&file_level, |(_, stats)| stats))?;
+    let raw_field = StructField::nullable("stats_parsed", stats);
     let read_schema = Arc::new(
         if target.is_some() {
             SchemaStructPatchBuilder::new().replace_at(["add"], "stats_parsed", raw_field)
@@ -579,6 +570,8 @@ mod tests {
 
     #[test]
     fn read_transform_reads_every_source_collation_and_outputs_the_requested_bounds() {
+        // GIVEN: a checkpoint with bounds under two collations, and requested stats that already
+        // hold the bounds of one of them.
         let source = StructField::nullable(
             COLLATION_STATS,
             schema! {
@@ -600,9 +593,11 @@ mod tests {
                 },
             },
         };
+        // WHEN: the read transform is built.
         let transform = build_collation_stats_read_transform(&requested, Some(&source))
             .unwrap()
             .unwrap();
+        // THEN: it reads the checkpoint's full collation stats and outputs the requested ones.
         assert_eq!(
             source_collation_stats(&transform.read_schema),
             Some(&source)

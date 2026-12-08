@@ -1127,6 +1127,7 @@ fn declarative_metadata_skips_the_same_files_with_collation_stats_requested(
     )]
     stats: StatsOptions,
 ) -> Result<()> {
+    // GIVEN: a declarative metadata scan with a predicate that skips files by ordinary stats.
     let (engine, snapshot, _tempdir) = load_test_table("v1-multi-part-struct-stats-only")?;
     let kept_files = |stats: StatsOptions| -> Result<usize> {
         let scan = snapshot
@@ -1138,9 +1139,11 @@ fn declarative_metadata_skips_the_same_files_with_collation_stats_requested(
         let metadata = declarative_metadata(&scan, engine.as_ref())?;
         Ok(metadata_row_count(&metadata))
     };
+    // WHEN: the scan also requests collation bounds, which metadata plans do not use.
     let requested = stats
         .clone()
         .with_collation_stats("test.ASCII_CI.1", [column_name!("value")]);
+    // THEN: the plan still executes and keeps the same files.
     assert_eq!(kept_files(requested)?, kept_files(stats)?);
     Ok(())
 }

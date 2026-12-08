@@ -300,6 +300,12 @@ fn build_data_skipping_schemas(
         // No struct stats requested and no predicate: nothing to read or emit, so no stats schema.
         (_, _) => None,
     };
+    let stats_schema = super::collation_stats::extend_read_schema(
+        table_configuration,
+        stats_schema,
+        stats,
+        physical_predicate,
+    )?;
     Ok((stats_schema, predicate_partition_schema))
 }
 
@@ -626,12 +632,6 @@ impl StateInfo {
             &predicate_column_names,
             requested_physical_stats_columns_ref,
             table_configuration,
-        )?;
-        let physical_stats_read_schema = super::collation_stats::extend_read_schema(
-            table_configuration,
-            physical_stats_read_schema,
-            stats,
-            &physical_predicate,
         )?;
         let physical_stats_output_schema =
             super::build_stats_output_schemas(table_configuration, stats)?

@@ -831,7 +831,7 @@ fn assemble_parsed_stats_expr(
             // as tight.
             // TODO(#3843): derive tightBounds and tightStats from the entry's tight_stats.
             TIGHT_BOUNDS => lit(false),
-            // Content stats record no collation bounds, so a collated comparison keeps the file.
+            // Content stats record no collation bounds, so requested ones read as NULL.
             COLLATION_STATS => null_lit(field.data_type().clone()),
             _ => STAT_CATEGORIES
                 .iter()

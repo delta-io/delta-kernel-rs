@@ -378,18 +378,21 @@ impl StatsOptions {
         self
     }
 
-    /// Reads the min/max bounds that writers recorded for `columns` under `collation`, so that an
-    /// opaque predicate can skip files with them. `collation` is the exact
-    /// `provider.name.version` identifier of the bounds, such as `icu.UNICODE_CI.75.1`.
+    /// Requests the min/max bounds that writers recorded for `columns` under `collation`, so that
+    /// an opaque predicate can skip files with them. `collation` is the exact
+    /// `provider.name.version` identifier of the bounds, such as `icu.UNICODE_CI.75.1`. Repeated
+    /// calls for one collation add to its columns.
     ///
     /// Kernel compares strings by their UTF-8 bytes and never skips files with these bounds
     /// itself. An [`OpaquePredicateOp`] reaches them in its `as_data_skipping_predicate`, through
     /// `get_min_stat_with_collation` and `get_max_stat_with_collation` of the
-    /// [`DataSkippingPredicateEvaluator`]. A scan without a predicate reads none, and scan
-    /// metadata does not return them.
+    /// [`DataSkippingPredicateEvaluator`]. A scan reads them only when it has a predicate and
+    /// reads other statistics too. It never adds them to `stats_parsed`, and declarative metadata
+    /// plans do not use them.
     ///
-    /// Only non-partition STRING columns have such bounds. Any other column is ignored, and a
-    /// file that records no bounds under `collation` reads them as NULL.
+    /// Only non-partition STRING columns have such bounds; any other column is ignored. Bounds
+    /// that a file, or the struct statistics of a checkpoint, do not record under `collation`
+    /// read as NULL.
     ///
     /// [`OpaquePredicateOp`]: crate::expressions::OpaquePredicateOp
     /// [`DataSkippingPredicateEvaluator`]: crate::kernel_predicates::DataSkippingPredicateEvaluator
@@ -632,12 +635,12 @@ impl ScanBuilder {
     /// also wants stats in the scan metadata output.
     ///
     /// String comparisons use UTF-8 binary semantics, including on columns with `__COLLATIONS`.
-    /// Kernel's own pruning ignores `statsWithCollation`. For collation-aware queries, the
-    /// connector must derive a conservative predicate whose TRUE rows include every match of the
-    /// original filter, and apply the original filter after reading. Unsupported comparisons must
-    /// not discard rows through Kernel or underlying-reader pushdown. To skip files using a
-    /// collation's bounds, pass an opaque predicate and request the bounds with
-    /// [`StatsOptions::with_collation_stats`].
+    /// Kernel's own pruning ignores `statsWithCollation`. For a collation-aware comparison, the
+    /// connector must either pass an opaque predicate, which can skip files using the bounds
+    /// requested with [`StatsOptions::with_collation_stats`], or derive a conservative predicate
+    /// whose TRUE rows include every match of the original filter. It must apply the original
+    /// filter after reading. Unsupported comparisons must not discard rows through Kernel or
+    /// underlying-reader pushdown.
     ///
     /// [`StructType::add_metadata_column`]: crate::schema::StructType::add_metadata_column
     pub fn with_predicate(mut self, predicate: impl Into<Option<PredicateRef>>) -> Self {

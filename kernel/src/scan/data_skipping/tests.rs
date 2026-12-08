@@ -2005,6 +2005,7 @@ fn checkpoint_pushdown_non_stat_arm_folds_to_null_literal() {
 #[test]
 fn collation_bounds_resolve_only_to_string_bounds_that_the_stats_schema_holds() {
     const COLLATION: &str = "test.ASCII_CI.1";
+    // GIVEN: a stats schema with the bounds of `name` and `nested.name` under one collation.
     let stats = schema_ref! {
         nullable COLLATION_STATS: {
             nullable COLLATION: {
@@ -2033,10 +2034,12 @@ fn collation_bounds_resolve_only_to_string_bounds_that_the_stats_schema_holds() 
         Some(Expr::from(path.join(column)))
     };
 
+    // WHEN/THEN: those bounds resolve to their path in the parsed stats.
     for column in [column_name!("name"), column_name!("nested.name")] {
         let expected = (bound(MIN_VALUES, &column), bound(MAX_VALUES, &column));
         assert_eq!(bounds(&column, COLLATION), expected);
     }
+    // THEN: another version, an unknown column, and a struct of bounds resolve to nothing.
     for (column, collation) in [
         (column_name!("name"), "test.ASCII_CI.2"),
         (column_name!("other"), COLLATION),
@@ -2044,6 +2047,7 @@ fn collation_bounds_resolve_only_to_string_bounds_that_the_stats_schema_holds() 
     ] {
         assert_eq!(bounds(&column, collation), (None, None), "{column}");
     }
+    // THEN: without a stats schema, no bound resolves.
     let without_stats_schema =
         DataSkippingPredicateCreator::new(&partition_columns, &stats_columns);
     let min = without_stats_schema.get_min_stat_with_collation(&column_name!("name"), COLLATION);

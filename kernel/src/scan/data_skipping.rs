@@ -114,8 +114,7 @@ impl DataSkippingFilter {
     /// # Parameters
     /// - `engine`: Engine for creating evaluators
     /// - `predicate`: Optional predicate for data skipping
-    /// - `stats_schema`: The data stats schema (numRecords, nullCount, minValues, maxValues,
-    ///   statsWithCollation). Pass `None` if no data stats are available.
+    /// - `stats_schema`: The data stats schema. Pass `None` if no data stats are available.
     /// - `stats_expr`: Expression to extract data stats from the batch, producing output matching
     ///   `stats_schema`. For example, `col!("stats_parsed")` for pre-parsed stats, or
     ///   `Expression::parse_json(col!("add.stats"), stats_schema)` for JSON parsing.

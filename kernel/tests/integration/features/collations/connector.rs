@@ -67,11 +67,24 @@ impl AsciiCaseInsensitive {
     }
 
     fn matches(&self, value: &str, literal: &str) -> bool {
-        let ordering = value
-            .to_ascii_lowercase()
-            .cmp(&literal.to_ascii_lowercase());
-        ordering == self.ordering
+        ascii_case_insensitive_cmp(value, literal) == self.ordering
     }
+
+    /// Reads the arguments of the comparison: a value and a STRING literal.
+    fn value_and_literal(args: &[Expression]) -> KernelResult<(&Expression, &str)> {
+        match args {
+            [value, Expression::Literal(Scalar::String(literal))] => Ok((value, literal)),
+            _ => Err(KernelError::generic(
+                "Expected a value and a STRING literal",
+            )),
+        }
+    }
+}
+
+fn ascii_case_insensitive_cmp(value: &str, literal: &str) -> Ordering {
+    value
+        .to_ascii_lowercase()
+        .cmp(&literal.to_ascii_lowercase())
 }
 
 impl ArrowOpaquePredicateOp for AsciiCaseInsensitive {
@@ -85,11 +98,7 @@ impl ArrowOpaquePredicateOp for AsciiCaseInsensitive {
         batch: &RecordBatch,
         inverted: bool,
     ) -> KernelResult<BooleanArray> {
-        let [value, Expression::Literal(Scalar::String(literal))] = args else {
-            return Err(KernelError::generic(
-                "Expected a value and a STRING literal",
-            ));
-        };
+        let (value, literal) = Self::value_and_literal(args)?;
         let values = evaluate_expression(value, batch, Some(&DataType::STRING))?;
         let values = cast(&values, &ArrowDataType::Utf8)?;
         let matches = |value| self.matches(value, literal) != inverted;
@@ -107,11 +116,7 @@ impl ArrowOpaquePredicateOp for AsciiCaseInsensitive {
         exprs: &[Expression],
         inverted: bool,
     ) -> KernelResult<Option<bool>> {
-        let [value, Expression::Literal(Scalar::String(literal))] = exprs else {
-            return Err(KernelError::generic(
-                "Expected a value and a STRING literal",
-            ));
-        };
+        let (value, literal) = Self::value_and_literal(exprs)?;
         Ok(match eval_expr(value) {
             Some(Scalar::String(value)) => Some(self.matches(&value, literal) != inverted),
             _ => None,
@@ -168,9 +173,7 @@ enum Operation {
 
 impl Operation {
     fn matches(self, value: &str, literal: &str) -> bool {
-        let ordering = value
-            .to_ascii_lowercase()
-            .cmp(&literal.to_ascii_lowercase());
+        let ordering = ascii_case_insensitive_cmp(value, literal);
         match self {
             Self::Equal => ordering == Ordering::Equal,
             Self::Greater => ordering == Ordering::Greater,
@@ -556,10 +559,12 @@ async fn opaque_predicate_on_a_nested_column_prunes_files_by_its_nested_bounds(
     #[values("none", "name", "id")] mapping: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     const LCASE: &str = "spark.UTF8_LCASE.75.1";
+    // GIVEN: a table whose nested `name.first` records bounds under `LCASE`.
     let (_temp, path, engine) = test_table_setup_mt()?;
     let fixture = generated_table(true, &["first", "last", "email"]);
     let properties = [("delta.columnMapping.mode", mapping)];
     let snapshot = create_fixture(&path, engine.as_ref(), &fixture, &properties).await?;
+    // WHEN: a scan requests those bounds by the column's logical name.
     let first_name = column_name!("name.first");
     let predicate = AsciiCaseInsensitive::predicate(
         LCASE,
@@ -572,6 +577,7 @@ async fn opaque_predicate_on_a_nested_column_prunes_files_by_its_nested_bounds(
         .with_stats(StatsOptions::json_only().with_collation_stats(LCASE, [first_name]))
         .with_predicate(Arc::new(predicate))
         .build()?;
+    // THEN: it keeps only the first file, which holds three rows.
     let batches = read_scan(&scan, engine)?;
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
     Ok(())
@@ -580,6 +586,7 @@ async fn opaque_predicate_on_a_nested_column_prunes_files_by_its_nested_bounds(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn opaque_predicates_prune_the_same_sidecar_files_in_sequential_and_parallel_scan_metadata()
 -> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: a V2 checkpoint with one sidecar per file, which parallel workers read.
     let (_temp, path, engine) = test_table_setup_mt()?;
     let fixture = synthetic_fixture(Some(SYNTHETIC_ID), Operation::Equal);
     let properties = [("delta.feature.v2Checkpoint", "supported")];
@@ -598,8 +605,10 @@ async fn opaque_predicates_prune_the_same_sidecar_files_in_sequential_and_parall
             Filter::CaseInsensitiveEqual("alice").kernel_predicate(),
         ))
         .build()?;
+    // WHEN: the same scan runs through sequential and through parallel scan metadata.
     let mut sequential = collect_scan_paths(&scan, engine.clone(), false)?;
     let mut parallel = collect_scan_paths(&scan, engine, true)?;
+    // THEN: both keep the same two of the four files.
     sequential.sort();
     parallel.sort();
     assert_eq!(sequential.len(), 2);
@@ -615,9 +624,20 @@ async fn opaque_predicate_keeps_every_file_in_table_changes_and_incremental_scan
     let fixture = synthetic_fixture(Some(SYNTHETIC_ID), Operation::Equal);
     let properties = [("delta.enableChangeDataFeed", "true")];
     let snapshot = create_fixture(&path, engine.as_ref(), &fixture, &properties).await?;
-    // A table scan that requests the bounds skips two of the four files for this predicate.
     let predicate = Arc::new(Filter::CaseInsensitiveEqual("alice").kernel_predicate());
+    // GIVEN: a table scan that requests the bounds skips files for this predicate.
+    let stats =
+        StatsOptions::json_only().with_collation_stats(SYNTHETIC_ID, [column_name!("name")]);
+    let scan = snapshot
+        .clone()
+        .scan_builder()
+        .with_stats(stats)
+        .with_predicate(predicate.clone())
+        .build()?;
+    assert!(collect_scan_paths(&scan, engine.clone(), false)?.len() < fixture.files.len());
 
+    // WHEN: table changes and incremental scans run the same predicate.
+    // THEN: they read no bounds, so they keep every file.
     let changes = TableChanges::try_new(&path, engine.as_ref(), 0, None)?
         .into_scan_builder()
         .with_predicate(predicate.clone())
