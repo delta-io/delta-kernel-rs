@@ -1,17 +1,11 @@
-use std::io::{BufReader, Cursor};
 use std::sync::Arc;
 
-use bytes::Bytes;
 use derive_more::Constructor;
 use url::Url;
 
 use super::{put_bytes, read_files_arrow};
-use crate::arrow::json::ReaderBuilder;
-use crate::engine::arrow_data::ArrowEngineData;
-use crate::engine::arrow_utils::{
-    build_json_reorder_indices, fixup_json_read, json_arrow_schema, parse_json as arrow_parse_json,
-    to_json_bytes,
-};
+pub(super) use crate::engine::arrow_utils::file_read::json_batches as try_create_from_json;
+use crate::engine::arrow_utils::{parse_json as arrow_parse_json, to_json_bytes};
 use crate::engine_data::FilteredEngineData;
 use crate::object_store::DynObjectStore;
 use crate::schema::SchemaRef;
@@ -23,21 +17,6 @@ use crate::{
 #[derive(Constructor)]
 pub(crate) struct SyncJsonHandler {
     store: Option<Arc<DynObjectStore>>,
-}
-
-pub(super) fn try_create_from_json(
-    data: Bytes,
-    schema: SchemaRef,
-    _predicate: Option<PredicateRef>,
-    file_location: String,
-) -> KernelResult<impl KernelResultIterator<ArrowEngineData>> {
-    let json_schema = Arc::new(json_arrow_schema(&schema)?);
-    let reorder_indices = build_json_reorder_indices(&schema)?;
-    let json = ReaderBuilder::new(json_schema)
-        .with_coerce_primitive(true)
-        .build(BufReader::new(Cursor::new(data)))?
-        .map(move |data| fixup_json_read(data?, &reorder_indices, &file_location));
-    Ok(json)
 }
 
 impl JsonHandler for SyncJsonHandler {
@@ -91,6 +70,7 @@ mod tests {
     use crate::KernelError;
     use crate::arrow::array::{RecordBatch, StringArray};
     use crate::arrow::datatypes::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
+    use crate::engine::arrow_data::ArrowEngineData;
 
     // Helper function to create test data
     fn create_test_data(values: Vec<&str>) -> KernelResult<Box<dyn EngineData>> {

@@ -12,6 +12,8 @@
 
 use std::sync::Arc;
 
+#[cfg(feature = "arrow-engine")]
+pub mod files;
 pub mod json;
 pub mod parquet;
 pub mod storage;

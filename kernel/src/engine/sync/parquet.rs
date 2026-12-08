@@ -1,22 +1,14 @@
 use std::sync::Arc;
 
-use bytes::Bytes;
 use derive_more::Constructor;
 use url::Url;
 
 use super::{get_bytes, put_bytes, read_files_arrow};
-use crate::engine::arrow_conversion::TryFromArrow as _;
 use crate::engine::arrow_data::ArrowEngineData;
-use crate::engine::arrow_utils::{
-    RowIndexBuilder, fixup_parquet_read, ordering_needs_row_indexes, parquet_read_plan,
-    to_parquet_bytes,
-};
-use crate::engine::parquet_row_group_skipping::ParquetRowGroupSkipping;
-use crate::engine::{reader_options, writer_options};
+use crate::engine::arrow_utils::to_parquet_bytes;
+use crate::engine::writer_options;
 use crate::object_store::DynObjectStore;
-use crate::parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder};
-use crate::schema::{SchemaRef, StructType};
-use crate::utils::FoldWithOption as _;
+use crate::schema::SchemaRef;
 use crate::{
     EngineData, FileDataReadResultIterator, FileMeta, FileSize, KernelResult, KernelResultIterator,
     ParquetFooter, ParquetHandler, PredicateRef,
@@ -27,36 +19,7 @@ pub(crate) struct SyncParquetHandler {
     store: Option<Arc<DynObjectStore>>,
 }
 
-pub(super) fn try_create_from_parquet(
-    data: Bytes,
-    schema: SchemaRef,
-    predicate: Option<PredicateRef>,
-    file_location: String,
-) -> KernelResult<impl KernelResultIterator<ArrowEngineData>> {
-    let metadata = ArrowReaderMetadata::load(&data, reader_options())?;
-    let (requested_ordering, mask) = parquet_read_plan(&schema, &metadata)?;
-
-    let mut row_indexes = ordering_needs_row_indexes(&requested_ordering)
-        .then(|| RowIndexBuilder::new(metadata.metadata().row_groups()));
-
-    let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(data, metadata)
-        .fold_with(mask, ParquetRecordBatchReaderBuilder::with_projection)
-        .fold_with(predicate, |builder, predicate| {
-            builder.with_row_group_filter(predicate.as_ref(), row_indexes.as_mut())
-        });
-
-    let mut row_indexes = row_indexes.map(|rb| rb.build()).transpose()?;
-    let stream = builder.build()?;
-    Ok(stream.map(move |rbr| {
-        fixup_parquet_read(
-            rbr?,
-            &requested_ordering,
-            row_indexes.as_mut(),
-            Some(&file_location),
-            Some(&schema),
-        )
-    }))
-}
+pub(super) use crate::engine::arrow_utils::file_read::parquet_batches as try_create_from_parquet;
 
 impl ParquetHandler for SyncParquetHandler {
     fn read_parquet_files(
@@ -120,9 +83,7 @@ pub(super) fn parquet_footer(
     file: &FileMeta,
 ) -> KernelResult<ParquetFooter> {
     let data = get_bytes(store, &file.location)?;
-    let metadata = ArrowReaderMetadata::load(&data, reader_options())?;
-    let schema = Arc::new(StructType::try_from_arrow(metadata.schema().as_ref())?);
-    Ok(ParquetFooter { schema })
+    crate::engine::arrow_utils::file_read::parquet_footer(data)
 }
 
 #[cfg(test)]
@@ -138,6 +99,7 @@ mod tests {
     use crate::arrow::array::{Array, Int64Array, RecordBatch, StringArray};
     use crate::engine::arrow_conversion::TryIntoKernel as _;
     use crate::parquet::arrow::arrow_writer::ArrowWriter;
+    use crate::schema::StructType;
 
     fn test_data_iter() -> Box<dyn KernelResultIterator<Box<dyn EngineData>>> {
         let engine_data: Box<dyn EngineData> = Box::new(ArrowEngineData::new(

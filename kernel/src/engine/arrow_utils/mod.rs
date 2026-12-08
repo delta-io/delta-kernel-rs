@@ -1,7 +1,10 @@
 //! Some utilities for working with arrow data types
 
 pub(crate) mod apply_schema;
+#[cfg(any(test, feature = "test-utils", feature = "declarative-plans"))]
+pub(crate) mod file_read;
 pub(crate) mod file_type_validation;
+mod json_projection;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -15,6 +18,7 @@ use tracing::trace;
 
 use self::apply_schema::apply_schema_to_struct;
 use self::file_type_validation::validate_file_values_for_read;
+use self::json_projection::{JsonProjection, MIN_INPUT_BYTES};
 use crate::arrow::array::cast::AsArray;
 use crate::arrow::array::{
     Array as ArrowArray, ArrayRef as ArrowArrayRef, GenericListArray, GenericListViewArray,
@@ -1249,7 +1253,7 @@ pub fn fix_nested_null_masks(batch: StructArray) -> StructArray {
 
 /// Propagates parent null masks through a record batch's nested struct columns while preserving
 /// its schema and row count.
-#[cfg(all(feature = "declarative-plans", any(test, feature = "test-utils")))]
+#[cfg(feature = "declarative-plans")]
 pub(crate) fn fix_record_batch_nested_null_masks(batch: RecordBatch) -> KernelResult<RecordBatch> {
     if !batch
         .columns()
@@ -1404,6 +1408,48 @@ fn parse_json_struct(
 /// Decodes a single root struct per input string. A missing input is a JSON null for a nullable
 /// root and an empty object when decoding the top-level columns of a record batch.
 fn decode_with_arrow_json<'a>(
+    json_strings: impl Iterator<Item = Option<&'a str>> + Clone,
+    num_rows: usize,
+    root: ArrowField,
+) -> KernelResult<ArrowArrayRef> {
+    if !root.is_nullable()
+        || !json_strings
+            .clone()
+            .flatten()
+            .any(|s| s.len() >= MIN_INPUT_BYTES)
+    {
+        return decode_with_arrow_json_unprojected(json_strings, num_rows, root);
+    }
+    let Some(projection) = JsonProjection::try_new(&root) else {
+        return decode_with_arrow_json_unprojected(json_strings, num_rows, root);
+    };
+    let projected: Vec<_> = json_strings
+        .clone()
+        .map(|input| {
+            input.map(|input| {
+                projection
+                    .project(input)
+                    .map_or(Cow::Borrowed(input), Cow::Owned)
+            })
+        })
+        .collect();
+    if projected
+        .iter()
+        .flatten()
+        .any(|s| matches!(s, Cow::Owned(_)))
+        && let Ok(result) = decode_with_arrow_json_unprojected(
+            projected.iter().map(|s| s.as_deref()),
+            num_rows,
+            root.clone(),
+        )
+    {
+        return Ok(result);
+    }
+    // Projection may change error locations. Preserve Arrow's diagnostics on original input.
+    decode_with_arrow_json_unprojected(json_strings, num_rows, root)
+}
+
+fn decode_with_arrow_json_unprojected<'a>(
     json_strings: impl Iterator<Item = Option<&'a str>>,
     num_rows: usize,
     root: ArrowField,
@@ -1511,14 +1557,7 @@ impl<'a> SchemaTransform<'a> for StringifyFailureProneLeaves {
 /// [`MAP_ROOT_DEFAULT`]: crate::engine::arrow_conversion::MAP_ROOT_DEFAULT
 /// [`LIST_ARRAY_ROOT`]: crate::engine::arrow_conversion::LIST_ARRAY_ROOT
 /// [`arrow_conversion`]: crate::engine::arrow_conversion
-#[cfg(any(
-    test,
-    all(
-        feature = "test-utils",
-        feature = "declarative-plans",
-        feature = "default-engine-base"
-    )
-))]
+#[cfg(any(test, feature = "declarative-plans"))]
 pub(crate) fn coerce_columns_to_schema(
     columns: Vec<ArrowArrayRef>,
     target: &ArrowSchemaRef,
