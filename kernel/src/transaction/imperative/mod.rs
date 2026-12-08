@@ -692,7 +692,7 @@ mod tests {
     use crate::scan::log_replay::{
         FILE_CONSTANT_VALUES_NAME, PARTITION_VALUES_NAME, PATH_NAME, SIZE_NAME,
     };
-    use crate::schema::{MapType, StructField, column_name};
+    use crate::schema::{MapType, StructField, StructType, column_name, schema};
     use crate::table_configuration::TableConfiguration;
     use crate::table_properties::APPEND_ONLY;
     use crate::transaction::create_table::create_table;
@@ -726,11 +726,8 @@ mod tests {
         } else {
             add_files_schema.clone()
         };
-        let (schema, _) = build_add_action_projection(
-            &input_schema,
-            true,
-            UnaryExpressionOp::TO_JSON,
-        )?;
+        let (schema, _) =
+            build_add_action_projection(&input_schema, true, UnaryExpressionOp::TO_JSON)?;
         let field_names: Vec<_> = schema.fields().map(|f| f.name().as_str()).collect();
         let mut expected_field_names = vec![
             "path",
@@ -877,15 +874,14 @@ mod tests {
         #[case] stats_json_op: UnaryExpressionOp,
         #[case] expected_bound: &str,
     ) -> KernelResult<()> {
-        let patch = build_remove_struct_patch(
+        let remove = build_remove_action_projection(
             0,    /* commit_timestamp */
             true, /* data_change */
-            &[],  /* columns_to_drop */
-            true, /* coalesce_stats_with_parsed */
+            true, /* has_parsed_stats */
             stats_json_op,
             false, /* adaptive_metadata_enabled */
-        )?;
-        let expr = Arc::new(Expression::struct_from([Expression::struct_patch(patch)?]));
+        );
+        let expr = Arc::new(Expression::struct_from([remove]));
         let stats_parsed = StructField::nullable(
             STATS_PARSED_NAME,
             schema! { nullable MIN_VALUES: { nullable "ts": TIMESTAMP } },
@@ -923,7 +919,7 @@ mod tests {
         let commit_timestamp = 123;
         let remove = build_remove_action_projection(
             commit_timestamp,
-            true, /* data_change */
+            true,  /* data_change */
             false, /* has_parsed_stats */
             UnaryExpressionOp::TO_JSON,
             adaptive_metadata_enabled,
