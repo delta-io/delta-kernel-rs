@@ -431,13 +431,14 @@ fn commit(
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_app_id_versions_read_across_a_root_manifest_commit(
-    #[values(false, true)] remanifest_after: bool,
+    #[values(false, true)] second_manifest_commit: bool,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let (engine, _temp_dir, table_url, snapshot) =
         setup_adaptive_metadata_table("root_manifest_file_app_id_versions").await?;
 
     // The manifest commit's checkpoint action holds `app-1` and `app-2`, and the commit after it
-    // overrides `app-1`. With `remanifest_after`, a second manifest commit has to fold that in.
+    // overrides `app-1`. With `second_manifest_commit`, a second manifest commit has to fold that
+    // in.
     let v1 = commit(
         &engine,
         &table_url,
@@ -459,7 +460,7 @@ async fn test_app_id_versions_read_across_a_root_manifest_commit(
         |b| b.with_transaction_id("app-1", 6),
         false,
     )?;
-    if remanifest_after {
+    if second_manifest_commit {
         commit(&engine, &table_url, v3, |b| b, true)?;
     }
     let snapshot = Snapshot::builder_for(table_url.clone()).build(&engine)?;
@@ -482,14 +483,14 @@ async fn test_app_id_versions_read_across_a_root_manifest_commit(
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_domain_metadata_read_across_a_root_manifest_commit(
-    #[values(false, true)] remanifest_after: bool,
+    #[values(false, true)] second_manifest_commit: bool,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let (engine, _temp_dir, table_url, snapshot) =
         setup_adaptive_metadata_table("root_manifest_file_domain_metadata").await?;
 
     // The manifest commit's checkpoint action holds `domain.a` and `domain.b`; the commit after it
-    // updates `domain.a` and removes `domain.b`. With `remanifest_after`, a second manifest commit
-    // has to fold those in.
+    // updates `domain.a` and removes `domain.b`. With `second_manifest_commit`, a second manifest
+    // commit has to fold those in.
     let v1 = commit(
         &engine,
         &table_url,
@@ -509,7 +510,7 @@ async fn test_domain_metadata_read_across_a_root_manifest_commit(
             .with_domain_metadata_removed("domain.b")
     };
     let v3 = commit(&engine, &table_url, v2, update_a_remove_b, false)?;
-    if remanifest_after {
+    if second_manifest_commit {
         commit(&engine, &table_url, v3, |b| b, true)?;
     }
     let snapshot = Snapshot::builder_for(table_url.clone()).build(&engine)?;
