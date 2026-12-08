@@ -43,6 +43,7 @@ pub use state::{DomainMetadataState, FileStatsState, SetTransactionState};
 #[allow(unused)]
 pub(crate) use writer::try_write_crc_file;
 
+use crate::action_reconciliation::calculate_transaction_expiration_timestamp;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::LastManifestCommit;
 use crate::actions::{Add, DomainMetadata, Metadata, Protocol, SetTransaction};
@@ -160,6 +161,22 @@ impl Crc {
         };
         crc.validate()?;
         Ok(crc)
+    }
+
+    /// Drops the set transactions that have expired under the table's
+    /// `delta.setTransactionRetentionDuration`, as a checkpoint does. A transaction expires when
+    /// its `lastUpdated` is at or before the cutoff, or missing, as in Delta's
+    /// `InMemoryLogReplay.getTransactions`. Call it after merging a delta, so that an expired
+    /// newest transaction still replaces an older one.
+    pub(crate) fn drop_expired_set_transactions(mut self) -> KernelResult<Self> {
+        let cutoff =
+            calculate_transaction_expiration_timestamp(&self.metadata.parse_table_properties())?;
+        if let Some(cutoff) = cutoff {
+            let (SetTransactionState::Complete(transactions)
+            | SetTransactionState::Partial(transactions)) = &mut self.set_transaction_state;
+            transactions.retain(|_, txn| txn.last_updated.is_some_and(|updated| updated > cutoff));
+        }
+        Ok(self)
     }
 
     /// Returns absolute file-level statistics only if `file_stats_state` is `Complete`.

@@ -274,6 +274,7 @@ enum Op {
         version: u64,
         protocol: Protocol,
         metadata: Metadata,
+        actions: Vec<serde_json::Value>,
     },
     Commit {
         version: u64,
@@ -302,11 +303,23 @@ impl CrcReadTest {
         Self { ops: vec![] }
     }
 
-    fn v2_checkpoint(mut self, version: u64, protocol: Protocol, metadata: Metadata) -> Self {
+    fn v2_checkpoint(self, version: u64, protocol: Protocol, metadata: Metadata) -> Self {
+        self.v2_checkpoint_with_actions(version, protocol, metadata, [])
+    }
+
+    /// Write a V2 checkpoint that also holds `actions`, such as the live Add actions.
+    fn v2_checkpoint_with_actions(
+        mut self,
+        version: u64,
+        protocol: Protocol,
+        metadata: Metadata,
+        actions: impl IntoIterator<Item = serde_json::Value>,
+    ) -> Self {
         self.ops.push(Op::V2Checkpoint {
             version,
             protocol,
             metadata,
+            actions: actions.into_iter().collect(),
         });
         self
     }
@@ -445,15 +458,17 @@ impl CrcReadTest {
                     version,
                     protocol: p,
                     metadata: m,
+                    actions,
                 } => {
                     const V2_CKPT_SUFFIX: &str =
                         "checkpoint.00000000-0000-0000-0000-000000000000.json";
-                    let content = format!(
-                        "{}\n{}\n{}",
-                        protocol(p),
-                        metadata(m),
-                        json!({"checkpointMetadata": {"version": 2}})
-                    );
+                    let content = [protocol(p), metadata(m)]
+                        .into_iter()
+                        .chain(actions)
+                        .chain([json!({"checkpointMetadata": {"version": 2}})])
+                        .map(|action| action.to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n");
                     put(&store, version, V2_CKPT_SUFFIX, &content).await;
                 }
             }
@@ -1338,6 +1353,131 @@ async fn test_txn_newer_commit_wins_over_older_commit_for_same_app() {
     let map = crc.set_transaction_state.expect_complete();
     assert_eq!(map["app"].version, 42);
     assert_eq!(map["app"].last_updated, Some(999));
+}
+
+const EXPIRED_TXN_TIMESTAMP: Option<i64> = Some(1_700_000_000_000);
+
+fn fresh_txn_timestamp() -> Option<i64> {
+    Some(crate::utils::current_time_ms().unwrap() - 1000)
+}
+
+/// Metadata whose transactions expire after a day.
+fn metadata_txn_retention() -> Metadata {
+    Metadata::new_unchecked(
+        "ttt",
+        None,
+        None,
+        Format::default(),
+        SCHEMA_STRING,
+        vec![],
+        Some(1587968585495),
+        HashMap::from([(
+            "delta.setTransactionRetentionDuration".to_string(),
+            "interval 1 days".to_string(),
+        )]),
+    )
+}
+
+fn create_txn_retention_table_actions() -> Vec<Value> {
+    vec![
+        commit_info("CREATE", None),
+        protocol(protocol_a()),
+        metadata(metadata_txn_retention()),
+    ]
+}
+
+/// One fresh transaction, one expired, one without `lastUpdated`, and one fresh one that
+/// [`expiring_tail_txns`] replaces with an expired one.
+fn expiring_txns() -> [Value; 4] {
+    [
+        set_txn("fresh", 1, fresh_txn_timestamp()),
+        set_txn("expired", 1, EXPIRED_TXN_TIMESTAMP),
+        set_txn("no-timestamp", 1, None),
+        set_txn("expired-newest", 1, fresh_txn_timestamp()),
+    ]
+}
+
+fn expiring_tail_txns() -> [Value; 3] {
+    [
+        commit_info("WRITE", None),
+        set_txn("expired-newest", 2, EXPIRED_TXN_TIMESTAMP),
+        set_txn("new", 1, fresh_txn_timestamp()),
+    ]
+}
+
+fn sorted_app_ids(crc: &Crc) -> Vec<&str> {
+    let (SetTransactionState::Complete(txns) | SetTransactionState::Partial(txns)) =
+        &crc.set_transaction_state;
+    let mut app_ids: Vec<_> = txns.keys().map(String::as_str).collect();
+    app_ids.sort();
+    app_ids
+}
+
+/// Advancing a base drops the expired transactions of the base and of the tail, after merging, so
+/// an expired newest transaction still replaces the base's.
+#[tokio::test]
+async fn test_txn_expired_after_advancing_base() {
+    let base = Crc {
+        metadata: metadata_txn_retention(),
+        ..crc_with_dm_and_txn_states(
+            DomainMetadataState::Complete(HashMap::new()),
+            SetTransactionState::Complete(HashMap::from([
+                txn_entry("fresh", 1, fresh_txn_timestamp()),
+                txn_entry("expired", 1, EXPIRED_TXN_TIMESTAMP),
+                txn_entry("no-timestamp", 1, None),
+                txn_entry("expired-newest", 1, fresh_txn_timestamp()),
+            ])),
+        )
+    };
+    let crc = CrcReadTest::new()
+        .commit(0, create_txn_retention_table_actions())
+        .commit(1, expiring_tail_txns())
+        .build()
+        .await
+        .incrementally_build_crc(&base)
+        .unwrap();
+    assert_eq!(sorted_app_ids(&crc), ["fresh", "new"]);
+}
+
+/// A CRC written from a full replay or from a checkpoint, with or without a tail, drops expired
+/// transactions.
+#[rstest]
+#[tokio::test]
+async fn test_write_checksum_drops_expired_txns(
+    #[values(false, true)] from_checkpoint: bool,
+    #[values(false, true)] with_tail: bool,
+) {
+    let mut test = CrcReadTest::new()
+        .commit(0, create_txn_retention_table_actions())
+        .commit(
+            1,
+            [commit_info("WRITE", None)]
+                .into_iter()
+                .chain(expiring_txns()),
+        );
+    if from_checkpoint {
+        test = test.v2_checkpoint_with_actions(
+            1,
+            protocol_a(),
+            metadata_txn_retention(),
+            expiring_txns(),
+        );
+    }
+    if with_tail {
+        test = test.commit(2, expiring_tail_txns());
+    }
+    let built = test.build().await;
+
+    let snapshot = built.snapshot_latest_with_replay(IncrementalReplay::Unlimited);
+    snapshot.write_checksum(&built.engine).unwrap();
+
+    let written = built.read_crc_at(snapshot.version()).unwrap();
+    let expected: &[&str] = if with_tail {
+        &["fresh", "new"]
+    } else {
+        &["expired-newest", "fresh"]
+    };
+    assert_eq!(sorted_app_ids(&written), expected);
 }
 
 // === File stats (in-memory base) ===
