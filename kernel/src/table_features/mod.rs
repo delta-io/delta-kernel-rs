@@ -212,8 +212,10 @@ pub(crate) enum TableFeature {
     #[serde(rename = "geospatial")]
     GeospatialType,
 
+    /// A feature this kernel does not recognize, holding the name as written in the protocol.
+    /// `transparent` makes `as_ref()` return that name rather than the variant name.
     #[serde(untagged)]
-    #[strum(default)]
+    #[strum(default, transparent)]
     Unknown(String),
 }
 
@@ -1209,6 +1211,18 @@ mod tests {
         assert_eq!(&typed_reader, mixed_reader);
         assert_eq!(typed_writer.len(), 3);
         assert_eq!(&typed_writer, mixed_writer);
+    }
+
+    #[rstest]
+    #[case::writer_compat_v3("icebergWriterCompatV3")]
+    #[case::writer_compat_v1("icebergWriterCompatV1")]
+    #[case::variant_name("unknown")]
+    #[case::empty("")]
+    fn test_unknown_feature_name_round_trips(#[case] name: &str) {
+        let feature = TableFeature::from(name);
+        assert_eq!(feature, TableFeature::unknown(name));
+        assert_eq!(feature.as_ref(), name);
+        assert_eq!(feature.to_string(), name);
     }
 
     /// Expected outcome of `ensure_table_can_be_read` for a given protocol: either readable,
