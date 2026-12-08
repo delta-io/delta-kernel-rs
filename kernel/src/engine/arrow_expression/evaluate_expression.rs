@@ -2,7 +2,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Display;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use chrono::Utc;
 use itertools::Itertools;
@@ -28,18 +28,22 @@ use crate::arrow::compute::{
     is_not_null, is_null, not, or_kleene, take,
 };
 use crate::arrow::datatypes::{
-    DataType as ArrowDataType, Field as ArrowField, Fields as ArrowFields, IntervalUnit,
+    DataType as ArrowDataType, Field as ArrowField, FieldRef, Fields as ArrowFields, IntervalUnit,
     Schema as ArrowSchema, TimeUnit,
 };
 use crate::arrow::error::ArrowError;
 use crate::arrow::json::StructMode;
-use crate::arrow::json::writer::{EncoderOptions, make_encoder};
+use crate::arrow::json::writer::{
+    Encoder, EncoderFactory, EncoderOptions, NullableEncoder, make_encoder,
+};
 use crate::delta_kernel_derive::internal_api;
 use crate::engine::arrow_conversion::{LIST_ARRAY_ROOT, TryFromKernel, TryIntoArrow};
 use crate::engine::arrow_expression::opaque::{
     ArrowOpaqueExpressionOpAdaptor, ArrowOpaquePredicateOpAdaptor,
 };
-use crate::engine::arrow_utils::{list_type_with_element, parse_json_to_struct, prim_array_cmp};
+use crate::engine::arrow_utils::{
+    NullMapPlaceholderEncoder, list_type_with_element, parse_json_to_struct, prim_array_cmp,
+};
 use crate::engine::ensure_data_types::{ValidationMode, ensure_data_types};
 use crate::error::{KernelError, KernelResult};
 use crate::expressions::{
@@ -1184,14 +1188,18 @@ fn encode_struct_json(
                 struct_array.fields().iter().cloned().collect_vec(),
                 true,
             ));
-            let timestamp_formats = if full_precision {
-                STATS_TIMESTAMP_MICROS_FORMATS
+            let (options, timestamp_formats) = if full_precision {
+                // Explicit map nulls keep a present key distinguishable from an absent one.
+                (
+                    EncoderOptions::default()
+                        .with_explicit_nulls(true)
+                        .with_encoder_factory(Arc::new(FullPrecisionEncoderFactory)),
+                    STATS_TIMESTAMP_MICROS_FORMATS,
+                )
             } else {
-                STATS_TIMESTAMP_MILLIS_FORMATS
+                (EncoderOptions::default(), STATS_TIMESTAMP_MILLIS_FORMATS)
             };
-            let options = EncoderOptions::default()
-                // Dropping null-valued map entries makes their keys unrecoverable on decode.
-                .with_explicit_nulls(full_precision)
+            let options = options
                 .with_struct_mode(StructMode::ObjectOnly)
                 .with_timestamp_format(timestamp_formats.ntz.to_string())
                 .with_timestamp_tz_format(timestamp_formats.tz.to_string());
@@ -1231,6 +1239,68 @@ fn encode_struct_json(
             "TO_JSON can only be applied to struct arrays, got {:?}",
             array_ref.data_type()
         ))),
+    }
+}
+
+#[derive(Debug)]
+struct FullPrecisionEncoderFactory;
+
+impl EncoderFactory for FullPrecisionEncoderFactory {
+    fn make_default_encoder<'a>(
+        &self,
+        field: &'a FieldRef,
+        array: &'a dyn Array,
+        _options: &'a EncoderOptions,
+    ) -> Result<Option<NullableEncoder<'a>>, ArrowError> {
+        // JSON numbers cannot represent infinities or NaN. ParseJson accepts them as strings.
+        let encoder: Box<dyn Encoder + 'a> = match array.data_type() {
+            ArrowDataType::Float32 => Box::new(JsonFloatEncoder::new(
+                field,
+                array,
+                array.as_primitive::<Float32Type>().values(),
+            )?),
+            ArrowDataType::Float64 => Box::new(JsonFloatEncoder::new(
+                field,
+                array,
+                array.as_primitive::<Float64Type>().values(),
+            )?),
+            // As in the commit writer, a null map never needs its keys to be JSON strings.
+            ArrowDataType::Map(_, _) if array.null_count() == array.len() => {
+                Box::new(NullMapPlaceholderEncoder)
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(NullableEncoder::new(encoder, array.nulls().cloned())))
+    }
+}
+
+struct JsonFloatEncoder<'a, T> {
+    values: &'a [T],
+    finite: NullableEncoder<'a>,
+}
+
+impl<'a, T> JsonFloatEncoder<'a, T> {
+    fn new(field: &'a FieldRef, array: &'a dyn Array, values: &'a [T]) -> Result<Self, ArrowError> {
+        static OPTIONS: LazyLock<EncoderOptions> = LazyLock::new(EncoderOptions::default);
+        Ok(Self {
+            values,
+            finite: make_encoder(field, array, &OPTIONS)?,
+        })
+    }
+}
+
+impl<T: Copy + Into<f64>> Encoder for JsonFloatEncoder<'_, T> {
+    fn encode(&mut self, index: usize, out: &mut Vec<u8>) {
+        let value = self.values[index].into();
+        if value.is_finite() {
+            self.finite.encode(index, out);
+        } else if value.is_nan() {
+            out.extend_from_slice(br#""NaN""#);
+        } else if value.is_sign_negative() {
+            out.extend_from_slice(br#""-Infinity""#);
+        } else {
+            out.extend_from_slice(br#""Infinity""#);
+        }
     }
 }
 

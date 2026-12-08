@@ -1642,7 +1642,7 @@ impl EncoderFactory for NullValueMapEncoderFactory {
 }
 
 // Every row is null, so the JSON writer uses the null buffer without calling this placeholder.
-struct NullMapPlaceholderEncoder;
+pub(super) struct NullMapPlaceholderEncoder;
 
 impl Encoder for NullMapPlaceholderEncoder {
     fn encode(&mut self, _idx: usize, out: &mut Vec<u8>) {
