@@ -867,8 +867,8 @@ mod tests {
         /// Whether the computed action keeps the existing sidecars as they are. When `false`, it
         /// has no sidecars and their entries are inline.
         sidecars_kept: bool,
-        /// Whether `compute_checkpoint_action` reads the existing sidecars. When `false`, the
-        /// sidecars point at files that were never written, so a read fails the test.
+        /// Whether `compute_checkpoint_action` may read the existing sidecars. When `false`, they
+        /// are [`missing_sidecar`]s, so a read fails the test.
         sidecars_read: bool,
     }
 
@@ -880,7 +880,8 @@ mod tests {
 
     /// The row for a kind that a case doesn't change (see [`Changed`]). It has one inline entry
     /// and one entry in a sidecar. Nothing is logged before or after the action and nothing
-    /// changes, so both entries keep their `EXISTING` values.
+    /// changes, so the inline entry keeps its `EXISTING` value and the sidecar is kept without
+    /// being read.
     const UNTOUCHED: SidecarRow = SidecarRow {
         before: &[],
         inline: &["untouched"],
@@ -894,7 +895,8 @@ mod tests {
 
     /// The row that most cases start from with `..BASE`, overriding only the fields they test.
     /// `inline` is stored inline, and `kept` and `spilled` share one sidecar. Nothing is logged
-    /// before or after the action and nothing changes, so every entry keeps its `EXISTING` value.
+    /// before or after the action and nothing changes, so `inline` keeps its `EXISTING` value and
+    /// the sidecar is kept without being read.
     const BASE: SidecarRow = SidecarRow {
         before: &[],
         inline: &["inline"],
@@ -907,8 +909,7 @@ mod tests {
     };
 
     /// The `T` side of a row: the action's sidecars, the lines logged before the action, the
-    /// entries logged after it, and this transaction's changes. Sidecars that must not be read
-    /// point at files that were never written.
+    /// entries logged after it, and this transaction's changes.
     struct KindSetup<T> {
         sidecars: Vec<Sidecar>,
         before: Vec<String>,
