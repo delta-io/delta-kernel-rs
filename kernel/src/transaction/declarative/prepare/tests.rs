@@ -13,6 +13,7 @@ use crate::engine::arrow_data::EngineDataArrowExt;
 use crate::engine::sync::SyncEngine;
 use crate::engine::sync::plan::{ScopedSyncPlanExecutor, SyncPlanExecutor};
 use crate::expressions::{ArrayData, DecimalData, MapData, Predicate, StructData};
+use crate::metrics::MetricEvent;
 use crate::plans::{Operation, PlanExecutor};
 use crate::row_tracking::{ROW_TRACKING_DOMAIN_NAME, parse_row_tracking_high_water_mark};
 use crate::scan::log_replay::scan_row_schema_with_parsed_columns;
@@ -22,7 +23,10 @@ use crate::transaction::create_table::create_table;
 use crate::transaction::declarative::test_utils::{
     StagedAction, Stats, add_with_stats, make_ref, stage_rows,
 };
-use crate::unit_test_utils::{assert_result_error_with_message, load_test_table};
+use crate::unit_test_utils::{
+    CapturingReporter, assert_result_error_with_message, install_thread_local_metrics_reporter,
+    load_test_table,
+};
 
 fn action_batches(
     executor: &ScopedSyncPlanExecutor,
@@ -50,6 +54,19 @@ fn action_batches(
         .execute_op(Operation::QueryPlan(plan))?
         .into_data()?
         .map(|batch| batch?.try_into_record_batch())
+        .collect()
+}
+
+fn domain_loads(reporter: &CapturingReporter) -> Vec<(bool, u64)> {
+    reporter
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            MetricEvent::DomainMetadataLoadSuccess(load) => {
+                Some((load.from_cache, load.num_domains_returned))
+            }
+            _ => None,
+        })
         .collect()
 }
 
@@ -287,6 +304,8 @@ fn assembles_create_actions_with_commit_info_first(
     #[case] watermark: i64,
     #[case] expected_adds: &[&str],
 ) -> Result<()> {
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
     // GIVEN: A row-tracking create transaction stages add relations with matching schemas.
     let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
     let engine = SyncEngine::new();
@@ -325,6 +344,7 @@ fn assembles_create_actions_with_commit_info_first(
         txn.validate_precommit(&executor, None)?.total_add_records,
     )?;
     // THEN: CommitInfo comes first, adds preserve their stats, and row ID ranges are contiguous.
+    assert!(domain_loads(&reporter).is_empty());
     assert_eq!(batches.actions.len(), 2);
     assert_eq!(batches.domain_metadata_changes.len(), 1);
     assert_eq!(
@@ -585,7 +605,10 @@ fn assembles_domain_tombstones_and_preserves_remove_metadata(
     #[values(false, true)] add_file: bool,
     #[values(false, true)] with_parsed_stats: bool,
     #[values(false, true)] empty_add_relation: bool,
+    #[values(false, true)] checkpoint_base: bool,
 ) -> Result<()> {
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
     // GIVEN: A table has a reserved row ID range and user domain metadata to remove.
     let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
     let engine = SyncEngine::new();
@@ -597,19 +620,32 @@ fn assembles_domain_tombstones_and_preserves_remove_metadata(
         true,
     )
     .with_table_properties([("delta.enableRowTracking", "true")])
-    .with_domain_metadata("app.config", "previous")
+    .with_domain_metadata("app.config", "initial")
+    .with_domain_metadata("app.deleted", "initial")
+    .with_domain_metadata("app.kept", "untouched")
     .build(&engine, Box::new(FileSystemCommitter::new()))?
     .commit(&engine)?
     .unwrap_post_commit_snapshot();
+    if checkpoint_base {
+        snapshot.checkpoint(&engine, None)?;
+    }
     let snapshot = snapshot
         .update_table(UpdateTableOperation::Write, "test-engine", false)
+        .with_domain_metadata("app.config", "previous")
+        .with_domain_metadata_removed("app.deleted")
         .build(&engine, Box::new(FileSystemCommitter::new()))?
         .with_row_tracking_high_water_mark(19)?
         .commit(&engine)?
         .unwrap_post_commit_snapshot();
+    let snapshot = if checkpoint_base {
+        crate::Snapshot::builder_for(snapshot.table_root()).build(&engine)?
+    } else {
+        snapshot
+    };
     let mut txn = snapshot
         .update_table(UpdateTableOperation::Write, "test-engine", false)
         .with_domain_metadata_removed("app.config")
+        .with_domain_metadata_removed("app.deleted")
         .with_domain_metadata_removed("app.missing")
         .with_execution_mode::<Declarative>()
         .build(&engine, Box::new(FileSystemCommitter::new()))?;
@@ -654,6 +690,7 @@ fn assembles_domain_tombstones_and_preserves_remove_metadata(
 
     // WHEN: A remove, optional add, and optional empty add relation are prepared with domain
     // removals.
+    let setup_loads = domain_loads(&reporter).len();
     let batches = txn.assemble_commit_batches(
         &engine,
         &executor,
@@ -662,6 +699,10 @@ fn assembles_domain_tombstones_and_preserves_remove_metadata(
         txn.validate_precommit(&executor, None)?.total_add_records,
     )?;
     // THEN: Domain tombstones and removes preserve their metadata and adds use fresh row IDs.
+    assert_eq!(
+        &domain_loads(&reporter)[setup_loads..],
+        &[(!checkpoint_base, 3)]
+    );
     assert_eq!(batches.actions.len(), 2);
     assert_eq!(
         batches.domain_metadata_changes.len(),
@@ -770,5 +811,67 @@ fn assembles_domain_tombstones_and_preserves_remove_metadata(
             &["domain", "configuration", "removed"],
         )?
     );
+    Ok(())
+}
+
+#[rstest]
+#[case::no_domain_read(None)]
+#[case::watermark_too_low(Some(18))]
+#[case::watermark_advanced(Some(20))]
+fn supplied_watermark_without_adds_uses_the_snapshot(#[case] provided: Option<i64>) -> Result<()> {
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
+    // GIVEN: The snapshot has a reserved row-ID range and the next transaction adds no files.
+    let dir = tempfile::tempdir().map_err(KernelError::from)?;
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let snapshot = create_table(
+        dir.path().to_string_lossy(),
+        schema_ref! { nullable "id": LONG },
+        "test",
+        true,
+    )
+    .with_table_properties([("delta.enableRowTracking", "true")])
+    .build(&engine, Box::new(FileSystemCommitter::new()))?
+    .commit(&engine)?
+    .unwrap_post_commit_snapshot();
+    let snapshot = snapshot
+        .update_table(UpdateTableOperation::Write, "test", false)
+        .build(&engine, Box::new(FileSystemCommitter::new()))?
+        .with_row_tracking_high_water_mark(19)?
+        .commit(&engine)?
+        .unwrap_post_commit_snapshot();
+    let mut txn = snapshot
+        .update_table(UpdateTableOperation::Write, "test", false)
+        .with_execution_mode::<Declarative>()
+        .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    if let Some(value) = provided {
+        txn = txn.with_row_tracking_high_water_mark(value)?;
+    }
+
+    // WHEN: The transaction prepares its domain actions.
+    let setup_loads = domain_loads(&reporter).len();
+    let result = txn.assemble_commit_batches(
+        &engine,
+        &executor,
+        &txn.prepare_nonfile_actions(&engine)?,
+        txn.validate_file_actions(&executor)?,
+    );
+
+    // THEN: Only an explicit watermark requires a read, and it cannot shrink the reserved range.
+    assert_eq!(
+        domain_loads(&reporter).len() - setup_loads,
+        usize::from(provided.is_some())
+    );
+    match provided {
+        Some(value) if value < 19 => {
+            assert_result_error_with_message(result, "cannot be less than the calculated value 19");
+        }
+        Some(value) => {
+            let domain = DomainMetadata::try_from(RowTrackingDomainMetadata::new(value))?;
+            assert_eq!(result?.domain_metadata_changes, [domain]);
+        }
+        None => assert!(result?.domain_metadata_changes.is_empty()),
+    }
     Ok(())
 }

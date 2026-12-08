@@ -16,7 +16,10 @@ use crate::expressions::{
     Expression, Scalar, TryFromStructRows, UnaryExpressionOp, col, column_name, lit, null_lit,
 };
 use crate::plans::{PlanBuilder, RelationRef, ScopedPlanExecutor};
-use crate::row_tracking::{ROW_TRACKING_INITIAL_HIGH_WATER_MARK, RowTrackingDomainMetadata};
+use crate::row_tracking::{
+    ROW_TRACKING_DOMAIN_NAME, ROW_TRACKING_INITIAL_HIGH_WATER_MARK, RowTrackingDomainMetadata,
+    parse_row_tracking_high_water_mark,
+};
 use crate::scan::log_replay::STATS_PARSED_NAME;
 use crate::schema::{
     DataType, SchemaRef, SchemaStructPatchBuilder, StructField, StructType, ToSchema as _,
@@ -40,7 +43,7 @@ impl<S> Transaction<S, Declarative> {
     /// Retains the ordered action relations and returns their domain metadata changes.
     pub(super) fn assemble_commit_batches(
         &self,
-        engine: &dyn Engine,
+        _engine: &dyn Engine,
         executor: &dyn ScopedPlanExecutor,
         nonfile: &NonfileCommitActions,
         dv_matches: Option<PlanBuilder>,
@@ -51,9 +54,27 @@ impl<S> Transaction<S, Declarative> {
                 "Declarative adaptive metadata actions",
             ));
         }
-        // Prepare row tracking metadata
-        let row_tracking_info =
-            self.prepare_row_tracking(engine, total_add_records, nonfile.commit_version)?;
+        let needs_watermark =
+            total_add_records.is_some() || self.provided_row_tracking_high_water_mark.is_some();
+        let existing_domains = match &self.read_snapshot_opt {
+            Some(snapshot) if needs_watermark || !self.user_domain_removals.is_empty() => {
+                snapshot.read_active_domains(executor, self.correlation_id.as_deref())?
+            }
+            _ => Default::default(),
+        };
+        let existing_watermark = if needs_watermark {
+            existing_domains
+                .get(ROW_TRACKING_DOMAIN_NAME)
+                .map(|domain| parse_row_tracking_high_water_mark(domain.configuration()))
+                .transpose()?
+        } else {
+            None
+        };
+        let row_tracking_info = self.prepare_row_tracking(
+            existing_watermark,
+            total_add_records,
+            nonfile.commit_version,
+        )?;
 
         // Convert all staged changes into action relations
         let mut action_plans = Vec::new();
@@ -72,9 +93,10 @@ impl<S> Transaction<S, Declarative> {
                 self.data_change,
             )?);
         }
-        let domain_metadata_changes = self.generate_domain_metadata_actions(
-            engine,
+        let domain_metadata_changes = self.domain_metadata_actions(
             row_tracking_info.map(|info| info.watermark),
+            existing_watermark,
+            &existing_domains,
         )?;
         action_plans.extend([
             actions_as_values(PROTOCOL_NAME, nonfile.protocol.clone())?,
@@ -137,7 +159,7 @@ impl<S> Transaction<S, Declarative> {
 
     fn prepare_row_tracking(
         &self,
-        engine: &dyn Engine,
+        existing_watermark: Option<i64>,
         total_add_records: Option<i64>,
         commit_version: Version,
     ) -> KernelResult<Option<RowTrackingInfo>> {
@@ -156,10 +178,7 @@ impl<S> Transaction<S, Declarative> {
         } else {
             return Ok(None);
         };
-        // TODO: Read domain metadata through declarative plans instead of imperative helper
-        let watermark = self
-            .read_row_tracking_high_water_mark(engine)?
-            .unwrap_or(ROW_TRACKING_INITIAL_HIGH_WATER_MARK);
+        let watermark = existing_watermark.unwrap_or(ROW_TRACKING_INITIAL_HIGH_WATER_MARK);
         let first_row_id = watermark.checked_add(1).ok_or_else(row_id_overflow)?;
         let new_watermark = watermark
             .checked_add(num_records)

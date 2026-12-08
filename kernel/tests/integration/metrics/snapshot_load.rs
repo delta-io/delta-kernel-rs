@@ -787,7 +787,12 @@ async fn write_transaction_loads_domain_metadata_internally(
         reporter.domain_metadata_cache_hits.get(),
         2 * with_crc as u64
     );
-    assert_eq!(reporter.domain_metadata_domains_returned.get(), 2);
+    // Clustering reads one domain. The declarative append loads all three active domains.
+    let append_domains = if txn_mode.uses_relations() { 3 } else { 1 };
+    assert_eq!(
+        reporter.domain_metadata_domains_returned.get(),
+        1 + append_domains
+    );
 
     Ok(())
 }

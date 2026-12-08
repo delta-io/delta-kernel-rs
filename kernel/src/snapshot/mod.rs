@@ -26,7 +26,7 @@ use crate::actions::set_transaction::SetTransactionScanner;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::visitors::SetTransactionMap;
 #[cfg(feature = "declarative-plans")]
-use crate::actions::{ADD_NAME, REMOVE_NAME};
+use crate::actions::{ADD_NAME, DOMAIN_METADATA_NAME, REMOVE_NAME};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::{CheckpointAction, LastManifestCommit};
 use crate::actions::{DomainMetadata, INTERNAL_DOMAIN_PREFIX, LOG_DOMAIN_METADATA_SCHEMA};
@@ -46,7 +46,7 @@ use crate::crc::{
 };
 use crate::expressions::ColumnName;
 #[cfg(feature = "declarative-plans")]
-use crate::expressions::lit;
+use crate::expressions::{col, lit};
 use crate::incremental_scan::IncrementalScanBuilder;
 use crate::log_replay::ActionsBatch;
 #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -66,11 +66,13 @@ use crate::metrics::{
 };
 use crate::path::ParsedLogPath;
 #[cfg(feature = "declarative-plans")]
-use crate::plans::{PlanBuilder, PlanExecutorExt};
+use crate::plans::{PlanBuilder, PlanExecutor, PlanExecutorExt};
 use crate::row_tracking::{ROW_TRACKING_DOMAIN_NAME, parse_row_tracking_high_water_mark};
 use crate::scan::ScanBuilder;
 #[cfg(feature = "declarative-plans")]
 use crate::scan::StatsOptions;
+#[cfg(feature = "declarative-plans")]
+use crate::schema::ToSchema as _;
 use crate::schema::{GeneratedColumn, SchemaRef};
 use crate::table_configuration::{InCommitTimestampEnablement, TableConfiguration};
 use crate::table_features::{Operation, TableFeature, physical_to_logical_column_name_and_type};
@@ -1289,6 +1291,52 @@ impl Snapshot {
         self.get_domain_metadata_internal(CLUSTERING_DOMAIN_NAME, engine, correlation_id)
     }
 
+    /// Reads all active domains for a declarative transaction at this snapshot.
+    #[cfg(feature = "declarative-plans")]
+    #[instrument(
+        parent = &self.span,
+        name = DOMAIN_METADATA_LOADED_SPAN,
+        skip_all,
+        err,
+        fields(report, operation_id = %MetricId::new(), correlation_id = correlation_id.unwrap_or(""), from_cache, num_domains_returned)
+    )]
+    pub(crate) fn read_active_domains(
+        &self,
+        executor: &dyn PlanExecutor,
+        correlation_id: Option<&str>,
+    ) -> KernelResult<DomainMetadataMap> {
+        if let Some(crc) = self.crc_at_version()
+            && let DomainMetadataState::Complete(domains) = &crc.domain_metadata_state
+        {
+            record_domain_metadata_load(true, domains.len());
+            return Ok(domains.clone());
+        }
+
+        let actions = ActionSet {
+            domain_metadata: true,
+            ..Default::default()
+        };
+        let plan = MetadataPlanner::new(
+            self.log_segment(),
+            actions,
+            /* use_compactions */ false,
+        )
+        .replay()?
+        .project(
+            col!(DOMAIN_METADATA_NAME),
+            DomainMetadata::schema_ref().clone(),
+        )?
+        .build()?;
+        let rows: Vec<DomainMetadata> = executor.execute_plan_into(plan)?;
+        let domains: DomainMetadataMap = rows
+            .into_iter()
+            .filter(|domain| !domain.is_removed())
+            .map(|domain| (domain.domain().to_owned(), domain))
+            .collect();
+        record_domain_metadata_load(false, domains.len());
+        Ok(domains)
+    }
+
     /// Load domain metadata: if Complete in the CRC, answer from the cache; else if every
     /// requested domain is in a Partial cache, also answer from the cache; else if a stale Complete
     /// CRC no older than an AMT checkpoint action is held, scan only the commits after it and
@@ -1308,12 +1356,6 @@ impl Snapshot {
         domains: Option<&HashSet<&str>>,
         correlation_id: Option<&str>,
     ) -> KernelResult<DomainMetadataMap> {
-        fn record_metric(from_cache: bool, num_domains_returned: usize) {
-            let span = tracing::Span::current();
-            span.record("from_cache", from_cache);
-            span.record("num_domains_returned", num_domains_returned as u64);
-        }
-
         // Fast path: serve from CRC if it tracks domain metadata at this version.
         if let Some(crc) = self.crc_at_version() {
             match &crc.domain_metadata_state {
@@ -1328,7 +1370,7 @@ impl Snapshot {
                             .filter_map(|&k| map.get(k).map(|v| (k.to_string(), v.clone())))
                             .collect(),
                     };
-                    record_metric(true, hits.len());
+                    record_domain_metadata_load(true, hits.len());
                     return Ok(hits);
                 }
                 DomainMetadataState::Partial(map) => {
@@ -1344,7 +1386,7 @@ impl Snapshot {
                             .map(|&k| map.get(k).map(|v| (k.to_string(), v.clone())))
                             .collect();
                         if let Some(hits) = hits {
-                            record_metric(true, hits.len());
+                            record_domain_metadata_load(true, hits.len());
                             return Ok(hits);
                         }
                     }
@@ -1375,7 +1417,7 @@ impl Snapshot {
             //       cache hit nor a full replay, yet `from_cache = false` buckets it with
             //       full replay, hiding the checkpoint-skipping win. A 3-variant source enum
             //       (cache / crc-rooted / full-replay) would let metrics measure it.
-            record_metric(false, rooted.len());
+            record_domain_metadata_load(false, rooted.len());
             return Ok(rooted);
         }
 
@@ -1389,7 +1431,7 @@ impl Snapshot {
             self.read_log_actions(engine, LOG_DOMAIN_METADATA_SCHEMA.clone())?,
             domains,
         )?;
-        record_metric(false, replayed.len());
+        record_domain_metadata_load(false, replayed.len());
         Ok(replayed)
     }
 
@@ -2306,6 +2348,12 @@ async fn commit(
     test_utils::add_commit(table_root, store, version, commit_data)
         .await
         .unwrap();
+}
+
+fn record_domain_metadata_load(from_cache: bool, num_domains_returned: usize) {
+    let span = tracing::Span::current();
+    span.record("from_cache", from_cache);
+    span.record("num_domains_returned", num_domains_returned as u64);
 }
 
 #[cfg(test)]
