@@ -1766,6 +1766,19 @@ mod tests {
     }
 
     #[test]
+    fn retain_data_rejects_an_incompatible_connector_type() -> KernelResult<()> {
+        let scope = SyncPlanExecutor::default().get_scoped();
+        let batch = parse_json_impl(
+            &StringArray::from(vec![r#"{"id":42}"#]),
+            schema_ref! { nullable "id": LONG },
+        )?;
+        let declared = schema_ref! { nullable "id": STRING };
+        let result = scope.retain_data("commit_info", declared, &ArrowEngineData::new(batch));
+        test_utils::assert_result_error_with_message(result, "differs from its declared schema");
+        Ok(())
+    }
+
+    #[test]
     fn scoped_executor_rejects_relation_ref_with_wrong_schema() -> KernelResult<()> {
         let executor = SyncPlanExecutor::default();
         let scoped = executor.get_scoped();
