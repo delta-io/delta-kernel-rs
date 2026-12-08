@@ -30,8 +30,9 @@ use crate::engine::arrow_conversion::{TryFromArrow as _, TryIntoArrow as _};
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::arrow_expression::evaluate_expression::extract_column_ref;
 use crate::engine::arrow_expression::{ArrowEvaluationHandler, extract_column};
+use crate::engine::arrow_utils::file_read::scan_batch;
 use crate::engine::arrow_utils::{
-    coerce_columns_to_schema, fix_record_batch_nested_null_masks, to_json_bytes, to_parquet_bytes,
+    fix_record_batch_nested_null_masks, to_json_bytes, to_parquet_bytes,
     validate_file_values_for_write,
 };
 use crate::engine::data_file_writer_options;
@@ -418,17 +419,13 @@ impl SyncPlanExecutor {
                 )),
             };
             for batch in data {
-                let batch: RecordBatch = batch?.into();
-                let columns = splice_file_constants(
-                    batch,
+                batches.push(scan_batch(
+                    batch?.into(),
                     &schema,
                     &file_constant_columns,
                     &file.file_constants,
-                )?;
-                // Reconcile writer-chosen map/list field names to `output_schema`'s before
-                // `try_new` asserts the schema. See `coerce_columns_to_schema`.
-                let columns = coerce_columns_to_schema(columns, &output_schema)?;
-                batches.push(RecordBatch::try_new(output_schema.clone(), columns)?);
+                    &output_schema,
+                )?);
             }
         }
         Ok(batches)
@@ -669,30 +666,6 @@ fn eval_semi_join(
                 .map(|key| join.inverted != build_keys.contains(&key));
             Ok(filter_record_batch(batch, &BooleanArray::from_iter(keep))?)
         })
-        .collect()
-}
-
-/// Builds output columns in `schema` order: each column named in `file_constant_columns` is
-/// broadcast from `constants` (at the matching slot), and every other column is drained in turn
-/// from `batch`, which holds exactly the non-constant columns in schema order.
-fn splice_file_constants(
-    batch: RecordBatch,
-    schema: &SchemaRef,
-    file_constant_columns: &[String],
-    constants: &[Scalar],
-) -> KernelResult<Vec<ArrayRef>> {
-    let (_, read_columns, rows) = batch.into_parts();
-    let mut read_columns = read_columns.into_iter();
-    schema
-        .fields()
-        .map(
-            |field| match file_constant_columns.iter().position(|c| c == field.name()) {
-                Some(slot) => constants[slot].to_array(rows),
-                None => read_columns.next().ok_or_else(|| {
-                    KernelError::generic("scan output has fewer columns than schema")
-                }),
-            },
-        )
         .collect()
 }
 

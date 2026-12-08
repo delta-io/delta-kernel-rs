@@ -50,7 +50,7 @@ percent-encoding = "2"
 rand = "0.9"
 roaring = "0.11.2"
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = { version = "1", features = ["unbounded_depth"] }
+serde_json = { version = "1", features = ["unbounded_depth", "raw_value"] }
 serde_stacker = "0.1"
 stacker = "0.1"
 strum = { version = "0.28", features = ["derive"] }
@@ -123,6 +123,8 @@ arrow-60 = [
 ]
 # Arrow evaluation and format metadata without compression, async I/O, or cloud clients.
 arrow-60-core = ["dep:arrow_60", "dep:parquet_60"]
+# Native Parquet codecs without cloud clients or async I/O.
+arrow-60-codecs = ["arrow-60-core", "parquet_60/default"]
 arrow-conversion = ["need-arrow"]
 arrow-expression = ["need-arrow", "dep:chrono-tz"]
 

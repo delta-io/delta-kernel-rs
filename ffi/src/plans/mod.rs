@@ -4,6 +4,8 @@
 use std::sync::Arc;
 
 use delta_kernel::engine::plans::PlanBasedEngine;
+#[cfg(feature = "raw-file-executor")]
+use delta_kernel::engine::plans::files::ArrowFilePlanExecutor;
 use delta_kernel::plans::PlanExecutorCapabilities;
 use delta_kernel::{Engine, PlanExecutor};
 
@@ -103,6 +105,8 @@ pub unsafe extern "C" fn get_plan_based_engine(
 ) -> Handle<SharedExternEngine> {
     let error_allocators = unsafe { *error_allocators };
     let executor: Arc<dyn PlanExecutor> = unsafe { plan_executor.into_inner() };
+    #[cfg(feature = "raw-file-executor")]
+    let executor: Arc<dyn PlanExecutor> = Arc::new(ArrowFilePlanExecutor::new(executor));
     let fallback = match fallback_engine {
         OptionalValue::Some(engine) => Some(unsafe { engine.as_ref() }.engine()),
         OptionalValue::None => None,
