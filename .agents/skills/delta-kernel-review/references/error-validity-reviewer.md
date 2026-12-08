@@ -22,15 +22,17 @@ used by callers compatible. Include error helpers and callers whose behavior cha
  macro, constructor, conversion, or affected caller cannot be read, name the missing code in
  the coverage gaps.
 3. Check these sources:
-  - Error-handling documentation in the reviewed repository, if present, for documented policy.
-   Read governing project rules from `repository: guidance` and implementation documentation
-   from `repository: pr`.
-  - The Delta error catalog at `spark/src/main/resources/error/delta-error-classes.json` in
-  `repository: delta` for error definitions and required parameters. Use that pinned Delta
-  checkout, not a live GitHub page. Include the Delta revision with catalog evidence when
-  supplied. Do not invent a revision if the source tools do not expose it.
-  - Error enums, constructors, wrappers, and conversions in the reviewed code for the APIs that
-  exist and the information they preserve.
+   - Error-handling documentation in the reviewed repository, if present, for documented policy.
+     Read governing project rules from `repository: guidance` and implementation documentation
+     from `repository: pr`.
+   - Kernel's checked-in Delta error catalog at `kernel/error_catalog/delta-error-classes.json`
+     through `repository: pr` for error definitions and required parameters. Read
+     `kernel/error_catalog/selected-conditions.json` for the allowlist,
+     `kernel/error_catalog/source.json` for the snapshot revision and hash, and
+     `kernel/error_catalog/README.md` for generation instructions. Use these files at the reviewed
+     commit, not the Delta reference checkout or a live GitHub page.
+   - Error enums, constructors, wrappers, and conversions in the reviewed code for the APIs that
+     exist and the information they preserve.
 
 For each recorded error site, cite the definitions that support its verdict. If missing code or
 an unavailable error definition prevents deciding whether the site follows the rules below, mark

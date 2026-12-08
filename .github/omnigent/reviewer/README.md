@@ -151,12 +151,13 @@ subagents. Separate sessions can use the same underlying model.
 The orchestrator must select Docs and the other relevant reviewers. Changes affecting error paths
 or public fallible APIs also select
 [`error-validity-reviewer`](../../../.agents/skills/delta-kernel-review/references/error-validity-reviewer.md).
-It traces errors through constructors, conversions, and affected callers, checks the pinned Delta
-error catalog, and returns an `error-validity.md` report as text with per-site verdicts and coverage
-gaps. Like the other CI reviewers, it writes no files and sends candidates through the shared
-disprove gate. Delta error adoption is non-blocking by itself. A specific Kernel error is allowed
-when adoption would require disproportionate migration of otherwise unaffected public APIs and
-callers. `AGENTS.md` and the result-alias rustdoc describe the same migration exception.
+It traces errors through constructors, conversions, and affected callers, checks Kernel's checked-in
+Delta error catalog at the reviewed commit, and returns an `error-validity.md` report as text with
+per-site verdicts and coverage gaps. Like the other CI reviewers, it writes no files and sends
+candidates through the shared disprove gate. Delta error adoption is non-blocking by itself.
+A specific Kernel error is allowed when adoption would require disproportionate migration of
+otherwise unaffected public APIs and callers. `AGENTS.md` and the result-alias rustdoc describe
+the same migration exception.
 It uses the configured default Claude model, like the other specialist reviewers.
 Before returning an orchestrator report for publication, it must receive completed
 results from at least one maintainer and one other Reviewer subagent.

@@ -280,8 +280,10 @@ class InlineReviewTest(unittest.TestCase):
         for requirement in (
             "repository: pr",
             "UNCHANGED_READ",
-            "spark/src/main/resources/error/delta-error-classes.json",
-            "repository: delta",
+            "kernel/error_catalog/delta-error-classes.json",
+            "kernel/error_catalog/selected-conditions.json",
+            "kernel/error_catalog/source.json",
+            "kernel/error_catalog/README.md",
             "Prefer `DeltaError`",
             "Check caller conversions",
             "Reject catchall errors",
@@ -300,6 +302,18 @@ class InlineReviewTest(unittest.TestCase):
         ):
             with self.subTest(requirement=requirement):
                 self.assertIn(requirement, instructions)
+
+    def test_error_reviewer_uses_kernel_catalog_and_nests_source_list(self) -> None:
+        repository = Path(__file__).parents[3]
+        instructions = (
+            repository / ".agents/skills/delta-kernel-review/references/error-validity-reviewer.md"
+        ).read_text()
+        self.assertNotIn("repository: delta", instructions)
+        self.assertNotIn("spark/src/main/resources/error/delta-error-classes.json", instructions)
+        source_list = instructions.split("3. Check these sources:\n", 1)[1].split("\n\n", 1)[0]
+        for line in source_list.splitlines():
+            with self.subTest(line=line):
+                self.assertTrue(line.startswith("   - ") or line.startswith("     "))
 
     def test_error_guidance_allows_disproportionate_migrations_without_proving_impossibility(
         self,
