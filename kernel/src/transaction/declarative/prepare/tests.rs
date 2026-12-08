@@ -855,7 +855,8 @@ fn supplied_watermark_without_adds_uses_the_snapshot(#[case] provided: Option<i6
         &engine,
         &executor,
         &txn.prepare_nonfile_actions(&engine)?,
-        txn.validate_file_actions(&executor)?,
+        None,
+        txn.validate_precommit(&executor, None)?.total_add_records,
     );
 
     // THEN: Only an explicit watermark requires a read, and it cannot shrink the reserved range.
