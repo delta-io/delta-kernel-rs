@@ -120,6 +120,10 @@ impl LogPath {
         Self::log_file_url(table_root, STAGED_COMMITS_DIR, filename)
     }
 
+    pub(crate) fn file_meta(&self) -> &FileMeta {
+        &self.0.location
+    }
+
     /// Resolve the bare `filename` in `subdir` (empty, or ending with '/') of the table's
     /// `_delta_log/` directory.
     ///

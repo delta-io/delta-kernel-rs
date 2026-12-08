@@ -11,8 +11,8 @@ use crate::committer::write_commit_json_declarative;
 #[cfg(feature = "declarative-plans")]
 use crate::plans::{RelationRef, ScopedPlanExecutor};
 use crate::{
-    Engine, FileMeta, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, LogTail,
-    Version,
+    Engine, FileMeta, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Version,
+    WinningCommits,
 };
 
 /// The `FileSystemCommitter` is an internal implementation of the `Committer` trait which
@@ -106,7 +106,7 @@ impl Committer for FileSystemCommitter {
         engine: &dyn Engine,
         table_root: &Url,
         conflict_version: Version,
-    ) -> crate::Result<LogTail> {
+    ) -> crate::Result<WinningCommits> {
         Ok(list_published_commits_and_merge_ratified_tail(
             engine,
             table_root,
@@ -386,6 +386,13 @@ mod tests {
     async fn winning_history_validates_listed_commit_range_with_a_checkpoint(
         #[case] versions: Vec<u64>,
         #[case] expected: KernelResult<u64, u64>,
+        #[values(
+            "memory:///table/",
+            "memory:///t%61ble/",
+            "s3://bucket/table/",
+            "s3://bucket/t%61ble/"
+        )]
+        table_root: &str,
     ) {
         // GIVEN: published commits and a checkpoint that cannot replace missing commit files.
         let storage = Arc::new(InMemory::new());
@@ -407,7 +414,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let root = Url::parse("memory:///table/").unwrap();
+        let root = Url::parse(table_root).unwrap();
         let committer = FileSystemCommitter::new();
         // WHEN: the filesystem committer discovers winning history from version 11.
         let result = committer.get_winning_commits(&engine, &root, 11);
