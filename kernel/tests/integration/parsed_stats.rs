@@ -394,7 +394,7 @@ fn json_stats_truncate_timestamps_to_milliseconds() {
 mod adaptive_metadata {
     use std::sync::Arc;
 
-    use delta_kernel::actions::TIGHT_STATS;
+    use delta_kernel::actions::{TIGHT_BOUNDS, TIGHT_STATS};
     use delta_kernel::arrow::array::TimestampMicrosecondArray;
     use delta_kernel::object_store::memory::InMemory;
     use delta_kernel::schema::schema_ref;
@@ -554,6 +554,7 @@ mod adaptive_metadata {
             let values: Vec<_> = stats[bound].as_object().unwrap().values().collect();
             assert_eq!(values, [expected_bound], "{bound} in {stats}");
         }
+        assert_eq!(stats[TIGHT_BOUNDS].as_bool(), Some(true), "{stats}");
         assert_eq!(
             stats[TIGHT_STATS].as_bool(),
             expected_tight_stats,
