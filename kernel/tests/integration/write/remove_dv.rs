@@ -1408,8 +1408,12 @@ async fn test_update_deletion_vectors_adds_expected_entries(
                 remove_tags, add_tags,
                 "Tags should be preserved between remove and add"
             );
+            let parse_stats = |action: &serde_json::Value| {
+                serde_json::from_str::<serde_json::Value>(action["stats"].as_str().unwrap())
+            };
             assert_eq!(
-                remove_stats, add_stats,
+                parse_stats(remove).map_err(KernelError::from)?,
+                parse_stats(add).map_err(KernelError::from)?,
                 "Stats should be preserved between remove and add"
             );
 
@@ -1442,10 +1446,12 @@ async fn test_update_deletion_vectors_adds_expected_entries(
                 remove_stats, original_stats,
                 "Remove action stats should match original"
             );
-            assert_eq!(
-                add_stats, original_stats,
-                "Add action stats should match original"
-            );
+            if !txn_mode.uses_relations() {
+                assert_eq!(
+                    add_stats, original_stats,
+                    "Imperative add reuses the stats JSON"
+                );
+            }
         }
         _ => panic!("Transaction should be committed"),
     }
