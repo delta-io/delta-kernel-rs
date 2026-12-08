@@ -221,6 +221,10 @@ ASSERT_ENUM_VALUE(InvalidGeoParamsError, 52);
 ASSERT_ENUM_VALUE(MaxCatalogVersionError, 53);
 ASSERT_ENUM_VALUE(TableAlreadyExistsAtPath, 54);
 ASSERT_ENUM_VALUE(CommitRangeError, 55);
+ASSERT_ENUM_VALUE(InvalidIntervalError, 56);
+ASSERT_ENUM_VALUE(UnsupportedFileUriError, 57);
+ASSERT_ENUM_VALUE(UnsupportedReferencedFilePathError, 58);
+ASSERT_ENUM_VALUE(OriginalCommitsUnavailable, 59);
 
 _Static_assert(sizeof(DeltaAction) == 4, "DeltaAction width changed");
 ASSERT_ENUM_VALUE(AddAction, 0);

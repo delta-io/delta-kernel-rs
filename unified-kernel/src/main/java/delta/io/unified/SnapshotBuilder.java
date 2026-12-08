@@ -50,7 +50,15 @@ public interface SnapshotBuilder extends AutoCloseable {
     /** Supplies encoded log-file URLs; kernel-rs validates and copies the file metadata. */
     SnapshotBuilder withLogTail(List<FileMeta> files);
 
-    /** Supplies a complete hint. A builder seeded from a snapshot rejects a separate hint. */
+    /**
+     * Supplies a complete replay hint. A builder seeded from a snapshot rejects a separate hint.
+     *
+     * <p>The replay cover may use log compactions without the original commits. Metadata getters
+     * that need omitted commits and cannot use retained state throw
+     * {@link delta.io.unified.exceptions.RustKernelException} with kind
+     * {@link delta.io.unified.exceptions.KernelError#OriginalCommitsUnavailable}.
+     * To rediscover original commits still present in storage, build a fresh snapshot without a hint.
+     */
     SnapshotBuilder withSnapshotHint(SnapshotHint hint);
 
     /**
