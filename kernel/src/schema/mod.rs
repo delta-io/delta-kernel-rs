@@ -36,10 +36,13 @@ pub(crate) use column_default::{try_collect_column_defaults, validate_column_def
 #[cfg(feature = "concurrent-identity-columns-in-dev")]
 pub(crate) mod concurrent_identity_column;
 #[cfg(all(test, feature = "concurrent-identity-columns-in-dev"))]
-pub(crate) use concurrent_identity_column::{classic_identity_column, concurrent_identity_column};
+pub(crate) use concurrent_identity_column::classic_identity_column;
+#[cfg(feature = "concurrent-identity-columns-in-dev")]
+pub use concurrent_identity_column::{ConcurrentIdentityColumn, concurrent_identity_column};
 #[cfg(feature = "concurrent-identity-columns-in-dev")]
 pub(crate) use concurrent_identity_column::{
     find_concurrent_sequence_id, has_concurrent_sequence_id,
+    try_collect_concurrent_identity_columns,
 };
 pub(crate) mod compare;
 #[cfg(feature = "schema-diff")]
