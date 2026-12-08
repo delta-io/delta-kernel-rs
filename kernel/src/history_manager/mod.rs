@@ -35,7 +35,7 @@ use crate::path::{LogPathFileType, ParsedLogPath};
 use crate::snapshot::Snapshot;
 use crate::table_configuration::InCommitTimestampEnablement;
 use crate::utils::require;
-use crate::{Engine, KernelError as DeltaError, KernelResult, Version};
+use crate::{Engine, Error, KernelError as DeltaError, KernelResult, Version};
 
 pub(crate) mod search;
 
@@ -427,8 +427,19 @@ pub(crate) fn timestamp_to_version(
                 HistoryCommitType::Recreatable,
             )
             .map_err(|e| match e {
-                DeltaError::LogHistory(inner) => *inner,
-                _ => LogHistoryError::internal("failed to get earliest commit", e),
+                Error::Kernel(DeltaError::LogHistory(inner)) => *inner,
+                Error::Kernel(error) => {
+                    LogHistoryError::internal("failed to get earliest commit", error)
+                }
+                Error::Delta(error)
+                    if error.condition() == crate::DeltaErrorCondition::DeltaPathDoesNotExist =>
+                {
+                    LogHistoryError::NoCommitsFound {
+                        log_root: snapshot.log_segment().log_root.clone(),
+                    }
+                }
+                // The earliest-commit query only produces the Delta condition above.
+                _ => LogHistoryError::internal_message("failed to get earliest commit"),
             })?;
             let limit = snapshot
                 .version()
@@ -716,7 +727,9 @@ pub fn timestamp_range_to_versions(
 ///
 /// # Errors
 /// - Propagates any error from listing the log directory.
-/// - [`LogHistoryError::NoCommitsFound`] when the log directory contains no commits.
+/// - [`crate::DeltaErrorCondition::DeltaPathDoesNotExist`] when the parsed log listing is empty and
+///   there is no ratified commit.
+/// - [`LogHistoryError::NoCommitsFound`] when the log directory contains no commits otherwise.
 /// - [`DeltaError::Generic`] when there is no publised file-system commit and the earliest ratified
 ///   CCv2 commit is v0. For a catalog-managed table, v0 must be a published file-system commit
 ///   before the catalog exposes the table. Otherwise a filesystem-only client could list an empty
@@ -727,10 +740,20 @@ fn get_earliest_published_commit_version(
     engine: &dyn Engine,
     log_root: &Url,
     earliest_ratified_commit_version: Option<Version>,
-) -> KernelResult<Version> {
+) -> crate::Result<Version> {
     // Listing inherits any token bound to the engine's storage handler.
     // TODO(#3188): accept cancellation tokens on the history-manager entry points.
-    list_delta_log_from_storage(engine.storage_handler().as_ref(), log_root, 0, Version::MAX)?
+    let mut listing =
+        list_delta_log_from_storage(engine.storage_handler().as_ref(), log_root, 0, Version::MAX)?
+            .peekable();
+    if listing.peek().is_none() && earliest_ratified_commit_version.is_none() {
+        return Err(crate::DeltaError::path_does_not_exist(
+            log_root.as_str(),
+            Some(Box::new(DeltaError::EmptyLog)),
+        )
+        .into());
+    }
+    listing
         .filter_ok(|f| f.file_type == LogPathFileType::Commit)
         .next()
         .transpose()?
@@ -746,6 +769,7 @@ fn get_earliest_published_commit_version(
                 log_root: log_root.clone(),
             })
         })
+        .map_err(Into::into)
 }
 
 /// Returns the earliest table version that can be fully reconstructed, and from which we can replay
@@ -762,8 +786,10 @@ fn get_earliest_published_commit_version(
 ///
 /// # Errors
 /// - Propagate any error from listing the log directory.
-/// - [`LogHistoryError::NoCommitsFound`] if the log contains no commit files at all
-/// (empty directory, or only checkpoint files) -- unless `earliest_ratified_commit_version`
+/// - [`crate::DeltaErrorCondition::DeltaPathDoesNotExist`] when the parsed log listing is empty and
+///   there is no ratified commit.
+/// - [`LogHistoryError::NoCommitsFound`] if the log contains no commit files otherwise,
+/// unless `earliest_ratified_commit_version`
 /// is `Some(0)`, in which case it returns a generic [`KernelError`](crate::KernelError) flagging
 /// the broken CCv2 invariant (ratified commit 0 with no published filesystem commit).
 /// - [`LogHistoryError::NoRecreatableCommit`] if commits exist but neither
@@ -773,7 +799,7 @@ fn get_earliest_recreatable_commit(
     engine: &dyn Engine,
     log_root: &Url,
     earliest_ratified_commit_version: Option<Version>,
-) -> KernelResult<Version> {
+) -> crate::Result<Version> {
     let mut last_complete_checkpoint: Option<Version> = None;
     // Tracks (version, num_parts) -> set of part numbers observed so far, for multi-part
     // checkpoint completeness.
@@ -782,8 +808,16 @@ fn get_earliest_recreatable_commit(
 
     // Listing inherits any token bound to the engine's storage handler.
     // TODO(#3188): accept cancellation tokens on the history-manager entry points.
-    let listing =
-        list_delta_log_from_storage(engine.storage_handler().as_ref(), log_root, 0, Version::MAX)?;
+    let mut listing =
+        list_delta_log_from_storage(engine.storage_handler().as_ref(), log_root, 0, Version::MAX)?
+            .peekable();
+    if listing.peek().is_none() && earliest_ratified_commit_version.is_none() {
+        return Err(crate::DeltaError::path_does_not_exist(
+            log_root.as_str(),
+            Some(Box::new(DeltaError::EmptyLog)),
+        )
+        .into());
+    }
     for parsed_result in listing {
         let parsed_log_path = parsed_result?;
         if !should_process_log_file(&parsed_log_path) {
@@ -838,18 +872,21 @@ fn get_earliest_recreatable_commit(
         // Commits exist, but none is anchored by commit 0 or a complete checkpoint.
         return Err(DeltaError::from(LogHistoryError::NoRecreatableCommit {
             log_root: log_root.clone(),
-        }));
+        })
+        .into());
     }
     if earliest_ratified_commit_version == Some(0) {
         // Broken CCv2 invariant: the catalog ratified commit 0, but no published commit exists.
         return Err(DeltaError::generic(format!(
             "expected a published v0 commit for catalog-managed table {log_root}, \
              but the log listing returned no commits"
-        )));
+        ))
+        .into());
     }
     Err(DeltaError::from(LogHistoryError::NoCommitsFound {
         log_root: log_root.clone(),
-    }))
+    })
+    .into())
 }
 
 /// Selects which commit the [`get_earliest_commit`] query returns.
@@ -878,7 +915,9 @@ pub enum HistoryCommitType {
 ///
 /// # Errors
 /// - Propagates any error from listing the log directory.
-/// - [`LogHistoryError::NoCommitsFound`] when the log directory contains no commits and
+/// - [`crate::DeltaErrorCondition::DeltaPathDoesNotExist`] when the parsed log listing is empty and
+///   there is no ratified commit.
+/// - [`LogHistoryError::NoCommitsFound`] when the log directory contains no commits otherwise and
 ///   `earliest_ratified_commit_version` is not `Some(0)`.
 /// - [`LogHistoryError::NoRecreatableCommit`] when `commit_type` is
 ///   [`HistoryCommitType::Recreatable`], commits exist, but neither `00...00.json` nor a checkpoint
@@ -892,7 +931,7 @@ pub fn get_earliest_commit(
     log_root: &Url,
     earliest_ratified_commit_version: Option<Version>,
     commit_type: HistoryCommitType,
-) -> KernelResult<Version> {
+) -> crate::Result<Version> {
     match commit_type {
         HistoryCommitType::Published => get_earliest_published_commit_version(
             engine,
@@ -2093,24 +2132,73 @@ mod tests {
             .collect()
     }
 
+    struct CancelAfterChecks {
+        checks: AtomicUsize,
+        cancel_after: usize,
+    }
+
+    impl crate::CancellationToken for CancelAfterChecks {
+        fn is_cancelled(&self) -> bool {
+            self.checks.fetch_add(1, AtomicOrdering::SeqCst) >= self.cancel_after
+        }
+
+        fn cancelled_future(&self) -> crate::cancellation::CancelledFuture<'_> {
+            Box::pin(std::future::ready(()))
+        }
+    }
+
     #[rstest::rstest]
     fn earliest_commit_listing_inherits_engine_token(
         #[values(HistoryCommitType::Published, HistoryCommitType::Recreatable)]
         commit_type: HistoryCommitType,
-        #[values(false, true)] cancelled: bool,
+        #[values(None, Some(0), Some(5))] ratified: Option<Version>,
+        // Check 0 precedes listing; check 1 precedes the first iterator item.
+        #[values(0, 1, usize::MAX)] cancel_after: usize,
     ) {
         let (engine, log_root) = engine_with_log_files(&commit_path(0..=1), &HashSet::new());
-        let token = Arc::new(TestCancellationToken::default());
-        if cancelled {
-            token.cancel();
-        }
+        let token = Arc::new(CancelAfterChecks {
+            checks: AtomicUsize::new(0),
+            cancel_after,
+        });
         let engine = CancellableEngine::new(&engine, token);
-        let result = get_earliest_commit(&engine, &log_root, None, commit_type);
-        if cancelled {
-            assert!(matches!(result, Err(KernelError::Cancelled)));
+        let result = get_earliest_commit(&engine, &log_root, ratified, commit_type);
+        if cancel_after < usize::MAX {
+            assert!(matches!(result, Err(Error::Kernel(KernelError::Cancelled))));
         } else {
             assert_eq!(result.unwrap(), 0);
         }
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn timestamp_lookup_empty_log_preserves_no_commits_found(
+        #[values(Bound::GreatestLower, Bound::LeastUpper)] bound: Bound,
+    ) {
+        let table = mock_table_with_timestamps(&[(100, None), (200, None)], None).await;
+        let engine = SyncEngine::new();
+        let path = Url::from_directory_path(table.table_root()).unwrap();
+        let snapshot = Snapshot::builder_for(path).build(&engine).unwrap();
+        let log_root = &snapshot.log_segment().log_root;
+        for version in 0..=1 {
+            remove_file(
+                log_root
+                    .to_file_path()
+                    .unwrap()
+                    .join(format!("{version:020}.json")),
+            )
+            .unwrap();
+        }
+        let result = timestamp_to_version(
+            &snapshot,
+            &engine,
+            150,
+            bound,
+            HistoryCommitType::Recreatable,
+        );
+        assert!(matches!(
+            result,
+            Err(LogHistoryError::NoCommitsFound { log_root: root }) if root == *log_root
+        ));
     }
 
     #[rstest::rstest]
@@ -2330,7 +2418,7 @@ mod tests {
         None,
         Expected::NoRecreatableCommit,
     )]
-    #[case::empty_log(vec![], None, Expected::NoCommitsFound)]
+    #[case::empty_log(vec![], None, Expected::PathDoesNotExist)]
     #[case::crc_only(vec![format!("_delta_log/{:020}.crc", 5)], None, Expected::NoCommitsFound)]
     #[case::compacted_only(vec![format!("_delta_log/{:020}.{:020}.compacted.json", 0, 5)], None, Expected::NoCommitsFound)]
     #[case::checkpoint_only(vec![single_part_checkpoint_path(5)], None, Expected::NoCommitsFound)]
@@ -2355,27 +2443,63 @@ mod tests {
     ) {
         let (engine, log_root) = engine_with_log_files(&paths, &HashSet::new());
         let res = get_earliest_recreatable_commit(&engine, &log_root, ratified);
-        match expected {
-            Expected::Version(v) => assert_eq!(res.unwrap(), v),
-            Expected::NoCommitsFound => assert!(
-                matches!(&res, Err(DeltaError::LogHistory(e)) if matches!(**e, LogHistoryError::NoCommitsFound { .. })),
-                "expected NoCommitsFound error, got {res:?}"
-            ),
-            Expected::NoRecreatableCommit => assert!(
-                matches!(&res, Err(DeltaError::LogHistory(e)) if matches!(**e, LogHistoryError::NoRecreatableCommit { .. })),
-                "expected NoRecreatableCommit error, got {res:?}"
-            ),
-            Expected::CCv2MissingV0FilesystemCommit => {
-                assert!(matches!(res, Err(DeltaError::Generic(_))), "{res:?}")
-            }
-        }
+        expected.assert_result(res, &log_root);
     }
 
     enum Expected {
         Version(Version),
+        PathDoesNotExist,
         NoCommitsFound,
         NoRecreatableCommit,
         CCv2MissingV0FilesystemCommit,
+    }
+
+    impl Expected {
+        fn assert_result(self, result: crate::Result<Version>, log_root: &Url) {
+            match self {
+                Self::Version(v) => assert_eq!(result.unwrap(), v),
+                Self::PathDoesNotExist => {
+                    let Error::Delta(error) = result.unwrap_err() else {
+                        panic!("expected DELTA_PATH_DOES_NOT_EXIST");
+                    };
+                    assert_eq!(
+                        error.condition(),
+                        crate::DeltaErrorCondition::DeltaPathDoesNotExist
+                    );
+                    assert_eq!(error.sql_state(), Some("42K03"));
+                    assert_eq!(error.parameters().len(), 1);
+                    assert_eq!(error.parameters()[0].name(), "path");
+                    assert_eq!(error.parameters()[0].value(), log_root.as_str());
+                    assert!(matches!(
+                        std::error::Error::source(&error)
+                            .and_then(|source| source.downcast_ref::<KernelError>()),
+                        Some(KernelError::EmptyLog)
+                    ));
+                }
+                Self::NoCommitsFound => assert!(
+                    matches!(&result, Err(Error::Kernel(DeltaError::LogHistory(e)))
+                        if matches!(**e, LogHistoryError::NoCommitsFound { .. })),
+                    "{result:?}"
+                ),
+                Self::NoRecreatableCommit => assert!(
+                    matches!(&result, Err(Error::Kernel(DeltaError::LogHistory(e)))
+                        if matches!(**e, LogHistoryError::NoRecreatableCommit { .. })),
+                    "{result:?}"
+                ),
+                Self::CCv2MissingV0FilesystemCommit => {
+                    let Error::Kernel(DeltaError::Generic(message)) = result.unwrap_err() else {
+                        panic!("expected the missing published v0 invariant error");
+                    };
+                    assert_eq!(
+                        message,
+                        format!(
+                            "expected a published v0 commit for catalog-managed table {log_root}, \
+                         but the log listing returned no commits"
+                        )
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -2392,59 +2516,29 @@ mod tests {
         assert_eq!(version, 8);
     }
 
-    #[tokio::test]
     #[rstest::rstest]
-    #[case::no_ratified_commit(3, None, None, Expected::Version(0))]
-    #[case::ratified_commit_version_0(3, Some(0), None, Expected::Version(0))]
-    #[case::ratified_commit_version_greater_than_0(3, Some(2), None, Expected::Version(0))]
-    #[case::log_listing_empty_no_ratified_commit(0, None, None, Expected::NoCommitsFound)]
-    #[case::log_listing_empty_ratified_commit(0, Some(2), None, Expected::NoCommitsFound)]
-    #[case::log_listing_empty_ratified_commit_v0(
-        0,
-        Some(0),
-        None,
-        Expected::CCv2MissingV0FilesystemCommit
-    )]
-    async fn test_get_earliest_published_commit_version(
-        #[case] num_commits: usize,
+    #[case::no_ratified_commit(commit_path(0..=2), None, Expected::Version(0))]
+    #[case::ratified_commit_version_0(commit_path(0..=2), Some(0), Expected::Version(0))]
+    #[case::ratified_commit_version_greater_than_0(commit_path(0..=2), Some(2), Expected::Version(0))]
+    #[case::log_listing_empty_no_ratified_commit(vec![], None, Expected::PathDoesNotExist)]
+    #[case::log_listing_empty_ratified_commit(vec![], Some(2), Expected::NoCommitsFound)]
+    #[case::log_listing_empty_ratified_commit_v0(vec![], Some(0), Expected::CCv2MissingV0FilesystemCommit)]
+    #[case::checkpoint_only(vec![single_part_checkpoint_path(5)], None, Expected::NoCommitsFound)]
+    #[case::crc_only(vec![format!("_delta_log/{:020}.crc", 5)], None, Expected::NoCommitsFound)]
+    #[case::compacted_only(vec![format!("_delta_log/{:020}.{:020}.compacted.json", 0, 5)], None, Expected::NoCommitsFound)]
+    #[case::commits_without_anchor(commit_path(2..=3), None, Expected::Version(2))]
+    fn test_get_earliest_published_commit_version(
+        #[case] paths: Vec<String>,
         #[case] earliest_ratified_commit_version: Option<Version>,
-        #[case] last_cleanup_version: Option<Version>,
         #[case] expected: Expected,
     ) {
-        let timestamps = (0..num_commits)
-            .map(|i| (i as i64, None))
-            .collect::<Vec<_>>();
-        let table = mock_table_with_timestamps(&timestamps, None).await;
-        let engine = SyncEngine::new();
-        let log_root = Url::from_directory_path(table.table_root().join("_delta_log")).unwrap();
-
-        if let Some(last_cleanup_version) = last_cleanup_version {
-            for version in 0..=last_cleanup_version {
-                let filename = format!("{version:020}.json");
-                remove_file(log_root.to_file_path().unwrap().join(filename)).unwrap();
-            }
-        }
-
-        let res = get_earliest_published_commit_version(
+        let (engine, log_root) = engine_with_log_files(&paths, &HashSet::new());
+        let result = get_earliest_published_commit_version(
             &engine,
             &log_root,
             earliest_ratified_commit_version,
         );
-        match expected {
-            Expected::Version(v) => assert_eq!(res.unwrap(), v),
-            Expected::NoCommitsFound => assert!(
-                matches!(res, Err(DeltaError::LogHistory(ref e)) if matches!(**e, LogHistoryError::NoCommitsFound { .. })),
-                "{res:?}"
-            ),
-            Expected::CCv2MissingV0FilesystemCommit => {
-                assert!(matches!(res, Err(DeltaError::Generic(_))), "{res:?}")
-            }
-            Expected::NoRecreatableCommit => {
-                unreachable!(
-                    "get_earliest_published_commit_version never returns NoRecreatableCommit"
-                )
-            }
-        }
+        expected.assert_result(result, &log_root);
     }
 
     #[tokio::test]

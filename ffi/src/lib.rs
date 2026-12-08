@@ -1613,7 +1613,7 @@ fn get_earliest_commit_impl(
     log_root: KernelResult<Url>,
     earliest_ratified_commit_version: OptionalValue<Version>,
     commit_type: FfiHistoryCommitType,
-) -> KernelResult<Version> {
+) -> delta_kernel::Result<Version> {
     kernel_get_earliest_commit(
         extern_engine.engine().as_ref(),
         &log_root?,
@@ -2590,6 +2590,11 @@ mod tests {
         }
     }
 
+    enum EarliestCommitError {
+        Kernel(FFIKernelError),
+        PathDoesNotExist,
+    }
+
     #[rstest]
     #[case::fs_published(
         EarliestCommitTableSetupScenario::FilesystemV0Commit,
@@ -2613,13 +2618,37 @@ mod tests {
         EarliestCommitTableSetupScenario::NoCommits,
         OptionalValue::Some(0),
         FfiHistoryCommitType::Published,
-        Err(FFIKernelError::GenericError)
+        Err(EarliestCommitError::Kernel(FFIKernelError::GenericError))
     )]
     #[case::empty_log_errors(
         EarliestCommitTableSetupScenario::NoCommits,
         OptionalValue::None,
         FfiHistoryCommitType::Published,
-        Err(FFIKernelError::LogHistoryError)
+        Err(EarliestCommitError::PathDoesNotExist)
+    )]
+    #[case::empty_log_recreatable_errors(
+        EarliestCommitTableSetupScenario::NoCommits,
+        OptionalValue::None,
+        FfiHistoryCommitType::Recreatable,
+        Err(EarliestCommitError::PathDoesNotExist)
+    )]
+    #[case::ratified_zero_empty_log_recreatable(
+        EarliestCommitTableSetupScenario::NoCommits,
+        OptionalValue::Some(0),
+        FfiHistoryCommitType::Recreatable,
+        Err(EarliestCommitError::Kernel(FFIKernelError::GenericError))
+    )]
+    #[case::ratified_nonzero_empty_log_published(
+        EarliestCommitTableSetupScenario::NoCommits,
+        OptionalValue::Some(5),
+        FfiHistoryCommitType::Published,
+        Err(EarliestCommitError::Kernel(FFIKernelError::LogHistoryError))
+    )]
+    #[case::ratified_nonzero_empty_log_recreatable(
+        EarliestCommitTableSetupScenario::NoCommits,
+        OptionalValue::Some(5),
+        FfiHistoryCommitType::Recreatable,
+        Err(EarliestCommitError::Kernel(FFIKernelError::LogHistoryError))
     )]
     #[case::checkpoint_published(
         EarliestCommitTableSetupScenario::FilesystemV4CheckpointWithEarliestCommitAtV2,
@@ -2638,7 +2667,7 @@ mod tests {
         #[case] setup: EarliestCommitTableSetupScenario,
         #[case] earliest_ratified: OptionalValue<Version>,
         #[case] commit_type: FfiHistoryCommitType,
-        #[case] expected: KernelResult<Version, FFIKernelError>,
+        #[case] expected: KernelResult<Version, EarliestCommitError>,
     ) -> KernelResult<()> {
         let table_root = "memory:///earliest_commit/";
         let log_root = "memory:///earliest_commit/_delta_log/";
@@ -2655,7 +2684,14 @@ mod tests {
 
         match expected {
             Ok(version) => assert_eq!(ok_or_panic(result), version),
-            Err(kind) => assert_extern_result_error_with_message(result, kind, None),
+            Err(EarliestCommitError::Kernel(kind)) => {
+                assert_extern_result_error_with_message(result, kind, None)
+            }
+            Err(EarliestCommitError::PathDoesNotExist) => assert_extern_result_delta_error(
+                result,
+                "DELTA_PATH_DOES_NOT_EXIST",
+                &format!("{log_root} doesn't exist, or is not a Delta table."),
+            ),
         }
 
         unsafe { free_engine(engine) }
