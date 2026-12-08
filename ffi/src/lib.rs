@@ -1814,8 +1814,8 @@ pub unsafe extern "C" fn free_protocol(protocol: Handle<SharedProtocol>) {
 ///   `is_reader` is `true` for reader features, `false` for writer features. If the protocol uses
 ///   legacy versioning (no explicit feature lists), the `visit_feature` callback will not fire.
 ///   `feature_name` is the canonical protocol name of a recognized feature (for example, the
-///   `timestampWithoutTimezone` alias is reported as `timestampNtz`), or the name as written in
-///   the protocol for a feature this kernel does not recognize.
+///   `timestampWithoutTimezone` alias is reported as `timestampNtz`), or the name as written in the
+///   protocol for a feature this kernel does not recognize.
 ///
 /// # Safety
 /// Caller is responsible for providing a valid protocol handle, a valid `context` pointer, and
