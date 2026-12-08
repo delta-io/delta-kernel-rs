@@ -75,7 +75,7 @@ pub trait TransactionTestHelper: ExecutionMode {
         state: &Self::State,
     ) -> Result<()>;
 
-    /// Reloads the committed version for assertions shared by both execution modes.
+    /// Returns the committed snapshot, reloading the version when the writer omits it.
     fn commit_and_reload<S: std::fmt::Debug + 'static>(
         &self,
         txn: Transaction<S, Self>,
@@ -84,19 +84,20 @@ pub trait TransactionTestHelper: ExecutionMode {
     ) -> Result<SnapshotRef> {
         let root = txn.effective_table_config.table_root().clone();
         let catalog_managed = txn.effective_table_config.is_catalog_managed();
-        let committed = self.commit(txn, engine, state)?.unwrap_committed();
+        let result = self.commit(txn, engine, state)?;
         if !Self::USES_RELATIONS {
-            let snapshot = committed.post_commit_snapshot().expect("post-commit snapshot");
+            let snapshot = result.unwrap_post_commit_snapshot();
             #[cfg(test)]
             {
                 let reloaded = Snapshot::builder_for(&root)
-                    .at_version(committed.commit_version())
+                    .at_version(snapshot.version())
                     .build(engine)?;
                 assert_eq!(snapshot.version(), reloaded.version());
                 assert_eq!(snapshot.schema(), reloaded.schema());
             }
-            return Ok(snapshot.clone());
+            return Ok(snapshot);
         }
+        let committed = result.unwrap_committed();
         assert!(committed.post_commit_snapshot().is_none());
         let version = committed.commit_version();
         let mut builder = Snapshot::builder_for(root).at_version(version);

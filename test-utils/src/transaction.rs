@@ -97,16 +97,11 @@ impl<M: TransactionTestHelper> CommitMode<M> {
         columns: Vec<ArrayRef>,
     ) -> Result<SnapshotRef> {
         let root = snapshot.table_root().clone();
-        let committed = self
-            .insert_data(snapshot, engine, columns)
-            .await?
-            .unwrap_committed();
+        let result = self.insert_data(snapshot, engine, columns).await?;
         if !M::USES_RELATIONS {
-            return Ok(committed
-                .post_commit_snapshot()
-                .expect("post-commit snapshot")
-                .clone());
+            return Ok(result.unwrap_post_commit_snapshot());
         }
+        let committed = result.unwrap_committed();
         assert!(committed.post_commit_snapshot().is_none());
         Snapshot::builder_for(root)
             .at_version(committed.commit_version())
