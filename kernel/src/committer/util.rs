@@ -5,8 +5,7 @@ use url::Url;
 use crate::log_segment::{validate_catalog_managed_log_tail, validate_catalog_version_bounds};
 use crate::log_segment_files::LogSegmentFiles;
 use crate::path::{LogRoot, ParsedLogPath};
-use crate::utils::require;
-use crate::{CommitAt, Engine, KernelError, KernelResult, LogPath, LogTail, Version};
+use crate::{Engine, KernelError, KernelResult, LogPath, LogTailEntry, Version, WinningCommits};
 
 /// Lists published commits and merges the supplied ratified catalog commits.
 ///
@@ -23,6 +22,8 @@ use crate::{CommitAt, Engine, KernelError, KernelResult, LogPath, LogTail, Versi
 ///
 /// Supply only ratified commits in ascending, contiguous order. Staged tails require a catalog
 /// bound; when a bound and a nonempty tail are supplied, the tail must end at that bound.
+/// Catalog callers must supply the catalog's latest version even for an empty tail; see
+/// [`super::Committer::get_winning_commits`].
 /// Missing individual commits are errors; checkpoints and compacted logs cannot fill gaps.
 /// This function does not read commit JSON.
 pub fn list_published_commits_and_merge_ratified_tail(
@@ -31,57 +32,63 @@ pub fn list_published_commits_and_merge_ratified_tail(
     start_version: Version,
     ratified_commit_tail: Vec<LogPath>,
     max_catalog_version: Option<Version>,
-) -> KernelResult<LogTail> {
+) -> KernelResult<WinningCommits> {
     let log_root = LogRoot::new(table_root.clone())?;
     let ratified_commit_tail: Vec<ParsedLogPath> =
         ratified_commit_tail.into_iter().map(Into::into).collect();
-    validate_catalog_version_bounds(Some(start_version), max_catalog_version, None)?;
-    validate_catalog_managed_log_tail(None, max_catalog_version, &ratified_commit_tail)?;
-    for commit_path in &ratified_commit_tail {
-        // A parsed log path can still belong to a different table.
-        let expected_commit_path: ParsedLogPath = LogPath::from_commit_filename(
-            log_root.table_root().clone(),
-            commit_path.version,
-            &commit_path.filename,
-            commit_path.location.last_modified,
-            commit_path.location.size,
-        )?
-        .into();
-        require!(
-            commit_path.location.location == expected_commit_path.location.location,
-            KernelError::invalid_log_path(format!(
-                "Ratified commit path {} does not match expected location {}",
-                commit_path.location.location, expected_commit_path.location.location,
-            ))
-        );
-    }
-
-    let commit_files = LogSegmentFiles::list_commits(
-        engine.storage_handler().as_ref(),
-        log_root.log_root(),
-        ratified_commit_tail,
+    validate_catalog_version_bounds(
         Some(start_version),
         max_catalog_version,
-    )?
-    .ascending_commit_files;
+        None, // latest_commit_version: validated against the catalog tail below.
+    )?;
+    validate_catalog_managed_log_tail(
+        None, // requested_version: discovery does not select a snapshot.
+        max_catalog_version,
+        &ratified_commit_tail,
+    )?;
+    for commit_path in &ratified_commit_tail {
+        log_root.validate_commit_path(commit_path, commit_path.version)?;
+    }
+
+    let commit_files = if max_catalog_version.is_some()
+        && ratified_commit_tail
+            .first()
+            .is_some_and(|commit_path| commit_path.version <= start_version)
+    {
+        ratified_commit_tail
+            .into_iter()
+            .filter(|commit_path| commit_path.version >= start_version)
+            .collect()
+    } else {
+        // TODO(#4389): Evaluate overlapping catalog fetch and LIST, including recovery of commits
+        // backfilled between the reads.
+        LogSegmentFiles::list_commits(
+            engine.storage_handler().as_ref(),
+            log_root.log_root(),
+            ratified_commit_tail,
+            Some(start_version),
+            max_catalog_version,
+        )?
+        .ascending_commit_files
+    };
     let observed_end_version = max_catalog_version
         .or_else(|| commit_files.last().map(|commit_path| commit_path.version))
         .ok_or(KernelError::EmptyLog)?;
     let commits = commit_files
         .into_iter()
         .map(|commit_path| {
-            Ok(CommitAt {
-                version: commit_path.version,
-                timestamp: commit_path.location.last_modified,
-                log_path: Some(LogPath::try_new(commit_path.location)?),
-            })
+            Ok(LogTailEntry::new(
+                commit_path.version,
+                LogPath::try_new(commit_path.location)?,
+            ))
         })
         .collect::<KernelResult<_>>()?;
-    LogTail::try_new(table_root, start_version, observed_end_version, commits)
+    WinningCommits::try_new(table_root, start_version, observed_end_version, commits)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::slice;
     use std::sync::Arc;
 
     use rstest::rstest;
@@ -91,6 +98,95 @@ mod tests {
     use crate::FileMeta;
     use crate::engine::CountingEngine;
     use crate::engine::sync::SyncEngine;
+    use crate::schema::schema_ref;
+
+    #[test]
+    fn catalog_winner_borrows_exact_staged_file_metadata_for_json_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join("_delta_log");
+        let staged = log.join("_staged_commits");
+        std::fs::create_dir_all(&staged).unwrap();
+        let filename = "00000000000000000001.00000000-0000-4000-8000-000000000001.json";
+        let contents = "{\"x\":1}\n{\"x\":2}\n";
+        std::fs::write(staged.join(filename), contents).unwrap();
+        std::fs::write(log.join("00000000000000000001.json"), "{\"x\":0}\n").unwrap();
+        let root = Url::from_directory_path(directory.path()).unwrap();
+        let expected = FileMeta::new(
+            root.join(&format!("_delta_log/_staged_commits/{filename}"))
+                .unwrap(),
+            1234,
+            contents.len() as u64,
+        );
+        let engine = SyncEngine::new();
+        let winners = list_published_commits_and_merge_ratified_tail(
+            &engine,
+            &root,
+            1,
+            vec![LogPath::try_new(expected.clone()).unwrap()],
+            Some(1),
+        )
+        .unwrap();
+        let winner = &winners.commits()[0];
+        assert_eq!(winner.file_meta(), &expected);
+        let batches = engine
+            .json_handler()
+            .read_json_files(
+                slice::from_ref(winner.file_meta()),
+                schema_ref! { not_null "x": INTEGER },
+                None,
+            )
+            .unwrap();
+        let row_count = batches.map(|batch| batch.unwrap().len()).sum::<usize>();
+        assert_eq!(row_count, 2);
+    }
+
+    #[rstest]
+    fn complete_catalog_tail_skips_filesystem_listing(
+        #[values(1, 2, 3)] start_version: Version,
+        #[values(false, true)] use_staged_paths: bool,
+        #[values("memory:///table/", "memory:///t%61ble/")] table_root: &str,
+    ) {
+        // GIVEN: catalog paths cover every version through the catalog bound.
+        let root = Url::parse(table_root).unwrap();
+        let catalog_root = Url::parse("memory:///table/").unwrap();
+        let tail: Vec<_> = (1..=3)
+            .map(|version| {
+                let filename = if use_staged_paths {
+                    format!("{version:020}.00000000-0000-4000-8000-{version:012}.json")
+                } else {
+                    format!("{version:020}.json")
+                };
+                LogPath::from_commit_filename(catalog_root.clone(), version, &filename, 42, 123)
+                    .unwrap()
+            })
+            .collect();
+        let engine = CountingEngine::new_no_io(Arc::new(SyncEngine::in_memory()));
+
+        // WHEN: discovery uses the complete tail without requesting a storage handler.
+        let winners = list_published_commits_and_merge_ratified_tail(
+            &engine,
+            &root,
+            start_version,
+            tail.clone(),
+            Some(3),
+        )
+        .unwrap();
+
+        // THEN: only the requested versions remain, with their exact catalog paths.
+        assert_eq!(winners.start_version(), start_version);
+        assert_eq!(winners.end_version(), 3);
+        assert_eq!(
+            winners
+                .commits()
+                .iter()
+                .map(|commit| commit.file_meta())
+                .collect::<Vec<_>>(),
+            tail.iter()
+                .skip((start_version - 1) as usize)
+                .map(LogPath::file_meta)
+                .collect::<Vec<_>>()
+        );
+    }
 
     #[rstest]
     #[case::published_prefix(&[0], &[1, 2], 0, true, Some(2))]
@@ -148,12 +244,12 @@ mod tests {
                 .iter()
                 .position(|version| *version == winner.version)
             {
-                assert_eq!(winner.log_path, Some(ratified_commit_tail[index].clone()));
-                assert_eq!(winner.timestamp, 42);
+                assert_eq!(winner.file_meta(), ratified_commit_tail[index].file_meta());
+                assert_eq!(winner.file_meta().last_modified, 42);
+                assert_eq!(winner.file_meta().size, 123);
             } else {
-                let actual: ParsedLogPath = winner.log_path.unwrap().into();
                 assert_eq!(
-                    actual.location.location,
+                    winner.file_meta().location,
                     root.join(&format!("_delta_log/{:020}.json", winner.version))
                         .unwrap()
                 );
@@ -184,6 +280,9 @@ mod tests {
         std::fs::create_dir_all(&staged).unwrap();
         for version in versions {
             std::fs::write(log.join(format!("{version:020}.json")), "not JSON").unwrap();
+        }
+        for version in [12, 13] {
+            std::fs::write(log.join(format!("{version:020}.crc")), "checksum").unwrap();
         }
         std::fs::write(
             log.join("00000000000000000013.checkpoint.parquet"),
@@ -284,6 +383,8 @@ mod tests {
 
     #[rstest]
     #[case::wrong_table("memory:///other/_delta_log/00000000000000000001.json")]
+    #[case::wrong_authority("memory://other/table/_delta_log/00000000000000000001.json")]
+    #[case::double_encoded_table("memory:///t%2561ble/_delta_log/00000000000000000001.json")]
     #[case::wrong_staged_table(concat!(
         "memory:///other/_delta_log/_staged_commits/00000000000000000001.",
         "00000000-0000-4000-8000-000000000001.json"

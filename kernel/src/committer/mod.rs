@@ -44,7 +44,8 @@ pub use util::list_published_commits_and_merge_ratified_tail;
 #[cfg(feature = "declarative-plans")]
 use crate::plans::{RelationRef, ScopedPlanExecutor};
 use crate::{
-    Engine, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, LogTail, Version,
+    Engine, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Version,
+    WinningCommits,
 };
 
 /// A Committer is the system by which transactions are committed to a table. Transactions are
@@ -99,9 +100,17 @@ pub trait Committer: Send {
     /// Fetches accepted commits starting at a confirmed conflict's rejected version.
     ///
     /// Return nonempty, ascending, contiguous individual commits through an observed latest
-    /// version. Catalog implementations must combine published files with ratified catalog
-    /// commits, excluding unratified proposals. Missing history is an error, including history
-    /// covered only by a checkpoint. This call does not submit or retry a commit.
+    /// version. For a catalog-managed table, the connector's committer fetches the latest ratified
+    /// version and ratified commit paths from the same catalog response or view, then combines
+    /// those paths with published individual commit files. Catalog paths take precedence over
+    /// published files for the same version. The returned range ends at the catalog's latest
+    /// version, even when the catalog tail is empty or a subsequent listing finds newer files.
+    /// The committer can pass `Some(latest)` to
+    /// [`list_published_commits_and_merge_ratified_tail`]; callers of this method need not supply
+    /// that bound. Filesystem-only discovery may use an unbounded listing.
+    ///
+    /// Exclude unratified proposals. Missing history is an error, including history covered only
+    /// by a checkpoint. This call does not submit or retry a commit.
     ///
     /// The default implementation returns [`KernelError::Unsupported`].
     fn get_winning_commits(
@@ -109,7 +118,7 @@ pub trait Committer: Send {
         _engine: &dyn Engine,
         _table_root: &Url,
         _conflict_version: Version,
-    ) -> crate::Result<LogTail> {
+    ) -> crate::Result<WinningCommits> {
         Err(
             KernelError::unsupported("This committer does not support winning commit discovery")
                 .into(),

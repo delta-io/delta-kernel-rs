@@ -4,7 +4,7 @@ use url::Url;
 
 use crate::log_segment::validate_complete_commit_range;
 use crate::path::{LogRoot, ParsedLogPath};
-use crate::{KernelError, KernelResult, LogPath, Version};
+use crate::{FileMeta, KernelError, KernelResult, LogPath, Version};
 
 /// Accepted commit files covering an inclusive version range without gaps.
 ///
@@ -14,45 +14,38 @@ use crate::{KernelError, KernelResult, LogPath, Version};
 /// were accepted. A staged file may belong to an attempt the catalog never accepted.
 ///
 /// Descriptors are immutable and independent of the transaction and committer. Read the actions
-/// separately using their published or ratified staged paths. Slice access never performs I/O.
+/// separately using their published or ratified staged paths.
 #[derive(Debug, Clone, PartialEq)]
-pub struct LogTail {
+pub struct WinningCommits {
     table_root: Url,
-    commits: Vec<CommitAt>,
+    commits: Vec<LogTailEntry>,
     start_version: Version,
     end_version: Version,
 }
 
-/// A commit located by a timestamp query or a log-file listing.
+/// An accepted commit and its published or catalog-ratified staged file.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommitAt {
-    /// The commit version.
+pub struct LogTailEntry {
+    /// The commit version, which must match the version in the file path.
     pub version: Version,
-    /// Timestamp in milliseconds since the Unix epoch.
-    ///
-    /// Timestamp queries use the in-commit timestamp when enabled, otherwise the file modification
-    /// time, which may be adjusted during history searches. Log-file discovery uses the file
-    /// modification time without reading commit contents.
-    pub timestamp: i64,
-    /// The log file containing this commit, when supplied by the API that located it.
-    ///
-    /// Entries in a [`LogTail`] always have a published or catalog-ratified staged path.
-    /// Timestamp-query results have no log path.
-    pub log_path: Option<LogPath>,
+    log_path: LogPath,
 }
 
-impl CommitAt {
-    /// Creates a commit located by its version and timestamp, without a log path.
-    pub fn new(version: Version, timestamp: i64) -> Self {
-        Self {
-            version,
-            timestamp,
-            log_path: None,
-        }
+impl LogTailEntry {
+    /// Creates an entry for a commit at `log_path`.
+    ///
+    /// [`WinningCommits::try_new`] validates the version and file location against the table.
+    pub fn new(version: Version, log_path: LogPath) -> Self {
+        Self { version, log_path }
+    }
+
+    /// Borrows the supplied file metadata for reading the commit's actions.
+    pub fn file_meta(&self) -> &FileMeta {
+        self.log_path.file_meta()
     }
 }
 
-impl LogTail {
+impl WinningCommits {
     /// Validates accepted commit descriptors covering the requested inclusive version range.
     ///
     /// Entries must belong to this table and already be in ascending order. Every version in the
@@ -62,7 +55,7 @@ impl LogTail {
         table_root: &Url,
         start_version: Version,
         end_version: Version,
-        commits: Vec<CommitAt>,
+        commits: Vec<LogTailEntry>,
     ) -> KernelResult<Self> {
         let log_root = LogRoot::new(table_root.clone())?;
         let table_root = log_root.table_root();
@@ -71,7 +64,7 @@ impl LogTail {
                 "Log tail ends before its start version",
             ));
         }
-        let commit_files = validate_commit_paths(table_root, &commits)?;
+        let commit_files = validate_commit_paths(&log_root, &commits)?;
         if let Some(first_commit) = commits
             .first()
             .filter(|commit| commit.version < start_version)
@@ -109,7 +102,7 @@ impl LogTail {
     }
 
     /// Borrows the accepted commit descriptors in ascending order without performing I/O.
-    pub fn commits(&self) -> &[CommitAt] {
+    pub fn commits(&self) -> &[LogTailEntry] {
         &self.commits
     }
 
@@ -119,58 +112,37 @@ impl LogTail {
     }
 }
 
-impl From<LogTail> for Vec<CommitAt> {
-    fn from(commits: LogTail) -> Self {
+impl From<WinningCommits> for Vec<LogTailEntry> {
+    fn from(commits: WinningCommits) -> Self {
         commits.commits
     }
 }
 
-impl IntoIterator for LogTail {
-    type Item = CommitAt;
-    type IntoIter = std::vec::IntoIter<CommitAt>;
+impl IntoIterator for WinningCommits {
+    type Item = LogTailEntry;
+    type IntoIter = std::vec::IntoIter<LogTailEntry>;
     fn into_iter(self) -> Self::IntoIter {
         self.commits.into_iter()
     }
 }
 
-impl<'a> IntoIterator for &'a LogTail {
-    type Item = &'a CommitAt;
-    type IntoIter = std::slice::Iter<'a, CommitAt>;
+impl<'a> IntoIterator for &'a WinningCommits {
+    type Item = &'a LogTailEntry;
+    type IntoIter = std::slice::Iter<'a, LogTailEntry>;
     fn into_iter(self) -> Self::IntoIter {
         self.commits.iter()
     }
 }
 
 fn validate_commit_paths(
-    table_root: &Url,
-    commits: &[CommitAt],
+    log_root: &LogRoot,
+    commits: &[LogTailEntry],
 ) -> KernelResult<Vec<ParsedLogPath>> {
     commits
         .iter()
         .map(|commit| {
-            let log_path = commit.log_path.as_ref().ok_or_else(|| {
-                KernelError::invalid_log_path(format!(
-                    "Log tail commit at version {} has no log path",
-                    commit.version,
-                ))
-            })?;
-            let commit_path: ParsedLogPath = log_path.clone().into();
-            // Reconstructing the canonical location also rejects checkpoints, paths from another
-            // table, and descriptor versions that disagree with the filename.
-            let expected_commit_path: ParsedLogPath = LogPath::from_commit_filename(
-                table_root.clone(),
-                commit.version,
-                &commit_path.filename,
-                commit_path.location.last_modified,
-                commit_path.location.size,
-            )?
-            .into();
-            if expected_commit_path != commit_path {
-                return Err(KernelError::invalid_log_path(format!(
-                    "Commit path {} does not match expected location {}",
-                    commit_path.location.location, expected_commit_path.location.location,
-                )));
-            }
+            let commit_path: ParsedLogPath = commit.log_path.clone().into();
+            log_root.validate_commit_path(&commit_path, commit.version)?;
             Ok(commit_path)
         })
         .collect()
@@ -185,6 +157,18 @@ mod tests {
 
     use super::*;
     use crate::FileMeta;
+    use crate::history_manager::CommitAt;
+
+    #[test]
+    fn timestamp_commit_is_copy_and_has_no_path_requirement() {
+        let commit = CommitAt {
+            version: 11,
+            timestamp: 123,
+        };
+        let copied = commit;
+        assert_eq!(commit, copied);
+        assert_eq!(copied, CommitAt::new(11, 123));
+    }
 
     #[rstest]
     #[case::valid(vec![11, 12], false, false, true)]
@@ -214,10 +198,9 @@ mod tests {
         };
         let commits = versions
             .into_iter()
-            .map(|version| CommitAt {
-                version,
-                timestamp: 0,
-                log_path: Some(
+            .map(|version| {
+                LogTailEntry::new(
+                    version,
                     LogPath::try_new(FileMeta {
                         location: location_root
                             .join(&format!("_delta_log/{version:020}.{suffix}"))
@@ -226,12 +209,12 @@ mod tests {
                         size: 0,
                     })
                     .unwrap(),
-                ),
+                )
             })
             .collect::<Vec<_>>();
         let end_version = commits.last().map(|commit| commit.version).unwrap_or(11);
         // WHEN: the descriptors are checked as one winning range.
-        let result = LogTail::try_new(&root, 11, end_version, commits);
+        let result = WinningCommits::try_new(&root, 11, end_version, commits);
         // THEN: invalid descriptors are rejected, with foreign paths classified as input errors.
         assert_eq!(result.is_ok(), valid);
         if wrong_table {
@@ -248,31 +231,16 @@ mod tests {
     #[test]
     fn rejects_descriptor_version_that_disagrees_with_its_path() {
         let root = Url::parse("memory:///table/").unwrap();
-        let commits = vec![CommitAt {
-            version: 11,
-            timestamp: 0,
-            log_path: Some(
-                LogPath::from_commit_filename(root.clone(), 12, "00000000000000000012.json", 0, 0)
-                    .unwrap(),
-            ),
-        }];
-        let error = LogTail::try_new(&root, 11, 11, commits).unwrap_err();
+        let commits = vec![LogTailEntry::new(
+            11,
+            LogPath::from_commit_filename(root.clone(), 12, "00000000000000000012.json", 0, 0)
+                .unwrap(),
+        )];
+        let error = WinningCommits::try_new(&root, 11, 11, commits).unwrap_err();
         assert!(matches!(
             error.without_backtrace(),
             KernelError::InvalidLogPath(_)
         ));
-    }
-
-    #[test]
-    fn rejects_commit_without_a_log_path() {
-        let root = Url::parse("memory:///table/").unwrap();
-        let commits = vec![CommitAt::new(11, 123)];
-        let result = LogTail::try_new(&root, 11, 11, commits);
-        assert!(matches!(
-            result.as_ref().unwrap_err().without_backtrace(),
-            KernelError::InvalidLogPath(_)
-        ));
-        assert_result_error_with_message(result, "Log tail commit at version 11 has no log path");
     }
 
     #[rstest]
@@ -305,10 +273,9 @@ mod tests {
         let root = Url::parse("memory:///table/").unwrap();
         let commits = versions
             .iter()
-            .map(|version| CommitAt {
-                version: *version,
-                timestamp: 0,
-                log_path: Some(
+            .map(|version| {
+                LogTailEntry::new(
+                    *version,
                     LogPath::from_commit_filename(
                         root.clone(),
                         *version,
@@ -317,11 +284,11 @@ mod tests {
                         1,
                     )
                     .unwrap(),
-                ),
+                )
             })
             .collect();
         // WHEN: the descriptors are validated as winning history.
-        let result = LogTail::try_new(&root, start, end, commits);
+        let result = WinningCommits::try_new(&root, start, end, commits);
         // THEN: invalid descriptors report the corresponding range or ordering error.
         if let Some(expected) = expected_error {
             assert_eq!(
