@@ -247,10 +247,10 @@ fn test_binary_predicate_with_view_types(
 }
 
 #[rstest]
-#[case::empty(0)]
-#[case::single(1)]
-#[case::multiple(2)]
-fn test_literal_type_array(#[case] num_rows: usize) {
+fn test_literal_type_array(
+    #[values(0, 1, 2)] num_rows: usize,
+    #[values((5, false), (2, true))] (needle, is_in): (i32, bool),
+) {
     let field = Arc::new(Field::new("item", DataType::Int32, true));
     let schema = Schema::new([field.clone()]);
     let batch = RecordBatch::try_new(
@@ -261,7 +261,7 @@ fn test_literal_type_array(#[case] num_rows: usize) {
 
     let not_in_op = Pred::not(Pred::binary(
         BinaryPredicateOp::In,
-        lit(5),
+        lit(needle),
         Scalar::Array(
             ArrayData::try_new(
                 ArrayType::new(KernelDataType::INTEGER, false),
@@ -272,12 +272,12 @@ fn test_literal_type_array(#[case] num_rows: usize) {
     ));
 
     let result = evaluate_predicate(&not_in_op, &batch, false).unwrap();
-    let not_in_expected = BooleanArray::from(vec![true; num_rows]);
+    let not_in_expected = BooleanArray::from(vec![!is_in; num_rows]);
     assert_eq!(result, not_in_expected);
 
     // Test inversion
     let result = evaluate_predicate(&not_in_op, &batch, true).unwrap();
-    let in_expected = BooleanArray::from(vec![false; num_rows]);
+    let in_expected = BooleanArray::from(vec![is_in; num_rows]);
     assert_eq!(result, in_expected);
 }
 

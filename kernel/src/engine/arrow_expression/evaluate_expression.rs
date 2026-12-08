@@ -669,7 +669,7 @@ fn evaluate_case_when(
             let array_index = arrays.len();
             let is_scalar = values.len() == 1;
             arrays.push(values);
-            // Scalar results, like literal-only IN, use source row 0 for every output row.
+            // A single-row result is treated as a scalar: every output row reads source row 0.
             for (row, original_row) in output_rows.enumerate() {
                 output_row_sources[original_row] = (array_index, if is_scalar { 0 } else { row });
             }
@@ -685,8 +685,9 @@ fn evaluate_case_when(
         if true_count == 0 {
             continue;
         }
-        // Every remaining row is TRUE, so skip filtering: either a full-length all-TRUE mask or a
-        // scalar TRUE from a literal-only IN predicate (FALSE and NULL scalars were skipped above).
+        // Every remaining row is TRUE, so skip filtering: either a full-length all-TRUE mask or
+        // a single-row condition treated as a scalar TRUE (FALSE and NULL scalars were skipped
+        // above).
         if condition.len() == 1
             || (condition.len() == remaining_rows.len() && true_count == remaining_rows.len())
         {
