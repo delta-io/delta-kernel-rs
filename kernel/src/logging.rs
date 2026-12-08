@@ -1,6 +1,7 @@
 //! Structured tracing events delivered to Kernel bindings.
 
 use std::fmt;
+
 use tracing::field::{Field as TracingField, Visit};
 use tracing::{Event, Metadata, Subscriber};
 use tracing_subscriber::Layer;

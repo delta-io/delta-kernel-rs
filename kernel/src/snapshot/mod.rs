@@ -2395,7 +2395,7 @@ mod tests {
             .chain(listed.latest_commit_file.iter())
         {
             assert_eq!(file.file_type, LogPathFileType::Commit);
-            assert_eq!(file.location, storage.head(&file.location.url()).unwrap());
+            assert_eq!(file.location, storage.head(file.location.url()).unwrap());
         }
     }
 

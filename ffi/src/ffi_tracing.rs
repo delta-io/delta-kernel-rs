@@ -14,17 +14,17 @@
 //!
 //! Each layer can be enabled independently. Logging and metrics callbacks can also be replaced.
 
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
-use std::io;
 #[cfg(test)]
 use std::fmt;
+use std::io;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
+use delta_kernel::logging::LogEventLayer;
 use delta_kernel::metrics::{
     FrameReporter, FrameReporterLayer, MetricEvent as KernelMetricEvent, MetricsReporter,
     ReportGeneratorLayer,
 };
 use delta_kernel::{KernelError, KernelResult};
-use delta_kernel::logging::LogEventLayer;
 use tracing::{Event as TracingEvent, Subscriber, error};
 use tracing_core::Dispatch;
 use tracing_subscriber::filter::LevelFilter;

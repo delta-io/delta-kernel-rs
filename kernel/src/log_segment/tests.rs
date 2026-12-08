@@ -5331,7 +5331,7 @@ async fn test_new_as_published_uses_published_file_metadata(
             assert_eq!(after.extension(), "json");
             assert_eq!(after.file_type, Commit);
             assert_eq!(after.version, before.version);
-            let expected = storage.head(&after.location.url()).unwrap();
+            let expected = storage.head(after.location.url()).unwrap();
             assert_eq!(after.location, expected);
             assert_eq!(
                 after.location.last_modified - before.location.last_modified,
@@ -5448,7 +5448,7 @@ async fn test_new_as_published_with_checkpoint_at_snapshot_version(
         let latest = published.listed.latest_commit_file.as_ref().unwrap();
         assert_eq!(
             latest.location,
-            storage.head(&latest.location.url()).unwrap()
+            storage.head(latest.location.url()).unwrap()
         );
     }
 }

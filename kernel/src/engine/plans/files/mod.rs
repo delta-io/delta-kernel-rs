@@ -2,12 +2,12 @@
 
 mod ranges;
 
-use ranges::{READ_SIZE, RangeFile};
 use std::ops::Range;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use itertools::Itertools as _;
+use ranges::{READ_SIZE, RangeFile};
 
 use crate::arrow::datatypes::Schema as ArrowSchema;
 use crate::engine::arrow_conversion::TryIntoArrow as _;
@@ -29,8 +29,9 @@ use crate::{EngineData, FileMeta, KernelError, KernelResult, KernelResultIterato
 /// I/O errors are produced when the corresponding file is consumed. General relational plans are
 /// unsupported and are never forwarded to the connector.
 ///
-/// The I/O delegate must return one byte result for each requested file slice. Scans request small files in full
-/// and use bounded byte ranges for larger files. The returned data owns its buffers independently of the connector.
+/// The I/O delegate must return one byte result for each requested file slice. Scans request small
+/// files in full and use bounded byte ranges for larger files. The returned data owns its buffers
+/// independently of the connector.
 pub struct ArrowFilePlanExecutor {
     io: Arc<dyn PlanExecutor>,
 }
