@@ -3010,6 +3010,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn raw_protocol_has_the_schema_of_protocol() {
+        // The summary plan scans with the schema of `Protocol`, and its rows decode through
+        // `ProtocolRaw`.
+        assert_eq!(ProtocolRaw::to_schema(), Protocol::to_schema());
+    }
+
+    #[test]
+    fn struct_row_with_unknown_feature_names_decodes_them_as_unknown_features() {
+        let protocol = Protocol::try_new_modern(["futureFeature"], ["futureFeature"]).unwrap();
+        let row: StructData = protocol.clone().into();
+
+        let decoded = Protocol::try_from(row).unwrap();
+
+        let unknown = vec![TableFeature::unknown("futureFeature")];
+        assert_eq!(decoded.reader_features(), Some(unknown.as_slice()));
+        assert_eq!(decoded, protocol);
+    }
+
     #[rstest]
     #[case(0, 1)]
     #[case(1, 0)]
