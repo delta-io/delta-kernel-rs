@@ -46,9 +46,9 @@ impl CheckpointWriter {
                 "This plan requires a V1 checkpoint writer",
             ));
         }
-        self.metadata_planner(ActionSet::ALL)?
-            .with_checkpoint_info(self.snapshot.checkpoint_info(engine)?)
-            .replay()?
+        self.metadata_planner(engine, ActionSet::ALL)?
+            .replay()
+            .plan?
             // Retention follows replay so expired removes and deleted domains still
             // suppress older state.
             .filter(Predicate::and(
@@ -59,7 +59,11 @@ impl CheckpointWriter {
     }
 
     /// Configures metadata replay using this writer's output representations and schemas.
-    fn metadata_planner(&self, actions: ActionSet) -> KernelResult<MetadataPlanner<'_>> {
+    fn metadata_planner(
+        &self,
+        engine: &dyn Engine,
+        actions: ActionSet,
+    ) -> KernelResult<MetadataPlanner<'_>> {
         let context = &self.schema_context;
         let config = self.snapshot.table_configuration();
         let segment = self.snapshot.log_segment();
@@ -82,23 +86,26 @@ impl CheckpointWriter {
         let read_stats_schema = stats
             .json_synthesis_schema(config)?
             .or_else(|| output_stats_schema.clone());
-        Ok(
-            MetadataPlanner::new(segment, actions, /* use_compactions */ false)
-                .with_prefer_reading_json_over_structured_stats()
-                .with_stats_schemas(read_stats_schema, output_stats_schema)
-                .with_read_collations(stats.synthesize_json && config.has_collations_feature())
-                .with_stats(stats)
-                .with_partition_values(
-                    PartitionValuesOptions {
-                        parsed_struct: parsed_partitions,
-                        ..Default::default()
-                    },
-                    context
-                        .partition_schema
-                        .clone()
-                        .filter(|_| parsed_partitions),
-                ),
+        Ok(MetadataPlanner::new(
+            segment,
+            self.snapshot.checkpoint_info(engine)?,
+            actions,
+            /* use_compactions */ false,
         )
+        .with_prefer_reading_json_over_structured_stats()
+        .with_stats_schemas(read_stats_schema, output_stats_schema)
+        .with_read_collations(stats.synthesize_json && config.has_collations_feature())
+        .with_stats(stats)
+        .with_partition_values(
+            PartitionValuesOptions {
+                parsed_struct: parsed_partitions,
+                ..Default::default()
+            },
+            context
+                .partition_schema
+                .clone()
+                .filter(|_| parsed_partitions),
+        ))
     }
 }
 
