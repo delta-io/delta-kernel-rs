@@ -15,14 +15,16 @@
 //! Each layer can be enabled independently. Logging and metrics callbacks can also be replaced.
 
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
-use std::{fmt, io};
+use std::io;
+#[cfg(test)]
+use std::fmt;
 
 use delta_kernel::metrics::{
     FrameReporter, FrameReporterLayer, MetricEvent as KernelMetricEvent, MetricsReporter,
     ReportGeneratorLayer,
 };
 use delta_kernel::{KernelError, KernelResult};
-use tracing::field::{Field as TracingField, Visit};
+use delta_kernel::logging::LogEventLayer;
 use tracing::{Event as TracingEvent, Subscriber, error};
 use tracing_core::Dispatch;
 use tracing_subscriber::filter::LevelFilter;
@@ -280,55 +282,6 @@ fn set_global_default(dispatch: tracing_core::Dispatch) -> KernelResult<()> {
     })
 }
 
-struct MessageFieldVisitor {
-    message: Option<String>,
-}
-
-impl Visit for MessageFieldVisitor {
-    fn record_debug(&mut self, field: &TracingField, value: &dyn fmt::Debug) {
-        if field.name() == "message" {
-            self.message = Some(format!("{value:?}"));
-        }
-    }
-
-    fn record_str(&mut self, field: &TracingField, value: &str) {
-        if field.name() == "message" {
-            self.message = Some(value.to_string());
-        }
-    }
-}
-
-struct EventLayer {
-    callback: TracingEventFn,
-}
-
-impl<S> Layer<S> for EventLayer
-where
-    S: Subscriber + for<'a> LookupSpan<'a>,
-{
-    fn on_event(&self, event: &TracingEvent<'_>, _context: Context<'_, S>) {
-        // it would be tempting to `impl TryFrom` to convert the `TracingEvent` into an `Event`, but
-        // we want to use a KernelStringSlice, so we need the extracted string to live long enough
-        // for the callback which won't happen if we convert inside a `try_from` call
-        let metadata = event.metadata();
-        let target = metadata.target();
-        let mut message_visitor = MessageFieldVisitor { message: None };
-        event.record(&mut message_visitor);
-        if let Some(message) = message_visitor.message {
-            // we ignore events without a message
-            let file = metadata.file().unwrap_or("");
-            let event = Event {
-                message: kernel_string_slice!(message),
-                level: metadata.level().into(),
-                target: kernel_string_slice!(target),
-                line: metadata.line().unwrap_or(0),
-                file: kernel_string_slice!(file),
-            };
-            (self.callback)(event);
-        }
-    }
-}
-
 type SharedBuffer = Arc<Mutex<Vec<u8>>>;
 
 struct TriggerLayer {
@@ -474,7 +427,17 @@ impl FrameReporter for FfiFrameReporter {
 }
 
 fn build_event_layer(callback: TracingEventFn) -> BoxedLayer {
-    Box::new(EventLayer { callback })
+    Box::new(LogEventLayer::new(move |metadata, message| {
+        let target = metadata.target();
+        let file = metadata.file().unwrap_or("");
+        callback(Event {
+            message: kernel_string_slice!(message),
+            level: metadata.level().into(),
+            target: kernel_string_slice!(target),
+            line: metadata.line().unwrap_or(0),
+            file: kernel_string_slice!(file),
+        });
+    }))
 }
 
 fn build_log_line_layer(

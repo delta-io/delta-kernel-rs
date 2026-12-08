@@ -73,24 +73,58 @@ impl<I: IntoIterator, T: FromIterator<I::Item>> CollectInto<T> for I {
 #[internal_api]
 pub(crate) fn try_parse_uri(uri: impl AsRef<str>) -> KernelResult<Url> {
     let uri = uri.as_ref();
-    let uri_type = resolve_uri_type(uri)?;
-    let url = match uri_type {
+    parse_uri_with_directory(uri, cfg!(target_arch = "wasm32"), |path| {
+        if !path.exists() {
+            return Ok(LocalDirectory::Missing);
+        }
+        if !path.is_dir() {
+            return Ok(LocalDirectory::NotDirectory);
+        }
+        std::fs::canonicalize(path).map(LocalDirectory::Canonical)
+    })
+}
+
+/// Result of inspecting a table directory in the host filesystem.
+#[internal_api]
+pub(crate) enum LocalDirectory {
+    Missing,
+    NotDirectory,
+    Canonical(PathBuf),
+}
+
+/// Resolves a table location using filesystem information provided by the host.
+#[internal_api]
+pub(crate) fn resolve_table_directory(
+    uri: &str,
+    inspect: impl FnOnce(&std::path::Path) -> std::io::Result<LocalDirectory>,
+) -> KernelResult<Url> {
+    parse_uri_with_directory(uri, false, inspect)
+}
+
+fn parse_uri_with_directory(
+    uri: &str,
+    preserve_file_url: bool,
+    inspect: impl FnOnce(&std::path::Path) -> std::io::Result<LocalDirectory>,
+) -> KernelResult<Url> {
+    let url = match classify_uri(uri, preserve_file_url)? {
         UriType::LocalPath(path) => {
-            if !path.exists() {
-                // When we support writes, create a directory if we can
-                return Err(KernelError::InvalidTableLocation(format!(
-                    "Path does not exist: {path:?}"
-                )));
-            }
-            if !path.is_dir() {
-                return Err(KernelError::InvalidTableLocation(format!(
-                    "{path:?} is not a directory"
-                )));
-            }
-            let path = std::fs::canonicalize(path).map_err(|err| {
-                let msg = format!("Invalid table location: {uri} Error: {err:?}");
-                KernelError::InvalidTableLocation(msg)
-            })?;
+            let path = match inspect(&path).map_err(|err| {
+                KernelError::InvalidTableLocation(format!(
+                    "Invalid table location: {uri} Error: {err:?}"
+                ))
+            })? {
+                LocalDirectory::Missing => {
+                    return Err(KernelError::InvalidTableLocation(format!(
+                        "Path does not exist: {path:?}"
+                    )));
+                }
+                LocalDirectory::NotDirectory => {
+                    return Err(KernelError::InvalidTableLocation(format!(
+                        "{path:?} is not a directory"
+                    )));
+                }
+                LocalDirectory::Canonical(path) => path,
+            };
             Url::from_directory_path(path.clone()).map_err(|_| {
                 let msg = format!(
                     "Could not construct a URL from canonicalized path: {path:?}.\n\
@@ -128,7 +162,10 @@ enum UriType {
 /// Will return an error if the path is not valid.
 #[allow(unused)]
 fn resolve_uri_type(table_uri: impl AsRef<str>) -> KernelResult<UriType> {
-    let table_uri = table_uri.as_ref();
+    classify_uri(table_uri.as_ref(), cfg!(target_arch = "wasm32"))
+}
+
+fn classify_uri(table_uri: &str, preserve_file_url: bool) -> KernelResult<UriType> {
     let table_uri = if table_uri.ends_with('/') {
         Cow::Borrowed(table_uri)
     } else {
@@ -136,8 +173,7 @@ fn resolve_uri_type(table_uri: impl AsRef<str>) -> KernelResult<UriType> {
     };
     if let Ok(url) = Url::parse(&table_uri) {
         let scheme = url.scheme().to_string();
-        #[cfg(target_arch = "wasm32")]
-        if url.scheme() == "file" {
+        if preserve_file_url && url.scheme() == "file" {
             return Ok(UriType::Url(url));
         }
         if url.scheme() == "file" {

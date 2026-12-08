@@ -108,6 +108,7 @@ pub mod incremental_scan;
 mod log_compaction;
 mod log_path;
 mod log_reader;
+pub mod logging;
 pub mod metrics;
 pub mod partition;
 pub(crate) mod path_encoding;
