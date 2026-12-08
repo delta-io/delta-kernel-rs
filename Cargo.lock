@@ -1534,6 +1534,7 @@ version = "0.30.1"
 dependencies = [
  "arrow 59.3.0",
  "arrow 60.0.0",
+ "async-stream",
  "async-trait",
  "bincode",
  "bytes",
@@ -1547,6 +1548,7 @@ dependencies = [
  "futures",
  "hdfs-native 0.13.5",
  "hdfs-native-object-store 0.16.0",
+ "http",
  "indexmap",
  "itertools 0.14.0",
  "object_store 0.13.2",

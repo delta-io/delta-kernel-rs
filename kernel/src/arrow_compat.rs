@@ -5,7 +5,7 @@ mod arrow_compat_shims {
     pub use arrow_60 as arrow;
     pub use parquet_60 as parquet;
 
-    #[cfg(feature = "arrow-60")]
+    #[cfg(feature = "rest-store-14")]
     pub mod object_store {
         pub use object_store_14::*;
 

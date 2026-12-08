@@ -13,7 +13,7 @@ use wasm_backtrace::Backtrace;
 use crate::Version;
 #[cfg(feature = "arrow-engine")]
 use crate::arrow::error::ArrowError;
-#[cfg(feature = "default-engine-base")]
+#[cfg(any(feature = "default-engine-base", feature = "rest-store-14"))]
 use crate::object_store;
 use crate::schema::{DataType, StructType};
 use crate::table_properties::ParseIntervalError;
@@ -298,12 +298,12 @@ pub enum KernelError {
     /// An error interacting with the object_store crate
     // We don't use [#from] object_store::Error here as our From impl transforms
     // object_store::Error::NotFound into Self::FileNotFound
-    #[cfg(feature = "default-engine-base")]
+    #[cfg(any(feature = "default-engine-base", feature = "rest-store-14"))]
     #[error("Error interacting with object store: {0}")]
     ObjectStore(object_store::Error),
 
     /// An error working with paths from the object_store crate
-    #[cfg(feature = "default-engine-base")]
+    #[cfg(any(feature = "default-engine-base", feature = "rest-store-14"))]
     #[error("Object store path error: {0}")]
     ObjectStorePath(#[from] object_store::path::Error),
 
@@ -738,7 +738,7 @@ impl From<ArrowError> for KernelError {
     }
 }
 
-#[cfg(feature = "default-engine-base")]
+#[cfg(any(feature = "default-engine-base", feature = "rest-store-14"))]
 impl From<object_store::Error> for KernelError {
     fn from(value: object_store::Error) -> Self {
         match value {

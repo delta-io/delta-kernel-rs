@@ -74,6 +74,17 @@ pub use self::arrow_utils::{parse_json, to_json_bytes};
 #[cfg(feature = "declarative-plans")]
 pub mod plans;
 
+#[cfg(any(
+    feature = "rest-store-14",
+    all(feature = "arrow-59", not(feature = "arrow-60-core"))
+))]
+pub mod object_store;
+#[cfg(any(
+    feature = "rest-store-14",
+    all(feature = "arrow-59", not(feature = "arrow-60-core"))
+))]
+pub mod rest;
+
 #[cfg(any(test, all(feature = "test-utils", feature = "default-engine-base")))]
 pub mod sync;
 

@@ -312,23 +312,8 @@ pub(crate) fn build_rest_object_store(
         }
     };
 
-    let tls = rest_client_options(options)?;
-    let max_retries = options
-        .get(REST_BUILDER_OPTION_RETRY_MAX_RETRIES)
-        .map(|s| {
-            s.parse::<u32>().map_err(|e| {
-                KernelError::generic(format!(
-                    "invalid {} `{s}`: {e}",
-                    REST_BUILDER_OPTION_RETRY_MAX_RETRIES
-                ))
-            })
-        })
-        .transpose()?
-        .unwrap_or(0);
-    let verify = parse_bool_option(
-        REST_BUILDER_OPTION_PUT_VERIFY_ON_AMBIGUOUS,
-        options.get(REST_BUILDER_OPTION_PUT_VERIFY_ON_AMBIGUOUS),
-    )?;
+    let tls = RestClientOptions::parse(options)?;
+    let (max_retries, verify) = delta_kernel::engine::rest::write_retry_options(options)?;
 
     // Validate every option before building the client: constructing the reqwest/rustls client
     // initializes a crypto provider, which is minutes of work under the Miri interpreter.
@@ -339,46 +324,6 @@ pub(crate) fn build_rest_object_store(
             .with_max_retries(max_retries)
             .with_verify_on_ambiguous(verify),
     ))
-}
-
-fn rest_client_options(options: &HashMap<String, String>) -> KernelResult<RestClientOptions> {
-    Ok(RestClientOptions {
-        cert_path: options.get(REST_BUILDER_OPTION_TLS_CERT_PATH).cloned(),
-        key_path: options.get(REST_BUILDER_OPTION_TLS_KEY_PATH).cloned(),
-        ca_path: options.get(REST_BUILDER_OPTION_TLS_CA_PATH).cloned(),
-        allow_invalid_hostnames: parse_bool_option(
-            REST_BUILDER_OPTION_TLS_ALLOW_INVALID_HOSTNAMES,
-            options.get(REST_BUILDER_OPTION_TLS_ALLOW_INVALID_HOSTNAMES),
-        )?,
-        dns_overrides: options
-            .get(REST_BUILDER_OPTION_TLS_DNS_OVERRIDE)
-            .map(|s| s.split(',').map(str::to_string).collect())
-            .unwrap_or_default(),
-        timeout_secs: options
-            .get(REST_BUILDER_OPTION_TLS_TIMEOUT_SECS)
-            .map(|s| {
-                s.parse::<u64>().map_err(|e| {
-                    KernelError::generic(format!(
-                        "invalid {} `{s}`: {e}",
-                        REST_BUILDER_OPTION_TLS_TIMEOUT_SECS
-                    ))
-                })
-            })
-            .transpose()?,
-    })
-}
-
-fn parse_bool_option(key: &str, value: Option<&String>) -> KernelResult<bool> {
-    match value {
-        None => Ok(false),
-        Some(v) => match v.as_str() {
-            "true" => Ok(true),
-            "false" => Ok(false),
-            other => Err(KernelError::generic(format!(
-                "invalid {key} `{other}`: expected `true` or `false`"
-            ))),
-        },
-    }
 }
 
 #[cfg(test)]
@@ -490,7 +435,7 @@ mod tests {
             .into_iter()
             .collect();
         assert_eq!(
-            rest_client_options(&options)
+            RestClientOptions::parse(&options)
                 .unwrap()
                 .allow_invalid_hostnames,
             expected

@@ -1,39 +1,15 @@
 //! Builds the [`reqwest::Client`] backing a [`RestObjectStore`](super::RestObjectStore), including
 //! optional TLS client auth, DNS overrides, and request timeouts.
 
-use std::net::SocketAddr;
 use std::time::Duration;
 
+pub use delta_kernel::engine::rest::RestClientOptions;
 use delta_kernel::object_store::Result as ObjectStoreResult;
 use reqwest::Client;
 #[cfg(any(feature = "rustls", feature = "native-tls"))]
 use reqwest::{Certificate, ClientBuilder, Identity};
 
 use super::generic_error;
-
-/// Options for the [`reqwest::Client`] backing a [`RestObjectStore`](super::RestObjectStore).
-/// By default, server certificates are verified and no client certificate is sent. When
-/// `cert_path`, `key_path`, and `ca_path` are all set, mutual TLS is enabled.
-#[derive(Debug, Clone, Default)]
-pub struct RestClientOptions {
-    /// PEM client-certificate path. mTLS is enabled only when cert, key, and CA are all set.
-    pub cert_path: Option<String>,
-    /// PEM client-private-key path.
-    pub key_path: Option<String>,
-    /// PEM CA-bundle path used to verify the server.
-    pub ca_path: Option<String>,
-    /// Accept certificates whose names do not match the server hostname. Defaults to `false`.
-    /// Certificate trust and validity checks remain enabled. Intended for test environments.
-    /// With rustls, enabling this switches from the platform verifier to webpki, using a snapshot
-    /// of system roots loaded by `rustls-native-certs` plus the configured `ca_path` certificate.
-    pub allow_invalid_hostnames: bool,
-    /// DNS overrides as `host=ip:port` entries: connect to the given address for `host`,
-    /// bypassing the system resolver. Does not change TLS SNI or the hostname used for
-    /// verification.
-    pub dns_overrides: Vec<String>,
-    /// Request timeout in seconds; `None` uses reqwest's default.
-    pub timeout_secs: Option<u64>,
-}
 
 // === mTLS configuration ===
 //
@@ -104,18 +80,8 @@ pub fn build_rest_client(opts: &RestClientOptions) -> ObjectStoreResult<Client> 
     {
         builder = pin_tls_backend(builder, opts)?;
         builder = builder.tls_danger_accept_invalid_hostnames(opts.allow_invalid_hostnames);
-        match (&opts.cert_path, &opts.key_path, &opts.ca_path) {
-            (Some(cert), Some(key), Some(ca)) => {
-                builder = configure_mtls(builder, cert, key, ca).map_err(generic_error)?;
-            }
-            (None, None, None) => {}
-            // A partial mTLS config is an error, not a silent fall-through to a plain client.
-            _ => {
-                return Err(generic_error(
-                    "partial mTLS config: cert_path, key_path, and ca_path must be set \
-                     together (or all omitted)",
-                ));
-            }
+        if let Some((cert, key, ca)) = opts.mtls_paths()? {
+            builder = configure_mtls(builder, cert, key, ca).map_err(generic_error)?;
         }
     }
     #[cfg(not(any(feature = "rustls", feature = "native-tls")))]
@@ -128,17 +94,8 @@ pub fn build_rest_client(opts: &RestClientOptions) -> ObjectStoreResult<Client> 
             "TLS options require the `rustls` or `native-tls` feature to be enabled",
         ));
     }
-    for entry in &opts.dns_overrides {
-        let entry = entry.trim();
-        if entry.is_empty() {
-            continue;
-        }
-        let (host, addr) = entry.split_once('=').ok_or_else(|| {
-            generic_error(format!(
-                "invalid DNS override (expected `host=ip:port`): {entry}"
-            ))
-        })?;
-        let addr: SocketAddr = addr.parse().map_err(generic_error)?;
+    for entry in opts.dns_entries() {
+        let (host, addr) = entry?;
         builder = builder.resolve(host, addr);
     }
     builder.build().map_err(generic_error)
