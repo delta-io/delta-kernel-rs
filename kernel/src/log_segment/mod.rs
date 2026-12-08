@@ -451,12 +451,13 @@ impl LogSegment {
             .filter(|hint| hint.applies_to(&self.listed.checkpoint_parts))
     }
 
-    /// Returns the matching hint's schema for UUID-named and multipart checkpoints.
+    /// Returns the matching hint's schema when available, or `None` for classic-named checkpoints
+    /// so callers read the selected file's Parquet footer.
     ///
     /// A V1 and a V2 writer can use the same classic filename at the same version. If the V1
     /// schema survives in `_last_checkpoint`, it hides the V2 file's `sidecar` column and a scan
-    /// can silently skip every file in its sidecars. Read the classic file's Parquet footer to
-    /// determine its layout (see [#4048](https://github.com/delta-io/delta-kernel-rs/issues/4048)).
+    /// can silently skip every file in its sidecars. See
+    /// [#4048](https://github.com/delta-io/delta-kernel-rs/issues/4048).
     pub(crate) fn checkpoint_hint_schema(&self) -> Option<SchemaRef> {
         if self.listed.checkpoint_parts.first()?.file_type == ClassicCheckpoint {
             return None;
