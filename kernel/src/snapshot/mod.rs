@@ -33,8 +33,8 @@ use crate::actions::{DomainMetadata, INTERNAL_DOMAIN_PREFIX, LOG_DOMAIN_METADATA
 #[cfg(feature = "declarative-plans")]
 use crate::checkpoint::CheckpointInfo;
 use crate::checkpoint::{
-    CheckpointSpec, CheckpointType, CheckpointWriter, DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT,
-    V2CheckpointConfig, ensure_standalone_checkpoint_supported,
+    CheckpointSpec, CheckpointWriter, DEFAULT_FILE_ACTIONS_PER_SIDECAR_HINT,
+    SelectedCheckpointType, V2CheckpointConfig, ensure_standalone_checkpoint_supported,
 };
 use crate::clustering::{CLUSTERING_DOMAIN_NAME, ClusteringColumnInfo, parse_clustering_columns};
 #[cfg(feature = "declarative-cdf-in-dev")]
@@ -155,7 +155,7 @@ pub struct Snapshot {
     /// The selected checkpoint's type from a snapshot hint, the checkpoint writer, or the snapshot
     /// an incremental update advanced. Used only when naming and protocol do not decide it, and
     /// replaced by discovery once the checkpoint is read.
-    retained_checkpoint_type: Option<CheckpointType>,
+    retained_checkpoint_type: Option<SelectedCheckpointType>,
     /// Complete state for the frozen segment. Shared with scan plans; failed reads are not cached.
     #[cfg(feature = "declarative-plans")]
     checkpoint_info: OnceLock<Option<Arc<CheckpointInfo>>>,
@@ -802,14 +802,14 @@ impl Snapshot {
 
     /// Returns the selected checkpoint's type when it is known without I/O: from completed
     /// discovery, the Delta protocol's naming and feature rules, or the retained type.
-    pub(crate) fn known_checkpoint_type(&self) -> Option<CheckpointType> {
+    pub(crate) fn known_checkpoint_type(&self) -> Option<SelectedCheckpointType> {
         let root = self.log_segment.listed.checkpoint_parts.first()?;
         #[cfg(feature = "declarative-plans")]
         if let Some(Some(info)) = self.cached_checkpoint_info() {
             return Some(info.checkpoint_type());
         }
         // TODO(#4057): the retained type is not checked against the checkpoint until it is read.
-        CheckpointType::from_naming_and_protocol(root, self.table_configuration.protocol())
+        SelectedCheckpointType::from_naming_and_protocol(root, self.table_configuration.protocol())
             .or(self.retained_checkpoint_type)
     }
 
@@ -818,7 +818,7 @@ impl Snapshot {
     pub(crate) fn checkpoint_type_for_parts(
         &self,
         checkpoint_parts: &[ParsedLogPath],
-    ) -> Option<CheckpointType> {
+    ) -> Option<SelectedCheckpointType> {
         let ours = &self.log_segment.listed.checkpoint_parts;
         let same_files = checkpoint_parts
             .iter()
@@ -2166,9 +2166,9 @@ impl Snapshot {
                 )
                 .into());
             }
-            CheckpointWriteMode::V1 => CheckpointType::V1,
+            CheckpointWriteMode::V1 => SelectedCheckpointType::V1,
             CheckpointWriteMode::V2WithoutSidecars | CheckpointWriteMode::V2WithSidecars => {
-                CheckpointType::V2
+                SelectedCheckpointType::V2
             }
         };
         let new_log_segment = self

@@ -154,7 +154,7 @@ pub(super) fn with_event(
 
 #[cfg(test)]
 mod tests {
-    use delta_kernel::checkpoint::CheckpointType;
+    use delta_kernel::checkpoint::SelectedCheckpointType;
     use rstest::rstest;
 
     use super::*;
@@ -189,7 +189,8 @@ mod tests {
     fn callback_preserves_partial_groups_and_present_zeroes(
         #[case] outcome: kernel::CheckpointWriteReportOutcome,
         #[case] expected_outcome: CheckpointWriteReportOutcome,
-        #[values(CheckpointType::V1, CheckpointType::V2)] checkpoint_type: CheckpointType,
+        #[values(SelectedCheckpointType::V1, SelectedCheckpointType::V2)]
+        checkpoint_type: SelectedCheckpointType,
         #[values(false, true)] present: bool,
         #[values(
             (kernel::CheckpointHintWriteOutcome::NotAttempted, CheckpointHintWriteOutcome::NotAttempted),
@@ -216,7 +217,7 @@ mod tests {
             outcome,
             duration_ns: 19,
             planning_duration_ns: 0,
-            execution_duration_ns: 0,
+            execution_duration_ns: if present { 5 } else { 0 },
             validation_duration_ns: 0,
             num_plan_nodes: 7,
             checkpoint: present.then_some(kernel::CheckpointMetrics {
@@ -230,9 +231,9 @@ mod tests {
             total_parquet_bytes: if present { 47 } else { 0 },
             commit_start_version: present.then_some(0),
             commit_end_version: present.then_some(2),
-            commit_total_size_bytes: 0,
+            commit_total_size_bytes: if present { 29 } else { 0 },
             num_actions: if present { 2 } else { 0 },
-            num_add_files: 0,
+            num_add_files: if present { 1 } else { 0 },
             size_in_bytes: if present { 17 } else { 0 },
             hint_outcome: hint.0,
             hint_duration_ns: 0,
@@ -289,9 +290,9 @@ mod tests {
             assert_eq!(record.num_plan_nodes, 7);
             assert_eq!(record.outcome, expected_outcome);
             assert_eq!(record.hint_outcome, hint.1);
+            assert_eq!(record.execution_duration_ns, report.execution_duration_ns);
             for field in [
                 &record.planning_duration_ns,
-                &record.execution_duration_ns,
                 &record.validation_duration_ns,
                 &record.hint_duration_ns,
                 &record.hint_serialized_size_bytes,
@@ -335,7 +336,7 @@ mod tests {
         let report = kernel::CheckpointWriteReport {
             ctx: kernel::MetricContext::new(kernel::MetricId::new()),
             version: 0,
-            checkpoint_type: CheckpointType::V2,
+            checkpoint_type: SelectedCheckpointType::V2,
             outcome: if failed {
                 kernel::CheckpointWriteReportOutcome::HintError
             } else {

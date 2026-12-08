@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use super::write_tests::{checkpoint_table, file_bytes};
 use super::{CHECKPOINT_SCHEMA_THRESHOLD, CheckpointResult};
 use crate::arrow::array::StringArray;
-use crate::checkpoint::{CheckpointType, CheckpointWriter};
+use crate::checkpoint::{CheckpointWriter, SelectedCheckpointType};
 use crate::engine::DelegatingEngine;
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::arrow_utils::parse_json_impl;
@@ -383,7 +383,7 @@ async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
     else {
         panic!("expected hint failure followed by an existing-file failure: {events:?}")
     };
-    assert_eq!(report.checkpoint_type, CheckpointType::V1);
+    assert_eq!(report.checkpoint_type, SelectedCheckpointType::V1);
     assert_eq!(report.outcome, CheckpointWriteReportOutcome::HintError);
     assert_eq!((report.num_actions, report.num_add_files), (6, 1));
     assert_eq!(report.size_in_bytes, u64::try_from(data.len()).unwrap());

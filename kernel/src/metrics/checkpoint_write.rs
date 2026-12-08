@@ -1,6 +1,7 @@
 //! Completion metrics for the declarative checkpoint writer.
 
 use std::fmt;
+use std::sync::Arc;
 
 use strum::{AsRefStr, Display as StrumDisplay, EnumString, IntoStaticStr};
 use tracing::field::{Field, Visit};
@@ -9,12 +10,12 @@ use tracing::warn;
 #[cfg(any(feature = "declarative-plans", test))]
 use tracing::{field::Empty, info_span};
 
+use super::scan_plan::checkpoint_info_from_json;
 #[cfg(any(feature = "declarative-plans", test))]
-use super::checkpoint::checkpoint_info_json;
-use super::checkpoint::{record_checkpoint_text, record_checkpoint_u64};
+use super::scan_plan::checkpoint_info_json;
 use super::{CheckpointMetrics, MetricContext, MetricId};
 use crate::Version;
-use crate::checkpoint::CheckpointType;
+use crate::checkpoint::SelectedCheckpointType;
 
 /// Terminal result of a declarative checkpoint attempt, identifying the failed stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, AsRefStr, StrumDisplay, EnumString, IntoStaticStr)]
@@ -61,7 +62,7 @@ pub struct CheckpointWriteReport {
     /// Snapshot version being checkpointed.
     pub version: Version,
     /// Requested checkpoint specification, retained when the attempt fails.
-    pub checkpoint_type: CheckpointType,
+    pub checkpoint_type: SelectedCheckpointType,
     /// Final API result, with the first failed stage on error.
     pub outcome: CheckpointWriteReportOutcome,
     /// Wall time from API entry through hint handling or an earlier error, excluding reporting.
@@ -109,7 +110,7 @@ impl CheckpointWriteReport {
     pub(crate) fn new(
         ctx: MetricContext,
         version: Version,
-        checkpoint_type: CheckpointType,
+        checkpoint_type: SelectedCheckpointType,
     ) -> Self {
         Self {
             ctx,
@@ -140,7 +141,7 @@ impl CheckpointWriteReport {
         let mut report = Self::new(
             MetricContext::new(MetricId::from_attrs(attrs)),
             0,
-            CheckpointType::V1,
+            SelectedCheckpointType::V1,
         );
         attrs.record(&mut report);
         report
@@ -159,8 +160,8 @@ pub(crate) fn emit_checkpoint_write_completed(report: &CheckpointWriteReport) {
         correlation_id = report.ctx.correlation_id.as_deref(),
         version = report.version,
         checkpoint_type = match report.checkpoint_type {
-            CheckpointType::V1 => "v1",
-            CheckpointType::V2 => "v2",
+            SelectedCheckpointType::V1 => "v1",
+            SelectedCheckpointType::V2 => "v2",
         },
         outcome = report.outcome.as_ref(),
         duration_ns = report.duration_ns,
@@ -212,9 +213,18 @@ impl Visit for CheckpointWriteReport {
             "num_actions" => self.num_actions = value,
             "num_add_files" => self.num_add_files = value,
             "size_in_bytes" => self.size_in_bytes = value,
-            _ => {
-                record_checkpoint_u64(&mut self.checkpoint, field, value);
+            "checkpoint_version" => self.checkpoint.get_or_insert_default().version = value,
+            "root_footer_calls" => {
+                self.checkpoint.get_or_insert_default().root_footer_calls = value
             }
+            "sidecar_footer_calls" => {
+                self.checkpoint.get_or_insert_default().sidecar_footer_calls = value
+            }
+            "metadata_query_calls" => {
+                self.checkpoint.get_or_insert_default().metadata_query_calls = value
+            }
+            "checkpoint_duration_ns" => self.checkpoint.get_or_insert_default().duration_ns = value,
+            _ => {}
         }
     }
 
@@ -239,15 +249,21 @@ impl CheckpointWriteReport {
             "outcome" => self.outcome = value.parse().map_err(|_| ())?,
             "checkpoint_type" => {
                 self.checkpoint_type = match value {
-                    "v1" => CheckpointType::V1,
-                    "v2" => CheckpointType::V2,
+                    "v1" => SelectedCheckpointType::V1,
+                    "v2" => SelectedCheckpointType::V2,
                     _ => return Err(()),
                 };
             }
             "hint_outcome" => self.hint_outcome = value.parse().map_err(|_| ())?,
-            _ => {
-                record_checkpoint_text(&mut self.checkpoint, name, value)?;
+            "checkpoint_source" => {
+                self.checkpoint.get_or_insert_default().source =
+                    Some(value.parse().map_err(|_| ())?)
             }
+            "checkpoint_info" => {
+                self.checkpoint.get_or_insert_default().info =
+                    Some(Arc::new(checkpoint_info_from_json(value).map_err(|_| ())?))
+            }
+            _ => {}
         }
         Ok(())
     }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use delta_kernel_derive::internal_api;
 
 use crate::actions::{Metadata, Protocol};
-use crate::checkpoint::CheckpointType;
+use crate::checkpoint::SelectedCheckpointType;
 use crate::crc::Crc;
 use crate::error::SnapshotHintError;
 use crate::last_checkpoint_hint::LastCheckpointHint;
@@ -107,7 +107,7 @@ pub(crate) struct SnapshotHint {
     freshness: SnapshotHintFreshness,
     /// The spec of the checkpoint selected from `log_segment_files`, when the hint's source knew
     /// it. `None` means unknown, not that no checkpoint was selected.
-    checkpoint_type: Option<CheckpointType>,
+    checkpoint_type: Option<SelectedCheckpointType>,
 }
 
 impl SnapshotHint {
@@ -151,7 +151,7 @@ impl SnapshotHint {
         last_checkpoint_hint: Option<LastCheckpointHint>,
         crc: Option<Arc<Crc>>,
         freshness: SnapshotHintFreshness,
-        checkpoint_type: Option<CheckpointType>,
+        checkpoint_type: Option<SelectedCheckpointType>,
     ) -> KernelResult<Self> {
         let log_root = try_parse_uri(table_root)?.join(DELTA_LOG_DIR_WITH_SLASH)?;
         let mut parsed_paths: Vec<ParsedLogPath> = log_paths.into_iter().map(Into::into).collect();
@@ -189,7 +189,10 @@ impl SnapshotHint {
 
     /// Replaces the selected checkpoint's spec.
     #[cfg(all(test, feature = "declarative-plans"))]
-    pub(crate) fn with_checkpoint_type(mut self, checkpoint_type: Option<CheckpointType>) -> Self {
+    pub(crate) fn with_checkpoint_type(
+        mut self,
+        checkpoint_type: Option<SelectedCheckpointType>,
+    ) -> Self {
         self.checkpoint_type = checkpoint_type;
         self
     }
@@ -197,7 +200,7 @@ impl SnapshotHint {
     /// Returns the selected checkpoint's spec, if the hint's source knew it.
     #[internal_api]
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
-    pub(crate) fn checkpoint_type(&self) -> Option<CheckpointType> {
+    pub(crate) fn checkpoint_type(&self) -> Option<SelectedCheckpointType> {
         self.checkpoint_type
     }
 

@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use url::Url;
 
-use super::{CheckpointType, CheckpointWriter};
+use super::{CheckpointWriter, SelectedCheckpointType};
 use crate::action_reconciliation::RetentionCalculator as _;
 use crate::action_reconciliation::plan::action_set::ActionSet;
 use crate::action_reconciliation::plan::{MetadataPlanner, VERSION};
@@ -81,7 +81,7 @@ impl CheckpointWriter {
         let mut report = CheckpointWriteReport::new(
             MetricContext::new(MetricId::new()),
             self.snapshot.version(),
-            CheckpointType::V1,
+            SelectedCheckpointType::V1,
         );
         self.checkpoint_actions(engine, &mut report)?.build()
     }
@@ -101,9 +101,9 @@ impl CheckpointWriter {
             metric_context,
             self.snapshot.version(),
             if self.schema_context.is_v2 {
-                CheckpointType::V2
+                SelectedCheckpointType::V2
             } else {
-                CheckpointType::V1
+                SelectedCheckpointType::V1
             },
         );
         let result = write(&mut report);

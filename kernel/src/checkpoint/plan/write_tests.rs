@@ -6,7 +6,7 @@ use rstest::rstest;
 use url::Url;
 
 use super::CHECKPOINT_SCHEMA_THRESHOLD;
-use crate::checkpoint::CheckpointType;
+use crate::checkpoint::SelectedCheckpointType;
 use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_data::EngineDataArrowExt as _;
 use crate::engine::sync::SyncEngine;
@@ -239,7 +239,7 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
         panic!("expected a successful write and failed retry: {events:?}")
     };
     assert_eq!(report.version, snapshot.version());
-    assert_eq!(report.checkpoint_type, CheckpointType::V1);
+    assert_eq!(report.checkpoint_type, SelectedCheckpointType::V1);
     assert_eq!(report.outcome, CheckpointWriteReportOutcome::Success);
     assert_eq!(report.num_actions, u64::try_from(expected.len()).unwrap());
     assert_eq!(report.num_add_files, u64::try_from(expected_adds).unwrap());
@@ -343,7 +343,7 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     );
     for report in [no_executor, known_checkpoint] {
         assert_eq!(report.version, snapshot.version());
-        assert_eq!(report.checkpoint_type, CheckpointType::V1);
+        assert_eq!(report.checkpoint_type, SelectedCheckpointType::V1);
         assert_eq!(report.outcome, CheckpointWriteReportOutcome::PlanningError);
         assert_eq!(report.num_plan_nodes, 0);
         assert!(report.checkpoint.is_none());
@@ -487,7 +487,7 @@ fn checkpoint_rejects_v2_output_without_io(
     );
     assert!(planning.duration_ns >= planning.planning_duration_ns);
     for report in [executor, planning] {
-        assert_eq!(report.checkpoint_type, CheckpointType::V2);
+        assert_eq!(report.checkpoint_type, SelectedCheckpointType::V2);
         assert_eq!(report.total_json_bytes, 0);
         assert_eq!(report.total_parquet_bytes, 0);
         assert_eq!(report.commit_total_size_bytes, 0);

@@ -428,10 +428,7 @@ impl MetricEvent {
                 resolution_mode: e.resolution_mode,
                 duration: e.duration,
             }),
-            Self::DeclarativeCheckpointWriteCompleted(e) => {
-                Self::DeclarativeCheckpointWriteFailed(e)
-            }
-            // Events with no failure form pass through unchanged.
+            // These events pass through unchanged.
             // Note: here we list explicitly so adding a lifecycle event without a failure mapping
             //       fails to compile.
             e @ (Self::LogSegmentLoadFailure(_)
@@ -447,6 +444,7 @@ impl MetricEvent {
             | Self::ParquetReadCompleted(_)
             | Self::ScanMetadataCompleted(_)
             | Self::ScanPlanGenerationCompleted(_)
+            | Self::DeclarativeCheckpointWriteCompleted(_)
             | Self::DeclarativeCheckpointWriteFailed(_)
             | Self::StorageListCompleted(_)
             | Self::StorageReadCompleted(_)

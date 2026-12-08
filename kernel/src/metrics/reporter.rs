@@ -363,7 +363,7 @@ mod tests {
 
     use super::{LoggingMetricsReporter, MetricsReporter as _, ReportGeneratorLayer};
     use crate::FileMeta;
-    use crate::checkpoint::{CheckpointInfo, CheckpointType};
+    use crate::checkpoint::{CheckpointInfo, SelectedCheckpointType};
     use crate::expressions::column_name;
     use crate::metrics::events::{
         SNAPSHOT_COMPLETED_SPAN, SnapshotLoadMetricContext, emit_log_segment_load_failure,
@@ -500,7 +500,8 @@ mod tests {
         #[case] outcome: CheckpointWriteReportOutcome,
         #[case] hint: CheckpointHintWriteOutcome,
         #[case] stage: u8,
-        #[values(CheckpointType::V1, CheckpointType::V2)] checkpoint_type: CheckpointType,
+        #[values(SelectedCheckpointType::V1, SelectedCheckpointType::V2)]
+        checkpoint_type: SelectedCheckpointType,
         #[values(false, true)] accepted: bool,
         #[values(false, true)] reload_wrapped: bool,
         #[values(false, true)] span_only: bool,
@@ -528,14 +529,14 @@ mod tests {
         report.outcome = outcome;
         report.duration_ns = 79;
         report.planning_duration_ns = if stage >= 1 { 3 } else { 0 };
-        report.execution_duration_ns = 0;
+        report.execution_duration_ns = if stage >= 2 { 5 } else { 0 };
         report.validation_duration_ns = if stage >= 3 { 7 } else { 0 };
         report.num_plan_nodes = if stage >= 2 { 13 } else { 0 };
         report.total_json_bytes = if stage >= 1 { 19 } else { 0 };
         report.total_parquet_bytes = if stage >= 1 { 30 } else { 0 };
         report.commit_start_version = (stage >= 1).then_some(0);
         report.commit_end_version = (stage >= 1).then_some(2);
-        report.commit_total_size_bytes = 0;
+        report.commit_total_size_bytes = if stage >= 1 { 29 } else { 0 };
         report.checkpoint = (stage >= 1).then(|| CheckpointMetrics {
             version: 0,
             root_footer_calls: 1,
@@ -543,7 +544,7 @@ mod tests {
             source: Some(CheckpointSource::Resolved),
             info: (stage >= 2).then(|| {
                 Arc::new(CheckpointInfo {
-                    checkpoint_type: CheckpointType::V1,
+                    checkpoint_type: SelectedCheckpointType::V1,
                     leaf_checkpoint_schema: schema_ref! { nullable "private_schema_field": STRING },
                     sidecars: vec![FileMeta {
                         location: Url::parse("memory:///private-sidecar.parquet").unwrap(),
@@ -560,7 +561,7 @@ mod tests {
             ..Default::default()
         });
         report.num_actions = if stage >= 4 { 2 } else { 0 };
-        report.num_add_files = 0;
+        report.num_add_files = if stage >= 4 { 1 } else { 0 };
         report.size_in_bytes = if stage >= 4 { 17 } else { 0 };
         report.hint_outcome = hint;
         report.hint_duration_ns = if stage >= 4 { 11 } else { 0 };
@@ -609,10 +610,7 @@ mod tests {
         );
         let mut event = events[0].clone().into_failure();
         event.set_duration_if_applicable(Duration::from_secs(5));
-        let MetricEvent::DeclarativeCheckpointWriteFailed(actual) = &event else {
-            panic!("expected failed report: {event:?}");
-        };
-        assert_eq!(format!("{actual:?}"), format!("{report:?}"));
+        assert_eq!(format!("{event:?}"), format!("{:?}", events[0]));
         assert_eq!(
             format!("{:?}", event.clone().into_failure()),
             format!("{event:?}")
@@ -678,7 +676,7 @@ mod tests {
             checkpoint: with_checkpoint.then(|| CheckpointMetrics {
                 version: 0,
                 info: Some(Arc::new(CheckpointInfo {
-                    checkpoint_type: CheckpointType::V2,
+                    checkpoint_type: SelectedCheckpointType::V2,
                     leaf_checkpoint_schema: leaf_schema,
                     sidecars: vec![FileMeta {
                         location: Url::parse("memory:///sidecar.parquet").unwrap(),

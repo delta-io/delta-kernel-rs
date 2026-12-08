@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
 
-use super::CheckpointType;
+use super::SelectedCheckpointType;
 use crate::FileMeta;
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::schema::SchemaRef;
@@ -26,7 +26,7 @@ pub enum CheckpointKind {
 /// validate every required checkpoint action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckpointInfo {
-    pub(crate) checkpoint_type: CheckpointType,
+    pub(crate) checkpoint_type: SelectedCheckpointType,
     pub(crate) leaf_checkpoint_schema: SchemaRef,
     pub(crate) sidecars: Arc<[FileMeta]>,
     pub(crate) size_in_bytes: u64,
@@ -35,7 +35,7 @@ pub struct CheckpointInfo {
 
 impl CheckpointInfo {
     /// Returns whether the selected checkpoint follows the V1 or V2 specification.
-    pub fn checkpoint_type(&self) -> CheckpointType {
+    pub fn checkpoint_type(&self) -> SelectedCheckpointType {
         self.checkpoint_type
     }
 
