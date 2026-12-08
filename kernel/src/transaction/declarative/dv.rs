@@ -238,22 +238,34 @@ mod tests {
     use crate::transaction::{Declarative, UpdateTableOperation};
     use crate::{Result, Snapshot};
 
+    const NEW_DV: (&str, &str) = ("i", "new");
+
     #[rstest]
     #[case::replace(
         "f",
         1,
+        NEW_DV,
         r#"{"numRecords":2,"unknown":123456789.123456789123456789}"#,
         None
     )]
-    #[case::missing("absent", 1, "{}", Some("Number of matched DV files"))]
-    #[case::duplicate_descriptor("f", 2, "{}", Some("2 descriptors"))]
-    #[case::invalid_stats("f", 1, r#"{"unknown":12}"#, Some("missing numRecords"))]
-    #[case::negative_count("f", 1, r#"{"numRecords":-1}"#, Some("non-negative integer"))]
-    #[case::fractional_count("f", 1, r#"{"numRecords":2.5}"#, Some("non-negative integer"))]
-    #[case::string_count("f", 1, r#"{"numRecords":"2"}"#, Some("non-negative integer"))]
+    #[case::missing("absent", 1, NEW_DV, "{}", Some("Number of matched DV files"))]
+    #[case::duplicate_descriptor("f", 2, NEW_DV, "{}", Some("2 descriptors"))]
+    #[case::invalid_stats("f", 1, NEW_DV, r#"{"unknown":12}"#, Some("missing numRecords"))]
+    #[case::negative_count("f", 1, NEW_DV, r#"{"numRecords":-1}"#, Some("non-negative integer"))]
+    #[case::fractional_count("f", 1, NEW_DV, r#"{"numRecords":2.5}"#, Some("non-negative integer"))]
+    #[case::string_count("f", 1, NEW_DV, r#"{"numRecords":"2"}"#, Some("non-negative integer"))]
+    #[case::invalid_descriptor(
+        "f", 1, ("x", "new"), r#"{"numRecords":2}"#,
+        Some("Invalid deletion vector descriptor for 'f'")
+    )]
+    #[case::same_dv_identity(
+        "f", 1, ("i", "old"), r#"{"numRecords":2}"#,
+        Some("AddFile and RemoveFile actions for path 'f' with the same deletion vector ID")
+    )]
     fn updates_only_matched_files(
         #[case] descriptor_path: &str,
         #[case] descriptor_count: usize,
+        #[case] replacement: (&str, &str),
         #[case] stats: &str,
         #[case] expected_error: Option<&str>,
     ) -> Result<()> {
@@ -279,7 +291,11 @@ mod tests {
             .with_execution_mode::<Declarative>()
             .build(&engine, Box::new(FileSystemCommitter::new()))?;
         let old = json!({"storageType":"i","pathOrInlineDv":"old","sizeInBytes":3,"cardinality":1});
-        let new = json!({"storageType":"i","pathOrInlineDv":"new","sizeInBytes":3,"cardinality":2});
+        let (storage_type, dv_path) = replacement;
+        let new = json!({
+            "storageType": storage_type, "pathOrInlineDv": dv_path,
+            "sizeInBytes": 3, "cardinality": 2
+        });
         let file = json!({"path":"f","size":3,"modificationTime":1,"stats":stats,"deletionVector":old,
             "fileConstantValues":{"partitionValues":{},"tags":{"tag":"A"},"baseRowId":42,"defaultRowCommitVersion":1}});
         let descriptors = stage_rows(
