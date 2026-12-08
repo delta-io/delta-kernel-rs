@@ -35,6 +35,10 @@ pub enum Error {
     #[error("Authentication failed")]
     AuthenticationFailed,
 
+    /// The request is malformed and must be corrected before submission.
+    #[error("Invalid request: {0}")]
+    InvalidRequest(String),
+
     /// A generic error with a descriptive message.
     #[error("{0}")]
     Generic(String),

@@ -271,7 +271,7 @@ mod tests {
         // THEN: the entire request is rejected without accepting a commit or cleaning up history.
         assert!(matches!(
             result,
-            Err(Error::Generic(message))
+            Err(Error::InvalidRequest(message))
                 if message == "update_table request must not contain more than one AddCommit update"
         ));
         let after = client.load_table_response(TABLE_ID, "memory:///tbl/").unwrap();

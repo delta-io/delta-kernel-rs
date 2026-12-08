@@ -179,7 +179,7 @@ impl UpdateTableRequest {
         });
         match (commits.next(), commits.next()) {
             (commit, None) => Ok(commit),
-            _ => Err(crate::error::Error::Generic(
+            _ => Err(crate::error::Error::InvalidRequest(
                 "update_table request must not contain more than one AddCommit update".to_string(),
             )),
         }
@@ -601,7 +601,7 @@ mod tests {
             "more than one SetLatestBackfilledVersion must be rejected"
         );
 
-        assert!(
+        assert!(matches!(
             UpdateTableRequest::new(
                 vec![],
                 vec![
@@ -612,10 +612,9 @@ mod tests {
                         commit: sample_commit(),
                     },
                 ],
-            )
-            .is_err(),
-            "more than one AddCommit must be rejected"
-        );
+            ),
+            Err(crate::error::Error::InvalidRequest(_))
+        ));
 
         // A single AddCommit alongside the other singletons is accepted.
         assert!(
