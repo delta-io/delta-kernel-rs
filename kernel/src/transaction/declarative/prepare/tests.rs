@@ -1,6 +1,7 @@
 use rstest::rstest;
 use serde_json::json;
-use test_utils::assert_batches_sorted_eq;
+use test_utils::{assert_batches_sorted_eq, read_actions_from_commit};
+use url::Url;
 
 use super::*;
 use crate::Result;
@@ -119,6 +120,60 @@ fn connector_commit_info_retains_typed_value(#[case] value: Scalar) -> Result<()
         &["custom", "operation"],
     )?;
     assert_eq!(actual, vec![expected]);
+    Ok(())
+}
+
+#[rstest]
+#[case::matching_schema(DataType::INTEGER, None)]
+#[case::wrong_declared_type(DataType::BOOLEAN, Some("does not match the data schema type"))]
+fn connector_commit_info_with_only_reserved_fields(
+    #[case] declared: DataType,
+    #[case] expected_error: Option<&str>,
+) -> Result<()> {
+    // GIVEN: The connector supplies a conflicting operation and a tag with a null value.
+    let engine = SyncEngine::new();
+    let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+    let tags = Scalar::Map(MapData::from_pairs::<String, String>(
+        [("missing", None::<String>)],
+        true,
+    ));
+    let schema =
+        |ty| schema_ref! { not_null "operation": (ty), nullable "tags": (tags.data_type()) };
+    let declared = schema(declared);
+    let data = engine
+        .evaluation_handler()
+        .create_many(schema(DataType::INTEGER), vec![vec![7.into(), tags]])?;
+    let txn = create_table(
+        tempdir.path().to_string_lossy(),
+        schema_ref! { nullable "id": LONG },
+        "test",
+        true,
+    )
+    .with_commit_info(data, declared)
+    .with_execution_mode::<Declarative>()
+    .build(&engine, Box::new(FileSystemCommitter::new()))?;
+
+    // WHEN: The transaction commits without any connector-only fields.
+    let result = txn.commit_declarative(&engine, &SyncPlanExecutor::default().get_scoped());
+
+    // THEN: The input schema is validated and the merged kernel action reaches the commit file.
+    if let Some(message) = expected_error {
+        assert_result_error_with_message(result, message);
+    } else {
+        let table = Url::from_directory_path(tempdir.path()).unwrap();
+        let info = read_actions_from_commit(
+            &table,
+            result?.unwrap_committed().commit_version(),
+            COMMIT_INFO_NAME,
+        )
+        .unwrap();
+        assert_eq!(info.len(), 1);
+        assert_eq!(info[0]["operation"], "CREATE TABLE");
+        assert_eq!(
+            info[0]["tags"].get("missing"),
+            Some(&serde_json::Value::Null)
+        );
+    }
     Ok(())
 }
 

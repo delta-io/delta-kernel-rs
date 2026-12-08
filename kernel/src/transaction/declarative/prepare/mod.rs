@@ -191,13 +191,6 @@ fn connector_info_values(
             .filter(|f| !CommitInfo::schema_ref().contains(f.name()))
             .cloned(),
     )?);
-    if custom.num_fields() == 0 {
-        // The commit-info projection contains only kernel literals and needs one input row.
-        return PlanBuilder::values(
-            ConnectorInfoJson::schema_ref().clone(),
-            vec![vec!["{}".into()]],
-        );
-    }
     let fields = Expression::struct_from(custom.fields().map(|f| Expression::column([f.name()])));
     let wrapped = schema_ref! { not_null COMMIT_INFO_NAME: (custom.clone()) };
     let eval = engine.evaluation_handler();
