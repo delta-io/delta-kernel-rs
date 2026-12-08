@@ -338,14 +338,7 @@ pub fn evaluate_expression(
             match op {
                 ToJson {
                     full_precision_timestamps,
-                } => {
-                    let formats = if *full_precision_timestamps {
-                        STATS_TIMESTAMP_MICROS_FORMATS
-                    } else {
-                        STATS_TIMESTAMP_MILLIS_FORMATS
-                    };
-                    Ok(to_json_with_timestamp_formats(&input, formats)?)
-                }
+                } => Ok(encode_struct_json(&input, *full_precision_timestamps)?),
                 UriEncodeFileLocation => map_changed_strings(&input, op, uri_encode_location),
                 MapLen => {
                     as_map_array(&input, "MapLen")?;
@@ -1163,12 +1156,12 @@ const STATS_TIMESTAMP_MICROS_FORMATS: TimestampFormats = TimestampFormats {
 /// Converts a StructArray to JSON-encoded strings, as [`UnaryExpressionOp::TO_JSON`] does.
 #[internal_api]
 pub(crate) fn to_json(input: &dyn Datum) -> KernelResult<ArrayRef, ArrowError> {
-    to_json_with_timestamp_formats(input, STATS_TIMESTAMP_MILLIS_FORMATS)
+    encode_struct_json(input, false)
 }
 
-fn to_json_with_timestamp_formats(
+fn encode_struct_json(
     input: &dyn Datum,
-    timestamp_formats: TimestampFormats,
+    full_precision: bool,
 ) -> KernelResult<ArrayRef, ArrowError> {
     let (array_ref, _is_scalar) = input.get();
     match array_ref.data_type() {
@@ -1191,7 +1184,14 @@ fn to_json_with_timestamp_formats(
                 struct_array.fields().iter().cloned().collect_vec(),
                 true,
             ));
+            let timestamp_formats = if full_precision {
+                STATS_TIMESTAMP_MICROS_FORMATS
+            } else {
+                STATS_TIMESTAMP_MILLIS_FORMATS
+            };
             let options = EncoderOptions::default()
+                // Dropping null-valued map entries makes their keys unrecoverable on decode.
+                .with_explicit_nulls(full_precision)
                 .with_struct_mode(StructMode::ObjectOnly)
                 .with_timestamp_format(timestamp_formats.ntz.to_string())
                 .with_timestamp_tz_format(timestamp_formats.tz.to_string());
@@ -3132,6 +3132,36 @@ mod tests {
         let result = evaluate_expression(&expr, &batch, Some(&DataType::STRING)).unwrap();
         let result = result.as_any().downcast_ref::<StringArray>().unwrap();
         assert_eq!(result.value(0), r#"{"b":"abcd","l":[1,2],"n":{"z":7}}"#);
+    }
+
+    #[test]
+    fn full_precision_json_preserves_null_map_entries_inside_arrays() -> KernelResult<()> {
+        let map = Scalar::Map(MapData::from_pairs::<String, i32>(
+            [("present", Some(3)), ("missing", None)],
+            true,
+        ));
+        let array = Scalar::Array(ArrayData::try_new(
+            ArrayType::new(map.data_type(), true),
+            [Scalar::null(map.data_type()), map],
+        )?);
+        let schema = schema_ref! { nullable "maps": (array.data_type()) };
+        let expected =
+            Scalar::Struct(StructData::try_new(schema.clone(), vec![array])?).to_array(1)?;
+        let batch = RecordBatch::try_from_iter([("payload", expected.clone())])?;
+        let expr = Expr::parse_json(
+            Expr::unary(
+                UnaryExpressionOp::ToJson {
+                    full_precision_timestamps: true,
+                },
+                col!("payload"),
+            ),
+            schema,
+        );
+        assert_eq!(
+            evaluate_expression(&expr, &batch, None)?.to_data(),
+            expected.to_data()
+        );
+        Ok(())
     }
 
     /// An empty string is not valid JSON, so it does not parse to an empty struct.
