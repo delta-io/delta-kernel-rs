@@ -25,17 +25,10 @@ used by callers compatible. Include error helpers and callers whose behavior cha
   - Error-handling documentation in the reviewed repository, if present, for documented policy.
    Read governing project rules from `repository: guidance` and implementation documentation
    from `repository: pr`.
-  - First read `kernel/error_catalog/delta-error-classes.json`, `selected-conditions.json`,
-  `source.json`, and `README.md` through `repository: pr`. The checked-in snapshot defines the
-  conditions and parameters available to Kernel's generator at the reviewed commit. The
-  allowlist identifies selected conditions, and the source metadata identifies the snapshot's
-  upstream revision and hash.
-  - Use `spark/src/main/resources/error/delta-error-classes.json` in `repository: delta` only
-  for entries absent from Kernel's snapshot. This checkout tracks Delta `master` and is fixed
-  for the review run, not pinned to Kernel's catalog revision. Use the checkout rather than a
-  live GitHub page. Distinguish snapshot definitions from upstream-only entries in the evidence.
-  Include the Delta checkout revision when supplied. Do not invent a revision if the source
-  tools do not expose it.
+  - The Delta error catalog at `spark/src/main/resources/error/delta-error-classes.json` in
+  `repository: delta` for error definitions and required parameters. Use that pinned Delta
+  checkout, not a live GitHub page. Include the Delta revision with catalog evidence when
+  supplied. Do not invent a revision if the source tools do not expose it.
   - Error enums, constructors, wrappers, and conversions in the reviewed code for the APIs that
   exist and the information they preserve.
 
@@ -51,12 +44,9 @@ error exists merely because Kernel has not implemented it.
  required meanings. An existing Delta error is an entry already defined in that catalog, even
  if it is not yet in Kernel's allowlist or implemented in Rust. Adding a matching Delta error
  to the allowlist in `kernel/error_catalog/` and adding the Rust support needed to use it is
- allowed and encouraged. For an upstream-only entry, any proposed fix must require a catalog
- refresh with `cargo xtask update-delta-error-catalog` before allowlist selection and
- `cargo xtask generate-delta-error-conditions`. Do not suggest that an allowlist edit alone
- makes an upstream-only entry available. If adoption would require a disproportionate migration
- of otherwise unaffected public signatures and callers to `Result<T>`, allow a specific `KernelError`
- and treat Delta error adoption as a non-blocking follow-up. Identify the affected signatures and
+ allowed and encouraged. If adoption would require a disproportionate migration of otherwise
+ unaffected public signatures and callers to `Result<T>`, allow a specific `KernelError` and
+ treat Delta error adoption as a non-blocking follow-up. Identify the affected signatures and
  callers rather than assuming that migration is broad. DeltaError adoption alone must not
  block a PR.
 2. **Reuse a specific pre-existing error when no Delta error fits or adoption is disproportionate.**

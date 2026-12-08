@@ -301,33 +301,6 @@ class InlineReviewTest(unittest.TestCase):
             with self.subTest(requirement=requirement):
                 self.assertIn(requirement, instructions)
 
-    def test_error_reviewer_checks_kernel_catalog_before_upstream_only_entries(self) -> None:
-        reviewer_dir = Path(__file__).parents[1] / "reviewer"
-        instructions = " ".join(
-            _configured_prompt(
-                reviewer_dir / "agents/error-validity-reviewer/config.yaml"
-            ).split()
-        )
-        for requirement in (
-            "First read `kernel/error_catalog/delta-error-classes.json`, `selected-conditions.json`,",
-            "`source.json`, and `README.md` through `repository: pr`",
-            "`repository: delta` only for entries absent from Kernel's snapshot",
-            "not pinned to Kernel's catalog revision",
-            "Distinguish snapshot definitions from upstream-only entries",
-            "Include the Delta checkout revision when supplied",
-            "any proposed fix must require a catalog refresh",
-            "`cargo xtask update-delta-error-catalog` before allowlist selection",
-            "`cargo xtask generate-delta-error-conditions`",
-            "Do not suggest that an allowlist edit alone makes an upstream-only entry available",
-        ):
-            with self.subTest(requirement=requirement):
-                self.assertIn(requirement, instructions)
-        self.assertNotIn("Use that pinned Delta checkout", instructions)
-        readme = " ".join((reviewer_dir / "README.md").read_text().split())
-        self.assertIn("catalog snapshot and allowlist at the reviewed commit first", readme)
-        self.assertIn("not pinned to Kernel's catalog revision", readme)
-        self.assertIn("requires a catalog refresh", readme)
-
     def test_error_guidance_allows_disproportionate_migrations_without_proving_impossibility(
         self,
     ) -> None:
