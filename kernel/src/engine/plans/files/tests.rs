@@ -22,12 +22,14 @@ use crate::{Engine as _, FileMeta, KernelError, KernelResult, Snapshot};
 
 struct RecordingIo {
     reads: Mutex<Vec<Url>>,
+    ranges: Mutex<Vec<Option<std::ops::Range<u64>>>>,
 }
 
 impl RecordingIo {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             reads: Mutex::default(),
+            ranges: Mutex::default(),
         })
     }
 }
@@ -40,6 +42,10 @@ impl PlanExecutor for RecordingIo {
                 panic!("footer reached the I/O delegate")
             }
             Operation::IoOperation(IoOperation::ReadBytes { files }) => {
+                self.ranges
+                    .lock()
+                    .unwrap()
+                    .extend(files.iter().map(|(_, range)| range.clone()));
                 self.reads
                     .lock()
                     .unwrap()
@@ -331,8 +337,8 @@ fn relational_plans_are_rejected_without_delegation() {
     assert!(io.reads.lock().unwrap().is_empty());
 }
 
-#[test]
-fn snappy_parquet_projection_constants_row_indexes_and_footer() {
+#[rstest]
+fn snappy_parquet_projection_constants_row_indexes_and_footer(#[values(false, true)] padded: bool) {
     let directory = TempDir::new().unwrap();
     let input = RecordBatch::try_from_iter(vec![
         (
@@ -353,6 +359,14 @@ fn snappy_parquet_projection_constants_row_indexes_and_footer() {
     let mut writer = ArrowWriter::try_new(&mut bytes, input.schema(), Some(properties)).unwrap();
     writer.write(&input).unwrap();
     writer.close().unwrap();
+    if padded {
+        // The data pages and their offsets stay in place. Only the footer moves.
+        let length =
+            u32::from_le_bytes(bytes[bytes.len() - 8..bytes.len() - 4].try_into().unwrap());
+        let footer = bytes.split_off(bytes.len() - 8 - length as usize);
+        bytes.resize(bytes.len() + 16 * super::READ_SIZE as usize, 0);
+        bytes.extend(footer);
+    }
     let meta = file(&directory, "input.parquet", &bytes);
     let schema = Arc::new(
         StructType::try_new([
@@ -426,10 +440,21 @@ fn snappy_parquet_projection_constants_row_indexes_and_footer() {
             .collect::<Vec<_>>(),
         vec!["value", "ignored"]
     );
-    assert_eq!(
-        *io.reads.lock().unwrap(),
-        vec![meta.location.clone(), meta.location]
-    );
+    if padded {
+        let ranges = io.ranges.lock().unwrap();
+        let mut transferred = 0;
+        for range in ranges.iter() {
+            let range = range.as_ref().expect("large files require ranged reads");
+            assert!(range.end - range.start <= super::READ_SIZE);
+            transferred += range.end - range.start;
+        }
+        assert!(transferred < meta.size / 2);
+    } else {
+        assert_eq!(
+            *io.reads.lock().unwrap(),
+            vec![meta.location.clone(), meta.location]
+        );
+    }
 }
 
 #[test]
@@ -442,4 +467,82 @@ fn corrupt_parquet_footer_never_delegates_metadata_parsing() {
     ));
     assert!(result.is_err());
     assert_eq!(*io.reads.lock().unwrap(), vec![meta.location]);
+}
+
+#[test]
+fn json_ranges_are_lazy_and_can_split_a_utf8_value() {
+    let directory = TempDir::new().unwrap();
+    let boundary = super::READ_SIZE as usize;
+    let mut json = b"{\"v\":\"x\"}\n".repeat(2048);
+    let prefix = b"{\"v\":\"";
+    json.resize(boundary - prefix.len() - 1, b' ');
+    json.extend_from_slice(prefix);
+    json.extend_from_slice("é\"}".as_bytes());
+    let meta = file(&directory, "boundary.json", &json);
+    let plan = PlanBuilder::scan_json(vec![meta], &[], schema_ref! { nullable "v": STRING })
+        .unwrap()
+        .build()
+        .unwrap();
+    let io = RecordingIo::new();
+    let executor = ArrowFilePlanExecutor::new(io.clone());
+    let scan = || {
+        executor
+            .execute_op(Operation::QueryPlan(plan.clone()))
+            .unwrap()
+            .into_data()
+            .unwrap()
+    };
+    let mut first = scan();
+    assert!(first.next().unwrap().unwrap().len() > 0);
+    drop(first);
+    assert_eq!(*io.ranges.lock().unwrap(), vec![Some(0..super::READ_SIZE)]);
+    io.ranges.lock().unwrap().clear();
+    let mut rows = 0;
+    let mut last = String::new();
+    for batch in scan() {
+        let batch = batch.unwrap().try_into_record_batch().unwrap();
+        rows += batch.num_rows();
+        let values = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        last = values.value(values.len() - 1).into();
+    }
+    assert_eq!((rows, last.as_str()), (2049, "é"));
+    assert_eq!(
+        *io.ranges.lock().unwrap(),
+        vec![
+            Some(0..super::READ_SIZE),
+            Some(super::READ_SIZE..json.len() as u64)
+        ]
+    );
+}
+
+#[test]
+fn parquet_ranges_split_oversized_requests_and_validate_eof() {
+    use super::ranges::{READ_SIZE, RangeFile};
+    use crate::parquet::file::reader::ChunkReader as _;
+
+    let directory = TempDir::new().unwrap();
+    let bytes = vec![42; READ_SIZE as usize + 19];
+    let meta = file(&directory, "range.bin", &bytes);
+    let io = RecordingIo::new();
+    let reader = RangeFile {
+        io: io.clone(),
+        meta: meta.clone(),
+    };
+    assert_eq!(
+        &reader.get_bytes(0, bytes.len()).unwrap()[..],
+        bytes.as_slice()
+    );
+    assert_eq!(
+        *io.ranges.lock().unwrap(),
+        vec![Some(0..READ_SIZE), Some(READ_SIZE..meta.size)]
+    );
+    assert!(reader.get_bytes(meta.size, 0).unwrap().is_empty());
+    assert!(reader.get_bytes(u64::MAX, 1).is_err());
+    assert!(reader.get_read(meta.size + 1).is_err());
+    std::fs::write(meta.location.to_file_path().unwrap(), [0]).unwrap();
+    assert!(reader.get_bytes(0, 10).is_err());
 }

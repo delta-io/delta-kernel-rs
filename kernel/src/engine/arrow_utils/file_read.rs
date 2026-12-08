@@ -27,6 +27,7 @@ use crate::engine::reader_options;
 #[cfg(feature = "declarative-plans")]
 use crate::expressions::Scalar;
 use crate::parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder};
+use crate::parquet::file::reader::ChunkReader;
 use crate::schema::{SchemaRef, StructType};
 use crate::utils::FoldWithOption as _;
 use crate::{KernelResult, KernelResultIterator, ParquetFooter, PredicateRef};
@@ -77,10 +78,18 @@ impl JsonReadContext {
         let data = json_projection::project(&data, self.schema.fields())
             .map(Bytes::from)
             .unwrap_or(data);
+        self.read_stream(BufReader::new(Cursor::new(data)), file_location)
+    }
+
+    pub(crate) fn read_stream<R: std::io::BufRead + Send + 'static>(
+        &self,
+        stream: R,
+        file_location: String,
+    ) -> KernelResult<impl KernelResultIterator<ArrowEngineData> + use<R>> {
         let reorder_indices = self.reorder_indices.clone();
         let reader = ReaderBuilder::new(self.schema.clone())
             .with_coerce_primitive(true)
-            .build(BufReader::new(Cursor::new(data)))?
+            .build(stream)?
             .map(move |batch| fixup_json_read(batch?, &reorder_indices, &file_location));
         Ok(reader)
     }
@@ -134,8 +143,8 @@ fn splice_file_constants(
 }
 
 /// Reads Parquet bytes using the same projection and row-index fixups as the synchronous engine.
-pub(crate) fn parquet_batches(
-    data: Bytes,
+pub(crate) fn parquet_batches<T: ChunkReader + 'static>(
+    data: T,
     schema: SchemaRef,
     predicate: Option<PredicateRef>,
     file_location: String,
@@ -166,7 +175,7 @@ pub(crate) fn parquet_batches(
 }
 
 /// Reads the Kernel schema from Parquet metadata, ignoring embedded Arrow schema metadata.
-pub(crate) fn parquet_footer(data: Bytes) -> KernelResult<ParquetFooter> {
+pub(crate) fn parquet_footer(data: impl ChunkReader) -> KernelResult<ParquetFooter> {
     let metadata = ArrowReaderMetadata::load(&data, reader_options())?;
     let schema = Arc::new(StructType::try_from_arrow(metadata.schema().as_ref())?);
     Ok(ParquetFooter { schema })
