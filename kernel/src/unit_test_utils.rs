@@ -34,6 +34,8 @@ use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_conversion::{TryIntoArrow as _, parquet_field_id_metadata};
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::sync::SyncEngine;
+#[cfg(feature = "declarative-plans")]
+use crate::metrics::{CheckpointHintWriteOutcome, CheckpointWriteReport};
 use crate::metrics::{MetricEvent, MetricsReporter, WithMetricsReporterLayer as _};
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::local::LocalFileSystem;
@@ -90,6 +92,41 @@ impl CapturingReporter {
     pub(crate) fn events(&self) -> Vec<MetricEvent> {
         self.events.lock().unwrap().clone()
     }
+}
+
+/// Checks that no validated output or hint publication was recorded.
+#[cfg(feature = "declarative-plans")]
+pub(crate) fn assert_no_validated_output(report: &CheckpointWriteReport) {
+    assert_eq!(
+        (
+            report.num_actions,
+            report.num_add_files,
+            report.size_in_bytes
+        ),
+        (0, 0, 0)
+    );
+    assert_eq!(
+        report.hint_outcome,
+        CheckpointHintWriteOutcome::NotAttempted
+    );
+    assert_eq!(report.hint_duration_ns, 0);
+    assert_eq!(report.hint_serialized_size_bytes, 0);
+}
+
+/// Returns the completed and failed declarative checkpoint events captured by a reporter.
+#[cfg(feature = "declarative-plans")]
+pub(crate) fn checkpoint_write_events(reporter: &CapturingReporter) -> Vec<MetricEvent> {
+    reporter
+        .events()
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event,
+                MetricEvent::DeclarativeCheckpointWriteCompleted(_)
+                    | MetricEvent::DeclarativeCheckpointWriteFailed(_)
+            )
+        })
+        .collect()
 }
 
 /// Checks the single scan-plan completion emitted by a test operation.

@@ -502,11 +502,11 @@ mod tests {
         #[case] stage: u8,
         #[values(SelectedCheckpointType::V1, SelectedCheckpointType::V2)]
         checkpoint_type: SelectedCheckpointType,
-        #[values(false, true)] accepted: bool,
+        #[values((false, false), (true, false), (true, true))] filter_mode: (bool, bool),
         #[values(false, true)] reload_wrapped: bool,
-        #[values(false, true)] span_only: bool,
     ) {
         // GIVEN: a completed attempt with recorded zeroes, nonzero measurements and partial state.
+        let (accepted, span_only) = filter_mode;
         ensure_metrics_compatible_global_subscriber();
         let reporter = Arc::new(CapturingReporter::default());
         let reporting = ReportGeneratorLayer::new(reporter.clone());

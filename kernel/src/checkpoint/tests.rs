@@ -40,7 +40,9 @@ use crate::transaction::UpdateTableOperation;
 use crate::transaction::create_table::create_table;
 use crate::unit_test_utils::Action;
 #[cfg(feature = "declarative-plans")]
-use crate::unit_test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
+use crate::unit_test_utils::{
+    CapturingReporter, checkpoint_write_events, install_thread_local_metrics_reporter,
+};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::unit_test_utils::{
     adaptive_metadata_table_configuration, test_schema_flat_with_column_mapping,
@@ -1133,17 +1135,7 @@ async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer(
     // THEN: the checkpoint exists and every byte of the newer hint is unchanged.
     #[cfg(feature = "declarative-plans")]
     if let Some(reporter) = reporter {
-        let events: Vec<_> = reporter
-            .events()
-            .into_iter()
-            .filter(|event| {
-                matches!(
-                    event,
-                    MetricEvent::DeclarativeCheckpointWriteCompleted(_)
-                        | MetricEvent::DeclarativeCheckpointWriteFailed(_)
-                )
-            })
-            .collect();
+        let events = checkpoint_write_events(&reporter);
         let [MetricEvent::DeclarativeCheckpointWriteCompleted(report)] = events.as_slice() else {
             panic!("expected one successful write report: {events:?}")
         };

@@ -16,7 +16,10 @@ use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::metrics::{CheckpointHintWriteOutcome, CheckpointWriteReportOutcome, MetricEvent};
 use crate::plans::{IoOperation, Operation, PlanExecutor, PlanResult};
 use crate::schema::{DataType, StructField, StructType, ToSchema, schema_ref};
-use crate::unit_test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
+use crate::unit_test_utils::{
+    CapturingReporter, assert_no_validated_output, checkpoint_write_events,
+    install_thread_local_metrics_reporter,
+};
 use crate::{Engine, EngineData, Error, KernelError, KernelResult, Version};
 
 /// Asserts the condition, version and diagnostic details of a checkpoint integrity failure.
@@ -264,7 +267,7 @@ async fn checkpoint_invalid_result_leaves_hint_unchanged(
     assert_eq!(executor.hint_writes.load(Ordering::SeqCst), 0);
     assert_eq!(file_bytes(&engine, &hint_path)?, previous);
     assert!(!file_bytes(&engine, &writer.checkpoint_path()?)?.is_empty());
-    let events = super::write_tests::checkpoint_write_events(&reporter);
+    let events = checkpoint_write_events(&reporter);
     let [MetricEvent::DeclarativeCheckpointWriteFailed(report)] = events.as_slice() else {
         panic!("expected one failed write report: {events:?}")
     };
@@ -280,20 +283,8 @@ async fn checkpoint_invalid_result_leaves_hint_unchanged(
     if late_stream_error {
         assert_eq!(report.validation_duration_ns, 0);
     }
-    assert_eq!(
-        report.hint_outcome,
-        CheckpointHintWriteOutcome::NotAttempted
-    );
-    assert_eq!(report.hint_duration_ns, 0);
-    assert_eq!(report.hint_serialized_size_bytes, 0);
-    assert_eq!(
-        (
-            report.num_actions,
-            report.num_add_files,
-            report.size_in_bytes
-        ),
-        (0, 0, 0)
-    );
+
+    assert_no_validated_output(report);
     Ok(())
 }
 
@@ -375,7 +366,7 @@ async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
         if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_))));
     assert_eq!(file_bytes(&engine, &path)?, data);
     // THEN: the reports retain validated output for hint failure and no output for retry failure.
-    let events = super::write_tests::checkpoint_write_events(&reporter);
+    let events = checkpoint_write_events(&reporter);
     let [
         MetricEvent::DeclarativeCheckpointWriteFailed(report),
         MetricEvent::DeclarativeCheckpointWriteFailed(retry),
@@ -391,10 +382,7 @@ async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
     assert!(report.duration_ns >= report.hint_duration_ns);
     assert!(report.hint_serialized_size_bytes > 0);
     assert_eq!(retry.outcome, CheckpointWriteReportOutcome::ExecutionError);
-    assert_eq!(
-        (retry.num_actions, retry.num_add_files, retry.size_in_bytes),
-        (0, 0, 0)
-    );
+    assert_no_validated_output(retry);
     // THEN: the old hint is unchanged, or no hint was created.
     if let Some(previous) = previous {
         assert_eq!(file_bytes(&engine, &hint_path)?, previous);

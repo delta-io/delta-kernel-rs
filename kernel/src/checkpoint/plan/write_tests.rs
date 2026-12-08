@@ -19,7 +19,10 @@ use crate::path::ParsedLogPath;
 use crate::schema::DataType;
 use crate::transaction::UpdateTableOperation;
 use crate::unit_test_utils::plans::{execute_plan as execute, json_rows};
-use crate::unit_test_utils::{CapturingReporter, install_thread_local_metrics_reporter};
+use crate::unit_test_utils::{
+    CapturingReporter, assert_no_validated_output, checkpoint_write_events,
+    install_thread_local_metrics_reporter,
+};
 use crate::{Engine, Error, KernelError, KernelResult, Snapshot, SnapshotRef};
 
 pub(super) fn checkpoint_table(
@@ -73,20 +76,6 @@ pub(super) fn checkpoint_table(
         snapshot = transaction.commit(&engine)?.unwrap_post_commit_snapshot();
     }
     Ok((table, snapshot, engine))
-}
-
-pub(super) fn checkpoint_write_events(reporter: &CapturingReporter) -> Vec<MetricEvent> {
-    reporter
-        .events()
-        .into_iter()
-        .filter(|event| {
-            matches!(
-                event,
-                MetricEvent::DeclarativeCheckpointWriteCompleted(_)
-                    | MetricEvent::DeclarativeCheckpointWriteFailed(_)
-            )
-        })
-        .collect()
 }
 
 pub(super) fn file_bytes(engine: &dyn Engine, path: &Url) -> KernelResult<Bytes> {
@@ -288,13 +277,7 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     assert_eq!(retry.outcome, CheckpointWriteReportOutcome::ExecutionError);
     assert!(retry.duration_ns >= retry.execution_duration_ns);
     assert_eq!(retry.validation_duration_ns, 0);
-    assert_eq!(
-        (retry.num_actions, retry.num_add_files, retry.size_in_bytes),
-        (0, 0, 0)
-    );
-    assert_eq!(retry.hint_outcome, CheckpointHintWriteOutcome::NotAttempted);
-    assert_eq!(retry.hint_duration_ns, 0);
-    assert_eq!(retry.hint_serialized_size_bytes, 0);
+    assert_no_validated_output(retry);
 
     // Retain the target commit for timestamp lookup; older history cannot mask the checkpoint.
     for file in storage.list_from(&log, None)? {
@@ -369,19 +352,7 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
             .into_iter()
             .all(|duration| duration == 0)
         );
-        assert_eq!(
-            (
-                report.num_actions,
-                report.num_add_files,
-                report.size_in_bytes
-            ),
-            (0, 0, 0)
-        );
-        assert_eq!(
-            report.hint_outcome,
-            CheckpointHintWriteOutcome::NotAttempted
-        );
-        assert_eq!(report.hint_serialized_size_bytes, 0);
+        assert_no_validated_output(report);
     }
 
     storage.delete(&hint_path)?;
@@ -493,18 +464,7 @@ fn checkpoint_rejects_v2_output_without_io(
         assert_eq!(report.commit_total_size_bytes, 0);
         assert_eq!(report.execution_duration_ns, 0);
         assert_eq!(report.validation_duration_ns, 0);
-        assert_eq!(
-            (
-                report.num_actions,
-                report.num_add_files,
-                report.size_in_bytes
-            ),
-            (0, 0, 0)
-        );
-        assert_eq!(
-            report.hint_outcome,
-            CheckpointHintWriteOutcome::NotAttempted
-        );
+        assert_no_validated_output(report);
     }
     // THEN: none of these failures creates or changes files.
     assert_eq!(
@@ -560,13 +520,6 @@ async fn checkpoint_report_retains_failed_input_checkpoint_lookup()
     assert_eq!(checkpoint.version, 1);
     assert!(checkpoint.root_footer_calls + checkpoint.metadata_query_calls > 0);
     assert!(checkpoint.info.is_none());
-    assert_eq!(
-        (
-            report.num_actions,
-            report.num_add_files,
-            report.size_in_bytes
-        ),
-        (0, 0, 0)
-    );
+    assert_no_validated_output(report);
     Ok(())
 }
