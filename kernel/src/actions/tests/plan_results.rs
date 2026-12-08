@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::fmt::Debug;
+use std::sync::Arc;
 
 use rstest::rstest;
 
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::actions::deletion_vector::DeletionVectorStorageType::Inline;
-use crate::actions::{Add, CheckpointMetadata, Remove, Sidecar};
+use crate::actions::{Add, CheckpointMetadata, Format, Metadata, Remove, Sidecar};
 use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::expressions::{MapData, Scalar, StructData};
 use crate::plans::{PlanBuilder, PlanExecutorExt};
@@ -74,11 +75,33 @@ fn checkpoint_metadata(detailed: bool) -> CheckpointMetadata {
     )
 }
 
+fn metadata(detailed: bool) -> Metadata {
+    let options = || HashMap::from([("option".to_owned(), "value".to_owned())]);
+    Metadata {
+        id: "00000000-0000-0000-0000-000000000000".to_owned(),
+        name: detailed.then(|| "table".to_owned()),
+        description: detailed.then(|| "description".to_owned()),
+        format: Format {
+            provider: "parquet".to_owned(),
+            options: if detailed { options() } else { HashMap::new() },
+        },
+        schema_string: Arc::new(r#"{"type":"struct","fields":[]}"#.to_owned()),
+        partition_columns: if detailed {
+            vec!["part".to_owned()]
+        } else {
+            vec![]
+        },
+        created_time: detailed.then_some(1000),
+        configuration: if detailed { options() } else { HashMap::new() },
+    }
+}
+
 #[rstest]
 #[case::add(add, false)]
 #[case::remove(remove, true)]
 #[case::sidecar(sidecar, true)]
 #[case::checkpoint_metadata(checkpoint_metadata, true)]
+#[case::metadata(metadata, false)]
 fn actual_actions_round_trip_and_preserve_map_contracts<T>(
     #[case] action: fn(bool) -> T,
     #[case] drop_null_tags: bool,

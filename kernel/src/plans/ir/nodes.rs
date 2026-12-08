@@ -65,7 +65,8 @@ pub static FILE_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     not_null "last_modified": LONG,
 };
 
-/// Writes all rows from its inputs to one newline-delimited JSON file at `file_path`.
+/// Writes all rows from one or more input relations to a single newline-delimited JSON file at
+/// `file_path`.
 /// Outputs exactly one row matching [`FILE_META_SCHEMA`] after the write succeeds.
 ///
 /// # Implementation Contract
@@ -1504,7 +1505,7 @@ impl JoinKeyType {
     }
 }
 
-/// The unordered bag union of N input relations. All rows of all inputs appear in the
+/// The unordered bag union of one or more input relations. All rows of all inputs appear in the
 /// output, in arbitrary order. All input schemas must agree, and the output schema
 /// is the common schema of the inputs.
 ///
