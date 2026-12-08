@@ -40,7 +40,7 @@ async fn test_write_txn_actions(
             snapshot.clone().update_table(UpdateTableOperation::Write, "test-engine", true)
                 .with_transaction_id("app_id1".to_string(), 0)
                 .with_transaction_id("app_id1".to_string(), 1)
-                .build(&engine, Box::new(FileSystemCommitter::new())),
+                .build_in(&txn_mode, &engine, Box::new(FileSystemCommitter::new())),
             Err(delta_kernel::Error::Kernel(KernelError::InvalidTransactionState(msg))) if msg.contains("app_id app_id1")
         ));
 

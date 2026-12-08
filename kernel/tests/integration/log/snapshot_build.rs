@@ -76,10 +76,11 @@ async fn append_row<M: TransactionTestHelper, E: TaskExecutor>(
         )
         .await?
         .unwrap_committed();
-    if let Some(snapshot) = committed.post_commit_snapshot() {
+    let post = committed.post_commit_snapshot();
+    assert_eq!(post.is_none(), txn_mode.uses_relations());
+    if let Some(snapshot) = post {
         return Ok(snapshot.clone());
     }
-    assert!(txn_mode.uses_relations());
     let version = committed.commit_version();
     maybe_attach_max_catalog_version(
         Snapshot::builder_for(root).at_version(version),

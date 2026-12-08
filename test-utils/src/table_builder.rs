@@ -1577,7 +1577,7 @@ async fn write_data_commit<E: TaskExecutor>(
         txn.add_files_in(txn_mode, add_files)?;
     }
 
-    Ok(txn.commit_and_load(txn_mode, engine)?)
+    txn.commit_and_load(txn_mode, engine)
 }
 
 /// Generate a single column of data based on its Arrow type.

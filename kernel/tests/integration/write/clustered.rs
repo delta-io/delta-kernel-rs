@@ -703,33 +703,50 @@ fn test_add_file_clustering_provider_on_unclustered_table(
 async fn test_add_file_with_reversed_optional_columns(
     txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(false, true)] row_tracking: bool,
+    #[values(false, true)] populated: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let NewFilesSetup {
         _tmp_dir,
+        table_url,
         engine,
         mut txn,
         add_files_metadata,
-        ..
     } = write_new_files_to_clustered_table(&txn_mode, row_tracking, vec![vec![1]]).await?;
+    let tags_type = MapType::new(DataType::STRING, DataType::STRING, true);
     let schema = schema_ref! {
         nullable CLUSTERING_PROVIDER_NAME: STRING,
-        nullable TAGS_NAME: { STRING => nullable STRING },
+        nullable TAGS_NAME: (tags_type.clone()),
     };
-    let columns = schema
-        .fields()
-        .map(|field| {
-            ArrayData::try_new(
-                ArrayType::new(field.data_type().clone(), true),
-                [Scalar::Null(field.data_type().clone())],
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let (provider, tags) = if populated {
+        (
+            Scalar::from("liquid"),
+            Scalar::Map(MapData::try_new(tags_type.clone(), [("key", "value")])?),
+        )
+    } else {
+        (
+            Scalar::Null(DataType::STRING),
+            Scalar::Null(tags_type.clone().into()),
+        )
+    };
+    let columns = vec![
+        ArrayData::try_new(ArrayType::new(DataType::STRING, true), [provider])?,
+        ArrayData::try_new(ArrayType::new(tags_type, true), [tags])?,
+    ];
     let metadata = ArrowEngineData::new(add_files_metadata).append_columns(schema, columns)?;
     txn.add_files_in(&txn_mode, metadata)?;
     let result = txn.commit_in(&txn_mode, engine.as_ref());
     if txn_mode.uses_relations() {
-        // Relation columns are selected by name.
-        result?.unwrap_committed();
+        let version = result?.unwrap_committed().commit_version();
+        let adds = read_actions_from_commit(&table_url, version, "add")?;
+        assert_eq!(adds.len(), 1);
+        assert_eq!(
+            adds[0].get("clusteringProvider"),
+            populated.then(|| json!("liquid")).as_ref()
+        );
+        assert_eq!(
+            adds[0].get("tags"),
+            populated.then(|| json!({"key": "value"})).as_ref()
+        );
     } else {
         assert_result_error_with_message(
             result,
