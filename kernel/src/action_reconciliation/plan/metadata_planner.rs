@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::action_set::{ACTION_KEY, ActionSet, ActionSource};
-use super::{VERSION, sources};
+use super::{CheckpointDiscovery, VERSION, sources};
 use crate::action_reconciliation::file_metadata::{
     PARTITION_VALUES_FIELD as PARTITION_VALUES,
     PARTITION_VALUES_PARSED_FIELD as PARTITION_VALUES_PARSED, STATS_FIELD as STATS,
@@ -42,7 +42,7 @@ pub(crate) struct MetadataPlanner<'a> {
     use_compactions: bool,
     prefer_reading_json_over_structured_stats: bool,
     pub(crate) actions: ActionSet,
-    pub(crate) checkpoint_info: Option<Arc<CheckpointInfo>>,
+    checkpoint_input: Option<CheckpointInput>,
     pub(crate) stats: StatsOptions,
     pub(crate) partitions: PartitionValuesOptions,
     pub(crate) stats_schema: Option<SchemaRef>,
@@ -51,6 +51,13 @@ pub(crate) struct MetadataPlanner<'a> {
     pub(crate) read_collations: bool,
     pub(crate) stats_filter: Option<Predicate>,
     report: MetadataPlanningReport,
+}
+
+/// Selects complete static checkpoint reads or engine-owned bounded discovery.
+#[derive(Clone)]
+pub(crate) enum CheckpointInput {
+    Resolved(Arc<CheckpointInfo>),
+    Bounded(CheckpointDiscovery),
 }
 
 /// The statistics representation present in a metadata plan.
@@ -70,7 +77,7 @@ impl<'a> MetadataPlanner<'a> {
             use_compactions,
             prefer_reading_json_over_structured_stats: false,
             actions,
-            checkpoint_info: None,
+            checkpoint_input: None,
             stats: StatsOptions::none(),
             partitions: PartitionValuesOptions::default(),
             stats_schema: None,
@@ -97,7 +104,18 @@ impl<'a> MetadataPlanner<'a> {
         mut self,
         checkpoint_info: impl Into<Option<Arc<CheckpointInfo>>>,
     ) -> Self {
-        self.checkpoint_info = checkpoint_info.into();
+        self.set_checkpoint_info(checkpoint_info.into());
+        self
+    }
+
+    /// Replaces the checkpoint input with resolved information, or clears it when absent.
+    pub(crate) fn set_checkpoint_info(&mut self, checkpoint_info: Option<Arc<CheckpointInfo>>) {
+        self.checkpoint_input = checkpoint_info.map(CheckpointInput::Resolved);
+    }
+
+    /// Uses bounded discovery in place of resolved information, including when `source` is `None`.
+    pub(crate) fn with_checkpoint_source(mut self, source: Option<CheckpointDiscovery>) -> Self {
+        self.checkpoint_input = source.map(CheckpointInput::Bounded);
         self
     }
 
@@ -205,18 +223,21 @@ impl<'a> MetadataPlanner<'a> {
             ReplayBase::Empty
         });
         self.report.base_version = self.segment.checkpoint_version;
-        let checkpoint_info = self.checkpoint_info.as_deref();
+        let checkpoint_input = self.checkpoint_input.as_ref();
+        let leaf_schema = checkpoint_input.map(|input| match input {
+            CheckpointInput::Resolved(info) => info.leaf_checkpoint_schema.as_ref(),
+            CheckpointInput::Bounded(discovery) => discovery.leaf_schema.as_ref(),
+        });
         let mut report = std::mem::take(&mut self.report);
-        let result =
-            self.build_metadata_plan(ActionSource::Checkpoint, checkpoint_info, |schema| {
-                sources::checkpoint_actions(
-                    self.segment,
-                    checkpoint_info,
-                    self.actions,
-                    schema,
-                    &mut report,
-                )
-            });
+        let result = self.build_metadata_plan(ActionSource::Checkpoint, leaf_schema, |schema| {
+            sources::checkpoint_actions(
+                self.segment,
+                checkpoint_input,
+                self.actions,
+                schema,
+                &mut report,
+            )
+        });
         self.report = report;
         result
     }
@@ -265,11 +286,11 @@ impl<'a> MetadataPlanner<'a> {
     fn build_metadata_plan(
         &self,
         source: ActionSource,
-        checkpoint_info: Option<&CheckpointInfo>,
+        leaf_schema: Option<&StructType>,
         read_source: impl FnOnce(SchemaRef) -> KernelResult<PlanBuilder>,
     ) -> KernelResult<PlanBuilder> {
         let (read_schema, current_stats_kind, has_struct_partitions) =
-            self.read_schema(source, checkpoint_info)?;
+            self.read_schema(source, leaf_schema)?;
         let (key_field, key_expr) = self.actions.key(source)?;
         let plan = read_source(read_schema)?
             .filter(self.actions.predicate_from_source(source))?
@@ -302,7 +323,7 @@ impl<'a> MetadataPlanner<'a> {
     fn read_schema(
         &self,
         source: ActionSource,
-        checkpoint_info: Option<&CheckpointInfo>,
+        leaf_schema: Option<&StructType>,
     ) -> KernelResult<(SchemaRef, StatsKind, bool)> {
         let selected = self.actions.schema(source)?;
         let action_patch =
@@ -316,9 +337,7 @@ impl<'a> MetadataPlanner<'a> {
                 false,
             ));
         }
-        let file_schema = checkpoint_info
-            .map(|checkpoint_info| checkpoint_info.leaf_checkpoint_schema.as_ref())
-            .unwrap_or(get_all_actions_schema());
+        let file_schema = leaf_schema.unwrap_or(get_all_actions_schema());
         let add_field = file_schema.field(ADD_NAME).unwrap_or(&ADD_FIELD);
         let file_add_schema = match add_field.data_type() {
             DataType::Struct(add) => add,

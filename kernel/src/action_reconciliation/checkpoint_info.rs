@@ -108,46 +108,20 @@ impl CheckpointInfo {
                 }
             }
         };
-        if let Some(metadata) = &metadata
-            && metadata.version != root.version_as_i64()?
-        {
-            return Err(KernelError::invalid_checkpoint(
-                "Checkpoint metadata version mismatch",
-            ));
-        }
+        validate_checkpoint_metadata(metadata.as_deref(), root)?;
         let checkpoint_type = SelectedCheckpointType::from_contents(root, metadata.is_some());
         let files = sidecars
             .iter()
             .map(|sidecar| sidecar.to_filemeta(&segment.log_root))
             .collect::<KernelResult<Arc<[FileMeta]>>>()?;
-        let leaf_checkpoint_schema = if let Some(first) = files.first() {
-            let tagged = segment.checkpoint_hint_sidecar_file_schema().or_else(|| {
-                metadata
-                    .as_ref()
-                    .and_then(|m| m.tags.as_ref())
-                    .and_then(|tags| tags.get(SIDECAR_FILE_SCHEMA_TAG))
-                    .and_then(|json| serde_json::from_str::<StructType>(json).ok())
-            });
-            match tagged {
-                Some(schema) => Arc::new(schema),
-                None => {
-                    metrics.sidecar_footer_calls += 1;
-                    read_parquet_footer_schema(exec, first.clone())?
-                }
-            }
-        } else if file_type == FileType::Json {
-            CHECKPOINT_ACTIONS_SCHEMA_V2.clone()
-        } else {
-            let schema = match root_schema {
-                Some(ref schema) => schema.clone(),
-                None => {
-                    metrics.root_footer_calls += 1;
-                    read_parquet_footer_schema(exec, root.location.clone())?
-                }
-            };
-            root_schema = Some(schema.clone());
-            schema
-        };
+        let leaf_checkpoint_schema = resolve_leaf_schema(
+            exec,
+            segment,
+            files.first(),
+            metadata.as_deref(),
+            &mut root_schema,
+            metrics,
+        )?;
         let size_in_bytes = segment
             .listed
             .checkpoint_parts
@@ -174,6 +148,60 @@ impl CheckpointInfo {
             last_checkpoint,
         }))
     }
+}
+
+/// Checks the discovered checkpointMetadata against the selected root.
+pub(super) fn validate_checkpoint_metadata(
+    metadata: Option<&CheckpointMetadata>,
+    root: &ParsedLogPath,
+) -> KernelResult<()> {
+    if let Some(metadata) = metadata
+        && metadata.version != root.version_as_i64()?
+    {
+        return Err(KernelError::invalid_checkpoint(
+            "Checkpoint metadata version mismatch",
+        ));
+    }
+    Ok(())
+}
+
+/// Resolves the shared leaf-schema precedence and records any footer probes.
+pub(super) fn resolve_leaf_schema(
+    exec: &dyn PlanExecutor,
+    segment: &LogSegment,
+    first_sidecar: Option<&FileMeta>,
+    metadata: Option<&CheckpointMetadata>,
+    root_schema: &mut Option<SchemaRef>,
+    metrics: &mut CheckpointMetrics,
+) -> KernelResult<SchemaRef> {
+    let root = segment.listed.checkpoint_parts.first().ok_or_else(|| {
+        KernelError::internal_error("Leaf schema resolution requires a checkpoint root")
+    })?;
+    if let Some(first) = first_sidecar {
+        let tagged = segment.checkpoint_hint_sidecar_file_schema().or_else(|| {
+            metadata
+                .and_then(|metadata| metadata.tags.as_ref())
+                .and_then(|tags| tags.get(SIDECAR_FILE_SCHEMA_TAG))
+                .and_then(|json| serde_json::from_str::<StructType>(json).ok())
+        });
+        return match tagged {
+            Some(schema) => Ok(Arc::new(schema)),
+            None => {
+                metrics.sidecar_footer_calls += 1;
+                read_parquet_footer_schema(exec, first.clone())
+            }
+        };
+    }
+    if root.is_json() {
+        return Ok(CHECKPOINT_ACTIONS_SCHEMA_V2.clone());
+    }
+    if let Some(schema) = root_schema {
+        return Ok(schema.clone());
+    }
+    metrics.root_footer_calls += 1;
+    let schema = read_parquet_footer_schema(exec, root.location.clone())?;
+    *root_schema = Some(schema.clone());
+    Ok(schema)
 }
 
 /// Derive a portable hint from complete sidecars, retaining the existing hint's `non_file_actions`.

@@ -5,7 +5,7 @@ use url::Url;
 use super::CheckpointWriter;
 use crate::action_reconciliation::RetentionCalculator as _;
 use crate::action_reconciliation::plan::action_set::ActionSet;
-use crate::action_reconciliation::plan::{MetadataPlanner, VERSION};
+use crate::action_reconciliation::plan::{CheckpointDiscovery, MetadataPlanner, VERSION};
 use crate::actions::{Metadata, Protocol};
 use crate::expressions::{Expression as Expr, Predicate, col, column_name, lit};
 use crate::last_checkpoint_hint::LastCheckpointHint;
@@ -127,7 +127,10 @@ impl CheckpointWriter {
             ));
         }
         self.metadata_planner(ActionSet::ALL)?
-            .with_checkpoint_info(self.snapshot.checkpoint_info(engine)?)
+            .with_checkpoint_source(CheckpointDiscovery::resolve(
+                self.snapshot.log_segment(),
+                engine,
+            )?)
             .replay()?
             // Retention follows replay so expired removes and deleted domains still
             // suppress older state.
@@ -355,3 +358,6 @@ mod result_tests;
 
 #[cfg(test)]
 mod hint_tests;
+
+#[cfg(test)]
+mod reconstruction_tests;

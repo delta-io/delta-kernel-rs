@@ -1,10 +1,10 @@
 //! Physical action reads using the caller's requested schema.
 
-use super::VERSION;
 use super::action_set::{ActionSet, ActionSource};
+use super::{CheckpointInput, VERSION};
 use crate::action_reconciliation::file_metadata::STATS_FIELD as STATS;
 use crate::actions::{ADD_NAME, Add, LOG_ADD_SCHEMA};
-use crate::checkpoint::{CheckpointInfo, CheckpointKind};
+use crate::checkpoint::CheckpointKind;
 use crate::expressions::{column_name, lit};
 use crate::log_segment::LogSegment;
 use crate::metrics::MetadataPlanningReport;
@@ -18,7 +18,7 @@ use crate::{KernelError, KernelResult, PlanBuilder, Version};
 /// Supplies `version`; absent checkpoints and empty selections return an empty relation.
 pub(crate) fn checkpoint_actions(
     segment: &LogSegment,
-    checkpoint_info: Option<&CheckpointInfo>,
+    checkpoint_input: Option<&CheckpointInput>,
     actions: ActionSet,
     schema: SchemaRef,
     report: &mut MetadataPlanningReport,
@@ -47,20 +47,33 @@ pub(crate) fn checkpoint_actions(
             PlanBuilder::values(schema, vec![])
         };
     }
-    let info = checkpoint_info
-        .ok_or_else(|| KernelError::schema("File reads require checkpoint information"))?;
-    if info.kind() == CheckpointKind::Inline {
-        return scan(parts, file_type, schema);
-    }
-    let constants = parts
-        .first()
-        .map(|part| part.file_constants.clone())
-        .unwrap_or_default();
-    let sidecars = info.sidecars.iter().map(|file| ScanFile {
-        meta: file.clone(),
-        file_constants: constants.clone(),
-    });
-    let sidecar_files = scan(sidecars.collect(), FileType::Parquet, schema.clone())?;
+    let sidecar_files = match checkpoint_input {
+        Some(CheckpointInput::Bounded(discovery)) => {
+            let Some(sidecars) = discovery.sidecar_actions(segment, schema.clone())? else {
+                return scan(parts, file_type, schema);
+            };
+            sidecars
+        }
+        Some(CheckpointInput::Resolved(info)) => {
+            if info.kind() == CheckpointKind::Inline {
+                return scan(parts, file_type, schema);
+            }
+            let constants = parts
+                .first()
+                .map(|part| part.file_constants.clone())
+                .unwrap_or_default();
+            let sidecars = info.sidecars.iter().map(|file| ScanFile {
+                meta: file.clone(),
+                file_constants: constants.clone(),
+            });
+            scan(sidecars.collect(), FileType::Parquet, schema.clone())?
+        }
+        None => {
+            return Err(KernelError::schema(
+                "File reads require checkpoint information",
+            ));
+        }
+    };
     if !actions.contains_non_content_actions() {
         return Ok(sidecar_files);
     }

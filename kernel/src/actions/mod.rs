@@ -19,6 +19,7 @@ use crate::amt_path_util::amt_manifest_filemeta;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::expressions::ArrayData;
 use crate::expressions::{Scalar, StructData};
+use crate::schema::derive_macro_utils::StructDataFields;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::schema::{ArrayType, DataType, schema};
 use crate::schema::{
@@ -2000,9 +2001,7 @@ impl CheckpointAction {
 /// file actions. This action is only allowed in checkpoints following the V2 spec.
 ///
 /// [More info]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#sidecar-file-information
-#[derive(
-    ToSchema, IntoStructData, Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TryFromStructData,
-)]
+#[derive(ToSchema, IntoStructData, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[internal_api]
 pub(crate) struct Sidecar {
@@ -2024,6 +2023,32 @@ pub(crate) struct Sidecar {
     /// A map containing any additional metadata about the logical file. Values can be null.
     #[allow_null_container_values]
     pub tags: Option<HashMap<String, String>>,
+}
+
+impl TryFrom<StructData> for Sidecar {
+    type Error = KernelError;
+
+    fn try_from(data: StructData) -> KernelResult<Self> {
+        let mut fields = StructDataFields::try_new(data, Self::schema_ref())?;
+        let value = Self {
+            path: fields.take_field("path")?,
+            size_in_bytes: fields.take_field("sizeInBytes")?,
+            modification_time: fields.take_field("modificationTime")?,
+            tags: fields
+                .take_field::<Option<HashMap<String, Option<String>>>>("tags")?
+                .map(drop_null_values),
+        };
+        fields.finish()?;
+        Ok(value)
+    }
+}
+
+impl TryFrom<Scalar> for Sidecar {
+    type Error = KernelError;
+
+    fn try_from(value: Scalar) -> KernelResult<Self> {
+        Self::try_from(StructData::try_from(value)?)
+    }
 }
 
 impl Sidecar {
@@ -2064,7 +2089,7 @@ impl Sidecar {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[internal_api]
-#[derive(Constructor, IntoStructData, ToSchema, TryFromStructData)]
+#[derive(Constructor, IntoStructData, ToSchema)]
 pub(crate) struct CheckpointMetadata {
     /// The version of the V2 spec checkpoint.
     ///
@@ -2078,6 +2103,30 @@ pub(crate) struct CheckpointMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[allow_null_container_values]
     pub(crate) tags: Option<HashMap<String, String>>,
+}
+
+impl TryFrom<StructData> for CheckpointMetadata {
+    type Error = KernelError;
+
+    fn try_from(data: StructData) -> KernelResult<Self> {
+        let mut fields = StructDataFields::try_new(data, Self::schema_ref())?;
+        let value = Self {
+            version: fields.take_field("version")?,
+            tags: fields
+                .take_field::<Option<HashMap<String, Option<String>>>>("tags")?
+                .map(drop_null_values),
+        };
+        fields.finish()?;
+        Ok(value)
+    }
+}
+
+impl TryFrom<Scalar> for CheckpointMetadata {
+    type Error = KernelError;
+
+    fn try_from(value: Scalar) -> KernelResult<Self> {
+        Self::try_from(StructData::try_from(value)?)
+    }
 }
 
 impl CheckpointMetadata {
@@ -2206,6 +2255,13 @@ fn schema_decode_error(error: serde_json::Error) -> Error {
     }
 }
 
+fn drop_null_values(values: HashMap<String, Option<String>>) -> HashMap<String, String> {
+    values
+        .into_iter()
+        .filter_map(|(key, value)| value.map(|value| (key, value)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -2223,11 +2279,15 @@ mod tests {
     use crate::arrow::json::ReaderBuilder;
     use crate::engine::arrow_data::EngineDataArrowExt as _;
     use crate::engine::sync::SyncEngine;
+    #[cfg(feature = "declarative-plans")]
+    use crate::engine::sync::plan::SyncPlanExecutor;
     #[cfg(feature = "adaptive-metadata-in-dev")]
     use crate::engine::to_json_bytes;
     #[cfg(feature = "adaptive-metadata-in-dev")]
     use crate::engine_data::FilteredEngineData;
     use crate::expressions::{Scalar, StructData};
+    #[cfg(feature = "declarative-plans")]
+    use crate::plans::{PlanBuilder, PlanExecutorExt};
     use crate::schema::{DataType, MapType, StructField, schema, schema_ref};
     use crate::unit_test_utils::assert_result_error_with_message;
     use crate::{DeltaErrorCondition, Error, create_row};
@@ -2892,6 +2952,75 @@ mod tests {
             },
         };
         assert_eq!(schema, expected);
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[rstest]
+    #[case::absent("null", None)]
+    #[case::empty("{}", Some(HashMap::new()))]
+    #[case::mixed_null(
+        r#"{"kept":"value","omitted":null}"#,
+        Some([("kept".to_owned(), "value".to_owned())].into())
+    )]
+    #[case::all_null(r#"{"omitted":null}"#, Some(HashMap::new()))]
+    fn checkpoint_actions_typed_decode_preserves_nullable_tags(
+        #[case] tags_json: &str,
+        #[case] expected_tags: Option<HashMap<String, String>>,
+    ) -> KernelResult<()> {
+        // GIVEN: nullable string-map payloads, independently of the action constructors.
+        let tags: Option<HashMap<String, Option<String>>> = serde_json::from_str(tags_json)?;
+        let tags = match tags {
+            Some(tags) => Scalar::Map(tags.into()),
+            None => Scalar::Null(tags_field().data_type().clone()),
+        };
+        let executor = SyncPlanExecutor::default();
+        let sidecar_plan = PlanBuilder::values(
+            Sidecar::schema_ref().clone(),
+            vec![vec![
+                "file.parquet".into(),
+                123i64.into(),
+                456i64.into(),
+                tags.clone(),
+            ]],
+        )?
+        .build()?;
+        let metadata_plan = PlanBuilder::values(
+            CheckpointMetadata::schema_ref().clone(),
+            vec![vec![42i64.into(), tags.clone()]],
+        )?
+        .build()?;
+
+        // WHEN: engine results are decoded into the checkpoint action types.
+        let sidecar: Sidecar = executor.execute_plan_into(sidecar_plan)?;
+        let metadata: CheckpointMetadata = executor.execute_plan_into(metadata_plan)?;
+
+        // THEN: NULL entries disappear while absent and present-empty maps remain distinct.
+        assert_eq!(
+            sidecar,
+            Sidecar::new("file.parquet".to_owned(), 123, 456, expected_tags.clone())
+        );
+        assert_eq!(metadata.version(), 42);
+        assert_eq!(metadata.tags(), expected_tags.as_ref());
+
+        // WHEN: scalars reach the decoders without the engine filtering NULL map entries.
+        let sidecar_row = StructData::try_new(
+            Sidecar::schema_ref().clone(),
+            vec![
+                "file.parquet".into(),
+                123i64.into(),
+                456i64.into(),
+                tags.clone(),
+            ],
+        )?;
+        let metadata_row = StructData::try_new(
+            CheckpointMetadata::schema_ref().clone(),
+            vec![42i64.into(), tags],
+        )?;
+
+        // THEN: direct decoding preserves the same absent/empty distinction and drops NULL entries.
+        assert_eq!(Sidecar::try_from(sidecar_row)?, sidecar);
+        assert_eq!(CheckpointMetadata::try_from(metadata_row)?, metadata);
+        Ok(())
     }
 
     #[test]

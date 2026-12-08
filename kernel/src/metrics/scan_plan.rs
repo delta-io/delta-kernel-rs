@@ -104,7 +104,8 @@ pub struct MetadataPlanningReport {
     pub compaction_file_count: u64,
     /// Combined size of the selected JSON inputs, including checkpoint roots.
     pub total_json_bytes: u64,
-    /// Combined size of the selected Parquet inputs.
+    /// Combined size of the statically selected Parquet inputs. Dynamic sidecar reads are
+    /// excluded.
     pub total_parquet_bytes: u64,
 }
 
