@@ -487,7 +487,8 @@ mod tests {
     }
 
     /// A set transaction or domain metadata entry that a test can build, log and spill to a
-    /// sidecar. An entry's value is the txn version or the domain configuration.
+    /// sidecar. An entry's value is the txn version or the domain configuration. [`SidecarRow`]
+    /// uses it to build and check the entries of one kind.
     trait TestEntry: Sized {
         const NAME: &'static str;
         fn at(key: &str, value: i64) -> Self;
@@ -581,13 +582,25 @@ mod tests {
 
     /// One row of [`compute_checkpoint_action_inlines_sidecar_entries`]: keys per source, and the
     /// inline entries expected after it.
+    ///
+    /// Each string is an entry key: a txn app id or a domain name. `setup` gives each key the value
+    /// of its source, and `setup` and `assert_entries` use a [`TestEntry`] to build each key as a
+    /// txn or a domain, so one row runs for either kind or both.
     #[derive(Clone, Copy)]
     struct SidecarRow {
+        /// Keys committed before the manifest commit. The checkpoint action replaces them.
         before: &'static [&'static str],
+        /// Keys stored inline in the existing checkpoint action.
         inline: &'static [&'static str],
+        /// Keys in the existing checkpoint action's sidecars, one slice per sidecar file.
         sidecars: &'static [&'static [&'static str]],
+        /// Keys committed in one transaction after the manifest commit, which
+        /// `compute_checkpoint_action` must fold in.
         logged: &'static [&'static str],
+        /// Keys the transaction under test sets.
         changed: &'static [&'static str],
+        /// The `(key, value)` pairs expected inline in the computed action. Each value names the
+        /// source whose entry won.
         expected_inline: &'static [(&'static str, i64)],
     }
 
@@ -597,7 +610,9 @@ mod tests {
     const LOGGED: i64 = 2;
     const CHANGED: i64 = 3;
 
-    /// Used for a kind the case doesn't change: existing entries only.
+    /// The row for a kind that a case doesn't change (see [`Changed`]). It has one inline entry
+    /// and one entry in a sidecar. Nothing is logged before or after the action and nothing
+    /// changes, so both entries keep their `EXISTING` values.
     const UNTOUCHED: SidecarRow = SidecarRow {
         before: &[],
         inline: &["untouched"],
@@ -607,8 +622,9 @@ mod tests {
         expected_inline: &[("untouched", EXISTING), ("untouched-spilled", EXISTING)],
     };
 
-    /// The action most cases start from: `inline` inline and `kept`/`spilled` in one sidecar, with
-    /// nothing logged or changed.
+    /// The row that most cases start from with `..BASE`, overriding only the fields they test.
+    /// `inline` is stored inline, and `kept` and `spilled` share one sidecar. Nothing is logged
+    /// before or after the action and nothing changes, so every entry keeps its `EXISTING` value.
     const BASE: SidecarRow = SidecarRow {
         before: &[],
         inline: &["inline"],
