@@ -1,10 +1,11 @@
 //! This module re-exports the different versions of arrow, parquet, and object_store we support.
 
-#[cfg(feature = "arrow-60")]
+#[cfg(feature = "arrow-60-core")]
 mod arrow_compat_shims {
     pub use arrow_60 as arrow;
     pub use parquet_60 as parquet;
 
+    #[cfg(feature = "arrow-60")]
     pub mod object_store {
         pub use object_store_14::*;
 
@@ -42,7 +43,7 @@ mod arrow_compat_shims {
     }
 }
 
-#[cfg(all(feature = "arrow-59", not(feature = "arrow-60")))]
+#[cfg(all(feature = "arrow-59", not(feature = "arrow-60-core")))]
 mod arrow_compat_shims {
     pub use arrow_59 as arrow;
     pub use parquet_59 as parquet;
@@ -87,12 +88,12 @@ mod arrow_compat_shims {
 #[cfg(all(
     feature = "need-arrow",
     not(feature = "arrow-59"),
-    not(feature = "arrow-60")
+    not(feature = "arrow-60-core")
 ))]
 compile_error!(
-    "Requested a feature that needs arrow without enabling arrow. Please enable the `arrow-59` or `arrow-60` feature"
+    "Requested a feature that needs arrow without enabling arrow. Please enable `arrow-59`, `arrow-60` or `arrow-60-core`"
 );
 
-#[cfg(any(feature = "arrow-59", feature = "arrow-60"))]
+#[cfg(any(feature = "arrow-59", feature = "arrow-60-core"))]
 #[doc(hidden)]
 pub use arrow_compat_shims::*;

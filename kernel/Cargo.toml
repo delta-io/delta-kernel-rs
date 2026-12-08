@@ -91,7 +91,8 @@ optional = true
 [dependencies.parquet_60]
 package = "parquet"
 version = "60"
-features = ["async", "object_store"]
+default-features = false
+features = ["arrow"]
 optional = true
 
 [features]
@@ -113,7 +114,15 @@ arrow = ["arrow-60"] # latest arrow version
 need-arrow = [] # need-arrow is a marker that the feature needs arrow dep
 
 arrow-59 = ["dep:arrow_59", "dep:parquet_59", "dep:object_store_13"]
-arrow-60 = ["dep:arrow_60", "dep:parquet_60", "dep:object_store_14"]
+arrow-60 = [
+  "arrow-60-core",
+  "parquet_60/default",
+  "parquet_60/async",
+  "parquet_60/object_store",
+  "dep:object_store_14",
+]
+# Arrow evaluation and format metadata without compression, async I/O, or cloud clients.
+arrow-60-core = ["dep:arrow_60", "dep:parquet_60"]
 arrow-conversion = ["need-arrow"]
 arrow-expression = ["need-arrow", "dep:chrono-tz"]
 
@@ -139,15 +148,14 @@ adaptive-metadata-in-dev = []
 geo-type-in-dev = []
 # Enables experimental user-defined schema types.
 udt-in-dev = []
-# Enables shared Arrow-based engine support modules (arrow_data, arrow_expression,
-# ensure_data_types, parquet_row_group_skipping). Used by the delta_kernel_default_engine crate
-# and the SyncEngine. Keeps `reqwest` only for the gated `KernelError::Reqwest` variant.
-default-engine-base = [
+# Shared Arrow batches, expressions and format utilities without async I/O or storage clients.
+arrow-engine = [
   "arrow-conversion",
   "arrow-expression",
   "need-arrow",
-  "reqwest",
 ]
+# Compatibility bundle for the full default engine and its storage error types.
+default-engine-base = ["arrow-engine", "reqwest"]
 
 [build-dependencies]
 rustc_version = "0.4.1"

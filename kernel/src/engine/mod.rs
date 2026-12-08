@@ -62,13 +62,13 @@ pub use parquet_file_type::{FileGroup, file_groups};
 #[cfg(feature = "arrow-conversion")]
 pub mod arrow_conversion;
 
-#[cfg(all(feature = "arrow-expression", feature = "default-engine-base"))]
+#[cfg(all(feature = "arrow-expression", feature = "arrow-engine"))]
 pub mod arrow_expression;
-#[cfg(all(feature = "default-engine-base", feature = "internal-api"))]
+#[cfg(all(feature = "arrow-engine", feature = "internal-api"))]
 pub mod arrow_utils;
-#[cfg(all(feature = "default-engine-base", not(feature = "internal-api")))]
+#[cfg(all(feature = "arrow-engine", not(feature = "internal-api")))]
 pub(crate) mod arrow_utils;
-#[cfg(all(feature = "default-engine-base", feature = "internal-api"))]
+#[cfg(all(feature = "arrow-engine", feature = "internal-api"))]
 pub use self::arrow_utils::{parse_json, to_json_bytes};
 
 #[cfg(feature = "declarative-plans")]
@@ -88,14 +88,14 @@ mod test_delegating;
 #[cfg(any(test, feature = "test-utils"))]
 pub use test_delegating::{DelegatingEngine, PanicEngine};
 
-#[cfg(feature = "default-engine-base")]
+#[cfg(feature = "arrow-engine")]
 pub mod arrow_data;
-#[cfg(feature = "default-engine-base")]
+#[cfg(feature = "arrow-engine")]
 pub(crate) mod arrow_get_data;
 
-#[cfg(all(feature = "default-engine-base", feature = "internal-api"))]
+#[cfg(all(feature = "arrow-engine", feature = "internal-api"))]
 pub mod ensure_data_types;
-#[cfg(all(feature = "default-engine-base", not(feature = "internal-api")))]
+#[cfg(all(feature = "arrow-engine", not(feature = "internal-api")))]
 pub(crate) mod ensure_data_types;
 #[cfg(feature = "default-engine-base")]
 // module is always pub; trait inside is gated by #[internal_api]

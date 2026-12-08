@@ -20,7 +20,7 @@ use json::PlanBasedJsonHandler;
 use parquet::PlanBasedParquetHandler;
 use storage::PlanBasedStorageHandler;
 
-#[cfg(feature = "default-engine-base")]
+#[cfg(feature = "arrow-engine")]
 use crate::engine::arrow_expression::ArrowEvaluationHandler;
 use crate::plans::PlanExecutor;
 use crate::{Engine, EvaluationHandler, JsonHandler, ParquetHandler, StorageHandler};
@@ -50,7 +50,7 @@ impl PlanBasedEngine {
     /// When `fallback` is `None`, those operations return an unsupported error. Evaluation uses the
     /// fallback's [`EvaluationHandler`] when one is available and otherwise uses the Arrow
     /// implementation.
-    #[cfg(feature = "default-engine-base")]
+    #[cfg(feature = "arrow-engine")]
     pub fn new(fallback: Option<Arc<dyn Engine>>, plan_executor: Arc<dyn PlanExecutor>) -> Self {
         let evaluation: Arc<dyn EvaluationHandler> = fallback.as_ref().map_or_else(
             || Arc::new(ArrowEvaluationHandler) as Arc<dyn EvaluationHandler>,
