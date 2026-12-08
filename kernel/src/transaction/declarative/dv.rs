@@ -244,6 +244,8 @@ pub(super) fn actions(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use rstest::rstest;
     use serde_json::json;
     use test_utils::read_actions_from_commit;
@@ -253,6 +255,7 @@ mod tests {
     use crate::committer::FileSystemCommitter;
     use crate::engine::sync::SyncEngine;
     use crate::engine::sync::plan::SyncPlanExecutor;
+    use crate::expressions::Scalar;
     use crate::transaction::create_table::create_table;
     use crate::transaction::declarative::test_utils::stage_rows;
     use crate::transaction::{Declarative, UpdateTableOperation};
@@ -298,7 +301,9 @@ mod tests {
         "f",
         1,
         NEW_DV,
-        r#"{"numRecords":2,"minValues":{"id":1},"maxValues":{"id":9},"nullCount":{"id":0},"extra":4}"#,
+        r#"{"numRecords":3,"minValues":{"id":1,"ts":"1969-12-31T23:59:59.998500Z"},
+            "maxValues":{"id":9,"ts":"1969-12-31T23:59:59.999999Z"},"nullCount":{"id":0,"ts":0},
+            "extra":4}"#,
         None
     )]
     #[case::empty_selection("f", 0, NEW_DV, "{}", None)]
@@ -331,7 +336,7 @@ mod tests {
         let executor = SyncPlanExecutor::default().get_scoped();
         create_table(
             url.as_str(),
-            schema_ref! {nullable "id": LONG},
+            schema_ref! { nullable "id": LONG, nullable "ts": TIMESTAMP },
             "test",
             true,
         )
@@ -407,10 +412,27 @@ mod tests {
             assert_eq!(
                 widened,
                 json!({
-                    "numRecords": 2, "tightBounds": false, "minValues": {"id": 1},
-                    "maxValues": {"id": 9}, "nullCount": {"id": 0}
+                    "numRecords": 3, "tightBounds": false,
+                    "minValues": {"id": 1, "ts": "1969-12-31T23:59:59.998Z"},
+                    "maxValues": {"id": 9, "ts": "1969-12-31T23:59:59.999Z"},
+                    "nullCount": {"id": 0, "ts": 0}
                 })
             );
+
+            // The possible maximum is the last microsecond before the epoch.
+            let snapshot = Snapshot::builder_for(url).build(&engine)?;
+            for (micros, expected_files) in [(-1, 1), (0, 0)] {
+                let scan = snapshot
+                    .clone()
+                    .scan_builder()
+                    .with_predicate(Arc::new(col!("ts").ge(lit(Scalar::Timestamp(micros)))))
+                    .build()?;
+                let mut files = 0;
+                for batch in scan.scan_metadata(&engine)? {
+                    files += batch?.scan_files.apply_selection_vector()?.len();
+                }
+                assert_eq!(files, expected_files, "ts >= {micros}us");
+            }
         }
         Ok(())
     }
