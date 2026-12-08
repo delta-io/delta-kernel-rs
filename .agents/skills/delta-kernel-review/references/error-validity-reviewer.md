@@ -47,24 +47,21 @@ error exists merely because Kernel has not implemented it.
  allowed and encouraged. If adoption would require a disproportionate migration of otherwise
  unaffected public signatures and callers to `Result<T>`, allow a specific `KernelError` and
  treat Delta error adoption as a non-blocking follow-up. Identify the affected signatures and
- callers rather than assuming that migration is broad. DeltaError adoption alone must not
- block a PR.
+ callers rather than assuming that migration is broad.
 2. **Reuse a specific pre-existing error when no Delta error fits or adoption is disproportionate.**
  Prefer an existing error type defined by the affected module or a `KernelError` variant that
  describes the same failure. Avoid broadening an existing identifier to cover an unrelated
- failure. Apply the migration exception in Rule 1 before requiring Delta error adoption.
+ failure.
 3. **Add new errors only when no suitable error can be reused within the change's scope.**
  New errors should have descriptive names and typed fields for relevant context. To justify a
  new error, identify the Delta error definitions, module error types, and `KernelError`
- variants considered. Explain why they do not fit, or why adopting a matching Delta error would
- require the disproportionate migration described in Rule 1. The migration exception does not
- justify adding a variant when a specific existing Kernel error fits.
+ variants considered and explain why they do not fit.
 4. **Check caller conversions before flagging a helper's error type.** A helper may return
  `KernelError` when a caller uses context the helper lacks to convert it to the appropriate
  `DeltaError`. Verify that conversion on the affected call paths rather than requiring the
  helper itself to return `DeltaError`.
 5. **Reject catchall errors.** Flag `Generic`, `Other`, arbitrary strings, or renamed equivalents
- used instead of a specific failure type.
+ used instead of a specific failure type. Usage of a catchall error is a blocking change.
 6. **Prefer `Result<T>` for new public fallible APIs.** New public Kernel functions and methods
  should default to Kernel's `Result<T>` alias rather than `KernelResult<T>`. Concrete API
  contract or caller requirements, or a disproportionate migration of otherwise unaffected

@@ -209,20 +209,17 @@ Use `cargo metadata --no-deps` to discover current workspace package names. Read
 - Prefer an applicable `DeltaError` when the affected path has sufficient context. If adoption
   requires a disproportionate migration of otherwise unaffected public signatures and callers
   to `Result<T>`, allow a specific `KernelError` and treat Delta error adoption as a non-blocking
-  follow-up. Explain the affected path and migration scope. Error-type preference alone is not
-  a blocker. Blocking findings need a concrete correctness, diagnostic-loss, or compatibility
-  problem.
+  follow-up.
 - New public fallible Kernel functions and methods should default to `Result<T>`. Concrete API
   contract or caller requirements, or a disproportionate migration of otherwise unaffected
-  public APIs and callers, can justify retaining `KernelResult<T>`. Explain the requirement or
-  migration scope rather than requiring proof that `Result<T>` is impossible. Returning only
-  `KernelError`, or following existing signatures, is not sufficient reason by itself. See the
-  return-type guidance in [`Result`](kernel/src/error.rs).
+  public APIs and callers, can justify retaining `KernelResult<T>`. Returning only
+  `KernelError`, or following existing signatures, is not sufficient reason to keep
+  `KernelResult<T>` by itself. See the return-type guidance in [`Result`](kernel/src/error.rs).
 - When modifying an existing public API returning `KernelResult<T>`, consider migrating it to
-  `Result<T>` as an optional improvement, not a required change. Explain the benefit and affected
-  conversions and callers. If the migration is disproportionate, defer it to a follow-up. The
-  aliases have different error types, so a migration can break callers and needs the same
-  compatibility review as any public signature change.
+  `Result<T>` as an optional improvement, not a required change. If the migration is
+  disproportionate, defer it to a follow-up. The aliases have different error types, so a
+  migration can break callers and needs the same compatibility review as any public signature
+  change.
 - `Result<T>` uses the top-level `Error` envelope. Functions that produce or propagate
   `Error::Delta` must return it. Internal helpers that do neither may use
   `KernelResult<T, E = KernelError>`, which defaults to `KernelError` and permits an explicit

@@ -114,16 +114,14 @@ pub type BoxedError = Box<dyn std::error::Error + Send + Sync + 'static>;
 /// Use this type for new public fallible Kernel APIs, even when they return only
 /// [`KernelError`]. It allows an API to report a [`DeltaError`] without changing its return type.
 /// Concrete API contract or caller requirements, or a disproportionate migration of otherwise
-/// unaffected public APIs and callers, can justify retaining [`KernelResult`]. Consider the
-/// affected signatures and conversions rather than requiring that this type be impossible to
-/// use. Existing signatures or returning only implementation errors are not enough by themselves.
-/// A narrow change may retain a specific [`KernelError`] and defer Delta error adoption rather
-/// than require that broader migration.
+/// unaffected public APIs and callers, can justify retaining [`KernelResult`]. A narrow change may
+/// retain a specific [`KernelError`] and defer Delta error adoption rather than require that
+/// broader migration.
 ///
 /// Existing public APIs returning [`KernelResult`] remain supported. When modifying one,
-/// consider migrating it to this type, but migration is optional. The aliases have different
-/// error types, so such a change can break callers. Check affected conversions and callers
-/// before changing the signature. Defer a disproportionate migration to a separate change.
+/// consider migrating it to this type, but migration should avoid excessive out of scope migration.
+/// The aliases have different error types, so such a change can break callers. Check affected
+/// conversions and callers before changing the signature.
 ///
 /// Functions that produce or propagate a [`DeltaError`] return this type. `?` converts
 /// [`KernelError`] into [`Error::Kernel`]. Preserve the top-level error rather than converting
