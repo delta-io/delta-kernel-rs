@@ -212,7 +212,7 @@ pub(crate) trait ToSchema {
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Clone, Eq, From)]
-#[serde(untagged)]
+#[serde(untagged, from = "serde_json::Value")]
 pub enum MetadataValue {
     #[from]
     Number(i64),
@@ -225,6 +225,22 @@ pub enum MetadataValue {
     // actually have any valid json here. `Other` is therefore a catchall for things we don't need
     // to handle.
     Other(serde_json::Value),
+}
+
+impl From<serde_json::Value> for MetadataValue {
+    fn from(value: serde_json::Value) -> Self {
+        use serde_json::Value;
+
+        match value {
+            Value::Number(n) => match n.as_i64() {
+                Some(integer) => Self::Number(integer),
+                None => Self::Other(Value::Number(n)),
+            },
+            Value::String(s) => Self::String(s),
+            Value::Bool(b) => Self::Boolean(b),
+            other => Self::Other(other),
+        }
+    }
 }
 
 impl Display for MetadataValue {
@@ -4557,6 +4573,26 @@ mod tests {
         }
         "#;
         assert!(serde_json::from_str::<StructField>(data).is_err());
+    }
+
+    #[test]
+    fn metadata_value_preserves_json_variants() {
+        use serde_json::json;
+        for (value, expected) in [
+            (json!(i64::MIN), MetadataValue::Number(i64::MIN)),
+            (json!(i64::MAX), MetadataValue::Number(i64::MAX)),
+            (json!(u64::MAX), MetadataValue::Other(json!(u64::MAX))),
+            (json!(1.0), MetadataValue::Other(json!(1.0))),
+            (json!("x"), MetadataValue::String("x".into())),
+            (json!(false), MetadataValue::Boolean(false)),
+            (json!(null), MetadataValue::Other(json!(null))),
+            (json!([1, 2]), MetadataValue::Other(json!([1, 2]))),
+            (json!({"x": [1]}), MetadataValue::Other(json!({"x": [1]}))),
+        ] {
+            let decoded: MetadataValue = serde_json::from_str(&value.to_string()).unwrap();
+            assert_eq!(decoded, expected);
+            assert_eq!(serde_json::to_value(decoded).unwrap(), value);
+        }
     }
 
     #[test]
