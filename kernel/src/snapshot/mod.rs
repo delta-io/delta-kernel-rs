@@ -748,7 +748,10 @@ impl Snapshot {
         // a stale base is carried forward unadvanced.
         let new_crc = match self.crc_at_version() {
             Some(base) => Some(Arc::new(
-                base.as_ref().clone().apply(crc_delta, new_version),
+                base.as_ref()
+                    .clone()
+                    .apply(crc_delta, new_version)
+                    .drop_expired_set_transactions()?,
             )),
             None => self.base_crc().cloned(),
         };
@@ -1955,7 +1958,9 @@ impl Snapshot {
                 .build_crc_from_checkpoint(engine)?
                 .ok_or_else(|| unresolved_crc("checkpoint is missing protocol or metadata"))?;
             // The tail delta carries v_end's ICT, which `apply` sets on the result.
-            return Ok(Arc::new(base.apply(delta, end)));
+            return Ok(Arc::new(
+                base.apply(delta, end).drop_expired_set_transactions()?,
+            ));
         }
 
         // An adaptiveMetadata log may be cleaned up below its content root, so a log with no

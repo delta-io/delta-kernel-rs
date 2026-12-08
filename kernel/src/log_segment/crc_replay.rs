@@ -166,7 +166,10 @@ impl LogSegment {
             })
             .transpose()?;
         let delta = self.build_crc_delta_from_base(engine, base_crc.version, seed_histogram)?;
-        Ok(base_crc.clone().apply(delta, self.end_version))
+        base_crc
+            .clone()
+            .apply(delta, self.end_version)
+            .drop_expired_set_transactions()
     }
 
     /// Build a Complete base [`Crc`] at `checkpoint_version` from this segment's checkpoint files.
@@ -199,7 +202,10 @@ impl LogSegment {
             visitor.visit_rows_of(batch.actions())?;
         }
         acc.process_commit_file_end();
-        Ok(acc.into_crc_delta().into_complete_crc(version))
+        acc.into_crc_delta()
+            .into_complete_crc(version)
+            .map(Crc::drop_expired_set_transactions)
+            .transpose()
     }
 
     /// Build a Complete [`Crc`] at `end_version` by reverse-replaying every commit in the segment,
@@ -230,7 +236,10 @@ impl LogSegment {
             self.listed.ascending_commit_files.iter(),
             Some(FileSizeHistogram::create_default()),
         )?;
-        Ok(delta.into_complete_crc(self.end_version))
+        delta
+            .into_complete_crc(self.end_version)
+            .map(Crc::drop_expired_set_transactions)
+            .transpose()
     }
 
     /// Build a `CrcDelta` covering commits `(base_version, self.end_version]` via reverse

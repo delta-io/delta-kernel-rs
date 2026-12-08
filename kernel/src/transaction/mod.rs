@@ -1361,11 +1361,14 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
                     .join("_delta_log/")
                     .map_err(KernelError::from)?;
                 let log_segment = LogSegment::new_for_version_zero(log_root, parsed_commit)?;
-                let crc = crc_delta.into_complete_crc(0).ok_or_else(|| {
-                    KernelError::internal_error(
-                        "CREATE TABLE CRC delta is missing protocol or metadata",
-                    )
-                })?;
+                let crc = crc_delta
+                    .into_complete_crc(0)
+                    .ok_or_else(|| {
+                        KernelError::internal_error(
+                            "CREATE TABLE CRC delta is missing protocol or metadata",
+                        )
+                    })?
+                    .drop_expired_set_transactions()?;
                 let stats = PostCommitStats {
                     commits_since_checkpoint: 1,
                     commits_since_log_compaction: 1,
