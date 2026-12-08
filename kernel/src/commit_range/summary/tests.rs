@@ -34,13 +34,13 @@ fn summarize_batches(range: &CommitRange, batches: Vec<RecordBatch>) -> Result<V
     range.summarize_rows(Vec::<SummaryPlanRow>::collect_batches(batches)?, None)
 }
 
-/// Summarizes the commits of `range`, which apply to `before_start`.
+/// Summarizes the commits of `range`, which apply to `state_before_start`.
 fn summarize(
     range: &CommitRange,
     engine: &dyn Engine,
-    before_start: Option<TableState>,
+    state_before_start: Option<TableState>,
 ) -> Result<Vec<CommitSummary>> {
-    range.commit_summaries(engine, before_start.as_ref())
+    range.commit_summaries(engine, state_before_start.as_ref())
 }
 
 /// The range `[start_version, end_version]` of the table at `table_root`.
@@ -100,8 +100,8 @@ async fn summarize_commits(
     let range = CommitRange::builder_for(table_root, start_version)
         .with_end_version(end_version)
         .build(engine.as_ref())?;
-    let before_start = state_before(engine.as_ref(), table_root, start_version);
-    summarize(&range, engine.as_ref(), before_start)
+    let state_before_start = state_before(engine.as_ref(), table_root, start_version);
+    summarize(&range, engine.as_ref(), state_before_start)
 }
 
 fn add_line(path: &str, data_change: bool) -> String {
@@ -228,8 +228,8 @@ async fn summarizes_every_commit_of_a_range() {
     let range = range_over(engine.as_ref(), table_root, 0, 3);
 
     // WHEN: the range over all four commits is summarized
-    let before_start = state_before(engine.as_ref(), table_root, 0);
-    let summaries = summarize(&range, engine.as_ref(), before_start).unwrap();
+    let state_before_start = state_before(engine.as_ref(), table_root, 0);
+    let summaries = summarize(&range, engine.as_ref(), state_before_start).unwrap();
 
     // THEN: every commit reports its file counts and whether its files change data
     let expected: [Facts; 4] = [
@@ -326,9 +326,9 @@ async fn operation_without_metrics_reports_no_metrics() {
         VALID_METADATA_LINE,
         r#"{"commitInfo":{"timestamp":0,"operation":"CREATE TABLE"}}"#,
     ];
-    let commits = [(0, &*create.join("\n"))];
+    let commits: &[(Version, &str)] = &[(0, &create.join("\n"))];
 
-    let summaries = summarize_commits(&commits, 0, 0).await.unwrap();
+    let summaries = summarize_commits(commits, 0, 0).await.unwrap();
 
     assert_eq!(operation(&summaries[0]), (Some("CREATE TABLE"), None));
     assert_eq!(facts(&summaries[0]), (Some(false), [Some(0), Some(0)]));
@@ -338,9 +338,9 @@ async fn operation_without_metrics_reports_no_metrics() {
 async fn metrics_recorded_as_numbers_or_booleans_are_reported_as_their_json_text() {
     let write = r#"{"commitInfo":{"timestamp":0,"operation":"WRITE","operationMetrics":{"numFiles":1,"overwrite":true,"note":"x"}}}"#;
     let create = [VALID_PROTOCOL_LINE, VALID_METADATA_LINE, write];
-    let commits = [(0, &*create.join("\n"))];
+    let commits: &[(Version, &str)] = &[(0, &create.join("\n"))];
 
-    let summaries = summarize_commits(&commits, 0, 0).await.unwrap();
+    let summaries = summarize_commits(commits, 0, 0).await.unwrap();
 
     let metrics = vec![("note", "x"), ("numFiles", "1"), ("overwrite", "true")];
     assert_eq!(operation(&summaries[0]), (Some("WRITE"), Some(metrics)));
@@ -360,9 +360,9 @@ async fn null_metric_is_omitted_and_empty_metrics_are_reported_as_empty() {
         &commit_info(serde_json::json!({"numFiles": "1", "numOutputRows": null})),
     ]
     .join("\n");
-    let commits = [(0, &*create), (1, &*commit_info(serde_json::json!({})))];
+    let commits: &[(Version, &str)] = &[(0, &create), (1, &commit_info(serde_json::json!({})))];
 
-    let summaries = summarize_commits(&commits, 0, 1).await.unwrap();
+    let summaries = summarize_commits(commits, 0, 1).await.unwrap();
 
     let metrics = vec![("numFiles", "1")];
     assert_eq!(operation(&summaries[0]), (Some("WRITE"), Some(metrics)));
@@ -378,9 +378,9 @@ async fn range_without_commit_range_validation_cannot_be_summarized() {
         .build(engine.as_ref())
         .unwrap();
 
-    let before_start = state_before(engine.as_ref(), table_root, 0);
+    let state_before_start = state_before(engine.as_ref(), table_root, 0);
     assert_result_error_with_message(
-        summarize(&range, engine.as_ref(), before_start),
+        summarize(&range, engine.as_ref(), state_before_start),
         "Summarizing commits is not supported for this range",
     );
 }
@@ -392,14 +392,14 @@ async fn every_commit_reports_the_schema_and_partition_columns_as_of_it() {
     let after = schema! { nullable "id": LONG, nullable "part": STRING };
     let create = [VALID_PROTOCOL_LINE, &metadata_line(&before, &[], &[])].join("\n");
     let changes_metadata = metadata_line(&after, &["part"], &[]);
-    let commits = [
-        (0, &*create),
-        (1, &*add_line("a", true)),
-        (2, &*changes_metadata),
+    let commits: &[(Version, &str)] = &[
+        (0, &create),
+        (1, &add_line("a", true)),
+        (2, &changes_metadata),
     ];
 
     // WHEN: the range over versions 1 and 2 is summarized
-    let summaries = summarize_commits(&commits, 1, 2).await.unwrap();
+    let summaries = summarize_commits(commits, 1, 2).await.unwrap();
 
     // THEN: version 1 does not set the metadata, so its schema comes from the state before the
     // range, and version 2 reports the new schema and partition columns as changes
@@ -423,16 +423,16 @@ async fn every_commit_reports_whether_row_tracking_is_enabled_as_of_it() {
     let row_tracking_protocol = r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":7,"writerFeatures":["rowTracking","domainMetadata"]}}"#;
     let enabled = metadata_line(&schema, &[], &[("delta.enableRowTracking", "true")]);
     let create = [row_tracking_protocol, &enabled].join("\n");
-    let commits = [
-        (0, &*create),
-        (1, &*add_line("a", true)),
+    let commits: &[(Version, &str)] = &[
+        (0, &create),
+        (1, &add_line("a", true)),
         // The table still supports row tracking, but the property is gone.
-        (2, &*metadata_line(&schema, &[], &[])),
-        (3, &*enabled),
+        (2, &metadata_line(&schema, &[], &[])),
+        (3, &enabled),
     ];
 
     // WHEN: the range over all commits is summarized
-    let summaries = summarize_commits(&commits, 0, 3).await.unwrap();
+    let summaries = summarize_commits(commits, 0, 3).await.unwrap();
 
     // THEN: each commit reports whether row tracking is enabled as of it
     let row_tracking = Vec::from_iter(
@@ -484,15 +484,16 @@ async fn metadata_without_format_options_or_configuration_is_rejected(
 async fn range_applies_to_the_state_of_its_table_at_the_version_before_it() {
     // GIVEN: a table with versions 0 to 2 and the range over versions 1 and 2
     let create = [VALID_PROTOCOL_LINE, VALID_METADATA_LINE].join("\n");
-    let commits = [
-        (0, &*create),
-        (1, &*add_line("a", true)),
-        (2, &*add_line("b", true)),
+    let commits: &[(Version, &str)] = &[
+        (0, &create),
+        (1, &add_line("a", true)),
+        (2, &add_line("b", true)),
     ];
-    let (engine, table_root) = engine_with_commits(&commits).await;
+    let (engine, table_root) = engine_with_commits(commits).await;
     let state = |version| state_at(engine.as_ref(), table_root, version);
     let range = range_over(engine.as_ref(), table_root, 1, 2);
-    let summarize = |range, before_start| summarize(range, engine.as_ref(), before_start);
+    let summarize =
+        |range, state_before_start| summarize(range, engine.as_ref(), state_before_start);
 
     // WHEN: the range is summarized with the state at version 0, at version 1, or without one
     // THEN: only the state at version 0, the version before the range, is accepted
@@ -538,16 +539,16 @@ async fn state_after_a_commit_is_the_state_before_the_next_range() {
     let after = schema! { nullable "id": LONG, nullable "part": STRING };
     let create = [VALID_PROTOCOL_LINE, &metadata_line(&before, &[], &[])].join("\n");
     let changes_metadata = metadata_line(&after, &["part"], &[]);
-    let commits = [
-        (0, &*create),
-        (1, &*add_line("a", true)),
-        (2, &*changes_metadata),
-        (3, &*add_line("b", true)),
+    let commits: &[(Version, &str)] = &[
+        (0, &create),
+        (1, &add_line("a", true)),
+        (2, &changes_metadata),
+        (3, &add_line("b", true)),
     ];
-    let (engine, table_root) = engine_with_commits(&commits).await;
-    let summaries_of = |start_version, end_version, before_start: Option<&TableState>| {
+    let (engine, table_root) = engine_with_commits(commits).await;
+    let summaries_of = |start_version, end_version, state_before_start: Option<&TableState>| {
         range_over(engine.as_ref(), table_root, start_version, end_version)
-            .commit_summaries(engine.as_ref(), before_start)
+            .commit_summaries(engine.as_ref(), state_before_start)
             .unwrap()
     };
 
@@ -594,14 +595,14 @@ async fn column_mapping_reports_a_column_dropped_and_added_back_under_the_same_n
         &column_mapping_metadata_line(&before),
     ]
     .join("\n");
-    let commits = [
-        (0, &*create),
-        (1, &*column_mapping_metadata_line(&after)),
-        (2, &*column_mapping_metadata_line(&renamed)),
+    let commits: &[(Version, &str)] = &[
+        (0, &create),
+        (1, &column_mapping_metadata_line(&after)),
+        (2, &column_mapping_metadata_line(&renamed)),
     ];
 
     // WHEN: the range over all commits is summarized
-    let summaries = summarize_commits(&commits, 0, 2).await.unwrap();
+    let summaries = summarize_commits(commits, 0, 2).await.unwrap();
 
     // THEN: version 1 keeps the column names but reports `value` as dropped and added, and
     // version 2 reports the rename
@@ -635,17 +636,14 @@ async fn in_commit_timestamps_apply_once_the_table_enables_them() {
         ICT_METADATA_ENABLED.to_string(),
     ]
     .join("\n");
-    let commits = [
-        (0, &*create),
-        (1, &*enable),
-        (2, &*commit_info_with_ict(6000)),
-    ];
-    let (engine, table_root) = engine_with_commits(&commits).await;
+    let commits: &[(Version, &str)] =
+        &[(0, &create), (1, &enable), (2, &commit_info_with_ict(6000))];
+    let (engine, table_root) = engine_with_commits(commits).await;
     let range = range_over(engine.as_ref(), table_root, 0, 2);
 
     // WHEN: the range over all commits is summarized
-    let before_start = state_before(engine.as_ref(), table_root, 0);
-    let summaries = summarize(&range, engine.as_ref(), before_start).unwrap();
+    let state_before_start = state_before(engine.as_ref(), table_root, 0);
+    let summaries = summarize(&range, engine.as_ref(), state_before_start).unwrap();
 
     // THEN: the timestamps match the imperative iterator, and versions 1 and 2 report their
     // in-commit timestamps
@@ -664,13 +662,13 @@ async fn table_with_two_added_columns() -> (Arc<dyn Engine>, &'static str, [Stru
         nullable "id": LONG, nullable "value": STRING, nullable "more": STRING,
     };
     let create = [VALID_PROTOCOL_LINE, &metadata_line(&created, &[], &[])].join("\n");
-    let commits = [
-        (0, &*create),
-        (1, &*metadata_line(&altered, &["id"], &[])),
-        (2, &*add_line("a", true)),
-        (3, &*metadata_line(&altered_again, &["id"], &[])),
+    let commits: &[(Version, &str)] = &[
+        (0, &create),
+        (1, &metadata_line(&altered, &["id"], &[])),
+        (2, &add_line("a", true)),
+        (3, &metadata_line(&altered_again, &["id"], &[])),
     ];
-    let (engine, table_root) = engine_with_commits(&commits).await;
+    let (engine, table_root) = engine_with_commits(commits).await;
     (engine, table_root, [altered, altered_again])
 }
 
@@ -679,10 +677,10 @@ async fn first_commit_of_a_range_reports_what_it_changed_in_the_state_before_it(
     // GIVEN: a table whose version 1 adds a column and partitions the table
     let (engine, table_root, [altered, _]) = table_with_two_added_columns().await;
     let range = range_over(engine.as_ref(), table_root, 1, 2);
-    let before_start = state_at(engine.as_ref(), table_root, 0);
+    let state_before_start = state_at(engine.as_ref(), table_root, 0);
 
     // WHEN: the range that starts at version 1 is summarized with the state at version 0
-    let summaries = summarize(&range, engine.as_ref(), Some(before_start)).unwrap();
+    let summaries = summarize(&range, engine.as_ref(), Some(state_before_start)).unwrap();
 
     // THEN: version 1 reports its changes relative to version 0, and version 2 reports none
     assert_eq!(summaries[0].table_state().schema().as_ref(), &altered);
@@ -755,10 +753,10 @@ async fn protocol_change_without_metadata_keeps_the_schema() {
     let schema = schema! { nullable "id": LONG };
     let create = [VALID_PROTOCOL_LINE, &metadata_line(&schema, &[], &[])].join("\n");
     let upgrade = r#"{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}"#;
-    let commits = [(0, &*create), (1, upgrade), (2, &*add_line("a", true))];
+    let commits: &[(Version, &str)] = &[(0, &create), (1, upgrade), (2, &add_line("a", true))];
 
     // WHEN: the range over all commits is summarized
-    let summaries = summarize_commits(&commits, 0, 2).await.unwrap();
+    let summaries = summarize_commits(commits, 0, 2).await.unwrap();
 
     // THEN: every commit reports the schema of version 0, and version 1 reports no change
     for summary in &summaries {
@@ -779,14 +777,14 @@ async fn turning_column_mapping_on_keeps_the_columns_and_turning_it_off_replaces
         &metadata_line(&plain, &[], &[]),
     ]
     .join("\n");
-    let commits = [
-        (0, &*create),
-        (1, &*column_mapping_metadata_line(&mapped)),
-        (2, &*metadata_line(&plain, &[], &[])),
+    let commits: &[(Version, &str)] = &[
+        (0, &create),
+        (1, &column_mapping_metadata_line(&mapped)),
+        (2, &metadata_line(&plain, &[], &[])),
     ];
 
     // WHEN: the range over all commits is summarized
-    let summaries = summarize_commits(&commits, 0, 2).await.unwrap();
+    let summaries = summarize_commits(commits, 0, 2).await.unwrap();
 
     // THEN: turning column mapping on changes no column, and turning it off replaces them
     assert!(summaries[1].schema_changes().is_empty());
@@ -802,10 +800,10 @@ async fn protocol_change_that_puts_column_mapping_into_effect_reports_the_remapp
     // the column `id` under its physical name instead of its name.
     let schema = StructType::try_new([mapped_int("id", 1)]).unwrap();
     let create = [VALID_PROTOCOL_LINE, &column_mapping_metadata_line(&schema)].join("\n");
-    let commits = [(0, &*create), (1, COLUMN_MAPPING_PROTOCOL_LINE)];
+    let commits: &[(Version, &str)] = &[(0, &create), (1, COLUMN_MAPPING_PROTOCOL_LINE)];
 
     // WHEN: the range over both commits is summarized
-    let summaries = summarize_commits(&commits, 0, 1).await.unwrap();
+    let summaries = summarize_commits(commits, 0, 1).await.unwrap();
 
     // THEN: version 1 reports the column as dropped and added under its physical name
     assert_eq!(
@@ -861,9 +859,9 @@ async fn commits_that_kernel_cannot_read_are_rejected(
     #[case] expected_error: &str,
 ) {
     let create = [VALID_PROTOCOL_LINE, VALID_METADATA_LINE].join("\n");
-    let commits = [(0, &*create), (1, &*second_commit.join("\n"))];
+    let commits: &[(Version, &str)] = &[(0, &create), (1, &second_commit.join("\n"))];
 
-    let result = summarize_commits(&commits, 0, 1).await;
+    let result = summarize_commits(commits, 0, 1).await;
 
     assert_result_error_with_message(result, expected_error);
 }
@@ -872,8 +870,8 @@ async fn commits_that_kernel_cannot_read_are_rejected(
 async fn plan_result_that_does_not_match_the_range_is_rejected() {
     // GIVEN: a table with two commits and the plan result of the range over both
     let create = [VALID_PROTOCOL_LINE, VALID_METADATA_LINE].join("\n");
-    let commits = [(0, &*create), (1, &*add_line("a", true))];
-    let (engine, table_root) = engine_with_commits(&commits).await;
+    let commits: &[(Version, &str)] = &[(0, &create), (1, &add_line("a", true))];
+    let (engine, table_root) = engine_with_commits(commits).await;
     let both = range_over(engine.as_ref(), table_root, 0, 1);
     let rows_of_both = summary_plan_batches(&both, engine.as_ref());
 
@@ -905,9 +903,9 @@ async fn plan_result_that_does_not_match_the_range_is_rejected() {
 #[tokio::test]
 async fn commit_file_without_actions_is_rejected() {
     let create = [VALID_PROTOCOL_LINE, VALID_METADATA_LINE].join("\n");
-    let commits = [(0, &*create), (1, "")];
+    let commits: &[(Version, &str)] = &[(0, &create), (1, "")];
 
-    let result = summarize_commits(&commits, 0, 1).await;
+    let result = summarize_commits(commits, 0, 1).await;
 
     assert_result_error_with_message(result, "no row for version 1");
 }
@@ -1046,10 +1044,10 @@ async fn file_counts_come_from_the_commit_file_on_a_table_without_adaptive_metad
     ]
     .join("\n");
     let without_files = r#"{"commitInfo":{"timestamp":0,"dataChange":true,"lastManifestCommit":{"version":2,"contentRootVersion":2}}}"#;
-    let commits = [(0, &*create), (1, &*with_file), (2, without_files)];
+    let commits: &[(Version, &str)] = &[(0, &create), (1, &with_file), (2, without_files)];
 
     // WHEN: the range over all commits is summarized
-    let summaries = summarize_commits(&commits, 0, 2).await.unwrap();
+    let summaries = summarize_commits(commits, 0, 2).await.unwrap();
 
     // THEN: `commitInfo` is free-form on such a table, so the file counts and whether a commit
     // changes data come from the actions of its commit file
@@ -1061,12 +1059,12 @@ async fn file_counts_come_from_the_commit_file_on_a_table_without_adaptive_metad
 async fn descending_range_applies_to_the_state_at_the_version_before_its_start_version() {
     // GIVEN: a table with versions 0 to 2 and the descending range over versions 1 and 2
     let create = [VALID_PROTOCOL_LINE, VALID_METADATA_LINE].join("\n");
-    let commits = [
-        (0, &*create),
-        (1, &*add_line("a", true)),
-        (2, &*add_line("b", true)),
+    let commits: &[(Version, &str)] = &[
+        (0, &create),
+        (1, &add_line("a", true)),
+        (2, &add_line("b", true)),
     ];
-    let (engine, table_root) = engine_with_commits(&commits).await;
+    let (engine, table_root) = engine_with_commits(commits).await;
     let range = CommitRange::builder_for(table_root, 1)
         .with_end_version(2)
         .with_ordering(CommitOrdering::DescendingOrder)

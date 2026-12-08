@@ -32,8 +32,8 @@ impl CommitRange {
     /// Returns one summary per commit of this range, in the range's [`CommitOrdering`].
     ///
     /// Kernel reads the commits through a declarative plan, which the plan executor of `engine`
-    /// runs, and reads no commit itself. `before_start` is the state of the table at the version
-    /// before this range's start version, which is the range's lowest version whatever its
+    /// runs, and reads no commit itself. `state_before_start` is the state of the table at the
+    /// version before this range's start version, which is the range's lowest version whatever its
     /// ordering. The commits of the range apply to that state. Pass `None` for a range that
     /// starts at version 0: the table's first commit has no version before it.
     ///
@@ -51,8 +51,8 @@ impl CommitRange {
     /// # Errors
     ///
     /// Returns [`KernelError::CommitRange`] if the range was built with commit range validation
-    /// disabled, if `before_start` is missing for a range that starts above version 0 or given
-    /// for one that starts at version 0, or if it belongs to a different table or to another
+    /// disabled, if `state_before_start` is missing for a range that starts above version 0 or
+    /// given for one that starts at version 0, or if it belongs to a different table or to another
     /// version than the one before the start version. Returns an error if `engine` provides no
     /// plan executor, if a commit of the range is invalid according to the Delta protocol as
     /// far as the plan reads the commit, if Kernel does not support reading the table before the
@@ -61,14 +61,14 @@ impl CommitRange {
     pub fn commit_summaries(
         &self,
         engine: &dyn Engine,
-        before_start: Option<&TableState>,
+        state_before_start: Option<&TableState>,
     ) -> Result<Vec<CommitSummary>> {
         self.require_commit_actions_supported("Summarizing commits")?;
-        self.ensure_state_before_start(before_start)?;
+        self.ensure_state_before_start(state_before_start)?;
         let rows = engine
             .require_plan_executor()?
             .execute_plan_into(self.summary_plan()?)?;
-        self.summarize_rows(rows, before_start)
+        self.summarize_rows(rows, state_before_start)
     }
 
     /// Builds the plan that reads the commit files of this range, each tagged with its version,
@@ -141,11 +141,11 @@ impl CommitRange {
     }
 
     /// Returns the summaries of this range's commits, in the range's ordering, from the `rows`
-    /// of its [`summary_plan`](Self::summary_plan). The commits apply to `before_start`.
+    /// of its [`summary_plan`](Self::summary_plan). The commits apply to `state_before_start`.
     fn summarize_rows(
         &self,
         rows: Vec<SummaryPlanRow>,
-        before_start: Option<&TableState>,
+        state_before_start: Option<&TableState>,
     ) -> Result<Vec<CommitSummary>> {
         let mut rows: Vec<_> = rows
             .into_iter()
@@ -173,7 +173,7 @@ impl CommitRange {
         };
 
         let mut rows = rows.into_iter().peekable();
-        let mut state = before_start.cloned();
+        let mut state = state_before_start.cloned();
         let mut summaries = Vec::with_capacity(self.commit_files.len());
         for commit in self.commit_files.iter().sorted_by_key(|c| c.version) {
             let version = commit.version;
@@ -356,10 +356,10 @@ impl CommitRange {
         })
     }
 
-    /// Checks that `before_start` is the state of this range's table at the version before the
-    /// range's start version, or `None` for a range that starts at version 0.
-    fn ensure_state_before_start(&self, before_start: Option<&TableState>) -> Result<()> {
-        match (before_start, self.start_version.checked_sub(1)) {
+    /// Checks that `state_before_start` is the state of this range's table at the version before
+    /// the range's start version, or `None` for a range that starts at version 0.
+    fn ensure_state_before_start(&self, state_before_start: Option<&TableState>) -> Result<()> {
+        match (state_before_start, self.start_version.checked_sub(1)) {
             (Some(state), Some(version_before_start)) => self.ensure_table_at(
                 &state.table_config,
                 state.version,
