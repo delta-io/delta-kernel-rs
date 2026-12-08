@@ -1,3 +1,4 @@
+#[cfg(not(target_family = "wasm"))]
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -14,9 +15,11 @@ use delta_kernel::{
 };
 use tracing::{debug, info};
 use unity_catalog_delta_client_api::{
-    Commit, DeltaTableRequirement, DeltaTableUpdate, TableIdentifier, UpdateTableClient,
-    UpdateTableRequest,
+    Commit, DeltaTableRequirement, DeltaTableUpdate, TableIdentifier, UpdateTableRequest,
 };
+
+#[cfg(not(target_family = "wasm"))]
+use unity_catalog_delta_client_api::UpdateTableClient;
 
 use crate::constants::{
     CATALOG_MANAGED_FEATURE, CLUSTERING_DOMAIN_NAME, ENABLE_IN_COMMIT_TIMESTAMPS,
@@ -33,6 +36,14 @@ macro_rules! require {
     };
 }
 
+// Delivery can fail before the catalog receives the request (for example, no runtime).
+// Successful delivery returns the catalog's own success or rejection.
+type DeliverUpdate<C> = fn(
+    &C,
+    &TableIdentifier,
+    UpdateTableRequest,
+) -> KernelResult<unity_catalog_delta_client_api::Result<()>>;
+
 /// A [UCCommitter] is a Unity Catalog [`Committer`] implementation for committing to a specific
 /// delta table in UC.
 ///
@@ -41,18 +52,18 @@ macro_rules! require {
 /// For version >= 1, the committer writes a staged commit and calls the UC `update_table` API
 /// to ratify it.
 ///
-/// NOTE: this [`Committer`] requires a multi-threaded tokio runtime. That is, whatever
-/// implementation consumes the Committer to commit to the table, must call `commit` from within a
-/// multi-threaded tokio runtime context. Since the default engine uses tokio, this is compatible,
-/// but must ensure that the multi-threaded runtime is used. This applies to both `commit` and
-/// `commit_declarative`.
+/// The asynchronous client constructor requires a multi-threaded Tokio runtime at commit time.
+/// Synchronous clients can use [`Self::with_callback`] to deliver the same validated request
+/// directly on the calling thread.
 #[derive(Debug, Clone)]
-pub struct UCCommitter<C: UpdateTableClient> {
+pub struct UCCommitter<C> {
     update_table_client: Arc<C>,
+    update_table: DeliverUpdate<C>,
     table_id: String,
     table: TableIdentifier,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl<C: UpdateTableClient> UCCommitter<C> {
     /// Build a committer that issues commits for the UC-managed table `table` via
     /// `update_table_client`.
@@ -61,8 +72,28 @@ impl<C: UpdateTableClient> UCCommitter<C> {
         table_id: impl Into<String>,
         table: TableIdentifier,
     ) -> Self {
+        Self::with_callback(
+            update_table_client,
+            table_id,
+            table,
+            update_table_async::<C>,
+        )
+    }
+}
+
+impl<C> UCCommitter<C> {
+    /// Build a committer that synchronously delivers each staged commit to `update_table`.
+    /// The outer result reports delivery errors. The inner result carries the catalog response,
+    /// which is successful only after the catalog ratifies the update.
+    pub fn with_callback(
+        update_table_client: Arc<C>,
+        table_id: impl Into<String>,
+        table: TableIdentifier,
+        update_table: DeliverUpdate<C>,
+    ) -> Self {
         UCCommitter {
             update_table_client,
+            update_table,
             table_id: table_id.into(),
             table,
         }
@@ -209,46 +240,42 @@ impl<C: UpdateTableClient> UCCommitter<C> {
             updates,
         )
         .map_err(|e| DeltaError::generic(format!("invalid UC update_table request: {e}")))?;
-        let target = self.table.clone();
-
-        let handle = tokio::runtime::Handle::try_current().map_err(|_| {
-            DeltaError::generic("UCCommitter may only be used within a tokio runtime")
-        })?;
-        // `block_in_place` panics if the current runtime isn't multi-threaded. We can't check for
-        // that up front: `runtime_flavor()` can't tell a real single-threaded runtime (where this
-        // panics) apart from the FFI case (single-threaded on top of multi-threaded, where it's
-        // fine). So we let it run and catch the panic.
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            tokio::task::block_in_place(|| {
-                handle.block_on(async move {
-                    self.update_table_client
-                        .update_table(&target, update_req)
-                        .await
-                })
-            })
-        }))
-        .map_err(|panic| {
-            let msg = panic
-                .downcast_ref::<&str>()
-                .map(|s| s.to_string())
-                .or_else(|| panic.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "unknown panic".to_string());
-            DeltaError::generic(format!(
-                "UCCommitter commit panicked (requires a multi-threaded tokio runtime): {msg}"
-            ))
-        })?;
-        match result {
-            Ok(_) => Ok(CommitResponse::Committed {
-                file_meta: committed,
-            }),
-            // TODO(#2970): classify version conflicts as CommitResponse::Conflict so the
-            // transaction layer can rebase/retry, instead of collapsing every error to Generic.
-            Err(e) => Err(DeltaError::Generic(format!("UC update_table error: {e}"))),
-        }
+        (self.update_table)(&self.update_table_client, &self.table, update_req)?
+            .map_err(|error| DeltaError::Generic(format!("UC update_table error: {error}")))?;
+        Ok(CommitResponse::Committed {
+            file_meta: committed,
+        })
     }
 }
 
-impl<C: UpdateTableClient + 'static> Committer for UCCommitter<C> {
+#[cfg(not(target_family = "wasm"))]
+fn update_table_async<C: UpdateTableClient>(
+    client: &C,
+    target: &TableIdentifier,
+    update_req: UpdateTableRequest,
+) -> KernelResult<unity_catalog_delta_client_api::Result<()>> {
+    let handle = tokio::runtime::Handle::try_current()
+        .map_err(|_| DeltaError::generic("UCCommitter may only be used within a tokio runtime"))?;
+    // `block_in_place` panics if the current runtime isn't multi-threaded. We can't check for
+    // that up front: `runtime_flavor()` can't tell a real single-threaded runtime (where this
+    // panics) apart from the FFI case (single-threaded on top of multi-threaded, where it's
+    // fine). So we let it run and catch the panic.
+    catch_unwind(AssertUnwindSafe(|| {
+        tokio::task::block_in_place(|| handle.block_on(client.update_table(target, update_req)))
+    }))
+    .map_err(|panic| {
+        let msg = panic
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic".to_string());
+        DeltaError::generic(format!(
+            "UCCommitter commit panicked (requires a multi-threaded tokio runtime): {msg}"
+        ))
+    })
+}
+
+impl<C: Send + Sync + 'static> Committer for UCCommitter<C> {
     /// Commit the given `actions` to the delta table in UC.
     ///
     /// For version 0 (table creation), the committer writes `000.json` directly to the published
@@ -382,6 +409,41 @@ mod tests {
             "test-table-id",
             TableIdentifier::new("test_catalog", "test_schema", "test_table"),
         )
+    }
+
+    #[test]
+    fn synchronous_client_ratifies_staged_file_without_a_runtime() {
+        let directory = tempfile::tempdir().unwrap();
+        let table = url::Url::from_directory_path(directory.path()).unwrap();
+        fs::create_dir_all(directory.path().join("_delta_log/_staged_commits")).unwrap();
+        let committer = UCCommitter::with_callback(
+            Arc::new(MockUpdateTableClient::default()),
+            "test-table-id",
+            TableIdentifier::new("catalog", "schema", "table"),
+            |client, target, request| {
+                assert_eq!(target.table, "table");
+                client.requests.lock().unwrap().push(request);
+                Ok(Ok(()))
+            },
+        );
+        let engine = DefaultEngine::builder(Arc::new(LocalFileSystem::new())).build();
+        let result = commit_with_style(
+            &committer,
+            &engine,
+            CommitStyle::Imperative,
+            catalog_managed_commit_metadata(table, 1),
+        )
+        .unwrap();
+        let CommitResponse::Committed { file_meta } = result else {
+            panic!("expected staged commit");
+        };
+        let requests = committer.update_table_client.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].table_uuid(), Some("test-table-id"));
+        assert_eq!(
+            requests[0].staged_commit().unwrap().file_size,
+            file_meta.size as i64
+        );
     }
 
     /// Creates a valid catalog-managed CommitMetadata with all required UC features and properties.

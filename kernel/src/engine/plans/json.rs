@@ -5,27 +5,28 @@ use std::sync::Arc;
 use tracing::trace;
 use url::Url;
 
+#[cfg(not(feature = "arrow-engine"))]
+use crate::KernelError;
 #[cfg(feature = "arrow-engine")]
 use crate::engine::arrow_utils;
 use crate::plans::{Operation, PlanBuilder, PlanExecutor, PlanExecutorCapabilities};
 use crate::schema::SchemaRef;
 use crate::{
     EngineData, FileDataReadResultIterator, FileMeta, FileSize, FilteredEngineData, JsonHandler,
-    KernelError, KernelResult, KernelResultIterator, PredicateRef,
+    KernelResult, KernelResultIterator, PredicateRef,
 };
 
 /// A [`JsonHandler`] that delegates to a [`PlanExecutor`].
 ///
-/// Operations not yet implemented on the plan-execution path delegate to `fallback` when one is
-/// configured, and otherwise return an unsupported error.
+/// Reads use executor plans. With Arrow enabled, the handler also parses JSON and can write
+/// encoded bytes through the executor. A configured fallback takes precedence for writes.
 pub struct PlanBasedJsonHandler {
     executor: Arc<dyn PlanExecutor>,
     fallback: Option<Arc<dyn JsonHandler>>,
 }
 
 impl PlanBasedJsonHandler {
-    /// Construct a handler that delegates not-yet-implemented operations to `fallback`, or returns
-    /// an unsupported error for them when `fallback` is `None`.
+    /// Creates a handler with optional fallback support for writing and non-Arrow parsing.
     pub fn new(
         plan_executor: Arc<dyn PlanExecutor>,
         fallback: Option<Arc<dyn JsonHandler>>,
@@ -81,14 +82,26 @@ impl JsonHandler for PlanBasedJsonHandler {
         data: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
         overwrite: bool,
     ) -> KernelResult<FileSize> {
-        let Some(fallback) = &self.fallback else {
-            return Err(KernelError::unsupported(
-                "PlanBasedJsonHandler does not support write_json_file yet, and no fallback \
-                 handler is configured",
-            ));
-        };
-        trace!(%path, "PlanBasedJsonHandler delegating write_json_file to fallback handler");
-        fallback.write_json_file(path, data, overwrite)
+        if let Some(fallback) = &self.fallback {
+            trace!(%path, "PlanBasedJsonHandler delegating write_json_file to fallback handler");
+            return fallback.write_json_file(path, data, overwrite);
+        }
+        #[cfg(feature = "arrow-engine")]
+        {
+            let bytes = arrow_utils::to_json_bytes(data)?;
+            let size = bytes.len() as FileSize;
+            let write =
+                crate::plans::IoOperation::write_bytes(path.clone(), bytes.into(), overwrite);
+            self.executor
+                .execute_op(Operation::IoOperation(write))?
+                .into_unit()?;
+            Ok(size)
+        }
+        #[cfg(not(feature = "arrow-engine"))]
+        Err(KernelError::unsupported(
+            "PlanBasedJsonHandler does not support write_json_file yet, and no fallback \
+             handler is configured",
+        ))
     }
 }
 
@@ -146,6 +159,75 @@ mod tests {
         let contents = std::fs::read_to_string(&path).unwrap();
         assert_eq!(written_size, contents.len() as u64);
         assert_eq!(contents, "{\"x\":\"a\"}\n{\"x\":\"b\"}\n");
+    }
+
+    #[test]
+    fn writes_json_through_executor_without_fallback() {
+        let directory = tempdir().unwrap();
+        let file = directory.path().join("commit.json");
+        let url = Url::from_file_path(&file).unwrap();
+        let handler = PlanBasedJsonHandler::new(Arc::new(SyncPlanExecutor::default()), None);
+        let write = |value, overwrite| {
+            let batch = FilteredEngineData::with_all_rows_selected(single_column_data(vec![value]));
+            handler.write_json_file(&url, Box::new(std::iter::once(Ok(batch))), overwrite)
+        };
+        assert_eq!(write("first", false).unwrap(), 14);
+        assert!(write("other", false).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "{\"x\":\"first\"}\n"
+        );
+        assert_eq!(write("second", true).unwrap(), 15);
+        assert_eq!(
+            std::fs::read_to_string(file).unwrap(),
+            "{\"x\":\"second\"}\n"
+        );
+    }
+
+    #[test]
+    fn log_json_omits_struct_nulls_but_retains_map_nulls_and_selection() {
+        use crate::EvaluationHandler as _;
+        use crate::engine::arrow_expression::ArrowEvaluationHandler;
+        use crate::expressions::{MapData, Scalar};
+        use crate::schema::{DataType, MapType, StructField, StructType};
+
+        let schema = Arc::new(
+            StructType::try_new([
+                StructField::nullable(
+                    "tags",
+                    DataType::from(MapType::new(DataType::STRING, DataType::STRING, true)),
+                ),
+                StructField::nullable("absent", DataType::STRING),
+            ])
+            .unwrap(),
+        );
+        let row = vec![
+            Scalar::Map(
+                MapData::try_new(
+                    MapType::new(DataType::STRING, DataType::STRING, true),
+                    [(Scalar::String("nil".into()), Scalar::Null(DataType::STRING))],
+                )
+                .unwrap(),
+            ),
+            Scalar::Null(DataType::STRING),
+        ];
+        let data = ArrowEvaluationHandler
+            .create_many(schema, vec![row.clone(), row])
+            .unwrap();
+        let selected = FilteredEngineData::try_new(data, vec![false, true]).unwrap();
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("commit.json");
+        let url = Url::from_file_path(&file).unwrap();
+        let handler = PlanBasedJsonHandler::new(Arc::new(SyncPlanExecutor::default()), None);
+        handler
+            .write_json_file(&url, Box::new(std::iter::once(Ok(selected))), false)
+            .unwrap();
+        let bytes = std::fs::read(file).unwrap();
+        assert_eq!(bytes.iter().filter(|&&b| b == b'\n').count(), 1);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            serde_json::json!({"tags": {"nil": null}})
+        );
     }
 
     fn make_parquet_handler() -> PlanBasedParquetHandler {
