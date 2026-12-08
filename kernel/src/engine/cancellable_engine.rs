@@ -150,6 +150,13 @@ macro_rules! forward_methods {
 }
 
 impl StorageHandler for ReadHandler<dyn StorageHandler> {
+    #[cfg(feature = "declarative-plans")]
+    cancellable_read_pair! {
+        /// Lists compact files using a per-call token or the default token.
+        fn list_log_files, list_log_files_with_cancellation(path: &Url, end: Option<&Url>)
+            -> KernelResult<crate::plans::FileListing>;
+    }
+
     cancellable_read_pair! {
         /// Lists files using a per-call token or the default token.
         fn list_from, list_from_with_cancellation(path: &Url, end: Option<&Url>)

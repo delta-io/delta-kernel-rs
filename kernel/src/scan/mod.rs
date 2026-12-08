@@ -352,6 +352,7 @@ impl StatsOptions {
     pub(crate) fn json_synthesis_schema(
         &self,
         config: &TableConfiguration,
+        state: &StateInfo,
     ) -> KernelResult<Option<SchemaRef>> {
         if !self.synthesize_json {
             return Ok(None);
@@ -359,6 +360,18 @@ impl StatsOptions {
         let columns = config
             .physical_data_schema_without_partition_columns()
             .leaves(None);
+        // The JSON fallback requests every data leaf. An all-indexed read already
+        // has exactly this schema if its eligible set contains all of those leaves.
+        if matches!(self.struct_stats, StructStats::AllIndexed { .. })
+            && let Some(read) = state.physical_stats_read_schema()
+            && columns
+                .as_ref()
+                .0
+                .iter()
+                .all(|c| state.eligible_physical_stats_columns.contains(c))
+        {
+            return Ok(Some(read.clone()));
+        }
         let builder = config
             .stats_schema_builder()
             .with_required_physical_columns(Some(columns.as_ref().0))
@@ -1518,7 +1531,7 @@ impl Scan {
             return Ok(None);
         }
 
-        let planner = scan_plan::MetadataPlanner::try_from_scan(self)?;
+        let planner = scan_plan::MetadataPlanner::from_scan(self);
         let base = scan_plan::MetadataReplayBase::try_new(&self.snapshot, engine)?;
         self.build_metadata_scan_plan_with(base, planner)
     }

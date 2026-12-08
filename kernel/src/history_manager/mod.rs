@@ -1220,7 +1220,12 @@ mod tests {
         } else {
             "/phony/path"
         };
-        fake_log_path.location.location = Url::from_file_path(failing_path).unwrap();
+        fake_log_path.location = FileMeta::new(
+            Url::from_file_path(failing_path).unwrap(),
+            fake_log_path.location.last_modified,
+            fake_log_path.location.size,
+        )
+        .into();
         let res = fake_log_path.read_in_commit_timestamp(&engine);
         assert!(
             res.is_err(),
@@ -2214,12 +2219,7 @@ mod tests {
         let commits = &log_segment.listed.ascending_commit_files;
         let json = Arc::new(FailRepeatedJson {
             inner: engine.json_handler(),
-            target: bound
-                .boundary_of(commits)
-                .unwrap()
-                .location
-                .location
-                .clone(),
+            target: bound.boundary_of(commits).unwrap().location.url().clone(),
             target_reads: AtomicUsize::new(0),
             cancelled,
         });

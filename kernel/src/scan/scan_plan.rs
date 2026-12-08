@@ -14,9 +14,9 @@ use super::{PhysicalPredicate, Scan};
 #[cfg(test)]
 use crate::KernelError;
 use crate::KernelResult;
-use crate::action_reconciliation::file_metadata::PARTITION_VALUES_PARSED_FIELD as PARTITION_VALUES_PARSED;
-#[cfg(test)]
-use crate::action_reconciliation::file_metadata::STATS_FIELD as STATS;
+use crate::action_reconciliation::file_metadata::{
+    PARTITION_VALUES_PARSED_FIELD as PARTITION_VALUES_PARSED, STATS_FIELD as STATS,
+};
 pub(super) use crate::action_reconciliation::plan::MetadataPlanner;
 use crate::action_reconciliation::plan::VERSION;
 use crate::action_reconciliation::plan::action_set::ActionSet;
@@ -46,7 +46,7 @@ pub(super) use metadata_replay_base::MetadataReplayBase;
 const IS_ADD: &str = "is_add";
 
 impl<'a> MetadataPlanner<'a> {
-    pub(super) fn try_from_scan(scan: &'a Scan) -> KernelResult<Self> {
+    pub(super) fn from_scan(scan: &'a Scan) -> Self {
         let enable_metadata_filter =
             !scan.stats.synthesize_json || scan.state_info.physical_stats_output_schema().is_some();
         let stats_filter = enable_metadata_filter
@@ -59,16 +59,14 @@ impl<'a> MetadataPlanner<'a> {
             .flatten();
 
         let adds_actions = ActionSet::live_adds();
-        Ok(Self::new(
+        Self::new(
             scan.snapshot.log_segment(),
             adds_actions,
             !scan.snapshot.has_adaptive_metadata(),
         )
         .with_stats(scan.stats.clone())
         .with_stats_schemas(
-            scan.stats
-                .json_synthesis_schema(scan.snapshot.table_configuration())?
-                .or_else(|| scan.state_info.physical_stats_read_schema().cloned()),
+            scan.state_info.physical_stats_read_schema().cloned(),
             scan.state_info.physical_stats_output_schema().cloned(),
         )
         .with_partition_values(
@@ -76,7 +74,7 @@ impl<'a> MetadataPlanner<'a> {
             parsed_partition_schema.cloned(),
         )
         .with_read_collations(scan.needs_collation_stats_schema())
-        .with_stats_filter(stats_filter))
+        .with_stats_filter(stats_filter)
     }
 }
 
@@ -92,12 +90,26 @@ impl Scan {
     )]
     pub(super) fn build_metadata_scan_plan_with(
         &self,
-        base: MetadataReplayBase,
+        base: MetadataReplayBase<'_>,
         mut planner: MetadataPlanner<'_>,
     ) -> KernelResult<Option<Plan>> {
         let state = &self.state_info;
         if state.physical_predicate == PhysicalPredicate::StaticSkipAll {
             return Ok(None);
+        }
+
+        // Commits and CRC adds already carry JSON stats. Without a filter the planner
+        // can forward them and parse only the structured fields requested for output.
+        // A checkpoint without JSON may need to synthesize it from every statistics leaf.
+        let checkpoint_needs_json = matches!(&base,
+            MetadataReplayBase::Checkpoint { info: Some(info), .. }
+                if !info.leaf_checkpoint_schema.contains_col([ADD_NAME, STATS])
+        );
+        if self.stats.synthesize_json && (planner.stats_filter.is_some() || checkpoint_needs_json) {
+            planner.stats_schema = self
+                .stats
+                .json_synthesis_schema(self.snapshot.table_configuration(), state)?
+                .or(planner.stats_schema);
         }
 
         let base_version = base.version();
@@ -461,7 +473,7 @@ mod tests {
         );
         let scan = mock_snapshot(segment)?.scan_builder().build()?;
         let plan = scan
-            .build_metadata_scan_plan(&shape, &MetadataPlanner::try_from_scan(&scan)?)?
+            .build_metadata_scan_plan(&shape, &MetadataPlanner::from_scan(&scan))?
             .expect("non-empty");
 
         let mut expected: Vec<&str> = COMMIT_ARM_TAGS.to_vec();
@@ -499,7 +511,7 @@ mod tests {
             )?,
             ..shape(kind, None)
         };
-        let mut planner = MetadataPlanner::try_from_scan(&scan)?;
+        let mut planner = MetadataPlanner::from_scan(&scan);
         planner.actions.include_tombstones = include_tombstones;
         let plan = scan
             .build_metadata_scan_plan(&shape, &planner)?
@@ -578,7 +590,7 @@ mod tests {
             ..shape(kind, None)
         };
         let plan = scan
-            .build_metadata_scan_plan(&shape, &MetadataPlanner::try_from_scan(&scan)?)?
+            .build_metadata_scan_plan(&shape, &MetadataPlanner::from_scan(&scan))?
             .unwrap();
         let read_schema = leaf_read_schema(&plan);
         assert_eq!(source_collation_stats(read_schema).is_some(), preserve_json);
@@ -601,7 +613,7 @@ mod tests {
         );
         let scan = mock_snapshot(segment)?.scan_builder().build()?;
         let plan = scan
-            .build_metadata_scan_plan(None, &MetadataPlanner::try_from_scan(&scan)?)?
+            .build_metadata_scan_plan(None, &MetadataPlanner::from_scan(&scan))?
             .expect("non-empty");
         let mut expected = COMMIT_ARM_TAGS.to_vec();
         expected.push("project"); // drop version
@@ -632,7 +644,7 @@ mod tests {
         let segment = log_segment(log_root(), &[], Some(checkpoint_path(file_type)));
         let scan = mock_snapshot(segment)?.scan_builder().build()?;
         let plan = scan
-            .build_metadata_scan_plan(&shape, &MetadataPlanner::try_from_scan(&scan)?)?
+            .build_metadata_scan_plan(&shape, &MetadataPlanner::from_scan(&scan))?
             .expect("non-empty");
         assert_eq!(tags(&plan), checkpoint_arm_tags);
         Ok(())
@@ -643,7 +655,7 @@ mod tests {
         let segment = log_segment(log_root(), &[], None);
         let scan = mock_snapshot(segment)?.scan_builder().build()?;
         assert!(
-            scan.build_metadata_scan_plan(None, &MetadataPlanner::try_from_scan(&scan)?)?
+            scan.build_metadata_scan_plan(None, &MetadataPlanner::from_scan(&scan))?
                 .is_none()
         );
         Ok(())
@@ -663,7 +675,7 @@ mod tests {
         assert!(
             scan.build_metadata_scan_plan(
                 &shape(CheckpointKind::Inline, None),
-                &MetadataPlanner::try_from_scan(&scan)?,
+                &MetadataPlanner::from_scan(&scan),
             )?
             .is_none()
         );
@@ -887,7 +899,7 @@ mod tests {
             .scan_builder()
             .with_stats(StatsOptions::all_struct())
             .build()?;
-        let planner = MetadataPlanner::try_from_scan(&scan)?;
+        let planner = MetadataPlanner::from_scan(&scan);
         let file_shape = shape(CheckpointKind::Inline, planner.stats_schema.clone());
         let plan = planner
             .with_checkpoint_info(Arc::new(file_shape))
@@ -943,7 +955,7 @@ mod tests {
             leaf_checkpoint_schema: file_schema,
             ..shape(CheckpointKind::Inline, None)
         };
-        let plan = MetadataPlanner::try_from_scan(&scan)?
+        let plan = MetadataPlanner::from_scan(&scan)
             .with_checkpoint_info(Arc::new(file_shape.clone()))
             .checkpoint_actions()?
             .build()?;
@@ -997,7 +1009,7 @@ mod tests {
         let plan = scan
             .build_metadata_scan_plan(
                 &shape(CheckpointKind::Inline, None),
-                &MetadataPlanner::try_from_scan(&scan)?,
+                &MetadataPlanner::from_scan(&scan),
             )?
             .expect("non-empty");
 

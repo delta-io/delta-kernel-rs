@@ -282,7 +282,7 @@ impl LogSegment {
         let locations: Vec<FileMeta> = newest
             .into_iter()
             .chain(ascending_commits.rev())
-            .map(|c| c.location.clone())
+            .map(|c| c.location.to_file_meta())
             .collect();
         let mut acc = CrcReplayAccumulator::new(seed_histogram);
         let batches =

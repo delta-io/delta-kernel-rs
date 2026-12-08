@@ -5,9 +5,9 @@ use crate::checkpoint::CheckpointInfo;
 use crate::{Engine, KernelResult, Snapshot, Version};
 
 /// Reconciled table state from which metadata replay starts.
-pub(in crate::scan) enum MetadataReplayBase {
+pub(in crate::scan) enum MetadataReplayBase<'a> {
     /// Complete live file state from a CRC at least as new as the checkpoint.
-    Crc { version: Version, files: Vec<Add> },
+    Crc { version: Version, files: &'a [Add] },
     /// Checkpoint replay base, or an empty base when no checkpoint exists.
     Checkpoint {
         version: Option<Version>,
@@ -15,10 +15,13 @@ pub(in crate::scan) enum MetadataReplayBase {
     },
 }
 
-impl MetadataReplayBase {
+impl<'a> MetadataReplayBase<'a> {
     /// Select the newest eligible metadata base and resolve checkpoint information only when
     /// needed.
-    pub(in crate::scan) fn try_new(snapshot: &Snapshot, engine: &dyn Engine) -> KernelResult<Self> {
+    pub(in crate::scan) fn try_new(
+        snapshot: &'a Snapshot,
+        engine: &dyn Engine,
+    ) -> KernelResult<Self> {
         let checkpoint_version = snapshot.log_segment().checkpoint_version;
         // Keep replay eligibility independent of SnapshotCrc's validation.
         if let Some((version, files)) = snapshot
@@ -28,10 +31,7 @@ impl MetadataReplayBase {
                 checkpoint_version.is_none_or(|checkpoint| *version >= checkpoint)
             })
         {
-            return Ok(Self::Crc {
-                version,
-                files: files.to_vec(),
-            });
+            return Ok(Self::Crc { version, files });
         }
 
         let info = snapshot.checkpoint_info(engine)?;

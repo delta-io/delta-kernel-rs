@@ -2,15 +2,15 @@
 //! execution to happen outside of Rust).
 use std::sync::Arc;
 
-use delta_kernel::plans::PlanExecutorCapabilities;
 use delta_kernel::plans::proto::schema as proto_schema;
+use delta_kernel::plans::{FileListing, PlanExecutorCapabilities};
 use delta_kernel::schema::StructType;
 use delta_kernel::{KernelError, KernelResult, Operation, ParquetFooter, PlanExecutor, PlanResult};
 use delta_kernel_ffi_macros::handle_descriptor;
 use prost::Message as _;
 
 use crate::error::EngineExecResult;
-use crate::plans::iter::{FfiBytesIter, FfiEngineDataIter, FfiFileMetaIter};
+use crate::plans::iter::{FfiBytesIter, FfiEngineDataIter, FfiFileMetaBatchIter};
 use crate::plans::result::{CParquetFooter, CPlanResult};
 use crate::{KernelBytesSlice, NullableCvoid, kernel_bytes_slice};
 
@@ -89,9 +89,9 @@ impl PlanExecutor for FfiPlanExecutor {
         match plan_result {
             CPlanResult::Unit => Ok(PlanResult::Unit),
             CPlanResult::Data(it) => Ok(PlanResult::Data(Box::new(FfiEngineDataIter::new(it)))),
-            CPlanResult::FileMeta(it) => {
-                Ok(PlanResult::FileMeta(Box::new(FfiFileMetaIter::new(it))))
-            }
+            CPlanResult::FileMeta(it) => Ok(PlanResult::ListedFiles(FileListing::from_batches(
+                Box::new(FfiFileMetaBatchIter::new(it)),
+            ))),
             CPlanResult::Bytes(it) => Ok(PlanResult::Bytes(Box::new(FfiBytesIter::new(it)))),
             CPlanResult::ParquetFooter(footer) => {
                 Ok(PlanResult::ParquetFooter(decode_parquet_footer(footer)?))

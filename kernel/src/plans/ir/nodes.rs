@@ -1084,7 +1084,13 @@ impl Agg {
             let field = input_schema.field_at(value)?;
             let (data_type, metadata) = match output_data_type {
                 Some(data_type) => (data_type, HashMap::new()),
-                None => (field.data_type.clone(), field.metadata.clone()),
+                None => {
+                    let data_type = match field.data_type() {
+                        DataType::Struct(schema) => schema.share_fields().into(),
+                        other => other.clone(),
+                    };
+                    (data_type, field.metadata.clone())
+                }
             };
             Ok(StructField {
                 // Without clone, we capture `alias` by value and `CountStar` arm can't use it

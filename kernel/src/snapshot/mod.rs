@@ -683,7 +683,8 @@ impl Snapshot {
             Error::Kernel(KernelError::internal_error(format!(
                 "Cannot create post-commit Snapshot. Log file is not a commit file. \
                 Path: {}, Type: {:?}.",
-                commit.location.location, commit.file_type
+                commit.location.url(),
+                commit.file_type
             )))
         );
         let read_version = self.version();
@@ -2394,10 +2395,7 @@ mod tests {
             .chain(listed.latest_commit_file.iter())
         {
             assert_eq!(file.file_type, LogPathFileType::Commit);
-            assert_eq!(
-                file.location,
-                storage.head(&file.location.location).unwrap()
-            );
+            assert_eq!(file.location, storage.head(&file.location.url()).unwrap());
         }
     }
 

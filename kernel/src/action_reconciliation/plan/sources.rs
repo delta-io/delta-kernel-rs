@@ -73,7 +73,7 @@ pub(crate) fn checkpoint_actions(
 /// Builds live-add rows from CRC files with the supplied `version`.
 /// Requires [`ActionSet::live_adds`].
 pub(crate) fn crc_arm(
-    files: Vec<Add>,
+    files: &[Add],
     version: Version,
     actions: ActionSet,
     schema: SchemaRef,
@@ -82,13 +82,39 @@ pub(crate) fn crc_arm(
         return Err(KernelError::schema("CRC replay requires adds-only actions"));
     }
     let version = crate::version_as_i64(version)?;
+    // Statistics can dwarf the other Add fields. Copy them only when the source requests them.
+    let include_stats = schema.field_at(&column_name!(ADD_NAME, STATS)).is_ok();
     PlanBuilder::values(
         LOG_ADD_SCHEMA.clone(),
-        files.into_iter().map(|add| vec![add.into()]).collect(),
+        files
+            .iter()
+            .map(|add| {
+                let add = Add {
+                    path: add.path.clone(),
+                    partition_values: add.partition_values.clone(),
+                    size: add.size,
+                    modification_time: add.modification_time,
+                    data_change: add.data_change,
+                    stats: if include_stats {
+                        add.stats.clone()
+                    } else {
+                        None
+                    },
+                    tags: add.tags.clone(),
+                    deletion_vector: add.deletion_vector.clone(),
+                    base_row_id: add.base_row_id,
+                    default_row_commit_version: add.default_row_commit_version,
+                    clustering_provider: add.clustering_provider.clone(),
+                    #[cfg(feature = "adaptive-metadata-in-dev")]
+                    back_reference: add.back_reference.clone(),
+                };
+                vec![add.into()]
+            })
+            .collect(),
     )?
     .project_patch(|patch| {
         let patch = patch.append(StructField::nullable(VERSION, DataType::LONG), lit(version));
-        if schema.field_at(&column_name!(ADD_NAME, STATS)).is_ok() {
+        if include_stats {
             patch
         } else {
             patch.drop_at([ADD_NAME], STATS)
@@ -117,7 +143,7 @@ pub(crate) fn commit_arm(
     // The selected commit cover is newest first.
     for file in &commit_files {
         report.total_json_bytes = report.total_json_bytes.saturating_add(file.meta.size);
-        let Some(path) = ParsedLogPath::new(file.meta.location.clone()) else {
+        let Some(path) = ParsedLogPath::parse(file.meta.location.clone()) else {
             continue;
         };
         let end = match path.file_type {
@@ -162,6 +188,51 @@ mod tests {
     use crate::transaction::UpdateTableOperation;
     use crate::unit_test_utils::plans::execute_plan;
     use crate::{Engine, FilteredEngineData, RowVisitor as _, Snapshot};
+
+    #[rstest]
+    fn crc_values_copy_requested_payload(#[values(false, true)] include_stats: bool) {
+        let add = Add {
+            path: "files/a.parquet".into(),
+            partition_values: [("partition".into(), "value".into())].into(),
+            size: 42,
+            modification_time: 123,
+            data_change: true,
+            stats: Some("large-statistics".repeat(10_000)),
+            base_row_id: Some(50),
+            default_row_commit_version: Some(7),
+            ..Default::default()
+        };
+        let schema = if include_stats {
+            LOG_ADD_SCHEMA.clone()
+        } else {
+            Arc::new(
+                crate::schema::SchemaStructPatchBuilder::new()
+                    .drop_at([ADD_NAME], STATS)
+                    .build(&LOG_ADD_SCHEMA)
+                    .unwrap(),
+            )
+        };
+        let plan = crc_arm(
+            std::slice::from_ref(&add),
+            7,
+            ActionSet::live_adds(),
+            schema,
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let Operator::Values(values) = &plan.nodes[0].op else {
+            panic!("Expected CRC values");
+        };
+        let expected = Add {
+            stats: include_stats.then(|| add.stats.clone()).flatten(),
+            ..add
+        };
+        assert_eq!(
+            values.rows,
+            vec![vec![crate::expressions::Scalar::from(expected)]]
+        );
+    }
 
     #[rstest]
     #[case::live_adds(ActionSet::live_adds(), &["add"])]
@@ -270,7 +341,7 @@ mod tests {
             .location;
             let storage = engine.storage_handler();
             let data = storage
-                .read_files(vec![(checkpoint.location.location.clone(), None)])?
+                .read_files(vec![(checkpoint.location.url().clone(), None)])?
                 .next()
                 .unwrap()?;
             storage.put(&path, data, false)?;
@@ -280,7 +351,7 @@ mod tests {
             let checkpoint = &segment.listed.checkpoint_parts[0];
             let mut visitor = SidecarVisitor::default();
             for batch in engine.parquet_handler().read_parquet_files(
-                std::slice::from_ref(&checkpoint.location),
+                std::slice::from_ref(&checkpoint.location.to_file_meta()),
                 LogSegment::sidecar_read_schema(),
                 None,
             )? {
@@ -290,7 +361,7 @@ mod tests {
             segment.last_checkpoint_metadata = Some(LastCheckpointHint {
                 version: snapshot.version(),
                 v2_checkpoint: Some(LastCheckpointV2 {
-                    path: checkpoint.filename.clone(),
+                    path: checkpoint.filename().to_owned(),
                     sidecar_files: Some(visitor.sidecars),
                     ..Default::default()
                 }),

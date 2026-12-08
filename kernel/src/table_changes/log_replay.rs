@@ -209,7 +209,7 @@ impl LogReplayScanner {
         let mut action_iter = engine
             .json_handler()
             .read_json_files(
-                slice::from_ref(&commit_file.location),
+                slice::from_ref(&commit_file.location.to_file_meta()),
                 visitor_schema,
                 None, // not safe to apply data skipping yet
             )?
@@ -362,7 +362,7 @@ impl LogReplayScanner {
 
         let schema = FileActionSelectionVisitor::schema();
         let action_iter = engine.json_handler().read_json_files(
-            slice::from_ref(&commit_file.location),
+            slice::from_ref(&commit_file.location.to_file_meta()),
             schema.clone(),
             None,
         )?;

@@ -1776,7 +1776,7 @@ async fn snapshot_selects_uuid_checkpoint_over_classic_at_one_version() -> delta
         .listed
         .checkpoint_parts
         .iter()
-        .map(|p| p.filename.as_str())
+        .map(|p| p.filename())
         .collect();
     assert_eq!(
         selected,

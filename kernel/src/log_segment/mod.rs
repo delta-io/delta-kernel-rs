@@ -170,7 +170,8 @@ pub(crate) fn validate_catalog_managed_log_tail(
     if let Some(path) = log_tail.iter().find(|path| !path.is_commit()) {
         return Err(KernelError::invalid_log_path(format!(
             "Catalog log tail must contain only commits, found {:?}: {}",
-            path.file_type, path.location.location
+            path.file_type,
+            path.location.url()
         )));
     }
     for [a, b] in log_tail.array_windows() {
@@ -770,7 +771,8 @@ impl LogSegment {
             KernelError::internal_error(format!(
                 "Cannot extend and create new LogSegment. Tail log file is not a commit file. \
                 Path: {}, Type: {:?}.",
-                tail_commit_file.location.location, tail_commit_file.file_type
+                tail_commit_file.location.url(),
+                tail_commit_file.file_type
             ))
         );
         require!(
@@ -814,7 +816,8 @@ impl LogSegment {
             KernelError::internal_error(format!(
                 "Cannot update LogSegment with checkpoint. Path is not a single-file \
                 checkpoint. Path: {}, Type: {:?}.",
-                checkpoint.location.location, checkpoint.file_type
+                checkpoint.location.url(),
+                checkpoint.file_type
             ))
         );
         require!(
@@ -878,9 +881,10 @@ impl LogSegment {
                 location: crc_file.location,
                 last_modified: 0,
                 size: 0,
-            },
-            filename: crc_file.filename,
-            extension: crc_file.extension,
+            }
+            .into(),
+            filename_range: crc_file.filename_range,
+            extension_start: crc_file.extension_start,
             version: crc_file.version,
             file_type: crc_file.file_type,
         };
@@ -1101,7 +1105,7 @@ impl LogSegment {
             &self
                 .original_commit_paths(Some(version), self.end_version)
                 .into_iter()
-                .map(|path| path.location.clone())
+                .map(|path| path.location.to_file_meta())
                 .collect::<Vec<_>>(),
             commit_read_schema,
         )?;
@@ -1181,7 +1185,7 @@ impl LogSegment {
                 "this log segment does not list that commit",
             )
         })?;
-        let files = std::slice::from_ref(&commit.location);
+        let files = &[commit.location.to_file_meta()];
         let batches =
             engine
                 .json_handler()
@@ -1216,7 +1220,7 @@ impl LogSegment {
         let files = self
             .original_commit_paths(None, self.end_version)
             .into_iter()
-            .map(|path| path.location.clone())
+            .map(|path| path.location.to_file_meta())
             .collect::<Vec<_>>();
         Self::read_commit_files(engine, &files, schema)
     }
@@ -1231,7 +1235,7 @@ impl LogSegment {
         let files = if !use_compactions {
             self.original_commit_paths(None, self.end_version)
                 .into_iter()
-                .map(|path| path.location.clone())
+                .map(|path| path.location.to_file_meta())
                 .collect()
         } else {
             self.find_commit_cover()
@@ -1253,8 +1257,7 @@ impl LogSegment {
     fn find_commit_cover_after(&self, after: Option<Version>) -> Vec<FileMeta> {
         self.find_commit_cover_paths(after)
             .into_iter()
-            .map(|path| &path.location)
-            .cloned()
+            .map(|path| path.location.to_file_meta())
             .collect()
     }
 
@@ -1408,7 +1411,7 @@ impl LogSegment {
             .into_iter()
             .map(|path| {
                 Ok(ScanFile {
-                    meta: path.location.clone(),
+                    meta: path.location.to_file_meta(),
                     file_constants: vec![Scalar::Long(version_of(path)?)],
                 })
             })
@@ -1494,12 +1497,12 @@ impl LogSegment {
                     Self::read_checkpoint_schema(engine, checkpoint, hint_schema.as_ref())?;
                 Ok((Some(schema), vec![]))
             }
-            UuidCheckpoint if checkpoint.extension.as_str() == "json" => {
+            UuidCheckpoint if checkpoint.extension() == "json" => {
                 // JSON checkpoint is always V2. No checkpoint schema is available since JSON
                 // checkpoints don't have a parquet footer to read.
                 self.read_sidecar_schema_and_files(engine, checkpoint, None)
             }
-            ClassicCheckpoint | UuidCheckpoint if checkpoint.extension.as_str() == "parquet" => {
+            ClassicCheckpoint | UuidCheckpoint if checkpoint.extension() == "parquet" => {
                 // Parquet checkpoint (classic-named or UUID-named): either can be V1 or V2.
                 // Check for sidecar column to distinguish.
                 let checkpoint_schema =
@@ -1523,12 +1526,12 @@ impl LogSegment {
     /// available or reading the parquet footer otherwise.
     fn read_checkpoint_schema(
         engine: &dyn Engine,
-        checkpoint: &ParsedLogPath<FileMeta>,
+        checkpoint: &ParsedLogPath,
         hint_schema: Option<&SchemaRef>,
     ) -> KernelResult<SchemaRef> {
         match hint_schema {
             Some(schema) => Ok(schema.clone()),
-            None => Self::read_footer_schema(engine, &checkpoint.location),
+            None => Self::read_footer_schema(engine, &checkpoint.location.to_file_meta()),
         }
     }
 
@@ -1538,7 +1541,7 @@ impl LogSegment {
     fn read_sidecar_schema_and_files(
         &self,
         engine: &dyn Engine,
-        checkpoint: &ParsedLogPath<FileMeta>,
+        checkpoint: &ParsedLogPath,
         checkpoint_schema: Option<&SchemaRef>,
     ) -> KernelResult<(Option<SchemaRef>, Vec<FileMeta>)> {
         let sidecar_files = self.extract_sidecar_refs(engine, checkpoint)?;
@@ -1605,7 +1608,7 @@ impl LogSegment {
             .listed
             .checkpoint_parts
             .iter()
-            .map(|f| f.location.clone())
+            .map(|f| f.location.to_file_meta())
             .collect();
         let read_transform = build_collation_stats_read_transform(
             &augmented_checkpoint_read_schema,
@@ -1635,14 +1638,14 @@ impl LogSegment {
         // where it *could* have been useful, but for now, we're keeping them separate.
         // If similar patterns start appearing elsewhere, we should reconsider that decision.
         let actions = match self.listed.checkpoint_parts.first() {
-            Some(parsed_log_path) if parsed_log_path.extension == "json" => {
+            Some(parsed_log_path) if parsed_log_path.extension() == "json" => {
                 engine.json_handler().read_json_files(
                     &checkpoint_file_meta,
                     read_schema.clone(),
                     meta_predicate.clone(),
                 )?
             }
-            Some(parsed_log_path) if parsed_log_path.extension == "parquet" => {
+            Some(parsed_log_path) if parsed_log_path.extension() == "parquet" => {
                 engine.parquet_handler().read_parquet_files(
                     &checkpoint_file_meta,
                     read_schema.clone(),
@@ -1652,7 +1655,7 @@ impl LogSegment {
             Some(parsed_log_path) => {
                 return Err(KernelError::invalid_checkpoint(format!(
                     "Unsupported checkpoint file type: {}",
-                    parsed_log_path.extension,
+                    parsed_log_path.extension(),
                 )));
             }
             // This is the case when there are no checkpoints in the log segment
@@ -1707,14 +1710,14 @@ impl LogSegment {
         checkpoint: &ParsedLogPath,
     ) -> KernelResult<Vec<FileMeta>> {
         // Read checkpoint with just the sidecar column
-        let batches = match checkpoint.extension.as_str() {
+        let batches = match checkpoint.extension() {
             "json" => engine.json_handler().read_json_files(
-                std::slice::from_ref(&checkpoint.location),
+                std::slice::from_ref(&checkpoint.location.to_file_meta()),
                 Self::sidecar_read_schema(),
                 None,
             )?,
             "parquet" => engine.parquet_handler().read_parquet_files(
-                std::slice::from_ref(&checkpoint.location),
+                std::slice::from_ref(&checkpoint.location.to_file_meta()),
                 Self::sidecar_read_schema(),
                 None,
             )?,
@@ -2176,13 +2179,16 @@ fn validate_compaction_files(compactions: &[ParsedLogPath]) -> KernelResult<()> 
 
 fn validate_log_path_fields(listed_files: &LogSegmentFiles) -> KernelResult<()> {
     for path in listed_files.iter_all_paths() {
-        let reparsed = ParsedLogPath::new(path.location.clone())
-            .ok_or_else(|| KernelError::invalid_log_path(path.location.location.as_str()))?;
+        let reparsed = ParsedLogPath::parse(&path.location)
+            .ok_or_else(|| KernelError::invalid_log_path(path.location.url().as_str()))?;
         require!(
-            reparsed == *path,
+            reparsed.filename_range == path.filename_range
+                && reparsed.extension_start == path.extension_start
+                && reparsed.version == path.version
+                && reparsed.file_type == path.file_type,
             KernelError::invalid_log_path(format!(
                 "Parsed log path fields do not match its location: {}",
-                path.location.location
+                path.location.url()
             ))
         );
     }

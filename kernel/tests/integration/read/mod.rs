@@ -2181,7 +2181,7 @@ async fn test_invalid_files_are_skipped() -> Result<(), Box<dyn std::error::Erro
     ];
 
     fn get_file_path_for_test(path: &ParsedLogPath) -> &str {
-        &path.location.location.as_str()[10..]
+        &path.location.url().as_str()[10..]
     }
 
     fn ensure_segment_does_not_contain(invalid_files: &[&str], segment: &LogSegment) {

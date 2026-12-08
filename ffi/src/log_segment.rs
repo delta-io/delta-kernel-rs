@@ -174,7 +174,8 @@ mod tests {
         let segment = snapshot.log_segment();
         let root = segment.log_root.clone();
         let files = &segment.listed;
-        let expected_file = |path: &ParsedLogPath| LogPath::try_new(path.location.clone()).unwrap();
+        let expected_file =
+            |path: &ParsedLogPath| LogPath::try_new(path.location.to_file_meta()).unwrap();
         let expected_commits: Vec<_> = files
             .ascending_commit_files
             .iter()
@@ -265,10 +266,11 @@ mod tests {
             // The segment marks v3 as published but keeps the staged path, which the export must
             // report unchanged.
             let last = files.ascending_commit_files.last_mut().unwrap();
-            last.location.location = table_root
+            let mut metadata = last.location.to_file_meta();
+            metadata.location = table_root
                 .join("_delta_log/_staged_commits/00000000000000000003.550e8400-e29b-41d4-a716-446655440000.json")
                 .unwrap();
-            *last = ParsedLogPath::new(last.location.clone()).unwrap();
+            *last = ParsedLogPath::new(metadata).unwrap();
             files.latest_commit_file = Some(last.clone());
             let mut compaction: ParsedLogPath = create_log_path(
                 table_root.as_str(),

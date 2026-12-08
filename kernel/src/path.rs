@@ -1,12 +1,14 @@
 //! Utilities to make working with directory and file paths easier
 
-use std::slice;
+use std::ops::Range;
 use std::str::FromStr;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use std::sync::LazyLock;
+use std::sync::{Arc, OnceLock};
+use std::{fmt, slice};
 
 use delta_kernel_derive::internal_api;
-use url::Url;
+use url::{Position, Url};
 use uuid::Uuid;
 
 use crate::actions::visitors::InCommitTimestampVisitor;
@@ -99,7 +101,7 @@ impl CheckpointInstance {
         match &part.file_type {
             LogPathFileType::ClassicCheckpoint => Some(Self::Classic),
             LogPathFileType::UuidCheckpoint => Some(Self::Uuid {
-                filename: part.filename.clone(),
+                filename: part.filename().to_owned(),
             }),
             LogPathFileType::MultiPartCheckpoint { num_parts, .. } => Some(Self::MultiPart {
                 num_parts: *num_parts,
@@ -134,41 +136,96 @@ impl CheckpointInstance {
 /// which controls whether or not we include this file in our listing. For example, when we list
 /// the _delta_log we may see _staged_commits/00000000000000000000.{uuid}.json, but we MUST NOT
 /// include those in listing, as only the catalog can tell us which are valid commits.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 #[internal_api]
-pub(crate) struct ParsedLogPath<Location: AsUrl = FileMeta> {
+pub(crate) struct ParsedLogPath<Location: AsUrl = ListedFile> {
     pub location: Location,
-    #[allow(unused)]
-    pub filename: String,
-    #[allow(unused)]
-    pub extension: String,
+    pub(crate) filename_range: Range<usize>,
+    pub(crate) extension_start: usize,
     pub version: Version,
     pub file_type: LogPathFileType,
 }
 
-// Internal helper used by ParsedLogPath::new below. It parses a fixed-length path component.
-// A parsing failure returns None. A wrong length produces None, even if the parse succeeded.
-fn parse_path_part<T: FromStr>(value: &str, expect_len: usize) -> Option<T> {
-    match value.parse() {
-        Ok(result) if value.len() == expect_len => Some(result),
-        _ => None,
+impl<Location: AsUrl + fmt::Debug> fmt::Debug for ParsedLogPath<Location> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ParsedLogPath")
+            .field("location", &self.location)
+            .field("filename", &self.filename())
+            .field("extension", &self.extension())
+            .field("version", &self.version)
+            .field("file_type", &self.file_type)
+            .finish()
     }
 }
+
+impl<Location: AsUrl + PartialEq> PartialEq for ParsedLogPath<Location> {
+    fn eq(&self, other: &Self) -> bool {
+        self.location == other.location
+            && self.filename() == other.filename()
+            && self.extension() == other.extension()
+            && self.version == other.version
+            && self.file_type == other.file_type
+    }
+}
+
+impl<Location: AsUrl + Eq> Eq for ParsedLogPath<Location> {}
 
 // Numeric path components must contain only ASCII digits. Rust's integer parsers also accept a
 // leading `+`, which is not valid in Delta's zero-padded numeric filename components.
 fn parse_numeric_path_part<T: FromStr>(value: &str, expect_len: usize) -> Option<T> {
-    if !value.bytes().all(|b| b.is_ascii_digit()) {
+    if value.is_empty() || value.len() != expect_len || !value.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    parse_path_part(value, expect_len)
+    // Padding otherwise forces short version numbers through overflow-checked parsing.
+    let significant = value.trim_start_matches('0');
+    if significant.is_empty() {
+        "0".parse().ok()
+    } else {
+        significant.parse().ok()
+    }
 }
 
-// We normally construct ParsedLogPath from FileMeta, but in testing it's convenient to use
-// a Url directly instead. This trait decouples the two.
+// Log discovery keeps compact listing metadata; URL-only constructors use the same grammar.
 #[internal_api]
 pub(crate) trait AsUrl {
     fn as_url(&self) -> &Url;
+
+    /// Backing text addressed by the filename ranges, which may contain only a final segment.
+    fn encoded_location(&self) -> &str {
+        self.as_url().as_str()
+    }
+
+    fn log_path_parts(&self) -> Option<(Range<usize>, bool, bool)> {
+        let url = self.as_url();
+        let mut segments = url.path_segments()?;
+        let filename = segments.next_back()?;
+        let (in_log, in_staged) = log_directory_kind(segments);
+        let end = url[..Position::AfterPath].len();
+        Some((end - filename.len()..end, in_log, in_staged))
+    }
+
+    fn estimated_path_heap_size(&self) -> usize {
+        self.as_url().as_str().len()
+    }
+}
+
+impl<T: AsUrl + ?Sized> AsUrl for &T {
+    fn as_url(&self) -> &Url {
+        T::as_url(*self)
+    }
+
+    fn encoded_location(&self) -> &str {
+        T::encoded_location(*self)
+    }
+
+    fn log_path_parts(&self) -> Option<(Range<usize>, bool, bool)> {
+        T::log_path_parts(*self)
+    }
+
+    fn estimated_path_heap_size(&self) -> usize {
+        T::estimated_path_heap_size(*self)
+    }
 }
 
 impl AsUrl for FileMeta {
@@ -183,30 +240,411 @@ impl AsUrl for Url {
     }
 }
 
-fn path_contains_delta_log_dir(mut path_segments: std::str::Split<'_, char>) -> bool {
-    path_segments.any(|p| p == DELTA_LOG_DIR)
+/// A listed file whose URL can share a directory with the other entries in its listing.
+#[derive(Clone)]
+#[internal_api]
+pub(crate) struct ListedFile {
+    location: ListedLocation,
+    pub last_modified: i64,
+    pub size: u64,
+}
+
+#[derive(Clone)]
+enum ListedLocation {
+    Url(Url),
+    #[cfg_attr(not(feature = "declarative-plans"), allow(dead_code))]
+    Relative {
+        directory: Arc<ListingDirectory>,
+        filename: Box<str>,
+        url: OnceLock<Url>,
+    },
+}
+
+/// A canonical directory shared by compact listing entries.
+#[derive(Debug)]
+#[internal_api]
+pub(crate) struct ListingDirectory {
+    url: Url,
+    decoded_path: String,
+    in_log: bool,
+    in_staged: bool,
+}
+
+impl ListingDirectory {
+    /// Parses a canonical hierarchical prefix, accepting Hadoop's local-file URL spelling.
+    #[internal_api]
+    #[cfg_attr(not(feature = "declarative-plans"), allow(dead_code))]
+    pub(crate) fn new(prefix: &str) -> Option<Arc<Self>> {
+        let url = Url::parse(prefix).ok()?;
+        let canonical_file = prefix.strip_prefix("file:/").is_some_and(|tail| {
+            !tail.starts_with('/') && url.as_str().strip_prefix("file:///") == Some(tail)
+        });
+        if !prefix.ends_with('/')
+            || url.cannot_be_a_base()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || (url.as_str() != prefix && !canonical_file)
+        {
+            return None;
+        }
+        let mut segments = url.path_segments()?;
+        segments.next_back(); // The canonical directory ends with an empty segment.
+        let (in_log, in_staged) = log_directory_kind(segments);
+        let decoded_path = crate::path_encoding::uri_decode_path(url.path())?.into_owned();
+        Some(Arc::new(Self {
+            url,
+            decoded_path,
+            in_log,
+            in_staged,
+        }))
+    }
+
+    /// Creates an entry without resolving a URL when `filename` is one plain ASCII segment.
+    #[internal_api]
+    #[cfg_attr(not(feature = "declarative-plans"), allow(dead_code))]
+    pub(crate) fn file(
+        self: &Arc<Self>,
+        filename: &str,
+        last_modified: i64,
+        size: u64,
+    ) -> Option<ListedFile> {
+        if self
+            .url
+            .as_str()
+            .len()
+            .checked_add(filename.len())
+            .is_none_or(|length| length > u32::MAX as usize)
+            || filename.is_empty()
+            || filename == "."
+            || filename == ".."
+            || !filename
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
+            return None;
+        }
+        Some(ListedFile {
+            location: ListedLocation::Relative {
+                directory: self.clone(),
+                filename: filename.into(),
+                url: OnceLock::new(),
+            },
+            last_modified,
+            size,
+        })
+    }
+
+    fn join(&self, filename: &str) -> Url {
+        // Construction validates both the hierarchical base and the single ASCII segment.
+        self.url.join(filename).unwrap_or_else(|_| {
+            let mut url = self.url.clone();
+            let mut path = url.path().to_owned();
+            path.push_str(filename);
+            url.set_path(&path);
+            url
+        })
+    }
+}
+
+impl ListedFile {
+    /// Resolves and retains the complete URL on first use.
+    #[internal_api]
+    pub(crate) fn url(&self) -> &Url {
+        match &self.location {
+            ListedLocation::Url(url) => url,
+            ListedLocation::Relative {
+                directory,
+                filename,
+                url,
+            } => url.get_or_init(|| directory.join(filename)),
+        }
+    }
+
+    /// Materializes the public file metadata needed by an engine read.
+    #[internal_api]
+    pub(crate) fn to_file_meta(&self) -> FileMeta {
+        FileMeta::new(self.url().clone(), self.last_modified, self.size)
+    }
+
+    /// Consumes the location as URL text without constructing an unused parsed URL.
+    #[internal_api]
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    pub(crate) fn into_url_string(self) -> String {
+        match self.location {
+            ListedLocation::Url(url) => url.into(),
+            ListedLocation::Relative {
+                directory,
+                filename,
+                url,
+            } => match url.into_inner() {
+                Some(url) => url.into(),
+                None => {
+                    let prefix = directory.url.as_str();
+                    let mut location = String::with_capacity(prefix.len() + filename.len());
+                    location.push_str(prefix);
+                    location.push_str(&filename);
+                    location
+                }
+            },
+        }
+    }
+
+    /// Borrows two pieces whose concatenation is the canonical complete URL.
+    ///
+    /// Compact entries share the first piece across a directory. Complete URLs return an
+    /// empty first piece. Neither representation materializes or parses a new URL.
+    #[internal_api]
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    pub(crate) fn url_text_parts(&self) -> (&str, &str) {
+        match &self.location {
+            ListedLocation::Url(url) => ("", url.as_str()),
+            ListedLocation::Relative {
+                directory,
+                filename,
+                ..
+            } => (directory.url.as_str(), filename),
+        }
+    }
+
+    /// Compares the decoded path against an exclusive listing bound without joining the URL.
+    #[internal_api]
+    #[cfg_attr(not(feature = "declarative-plans"), allow(dead_code))]
+    pub(crate) fn is_before(&self, end: &str) -> bool {
+        match &self.location {
+            ListedLocation::Relative {
+                directory,
+                filename,
+                ..
+            } => directory
+                .decoded_path
+                .bytes()
+                .chain(filename.bytes())
+                .cmp(end.bytes())
+                .is_lt(),
+            ListedLocation::Url(url) => crate::path_encoding::uri_decode_path(url.path())
+                .is_none_or(|path| path.as_ref() < end),
+        }
+    }
+}
+
+impl From<FileMeta> for ListedFile {
+    fn from(file: FileMeta) -> Self {
+        Self {
+            location: ListedLocation::Url(file.location),
+            last_modified: file.last_modified,
+            size: file.size,
+        }
+    }
+}
+
+impl From<ListedFile> for FileMeta {
+    fn from(file: ListedFile) -> Self {
+        let location = match file.location {
+            ListedLocation::Url(url) => url,
+            ListedLocation::Relative {
+                directory,
+                filename,
+                url,
+            } => url
+                .into_inner()
+                .unwrap_or_else(|| directory.join(&filename)),
+        };
+        FileMeta::new(location, file.last_modified, file.size)
+    }
+}
+
+impl fmt::Debug for ListedFile {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut value = formatter.debug_struct("ListedFile");
+        match &self.location {
+            ListedLocation::Url(url) => value.field("location", url),
+            ListedLocation::Relative {
+                directory,
+                filename,
+                ..
+            } => value
+                .field("directory", &directory.url)
+                .field("filename", filename),
+        };
+        value
+            .field("last_modified", &self.last_modified)
+            .field("size", &self.size)
+            .finish()
+    }
+}
+
+impl PartialEq for ListedFile {
+    fn eq(&self, other: &Self) -> bool {
+        if self.last_modified != other.last_modified || self.size != other.size {
+            return false;
+        }
+        match (&self.location, &other.location) {
+            (
+                ListedLocation::Relative {
+                    directory: a,
+                    filename: af,
+                    ..
+                },
+                ListedLocation::Relative {
+                    directory: b,
+                    filename: bf,
+                    ..
+                },
+            ) => af == bf && (Arc::ptr_eq(a, b) || a.url == b.url),
+            _ => self.url() == other.url(),
+        }
+    }
+}
+
+impl Eq for ListedFile {}
+
+impl PartialEq<FileMeta> for ListedFile {
+    fn eq(&self, other: &FileMeta) -> bool {
+        self.last_modified == other.last_modified
+            && self.size == other.size
+            && self.url() == &other.location
+    }
+}
+
+impl AsUrl for ListedFile {
+    fn as_url(&self) -> &Url {
+        self.url()
+    }
+
+    fn encoded_location(&self) -> &str {
+        match &self.location {
+            ListedLocation::Url(url) => url.as_str(),
+            ListedLocation::Relative { filename, .. } => filename,
+        }
+    }
+
+    fn log_path_parts(&self) -> Option<(Range<usize>, bool, bool)> {
+        match &self.location {
+            ListedLocation::Url(url) => url.log_path_parts(),
+            ListedLocation::Relative {
+                directory,
+                filename,
+                ..
+            } => Some((0..filename.len(), directory.in_log, directory.in_staged)),
+        }
+    }
+
+    fn estimated_path_heap_size(&self) -> usize {
+        match &self.location {
+            ListedLocation::Url(url) => url.as_str().len(),
+            ListedLocation::Relative {
+                directory,
+                filename,
+                url,
+            } => {
+                let shared = std::mem::size_of::<ListingDirectory>()
+                    + directory.url.as_str().len()
+                    + directory.decoded_path.len();
+                filename.len()
+                    + url.get().map_or(0, |url| url.as_str().len())
+                    + shared / Arc::strong_count(directory)
+            }
+        }
+    }
+}
+
+/// An exclusive path bound with a cached comparison for a shared listing directory.
+#[cfg(feature = "declarative-plans")]
+pub(crate) struct ListingBound {
+    path: String,
+    // Retain the owner so its pointer identity cannot be recycled while cached.
+    directory: Option<(Arc<ListingDirectory>, DirectoryBound)>,
+}
+
+#[cfg(feature = "declarative-plans")]
+#[derive(Clone, Copy)]
+enum DirectoryBound {
+    Filename(usize),
+    EveryFile,
+    NoFiles,
+}
+
+#[cfg(feature = "declarative-plans")]
+impl ListingBound {
+    /// Takes an already-decoded exclusive path bound.
+    pub(crate) fn new(path: String) -> Self {
+        Self {
+            path,
+            directory: None,
+        }
+    }
+
+    /// Compares a file without rescanning an unchanged shared directory prefix.
+    pub(crate) fn contains(&mut self, file: &ListedFile) -> bool {
+        let ListedLocation::Relative {
+            directory,
+            filename,
+            ..
+        } = &file.location
+        else {
+            return file.is_before(&self.path);
+        };
+        let bound = match &self.directory {
+            Some((cached, bound)) if Arc::ptr_eq(cached, directory) => *bound,
+            _ => {
+                let bound = if self.path.starts_with(directory.decoded_path.as_str()) {
+                    DirectoryBound::Filename(directory.decoded_path.len())
+                } else if directory.decoded_path < self.path {
+                    DirectoryBound::EveryFile
+                } else {
+                    DirectoryBound::NoFiles
+                };
+                self.directory = Some((directory.clone(), bound));
+                bound
+            }
+        };
+        match bound {
+            DirectoryBound::Filename(offset) => filename.as_ref() < &self.path[offset..],
+            DirectoryBound::EveryFile => true,
+            DirectoryBound::NoFiles => false,
+        }
+    }
+}
+
+fn log_directory_kind(mut path_segments: std::str::Split<'_, char>) -> (bool, bool) {
+    match path_segments.next_back() {
+        Some("_staged_commits") => (
+            false,
+            path_segments.next_back() == Some(DELTA_LOG_DIR)
+                && !path_segments.any(|p| p == DELTA_LOG_DIR),
+        ),
+        Some(DELTA_LOG_DIR) => (!path_segments.any(|p| p == DELTA_LOG_DIR), false),
+        _ => (false, false),
+    }
 }
 
 impl<Location: AsUrl> ParsedLogPath<Location> {
+    /// The encoded filename, excluding any query or fragment.
+    #[internal_api]
+    pub(crate) fn filename(&self) -> &str {
+        &self.location.encoded_location()[self.filename_range.clone()]
+    }
+
+    /// The encoded filename extension.
+    #[internal_api]
+    pub(crate) fn extension(&self) -> &str {
+        &self.location.encoded_location()[self.extension_start..self.filename_range.end]
+    }
+
     /// Estimated heap size in bytes, best-effort estimate.
     ///
-    /// The Url(self.location) is measured via `len()` because it doesn't expose the capacity of its
-    /// internal `serialization` String. Any String capacity slack on it is not counted.
+    /// Shared directory allocations are apportioned across their owners. URL string capacity
+    /// slack is not counted, and estimating a compact entry does not resolve its URL.
     pub(crate) fn estimated_heap_size_bytes(&self) -> usize {
-        self.filename.capacity() + self.extension.capacity() + self.location.as_url().as_str().len()
+        self.location.estimated_path_heap_size()
     }
 
     /// Returns a log path for `location`, or `None` if it does not match the log path grammar.
     #[internal_api]
-    pub(crate) fn new(location: Location) -> Option<ParsedLogPath<Location>> {
-        let url = location.as_url();
-        let mut path_segments = url.path_segments()?;
-        #[allow(clippy::unwrap_used)]
-        let filename = path_segments
-            .next_back()
-            .unwrap() // "the iterator always contains at least one string (which may be empty)"
-            .to_string();
-        let subdir = path_segments.next_back();
+    pub(crate) fn parse(location: Location) -> Option<ParsedLogPath<Location>> {
+        let (filename_range, in_delta_log_dir, in_staged_commits_dir) =
+            location.log_path_parts()?;
+        let filename = &location.encoded_location()[filename_range.clone()];
         if filename.is_empty() {
             return None; // Not a valid log path
         }
@@ -221,56 +659,40 @@ impl<Location: AsUrl> ParsedLogPath<Location> {
         let version = parse_numeric_path_part::<Version>(version, VERSION_LEN)?;
 
         // Every valid log path has a file extension as its last part. Return None if it's missing.
-        let split: Vec<_> = split.collect();
-        let extension = split.last()?.to_string();
-
-        // this check determines if we're in the delta log dir, or in the staged commits dir. The
-        // check is:
-        // 1. If the dir is named _staged_commits, check if the parent dir is _delta_log, and ensure
-        //    no higher level directories are _also_ named _delta_log. If those checks pass we're in
-        //    the staged_commits dir
-        // 2. if the dir is named _delta_log, ensure no higher level directories are _also_ named
-        //    _delta_log. If those checks pass, we're in the delta log dir
-        let (in_delta_log_dir, in_staged_commits_dir) = if subdir == Some("_staged_commits") {
-            if path_segments.next_back() == Some(DELTA_LOG_DIR)
-                && !path_contains_delta_log_dir(path_segments)
-            {
-                (false, true)
-            } else {
-                (false, false)
-            }
-        } else {
-            (
-                subdir == Some(DELTA_LOG_DIR) && !path_contains_delta_log_dir(path_segments),
-                false,
-            )
-        };
+        let extension = split.next_back()?;
+        let components = (split.next(), split.next(), split.next(), split.next());
 
         // Parse the file type, based on the number of remaining parts
-        let file_type = match split.as_slice() {
-            ["json"] if in_delta_log_dir => LogPathFileType::Commit,
-            [uuid, "json"] if in_staged_commits_dir => {
-                // staged commits like _delta_log/_staged_commits/00000000000000000000.{uuid}.json
-                match parse_path_part::<String>(uuid, UUID_PART_LEN) {
-                    Some(_uuid) => LogPathFileType::StagedCommit,
-                    None => LogPathFileType::Unknown,
+        let file_type = match (components, extension) {
+            ((None, None, None, None), "json") if in_delta_log_dir => LogPathFileType::Commit,
+            ((Some(uuid), None, None, None), "json") if in_staged_commits_dir => {
+                if uuid.len() == UUID_PART_LEN {
+                    LogPathFileType::StagedCommit
+                } else {
+                    LogPathFileType::Unknown
                 }
             }
-            ["crc"] if in_delta_log_dir => LogPathFileType::Crc,
-            ["checkpoint", "parquet"] if in_delta_log_dir => LogPathFileType::ClassicCheckpoint,
-            ["checkpoint", uuid, "json" | "parquet"] if in_delta_log_dir => {
-                parse_path_part::<String>(uuid, UUID_PART_LEN)?;
+            ((None, None, None, None), "crc") if in_delta_log_dir => LogPathFileType::Crc,
+            ((Some("checkpoint"), None, None, None), "parquet") if in_delta_log_dir => {
+                LogPathFileType::ClassicCheckpoint
+            }
+            ((Some("checkpoint"), Some(uuid), None, None), "json" | "parquet")
+                if in_delta_log_dir =>
+            {
+                if uuid.len() != UUID_PART_LEN {
+                    return None;
+                }
                 LogPathFileType::UuidCheckpoint
             }
-            [hi, "compacted", "json"] if in_delta_log_dir => {
+            ((Some(hi), Some("compacted"), None, None), "json") if in_delta_log_dir => {
                 let hi = parse_numeric_path_part(hi, VERSION_LEN)?;
                 LogPathFileType::CompactedCommit { hi }
             }
-            ["checkpoint", part_num, num_parts, "parquet"] if in_delta_log_dir => {
+            ((Some("checkpoint"), Some(part_num), Some(num_parts), None), "parquet")
+                if in_delta_log_dir =>
+            {
                 let part_num = parse_numeric_path_part(part_num, MULTIPART_PART_LEN)?;
                 let num_parts = parse_numeric_path_part(num_parts, MULTIPART_PART_LEN)?;
-
-                // A valid part_num must be in the range [1, num_parts]
                 if !(0 < part_num && part_num <= num_parts) {
                     return None;
                 }
@@ -279,14 +701,13 @@ impl<Location: AsUrl> ParsedLogPath<Location> {
                     num_parts,
                 }
             }
-
-            // Unrecognized log paths are allowed, so long as they have a valid version.
             _ => LogPathFileType::Unknown,
         };
+        let extension_start = filename_range.end - extension.len();
         Some(ParsedLogPath {
             location,
-            filename,
-            extension,
+            filename_range,
+            extension_start,
             version,
             file_type,
         })
@@ -294,9 +715,9 @@ impl<Location: AsUrl> ParsedLogPath<Location> {
 
     /// Parse a location into a commit path (published or staged), returning an error if invalid or
     /// not a commit.
-    pub(crate) fn parse_commit(location: Location) -> KernelResult<Self> {
+    pub(crate) fn parse_commit_location(location: Location) -> KernelResult<Self> {
         let url = location.as_url().to_string();
-        let parsed = Self::new(location).ok_or_else(|| KernelError::invalid_log_path(&url))?;
+        let parsed = Self::parse(location).ok_or_else(|| KernelError::invalid_log_path(&url))?;
         require!(
             parsed.is_commit(),
             KernelError::generic(format!(
@@ -358,11 +779,22 @@ impl<Location: AsUrl> ParsedLogPath<Location> {
     #[internal_api]
     #[allow(dead_code)] // not all cfgs exercise this
     pub(crate) fn is_json(&self) -> bool {
-        self.extension == "json"
+        self.extension() == "json"
     }
 }
 
-impl ParsedLogPath<FileMeta> {
+impl ParsedLogPath {
+    /// Parses file metadata, retaining a compact listing location when available.
+    #[internal_api]
+    pub(crate) fn new(location: impl Into<ListedFile>) -> Option<Self> {
+        Self::parse(location.into())
+    }
+
+    /// Parses a published or staged commit, rejecting all other log file types.
+    pub(crate) fn parse_commit(location: impl Into<ListedFile>) -> KernelResult<Self> {
+        Self::parse_commit_location(location.into())
+    }
+
     /// Extract the In-Commit Timestamp from the CommitInfo action in this commit log file.
     /// This is a utility function that can be used by multiple parts of the codebase
     /// (snapshot, CDF, time travel, etc.).
@@ -419,10 +851,11 @@ impl ParsedLogPath<FileMeta> {
             self.is_commit(),
             KernelError::generic(format!("expected a commit file, got: {:?}", self.file_type))
         );
-        let mut actions =
-            engine
-                .json_handler()
-                .read_json_files(slice::from_ref(&self.location), schema, None)?;
+        let mut actions = engine.json_handler().read_json_files(
+            slice::from_ref(&self.location.to_file_meta()),
+            schema,
+            None,
+        )?;
         match actions.next() {
             Some(actions) => actions,
             None => Err(KernelError::generic("Commit file contains no actions")),
@@ -444,7 +877,7 @@ impl ParsedLogPath<Url> {
     /// Helper method to create a path with the given filename generator
     fn create_path(table_root: &Url, filename: String) -> KernelResult<Self> {
         let location = table_root.join(DELTA_LOG_DIR_WITH_SLASH)?.join(&filename)?;
-        Self::new(location).ok_or_else(|| {
+        Self::parse(location).ok_or_else(|| {
             KernelError::internal_error(format!("Attempted to create an invalid path: {filename}"))
         })
     }
@@ -584,7 +1017,7 @@ impl LogRoot {
     pub(crate) fn new_commit_path(&self, version: Version) -> KernelResult<ParsedLogPath<Url>> {
         let filename = published_commit_file_name(version);
         let path = self.log_root().join(&filename)?;
-        ParsedLogPath::new(path).ok_or_else(|| {
+        ParsedLogPath::parse(path).ok_or_else(|| {
             KernelError::internal_error(format!("Attempted to create an invalid path: {filename}"))
         })
     }
@@ -597,7 +1030,7 @@ impl LogRoot {
         let uuid = uuid::Uuid::new_v4();
         let filename = format!("{version:020}.{uuid}.json");
         let path = self.log_root().join(STAGED_COMMITS_DIR)?.join(&filename)?;
-        ParsedLogPath::new(path).ok_or_else(|| {
+        ParsedLogPath::parse(path).ok_or_else(|| {
             KernelError::internal_error(format!("Attempted to create an invalid path: {filename}"))
         })
     }
@@ -639,7 +1072,7 @@ pub(crate) mod tests {
         format!("{version:020}.checkpoint.{part_num:010}.{num_parts:010}.parquet")
     }
 
-    impl ParsedLogPath<FileMeta> {
+    impl ParsedLogPath {
         pub(crate) fn create_parsed_published_commit(table_root: &Url, version: Version) -> Self {
             let filename = published_commit_file_name(version);
             let location = table_root
@@ -699,6 +1132,199 @@ pub(crate) mod tests {
     }
 
     #[rstest::rstest]
+    fn compact_listing_preserves_log_grammar_and_file_metadata(
+        #[values(
+            "file:///tmp/table/_delta_log/",
+            "file:/tmp/table/_delta_log/",
+            "s3://bucket/a%20b/caf%C3%A9/_delta_log/",
+            "s3://bucket/table/_delta_log/_staged_commits/",
+            "s3://bucket/_delta_log/table/_delta_log/",
+            "s3://bucket/_delta_log/table/_delta_log/_staged_commits/",
+            "s3://bucket/table/not_delta_log/"
+        )]
+        prefix: &str,
+        #[values(
+            "00000000000000000010.json",
+            "00000000000000000010.crc",
+            "00000000000000000010.checkpoint.parquet",
+            "00000000000000000010.checkpoint.3a0d65cd-4056-49b8-937b-95f9e3ee90e5.json",
+            "00000000000000000010.checkpoint.0000000001.0000000002.parquet",
+            "00000000000000000010.checkpoint.0000000000.0000000002.parquet",
+            "00000000000000000010.00000000000000000015.compacted.json",
+            "00000000000000000010.3a0d65cd-4056-49b8-937b-95f9e3ee90e5.json",
+            "00000000000000000010.a.b.c.d.e",
+            "00000000000000000010.",
+            "18446744073709551615.json",
+            "18446744073709551616.json",
+            "_last_checkpoint"
+        )]
+        filename: &str,
+    ) {
+        let directory = ListingDirectory::new(prefix).unwrap();
+        let compact = directory.file(filename, -1, 123).unwrap();
+        let expected = FileMeta::new(Url::parse(&format!("{prefix}{filename}")).unwrap(), -1, 123);
+        let parsed = ParsedLogPath::new(compact.clone());
+        assert_eq!(parsed, ParsedLogPath::new(expected.clone()));
+        if let Some(parsed) = &parsed {
+            assert_eq!(parsed.filename(), filename);
+            let moved = Box::new(parsed.clone());
+            assert_eq!(moved.filename(), filename);
+            assert_eq!(moved.extension(), filename.rsplit('.').next().unwrap());
+            assert!(moved.estimated_heap_size_bytes() > 0);
+        }
+        // Classification and filename access must leave the shared path unexpanded.
+        let ListedLocation::Relative { url, .. } = &compact.location else {
+            panic!("expected a compact path");
+        };
+        assert!(url.get().is_none());
+        assert_eq!(
+            compact.clone().into_url_string(),
+            expected.location.as_str()
+        );
+        let (prefix, suffix) = compact.url_text_parts();
+        assert_eq!(format!("{prefix}{suffix}"), expected.location.as_str());
+        assert_eq!(compact.to_file_meta(), expected);
+        assert_eq!(
+            compact.clone().into_url_string(),
+            expected.location.as_str()
+        );
+        assert_eq!(FileMeta::from(compact.clone()), expected);
+        assert_eq!(compact, ListedFile::from(expected));
+    }
+
+    #[rstest::rstest]
+    fn compact_listing_rejects_segments_that_need_url_resolution(
+        #[values(
+            "",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "a%20b",
+            "a?b",
+            "a#b",
+            "a b",
+            "caf\u{e9}"
+        )]
+        filename: &str,
+    ) {
+        let directory = ListingDirectory::new("s3://bucket/_delta_log/").unwrap();
+        assert!(directory.file(filename, 0, 0).is_none());
+    }
+
+    #[rstest::rstest]
+    fn compact_listing_rejects_noncanonical_directory_prefixes(
+        #[values(
+            "not-an-absolute-url/",
+            "urn:example:/",
+            "s3://bucket/_delta_log",
+            "s3://bucket/_delta_log/?q=/",
+            "s3://bucket/_delta_log/#fragment/",
+            "https://EXAMPLE.org/_delta_log/",
+            "s3://bucket/a/../_delta_log/"
+        )]
+        prefix: &str,
+    ) {
+        assert!(ListingDirectory::new(prefix).is_none());
+    }
+
+    #[rstest::rstest]
+    fn compact_listing_bound_uses_the_same_decoded_path_order_as_file_metadata(
+        #[values("file:///tmp/a%20b/_delta_log/", "s3://bucket/caf%C3%A9/_delta_log/")]
+        prefix: &str,
+        #[values("00000000000000000009.json", "00000000000000000010.json", ":")] end: &str,
+    ) {
+        let directory = ListingDirectory::new(prefix).unwrap();
+        let compact = directory.file("00000000000000000010.json", 4, 8).unwrap();
+        let bound = directory.url.join(end).unwrap();
+        let decoded = crate::path_encoding::uri_decode_path(bound.path()).unwrap();
+        assert_eq!(
+            compact.is_before(&decoded),
+            crate::keep_listing(&Ok(compact.to_file_meta()), Some(&bound))
+        );
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    #[rstest::rstest]
+    fn cached_listing_bound_matches_decoded_paths_across_directories_and_legacy_entries(
+        #[values(
+            "file:///tmp/table/_delta_log/00000000000000000002.json",
+            "file:///tmp/table/_delta_log/",
+            "file:///tmp/table",
+            "file:///tmp/tabld/_delta_log/x",
+            "file:///tmp/tablf",
+            "file:///tmp/table/_delta_log0/x",
+            "file:///tmp/a%20b/_delta_log/00000000000000000002.json",
+            "file:///tmp/z/_delta_log/00000000000000000002.json"
+        )]
+        end: &str,
+    ) {
+        let prefix = "file:///tmp/table/_delta_log/";
+        let directory = ListingDirectory::new(prefix).unwrap();
+        let other = ListingDirectory::new("file:///tmp/a%20b/_delta_log/").unwrap();
+        let same_path_new_owner = ListingDirectory::new(prefix).unwrap();
+        let first = "00000000000000000001.json";
+        let second = "00000000000000000002.json";
+        let entries = [
+            directory.file(first, 1, 2).unwrap(),
+            directory.file(second, 1, 2).unwrap(),
+            FileMeta::new(
+                Url::parse("file:///tmp/table/_delta_log/%300000000000000000002.json").unwrap(),
+                1,
+                2,
+            )
+            .into(),
+            other.file(first, 1, 2).unwrap(),
+            other.file(second, 1, 2).unwrap(),
+            directory.file(first, 1, 2).unwrap(),
+            same_path_new_owner.file(second, 1, 2).unwrap(),
+        ];
+        let end_url = Url::parse(end).unwrap();
+        let mut bound = ListingBound::new(
+            crate::path_encoding::uri_decode_path(end_url.path())
+                .unwrap()
+                .into_owned(),
+        );
+        for file in entries {
+            let actual = bound.contains(&file);
+            assert_eq!(
+                actual,
+                crate::keep_listing(&Ok(file.to_file_meta()), Some(&end_url))
+            );
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::zero("00000000000000000000", Some(0))]
+    #[case::small("00000000000000000017", Some(17))]
+    #[case::tail("00000000000000000999", Some(999))]
+    #[case::maximum("18446744073709551615", Some(Version::MAX))]
+    #[case::overflow("18446744073709551616", None)]
+    #[case::short("0000000000000000017", None)]
+    #[case::long("000000000000000000017", None)]
+    #[case::signed("+0000000000000000017", None)]
+    #[case::signed_after_padding("000000000000000000+1", None)]
+    #[case::negative_after_padding("000000000000000000-1", None)]
+    #[case::unicode_after_padding("000000000000000000é", None)]
+    #[case::unicode_in_tail("000000000000000001é", None)]
+    fn parse_padded_version(#[case] value: &str, #[case] expected: Option<Version>) {
+        assert_eq!(parse_numeric_path_part(value, VERSION_LEN), expected);
+    }
+
+    #[rstest::rstest]
+    #[case::zero("0000000000", Some(0))]
+    #[case::small("0000000001", Some(1))]
+    #[case::maximum("4294967295", Some(u32::MAX))]
+    #[case::overflow("4294967296", None)]
+    #[case::short("000000001", None)]
+    #[case::long("00000000001", None)]
+    #[case::signed("+000000001", None)]
+    #[case::signed_after_padding("00000000+1", None)]
+    fn parse_padded_checkpoint_part(#[case] value: &str, #[case] expected: Option<u32>) {
+        assert_eq!(parse_numeric_path_part(value, MULTIPART_PART_LEN), expected);
+    }
+
+    #[rstest::rstest]
     #[case::not_versioned("_last_checkpoint")]
     #[case::missing_extension("00000000000000000010")]
     #[case::invalid_version("abc.json")]
@@ -733,7 +1359,7 @@ pub(crate) mod tests {
     fn test_reject_invalid_log_paths(#[case] filename: &str) {
         let log_path = table_log_dir_url().join(filename).unwrap();
         assert!(
-            ParsedLogPath::new(log_path).is_none(),
+            ParsedLogPath::parse(log_path).is_none(),
             "expected {filename} to be rejected"
         );
     }
@@ -800,17 +1426,58 @@ pub(crate) mod tests {
         #[case] expected_file_type: LogPathFileType,
     ) {
         let log_path = table_log_dir_url().join(relative_path).unwrap();
-        let parsed = ParsedLogPath::new(log_path)
+        let parsed = ParsedLogPath::parse(log_path)
             .unwrap_or_else(|| panic!("{relative_path} should parse to a known log path"));
         // Stored filename is the last path segment; only staged-commit cases include a parent dir.
         assert_eq!(
-            parsed.filename,
+            parsed.filename(),
             relative_path
                 .strip_prefix("_staged_commits/")
                 .unwrap_or(relative_path)
         );
         assert_eq!(parsed.version, 10);
         assert_eq!(parsed.file_type, expected_file_type);
+    }
+
+    #[rstest::rstest]
+    #[case::query_and_fragment(
+        "https://example.org/a%20b/_delta_log/00000000000000000010.json?x=dot.ext#suffix",
+        "00000000000000000010.json",
+        "json"
+    )]
+    #[case::checkpoint(
+        "file:///tmp/_delta_log/00000000000000000010.checkpoint.parquet#suffix",
+        "00000000000000000010.checkpoint.parquet",
+        "parquet"
+    )]
+    #[case::encoded_names(
+        "s3://bucket/caf%C3%A9/_delta_log/00000000000000000010.caf%C3%A9?x=y",
+        "00000000000000000010.caf%C3%A9",
+        "caf%C3%A9"
+    )]
+    #[case::empty_extension(
+        "https://example.org/_delta_log/00000000000000000010.?x=.json",
+        "00000000000000000010.",
+        ""
+    )]
+    #[case::extra_components(
+        "s3://bucket/_delta_log/00000000000000000010.a.b.c.d.e?x=.parquet",
+        "00000000000000000010.a.b.c.d.e",
+        "e"
+    )]
+    fn log_names_remain_valid_after_clone_and_move(
+        #[case] url: &str,
+        #[case] filename: &str,
+        #[case] extension: &str,
+    ) {
+        let original = ParsedLogPath::parse(Url::parse(url).unwrap()).unwrap();
+        let mut retained = vec![original.clone()];
+        drop(original);
+        let parsed = retained.pop().unwrap();
+        assert_eq!(parsed.filename(), filename);
+        assert_eq!(parsed.extension(), extension);
+        assert_eq!(parsed.version, 10);
+        assert_eq!(parsed.location, Url::parse(url).unwrap());
     }
 
     #[rstest::rstest]
@@ -831,9 +1498,9 @@ pub(crate) mod tests {
         // THEN: both constructors return the same path with a 20-digit version and .json extension.
         assert_eq!(log_path.version, version);
         assert!(log_path.is_commit());
-        assert_eq!(log_path.extension, "json");
+        assert_eq!(log_path.extension(), "json");
         assert_eq!(log_path.file_type, LogPathFileType::Commit);
-        assert_eq!(log_path.filename, filename);
+        assert_eq!(log_path.filename(), filename);
         assert_eq!(log_path, log_root_path);
     }
 
@@ -844,13 +1511,13 @@ pub(crate) mod tests {
 
         assert_eq!(log_path.version, 10);
         assert!(log_path.is_checkpoint());
-        assert_eq!(log_path.extension, "parquet");
+        assert_eq!(log_path.extension(), "parquet");
         assert!(
             matches!(log_path.file_type, LogPathFileType::UuidCheckpoint),
             "Expected UuidCheckpoint file type"
         );
 
-        let filename = log_path.filename.to_string();
+        let filename = log_path.filename().to_owned();
         let filename_parts: Vec<&str> = filename.split('.').collect();
         assert_eq!(filename_parts.len(), 4);
         assert_eq!(filename_parts[0], "00000000000000000010");
@@ -866,12 +1533,15 @@ pub(crate) mod tests {
 
         assert_eq!(log_path.version, 10);
         assert!(log_path.is_checkpoint());
-        assert_eq!(log_path.extension, "parquet");
+        assert_eq!(log_path.extension(), "parquet");
         assert!(matches!(
             log_path.file_type,
             LogPathFileType::ClassicCheckpoint
         ));
-        assert_eq!(log_path.filename, "00000000000000000010.checkpoint.parquet");
+        assert_eq!(
+            log_path.filename(),
+            "00000000000000000010.checkpoint.parquet"
+        );
     }
 
     /// Staged commits are commits, but listing must ignore them: only the catalog can say
@@ -922,20 +1592,20 @@ pub(crate) mod tests {
 
     #[rstest::rstest]
     #[case::in_commit_timestamp(
-        |path: &ParsedLogPath<FileMeta>, engine: &dyn Engine| {
+        |path: &ParsedLogPath, engine: &dyn Engine| {
             path.read_in_commit_timestamp(engine).map(|_| ())
         }
     )]
     #[cfg_attr(
         feature = "adaptive-metadata-in-dev",
         case::last_manifest_commit(
-            |path: &ParsedLogPath<FileMeta>, engine: &dyn Engine| {
+            |path: &ParsedLogPath, engine: &dyn Engine| {
                 path.read_ict_and_last_manifest_commit(engine).map(|_| ())
             }
         )
     )]
     fn test_read_commit_file_method_on_non_commit_file_fails(
-        #[case] read: fn(&ParsedLogPath<FileMeta>, &dyn Engine) -> KernelResult<()>,
+        #[case] read: fn(&ParsedLogPath, &dyn Engine) -> KernelResult<()>,
     ) {
         let engine = SyncEngine::new();
         let table_url = url::Url::try_from("file:///tmp/test_table").unwrap();

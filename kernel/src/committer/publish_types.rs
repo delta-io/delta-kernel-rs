@@ -4,7 +4,7 @@ use url::Url;
 
 use crate::path::{LogPathFileType, ParsedLogPath, published_commit_file_name};
 use crate::utils::require;
-use crate::{FileMeta, KernelError, KernelResult, Version};
+use crate::{KernelError, KernelResult, Version};
 
 /// A catalog commit that has been ratified by the catalog but not yet published to the Delta log.
 ///
@@ -24,10 +24,7 @@ pub struct CatalogCommit {
 
 impl CatalogCommit {
     #[allow(dead_code)] // pub(crate) constructor will be used in future PRs
-    pub(crate) fn try_new(
-        log_root: &Url,
-        catalog_commit: &ParsedLogPath<FileMeta>,
-    ) -> KernelResult<Self> {
+    pub(crate) fn try_new(log_root: &Url, catalog_commit: &ParsedLogPath) -> KernelResult<Self> {
         require!(
             catalog_commit.file_type == LogPathFileType::StagedCommit,
             KernelError::Generic(format!(
@@ -37,7 +34,7 @@ impl CatalogCommit {
         );
         Ok(Self {
             version: catalog_commit.version,
-            location: catalog_commit.location.location.clone(),
+            location: catalog_commit.location.url().clone(),
             published_location: log_root
                 .join(&published_commit_file_name(catalog_commit.version))?,
         })

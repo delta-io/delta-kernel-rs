@@ -740,7 +740,7 @@ async fn json_batch_padding_splits_a_commit_read() {
         .clone();
     let batches = engine
         .json_handler()
-        .read_json_files(&[commit_file], LOG_TXN_SCHEMA.clone(), None)
+        .read_json_files(&[commit_file.into()], LOG_TXN_SCHEMA.clone(), None)
         .unwrap()
         .count();
     assert!(

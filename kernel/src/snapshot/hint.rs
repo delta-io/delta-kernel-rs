@@ -140,7 +140,7 @@ impl SnapshotHint {
         let mut parsed_paths: Vec<ParsedLogPath> = log_paths.into_iter().map(Into::into).collect();
         validate_snapshot_hint_paths(parsed_paths.iter(), &log_root)?;
         parsed_paths
-            .sort_unstable_by(|a, b| (a.version, &a.filename).cmp(&(b.version, &b.filename)));
+            .sort_unstable_by(|a, b| (a.version, a.filename()).cmp(&(b.version, b.filename())));
         let parsed_paths = parsed_paths.into_iter().map(Ok);
         let mut log_segment_files = LogSegmentFiles::build_log_segment_files(
             parsed_paths,
@@ -421,9 +421,9 @@ fn validate_snapshot_hint_paths<'a>(
     log_root: &url::Url,
 ) -> KernelResult<()> {
     let log_root = log_root.as_str();
-    if let Some(path) = paths.find(|path| !path.location.location.as_str().starts_with(log_root)) {
+    if let Some(path) = paths.find(|path| !path.location.url().as_str().starts_with(log_root)) {
         return Err(SnapshotHintError::LogPathOutsideRoot {
-            path: path.location.location.to_string(),
+            path: path.location.url().to_string(),
             log_root: log_root.to_string(),
         }
         .into());
@@ -464,7 +464,7 @@ mod tests {
         TestCancellationToken, create_log_path, create_log_path_with_size, is_io_event,
     };
     use crate::utils::FoldWithOption;
-    use crate::{Engine, Error, Result};
+    use crate::{Engine, Error, FileMeta, Result};
 
     fn hint_from_snapshot(
         snapshot: &SnapshotRef,
@@ -711,7 +711,7 @@ mod tests {
             "memory:///target/",
             1,
             watermark,
-            vec![LogPath::try_new(create_log_path(path).location).unwrap()],
+            vec![LogPath::try_new(create_log_path(path).location.into()).unwrap()],
             Protocol::default(),
             Metadata::default(),
             None,
@@ -741,7 +741,7 @@ mod tests {
             "memory:///target/_delta_log/00000000000000000000.json",
         ]
         .into_iter()
-        .map(|path| LogPath::try_new(create_log_path_with_size(path, 1).location))
+        .map(|path| LogPath::try_new(create_log_path_with_size(path, 1).location.into()))
         .collect::<KernelResult<Vec<_>>>()
         .unwrap();
         let hint = SnapshotHint::try_new(
@@ -778,7 +778,7 @@ mod tests {
             "memory:///target/_delta_log/00000000000000000002.json",
         ]
         .into_iter()
-        .map(|path| LogPath::try_new(create_log_path_with_size(path, 1).location))
+        .map(|path| LogPath::try_new(create_log_path_with_size(path, 1).location.into()))
         .collect::<KernelResult<Vec<_>>>()?;
         let hint = SnapshotHint::try_new(
             TABLE_ROOT,
@@ -860,7 +860,7 @@ mod tests {
             "memory:///target/_delta_log/00000000000000000010.checkpoint.parquet",
         ]
         .into_iter()
-        .map(|path| LogPath::try_new(create_log_path_with_size(path, 1).location))
+        .map(|path| LogPath::try_new(create_log_path_with_size(path, 1).location.into()))
         .collect::<KernelResult<Vec<_>>>()?;
         if reverse_paths {
             log_paths.reverse();
@@ -930,7 +930,7 @@ mod tests {
             .iter()
             .map(|filename| {
                 let supplied = format!("{TABLE_ROOT}_delta_log/{filename}");
-                LogPath::try_new(create_log_path_with_size(&supplied, 1).location).unwrap()
+                LogPath::try_new(create_log_path_with_size(&supplied, 1).location.into()).unwrap()
             })
             .collect_vec();
         let hint = SnapshotHint::try_new(
@@ -954,7 +954,7 @@ mod tests {
             .next()
             .unwrap()
             .location
-            .location
+            .url()
             .to_string();
         let (engine, _store, _table_root) = setup_test();
         let result = SnapshotBuilder::new_for(builder_table_root)
@@ -1118,7 +1118,7 @@ mod tests {
                 .next()
                 .unwrap()
                 .location
-                .location
+                .url()
                 .as_str(),
             supplied
         );
@@ -1134,8 +1134,13 @@ mod tests {
             .ascending_commit_files
             .first_mut()
             .unwrap();
-        let supplied = format!("memory:///other/_delta_log/{}", path.filename);
-        path.location.location = url::Url::parse(&supplied)?;
+        let supplied = format!("memory:///other/_delta_log/{}", path.filename());
+        path.location = FileMeta::new(
+            url::Url::parse(&supplied)?,
+            path.location.last_modified,
+            path.location.size,
+        )
+        .into();
         let expected_log_root = format!("{table_root}_delta_log/");
 
         let result = SnapshotBuilder::new_for(&table_root)
@@ -1524,7 +1529,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .location
-                .clone(),
+                .to_file_meta(),
         )?;
 
         assert_hint_error(

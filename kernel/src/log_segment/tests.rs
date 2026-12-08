@@ -839,7 +839,7 @@ async fn build_snapshot_applies_checkpoint_hint_iff_it_names_the_selected_checkp
         .listed
         .checkpoint_parts
         .iter()
-        .map(|p| p.filename.as_str())
+        .map(|p| p.filename())
         .collect_vec();
     assert_eq!(
         checkpoint_filenames,
@@ -2072,12 +2072,15 @@ async fn test_list_log_files_with_version() -> KernelResult<()> {
     )?;
     let latest_crc = result.latest_crc_file.unwrap();
     assert_eq!(
-        latest_crc.location.location.path(),
+        latest_crc.location.url().path(),
         "/_delta_log/00000000000000000001.crc".to_string()
     );
     assert_eq!(latest_crc.version, 1);
-    assert_eq!(latest_crc.filename, "00000000000000000001.crc".to_string());
-    assert_eq!(latest_crc.extension, "crc".to_string());
+    assert_eq!(
+        latest_crc.filename(),
+        "00000000000000000001.crc".to_string()
+    );
+    assert_eq!(latest_crc.extension(), "crc".to_string());
     assert_eq!(latest_crc.file_type, LogPathFileType::Crc);
     Ok(())
 }
@@ -2359,7 +2362,7 @@ async fn commit_cover_in_range_reads_required_commits_as_their_own_files(
     let cover = log_segment
         .find_commit_cover_paths_in_range(oldest_exclusive, newest_inclusive, required_commits)
         .into_iter()
-        .map(|path| path.location.location.clone())
+        .map(|path| path.location.url().clone())
         .collect_vec();
     assert_eq!(
         cover,
@@ -5211,7 +5214,7 @@ async fn test_try_new_with_crc_file_rejects_invalid_path(
     })
     .await;
     let url = Url::parse(path).unwrap();
-    let crc_path = ParsedLogPath::new(url).unwrap();
+    let crc_path = ParsedLogPath::parse(url).unwrap();
     let result = log_segment.try_new_with_crc_file(crc_path);
     assert_result_error_with_message(result, expected_error);
 }
@@ -5225,7 +5228,7 @@ async fn test_try_new_with_crc_file_sets_crc_and_preserves_other_fields() {
     })
     .await;
     let url = Url::parse("file:///_delta_log/00000000000000000002.crc").unwrap();
-    let crc_path = ParsedLogPath::new(url).unwrap();
+    let crc_path = ParsedLogPath::parse(url).unwrap();
     let result = log_segment.try_new_with_crc_file(crc_path).unwrap();
 
     let crc_file = result.listed.latest_crc_file.as_ref().unwrap();
@@ -5321,14 +5324,14 @@ async fn test_new_as_published_uses_published_file_metadata(
         {
             let filename = format!("{:020}.json", before.version);
             assert_eq!(
-                after.location.location,
-                original.log_root.join(&filename).unwrap()
+                after.location.url(),
+                &original.log_root.join(&filename).unwrap()
             );
-            assert_eq!(after.filename, filename);
-            assert_eq!(after.extension, "json");
+            assert_eq!(after.filename(), filename);
+            assert_eq!(after.extension(), "json");
             assert_eq!(after.file_type, Commit);
             assert_eq!(after.version, before.version);
-            let expected = storage.head(&after.location.location).unwrap();
+            let expected = storage.head(&after.location.url()).unwrap();
             assert_eq!(after.location, expected);
             assert_eq!(
                 after.location.last_modified - before.location.last_modified,
@@ -5445,7 +5448,7 @@ async fn test_new_as_published_with_checkpoint_at_snapshot_version(
         let latest = published.listed.latest_commit_file.as_ref().unwrap();
         assert_eq!(
             latest.location,
-            storage.head(&latest.location.location).unwrap()
+            storage.head(&latest.location.url()).unwrap()
         );
     }
 }

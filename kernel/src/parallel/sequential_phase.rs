@@ -132,7 +132,7 @@ impl SequentialPhase {
             .listed
             .checkpoint_parts
             .iter()
-            .map(|path| path.location.clone())
+            .map(|path| path.location.to_file_meta())
             .collect_vec();
 
         Ok(Self {

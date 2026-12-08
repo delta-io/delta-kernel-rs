@@ -28,8 +28,9 @@ use crate::schema::generated_column::collect_generated_columns;
 pub(crate) use crate::schema::variant_utils::validate_variant_type_feature_support;
 use crate::schema::void_utils::strip_void_from_schema;
 use crate::schema::{
-    ColumnMetadataKey, DataType, GeneratedColumn, MakePhysical, SchemaRef, StructField, StructType,
-    is_null_count_only_file_sub_field, schema_has_invariants, validate_column_defaults_metadata,
+    ColumnMetadataKey, DataType, GeneratedColumn, MakePhysical, PrimitiveType, SchemaRef,
+    StructField, StructType, is_null_count_only_file_sub_field, schema_has_invariants,
+    validate_column_defaults_metadata,
 };
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::table_features::V4_VALIDATOR;
@@ -357,6 +358,31 @@ impl PartialEq for TableConfiguration {
 
 impl Eq for TableConfiguration {}
 
+/// Baseline scalar fields without annotations cannot carry a column mapping, a default, or
+/// a type requiring a protocol feature. Check this once before the recursive feature validators.
+fn is_unannotated_scalar_schema(schema: &StructType) -> bool {
+    schema.fields().all(|field| {
+        field.metadata.is_empty()
+            && matches!(
+                field.data_type(),
+                DataType::Primitive(
+                    PrimitiveType::String
+                        | PrimitiveType::Binary
+                        | PrimitiveType::Boolean
+                        | PrimitiveType::Byte
+                        | PrimitiveType::Short
+                        | PrimitiveType::Integer
+                        | PrimitiveType::Long
+                        | PrimitiveType::Float
+                        | PrimitiveType::Double
+                        | PrimitiveType::Date
+                        | PrimitiveType::Timestamp
+                        | PrimitiveType::Decimal(_)
+                )
+            )
+    })
+}
+
 impl TableConfiguration {
     /// Constructs a [`TableConfiguration`] for a table located in `table_root` at `version`.
     /// This validates that the [`Metadata`] and [`Protocol`] are compatible with one another
@@ -414,7 +440,11 @@ impl TableConfiguration {
         let table_properties = metadata.parse_table_properties();
         let column_mapping_mode = column_mapping_mode(&protocol, &table_properties);
 
-        MakePhysical::validate_read_column_mapping(column_mapping_mode, &logical_schema)?;
+        let baseline_schema = column_mapping_mode == ColumnMappingMode::None
+            && is_unannotated_scalar_schema(&logical_schema);
+        if !baseline_schema {
+            MakePhysical::validate_read_column_mapping(column_mapping_mode, &logical_schema)?;
+        }
 
         let mut table_config = Self {
             logical_schema,
@@ -443,19 +473,21 @@ impl TableConfiguration {
             ))
         );
 
-        // Validate schema against protocol features now that we have a TC instance.
-        validate_timestamp_ntz_feature_support(&table_config)?;
-        validate_variant_type_feature_support(&table_config)?;
-        validate_file_type_feature_support(&table_config)?;
-        validate_collations_feature_support(&table_config)?;
-        // Reject corrupt column-default metadata (a non-string `CURRENT_DEFAULT`, or a non-`NULL`
-        // default on a Variant column) and retain whether the validated schema declares any column
-        // defaults.
-        table_config.has_column_with_default =
-            validate_column_defaults_metadata(&table_config.logical_schema)?;
-        // Reject tables with geo-typed columns that don't declare the `geospatial` feature.
-        #[cfg(feature = "geo-type-in-dev")]
-        validate_geospatial_feature_support(&table_config)?;
+        if !baseline_schema {
+            // Validate schema against protocol features now that we have a TC instance.
+            validate_timestamp_ntz_feature_support(&table_config)?;
+            validate_variant_type_feature_support(&table_config)?;
+            validate_file_type_feature_support(&table_config)?;
+            validate_collations_feature_support(&table_config)?;
+            // Reject corrupt column-default metadata (a non-string `CURRENT_DEFAULT`, or a
+            // non-`NULL` default on a Variant column) and retain whether the validated
+            // schema declares any column defaults.
+            table_config.has_column_with_default =
+                validate_column_defaults_metadata(&table_config.logical_schema)?;
+            // Reject tables with geo-typed columns that don't declare the `geospatial` feature.
+            #[cfg(feature = "geo-type-in-dev")]
+            validate_geospatial_feature_support(&table_config)?;
+        }
         validate_iceberg_compat_if_needed(
             &table_config,
             &V2_VALIDATOR,
@@ -655,8 +687,9 @@ impl TableConfiguration {
         variant_min_max: bool,
         #[cfg(feature = "geo-type-in-dev")] geometry_min_max: bool,
     ) -> KernelResult<Option<StatsOutputSchemas>> {
+        let data = self.data_schemas_without_partition_columns();
         let logical = build_stats_schema_for_columns(
-            &self.logical_schema_without_partition_columns(),
+            &data.logical,
             logical_columns,
             variant_min_max,
             #[cfg(feature = "geo-type-in-dev")]
@@ -667,8 +700,14 @@ impl TableConfiguration {
             return Ok(None);
         }
 
+        if Arc::ptr_eq(&data.logical, &data.physical) && logical_columns == physical_columns {
+            return Ok(Some(StatsOutputSchemas {
+                physical: logical.clone(),
+                logical,
+            }));
+        }
         let physical = build_stats_schema_for_columns(
-            &self.physical_data_schema_without_partition_columns(),
+            &data.physical,
             physical_columns,
             variant_min_max,
             #[cfg(feature = "geo-type-in-dev")]
@@ -827,6 +866,16 @@ impl TableConfiguration {
                     physical: physical_schema,
                 };
             }
+            let logical =
+                Arc::new(self.logical_schema.share_selected_fields(|field| {
+                    !partition_columns.contains(field.name().as_str())
+                }));
+            if Arc::ptr_eq(&self.logical_schema, &physical_schema) {
+                return FilteredDataSchemas {
+                    physical: logical.clone(),
+                    logical,
+                };
+            }
             // Partition columns use logical names; translate them before filtering physical fields.
             let physical_partition_columns: HashSet<_> = partition_columns
                 .iter()
@@ -834,9 +883,7 @@ impl TableConfiguration {
                 .map(|field| field.physical_name(self.column_mapping_mode))
                 .collect();
             FilteredDataSchemas {
-                logical: Arc::new(self.logical_schema.share_selected_fields(|field| {
-                    !partition_columns.contains(field.name().as_str())
-                })),
+                logical,
                 physical: Arc::new(physical_schema.share_selected_fields(|field| {
                     !physical_partition_columns.contains(field.name().as_str())
                 })),
@@ -955,10 +1002,8 @@ impl TableConfiguration {
     pub(crate) fn physical_schema(&self) -> SchemaRef {
         self.physical_schema
             .get_or_init(|| {
-                Arc::new(
-                    self.logical_schema
-                        .make_validated_physical(self.column_mapping_mode),
-                )
+                self.logical_schema
+                    .make_validated_physical(self.column_mapping_mode)
             })
             .clone()
     }

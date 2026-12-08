@@ -108,6 +108,7 @@ use url::Url;
 
 mod builder;
 pub mod ir;
+mod listing;
 pub mod proto;
 
 pub use builder::PlanBuilder;
@@ -115,6 +116,7 @@ use bytes::Bytes;
 pub use ir::nodes::{RelationId, RelationRef};
 pub use ir::plan::Plan;
 pub use ir::{IoOperation, Operation};
+pub use listing::FileListing;
 
 use crate::engine_data::TypedGetData as _;
 use crate::expressions::struct_rows::engine_rows;
@@ -235,6 +237,8 @@ pub enum PlanResult {
     Data(Box<dyn KernelResultIterator<Box<dyn EngineData>>>),
     /// A stream of file metadata entries.
     FileMeta(Box<dyn KernelResultIterator<FileMeta>>),
+    /// File metadata with shared directories and URLs resolved only on demand.
+    ListedFiles(FileListing),
     /// A stream of raw byte buffers.
     Bytes(Box<dyn KernelResultIterator<Bytes>>),
     /// Metadata extracted from a Parquet file footer.
@@ -253,12 +257,23 @@ impl PlanResult {
         }
     }
 
-    /// Consumes the PlanResult and extracts the inner iterator of FileMeta (assuming that it is a
-    /// PlanResult::FileMeta variant). Returns an error if the PlanResult is not the expected
-    /// variant.
+    /// Extracts file metadata, resolving compact locations as entries are pulled.
+    /// Returns an error when the result does not contain file metadata.
     pub fn into_file_meta(self) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
         match self {
             Self::FileMeta(iter) => Ok(iter),
+            Self::ListedFiles(iter) => Ok(Box::new(iter.map(|file| file.map(Into::into)))),
+            other => Err(other.type_mismatch("FileMeta")),
+        }
+    }
+
+    /// Extracts a listing while preserving compact paths when the executor supplies them.
+    pub fn into_listed_files(self) -> KernelResult<FileListing> {
+        match self {
+            Self::ListedFiles(iter) => Ok(iter),
+            Self::FileMeta(iter) => Ok(FileListing::from_files(Box::new(
+                iter.map(|file| file.map(Into::into)),
+            ))),
             other => Err(other.type_mismatch("FileMeta")),
         }
     }
@@ -296,6 +311,7 @@ impl PlanResult {
         match self {
             Self::Data(_) => "Data",
             Self::FileMeta(_) => "FileMeta",
+            Self::ListedFiles(_) => "ListedFiles",
             Self::Bytes(_) => "Bytes",
             Self::ParquetFooter(_) => "ParquetFooter",
             Self::Unit => "Unit",
