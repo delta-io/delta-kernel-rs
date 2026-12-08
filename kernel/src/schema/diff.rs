@@ -1,9 +1,11 @@
 //! Schema diffing for Delta Lake schemas.
 //!
 //! [`SchemaDiff`] compares two schemas of a table field by field, through nested structs, arrays,
-//! and maps. A field is the same field before and after if the struct that holds it holds it under
-//! the same physical name ([`StructField::physical_name`], each schema with its own column mapping
-//! mode). Without column mapping, the physical name is the field's name.
+//! and maps. For two schemas in the same column mapping mode, or without column mapping before and
+//! in `name` mode after, a field is the same field before and after if the struct that holds it
+//! holds it under the same physical name ([`StructField::physical_name`], each schema with its own
+//! column mapping mode). Without column mapping, the physical name is the field's name. For the
+//! other pairs of modes, see [`SchemaDiff::try_new`].
 
 // Only tests use some parts of the diff API.
 #![allow(dead_code)]
@@ -130,15 +132,6 @@ pub(crate) enum SchemaDiffError {
         before: i64,
         after: i64,
     },
-    /// A field ID is at a different physical path, under a different parent.
-    #[error(
-        "Field with ID {field_id} moves from '{before_path}' to '{after_path}', a different parent"
-    )]
-    FieldMoved {
-        field_id: i64,
-        before_path: ColumnName,
-        after_path: ColumnName,
-    },
 }
 
 impl From<SchemaDiffError> for KernelError {
@@ -167,7 +160,10 @@ impl SchemaDiff {
     /// How fields are matched depends on the two modes:
     /// - The same mode on both sides: fields are matched by physical name, which without column
     ///   mapping is the field's name. In mode `name` or `id`, the field IDs are also checked
-    ///   against the matching.
+    ///   against the matching: a field ID keeps its physical name, and the field at a physical path
+    ///   keeps its field ID. A field is matched only within a matched parent: if the parent is
+    ///   removed and added, for example because it gets a new ID and physical name, the field is
+    ///   part of the removed and the added parent, even if it keeps its own ID and physical name.
     /// - `None` before and `Name` after: a field's name before is matched with its physical name
     ///   after, because turning on column mapping in `name` mode keeps the names under which the
     ///   data files store the columns.
@@ -177,7 +173,7 @@ impl SchemaDiff {
     /// Each schema is first checked for its own mode invariants, with the same validation that
     /// the schema of every table version passes. Errors come in this order: the schema before is
     /// invalid, the schema after is invalid, then field ID changes, then physical name changes,
-    /// then field moves, each for the first field in the schema before that changes.
+    /// each for the first field in the schema before that changes.
     pub(crate) fn try_new(
         before: &StructType,
         before_mode: ColumnMappingMode,
@@ -292,16 +288,21 @@ enum Matching {
 
 impl Matching {
     fn for_modes(before_mode: ColumnMappingMode, after_mode: ColumnMappingMode) -> Self {
-        use ColumnMappingMode::{Id, Name, None};
         match (before_mode, after_mode) {
             // Within one mode, the data files store a field under the same name before and after.
-            (None, None) | (Name, Name) | (Id, Id)
+            (ColumnMappingMode::None, ColumnMappingMode::None)
+            | (ColumnMappingMode::Name, ColumnMappingMode::Name)
+            | (ColumnMappingMode::Id, ColumnMappingMode::Id)
             // Turning on `name` mode keeps the names as physical names.
-            | (None, Name) => Self::PhysicalName,
+            | (ColumnMappingMode::None, ColumnMappingMode::Name) => Self::PhysicalName,
             // Turning column mapping off, turning it on in `id` mode, or switching between `name`
             // and `id` changes how readers find the columns in the data files. Data files written
             // before may not be readable as the same columns afterwards.
-            (None, Id) | (Name, None) | (Name, Id) | (Id, None) | (Id, Name) => Self::ReplaceAll,
+            (ColumnMappingMode::None, ColumnMappingMode::Id)
+            | (ColumnMappingMode::Name, ColumnMappingMode::None)
+            | (ColumnMappingMode::Name, ColumnMappingMode::Id)
+            | (ColumnMappingMode::Id, ColumnMappingMode::None)
+            | (ColumnMappingMode::Id, ColumnMappingMode::Name) => Self::ReplaceAll,
         }
     }
 }
@@ -377,9 +378,9 @@ impl SchemaWalk {
         before_path: &ColumnName,
         after_path: &ColumnName,
     ) {
-        // The physical names of a struct's fields are unique: without column mapping they are the
-        // field names, which `StructType` keys by, and with it the validator has rejected
-        // duplicates.
+        // The differ relies on the schema validation for unique physical names within a struct, and
+        // a table schema does not contain metadata columns. Without column mapping the physical
+        // names are the field names, which `StructType` keys by.
         let mut unmatched: HashMap<_, _> = after
             .fields()
             .map(|field| (field.physical_name(self.after_mode), field))
@@ -642,6 +643,7 @@ struct IndexedField<'a> {
 }
 
 /// Checks the field IDs of two schemas in the same mode `name` or `id` against the matching by
+/// physical name: the field at a physical path keeps its field ID, then a field ID keeps its
 /// physical name. Both schemas have passed validation for `mode`.
 fn check_field_ids(
     before: &StructType,
@@ -654,42 +656,26 @@ fn check_field_ids(
         .iter()
         .map(|field| (field.physical_path.as_slice(), field))
         .collect();
-    let after_by_id: HashMap<_, _> = after.iter().map(|field| (field.field_id, field)).collect();
-
-    for before in &before {
-        if let Some(after) = after_by_path.get(before.physical_path.as_slice())
-            && after.field_id != before.field_id
-        {
-            return Err(SchemaDiffError::FieldIdChanged {
-                path: after.path.clone(),
-                before: before.field_id,
-                after: after.field_id,
-            });
-        }
+    if let Some((before, after)) = before.iter().find_map(|before| {
+        let after = after_by_path.get(before.physical_path.as_slice())?;
+        (after.field_id != before.field_id).then_some((before, after))
+    }) {
+        return Err(SchemaDiffError::FieldIdChanged {
+            path: after.path.clone(),
+            before: before.field_id,
+            after: after.field_id,
+        });
     }
-    let common: Vec<_> = before
-        .iter()
-        .filter_map(|before| Some((before, *after_by_id.get(&before.field_id)?)))
-        .collect();
-    if let Some((before, after)) = common
-        .iter()
-        .find(|(before, after)| before.physical_name != after.physical_name)
-    {
+    let after_by_id: HashMap<_, _> = after.iter().map(|field| (field.field_id, field)).collect();
+    if let Some((before, after)) = before.iter().find_map(|before| {
+        let after = after_by_id.get(&before.field_id)?;
+        (after.physical_name != before.physical_name).then_some((before, after))
+    }) {
         return Err(SchemaDiffError::PhysicalNameChanged {
             field_id: before.field_id,
             path: after.path.clone(),
             before: before.physical_name.to_string(),
             after: after.physical_name.to_string(),
-        });
-    }
-    if let Some((before, after)) = common
-        .iter()
-        .find(|(before, after)| before.physical_path != after.physical_path)
-    {
-        return Err(SchemaDiffError::FieldMoved {
-            field_id: before.field_id,
-            before_path: before.path.clone(),
-            after_path: after.path.clone(),
         });
     }
     Ok(())
@@ -1785,24 +1771,36 @@ mod tests {
             (create_field_with_id("s1", int_struct("y", 4), true, 1)),
             (create_field_with_id("s2", int_struct("x", 3), true, 2)),
         },
-        (3, "s1.x", "s2.x"),
+        expect(&["s1.y", "s2.x"], &["s1.x", "s2.y"], vec![], false),
     )]
     #[case::into_added_struct(
         schema! { (create_field_with_id("x", DataType::INTEGER, true, 1)) },
         schema! { (create_field_with_id("s", int_struct("x", 1), true, 2)) },
-        (1, "x", "s.x"),
+        expect(&["s"], &["x"], vec![], false),
     )]
     #[case::out_of_removed_struct(
         schema! { (create_field_with_id("s", int_struct("x", 2), true, 1)) },
         schema! { (create_field_with_id("x", DataType::INTEGER, true, 2)) },
-        (2, "s.x", "x"),
+        expect(&["x"], &["s"], vec![], false),
     )]
     #[case::into_array_element(
         schema! { (create_field_with_id("c", int_struct("x", 2), true, 1)) },
         schema! {
             (create_field_with_id("c", ArrayType::new(int_struct("x", 2), true), true, 1)),
         },
-        (2, "c.x", "c.element.x"),
+        expect(
+            &[],
+            &[],
+            vec![(
+                "c",
+                vec![type_changed(
+                    &[],
+                    int_struct("x", 2),
+                    ArrayType::new(int_struct("x", 2), true),
+                )],
+            )],
+            true,
+        ),
     )]
     #[case::swapped_between_map_key_and_value(
         schema! {
@@ -1821,7 +1819,7 @@ mod tests {
                 1,
             )),
         },
-        (2, "m.key.a", "m.value.a"),
+        expect(&["m.key.b", "m.value.a"], &["m.key.a", "m.value.b"], vec![], false),
     )]
     #[case::with_its_subtree_into_added_struct(
         // `y` stays under `x`, and `z` is added under `x`.
@@ -1836,7 +1834,7 @@ mod tests {
                 }, true, 1)),
             }, true, 2)),
         },
-        (1, "x", "s.x"),
+        expect(&["s"], &["x"], vec![], false),
     )]
     #[case::with_its_subtree_out_of_removed_struct(
         // `y` stays under `x`, and `z` is removed from `x`.
@@ -1851,10 +1849,10 @@ mod tests {
         schema! {
             (create_field_with_id("x", int_struct("y", 5), true, 2)),
         },
-        (2, "s.x", "x"),
+        expect(&["x"], &["s"], vec![], false),
     )]
     #[case::only_the_field_whose_own_parent_changed(
-        // `s` and its child `x` keep their IDs; `s` moves into `t`, so `x` keeps its parent.
+        // `s` and its child `x` keep their IDs; `s` moves into `t`, and `x` stays inside `s`.
         schema! {
             (create_field_with_id("s", int_struct("x", 2), true, 1)),
             (create_field_with_id("t", schema! {}, true, 3)),
@@ -1864,32 +1862,21 @@ mod tests {
                 (create_field_with_id("s", int_struct("x", 2), true, 1)),
             }, true, 3)),
         },
-        (1, "s", "t.s"),
+        expect(&["t.s"], &["s"], vec![], false),
     )]
-    fn test_a_moved_field_is_an_error(
+    fn test_a_field_under_another_parent_is_removed_and_added(
         #[case] before: StructType,
         #[case] after: StructType,
-        #[case] expected: (i64, &str, &str),
+        #[case] expected: Expected,
         #[values(ColumnMappingMode::Name, ColumnMappingMode::Id)] mode: ColumnMappingMode,
     ) {
         // GIVEN: schemas in which a column mapping ID is under a different parent after the change
         // WHEN: the schemas are compared
-        let result = SchemaDiff::try_new(&before, mode, &after, mode);
+        let diff = SchemaDiff::try_new(&before, mode, &after, mode).unwrap();
 
-        // THEN: the first moved field in the order of the original schema is reported
-        let (id, before_path, after_path) = expected;
-        match result {
-            Err(SchemaDiffError::FieldMoved {
-                field_id,
-                before_path: actual_before,
-                after_path: actual_after,
-            }) => {
-                assert_eq!(field_id, id);
-                assert_eq!(actual_before, before_path.parse().unwrap());
-                assert_eq!(actual_after, after_path.parse().unwrap());
-            }
-            other => panic!("expected FieldMoved, got {other:?}"),
-        }
+        // THEN: the field keeps no identity across parents: it, or the struct that holds it, is
+        // removed and added, or its parent changes its type
+        assert_diff(&diff, &expected);
     }
 
     fn updates_by_path(diff: &SchemaDiff) -> HashMap<ColumnName, Vec<FieldChangeKind>> {
@@ -1904,6 +1891,32 @@ mod tests {
             (create_field_with_id(first.0, DataType::INTEGER, true, first.1)),
             (create_field_with_id(second.0, DataType::INTEGER, true, second.1)),
         }
+    }
+
+    #[rstest]
+    fn test_a_parent_with_a_new_id_is_replaced_while_its_child_keeps_its_own(
+        #[values(ColumnMappingMode::Name, ColumnMappingMode::Id)] mode: ColumnMappingMode,
+    ) {
+        // GIVEN: an overwrite, as Delta Spark writes it, that gives `s` a new ID and physical
+        // name because `s.y` changes its type, while `s.x` keeps its ID and physical name
+        let before = schema! {
+            (field("s", schema! {
+                (field("x", DataType::INTEGER, 2)),
+                (field("y", DataType::INTEGER, 3)),
+            }, 1)),
+        };
+        let after = schema! {
+            (field("s", schema! {
+                (field("x", DataType::INTEGER, 2)),
+                (field("y", DataType::STRING, 5)),
+            }, 4)),
+        };
+
+        // WHEN: the schemas are compared
+        let diff = SchemaDiff::try_new(&before, mode, &after, mode).unwrap();
+
+        // THEN: `s` is removed and added, with `s.x` inside both, and nothing else changes
+        assert_diff(&diff, &expect(&["s"], &["s"], vec![], false));
     }
 
     #[rstest]
@@ -2151,13 +2164,14 @@ mod tests {
         // WHEN: the schemas are compared
         let result = SchemaDiff::try_new(&before, mode, &after, mode);
 
-        // THEN: the validator rejects the schema that holds them (S3)
+        // THEN: the validator rejects the schema that holds them for the duplicate physical name
         assert_invalid_schema(result, side, "Duplicate `delta.columnMapping.physicalName`");
     }
 
     #[rstest]
     #[case::unknown_column_mapping_key("delta.columnMapping.someFutureKey", false)]
     #[case::parquet_field_id(ColumnMetadataKey::ParquetFieldId.as_ref(), false)]
+    #[case::parquet_field_nested_ids(ColumnMetadataKey::ParquetFieldNestedIds.as_ref(), false)]
     #[case::key_without_the_prefix_dot("delta.columnMappingLike", true)]
     #[case::other_unknown_key("custom.key", true)]
     fn test_metadata_changes_skip_the_reserved_column_mapping_keys(
@@ -2207,7 +2221,7 @@ mod tests {
         // WHEN: the schemas are compared
         let diff = diff_in_id_mode(&before, &after).unwrap();
 
-        // THEN: `path` uses the names after and `before_path` the names before
+        // THEN: `after_path` uses the names after and `before_path` the names before
         let paths_of_updates: Vec<_> = diff
             .updated_fields
             .iter()
@@ -2401,7 +2415,8 @@ mod tests {
         #[case] message: &str,
         #[values(ColumnMappingMode::Name, ColumnMappingMode::Id)] mode: ColumnMappingMode,
     ) {
-        // GIVEN: a schema that breaks S1 or S2, even in a field that exists in it only
+        // GIVEN: a schema in which a field lacks its field ID or physical name, or a field ID
+        // occurs twice, even in a field that exists in that schema only
         // WHEN: the schemas are compared
         let result = SchemaDiff::try_new(&before, mode, &after, mode);
 
@@ -2441,7 +2456,7 @@ mod tests {
     fn test_a_matched_field_with_a_different_field_id_is_an_error(
         #[values(ColumnMappingMode::Name, ColumnMappingMode::Id)] mode: ColumnMappingMode,
     ) {
-        // GIVEN: `a` keeps its physical name `col_1` but gets ID 2 (X2)
+        // GIVEN: `a` keeps its physical name `col_1` but gets ID 2
         let before = schema! { (create_field_with_id("a", DataType::INTEGER, true, 1)) };
         let after = schema! { (mapped_as("a", DataType::INTEGER, 2, "col_1")) };
 
@@ -2488,7 +2503,7 @@ mod tests {
         #[case] physical_names: (&str, &str),
         #[values(ColumnMappingMode::Name, ColumnMappingMode::Id)] mode: ColumnMappingMode,
     ) {
-        // GIVEN: a field that keeps its ID 1 but gets a new physical name (X1)
+        // GIVEN: a field that keeps its ID 1 but gets a new physical name
         let before = StructType::try_new([before]).unwrap();
         let after = StructType::try_new([after]).unwrap();
 
@@ -2511,8 +2526,8 @@ mod tests {
     fn test_a_changed_field_id_is_reported_before_a_changed_physical_name(
         #[values(ColumnMappingMode::Name, ColumnMappingMode::Id)] mode: ColumnMappingMode,
     ) {
-        // GIVEN: `b` keeps its ID and gets a new physical name (X1), and `a`, later in the schema
-        // after the change, keeps its physical name and gets a new ID (X2)
+        // GIVEN: `b` keeps its ID and gets a new physical name, and `a`, later in the schema after
+        // the change, keeps its physical name and gets a new ID
         let before = schema! {
             (create_field_with_id("b", DataType::INTEGER, true, 3)),
             (create_field_with_id("a", DataType::INTEGER, true, 1)),
@@ -2525,7 +2540,7 @@ mod tests {
         // WHEN: the schemas are compared
         let result = SchemaDiff::try_new(&before, mode, &after, mode);
 
-        // THEN: X2 comes first
+        // THEN: the changed field ID (`FieldIdChanged`) is reported first
         assert!(
             matches!(result, Err(SchemaDiffError::FieldIdChanged { .. })),
             "{result:?}"
@@ -2548,7 +2563,7 @@ mod tests {
         // WHEN: the schemas are compared
         let result = SchemaDiff::try_new(&before, mode, &after, mode);
 
-        // THEN: the changed physical name (X1) takes precedence over the move (X3)
+        // THEN: the field ID is rejected for its new physical name
         assert!(
             matches!(
                 result,
@@ -2574,7 +2589,8 @@ mod tests {
         #[case] after: StructType,
         #[case] message: &str,
     ) {
-        // GIVEN: a schema without column mapping, and a schema in `name` mode that breaks S1 or S3
+        // GIVEN: a schema without column mapping, and a schema in `name` mode in which a field
+        // lacks its field ID or two fields share a physical name
         let before = schema! { nullable "a": INTEGER, nullable "b": INTEGER };
 
         // WHEN: the schemas are compared
@@ -2633,7 +2649,7 @@ mod tests {
     #[test]
     fn test_stale_annotations_without_column_mapping_are_accepted() {
         // GIVEN: two schemas without column mapping whose fields carry stale annotations that
-        // would break S2 and X1 with column mapping
+        // would be a duplicate field ID and a changed physical name with column mapping
         let before = schema! {
             (create_field_with_id("a", DataType::INTEGER, true, 1)),
             (create_field_with_id("b", DataType::INTEGER, true, 1)),

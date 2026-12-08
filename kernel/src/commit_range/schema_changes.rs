@@ -15,7 +15,10 @@ use crate::table_features::ColumnMappingMode;
 /// [`SchemaChange::RenameColumn`], the second as a [`SchemaChange::DropColumn`] and a
 /// [`SchemaChange::AddColumn`], even though the schema names the same columns before and after.
 /// On a table that cannot rename columns, a field whose name changes, even if only in case, is
-/// reported as a [`SchemaChange::DropColumn`] and a [`SchemaChange::AddColumn`].
+/// reported as a [`SchemaChange::DropColumn`] and a [`SchemaChange::AddColumn`]. A nested field is
+/// the same field only under the same parent: if a commit replaces a struct, for example by giving
+/// it a new column mapping ID and physical name, the struct is dropped and added with all its
+/// fields, even those that keep their own ID and physical name.
 ///
 /// Some commits change how the table's data files store its columns. After such a commit, data
 /// files written before it may not be readable as the columns of the schema after it, and
@@ -379,6 +382,30 @@ mod tests {
         vec![mapped_array_of_struct("list", 1, vec![mapped_int("y", 2)])],
         vec![rename(&["list", "element", "x"], "y")],
     )]
+    #[case::field_moved_to_another_struct_is_dropped_and_added(
+        vec![mapped_struct("s", 1, vec![mapped_int("x", 3)]), mapped_struct("t", 2, vec![])],
+        vec![mapped_struct("s", 1, vec![]), mapped_struct("t", 2, vec![mapped_int("x", 3)])],
+        vec![drop_column(&["s", "x"]), add(&["t"], mapped_int("x", 3))],
+    )]
+    #[case::replaced_parent_is_dropped_and_added_with_a_child_that_keeps_its_id(
+        vec![mapped_struct("s", 1, vec![mapped_int("x", 2), mapped_int("y", 3)])],
+        vec![mapped_struct("s", 4, vec![
+            mapped_int("x", 2),
+            mapped(StructField::nullable("y", DataType::STRING), 5),
+        ])],
+        vec![
+            drop_column(&["s"]),
+            add(&[], mapped_struct("s", 4, vec![
+                mapped_int("x", 2),
+                mapped(StructField::nullable("y", DataType::STRING), 5),
+            ])),
+        ],
+    )]
+    #[case::field_metadata_change_is_not_reported(
+        vec![mapped_int("a", 1)],
+        vec![mapped_int("a", 1).add_metadata([("comment", "a comment")])],
+        vec![],
+    )]
     fn changes_with_column_mapping(
         #[case] before: Vec<StructField>,
         #[case] after: Vec<StructField>,
@@ -389,26 +416,6 @@ mod tests {
         let after = StructType::try_new(after).unwrap();
         let changes = diff_schemas(&before, mode, &after, mode).unwrap();
         assert_same_changes(&changes, &expected);
-    }
-
-    #[rstest]
-    fn field_moved_to_another_struct_is_an_error(#[values(NAME, ID)] mode: ColumnMappingMode) {
-        // A field that keeps its column mapping ID under another parent breaks an invariant that
-        // Kernel requires of column-mapped schemas.
-        let before = StructType::try_new([
-            mapped_struct("s", 1, vec![mapped_int("x", 3)]),
-            mapped_struct("t", 2, vec![]),
-        ])
-        .unwrap();
-        let after = StructType::try_new([
-            mapped_struct("s", 1, vec![]),
-            mapped_struct("t", 2, vec![mapped_int("x", 3)]),
-        ])
-        .unwrap();
-        assert_result_error_with_message(
-            diff_schemas(&before, mode, &after, mode),
-            "Field with ID 3 moves from 's.x' to 't.x', a different parent",
-        );
     }
 
     #[rstest]
