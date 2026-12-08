@@ -205,26 +205,37 @@ mod tests {
         Ok(())
     }
 
+    const ONE_EIGHT_BYTE_FILE: &str =
+        r#"{"sortedBinBoundaries":[0,8],"fileCounts":[0,1],"totalBytes":[0,8]}"#;
+
     #[rstest]
-    #[case::malformed("malformed")]
+    #[case::malformed("malformed", FileTotals::default())]
     #[case::overflow_across_bins(
-        r#"{"sortedBinBoundaries":[0,8],"fileCounts":[1,1],"totalBytes":[1,9223372036854775807]}"#
+        r#"{"sortedBinBoundaries":[0,8],"fileCounts":[1,1],"totalBytes":[1,9223372036854775807]}"#,
+        FileTotals::default()
     )]
+    #[case::wrong_boundaries(
+        r#"{"sortedBinBoundaries":[0,16],"fileCounts":[1,0],"totalBytes":[4,0]}"#,
+        FileTotals::default()
+    )]
+    #[case::dv_count_exceeds_adds(ONE_EIGHT_BYTE_FILE, FileTotals { count: 2, bytes: 6 })]
+    #[case::dv_bytes_exceed_removes(ONE_EIGHT_BYTE_FILE, FileTotals { count: 1, bytes: 8 })]
     fn invalid_histograms_preserve_the_written_file_metadata(
         #[case] adds: &str,
+        #[case] dv_updates: FileTotals,
     ) -> KernelResult<()> {
         let executor = SyncPlanExecutor::default().get_scoped();
         let plan = PlanBuilder::values(
             schema_ref! { ..(FileMeta::schema_ref().fields()), ..(Histograms::schema_ref().fields()) },
             vec![vec![
                 "memory:///commit.json".into(), 42i64.into(), 7i64.into(), adds.into(),
-                r#"{"sortedBinBoundaries":[0,8],"fileCounts":[0,0],"totalBytes":[0,0]}"#.into(),
+                r#"{"sortedBinBoundaries":[0,8],"fileCounts":[2,0],"totalBytes":[6,0]}"#.into(),
             ]],
         )?.build()?;
         let (file, stats) = read_write_result(
             executor.execute_plan(plan)?.into_data()?,
             &[0, 8],
-            FileTotals::default(),
+            dv_updates,
         )?;
         assert_eq!(
             file,
