@@ -172,12 +172,15 @@ fn assert_full_snapshot_completed(reporter: &CountingReporter) {
 }
 
 #[cfg(feature = "internal-api")]
-#[test]
-fn external_snapshot_hint_api_builds_without_storage_io() -> delta_kernel::Result<()> {
-    let table = TestTableBuilder::new()
-        .with_log_state(LogState::with_latest_version(1))
-        .with_data(1, 1)
-        .build()?;
+#[apply(commit_modes)]
+fn external_snapshot_hint_api_builds_without_storage_io(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
+    let table = txn_mode.build_table(
+        TestTableBuilder::new()
+            .with_log_state(LogState::with_latest_version(1))
+            .with_data(1, 1),
+    )?;
     let (engine, reporter, _guard) = measuring_engine(table.store().clone());
     let snapshot = Snapshot::builder_for(table.table_root()).build(&engine)?;
     let log_paths = snapshot
@@ -220,7 +223,7 @@ fn external_snapshot_hint_api_builds_without_storage_io() -> delta_kernel::Resul
 }
 
 #[cfg(feature = "internal-api")]
-#[rstest]
+#[apply(commit_modes)]
 #[case::commit_only(LogState::with_latest_version(2), false, IncrementalReplay::Disabled)]
 #[case::current_crc(
     LogState::with_latest_version(2).with_crc_at([2]), false, IncrementalReplay::Disabled
@@ -244,6 +247,7 @@ fn external_snapshot_hint_api_builds_without_storage_io() -> delta_kernel::Resul
     false, IncrementalReplay::Disabled
 )]
 fn snapshot_to_hint_round_trip_without_storage_io(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] log_state: LogState,
     #[case] v2_checkpoint: bool,
     #[case] replay: IncrementalReplay,
@@ -254,11 +258,12 @@ fn snapshot_to_hint_round_trip_without_storage_io(
     } else {
         FeatureSet::new()
     };
-    let table = TestTableBuilder::new()
-        .with_log_state(log_state)
-        .with_features(features)
-        .with_data(1, 1)
-        .build()?;
+    let table = txn_mode.build_table(
+        TestTableBuilder::new()
+            .with_log_state(log_state)
+            .with_features(features)
+            .with_data(1, 1),
+    )?;
     let (engine, reporter, _guard) = measuring_engine(table.store().clone());
     let mut builder = Snapshot::builder_for(table.table_root()).with_incremental_crc_replay(replay);
     if historical {
@@ -285,12 +290,15 @@ fn snapshot_to_hint_round_trip_without_storage_io(
 }
 
 #[cfg(feature = "internal-api")]
-#[test]
-fn external_snapshot_hint_accepts_parsed_advanced_crc() -> delta_kernel::Result<()> {
-    let table = TestTableBuilder::new()
-        .with_log_state(LogState::with_latest_version(2).with_crc_at([1]))
-        .with_data(1, 1)
-        .build()?;
+#[apply(commit_modes)]
+fn external_snapshot_hint_accepts_parsed_advanced_crc(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
+    let table = txn_mode.build_table(
+        TestTableBuilder::new()
+            .with_log_state(LogState::with_latest_version(2).with_crc_at([1]))
+            .with_data(1, 1),
+    )?;
     let (engine, reporter, _guard) = measuring_engine(table.store().clone());
     let snapshot = Snapshot::builder_for(table.table_root())
         .with_incremental_crc_replay(IncrementalReplay::Unlimited)
@@ -341,12 +349,15 @@ fn external_snapshot_hint_accepts_parsed_advanced_crc() -> delta_kernel::Result<
     Ok(())
 }
 
-#[test]
-fn incremental_snapshot_build_emits_incremental_completion() -> delta_kernel::Result<()> {
-    let table = TestTableBuilder::new()
-        .with_log_state(LogState::with_latest_version(1))
-        .with_data(1, 1)
-        .build()?;
+#[apply(commit_modes)]
+fn incremental_snapshot_build_emits_incremental_completion(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
+    let table = txn_mode.build_table(
+        TestTableBuilder::new()
+            .with_log_state(LogState::with_latest_version(1))
+            .with_data(1, 1),
+    )?;
     let (engine, reporter, _guard) = measuring_engine(table.store().clone());
     let base = Snapshot::builder_for(table.table_root())
         .at_version(0)
@@ -373,12 +384,15 @@ fn incremental_snapshot_build_emits_incremental_completion() -> delta_kernel::Re
 /// A snapshot built from two JSON commits -- no checkpoint, no CRC, no compaction --
 /// reports exactly the commit file count and triggers one JSON read call covering all
 /// commit files.
-#[test]
-fn delta_only_snapshot_emits_expected_metrics() -> delta_kernel::Result<()> {
-    let table = TestTableBuilder::new()
-        .with_log_state(LogState::with_latest_version(1))
-        .with_data(1, 1)
-        .build()?;
+#[apply(commit_modes)]
+fn delta_only_snapshot_emits_expected_metrics(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
+    let table = txn_mode.build_table(
+        TestTableBuilder::new()
+            .with_log_state(LogState::with_latest_version(1))
+            .with_data(1, 1),
+    )?;
 
     let (engine, reporter, _guard) = measuring_engine(table.store().clone());
     let _snap = Snapshot::builder_for(table.table_root()).build(&engine)?;
@@ -408,14 +422,16 @@ fn delta_only_snapshot_emits_expected_metrics() -> delta_kernel::Result<()> {
 /// After a v1 parquet checkpoint is written at version 1 and a further commit is added,
 /// a fresh snapshot sees one checkpoint file, one tail commit, and performs a single
 /// parquet read (checkpoint) plus a single JSON read (tail commit).
-#[test]
-fn snapshot_with_v1_checkpoint_and_tail_commit_emits_expected_metrics() -> delta_kernel::Result<()>
-{
-    let table = TestTableBuilder::new()
-        .with_log_state(LogState::with_latest_version(2).with_checkpoint_at([1]))
-        .with_schema(simple_schema())
-        .with_data(1, 1)
-        .build()?;
+#[apply(commit_modes)]
+fn snapshot_with_v1_checkpoint_and_tail_commit_emits_expected_metrics(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
+    let table = txn_mode.build_table(
+        TestTableBuilder::new()
+            .with_log_state(LogState::with_latest_version(2).with_checkpoint_at([1]))
+            .with_schema(simple_schema())
+            .with_data(1, 1),
+    )?;
 
     let (measure_engine, reporter, _guard) = measuring_engine(table.store().clone());
     let _snap = Snapshot::builder_for(table.table_root()).build(&measure_engine)?;
@@ -444,13 +460,16 @@ fn snapshot_with_v1_checkpoint_and_tail_commit_emits_expected_metrics() -> delta
 /// When the latest version has a checkpoint and no subsequent commits exist, the snapshot
 /// has zero commit files and the JSON handler is called with an empty file list.
 /// read_commit_actions always invokes read_json_files even for an empty commit cover.
-#[test]
-fn snapshot_at_checkpoint_tip_emits_expected_metrics() -> delta_kernel::Result<()> {
-    let table = TestTableBuilder::new()
-        .with_log_state(LogState::with_latest_version(1).with_checkpoint_at([1]))
-        .with_schema(simple_schema())
-        .with_data(1, 1)
-        .build()?;
+#[apply(commit_modes)]
+fn snapshot_at_checkpoint_tip_emits_expected_metrics(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
+    let table = txn_mode.build_table(
+        TestTableBuilder::new()
+            .with_log_state(LogState::with_latest_version(1).with_checkpoint_at([1]))
+            .with_schema(simple_schema())
+            .with_data(1, 1),
+    )?;
 
     let (measure_engine, reporter, _guard) = measuring_engine(table.store().clone());
     let _snap = Snapshot::builder_for(table.table_root()).build(&measure_engine)?;
@@ -480,11 +499,12 @@ fn snapshot_at_checkpoint_tip_emits_expected_metrics() -> delta_kernel::Result<(
 async fn snapshot_with_log_compaction_emits_expected_metrics(
     txn_mode: CommitMode<impl TransactionTestHelper>,
 ) -> delta_kernel::Result<()> {
-    let table = TestTableBuilder::new()
-        .with_log_state(LogState::with_latest_version(2).with_compaction_ranges([(0, 2)]))
-        .with_schema(simple_schema())
-        .with_data(1, 1)
-        .build()?;
+    let table = txn_mode.build_table(
+        TestTableBuilder::new()
+            .with_log_state(LogState::with_latest_version(2).with_compaction_ranges([(0, 2)]))
+            .with_schema(simple_schema())
+            .with_data(1, 1),
+    )?;
     let store = table.store().clone();
     let table_url = Url::parse(table.table_root()).unwrap();
     let setup_engine = Arc::new(DefaultEngineBuilder::new(store.clone()).build());
@@ -568,9 +588,6 @@ async fn snapshot_with_crc_at_target_version_skips_json_replay() -> delta_kernel
 ///
 /// Reading only the tail (not the first commit) is the regression guard: a full-log replay under
 /// `Disabled` would read v0 too.
-///
-/// `write_checksum` needs stats from a post-commit snapshot, so this uses `create_table` ->
-/// `post_commit_snapshot` -> `write_checksum` to write the CRC at v0.
 #[apply(commit_modes)]
 #[case::disabled(IncrementalReplay::Disabled, None)]
 #[case::unlimited(IncrementalReplay::Unlimited, Some(2))]
@@ -583,39 +600,25 @@ async fn crc_at_prior_version_roots_replay_at_crc_for_both_modes(
     let (_temp_dir, table_path, setup_engine) = test_table_setup_mt()?;
     let table_url = delta_kernel::try_parse_uri(&table_path)?;
 
-    // commit 0: create table, then write its CRC (write_checksum needs the post-commit CRC).
-    let create_committed = create_table(&table_path, simple_schema(), "Test/1.0", true)
+    // Write the only on-disk CRC at version zero.
+    let mut snap = create_table(&table_path, simple_schema(), "Test/1.0", true)
         .build_in(
             &txn_mode,
             setup_engine.as_ref(),
             Box::new(FileSystemCommitter::new()),
         )?
-        .commit_in(&txn_mode, setup_engine.as_ref())?
-        .unwrap_committed();
-    create_committed
-        .post_commit_snapshot()
-        .expect("post-commit snapshot")
-        .clone()
-        .write_checksum(setup_engine.as_ref())?;
+        .commit_and_load(&txn_mode, setup_engine.as_ref())?;
+    snap.write_checksum(setup_engine.as_ref())?;
 
     // commits 1 and 2: pure Add actions, no Protocol/Metadata changes
-    let mut snap = create_committed
-        .post_commit_snapshot()
-        .expect("post-commit snapshot")
-        .clone();
     for val in [1i32, 2] {
-        let c = txn_mode
-            .insert_data(
+        snap = txn_mode
+            .insert_data_and_load(
                 snap,
                 &setup_engine,
                 vec![Arc::new(Int32Array::from(vec![val]))],
             )
-            .await?
-            .unwrap_committed();
-        snap = c
-            .post_commit_snapshot()
-            .expect("post-commit snapshot")
-            .clone();
+            .await?;
     }
 
     // Measurement: build the snapshot at latest (v2); the CRC is at v0, two versions behind.
@@ -649,13 +652,16 @@ async fn crc_at_prior_version_roots_replay_at_crc_for_both_modes(
 /// Checkpoint at v1 plus 3 additional commits (v2, v3, v4) verifies that all tail commits
 /// are read in a single JSON call and both byte counters are non-zero. The specific counts
 /// here reflect this table's setup: checkpoint at v1, three tail commits.
-#[test]
-fn checkpoint_with_multiple_tail_commits_emits_expected_metrics() -> delta_kernel::Result<()> {
-    let table = TestTableBuilder::new()
-        .with_log_state(LogState::with_latest_version(4).with_checkpoint_at([1]))
-        .with_schema(simple_schema())
-        .with_data(1, 1)
-        .build()?;
+#[apply(commit_modes)]
+fn checkpoint_with_multiple_tail_commits_emits_expected_metrics(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
+    let table = txn_mode.build_table(
+        TestTableBuilder::new()
+            .with_log_state(LogState::with_latest_version(4).with_checkpoint_at([1]))
+            .with_schema(simple_schema())
+            .with_data(1, 1),
+    )?;
 
     let (measure_engine, reporter, _guard) = measuring_engine(table.store().clone());
     let _snap = Snapshot::builder_for(table.table_root()).build(&measure_engine)?;
@@ -686,13 +692,15 @@ fn checkpoint_with_multiple_tail_commits_emits_expected_metrics() -> delta_kerne
 ///
 /// The specific count (`json_read_calls = 1`) reflects this test's table: 2 commits, no
 /// checkpoint, no CRC. Tables with different log structures will produce different counts.
-#[test]
-fn get_domain_metadata_when_no_latest_crc_incurs_additional_log_replay() -> delta_kernel::Result<()>
-{
-    let table = TestTableBuilder::new()
-        .with_log_state(LogState::with_latest_version(1))
-        .with_data(1, 1)
-        .build()?;
+#[apply(commit_modes)]
+fn get_domain_metadata_when_no_latest_crc_incurs_additional_log_replay(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
+    let table = txn_mode.build_table(
+        TestTableBuilder::new()
+            .with_log_state(LogState::with_latest_version(1))
+            .with_data(1, 1),
+    )?;
 
     let (engine, reporter, _guard) = measuring_engine(table.store().clone());
     let snap = Snapshot::builder_for(table.table_root()).build(&engine)?;
@@ -733,16 +741,14 @@ async fn setup_table_with_dms_and_set_txns<M: TransactionTestHelper>(
         .with_table_properties(properties)
         .with_data_layout(DataLayout::clustered(["id"]))
         .build_in(txn_mode, engine.as_ref(), committer())?
-        .commit_in(txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+        .commit_and_load(txn_mode, engine.as_ref())?;
 
     let snap_v1 = snap_v0
         .update_table(UpdateTableOperation::Write, "test-engine", true)
         .with_domain_metadata("myapp.config".to_string(), "v1".to_string())
         .with_transaction_id("my-app", 1)
         .build_in(txn_mode, engine.as_ref(), committer())?
-        .commit_in(txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+        .commit_and_load(txn_mode, engine.as_ref())?;
 
     if write_crc {
         snap_v1.write_checksum(engine.as_ref())?;
@@ -766,10 +772,14 @@ async fn write_transaction_loads_domain_metadata_internally(
 
     // Isolate the transaction's internal loads from the snapshot build.
     reporter.reset();
-    txn_mode
+    let committed = txn_mode
         .insert_data(snap, &engine, vec![Arc::new(Int32Array::from(vec![1]))])
         .await?
-        .unwrap_post_commit_snapshot();
+        .unwrap_committed();
+    assert_eq!(
+        committed.post_commit_snapshot().is_none(),
+        txn_mode.uses_relations()
+    );
 
     // Clustering domain (creating the transaction) + row-tracking domain (committing the append).
     assert_eq!(reporter.domain_metadata_loads.get(), 2);

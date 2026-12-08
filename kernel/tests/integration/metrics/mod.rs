@@ -57,8 +57,7 @@ fn simple_schema() -> SchemaRef {
     schema_ref! { nullable "id": INTEGER }
 }
 
-/// Insert `count` rows (starting from `start_val`) into an existing table, using
-/// `post_commit_snapshot` to chain snapshots instead of rebuilding from scratch.
+/// Inserts the consecutive values starting at `start_val` into the table.
 async fn insert_rows<M: TransactionTestHelper>(
     txn_mode: &CommitMode<M>,
     table_url: &Url,
@@ -72,14 +71,9 @@ async fn insert_rows<M: TransactionTestHelper>(
 ) -> delta_kernel::Result<()> {
     let mut snap = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
     for val in start_val..(start_val + count) {
-        let committed = txn_mode
-            .insert_data(snap, engine, vec![Arc::new(Int32Array::from(vec![val]))])
-            .await?
-            .unwrap_committed();
-        snap = committed
-            .post_commit_snapshot()
-            .expect("post-commit snapshot")
-            .clone();
+        snap = txn_mode
+            .insert_data_and_load(snap, engine, vec![Arc::new(Int32Array::from(vec![val]))])
+            .await?;
     }
     Ok(())
 }

@@ -1392,8 +1392,7 @@ impl TestTableBuilder {
                 engine.as_ref(),
                 Box::new(FileSystemCommitter::new()),
             )?
-            .commit_in(&txn_mode, engine.as_ref())?
-            .unwrap_post_commit_snapshot();
+            .commit_and_load(&txn_mode, engine.as_ref())?;
 
         let crcs_at = self.log_state.crcs_at();
         if crcs_at.contains(&0) {
@@ -1578,9 +1577,7 @@ async fn write_data_commit<E: TaskExecutor>(
         txn.add_files_in(txn_mode, add_files)?;
     }
 
-    Ok(txn
-        .commit_in(txn_mode, engine)?
-        .unwrap_post_commit_snapshot())
+    Ok(txn.commit_and_load(txn_mode, engine)?)
 }
 
 /// Generate a single column of data based on its Arrow type.

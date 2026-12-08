@@ -318,9 +318,7 @@ async fn test_file_rewrite_validates_explicit_data_change(
         Some(3),
     )])?;
     setup_txn.add_files_in(&txn_mode, existing_file)?;
-    let before = setup_txn
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+    let before = setup_txn.commit_and_load(&txn_mode, engine.as_ref())?;
 
     let schema_change = schema_change_operation.is_some();
     let operation = schema_change_operation.unwrap_or(UpdateTableOperation::Write);
@@ -385,9 +383,11 @@ async fn test_file_rewrite_validates_explicit_data_change(
         assert_eq!(fresh.version(), before.version());
         assert_eq!(fresh.schema(), before.schema());
     } else {
-        let post = commit_result?.unwrap_post_commit_snapshot();
+        let committed = commit_result?.unwrap_committed();
+        let post = committed.post_commit_snapshot();
+        assert_eq!(post.is_none(), txn_mode.uses_relations());
         let fresh = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
-        for snapshot in [post, fresh] {
+        for snapshot in post.cloned().into_iter().chain([fresh]) {
             assert_eq!(snapshot.version(), 2);
             assert_eq!(snapshot.schema().contains("added"), schema_change);
             let mut active_files = 0;

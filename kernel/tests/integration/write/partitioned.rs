@@ -1017,8 +1017,7 @@ fn create_interval_partitioned_table<M: TransactionTestHelper>(
         .with_data_layout(DataLayout::partitioned(["period"]))
         .with_table_properties(properties)
         .build_in(txn_mode, engine, Box::new(FileSystemCommitter::new()))?
-        .commit_in(txn_mode, engine)?
-        .unwrap_post_commit_snapshot();
+        .commit_and_load(txn_mode, engine)?;
     Ok(snapshot)
 }
 
@@ -1385,9 +1384,7 @@ async fn test_materialize_partition_columns_e2e(
             .await?;
         txn.add_files_in(&txn_mode, add)?;
     }
-    let snapshot = txn
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+    let snapshot = txn.commit_and_load(&txn_mode, engine.as_ref())?;
 
     // ===== Verify the materialized partition columns from parquet =====
     let logical_schema = snapshot.schema();

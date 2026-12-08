@@ -238,8 +238,7 @@ async fn create_fixture<M: TransactionTestHelper>(
     let mut snapshot = create_table(table_path, fixture.schema.clone(), "collation-test", false)
         .with_table_properties(properties.iter().copied())
         .build_in(txn_mode, engine, committer())?
-        .commit_in(txn_mode, engine)?
-        .unwrap_post_commit_snapshot();
+        .commit_and_load(txn_mode, engine)?;
     for (batch, collation_stats) in &fixture.files {
         snapshot = txn_mode
             .write_batch_to_table(&snapshot, engine, batch.clone(), HashMap::new())

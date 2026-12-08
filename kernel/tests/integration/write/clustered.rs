@@ -402,8 +402,7 @@ async fn write_new_files_to_clustered_table<M: TransactionTestHelper>(
             engine.as_ref(),
             Box::new(FileSystemCommitter::new()),
         )?
-        .commit_in(txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+        .commit_and_load(txn_mode, engine.as_ref())?;
 
     let txn = snapshot
         .update_table(UpdateTableOperation::Write, "Test/1.0", true)
@@ -671,9 +670,7 @@ fn test_add_file_clustering_provider_on_unclustered_table(
             .commit_in(&txn_mode, engine.as_ref())
             .map(|result| result.unwrap_committed().commit_version())
     } else {
-        let snapshot = create
-            .commit_in(&txn_mode, engine.as_ref())?
-            .unwrap_post_commit_snapshot();
+        let snapshot = create.commit_and_load(&txn_mode, engine.as_ref())?;
         let mut txn = snapshot
             .update_table(UpdateTableOperation::Write, "Test/1.0", true)
             .build_in(

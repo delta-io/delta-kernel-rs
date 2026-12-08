@@ -95,18 +95,6 @@ fn test_create_table_ict(
         .commit_in(&txn_mode, engine.as_ref())?
         .unwrap_committed();
 
-    // Verify via post-commit snapshot (reads ICT from in-memory CRC delta)
-    let post_snapshot = committed
-        .post_commit_snapshot()
-        .expect("should have snapshot");
-    let post_ict = assert_ict_state(
-        post_snapshot,
-        engine.as_ref(),
-        expect_ict_feature_supported,
-        expect_ict_enabled,
-        test_start_ms,
-    )?;
-
     // Verify via fresh snapshot loaded from disk (reads ICT from commit JSON)
     let disk_snapshot = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
     let disk_ict = assert_ict_state(
@@ -117,10 +105,24 @@ fn test_create_table_ict(
         test_start_ms,
     )?;
 
-    assert_eq!(
-        post_ict, disk_ict,
-        "post-commit and disk ICT values should match"
-    );
+    if txn_mode.uses_relations() {
+        assert!(committed.post_commit_snapshot().is_none());
+    } else {
+        // The imperative snapshot reads ICT from the in-memory CRC delta.
+        let post_ict = assert_ict_state(
+            committed
+                .post_commit_snapshot()
+                .expect("post-commit snapshot"),
+            engine.as_ref(),
+            expect_ict_feature_supported,
+            expect_ict_enabled,
+            test_start_ms,
+        )?;
+        assert_eq!(
+            post_ict, disk_ict,
+            "post-commit and disk ICT values should match"
+        );
+    }
 
     Ok(())
 }

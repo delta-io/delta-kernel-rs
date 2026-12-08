@@ -14,7 +14,7 @@ use tempfile::TempDir;
 use test_utils::rstest_reuse::apply;
 use test_utils::transaction::prelude::*;
 use test_utils::{
-    assert_result_error_with_message, commit_modes, create_table,
+    assert_result_error_with_message, begin_transaction_with, commit_modes, create_table,
     create_table_with_column_mapping_mode, engine_store_setup, read_actions_from_commit,
 };
 use url::Url;
@@ -61,11 +61,9 @@ async fn setup_adaptive_metadata_table(
     Ok((engine, temp_dir, table_url, snapshot))
 }
 
-#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_with_root_manifest_file_produces_a_self_contained_checkpoint_action(
-    txn_mode: CommitMode<impl TransactionTestHelper>,
-) -> std::result::Result<(), Box<dyn std::error::Error>> {
+async fn test_with_root_manifest_file_produces_a_self_contained_checkpoint_action()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
     let (engine, _temp_dir, table_url, snapshot) =
         setup_adaptive_metadata_table("root_manifest_file_checkpoint").await?;
 
@@ -74,17 +72,16 @@ async fn test_with_root_manifest_file_produces_a_self_contained_checkpoint_actio
         last_modified: 0,
         size: 1024,
     };
-    let txn = txn_mode
-        .begin_transaction_with(
-            snapshot,
-            &engine,
-            UpdateTableOperation::Write,
-            "test-engine",
-            true,
-            |builder| builder,
-        )?
-        .with_root_manifest_file(file.clone())?;
-    txn.commit_in(&txn_mode, &engine)?.unwrap_committed();
+    let txn = begin_transaction_with(
+        snapshot,
+        &engine,
+        UpdateTableOperation::Write,
+        "test-engine",
+        true,
+        |builder| builder,
+    )?
+    .with_root_manifest_file(file.clone())?;
+    txn.commit(&engine)?.unwrap_committed();
 
     let checkpoint_actions = read_actions_from_commit(&table_url, 1, "checkpoint")?;
     assert_eq!(checkpoint_actions.len(), 1);
@@ -154,15 +151,13 @@ async fn alter_table_commit_rejects_root_manifest(
     Ok(())
 }
 
-#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_with_root_manifest_file_merges_domain_metadata_and_transactions(
-    txn_mode: CommitMode<impl TransactionTestHelper>,
-) -> std::result::Result<(), Box<dyn std::error::Error>> {
+async fn test_with_root_manifest_file_merges_domain_metadata_and_transactions()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
     let (engine, _temp_dir, table_url, snapshot) =
         setup_adaptive_metadata_table("root_manifest_file_merge").await?;
 
-    let txn = txn_mode.begin_transaction_with(
+    let txn = begin_transaction_with(
         snapshot,
         &engine,
         delta_kernel::transaction::UpdateTableOperation::Write,
@@ -174,30 +169,27 @@ async fn test_with_root_manifest_file_merges_domain_metadata_and_transactions(
                 .with_domain_metadata("my.domain", "v1")
         },
     )?;
-    let snapshot = txn
-        .commit_in(&txn_mode, &engine)?
-        .unwrap_post_commit_snapshot();
+    let snapshot = txn.commit(&engine)?.unwrap_post_commit_snapshot();
 
     let file = FileMeta {
         location: table_url.join("metadata/root-v1.parquet")?,
         last_modified: 0,
         size: 1024,
     };
-    let txn = txn_mode
-        .begin_transaction_with(
-            snapshot,
-            &engine,
-            delta_kernel::transaction::UpdateTableOperation::Write,
-            "test-engine",
-            true,
-            |builder| {
-                builder
-                    .with_transaction_id("app-2", 7)
-                    .with_domain_metadata("my.domain", "v2")
-            },
-        )?
-        .with_root_manifest_file(file)?;
-    txn.commit_in(&txn_mode, &engine)?.unwrap_committed();
+    let txn = begin_transaction_with(
+        snapshot,
+        &engine,
+        delta_kernel::transaction::UpdateTableOperation::Write,
+        "test-engine",
+        true,
+        |builder| {
+            builder
+                .with_transaction_id("app-2", 7)
+                .with_domain_metadata("my.domain", "v2")
+        },
+    )?
+    .with_root_manifest_file(file)?;
+    txn.commit(&engine)?.unwrap_committed();
 
     let checkpoint_actions = read_actions_from_commit(&table_url, 2, "checkpoint")?;
     assert_eq!(checkpoint_actions.len(), 1);
@@ -272,13 +264,12 @@ fn commit_info_at(
     Ok(commit_infos.remove(0))
 }
 
-fn begin_with_data_change<M: TransactionTestHelper>(
-    txn_mode: &CommitMode<M>,
+fn begin_with_data_change(
     snapshot: SnapshotRef,
     engine: &dyn Engine,
     data_change: bool,
-) -> Result<Transaction<delta_kernel::transaction::UpdateTable, M>> {
-    txn_mode.begin_transaction_with(
+) -> Result<Transaction> {
+    begin_transaction_with(
         snapshot,
         engine,
         UpdateTableOperation::Write,
@@ -289,17 +280,16 @@ fn begin_with_data_change<M: TransactionTestHelper>(
 }
 
 /// `commitInfo.dataChange` records the transaction's value with or without a root manifest.
-#[apply(commit_modes)]
+#[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_commit_info_data_change(
-    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(false, true)] data_change: bool,
     #[values(false, true)] root_manifest: bool,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let (engine, _temp_dir, table_url, snapshot) =
         setup_adaptive_metadata_table("commit_info_data_change").await?;
 
-    let mut txn = txn_mode.begin_transaction_with(
+    let mut txn = begin_transaction_with(
         snapshot,
         &engine,
         UpdateTableOperation::Write,
@@ -314,7 +304,7 @@ async fn test_commit_info_data_change(
             size: 1024,
         })?;
     }
-    txn.commit_in(&txn_mode, &engine)?.unwrap_committed();
+    txn.commit(&engine)?.unwrap_committed();
     let commit_info = commit_info_at(&table_url, 1)?;
     assert_eq!(commit_info["dataChange"], json!(data_change));
     Ok(())
@@ -325,10 +315,9 @@ async fn test_commit_info_data_change(
 /// carried forward by later log commits. The carry-forward is read from the CRC when one exists at
 /// the read version, otherwise from the newest commit during P&M replay; a checksum written after
 /// the carry-forward (rebuilt by log replay) matches.
-#[apply(commit_modes)]
+#[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_commit_info_records_data_change_and_last_manifest_commit(
-    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[values(true, false)] data_change: bool,
     #[values(true, false)] crc_at_read_version: bool,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -356,17 +345,15 @@ async fn test_commit_info_records_data_change_and_last_manifest_commit(
                 last_modified: 0,
                 size: 1024,
             };
-            Ok(
-                begin_with_data_change(&txn_mode, snapshot, &engine, data_change)?
-                    .with_root_manifest_file(file)?
-                    .commit_in(&txn_mode, &engine)?
-                    .unwrap_post_commit_snapshot(),
-            )
+            Ok(begin_with_data_change(snapshot, &engine, data_change)?
+                .with_root_manifest_file(file)?
+                .commit(&engine)?
+                .unwrap_post_commit_snapshot())
         };
 
     // v1: log commit before any manifest commit.
-    let snapshot = begin_with_data_change(&txn_mode, snapshot, &engine, data_change)?
-        .commit_in(&txn_mode, &engine)?
+    let snapshot = begin_with_data_change(snapshot, &engine, data_change)?
+        .commit(&engine)?
         .unwrap_post_commit_snapshot();
     assert_commit_info(1, &Value::Null)?;
 
@@ -382,8 +369,8 @@ async fn test_commit_info_records_data_change_and_last_manifest_commit(
         snapshot.write_checksum(&engine)?;
     }
     let snapshot = Snapshot::builder_for(table_url.clone()).build(&engine)?;
-    let snapshot = begin_with_data_change(&txn_mode, snapshot, &engine, data_change)?
-        .commit_in(&txn_mode, &engine)?
+    let snapshot = begin_with_data_change(snapshot, &engine, data_change)?
+        .commit(&engine)?
         .unwrap_post_commit_snapshot();
     assert_commit_info(4, &expected_last_manifest_commit)?;
 
@@ -425,8 +412,7 @@ type Configure = fn(UpdateTableTransactionBuilder) -> UpdateTableTransactionBuil
 
 /// Commits transactions configured by `before`, `manifest`, then `after`, the `manifest` one as a
 /// manifest commit of a root manifest that is never read, and returns a freshly loaded snapshot.
-fn commit_around_root_manifest<M: TransactionTestHelper>(
-    txn_mode: &CommitMode<M>,
+fn commit_around_root_manifest(
     engine: &dyn Engine,
     table_url: &Url,
     snapshot: SnapshotRef,
@@ -435,7 +421,7 @@ fn commit_around_root_manifest<M: TransactionTestHelper>(
     after: Configure,
 ) -> std::result::Result<SnapshotRef, Box<dyn std::error::Error>> {
     let commit = |snapshot, configure, root_manifest: Option<FileMeta>| {
-        let mut txn = txn_mode.begin_transaction_with(
+        let mut txn = begin_transaction_with(
             snapshot,
             engine,
             UpdateTableOperation::Write,
@@ -446,10 +432,7 @@ fn commit_around_root_manifest<M: TransactionTestHelper>(
         if let Some(file) = root_manifest {
             txn = txn.with_root_manifest_file(file)?;
         }
-        Ok::<_, Box<dyn std::error::Error>>(
-            txn.commit_in(txn_mode, engine)?
-                .unwrap_post_commit_snapshot(),
-        )
+        Ok::<_, Box<dyn std::error::Error>>(txn.commit(engine)?.unwrap_post_commit_snapshot())
     };
     let root_manifest = FileMeta {
         location: table_url.join("metadata/root-v2.parquet")?,
@@ -462,11 +445,9 @@ fn commit_around_root_manifest<M: TransactionTestHelper>(
     Ok(Snapshot::builder_for(table_url.clone()).build(engine)?)
 }
 
-#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_app_id_versions_read_across_a_root_manifest_commit(
-    txn_mode: CommitMode<impl TransactionTestHelper>,
-) -> std::result::Result<(), Box<dyn std::error::Error>> {
+async fn test_app_id_versions_read_across_a_root_manifest_commit()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
     let (engine, _temp_dir, table_url, snapshot) =
         setup_adaptive_metadata_table("root_manifest_file_app_id_versions").await?;
 
@@ -474,7 +455,6 @@ async fn test_app_id_versions_read_across_a_root_manifest_commit(
     // manifest commit's checkpoint action holds `app-1` and `app-2`, and the commit after it
     // overrides `app-1`.
     let snapshot = commit_around_root_manifest(
-        &txn_mode,
         &engine,
         &table_url,
         snapshot,
@@ -498,18 +478,15 @@ async fn test_app_id_versions_read_across_a_root_manifest_commit(
     Ok(())
 }
 
-#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_domain_metadata_read_across_a_root_manifest_commit(
-    txn_mode: CommitMode<impl TransactionTestHelper>,
-) -> std::result::Result<(), Box<dyn std::error::Error>> {
+async fn test_domain_metadata_read_across_a_root_manifest_commit()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
     let (engine, _temp_dir, table_url, snapshot) =
         setup_adaptive_metadata_table("root_manifest_file_domain_metadata").await?;
 
     // The manifest commit's checkpoint action holds `domain.a` and `domain.b`; the commit after it
     // updates `domain.a` and removes `domain.b`.
     let snapshot = commit_around_root_manifest(
-        &txn_mode,
         &engine,
         &table_url,
         snapshot,

@@ -403,8 +403,7 @@ async fn test_builder_domain_metadata_with_late_operation(
             true,
             |builder| builder.with_domain_metadata("app.other", "original"),
         )?
-        .commit_in(&txn_mode, &engine)?
-        .unwrap_post_commit_snapshot();
+        .commit_and_load(&txn_mode, &engine)?;
     let transaction = txn_mode.begin_transaction_with(
         snapshot.clone(),
         &engine,
@@ -418,9 +417,8 @@ async fn test_builder_domain_metadata_with_late_operation(
     } else {
         transaction.with_domain_metadata(late_domain.to_string(), "late".to_string())
     };
-    let result = transaction.commit_in(&txn_mode, &engine);
-
     if late_domain == "app.config" {
+        let result = transaction.commit_in(&txn_mode, &engine);
         assert_result_error_with_message(result, "already specified in this transaction");
         let latest = Snapshot::builder_for(table_url).build(&engine)?;
         assert_eq!(latest.version(), snapshot.version());
@@ -436,7 +434,7 @@ async fn test_builder_domain_metadata_with_late_operation(
             Some("original")
         );
     } else {
-        let latest = result?.unwrap_post_commit_snapshot();
+        let latest = transaction.commit_and_load(&txn_mode, &engine)?;
         assert_eq!(latest.version(), snapshot.version() + 1);
         assert_eq!(
             latest

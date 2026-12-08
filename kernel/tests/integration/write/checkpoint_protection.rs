@@ -37,9 +37,7 @@ async fn checkpoint_protection_allows_writes(
     let context = txn.write_state()?.write_context_builder().build()?;
     let data = ArrowEngineData::new(simple_id_batch(&schema, vec![1, 2, 3]));
     txn.add_files_in(&txn_mode, engine.write_parquet(&data, &context).await?)?;
-    let committed = txn
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+    let committed = txn.commit_and_load(&txn_mode, engine.as_ref())?;
     let (_, checkpointed) = committed.checkpoint(engine.as_ref(), None /* spec */)?;
     checkpointed.write_checksum(engine.as_ref())?;
     test_read(&data, &table_url, engine.clone())?;

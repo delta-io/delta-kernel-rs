@@ -1349,10 +1349,11 @@ impl Committer for TestCatalogCommitter {
     #[cfg(feature = "declarative-plans")]
     fn commit_declarative(
         &self,
+        executor: &dyn delta_kernel::plans::ScopedPlanExecutor,
+        actions: Box<dyn Iterator<Item = delta_kernel::plans::RelationRef> + '_>,
         metadata: CommitMetadata,
-        write: delta_kernel::committer::CommitFileWriter<'_>,
     ) -> KernelResult<CommitResponse> {
-        FileSystemCommitter::new().commit_declarative(metadata, write)
+        FileSystemCommitter::new().commit_declarative(executor, actions, metadata)
     }
 
     fn is_catalog_committer(&self) -> bool {

@@ -172,9 +172,7 @@ async fn write_state_and_commits_require_ack_only_on_tables_with_constraints(
         let mut seed_txn = build_write_txn(&txn_mode, &snapshot, engine.as_ref())?;
         seed_txn.ack_check_constraints();
         stage_one_file(&txn_mode, &mut seed_txn)?;
-        snapshot = seed_txn
-            .commit_in(&txn_mode, engine.as_ref())?
-            .unwrap_post_commit_snapshot();
+        snapshot = seed_txn.commit_and_load(&txn_mode, engine.as_ref())?;
     }
 
     let mut txn = build_write_txn(&txn_mode, &snapshot, engine.as_ref())?;
@@ -263,9 +261,7 @@ async fn alter_table_commit_succeeds_only_with_ack_and_keeps_constraints(
     }
 
     txn.ack_check_constraints();
-    let altered = txn
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+    let altered = txn.commit_and_load(&txn_mode, engine.as_ref())?;
     let from_altered = constraint_pairs(altered.check_constraints());
     assert_eq!(from_altered, POSITIVE_AMOUNT);
     Ok(())

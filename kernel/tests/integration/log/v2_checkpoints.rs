@@ -16,7 +16,6 @@ use delta_kernel::engine::arrow_conversion::TryFromKernel;
 use delta_kernel::expressions::Scalar;
 use delta_kernel::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use delta_kernel::schema::{StructType, schema, schema_ref};
-use delta_kernel::transaction::CommitResult;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::{Engine, KernelError, Snapshot};
@@ -277,21 +276,13 @@ async fn test_v2_checkpoint_parquet_write(
 
     // Commit an add action via the transaction API so the checkpoint has action batches
     let snapshot0 = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
-    let result = txn_mode
-        .insert_data(
+    let snapshot = txn_mode
+        .insert_data_and_load(
             snapshot0,
             &engine,
             vec![Arc::new(Int32Array::from(vec![1]))],
         )
         .await?;
-
-    let CommitResult::Committed(committed) = result else {
-        panic!("Expected Committed");
-    };
-
-    let snapshot = committed
-        .post_commit_snapshot()
-        .expect("expected post-commit snapshot");
 
     // This writes to parquet — will fail if the checkpointMetadata batch has a different
     // schema than the action batches.
@@ -363,13 +354,12 @@ async fn test_v2_checkpoint_with_sidecars(
         Arc::new(StringArray::from(vec![Some("quinn")])) as ArrayRef,
     )]));
     let post_ckpt_snapshot = txn_mode
-        .insert_data(
+        .insert_data_and_load(
             Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?,
             &engine,
             vec![Arc::new(Int32Array::from(vec![17])) as ArrayRef, info_array],
         )
-        .await?
-        .unwrap_post_commit_snapshot();
+        .await?;
 
     let post_ckpt_snapshot = txn_mode
         .begin_transaction_with(
@@ -380,8 +370,7 @@ async fn test_v2_checkpoint_with_sidecars(
             true,
             |builder| builder.with_domain_metadata("app.settings", r#"{"version":3}"#),
         )?
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+        .commit_and_load(&txn_mode, engine.as_ref())?;
 
     // === Step 4: Validate `_last_checkpoint` (version, size, sizeInBytes, numOfAddFiles) ===
     let last_ckpt = read_last_checkpoint(&table_path);
@@ -947,9 +936,8 @@ async fn v2_table_with_domain_metadata_and_txn<M: TransactionTestHelper, E: Task
     ];
     for (i, name) in names.iter().enumerate() {
         snapshot = txn_mode
-            .insert_data(snapshot, engine, make_columns(i as i32 + 1, name))
-            .await?
-            .unwrap_post_commit_snapshot();
+            .insert_data_and_load(snapshot, engine, make_columns(i as i32 + 1, name))
+            .await?;
     }
 
     // Domain metadata commit (no data) -- exercises the empty-file-batch skip path in the
@@ -967,8 +955,7 @@ async fn v2_table_with_domain_metadata_and_txn<M: TransactionTestHelper, E: Task
                     .with_domain_metadata("app.feature_flags", r#"{"dark_mode":true}"#)
             },
         )?
-        .commit_in(txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+        .commit_and_load(txn_mode, engine.as_ref())?;
 
     // Another domain metadata commit -- updates "app.settings" to verify reconciliation
     // picks the latest value, and adds a new domain.
@@ -985,8 +972,7 @@ async fn v2_table_with_domain_metadata_and_txn<M: TransactionTestHelper, E: Task
                     .with_domain_metadata("app.settings", r#"{"version":2}"#)
             },
         )?
-        .commit_in(txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+        .commit_and_load(txn_mode, engine.as_ref())?;
 
     // SetTransaction commits -- exercise `txn` actions in checkpoint. Two distinct app_ids
     // plus a second update to `app1` to verify reconciliation picks the latest version.
@@ -1000,8 +986,7 @@ async fn v2_table_with_domain_metadata_and_txn<M: TransactionTestHelper, E: Task
                 true,
                 |builder| builder.with_transaction_id(app_id, version),
             )?
-            .commit_in(txn_mode, engine.as_ref())?
-            .unwrap_post_commit_snapshot();
+            .commit_and_load(txn_mode, engine.as_ref())?;
     }
 
     // Remove all 8 files -> 8 remove tombstones
@@ -1017,9 +1002,7 @@ async fn v2_table_with_domain_metadata_and_txn<M: TransactionTestHelper, E: Task
     for sm in scan.scan_metadata(engine.as_ref())? {
         txn.remove_files_in(txn_mode, sm?.scan_files)?;
     }
-    snapshot = txn
-        .commit_in(txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+    snapshot = txn.commit_and_load(txn_mode, engine.as_ref())?;
 
     // Insert 8 fresh files (one per commit) -> ids 9..=16
     let names = [
@@ -1027,9 +1010,8 @@ async fn v2_table_with_domain_metadata_and_txn<M: TransactionTestHelper, E: Task
     ];
     for (i, name) in names.iter().enumerate() {
         snapshot = txn_mode
-            .insert_data(snapshot, engine, make_columns(i as i32 + 9, name))
-            .await?
-            .unwrap_post_commit_snapshot();
+            .insert_data_and_load(snapshot, engine, make_columns(i as i32 + 9, name))
+            .await?;
     }
 
     Ok(snapshot)
@@ -1568,9 +1550,7 @@ async fn test_v2_sidecar_preserves_dv_and_row_tracking_on_add(
         scan_files.into_iter().map(Ok),
     )?;
     txn.ack_row_tracking_preservation();
-    let snapshot = txn
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+    let snapshot = txn.commit_and_load(&txn_mode, engine.as_ref())?;
 
     // === Step 4: Write a V2 sidecar checkpoint. ===
     snapshot.checkpoint(
@@ -1657,9 +1637,7 @@ async fn test_v2_sidecar_default_hint_splits_at_50k(
             .map(|p| (p.as_str(), 100, 0, Some(1)))
             .collect();
         txn.add_files_in(&txn_mode, txn.add_file_metadata(files)?)?;
-        snapshot = txn
-            .commit_in(&txn_mode, engine.as_ref())?
-            .unwrap_post_commit_snapshot();
+        snapshot = txn.commit_and_load(&txn_mode, engine.as_ref())?;
     }
 
     // === Step 3: Sidecar checkpoint with default hint (None -> 50_000). ===
@@ -1823,13 +1801,12 @@ async fn snapshot_selects_uuid_checkpoint_over_classic_at_one_version(
 
     let snapshot0 = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
     let snapshot = txn_mode
-        .insert_data(
+        .insert_data_and_load(
             snapshot0,
             &engine,
             vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
         )
-        .await?
-        .unwrap_post_commit_snapshot();
+        .await?;
     let version = snapshot.version();
 
     // Writes `<version>.checkpoint.parquet` plus a `_last_checkpoint` describing it.

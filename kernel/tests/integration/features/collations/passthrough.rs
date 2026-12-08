@@ -329,8 +329,7 @@ async fn arrow_round_trip_schema_can_create_table(
     assert_eq!(schema, recovered);
     let snapshot = create_table(&path, recovered, "test", false)
         .build_in(&txn_mode, engine.as_ref(), committer())?
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+        .commit_and_load(&txn_mode, engine.as_ref())?;
     assert_eq!(snapshot.schema(), schema);
     assert!(
         snapshot
@@ -358,8 +357,7 @@ async fn alter_requires_existing_feature_without_upgrade(
     }
     let mut snapshot = builder
         .build_in(&txn_mode, engine.as_ref(), committer())?
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+        .commit_and_load(&txn_mode, engine.as_ref())?;
     if signal == Some("collations-preview") {
         rewrite_as_preview_table(&path)?;
         snapshot = Snapshot::builder_for(&path).build(engine.as_ref())?;
@@ -372,9 +370,7 @@ async fn alter_requires_existing_feature_without_upgrade(
         .add_column(collated_field.clone())
         .build_in(&txn_mode, engine.as_ref(), committer());
     if supported {
-        let updated = result?
-            .commit_in(&txn_mode, engine.as_ref())?
-            .unwrap_post_commit_snapshot();
+        let updated = result?.commit_and_load(&txn_mode, engine.as_ref())?;
         let reloaded = Snapshot::builder_for(&path).build(engine.as_ref())?;
         assert_eq!(reloaded.version(), updated.version());
         assert_eq!(reloaded.table_configuration().protocol(), &protocol);
@@ -435,8 +431,7 @@ async fn annotations_inside_container_structs_auto_enable_feature(
     );
     let snapshot = create_table(&path, schema.clone(), "test", false)
         .build_in(&txn_mode, engine.as_ref(), committer())?
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+        .commit_and_load(&txn_mode, engine.as_ref())?;
     assert_eq!(snapshot.schema(), schema);
     assert!(
         snapshot
@@ -566,8 +561,7 @@ async fn collation_domain_hints_survive_append_alter_checkpoint_and_crc(
     }
     let mut seeded = builder
         .build_in(&txn_mode, engine.as_ref(), committer())?
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+        .commit_and_load(&txn_mode, engine.as_ref())?;
     if preview {
         rewrite_as_preview_table(&path)?;
         seeded = Snapshot::builder_for(&path).build(engine.as_ref())?;
@@ -585,8 +579,7 @@ async fn collation_domain_hints_survive_append_alter_checkpoint_and_crc(
         .update_table(UpdateTableOperation::AlterTable, "test", false)
         .add_column(StructField::nullable("extra", DataType::INTEGER))
         .build_in(&txn_mode, engine.as_ref(), committer())?
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+        .commit_and_load(&txn_mode, engine.as_ref())?;
     for snapshot in [seeded, appended, altered.clone()] {
         let reloaded = Snapshot::builder_for(&path)
             .at_version(snapshot.version())
@@ -660,8 +653,7 @@ async fn malformed_annotations_rejected_before_create_and_alter(
     let snapshot = create_table(&path, schema_ref! { nullable "id": INTEGER }, "test", false)
         .with_table_properties([("delta.feature.collations", "supported")])
         .build_in(&txn_mode, engine.as_ref(), committer())?
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+        .commit_and_load(&txn_mode, engine.as_ref())?;
     let alter = snapshot
         .update_table(UpdateTableOperation::AlterTable, "test", false)
         .add_column(invalid)
@@ -864,8 +856,7 @@ async fn checkpoint_repeatedly_preserves_multiple_identifiers_and_sparse_bounds(
                 .update_table(UpdateTableOperation::AlterTable, "test", false)
                 .set_nullable(column_name!("id"))
                 .build_in(&txn_mode, engine.as_ref(), committer())?
-                .commit_in(&txn_mode, engine.as_ref())?
-                .unwrap_post_commit_snapshot();
+                .commit_and_load(&txn_mode, engine.as_ref())?;
         }
     }
     Ok(())

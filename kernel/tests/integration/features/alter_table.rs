@@ -101,15 +101,17 @@ async fn schema_evolution_while_writing_round_trips_new_column(
         .await?;
     transaction.add_files_in(&txn_mode, add_metadata)?;
 
-    let post = transaction
+    let committed = transaction
         .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+        .unwrap_committed();
+    let post = committed.post_commit_snapshot();
+    assert_eq!(post.is_none(), txn_mode.uses_relations());
     let fresh = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
-    let adds = read_actions_from_commit(post.table_root(), 2, "add")?;
+    let adds = read_actions_from_commit(fresh.table_root(), 2, "add")?;
     assert_eq!(adds.len(), 1);
     assert_eq!(adds[0]["dataChange"], true);
     assert!(!before.schema().contains("country"));
-    for snapshot in [post, fresh] {
+    for snapshot in post.cloned().into_iter().chain([fresh]) {
         assert_eq!(snapshot.version(), 2);
         let schema = snapshot.schema();
         for name in ["id", "name"] {
@@ -347,11 +349,13 @@ async fn schema_evolution_during_data_preserving_rewrite(
         transaction.remove_files_in(&txn_mode, metadata?.scan_files)?;
     }
 
-    let post = transaction
+    let committed = transaction
         .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+        .unwrap_committed();
+    let post = committed.post_commit_snapshot();
+    assert_eq!(post.is_none(), txn_mode.uses_relations());
     let fresh = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
-    for snapshot in [post, fresh] {
+    for snapshot in post.cloned().into_iter().chain([fresh]) {
         assert_eq!(snapshot.version(), before.version() + 1);
         assert!(snapshot.schema().contains("country"));
         for field in before.schema().fields() {
@@ -428,9 +432,7 @@ async fn add_column_validates_cdf_column_names(
         assert_eq!(snapshot.version(), 0);
         assert!(!snapshot.schema().contains(column_name));
     } else {
-        let snapshot = result?
-            .commit_in(&txn_mode, engine.as_ref())?
-            .unwrap_post_commit_snapshot();
+        let snapshot = result?.commit_and_load(&txn_mode, engine.as_ref())?;
         assert_eq!(snapshot.version(), 1);
         assert!(snapshot.schema().contains(column_name));
     }
@@ -481,9 +483,7 @@ async fn add_column_validates_cdf_physical_column_names(
         assert_eq!(snapshot.version(), 0);
         assert!(!snapshot.schema().contains("value"));
     } else {
-        let snapshot = result?
-            .commit_in(&txn_mode, engine.as_ref())?
-            .unwrap_post_commit_snapshot();
+        let snapshot = result?.commit_and_load(&txn_mode, engine.as_ref())?;
         assert_eq!(snapshot.version(), 1);
         let expected_physical_name =
             (cm_mode != "none").then(|| MetadataValue::String("_change_type".into()));
@@ -577,16 +577,12 @@ async fn add_columns_lifecycle(
     // One alter+checkpoint cycle per column.
     let mut current = snapshot;
     for name in &new_col_names {
-        let committed = current
+        let post = current
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
             .add_column(StructField::nullable(name, DataType::STRING))
             .build_in(&txn_mode, engine.as_ref(), committer())?
-            .commit_in(&txn_mode, engine.as_ref())?
-            .unwrap_committed();
-        let post = committed
-            .post_commit_snapshot()
-            .expect("post-commit snapshot");
-        let (_, ckpt) = post.clone().checkpoint(engine.as_ref(), None)?;
+            .commit_and_load(&txn_mode, engine.as_ref())?;
+        let (_, ckpt) = post.checkpoint(engine.as_ref(), None)?;
         current = ckpt;
     }
 
@@ -862,29 +858,21 @@ async fn back_to_back_alters_with_checkpoint(
     )?;
 
     // v1: add column "a".
-    let v1 = snapshot
+    let v1_snap = snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(StructField::nullable("a", DataType::STRING))
         .build_in(&txn_mode, engine.as_ref(), committer())?
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_committed();
-    let v1_snap = v1
-        .post_commit_snapshot()
-        .expect("post-commit snapshot at v1");
+        .commit_and_load(&txn_mode, engine.as_ref())?;
 
     // Checkpoint at v1.
-    let (_, v1_ckpt) = v1_snap.clone().checkpoint(engine.as_ref(), None)?;
+    let (_, v1_ckpt) = v1_snap.checkpoint(engine.as_ref(), None)?;
 
     // v2: add column "b" on top of the checkpointed snapshot.
-    let v2 = v1_ckpt
+    let v2_snap = v1_ckpt
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(StructField::nullable("b", DataType::INTEGER))
         .build_in(&txn_mode, engine.as_ref(), committer())?
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_committed();
-    let v2_snap = v2
-        .post_commit_snapshot()
-        .expect("post-commit snapshot at v2");
+        .commit_and_load(&txn_mode, engine.as_ref())?;
 
     // v3: write one row populating both new columns.
     let evolved_arrow_schema: delta_kernel::arrow::datatypes::SchemaRef =
@@ -900,7 +888,7 @@ async fn back_to_back_alters_with_checkpoint(
     )
     .unwrap();
     txn_mode
-        .write_batch_to_table(v2_snap, engine.as_ref(), batch, HashMap::new())
+        .write_batch_to_table(&v2_snap, engine.as_ref(), batch, HashMap::new())
         .await?;
 
     // Reload from scratch: kernel must rebuild from checkpoint + alter commits + data commit.
@@ -1514,19 +1502,15 @@ async fn set_nullable_on_layout_column_with_checkpoint(
     };
 
     // v2: ALTER TABLE -- set the layout column nullable.
-    let v2 = v1
+    let v2_snap = v1
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .set_nullable(ColumnName::new([col_name]))
         .build_in(&txn_mode, engine.as_ref(), committer())?
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_committed();
-    let v2_snap = v2
-        .post_commit_snapshot()
-        .expect("post-commit snapshot at v2");
+        .commit_and_load(&txn_mode, engine.as_ref())?;
     assert!(v2_snap.schema().field(col_name).unwrap().is_nullable());
 
     // Checkpoint at v2 so reload exercises the checkpoint path.
-    v2_snap.clone().checkpoint(engine.as_ref(), None)?;
+    v2_snap.checkpoint(engine.as_ref(), None)?;
 
     // Reload from scratch and verify the schema and row survive.
     let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
@@ -1612,28 +1596,20 @@ async fn chain_add_column_and_set_nullable(
         cm_mode.map(|_| max_column_id(&snapshot).expect("CM table must have maxColumnId"));
 
     // Two alter+checkpoint cycles: (add email + nullable id), (add age + nullable name).
-    let v1 = snapshot
+    let v1_snap = snapshot
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(StructField::nullable("email", DataType::STRING))
         .set_nullable(column_name!("id"))
         .build_in(&txn_mode, engine.as_ref(), committer())?
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_committed();
-    let v1_snap = v1
-        .post_commit_snapshot()
-        .expect("post-commit snapshot at v1");
-    let (_, v1_ckpt) = v1_snap.clone().checkpoint(engine.as_ref(), None)?;
-    let v2 = v1_ckpt
+        .commit_and_load(&txn_mode, engine.as_ref())?;
+    let (_, v1_ckpt) = v1_snap.checkpoint(engine.as_ref(), None)?;
+    let v2_snap = v1_ckpt
         .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
         .add_column(StructField::nullable("age", DataType::INTEGER))
         .set_nullable(column_name!("name"))
         .build_in(&txn_mode, engine.as_ref(), committer())?
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_committed();
-    let v2_snap = v2
-        .post_commit_snapshot()
-        .expect("post-commit snapshot at v2");
-    v2_snap.clone().checkpoint(engine.as_ref(), None)?;
+        .commit_and_load(&txn_mode, engine.as_ref())?;
+    v2_snap.checkpoint(engine.as_ref(), None)?;
 
     let reloaded = Snapshot::builder_for(table_path).build(engine.as_ref())?;
     let schema = reloaded.schema();
@@ -2320,9 +2296,7 @@ async fn write_with_property_add_emits_metadata(
         .write_parquet(&ArrowEngineData::new(batch), &write_context)
         .await?;
     transaction.add_files_in(&txn_mode, add_metadata)?;
-    let post = transaction
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+    let post = transaction.commit_and_load(&txn_mode, engine.as_ref())?;
 
     let metadata_actions = read_actions_from_commit(post.table_root(), 1, "metaData")?;
     assert_eq!(metadata_actions.len(), 1);

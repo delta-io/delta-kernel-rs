@@ -9,7 +9,7 @@ use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::expressions::Scalar;
 use delta_kernel::schema::schema_ref;
-use delta_kernel::transaction::CommitResult;
+use delta_kernel::transaction::CommittedTransaction;
 use delta_kernel::transaction::create_table::create_table as create_table_txn;
 use delta_kernel::{KernelError, Snapshot};
 use rstest::rstest;
@@ -33,38 +33,42 @@ async fn test_post_commit_snapshot_create_then_insert(
     let engine = create_default_engine(&table_url)?;
     let schema = get_simple_int_schema();
 
-    // Create table and verify post_commit_snapshot
-    let create_result =
-        create_table_txn(table_url.as_str(), schema, env!("CARGO_PKG_VERSION"), true)
-            .build_in(
-                &txn_mode,
-                engine.as_ref(),
-                Box::new(FileSystemCommitter::new()),
-            )?
-            .commit_in(&txn_mode, engine.as_ref())?;
-
-    let mut current_snapshot = match create_result {
-        CommitResult::Committed(committed) => {
-            assert_eq!(committed.commit_version(), 0);
-            // CREATE TABLE is the first commit: 1 commit since last checkpoint/compaction
-            assert_eq!(committed.post_commit_stats().commits_since_checkpoint, 1);
-            assert_eq!(
-                committed.post_commit_stats().commits_since_log_compaction,
-                1
-            );
-            let post_snapshot = committed
+    let committed_snapshot = |committed: &CommittedTransaction| {
+        if txn_mode.uses_relations() {
+            assert!(committed.post_commit_snapshot().is_none());
+            Snapshot::builder_for(&table_url)
+                .at_version(committed.commit_version())
+                .build(engine.as_ref())
+        } else {
+            Ok(committed
                 .post_commit_snapshot()
-                .expect("should have post_commit_snapshot");
-            assert_eq!(post_snapshot.version(), 0);
-            post_snapshot.clone()
+                .expect("imperative post-commit snapshot")
+                .clone())
         }
-        _ => panic!("Create should succeed"),
     };
 
-    // Do 10 inserts and verify post_commit_snapshot for each
-    for i in 1..11 {
-        let base_version = current_snapshot.version();
+    // WHEN: Create the table and inspect the commit result.
+    let committed = create_table_txn(table_url.as_str(), schema, env!("CARGO_PKG_VERSION"), true)
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?
+        .commit_in(&txn_mode, engine.as_ref())?
+        .unwrap_committed();
 
+    // THEN: Version zero starts both maintenance counters at one.
+    assert_eq!(committed.commit_version(), 0);
+    assert_eq!(committed.post_commit_stats().commits_since_checkpoint, 1);
+    assert_eq!(
+        committed.post_commit_stats().commits_since_log_compaction,
+        1
+    );
+    let mut current_snapshot = committed_snapshot(&committed)?;
+    assert_eq!(current_snapshot.version(), 0);
+
+    // WHEN: Chain writes from each committed version.
+    for _ in 1..=10 {
         let txn = txn_mode.begin_transaction_with(
             current_snapshot.clone(),
             engine.as_ref(),
@@ -74,21 +78,17 @@ async fn test_post_commit_snapshot_create_then_insert(
             |builder| builder,
         )?;
 
-        match txn.commit_in(&txn_mode, engine.as_ref())? {
-            CommitResult::Committed(committed) => {
-                let post_snapshot = committed
-                    .post_commit_snapshot()
-                    .expect("should have post_commit_snapshot");
+        let committed = txn
+            .commit_in(&txn_mode, engine.as_ref())?
+            .unwrap_committed();
+        let next_snapshot = committed_snapshot(&committed)?;
 
-                assert_eq!(post_snapshot.version(), base_version + 1);
-                assert_eq!(post_snapshot.version(), committed.commit_version());
-                assert_eq!(post_snapshot.schema(), current_snapshot.schema());
-                assert_eq!(post_snapshot.table_root(), current_snapshot.table_root());
-
-                current_snapshot = post_snapshot.clone();
-            }
-            _ => panic!("Commit {i} should succeed"),
-        }
+        // THEN: The new version retains the table schema and location.
+        assert_eq!(next_snapshot.version(), current_snapshot.version() + 1);
+        assert_eq!(next_snapshot.version(), committed.commit_version());
+        assert_eq!(next_snapshot.schema(), current_snapshot.schema());
+        assert_eq!(next_snapshot.table_root(), current_snapshot.table_root());
+        current_snapshot = next_snapshot;
     }
 
     Ok(())

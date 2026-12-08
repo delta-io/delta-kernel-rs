@@ -100,8 +100,7 @@ mod row_tracking_preservation {
             engine.as_ref(),
             Box::new(FileSystemCommitter::new()),
         )?
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+        .commit_and_load(&txn_mode, engine.as_ref())?;
         let snapshot = if test_case == CommitInfoTagTestCase::Suspended {
             set_table_properties(
                 &table_path,
@@ -174,8 +173,7 @@ mod row_tracking_preservation {
             engine.as_ref(),
             Box::new(FileSystemCommitter::new()),
         )?
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+        .commit_and_load(&txn_mode, engine.as_ref())?;
         let commit_version = snapshot
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
             .add_column(StructField::nullable("added", DataType::INTEGER))
@@ -192,14 +190,22 @@ mod row_tracking_preservation {
         Ok(())
     }
 
-    #[apply(commit_modes)]
-    #[case::connector_commit_info_with_tags(ConnectorCommitInfoTestCase::PopulatedTags)]
-    #[case::connector_commit_info_without_tags(ConnectorCommitInfoTestCase::MissingTagsField)]
-    #[case::connector_commit_info_with_null_tags(ConnectorCommitInfoTestCase::NullTagsMap)]
+    #[rstest]
+    #[case::imperative_builder(imperative(), false)]
+    #[case::imperative_transaction(imperative(), true)]
+    #[cfg_attr(
+        feature = "declarative-plans",
+        case::declarative_builder(declarative(), false)
+    )]
     fn commit_info_preservation_tag_merges_connector_commit_info(
-        txn_mode: CommitMode<impl TransactionTestHelper>,
-        #[case] test_case: ConnectorCommitInfoTestCase,
-        #[values(false, true)] set_commit_info_after_build: bool,
+        #[case] txn_mode: CommitMode<impl TransactionTestHelper>,
+        #[case] set_after_build: bool,
+        #[values(
+            ConnectorCommitInfoTestCase::PopulatedTags,
+            ConnectorCommitInfoTestCase::MissingTagsField,
+            ConnectorCommitInfoTestCase::NullTagsMap
+        )]
+        test_case: ConnectorCommitInfoTestCase,
     ) -> delta_kernel::Result<()> {
         // === Create a Row Tracking table ===
         let (_temp_dir, table_path, engine) = test_table_setup()?;
@@ -216,35 +222,29 @@ mod row_tracking_preservation {
             engine.as_ref(),
             Box::new(FileSystemCommitter::new()),
         )?
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+        .commit_and_load(&txn_mode, engine.as_ref())?;
 
         // === Commit with connector-provided CommitInfo ===
         let (connector_commit_info, connector_commit_info_schema) =
             test_case.connector_commit_info()?;
         let commit_info = Box::new(ArrowEngineData::new(connector_commit_info));
         let builder = snapshot.update_table(UpdateTableOperation::Write, "test-engine", true);
-        let txn = if set_commit_info_after_build {
+        let committer = Box::new(FileSystemCommitter::new());
+        let commit_version = if set_after_build {
             builder
-                .build_in(
-                    &txn_mode,
-                    engine.as_ref(),
-                    Box::new(FileSystemCommitter::new()),
-                )?
+                .build(engine.as_ref(), committer)?
                 .with_commit_info(commit_info, connector_commit_info_schema)
+                .commit(engine.as_ref())?
+                .unwrap_committed()
+                .commit_version()
         } else {
             builder
                 .with_commit_info(commit_info, connector_commit_info_schema)
-                .build_in(
-                    &txn_mode,
-                    engine.as_ref(),
-                    Box::new(FileSystemCommitter::new()),
-                )?
+                .build_in(&txn_mode, engine.as_ref(), committer)?
+                .commit_in(&txn_mode, engine.as_ref())?
+                .unwrap_committed()
+                .commit_version()
         };
-        let commit_version = txn
-            .commit_in(&txn_mode, engine.as_ref())?
-            .unwrap_committed()
-            .commit_version();
 
         // === Validate the merged CommitInfo ===
         let commit_infos = read_actions_from_commit(&table_url, commit_version, "commitInfo")?;
@@ -452,9 +452,7 @@ mod row_tracking_preservation {
                 expected_error,
             );
         } else {
-            let snapshot = txn
-                .commit_in(&txn_mode, engine.as_ref())?
-                .unwrap_post_commit_snapshot();
+            let snapshot = txn.commit_and_load(&txn_mode, engine.as_ref())?;
             let scan = snapshot.scan_builder().build()?;
             let row_count: usize = read_scan(&scan, engine)?
                 .iter()
@@ -481,13 +479,12 @@ mod row_tracking_preservation {
         .await?;
         let snapshot = Snapshot::builder_for(&table_url).build(engine.as_ref())?;
         let snapshot = txn_mode
-            .insert_data(
+            .insert_data_and_load(
                 snapshot,
                 &engine,
                 vec![Arc::new(Int32Array::from(vec![1, 2]))],
             )
-            .await?
-            .unwrap_post_commit_snapshot();
+            .await?;
 
         // === Stage a deletion-vector update without preservation acknowledgment ===
         let mut txn = create_dv_update_transaction(&txn_mode, &table_url, engine.as_ref())?;
@@ -543,24 +540,21 @@ mod row_tracking_preservation {
                 engine.as_ref(),
                 Box::new(FileSystemCommitter::new()),
             )?
-            .commit_in(&txn_mode, engine.as_ref())?
-            .unwrap_post_commit_snapshot();
+            .commit_and_load(&txn_mode, engine.as_ref())?;
         let snapshot = txn_mode
-            .insert_data(
+            .insert_data_and_load(
                 snapshot,
                 &engine,
                 vec![Arc::new(Int32Array::from(vec![10, 20]))],
             )
-            .await?
-            .unwrap_post_commit_snapshot();
+            .await?;
         let source_snapshot = txn_mode
-            .insert_data(
+            .insert_data_and_load(
                 snapshot,
                 &engine,
                 vec![Arc::new(Int32Array::from(vec![30, 40, 50]))],
             )
-            .await?
-            .unwrap_post_commit_snapshot();
+            .await?;
 
         // === Read and merge the source files ===
         let source_batches = read_row_tracking_scan(
@@ -665,16 +659,14 @@ mod row_tracking_preservation {
             engine.as_ref(),
             Box::new(FileSystemCommitter::new()),
         )?
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+        .commit_and_load(&txn_mode, engine.as_ref())?;
         let source_snapshot = txn_mode
-            .insert_data(
+            .insert_data_and_load(
                 snapshot,
                 &engine,
                 vec![Arc::new(Int32Array::from(vec![10, 20, 30, 40, 50]))],
             )
-            .await?
-            .unwrap_post_commit_snapshot();
+            .await?;
 
         // === Delete rows 20 and 40 with a deletion vector ===
         let mut txn = source_snapshot
@@ -704,9 +696,7 @@ mod row_tracking_preservation {
                 .map(Ok),
         )?;
         txn.ack_row_tracking_preservation();
-        let deletion_vector_snapshot = txn
-            .commit_in(&txn_mode, engine.as_ref())?
-            .unwrap_post_commit_snapshot();
+        let deletion_vector_snapshot = txn.commit_and_load(&txn_mode, engine.as_ref())?;
 
         // === Read and merge the surviving rows ===
         let survivor_batches = read_row_tracking_scan(
@@ -791,9 +781,7 @@ mod row_tracking_preservation {
             txn.remove_files_in(txn_mode, files)?;
         }
         txn.ack_row_tracking_preservation();
-        Ok(txn
-            .commit_in(txn_mode, engine.as_ref())?
-            .unwrap_post_commit_snapshot())
+        txn.commit_and_load(txn_mode, engine.as_ref())
     }
 
     fn collect_checkpoint_row_tracking_metadata(
@@ -862,8 +850,7 @@ fn write_context_row_tracking_columns_respect_iceberg_compat_v3(
         engine.as_ref(),
         Box::new(FileSystemCommitter::new()),
     )?
-    .commit_in(&txn_mode, engine.as_ref())?
-    .unwrap_post_commit_snapshot();
+    .commit_and_load(&txn_mode, engine.as_ref())?;
     let txn = snapshot
         .update_table(UpdateTableOperation::Write, "test-engine", true)
         .build_in(
@@ -907,24 +894,21 @@ async fn write_context_maps_row_tracking_metadata_to_physical(
             engine.as_ref(),
             Box::new(FileSystemCommitter::new()),
         )?
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+        .commit_and_load(&txn_mode, engine.as_ref())?;
     let snapshot = txn_mode
-        .insert_data(
+        .insert_data_and_load(
             snapshot,
             &engine,
             vec![Arc::new(Int32Array::from(vec![10, 20]))],
         )
-        .await?
-        .unwrap_post_commit_snapshot();
+        .await?;
     let source_snapshot = txn_mode
-        .insert_data(
+        .insert_data_and_load(
             snapshot,
             &engine,
             vec![Arc::new(Int32Array::from(vec![30, 40, 50]))],
         )
-        .await?
-        .unwrap_post_commit_snapshot();
+        .await?;
 
     // === Read data with row tracking ===
     let source_batches = read_row_tracking_scan(

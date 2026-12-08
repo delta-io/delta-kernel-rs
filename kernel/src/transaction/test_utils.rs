@@ -16,6 +16,8 @@ use crate::committer::{
 use crate::engine::arrow_conversion::TryIntoArrow;
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine_data::FilteredEngineData;
+#[cfg(feature = "declarative-plans")]
+use crate::plans::RelationRef;
 use crate::schema::schema_ref;
 pub(super) use crate::transaction::test_modes::TransactionTestHelper;
 use crate::transaction::{ExecutionMode, Transaction};

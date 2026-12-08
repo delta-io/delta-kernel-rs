@@ -121,14 +121,14 @@ fn uc_committer(
     )
 }
 
-/// Commits an empty transaction and returns the post-commit snapshot.
+/// Commits an empty transaction and reads the version ratified by the catalog.
 fn commit<M: TransactionTestHelper>(
     txn_mode: &CommitMode<M>,
     snapshot: &Arc<Snapshot>,
     update_table_client: &Arc<InMemoryUpdateTableClient>,
     engine: &DefaultEngine<TokioMultiThreadExecutor>,
 ) -> Result<Arc<Snapshot>, TestError> {
-    Ok(snapshot
+    let committed = snapshot
         .clone()
         .update_table(UpdateTableOperation::Write, "test-engine", true)
         .build_in(
@@ -137,7 +137,15 @@ fn commit<M: TransactionTestHelper>(
             Box::new(uc_committer(update_table_client)),
         )?
         .commit_in(txn_mode, engine)?
-        .unwrap_post_commit_snapshot())
+        .unwrap_committed();
+    if txn_mode.uses_relations() {
+        assert!(committed.post_commit_snapshot().is_none());
+        let snapshot = build_snapshot(update_table_client, engine, snapshot.table_root())?;
+        assert_eq!(snapshot.version(), committed.commit_version());
+        Ok(snapshot)
+    } else {
+        Ok(committed.post_commit_snapshot().unwrap().clone())
+    }
 }
 
 /// Loads a snapshot via the connector read path: `load_table` response -> snapshot builder.

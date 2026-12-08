@@ -19,7 +19,6 @@ use delta_kernel::snapshot::Snapshot;
 use delta_kernel::table_features::{
     ColumnMappingMode, TableFeature, get_any_level_column_physical_name,
 };
-use delta_kernel::transaction::CommitResult;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::{Engine, FileMeta};
@@ -224,20 +223,13 @@ async fn run_ctas_test<M: TransactionTestHelper>(
         if src_clustered {
             builder = builder.with_data_layout(DataLayout::clustered(["row_number"]));
         }
-        let result = builder
+        builder
             .build_in(
                 txn_mode,
                 engine.as_ref(),
                 Box::new(FileSystemCommitter::new()),
             )?
-            .commit_in(txn_mode, engine.as_ref())?;
-        match result {
-            CommitResult::Committed(c) => c
-                .post_commit_snapshot()
-                .expect("should have post_commit_snapshot")
-                .clone(),
-            _ => panic!("Source create should succeed"),
-        }
+            .commit_and_load(txn_mode, engine.as_ref())?
     };
 
     // 2. Write seed data to the source table
@@ -280,14 +272,7 @@ async fn run_ctas_test<M: TransactionTestHelper>(
         .await?;
     tgt_txn.add_files_in(txn_mode, add_meta)?;
 
-    let commit_result = tgt_txn.commit_in(txn_mode, engine.as_ref())?;
-    let tgt_snapshot = match commit_result {
-        CommitResult::Committed(c) => c
-            .post_commit_snapshot()
-            .expect("should have post_commit_snapshot")
-            .clone(),
-        _ => panic!("CTAS commit should succeed"),
-    };
+    let tgt_snapshot = tgt_txn.commit_and_load(txn_mode, engine.as_ref())?;
 
     // 5. Verify target version, feature flags, and column naming consistency
     assert_eq!(tgt_snapshot.version(), 0, "CTAS should produce version-0");

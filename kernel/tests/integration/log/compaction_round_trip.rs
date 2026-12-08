@@ -196,8 +196,7 @@ async fn partial_compaction_preserves_suppression(
             engine.as_ref(),
             Box::new(FileSystemCommitter::new()),
         )?
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+        .commit_and_load(&txn_mode, engine.as_ref())?;
     if checkpoint_prefix {
         prefix.checkpoint(engine.as_ref(), None)?;
     }
@@ -546,10 +545,15 @@ async fn compaction_cannot_advance_latest_version(
         committed.post_commit_stats().commits_since_log_compaction,
         4
     );
-    assert_eq!(
-        scan_results(committed.post_commit_snapshot().unwrap().clone(), engine)?,
-        expected
-    );
+    let snapshot = if txn_mode.uses_relations() {
+        assert!(committed.post_commit_snapshot().is_none());
+        Snapshot::builder_for(table.table_root())
+            .at_version(committed.commit_version())
+            .build(engine.as_ref())?
+    } else {
+        committed.post_commit_snapshot().unwrap().clone()
+    };
+    assert_eq!(scan_results(snapshot, engine)?, expected);
     Ok(())
 }
 
@@ -584,9 +588,7 @@ async fn compaction_without_adds_preserves_state(
             "empty" => (),
             _ => panic!("unknown action"),
         }
-        snapshot = txn
-            .commit_in(&txn_mode, engine.as_ref())?
-            .unwrap_post_commit_snapshot();
+        snapshot = txn.commit_and_load(&txn_mode, engine.as_ref())?;
     }
     let expected_rows = scan_results(snapshot.clone(), engine.clone())?;
     if action == "removal" {
@@ -795,8 +797,7 @@ async fn compaction_preserves_schema_changes(
                 engine.as_ref(),
                 Box::new(FileSystemCommitter::new()),
             )?
-            .commit_in(&txn_mode, engine.as_ref())?
-            .unwrap_post_commit_snapshot();
+            .commit_and_load(&txn_mode, engine.as_ref())?;
     }
     let expected = scan_results(latest.clone(), engine.clone())?;
     let path =

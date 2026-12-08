@@ -156,9 +156,7 @@ async fn create_table_validates_cdf_column_names(
     if let Some(expected_error) = expected_error {
         assert_result_error_with_message(result, expected_error);
     } else {
-        let snapshot = result?
-            .commit_in(&txn_mode, engine.as_ref())?
-            .unwrap_post_commit_snapshot();
+        let snapshot = result?.commit_and_load(&txn_mode, engine.as_ref())?;
         assert!(snapshot.schema().contains(column_name));
         assert_eq!(
             snapshot.table_properties().enable_change_data_feed,
@@ -206,9 +204,7 @@ async fn create_table_validates_cdf_reserved_physical_column_names(
     if let Some(expected_error) = expected_error {
         assert_result_error_with_message(result, expected_error);
     } else {
-        let snapshot = result?
-            .commit_in(&txn_mode, engine.as_ref())?
-            .unwrap_post_commit_snapshot();
+        let snapshot = result?.commit_and_load(&txn_mode, engine.as_ref())?;
         let expected_physical_name =
             (cm_mode != "none").then(|| MetadataValue::String("_change_type".into()));
         assert_eq!(
@@ -884,8 +880,7 @@ fn create_resolves_domain_metadata_after_all_feature_selection(
             engine.as_ref(),
             Box::new(FileSystemCommitter::new()),
         )?
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+        .commit_and_load(&txn_mode, engine.as_ref())?;
     let features = snapshot
         .table_configuration()
         .protocol()

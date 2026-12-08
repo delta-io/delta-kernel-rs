@@ -210,9 +210,7 @@ async fn write_state_and_commits_require_ack_only_on_tables_with_generated_colum
         let mut seed_txn = txn_mode.begin_transaction(snapshot, engine.as_ref())?;
         seed_txn.ack_generated_columns();
         stage_one_file(&txn_mode, &mut seed_txn)?;
-        snapshot = seed_txn
-            .commit_in(&txn_mode, engine.as_ref())?
-            .unwrap_post_commit_snapshot();
+        snapshot = seed_txn.commit_and_load(&txn_mode, engine.as_ref())?;
     }
 
     let mut txn = txn_mode.begin_transaction(snapshot.clone(), engine.as_ref())?;

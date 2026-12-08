@@ -401,9 +401,8 @@ async fn v2_partitioned_write_materializes_partition_and_nested_field_ids(
             Box::new(FileSystemCommitter::new()),
         )
         .unwrap()
-        .commit_in(&txn_mode, engine.as_ref())
-        .unwrap()
-        .unwrap_post_commit_snapshot();
+        .commit_and_load(&txn_mode, engine.as_ref())
+        .unwrap();
 
     let data_schema = schema! {
         nullable "id": INTEGER,

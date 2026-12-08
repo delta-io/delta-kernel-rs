@@ -85,8 +85,7 @@ fn test_at_timestamp_resolves_to_intermediate_version(
             engine.as_ref(),
             Box::new(FileSystemCommitter::new()),
         )?
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+        .commit_and_load(&txn_mode, engine.as_ref())?;
 
     // v1..=4: noop commits (each writes a metaData-free, add-free commit JSON).
     for _ in 1..=4 {
@@ -99,8 +98,7 @@ fn test_at_timestamp_resolves_to_intermediate_version(
                 true,
                 |builder| builder,
             )?
-            .commit_in(&txn_mode, engine.as_ref())?
-            .unwrap_post_commit_snapshot();
+            .commit_and_load(&txn_mode, engine.as_ref())?;
     }
 
     // Set each commit's mtime to a distinct, monotonic value (in ms).

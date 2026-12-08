@@ -114,13 +114,8 @@ async fn test_create_table_with_row_tracking(
         txn.add_files_in(&txn_mode, add_files)?;
     }
 
-    let committed = txn
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_committed();
-    let snapshot = committed
-        .post_commit_snapshot()
-        .expect("should have snapshot");
-    assert_row_tracking_protocol(snapshot);
+    let snapshot = txn.commit_and_load(&txn_mode, engine.as_ref())?;
+    assert_row_tracking_protocol(&snapshot);
 
     // Verify domain metadata persists to disk for empty tables. CTAS is not checked here
     // because the high water mark is written via add-file processing, not the initial
@@ -301,7 +296,7 @@ fn test_create_table_with_row_tracking_and_clustering(
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
 
-    let committed = create_table(&table_path, super::simple_schema()?, "Test/1.0", true)
+    let snapshot = create_table(&table_path, super::simple_schema()?, "Test/1.0", true)
         .with_table_properties([("delta.enableRowTracking", "true")])
         .with_data_layout(DataLayout::clustered(["id"]))
         .build_in(
@@ -309,12 +304,7 @@ fn test_create_table_with_row_tracking_and_clustering(
             engine.as_ref(),
             Box::new(FileSystemCommitter::new()),
         )?
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_committed();
-
-    let snapshot = committed
-        .post_commit_snapshot()
-        .expect("should have snapshot");
+        .commit_and_load(&txn_mode, engine.as_ref())?;
     let table_url = Url::from_directory_path(&table_path).expect("valid path");
     let protocol = snapshot.table_configuration().protocol();
     let writer_features = protocol
@@ -390,12 +380,7 @@ async fn test_create_table_with_row_tracking_and_clustering_and_data(
         .await?;
     txn.add_files_in(&txn_mode, add_files)?;
 
-    let committed = txn
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_committed();
-    let snapshot = committed
-        .post_commit_snapshot()
-        .expect("should have snapshot");
+    let snapshot = txn.commit_and_load(&txn_mode, engine.as_ref())?;
     let table_url = Url::from_directory_path(&table_path).expect("valid path");
 
     // Both features must be present in the protocol exactly once

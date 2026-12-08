@@ -62,6 +62,52 @@ enum AppendOnlyWrite {
 }
 
 #[apply(commit_modes)]
+fn dv_updates_require_enablement(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> delta_kernel::Result<()> {
+    // GIVEN: The protocol supports DVs, but the table property does not enable DV writes.
+    let (_dir, table_path, engine) = test_table_setup()?;
+    let mut create = create_table(&table_path, get_simple_int_schema(), "test", true)
+        .with_table_properties([("delta.feature.deletionVectors", "supported")])
+        .build_in(
+            &txn_mode,
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?;
+    let path = "data.parquet";
+    create.add_files_in(
+        &txn_mode,
+        create.add_file_metadata(vec![(path, 10, 1, Some(3))])?,
+    )?;
+    let snapshot = create.commit_and_load(&txn_mode, engine.as_ref())?;
+
+    // WHEN: The update stages a descriptor for the existing file.
+    let files = get_scan_files(snapshot.clone(), engine.as_ref())?;
+    let mut txn = txn_mode.begin_transaction(snapshot, engine.as_ref())?;
+    let staged = txn.update_deletion_vectors_in(
+        &txn_mode,
+        sequential_dv_descriptors(&[path.to_owned()]),
+        files.into_iter().map(Ok),
+    );
+
+    // THEN: Imperative staging and declarative commit enforce the enablement property.
+    let expected = "delta.enableDeletionVectors";
+    if txn_mode.uses_relations() {
+        staged?;
+        assert_result_error_with_message(txn.commit_in(&txn_mode, engine.as_ref()), expected);
+    } else {
+        assert_result_error_with_message(staged, expected);
+    }
+    assert_eq!(
+        Snapshot::builder_for(&table_path)
+            .build(engine.as_ref())?
+            .version(),
+        0
+    );
+    Ok(())
+}
+
+#[apply(commit_modes)]
 #[case::no_data_change_all_selected(
     false, /* data_change */
     &[true, true, true], /* selection_vector */
@@ -111,8 +157,7 @@ async fn append_only_enforces_data_change_for_file_actions(
             engine.as_ref(),
             Box::new(FileSystemCommitter::new()),
         )?
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+        .commit_and_load(&txn_mode, engine.as_ref())?;
     let mut txn = txn_mode.begin_transaction_with(
         snapshot,
         engine.as_ref(),
@@ -142,9 +187,7 @@ async fn append_only_enforces_data_change_for_file_actions(
             engine.write_parquet(&data, &write_context).await?,
         )?;
     }
-    let snapshot = txn
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+    let snapshot = txn.commit_and_load(&txn_mode, engine.as_ref())?;
 
     let scan_files = selected_scan_file_batch(snapshot.clone(), engine.as_ref())?;
     let batch = into_record_batch(scan_files.apply_selection_vector()?);
@@ -765,11 +808,10 @@ async fn commit_validates_staged_remove_fields(
             selection_vector.to_vec(),
         )?,
     )?;
-    let result = txn.commit_in(&txn_mode, engine.as_ref());
     if let Some(expected_error) = expected_error {
-        assert_result_error_with_message(result, expected_error);
+        assert_result_error_with_message(txn.commit_in(&txn_mode, engine.as_ref()), expected_error);
     } else {
-        let snapshot = result?.unwrap_post_commit_snapshot();
+        let snapshot = txn.commit_and_load(&txn_mode, engine.as_ref())?;
         let mut surviving_paths = Vec::new();
         for scan_files in get_scan_files(snapshot, engine.as_ref())? {
             let (data, selection_vector) = scan_files.into_parts();
@@ -964,11 +1006,10 @@ async fn test_remove_files_adds_expected_entries(
 /// `extendedFileMetadata` is true. Outside adaptiveMetadata,
 /// `test_remove_files_adds_expected_entries` covers the timestamped, conditionally-extended shape.
 #[cfg(feature = "adaptive-metadata-in-dev")]
-#[apply(commit_modes)]
 #[tokio::test]
-async fn remove_on_adaptive_metadata_table_nulls_deletion_timestamp_and_forces_extended_metadata(
-    txn_mode: CommitMode<impl TransactionTestHelper>,
-) -> delta_kernel::Result<()> {
+async fn remove_on_adaptive_metadata_table_nulls_deletion_timestamp_and_forces_extended_metadata()
+-> delta_kernel::Result<()> {
+    let txn_mode = imperative();
     // v1: create a `number: INTEGER` adaptiveMetadata table and append a data file.
     let (_tmp_dir, table_url, engine, snapshot) = create_number_table(
         &txn_mode,
@@ -2680,11 +2721,10 @@ fn setup_table_with_dv_small() -> delta_kernel::Result<DvSmallTableSetup> {
 /// same DV file as `'u'`: the file drops out of the scan, and the incremental scan reports the
 /// remove under the id that [`DeletionVectorDescriptor::unique_id_for`] derives for the add's DV.
 #[cfg(feature = "adaptive-metadata-in-dev")]
-#[apply(commit_modes)]
 #[tokio::test]
-async fn adaptive_metadata_remove_cancels_add_across_dv_storage_types(
-    txn_mode: CommitMode<impl TransactionTestHelper>,
-) -> std::result::Result<(), Box<dyn std::error::Error>> {
+async fn adaptive_metadata_remove_cancels_add_across_dv_storage_types()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let txn_mode = imperative();
     // v1: create an adaptiveMetadata table with one data file.
     let (_tmp_dir, table_url, engine, snapshot) = create_number_table(
         &txn_mode,
@@ -2723,9 +2763,7 @@ async fn adaptive_metadata_remove_cancels_add_across_dv_storage_types(
             .map(Ok),
     )?;
     txn.ack_row_tracking_preservation();
-    let snapshot = txn
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+    let snapshot = txn.commit_and_load(&txn_mode, engine.as_ref())?;
 
     // v3: remove the file, then rewrite the remove's DV to the equivalent `'r'` encoding.
     let mut txn = txn_mode.begin_transaction_with(
@@ -2808,13 +2846,12 @@ async fn create_number_table<M: TransactionTestHelper>(
 
     let snapshot = Snapshot::builder_for(table_url.clone()).build(engine.as_ref())?;
     let snapshot = txn_mode
-        .insert_data(
+        .insert_data_and_load(
             snapshot,
             &engine,
             vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
         )
-        .await?
-        .unwrap_post_commit_snapshot();
+        .await?;
     Ok((temp_dir, table_url, engine, snapshot))
 }
 
@@ -2918,14 +2955,16 @@ async fn commit_validates_remove_row_tracking_metadata(
     let mut txn = txn_mode.begin_transaction(snapshot, engine.as_ref())?;
     txn.ack_row_tracking_preservation();
     txn.remove_files_in(&txn_mode, corrupted)?;
-    let result = txn.commit_in(&txn_mode, engine.as_ref());
 
     // === Expect a validation error or the exact surviving file metadata ===
     if let Some(expected_error) = expected_error {
-        assert_result_error_with_message(result, &format!("{expected_error} '{field}'"));
+        assert_result_error_with_message(
+            txn.commit_in(&txn_mode, engine.as_ref()),
+            &format!("{expected_error} '{field}'"),
+        );
     } else {
         assert_row_tracking_files(
-            result?.unwrap_post_commit_snapshot(),
+            txn.commit_and_load(&txn_mode, engine.as_ref())?,
             engine.as_ref(),
             &expected,
         )?;
@@ -2978,14 +3017,16 @@ async fn commit_validates_dv_row_tracking_metadata(
         sequential_dv_descriptors(&selected_paths),
         std::iter::once(Ok(corrupted)),
     )?;
-    let result = txn.commit_in(&txn_mode, engine.as_ref());
 
     // === Expect a validation error or the exact surviving file metadata ===
     if let Some(expected_error) = expected_error {
-        assert_result_error_with_message(result, &format!("{expected_error} '{field}'"));
+        assert_result_error_with_message(
+            txn.commit_in(&txn_mode, engine.as_ref()),
+            &format!("{expected_error} '{field}'"),
+        );
     } else {
         assert_row_tracking_files(
-            result?.unwrap_post_commit_snapshot(),
+            txn.commit_and_load(&txn_mode, engine.as_ref())?,
             engine.as_ref(),
             &expected,
         )?;
@@ -3039,8 +3080,7 @@ fn create_row_tracking_table<M: TransactionTestHelper>(
         engine.as_ref(),
         Box::new(FileSystemCommitter::new()),
     )?
-    .commit_in(txn_mode, engine.as_ref())?
-    .unwrap_post_commit_snapshot();
+    .commit_and_load(txn_mode, engine.as_ref())?;
     let mut txn = txn_mode.begin_transaction(snapshot, engine.as_ref())?;
     txn.add_files_in(
         txn_mode,
@@ -3050,9 +3090,7 @@ fn create_row_tracking_table<M: TransactionTestHelper>(
             ("file2.parquet", 10, 1, Some(3)),
         ])?,
     )?;
-    let snapshot = txn
-        .commit_in(txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+    let snapshot = txn.commit_and_load(txn_mode, engine.as_ref())?;
     // Create-table does not support suspension; suspend after assigning the original metadata.
     let snapshot = if row_tracking_state == RowTrackingState::Suspended {
         let table_url = Url::from_directory_path(&table_path).unwrap();

@@ -427,8 +427,7 @@ async fn test_same_phy_name_different_path(
             engine.as_ref(),
             Box::new(FileSystemCommitter::new()),
         )?
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+        .commit_and_load(&txn_mode, engine.as_ref())?;
 
     // Build a RecordBatch matching the logical schema.
     let arrow_schema: ArrowSchema = logical_schema.as_ref().try_into_arrow()?;

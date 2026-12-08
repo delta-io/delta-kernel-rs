@@ -994,8 +994,7 @@ async fn scan_with_replace_table_schema_change(
             engine.as_ref(),
             Box::new(FileSystemCommitter::new()),
         )?
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+        .commit_and_load(&txn_mode, engine.as_ref())?;
 
     let store: Arc<delta_kernel::object_store::DynObjectStore> = Arc::new(LocalFileSystem::new());
     let table_url = Url::from_directory_path(&table_path)
@@ -1425,8 +1424,7 @@ async fn interval_partition_values_do_not_prune_files(
             engine.as_ref(),
             Box::new(FileSystemCommitter::new()),
         )?
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+        .commit_and_load(&txn_mode, engine.as_ref())?;
     let data_schema = schema! { nullable "v": LONG };
     let batch = RecordBatch::try_new(
         Arc::new((&data_schema).try_into_arrow()?),

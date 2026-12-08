@@ -89,6 +89,30 @@ impl<M: TransactionTestHelper> CommitMode<M> {
         .await
     }
 
+    /// Inserts rows and reads the committed version when the writer omits the snapshot.
+    pub async fn insert_data_and_load<E: TaskExecutor>(
+        &self,
+        snapshot: SnapshotRef,
+        engine: &Arc<DefaultEngine<E>>,
+        columns: Vec<ArrayRef>,
+    ) -> Result<SnapshotRef> {
+        let root = snapshot.table_root().clone();
+        let committed = self
+            .insert_data(snapshot, engine, columns)
+            .await?
+            .unwrap_committed();
+        if !M::USES_RELATIONS {
+            return Ok(committed
+                .post_commit_snapshot()
+                .expect("post-commit snapshot")
+                .clone());
+        }
+        assert!(committed.post_commit_snapshot().is_none());
+        Snapshot::builder_for(root)
+            .at_version(committed.commit_version())
+            .build(engine.as_ref())
+    }
+
     /// Writes column arrays with the specified transaction and committer options.
     #[allow(clippy::too_many_arguments)]
     pub async fn insert_data_with<E: TaskExecutor>(
@@ -163,7 +187,7 @@ impl<M: TransactionTestHelper> CommitMode<M> {
             .write_parquet(&ArrowEngineData::new(data), &write_context)
             .await?;
         txn.add_files_in(self, add_meta)?;
-        Ok(txn.commit_in(self, engine)?.unwrap_post_commit_snapshot())
+        txn.commit_and_load(self, engine)
     }
 
     /// Creates the configured table and loads its first snapshot.
@@ -326,6 +350,11 @@ pub trait TestTransaction<S, M: TransactionTestHelper> {
     /// Stages the metadata produced by the test's data writer.
     fn add_files_in(&mut self, mode: &CommitMode<M>, data: Box<dyn EngineData>)
     -> KernelResult<()>;
+    /// Commits the transaction and returns a snapshot of the committed version.
+    fn commit_and_load(self, mode: &CommitMode<M>, engine: &dyn Engine) -> Result<SnapshotRef>
+    where
+        S: std::fmt::Debug;
+
     /// Commits against the scope that retains this transaction's inputs.
     fn commit_in(self, mode: &CommitMode<M>, engine: &dyn Engine) -> Result<CommitResult<S, M>>;
 }
@@ -348,6 +377,13 @@ impl<S: 'static, M: TransactionTestHelper> TestTransaction<S, M> for Transaction
     ) -> KernelResult<()> {
         mode.helper.add_files(self, data, &mode.state)
     }
+    fn commit_and_load(self, mode: &CommitMode<M>, engine: &dyn Engine) -> Result<SnapshotRef>
+    where
+        S: std::fmt::Debug,
+    {
+        mode.helper.commit_and_reload(self, engine, &mode.state)
+    }
+
     fn commit_in(self, mode: &CommitMode<M>, engine: &dyn Engine) -> Result<CommitResult<S, M>> {
         mode.helper.commit(self, engine, &mode.state)
     }

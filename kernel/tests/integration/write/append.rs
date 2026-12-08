@@ -599,8 +599,7 @@ async fn commit_rejects_add_with_invalid_partition_keys(
             engine.as_ref(),
             Box::new(FileSystemCommitter::new()),
         )?
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+        .commit_and_load(&txn_mode, engine.as_ref())?;
 
     let data_schema = schema! { nullable "d": INTEGER };
     let data_schema: Arc<ArrowSchema> =

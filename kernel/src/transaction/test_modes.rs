@@ -29,9 +29,7 @@ use crate::transaction::{
     CommitResult, CreateTable, ExecutionMode, Imperative, Transaction, TransactionBuilder,
     TransactionType, UpdateTable,
 };
-use crate::{Engine, EngineData, KernelResult, Result, ResultIterator};
-#[cfg(test)]
-use crate::{Snapshot, SnapshotRef};
+use crate::{Engine, EngineData, KernelResult, Result, ResultIterator, Snapshot, SnapshotRef};
 
 /// Runs transaction scenarios against either opaque batches or retained relations.
 pub trait TransactionTestHelper: ExecutionMode {
@@ -78,7 +76,6 @@ pub trait TransactionTestHelper: ExecutionMode {
     ) -> Result<()>;
 
     /// Reloads the committed version for assertions shared by both execution modes.
-    #[cfg(test)]
     fn commit_and_reload<S: std::fmt::Debug + 'static>(
         &self,
         txn: Transaction<S, Self>,
@@ -86,16 +83,27 @@ pub trait TransactionTestHelper: ExecutionMode {
         state: &Self::State,
     ) -> Result<SnapshotRef> {
         let root = txn.effective_table_config.table_root().clone();
+        let catalog_managed = txn.effective_table_config.is_catalog_managed();
         let committed = self.commit(txn, engine, state)?.unwrap_committed();
-        let snapshot = committed
-            .post_commit_snapshot()
-            .expect("post-commit snapshot");
-        let reloaded = Snapshot::builder_for(root)
-            .at_version(committed.commit_version())
-            .build(engine)?;
-        assert_eq!(snapshot.version(), reloaded.version());
-        assert_eq!(snapshot.schema(), reloaded.schema());
-        Ok(snapshot.clone())
+        if !Self::USES_RELATIONS {
+            let snapshot = committed.post_commit_snapshot().expect("post-commit snapshot");
+            #[cfg(test)]
+            {
+                let reloaded = Snapshot::builder_for(&root)
+                    .at_version(committed.commit_version())
+                    .build(engine)?;
+                assert_eq!(snapshot.version(), reloaded.version());
+                assert_eq!(snapshot.schema(), reloaded.schema());
+            }
+            return Ok(snapshot.clone());
+        }
+        assert!(committed.post_commit_snapshot().is_none());
+        let version = committed.commit_version();
+        let mut builder = Snapshot::builder_for(root).at_version(version);
+        if catalog_managed {
+            builder = builder.with_max_catalog_version(version);
+        }
+        builder.build(engine)
     }
 
     /// Commits in the selected mode, preserving recoverable outcomes for the caller.
@@ -232,7 +240,7 @@ impl TransactionTestHelper for Declarative {
             PlanBuilder::union_all(scan_batches)?
         };
         let files = state.execute_and_retain("dv_files", files.build()?)?;
-        txn.update_deletion_vectors_ref(descriptors, files)?;
+        txn.update_deletion_vectors_ref(descriptors, files);
         Ok(())
     }
 

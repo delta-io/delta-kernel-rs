@@ -18,7 +18,7 @@ use url::Url;
 
 use crate::common::write_utils::{get_simple_schema, simple_id_batch};
 
-/// Helper to write a batch and return the post-commit snapshot.
+/// Writes a batch and loads the committed version.
 async fn write_batch_to_table_simple<M: TransactionTestHelper>(
     txn_mode: &CommitMode<M>,
     snapshot: &Arc<Snapshot>,
@@ -38,8 +38,7 @@ async fn write_batch_to_table_simple<M: TransactionTestHelper>(
         .write_parquet(&ArrowEngineData::new(data), &write_context)
         .await?;
     txn.add_files_in(txn_mode, add_meta)?;
-    let committed = txn.commit_in(txn_mode, engine)?.unwrap_committed();
-    Ok(committed.post_commit_snapshot().unwrap().clone())
+    Ok(txn.commit_and_load(txn_mode, engine)?)
 }
 
 #[apply(commit_modes)]
@@ -114,10 +113,7 @@ async fn test_multiple_files_in_commit_all_use_relative_paths(
             .await?;
         txn.add_files_in(&txn_mode, add_meta)?;
     }
-    let committed = txn
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_committed();
-    let snapshot = committed.post_commit_snapshot().unwrap().clone();
+    let snapshot = txn.commit_and_load(&txn_mode, engine.as_ref())?;
 
     let add_infos = read_add_infos(&snapshot, engine.as_ref())?;
     assert_eq!(add_infos.len(), 2);
@@ -187,10 +183,7 @@ async fn test_create_table_with_data_uses_relative_paths(
         )
         .await?;
     txn.add_files_in(&txn_mode, add_meta)?;
-    let committed = txn
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_committed();
-    let snapshot = committed.post_commit_snapshot().unwrap().clone();
+    let snapshot = txn.commit_and_load(&txn_mode, engine.as_ref())?;
 
     let add_infos = read_add_infos(&snapshot, engine.as_ref())?;
     assert_eq!(add_infos.len(), 1);

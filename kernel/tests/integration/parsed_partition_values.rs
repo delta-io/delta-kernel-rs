@@ -1208,9 +1208,8 @@ fn create_timestamp_partition_table_with_parsed_partition<M: TransactionTestHelp
         ])
         .build_in(txn_mode, engine, Box::new(FileSystemCommitter::new()))
         .unwrap()
-        .commit_in(txn_mode, engine)
+        .commit_and_load(txn_mode, engine)
         .unwrap()
-        .unwrap_post_commit_snapshot()
 }
 
 struct TimestampPartitionFile<'a> {

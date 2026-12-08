@@ -63,8 +63,7 @@ mod supported {
                 engine.as_ref(),
                 Box::new(FileSystemCommitter::new()),
             )?
-            .commit_in(&txn_mode, engine.as_ref())?
-            .unwrap_post_commit_snapshot();
+            .commit_and_load(&txn_mode, engine.as_ref())?;
         let table_url = snapshot.table_root().clone();
 
         let mut txn = txn_mode.load_and_begin_transaction_with(
@@ -102,9 +101,7 @@ mod supported {
             .write_parquet(&ArrowEngineData::new(data.clone()), &write_context)
             .await?;
         txn.add_files_in(&txn_mode, add_files_metadata)?;
-        let snapshot = txn
-            .commit_in(&txn_mode, engine.as_ref())?
-            .unwrap_post_commit_snapshot();
+        let snapshot = txn.commit_and_load(&txn_mode, engine.as_ref())?;
 
         let add_actions = read_actions_from_commit(&table_url, 1, "add")?;
         let add = &add_actions[0];
@@ -225,8 +222,7 @@ mod supported {
                 engine.as_ref(),
                 Box::new(FileSystemCommitter::new()),
             )?
-            .commit_in(&txn_mode, engine.as_ref())?
-            .unwrap_post_commit_snapshot();
+            .commit_and_load(&txn_mode, engine.as_ref())?;
 
         let arrow_schema: ArrowSchema = schema.as_ref().try_into_arrow()?;
         let batch = RecordBatch::try_new(

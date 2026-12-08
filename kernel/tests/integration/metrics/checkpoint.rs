@@ -95,9 +95,7 @@ async fn checkpoint_reports_reconciled_counts_and_stored_bytes(
     for files in get_scan_files(first_data, engine.as_ref())? {
         transaction.remove_files_in(&txn_mode, files)?;
     }
-    let snapshot = transaction
-        .commit_in(&txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+    let snapshot = transaction.commit_and_load(&txn_mode, engine.as_ref())?;
 
     let (result, checkpointed) = snapshot.checkpoint(engine.as_ref(), spec.as_ref())?;
 
@@ -770,8 +768,7 @@ async fn json_checkpoint_input_is_accounted_by_source_role(
             inner.as_ref(),
             Box::new(FileSystemCommitter::new()),
         )?
-        .commit_in(&txn_mode, inner.as_ref())?
-        .unwrap_post_commit_snapshot();
+        .commit_and_load(&txn_mode, inner.as_ref())?;
     let mut engine =
         ControlledCheckpointEngine::new(inner, Duration::ZERO, None, Duration::ZERO, false);
     let json = Arc::get_mut(&mut engine.json).unwrap();

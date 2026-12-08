@@ -63,7 +63,8 @@ async fn append_row<M: TransactionTestHelper, E: TaskExecutor>(
     value: i32,
 ) -> delta_kernel::Result<Arc<Snapshot>> {
     let column: ArrayRef = Arc::new(Int32Array::from(vec![value]));
-    Ok(txn_mode
+    let root = snapshot.table_root().clone();
+    let committed = txn_mode
         .insert_data_with(
             snapshot,
             engine,
@@ -74,7 +75,18 @@ async fn append_row<M: TransactionTestHelper, E: TaskExecutor>(
             false, /* is_blind_append */
         )
         .await?
-        .unwrap_post_commit_snapshot())
+        .unwrap_committed();
+    if let Some(snapshot) = committed.post_commit_snapshot() {
+        return Ok(snapshot.clone());
+    }
+    assert!(txn_mode.uses_relations());
+    let version = committed.commit_version();
+    maybe_attach_max_catalog_version(
+        Snapshot::builder_for(root).at_version(version),
+        version,
+        kind,
+    )
+    .build(engine.as_ref())
 }
 
 /// Builds a table of the given kind at versions 0..=3 (create-table + three appends) and persists
@@ -97,11 +109,12 @@ async fn setup_multi_version_table<M: TransactionTestHelper, E: TaskExecutor>(
     };
     let create_snapshot = builder
         .build_in(txn_mode, engine.as_ref(), kind.committer())?
-        .commit_in(txn_mode, engine.as_ref())?
-        .unwrap_post_commit_snapshot();
+        .commit_and_load(txn_mode, engine.as_ref())?;
 
     // The create-table snapshot is built as latest (version 0 is necessarily the latest).
-    assert!(create_snapshot.is_built_as_latest());
+    if !txn_mode.uses_relations() {
+        assert!(create_snapshot.is_built_as_latest());
+    }
     create_snapshot.write_checksum(engine.as_ref())?;
 
     let mut snap = maybe_attach_max_catalog_version(Snapshot::builder_for(table_path), 0, kind)
@@ -419,10 +432,13 @@ async fn built_as_latest_is_inherited_by_derived_snapshots(
         assert_eq!(published.is_built_as_latest(), base_is_latest);
     }
 
-    // A post-commit snapshot is latest.
+    // The imperative handoff is latest. A pinned reload is latest only at the catalog bound.
     let post_commit = append_row(&txn_mode, base, &engine, kind, 4).await?;
     assert_eq!(post_commit.version(), 4);
-    assert!(post_commit.is_built_as_latest());
+    assert_eq!(
+        post_commit.is_built_as_latest(),
+        !txn_mode.uses_relations() || kind == TableKind::CatalogManaged
+    );
 
     Ok(())
 }

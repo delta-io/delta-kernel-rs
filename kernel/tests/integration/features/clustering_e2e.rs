@@ -13,7 +13,6 @@ use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::expressions::column_name;
 use delta_kernel::schema::schema_ref;
 use delta_kernel::snapshot::Snapshot;
-use delta_kernel::transaction::CommitResult;
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use rstest::rstest;
@@ -27,12 +26,16 @@ use test_utils::{
 /// checkpoint, and verify clustering metadata and data survive. When `use_fresh_snapshot` is true,
 /// the write happens via a fresh snapshot (simulating a separate session that did not create the
 /// table).
-#[apply(commit_modes)]
-#[case::post_commit_snapshot(false)]
-#[case::fresh_snapshot(true)]
+#[rstest]
+#[case::imperative_post_commit(imperative(), false)]
+#[case::imperative_fresh(imperative(), true)]
+#[cfg_attr(
+    feature = "declarative-plans",
+    case::declarative_fresh(declarative(), true)
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_clustered_table_write_and_checkpoint(
-    txn_mode: CommitMode<impl TransactionTestHelper>,
+    #[case] txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] use_fresh_snapshot: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (_temp_dir, table_path, engine) = test_table_setup_mt()?;
@@ -44,7 +47,7 @@ async fn test_clustered_table_write_and_checkpoint(
     let expected_clustering = vec![column_name!("id"), column_name!("city")];
 
     // Create table clustered on "id" and "city"
-    let create_result = create_table(&table_path, schema, "Test/1.0", true)
+    let committed = create_table(&table_path, schema, "Test/1.0", true)
         .with_data_layout(DataLayout::Clustered {
             columns: expected_clustering.clone(),
         })
@@ -53,20 +56,22 @@ async fn test_clustered_table_write_and_checkpoint(
             engine.as_ref(),
             Box::new(FileSystemCommitter::new()),
         )?
-        .commit_in(&txn_mode, engine.as_ref())?;
+        .commit_in(&txn_mode, engine.as_ref())?
+        .unwrap_committed();
 
+    assert_eq!(
+        committed.post_commit_snapshot().is_none(),
+        txn_mode.uses_relations()
+    );
     let snapshot = if use_fresh_snapshot {
         // Open a fresh snapshot (as if a different process is writing)
         let table_url = delta_kernel::try_parse_uri(&table_path)?;
         Snapshot::builder_for(table_url).build(engine.as_ref())?
     } else {
-        match create_result {
-            CommitResult::Committed(committed) => committed
-                .post_commit_snapshot()
-                .expect("post-commit snapshot should exist")
-                .clone(),
-            other => panic!("Expected Committed, got: {other:?}"),
-        }
+        committed
+            .post_commit_snapshot()
+            .expect("post-commit snapshot")
+            .clone()
     };
 
     // First write: 3 rows
@@ -168,7 +173,7 @@ async fn test_clustered_table_write_all_null_clustering_column(
     };
 
     // Create table clustered on "category" and "region_id"
-    let create_result = create_table(&table_path, schema, "Test/1.0", true)
+    let snapshot = create_table(&table_path, schema, "Test/1.0", true)
         .with_data_layout(DataLayout::Clustered {
             columns: vec![column_name!("category"), column_name!("region_id")],
         })
@@ -178,14 +183,8 @@ async fn test_clustered_table_write_all_null_clustering_column(
             Box::new(FileSystemCommitter::new()),
         )
         .unwrap()
-        .commit_in(&txn_mode, engine.as_ref())
+        .commit_and_load(&txn_mode, engine.as_ref())
         .unwrap();
-
-    let snapshot = create_result
-        .unwrap_committed()
-        .post_commit_snapshot()
-        .expect("post-commit snapshot should exist")
-        .clone();
 
     // Write a batch where region_id is ALL nulls.
     // This should succeed -- all-null clustering columns are valid.
