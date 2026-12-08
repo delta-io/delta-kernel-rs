@@ -168,15 +168,21 @@ impl Crc {
     /// its `lastUpdated` is at or before the cutoff, or missing, as in Delta's
     /// `InMemoryLogReplay.getTransactions`. Call it after merging a delta, so that an expired
     /// newest transaction still replaces an older one.
-    pub(crate) fn drop_expired_set_transactions(mut self) -> KernelResult<Self> {
+    pub(crate) fn drop_expired_set_transactions(self) -> KernelResult<Self> {
         let cutoff =
             calculate_transaction_expiration_timestamp(&self.metadata.parse_table_properties())?;
+        Ok(self.drop_set_transactions_expired_at(cutoff))
+    }
+
+    /// [`Self::drop_expired_set_transactions`] with the expiration `cutoff` given, or `None` when
+    /// transactions never expire.
+    fn drop_set_transactions_expired_at(mut self, cutoff: Option<i64>) -> Self {
         if let Some(cutoff) = cutoff {
             let (SetTransactionState::Complete(transactions)
             | SetTransactionState::Partial(transactions)) = &mut self.set_transaction_state;
             transactions.retain(|_, txn| txn.last_updated.is_some_and(|updated| updated > cutoff));
         }
-        Ok(self)
+        self
     }
 
     /// Returns absolute file-level statistics only if `file_stats_state` is `Complete`.
@@ -1931,5 +1937,51 @@ mod tests {
             err.to_string().contains("duplicate field"),
             "expected duplicate-field error, got: {err}"
         );
+    }
+
+    fn txn_state(txns: &[(&str, Option<i64>)]) -> HashMap<String, SetTransaction> {
+        txns.iter()
+            .map(|&(app_id, last_updated)| {
+                (
+                    app_id.to_string(),
+                    SetTransaction::new(app_id.to_string(), 1, last_updated),
+                )
+            })
+            .collect()
+    }
+
+    /// A transaction expires when its `lastUpdated` is at or before the cutoff, or missing; without
+    /// a cutoff, none expires. The state's variant is kept.
+    #[rstest]
+    #[case::no_cutoff(None, &["at-cutoff", "before", "missing", "after"])]
+    #[case::cutoff(Some(1000), &["after"])]
+    fn drop_set_transactions_expired_at(
+        #[case] cutoff: Option<i64>,
+        #[case] expected: &[&str],
+        #[values(true, false)] complete: bool,
+    ) {
+        let txns = txn_state(&[
+            ("before", Some(999)),
+            ("at-cutoff", Some(1000)),
+            ("after", Some(1001)),
+            ("missing", None),
+        ]);
+        let state = if complete {
+            SetTransactionState::Complete(txns)
+        } else {
+            SetTransactionState::Partial(txns)
+        };
+        let crc = crc_with(state, DomainMetadataState::Complete(HashMap::new()))
+            .drop_set_transactions_expired_at(cutoff);
+        let txns = if complete {
+            crc.set_transaction_state.expect_complete()
+        } else {
+            crc.set_transaction_state.expect_partial()
+        };
+        let mut app_ids: Vec<_> = txns.keys().map(String::as_str).collect();
+        app_ids.sort();
+        let mut expected = expected.to_vec();
+        expected.sort();
+        assert_eq!(app_ids, expected);
     }
 }

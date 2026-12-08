@@ -1355,11 +1355,9 @@ async fn test_txn_newer_commit_wins_over_older_commit_for_same_app() {
     assert_eq!(map["app"].last_updated, Some(999));
 }
 
-const EXPIRED_TXN_TIMESTAMP: Option<i64> = Some(1_700_000_000_000);
-
-fn fresh_txn_timestamp() -> Option<i64> {
-    Some(crate::utils::current_time_ms().unwrap() - 1000)
-}
+// Before and after the expiration cutoff at any realistic current time.
+const EXPIRED_TXN_TIMESTAMP: Option<i64> = Some(0);
+const FRESH_TXN_TIMESTAMP: Option<i64> = Some(i64::MAX);
 
 /// Metadata whose transactions expire after a day.
 fn metadata_txn_retention() -> Metadata {
@@ -1390,10 +1388,10 @@ fn create_txn_retention_table_actions() -> Vec<Value> {
 /// [`expiring_tail_txns`] replaces with an expired one.
 fn expiring_txns() -> [Value; 4] {
     [
-        set_txn("fresh", 1, fresh_txn_timestamp()),
+        set_txn("fresh", 1, FRESH_TXN_TIMESTAMP),
         set_txn("expired", 1, EXPIRED_TXN_TIMESTAMP),
         set_txn("no-timestamp", 1, None),
-        set_txn("expired-newest", 1, fresh_txn_timestamp()),
+        set_txn("expired-newest", 1, FRESH_TXN_TIMESTAMP),
     ]
 }
 
@@ -1401,7 +1399,7 @@ fn expiring_tail_txns() -> [Value; 3] {
     [
         commit_info("WRITE", None),
         set_txn("expired-newest", 2, EXPIRED_TXN_TIMESTAMP),
-        set_txn("new", 1, fresh_txn_timestamp()),
+        set_txn("new", 1, FRESH_TXN_TIMESTAMP),
     ]
 }
 
@@ -1422,10 +1420,10 @@ async fn test_txn_expired_after_advancing_base() {
         ..crc_with_dm_and_txn_states(
             DomainMetadataState::Complete(HashMap::new()),
             SetTransactionState::Complete(HashMap::from([
-                txn_entry("fresh", 1, fresh_txn_timestamp()),
+                txn_entry("fresh", 1, FRESH_TXN_TIMESTAMP),
                 txn_entry("expired", 1, EXPIRED_TXN_TIMESTAMP),
                 txn_entry("no-timestamp", 1, None),
-                txn_entry("expired-newest", 1, fresh_txn_timestamp()),
+                txn_entry("expired-newest", 1, FRESH_TXN_TIMESTAMP),
             ])),
         )
     };
