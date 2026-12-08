@@ -614,6 +614,7 @@ fn assembles_domain_tombstones_and_preserves_remove_metadata(
         .with_execution_mode::<Declarative>()
         .build(&engine, Box::new(FileSystemCommitter::new()))?;
     txn.commit_timestamp = 1000;
+    txn.ack_row_tracking_preservation();
     if add_file || empty_add_relation {
         let adds = make_ref(
             &executor,
