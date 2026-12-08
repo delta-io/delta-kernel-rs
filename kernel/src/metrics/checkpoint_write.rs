@@ -51,7 +51,9 @@ pub enum CheckpointHintWriteOutcome {
 /// Emitted once by `CheckpointWriter::write_declarative_checkpoint` as
 /// [`super::MetricEvent::DeclarativeCheckpointWriteCompleted`] on success or
 /// [`super::MetricEvent::DeclarativeCheckpointWriteFailed`] on error. Selected input sizes
-/// describe the plan, not measured reads. Execution errors expose no partial output counts.
+/// describe the plan, not measured reads. Numeric measurements default to zero, which can also be
+/// an observed value. Use `outcome` and `hint_outcome` to interpret them. Output counts and bytes
+/// are valid after successful validation (on success or hint failure).
 #[derive(Debug, Clone)]
 pub struct CheckpointWriteReport {
     /// Identity of this attempt and its known table; no caller correlation is inferred.
@@ -64,41 +66,41 @@ pub struct CheckpointWriteReport {
     pub outcome: CheckpointWriteReportOutcome,
     /// Wall time from API entry through hint handling or an earlier error, excluding reporting.
     pub duration_ns: u64,
-    /// Plan construction, including checkpoint discovery; absent before planning is attempted.
-    pub planning_duration_ns: Option<u64>,
-    /// Execution and typed result collection; absent before execution is attempted.
-    pub execution_duration_ns: Option<u64>,
+    /// Plan construction, including checkpoint discovery.
+    pub planning_duration_ns: u64,
+    /// Execution and typed result collection.
+    pub execution_duration_ns: u64,
     /// Returned-count and descriptor validation, without additional storage reads.
-    pub validation_duration_ns: Option<u64>,
+    pub validation_duration_ns: u64,
     /// Nodes in the complete write plan, or zero if no plan was produced.
     pub num_plan_nodes: u64,
     /// Input-checkpoint discovery, including partial state on failure. Its time is within
     /// planning.
     pub checkpoint: Option<CheckpointMetrics>,
-    /// Selected JSON input bytes; absent before metadata replay is planned.
-    pub total_json_bytes: Option<u64>,
-    /// Selected Parquet input bytes; absent before metadata replay is planned.
-    pub total_parquet_bytes: Option<u64>,
+    /// Selected JSON input bytes.
+    pub total_json_bytes: u64,
+    /// Selected Parquet input bytes.
+    pub total_parquet_bytes: u64,
     /// First selected commit version, absent when no commits are selected.
     pub commit_start_version: Option<Version>,
     /// Last selected commit version, absent when no commits are selected.
     pub commit_end_version: Option<Version>,
-    /// Selected commit bytes; absent before metadata replay is planned.
-    pub commit_total_size_bytes: Option<u64>,
-    /// Validated action rows, including protocol and metadata; absent before validation.
-    pub num_actions: Option<u64>,
-    /// Validated active Add actions; absent before validation.
-    pub num_add_files: Option<u64>,
+    /// Selected commit bytes.
+    pub commit_total_size_bytes: u64,
+    /// Validated action rows, including protocol and metadata.
+    pub num_actions: u64,
+    /// Validated active Add actions.
+    pub num_add_files: u64,
     /// Validated checkpoint file size; retained with counts on hint failure or skip.
-    pub size_in_bytes: Option<u64>,
+    pub size_in_bytes: u64,
     /// Hint handling outcome, independent of validated checkpoint output.
     pub hint_outcome: CheckpointHintWriteOutcome,
     /// Hint handling through skip, error, or publication, including construction and
     /// serialization.
-    pub hint_duration_ns: Option<u64>,
-    /// Prepared JSON payload length, not confirmed bytes written. Absent before serialization
+    pub hint_duration_ns: u64,
+    /// Prepared JSON payload length, not confirmed bytes written. Zero before serialization
     /// succeeds, including when hint publication is skipped.
-    pub hint_serialized_size_bytes: Option<u64>,
+    pub hint_serialized_size_bytes: u64,
 }
 
 impl CheckpointWriteReport {
@@ -115,22 +117,22 @@ impl CheckpointWriteReport {
             checkpoint_type,
             outcome: CheckpointWriteReportOutcome::PlanningError,
             duration_ns: 0,
-            planning_duration_ns: None,
-            execution_duration_ns: None,
-            validation_duration_ns: None,
+            planning_duration_ns: 0,
+            execution_duration_ns: 0,
+            validation_duration_ns: 0,
             num_plan_nodes: 0,
             checkpoint: None,
-            total_json_bytes: None,
-            total_parquet_bytes: None,
+            total_json_bytes: 0,
+            total_parquet_bytes: 0,
             commit_start_version: None,
             commit_end_version: None,
-            commit_total_size_bytes: None,
-            num_actions: None,
-            num_add_files: None,
-            size_in_bytes: None,
+            commit_total_size_bytes: 0,
+            num_actions: 0,
+            num_add_files: 0,
+            size_in_bytes: 0,
             hint_outcome: CheckpointHintWriteOutcome::NotAttempted,
-            hint_duration_ns: None,
-            hint_serialized_size_bytes: None,
+            hint_duration_ns: 0,
+            hint_serialized_size_bytes: 0,
         }
     }
 
@@ -196,20 +198,20 @@ impl Visit for CheckpointWriteReport {
         match field.name() {
             "version" => self.version = value,
             "duration_ns" => self.duration_ns = value,
-            "planning_duration_ns" => self.planning_duration_ns = Some(value),
-            "execution_duration_ns" => self.execution_duration_ns = Some(value),
-            "validation_duration_ns" => self.validation_duration_ns = Some(value),
-            "hint_duration_ns" => self.hint_duration_ns = Some(value),
-            "hint_serialized_size_bytes" => self.hint_serialized_size_bytes = Some(value),
+            "planning_duration_ns" => self.planning_duration_ns = value,
+            "execution_duration_ns" => self.execution_duration_ns = value,
+            "validation_duration_ns" => self.validation_duration_ns = value,
+            "hint_duration_ns" => self.hint_duration_ns = value,
+            "hint_serialized_size_bytes" => self.hint_serialized_size_bytes = value,
             "num_plan_nodes" => self.num_plan_nodes = value,
-            "total_json_bytes" => self.total_json_bytes = Some(value),
-            "total_parquet_bytes" => self.total_parquet_bytes = Some(value),
+            "total_json_bytes" => self.total_json_bytes = value,
+            "total_parquet_bytes" => self.total_parquet_bytes = value,
             "commit_start_version" => self.commit_start_version = Some(value),
             "commit_end_version" => self.commit_end_version = Some(value),
-            "commit_total_size_bytes" => self.commit_total_size_bytes = Some(value),
-            "num_actions" => self.num_actions = Some(value),
-            "num_add_files" => self.num_add_files = Some(value),
-            "size_in_bytes" => self.size_in_bytes = Some(value),
+            "commit_total_size_bytes" => self.commit_total_size_bytes = value,
+            "num_actions" => self.num_actions = value,
+            "num_add_files" => self.num_add_files = value,
+            "size_in_bytes" => self.size_in_bytes = value,
             _ => {
                 record_checkpoint_u64(&mut self.checkpoint, field, value);
             }
@@ -256,10 +258,10 @@ impl fmt::Display for CheckpointWriteReport {
         write!(
             f,
             "CheckpointWriteReport(version={}, checkpoint_type={:?}, outcome={}, duration_ns={}, \
-             planning_duration_ns={:?}, execution_duration_ns={:?}, validation_duration_ns={:?}, \
-             num_plan_nodes={}, total_json_bytes={:?}, total_parquet_bytes={:?}, \
-             num_actions={:?}, num_add_files={:?}, size_in_bytes={:?}, \
-             hint_outcome={}, hint_duration_ns={:?}, hint_serialized_size_bytes={:?})",
+             planning_duration_ns={}, execution_duration_ns={}, validation_duration_ns={}, \
+             num_plan_nodes={}, total_json_bytes={}, total_parquet_bytes={}, \
+             num_actions={}, num_add_files={}, size_in_bytes={}, \
+             hint_outcome={}, hint_duration_ns={}, hint_serialized_size_bytes={})",
             self.version,
             self.checkpoint_type,
             self.outcome,

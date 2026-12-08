@@ -241,13 +241,13 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     assert_eq!(report.version, snapshot.version());
     assert_eq!(report.checkpoint_type, CheckpointType::V1);
     assert_eq!(report.outcome, CheckpointWriteReportOutcome::Success);
-    assert_eq!(report.num_actions, expected.len().try_into().ok());
-    assert_eq!(report.num_add_files, expected_adds.try_into().ok());
-    assert_eq!(report.size_in_bytes, Some(stored.size));
+    assert_eq!(report.num_actions, u64::try_from(expected.len()).unwrap());
+    assert_eq!(report.num_add_files, u64::try_from(expected_adds).unwrap());
+    assert_eq!(report.size_in_bytes, stored.size);
     assert_eq!(report.hint_outcome, CheckpointHintWriteOutcome::Written);
     assert_eq!(
         report.hint_serialized_size_bytes,
-        bytes.len().try_into().ok()
+        u64::try_from(bytes.len()).unwrap()
     );
     assert_eq!(
         report.ctx.table_id.as_deref(),
@@ -259,18 +259,18 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     );
     assert!(report.ctx.correlation_id.is_none());
     let stage_duration_ns = [
-        report.planning_duration_ns.unwrap(),
-        report.execution_duration_ns.unwrap(),
-        report.validation_duration_ns.unwrap(),
-        report.hint_duration_ns.unwrap(),
+        report.planning_duration_ns,
+        report.execution_duration_ns,
+        report.validation_duration_ns,
+        report.hint_duration_ns,
     ]
     .into_iter()
     .sum::<u64>();
     assert!(report.duration_ns >= stage_duration_ns);
     assert!(report.num_plan_nodes > 0);
-    assert_eq!(report.total_json_bytes, Some(expected_commit_bytes));
-    assert_eq!(report.total_parquet_bytes, Some(expected_checkpoint_bytes));
-    assert_eq!(report.commit_total_size_bytes, Some(expected_commit_bytes));
+    assert_eq!(report.total_json_bytes, expected_commit_bytes);
+    assert_eq!(report.total_parquet_bytes, expected_checkpoint_bytes);
+    assert_eq!(report.commit_total_size_bytes, expected_commit_bytes);
     assert_eq!(report.commit_start_version, Some(expected_first_commit));
     assert_eq!(report.commit_end_version, Some(expected_last_commit));
     assert_eq!(report.checkpoint.is_some(), state == "predecessor");
@@ -286,15 +286,15 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     }
     assert_ne!(retry.ctx.operation_id, report.ctx.operation_id);
     assert_eq!(retry.outcome, CheckpointWriteReportOutcome::ExecutionError);
-    assert!(retry.execution_duration_ns.is_some());
-    assert!(retry.validation_duration_ns.is_none());
+    assert!(retry.duration_ns >= retry.execution_duration_ns);
+    assert_eq!(retry.validation_duration_ns, 0);
     assert_eq!(
         (retry.num_actions, retry.num_add_files, retry.size_in_bytes),
-        (None, None, None)
+        (0, 0, 0)
     );
     assert_eq!(retry.hint_outcome, CheckpointHintWriteOutcome::NotAttempted);
-    assert!(retry.hint_duration_ns.is_none());
-    assert!(retry.hint_serialized_size_bytes.is_none());
+    assert_eq!(retry.hint_duration_ns, 0);
+    assert_eq!(retry.hint_serialized_size_bytes, 0);
 
     // Retain the target commit for timestamp lookup; older history cannot mask the checkpoint.
     for file in storage.list_from(&log, None)? {
@@ -353,7 +353,7 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
                 report.total_parquet_bytes,
                 report.commit_total_size_bytes
             ),
-            (None, None, None)
+            (0, 0, 0)
         );
         assert_eq!(
             (report.commit_start_version, report.commit_end_version),
@@ -367,7 +367,7 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
                 report.hint_duration_ns
             ]
             .into_iter()
-            .all(|duration| duration.is_none())
+            .all(|duration| duration == 0)
         );
         assert_eq!(
             (
@@ -375,13 +375,13 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
                 report.num_add_files,
                 report.size_in_bytes
             ),
-            (None, None, None)
+            (0, 0, 0)
         );
         assert_eq!(
             report.hint_outcome,
             CheckpointHintWriteOutcome::NotAttempted
         );
-        assert!(report.hint_serialized_size_bytes.is_none());
+        assert_eq!(report.hint_serialized_size_bytes, 0);
     }
 
     storage.delete(&hint_path)?;
@@ -480,26 +480,26 @@ fn checkpoint_rejects_v2_output_without_io(
         executor.outcome,
         CheckpointWriteReportOutcome::PlanningError
     );
-    assert!(executor.planning_duration_ns.is_none());
+    assert_eq!(executor.planning_duration_ns, 0);
     assert_eq!(
         planning.outcome,
         CheckpointWriteReportOutcome::PlanningError
     );
-    assert!(planning.planning_duration_ns.is_some());
+    assert!(planning.duration_ns >= planning.planning_duration_ns);
     for report in [executor, planning] {
         assert_eq!(report.checkpoint_type, CheckpointType::V2);
-        assert!(report.total_json_bytes.is_none());
-        assert!(report.total_parquet_bytes.is_none());
-        assert!(report.commit_total_size_bytes.is_none());
-        assert!(report.execution_duration_ns.is_none());
-        assert!(report.validation_duration_ns.is_none());
+        assert_eq!(report.total_json_bytes, 0);
+        assert_eq!(report.total_parquet_bytes, 0);
+        assert_eq!(report.commit_total_size_bytes, 0);
+        assert_eq!(report.execution_duration_ns, 0);
+        assert_eq!(report.validation_duration_ns, 0);
         assert_eq!(
             (
                 report.num_actions,
                 report.num_add_files,
                 report.size_in_bytes
             ),
-            (None, None, None)
+            (0, 0, 0)
         );
         assert_eq!(
             report.hint_outcome,
@@ -551,11 +551,11 @@ async fn checkpoint_report_retains_failed_input_checkpoint_lookup()
         panic!("expected one failed write report: {events:?}")
     };
     assert_eq!(report.outcome, CheckpointWriteReportOutcome::PlanningError);
-    assert!(report.planning_duration_ns.is_some());
-    assert!(report.execution_duration_ns.is_none());
-    assert!(report.total_json_bytes.is_none());
-    assert!(report.total_parquet_bytes.is_none());
-    assert!(report.commit_total_size_bytes.is_none());
+    assert!(report.duration_ns >= report.planning_duration_ns);
+    assert_eq!(report.execution_duration_ns, 0);
+    assert_eq!(report.total_json_bytes, 0);
+    assert_eq!(report.total_parquet_bytes, 0);
+    assert_eq!(report.commit_total_size_bytes, 0);
     let checkpoint = report.checkpoint.as_ref().unwrap();
     assert_eq!(checkpoint.version, 1);
     assert!(checkpoint.root_footer_calls + checkpoint.metadata_query_calls > 0);
@@ -566,7 +566,7 @@ async fn checkpoint_report_retains_failed_input_checkpoint_lookup()
             report.num_add_files,
             report.size_in_bytes
         ),
-        (None, None, None)
+        (0, 0, 0)
     );
     Ok(())
 }

@@ -276,21 +276,23 @@ async fn checkpoint_invalid_result_leaves_hint_unchanged(
             CheckpointWriteReportOutcome::ValidationError
         }
     );
-    assert!(report.execution_duration_ns.is_some());
-    assert_eq!(report.validation_duration_ns.is_some(), !late_stream_error);
+    assert!(report.duration_ns >= report.execution_duration_ns + report.validation_duration_ns);
+    if late_stream_error {
+        assert_eq!(report.validation_duration_ns, 0);
+    }
     assert_eq!(
         report.hint_outcome,
         CheckpointHintWriteOutcome::NotAttempted
     );
-    assert_eq!(report.hint_duration_ns, None);
-    assert_eq!(report.hint_serialized_size_bytes, None);
+    assert_eq!(report.hint_duration_ns, 0);
+    assert_eq!(report.hint_serialized_size_bytes, 0);
     assert_eq!(
         (
             report.num_actions,
             report.num_add_files,
             report.size_in_bytes
         ),
-        (None, None, None)
+        (0, 0, 0)
     );
     Ok(())
 }
@@ -383,20 +385,15 @@ async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
     };
     assert_eq!(report.checkpoint_type, CheckpointType::V1);
     assert_eq!(report.outcome, CheckpointWriteReportOutcome::HintError);
-    assert!(report.num_actions.is_some());
-    assert!(report.num_add_files.is_some());
-    assert_eq!(report.size_in_bytes, data.len().try_into().ok());
+    assert_eq!((report.num_actions, report.num_add_files), (6, 1));
+    assert_eq!(report.size_in_bytes, u64::try_from(data.len()).unwrap());
     assert_eq!(report.hint_outcome, CheckpointHintWriteOutcome::Error);
-    assert!(report.hint_duration_ns.is_some());
-    assert!(
-        report
-            .hint_serialized_size_bytes
-            .is_some_and(|bytes| bytes > 0)
-    );
+    assert!(report.duration_ns >= report.hint_duration_ns);
+    assert!(report.hint_serialized_size_bytes > 0);
     assert_eq!(retry.outcome, CheckpointWriteReportOutcome::ExecutionError);
     assert_eq!(
         (retry.num_actions, retry.num_add_files, retry.size_in_bytes),
-        (None, None, None)
+        (0, 0, 0)
     );
     // THEN: the old hint is unchanged, or no hint was created.
     if let Some(previous) = previous {

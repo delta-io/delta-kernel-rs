@@ -505,7 +505,7 @@ mod tests {
         #[values(false, true)] reload_wrapped: bool,
         #[values(false, true)] span_only: bool,
     ) {
-        // GIVEN: a completed attempt with zero-valued measured stages and optional partial state.
+        // GIVEN: a completed attempt with recorded zeroes, nonzero measurements and partial state.
         ensure_metrics_compatible_global_subscriber();
         let reporter = Arc::new(CapturingReporter::default());
         let reporting = ReportGeneratorLayer::new(reporter.clone());
@@ -527,15 +527,15 @@ mod tests {
         let mut report = CheckpointWriteReport::new(ctx.clone(), 7, checkpoint_type);
         report.outcome = outcome;
         report.duration_ns = 79;
-        report.planning_duration_ns = (stage >= 1).then_some(0);
-        report.execution_duration_ns = (stage >= 2).then_some(0);
-        report.validation_duration_ns = (stage >= 3).then_some(0);
+        report.planning_duration_ns = if stage >= 1 { 3 } else { 0 };
+        report.execution_duration_ns = 0;
+        report.validation_duration_ns = if stage >= 3 { 7 } else { 0 };
         report.num_plan_nodes = if stage >= 2 { 13 } else { 0 };
-        report.total_json_bytes = (stage >= 1).then_some(19);
-        report.total_parquet_bytes = (stage >= 1).then_some(30);
-        report.commit_start_version = (stage >= 1).then_some(1);
+        report.total_json_bytes = if stage >= 1 { 19 } else { 0 };
+        report.total_parquet_bytes = if stage >= 1 { 30 } else { 0 };
+        report.commit_start_version = (stage >= 1).then_some(0);
         report.commit_end_version = (stage >= 1).then_some(2);
-        report.commit_total_size_bytes = (stage >= 1).then_some(0);
+        report.commit_total_size_bytes = 0;
         report.checkpoint = (stage >= 1).then(|| CheckpointMetrics {
             version: 0,
             root_footer_calls: 1,
@@ -559,13 +559,17 @@ mod tests {
             }),
             ..Default::default()
         });
-        report.num_actions = (stage >= 4).then_some(2);
-        report.num_add_files = (stage >= 4).then_some(0);
-        report.size_in_bytes = (stage >= 4).then_some(17);
+        report.num_actions = if stage >= 4 { 2 } else { 0 };
+        report.num_add_files = 0;
+        report.size_in_bytes = if stage >= 4 { 17 } else { 0 };
         report.hint_outcome = hint;
-        report.hint_duration_ns = (stage >= 4).then_some(0);
+        report.hint_duration_ns = if stage >= 4 { 11 } else { 0 };
         report.hint_serialized_size_bytes =
-            (stage >= 4 && hint != CheckpointHintWriteOutcome::SkippedNewer).then_some(0);
+            if stage >= 4 && hint != CheckpointHintWriteOutcome::SkippedNewer {
+                23
+            } else {
+                0
+            };
         let display = report.to_string();
         assert!(display.contains("duration_ns=79"));
         assert!(display.contains(&format!("outcome={outcome}")));

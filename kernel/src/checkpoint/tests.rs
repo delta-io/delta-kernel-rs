@@ -1152,11 +1152,10 @@ async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer(
             report.hint_outcome,
             CheckpointHintWriteOutcome::SkippedNewer
         );
-        assert!(report.num_actions.is_some());
-        assert!(report.num_add_files.is_some());
-        assert!(report.size_in_bytes.is_some());
-        assert!(report.hint_duration_ns.is_some());
-        assert_eq!(report.hint_serialized_size_bytes, None);
+        assert_eq!((report.num_actions, report.num_add_files), (3, 1));
+        assert!(report.size_in_bytes > 0);
+        assert!(report.duration_ns >= report.hint_duration_ns);
+        assert_eq!(report.hint_serialized_size_bytes, 0);
     }
     assert_eq!(
         store.get(&hint_path).await.unwrap().bytes().await.unwrap(),

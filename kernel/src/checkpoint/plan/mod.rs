@@ -150,7 +150,7 @@ impl CheckpointWriter {
             report.num_plan_nodes = plan.nodes.len() as u64;
             Ok((plan, checkpoint_schema))
         })();
-        report.planning_duration_ns = Some(elapsed_ns(stage));
+        report.planning_duration_ns = elapsed_ns(stage);
         result
     }
 
@@ -162,7 +162,7 @@ impl CheckpointWriter {
         report.outcome = CheckpointWriteReportOutcome::ExecutionError;
         let stage = Instant::now();
         let result = executor.execute_plan_into(plan);
-        report.execution_duration_ns = Some(elapsed_ns(stage));
+        report.execution_duration_ns = elapsed_ns(stage);
         result
     }
 
@@ -175,12 +175,12 @@ impl CheckpointWriter {
         let stage = Instant::now();
         let validated = (|| {
             let statistics = result.validate(self.snapshot.version(), &self.checkpoint_path()?)?;
-            report.num_actions = statistics.num_actions.try_into().ok();
-            report.num_add_files = statistics.num_of_add_files.try_into().ok();
-            report.size_in_bytes = statistics.size_in_bytes.try_into().ok();
+            report.num_actions = statistics.num_actions as u64;
+            report.num_add_files = statistics.num_of_add_files as u64;
+            report.size_in_bytes = statistics.size_in_bytes as u64;
             Ok(statistics)
         })();
-        report.validation_duration_ns = Some(elapsed_ns(stage));
+        report.validation_duration_ns = elapsed_ns(stage);
         validated
     }
 
@@ -205,7 +205,7 @@ impl CheckpointWriter {
             let hint =
                 statistics.into_last_checkpoint_hint(self.snapshot.version(), checkpoint_schema)?;
             let bytes = serde_json::to_vec(&hint).map_err(KernelError::from)?;
-            report.hint_serialized_size_bytes = Some(bytes.len() as u64);
+            report.hint_serialized_size_bytes = bytes.len() as u64;
             executor
                 .execute_op(Operation::IoOperation(IoOperation::write_bytes(
                     LastCheckpointHint::path(&self.snapshot.log_segment().log_root)?,
@@ -218,7 +218,7 @@ impl CheckpointWriter {
             // publication.
             Ok(())
         })();
-        report.hint_duration_ns = Some(elapsed_ns(stage));
+        report.hint_duration_ns = elapsed_ns(stage);
         published
     }
 
@@ -244,11 +244,11 @@ impl CheckpointWriter {
             .with_checkpoint_info(checkpoint_info);
         let result = planner.replay();
         let metrics = planner.report();
-        report.total_json_bytes = Some(metrics.total_json_bytes);
-        report.total_parquet_bytes = Some(metrics.total_parquet_bytes);
+        report.total_json_bytes = metrics.total_json_bytes;
+        report.total_parquet_bytes = metrics.total_parquet_bytes;
         report.commit_start_version = metrics.commit_start_version;
         report.commit_end_version = metrics.commit_end_version;
-        report.commit_total_size_bytes = Some(metrics.commit_total_size_bytes);
+        report.commit_total_size_bytes = metrics.commit_total_size_bytes;
         result?
             // Retention follows replay so expired removes and deleted domains still
             // suppress older state.

@@ -48,13 +48,15 @@ use span-close timing.
 The error channel converts the event without changing the report or the returned error. The report
 retains the failed stage and any partial state. Planning copies selected input sizes and the commit
 range from `MetadataPlanningReport` and retains checkpoint lookup metrics. Those input sizes describe
-the plan, not measured reads. Optional stage times separate unattempted work from failed work. Total
-elapsed time includes hint handling and stops before report encoding and callback delivery.
+the plan, not measured reads. Numeric measurements default to zero, which may also be an observed
+value; use the outcome to interpret them. Commit versions and checkpoint discovery remain optional.
+Total elapsed time includes hint handling and stops before report encoding and callback delivery.
 
-Output counts and bytes appear only after result validation and survive hint failures or newer-hint
-skips. Hint payload size means prepared JSON bytes, not bytes confirmed written; skipped hints have
-no payload size. Imperative checkpoint events retain their existing data-completion timing and
-iterator counters. Declarative execution does not expose those internal processing counters.
+Output counts and bytes are valid after successful validation, on success or hint failure, and
+survive newer-hint skips. Hint payload size means prepared JSON bytes, not bytes confirmed written;
+it is zero before serialization succeeds or when the hint is skipped. Imperative checkpoint events
+retain their existing data-completion timing and iterator counters. Declarative execution does not
+expose those internal processing counters.
 
 ## Completion outcomes
 

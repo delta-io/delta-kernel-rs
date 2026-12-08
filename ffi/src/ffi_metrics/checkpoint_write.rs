@@ -65,7 +65,9 @@ impl From<kernel::CheckpointHintWriteOutcome> for CheckpointHintWriteOutcome {
 
 /// One completed declarative checkpoint attempt. Nested pointers and strings are borrowed only for
 /// the metrics callback; copy retained values before returning. Optional pointers are NULL when
-/// absent. No pointed-to value may be freed by the receiver.
+/// absent. No pointed-to value may be freed by the receiver. Numeric measurements default to zero,
+/// which can also be an observed value; use `outcome` and `hint_outcome` to interpret them.
+/// Validated output is meaningful on success or hint failure. Commit versions remain optional.
 #[repr(C)]
 pub struct CheckpointWriteReport {
     pub ctx: MetricContext,
@@ -75,26 +77,26 @@ pub struct CheckpointWriteReport {
     pub outcome: CheckpointWriteReportOutcome,
     /// Total elapsed time, including hint handling and excluding report delivery.
     pub duration_ns: u64,
-    pub planning_duration_ns: OptionalValue<u64>,
-    pub execution_duration_ns: OptionalValue<u64>,
-    pub validation_duration_ns: OptionalValue<u64>,
+    pub planning_duration_ns: u64,
+    pub execution_duration_ns: u64,
+    pub validation_duration_ns: u64,
     pub num_plan_nodes: u64,
-    /// Selected input bytes; absent before metadata replay is planned, not measured reads.
-    pub total_json_bytes: OptionalValue<u64>,
-    pub total_parquet_bytes: OptionalValue<u64>,
+    /// Selected input bytes, not measured reads.
+    pub total_json_bytes: u64,
+    pub total_parquet_bytes: u64,
     pub commit_start_version: OptionalValue<u64>,
     pub commit_end_version: OptionalValue<u64>,
-    pub commit_total_size_bytes: OptionalValue<u64>,
+    pub commit_total_size_bytes: u64,
     /// Input checkpoint discovery, including partial lookup state.
     pub checkpoint: *const FfiCheckpointMetrics,
-    /// Validated output fields are absent before validation and retained on hint failure or skip.
-    pub num_actions: OptionalValue<u64>,
-    pub num_add_files: OptionalValue<u64>,
-    pub size_in_bytes: OptionalValue<u64>,
+    /// Validated output, retained on hint failure or skip.
+    pub num_actions: u64,
+    pub num_add_files: u64,
+    pub size_in_bytes: u64,
     pub hint_outcome: CheckpointHintWriteOutcome,
-    pub hint_duration_ns: OptionalValue<u64>,
-    /// Prepared JSON bytes, not confirmed bytes written. Absent on skip or serialization failure.
-    pub hint_serialized_size_bytes: OptionalValue<u64>,
+    pub hint_duration_ns: u64,
+    /// Prepared JSON bytes, not confirmed bytes written. Zero on skip or serialization failure.
+    pub hint_serialized_size_bytes: u64,
 }
 
 pub(super) fn with_event(
@@ -125,24 +127,24 @@ pub(super) fn with_event(
             checkpoint_type: event.checkpoint_type.into(),
             outcome: event.outcome.into(),
             duration_ns: event.duration_ns,
-            planning_duration_ns: event.planning_duration_ns.into(),
-            execution_duration_ns: event.execution_duration_ns.into(),
-            validation_duration_ns: event.validation_duration_ns.into(),
+            planning_duration_ns: event.planning_duration_ns,
+            execution_duration_ns: event.execution_duration_ns,
+            validation_duration_ns: event.validation_duration_ns,
             num_plan_nodes: event.num_plan_nodes,
-            total_json_bytes: event.total_json_bytes.into(),
-            total_parquet_bytes: event.total_parquet_bytes.into(),
+            total_json_bytes: event.total_json_bytes,
+            total_parquet_bytes: event.total_parquet_bytes,
             commit_start_version: event.commit_start_version.into(),
             commit_end_version: event.commit_end_version.into(),
-            commit_total_size_bytes: event.commit_total_size_bytes.into(),
+            commit_total_size_bytes: event.commit_total_size_bytes,
             checkpoint: checkpoint
                 .as_ref()
                 .map_or(std::ptr::null(), std::ptr::from_ref),
-            num_actions: event.num_actions.into(),
-            num_add_files: event.num_add_files.into(),
-            size_in_bytes: event.size_in_bytes.into(),
+            num_actions: event.num_actions,
+            num_add_files: event.num_add_files,
+            size_in_bytes: event.size_in_bytes,
             hint_outcome: event.hint_outcome.into(),
-            hint_duration_ns: event.hint_duration_ns.into(),
-            hint_serialized_size_bytes: event.hint_serialized_size_bytes.into(),
+            hint_duration_ns: event.hint_duration_ns,
+            hint_serialized_size_bytes: event.hint_serialized_size_bytes,
         };
         f(event_kind(record));
     }) {
@@ -213,9 +215,9 @@ mod tests {
             checkpoint_type,
             outcome,
             duration_ns: 19,
-            planning_duration_ns: present.then_some(0),
-            execution_duration_ns: present.then_some(0),
-            validation_duration_ns: present.then_some(0),
+            planning_duration_ns: 0,
+            execution_duration_ns: 0,
+            validation_duration_ns: 0,
             num_plan_nodes: 7,
             checkpoint: present.then_some(kernel::CheckpointMetrics {
                 version: 0,
@@ -224,17 +226,17 @@ mod tests {
                 source: Some(kernel::CheckpointSource::Resolved),
                 ..Default::default()
             }),
-            total_json_bytes: present.then_some(31),
-            total_parquet_bytes: present.then_some(47),
-            commit_start_version: present.then_some(1),
+            total_json_bytes: if present { 31 } else { 0 },
+            total_parquet_bytes: if present { 47 } else { 0 },
+            commit_start_version: present.then_some(0),
             commit_end_version: present.then_some(2),
-            commit_total_size_bytes: present.then_some(0),
-            num_actions: present.then_some(2),
-            num_add_files: present.then_some(0),
-            size_in_bytes: present.then_some(17),
+            commit_total_size_bytes: 0,
+            num_actions: if present { 2 } else { 0 },
+            num_add_files: 0,
+            size_in_bytes: if present { 17 } else { 0 },
             hint_outcome: hint.0,
-            hint_duration_ns: present.then_some(0),
-            hint_serialized_size_bytes: present.then_some(0),
+            hint_duration_ns: 0,
+            hint_serialized_size_bytes: 0,
         };
         let failed = outcome != kernel::CheckpointWriteReportOutcome::Success;
         let event = if failed {
@@ -269,14 +271,11 @@ mod tests {
             }
             assert_eq!(record.version, 0);
             assert_eq!(record.checkpoint_type, report.checkpoint_type.into());
-            assert_eq!(record.num_actions, report.num_actions.into());
-            assert_eq!(record.num_add_files, report.num_add_files.into());
-            assert_eq!(record.size_in_bytes, report.size_in_bytes.into());
-            assert_eq!(record.total_json_bytes, report.total_json_bytes.into());
-            assert_eq!(
-                record.total_parquet_bytes,
-                report.total_parquet_bytes.into()
-            );
+            assert_eq!(record.num_actions, report.num_actions);
+            assert_eq!(record.num_add_files, report.num_add_files);
+            assert_eq!(record.size_in_bytes, report.size_in_bytes);
+            assert_eq!(record.total_json_bytes, report.total_json_bytes);
+            assert_eq!(record.total_parquet_bytes, report.total_parquet_bytes);
             assert_eq!(
                 record.commit_start_version,
                 report.commit_start_version.into()
@@ -284,7 +283,7 @@ mod tests {
             assert_eq!(record.commit_end_version, report.commit_end_version.into());
             assert_eq!(
                 record.commit_total_size_bytes,
-                report.commit_total_size_bytes.into()
+                report.commit_total_size_bytes
             );
             assert_eq!(record.duration_ns, 19);
             assert_eq!(record.num_plan_nodes, 7);
@@ -297,7 +296,7 @@ mod tests {
                 &record.hint_duration_ns,
                 &record.hint_serialized_size_bytes,
             ] {
-                assert_eq!(Option::<&u64>::from(field).copied(), present.then_some(0));
+                assert_eq!(*field, 0);
             }
             assert_eq!(record.checkpoint.is_null(), !present);
             if present {
@@ -343,25 +342,25 @@ mod tests {
                 kernel::CheckpointWriteReportOutcome::Success
             },
             duration_ns: 19,
-            planning_duration_ns: None,
-            execution_duration_ns: None,
-            validation_duration_ns: None,
+            planning_duration_ns: 0,
+            execution_duration_ns: 0,
+            validation_duration_ns: 0,
             num_plan_nodes: 0,
-            total_json_bytes: None,
-            total_parquet_bytes: None,
+            total_json_bytes: 0,
+            total_parquet_bytes: 0,
             commit_start_version: None,
             commit_end_version: None,
-            commit_total_size_bytes: None,
+            commit_total_size_bytes: 0,
             checkpoint: Some(kernel::CheckpointMetrics {
                 info: Some(info),
                 ..Default::default()
             }),
-            num_actions: None,
-            num_add_files: None,
-            size_in_bytes: None,
+            num_actions: 0,
+            num_add_files: 0,
+            size_in_bytes: 0,
             hint_outcome: kernel::CheckpointHintWriteOutcome::NotAttempted,
-            hint_duration_ns: None,
-            hint_serialized_size_bytes: None,
+            hint_duration_ns: 0,
+            hint_serialized_size_bytes: 0,
         };
         let event = if failed {
             kernel::MetricEvent::DeclarativeCheckpointWriteFailed(report)
