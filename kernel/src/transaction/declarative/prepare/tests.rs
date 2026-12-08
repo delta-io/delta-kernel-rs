@@ -177,6 +177,67 @@ fn connector_commit_info_with_only_reserved_fields(
     Ok(())
 }
 
+fn persisted_custom_field(value: Scalar, declarative: bool) -> Result<Option<serde_json::Value>> {
+    let engine = SyncEngine::new();
+    let dir = tempfile::tempdir().map_err(KernelError::from)?;
+    let schema = schema_ref! { nullable "custom": (value.data_type()) };
+    let data = engine
+        .evaluation_handler()
+        .create_many(schema.clone(), vec![vec![value]])?;
+    let builder = create_table(
+        dir.path().to_string_lossy(),
+        schema_ref! { nullable "id": LONG },
+        "test",
+        true,
+    )
+    .with_commit_info(data, schema);
+    let committer = Box::new(FileSystemCommitter::new());
+    let version = if declarative {
+        builder
+            .with_execution_mode::<Declarative>()
+            .build(&engine, committer)?
+            .commit_declarative(&engine, &SyncPlanExecutor::default().get_scoped())?
+            .unwrap_committed()
+            .commit_version()
+    } else {
+        builder
+            .build(&engine, committer)?
+            .commit(&engine)?
+            .unwrap_committed()
+            .commit_version()
+    };
+    let table = Url::from_directory_path(dir.path()).unwrap();
+    let rows = read_actions_from_commit(&table, version, COMMIT_INFO_NAME).unwrap();
+    assert_eq!(rows.len(), 1);
+    Ok(rows[0].get("custom").cloned())
+}
+
+#[rstest]
+#[case::nan(Scalar::Float(f32::NAN), Ok(Some(serde_json::Value::Null)))]
+#[case::infinity(Scalar::Double(f64::INFINITY), Ok(Some(serde_json::Value::Null)))]
+#[case::negative_infinity(Scalar::Double(f64::NEG_INFINITY), Ok(Some(serde_json::Value::Null)))]
+#[case::null_int_key_map(
+    Scalar::null(crate::schema::MapType::new(DataType::INTEGER, DataType::STRING, true)),
+    Ok(None)
+)]
+#[case::present_int_key_map(Scalar::Map(MapData::from_pairs::<i32, String>([(42, "v")], true)), Err("Only UTF8 keys"))]
+#[case::nested_map(Scalar::Map(MapData::from_pairs::<String, i32>([("present", Some(3)), ("null", None)], true)),
+    Ok(Some(json!({"present": 3, "null": null}))))]
+fn persisted_commit_info_edges(
+    #[case] value: Scalar,
+    #[case] expected: std::result::Result<Option<serde_json::Value>, &str>,
+) {
+    let imperative = persisted_custom_field(value.clone(), false).map_err(|err| err.to_string());
+    let declarative = persisted_custom_field(value, true).map_err(|err| err.to_string());
+    match expected {
+        Ok(field) => assert_eq!([imperative, declarative], [Ok(field.clone()), Ok(field)]),
+        Err(message) => {
+            assert!(imperative.unwrap_err().contains(message));
+            assert!(declarative.unwrap_err().contains(message));
+        }
+    }
+}
+
 #[rstest]
 #[case::empty(&[], &[], -1, &[
     "+------+-------+------+-----------+-------------------------+",
