@@ -113,8 +113,7 @@ don't fit a compact tag (struct, array, map, variant, void, and geometry/geograp
 
 ## Commit Range Flow
 
-A `CommitRange` describes a contiguous range of a table's commits. Build one via the commit range
-builder (`ffi/src/commit_range.rs`):
+Use a commit range builder (`ffi/src/commit_range.rs`) to read commit actions or list commit files:
 
 ```
 commit_range_builder_for(path, start_version, engine)
@@ -128,11 +127,17 @@ commit_range_builder_for(path, start_version, engine)
        // in the visitor: commit_action_version / commit_action_timestamp
        //                  commit_action_get_actions(action, engine) -> ExclusiveFileReadResultIterator
        //                    -> read_result_next(...) -> free_read_result_iter(...)
+
+  // Alternative to build: list commit files once, in ascending order, from the table path.
+  -> builder = commit_range_builder_with_commit_range_validation(builder, false)
+  -> commit_range_builder_into_commit_files(builder)             // consumes builder on success or error
+  -> commit_range_commit_files_next(iter, ctx, visitor)          // repeat until false or error
+  -> free_commit_files_iter(iter)
 ```
 
 Each `commit_range_builder_with_*` call consumes its input handle and returns the updated handle on
-success; on error, it drops the builder. The caller must pass the final returned handle to either
-`commit_range_builder_build` or `free_commit_range_builder`. Release the range with
+success; on error, it drops the builder. The caller must pass the final returned handle to
+`commit_range_builder_build`, `commit_range_builder_into_commit_files`, or `free_commit_range_builder`. Release the range with
 `free_commit_range` and the commits iterator with `free_commit_actions_iter`. Each
 `SharedCommitAction` handed to the visitor must be released with `free_commit_action`.
 

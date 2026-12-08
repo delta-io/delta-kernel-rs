@@ -604,10 +604,12 @@ impl FfiCommitFilesIterator {
         .into()
     }
 
-    fn lock_iter(&self) -> KernelResult<MutexGuard<'_, CommitFileIter>> {
-        self.data
-            .lock()
-            .map_err(|_| KernelError::generic("poisoned commit-files iterator mutex"))
+    fn next_file(&self) -> KernelResult<Option<ParsedLogPath>> {
+        let Ok(mut files) = self.data.lock() else {
+            // A previous advance panicked. Never resume the interrupted iterator.
+            return Ok(None);
+        };
+        files.next().transpose()
     }
 }
 
@@ -653,7 +655,8 @@ fn commit_range_commit_files_impl(
 /// Call `engine_visitor` once with the next commit file, returning `true` if a file was yielded
 /// and `false` once the iterator is exhausted. When the range was built with `fail_on_data_loss`
 /// enabled, a missing start version or a gap through the range's end version surfaces as an error
-/// from this call. Iteration is fused after the first error: later calls return `false`.
+/// from this call. After the first error, including a caught panic while advancing the iterator,
+/// later calls return `false` without visiting another file.
 ///
 /// The [`FfiCommitFile`] pointer and the location string it references are valid only until the
 /// visitor returns. The visitor must not retain them.
@@ -678,8 +681,7 @@ fn commit_range_commit_files_next_impl(
     engine_context: NullableCvoid,
     engine_visitor: extern "C" fn(engine_context: NullableCvoid, commit_file: *const FfiCommitFile),
 ) -> KernelResult<bool> {
-    let next = data.lock_iter()?.next().transpose()?;
-    let Some(path) = next else {
+    let Some(path) = data.next_file()? else {
         return Ok(false);
     };
     let commit_file = FfiCommitFile {
@@ -716,8 +718,9 @@ mod tests {
     use crate::engine_funcs::{free_read_result_iter, read_result_next};
     use crate::error::FFIKernelError;
     use crate::ffi_test_utils::{
-        TEST_ERROR_ALLOCATORS, assert_extern_result_error_with_message, assert_timestamp_is_recent,
-        build_snapshot, error_only_engine_handle, ok_or_panic,
+        TEST_ERROR_ALLOCATORS, assert_extern_result_error_contains,
+        assert_extern_result_error_with_message, assert_timestamp_is_recent, build_snapshot,
+        error_only_engine_handle, ok_or_panic,
     };
     use crate::log_path::LogPathArray;
     use crate::{
@@ -1264,6 +1267,32 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn commit_files_next_reports_a_panic_once() {
+        // GIVEN: advancing the listing panics before it can yield a file.
+        let listing = std::iter::from_fn(|| panic!("storage listing panicked"));
+        let engine = unsafe { error_only_engine_handle().into_inner() };
+        let iter = FfiCommitFilesIterator::into_handle(Box::new(listing), engine);
+        let mut visited = Vec::<CollectedCommitFile>::new();
+        let ctx = Some(NonNull::from(&mut visited).cast());
+        let next = || unsafe {
+            commit_range_commit_files_next(iter.shallow_copy(), ctx, commit_file_visitor)
+        };
+
+        // WHEN: the caller advances the iterator across the FFI boundary.
+        assert_extern_result_error_contains(
+            next(),
+            FFIKernelError::InternalError,
+            "storage listing panicked",
+        );
+
+        // THEN: later advances return false without resuming the listing or calling the visitor.
+        assert!(!ok_or_panic(next()));
+        assert!(!ok_or_panic(next()));
+        assert!(visited.is_empty());
+        unsafe { free_commit_files_iter(iter) }
+    }
+
     #[rstest]
     #[case::no_fail_on_data_loss_skips_gap(vec![0, 1, 3], None, false, &[0, 1, 3], None)]
     #[case::fail_on_data_loss_reports_gap(
@@ -1290,6 +1319,7 @@ mod tests {
         #[case] expected_error: Option<&str>,
         #[values(false, true)] single_pass: bool,
     ) -> KernelResult<()> {
+        // GIVEN: a log with the requested versions and gap policy.
         let (engine, table_root) = setup_engine_with_commit_versions(commit_versions).await;
         let mut builder = unsafe {
             ok_or_panic(commit_range_builder_for(
@@ -1304,6 +1334,8 @@ mod tests {
         let builder = unsafe { commit_range_builder_with_commit_range_validation(builder, false) };
         let builder =
             unsafe { commit_range_builder_with_fail_on_data_loss(builder, fail_on_data_loss) };
+
+        // WHEN: open the iterator directly or from a materialized range, then release its inputs.
         let iter = if single_pass {
             unsafe { ok_or_panic(commit_range_builder_into_commit_files(builder)) }
         } else {
@@ -1317,9 +1349,10 @@ mod tests {
             unsafe { free_commit_range(range) }
             iter
         };
-        // Both iterators own the engine reference needed to keep listing and reporting errors.
         unsafe { free_engine(engine) }
 
+        // THEN: the iterator still delivers the expected metadata and reports a proven gap only
+        // once.
         let commit_size = actions_to_string(vec![TestAction::Metadata]).len() as u64;
         let mut files = Vec::<CollectedCommitFile>::new();
         for expected_version in expected_versions {

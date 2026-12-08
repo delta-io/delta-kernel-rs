@@ -1445,6 +1445,21 @@ mod tests {
         }
     }
 
+    fn open_relaxed_files(
+        builder: CommitRangeBuilder,
+        engine: &dyn Engine,
+        single_pass: bool,
+        check_range: impl FnOnce(&CommitRange),
+    ) -> Box<dyn KernelResultIterator<ParsedLogPath>> {
+        if single_pass {
+            Box::new(builder.into_commit_files(engine).unwrap())
+        } else {
+            let range = builder.build(engine).unwrap();
+            check_range(&range);
+            Box::new(range.commit_files().unwrap())
+        }
+    }
+
     #[rstest::rstest]
     #[case::unratified_successor(7, None)]
     #[case::ratified_successor(8, Some(7))]
@@ -1454,13 +1469,14 @@ mod tests {
         #[case] missing_version: Option<Version>,
         #[values(false, true)] from_catalog: bool,
         #[values(false, true)] fail_on_data_loss: bool,
+        #[values(false, true)] single_pass: bool,
     ) {
-        let (engine, table_root) = engine_with_commits(&[
-            (5, VALID_PROTOCOL_LINE),
-            (6, VALID_PROTOCOL_LINE),
-            (8, VALID_PROTOCOL_LINE),
-        ])
-        .await;
+        // GIVEN: v8 is the only evidence that v7 is missing, either in storage or in the catalog.
+        let mut commits = vec![(5, VALID_PROTOCOL_LINE), (6, VALID_PROTOCOL_LINE)];
+        if !from_catalog {
+            commits.push((8, VALID_PROTOCOL_LINE));
+        }
+        let (engine, table_root) = engine_with_commits(&commits).await;
         let mut builder = CommitRange::builder_for(table_root, 5)
             .with_end_version(7)
             .with_max_catalog_version(max_catalog_version)
@@ -1476,8 +1492,10 @@ mod tests {
             .unwrap();
             builder = builder.with_log_tail(vec![tail], max_catalog_version);
         }
-        let range = builder.build(engine.as_ref()).unwrap();
-        let mut files = range.commit_files().unwrap();
+        // WHEN: read through the explicit end at v7.
+        let mut files = open_relaxed_files(builder, engine.as_ref(), single_pass, |_| {});
+
+        // THEN: only a ratified successor proves the gap.
         assert_eq!(files.next().unwrap().unwrap().version, 5);
         assert_eq!(files.next().unwrap().unwrap().version, 6);
         match missing_version.filter(|_| fail_on_data_loss) {
@@ -1502,6 +1520,7 @@ mod tests {
         #[case] versions: &[Version],
         #[case] expected_earliest: Option<Version>,
         #[values(false, true)] fail_on_data_loss: bool,
+        #[values(false, true)] single_pass: bool,
     ) {
         let commits: Vec<_> = versions.iter().map(|v| (*v, VALID_PROTOCOL_LINE)).collect();
         let (engine, table_root) = engine_with_commits(&commits).await;
@@ -1512,15 +1531,19 @@ mod tests {
             1,
         )
         .unwrap();
-        let range = CommitRange::builder_for(table_root, 7)
+        // GIVEN: the catalog tail ends before the requested start of a reversed range.
+        let builder = CommitRange::builder_for(table_root, 7)
             .with_end_version(5)
             .with_log_tail(vec![tail], 10)
             .with_commit_range_validation(false)
-            .with_fail_on_data_loss(fail_on_data_loss)
-            .build(engine.as_ref())
-            .unwrap();
-        assert!(range.is_empty());
-        let mut files = range.commit_files().unwrap();
+            .with_fail_on_data_loss(fail_on_data_loss);
+
+        // WHEN: open the reversed range on either path.
+        let mut files = open_relaxed_files(builder, engine.as_ref(), single_pass, |range| {
+            assert!(range.is_empty())
+        });
+
+        // THEN: there are no files; only a proven missing start can cause an error.
         match expected_earliest.filter(|_| fail_on_data_loss) {
             Some(expected) => {
                 let error = files.next().unwrap().unwrap_err();
@@ -1536,75 +1559,80 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::contiguous(&[5, 6, 7], 5, Some(7), &[5, 6, 7], &[5, 6, 7], None)]
+    #[case::contiguous(&[5, 6, 7], (5, Some(7)), &[5, 6, 7], &[5, 6, 7], None)]
     #[case::missing_start(
-        &[6, 7], 5, Some(7), &[6, 7], &[],
+        &[6, 7], (5, Some(7)), &[6, 7], &[],
         Some(KernelError::StartVersionNotFound { requested: 5, earliest: 6 }),
     )]
     #[case::missing_interior(
-        &[5, 7], 5, Some(7), &[5, 7], &[5], Some(KernelError::MissingVersion(6)),
+        &[5, 7], (5, Some(7)), &[5, 7], &[5], Some(KernelError::MissingVersion(6)),
     )]
     #[case::proven_missing_tail(
-        &[5, 6, 8], 5, Some(7), &[5, 6], &[5, 6], Some(KernelError::MissingVersion(7)),
+        &[5, 6, 8], (5, Some(7)), &[5, 6], &[5, 6], Some(KernelError::MissingVersion(7)),
     )]
-    #[case::unproven_missing_tail(&[5, 6], 5, Some(7), &[5, 6], &[5, 6], None)]
+    #[case::unproven_missing_tail(&[5, 6], (5, Some(7)), &[5, 6], &[5, 6], None)]
     #[case::only_beyond_end(
-        &[8], 5, Some(7), &[], &[],
+        &[8], (5, Some(7)), &[], &[],
         Some(KernelError::StartVersionNotFound { requested: 5, earliest: 8 }),
     )]
-    #[case::empty_table_bounded(&[], 5, Some(7), &[], &[], None)]
-    #[case::empty_table_unbounded(&[], 5, None, &[], &[], None)]
-    #[case::maximum_bounded(&[Version::MAX], Version::MAX, Some(Version::MAX), &[Version::MAX], &[Version::MAX], None)]
-    #[case::empty_bounded(&[4], 5, Some(7), &[], &[], None)]
-    #[case::empty_unbounded(&[4], 5, None, &[], &[], None)]
-    #[case::reversed_start_present(&[7, 9], 7, Some(5), &[], &[], None)]
-    #[case::reversed_start_only(&[7], 7, Some(5), &[], &[], None)]
-    #[case::reversed_empty(&[6], 7, Some(5), &[], &[], None)]
+    #[case::empty_table_bounded(&[], (5, Some(7)), &[], &[], None)]
+    #[case::empty_table_unbounded(&[], (5, None), &[], &[], None)]
+    #[case::maximum_bounded(&[Version::MAX], (Version::MAX, Some(Version::MAX)), &[Version::MAX], &[Version::MAX], None)]
+    #[case::empty_bounded(&[4], (5, Some(7)), &[], &[], None)]
+    #[case::empty_unbounded(&[4], (5, None), &[], &[], None)]
+    #[case::reversed_start_present(&[7, 9], (7, Some(5)), &[], &[], None)]
+    #[case::reversed_start_only(&[7], (7, Some(5)), &[], &[], None)]
+    #[case::reversed_empty(&[6], (7, Some(5)), &[], &[], None)]
     #[case::reversed_start_missing(
-        &[8], 7, Some(5), &[], &[],
+        &[8], (7, Some(5)), &[], &[],
         Some(KernelError::StartVersionNotFound { requested: 7, earliest: 8 }),
     )]
-    #[case::gap_beyond_complete_range(&[5, 6, 7, 9], 5, Some(7), &[5, 6, 7], &[5, 6, 7], None)]
+    #[case::gap_beyond_complete_range(&[5, 6, 7, 9], (5, Some(7)), &[5, 6, 7], &[5, 6, 7], None)]
     #[case::unbounded_interior(
-        &[5, 6, 8, 9], 5, None, &[5, 6, 8, 9], &[5, 6], Some(KernelError::MissingVersion(7)),
+        &[5, 6, 8, 9], (5, None), &[5, 6, 8, 9], &[5, 6], Some(KernelError::MissingVersion(7)),
     )]
     #[case::unbounded_missing_start(
-        &[7, 8], 5, None, &[7, 8], &[],
+        &[7, 8], (5, None), &[7, 8], &[],
         Some(KernelError::StartVersionNotFound { requested: 5, earliest: 7 }),
     )]
-    #[case::maximum_version(&[Version::MAX], Version::MAX, None, &[Version::MAX], &[Version::MAX], None)]
+    #[case::maximum_version(&[Version::MAX], (Version::MAX, None), &[Version::MAX], &[Version::MAX], None)]
     #[tokio::test]
     async fn test_relaxed_commit_files_reports_gaps_per_fail_on_data_loss(
         #[case] versions: &[Version],
-        #[case] start_version: Version,
-        #[case] end_version: Option<Version>,
+        #[case] bounds: (Version, Option<Version>),
         #[case] in_range_versions: &[Version],
         #[case] yielded_before_error: &[Version],
         #[case] expected_err: Option<KernelError>,
         #[values(true, false)] fail_on_data_loss: bool,
+        #[values(false, true)] single_pass: bool,
     ) {
+        // GIVEN: a relaxed range with the requested bounds and gap policy.
+        let (start_version, end_version) = bounds;
         let commits: Vec<_> = versions.iter().map(|v| (*v, VALID_PROTOCOL_LINE)).collect();
         let (engine, table_root) = engine_with_commits(&commits).await;
-        let range = CommitRange::builder_for(table_root, start_version)
+        let builder = CommitRange::builder_for(table_root, start_version)
             .with_commit_range_validation(false)
             .with_fail_on_data_loss(fail_on_data_loss)
-            .fold_with(end_version, CommitRangeBuilder::with_end_version)
-            .build(engine.as_ref())
-            .unwrap();
-        assert_eq!(range.start_version(), start_version);
-        assert_eq!(range.is_empty(), in_range_versions.is_empty());
-        assert_eq!(
-            range.end_version(),
-            end_version
-                .unwrap_or_else(|| in_range_versions.last().copied().unwrap_or(start_version))
-        );
+            .fold_with(end_version, CommitRangeBuilder::with_end_version);
+
+        // WHEN: open the listing directly or build a range with the same bounds.
+        let mut iter = open_relaxed_files(builder, engine.as_ref(), single_pass, |range| {
+            assert_eq!(range.start_version(), start_version);
+            assert_eq!(range.is_empty(), in_range_versions.is_empty());
+            assert_eq!(
+                range.end_version(),
+                end_version
+                    .unwrap_or_else(|| in_range_versions.last().copied().unwrap_or(start_version))
+            );
+        });
+
+        // THEN: both paths yield the same versions and stop after the first proven gap.
         let (expected_versions, expected_err) = if fail_on_data_loss {
             (yielded_before_error, expected_err)
         } else {
             (in_range_versions, None)
         };
 
-        let mut iter = range.commit_files().unwrap();
         let mut yielded = Vec::new();
         let mut first_err = None;
         for file in iter.by_ref() {
