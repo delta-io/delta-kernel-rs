@@ -8,6 +8,8 @@ from typing import Any
 
 INLINE_FINDING_FIELDS = ("id", "path", "line", "side", "body")
 INLINE_FINDING_SIDES = ("LEFT", "RIGHT")
+RULE_CITATION_RE = re.compile(r"Rule: rule_[0-9]{2,}")
+RULE_CITATION_EXAMPLE = "Rule: rule_01"
 _HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
@@ -65,12 +67,12 @@ def inline_prompt_instructions(marker: str) -> str:
     )
     return f"""
 
-In PR comment modes, findings can appear inline or in the PR Conversation. For a completed
+Findings can appear inline or in the PR Conversation. For a completed
 review, use this complete response layout, with both the human-readable review
 and the machine-readable block inside the outer review markers:
 
 {review_start}
-<human-readable review, including findings and Summary>
+<human-readable review grouped under the section headings below, with findings and Summary>
 {start}
 {example}
 {end}
@@ -79,12 +81,22 @@ and the machine-readable block inside the outer review markers:
 Do not close the outer review before the machine-readable block. For a completed
 review, the outer review end marker must be the final line of your response.
 
-Include every final retained Blocker, Should Fix and Nit in this block. Use null
-for path, line and side when no usable changed line exists. Include each retained finding exactly
-once in the Markdown report and exactly once in the JSON block. Use Markdown headings
+Use `## Blocking issues`, `## Non-blocking notes`, and
+`## Out of scope / existing issues` for the nonempty finding groups, followed by `## Summary`.
+Keep out-of-scope findings under their own section with `### OutOfScope 1` headings and separate
+`OutOfScope1` IDs, even when in-scope findings move to individual comments. They must not appear
+in this JSON block or count as required fixes.
+
+Include every final retained Blocker, Should Fix and Nit from the in-scope sections in this block.
+Use null for path, line and side when no usable changed line exists. Include each retained finding
+exactly once in the Markdown report and exactly once in the JSON block. Use Markdown headings
 `### Blocker 1`, `### Should Fix 1` or `### Nit 1`, numbering from 1 within each severity.
 Use compact JSON IDs such as `Blocker1`, `ShouldFix1` or `Nit1`; pair each Markdown finding
 with its JSON entry by severity and number.
+Preserve a reviewer's rule citation, such as `{RULE_CITATION_EXAMPLE}`, in both the Markdown
+finding and JSON body.
+The citation is body text; keep the existing five JSON fields. It does not set severity or replace
+evidence, reviewer attribution, the suggested fix, or required checking.
 Keep the Summary to an overall assessment rather than repeating finding details.
 Do not add an entry for the Summary. Use the repository-relative path with no
 backticks. Use {INLINE_FINDING_SIDES[1]} and the head-file line

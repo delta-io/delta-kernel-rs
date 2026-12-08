@@ -17,9 +17,8 @@ use self::deletion_vector::DeletionVectorDescriptor;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::amt_path_util::amt_manifest_filemeta;
 #[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::expressions::Scalar;
-#[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::expressions::{ArrayData, StructData};
+use crate::expressions::ArrayData;
+use crate::expressions::{Scalar, StructData};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::schema::{ArrayType, DataType, schema};
 use crate::schema::{
@@ -132,11 +131,12 @@ pub(crate) const TIGHT_BOUNDS: &str = "tightBounds";
 pub(crate) const STATS_PARSED: &str = "stats_parsed";
 
 pub(crate) static ADD_SCHEMA: LazyLock<StructType> = LazyLock::new(Add::to_schema);
+pub(crate) static REMOVE_SCHEMA: LazyLock<StructType> = LazyLock::new(Remove::to_schema);
 
 pub(crate) static ADD_FIELD: LazyLock<StructField> =
     LazyLock::new(|| StructField::nullable(ADD_NAME, ADD_SCHEMA.clone()));
 pub(crate) static REMOVE_FIELD: LazyLock<StructField> =
-    LazyLock::new(|| StructField::nullable(REMOVE_NAME, Remove::to_schema()));
+    LazyLock::new(|| StructField::nullable(REMOVE_NAME, REMOVE_SCHEMA.clone()));
 pub(crate) static METADATA_FIELD: LazyLock<StructField> =
     LazyLock::new(|| StructField::nullable(METADATA_NAME, Metadata::to_schema()));
 pub(crate) static PROTOCOL_FIELD: LazyLock<StructField> =
@@ -340,7 +340,16 @@ impl Default for Format {
 // downstream in `TableConfiguration::try_new` via `parse_schema()`. Caching the parsed schema
 // on `Metadata` would eliminate the round-trip.
 #[derive(
-    Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema, IntoStructData,
+    Debug,
+    Default,
+    Clone,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ToSchema,
+    IntoStructData,
+    TryFromStructData,
 )]
 #[serde(rename_all = "camelCase")]
 pub struct Metadata {
@@ -612,16 +621,31 @@ pub struct Protocol {
     writer_features: Option<Vec<TableFeature>>,
 }
 
-/// Raw, unvalidated form of [`Protocol`] that serde reads before validation. Deserialize-only
-/// (never serialized): `Protocol`'s `#[serde(try_from)]` converts it via [`Protocol::try_new`],
-/// so every deserialization is validated.
-#[derive(Deserialize)]
+/// Raw protocol fields decoded by serde and typed plan results before [`Protocol::try_new`]
+/// validates the feature and version requirements.
+#[derive(Deserialize, ToSchema, TryFromStructData)]
 #[serde(rename_all = "camelCase")]
 struct ProtocolRaw {
     min_reader_version: i32,
     min_writer_version: i32,
     reader_features: Option<Vec<TableFeature>>,
     writer_features: Option<Vec<TableFeature>>,
+}
+
+impl TryFrom<StructData> for Protocol {
+    type Error = KernelError;
+
+    fn try_from(data: StructData) -> KernelResult<Self> {
+        ProtocolRaw::try_from(data)?.try_into()
+    }
+}
+
+impl TryFrom<Scalar> for Protocol {
+    type Error = KernelError;
+
+    fn try_from(value: Scalar) -> KernelResult<Self> {
+        Self::try_from(StructData::try_from(value)?)
+    }
 }
 
 impl TryFrom<ProtocolRaw> for Protocol {
@@ -1022,7 +1046,7 @@ impl CommitInfo {
 ///
 /// [Iceberg V4 metadata RFC]: https://github.com/delta-io/delta/blob/master/protocol_rfcs/iceberg-v4-metadata.md#backreferences
 #[cfg(feature = "adaptive-metadata-in-dev")]
-#[derive(Debug, Clone, PartialEq, Eq, ToSchema, IntoStructData, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, ToSchema, IntoStructData, TryFromStructData, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 #[internal_api]
@@ -1035,7 +1059,7 @@ pub(crate) struct BackReference {
     pub(crate) pos: i32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, ToSchema, IntoStructData, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, ToSchema, IntoStructData, TryFromStructData, Deserialize)]
 #[cfg_attr(test, derive(Serialize, Default))]
 #[serde(rename_all = "camelCase")]
 #[internal_api]
@@ -1244,7 +1268,7 @@ impl Add {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, ToSchema, IntoStructData, TryFromStructData)]
 #[internal_api]
 #[cfg_attr(test, derive(Serialize, Default), serde(rename_all = "camelCase"))]
 pub(crate) struct Remove {
@@ -1976,7 +2000,9 @@ impl CheckpointAction {
 /// file actions. This action is only allowed in checkpoints following the V2 spec.
 ///
 /// [More info]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#sidecar-file-information
-#[derive(ToSchema, IntoStructData, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    ToSchema, IntoStructData, Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TryFromStructData,
+)]
 #[serde(rename_all = "camelCase")]
 #[internal_api]
 pub(crate) struct Sidecar {
@@ -2038,7 +2064,7 @@ impl Sidecar {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[internal_api]
-#[derive(Constructor, IntoStructData, ToSchema)]
+#[derive(Constructor, IntoStructData, ToSchema, TryFromStructData)]
 pub(crate) struct CheckpointMetadata {
     /// The version of the V2 spec checkpoint.
     ///
@@ -2205,6 +2231,9 @@ mod tests {
     use crate::schema::{DataType, MapType, StructField, schema, schema_ref};
     use crate::unit_test_utils::assert_result_error_with_message;
     use crate::{DeltaErrorCondition, Error, create_row};
+
+    #[cfg(all(feature = "declarative-plans", feature = "arrow-expression"))]
+    mod plan_results;
 
     #[rstest]
     #[case::add(ADD_NAME, Some("path"))]

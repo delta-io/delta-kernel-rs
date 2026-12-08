@@ -229,6 +229,42 @@ class ReviewHistoryTest(unittest.TestCase):
             module.canonical_finding_body("**Blocker1** Repeated finding."),
         )
 
+    def test_trailing_rule_citation_does_not_change_finding_identity(self) -> None:
+        canonical = _load_module().canonical_finding_body
+        body = "Claim.\n\nExplanation: Evidence.\n\nSuggested fix: use x."
+        for suffix in ("", "\n\nRule: rule_01", "\n\nRule: rule_123\n\n"):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(canonical(body + suffix), canonical(body))
+                self.assertEqual(
+                    canonical(body + suffix + "\n\nRaised by: delta-protocol-reviewer"),
+                    canonical(body),
+                )
+        self.assertEqual(
+            canonical("Claim.\r\nRule: rule_01\r\nRaised by: reviewer\r\n"),
+            canonical("Claim."),
+        )
+
+    def test_rule_like_text_outside_the_reserved_trailing_line_is_preserved(self) -> None:
+        canonical = _load_module().canonical_finding_body
+        for suffix in (
+            "\n\nRule: rule_1", "\n\nRule: rule-01", "\n\nRule: rule_01, rule_02",
+            "\n\nRule: rule_01 explains this case.", "\n\n**Rule:** rule_01",
+            "\n\nRule: rule_01\n\nMore evidence.", "\n\nSee Rule: rule_01",
+            "\n\nExplanation: Rule: rule_01", "\n\n    Rule: rule_01",
+        ):
+            with self.subTest(suffix=suffix):
+                self.assertNotEqual(canonical("Claim." + suffix), canonical("Claim."))
+
+    def test_rule_citations_in_closed_or_unclosed_code_fences_are_preserved(self) -> None:
+        canonical = _load_module().canonical_finding_body
+        for opening, closing in (("```text", "```"), ("~~~", "~~~"), ("````", "")):
+            with self.subTest(opening=opening, closing=closing):
+                body = f"Claim.\n\n{opening}\nRule: rule_01\n{closing}"
+                self.assertIn("rule: rule_01", canonical(body))
+                self.assertNotEqual(canonical(body), canonical(body.replace("rule_01", "rule_02")))
+                if closing:
+                    self.assertEqual(canonical(body + "\n\nRule: rule_02"), canonical(body))
+
     def test_history_reads_legacy_collapsed_review_wrapper(self) -> None:
         module = _load_module()
         document = _document()

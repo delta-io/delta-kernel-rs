@@ -1,0 +1,34 @@
+name: Report merge queue CI reuse
+
+# Either event can arrive first when an optional build job outlives the merge.
+on:
+  pull_request_target:
+    branches: [main]
+    types: [closed]
+  workflow_run:
+    workflows: [build]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  report:
+    if: >-
+      github.event.pull_request.merged == true ||
+      (github.event.workflow_run.event == 'merge_group' &&
+       startsWith(github.event.workflow_run.head_branch, 'gh-readonly-queue/main/pr-'))
+    concurrency: ci-reuse-comment-${{ github.event.pull_request.merge_commit_sha || github.event.workflow_run.head_sha }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+      - run: python3 -I .github/scripts/ci_reuse_comment.py
+        env:
+          GH_TOKEN: ${{ github.token }}

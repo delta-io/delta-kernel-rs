@@ -1349,11 +1349,16 @@ pub(crate) fn parse_json_impl(
 /// Parses JSON objects into a nullable struct column. Unlike [`parse_json`], a row that fails to
 /// parse produces a NULL struct instead of failing the batch.
 ///
+/// SQL NULL input and the JSON literal `null` produce a NULL struct. Bad values in
+/// failure-prone leaves (`Timestamp`, `TimestampNtz`, `Date`, `Decimal`) become NULL for
+/// that cell only; see [`parse_json`] for details.
+///
 /// See [`ParseJsonExpression`](crate::expressions::ParseJsonExpression) for NULL-input examples.
 ///
 /// # Errors
 ///
 /// Returns an error if the input is not a string array.
+#[internal_api]
 pub(crate) fn parse_json_to_struct(
     json_strings: &dyn ArrowArray,
     schema: SchemaRef,

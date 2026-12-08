@@ -9,7 +9,7 @@ use rstest::rstest;
 
 use crate::arrow::array::StringArray;
 use crate::checkpoint::SelectedCheckpointType::{self, V1, V2};
-use crate::engine::PanicEngine;
+use crate::engine::CountingEngine;
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::sync::SyncEngine;
 use crate::engine::sync::json::SyncJsonHandler;
@@ -253,9 +253,10 @@ fn valid_checkpoint_is_classified_by_its_contents(
         .unwrap()
         .unwrap();
     // Then it is classified by its contents, and scans still see every file.
+    let no_io = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
     assert_eq!(info.checkpoint_type(), expected);
     assert_eq!(
-        snapshot.reader().get_checkpoint_type(&PanicEngine).unwrap(),
+        snapshot.reader().get_checkpoint_type(&no_io).unwrap(),
         Some(expected)
     );
     assert_eq!(scanned_files(&snapshot, &engine), 2);
@@ -292,9 +293,10 @@ fn checkpoint_breaking_a_writer_rule_is_read_without_error(
         .get_checkpoint_info(&engine)
         .unwrap()
         .unwrap();
+    let no_io = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
     assert_eq!(info.checkpoint_type(), discovered);
     assert_eq!(
-        snapshot.reader().get_checkpoint_type(&PanicEngine).unwrap(),
+        snapshot.reader().get_checkpoint_type(&no_io).unwrap(),
         Some(discovered)
     );
     assert_eq!(scanned_files(&snapshot, &engine), 2);
@@ -302,7 +304,7 @@ fn checkpoint_breaking_a_writer_rule_is_read_without_error(
 
 #[rstest]
 #[case::metadata_version_mismatch(Contents::MetadataVersionMismatch, "version mismatch")]
-#[case::duplicate_metadata(Contents::DuplicateMetadata, "Duplicate checkpointMetadata")]
+#[case::duplicate_metadata(Contents::DuplicateMetadata, "at most one row")]
 fn checkpoint_kernel_cannot_read_correctly_fails_discovery(
     #[case] contents: Contents,
     #[case] message: &str,
@@ -315,7 +317,7 @@ fn checkpoint_kernel_cannot_read_correctly_fails_discovery(
     // Then discovery reports the error, and the snapshot caches nothing.
     assert!(
         matches!(error.without_backtrace(), KernelError::InvalidCheckpoint(m) if m.contains(message)),
-        "expected {message:?} in {error}"
+        "{error}"
     );
     assert!(snapshot.cached_checkpoint_info().is_none());
 }
@@ -353,14 +355,15 @@ fn snapshot_hint_type_is_used_until_the_checkpoint_is_read() {
         .to_snapshot_hint()
         .unwrap()
         .with_checkpoint_type(Some(V1));
+    let no_io = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
     let hinted = Snapshot::builder_for(ROOT)
         .with_snapshot_hint(hint)
-        .build(&PanicEngine)
+        .build(&no_io)
         .unwrap();
     // When the type is looked up before anything reads the checkpoint, the snapshot hint's
     // type is reported without I/O.
     assert_eq!(
-        hinted.reader().get_checkpoint_type(&PanicEngine).unwrap(),
+        hinted.reader().get_checkpoint_type(&no_io).unwrap(),
         Some(V1)
     );
     // When discovery reads the checkpoint, its contents win without an error.
@@ -371,7 +374,7 @@ fn snapshot_hint_type_is_used_until_the_checkpoint_is_read() {
         .unwrap();
     assert_eq!(info.checkpoint_type(), V2);
     assert_eq!(
-        hinted.reader().get_checkpoint_type(&PanicEngine).unwrap(),
+        hinted.reader().get_checkpoint_type(&no_io).unwrap(),
         Some(V2)
     );
 }
@@ -395,13 +398,14 @@ fn snapshot_hint_type_is_ignored_when_naming_or_protocol_decide(
         .unwrap()
         .with_checkpoint_type(Some(hinted_type));
     // When the snapshot is built from it.
+    let no_io = CountingEngine::new_no_io(Arc::new(SyncEngine::new()));
     let hinted = Snapshot::builder_for(ROOT)
         .with_snapshot_hint(hint)
-        .build(&PanicEngine)
+        .build(&no_io)
         .unwrap();
     // Then naming and protocol decide, without I/O or an error.
     assert_eq!(
-        hinted.reader().get_checkpoint_type(&PanicEngine).unwrap(),
+        hinted.reader().get_checkpoint_type(&no_io).unwrap(),
         Some(expected)
     );
 }

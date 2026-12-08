@@ -6,6 +6,7 @@ import json
 import sys
 import tempfile
 import unittest
+from itertools import product
 from pathlib import Path
 from unittest.mock import patch
 
@@ -97,6 +98,82 @@ def publish(github, findings, **kwargs):
 
 
 class FindingPublicationTest(unittest.TestCase):
+    def test_out_of_scope_findings_stay_in_reports_without_individual_comments(self):
+        layouts = (
+            ("## Out of scope / existing issues", "###", "## Summary"),
+            ("## Out of scope / existing issues", "##", "## Summary"),
+            ("## Out of scope / existing issues", "####", "## Summary"),
+            ("3. **Out Of Scope / Existing Issues**", "###", "## Summary"),
+            ("## Out of scope / existing issues", "###", "### Summary"),
+        )
+        for scope_id, layout in product(("OutOfScope1", "Blocker2", "ShouldFix2", "Nit2"), layouts):
+            scope_heading, finding_level, summary_heading = layout
+            with self.subTest(scope_id=scope_id, layout=layout):
+                github = FakeGitHub()
+                review = (
+                    "## Blocking issues\n### Blocker 1\nNew regression.\n"
+                    f"{scope_heading}\n"
+                    f"{finding_level} {scope_id}\nExisting defect unaffected by this PR.\n"
+                    "Tracked at https://github.com/example/project/issues/123.\n"
+                    f"{summary_heading}\nOne in-scope bug; one existing issue."
+                )
+                record = publish(
+                    github, [finding("Blocker1", "New regression."),
+                             finding(scope_id, "Existing defect unaffected by this PR.")],
+                    review=review,
+                )
+                self.assertTrue(record["complete"], record["errors"])
+                self.assertEqual([item["id"] for item in record["findings"]], ["Blocker1"])
+                self.assertEqual(len(github.inline), 1)
+                self.assertEqual(len(github.issues), 1)
+                for body in (github.issues[0]["body"], publication_check(review, record)):
+                    self.assertIn(scope_heading, body)
+                    self.assertIn(f"{finding_level} {scope_id}", body)
+                    self.assertIn("Existing defect unaffected by this PR.", body)
+                    self.assertIn("issues/123", body)
+                    self.assertEqual(body.count("One in-scope bug; one existing issue."), 1)
+                self.assertIn("1 Blocker", github.issues[0]["body"])
+                self.assertNotIn("2 Blockers", github.issues[0]["body"])
+
+    def test_return_to_in_scope_section_publishes_notes(self):
+        github = FakeGitHub()
+        review = (
+            "## Out of scope / existing issues\n### OutOfScope 1\nExisting issue.\n"
+            "## Non-blocking notes\n### Nit 1\nUseful correction.\n## Summary\nOne of each."
+        )
+        record = publish(github, [finding("Nit1", "Useful correction.")], review=review)
+        self.assertTrue(record["complete"], record["errors"])
+        self.assertEqual(len(github.inline), 1)
+        self.assertIn("OutOfScope 1", github.issues[0]["body"])
+        self.assertNotIn("Useful correction.", github.issues[0]["body"])
+
+    def test_scope_heading_inside_code_fence_does_not_change_finding_scope(self):
+        github = FakeGitHub()
+        review = (
+            "## Non-blocking notes\n### Nit 1\nA documentation correction.\n"
+            "```markdown\n## Out of scope / existing issues\n```\n"
+            "### Nit 2\nAnother correction.\n## Summary\nTwo notes."
+        )
+        record = publish(github, [], review=review)
+        self.assertTrue(record["complete"], record["errors"])
+        self.assertEqual(len(record["findings"]), 2)
+        self.assertEqual(len(github.issues), 3)
+
+    def test_out_of_scope_only_review_has_no_finding_comments_or_blockers(self):
+        github = FakeGitHub()
+        review = (
+            "## Out of scope / existing issues\n### OutOfScope 1\nExisting issue.\n"
+            "## Summary\nNo in-scope findings; one existing issue."
+        )
+        record = publish(github, [], review=review)
+        self.assertTrue(record["complete"], record["errors"])
+        self.assertEqual(record["findings"], [])
+        self.assertEqual(github.inline, [])
+        self.assertIn("Existing issue.", publication_check(review, record))
+        self.assertEqual(len(github.issues), 1)
+        self.assertIn("0 Blockers", github.issues[0]["body"])
+        self.assertIn("Existing issue.", github.issues[0]["body"])
+
     def test_two_threads_and_three_conversation_findings_have_confirmed_destinations(self):
         github = FakeGitHub()
         entries = [finding("Nit1"), finding("Nit2", "Another claim.", line=2)]
@@ -116,6 +193,7 @@ class FindingPublicationTest(unittest.TestCase):
         self.assertEqual(main.count("Reviewed `"), 1)
         self.assertTrue(main.endswith(f"[Workflow run]({RUN_URL})</sub>"))
         self.assertNotIn("Coverage", main)
+        self.assertNotIn("⚠️", main)
         self.assertNotIn("VERDICT", main)
         self.assertEqual(main.count("[Should Fix 1]"), 1)
         self.assertNotIn("[Nit 1]", main)
@@ -227,7 +305,7 @@ class FindingPublicationTest(unittest.TestCase):
                     name: root / name
                     for name in (
                         "review", "findings", "github-pr-patch", "pr-change-patch", "trusted-bot-logins",
-                        "output", "check-output", "full-review-output",
+                        "output", "check-output",
                     )
                 }
                 paths["review"].write_text("## PR Summary\nChanges a call.")
@@ -240,7 +318,7 @@ class FindingPublicationTest(unittest.TestCase):
                     arguments.extend((f"--{name}", str(path)))
                 arguments.extend((
                     "--head-sha", HEAD_SHA, "--run-url", RUN_URL,
-                    "--repository", "example/project", "--pr-number", "1", "--mode", "inline",
+                    "--repository", "example/project", "--pr-number", "1",
                 ))
                 github = FakeGitHub()
 
@@ -356,6 +434,77 @@ class FindingPublicationTest(unittest.TestCase):
         self.assertTrue(record["complete"])
         self.assertEqual(len(github.inline), 2)
 
+    def test_rule_citation_changes_reuse_existing_inline_and_conversation_comments(self):
+        for placement in ("inline", "conversation"):
+            with self.subTest(placement=placement):
+                # GIVEN: The changed-line location selects inline or conversation delivery.
+                github = FakeGitHub()
+                line = 1 if placement == "inline" else 42
+                first = publish(github, [finding(line=line)])
+                original = first["findings"][0]
+                for suffix in ("\n\nRule: rule_01", "\n\nRule: rule_02", ""):
+                    with self.subTest(suffix=suffix):
+                        entry = finding(body="A retained claim." + suffix, line=line)
+                        # WHEN: Its citation changes or disappears on a later review.
+                        record = publish(github, [entry], run_url=RUN_URL + "2")
+                        # THEN: The same comment and fingerprint are reused, without duplication.
+                        self.assertTrue(record["complete"], record["errors"])
+                        retained = record["findings"][0]
+                        self.assertEqual(retained["delivery"], "reused")
+                        self.assertEqual(retained["url"], original["url"])
+                        self.assertEqual(retained["fingerprint"], original["fingerprint"])
+                        self.assertEqual(retained["body"], entry["body"])
+                comments = github.inline if placement == "inline" else [
+                    item for item in github.issues if "<!-- ai-review-finding " in item["body"]
+                ]
+                self.assertEqual(len(comments), 1)
+
+    def test_rule_citation_survives_collection_and_visible_publication(self):
+        # GIVEN: A finding with evidence, attribution, and a rule citation.
+        body = (
+            "Claim.\n\nExplanation: Evidence.\n\nSuggested fix: use x.\n\n"
+            "Raised by: delta-protocol-reviewer\n\nRule: rule_01"
+        )
+        review = f"### Should Fix 1\n{body}\n\n## Summary\nAssessment."
+        for placement in ("inline", "conversation"):
+            with self.subTest(placement=placement):
+                line = 1 if placement == "inline" else 42
+                github = FakeGitHub()
+                # WHEN: Its changed-line location selects inline or conversation delivery.
+                record = publish(
+                    github, [finding("ShouldFix1", body, line=line)], review=review
+                )
+                # THEN: The citation stays visible without changing the finding's identity.
+                self.assertTrue(record["complete"], record["errors"])
+                self.assertEqual(record["findings"][0]["body"], body)
+                comment = (
+                    github.inline if placement == "inline" else github.issues[1:]
+                )[0]["body"]
+                self.assertIn("**[Should Fix 1]** Claim.", comment)
+                self.assertIn("**Explanation:** Evidence.", comment)
+                self.assertIn("**Suggested fix:** use x.", comment)
+                self.assertIn("\n\nRule: rule_01\n\n---\n<sub>Raised by:", comment)
+                self.assertIn("Raised by: delta-protocol-reviewer · Reviewed", comment)
+                self.assertIn("<sub>Feedback:", comment)
+                self.assertIn("Rule: rule_01", publication_check(review, record))
+                self.assertEqual(canonical_finding_body(comment), canonical_finding_body(body))
+                self.assertEqual(
+                    canonical_finding_body(comment),
+                    canonical_finding_body(body.removesuffix("\n\nRule: rule_01")),
+                )
+
+    def test_independent_findings_can_cite_the_same_rule(self):
+        entries = [
+            finding("Nit1", "First defect.\n\nRule: rule_01"),
+            finding("Nit2", "Second defect.\n\nRule: rule_01"),
+            finding("Nit3", "General finding."),
+        ]
+        github = FakeGitHub()
+        record = publish(github, entries)
+        self.assertTrue(record["complete"], record["errors"])
+        self.assertEqual(len(record["findings"]), 3)
+        self.assertEqual(len(github.inline), 3)
+
     def test_complete_paged_history_prevents_a_duplicate_after_first_page(self):
         github = FakeGitHub()
         publish(github, [finding()])
@@ -371,32 +520,6 @@ class FindingPublicationTest(unittest.TestCase):
         record = publish(github, [finding()])
         self.assertFalse(record["complete"])
         self.assertEqual(github.writes, [])
-
-    def test_summary_and_artifact_modes_preserve_findings_without_claiming_comment_delivery(self):
-        for mode in ("summary", "artifact"):
-            with self.subTest(mode=mode):
-                github = FakeGitHub()
-                record = publish(github, [finding()], mode=mode)
-                self.assertTrue(record["complete"])
-                self.assertEqual(github.writes, [])
-                self.assertEqual(record["findings"][0]["placement"], mode)
-                self.assertIsNone(record["findings"][0]["url"])
-                self.assertIsNone(record["findings"][0]["delivery"])
-                check = publication_check("## PR Summary\nChanges a call.", record)
-                self.assertIn("A retained claim.", check)
-                self.assertNotIn("## Finding publication", check)
-                self.assertNotIn("Report output:", check)
-
-    def test_conversation_modes_and_setting_preserve_each_finding(self):
-        for mode, placement in (("comment", "inline-or-conversation"),
-                                ("collapsed", "inline-or-conversation"),
-                                ("inline", "conversation")):
-            with self.subTest(mode=mode, placement=placement):
-                github = FakeGitHub()
-                record = publish(github, [finding()], mode=mode, placement=placement)
-                self.assertTrue(record["complete"])
-                self.assertEqual(len(github.inline), 0)
-                self.assertEqual(len(github.issues), 2)
 
     def test_prose_and_json_use_only_final_severity(self):
         findings, errors = collect_findings(
