@@ -6,9 +6,9 @@
 //! This allows a PlanExecutor to become the single surface for connector optimizations,
 //! while still allowing kernel to use existing Engine trait APIs.
 //!
-//! ### Arrow Requirement:
-//! The PlanBasedEngine implementation assumes the use of ArrowEngineData during JSON parsing, so it
-//! is only compatible with `PlanExecutor`'s which return ArrowEngineData.
+//! Engines with their own data representation supply evaluation through
+//! [`PlanBasedEngine::with_evaluation`]. JSON string parsing uses Arrow when enabled, or the
+//! configured fallback handler otherwise.
 
 use std::sync::Arc;
 
@@ -20,6 +20,7 @@ use json::PlanBasedJsonHandler;
 use parquet::PlanBasedParquetHandler;
 use storage::PlanBasedStorageHandler;
 
+#[cfg(feature = "default-engine-base")]
 use crate::engine::arrow_expression::ArrowEvaluationHandler;
 use crate::plans::PlanExecutor;
 use crate::{Engine, EvaluationHandler, JsonHandler, ParquetHandler, StorageHandler};
@@ -49,11 +50,24 @@ impl PlanBasedEngine {
     /// When `fallback` is `None`, those operations return an unsupported error. Evaluation uses the
     /// fallback's [`EvaluationHandler`] when one is available and otherwise uses the Arrow
     /// implementation.
+    #[cfg(feature = "default-engine-base")]
     pub fn new(fallback: Option<Arc<dyn Engine>>, plan_executor: Arc<dyn PlanExecutor>) -> Self {
         let evaluation: Arc<dyn EvaluationHandler> = fallback.as_ref().map_or_else(
             || Arc::new(ArrowEvaluationHandler) as Arc<dyn EvaluationHandler>,
             |engine| engine.evaluation_handler(),
         );
+        Self::with_evaluation(fallback, plan_executor, evaluation)
+    }
+
+    /// Constructs a plan-backed engine with the caller's evaluation handler.
+    ///
+    /// File reads and storage operations use `plan_executor`. Unimplemented operations delegate to
+    /// `fallback`, when provided. Without Arrow, JSON string parsing also requires that fallback.
+    pub fn with_evaluation(
+        fallback: Option<Arc<dyn Engine>>,
+        plan_executor: Arc<dyn PlanExecutor>,
+        evaluation: Arc<dyn EvaluationHandler>,
+    ) -> Self {
         Self {
             evaluation,
             storage: Arc::new(PlanBasedStorageHandler::new(plan_executor.clone())),

@@ -5,8 +5,9 @@ use std::sync::Arc;
 use tracing::trace;
 use url::Url;
 
+#[cfg(feature = "default-engine-base")]
 use crate::engine::arrow_utils;
-use crate::plans::{Operation, PlanBuilder, PlanExecutor};
+use crate::plans::{Operation, PlanBuilder, PlanExecutor, PlanExecutorCapabilities};
 use crate::schema::SchemaRef;
 use crate::{
     EngineData, FileDataReadResultIterator, FileMeta, FileSize, FilteredEngineData, JsonHandler,
@@ -42,20 +43,35 @@ impl JsonHandler for PlanBasedJsonHandler {
         json_strings: Box<dyn EngineData>,
         output_schema: SchemaRef,
     ) -> KernelResult<Box<dyn EngineData>> {
-        arrow_utils::parse_json(json_strings, output_schema)
+        #[cfg(feature = "default-engine-base")]
+        {
+            arrow_utils::parse_json(json_strings, output_schema)
+        }
+        #[cfg(not(feature = "default-engine-base"))]
+        {
+            self.fallback
+                .as_ref()
+                .ok_or_else(|| {
+                    KernelError::unsupported("JSON parsing requires a fallback handler")
+                })?
+                .parse_json(json_strings, output_schema)
+        }
     }
 
     fn read_json_files(
         &self,
         files: &[FileMeta],
         physical_schema: SchemaRef,
-        _predicate: Option<PredicateRef>,
+        predicate: Option<PredicateRef>,
     ) -> KernelResult<FileDataReadResultIterator> {
-        // TODO: `_predicate` is dropped. Re-apply it as a Filter node over the scan; the
-        // single-node executor can then match the filter -> scan shape.
-        let query = PlanBuilder::scan_json(files.to_vec(), &[], physical_schema)?.build()?;
+        let mut query = PlanBuilder::scan_json(files.to_vec(), &[], physical_schema)?;
+        if let Some(predicate) = predicate
+            && self.executor.capabilities() == PlanExecutorCapabilities::Full
+        {
+            query = query.filter(predicate)?;
+        }
         self.executor
-            .execute_op(Operation::QueryPlan(query))?
+            .execute_op(Operation::QueryPlan(query.build()?))?
             .into_data()
     }
 

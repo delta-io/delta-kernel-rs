@@ -1,9 +1,14 @@
 //! Definitions of errors that the delta kernel can encounter
 
-use std::backtrace::{Backtrace, BacktraceStatus};
+#[cfg(not(all(target_arch = "wasm32", feature = "wasm-diagnostics")))]
+use std::backtrace::Backtrace;
+use std::backtrace::BacktraceStatus;
 use std::convert::Infallible;
 use std::num::ParseIntError;
 use std::str::Utf8Error;
+
+#[cfg(all(target_arch = "wasm32", feature = "wasm-diagnostics"))]
+use wasm_backtrace::Backtrace;
 
 use crate::Version;
 #[cfg(feature = "default-engine-base")]
@@ -750,5 +755,49 @@ impl From<object_store::Error> for KernelError {
 impl From<Infallible> for KernelError {
     fn from(value: Infallible) -> Self {
         match value {}
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "wasm-diagnostics"))]
+mod wasm_backtrace {
+    use std::backtrace::BacktraceStatus;
+    use std::fmt;
+
+    #[link(wasm_import_module = "kernel")]
+    unsafe extern "C" {
+        fn diagnostic(kind: u32, pointer: *mut u8, length: u32) -> i32;
+    }
+
+    /// A host-captured stack from the error's construction site.
+    #[derive(Debug)]
+    pub struct Backtrace(String);
+
+    impl Backtrace {
+        pub fn capture() -> Self {
+            if unsafe { diagnostic(0, std::ptr::null_mut(), 0) } == 0 {
+                return Self(String::new());
+            }
+            let mut bytes = vec![0; 64 * 1024];
+            let length = unsafe { diagnostic(0, bytes.as_mut_ptr(), bytes.len() as u32) };
+            if length <= 0 || length as usize > bytes.len() {
+                return Self(String::new());
+            }
+            bytes.truncate(length as usize);
+            Self(String::from_utf8_lossy(&bytes).into_owned())
+        }
+
+        pub fn status(&self) -> BacktraceStatus {
+            if self.0.is_empty() {
+                BacktraceStatus::Disabled
+            } else {
+                BacktraceStatus::Captured
+            }
+        }
+    }
+
+    impl fmt::Display for Backtrace {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str(&self.0)
+        }
     }
 }

@@ -136,6 +136,10 @@ fn resolve_uri_type(table_uri: impl AsRef<str>) -> KernelResult<UriType> {
     };
     if let Ok(url) = Url::parse(&table_uri) {
         let scheme = url.scheme().to_string();
+        #[cfg(target_arch = "wasm32")]
+        if url.scheme() == "file" {
+            return Ok(UriType::Url(url));
+        }
         if url.scheme() == "file" {
             Ok(UriType::LocalPath(url.to_file_path().map_err(|_| {
                 KernelError::invalid_table_location(table_uri)

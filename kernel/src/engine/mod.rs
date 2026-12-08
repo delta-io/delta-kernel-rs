@@ -71,9 +71,7 @@ pub(crate) mod arrow_utils;
 #[cfg(all(feature = "default-engine-base", feature = "internal-api"))]
 pub use self::arrow_utils::{parse_json, to_json_bytes};
 
-// The plan executor support modules read Arrow data (`arrow_utils`, `arrow_data`), so they
-// require the Arrow engine base in addition to the declarative-plans IR.
-#[cfg(all(feature = "declarative-plans", feature = "default-engine-base"))]
+#[cfg(feature = "declarative-plans")]
 pub mod plans;
 
 #[cfg(any(test, all(feature = "test-utils", feature = "default-engine-base")))]

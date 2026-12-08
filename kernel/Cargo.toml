@@ -97,6 +97,8 @@ optional = true
 [features]
 # no default features
 default = []
+# Capture WebAssembly backtraces through a host callback.
+wasm-diagnostics = []
 # internal-api will make everything marked #[internal_api] public.
 internal-api = []
 # prettyprint enables Arrow pretty-print helpers (test/example oriented).

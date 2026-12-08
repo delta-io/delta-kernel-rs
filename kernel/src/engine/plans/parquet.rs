@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tracing::trace;
 use url::Url;
 
-use crate::plans::{IoOperation, Operation, PlanBuilder, PlanExecutor};
+use crate::plans::{IoOperation, Operation, PlanBuilder, PlanExecutor, PlanExecutorCapabilities};
 use crate::schema::SchemaRef;
 use crate::{
     EngineData, FileDataReadResultIterator, FileMeta, FileSize, KernelError, KernelResult,
@@ -40,13 +40,16 @@ impl ParquetHandler for PlanBasedParquetHandler {
         &self,
         files: &[FileMeta],
         physical_schema: SchemaRef,
-        _predicate: Option<PredicateRef>,
+        predicate: Option<PredicateRef>,
     ) -> KernelResult<FileDataReadResultIterator> {
-        // TODO: `_predicate` is dropped. Re-apply it as a Filter node over the scan; the
-        // single-node executor can then match the filter -> scan shape.
-        let query = PlanBuilder::scan_parquet(files.to_vec(), &[], physical_schema)?.build()?;
+        let mut query = PlanBuilder::scan_parquet(files.to_vec(), &[], physical_schema)?;
+        if let Some(predicate) = predicate
+            && self.executor.capabilities() == PlanExecutorCapabilities::Full
+        {
+            query = query.filter(predicate)?;
+        }
         self.executor
-            .execute_op(Operation::QueryPlan(query))?
+            .execute_op(Operation::QueryPlan(query.build()?))?
             .into_data()
     }
 
