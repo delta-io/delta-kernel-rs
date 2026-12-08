@@ -95,6 +95,37 @@ fn checkpoint_action_at_path(
     checkpoint_line(&checkpoint)
 }
 
+/// A manifest checkpoint must cover every version before the first remaining commit.
+#[rstest]
+#[case::covers_through_first_commit(2500, true)]
+#[case::covers_through_previous_commit(2499, true)]
+#[case::leaves_a_missing_commit(2498, false)]
+#[tokio::test]
+async fn manifest_checkpoint_must_cover_the_missing_prefix(
+    #[case] checkpoint_version: i64,
+    #[case] covers_prefix: bool,
+) {
+    let store = Arc::new(InMemory::new());
+    let root = Url::parse("memory:///").unwrap();
+    let manifest = format!(
+        "{}\n{}",
+        commit_info(Some(pointer(2500, checkpoint_version))),
+        checkpoint_action(checkpoint_version, &[], one_column_schema())
+    );
+    add_commit(root.as_str(), store.as_ref(), 2500, manifest)
+        .await
+        .unwrap();
+    let engine = non_plan_engine(store);
+    let built = Snapshot::builder_for(root).at_version(2500).build(&engine);
+    if covers_prefix {
+        assert_eq!(built.unwrap().version(), 2500);
+    } else {
+        assert!(
+            matches!(built, Err(Error::Kernel(e)) if matches!(e.without_backtrace(), KernelError::MissingVersion(0)))
+        );
+    }
+}
+
 // Builds a top-level `metaData` commit line with the given schema (no protocol).
 fn metadata_commit(schema: SchemaRef) -> String {
     let config = adaptive_metadata_table_configuration(schema, &[]);
@@ -1796,26 +1827,14 @@ async fn put_crc_with_pointer(store: &InMemory, version: u64, pointer: LastManif
         .unwrap();
 }
 
-// A log with no checkpoint that starts above version 0 has no CRC to write. An adaptiveMetadata
-// log is rooted at a content tree, whose file stats kernel cannot read yet, so writing is
-// unsupported; any other such log is truncated.
+/// A manifest covers the missing prefix, but the checksum writer cannot read its file stats yet.
 #[rstest]
-#[case::adaptive_metadata(
-    checkpoint_commit(2, &[], one_column_schema()),
-    true,
-    "Compacted logs are not yet supported with AdaptiveMetadataPreview enabled. The log starts at \
-     version 2."
-)]
-#[case::classic(
-    format!("{}\n{}", protocol_commit(1, 2), classic_metadata_commit()),
-    false,
-    "Table version 0 is missing"
-)]
+#[case::adaptive_metadata(checkpoint_commit(2, &[], one_column_schema()), true)]
+#[case::classic(format!("{}\n{}", protocol_commit(1, 2), classic_metadata_commit()), false)]
 #[tokio::test]
-async fn write_checksum_on_log_starting_above_zero(
+async fn log_starting_above_zero_requires_a_covering_checkpoint(
     #[case] commit_2: String,
-    #[case] expect_unsupported: bool,
-    #[case] expected_error: &str,
+    #[case] has_manifest_checkpoint: bool,
 ) {
     let store = Arc::new(InMemory::new());
     let table_root = url::Url::parse("memory:///").unwrap();
@@ -1823,15 +1842,21 @@ async fn write_checksum_on_log_starting_above_zero(
         .await
         .unwrap();
     let engine = non_plan_engine(store);
-    let snapshot = Snapshot::builder_for(table_root).build(&engine).unwrap();
-    let result = snapshot.write_checksum(&engine);
-    let unsupported = matches!(
-        &result,
-        Err(Error::Kernel(error))
-            if matches!(error.without_backtrace(), KernelError::ChecksumWriteUnsupported(_))
-    );
-    assert_eq!(unsupported, expect_unsupported, "{result:?}");
-    assert_result_error_with_message(result, expected_error);
+    let built = Snapshot::builder_for(table_root).build(&engine);
+    if has_manifest_checkpoint {
+        let result = built.unwrap().write_checksum(&engine);
+        assert!(
+            matches!(&result, Err(Error::Kernel(e)) if matches!(e.without_backtrace(), KernelError::ChecksumWriteUnsupported(_)))
+        );
+        assert_result_error_with_message(
+            result,
+            "Compacted logs are not yet supported with AdaptiveMetadataPreview enabled. The log starts at version 2.",
+        );
+    } else {
+        assert!(
+            matches!(built, Err(Error::Kernel(e)) if matches!(e.without_backtrace(), KernelError::MissingVersion(0)))
+        );
+    }
 }
 
 // Builds a top-level `metaData` commit line for a table with no adaptiveMetadata feature.

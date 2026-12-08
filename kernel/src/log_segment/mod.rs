@@ -364,6 +364,14 @@ fn augment_checkpoint_read_schema(
     Ok(Arc::new(StructType::new_unchecked(new_fields)))
 }
 
+/// Files that can establish the version range of a log segment.
+enum CommitCoverage {
+    /// A listed snapshot needs every original commit after its checkpoint.
+    Original,
+    /// An explicitly bounded segment can cover commits with compaction files.
+    AllowCompactions,
+}
+
 impl LogSegment {
     /// Returns replay file statistics for original commits, failing if original commits are
     /// unavailable or the byte sum overflows.
@@ -440,7 +448,18 @@ impl LogSegment {
             log_root,
             end_version,
             last_checkpoint_metadata,
+            CommitCoverage::AllowCompactions,
         )
+    }
+
+    /// Returns the first commit above zero when a fresh snapshot needs a manifest checkpoint
+    /// to cover the missing prefix.
+    pub(crate) fn first_commit_without_replay_base(&self) -> Option<Version> {
+        self.listed
+            .ascending_commit_files
+            .first()
+            .filter(|file| self.checkpoint_version.is_none() && file.version > 0)
+            .map(|file| file.version)
     }
 
     /// Returns the checkpoint version from the `_last_checkpoint` hint
@@ -527,20 +546,15 @@ impl LogSegment {
         )
     }
 
-    /// Constructs a [`LogSegment`] to be used for [`Snapshot`]. For a `Snapshot` at version `n`:
-    /// Its LogSegment is made of zero or one checkpoint, and all commits between the checkpoint up
-    /// to and including the end version `n`. Note that a checkpoint may be made of multiple
-    /// parts. All these parts will have the same checkpoint version.
-    ///
-    /// The options for constructing a LogSegment for Snapshot are as follows:
-    /// - `checkpoint_hint`: a `LastCheckpointHint` to start the log segment from (e.g. from reading
-    ///   the `last_checkpoint` file).
-    /// - `time_travel_version`: The version of the log that the Snapshot will be at.
+    /// Lists the files needed for a fresh [`Snapshot`] through the supplied version bound,
+    /// or the latest version when unbounded. Reads `_last_checkpoint` to start listing and
+    /// searches older history if the hinted checkpoint is missing or incomplete.
     ///
     /// [`Snapshot`]: crate::snapshot::Snapshot
     ///
     /// Reports metrics: `LogSegmentLoadSuccess` or `LogSegmentLoadFailure`.
     #[internal_api]
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     #[tracing::instrument(
         name = "log_segment.for_snapshot",
         skip_all,
@@ -554,17 +568,17 @@ impl LogSegment {
         time_travel_version: impl Into<Option<Version>>,
         metric_context: SnapshotLoadMetricContext,
     ) -> Result<Self> {
-        let time_travel_version = time_travel_version.into();
         let start = std::time::Instant::now();
         let build = || {
             let checkpoint_hint =
                 LastCheckpointHint::try_read(storage, &log_root, &metric_context)?;
-            Self::for_snapshot_impl(
+            Self::discover_for_snapshot(
                 storage,
                 log_root,
                 log_tail,
                 checkpoint_hint,
-                time_travel_version,
+                time_travel_version.into(),
+                &metric_context,
             )
         };
         let log_segment = build()
@@ -585,59 +599,52 @@ impl LogSegment {
             .map(|crc| self.end_version - crc.version)
     }
 
-    // factored out for testing
-    pub(crate) fn for_snapshot_impl(
+    /// Selects the files for a fresh snapshot and validates that they reach the target chosen
+    /// before any recovery listing.
+    fn discover_for_snapshot(
         storage: &dyn StorageHandler,
         log_root: Url,
         log_tail: Vec<ParsedLogPath>,
         checkpoint_hint: Option<LastCheckpointHint>,
-        time_travel_version: Option<Version>,
+        end_version: Option<Version>,
+        metric_context: &SnapshotLoadMetricContext,
     ) -> Result<Self> {
-        // The end_version is the time_travel_version, if present
-        // TODO: When max catalog version is implemented, we would use that as end_version if
-        // time_travel_version is not present
-        let end_version = time_travel_version;
-
-        // Keep the hint only if it points at or before end_version, or if there is no end_version
-        // bound
-        let usable_hint = checkpoint_hint
-            .as_ref()
-            .filter(|cp| end_version.is_none_or(|v| cp.version <= v));
-
-        // Cases:
-        //
-        // 1. usable_hint present, end_version is Some  --> list_with_checkpoint_hint from
-        //    hint.version TO end_version
-        // 2. usable_hint present, end_version is None  --> list_with_checkpoint_hint from
-        //    hint.version unbounded
-        // 3. no usable_hint,      end_version is Some  --> backward-scan for checkpoint before
-        //    end_version, list from that checkpoint TO end_version (falls back to v0 if no
-        //    checkpoint found)
-        // 4. no usable_hint,      end_version is None  --> list from v0 unbounded
-
-        let (listed_files, published_commits) = match (usable_hint, end_version) {
-            // Cases 1 and 2
-            (Some(cp), end_version) => LogSegmentFiles::list_with_checkpoint_hint(
-                cp,
-                storage,
-                &log_root,
-                log_tail,
-                end_version,
-            )?,
-            // Case 3
-            (None, Some(end)) => LogSegmentFiles::list_with_backward_checkpoint_scan(
-                storage, &log_root, log_tail, end,
-            )?,
-            // Case 4
-            (None, None) => LogSegmentFiles::list(storage, &log_root, log_tail, None, None)?,
+        let (listing, target_version, checkpoint_hint) = match (checkpoint_hint, end_version) {
+            // Cases 1 and 2: list from the hint through the requested version, or to the tip.
+            (Some(hint), bound) if bound.is_none_or(|v| hint.version <= v) => {
+                let listing = LogSegmentFiles::list_with_checkpoint_hint(
+                    hint,
+                    storage,
+                    &log_root,
+                    log_tail,
+                    bound,
+                    metric_context,
+                )?;
+                (
+                    (listing.files, listing.published_commits),
+                    Some(listing.target_version),
+                    listing.retained_hint,
+                )
+            }
+            // Case 3: no usable hint and a requested version. Search backward for a checkpoint.
+            (hint, Some(end)) => (
+                LogSegmentFiles::list_with_backward_checkpoint_scan(
+                    storage, &log_root, log_tail, end,
+                )?,
+                Some(end),
+                hint,
+            ),
+            // Case 4: no hint and no version bound. List the log from version zero.
+            (hint, None) => (
+                LogSegmentFiles::list(storage, &log_root, log_tail, None, None)?,
+                None,
+                hint,
+            ),
         };
 
-        let segment = Self::try_new_for_snapshot(
-            listed_files,
-            log_root,
-            time_travel_version,
-            checkpoint_hint,
-        )?;
+        let (listed_files, published_commits) = listing;
+        let segment =
+            Self::try_new_for_snapshot(listed_files, log_root, target_version, checkpoint_hint)?;
         Ok(segment.with_listed_published_commits(published_commits))
     }
 
@@ -657,35 +664,18 @@ impl LogSegment {
     pub(crate) fn try_new_for_snapshot(
         mut listed_files: LogSegmentFiles,
         log_root: Url,
-        time_travel_version: Option<Version>,
+        target_version: Option<Version>,
         checkpoint_hint: Option<LastCheckpointHint>,
     ) -> Result<Self> {
         // TODO(#3421): Move Delta error classification into the shared constructor when the
         // remaining public APIs and their log-segment callers migrate to `Result`.
-        (|| {
-            if time_travel_version.is_some() && !listed_files.ascending_compaction_files.is_empty()
-            {
-                validate_commit_files_sorted(&listed_files.ascending_commit_files)?;
-                let checkpoint_version = listed_files
-                    .checkpoint_parts
-                    .first()
-                    .map(|file| file.version);
-                let commits = &mut listed_files.ascending_commit_files;
-                commits
-                    .retain(|file| checkpoint_version.is_none_or(|version| file.version > version));
-                // Compaction commits optimize listed replay. Snapshot discovery still requires
-                // original commits and derives the latest version from them or the checkpoint.
-                validate_checkpoint_commit_gap(checkpoint_version, commits)?;
-                validate_commit_files_contiguous(commits)?;
-                validate_end_version(commits, &listed_files.checkpoint_parts, time_travel_version)?;
-            }
-            Self::try_new_impl(
-                &mut listed_files,
-                log_root.clone(),
-                time_travel_version,
-                checkpoint_hint,
-            )
-        })()
+        Self::try_new_impl(
+            &mut listed_files,
+            log_root.clone(),
+            target_version,
+            checkpoint_hint,
+            CommitCoverage::Original,
+        )
         .map_err(|error| {
             let KernelError::MissingVersion(missing) = error.without_backtrace() else {
                 return Error::Kernel(error);
@@ -715,7 +705,7 @@ impl LogSegment {
                     commits.iter().map(|file| file.version),
                     first.version,
                     last.version,
-                    time_travel_version.unwrap_or(last.version),
+                    target_version.unwrap_or(last.version),
                     Some(Box::new(error)),
                 ))
             } else {
@@ -2323,6 +2313,7 @@ impl LogSegment {
         log_root: Url,
         end_version: Option<Version>,
         last_checkpoint_metadata: Option<LastCheckpointHint>,
+        coverage: CommitCoverage,
     ) -> KernelResult<Self> {
         let has_compactions = !listed_files.ascending_compaction_files.is_empty();
         validate_log_path_fields(listed_files)?;
@@ -2343,7 +2334,10 @@ impl LogSegment {
                 None
             };
 
-        let effective_version = if has_compactions && let Some(end_version) = end_version {
+        let effective_version = if matches!(coverage, CommitCoverage::AllowCompactions)
+            && has_compactions
+            && let Some(end_version) = end_version
+        {
             validate_end_version_with_compactions(listed_files, checkpoint_version, end_version)?
         } else {
             validate_checkpoint_commit_gap(
@@ -2351,11 +2345,7 @@ impl LogSegment {
                 &listed_files.ascending_commit_files,
             )?;
             validate_commit_files_contiguous(&listed_files.ascending_commit_files)?;
-            validate_end_version(
-                &listed_files.ascending_commit_files,
-                &listed_files.checkpoint_parts,
-                end_version,
-            )?
+            validate_end_version(listed_files, end_version)?
         };
         // Like commits, compactions must start after the checkpoint: replay should only read
         // compactions ahead of the checkpoint.
@@ -2653,16 +2643,13 @@ fn validate_checkpoint_commit_gap(
 ///
 /// Returns an error if the segment is empty (no commits and no checkpoint parts), or if the
 /// effective version does not match the requested `end_version`.
-fn validate_end_version(
-    commits: &[ParsedLogPath],
-    checkpoint_parts: &[ParsedLogPath],
+pub(crate) fn validate_end_version(
+    files: &LogSegmentFiles,
     end_version: Option<Version>,
 ) -> KernelResult<Version> {
-    let effective_version = commits
-        .last()
-        .or(checkpoint_parts.first())
-        .ok_or(KernelError::EmptyLog)?
-        .version;
+    let effective_version = files
+        .latest_snapshot_version()
+        .ok_or(KernelError::EmptyLog)?;
     if let Some(end_version) = end_version {
         check_end_version(effective_version, end_version)?;
     }

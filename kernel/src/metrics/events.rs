@@ -311,6 +311,13 @@ impl MetricEvent {
         if let Self::LastCheckpointReadCompleted(e) = self {
             return e.record_str(name, value);
         }
+        if let Self::SnapshotBuildSuccess(event) = self
+            && name == "checkpoint_hint_outcome"
+        {
+            event.checkpoint_hint_outcome =
+                value.parse().map_err(|_| SnapshotBuildSuccess::SPAN_NAME)?;
+            return Ok(());
+        }
         if name == "failure_reason" {
             let crc_ids = match self {
                 Self::CrcReadSuccess(e) => Some(e.ctx.clone()),
@@ -369,6 +376,10 @@ impl MetricEvent {
                 ctx: e.ctx,
                 table_type: e.table_type,
                 load_type: e.load_type,
+                checkpoint_hint_outcome: match e.checkpoint_hint_outcome {
+                    CheckpointHintOutcome::Recovered => CheckpointHintOutcome::RecoveryFailed,
+                    outcome => outcome,
+                },
                 duration: e.duration,
             }),
             Self::TransactionCommitSuccess(e) => {
@@ -1155,6 +1166,26 @@ impl fmt::Display for ProtocolMetadataLoadFailure {
 
 pub(crate) const SNAPSHOT_COMPLETED_SPAN: &str = "snap.build";
 
+/// How a snapshot build used a conventional `_last_checkpoint` hint.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, EnumString, StrumDisplay, AsRefStr)]
+#[strum(serialize_all = "snake_case")]
+#[non_exhaustive]
+pub enum CheckpointHintOutcome {
+    /// No conventional hint was evaluated to a selection or recovery decision.
+    #[default]
+    NotEvaluated,
+    /// The selected complete checkpoint matches the hint's version and identity.
+    UsedHint,
+    /// Listing selected a complete checkpoint newer than the hint.
+    UsedNewerCheckpoint,
+    /// Listing selected another complete checkpoint at the hinted version.
+    UsedDifferentCheckpoint,
+    /// The initial listing found no complete checkpoint and the snapshot build recovered.
+    Recovered,
+    /// The initial listing found no complete checkpoint and the snapshot build failed.
+    RecoveryFailed,
+}
+
 /// A snapshot was built successfully.
 #[derive(Debug, Clone)]
 pub struct SnapshotBuildSuccess {
@@ -1163,6 +1194,8 @@ pub struct SnapshotBuildSuccess {
     pub load_type: SnapshotLoadType,
 
     // === Set during span lifetime ===
+    /// Discovery outcome for the conventional checkpoint hint, finalized when this build ends.
+    pub checkpoint_hint_outcome: CheckpointHintOutcome,
     pub version: u64,
 
     // === Set on span close ===
@@ -1177,6 +1210,7 @@ impl SnapshotBuildSuccess {
             ctx: MetricContext::from_attrs(attrs),
             table_type: TableType::from_catalog_managed(read_is_catalog_managed(attrs)),
             load_type: load_type_from_attrs(attrs),
+            checkpoint_hint_outcome: CheckpointHintOutcome::default(),
             version: 0,
             duration: Duration::default(),
         }
@@ -1207,12 +1241,13 @@ impl fmt::Display for SnapshotBuildSuccess {
             table_type,
             load_type,
             version,
+            checkpoint_hint_outcome,
             duration,
         } = self;
         write!(
             f,
             "SnapshotBuildSuccess(id={operation_id}, table_type={table_type}, \
-             correlation_id={correlation_id:?}, load_type={load_type}, version={version}, \
+             correlation_id={correlation_id:?}, load_type={load_type}, version={version}, checkpoint_hint_outcome={checkpoint_hint_outcome}, \
              duration={duration:?})"
         )
     }
@@ -1228,6 +1263,8 @@ pub struct SnapshotBuildFailure {
     pub ctx: MetricContext,
     pub table_type: TableType,
     pub load_type: SnapshotLoadType,
+    /// Discovery outcome for the conventional checkpoint hint, finalized when this build ends.
+    pub checkpoint_hint_outcome: CheckpointHintOutcome,
     /// Elapsed wall-clock time before the operation failed.
     pub duration: Duration,
 }
@@ -1237,11 +1274,12 @@ impl fmt::Display for SnapshotBuildFailure {
         write!(
             f,
             "SnapshotBuildFailure(id={}, table_type={}, correlation_id={:?}, \
-             load_type={}, duration={:?})",
+             load_type={}, checkpoint_hint_outcome={}, duration={:?})",
             self.ctx.operation_id,
             self.table_type,
             self.ctx.correlation_id,
             self.load_type,
+            self.checkpoint_hint_outcome,
             self.duration
         )
     }
@@ -2077,10 +2115,20 @@ impl fmt::Display for TableType {
 /// Operation-scoped values threaded through the snapshot-load chain to label its metric events.
 #[derive(Debug, Clone)]
 pub struct SnapshotLoadMetricContext {
+    /// Build span that emits the final hint outcome together with snapshot success or failure.
+    pub(crate) build_span: tracing::Span,
     pub(crate) operation_id: MetricId,
     pub(crate) correlation_id: Option<Arc<str>>,
     pub(crate) is_catalog_managed: bool,
     pub(crate) load_type: SnapshotLoadType,
+}
+
+impl SnapshotLoadMetricContext {
+    /// Record the selection on the build span so a later replay failure is included in its outcome.
+    pub(crate) fn record_checkpoint_hint_outcome(&self, outcome: CheckpointHintOutcome) {
+        self.build_span
+            .record("checkpoint_hint_outcome", outcome.as_ref());
+    }
 }
 
 #[cfg(test)]
@@ -2089,6 +2137,7 @@ impl SnapshotLoadMetricContext {
     /// asserting on the id.
     pub(crate) fn for_test() -> Self {
         Self {
+            build_span: tracing::Span::none(),
             operation_id: MetricId::nil(),
             correlation_id: None,
             is_catalog_managed: false,
@@ -2984,6 +3033,7 @@ mod tests {
         assert_eq!(ProtocolMetadataSource::parse_or_unknown(value), expected);
     }
 
+    /// Among snapshot load failures, only the build failure displays the hint outcome.
     #[rstest]
     fn snapshot_load_failure_display_includes_context_and_duration(
         #[values(Duration::ZERO, Duration::from_nanos(73))] duration: Duration,
@@ -2995,6 +3045,7 @@ mod tests {
         let events = [
             (
                 "LogSegmentLoadFailure",
+                "",
                 MetricEvent::LogSegmentLoadFailure(LogSegmentLoadFailure {
                     ctx: MetricContext {
                         correlation_id: correlation_id.clone(),
@@ -3007,6 +3058,7 @@ mod tests {
             ),
             (
                 "ProtocolMetadataLoadFailure",
+                "",
                 MetricEvent::ProtocolMetadataLoadFailure(ProtocolMetadataLoadFailure {
                     ctx: MetricContext {
                         correlation_id: correlation_id.clone(),
@@ -3019,23 +3071,25 @@ mod tests {
             ),
             (
                 "SnapshotBuildFailure",
+                ", checkpoint_hint_outcome=recovery_failed",
                 MetricEvent::SnapshotBuildFailure(SnapshotBuildFailure {
                     ctx: MetricContext {
                         correlation_id: correlation_id.clone(),
                         ..MetricContext::new(operation_id)
                     },
+                    checkpoint_hint_outcome: CheckpointHintOutcome::RecoveryFailed,
                     table_type,
                     load_type: SnapshotLoadType::Incremental,
                     duration,
                 }),
             ),
         ];
-        for (name, event) in events {
+        for (name, checkpoint_outcome, event) in events {
             assert_eq!(
                 event.to_string(),
                 format!(
                     "{name}(id={operation_id}, table_type=catalog_managed, \
-                     correlation_id={correlation_id:?}, load_type=incremental, duration={duration:?})"
+                     correlation_id={correlation_id:?}, load_type=incremental{checkpoint_outcome}, duration={duration:?})"
                 )
             );
         }
@@ -3151,6 +3205,7 @@ mod tests {
                 correlation_id: Some("snap-req-3".into()),
                 ..MetricContext::new(MetricId::new())
             },
+            checkpoint_hint_outcome: Default::default(),
             table_type: TableType::PathBased,
             load_type: SnapshotLoadType::Incremental,
             version: 0,
