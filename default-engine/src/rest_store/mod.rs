@@ -16,12 +16,10 @@
 //! Only the operations kernel needs are implemented (read, head, list, write, delete); the rest
 //! return [`ObjectStoreError::NotSupported`].
 
-use delta_kernel::object_store::Error as ObjectStoreError;
+pub(crate) use delta_kernel::engine::rest::generic_error;
 
 mod auth;
 mod client;
-mod config;
-mod response;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -30,17 +28,7 @@ pub use auth::{
     AuthHeaderProvider, RefreshingHeaderProvider, StaticHeaderProvider, headers_from_pairs,
 };
 pub use client::{RestClientOptions, build_rest_client};
-pub use config::RestEndpointConfig;
+pub use delta_kernel::engine::rest::RestEndpointConfig;
 // Re-exported so callers can name the header type in `AuthHeaderProvider`'s public API.
 pub use reqwest::header::HeaderMap;
 pub use store::RestObjectStore;
-
-/// Build a generic [`ObjectStoreError`] from a source error or message.
-pub(crate) fn generic_error(
-    source: impl Into<Box<dyn std::error::Error + Send + Sync>>,
-) -> ObjectStoreError {
-    ObjectStoreError::Generic {
-        store: "RestObjectStore",
-        source: source.into(),
-    }
-}

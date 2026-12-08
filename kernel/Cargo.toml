@@ -63,12 +63,15 @@ uuid = { version = "1.18.0", features = ["v4", "fast-rng"] }
 z85 = "3.0.6"
 
 # optional deps
+async-stream = { version = "0.3", optional = true }
+async-trait = { version = "0.1", optional = true }
+http = { version = "1", optional = true }
 # `reqwest` is only needed for the gated `KernelError::Reqwest` variant; the actual HTTP client
 # lives in the `delta_kernel_default_engine` crate now.
 reqwest = { version = "0.13", default-features = false, optional = true }
 # Arrow and Parquet versions require the matching object_store version.
 object_store_13 = { package = "object_store", version = "0.13.2", optional = true, features = ["aws", "azure", "gcp", "http"] }
-object_store_14 = { package = "object_store", version = "0.14.2", optional = true, features = ["aws", "azure", "gcp", "http"] }
+object_store_14 = { package = "object_store", version = "0.14.2", optional = true, default-features = false }
 
 # arrow 59
 [dependencies.arrow_59]
@@ -113,14 +116,21 @@ integration-test = ["hdfs-native-object-store/integration-test"]
 arrow = ["arrow-60"] # latest arrow version
 need-arrow = [] # need-arrow is a marker that the feature needs arrow dep
 
-arrow-59 = ["dep:arrow_59", "dep:parquet_59", "dep:object_store_13"]
+arrow-59 = ["dep:async-stream", "dep:async-trait", "dep:futures", "dep:http", "dep:arrow_59", "dep:parquet_59", "dep:object_store_13"]
 arrow-60 = [
   "arrow-60-core",
   "parquet_60/default",
   "parquet_60/async",
   "parquet_60/object_store",
-  "dep:object_store_14",
+  "rest-store-14",
+  "object_store_14/default",
+  "object_store_14/aws",
+  "object_store_14/azure",
+  "object_store_14/gcp",
+  "object_store_14/http",
 ]
+# The same REST file API and object-store paths with transport supplied by the engine.
+rest-store-14 = ["dep:async-stream", "dep:async-trait", "dep:futures", "dep:http", "arrow-60-core", "dep:object_store_14"]
 # Arrow evaluation and format metadata without compression, async I/O, or cloud clients.
 arrow-60-core = ["dep:arrow_60", "dep:parquet_60"]
 # Native Parquet codecs without cloud clients or async I/O.

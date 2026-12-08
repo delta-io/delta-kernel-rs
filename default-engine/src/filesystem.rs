@@ -1,18 +1,22 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use delta_kernel::object_store::path::Path;
-use delta_kernel::object_store::{self, DynObjectStore, ObjectStoreExt as _, PutMode};
-use delta_kernel::{
-    CancellationTokenRef, FileMeta, FileSlice, KernelError, KernelResult, KernelResultIterator,
-    StorageHandler, keep_listing,
+#[cfg(test)]
+use delta_kernel::engine::object_store::supports_ordered_listing;
+use delta_kernel::engine::object_store::{
+    copy_atomic as copy_atomic_impl, delete as delete_impl, head as head_impl,
+    list_from as list_from_impl, put as put_impl, read_file,
 };
-use futures::future::ready;
-use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
-use itertools::Itertools;
+use delta_kernel::object_store::DynObjectStore;
+#[cfg(test)]
+use delta_kernel::object_store::ObjectStoreExt as _;
+use delta_kernel::object_store::path::Path;
+use delta_kernel::{
+    CancellationTokenRef, FileMeta, FileSlice, KernelResult, KernelResultIterator, StorageHandler,
+};
+use futures::stream::{self, BoxStream, StreamExt};
 use url::Url;
 
-use crate::UrlExt;
 use crate::executor::TaskExecutor;
 
 #[derive(Debug)]
@@ -51,76 +55,6 @@ impl<E: TaskExecutor> ObjectStoreStorageHandler<E> {
     }
 }
 
-/// Native async implementation for list_from.
-///
-/// Storage metrics are emitted by the outer [`MeteredStorageHandler`] wrapping this
-/// handler (e.g. inside `DefaultEngine`'s `storage_handler()`), so this function just
-/// returns the raw stream.
-///
-/// When `end` is set, ordered stores apply the exclusive bound on the object_store stream so
-/// later pages are not fetched. Unordered stores still walk the prefix, but drop entries at or
-/// after `end` before sorting.
-///
-/// [`MeteredStorageHandler`]: delta_kernel::metrics::MeteredStorageHandler
-async fn list_from_impl(
-    store: Arc<DynObjectStore>,
-    path: Url,
-    end: Option<Url>,
-) -> KernelResult<BoxStream<'static, KernelResult<FileMeta>>> {
-    // The offset is used for list-after; the prefix is used to restrict the listing to a specific
-    // directory. Unfortunately, `Path` provides no easy way to check whether a name is
-    // directory-like, because it strips trailing /, so we're reduced to manually checking the
-    // original URL.
-    let offset = Path::from_url_path(path.path())?;
-    let prefix = if path.path().ends_with('/') {
-        offset.clone()
-    } else {
-        let mut parts = offset.parts().collect_vec();
-        if parts.pop().is_none() {
-            return Err(KernelError::Generic(format!(
-                "Offset path must not be a root directory. Got: '{path}'",
-            )));
-        }
-        Path::from_iter(parts)
-    };
-
-    let has_ordered_listing = supports_ordered_listing(&path);
-
-    let stream = store
-        .list_with_offset(Some(&prefix), &offset)
-        .map(move |meta| {
-            let meta = meta?;
-            let mut location = path.clone();
-            // Unlike set_path, this escapes literal '%' characters in object keys.
-            location
-                .path_segments_mut()
-                .map_err(|()| {
-                    KernelError::InvalidTableLocation(format!("Invalid listing URL: {path}"))
-                })?
-                .clear()
-                .extend(meta.location.parts());
-            Ok(FileMeta {
-                location,
-                last_modified: meta.last_modified.timestamp_millis(),
-                size: meta.size,
-            })
-        });
-
-    if !has_ordered_listing {
-        // Local filesystem doesn't return a sorted list. Drop entries at or after `end` before
-        // sorting so protocol subdirs (e.g. `_staged_commits/`) are not part of the sort.
-        let mut items: Vec<_> = stream
-            .filter(move |item| ready(keep_listing(item, end.as_ref())))
-            .try_collect()
-            .await?;
-        items.sort_unstable();
-        Ok(Box::pin(stream::iter(items.into_iter().map(Ok))))
-    } else {
-        let stream = stream.take_while(move |item| ready(keep_listing(item, end.as_ref())));
-        Ok(Box::pin(stream))
-    }
-}
-
 /// Native async implementation for read_files
 async fn read_files_impl(
     store: Arc<DynObjectStore>,
@@ -130,94 +64,16 @@ async fn read_files_impl(
     let files = stream::iter(files).map(move |(url, range)| {
         let store = store.clone();
         async move {
-            // File URLs need OS path conversion. Other schemes need object-store URL decoding so
-            // already escaped path segments do not get escaped again.
-            let path = if url.scheme() == "file" {
-                let file_path = url.to_file_path().map_err(|_| {
-                    KernelError::InvalidTableLocation(format!("Invalid file URL: {url}"))
-                })?;
-                Path::from_absolute_path(file_path).map_err(|e| {
-                    KernelError::InvalidTableLocation(format!("Invalid file path: {e}"))
-                })?
-            } else {
-                Path::from_url_path(url.path())?
-            };
-            if url.is_presigned() {
-                // have to annotate type here or rustc can't figure it out
-                Ok::<bytes::Bytes, KernelError>(reqwest::get(url).await?.bytes().await?)
-            } else if let Some(rng) = range {
-                Ok(store.get_range(&path, rng).await?)
-            } else {
-                let result = store.get(&path).await?;
-                Ok(result.bytes().await?)
-            }
+            read_file(&*store, (url, range), |url| async move {
+                Ok(reqwest::get(url).await?.bytes().await?)
+            })
+            .await
         }
     });
 
     // We allow executing up to `readahead` futures concurrently and
     // buffer the results. This allows us to achieve async concurrency.
     Ok(Box::pin(files.buffered(readahead)))
-}
-
-/// Native async implementation for copy_atomic
-async fn copy_atomic_impl(
-    store: Arc<DynObjectStore>,
-    src_path: Path,
-    dest_path: Path,
-) -> KernelResult<()> {
-    // Read source file then write atomically with PutMode::Create. Note that a GET/PUT is not
-    // necessarily atomic, but since the source file is immutable, we aren't exposed to the
-    // possibility of source file changing while we do the PUT.
-    let data = store.get(&src_path).await?.bytes().await?;
-    store
-        .put_opts(&dest_path, data.into(), PutMode::Create.into())
-        .await
-        .map_err(|e| match e {
-            object_store::Error::AlreadyExists { .. } => {
-                KernelError::FileAlreadyExists(dest_path.into())
-            }
-            e => e.into(),
-        })?;
-    Ok(())
-}
-
-/// Native async implementation for put
-async fn put_impl(
-    store: Arc<DynObjectStore>,
-    path: Path,
-    data: Bytes,
-    overwrite: bool,
-) -> KernelResult<()> {
-    let put_mode = if overwrite {
-        PutMode::Overwrite
-    } else {
-        PutMode::Create
-    };
-    let result = store.put_opts(&path, data.into(), put_mode.into()).await;
-    result.map_err(|e| match e {
-        object_store::Error::AlreadyExists { .. } => KernelError::FileAlreadyExists(path.into()),
-        e => e.into(),
-    })?;
-    Ok(())
-}
-
-/// Native async implementation for delete.
-async fn delete_impl(store: Arc<DynObjectStore>, path: Path) -> KernelResult<()> {
-    match store.delete(&path).await {
-        Ok(()) => Ok(()),
-        Err(object_store::Error::NotFound { .. }) => Ok(()),
-        Err(e) => Err(e.into()),
-    }
-}
-
-/// Native async implementation for head
-async fn head_impl(store: Arc<DynObjectStore>, url: Url) -> KernelResult<FileMeta> {
-    let meta = store.head(&Path::from_url_path(url.path())?).await?;
-    Ok(FileMeta {
-        location: url,
-        last_modified: meta.last_modified.timestamp_millis(),
-        size: meta.size,
-    })
 }
 
 impl<E: TaskExecutor> StorageHandler for ObjectStoreStorageHandler<E> {
@@ -290,35 +146,6 @@ impl<E: TaskExecutor> StorageHandler for ObjectStoreStorageHandler<E> {
     }
 }
 
-/// Returns whether or not the [Url] can support ordered listing.
-///
-/// When this returns false the default engine will need to collect a stream before returning,
-/// which has a performance impact
-///
-/// The current known situations where there are unordered listings are with filesystems and AWS S3
-/// Express One Zone directory buckets
-///
-/// Although the `object_store` crate explicitly says it _does not_ return a sorted listing, in
-/// practice many implementations actually do:
-/// - AWS: [`ListObjectsV2`](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html)
-///   states: "For general purpose buckets, ListObjectsV2 returns objects in lexicographical order
-///   based on their key names."
-/// - Azure: Docs state [here](https://learn.microsoft.com/en-us/rest/api/storageservices/enumerating-blob-resources):
-///   "A listing operation returns an XML response that contains all or part of the requested list.
-///   The operation returns entities in alphabetical order."
-/// - GCP: The [main](https://cloud.google.com/storage/docs/xml-api/get-bucket-list) doc doesn't indicate
-///   order, but [this page](https://cloud.google.com/storage/docs/xml-api/get-bucket-list) does say:
-///   "This page shows you how to list the [objects](https://cloud.google.com/storage/docs/objects)
-///   stored in your Cloud Storage buckets, which are ordered in the list lexicographically by
-///   name."
-fn supports_ordered_listing(url: &Url) -> bool {
-    !((url.scheme() == "file")
-        // S3 Directory Buckets
-        || url.domain().map(|d| d.contains("--x-s3")).unwrap_or(false)
-        // S3 Directory Bucket Access Points
-        || url.domain().map(|d| d.contains("-xa-s3")).unwrap_or(false))
-}
-
 #[cfg(test)]
 mod tests {
     use std::ops::Range;
@@ -328,8 +155,10 @@ mod tests {
     use delta_kernel::object_store::local::LocalFileSystem;
     use delta_kernel::object_store::memory::InMemory;
     use delta_kernel::schema::schema_ref;
-    use delta_kernel::{Engine as _, Snapshot};
+    use delta_kernel::{Engine as _, KernelError, Snapshot};
     use delta_kernel_default_engine_test_utils::current_time_duration;
+    use futures::TryStreamExt as _;
+    #[cfg(test)]
     use itertools::Itertools;
     use test_utils::{create_table_and_load_snapshot, delta_path_for_version};
 
