@@ -24,7 +24,7 @@ options fail the run.
 | GitHub Actions workflow | Shell commands fetch PR inputs and call GitHub; Python builds task messages, validates model output and prepares requests/reports. |
 | Omnigent | Start model sessions, supply tools and carry assignments/results between sessions. |
 | Orchestrator | Select Reviewer subagents, assign their work, request checking and write the orchestrator report. |
-| Reviewer subagent | A separate model session reviewing architecture, protocol, maintainer concerns, tests or docs. |
+| Reviewer subagent | A separate model session reviewing architecture, protocol, errors, maintainer concerns, tests or docs. |
 | Checker subagent | The separate `disprove-reviewer` model session that challenges supplied candidate findings. |
 
 ## Message glossary
@@ -99,17 +99,11 @@ between them. Every ORCHESTRATOR box below represents the same model session at 
                                                | task message for each selected role
         (4) AVAILABLE REVIEWER SUBAGENTS: DOCS + OTHER SELECTED RELEVANT ROLES
                                                |
-       +---------------+---------------+-------+-------+---------------+---------------+
-       |               |               |               |               |               |
-       v               v               v               v               v               v
-+-------------+ +-------------+ +-------------+ +-------------+ +-------------+ +-------------+
-| ARCHITECTURE| | DELTA       | | CLAUDE      | | CODEX       | | TEST        | | DOCS        |
-|             | | PROTOCOL    | | MAINTAINER  | | MAINTAINER  | | COVERAGE    | | (required)  |
-| Reviewer    | | Reviewer    | | Reviewer    | | Reviewer    | | Reviewer    | | Reviewer    |
-| subagent    | | subagent    | | subagent    | | subagent    | | subagent    | | subagent    |
-+-------------+ +-------------+ +-------------+ +-------------+ +-------------+ +-------------+
-       |               |               |               |               |               |
-       +---------------+---------------+-------+-------+---------------+---------------+
+             +-------------------------------------------------------------------+
+             | Architecture | Delta protocol | Error validity                    |
+             | Claude maintainer | Codex maintainer | Test coverage               |
+             | Docs (required)                                                   |
+             +-------------------------------------------------------------------+
                                                | candidate findings (optional Rule: rule_NN) or none
                                                v
 +-----------------------------------------------------+     +---------------------------------+
@@ -154,7 +148,13 @@ checker task before publishing any Blocker or Should Fix, and prohibit separate 
 reviewer or per finding. The checker runs in its own model session, separately from the Reviewer
 subagents. Separate sessions can use the same underlying model.
 
-The orchestrator must select Docs and the other relevant reviewers.
+The orchestrator must select Docs and the other relevant reviewers. Changes affecting error paths
+or public fallible APIs also select
+[`error-validity-reviewer`](../../../.agents/skills/delta-kernel-review/references/error-validity-reviewer.md).
+It traces errors through constructors, conversions, and affected callers, checks the pinned Delta
+error catalog, and returns an `error-validity.md` report as text with per-site verdicts and coverage
+gaps. Like the other CI reviewers, it writes no files and sends candidates through the shared
+disprove gate. It uses the configured default Claude model, like the other specialist reviewers.
 Before returning an orchestrator report for publication, it must receive completed
 results from at least one maintainer and one other Reviewer subagent.
 A failed reviewer gets one retry after the other in-flight reviewers finish.
@@ -190,6 +190,7 @@ Reviewer or Checker subagent's completed report to the orchestrator.
 | --- | --- | --- |
 | Architecture | `architecture-reviewer` | APIs, abstractions and module boundaries. |
 | Delta protocol | `delta-protocol-reviewer` | Changed behavior against the Delta specification. |
+| Error validity | `error-validity-reviewer` | Error types, conversions, diagnostics and caller compatibility. |
 | Claude maintainer | `maintainer-claude-reviewer` | Rust/Delta behavior and project conventions. |
 | Codex maintainer | `maintainer-codex-reviewer` | The maintainer checklist using the configured Codex model. |
 | Test coverage | `test-coverage-reviewer` | Missing cases and meaningful assertions. |
