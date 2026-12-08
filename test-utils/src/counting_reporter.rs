@@ -592,6 +592,7 @@ mod tests {
                             correlation_id: None,
                             ..MetricContext::new(MetricId::new())
                         },
+                        checkpoint_hint_outcome: Default::default(),
                         table_type: TableType::PathBased,
                         load_type,
                         version: 7,
@@ -605,6 +606,7 @@ mod tests {
                             correlation_id: None,
                             ..MetricContext::new(MetricId::new())
                         },
+                        checkpoint_hint_outcome: Default::default(),
                         table_type: TableType::PathBased,
                         load_type,
                         duration: dur(),
@@ -899,6 +901,7 @@ mod tests {
                 correlation_id: None,
                 ..MetricContext::new(MetricId::new())
             },
+            checkpoint_hint_outcome: Default::default(),
             table_type: TableType::PathBased,
             load_type: SnapshotLoadType::SnapshotHint,
             version: 0,
@@ -909,6 +912,7 @@ mod tests {
                 correlation_id: None,
                 ..MetricContext::new(MetricId::new())
             },
+            checkpoint_hint_outcome: Default::default(),
             table_type: TableType::PathBased,
             load_type: SnapshotLoadType::SnapshotHint,
             duration: dur(),

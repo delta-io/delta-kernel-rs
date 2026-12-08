@@ -28,17 +28,18 @@ use std::sync::{Arc, LazyLock};
 
 pub(super) use checks::{
     AddFileFieldsCheck, AppendOnlyCheck, ClusteringStatsCheck, NumRecordsCheck,
-    RemoveFileFieldsCheck,
+    PartitionValuesCheck, RemoveFileFieldsCheck,
 };
 use checks::{
     AddFileFieldsError, AppendOnlyError, ClusteringStatsError, NumRecordsError,
-    RemoveFileFieldsError,
+    PartitionValuesError, RemoveFileFieldsError,
 };
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
 use crate::expressions::{ColumnName, Expression, StructData, col, null_lit};
 use crate::plans::ir::nodes::{Agg, Aggregate};
 use crate::plans::{Plan, PlanBuilder, RelationRef};
+use crate::schema::compare::SchemaComparison;
 use crate::schema::{DataType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref};
 use crate::struct_patch::StructPatchBuilder;
 use crate::{KernelError, KernelResult};
@@ -51,6 +52,7 @@ pub(super) type CheckList = Vec<Box<dyn DynStagedDataCheck>>;
 pub(super) struct CheckResults {
     add_fields: Option<AddFileFieldsError>,
     remove_fields: Option<RemoveFileFieldsError>,
+    partition_values: Option<PartitionValuesError>,
     append_only: Option<AppendOnlyError>,
     num_records: Option<NumRecordsError>,
     clustering_stats: Option<ClusteringStatsError>,
@@ -172,6 +174,7 @@ fn build_input(
     let add_row = Expression::struct_from([
         Expression::struct_from([
             col!("path"),
+            col!("partitionValues"),
             col!("size"),
             col!("modificationTime"),
             col!("stats"),
@@ -195,7 +198,9 @@ fn build_input(
         for relation in relations {
             for (column, expected) in columns.iter().zip(types) {
                 let actual = relation.schema().field_at(column)?.data_type();
-                if actual != expected {
+                // Reading without widening accepts non-nullable map values where the input
+                // schema expects nullable values.
+                if actual.can_read_as_without_type_widening(expected).is_err() {
                     return Err(KernelError::schema(format!(
                         "Unexpected input type at {column}; expected {expected}, got {actual}"
                     )));
@@ -225,6 +230,7 @@ fn invalid_summary(message: impl AsRef<str>) -> KernelError {
 static INPUT_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
     nullable "add": {
         nullable "path": STRING,
+        nullable "partitionValues": { STRING => nullable STRING },
         nullable "size": LONG,
         nullable "modificationTime": LONG,
         nullable "stats": { nullable "numRecords": LONG },

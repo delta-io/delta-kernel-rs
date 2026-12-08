@@ -12,7 +12,7 @@ use super::{
     expressions as proto_expr, operation as proto_op, plan as proto_plan, schema as proto_schema,
 };
 use crate::expressions::{
-    ArrayData, BinaryExpression, BinaryExpressionOp, BinaryPredicate, BinaryPredicateOp,
+    ArrayData, BinaryExpression, BinaryExpressionOp, BinaryPredicate, BinaryPredicateOp, CastMode,
     ColumnName, DecimalData, Expression, ExpressionFieldPatch, ExpressionStructPatch,
     JunctionPredicate, JunctionPredicateOp, MUMBLING_BITMAP_CONTAINS_NAME, MapData,
     MapToStructExpression, MapToStructOptions, OpaqueExpression, OpaquePredicate,
@@ -439,8 +439,11 @@ impl From<&Expression> for proto_expr::Expression {
                     else_expr: Some(Box::new(case_when.else_expr.as_ref().into())),
                 }))
             }
-            // No proto cast node yet; serialize as an opaque unknown.
-            Expression::Cast(cast) => Kind::Unknown(cast.unknown_name()),
+            Expression::Cast(cast) => Kind::Cast(Box::new(proto_expr::CastExpression {
+                expr: Some(Box::new(cast.expr.as_ref().into())),
+                target: Some((&cast.target).into()),
+                mode: proto_expr::CastMode::from(cast.options.mode()) as i32,
+            })),
         };
         proto_expr::Expression { kind: Some(kind) }
     }
@@ -605,6 +608,15 @@ impl From<&ExpressionFieldPatch> for proto_expr::FieldTransform {
             exprs: convert_expr_vec(&field_patch.insertions),
             is_replace: !field_patch.keep_input,
             optional: field_patch.optional,
+        }
+    }
+}
+
+impl From<CastMode> for proto_expr::CastMode {
+    fn from(mode: CastMode) -> Self {
+        match mode {
+            CastMode::Safe => Self::Safe,
+            CastMode::Strict => Self::Strict,
         }
     }
 }
@@ -1980,6 +1992,8 @@ mod tests {
         "map_to_struct"
     )]
     #[case(Expression::unknown("x"), "unknown")]
+    #[case(Expression::cast(col!("n"), DataType::INTEGER), "cast")]
+    #[case(Expression::cast_strict(col!("n"), DataType::INTEGER), "cast")]
     #[case(Expression::case_when([(Predicate::TRUE, lit(1))], lit(2)), "case_when")]
     fn from_expression(#[case] expr: Expression, #[case] expected: &str) {
         use proto_expr::expression::Kind;
@@ -1996,24 +2010,51 @@ mod tests {
             Kind::Opaque(_) => "opaque",
             Kind::ParseJson(_) => "parse_json",
             Kind::MapToStruct(_) => "map_to_struct",
+            Kind::Cast(_) => "cast",
             Kind::Unknown(_) => "unknown",
         };
         assert_eq!(kind, expected);
     }
 
     #[rstest]
-    #[case::safe(Expression::cast(col!("n"), DataType::INTEGER), "cast_to_integer")]
-    #[case::strict(
-        Expression::cast_strict(col!("n"), DataType::INTEGER),
-        "strict_cast_to_integer"
-    )]
-    fn from_cast_expression_keeps_mode_in_unknown_name(
-        #[case] expr: Expression,
-        #[case] expected: &str,
+    #[case::integer(DataType::INTEGER)]
+    #[case::string(DataType::STRING)]
+    #[case::decimal(DataType::Primitive(PrimitiveType::decimal(12, 4).unwrap()))]
+    fn cast_round_trips_operand_target_and_mode(
+        #[case] target: DataType,
+        #[values(false, true)] strict: bool,
     ) {
+        // GIVEN: a cast whose target includes its complete logical type and explicit failure mode.
+        let (expression, expected_mode) = if strict {
+            (
+                Expression::cast_strict(col!("n"), target.clone()),
+                proto_expr::CastMode::Strict,
+            )
+        } else {
+            (
+                Expression::cast(col!("n"), target.clone()),
+                proto_expr::CastMode::Safe,
+            )
+        };
+        // WHEN: the typed expression crosses the protobuf wire.
+        let proto = proto_expr::Expression::from(&expression);
+        let bytes = prost::Message::encode_to_vec(&proto);
+        let decoded: proto_expr::Expression = prost::Message::decode(bytes.as_slice()).unwrap();
+        // THEN: the operand, target and mode survive without an opaque fallback.
+        let Some(ExprKind::Cast(cast)) = decoded.kind else {
+            panic!("expected typed CAST");
+        };
+        assert_eq!(cast.mode, expected_mode as i32);
         assert_eq!(
-            proto_expr::Expression::from(&expr).kind,
-            Some(ExprKind::Unknown(expected.to_string()))
+            proto_expr::CastMode::try_from(cast.mode).unwrap(),
+            expected_mode
+        );
+        assert_eq!(DataType::try_from(cast.target.unwrap()).unwrap(), target);
+        assert_eq!(
+            cast.expr.unwrap().kind,
+            Some(ExprKind::Column(proto_expr::ColumnName {
+                path: vec!["n".to_string()],
+            })),
         );
     }
 

@@ -994,6 +994,14 @@ impl ToDataType for TableFeature {
     }
 }
 
+impl TryFrom<Scalar> for TableFeature {
+    type Error = KernelError;
+
+    fn try_from(value: Scalar) -> KernelResult<Self> {
+        Ok(String::try_from(value)?.into())
+    }
+}
+
 impl From<TableFeature> for Scalar {
     fn from(feature: TableFeature) -> Self {
         Scalar::String(feature.to_string())

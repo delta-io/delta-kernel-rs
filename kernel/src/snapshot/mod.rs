@@ -518,6 +518,11 @@ impl Snapshot {
         incremental_replay: IncrementalReplay,
         built_as_latest: bool,
     ) -> Result<Self> {
+        let first_without_base = log_segment.first_commit_without_replay_base();
+        #[cfg(not(feature = "adaptive-metadata-in-dev"))]
+        if first_without_base.is_some() {
+            return Err(KernelError::MissingVersion(0).into());
+        }
         let PreparedSnapshot {
             table_configuration,
             crc,
@@ -534,7 +539,7 @@ impl Snapshot {
             built_as_latest,
         )?;
 
-        Ok(Self::new_with_validated_crc(
+        let snapshot = Self::new_with_validated_crc(
             log_segment,
             table_configuration,
             crc,
@@ -544,7 +549,20 @@ impl Snapshot {
             captured_checkpoint_action,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             last_manifest_commit,
-        ))
+        );
+        // A manifest commit can contain the checkpoint even when there is no checkpoint file.
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        if let Some(first) = first_without_base
+            && !snapshot
+                .latest_checkpoint_action(engine)?
+                .is_some_and(|action| {
+                    Version::try_from(action.version())
+                        .is_ok_and(|v| (first - 1..=snapshot.version()).contains(&v))
+                })
+        {
+            return Err(KernelError::MissingVersion(0).into());
+        }
+        Ok(snapshot)
     }
 
     #[instrument(name = "try_new_from_log_segment", skip_all, fields(path = %location, enable_call_frame, version = log_segment.end_version, operation_id = %metric_context.operation_id, correlation_id = metric_context.correlation_id.as_deref().unwrap_or(""), incremental_replay = ?incremental_replay, built_as_latest = built_as_latest))]
@@ -638,6 +656,9 @@ impl Snapshot {
         };
         let (metadata, protocol) = match (metadata, protocol) {
             (Some(metadata), Some(protocol)) => (metadata, protocol),
+            _ if log_segment.first_commit_without_replay_base().is_some() => {
+                return fail(KernelError::MissingVersion(0));
+            }
             (None, Some(_)) => return fail(KernelError::MissingMetadata),
             (Some(_), None) => return fail(KernelError::MissingProtocol),
             (None, None) => return fail(KernelError::MissingMetadataAndProtocol),
