@@ -423,10 +423,6 @@ pub(crate) fn action_batch() -> Box<dyn EngineData> {
     parse_json_batch(json_strings)
 }
 
-/// A batch containing a single `checkpoint` action covering every element kind, including one
-/// `txn`-typed and one `domainMetadata`-typed sidecar. The checkpoint row is surrounded by
-/// non-checkpoint action rows so the outer `CheckpointVisitor` must skip other rows in the
-/// batch and locate the checkpoint action among them.
 /// Commits a write transaction on the latest snapshot of the table at `table_root`, after
 /// `configure` adds its actions.
 pub(crate) fn commit_on_latest(
@@ -441,6 +437,10 @@ pub(crate) fn commit_on_latest(
     Ok(configure(transaction)?.commit(engine)?.unwrap_committed())
 }
 
+/// A batch containing a single `checkpoint` action covering every element kind, including one
+/// `txn`-typed and one `domainMetadata`-typed sidecar. The checkpoint row is surrounded by
+/// non-checkpoint action rows so the outer `CheckpointVisitor` must skip other rows in the
+/// batch and locate the checkpoint action among them.
 #[cfg(feature = "adaptive-metadata-in-dev")]
 pub(crate) fn checkpoint_action_batch() -> Box<dyn EngineData> {
     let json_strings: StringArray = vec![
