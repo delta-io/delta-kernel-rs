@@ -395,15 +395,14 @@ impl Snapshot {
             return Ok(NewSegment::Unchanged);
         };
         let tail_start = log_tail.first().map(|file| file.version);
-        let (new_listed_files, mut listed_published_commits) =
-            LogSegmentFiles::list_with_checkpoint_handling(
-                storage.as_ref(),
-                &log_root,
-                log_tail,
-                Some(listing_start),
-                requested_version,
-                checkpoint_handling,
-            )?;
+        let mut new_listed_files = LogSegmentFiles::list_with_checkpoint_handling(
+            storage.as_ref(),
+            &log_root,
+            log_tail,
+            Some(listing_start),
+            requested_version,
+            checkpoint_handling,
+        )?;
 
         // NB: we need to check both checkpoints and commits since we filter commits at and below
         // the checkpoint version. Example: if we have a checkpoint + commit at version 1, the log
@@ -432,9 +431,7 @@ impl Snapshot {
                 requested_version,
                 None,
             )?;
-            return Ok(NewSegment::Rebuild(
-                segment.with_listed_published_commits(listed_published_commits),
-            ));
+            return Ok(NewSegment::Rebuild(segment));
         }
 
         let new_end_version = validate_end_version(&new_listed_files, requested_version)?;
@@ -454,8 +451,10 @@ impl Snapshot {
 
         // A relisting can observe the published copy of a cached staged commit when the new
         // catalog tail omits it. The combined segment keeps the cached replay path.
-        let mut published_commits = existing_log_segment.listed_published_commits.clone();
-        published_commits.append(&mut listed_published_commits);
+        let mut published_commits = existing_log_segment.listed.published_commits.clone();
+        published_commits
+            .by_version
+            .append(&mut new_listed_files.published_commits.by_version);
         let relisted = &new_listed_files.ascending_commit_files;
         for staged in existing_log_segment
             .listed
@@ -465,7 +464,9 @@ impl Snapshot {
             if let Ok(i) = relisted.binary_search_by_key(&staged.version, |file| file.version)
                 && relisted[i].is_published_commit_at(&log_root)
             {
-                published_commits.insert(staged.version, relisted[i].clone());
+                published_commits
+                    .by_version
+                    .insert(staged.version, relisted[i].clone());
             }
         }
 
@@ -516,6 +517,7 @@ impl Snapshot {
                 checkpoint_parts: new_checkpoint_parts,
                 latest_crc_file: crc_file,
                 latest_commit_file: new_listed_files.latest_commit_file,
+                published_commits,
                 max_published_version: new_listed_files
                     .max_published_version
                     .max(existing_log_segment.listed.max_published_version),
@@ -525,9 +527,7 @@ impl Snapshot {
             new_checkpoint_hint,
         )?;
 
-        Ok(NewSegment::Combined(
-            combined_log_segment.with_listed_published_commits(published_commits),
-        ))
+        Ok(NewSegment::Combined(combined_log_segment))
     }
 
     /// Reuses the snapshot when its build flags match, otherwise copies its retained state.

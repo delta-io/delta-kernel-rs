@@ -388,7 +388,6 @@ fn log_segment_stats_counts_only_replay_commits(
         checkpoint_version: checkpoint_only.then_some(0),
         log_root: Url::parse("memory:///_delta_log/").unwrap(),
         last_checkpoint_metadata: None,
-        listed_published_commits: Default::default(),
         listed: LogSegmentFiles {
             ascending_commit_files: commits,
             checkpoint_parts: if checkpoint_only {
@@ -463,7 +462,6 @@ fn original_stats_require_originals_even_with_compaction_coverage(
         checkpoint_version: None,
         log_root: Url::parse("memory:///_delta_log/").unwrap(),
         last_checkpoint_metadata: None,
-        listed_published_commits: Default::default(),
         listed: LogSegmentFiles {
             ascending_commit_files: commit_sizes
                 .iter()
@@ -2233,7 +2231,7 @@ async fn test_list_log_files_with_version() -> KernelResult<()> {
         None,
     )
     .await;
-    let (result, _) = LogSegmentFiles::list(
+    let result = LogSegmentFiles::list(
         storage.as_ref(),
         &log_root,
         vec![], // log_tail
@@ -5743,7 +5741,15 @@ async fn checkpoint_keeps_listed_metadata_until_its_timestamp_reference_is_repla
     let checkpointed = if checkpoint_listed {
         segment
     } else {
-        assert!(segment.listed_published_commits.keys().copied().eq([1, 2]));
+        assert!(
+            segment
+                .listed
+                .published_commits
+                .by_version
+                .keys()
+                .copied()
+                .eq([1, 2])
+        );
         segment.try_new_with_checkpoint(create_log_path(
             "memory:///_delta_log/00000000000000000002.checkpoint.parquet",
         ))?
@@ -5751,7 +5757,9 @@ async fn checkpoint_keeps_listed_metadata_until_its_timestamp_reference_is_repla
     assert!(checkpointed.listed.ascending_commit_files.is_empty());
     assert!(
         checkpointed
-            .listed_published_commits
+            .listed
+            .published_commits
+            .by_version
             .keys()
             .copied()
             .eq([2])
@@ -5764,12 +5772,12 @@ async fn checkpoint_keeps_listed_metadata_until_its_timestamp_reference_is_repla
     // THEN: the listed metadata suffices. Appending a newer commit also displaces that reference.
     assert_eq!(
         published.listed.latest_commit_file.as_ref(),
-        checkpointed.listed_published_commits.get(&2)
+        checkpointed.listed.published_commits.by_version.get(&2)
     );
     let appended = checkpointed.new_with_commit_appended(create_log_path(
         "memory:///_delta_log/00000000000000000003.json",
     ))?;
-    assert!(appended.listed_published_commits.is_empty());
+    assert!(appended.listed.published_commits.by_version.is_empty());
     Ok(())
 }
 
@@ -5917,7 +5925,6 @@ fn original_commit_coverage_respects_range_bounds(
         checkpoint_version: None,
         log_root: Url::parse("memory:///_delta_log/").unwrap(),
         last_checkpoint_metadata: None,
-        listed_published_commits: Default::default(),
         listed: LogSegmentFiles {
             ascending_commit_files: commits
                 .iter()

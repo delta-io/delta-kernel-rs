@@ -300,7 +300,6 @@ mod tests {
                 ..Default::default()
             },
             last_checkpoint_metadata: None,
-            listed_published_commits: Default::default(),
         }
     }
 

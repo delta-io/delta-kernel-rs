@@ -11,7 +11,7 @@ use crate::error::SnapshotHintError;
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::log_path::LogPath;
 use crate::log_segment::{LogSegment, validate_catalog_version_bounds};
-use crate::log_segment_files::{CheckpointHandling, ListedPublishedCommits, LogSegmentFiles};
+use crate::log_segment_files::{CheckpointHandling, LogSegmentFiles};
 use crate::path::{DELTA_LOG_DIR_WITH_SLASH, ParsedLogPath};
 use crate::snapshot::{IncrementalReplay, SnapshotRef};
 use crate::table_configuration::TableConfiguration;
@@ -93,9 +93,6 @@ pub(crate) struct SnapshotHint {
     /// `latest_crc_file` identifies the latest CRC present in storage and may be older than
     /// `version`.
     log_segment_files: LogSegmentFiles,
-    /// Published destinations copied from the source snapshot. This map is empty for connector
-    /// hints.
-    listed_published_commits: ListedPublishedCommits,
     /// The table protocol at `version`.
     protocol: Protocol,
     /// The table metadata at `version`.
@@ -162,7 +159,7 @@ impl SnapshotHint {
         parsed_paths
             .sort_unstable_by(|a, b| (a.version, &a.filename).cmp(&(b.version, &b.filename)));
         let parsed_paths = parsed_paths.into_iter().map(Ok);
-        let (mut log_segment_files, _) = LogSegmentFiles::build_log_segment_files(
+        let mut log_segment_files = LogSegmentFiles::build_log_segment_files(
             &log_root,
             parsed_paths,
             Vec::new(),
@@ -182,7 +179,6 @@ impl SnapshotHint {
         Ok(Self {
             version,
             log_segment_files,
-            listed_published_commits: Default::default(),
             protocol,
             metadata,
             last_checkpoint_hint,
@@ -286,7 +282,6 @@ impl SnapshotHint {
         Ok(Self {
             version: snapshot.version(),
             log_segment_files: segment.listed.clone(),
-            listed_published_commits: segment.listed_published_commits.clone(),
             protocol: snapshot.table_configuration().protocol().clone(),
             metadata: snapshot.table_configuration().metadata().clone(),
             last_checkpoint_hint: last_checkpoint_hint.cloned(),
@@ -351,7 +346,6 @@ impl SnapshotHint {
         let SnapshotHint {
             version,
             log_segment_files,
-            listed_published_commits,
             protocol,
             metadata,
             last_checkpoint_hint,
@@ -368,7 +362,7 @@ impl SnapshotHint {
         // Construction validates every path against one root, and grouping preserves locations.
         // One retained path suffices to reject a hint attached to a different table's builder.
         // LogSegment::try_new below rejects empty replay history.
-        validate_snapshot_hint_paths(log_segment_files.iter_all_paths().take(1), &log_root)?;
+        validate_snapshot_hint_paths(log_segment_files.segment_paths().take(1), &log_root)?;
         let log_segment = LogSegment::try_new(
             log_segment_files,
             log_root,
@@ -378,8 +372,7 @@ impl SnapshotHint {
         .map_err(|source| SnapshotHintError::LogSegment {
             source: Box::new(source),
         })
-        .map_err(KernelError::from)?
-        .with_listed_published_commits(listed_published_commits);
+        .map_err(KernelError::from)?;
         // Regular construction derives this field from storage listing. A hint supplies it, so
         // only the hint path needs to validate it explicitly.
         require!(
@@ -1364,7 +1357,7 @@ mod tests {
         .unwrap();
         let first_retained_path = hint
             .log_segment_files
-            .iter_all_paths()
+            .segment_paths()
             .next()
             .unwrap()
             .location
@@ -1509,7 +1502,7 @@ mod tests {
         }
 
         let result = validate_snapshot_hint_paths(
-            files.iter_all_paths(),
+            files.segment_paths(),
             &url::Url::parse(LOG_ROOT).unwrap(),
         );
         if expected_valid {
@@ -1528,7 +1521,7 @@ mod tests {
         }
         assert_eq!(
             files
-                .iter_all_paths()
+                .segment_paths()
                 .next()
                 .unwrap()
                 .location
@@ -2427,7 +2420,7 @@ mod tests {
             hint.version,
             hint.publication_watermark(),
             hint.log_segment_files
-                .iter_all_paths()
+                .segment_paths()
                 .unique_by(|file| &file.location.location)
                 .map(|file| LogPath::try_new(file.location.clone()))
                 .try_collect()?,
@@ -2446,11 +2439,20 @@ mod tests {
         assert_eq!(
             source
                 .log_segment()
-                .listed_published_commits
+                .listed
+                .published_commits
+                .by_version
                 .contains_key(&1),
             published
         );
-        assert!(historical.log_segment().listed_published_commits.is_empty());
+        assert!(
+            historical
+                .log_segment()
+                .listed
+                .published_commits
+                .by_version
+                .is_empty()
+        );
         assert_eq!(historical, source);
         assert!(!historical.is_built_as_latest());
         let hinted = SnapshotBuilder::new_for(table_root)
@@ -2466,8 +2468,8 @@ mod tests {
         );
         assert_eq!(hinted.log_segment().listed, source.log_segment().listed);
         assert_eq!(
-            hinted.log_segment().listed_published_commits,
-            source.log_segment().listed_published_commits
+            hinted.log_segment().listed.published_commits,
+            source.log_segment().listed.published_commits
         );
         assert!(!reporter.events().iter().any(is_io_event));
         Ok(())

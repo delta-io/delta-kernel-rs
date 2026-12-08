@@ -942,14 +942,6 @@ impl Snapshot {
     /// TODO(#2757): Optimize the estimation accuracy.
     pub fn estimated_owned_heap_size_bytes(&self) -> usize {
         let size = self.log_segment.listed.estimated_heap_size_bytes()
-            + self
-                .log_segment
-                .listed_published_commits
-                .values()
-                .map(|file| {
-                    size_of::<(Version, ParsedLogPath)>() + file.estimated_heap_size_bytes()
-                })
-                .sum::<usize>()
             + self.log_segment.log_root.as_str().len()
             + self
                 .table_configuration()

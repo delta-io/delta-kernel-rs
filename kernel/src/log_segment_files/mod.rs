@@ -27,8 +27,13 @@ use crate::{KernelError, KernelResult, KernelResultIterator, StorageHandler, Ver
 #[cfg(test)]
 mod tests;
 
-/// Published commit paths observed in storage for use when replacing staged references.
-pub(crate) type ListedPublishedCommits = BTreeMap<Version, ParsedLogPath>;
+/// Published copies observed by Kernel for versions covered by a catalog tail.
+/// Use the empty default when constructing a file set from connector-supplied paths.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[internal_api]
+pub(crate) struct ListedPublishedCommits {
+    pub(crate) by_version: BTreeMap<Version, ParsedLogPath>,
+}
 
 /// Represents the set of log files found during a listing operation in the Delta log directory.
 ///
@@ -46,7 +51,7 @@ pub(crate) type ListedPublishedCommits = BTreeMap<Version, ParsedLogPath>;
 ///   In-Commit Timestamp reading) needs access to the commit file at the snapshot version.
 /// - `max_published_version`: The highest published commit file version, or `None` if no published
 ///   commits were found.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Eq)]
 #[internal_api]
 pub(crate) struct LogSegmentFiles {
     pub ascending_commit_files: Vec<ParsedLogPath>,
@@ -55,6 +60,29 @@ pub(crate) struct LogSegmentFiles {
     pub latest_crc_file: Option<ParsedLogPath>,
     pub latest_commit_file: Option<ParsedLogPath>,
     pub max_published_version: Option<Version>,
+    /// Published paths available for replacing staged references during publication.
+    pub published_commits: ListedPublishedCommits,
+}
+
+impl PartialEq for LogSegmentFiles {
+    fn eq(&self, other: &Self) -> bool {
+        // A connector hint can describe the same files without cached publication metadata.
+        let Self {
+            ascending_commit_files,
+            ascending_compaction_files,
+            checkpoint_parts,
+            latest_crc_file,
+            latest_commit_file,
+            max_published_version,
+            published_commits: _,
+        } = self;
+        ascending_commit_files == &other.ascending_commit_files
+            && ascending_compaction_files == &other.ascending_compaction_files
+            && checkpoint_parts == &other.checkpoint_parts
+            && latest_crc_file == &other.latest_crc_file
+            && latest_commit_file == &other.latest_commit_file
+            && max_published_version == &other.max_published_version
+    }
 }
 
 /// Returns a lazy iterator of [`ParsedLogPath`]s from the filesystem over versions
@@ -278,8 +306,6 @@ pub(crate) fn should_process_log_file(file: &ParsedLogPath) -> bool {
 pub(crate) struct LastCheckpointHintListing {
     /// Files selected for replay through the target version.
     pub(crate) files: LogSegmentFiles,
-    /// Published copies observed in the listing that supplied the replay files.
-    pub(crate) published_commits: ListedPublishedCommits,
     /// Requested bound or the version established by the first listing, even after recovery.
     pub(crate) target_version: Version,
     /// Original hint from an ordinary listing. Recovery discards it even if the same checkpoint
@@ -291,7 +317,6 @@ impl LastCheckpointHintListing {
     /// Resolve an unbounded latest read from original commits or the selected checkpoint.
     fn listed(
         files: LogSegmentFiles,
-        published_commits: ListedPublishedCommits,
         end_version: Option<Version>,
         hint: LastCheckpointHint,
     ) -> KernelResult<Self> {
@@ -300,7 +325,6 @@ impl LastCheckpointHintListing {
             .ok_or(KernelError::EmptyLog)?;
         Ok(Self {
             files,
-            published_commits,
             target_version,
             retained_hint: Some(hint),
         })
@@ -459,7 +483,7 @@ impl LogSegmentFiles {
         start_version: Version,
         end_version: Option<Version>,
         checkpoint_handling: CheckpointHandling,
-    ) -> KernelResult<(Self, ListedPublishedCommits)> {
+    ) -> KernelResult<Self> {
         // `validate_catalog_managed_log_tail` enforces that log_tail is only commits, and
         // LogSegment checks no gaps/duplicates, so we don't duplicate that here
         debug_assert!(
@@ -469,7 +493,6 @@ impl LogSegmentFiles {
 
         let log_tail_start_version = log_tail.first().map(|f| f.version);
         let end = end_version.unwrap_or(Version::MAX);
-        let mut published_commits = ListedPublishedCommits::new();
         let mut acc = ListingAccumulator {
             end_version,
             checkpoint_handling,
@@ -498,7 +521,10 @@ impl LogSegmentFiles {
                         .is_some_and(|last| file.version <= last.version)
                     && file.is_published_commit_at(log_root)
                 {
-                    published_commits.insert(file.version, file);
+                    acc.output
+                        .published_commits
+                        .by_version
+                        .insert(file.version, file);
                 }
                 continue;
             }
@@ -534,7 +560,7 @@ impl LogSegmentFiles {
             acc.output.latest_commit_file = Some(commit_file.clone());
         }
 
-        Ok((acc.output, published_commits))
+        Ok(acc.output)
     }
 
     pub(crate) fn ascending_commit_files(&self) -> &Vec<ParsedLogPath> {
@@ -548,6 +574,22 @@ impl LogSegmentFiles {
             .filter(|f| f.file_type == LogPathFileType::StagedCommit)
     }
 
+    /// Keeps published copies for staged replay files and the staged timestamp reference.
+    pub(crate) fn prune_published_commits(&mut self) {
+        let commits = &self.ascending_commit_files;
+        let latest_staged = self
+            .latest_commit_file
+            .as_ref()
+            .filter(|file| file.file_type == StagedCommit)
+            .map(|file| file.version);
+        self.published_commits.by_version.retain(|version, _| {
+            Some(*version) == latest_staged
+                || commits
+                    .binary_search_by_key(version, |f| f.version)
+                    .is_ok_and(|i| commits[i].file_type == StagedCommit)
+        });
+    }
+
     pub(crate) fn ascending_commit_files_mut(&mut self) -> &mut Vec<ParsedLogPath> {
         &mut self.ascending_commit_files
     }
@@ -556,8 +598,8 @@ impl LogSegmentFiles {
         &self.checkpoint_parts
     }
 
-    /// Iterator over every listed log path across all fields.
-    pub(crate) fn iter_all_paths(&self) -> impl Iterator<Item = &ParsedLogPath> {
+    /// Paths used for replay, CRCs, or timestamp lookup.
+    pub(crate) fn segment_paths(&self) -> impl Iterator<Item = &ParsedLogPath> {
         self.ascending_commit_files
             .iter()
             .chain(&self.ascending_compaction_files)
@@ -573,10 +615,16 @@ impl LogSegmentFiles {
             + self.checkpoint_parts.capacity())
             * size_of::<ParsedLogPath>();
         let path_bytes: usize = self
-            .iter_all_paths()
+            .segment_paths()
             .map(ParsedLogPath::estimated_heap_size_bytes)
             .sum();
-        vec_buffer_bytes + path_bytes
+        let published_bytes: usize = self
+            .published_commits
+            .by_version
+            .values()
+            .map(|file| size_of::<(Version, ParsedLogPath)>() + file.estimated_heap_size_bytes())
+            .sum();
+        vec_buffer_bytes + path_bytes + published_bytes
     }
 
     /// List all commits between the provided `start_version` (inclusive) and `end_version`
@@ -657,7 +705,7 @@ impl LogSegmentFiles {
         log_tail: Vec<ParsedLogPath>,
         start_version: Option<Version>,
         end_version: Option<Version>,
-    ) -> KernelResult<(Self, ListedPublishedCommits)> {
+    ) -> KernelResult<Self> {
         Self::list_with_checkpoint_handling(
             storage,
             log_root,
@@ -676,7 +724,7 @@ impl LogSegmentFiles {
         start_version: Option<Version>,
         end_version: Option<Version>,
         checkpoint_handling: CheckpointHandling,
-    ) -> KernelResult<(Self, ListedPublishedCommits)> {
+    ) -> KernelResult<Self> {
         let start = start_version.unwrap_or(0);
         let end = end_version.unwrap_or(Version::MAX);
         let fs_iter = list_delta_log_from_storage(storage, log_root, start, end)?;
@@ -707,7 +755,7 @@ impl LogSegmentFiles {
     ) -> KernelResult<LastCheckpointHintListing> {
         let start = checkpoint_metadata.version;
         // Recovery may need catalog commits on either side of the hint.
-        let (listed_files, published_commits) = Self::list_with_checkpoint_handling(
+        let listed_files = Self::list_with_checkpoint_handling(
             storage,
             log_root,
             log_tail.clone(),
@@ -722,7 +770,6 @@ impl LogSegmentFiles {
             }
             return LastCheckpointHintListing::listed(
                 listed_files,
-                published_commits,
                 end_version,
                 checkpoint_metadata,
             );
@@ -730,7 +777,7 @@ impl LogSegmentFiles {
 
         let Some(latest_checkpoint) = listed_files.checkpoint_parts.last() else {
             let target = end_version.or_else(|| listed_files.latest_snapshot_version());
-            drop((listed_files, published_commits));
+            drop(listed_files);
             let recovered = match target {
                 Some(target_version) => Self::list_checkpoint_windows(
                     storage,
@@ -739,9 +786,8 @@ impl LogSegmentFiles {
                     target_version,
                     Some(start),
                 )
-                .map(|(files, published_commits)| LastCheckpointHintListing {
+                .map(|files| LastCheckpointHintListing {
                     files,
-                    published_commits,
                     target_version,
                     retained_hint: None,
                 }),
@@ -779,12 +825,7 @@ impl LogSegmentFiles {
             CheckpointHintOutcome::UsedHint
         };
         metric_context.record_checkpoint_hint_outcome(outcome);
-        LastCheckpointHintListing::listed(
-            listed_files,
-            published_commits,
-            end_version,
-            checkpoint_metadata,
-        )
+        LastCheckpointHintListing::listed(listed_files, end_version, checkpoint_metadata)
     }
 
     /// Lists replay files and published copies shadowed by `log_tail` through `end_version`,
@@ -814,7 +855,7 @@ impl LogSegmentFiles {
         log_root: &Url,
         log_tail: Vec<ParsedLogPath>,
         end_version: Version,
-    ) -> KernelResult<(Self, ListedPublishedCommits)> {
+    ) -> KernelResult<Self> {
         Self::list_checkpoint_windows(storage, log_root, log_tail, end_version, None)
     }
 
@@ -833,7 +874,7 @@ impl LogSegmentFiles {
         log_tail: Vec<ParsedLogPath>,
         end_version: Version,
         hint_version: Option<Version>,
-    ) -> KernelResult<(Self, ListedPublishedCommits)> {
+    ) -> KernelResult<Self> {
         let mut upper = match hint_version {
             Some(hint) => hint.checked_sub(1),
             None => Some(end_version),
@@ -889,7 +930,7 @@ impl LogSegmentFiles {
             .flatten()
             .map(Ok)
             .chain(suffix.into_iter().flatten());
-        let (files, published_commits) = Self::build_log_segment_files(
+        let files = Self::build_log_segment_files(
             log_root,
             files,
             log_tail,
@@ -908,6 +949,6 @@ impl LogSegmentFiles {
                 return Err(KernelError::MissingVersion(0));
             }
         }
-        Ok((files, published_commits))
+        Ok(files)
     }
 }

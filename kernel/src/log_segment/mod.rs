@@ -32,7 +32,6 @@ use crate::content_tree::{AmtStatsRequest, read_checkpoint_action};
 use crate::expressions::ColumnName;
 use crate::last_checkpoint_hint::{HintAction, LastCheckpointHint};
 use crate::log_replay::ActionsBatch;
-use crate::log_segment_files::ListedPublishedCommits;
 #[internal_api]
 use crate::log_segment_files::LogSegmentFiles;
 use crate::metrics::{
@@ -146,7 +145,7 @@ pub(crate) struct ActionsWithCheckpointInfo<A: KernelResultIterator<ActionsBatch
 /// in `TableChanges` when built with [`LogSegment::for_table_changes`].
 ///
 /// [`Snapshot`]: crate::snapshot::Snapshot
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[internal_api]
 pub(crate) struct LogSegment {
     pub end_version: Version,
@@ -154,9 +153,6 @@ pub(crate) struct LogSegment {
     pub log_root: Url,
     /// The set of log files found during listing.
     pub listed: LogSegmentFiles,
-    /// Published copies of retained staged commits, separate from the catalog paths used for
-    /// replay.
-    pub(crate) listed_published_commits: ListedPublishedCommits,
 
     /// The retained `_last_checkpoint` hint, if one was read when this segment was built. The hint
     /// may describe a different checkpoint than the one this segment selected, so for validated
@@ -165,27 +161,6 @@ pub(crate) struct LogSegment {
     /// when the raw hint is wanted as-is -- e.g. re-threading it into a derived segment.
     pub(crate) last_checkpoint_metadata: Option<LastCheckpointHint>,
 }
-
-impl PartialEq for LogSegment {
-    fn eq(&self, other: &Self) -> bool {
-        // Published copies speed up publication without changing the segment's contents.
-        let Self {
-            end_version,
-            checkpoint_version,
-            log_root,
-            listed,
-            listed_published_commits: _,
-            last_checkpoint_metadata,
-        } = self;
-        end_version == &other.end_version
-            && checkpoint_version == &other.checkpoint_version
-            && log_root == &other.log_root
-            && listed == &other.listed
-            && last_checkpoint_metadata == &other.last_checkpoint_metadata
-    }
-}
-
-impl Eq for LogSegment {}
 
 /// Validate the invariants shared by catalog-managed snapshot and commit-range log tails.
 pub(crate) fn validate_catalog_managed_log_tail(
@@ -421,7 +396,6 @@ impl LogSegment {
             checkpoint_version: None,
             log_root,
             last_checkpoint_metadata: None,
-            listed_published_commits: Default::default(),
             listed: LogSegmentFiles {
                 max_published_version: Some(commit_file.version),
                 latest_commit_file: Some(commit_file.clone()),
@@ -609,7 +583,7 @@ impl LogSegment {
         end_version: Option<Version>,
         metric_context: &SnapshotLoadMetricContext,
     ) -> Result<Self> {
-        let (listing, target_version, checkpoint_hint) = match (checkpoint_hint, end_version) {
+        let (files, target_version, checkpoint_hint) = match (checkpoint_hint, end_version) {
             // Cases 1 and 2: list from the hint through the requested version, or to the tip.
             (Some(hint), bound) if bound.is_none_or(|v| hint.version <= v) => {
                 let listing = LogSegmentFiles::list_with_checkpoint_hint(
@@ -621,7 +595,7 @@ impl LogSegment {
                     metric_context,
                 )?;
                 (
-                    (listing.files, listing.published_commits),
+                    listing.files,
                     Some(listing.target_version),
                     listing.retained_hint,
                 )
@@ -642,20 +616,7 @@ impl LogSegment {
             ),
         };
 
-        let (listed_files, published_commits) = listing;
-        let segment =
-            Self::try_new_for_snapshot(listed_files, log_root, target_version, checkpoint_hint)?;
-        Ok(segment.with_listed_published_commits(published_commits))
-    }
-
-    /// Keeps listed destinations only for staged references that survived checkpoint selection.
-    pub(crate) fn with_listed_published_commits(
-        mut self,
-        published: ListedPublishedCommits,
-    ) -> Self {
-        self.listed_published_commits = published;
-        self.prune_listed_published_commits();
-        self
+        Self::try_new_for_snapshot(files, log_root, target_version, checkpoint_hint)
     }
 
     /// Validates a snapshot's replay files with its selected checkpoint and target version.
@@ -872,7 +833,7 @@ impl LogSegment {
             .last()
             .is_none_or(|file| file.version != self.end_version)
         {
-            new_log_segment.prune_listed_published_commits();
+            new_log_segment.listed.prune_published_commits();
         }
         Ok(new_log_segment)
     }
@@ -913,7 +874,7 @@ impl LogSegment {
         // so a checkpoint at N covers everything and we can clear them entirely.
         new_log_segment.listed.ascending_commit_files.clear();
         new_log_segment.listed.ascending_compaction_files.clear();
-        new_log_segment.prune_listed_published_commits();
+        new_log_segment.listed.prune_published_commits();
         // Preserve the LogSegmentFiles invariant that `latest_crc_file.version >= checkpoint
         // version`. A stale CRC is worse than missing: downstream P&M fallbacks (see
         // `read_protocol_metadata_opt`) would load an older P&M and overwrite the current one.
@@ -1045,8 +1006,9 @@ impl LogSegment {
             let path = self
                 .log_root
                 .join(&published_commit_file_name(file.version))?;
-            if let Some(published) = new_log_segment
-                .listed_published_commits
+            if let Some(published) = listed
+                .published_commits
+                .by_version
                 .remove(&file.version)
                 .filter(|published| published.location.location == path)
             {
@@ -1925,14 +1887,10 @@ impl LogSegment {
             checkpoint_version: None,
             log_root: self.log_root.clone(),
             last_checkpoint_metadata: None,
-            listed_published_commits: Default::default(),
             listed: LogSegmentFiles {
                 ascending_commit_files: commits,
                 ascending_compaction_files: compactions,
-                checkpoint_parts: vec![],
-                latest_crc_file: None,
-                latest_commit_file: None,
-                max_published_version: None,
+                ..Default::default()
             },
         })
     }
@@ -2200,22 +2158,6 @@ impl LogSegment {
         true
     }
 
-    fn prune_listed_published_commits(&mut self) {
-        let commits = &self.listed.ascending_commit_files;
-        let latest_staged = self
-            .listed
-            .latest_commit_file
-            .as_ref()
-            .filter(|file| file.file_type == StagedCommit)
-            .map(|file| file.version);
-        self.listed_published_commits.retain(|version, _| {
-            Some(*version) == latest_staged
-                || commits
-                    .binary_search_by_key(version, |f| f.version)
-                    .is_ok_and(|i| commits[i].file_type == StagedCommit)
-        });
-    }
-
     /// The earliest retained original or compaction commit's start version, or `None` for an
     /// empty replay tail.
     fn first_replay_version(&self) -> Option<Version> {
@@ -2371,13 +2313,13 @@ impl LogSegment {
             checkpoint_version,
             effective_version,
         )?;
+        listed_files.prune_published_commits();
 
         let log_segment = LogSegment {
             end_version: effective_version,
             checkpoint_version,
             log_root,
             last_checkpoint_metadata,
-            listed_published_commits: Default::default(),
             listed: std::mem::take(listed_files),
         };
 
@@ -2474,7 +2416,7 @@ fn validate_compaction_files(compactions: &[ParsedLogPath]) -> KernelResult<()> 
 }
 
 fn validate_log_path_fields(listed_files: &LogSegmentFiles) -> KernelResult<()> {
-    for path in listed_files.iter_all_paths() {
+    for path in listed_files.segment_paths() {
         let reparsed = ParsedLogPath::new(path.location.clone())
             .ok_or_else(|| KernelError::invalid_log_path(path.location.location.as_str()))?;
         require!(

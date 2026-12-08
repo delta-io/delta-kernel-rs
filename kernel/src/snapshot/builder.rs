@@ -1771,7 +1771,9 @@ pub(super) mod tests {
             assert!(
                 updated
                     .log_segment()
-                    .listed_published_commits
+                    .listed
+                    .published_commits
+                    .by_version
                     .keys()
                     .copied()
                     .eq([2])
