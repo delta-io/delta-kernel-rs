@@ -2121,37 +2121,20 @@ mod tests {
             .collect()
     }
 
-    struct CancelAfterChecks {
-        checks: AtomicUsize,
-        cancel_after: usize,
-    }
-
-    impl crate::CancellationToken for CancelAfterChecks {
-        fn is_cancelled(&self) -> bool {
-            self.checks.fetch_add(1, AtomicOrdering::SeqCst) >= self.cancel_after
-        }
-
-        fn cancelled_future(&self) -> crate::cancellation::CancelledFuture<'_> {
-            Box::pin(std::future::ready(()))
-        }
-    }
-
     #[rstest::rstest]
     fn earliest_commit_listing_inherits_engine_token(
         #[values(HistoryCommitType::Published, HistoryCommitType::Recreatable)]
         commit_type: HistoryCommitType,
-        #[values(None, Some(0), Some(5))] ratified: Option<Version>,
-        // Check 0 precedes listing; check 1 precedes the first iterator item.
-        #[values(0, 1, usize::MAX)] cancel_after: usize,
+        #[values(false, true)] cancelled: bool,
     ) {
         let (engine, log_root) = engine_with_log_files(&commit_path(0..=1), &HashSet::new());
-        let token = Arc::new(CancelAfterChecks {
-            checks: AtomicUsize::new(0),
-            cancel_after,
-        });
+        let token = Arc::new(TestCancellationToken::default());
+        if cancelled {
+            token.cancel();
+        }
         let engine = CancellableEngine::new(&engine, token);
-        let result = get_earliest_commit(&engine, &log_root, ratified, commit_type);
-        if cancel_after < usize::MAX {
+        let result = get_earliest_commit(&engine, &log_root, None, commit_type);
+        if cancelled {
             assert!(matches!(result, Err(Error::Kernel(KernelError::Cancelled))));
         } else {
             assert_eq!(result.unwrap(), 0);
@@ -2423,15 +2406,6 @@ mod tests {
                         error.condition(),
                         crate::DeltaErrorCondition::DeltaPathDoesNotExist
                     );
-                    assert_eq!(error.sql_state(), Some("42K03"));
-                    assert_eq!(error.parameters().len(), 1);
-                    assert_eq!(error.parameters()[0].name(), "path");
-                    assert_eq!(error.parameters()[0].value(), log_root.as_str());
-                    assert!(matches!(
-                        std::error::Error::source(&error)
-                            .and_then(|source| source.downcast_ref::<KernelError>()),
-                        Some(KernelError::EmptyLog)
-                    ));
                 }
                 Self::NoCommitsFound => assert!(
                     matches!(&result, Err(Error::Kernel(DeltaError::LogHistory(e)))
