@@ -106,7 +106,7 @@ fn connector_commit_info_retains_typed_value(#[case] value: Scalar) -> Result<()
         .try_into_record_batch()?;
 
     // WHEN: Preparation retains the commit-info action and the remaining create actions.
-    let batches = txn.assemble_commit_batches(&engine, &executor, &nonfile, None)?;
+    let batches = txn.assemble_commit_batches(&engine, &executor, &nonfile, None, None)?;
 
     // THEN: Every relation has the extended schema and the custom value survives exactly.
     assert!(
