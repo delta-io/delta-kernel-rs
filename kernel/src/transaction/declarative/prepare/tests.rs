@@ -180,10 +180,10 @@ fn connector_commit_info_with_only_reserved_fields(
 fn persisted_custom_field(value: Scalar, declarative: bool) -> Result<Option<serde_json::Value>> {
     let engine = SyncEngine::new();
     let dir = tempfile::tempdir().map_err(KernelError::from)?;
-    let schema = schema_ref! { nullable "custom": (value.data_type()) };
+    let schema = schema_ref! { nullable "custom": (value.data_type()), not_null "sibling": STRING };
     let data = engine
         .evaluation_handler()
-        .create_many(schema.clone(), vec![vec![value]])?;
+        .create_many(schema.clone(), vec![vec![value, "present".into()]])?;
     let builder = create_table(
         dir.path().to_string_lossy(),
         schema_ref! { nullable "id": LONG },
@@ -209,6 +209,8 @@ fn persisted_custom_field(value: Scalar, declarative: bool) -> Result<Option<ser
     let table = Url::from_directory_path(dir.path()).unwrap();
     let rows = read_actions_from_commit(&table, version, COMMIT_INFO_NAME).unwrap();
     assert_eq!(rows.len(), 1);
+    // A permissive JSON parsing failure would null out the whole struct.
+    assert_eq!(rows[0]["sibling"], "present");
     Ok(rows[0].get("custom").cloned())
 }
 
