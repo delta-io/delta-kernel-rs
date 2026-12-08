@@ -124,7 +124,7 @@ pub use ir::{IoOperation, Operation};
 
 use crate::expressions::TryFromStructRows;
 use crate::expressions::struct_rows::engine_rows;
-use crate::schema::{SchemaRef, ToSchema};
+use crate::schema::ToSchema;
 use crate::{
     AsAny, EngineData, FileMeta, KernelError, KernelResult, KernelResultIterator, ParquetFooter,
 };
@@ -222,22 +222,6 @@ impl<E: PlanExecutor + ?Sized> PlanExecutorExt for E {}
 /// return an error. Reading a ref through a scoped executor other than the one that produced it
 /// is also an error.
 pub trait ScopedPlanExecutor: PlanExecutor {
-    /// Retains a connector batch in this scope so that plans can reference its rows.
-    ///
-    /// Declarative transactions use this when a connector supplies custom commit information
-    /// through `with_commit_info`. The executor must keep the relation readable after this
-    /// call returns. Engines can implement this operation for their own batch representation.
-    fn retain_data(
-        &self,
-        _name: &str,
-        _schema: SchemaRef,
-        _data: &dyn EngineData,
-    ) -> KernelResult<RelationRef> {
-        Err(KernelError::unsupported(
-            "Retaining connector data in a plan scope",
-        ))
-    }
-
     /// Executes `plan` and retains its terminal relation in the engine, returning a handle that
     /// can be used as a [`RelationSource`](ir::nodes::Operator::RelationSource) in another plan.
     /// `name` is a debug-only identifier that an executor may embed in the resulting

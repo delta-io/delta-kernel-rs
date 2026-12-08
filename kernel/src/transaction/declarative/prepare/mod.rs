@@ -8,22 +8,28 @@ use std::sync::Arc;
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
 use crate::actions::{
-    ADD_NAME, ADD_SCHEMA, COMMIT_INFO_NAME, DOMAIN_METADATA_NAME, DomainMetadata, METADATA_NAME,
-    NUM_RECORDS, PROTOCOL_NAME, REMOVE_NAME, SET_TRANSACTION_NAME, get_commit_schema,
+    ADD_NAME, ADD_SCHEMA, COMMIT_INFO_NAME, CommitInfo, DOMAIN_METADATA_NAME, DomainMetadata,
+    METADATA_NAME, NUM_RECORDS, PROTOCOL_NAME, REMOVE_NAME, SET_TRANSACTION_NAME,
+    get_commit_schema,
 };
-use crate::expressions::{Expression, Scalar, UnaryExpressionOp, col, column_name, lit, null_lit};
+use crate::expressions::{
+    Expression, Scalar, TryFromStructRows, UnaryExpressionOp, col, column_name, lit, null_lit,
+};
 use crate::plans::ir::nodes::Agg;
 use crate::plans::{PlanBuilder, PlanExecutorExt, RelationRef, ScopedPlanExecutor};
 use crate::row_tracking::{ROW_TRACKING_INITIAL_HIGH_WATER_MARK, RowTrackingDomainMetadata};
 use crate::scan::log_replay::STATS_PARSED_NAME;
-use crate::schema::{DataType, SchemaStructPatchBuilder, StructField, schema_ref};
+use crate::schema::{
+    DataType, SchemaRef, SchemaStructPatchBuilder, StructField, StructType, ToSchema as _,
+    schema_ref,
+};
 use crate::transaction::actions::build_remove_action_projection;
 use crate::transaction::commit_info::connector_commit_info_projection;
 use crate::transaction::{
     ADD_FILE_CLUSTERING_PROVIDER_FIELD, ADD_FILE_TAGS_FIELD, Declarative, NonfileCommitActions,
     Transaction, mandatory_add_file_schema,
 };
-use crate::{Engine, KernelError, KernelResult, Version, version_as_i64};
+use crate::{Engine, EngineData, KernelError, KernelResult, Version, version_as_i64};
 
 /// Ordered commit action relations and the domain changes they contain.
 pub(super) struct CommitBatches {
@@ -100,29 +106,20 @@ impl<S> Transaction<S, Declarative> {
         // UnionAll can reorder rows, so keep CommitInfo in its own relation to be written first.
         let mut other_actions = PlanBuilder::union_all(action_plans)?;
         let commit_info = if let Some((data, schema)) = &self.engine_commit_info {
-            let (info_schema, info_expr) = connector_commit_info_projection(
+            let (info_schema, info) = connector_commit_info_projection(
                 data.as_ref(),
                 schema,
                 nonfile.kernel_commit_info.clone(),
             )?;
-            let relation =
-                executor.retain_data("connector_commit_info", schema.clone(), data.as_ref())?;
-            let info_field = StructField::nullable(COMMIT_INFO_NAME, info_schema.clone());
+            let source = connector_info_values(engine, data.as_ref(), schema)?;
+            let field = StructField::nullable(COMMIT_INFO_NAME, info_schema.clone());
             let action_schema = SchemaStructPatchBuilder::new()
-                .replace(COMMIT_INFO_NAME, info_field.clone())
+                .replace(COMMIT_INFO_NAME, field.clone())
                 .build(get_commit_schema())?;
             other_actions = other_actions.project_patch(|patch| {
-                patch.replace(COMMIT_INFO_NAME, info_field, null_lit(info_schema))
+                patch.replace(COMMIT_INFO_NAME, field, null_lit(info_schema))
             })?;
-            let columns = action_schema.fields().map(|field| {
-                if field.name() == COMMIT_INFO_NAME {
-                    info_expr.as_ref().clone()
-                } else {
-                    null_lit(field.data_type().clone())
-                }
-            });
-            PlanBuilder::relation_source(relation)
-                .project(Expression::struct_from(columns), Arc::new(action_schema))?
+            project_to_action_schema(source, COMMIT_INFO_NAME, info, Arc::new(action_schema))?
         } else {
             actions_as_values(COMMIT_INFO_NAME, [nonfile.kernel_commit_info.clone()])?
         }
@@ -178,6 +175,62 @@ impl<S> Transaction<S, Declarative> {
     }
 }
 
+#[derive(ToSchema, TryFromStructData)]
+struct ConnectorInfoJson {
+    output: String,
+}
+
+fn connector_info_values(
+    engine: &dyn Engine,
+    data: &dyn EngineData,
+    schema: &SchemaRef,
+) -> KernelResult<PlanBuilder> {
+    let custom = Arc::new(StructType::try_new(
+        schema
+            .fields()
+            .filter(|f| !CommitInfo::schema_ref().contains(f.name()))
+            .cloned(),
+    )?);
+    if custom.num_fields() == 0 {
+        // The commit-info projection contains only kernel literals and needs one input row.
+        return PlanBuilder::values(
+            ConnectorInfoJson::schema_ref().clone(),
+            vec![vec!["{}".into()]],
+        );
+    }
+    let fields = Expression::struct_from(custom.fields().map(|f| Expression::column([f.name()])));
+    let wrapped = schema_ref! { not_null COMMIT_INFO_NAME: (custom.clone()) };
+    let eval = engine.evaluation_handler();
+    let wrapped_data = eval
+        .new_expression_evaluator(
+            schema.clone(),
+            Arc::new(Expression::struct_from([fields])),
+            wrapped.clone().into(),
+        )?
+        .evaluate(data)?;
+    let json = eval
+        .new_expression_evaluator(
+            wrapped,
+            Arc::new(Expression::unary(
+                UnaryExpressionOp::ToJson {
+                    full_precision_timestamps: true,
+                },
+                col!(COMMIT_INFO_NAME),
+            )),
+            DataType::STRING,
+        )?
+        .evaluate(wrapped_data.as_ref())?;
+    let json = ConnectorInfoJson::collect_batches(std::iter::once(Ok(json)))?;
+    PlanBuilder::values(
+        ConnectorInfoJson::schema_ref().clone(),
+        vec![vec![json.output.into()]],
+    )?
+    .project(
+        Expression::parse_json(col!("output"), custom.clone()),
+        custom,
+    )
+}
+
 // Converts scalar actions (with the given field name) into a Values plan
 fn actions_as_values(
     name: &str,
@@ -208,7 +261,15 @@ pub(super) fn project_to_actions(
     name: &str,
     action: Expression,
 ) -> KernelResult<PlanBuilder> {
-    let schema = get_commit_schema();
+    project_to_action_schema(input, name, action, get_commit_schema().clone())
+}
+
+fn project_to_action_schema(
+    input: PlanBuilder,
+    name: &str,
+    action: Expression,
+    schema: SchemaRef,
+) -> KernelResult<PlanBuilder> {
     let columns = schema.fields().map(|field| {
         if field.name() == name {
             action.clone()

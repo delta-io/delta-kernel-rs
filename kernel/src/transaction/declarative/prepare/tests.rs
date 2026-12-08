@@ -9,11 +9,11 @@ use crate::committer::FileSystemCommitter;
 use crate::engine::arrow_data::EngineDataArrowExt;
 use crate::engine::sync::SyncEngine;
 use crate::engine::sync::plan::{ScopedSyncPlanExecutor, SyncPlanExecutor};
-use crate::expressions::Predicate;
+use crate::expressions::{ArrayData, DecimalData, MapData, Predicate, StructData};
 use crate::plans::{Operation, PlanExecutor};
 use crate::row_tracking::{ROW_TRACKING_DOMAIN_NAME, parse_row_tracking_high_water_mark};
 use crate::scan::log_replay::scan_row_schema_with_parsed_columns;
-use crate::schema::{ColumnName, StructType};
+use crate::schema::{ArrayType, ColumnName, DecimalType, StructType};
 use crate::transaction::UpdateTableOperation;
 use crate::transaction::create_table::create_table;
 use crate::transaction::declarative::test_utils::{
@@ -27,7 +27,7 @@ fn action_batches(
     name: &str,
     columns: &[&str],
 ) -> KernelResult<Vec<RecordBatch>> {
-    let schema = get_commit_schema();
+    let schema = actions[0].schema();
     let fields = columns
         .iter()
         .map(|column| schema.field_at(&ColumnName::new([name, *column])).cloned())
@@ -48,6 +48,78 @@ fn action_batches(
         .into_data()?
         .map(|batch| batch?.try_into_record_batch())
         .collect()
+}
+
+#[rstest]
+#[case::integer_map(Scalar::Map(MapData::from_pairs::<String, i32>([("added", 3)], true)))]
+#[case::null_map_entry(Scalar::Map(MapData::from_pairs::<String, i32>(
+    [("added", Some(3)), ("missing", None)], true
+)))]
+#[case::nested_array(Scalar::Struct(StructData::try_new(
+    schema_ref! { nullable "a": (ArrayType::new(DataType::INTEGER, true)), nullable "b": STRING },
+    vec![Scalar::Array(ArrayData::try_new(ArrayType::new(DataType::INTEGER, true),
+        [Some(7), None, Some(-1)])?), Scalar::null(DataType::STRING)]
+)?))]
+#[case::null_struct(Scalar::null(schema_ref! { nullable "value": LONG }.as_ref().clone()))]
+#[case::binary(Scalar::Binary(vec![0, 0xab, 0xff]))]
+#[case::decimal(Scalar::Decimal(DecimalData::try_new(
+    12345678901234567890123456789012345678_i128, DecimalType::try_new(38, 12)?
+)?))]
+#[case::timestamp(Scalar::Timestamp(1_783_019_755_298_677))]
+#[case::timestamp_ntz(Scalar::TimestampNtz(-123_456))]
+fn connector_commit_info_retains_typed_value(#[case] value: Scalar) -> Result<()> {
+    // GIVEN: The connector supplies a custom field and a conflicting reserved operation.
+    let engine = SyncEngine::new();
+    let executor = SyncPlanExecutor::default().get_scoped();
+    let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+    let schema =
+        schema_ref! { nullable "custom": (value.data_type()), not_null "operation": INTEGER };
+    let row = engine
+        .evaluation_handler()
+        .create_many(schema.clone(), vec![vec![value.clone(), 42.into()]])?;
+    let txn = create_table(
+        tempdir.path().to_string_lossy(),
+        schema_ref! { nullable "id": LONG },
+        "test",
+        true,
+    )
+    .with_commit_info(row, schema)
+    .with_execution_mode::<Declarative>()
+    .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    let nonfile = txn.prepare_nonfile_actions(&engine)?;
+    let expected_schema = Arc::new(StructType::try_new([
+        StructField::nullable("custom", value.data_type()),
+        CommitInfo::schema_ref().field("operation").unwrap().clone(),
+    ])?);
+    let expected = engine
+        .evaluation_handler()
+        .create_many(
+            expected_schema,
+            vec![vec![
+                value,
+                nonfile.kernel_commit_info.operation.clone().into(),
+            ]],
+        )?
+        .try_into_record_batch()?;
+
+    // WHEN: Preparation retains the commit-info action and the remaining create actions.
+    let batches = txn.assemble_commit_batches(&engine, &executor, &nonfile)?;
+
+    // THEN: Every relation has the extended schema and the custom value survives exactly.
+    assert!(
+        batches
+            .actions
+            .iter()
+            .all(|r| r.schema() == batches.actions[0].schema())
+    );
+    let actual = action_batches(
+        &executor,
+        &batches.actions[..1],
+        COMMIT_INFO_NAME,
+        &["custom", "operation"],
+    )?;
+    assert_eq!(actual, vec![expected]);
+    Ok(())
 }
 
 #[rstest]

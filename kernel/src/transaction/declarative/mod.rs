@@ -43,8 +43,8 @@ impl<S> Transaction<S, Declarative> {
     /// Keep that scope alive to reuse staged relations after a recoverable failure. `engine`
     /// reads table metadata needed to prepare the commit.
     ///
-    /// Declarative commits return no post-commit snapshot. Load a new snapshot to read the
-    /// committed table. Adaptive metadata is unsupported.
+    /// Declarative commits return no post-commit snapshot and do not update CRC statistics.
+    /// Load a new snapshot to read the committed table. Adaptive metadata is unsupported.
     #[instrument(
         parent = &self.span,
         name = TRANSACTION_COMMIT_SPAN,
@@ -937,8 +937,8 @@ mod tests {
         #[case] failure: &str,
         #[case] expected: &str,
     ) -> Result<()> {
-        // GIVEN: A transaction with an unavailable input relation or unsupported commit-info
-        // format.
+        // GIVEN: A transaction with an unavailable input relation or an empty connector commit-info
+        // batch.
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let engine = SyncEngine::new();
         let executor = SyncPlanExecutor::default().get_scoped();

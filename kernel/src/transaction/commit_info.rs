@@ -5,8 +5,9 @@ use super::{Imperative, Transaction};
 use crate::actions::{COMMIT_INFO_NAME, CommitInfo, LOG_COMMIT_INFO_SCHEMA};
 use crate::engine_data::{GetData, MapItem, RowVisitor, TypedGetData as _};
 use crate::expressions::{MapData, Scalar, lit, null_lit};
-use crate::schema::{ColumnName, MapType, SchemaRef, ToSchema, column_name, schema_ref};
-use crate::struct_patch::ProjectionStructPatchBuilder;
+use crate::schema::{
+    ColumnName, MapType, SchemaRef, StructType, ToSchema, column_name, schema_ref,
+};
 use crate::utils::require;
 use crate::{
     DataType, Engine, EngineData, Expression, ExpressionRef, KernelError, KernelResult, create_row,
@@ -107,9 +108,6 @@ impl<STATE> Transaction<STATE, Imperative> {
                     engine_commit_info_schema,
                     kernel_commit_info,
                 )?;
-                // Wrap the patch in a struct expression so the output matches the
-                // Delta log action format `{ "commitInfo": { merged fields... } }`, consistent
-                // with the None branch which uses `LOG_COMMIT_INFO_SCHEMA`.
                 let wrapped_expr = Expression::struct_from([patch]);
                 let wrapped_schema = schema_ref! { nullable COMMIT_INFO_NAME: (output_schema) };
                 let evaluator = engine.evaluation_handler().new_expression_evaluator(
@@ -125,49 +123,43 @@ impl<STATE> Transaction<STATE, Imperative> {
 }
 
 pub(super) fn connector_commit_info_projection(
-    engine_commit_info: &dyn EngineData,
-    engine_commit_info_schema: &SchemaRef,
-    kernel_commit_info: CommitInfo,
-) -> KernelResult<(SchemaRef, ExpressionRef)> {
+    data: &dyn EngineData,
+    schema: &SchemaRef,
+    mut commit_info: CommitInfo,
+) -> KernelResult<(SchemaRef, Expression)> {
     require!(
-        engine_commit_info.len() == 1,
+        data.len() == 1,
         KernelError::invalid_transaction_state(
-            "Connector commit info must contain exactly one row",
+            "Connector commit info must contain exactly one row"
         )
     );
-    let kernel_schema = CommitInfo::to_schema();
-    let mut commit_info = kernel_commit_info;
-    if engine_commit_info_schema.contains("tags") {
+    if schema.contains("tags") {
         let mut visitor = CommitInfoTagsVisitor::default();
-        visitor.visit_rows_of(engine_commit_info)?;
+        visitor.visit_rows_of(data)?;
         commit_info.merge_tags(visitor.tags);
     }
 
-    let literal_exprs = commit_info_literal_exprs(commit_info)?;
-
-    // Preserve connector field order and append kernel-only fields last.
-    let mut patch = ProjectionStructPatchBuilder::new(engine_commit_info_schema);
-    for (field_name, expr_ref) in &literal_exprs {
-        let field = kernel_schema.field(*field_name).ok_or_else(|| {
-            KernelError::internal_error(format!(
-                "CommitInfo schema is missing field '{field_name}'"
-            ))
-        })?;
-        if engine_commit_info_schema.contains(*field_name) {
-            patch = patch.replace(*field_name, field.clone(), expr_ref.clone());
-        }
-    }
-    for (field_name, expr_ref) in &literal_exprs {
-        let field = kernel_schema.field(*field_name).ok_or_else(|| {
-            KernelError::internal_error(format!(
-                "CommitInfo schema is missing field '{field_name}'"
-            ))
-        })?;
-        if !engine_commit_info_schema.contains(*field_name) {
-            patch = patch.append(field.clone(), expr_ref.clone());
-        }
-    }
-    patch.build()
+    let kernel_schema = CommitInfo::schema_ref();
+    let literals: HashMap<_, _> = commit_info_literal_exprs(commit_info)?
+        .into_iter()
+        .collect();
+    // Replace overlapping fields in place and append kernel-only fields in schema order.
+    let fields = schema
+        .fields()
+        .map(|f| kernel_schema.field(f.name()).unwrap_or(f))
+        .chain(
+            kernel_schema
+                .fields()
+                .filter(|f| !schema.contains(f.name())),
+        );
+    let output = Arc::new(StructType::try_new(fields.cloned())?);
+    let expr = Expression::struct_from(output.fields().map(|field| {
+        literals
+            .get(field.name().as_str())
+            .cloned()
+            .unwrap_or_else(|| Arc::new(Expression::column([field.name()])))
+    }));
+    Ok((output, expr))
 }
 
 #[derive(Default)]
