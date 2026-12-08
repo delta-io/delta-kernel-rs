@@ -572,7 +572,7 @@ fn evaluate_case_when(
             let array_index = arrays.len();
             let is_scalar = values.len() == 1;
             arrays.push(values);
-            // Scalar results, like literal-only IN, use source row 0 for every output row.
+            // A single-row result is treated as a scalar: every output row reads source row 0.
             for (row, original_row) in output_rows.enumerate() {
                 output_row_sources[original_row] = (array_index, if is_scalar { 0 } else { row });
             }
@@ -587,8 +587,8 @@ fn evaluate_case_when(
         if condition.true_count() == 0 {
             continue;
         }
-        // Literal-only IN predicates return one value for the whole batch. A singleton reaching
-        // this point is TRUE, so broadcast it to all remaining rows.
+        // Treat a single-row condition as a scalar. A singleton reaching this point is TRUE, so
+        // broadcast it to all remaining rows.
         let selected = if condition.len() == 1 {
             BooleanArray::from_iter(std::iter::repeat_n(Some(true), remaining_rows.len()))
         } else {
