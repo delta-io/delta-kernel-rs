@@ -206,7 +206,7 @@ fn write_location_uri_prefix(
 /// Checks that a writer may write `uri`: it is a `uri` that [`resolve_file_uri`] supports, for any
 /// table root without a query or fragment. The `file` type protocol requires a writer to write
 /// each `uri` as an absolute URI or as a relative reference resolved per its URI resolution rules.
-#[cfg(feature = "default-engine-base")]
+#[cfg(feature = "arrow-engine")]
 pub(crate) fn validate_file_uri(uri: &str) -> KernelResult<()> {
     check_uri(uri).map(|_| ())
 }

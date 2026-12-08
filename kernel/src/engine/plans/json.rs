@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tracing::trace;
 use url::Url;
 
-#[cfg(feature = "default-engine-base")]
+#[cfg(feature = "arrow-engine")]
 use crate::engine::arrow_utils;
 use crate::plans::{Operation, PlanBuilder, PlanExecutor, PlanExecutorCapabilities};
 use crate::schema::SchemaRef;
@@ -43,11 +43,11 @@ impl JsonHandler for PlanBasedJsonHandler {
         json_strings: Box<dyn EngineData>,
         output_schema: SchemaRef,
     ) -> KernelResult<Box<dyn EngineData>> {
-        #[cfg(feature = "default-engine-base")]
+        #[cfg(feature = "arrow-engine")]
         {
             arrow_utils::parse_json(json_strings, output_schema)
         }
-        #[cfg(not(feature = "default-engine-base"))]
+        #[cfg(not(feature = "arrow-engine"))]
         {
             self.fallback
                 .as_ref()

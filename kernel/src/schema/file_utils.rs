@@ -71,8 +71,7 @@ pub(crate) fn validate_file_type_feature_support(tc: &TableConfiguration) -> Ker
 /// The parts of a schema that lead to `file` values: each `file`, and the structs, arrays and maps
 /// that contain one. Other fields are left out, so validating and writing `file` values walk only
 /// these paths.
-// Validating and writing `file` values, the only users, need `default-engine-base`.
-#[cfg(feature = "default-engine-base")]
+#[cfg(feature = "arrow-engine")]
 #[derive(Debug)]
 pub(crate) enum FilePaths {
     File,
@@ -83,7 +82,7 @@ pub(crate) enum FilePaths {
     Map(Box<FilePaths>),
 }
 
-#[cfg(feature = "default-engine-base")]
+#[cfg(feature = "arrow-engine")]
 impl FilePaths {
     /// Returns the paths to the `file` values in `schema`, or `None` if it has none. Each field is
     /// visited once. Fails if a map key contains a `file`.
