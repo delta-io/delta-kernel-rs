@@ -35,6 +35,7 @@ use crate::schema::{DataType, SchemaRef, SchemaStructPatchBuilder, StructField, 
 use crate::table_features::TableFeature;
 use crate::{Engine, KernelError, KernelResult, Result};
 
+#[derive(Debug)]
 struct PreCommitStats {
     num_dv_updates: u64,
     total_add_records: Option<i64>,
