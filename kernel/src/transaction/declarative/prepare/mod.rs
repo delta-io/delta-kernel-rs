@@ -43,7 +43,7 @@ impl<S> Transaction<S, Declarative> {
     /// Retains the ordered action relations and returns their domain metadata changes.
     pub(super) fn assemble_commit_batches(
         &self,
-        _engine: &dyn Engine,
+        engine: &dyn Engine,
         executor: &dyn ScopedPlanExecutor,
         nonfile: &NonfileCommitActions,
         dv_matches: Option<PlanBuilder>,
