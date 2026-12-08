@@ -37,6 +37,7 @@ impl<S> Transaction<S, Declarative> {
         engine: &dyn Engine,
         executor: &dyn ScopedPlanExecutor,
         nonfile: &NonfileCommitActions,
+        dv_matches: Option<PlanBuilder>,
     ) -> KernelResult<CommitBatches> {
         if self.is_adaptive_metadata_enabled() {
             return Err(KernelError::unsupported(
@@ -63,7 +64,7 @@ impl<S> Transaction<S, Declarative> {
                 row_tracking_info.as_ref(),
             )?);
         }
-        if let Some(matches) = &self.staged_data_changes.dv_matches {
+        if let Some(matches) = dv_matches {
             action_plans.extend(super::dv::actions(
                 matches,
                 self.commit_timestamp,

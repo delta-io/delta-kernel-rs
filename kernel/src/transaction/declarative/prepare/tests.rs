@@ -125,8 +125,12 @@ fn assembles_create_actions_with_commit_info_first(
     }
 
     // WHEN: Commit actions are assembled from the staged relations.
-    let batches =
-        txn.assemble_commit_batches(&engine, &executor, &txn.prepare_nonfile_actions(&engine)?)?;
+    let batches = txn.assemble_commit_batches(
+        &engine,
+        &executor,
+        &txn.prepare_nonfile_actions(&engine)?,
+        None,
+    )?;
     // THEN: CommitInfo comes first, adds preserve their stats, and row ID ranges are contiguous.
     assert_eq!(batches.actions.len(), 2);
     assert_eq!(batches.domain_metadata_changes.len(), 1);
@@ -238,8 +242,12 @@ fn assembles_add_relations_with_different_optional_columns(
         &[add_with_stats("b", Stats::with_num_records(2)).with_tags(json!({"key": "value"}))],
     )?)?;
 
-    let batches =
-        txn.assemble_commit_batches(&engine, &executor, &txn.prepare_nonfile_actions(&engine)?)?;
+    let batches = txn.assemble_commit_batches(
+        &engine,
+        &executor,
+        &txn.prepare_nonfile_actions(&engine)?,
+        None,
+    )?;
     assert_batches_sorted_eq!(
         vec![
             "+------+--------------+",
@@ -272,6 +280,7 @@ fn assembles_append_without_row_tracking_fields() -> Result<()> {
         engine.as_ref(),
         &executor,
         &txn.prepare_nonfile_actions(engine.as_ref())?,
+        None,
     )?;
     assert!(batches.domain_metadata_changes.is_empty());
     assert_batches_sorted_eq!(
@@ -336,7 +345,7 @@ fn rejects_invalid_num_records_when_assigning_row_ids(#[case] stats: Stats) -> R
     )?)?;
 
     // WHEN/THEN: Pre-commit validation rejects the invalid row count before action preparation.
-    assert_result_error_with_message(txn.validate_file_actions(&executor), "numRecords");
+    assert_result_error_with_message(txn.validate_precommit(&executor, None), "numRecords");
     Ok(())
 }
 
@@ -353,6 +362,7 @@ fn assembles_only_one_relation_for_a_commit_with_no_other_actions() -> Result<()
         engine.as_ref(),
         &executor,
         &txn.prepare_nonfile_actions(engine.as_ref())?,
+        None,
     )?;
 
     assert_eq!(batches.actions.len(), 1);
@@ -447,8 +457,12 @@ fn assembles_domain_tombstones_and_preserves_remove_metadata(
 
     // WHEN: A remove, optional add, and optional empty add relation are prepared with domain
     // removals.
-    let batches =
-        txn.assemble_commit_batches(&engine, &executor, &txn.prepare_nonfile_actions(&engine)?)?;
+    let batches = txn.assemble_commit_batches(
+        &engine,
+        &executor,
+        &txn.prepare_nonfile_actions(&engine)?,
+        None,
+    )?;
     // THEN: Domain tombstones and removes preserve their metadata and adds use fresh row IDs.
     assert_eq!(batches.actions.len(), 2);
     assert_eq!(

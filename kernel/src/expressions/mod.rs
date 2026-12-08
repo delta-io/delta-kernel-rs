@@ -210,12 +210,6 @@ pub enum UnaryExpressionOp {
     /// `MAP_LEN(map)`: the number of entries in a map, as an INTEGER. A NULL map yields NULL. An
     /// empty map yields `0`. A non-map input is an error.
     MapLen,
-    /// Widens the bounds in a Delta file statistics JSON object for a deletion-vector update.
-    /// The input and output are STRING. Set `tightBounds` to false and preserve every other
-    /// member, including the precision of unknown statistics. A SQL NULL, malformed or non-object
-    /// JSON, or a missing or invalid `numRecords` produces SQL NULL. The record count must be a
-    /// JSON integer in the range of u64.
-    WidenFileStats,
 }
 
 impl UnaryExpressionOp {
@@ -1526,7 +1520,6 @@ impl Display for UnaryExpressionOp {
             ToJson { .. } => write!(f, "TO_JSON"),
             UriEncodeFileLocation => write!(f, "URI_ENCODE_FILE_LOCATION"),
             MapLen => write!(f, "MAP_LEN"),
-            WidenFileStats => write!(f, "WIDEN_FILE_STATS"),
         }
     }
 }

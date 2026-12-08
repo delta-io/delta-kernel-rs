@@ -24,9 +24,12 @@ use checks::{
 };
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
-use crate::expressions::{ColumnName, Expression, StructData, col, column_name, null_lit};
+use super::dv::MatchValidation;
+use crate::expressions::{
+    ColumnName, Expression, StructData, TryFromStructRows, col, column_name, null_lit,
+};
 use crate::plans::ir::nodes::{Agg, Aggregate};
-use crate::plans::{Plan, PlanBuilder, RelationRef};
+use crate::plans::{PlanBuilder, PlanExecutor, PlanExecutorExt, RelationRef};
 use crate::schema::compare::SchemaComparison;
 use crate::schema::{DataType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref};
 use crate::struct_patch::StructPatchBuilder;
@@ -110,10 +113,10 @@ impl<C: StagedDataCheck> DynStagedDataCheck for C {
 pub(super) fn build_plan(
     adds: &[RelationRef],
     removes: &[RelationRef],
-    dv_matches: Option<&RelationRef>,
+    dv_matches: Option<&PlanBuilder>,
     checks: &[Box<dyn DynStagedDataCheck>],
     stats_schema: &StructType,
-) -> KernelResult<Plan> {
+) -> KernelResult<PlanBuilder> {
     if checks.is_empty() {
         return Err(KernelError::internal_error(
             "Pre-commit validation requires checks",
@@ -174,7 +177,88 @@ pub(super) fn build_plan(
         let name = field.name();
         aggregate = aggregate.aggregate_as(Agg::first_non_null(ColumnName::new([name])), name);
     }
-    input.aggregate(aggregate)?.build()
+    input.aggregate(aggregate)
+}
+
+/// Reads the check summary and verifies the original counts of matched DV files in one execution.
+pub(super) fn execute(
+    executor: &dyn PlanExecutor,
+    checks: PlanBuilder,
+    matches: Option<&PlanBuilder>,
+    check_uniqueness: bool,
+) -> KernelResult<(CheckResults, u64)> {
+    let Some(matches) = matches else {
+        return Ok((executor.execute_plan_into(checks.build()?)?, 0));
+    };
+    let schema = ValidationRow::schema_ref();
+    let check_fields = Expression::struct_from(
+        checks
+            .schema()
+            .fields()
+            .map(|f| Expression::column([f.name()])),
+    );
+    let checks = checks.project(
+        Expression::struct_from([
+            check_fields,
+            null_lit(MatchValidation::schema_ref().clone()),
+        ]),
+        schema.clone(),
+    )?;
+    let matches = matches.clone().project(
+        Expression::struct_from([
+            null_lit(CheckResults::schema_ref().clone()),
+            MatchValidation::project(check_uniqueness),
+        ]),
+        schema.clone(),
+    )?;
+    let result: ValidationResult =
+        executor.execute_plan_into(PlanBuilder::union_all([checks, matches])?.build()?)?;
+    Ok((result.checks, result.dv_count))
+}
+
+#[derive(ToSchema, TryFromStructData)]
+struct ValidationRow {
+    checks: Option<CheckResults>,
+    dv: Option<MatchValidation>,
+}
+
+struct ValidationResult {
+    checks: CheckResults,
+    dv_count: u64,
+}
+
+// Validate each source count as it arrives so the driver keeps only the summary.
+impl TryFromStructRows for ValidationResult {
+    type Row = ValidationRow;
+    type State = (Option<CheckResults>, u64);
+
+    fn new_state() -> Self::State {
+        (None, 0)
+    }
+
+    fn push((checks, count): &mut Self::State, row: StructData) -> KernelResult<()> {
+        let row = ValidationRow::try_from(row)?;
+        match (row.checks, row.dv) {
+            (Some(summary), None) if checks.is_none() => *checks = Some(summary),
+            (None, Some(dv)) => {
+                dv.validate()?;
+                *count += 1;
+            }
+            _ => {
+                return Err(invalid_summary(
+                    "Expected a single check summary or a DV match",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn finish((checks, dv_count): Self::State) -> KernelResult<Self> {
+        Ok(Self {
+            checks: CheckResults::finish(checks)?,
+            dv_count,
+        })
+    }
 }
 
 /// Returns the first failing check in selection order.
@@ -193,7 +277,7 @@ pub(super) fn validate_result(
 fn build_input(
     adds: &[RelationRef],
     removes: &[RelationRef],
-    dv_matches: Option<&RelationRef>,
+    dv_matches: Option<&PlanBuilder>,
     stats_schema: &StructType,
 ) -> KernelResult<PlanBuilder> {
     let schema = Arc::new(
@@ -298,7 +382,7 @@ fn build_input(
             col!("file.fileConstantValues.baseRowId"),
             col!("file.fileConstantValues.defaultRowCommitVersion"),
         ]);
-        inputs.push(PlanBuilder::relation_source(matches.clone()).project(row, schema.clone())?);
+        inputs.push(matches.clone().project(row, schema.clone())?);
     }
     if inputs.is_empty() {
         PlanBuilder::values(schema, vec![])

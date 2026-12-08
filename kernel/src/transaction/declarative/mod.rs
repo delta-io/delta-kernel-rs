@@ -24,7 +24,7 @@ use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::committer::{CommitMetadata, CommitResponse};
 use crate::crc::FileStatsDelta;
 use crate::metrics::events::TRANSACTION_COMMIT_SPAN;
-use crate::plans::{PlanExecutorExt as _, RelationRef, ScopedPlanExecutor};
+use crate::plans::{PlanBuilder, RelationRef, ScopedPlanExecutor};
 use crate::scan::log_replay::{
     CLUSTERING_PROVIDER_NAME, PARTITION_VALUES_PARSED_NAME, STATS_NAME, STATS_PARSED_NAME,
     TAGS_NAME, scan_row_schema_with_parsed_columns,
@@ -70,7 +70,7 @@ impl<S> Transaction<S, Declarative> {
         err
     )]
     pub fn commit_declarative(
-        mut self,
+        self,
         engine: &dyn Engine,
         executor: &dyn ScopedPlanExecutor,
     ) -> Result<CommitResult<S, Declarative>> {
@@ -78,22 +78,28 @@ impl<S> Transaction<S, Declarative> {
 
         // === Pre-commit validation ===
         self.validate_operation_compatibility()?;
-        let (matches, num_dv_updates) = dv::match_updates(
-            executor,
-            &self.staged_data_changes.dv_updates,
-            !self.skip_dedup_validation,
-        )?;
-        self.staged_data_changes.dv_matches = matches;
-        self.staged_data_changes.num_dv_updates = Some(num_dv_updates);
-        self.validate_commit()?;
-        self.validate_file_actions(executor)?;
+        let matches = if self.staged_data_changes.dv_updates.is_empty() {
+            None
+        } else {
+            self.ensure_deletion_vectors_enabled()?;
+            Some(dv::match_updates(
+                &self.staged_data_changes.dv_updates,
+                self.stats_schema()?,
+            )?)
+        };
+        let num_dv_updates = self.validate_precommit(executor, matches.as_ref())?;
 
         // === Action generation ===
         let nonfile = self.prepare_nonfile_actions(engine)?;
         let CommitBatches {
             actions,
             domain_metadata_changes: dm_changes,
-        } = self.assemble_commit_batches(engine, executor, &nonfile)?;
+        } = self.assemble_commit_batches(
+            engine,
+            executor,
+            &nonfile,
+            matches.filter(|_| num_dv_updates > 0),
+        )?;
         let NonfileCommitActions {
             commit_version,
             kernel_commit_info,
@@ -185,19 +191,32 @@ impl<S> Transaction<S, Declarative> {
         Ok(None)
     }
 
-    /// Performs validation against this transaction's staged file actions by executing a
-    /// declarative plan (containing the needed set of validations). See `precommit` module for
-    /// plan-based check logic.
-    fn validate_file_actions(&self, executor: &dyn ScopedPlanExecutor) -> KernelResult<()> {
+    /// Validates staged changes and returns the number of matched deletion-vector updates.
+    fn validate_precommit(
+        &self,
+        executor: &dyn ScopedPlanExecutor,
+        matches: Option<&PlanBuilder>,
+    ) -> KernelResult<u64> {
+        // Empty DV selections do not require row-tracking acknowledgment or trigger CDF checks.
+        // With no staged DV relations, transaction-level checks can run before any plan executes.
+        if matches.is_none() {
+            self.validate_commit(false)?;
+        }
         let checks = self.file_action_checks()?;
         let plan = precommit::build_plan(
             &self.staged_data_changes.add_files,
             &self.staged_data_changes.remove_files,
-            self.staged_data_changes.dv_matches.as_ref(),
+            matches,
             &checks,
             self.stats_schema()?.as_ref(),
         )?;
-        precommit::validate_result(executor.execute_plan_into(plan)?, &checks)
+        let (summary, count) =
+            precommit::execute(executor, plan, matches, !self.skip_dedup_validation)?;
+        if matches.is_some() {
+            self.validate_commit(count > 0)?;
+        }
+        precommit::validate_result(summary, &checks)?;
+        Ok(count)
     }
 
     /// Selects which pre-commit check should be run (based on the effective table configuration
@@ -289,7 +308,9 @@ impl Transaction<UpdateTable, Declarative> {
     ///
     /// This method can be called multiple times to update deletion vectors for different sets of
     /// files. It stages relations to match by file path and generate remove/add actions at commit.
-    /// Staging does not execute the relations or validate their rows.
+    /// Commit validates the table feature, schemas, and rows. Replacement adds carry the physical
+    /// record count and set `tightBounds` to false. Kernel retains bounds and null counts for
+    /// fields in the transaction's physical statistics schema. Extra statistics are omitted.
     ///
     /// # Arguments
     ///
@@ -305,15 +326,10 @@ impl Transaction<UpdateTable, Declarative> {
         &mut self,
         new_dv_descriptors: RelationRef,
         existing_data_files: RelationRef,
-    ) -> KernelResult<()> {
-        self.ensure_deletion_vectors_enabled()?;
-        validate_staged_schema(new_dv_descriptors.schema(), &dv::DESCRIPTOR_SCHEMA)?;
-        validate_scan_schema(existing_data_files.schema())?;
+    ) {
         self.staged_data_changes
             .dv_updates
             .push((new_dv_descriptors, existing_data_files));
-        self.staged_data_changes.num_dv_updates = None;
-        Ok(())
     }
 }
 
@@ -738,7 +754,7 @@ mod tests {
             checks.iter().map(|check| check.name()).collect::<Vec<_>>(),
             expected
         );
-        precommit::build_plan(
+        let _ = precommit::build_plan(
             &txn.staged_data_changes.add_files,
             &txn.staged_data_changes.remove_files,
             None,
@@ -797,7 +813,7 @@ mod tests {
         txn.add_files_ref(adds)?;
 
         // WHEN: the transaction validates its staged file actions.
-        let result = txn.validate_file_actions(&executor);
+        let result = txn.validate_precommit(&executor, None);
 
         // THEN: the add passes only when its key is the physical partition column name.
         if is_valid {
@@ -844,13 +860,12 @@ mod tests {
                     },
                 ),
                 RelationRef::new("files", scan_row_schema()),
-            )?;
+            );
         }
 
         assert_eq!(txn.staged_data_changes.has_adds(), add_files);
         assert_eq!(txn.staged_data_changes.has_removes(), remove_files);
         assert_eq!(txn.staged_data_changes.has_dv_inputs(), update_dvs);
-        assert_eq!(txn.staged_data_changes.has_dv_updates(), update_dvs);
         Ok(())
     }
 

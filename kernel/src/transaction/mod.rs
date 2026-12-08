@@ -1212,10 +1212,10 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// Performs all pre-commit validations based on configured transaction settings.
     /// This method does not introspect into staged file-actions (see validate_file_actions
     /// instead).
-    fn validate_commit(&self) -> KernelResult<()> {
+    fn validate_commit(&self, has_matched_dvs: bool) -> KernelResult<()> {
         // Kernel cannot distinguish Remove actions and DV updates that only delete rows from those
         // that accompany copied or updated rows, so both require the preservation acknowledgment.
-        if self.staged_data_changes.has_removes() || self.staged_data_changes.has_dv_updates() {
+        if self.staged_data_changes.has_removes() || has_matched_dvs {
             self.effective_table_config
                 .validate_feature_support_for_remove()?;
             self.ensure_row_tracking_preservation_acknowledged()?;
@@ -1258,7 +1258,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         // files.
         if !self.is_create_table()
             && self.staged_data_changes.has_adds()
-            && (self.staged_data_changes.has_removes() || self.staged_data_changes.has_dv_updates())
+            && (self.staged_data_changes.has_removes() || has_matched_dvs)
             && self.data_change
         {
             let cdf_enabled = self
@@ -1720,7 +1720,6 @@ mod tests {
     use crate::table_properties::{ENABLE_CHANGE_DATA_FEED, ENABLE_ROW_TRACKING};
     use crate::transaction::create_table::create_table;
     use crate::transaction::data_layout::DataLayout;
-    use crate::transaction::exec_mode::StagedDataChanges;
     use crate::transaction::test_utils::{
         FailingCommitter, TransactionTestHelper, add_dummy_file as stage_dummy_file,
         dummy_add_file, test_all_txn_modes,
@@ -2894,7 +2893,7 @@ mod tests {
         // Since we staged a DV update (with no files matched), the transaction bypasses
         // row-tracking + CDF checks and does not require explicit row tracking acknowledgement.
         assert!(txn.has_data_file_actions());
-        assert!(!txn.staged_data_changes.has_dv_updates());
+        assert_eq!(txn.staged_data_changes.num_dv_updates, 0);
         txn.effective_table_config = MockTableConfigurationBuilder::new()
             .with_protocol(
                 MockProtocolBuilder::new()
@@ -2904,13 +2903,13 @@ mod tests {
             .with_properties([(ENABLE_ROW_TRACKING, true), (ENABLE_CHANGE_DATA_FEED, true)])
             .build();
         add_dummy_file(&mut txn);
-        txn.validate_commit()?;
+        txn.validate_commit(txn.staged_data_changes.num_dv_updates > 0)?;
 
         // Blind append validations only consider staged DV updates (not whether any selection
         // vector actually matched), so a blind append is still disallowed.
         txn.is_blind_append = true;
         assert_result_error_with_message(
-            txn.validate_commit(),
+            txn.validate_commit(txn.staged_data_changes.num_dv_updates > 0),
             "Blind append cannot update deletion vectors",
         );
         Ok(())

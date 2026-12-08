@@ -5,13 +5,14 @@ use std::sync::LazyLock;
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
 use super::prepare::project_to_actions;
+use super::{validate_scan_schema, validate_staged_schema};
 use crate::actions::deletion_vector::DeletionVectorDescriptor;
 use crate::actions::{ADD_NAME, ADD_SCHEMA, REMOVE_NAME};
 use crate::expressions::{
     Expression, Predicate, UnaryExpressionOp, col, column_name, lit, null_lit,
 };
 use crate::plans::ir::nodes::Agg;
-use crate::plans::{PlanBuilder, PlanExecutorExt, RelationRef, ScopedPlanExecutor};
+use crate::plans::{PlanBuilder, RelationRef};
 use crate::scan::scan_row_schema;
 use crate::schema::{DataType, SchemaRef, StructField, ToSchema, lazy_schema_ref, schema_ref};
 use crate::transaction::actions::build_remove_action_projection;
@@ -24,40 +25,65 @@ pub(super) static DESCRIPTOR_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 
 /// Matches each staging call independently so a file from another call cannot satisfy a descriptor.
 pub(super) fn match_updates(
-    executor: &dyn ScopedPlanExecutor,
     updates: &[(RelationRef, RelationRef)],
-    check_uniqueness: bool,
-) -> KernelResult<(Option<RelationRef>, u64)> {
-    if updates.is_empty() {
-        return Ok((None, 0));
+    stats_schema: SchemaRef,
+) -> KernelResult<PlanBuilder> {
+    let mut inputs = Vec::with_capacity(updates.len());
+    for (descriptors, files) in updates {
+        validate_staged_schema(descriptors.schema(), &DESCRIPTOR_SCHEMA)?;
+        validate_scan_schema(files.schema())?;
+        inputs.push(match_files(descriptors, files)?);
     }
-    let inputs = updates
-        .iter()
-        .map(|(descriptors, files)| match_files(descriptors, files))
-        .collect::<KernelResult<Vec<_>>>()?;
-    let plan = PlanBuilder::union_all(inputs)?.build()?;
-    let matches = executor.execute_and_retain("dv_matches", plan)?;
-
-    let summary = PlanBuilder::relation_source(matches.clone())
-        .project(
-            Expression::struct_from([MatchError::project(check_uniqueness)]),
-            schema_ref! { nullable "error": (MatchError::to_schema()) },
-        )?
-        .aggregate_ungrouped(|agg| agg.count_star().first_non_null(column_name!("error")))?
-        .build()?;
-    let summary: MatchSummary = executor.execute_plan_into(summary)?;
-    if let Some(error) = summary.error {
-        return Err(error.into_kernel_error(check_uniqueness));
-    }
-    let count = u64::try_from(summary.count)
-        .map_err(|_| KernelError::internal_error("Negative DV update count"))?;
-    Ok(((count > 0).then_some(matches), count))
+    PlanBuilder::union_all(inputs)?.project_patch(|patch| {
+        patch.append(
+            StructField::nullable("parsedStats", stats_schema.clone()),
+            Expression::parse_json(col!("file.stats"), stats_schema),
+        )
+    })
 }
 
+/// The JSON decoder may coerce a quoted or fractional number to LONG. Check the source token
+/// against the value used in the replacement before accepting the file.
 #[derive(ToSchema, TryFromStructData)]
-struct MatchSummary {
-    count: i64,
+pub(super) struct MatchValidation {
+    path: Option<String>,
+    stats: Option<String>,
+    num_records: Option<i64>,
     error: Option<MatchError>,
+}
+
+impl MatchValidation {
+    pub(super) fn project(check_uniqueness: bool) -> Expression {
+        Expression::struct_from([
+            col!("path"),
+            col!("file.stats"),
+            col!("parsedStats.numRecords"),
+            MatchError::project(check_uniqueness),
+        ])
+    }
+
+    pub(super) fn validate(self) -> KernelResult<()> {
+        if let Some(error) = self.error {
+            return Err(error.into_kernel_error());
+        }
+        #[derive(serde::Deserialize)]
+        struct Stats {
+            #[serde(rename = "numRecords")]
+            num_records: i64,
+        }
+        let valid_count = self
+            .stats
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<Stats>(json).ok())
+            .is_some_and(|s| s.num_records >= 0 && Some(s.num_records) == self.num_records);
+        if !valid_count {
+            let path = self.path.as_deref().unwrap_or("<null>");
+            return Err(KernelError::invalid_transaction_state(format!(
+                "update_deletion_vectors: stats for {path} is missing numRecords or it is not a non-negative integer"
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[derive(ToSchema, TryFromStructData)]
@@ -66,7 +92,6 @@ struct MatchError {
     descriptors: i64,
     files: i64,
     invalid_descriptor: bool,
-    same_id: bool,
 }
 
 impl MatchError {
@@ -102,8 +127,7 @@ impl MatchError {
             col!("descriptors").ne(lit(1i64)),
             col!("files").ne(lit(1i64)),
             invalid_descriptor.clone(),
-            col!("wideStats").is_null(),
-            Predicate::and(Predicate::literal(check_uniqueness), same_id.clone()),
+            Predicate::and(Predicate::literal(check_uniqueness), same_id),
         ]);
         Expression::struct_with_nullability_from(
             [
@@ -111,13 +135,12 @@ impl MatchError {
                 col!("descriptors"),
                 col!("files"),
                 Expression::from(invalid_descriptor),
-                Expression::from(same_id),
             ],
             Expression::from(invalid_match),
         )
     }
 
-    fn into_kernel_error(self, check_uniqueness: bool) -> KernelError {
+    fn into_kernel_error(self) -> KernelError {
         let path = self.path.as_deref().unwrap_or("<null>");
         let reason = if self.descriptors != 1 || self.files != 1 || self.path.is_none() {
             format!(
@@ -126,13 +149,9 @@ impl MatchError {
             )
         } else if self.invalid_descriptor {
             format!("Invalid deletion vector descriptor for '{path}'")
-        } else if check_uniqueness && self.same_id {
-            format!(
-                "Transaction contains AddFile and RemoveFile actions for path '{path}' with the same deletion vector ID"
-            )
         } else {
             format!(
-                "update_deletion_vectors: stats for {path} is missing numRecords or it is not a non-negative integer"
+                "Transaction contains AddFile and RemoveFile actions for path '{path}' with the same deletion vector ID"
             )
         };
         KernelError::invalid_transaction_state(reason)
@@ -182,21 +201,22 @@ fn match_files(descriptors: &RelationRef, files: &RelationRef) -> KernelResult<P
                 .first_non_null(column_name!("newDv"))
                 .first_non_null(column_name!("file"))
         })?
-        .filter(col!("descriptors").gt(lit(0i64)))?
-        .project_patch(|patch| {
-            patch.append(
-                StructField::nullable("wideStats", DataType::STRING),
-                Expression::unary(UnaryExpressionOp::WidenFileStats, col!("file.stats")),
-            )
-        })
+        .filter(col!("descriptors").gt(lit(0i64)))
 }
 
 pub(super) fn actions(
-    matches: &RelationRef,
+    input: PlanBuilder,
     timestamp: i64,
     data_change: bool,
 ) -> KernelResult<[PlanBuilder; 2]> {
-    let input = PlanBuilder::relation_source(matches.clone());
+    let input = input.project_patch(|patch| {
+        patch.replace_at(
+            ["parsedStats"],
+            "tightBounds",
+            StructField::nullable("tightBounds", DataType::BOOLEAN),
+            lit(false),
+        )
+    })?;
     let remove_input = input.clone().project(col!("file"), scan_row_schema())?;
     let remove = project_to_actions(
         remove_input,
@@ -206,7 +226,7 @@ pub(super) fn actions(
     let add = Expression::struct_from(ADD_SCHEMA.fields().map(
         |field| match field.name().as_str() {
             "dataChange" => lit(data_change),
-            "stats" => col!("wideStats"),
+            "stats" => Expression::unary(UnaryExpressionOp::TO_JSON, col!("parsedStats")),
             "deletionVector" => col!("newDv"),
             name @ ("partitionValues"
             | "tags"
@@ -236,7 +256,40 @@ mod tests {
     use crate::transaction::create_table::create_table;
     use crate::transaction::declarative::test_utils::stage_rows;
     use crate::transaction::{Declarative, UpdateTableOperation};
+    use crate::unit_test_utils::load_test_table;
     use crate::{Result, Snapshot};
+
+    #[rstest]
+    #[case::disabled("table-without-dv-small", false, "Deletion vector writes require")]
+    #[case::descriptor_schema("table-with-dv-small", false, "Unexpected staged schema")]
+    #[case::scan_schema("table-with-dv-small", true, "Unexpected staged schema")]
+    fn commit_validates_staged_dv_relations_before_execution(
+        #[case] table: &str,
+        #[case] valid_descriptor_schema: bool,
+        #[case] expected_error: &str,
+    ) -> Result<()> {
+        let (engine, snapshot, _dir) = load_test_table(table)?;
+        let mut txn = snapshot
+            .update_table(UpdateTableOperation::Write, "test", true)
+            .with_execution_mode::<Declarative>()
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        let invalid = schema_ref! { nullable "id": LONG };
+        let descriptor_schema = if valid_descriptor_schema {
+            DESCRIPTOR_SCHEMA.clone()
+        } else {
+            invalid.clone()
+        };
+        txn.update_deletion_vectors_ref(
+            RelationRef::new("descriptors", descriptor_schema),
+            RelationRef::new("files", invalid),
+        );
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let error = txn
+            .commit_declarative(engine.as_ref(), &executor)
+            .unwrap_err();
+        assert!(error.to_string().contains(expected_error), "{error}");
+        Ok(())
+    }
 
     const NEW_DV: (&str, &str) = ("i", "new");
 
@@ -245,9 +298,10 @@ mod tests {
         "f",
         1,
         NEW_DV,
-        r#"{"numRecords":2,"unknown":123456789.123456789123456789}"#,
+        r#"{"numRecords":2,"minValues":{"id":1},"maxValues":{"id":9},"nullCount":{"id":0},"extra":4}"#,
         None
     )]
+    #[case::empty_selection("f", 0, NEW_DV, "{}", None)]
     #[case::missing("absent", 1, NEW_DV, "{}", Some("Number of matched DV files"))]
     #[case::duplicate_descriptor("f", 2, NEW_DV, "{}", Some("2 descriptors"))]
     #[case::invalid_stats("f", 1, NEW_DV, r#"{"unknown":12}"#, Some("missing numRecords"))]
@@ -313,11 +367,16 @@ mod tests {
         )?;
 
         // WHEN: Matching and validation run in the executor that owns the staged relations.
-        txn.update_deletion_vectors_ref(descriptors, files)?;
+        txn.update_deletion_vectors_ref(descriptors, files);
+        // A scan file in a different call cannot satisfy a descriptor in the first call.
+        txn.update_deletion_vectors_ref(
+            stage_rows(&executor, DESCRIPTOR_SCHEMA.clone(), [])?,
+            stage_rows(&executor, scan_row_schema(), [json!({"path": "absent"})])?,
+        );
         let result = txn.commit_declarative(&engine, &executor);
 
         // THEN: A failed validation leaves the commit absent. A replacement retains the logical
-        // file's constants and widens its statistics without rounding unknown numeric fields.
+        // file's constants and physical statistics with wide bounds.
         if let Some(expected) = expected_error {
             let error = result.unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
@@ -330,6 +389,10 @@ mod tests {
             let version = result?.unwrap_committed().commit_version();
             let adds = read_actions_from_commit(&url, version, "add").unwrap();
             let removes = read_actions_from_commit(&url, version, "remove").unwrap();
+            if descriptor_count == 0 {
+                assert!(adds.is_empty() && removes.is_empty());
+                return Ok(());
+            }
             assert_eq!(adds.len(), 1);
             assert_eq!(removes.len(), 1);
             let add = &adds[0];
@@ -339,9 +402,15 @@ mod tests {
             assert_eq!(add["baseRowId"], 42);
             assert_eq!(add["tags"]["tag"], "A");
             assert_eq!(remove["stats"], stats);
-            let widened = add["stats"].as_str().unwrap();
-            assert!(widened.contains(r#""tightBounds":false"#));
-            assert!(widened.contains("123456789.123456789123456789"));
+            let widened: serde_json::Value =
+                serde_json::from_str(add["stats"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                widened,
+                json!({
+                    "numRecords": 2, "tightBounds": false, "minValues": {"id": 1},
+                    "maxValues": {"id": 9}, "nullCount": {"id": 0}
+                })
+            );
         }
         Ok(())
     }
