@@ -1479,10 +1479,17 @@ fn timestamp_checkpoint_stats_rescale_before_widening(
 }
 
 // Checkpoint max stats are widened by 999_999ns to account for millisecond truncation in
-// JSON-serialized stats, after rescaling from the footer unit.
+// JSON-serialized stats, after rescaling from the footer unit, saturating at i64::MAX.
 #[cfg(feature = "nanosecond-timestamps")]
 #[rstest]
+#[case::mid_range(1_001_000, 1_001_000_000, 1_001_999_999)]
+// 2262-04-11T23:47:16.854Z: adding 999_999ns exceeds i64::MAX (2262-04-11T23:47:16.854775807Z)
+// and must clamp to i64::MAX rather than overflow.
+#[case::near_i64_max_clamps(9_223_372_036_854_000, 9_223_372_036_854_000_000, i64::MAX)]
 fn timestamp_nanos_checkpoint_stats_rescale_before_widening(
+    #[case] micros: i64,
+    #[case] expected_min: i64,
+    #[case] expected_max: i64,
     #[values(
         ArrowTimeUnit::Millisecond,
         ArrowTimeUnit::Microsecond,
@@ -1496,7 +1503,7 @@ fn timestamp_nanos_checkpoint_stats_rescale_before_widening(
         unit,
         timezone,
         &["add", "stats_parsed", stat, "ts"],
-        &[&[micros_to_unit(1_001_000, unit)]],
+        &[&[micros_to_unit(micros, unit)]],
     );
     let builder = parquet_reader(bytes);
     let predicate = column_pred!("ts");
@@ -1506,12 +1513,12 @@ fn timestamp_nanos_checkpoint_stats_rescale_before_widening(
     let (actual, expected) = if stat == MIN_VALUES {
         (
             filter.get_min_stat(&column_name!("ts"), &data_type),
-            1_001_000_000,
+            expected_min,
         )
     } else {
         (
             filter.get_max_stat(&column_name!("ts"), &data_type),
-            1_001_999_999,
+            expected_max,
         )
     };
     assert_eq!(actual, Some(scalar(expected)));

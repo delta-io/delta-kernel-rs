@@ -499,11 +499,16 @@ fn test_adjust_scalar_for_max_stat_truncation() {
         adjust_scalar_for_max_stat_truncation(&Scalar::TimestampNanosNtz(1_000_000_000)),
         Scalar::TimestampNanosNtz(999_000_001)
     );
-    // TimestampNanos saturates at i64::MIN
+    // TimestampNanos and TimestampNanosNtz saturate at i64::MIN
     #[cfg(feature = "nanosecond-timestamps")]
     assert_eq!(
         adjust_scalar_for_max_stat_truncation(&Scalar::TimestampNanos(i64::MIN)),
         Scalar::TimestampNanos(i64::MIN)
+    );
+    #[cfg(feature = "nanosecond-timestamps")]
+    assert_eq!(
+        adjust_scalar_for_max_stat_truncation(&Scalar::TimestampNanosNtz(i64::MIN)),
+        Scalar::TimestampNanosNtz(i64::MIN)
     );
     // Non-timestamp: unchanged
     assert_eq!(

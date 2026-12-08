@@ -2123,6 +2123,30 @@ mod tests {
             ],
         )
     )]
+    // Flooring i64::MIN ns (1677-09-21T00:12:43.145224192Z) to milliseconds produces .145, which
+    // underflows signed 64-bit nanoseconds by 224_192ns and must null only that cell.
+    #[cfg_attr(
+        feature = "nanosecond-timestamps",
+        case::timestamp_nanos_min_ms_underflow(
+            DataType::TIMESTAMP_NANOS,
+            &[
+                r#"{"v": "2024-01-01T00:00:00Z"}"#,
+                r#"{"v": "1677-09-21T00:12:43.145Z"}"#,
+                r#"{"v": "2025-06-01T00:00:00Z"}"#,
+            ],
+        )
+    )]
+    #[cfg_attr(
+        feature = "nanosecond-timestamps",
+        case::timestamp_nanos_ntz_min_ms_underflow(
+            DataType::TIMESTAMP_NANOS_NTZ,
+            &[
+                r#"{"v": "2024-01-01T00:00:00"}"#,
+                r#"{"v": "1677-09-21T00:12:43.145"}"#,
+                r#"{"v": "2025-06-01T00:00:00"}"#,
+            ],
+        )
+    )]
     fn test_parse_json_safe_cast_per_cell_null(
         #[case] leaf_type: DataType,
         #[case] inputs: &[&str],

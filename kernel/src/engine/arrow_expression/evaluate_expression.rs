@@ -1521,6 +1521,8 @@ mod tests {
         TimestampMicrosecondArray, TimestampMillisecondArray,
     };
     use crate::arrow::buffer::{OffsetBuffer, ScalarBuffer};
+    #[cfg(feature = "nanosecond-timestamps")]
+    use crate::arrow::datatypes::TimestampNanosecondType;
     use crate::arrow::datatypes::{
         DataType as ArrowDataType, Field as ArrowField, Fields, Schema as ArrowSchema,
         TimestampMicrosecondType,
@@ -3075,6 +3077,87 @@ mod tests {
                 .unwrap()
                 .as_primitive::<TimestampMicrosecondType>();
             assert_eq!(parsed.value(0), expected_micros, "{name}");
+        }
+    }
+
+    #[cfg(feature = "nanosecond-timestamps")]
+    #[rstest]
+    #[case::i64_min_underflows_to_null(i64::MIN, "1677-09-21T00:12:43.145", None)]
+    #[case::underflow_window_upper_bound_nulls(
+        -9_223_372_036_854_000_001,
+        "1677-09-21T00:12:43.145",
+        None
+    )]
+    #[case::first_representable_ms_round_trips(
+        -9_223_372_036_854_000_000,
+        "1677-09-21T00:12:43.146",
+        Some(-9_223_372_036_854_000_000)
+    )]
+    #[case::above_first_representable_ms_floors(
+        -9_223_372_036_853_999_999,
+        "1677-09-21T00:12:43.146",
+        Some(-9_223_372_036_854_000_000)
+    )]
+    #[case::i64_max_floors_and_round_trips(
+        i64::MAX,
+        "2262-04-11T23:47:16.854",
+        Some(9_223_372_036_854_000_000)
+    )]
+    fn test_to_json_and_parse_json_round_trip_timestamp_nanos_boundaries(
+        #[case] nanos: i64,
+        #[case] expected_json_ts: &str,
+        #[case] expected_parsed: Option<i64>,
+    ) {
+        // GIVEN: a stats-like struct containing both UTC and NTZ nanosecond timestamps at a
+        // representable i64 boundary value.
+        let ts =
+            Arc::new(TimestampNanosecondArray::from(vec![nanos]).with_timezone("UTC")) as ArrayRef;
+        let ntz = Arc::new(TimestampNanosecondArray::from(vec![nanos])) as ArrayRef;
+        let value = StructArray::from(vec![
+            (
+                Arc::new(ArrowField::new("ts", ts.data_type().clone(), true)),
+                ts,
+            ),
+            (
+                Arc::new(ArrowField::new("ntz", ntz.data_type().clone(), true)),
+                ntz,
+            ),
+        ]);
+        let schema = ArrowSchema::new(vec![ArrowField::new("s", value.data_type().clone(), true)]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(value)]).unwrap();
+
+        // WHEN: serializing to JSON stats with millisecond truncation (TO_JSON) and parsing back
+        // into nanosecond timestamp columns (ParseJson).
+        let to_json_expr = Expr::unary(UnaryExpressionOp::TO_JSON, col!("s"));
+        let json_arr = evaluate_expression(&to_json_expr, &batch, Some(&DataType::STRING)).unwrap();
+        let json_str = json_arr
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(0);
+
+        let output_schema = schema_ref! {
+            nullable "ts": TIMESTAMP_NANOS,
+            nullable "ntz": TIMESTAMP_NANOS_NTZ,
+        };
+        let round_trip_expr = Expr::parse_json(to_json_expr, output_schema);
+        let parsed_struct = evaluate_expression(&round_trip_expr, &batch, None).unwrap();
+        let parsed_struct = parsed_struct.as_struct();
+
+        // THEN: TO_JSON floors to millisecond strings (emitting an out-of-i64-range string for
+        // values below 1677-09-21T00:12:43.146Z), and ParseJson either recovers the floored value
+        // or safe-casts the underflowing string to NULL for both UTC and NTZ columns.
+        assert_eq!(
+            json_str,
+            format!(r#"{{"ts":"{expected_json_ts}Z","ntz":"{expected_json_ts}"}}"#)
+        );
+        for name in ["ts", "ntz"] {
+            let parsed = parsed_struct
+                .column_by_name(name)
+                .unwrap()
+                .as_primitive::<TimestampNanosecondType>();
+            let actual = parsed.is_valid(0).then(|| parsed.value(0));
+            assert_eq!(actual, expected_parsed, "{name}");
         }
     }
 
