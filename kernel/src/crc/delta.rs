@@ -224,7 +224,7 @@ fn transition_file_stats(
 
 /// Merge a base histogram with a delta histogram. Returns `Some(merged)` only when both are
 /// present and [`FileSizeHistogram::try_apply_delta`] succeeds; otherwise returns `None`.
-/// `try_apply_delta` fails on boundary mismatch or negative per-bin sums.
+/// `try_apply_delta` fails on boundary mismatch, per-bin overflow, or negative per-bin sums.
 fn merge_histogram(
     base: Option<&FileSizeHistogram>,
     delta: Option<&FileSizeHistogram>,

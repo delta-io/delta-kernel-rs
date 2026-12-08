@@ -469,6 +469,22 @@ mod tests {
         assert_result_error_with_message(base.try_apply_delta(&delta), "negative counts or bytes");
     }
 
+    #[rstest]
+    #[case::count_overflow((i64::MAX, 0), (1, 0))]
+    #[case::bytes_overflow((0, i64::MAX), (0, 1))]
+    fn try_apply_delta_rejects_overflow(
+        #[case] (base_count, base_bytes): (i64, i64),
+        #[case] (delta_count, delta_bytes): (i64, i64),
+    ) {
+        let base =
+            FileSizeHistogram::try_new(vec![0, 100], vec![0, base_count], vec![0, base_bytes])
+                .unwrap();
+        let delta =
+            FileSizeHistogram::try_new(vec![0, 100], vec![0, delta_count], vec![0, delta_bytes])
+                .unwrap();
+        assert_result_error_with_message(base.try_apply_delta(&delta), "would overflow");
+    }
+
     // ===== Serde =====
 
     #[test]
