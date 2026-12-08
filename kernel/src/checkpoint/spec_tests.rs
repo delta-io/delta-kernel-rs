@@ -322,28 +322,19 @@ fn checkpoint_kernel_cannot_read_correctly_fails_discovery(
     assert!(snapshot.cached_checkpoint_info().is_none());
 }
 
-// TODO(#4048): Kernel trusts a stale `_last_checkpoint` schema for a replaced classic-named
-// checkpoint, so it hides the sidecars and reports V1. Remove the `ignore` once that is fixed.
 #[rstest]
-#[case::classic_v2_sidecars(Naming::Classic, Contents::V2Sidecars, V2, 2)]
-#[case::classic_v2_inline(Naming::Classic, Contents::V2Inline, V2, 2)]
-#[ignore = "TODO(#4048): stale `_last_checkpoint` schema hides a replaced checkpoint's sidecars"]
-fn stale_last_checkpoint_schema_is_ignored(
-    #[case] naming: Naming,
-    #[case] contents: Contents,
-    #[case] expected: SelectedCheckpointType,
-    #[case] files: usize,
-) {
-    // Given a `_last_checkpoint` schema that omits checkpointMetadata and sidecar, as an earlier
-    // V1 file with the same name would have had.
-    let v2_feature = naming != Naming::MultiPart;
-    let store = write_table(v2_feature, naming, contents, true);
+#[case::sidecars(Contents::V2Sidecars)]
+#[case::inline(Contents::V2Inline)]
+fn classic_v2_checkpoint_with_stale_v1_schema_scans_all_files(#[case] contents: Contents) {
+    // GIVEN: Two live files and a V1 hint for the same version and filename as the V2 checkpoint.
+    let store = write_table(true, Naming::Classic, contents, true);
     let (engine, snapshot) = load(&store);
-    // When the type is looked up and the table is scanned.
+    // WHEN: An ordinary scan runs before checkpoint type discovery.
+    let files = scanned_files(&snapshot, &engine);
     let checkpoint_type = snapshot.reader().get_checkpoint_type(&engine).unwrap();
-    // Then the checkpoint's own contents decide, and no sidecar files are skipped.
-    assert_eq!(checkpoint_type, Some(expected));
-    assert_eq!(scanned_files(&snapshot, &engine), files);
+    // THEN: Replay finds both files and discovery recognizes the V2 layout.
+    assert_eq!(files, 2);
+    assert_eq!(checkpoint_type, Some(V2));
 }
 
 #[test]
