@@ -63,6 +63,7 @@ mod declarative;
 mod domain_metadata;
 mod exec_mode;
 mod imperative;
+pub(crate) use imperative::NEW_DELETION_VECTOR_NAME;
 mod operation;
 pub(crate) use operation::CommitOperation;
 pub use operation::UpdateTableOperation;

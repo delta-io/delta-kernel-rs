@@ -28,8 +28,8 @@ use crate::actions::{
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::actions::{LAST_MANIFEST_COMMIT_FIELD, LastManifestCommit};
 use crate::crc::{
-    Crc, CrcDelta, FileSizeHistogram, FileStatsDelta, FileStatsPolicy, read_crc_file_or_none,
-    size_to_u64,
+    Crc, CrcDelta, FileDeletionVector, FileSizeHistogram, FileStatsDelta, FileStatsPolicy,
+    read_crc_file_or_none, size_to_u64,
 };
 use crate::engine_data::{GetData, TypedGetData as _};
 use crate::metrics::{ProtocolMetadataSource, SnapshotLoadMetricContext};
@@ -42,15 +42,21 @@ use crate::snapshot::IncrementalReplay;
 use crate::utils::require;
 use crate::{Engine, FileMeta, KernelError, KernelResult, RowVisitor, Version};
 
+// Deletion-vector descriptor leaves are required, but are read as nullable so that a malformed
+// descriptor makes the deletion-vector totals unknown instead of failing the replay.
 static REPLAY_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
-    // size is the only Add leaf the visitor reads, and it is required, so its presence marks
-    // an Add row.
-    nullable ADD_NAME: { not_null "size": LONG },
+    // size is required, so its presence marks an Add row.
+    nullable ADD_NAME: {
+        not_null "size": LONG,
+        nullable "deletionVector": { nullable "storageType": STRING, nullable "cardinality": LONG },
+    },
     // remove.size is optional, so we read remove.path (required) to know a row is a Remove
     // before reading its size.
     nullable REMOVE_NAME: {
         not_null "path": STRING,
         nullable "size": LONG,
+        nullable "extendedFileMetadata": BOOLEAN,
+        nullable "deletionVector": { nullable "storageType": STRING, nullable "cardinality": LONG },
     },
     (&PROTOCOL_FIELD),
     (&METADATA_FIELD),
@@ -346,20 +352,11 @@ struct CrcReplayAccumulator {
 impl CrcReplayAccumulator {
     fn new(seed_histogram: Option<FileSizeHistogram>) -> Self {
         Self {
-            current_commit_adds: Some(FileStatsDelta {
-                net_histogram: seed_histogram.clone(),
-                ..Default::default()
-            }),
-            current_commit_removes: Some(FileStatsDelta {
-                net_histogram: seed_histogram.clone(),
-                ..Default::default()
-            }),
+            current_commit_adds: Some(FileStatsDelta::empty(seed_histogram.clone())),
+            current_commit_removes: Some(FileStatsDelta::empty(seed_histogram.clone())),
             delta: CrcDelta {
                 is_incremental_safe: true,
-                file_stats: FileStatsDelta {
-                    net_histogram: seed_histogram,
-                    ..Default::default()
-                },
+                file_stats: FileStatsDelta::empty(seed_histogram),
                 ..Default::default()
             },
             is_first_commit: true,
@@ -429,9 +426,8 @@ impl CrcReplayAccumulator {
             &mut self.current_commit_removes,
         ] {
             stats
-                .get_or_insert_with(|| FileStatsDelta {
-                    net_histogram: self.delta.file_stats.net_histogram.clone(),
-                    ..Default::default()
+                .get_or_insert_with(|| {
+                    FileStatsDelta::empty(self.delta.file_stats.net_histogram.clone())
                 })
                 .clear();
         }
@@ -495,6 +491,16 @@ impl CrcReplayAccumulator {
         Ok(())
     }
 
+    /// Records the deletion vector of the Add passed to the preceding [`Self::on_add`].
+    fn on_add_deletion_vector(&mut self, deletion_vector: FileDeletionVector) {
+        if !self.delta.is_incremental_safe {
+            return;
+        }
+        if let Some(fs) = self.current_commit_adds.as_mut() {
+            fs.record_deletion_vector(deletion_vector, false);
+        }
+    }
+
     /// A missing size makes counted removes unsafe; excluded DV tombstones need no size.
     fn on_remove(&mut self, path: &str, size: Option<i64>) -> KernelResult<()> {
         self.current_commit_saw_file_action = true;
@@ -525,6 +531,16 @@ impl CrcReplayAccumulator {
             }
         }
         Ok(())
+    }
+
+    /// Records the deletion vector of the Remove passed to the preceding [`Self::on_remove`].
+    fn on_remove_deletion_vector(&mut self, deletion_vector: FileDeletionVector) {
+        if !self.delta.is_incremental_safe {
+            return;
+        }
+        if let Some(fs) = self.current_commit_removes.as_mut() {
+            fs.record_deletion_vector(deletion_vector, true);
+        }
     }
 
     /// Tombstones (`removed=true`) are kept in the delta; [`Crc::apply`] consumes them as
@@ -558,6 +574,15 @@ impl CrcReplayAccumulator {
         // `add.size` (required) marks an Add row.
         if let Some(size) = shared[SHARED_COL_ADD_SIZE].get_opt(i, "add.size")? {
             self.on_add(size)?;
+            let storage_type: Option<&str> = shared[SHARED_COL_ADD_DV_STORAGE_TYPE]
+                .get_opt(i, "add.deletionVector.storageType")?;
+            let cardinality: Option<i64> = shared[SHARED_COL_ADD_DV_CARDINALITY]
+                .get_opt(i, "add.deletionVector.cardinality")?;
+            // An Add is a complete file entry, so a missing descriptor means no deletion vector.
+            self.on_add_deletion_vector(FileDeletionVector::from_descriptor_leaves(
+                storage_type,
+                cardinality,
+            ));
         }
         if let Some(domain) = shared[SHARED_COL_DM_DOMAIN].get_opt(i, "domainMetadata.domain")? {
             let configuration: String =
@@ -598,9 +623,11 @@ const SHARED_COL_DM_REMOVED: usize = 3;
 const SHARED_COL_TXN_APP_ID: usize = 4;
 const SHARED_COL_TXN_VERSION: usize = 5;
 const SHARED_COL_TXN_LAST_UPDATED: usize = 6;
+const SHARED_COL_ADD_DV_STORAGE_TYPE: usize = 7;
+const SHARED_COL_ADD_DV_CARDINALITY: usize = 8;
 /// The single-leaf shared columns end here; the protocol and metadata leaves follow them in the
 /// shared slice.
-const N_SHARED_SINGLE_LEAF_COLS: usize = SHARED_COL_TXN_LAST_UPDATED + 1;
+const N_SHARED_SINGLE_LEAF_COLS: usize = SHARED_COL_ADD_DV_CARDINALITY + 1;
 
 /// The columns every source carries (add file, domain metadata, set transaction), in the order
 /// [`CrcReplayAccumulator::apply_shared_columns`] assumes. Each visitor appends these to its
@@ -617,6 +644,14 @@ fn shared_columns() -> Vec<(DataType, ColumnName)> {
         (DataType::STRING, column_name!("txn.appId")),
         (DataType::LONG, column_name!("txn.version")),
         (DataType::LONG, column_name!("txn.lastUpdated")),
+        (
+            DataType::STRING,
+            column_name!("add.deletionVector.storageType"),
+        ),
+        (
+            DataType::LONG,
+            column_name!("add.deletionVector.cardinality"),
+        ),
     ]
 }
 
@@ -665,15 +700,18 @@ const COL_OP: usize = 1;
 const COL_ICT: usize = 2;
 const COL_REMOVE_PATH: usize = 3;
 const COL_REMOVE_SIZE: usize = 4;
+const COL_REMOVE_EXTENDED_FILE_METADATA: usize = 5;
+const COL_REMOVE_DV_STORAGE_TYPE: usize = 6;
+const COL_REMOVE_DV_CARDINALITY: usize = 7;
 #[cfg(feature = "adaptive-metadata-in-dev")]
-const COL_LMC_VERSION: usize = 5;
+const COL_LMC_VERSION: usize = 8;
 #[cfg(feature = "adaptive-metadata-in-dev")]
-const COL_LMC_CONTENT_ROOT_VERSION: usize = 6;
+const COL_LMC_CONTENT_ROOT_VERSION: usize = 9;
 /// Source-specific columns end here; the shared columns follow.
 #[cfg(feature = "adaptive-metadata-in-dev")]
 const N_CRC_SPECIFIC_COLS: usize = COL_LMC_CONTENT_ROOT_VERSION + 1;
 #[cfg(not(feature = "adaptive-metadata-in-dev"))]
-const N_CRC_SPECIFIC_COLS: usize = COL_REMOVE_SIZE + 1;
+const N_CRC_SPECIFIC_COLS: usize = COL_REMOVE_DV_CARDINALITY + 1;
 const N_FIXED_COLS: usize = N_CRC_SPECIFIC_COLS + N_SHARED_SINGLE_LEAF_COLS;
 
 /// Thin shim that pulls leaf values from `getters` and forwards them to the accumulator's
@@ -691,6 +729,18 @@ impl RowVisitor for CommitCrcVisitor<'_> {
                 (DataType::LONG, column_name!("commitInfo.inCommitTimestamp")),
                 (DataType::STRING, column_name!("remove.path")),
                 (DataType::LONG, column_name!("remove.size")),
+                (
+                    DataType::BOOLEAN,
+                    column_name!("remove.extendedFileMetadata"),
+                ),
+                (
+                    DataType::STRING,
+                    column_name!("remove.deletionVector.storageType"),
+                ),
+                (
+                    DataType::LONG,
+                    column_name!("remove.deletionVector.cardinality"),
+                ),
             ];
             #[cfg(feature = "adaptive-metadata-in-dev")]
             fixed.extend([
@@ -744,6 +794,8 @@ impl RowVisitor for CommitCrcVisitor<'_> {
                 let remove_size: Option<i64> =
                     getters[COL_REMOVE_SIZE].get_opt(i, "remove.size")?;
                 self.acc.on_remove(&path, remove_size)?;
+                self.acc
+                    .on_remove_deletion_vector(remove_deletion_vector(i, getters)?);
             }
 
             self.acc
@@ -753,16 +805,42 @@ impl RowVisitor for CommitCrcVisitor<'_> {
     }
 }
 
+/// Classifies the deletion vector of the Remove in row `i`. Writers may omit file details from a
+/// Remove unless it sets `extendedFileMetadata`, so a Remove without a descriptor is known to have
+/// no deletion vector only when that flag is true.
+fn remove_deletion_vector<'a>(
+    i: usize,
+    getters: &[&'a dyn GetData<'a>],
+) -> KernelResult<FileDeletionVector> {
+    let storage_type: Option<&str> =
+        getters[COL_REMOVE_DV_STORAGE_TYPE].get_opt(i, "remove.deletionVector.storageType")?;
+    let cardinality: Option<i64> =
+        getters[COL_REMOVE_DV_CARDINALITY].get_opt(i, "remove.deletionVector.cardinality")?;
+    let extended_file_metadata: Option<bool> =
+        getters[COL_REMOVE_EXTENDED_FILE_METADATA].get_opt(i, "remove.extendedFileMetadata")?;
+    Ok(
+        match FileDeletionVector::from_descriptor_leaves(storage_type, cardinality) {
+            FileDeletionVector::Absent if extended_file_metadata != Some(true) => {
+                FileDeletionVector::Unknown
+            }
+            deletion_vector => deletion_vector,
+        },
+    )
+}
+
 // ============================================================================
 // Checkpoint base construction
 // ============================================================================
 
 /// Action schema for reading a checkpoint into a base [`Crc`], projecting only the leaves the
-/// accumulator needs. `add.size` is the only Add leaf read, and it is required, so its presence
-/// marks an Add row (a checkpoint Add missing `size` errors at read time). A checkpoint has no
-/// `remove` or `commitInfo` to project.
+/// accumulator needs. `add.size` is required, so its presence marks an Add row (a checkpoint Add
+/// missing `size` errors at read time). The deletion-vector leaves are read as nullable for the
+/// same reason as in [`REPLAY_SCHEMA`]. A checkpoint has no `remove` or `commitInfo` to project.
 static CHECKPOINT_CRC_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
-    nullable ADD_NAME: { not_null "size": LONG },
+    nullable ADD_NAME: {
+        not_null "size": LONG,
+        nullable "deletionVector": { nullable "storageType": STRING, nullable "cardinality": LONG },
+    },
     (&PROTOCOL_FIELD),
     (&METADATA_FIELD),
     (&SET_TRANSACTION_FIELD),
