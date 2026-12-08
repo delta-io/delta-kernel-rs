@@ -1,5 +1,9 @@
 //! File-scan plans decoded into Arrow through raw connector I/O.
 
+mod ranges;
+
+use ranges::{READ_SIZE, RangeFile};
+use std::ops::Range;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -25,8 +29,8 @@ use crate::{EngineData, FileMeta, KernelError, KernelResult, KernelResultIterato
 /// I/O errors are produced when the corresponding file is consumed. General relational plans are
 /// unsupported and are never forwarded to the connector.
 ///
-/// The I/O delegate must return one byte result for each requested file slice. Scans request whole
-/// files, one at a time. The returned data owns its buffers independently of the connector.
+/// The I/O delegate must return one byte result for each requested file slice. Scans request small files in full
+/// and use bounded byte ranges for larger files. The returned data owns its buffers independently of the connector.
 pub struct ArrowFilePlanExecutor {
     io: Arc<dyn PlanExecutor>,
 }
@@ -82,20 +86,39 @@ impl ArrowFilePlanExecutor {
         let data = files
             .into_iter()
             .map(move |file| {
-                let bytes = read_file(io.as_ref(), &file.meta)?;
+                let range_file = RangeFile {
+                    io: io.clone(),
+                    meta: file.meta.clone(),
+                };
+                let location = file.meta.location.to_string();
+                let small = file.meta.size <= READ_SIZE;
+                let whole = || read_file(io.as_ref(), &file.meta, None);
                 let batches: Box<dyn KernelResultIterator<ArrowEngineData>> = if parquet {
-                    Box::new(parquet_batches(
-                        bytes,
-                        read_schema.clone(),
-                        None,
-                        file.meta.location.to_string(),
-                    )?)
+                    if small {
+                        Box::new(parquet_batches(
+                            whole()?,
+                            read_schema.clone(),
+                            None,
+                            location,
+                        )?)
+                    } else {
+                        Box::new(parquet_batches(
+                            range_file,
+                            read_schema.clone(),
+                            None,
+                            location,
+                        )?)
+                    }
                 } else {
                     let context = match &mut json_context {
                         Some(context) => context,
                         slot @ None => slot.insert(JsonReadContext::try_new(&read_schema)?),
                     };
-                    Box::new(context.read_file(bytes, file.meta.location.to_string())?)
+                    if small {
+                        Box::new(context.read_file(whole()?, location)?)
+                    } else {
+                        Box::new(context.read_stream(range_file.stream(0), location)?)
+                    }
                 };
                 let schema = schema.clone();
                 let output_schema = output_schema.clone();
@@ -124,8 +147,15 @@ impl PlanExecutor for ArrowFilePlanExecutor {
         match operation {
             Operation::QueryPlan(plan) => self.execute_query(plan),
             Operation::IoOperation(IoOperation::ParquetFooter { file }) => {
-                let data = read_file(self.io.as_ref(), &file)?;
-                Ok(PlanResult::ParquetFooter(parquet_footer(data)?))
+                let footer = if file.size <= READ_SIZE {
+                    parquet_footer(read_file(self.io.as_ref(), &file, None)?)?
+                } else {
+                    parquet_footer(RangeFile {
+                        io: self.io.clone(),
+                        meta: file,
+                    })?
+                };
+                Ok(PlanResult::ParquetFooter(footer))
             }
             operation @ Operation::IoOperation(_) => self.io.execute_op(operation),
         }
@@ -136,11 +166,15 @@ impl PlanExecutor for ArrowFilePlanExecutor {
     }
 }
 
-fn read_file(io: &dyn PlanExecutor, file: &FileMeta) -> KernelResult<Bytes> {
+fn read_file(
+    io: &dyn PlanExecutor,
+    file: &FileMeta,
+    range: Option<Range<u64>>,
+) -> KernelResult<Bytes> {
     let mut input = io
         .execute_op(Operation::IoOperation(IoOperation::read_bytes(vec![(
             file.location.clone(),
-            None,
+            range,
         )])))?
         .into_bytes()?;
     let bytes = input
