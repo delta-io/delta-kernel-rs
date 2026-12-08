@@ -303,7 +303,6 @@ impl CheckpointStatistics {
             checksum: None,
             tags: None,
             v2_checkpoint: None,
-            #[cfg(feature = "adaptive-metadata-in-dev")]
             checkpoint_type: None,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             amt_checkpoint: None,
