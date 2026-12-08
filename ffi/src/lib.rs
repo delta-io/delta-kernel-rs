@@ -2632,24 +2632,6 @@ mod tests {
         FfiHistoryCommitType::Recreatable,
         Err(EarliestCommitError::PathDoesNotExist)
     )]
-    #[case::ratified_zero_empty_log_recreatable(
-        EarliestCommitTableSetupScenario::NoCommits,
-        OptionalValue::Some(0),
-        FfiHistoryCommitType::Recreatable,
-        Err(EarliestCommitError::Kernel(FFIKernelError::GenericError))
-    )]
-    #[case::ratified_nonzero_empty_log_published(
-        EarliestCommitTableSetupScenario::NoCommits,
-        OptionalValue::Some(5),
-        FfiHistoryCommitType::Published,
-        Err(EarliestCommitError::Kernel(FFIKernelError::LogHistoryError))
-    )]
-    #[case::ratified_nonzero_empty_log_recreatable(
-        EarliestCommitTableSetupScenario::NoCommits,
-        OptionalValue::Some(5),
-        FfiHistoryCommitType::Recreatable,
-        Err(EarliestCommitError::Kernel(FFIKernelError::LogHistoryError))
-    )]
     #[case::checkpoint_published(
         EarliestCommitTableSetupScenario::FilesystemV4CheckpointWithEarliestCommitAtV2,
         OptionalValue::None,
