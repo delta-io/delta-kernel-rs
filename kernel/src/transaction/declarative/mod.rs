@@ -219,6 +219,7 @@ impl<S> Transaction<S, Declarative> {
             checks.push(Box::new(AppendOnlyCheck));
         }
 
+        // TODO(#4391): Require file-level statistics for clustered tables even without keys.
         if self.effective_table_config.requires_stats_num_records()
             || self
                 .effective_table_config

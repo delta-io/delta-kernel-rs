@@ -672,7 +672,7 @@ mod tests {
         LOG_RETENTION_DURATION,
     };
     use crate::transaction::create_table::create_table;
-    use crate::transaction::test_utils::{TransactionTestHelper, txn_modes};
+    use crate::transaction::test_utils::{TransactionTestHelper, test_all_txn_modes};
     use crate::transaction::{SchemaOperation, UpdateTableOperation};
     use crate::unit_test_utils::{copy_test_table, load_test_table, test_schema_flat};
     use crate::{Engine, Error, KernelError, Result, SnapshotRef};
@@ -1726,7 +1726,7 @@ mod tests {
         Ok(())
     }
 
-    #[apply(txn_modes)]
+    #[apply(test_all_txn_modes)]
     fn alter_table_build_requires_data_change_false(
         helper: impl TransactionTestHelper,
         #[values(false, true)] data_change: bool,
@@ -1759,7 +1759,7 @@ mod tests {
         Ok(())
     }
 
-    #[apply(txn_modes)]
+    #[apply(test_all_txn_modes)]
     fn alter_table_commit_rejects_invalid_internal_data_change(
         helper: impl TransactionTestHelper,
     ) -> Result<()> {

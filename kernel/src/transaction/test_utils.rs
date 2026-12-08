@@ -1,7 +1,7 @@
 //! Execution-mode adapters and committers for shared transaction unit tests.
 //!
-//! Apply `txn_modes` to a test with a `helper: impl TransactionTestHelper` argument. Keep its
-//! state alive from staging through commit so declarative inputs remain available.
+//! Apply `test_all_txn_modes` to a test with a `helper: impl TransactionTestHelper` argument. Keep
+//! its state alive from staging through commit so declarative inputs remain available.
 
 use std::backtrace::Backtrace;
 use std::sync::Arc;
@@ -243,7 +243,7 @@ impl TestTransactionType for UpdateTable {
 #[cfg(feature = "declarative-plans")]
 #[template]
 #[rstest]
-fn txn_modes(
+fn test_all_txn_modes(
     #[values(
         crate::transaction::Imperative::default(),
         crate::transaction::Declarative::default()
@@ -255,7 +255,7 @@ fn txn_modes(
 #[cfg(not(feature = "declarative-plans"))]
 #[template]
 #[rstest]
-fn txn_modes(
+fn test_all_txn_modes(
     #[values(crate::transaction::Imperative::default())] helper: impl TransactionTestHelper,
 ) {
 }

@@ -1707,7 +1707,7 @@ mod tests {
     use crate::transaction::exec_mode::StagedDataChanges;
     use crate::transaction::test_utils::{
         FailingCommitter, TransactionTestHelper, add_dummy_file as stage_dummy_file,
-        dummy_add_file, txn_modes,
+        dummy_add_file, test_all_txn_modes,
     };
     use crate::unit_test_utils::{
         CapturingReporter, MockProtocolBuilder, MockTableConfigurationBuilder,
@@ -2122,7 +2122,7 @@ mod tests {
         Ok(())
     }
 
-    #[apply(txn_modes)]
+    #[apply(test_all_txn_modes)]
     fn schema_changes_are_applied_once_and_persisted_on_commit(
         helper: impl TransactionTestHelper,
     ) -> Result<()> {
@@ -2161,7 +2161,7 @@ mod tests {
         Ok(())
     }
 
-    #[apply(txn_modes)]
+    #[apply(test_all_txn_modes)]
     fn schema_set_nullable_is_persisted_on_commit(
         helper: impl TransactionTestHelper,
     ) -> Result<()> {
@@ -2196,7 +2196,7 @@ mod tests {
         Ok(())
     }
 
-    #[apply(txn_modes)]
+    #[apply(test_all_txn_modes)]
     fn schema_add_struct_then_nested_field_is_persisted_on_commit(
         helper: impl TransactionTestHelper,
     ) -> Result<()> {
@@ -2231,7 +2231,7 @@ mod tests {
         Ok(())
     }
 
-    #[apply(txn_modes)]
+    #[apply(test_all_txn_modes)]
     fn schema_changes_can_precede_staged_data_in_the_same_commit(
         helper: impl TransactionTestHelper,
     ) -> Result<()> {
@@ -2989,7 +2989,7 @@ mod tests {
         Ok(())
     }
 
-    #[apply(txn_modes)]
+    #[apply(test_all_txn_modes)]
     #[case::create_with_update_operation(
         true,
         CommitOperation::UpdateTable(UpdateTableOperation::Write),
@@ -3062,7 +3062,7 @@ mod tests {
         Ok(())
     }
 
-    #[apply(txn_modes)]
+    #[apply(test_all_txn_modes)]
     fn test_validate_blind_append_success(helper: impl TransactionTestHelper) -> Result<()> {
         let state = helper.new_state(None);
         let (_engine, mut txn, _tempdir) = create_existing_table_txn_in_mode(
@@ -3075,7 +3075,7 @@ mod tests {
         Ok(())
     }
 
-    #[apply(txn_modes)]
+    #[apply(test_all_txn_modes)]
     fn test_validate_blind_append_requires_adds(helper: impl TransactionTestHelper) -> Result<()> {
         let (_engine, txn, _tempdir) = create_existing_table_txn_in_mode(
             &helper,
@@ -3090,7 +3090,7 @@ mod tests {
         Ok(())
     }
 
-    #[apply(txn_modes)]
+    #[apply(test_all_txn_modes)]
     fn test_validate_blind_append_requires_data_change(
         helper: impl TransactionTestHelper,
     ) -> Result<()> {
@@ -3111,7 +3111,7 @@ mod tests {
         Ok(())
     }
 
-    #[apply(txn_modes)]
+    #[apply(test_all_txn_modes)]
     fn test_validate_blind_append_rejects_removes(
         helper: impl TransactionTestHelper,
     ) -> Result<()> {
@@ -3166,7 +3166,7 @@ mod tests {
         Ok(())
     }
 
-    #[apply(txn_modes)]
+    #[apply(test_all_txn_modes)]
     fn test_validate_blind_append_rejects_create_table(
         helper: impl TransactionTestHelper,
     ) -> Result<()> {
@@ -3206,7 +3206,7 @@ mod tests {
         Ok(())
     }
 
-    #[apply(txn_modes)]
+    #[apply(test_all_txn_modes)]
     fn test_blind_append_commit_rejects_no_adds(helper: impl TransactionTestHelper) -> Result<()> {
         let state = helper.new_state(None);
         let (_engine, txn, _tempdir) = create_existing_table_txn_in_mode(
@@ -3226,7 +3226,7 @@ mod tests {
         Ok(())
     }
 
-    #[apply(txn_modes)]
+    #[apply(test_all_txn_modes)]
     fn test_blind_append_commit_success(helper: impl TransactionTestHelper) -> Result<()> {
         let state = helper.new_state(None);
         let (engine, mut txn, _tempdir) = create_existing_table_txn_in_mode(
@@ -3246,7 +3246,7 @@ mod tests {
     // kernel/tests/features/dv.rs and kernel/tests/write/remove_dv.rs, which exercise
     // the full deletion vector write workflow including the DvMatchVisitor logic.
 
-    #[apply(txn_modes)]
+    #[apply(test_all_txn_modes)]
     fn test_commit_io_error_returns_retryable_transaction(
         helper: impl TransactionTestHelper,
         #[values(false, true)] with_backtrace: bool,
@@ -3540,7 +3540,7 @@ mod tests {
         Ok(())
     }
 
-    #[apply(txn_modes)]
+    #[apply(test_all_txn_modes)]
     fn disallow_catalog_committer_for_non_catalog_managed_table(
         helper: impl TransactionTestHelper,
     ) {
@@ -3579,7 +3579,7 @@ mod tests {
         ));
     }
 
-    #[apply(txn_modes)]
+    #[apply(test_all_txn_modes)]
     fn disallow_catalog_committer_for_non_catalog_managed_create_table(
         helper: impl TransactionTestHelper,
     ) {
@@ -3604,11 +3604,11 @@ mod tests {
         ));
     }
 
-    struct CapturingCommitter {
+    struct ICTCapturingCommitter {
         captured: Arc<Mutex<Option<i64>>>,
     }
 
-    impl CapturingCommitter {
+    impl ICTCapturingCommitter {
         fn new() -> (Self, Arc<Mutex<Option<i64>>>) {
             let captured = Arc::new(Mutex::new(None));
             (
@@ -3620,7 +3620,7 @@ mod tests {
         }
     }
 
-    impl Committer for CapturingCommitter {
+    impl Committer for ICTCapturingCommitter {
         fn commit(
             &self,
             _engine: &dyn Engine,
@@ -3656,7 +3656,7 @@ mod tests {
         }
     }
 
-    #[apply(txn_modes)]
+    #[apply(test_all_txn_modes)]
     fn test_commit_metadata_receives_ict_not_wall_time(
         helper: impl TransactionTestHelper,
     ) -> Result<()> {
@@ -3715,7 +3715,7 @@ mod tests {
         let prev_ict = snapshot.reader().get_in_commit_timestamp(&engine)?;
         assert_eq!(prev_ict, Some(future_ict));
 
-        let (committer, captured_ts) = CapturingCommitter::new();
+        let (committer, captured_ts) = ICTCapturingCommitter::new();
         let mut txn = helper.build_txn(
             snapshot.update_table(UpdateTableOperation::Write, "test-engine", true),
             &engine,
@@ -3743,7 +3743,7 @@ mod tests {
         Ok(())
     }
 
-    #[apply(txn_modes)]
+    #[apply(test_all_txn_modes)]
     #[case::conflict(Ok(CommitResponse::Conflict { version: 1 }))]
     #[case::retryable(Err(KernelError::IOError(std::io::Error::other("submission failed"))))]
     #[case::terminal(Err(KernelError::generic("submission failed")))]
@@ -3821,7 +3821,7 @@ mod tests {
         Ok(())
     }
 
-    #[apply(txn_modes)]
+    #[apply(test_all_txn_modes)]
     fn empty_update_conflicts_without_overwriting_existing_commit(
         helper: impl TransactionTestHelper,
     ) -> Result<()> {
@@ -3866,7 +3866,7 @@ mod tests {
         Ok(())
     }
 
-    #[apply(txn_modes)]
+    #[apply(test_all_txn_modes)]
     #[case::io(false)]
     #[case::backtraced_io(true)]
     fn retryable_error_retains_staged_inputs(
@@ -3920,7 +3920,7 @@ mod tests {
         Ok(())
     }
 
-    #[apply(txn_modes)]
+    #[apply(test_all_txn_modes)]
     fn submission_errors_are_terminal(helper: impl TransactionTestHelper) -> Result<()> {
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let engine = SyncEngine::new();
@@ -3948,7 +3948,7 @@ mod tests {
         Ok(())
     }
 
-    #[apply(txn_modes)]
+    #[apply(test_all_txn_modes)]
     #[case::intent(true, "Blind append is not supported for create-table transactions")]
     #[case::file_action(false, "size")]
     fn preparation_errors_never_submit(

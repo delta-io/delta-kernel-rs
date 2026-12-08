@@ -361,6 +361,7 @@ impl SyncPlanExecutor {
         overwrite: bool,
     ) -> KernelResult<RecordBatch> {
         put_bytes(self.storage.store(), file_path, bytes, overwrite)?;
+        // TODO(#3070): Preserve write success when the following HEAD fails.
         let meta = self.storage.head(file_path)?;
         let size = i64::try_from(meta.size)
             .map_err(|_| KernelError::generic("Written file size exceeds LONG range"))?;
