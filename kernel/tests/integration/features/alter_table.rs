@@ -1584,6 +1584,59 @@ async fn alter_on_concurrent_identity_column_table(
     Ok(())
 }
 
+/// The CIC acknowledgement gate on an existing table: the transaction built from the loaded
+/// snapshot reports the CIC column, and `write_state()` fails until the connector acknowledges it.
+#[cfg(feature = "concurrent-identity-columns-in-dev")]
+#[tokio::test]
+async fn write_to_concurrent_identity_column_table_requires_ack() -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let engine = engine.as_ref();
+    let snapshot = create_concurrent_identity_column_table(&table_path, engine, &[])?;
+    let mut txn = snapshot
+        .update_table(UpdateTableOperation::Write, "test-engine", true)
+        .build(engine, Box::new(TestCatalogCommitter))?;
+
+    let reported: Vec<String> = txn.concurrent_identity_columns()?.into_keys().collect();
+    assert_eq!(reported, ["id"]);
+    let err = txn.write_state().unwrap_err().to_string();
+    assert!(
+        err.contains("ack_concurrent_identity_columns"),
+        "unexpected error: {err}"
+    );
+    txn.ack_concurrent_identity_columns();
+    txn.write_state()?;
+    Ok(())
+}
+
+/// Negative control for the CIC acknowledgement gate: a plain table needs no acknowledgement, and
+/// ALTER cannot introduce a `sequenceId` on it.
+#[cfg(feature = "concurrent-identity-columns-in-dev")]
+#[tokio::test]
+async fn plain_table_needs_no_cic_ack_and_rejects_added_cic() -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let engine = engine.as_ref();
+    let snapshot = create_table_and_load_snapshot(&table_path, simple_schema(), engine, &[])?;
+
+    let txn = snapshot
+        .clone()
+        .update_table(UpdateTableOperation::Write, "test-engine", true)
+        .build(engine, committer())?;
+    assert!(txn.concurrent_identity_columns()?.is_empty());
+    txn.write_state()?;
+
+    let err = snapshot
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .add_column(nullable_concurrent_identity_column("new_id", "seq-new"))
+        .build(engine, committer())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("metadata annotation 'delta.identity."),
+        "unexpected error: {err}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn set_nullable_nonexistent_column_fails() -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;

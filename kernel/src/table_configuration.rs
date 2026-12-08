@@ -325,8 +325,9 @@ pub(crate) struct TableConfiguration {
     /// Whether any field in the logical schema declares a column default.
     has_column_with_default: bool,
     /// Whether the logical schema has a top-level field that carries a `sequenceId`, computed from
-    /// the columns alone. Kernel then rejects data writes. On a table without
-    /// `concurrentIdentityColumns`, a `sequenceId` already fails the write support check.
+    /// the columns alone. Data writes then require `Transaction::ack_concurrent_identity_columns`.
+    /// On a table without `concurrentIdentityColumns`, a `sequenceId` already fails the write
+    /// support check.
     #[cfg(feature = "concurrent-identity-columns-in-dev")]
     has_concurrent_identity_column: bool,
     /// Physical schema, materialized only for operations that request it.

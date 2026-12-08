@@ -709,8 +709,8 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     ///
     /// Returns an error if the table has an empty or unsupported schema, if the table declares
     /// column defaults, CHECK constraints, or generated columns that the connector has not
-    /// acknowledged, or if the table has Concurrent Identity Columns (writing data to them is not
-    /// yet supported) that the connector has not acknowledged.
+    /// acknowledged, or if the table has Concurrent Identity Columns that the connector has not
+    /// acknowledged.
     pub fn write_state(&self) -> KernelResult<Arc<WriteState>> {
         self.ensure_schema_non_empty_for_write_state()?;
         self.ensure_column_defaults_acknowledged()?;
@@ -1114,7 +1114,6 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
 
     /// Rejects data writes when the table has a Concurrent Identity Column and the connector
     /// has not acknowledged filling it.
-    // TODO(#3586): surface the CIC columns to the connector instead of rejecting.
     #[cfg(feature = "concurrent-identity-columns-in-dev")]
     fn ensure_concurrent_identity_columns_acknowledged(&self) -> KernelResult<()> {
         require!(
@@ -1766,7 +1765,7 @@ mod tests {
     use crate::scan::state_info::tests::RowTrackingState;
     use crate::schema::{ArrayType, MapType, StructType, column_name, schema, schema_ref};
     #[cfg(feature = "concurrent-identity-columns-in-dev")]
-    use crate::schema::{ColumnMetadataKey, MetadataValue, concurrent_identity_column};
+    use crate::schema::{classic_identity_column, concurrent_identity_column};
     use crate::table_features::{ColumnMappingMode, TableFeature};
     use crate::table_properties::{ENABLE_CHANGE_DATA_FEED, ENABLE_ROW_TRACKING};
     use crate::transaction::create_table::create_table;
@@ -2501,8 +2500,13 @@ mod tests {
         assert_eq!(cols.len(), 1);
         let id = &cols["id"];
         assert_eq!(
-            (id.sequence_id(), id.start(), id.step()),
-            ("seq-abc", 10, 5)
+            (
+                id.sequence_id(),
+                id.start(),
+                id.step(),
+                id.allow_explicit_insert()
+            ),
+            ("seq-abc", 10, 5, false)
         );
         drop(cols);
 
@@ -2513,6 +2517,10 @@ mod tests {
         txn.ack_concurrent_identity_columns();
         txn.write_state().unwrap();
 
+        // Once acknowledged, staged adds pass commit validation.
+        add_dummy_file(&mut txn);
+        txn.validate_commit().unwrap();
+
         // A connector that bypasses `write_state` and stages adds directly is rejected at commit.
         let mut txn = create_cic_table(fields, true, DataLayout::None).unwrap();
         add_dummy_file(&mut txn);
@@ -2522,30 +2530,16 @@ mod tests {
         );
     }
 
-    // A classic identity column: `start`/`step`, no `sequenceId`, optionally a high-water mark.
+    // Negative control: a table without Concurrent Identity Columns needs no acknowledgement.
     #[cfg(feature = "concurrent-identity-columns-in-dev")]
-    fn classic_identity_field(high_water_mark: Option<i64>) -> StructField {
-        let field = StructField::not_null("legacy_id", DataType::LONG).with_metadata([
-            (
-                ColumnMetadataKey::IdentityStart.as_ref(),
-                MetadataValue::Number(1),
-            ),
-            (
-                ColumnMetadataKey::IdentityStep.as_ref(),
-                MetadataValue::Number(1),
-            ),
-            (
-                ColumnMetadataKey::IdentityAllowExplicitInsert.as_ref(),
-                MetadataValue::Boolean(false),
-            ),
-        ]);
-        match high_water_mark {
-            Some(hwm) => field.add_metadata([(
-                ColumnMetadataKey::IdentityHighWaterMark.as_ref(),
-                MetadataValue::Number(hwm),
-            )]),
-            None => field,
-        }
+    #[test]
+    fn data_writes_without_concurrent_identity_columns_need_no_ack() {
+        let fields = vec![StructField::nullable("v", DataType::STRING)];
+        let mut txn = create_cic_table(fields, true, DataLayout::None).unwrap();
+        assert!(txn.concurrent_identity_columns().unwrap().is_empty());
+        txn.write_state().unwrap();
+        add_dummy_file(&mut txn);
+        txn.validate_commit().unwrap();
     }
 
     // CREATE validates the configuration it is about to commit, so it never commits a CIC table
@@ -2553,13 +2547,13 @@ mod tests {
     #[cfg(feature = "concurrent-identity-columns-in-dev")]
     #[rstest]
     #[case::classic_without_high_water_mark(
-        vec![concurrent_identity_column("id", "seq-abc", 1, 1, false), classic_identity_field(None)],
+        vec![concurrent_identity_column("id", "seq-abc", 1, 1, false), classic_identity_column("legacy_id", None)],
         true,
         DataLayout::None,
         "must be concurrent"
     )]
     #[case::classic_with_high_water_mark(
-        vec![concurrent_identity_column("id", "seq-abc", 1, 1, false), classic_identity_field(Some(5))],
+        vec![concurrent_identity_column("id", "seq-abc", 1, 1, false), classic_identity_column("legacy_id", Some(5))],
         true,
         DataLayout::None,
         "must be concurrent"

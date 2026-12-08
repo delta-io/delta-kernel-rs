@@ -60,8 +60,8 @@ impl<'a> ConcurrentIdentityColumn<'a> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the field carries a `sequenceId` but a required key
-    /// (`sequenceId`, `start`, `step`, `allowExplicitInsert`) is missing or has the wrong type.
+    /// Returns an error if the field carries a `sequenceId` that is not a string, or if a required
+    /// key (`start`, `step`, `allowExplicitInsert`) is missing or has the wrong type.
     pub(crate) fn try_from_field(field: &'a StructField) -> KernelResult<Option<Self>> {
         if !has_concurrent_sequence_id(field) {
             return Ok(None);
@@ -127,6 +127,9 @@ impl<'a> ConcurrentIdentityColumn<'a> {
 /// is an identifier provided by the connector (at most 64 characters); `start` is the first value
 /// the sequence issues, `step` the (non-zero) increment, and `allow_explicit_insert` whether
 /// user-supplied values may be written to the column.
+///
+/// Kernel persists these values as given and cannot check that a matching catalog sequence
+/// exists: the connector must create the sequence, seeded at `start`, before CREATE TABLE commits.
 pub fn concurrent_identity_column(
     name: impl Into<String>,
     sequence_id: impl Into<String>,
