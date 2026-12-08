@@ -75,6 +75,58 @@ env:
 # exact key match, so a bad entry otherwise stays in use until its key changes.
 
 jobs:
+  unified-kernel-changes:
+    if: github.event.deleted != true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.filter.outputs.unified }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 2
+          sparse-checkout: .github/workflows
+      - uses: dorny/paths-filter@de90cc6fb38fc0963ad72b210f1f284cd68cea36 # v3.0.2
+        id: filter
+        with:
+          # Use git for PRs, including those above the API's changed-file limit.
+          token: ''
+          # PRs use their event base SHA. Pushes compare with the previous tip of the pushed ref.
+          base: ${{ github.event.merge_group.base_sha || (github.event_name == 'push' && github.ref) || '' }}
+          filters: |
+            unified:
+              - 'unified-kernel/**'
+
+  unified-kernel:
+    needs: unified-kernel-changes
+    if: needs.unified-kernel-changes.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: unified-kernel
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          # build-native.sh archives the pinned Rust commit, which can predate this checkout.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@150fca883cd4034361b621bd4e6a9d34e5143606
+        with:
+          cache: false
+      - uses: actions/setup-java@17f84c3641ba7b8f6deff6309fc4c864478f5d62 # v3.14.1
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Build native libraries and run C ABI tests
+        run: ./build-native.sh
+      - name: Test and package Java bindings
+        run: mvn --batch-mode --no-transfer-progress verify
+      - name: Load the packaged native libraries
+        run: ./verify-jar.sh
+
   ci-reuse:
     name: Find reusable PR build
     if: github.event_name == 'merge_group'

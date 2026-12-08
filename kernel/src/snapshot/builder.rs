@@ -330,6 +330,10 @@ impl<Mode> SnapshotBuilder<Mode> {
     /// returning a reference to an existing snapshot if the request to build a new snapshot
     /// matches the version of an existing snapshot.
     ///
+    /// A fresh snapshot needs a complete checkpoint or contiguous commits from version zero.
+    /// If the hinted checkpoint is missing, the builder searches earlier history.
+    /// An incremental refresh can reuse the history already held by its input snapshot.
+    ///
     /// Reports metrics: [`MetricEvent::SnapshotBuildSuccess`] or
     /// [`MetricEvent::SnapshotBuildFailure`]. Events include `load_type`; hinted builds use
     /// `snapshot_hint` and emit no child log-load events because they perform no engine I/O.
@@ -360,7 +364,7 @@ impl<Mode> SnapshotBuilder<Mode> {
     #[instrument(
         name = SNAPSHOT_COMPLETED_SPAN,
         skip_all,
-        fields(path = %self.table_path(), report, enable_call_frame, version = tracing::field::Empty, operation_id = %self.operation_id, is_catalog_managed = self.max_catalog_version.is_some(), correlation_id = self.correlation_id.as_deref().unwrap_or(""), load_type = self.load_type().as_ref()),
+        fields(path = %self.table_path(), report, enable_call_frame, checkpoint_hint_outcome = tracing::field::Empty, version = tracing::field::Empty, operation_id = %self.operation_id, is_catalog_managed = self.max_catalog_version.is_some(), correlation_id = self.correlation_id.as_deref().unwrap_or(""), load_type = self.load_type().as_ref()),
         err
     )]
     pub fn build(self, engine: &dyn Engine) -> Result<SnapshotRef> {
@@ -396,6 +400,7 @@ impl<Mode> SnapshotBuilder<Mode> {
         } = self;
 
         let metric_context = SnapshotLoadMetricContext {
+            build_span: tracing::Span::current(),
             operation_id,
             is_catalog_managed: max_catalog_version.is_some(),
             correlation_id,
@@ -426,9 +431,8 @@ impl<Mode> SnapshotBuilder<Mode> {
             // Pre-build validations for catalog-managed tables
             Self::validate_catalog_managed_build_inputs(version, max_catalog_version, &log_tail)?;
 
-            // Use time-travel version if set, otherwise fall back to max_catalog_version. Passing
-            // this as the version to LogSegment::for_snapshot does NOT skip the _last_checkpoint
-            // hint -- the hint is still used when its version <= effective_version.
+            // Time travel takes precedence over the catalog bound. Checkpoint discovery can use
+            // a hint at or below this version.
             let effective_version = version.or(max_catalog_version);
 
             // A snapshot is latest when no explicit time-travel version is requested, or when the
@@ -1241,8 +1245,8 @@ pub(super) mod tests {
                 _ => None,
             })
             .unwrap();
-        assert_eq!(hint.operation_id, build.operation_id);
-        assert_eq!(hint.correlation_id.as_deref(), correlation_id);
+        assert_eq!(hint.ctx.operation_id, build.ctx.operation_id);
+        assert_eq!(hint.ctx.correlation_id.as_deref(), correlation_id);
         let id_of = |pick: fn(&MetricEvent) -> Option<&Option<Arc<str>>>| {
             events
                 .iter()
@@ -1252,15 +1256,15 @@ pub(super) mod tests {
                 .map(str::to_string)
         };
         let build_id = id_of(|e| match e {
-            MetricEvent::SnapshotBuildSuccess(s) => Some(&s.correlation_id),
+            MetricEvent::SnapshotBuildSuccess(s) => Some(&s.ctx.correlation_id),
             _ => None,
         });
         let segment_id = id_of(|e| match e {
-            MetricEvent::LogSegmentLoadSuccess(s) => Some(&s.correlation_id),
+            MetricEvent::LogSegmentLoadSuccess(s) => Some(&s.ctx.correlation_id),
             _ => None,
         });
         let metadata_id = id_of(|e| match e {
-            MetricEvent::ProtocolMetadataLoadSuccess(s) => Some(&s.correlation_id),
+            MetricEvent::ProtocolMetadataLoadSuccess(s) => Some(&s.ctx.correlation_id),
             _ => None,
         });
         let expected = correlation_id.map(str::to_string);

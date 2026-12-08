@@ -269,10 +269,7 @@ mod tests {
             )?
             .location;
             let storage = engine.storage_handler();
-            let data = storage
-                .read_files(vec![(checkpoint.location.location.clone(), None)])?
-                .next()
-                .unwrap()?;
+            let data = storage.read_small_file((checkpoint.location.location.clone(), None))?;
             storage.put(&path, data, false)?;
             *checkpoint = ParsedLogPath::new(storage.head(&path)?).unwrap();
         }
