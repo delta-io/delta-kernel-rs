@@ -102,6 +102,9 @@ fn make_parsed_log_path_with_source(
     let mut filename_path_segments = url.path_segments().unwrap();
     let filename = filename_path_segments.next_back().unwrap().to_string();
     let extension = filename.split('.').next_back().unwrap().to_string();
+    let filename_end = url[..url::Position::AfterPath].len();
+    let filename_range = filename_end - filename.len()..filename_end;
+    let extension_start = filename_end - extension.len();
 
     let size = match source {
         CommitSource::Filesystem => FILESYSTEM_SIZE_MARKER,
@@ -115,9 +118,9 @@ fn make_parsed_log_path_with_source(
     };
 
     ParsedLogPath {
-        location,
-        filename,
-        extension,
+        location: location.into(),
+        filename_range,
+        extension_start,
         version,
         file_type,
     }
@@ -1475,7 +1478,7 @@ async fn two_complete_checkpoints_at_one_version_selects_more_parts() {
     let (commit_files, _, checkpoint_parts, _, _, _) =
         list_and_destructure(storage.as_ref(), &log_root, vec![], None, None);
 
-    let selected: Vec<_> = checkpoint_parts.iter().map(|p| &p.filename).collect();
+    let selected: Vec<_> = checkpoint_parts.iter().map(|p| p.filename()).collect();
     let expected: Vec<_> = (1..=11)
         .map(|p| multipart_checkpoint_name(4, p, 11))
         .collect();
@@ -1516,7 +1519,7 @@ async fn torn_higher_ranked_checkpoint_loses_to_complete_lower_ranked() {
     let (commit_files, _, checkpoint_parts, _, _, _) =
         list_and_destructure(storage.as_ref(), &log_root, vec![], None, None);
 
-    let selected: Vec<_> = checkpoint_parts.iter().map(|p| &p.filename).collect();
+    let selected: Vec<_> = checkpoint_parts.iter().map(|p| p.filename()).collect();
     let expected: Vec<_> = (1..=2)
         .map(|p| multipart_checkpoint_name(4, p, 2))
         .collect();
@@ -1553,7 +1556,7 @@ async fn torn_multipart_checkpoint_loses_to_classic_checkpoint() {
 
     assert_eq!(checkpoint_parts.len(), 1);
     assert_eq!(
-        checkpoint_parts[0].filename,
+        checkpoint_parts[0].filename(),
         "00000000000000000001.checkpoint.parquet"
     );
 }
@@ -1578,7 +1581,7 @@ async fn uuid_and_multipart_checkpoints_at_one_version_selects_uuid() {
 
     assert_eq!(checkpoint_parts.len(), 1);
     assert_eq!(
-        checkpoint_parts[0].filename,
+        checkpoint_parts[0].filename(),
         "00000000000000000001.checkpoint.aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.parquet"
     );
 }
@@ -1601,7 +1604,7 @@ async fn two_uuid_checkpoints_at_one_version_select_greater_filename() {
 
     assert_eq!(checkpoint_parts.len(), 1);
     assert_eq!(
-        checkpoint_parts[0].filename,
+        checkpoint_parts[0].filename(),
         "00000000000000000001.checkpoint.22222222-2222-2222-2222-222222222222.parquet"
     );
 }
@@ -1661,7 +1664,7 @@ async fn last_checkpoint_hint_applies_iff_it_names_the_selected_checkpoint(
 
     // The winner is the same no matter what the hint names.
     assert_eq!(listed.checkpoint_parts.len(), 1);
-    assert_eq!(listed.checkpoint_parts[0].filename, winner);
+    assert_eq!(listed.checkpoint_parts[0].filename(), winner);
     assert_eq!(
         hint.applies_to(&listed.checkpoint_parts),
         expect_hint_applies
@@ -1684,7 +1687,7 @@ async fn uuid_checkpoint_beats_classic_checkpoint_at_one_version() {
 
     assert_eq!(checkpoint_parts.len(), 1);
     assert_eq!(
-        checkpoint_parts[0].filename,
+        checkpoint_parts[0].filename(),
         "00000000000000000001.checkpoint.aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.parquet"
     );
 }
@@ -1715,7 +1718,7 @@ async fn json_uuid_checkpoint_beats_v1_checkpoints_at_one_version() {
 
     assert_eq!(checkpoint_parts.len(), 1);
     assert_eq!(
-        checkpoint_parts[0].filename,
+        checkpoint_parts[0].filename(),
         "00000000000000000001.checkpoint.aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.json"
     );
 }
@@ -1746,7 +1749,7 @@ async fn one_of_one_multipart_checkpoint_beats_classic_checkpoint() {
 
     assert_eq!(checkpoint_parts.len(), 1);
     assert_eq!(
-        checkpoint_parts[0].filename,
+        checkpoint_parts[0].filename(),
         multipart_checkpoint_name(1, 1, 1)
     );
 }
@@ -1764,7 +1767,7 @@ async fn one_of_one_multipart_checkpoint_beats_classic_checkpoint() {
 #[case::two_complete_multipart_same_version(
         (1..=2).map(|p| parse_log_path(&multipart_checkpoint_name(10, p, 2)))
             .chain((1..=11).map(|p| parse_log_path(&multipart_checkpoint_name(10, p, 11))))
-            .sorted_by_key(|f| f.filename.clone())
+            .sorted_by_key(|f| f.filename().to_owned())
             .collect(),
         Some(10)
     )]
@@ -1772,7 +1775,7 @@ async fn one_of_one_multipart_checkpoint_beats_classic_checkpoint() {
 #[case::torn_beside_complete_same_version(
         (1..=2).map(|p| parse_log_path(&multipart_checkpoint_name(10, p, 2)))
             .chain((1..=3).map(|p| parse_log_path(&multipart_checkpoint_name(10, p, 11))))
-            .sorted_by_key(|f| f.filename.clone())
+            .sorted_by_key(|f| f.filename().to_owned())
             .collect(),
         Some(10)
     )]
@@ -1780,7 +1783,7 @@ async fn one_of_one_multipart_checkpoint_beats_classic_checkpoint() {
 #[case::all_torn_same_version(
         (1..=1).map(|p| parse_log_path(&multipart_checkpoint_name(10, p, 2)))
             .chain((1..=3).map(|p| parse_log_path(&multipart_checkpoint_name(10, p, 11))))
-            .sorted_by_key(|f| f.filename.clone())
+            .sorted_by_key(|f| f.filename().to_owned())
             .collect(),
         None
     )]

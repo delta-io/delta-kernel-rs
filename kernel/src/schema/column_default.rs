@@ -141,15 +141,15 @@ pub(crate) fn try_collect_column_defaults(
 /// Container element types have no metadata of their own, so the array/map hooks only push a
 /// synthetic path segment before recursing toward any nested struct.
 struct ColumnDefaultCollector<'a> {
-    path: Vec<String>,
+    path: Vec<&'a str>,
     defaults: Vec<(String, ColumnDefault<'a>)>,
 }
 
 impl<'a> ColumnDefaultCollector<'a> {
     /// Recurse into a container element type under a synthetic path `segment`
     /// (`element` for arrays, `key`/`value` for maps).
-    fn descend(&mut self, segment: &str, element: &'a DataType) -> KernelResult<()> {
-        self.path.push(segment.to_string());
+    fn descend(&mut self, segment: &'static str, element: &'a DataType) -> KernelResult<()> {
+        self.path.push(segment);
         let result = self.transform(element);
         self.path.pop();
         result
@@ -160,7 +160,11 @@ impl<'a> SchemaTransform<'a> for ColumnDefaultCollector<'a> {
     transform_output_type!(|'a, T| KernelResult<()>);
 
     fn transform_struct_field(&mut self, field: &'a StructField) -> KernelResult<()> {
-        self.path.push(field.name().clone());
+        // A primitive leaf without metadata cannot declare a default or contain another field.
+        if field.metadata.is_empty() && matches!(field.data_type(), DataType::Primitive(_)) {
+            return Ok(());
+        }
+        self.path.push(field.name());
         if let Some(column_default) = field.column_default()? {
             self.defaults.push((self.path.join("."), column_default));
         }

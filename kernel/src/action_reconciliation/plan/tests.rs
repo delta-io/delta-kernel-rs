@@ -304,7 +304,7 @@ fn report_retains_selected_inputs(
     let mut planner = MetadataPlanner::new(&segment, actions, compaction)
         .with_stats_filter(fail.then(|| col!("missing").eq(lit(0))));
     let result = if base == ReplayBase::Crc {
-        let _ = planner.crc_adds(3, vec![]).unwrap();
+        let _ = planner.crc_adds(3, &[]).unwrap();
         planner.commit_actions(Some(3))
     } else {
         planner.replay()

@@ -128,7 +128,7 @@ impl CommitAction {
     /// the inherited value), and return the commit's `inCommitTimestamp` if present.
     fn read_commit_header(&mut self, engine: &dyn Engine) -> KernelResult<Option<i64>> {
         let json_iter = engine.json_handler().read_json_files(
-            slice::from_ref(&self.log_path.location),
+            slice::from_ref(&self.log_path.location.to_file_meta()),
             HEADER_READ_SCHEMA.clone(),
             None,
         )?;
@@ -219,7 +219,7 @@ impl CommitAction {
     /// translation is applied.
     pub fn get_actions(&self, engine: &dyn Engine) -> KernelResult<FileDataReadResultIterator> {
         engine.json_handler().read_json_files(
-            slice::from_ref(&self.log_path.location),
+            slice::from_ref(&self.log_path.location.to_file_meta()),
             self.read_schema.clone(),
             None,
         )

@@ -40,8 +40,8 @@ pub(super) fn visit(
         .chain(files.latest_crc_file.iter())
         .collect();
     // Deduplication only removes adjacent entries; sorting groups copies of the same retained path.
-    paths.sort_unstable_by_key(|path| path.location.location.as_str());
-    paths.dedup_by_key(|path| path.location.location.as_str());
+    paths.sort_unstable_by_key(|path| path.location.url().as_str());
+    paths.dedup_by_key(|path| path.location.url().as_str());
     let paths: Vec<_> = paths.into_iter().map(FfiLogPath::from_parsed).collect();
     let protocol = ProtocolBacking::new(hint.protocol());
     let metadata = MetadataBacking::new(hint.metadata());

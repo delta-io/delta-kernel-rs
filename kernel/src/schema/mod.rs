@@ -866,7 +866,7 @@ pub struct StructType {
     // We use indexmap to preserve the order of fields as they are defined in the schema
     // while also allowing for fast lookup by name. The alternative is to do a linear search
     // for each field by name would be potentially quite expensive for large schemas.
-    fields: IndexMap<String, Arc<StructField>>,
+    fields: Arc<IndexMap<String, Arc<StructField>>>,
     /// The metadata columns in this struct
     // We use a dedicated map for metadata columns to allow for fast lookup without having to
     // iterate over all fields.
@@ -878,15 +878,16 @@ pub struct StructTypeBuilder {
 }
 
 impl Clone for StructType {
-    // Preserve deep-copy behavior; only share_selected_fields shares fields between schemas.
+    // Explicit cloning preserves deep-copy behavior.
     fn clone(&self) -> Self {
         Self {
             type_name: self.type_name.clone(),
-            fields: self
-                .fields
-                .iter()
-                .map(|(name, field)| (name.clone(), Arc::new(field.as_ref().clone())))
-                .collect(),
+            fields: Arc::new(
+                self.fields
+                    .iter()
+                    .map(|(name, field)| (name.clone(), Arc::new(field.as_ref().clone())))
+                    .collect(),
+            ),
             metadata_columns: self.metadata_columns.clone(),
         }
     }
@@ -929,6 +930,19 @@ impl StructTypeBuilder {
 }
 
 impl StructType {
+    /// Shares immutable fields when embedding an existing schema in a plan.
+    pub(crate) fn share_fields(&self) -> Self {
+        Self {
+            type_name: self.type_name.clone(),
+            fields: self.fields.clone(),
+            metadata_columns: self.metadata_columns.clone(),
+        }
+    }
+
+    pub(crate) fn shared_fields(&self) -> impl ExactSizeIterator<Item = &Arc<StructField>> {
+        self.fields.values()
+    }
+
     /// Returns a subset whose retained fields share storage with this already-valid schema.
     ///
     /// Calls `keep` once per field in schema order, preserves that order, and rebuilds metadata
@@ -948,7 +962,7 @@ impl StructType {
             .collect();
         Self {
             type_name: self.type_name.clone(),
-            fields,
+            fields: Arc::new(fields),
             metadata_columns,
         }
     }
@@ -961,9 +975,18 @@ impl StructType {
     /// - the schema contains duplicate metadata columns
     /// - the schema contains nested metadata columns
     pub fn try_new(fields: impl IntoIterator<Item = StructField>) -> KernelResult<Self> {
-        let mut field_map = IndexMap::new();
+        Self::try_new_shared(fields.into_iter().map(Arc::new))
+    }
+
+    pub(crate) fn try_new_shared(
+        fields: impl IntoIterator<Item = Arc<StructField>>,
+    ) -> KernelResult<Self> {
+        fn duplicate_field_name(name: &str) -> KernelError {
+            KernelError::schema(format!("{DUPLICATE_FIELD_NAME_ERROR_PREFIX}: '{name}'"))
+        }
+        let mut field_map: IndexMap<String, Arc<StructField>> = IndexMap::new();
         let mut metadata_columns = HashMap::new();
-        let mut seen_lowercase_names = HashSet::new();
+        let mut folded_names: Option<HashSet<String>> = None;
 
         // Validate each field during insertion
         for (i, field) in fields.into_iter().enumerate() {
@@ -983,20 +1006,34 @@ impl StructType {
 
             // Delta column names are case-insensitive; reject schemas with duplicates that differ
             // only by case.
-            let key = field.name.to_lowercase();
-            if !seen_lowercase_names.insert(key) {
-                return Err(KernelError::schema(format!(
-                    "{DUPLICATE_FIELD_NAME_ERROR_PREFIX}: '{}'",
-                    field.name
-                )));
+            // Until a name needs case folding, the ordered lookup index also
+            // establishes case-insensitive uniqueness. Build a separate index
+            // only when the two key spaces first diverge.
+            let already_lower = field
+                .name
+                .bytes()
+                .all(|b| b.is_ascii() && !b.is_ascii_uppercase());
+            if !already_lower && folded_names.is_none() {
+                folded_names = Some(field_map.keys().cloned().collect());
             }
-
-            field_map.insert(field.name.clone(), Arc::new(field));
+            if let Some(folded) = &mut folded_names
+                && !folded.insert(field.name.to_lowercase())
+            {
+                return Err(duplicate_field_name(&field.name));
+            }
+            match field_map.entry(field.name.clone()) {
+                indexmap::map::Entry::Vacant(entry) => {
+                    entry.insert(field);
+                }
+                indexmap::map::Entry::Occupied(entry) => {
+                    return Err(duplicate_field_name(entry.key()));
+                }
+            }
         }
 
         Ok(Self {
             type_name: "struct".into(),
-            fields: field_map,
+            fields: Arc::new(field_map),
             metadata_columns,
         })
     }
@@ -1036,7 +1073,7 @@ impl StructType {
 
         Self {
             type_name: "struct".into(),
-            fields: field_map,
+            fields: Arc::new(field_map),
             metadata_columns,
         }
     }
@@ -1213,13 +1250,15 @@ impl StructType {
     pub fn into_fields(
         self,
     ) -> impl ExactSizeIterator<Item = StructField> + DoubleEndedIterator + FusedIterator {
-        self.fields.into_values().map(Arc::unwrap_or_clone)
+        Arc::unwrap_or_clone(self.fields)
+            .into_values()
+            .map(Arc::unwrap_or_clone)
     }
 
     /// Gets a mutable reference to the underlying field map.
     #[internal_api]
     pub(crate) fn field_map_mut(&mut self) -> &mut IndexMap<String, Arc<StructField>> {
-        &mut self.fields
+        Arc::make_mut(&mut self.fields)
     }
 
     /// Walk a pre-segmented column path through this schema and return the leaf field.
@@ -1350,10 +1389,11 @@ impl StructType {
     ///
     /// [`MakePhysical::validate_read_column_mapping`] must have succeeded for this schema and
     /// `mode`, and both must remain unchanged after validation.
-    pub(crate) fn make_validated_physical(&self, mode: ColumnMappingMode) -> Self {
-        MaterializePhysical(mode)
-            .transform_struct(self)
-            .into_owned()
+    pub(crate) fn make_validated_physical(self: &Arc<Self>, mode: ColumnMappingMode) -> SchemaRef {
+        match MaterializePhysical(mode).transform_struct(self) {
+            Cow::Borrowed(_) => self.clone(),
+            Cow::Owned(schema) => Arc::new(schema),
+        }
     }
 
     /// Validates that there are no metadata columns in the given fields.
@@ -1483,7 +1523,7 @@ impl IntoIterator for StructType {
 
     fn into_iter(self) -> Self::IntoIter {
         StructFieldIntoIter {
-            inner: self.fields.into_values(),
+            inner: Arc::unwrap_or_clone(self.fields).into_values(),
         }
     }
 }
@@ -2449,9 +2489,13 @@ impl<'de> serde::Deserialize<'de> for PrimitiveType {
     where
         D: serde::Deserializer<'de>,
     {
-        let str_value = String::deserialize(deserializer)?;
+        Self::from_type_name(&String::deserialize(deserializer)?)
+    }
+}
 
-        match str_value.as_str() {
+impl PrimitiveType {
+    fn from_type_name<E: serde::de::Error>(name: &str) -> KernelResult<Self, E> {
+        match name {
             "string" => Ok(PrimitiveType::String),
             "long" => Ok(PrimitiveType::Long),
             "integer" => Ok(PrimitiveType::Integer),
@@ -2609,7 +2653,21 @@ impl From<GeographyType> for DataType {
 }
 impl From<SchemaRef> for DataType {
     fn from(schema: SchemaRef) -> Self {
-        Arc::unwrap_or_clone(schema).into()
+        match Arc::try_unwrap(schema) {
+            Ok(owned) => owned,
+            Err(shared) => shared.share_fields(),
+        }
+        .into()
+    }
+}
+
+impl DataType {
+    pub(crate) fn from_type_name<E: serde::de::Error>(name: &str) -> KernelResult<Self, E> {
+        match name {
+            "variant" => Ok(Self::unshredded_variant()),
+            "file" => Ok(Self::file_type()),
+            name => PrimitiveType::from_type_name(name).map(Self::Primitive),
+        }
     }
 }
 
@@ -2628,21 +2686,8 @@ impl<'de> serde::Deserialize<'de> for DataType {
         let value = Value::deserialize(deserializer)?;
 
         // String values are either primitive types, "variant" or "file"
-        if let Value::String(s) = &value {
-            if s == "variant" {
-                return match DataType::unshredded_variant() {
-                    DataType::Variant(st) => Ok(DataType::Variant(st)),
-                    _ => Err(Error::custom("Failed to create variant type")),
-                };
-            }
-            if s == "file" {
-                return Ok(DataType::file_type());
-            }
-
-            // Try PrimitiveType - this will give us good error messages for unsupported types
-            return PrimitiveType::deserialize(value.clone())
-                .map(DataType::Primitive)
-                .map_err(|e| Error::custom(e.to_string()));
+        if let Value::String(name) = &value {
+            return Self::from_type_name(name);
         }
 
         // Object values are complex types - dispatch based on "type" field
@@ -3176,7 +3221,14 @@ impl<'a> SchemaTransform<'a> for MaterializePhysical {
         if field.is_metadata_column() {
             return Cow::Borrowed(field);
         }
-        let data_type = self.transform(field.data_type()).into_owned();
+        let data_type = self.transform(field.data_type());
+        if matches!(data_type, Cow::Borrowed(_))
+            && self.0 == ColumnMappingMode::None
+            && field.metadata.is_empty()
+        {
+            return Cow::Borrowed(field);
+        }
+        let data_type = data_type.into_owned();
         let metadata = field.logical_to_physical_metadata(self.0);
         Cow::Owned(StructField {
             name: field.physical_name(self.0).to_owned(),
@@ -3239,6 +3291,34 @@ mod tests {
             .metadata
             .insert("added".into(), MetadataValue::Boolean(true));
         assert!(!schema.field("data").unwrap().metadata.contains_key("added"));
+    }
+
+    #[test]
+    fn embedding_and_patching_share_fields_until_mutation() {
+        let source = Arc::new(schema! {
+            nullable "nested": { nullable "a": LONG },
+            nullable "dropped": LONG,
+        });
+        let mut embedded = DataType::from(source.clone());
+        let DataType::Struct(copy) = &embedded else {
+            panic!("expected struct");
+        };
+        assert!(Arc::ptr_eq(
+            &source.fields["nested"],
+            &copy.fields["nested"]
+        ));
+        let projected = SchemaStructPatchBuilder::new()
+            .drop("dropped")
+            .build(copy)
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            &source.fields["nested"],
+            &projected.fields["nested"]
+        ));
+        let nested = embedded.struct_at_path(&["nested".to_owned()]).unwrap();
+        nested.field_map_mut().shift_remove("a").unwrap();
+        assert!(source.contains_col(["nested", "a"]));
+        assert!(projected.contains_col(["nested", "a"]));
     }
 
     #[test]
@@ -5185,6 +5265,15 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_after_initial_lowercase_names() {
+        for names in [["x", "k", "K"], ["x", "K", "k"]] {
+            let result =
+                StructType::try_new(names.map(|name| StructField::nullable(name, DataType::LONG)));
+            assert_result_error_with_message(result, DUPLICATE_FIELD_NAME_ERROR_PREFIX);
+        }
+    }
+
+    #[test]
     fn test_duplicate_field_name_exact() {
         // Exact duplicate (same name twice) is rejected via the case-insensitive check
         let result = StructType::try_new([
@@ -5201,12 +5290,14 @@ mod tests {
             StructField::create_metadata_column("nested_row_index", MetadataColumnSpec::RowIndex);
         let nested_struct = StructType {
             type_name: "struct".into(),
-            fields: [(
-                nested_field_with_metadata.name.clone(),
-                Arc::new(nested_field_with_metadata),
-            )]
-            .into_iter()
-            .collect(),
+            fields: Arc::new(
+                [(
+                    nested_field_with_metadata.name.clone(),
+                    Arc::new(nested_field_with_metadata),
+                )]
+                .into_iter()
+                .collect(),
+            ),
             metadata_columns: HashMap::new(),
         };
 
@@ -5226,12 +5317,14 @@ mod tests {
             StructField::create_metadata_column("nested_row_index", MetadataColumnSpec::RowIndex);
         let nested_struct = StructType {
             type_name: "struct".into(),
-            fields: [(
-                nested_field_with_metadata.name.clone(),
-                Arc::new(nested_field_with_metadata),
-            )]
-            .into_iter()
-            .collect(),
+            fields: Arc::new(
+                [(
+                    nested_field_with_metadata.name.clone(),
+                    Arc::new(nested_field_with_metadata),
+                )]
+                .into_iter()
+                .collect(),
+            ),
             metadata_columns: HashMap::new(),
         };
         let array_type = ArrayType::new(nested_struct, true);
@@ -5252,12 +5345,14 @@ mod tests {
             StructField::create_metadata_column("nested_row_index", MetadataColumnSpec::RowIndex);
         let nested_struct = StructType {
             type_name: "struct".into(),
-            fields: [(
-                nested_field_with_metadata.name.clone(),
-                Arc::new(nested_field_with_metadata),
-            )]
-            .into_iter()
-            .collect(),
+            fields: Arc::new(
+                [(
+                    nested_field_with_metadata.name.clone(),
+                    Arc::new(nested_field_with_metadata),
+                )]
+                .into_iter()
+                .collect(),
+            ),
             metadata_columns: HashMap::new(),
         };
 

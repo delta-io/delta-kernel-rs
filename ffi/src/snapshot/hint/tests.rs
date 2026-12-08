@@ -610,7 +610,7 @@ extern "C" fn copy_hint_paths(context: NullableCvoid, hint: *const FfiSnapshotHi
     state.files = unsafe { hint.log_paths.log_paths() }
         .unwrap()
         .into_iter()
-        .map(|path| ParsedLogPath::from(path).location)
+        .map(|path| ParsedLogPath::from(path).location.into())
         .collect();
     state.crc_version = unsafe { hint.crc.as_ref() }.map(|crc| crc.version);
 }
@@ -631,8 +631,8 @@ fn assert_exported_paths_and_round_trip(snapshot: Handle<SharedSnapshot>) {
         .chain(files.latest_crc_file.iter())
         .map(|path| {
             (
-                path.location.location.as_str().to_owned(),
-                path.location.clone(),
+                path.location.url().as_str().to_owned(),
+                path.location.to_file_meta(),
             )
         })
         .collect();
@@ -1155,13 +1155,13 @@ fn visited_hint_preserves_commit_paths_and_watermark_for_explicit_version(
             } else {
                 source_segment.listed.ascending_commit_files[1]
                     .location
-                    .location
+                    .url()
                     .as_str()
             },
         ],
         [(1, 1), if publish { (19, 23) } else { (13, 17) }],
     ) {
-        assert_eq!(file.location.location.as_str(), expected_location);
+        assert_eq!(file.location.url().as_str(), expected_location);
         let expected_type = if publish || file.version == 0 {
             LogPathFileType::Commit
         } else {
@@ -2122,7 +2122,7 @@ fn assert_typed_checkpoint_build(
             .listed
             .checkpoint_parts
             .iter()
-            .map(|part| part.filename.as_str())
+            .map(|part| part.filename())
             .collect::<Vec<_>>(),
         expected_filenames
     );

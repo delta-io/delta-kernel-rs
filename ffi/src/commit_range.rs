@@ -644,9 +644,13 @@ fn commit_range_commit_files_next_impl(
     let Some(path) = next else {
         return Ok(false);
     };
+    let version = path.version;
+    let last_modified = path.location.last_modified;
+    let size = path.location.size;
+    let location = path.location.into_url_string();
     let commit_file = FfiCommitFile {
-        version: path.version,
-        file: FfiLogPath::from_parsed(&path),
+        version,
+        file: FfiLogPath::new(crate::kernel_string_slice!(location), last_modified, size),
     };
     (engine_visitor)(engine_context, &commit_file);
     Ok(true)

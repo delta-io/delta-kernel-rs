@@ -183,7 +183,7 @@ impl IncrementalScanBuilder {
             .iter()
             .filter(|c| c.version >= start_version && c.version <= target_version)
             .rev()
-            .map(|c| c.location.clone())
+            .map(|c| c.location.to_file_meta())
             .collect();
 
         let actions = engine.json_handler().read_json_files(

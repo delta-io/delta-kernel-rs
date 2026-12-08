@@ -55,7 +55,7 @@ fn external_snapshot_hint_api_builds_without_storage_io() -> delta_kernel::Resul
         .listed
         .ascending_commit_files
         .iter()
-        .map(|path| LogPath::try_new(path.location.clone()))
+        .map(|path| LogPath::try_new(path.location.clone().into()))
         .collect::<KernelResult<Vec<_>>>()?;
     let hint = SnapshotHint::try_new(
         table.table_root(),
@@ -184,7 +184,7 @@ fn external_snapshot_hint_accepts_parsed_advanced_crc() -> delta_kernel::Result<
         .iter()
         .chain(&listed.checkpoint_parts)
         .chain(listed.latest_crc_file.iter())
-        .map(|path| LogPath::try_new(path.location.clone()))
+        .map(|path| LogPath::try_new(path.location.clone().into()))
         .collect::<KernelResult<Vec<_>>>()?;
     let hint = SnapshotHint::try_new(
         table.table_root(),

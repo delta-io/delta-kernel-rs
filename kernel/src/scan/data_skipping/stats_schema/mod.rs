@@ -165,14 +165,15 @@ pub(crate) fn expected_stats_schema(
     // - optionally filter output to only requested columns
     let mut base_transform = BaseStatsTransform::new(config, required_columns, requested_columns);
     if let Some(base_schema) = base_transform.transform_struct(data_schema) {
-        let base_schema = base_schema.into_owned();
-
         // convert all leaf fields to data type LONG for null count
         let mut null_count_transform = NullCountStatsTransform;
         let null_count_schema = null_count_transform.transform_struct(&base_schema);
         fields.push(StructField::nullable(
             NULL_COUNT,
-            null_count_schema.into_owned(),
+            match null_count_schema {
+                Cow::Borrowed(schema) => schema.share_fields(),
+                Cow::Owned(schema) => schema,
+            },
         ));
 
         // include only min/max skipping eligible fields (data types)
@@ -182,8 +183,14 @@ pub(crate) fn expected_stats_schema(
             geometry_min_max: config.geometry_min_max,
         };
         if let Some(min_max_schema) = min_max_transform.transform_struct(&base_schema) {
-            let min_max_schema = min_max_schema.into_owned();
-            fields.push(StructField::nullable(MIN_VALUES, min_max_schema.clone()));
+            let min_max_schema = match min_max_schema {
+                Cow::Borrowed(schema) => schema.share_fields(),
+                Cow::Owned(schema) => schema,
+            };
+            fields.push(StructField::nullable(
+                MIN_VALUES,
+                min_max_schema.share_fields(),
+            ));
             fields.push(StructField::nullable(MAX_VALUES, min_max_schema));
         }
     }

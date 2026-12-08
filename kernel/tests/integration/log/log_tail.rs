@@ -83,22 +83,22 @@ async fn basic_snapshot_with_log_tail_staged_commits() -> Result<(), Box<dyn std
     assert_eq!(
         log_segment.listed.ascending_commit_files[0]
             .location
-            .location,
-        table_url.join(delta_path_for_version(0, "json").as_ref())?
+            .url(),
+        &table_url.join(delta_path_for_version(0, "json").as_ref())?
     );
     // version 1 is (the right) staged commit
     assert_eq!(
         log_segment.listed.ascending_commit_files[1]
             .location
-            .location,
-        table_url.join(path1.as_ref())?
+            .url(),
+        &table_url.join(path1.as_ref())?
     );
     // version 2 is staged commit
     assert_eq!(
         log_segment.listed.ascending_commit_files[2]
             .location
-            .location,
-        table_url.join(path2.as_ref())?
+            .url(),
+        &table_url.join(path2.as_ref())?
     );
 
     // 2. Now check for time-travel to 1
@@ -114,15 +114,15 @@ async fn basic_snapshot_with_log_tail_staged_commits() -> Result<(), Box<dyn std
     assert_eq!(
         log_segment.listed.ascending_commit_files[0]
             .location
-            .location,
-        table_url.join(delta_path_for_version(0, "json").as_ref())?
+            .url(),
+        &table_url.join(delta_path_for_version(0, "json").as_ref())?
     );
     // version 1 is (the right) staged commit
     assert_eq!(
         log_segment.listed.ascending_commit_files[1]
             .location
-            .location,
-        table_url.join(path1.as_ref())?
+            .url(),
+        &table_url.join(path1.as_ref())?
     );
 
     // 3. Check case for log_tail is only 1 staged commit
@@ -138,15 +138,15 @@ async fn basic_snapshot_with_log_tail_staged_commits() -> Result<(), Box<dyn std
     assert_eq!(
         log_segment.listed.ascending_commit_files[0]
             .location
-            .location,
-        table_url.join(delta_path_for_version(0, "json").as_ref())?
+            .url(),
+        &table_url.join(delta_path_for_version(0, "json").as_ref())?
     );
     // version 1 is (the right) staged commit
     assert_eq!(
         log_segment.listed.ascending_commit_files[1]
             .location
-            .location,
-        table_url.join(path1.as_ref())?
+            .url(),
+        &table_url.join(path1.as_ref())?
     );
 
     // 4. Check if we don't pass log tail
@@ -160,8 +160,8 @@ async fn basic_snapshot_with_log_tail_staged_commits() -> Result<(), Box<dyn std
     assert_eq!(
         log_segment.listed.ascending_commit_files[0]
             .location
-            .location,
-        table_url.join(delta_path_for_version(0, "json").as_ref())?
+            .url(),
+        &table_url.join(delta_path_for_version(0, "json").as_ref())?
     );
 
     // 5. Check duplicating log_tail with normal listed commit
@@ -181,8 +181,8 @@ async fn basic_snapshot_with_log_tail_staged_commits() -> Result<(), Box<dyn std
     assert_eq!(
         log_segment.listed.ascending_commit_files[0]
             .location
-            .location,
-        table_url.join(delta_path_for_version(0, "json").as_ref())?
+            .url(),
+        &table_url.join(delta_path_for_version(0, "json").as_ref())?
     );
 
     Ok(())
@@ -401,7 +401,7 @@ async fn incremental_snapshot_skip_new_checkpoints_with_log_tail(
             .listed
             .latest_commit_file
             .as_ref()
-            .map(|file| &file.location.location),
+            .map(|file| file.location.url()),
         Some(&table_url.join(path4.as_ref())?)
     );
     let mut expected_commit_paths = if with_checkpoint {
@@ -423,7 +423,7 @@ async fn incremental_snapshot_skip_new_checkpoints_with_log_tail(
             .listed
             .ascending_commit_files
             .iter()
-            .map(|file| file.location.location.clone())
+            .map(|file| file.location.url().clone())
             .collect::<Vec<_>>(),
         expected_commit_paths
     );

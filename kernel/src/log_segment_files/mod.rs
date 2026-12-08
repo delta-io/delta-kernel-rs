@@ -74,8 +74,11 @@ pub(crate) fn list_delta_log_from_storage(
 ) -> KernelResult<impl KernelResultIterator<ParsedLogPath> + use<>> {
     let start_from = log_root.join(&format!("{start_version:020}"))?;
     let end_at = delta_log_listing_end(log_root, end_version)?;
-    let files = storage
-        .list_from(&start_from, Some(&end_at))?
+    #[cfg(feature = "declarative-plans")]
+    let files = storage.list_log_files(&start_from, Some(&end_at))?;
+    #[cfg(not(feature = "declarative-plans"))]
+    let files = storage.list_from(&start_from, Some(&end_at))?;
+    let files = files
         .map_ok(ParsedLogPath::new)
         // NOTE: this filters out .crc files etc which start with "." - some engines
         // produce `.something.parquet.crc` corresponding to `something.parquet`. Kernel
@@ -115,7 +118,7 @@ fn group_checkpoint_parts(
     parts: Vec<ParsedLogPath>,
 ) -> HashMap<CheckpointInstance, Vec<ParsedLogPath>> {
     debug_assert!(
-        parts.is_sorted_by_key(|p| &p.filename),
+        parts.is_sorted_by_key(|p| p.filename()),
         "checkpoint parts must arrive in ascending file name order"
     );
     let mut checkpoints: HashMap<CheckpointInstance, Vec<ParsedLogPath>> = HashMap::new();
@@ -242,7 +245,8 @@ pub(crate) fn should_process_log_file(file: &ParsedLogPath) -> bool {
         Commit | StagedCommit => {
             warn!(
                 "{:?} file is empty (0 bytes): {}",
-                file.file_type, file.location.location,
+                file.file_type,
+                file.location.url(),
             );
             return true;
         }
@@ -250,19 +254,19 @@ pub(crate) fn should_process_log_file(file: &ParsedLogPath) -> bool {
             warn!(
                 "Skipping empty (0 byte) compacted log file {}, \
                  falling back to individual commits",
-                file.location.location,
+                file.location.url(),
             );
         }
         ClassicCheckpoint | UuidCheckpoint | MultiPartCheckpoint { .. } => {
             warn!(
                 "Skipping empty (0 byte) checkpoint file: {}",
-                file.location.location,
+                file.location.url(),
             );
         }
         // CRC files are optional and may report size 0 on some platforms.
         // Keep them -- the CRC reader handles empty/invalid content.
         Crc => {
-            warn!("CRC file is empty (0 bytes): {}", file.location.location,);
+            warn!("CRC file is empty (0 bytes): {}", file.location.url(),);
             return true;
         }
         Unknown => return true,
@@ -330,7 +334,9 @@ impl ListingAccumulator {
                 // want to know about in a debugging scenario
                 debug!(
                     "Found file {} with unknown file type {:?} at version {}",
-                    file.filename, file.file_type, file.version
+                    file.filename(),
+                    file.file_type,
+                    file.version
                 );
             }
         }
@@ -714,7 +720,7 @@ impl LogSegmentFiles {
                 version = checkpoint_metadata.version,
                 hint_parts = checkpoint_metadata.parts.unwrap_or(1),
                 selected_parts = listed_files.checkpoint_parts.len(),
-                selected_checkpoint_part = %latest_checkpoint.filename,
+                selected_checkpoint_part = %latest_checkpoint.filename(),
                 "_last_checkpoint hint describes a different checkpoint than the one selected at \
                  this version; using the checkpoint file's own fields"
             );

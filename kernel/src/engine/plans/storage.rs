@@ -7,6 +7,7 @@ use derive_more::Constructor;
 use itertools::Itertools as _;
 use url::Url;
 
+use crate::cancellation::check_cancelled;
 use crate::plans::{IoOperation, Operation, PlanExecutor, PlanResult};
 use crate::{
     FileMeta, FileSlice, KernelError, KernelResult, KernelResultIterator, StorageHandler,
@@ -39,6 +40,26 @@ impl StorageHandler for PlanBasedStorageHandler {
             .into_file_meta()?
             .take_while(move |item| keep_listing(item, end.as_ref()));
         Ok(Box::new(iter))
+    }
+
+    fn list_log_files(
+        &self,
+        path: &Url,
+        end: Option<&Url>,
+    ) -> KernelResult<crate::plans::FileListing> {
+        let result = self.execute_io(IoOperation::file_listing(path.clone(), end.cloned()))?;
+        Ok(result.into_listed_files()?.with_end(end))
+    }
+
+    fn list_log_files_with_cancellation(
+        &self,
+        path: &Url,
+        end: Option<&Url>,
+        cancellation_token: Option<crate::CancellationTokenRef>,
+    ) -> KernelResult<crate::plans::FileListing> {
+        check_cancelled(cancellation_token.as_ref())?;
+        let iter = self.list_log_files(path, end)?;
+        Ok(iter.with_cancellation(cancellation_token))
     }
 
     fn read_files(

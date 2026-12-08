@@ -42,14 +42,14 @@ impl CheckpointManifestReader {
         log_root: Url,
         read_schema: SchemaRef,
     ) -> KernelResult<Self> {
-        let actions = match manifest.extension.as_str() {
+        let actions = match manifest.extension() {
             "json" => engine.json_handler().read_json_files(
-                std::slice::from_ref(&manifest.location),
+                std::slice::from_ref(&manifest.location.to_file_meta()),
                 read_schema.clone(),
                 None,
             )?,
             "parquet" => engine.parquet_handler().read_parquet_files(
-                std::slice::from_ref(&manifest.location),
+                std::slice::from_ref(&manifest.location.to_file_meta()),
                 read_schema,
                 None,
             )?,
@@ -66,7 +66,7 @@ impl CheckpointManifestReader {
             sidecar_visitor: SidecarVisitor::default(),
             log_root,
             is_complete: false,
-            manifest_file: manifest.location.clone(),
+            manifest_file: manifest.location.to_file_meta(),
         })
     }
 

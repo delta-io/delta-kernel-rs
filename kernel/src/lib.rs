@@ -606,6 +606,31 @@ pub trait StorageHandler: AsAny {
         end: Option<&Url>,
     ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>>;
 
+    /// Lists files while allowing an executor to retain shared directory metadata.
+    ///
+    /// Ordering, bounds, and errors follow [`Self::list_from`]. Engines can use the default
+    /// adapter when they do not provide compact listing results.
+    #[cfg(feature = "declarative-plans")]
+    fn list_log_files(&self, path: &Url, end: Option<&Url>) -> KernelResult<plans::FileListing> {
+        Ok(plans::FileListing::from_files(Box::new(
+            self.list_from(path, end)?.map(|file| file.map(Into::into)),
+        )))
+    }
+
+    /// Cancellation-aware compact listing with the same contract as [`Self::list_log_files`].
+    #[cfg(feature = "declarative-plans")]
+    fn list_log_files_with_cancellation(
+        &self,
+        path: &Url,
+        end: Option<&Url>,
+        cancellation_token: Option<CancellationTokenRef>,
+    ) -> KernelResult<plans::FileListing> {
+        let iter = self.list_from_with_cancellation(path, end, cancellation_token)?;
+        Ok(plans::FileListing::from_files(Box::new(
+            iter.map(|file| file.map(Into::into)),
+        )))
+    }
+
     /// Cancellation-aware variant of [`list_from`].
     ///
     /// Implementations must follow the [Engine operation cancellation contract]. The provided

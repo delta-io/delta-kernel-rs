@@ -634,7 +634,7 @@ impl StructPatchBuilder<StructField> {
     /// field patch targets a non-struct field, or the resulting output schema is invalid.
     pub fn build(self, input_schema: &StructType) -> KernelResult<StructType> {
         let (root, _input_path, source_schema) = self.begin_build(input_schema)?;
-        StructType::try_new(schema_walk(root, source_schema)?)
+        StructType::try_new_shared(schema_walk(root, source_schema)?)
     }
 }
 
@@ -666,18 +666,20 @@ impl SchemaPatchItem for ProjectionItem {
 fn schema_walk<Item: SchemaPatchItem>(
     node: StructPatchNode<Item>,
     input_schema: &StructType,
-) -> KernelResult<Vec<StructField>> {
+) -> KernelResult<Vec<Arc<StructField>>> {
     let mut fields = node.fields;
-    let mut output: Vec<_> = Item::into_fields(node.prepended_fields).collect();
+    let mut output: Vec<_> = Item::into_fields(node.prepended_fields)
+        .map(Arc::new)
+        .collect();
     output.reserve(input_schema.num_fields() + fields.len());
 
-    for input_field in input_schema.fields() {
+    for input_field in input_schema.shared_fields() {
         let field_name = input_field.name();
         let field_patch = fields.remove(field_name).unwrap_or_default();
         match field_patch.action {
             FieldPatchOp::Drop { .. } => {}
-            FieldPatchOp::Keep => output.push(input_field.clone()),
-            FieldPatchOp::Replace(item) => output.push(item.into_field()),
+            FieldPatchOp::Keep => output.push(Arc::clone(input_field)),
+            FieldPatchOp::Replace(item) => output.push(Arc::new(item.into_field())),
             FieldPatchOp::Nested(node) => {
                 let DataType::Struct(nested_schema) = input_field.data_type() else {
                     return Err(KernelError::generic(format!(
@@ -688,13 +690,13 @@ fn schema_walk<Item: SchemaPatchItem>(
                 let children = schema_walk(*node, nested_schema)?;
                 let field = StructField::new(
                     input_field.name(),
-                    StructType::try_new(children)?,
+                    StructType::try_new_shared(children)?,
                     input_field.nullable,
                 );
-                output.push(field.with_metadata(input_field.metadata.clone()));
+                output.push(Arc::new(field.with_metadata(input_field.metadata.clone())));
             }
         }
-        output.extend(Item::into_fields(field_patch.insert_after));
+        output.extend(Item::into_fields(field_patch.insert_after).map(Arc::new));
     }
 
     if let Some((field_name, _)) = fields
@@ -706,7 +708,7 @@ fn schema_walk<Item: SchemaPatchItem>(
         )));
     }
 
-    output.extend(Item::into_fields(node.appended_fields));
+    output.extend(Item::into_fields(node.appended_fields).map(Arc::new));
     Ok(output)
 }
 
@@ -937,7 +939,7 @@ impl<'a> ProjectionStructPatchBuilder<'a> {
     pub fn build(self) -> KernelResult<(SchemaRef, ExpressionRef)> {
         let (root, input_path, source_schema) = self.inner.begin_build(self.input_schema)?;
         let patch = root.to_expr_patch(input_path);
-        let schema = StructType::try_new(schema_walk(root, source_schema)?)?;
+        let schema = StructType::try_new_shared(schema_walk(root, source_schema)?)?;
         Ok((Arc::new(schema), Arc::new(Expression::StructPatch(patch))))
     }
 }

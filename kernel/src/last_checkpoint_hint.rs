@@ -17,7 +17,7 @@ use crate::metrics::LastCheckpointReadOutcome;
 use crate::metrics::events::LAST_CHECKPOINT_READ_SPAN;
 use crate::path::{CheckpointInstance, ParsedLogPath};
 use crate::schema::SchemaRef;
-use crate::{FileMeta, KernelError, KernelResult, StorageHandler, Version};
+use crate::{KernelError, KernelResult, StorageHandler, Version};
 
 /// Name of the _last_checkpoint file that provides metadata about the last checkpoint
 /// created for the table. This file is used as a hint for the engine to quickly locate
@@ -337,7 +337,7 @@ impl LastCheckpointHint {
     ///
     /// On a mismatch, callers read the checkpoint file itself instead of trusting the hint's
     /// fields.
-    pub(crate) fn applies_to(&self, checkpoint_parts: &[ParsedLogPath<FileMeta>]) -> bool {
+    pub(crate) fn applies_to(&self, checkpoint_parts: &[ParsedLogPath]) -> bool {
         let Some(selected) = checkpoint_parts.first() else {
             return false;
         };
@@ -593,7 +593,7 @@ mod tests {
     use crate::unit_test_utils::{
         CapturingReporter, create_log_path, install_thread_local_metrics_reporter,
     };
-    use crate::{Engine, KernelResultIterator, Result};
+    use crate::{Engine, FileMeta, KernelResultIterator, Result};
 
     fn assert_read_outcome(reporter: &CapturingReporter, expected: LastCheckpointReadOutcome) {
         let reads: Vec<_> = reporter
@@ -1571,13 +1571,13 @@ mod tests {
 
         // Identity gate: a hint naming the selected checkpoint exposes its sidecars through the
         // accessor; one naming a different same-version checkpoint is fully suppressed.
-        let selected = &seg
+        let selected = seg
             .listed
             .checkpoint_parts
             .first()
             .expect("checkpoint present")
-            .filename;
-        if &v2.path == selected {
+            .filename();
+        if v2.path == selected {
             assert_eq!(
                 seg.checkpoint_hint_sidecars(),
                 v2.sidecar_files.as_ref(),

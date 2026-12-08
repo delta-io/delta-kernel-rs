@@ -98,14 +98,21 @@ impl CheckpointInfo {
             None => {
                 if file_type == FileType::Parquet && root_schema.is_none() {
                     metrics.root_footer_calls += 1;
-                    root_schema = Some(read_parquet_footer_schema(exec, root.location.clone())?);
+                    root_schema = Some(read_parquet_footer_schema(
+                        exec,
+                        root.location.to_file_meta(),
+                    )?);
                 }
                 let needs_root_read = root_schema.as_ref().is_none_or(|schema| {
                     schema.contains(SIDECAR_NAME) || schema.contains(CHECKPOINT_METADATA_NAME)
                 });
                 if needs_root_read {
-                    let (sidecars, metadata) =
-                        collect_checkpoint_metadata(exec, &root.location, file_type, metrics)?;
+                    let (sidecars, metadata) = collect_checkpoint_metadata(
+                        exec,
+                        &root.location.to_file_meta(),
+                        file_type,
+                        metrics,
+                    )?;
                     (Cow::Owned(sidecars), metadata.map(Cow::Owned))
                 } else {
                     (Cow::Borrowed([].as_slice()), None)
@@ -146,7 +153,7 @@ impl CheckpointInfo {
                 Some(ref schema) => schema.clone(),
                 None => {
                     metrics.root_footer_calls += 1;
-                    read_parquet_footer_schema(exec, root.location.clone())?
+                    read_parquet_footer_schema(exec, root.location.to_file_meta())?
                 }
             };
             root_schema = Some(schema.clone());
@@ -204,7 +211,7 @@ fn derived_last_checkpoint(
     // Identity fields come from the selected root, not the hint.
     let v2_checkpoint = if matches!(root.file_type, LogPathFileType::UuidCheckpoint) {
         Some(LastCheckpointV2 {
-            path: root.filename.clone(),
+            path: root.filename().to_owned(),
             size_in_bytes: Some(
                 i64::try_from(root.location.size)
                     .map_err(|_| KernelError::invalid_checkpoint("Checkpoint size exceeds i64"))?,
@@ -853,7 +860,7 @@ mod tests {
         segment.last_checkpoint_metadata = Some(LastCheckpointHint {
             version: root.version,
             v2_checkpoint: Some(LastCheckpointV2 {
-                path: root.filename.clone(),
+                path: root.filename().to_owned(),
                 sidecar_files: Some(vec![]),
                 non_file_actions: include_metadata.then(|| {
                     vec![HintAction::CheckpointMetadata(CheckpointMetadata {
@@ -905,13 +912,13 @@ mod tests {
         let mut segment = snapshot.log_segment().clone();
         let root = segment.listed.checkpoint_parts[0].clone();
         let expected_schema =
-            read_parquet_footer_schema(&SyncPlanExecutor::default(), root.location.clone())
+            read_parquet_footer_schema(&SyncPlanExecutor::default(), root.location.to_file_meta())
                 .unwrap();
         segment.last_checkpoint_metadata = Some(LastCheckpointHint {
             version: root.version,
             size: -1,
             v2_checkpoint: Some(LastCheckpointV2 {
-                path: root.filename,
+                path: root.filename().to_owned(),
                 sidecar_files: Some(vec![]),
                 ..Default::default()
             }),
@@ -1417,7 +1424,7 @@ mod tests {
         let mut segment = snapshot.log_segment().clone();
         segment.last_checkpoint_metadata = None;
         let root = &segment.listed.checkpoint_parts[0];
-        let path = root.location.location.to_file_path().unwrap();
+        let path = root.location.url().to_file_path().unwrap();
         let mut lines = read_checkpoint_actions(&path);
         let metadata = lines
             .iter_mut()
@@ -1548,7 +1555,7 @@ mod tests {
         let engine = SyncEngine::new();
         let snapshot = Snapshot::builder_for(&table_root).build(&engine).unwrap();
         let root = &snapshot.log_segment().listed.checkpoint_parts[0];
-        let path = root.location.location.to_file_path().unwrap();
+        let path = root.location.url().to_file_path().unwrap();
         let mut lines = read_checkpoint_actions(&path);
         let tagged_schema = schema! { nullable ADD_NAME: (schema! { nullable "path": STRING }) };
         // Exceed the portable hint's list cap to distinguish complete layout from bounded hints.

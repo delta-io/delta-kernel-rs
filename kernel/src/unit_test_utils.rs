@@ -59,12 +59,12 @@ use crate::{
 
 /// Parses `path` (a full URL string) into a [`ParsedLogPath`] with zero size, for building
 /// synthetic log-file listings in tests.
-pub(crate) fn create_log_path(path: &str) -> ParsedLogPath<FileMeta> {
+pub(crate) fn create_log_path(path: &str) -> ParsedLogPath {
     create_log_path_with_size(path, 0)
 }
 
 /// [`create_log_path`] with an explicit file size.
-pub(crate) fn create_log_path_with_size(path: &str, size: u64) -> ParsedLogPath<FileMeta> {
+pub(crate) fn create_log_path_with_size(path: &str, size: u64) -> ParsedLogPath {
     ParsedLogPath::new(FileMeta {
         location: Url::parse(path).expect("Invalid file URL"),
         last_modified: 0,

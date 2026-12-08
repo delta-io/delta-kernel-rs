@@ -355,7 +355,7 @@ impl LogSegment {
         let commit_paths = self.find_commit_cover_paths(None);
         let commit_files = commit_paths
             .into_iter()
-            .map(|path| path.location.clone())
+            .map(|path| path.location.to_file_meta())
             .collect_vec();
         let commits = Self::read_commit_files(engine, &commit_files, commit_schema)?;
         // Let readers skip checkpoint data without a Protocol or Metadata.
@@ -969,7 +969,7 @@ fn batch_log_path(data: &dyn EngineData) -> KernelResult<ParsedLogPath<Url>> {
         .ok_or_else(|| KernelError::internal_error("commit batch missing _file column"))?;
     let url = Url::parse(&file)
         .map_err(|e| KernelError::internal_error(format!("batch has invalid _file {file}: {e}")))?;
-    ParsedLogPath::new(url)
+    ParsedLogPath::parse(url)
         .ok_or_else(|| KernelError::internal_error(format!("batch from non-log file {file}")))
 }
 

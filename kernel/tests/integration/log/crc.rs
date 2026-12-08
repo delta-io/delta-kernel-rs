@@ -238,7 +238,7 @@ fn test_get_all_files_preserved_via_snapshot_hint() -> delta_kernel::Result<()> 
         .iter()
         .chain(listed.checkpoint_parts.iter())
         .chain(listed.latest_crc_file.iter())
-        .map(|path| LogPath::try_new(path.location.clone()))
+        .map(|path| LogPath::try_new(path.location.clone().into()))
         .collect::<KernelResult<Vec<_>>>()?;
     let hint = SnapshotHint::try_new(
         &table_root,

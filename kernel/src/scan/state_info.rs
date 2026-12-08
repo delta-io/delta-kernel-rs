@@ -52,7 +52,9 @@ impl ResolvedPhysicalStatsSchemas {
 
     /// Validates that every output field is present and compatible in the read schema.
     pub(crate) fn validate(&self) -> KernelResult<()> {
-        if let Some(output) = &self.output {
+        if let Some(output) = &self.output
+            && !Arc::ptr_eq(&self.read, output)
+        {
             validate_stats_output_schema(&self.read, output, "")?;
         }
         Ok(())
@@ -404,131 +406,151 @@ impl StateInfo {
                 table_configuration.logical_schema_ref(),
             )
             && logical_read_schema.metadata_columns().next().is_none();
-        let mut read_fields = Vec::with_capacity(if reuse_physical_schema {
-            0
-        } else {
-            logical_read_schema.num_fields()
-        });
-        let mut transform_spec = Vec::with_capacity(if reuse_physical_schema {
-            partition_columns.len()
-        } else {
-            logical_read_schema.num_fields()
-        });
-        let mut last_physical_field: Option<String> = None;
-
-        let metadata_info = validate_metadata_columns(&logical_read_schema, table_configuration)?;
-
-        // Even when the physical schema is reused, partition columns still need transform specs.
-        for (index, logical_field) in logical_read_schema.fields().enumerate() {
-            if let Some(spec) =
-                classifier.classify_field(logical_field, index, &last_physical_field)
-            {
-                // Classifier has handled this field via a transformation, just push it and move on
-                transform_spec.push(spec);
-            } else if partition_columns.contains(logical_field.name()) {
-                // push the transform for this partition column
-                transform_spec.push(FieldTransformSpec::MetadataDerivedColumn {
+        let (physical_schema, transform_spec) = if reuse_physical_schema {
+            // Only partition columns need transforms when all data fields already have their
+            // validated physical representation. Order them by schema position for insertion.
+            let mut indices: Vec<_> = partition_columns
+                .iter()
+                .filter_map(|name| logical_read_schema.index_of(name))
+                .collect();
+            indices.sort_unstable();
+            indices.dedup();
+            let mut transforms = Vec::with_capacity(indices.len());
+            let mut previous_partition = None;
+            let mut predecessor = None;
+            for index in indices {
+                if index.checked_sub(1) != previous_partition {
+                    predecessor = index
+                        .checked_sub(1)
+                        .and_then(|i| logical_read_schema.field_at_index(i))
+                        .map(|f| f.physical_name(column_mapping_mode).to_owned());
+                }
+                transforms.push(FieldTransformSpec::MetadataDerivedColumn {
                     field_index: index,
-                    insert_after: last_physical_field.clone(),
+                    insert_after: predecessor.clone(),
                 });
-            } else {
-                // Regular field field or a metadata column, figure out which and handle it
-                match logical_field.get_metadata_column_spec() {
-                    Some(MetadataColumnSpec::RowId) => {
-                        let index_column_name = match metadata_info.selected_row_index_col_name {
-                            Some(index_column_name) => index_column_name.to_string(),
-                            None => {
-                                // the index column isn't being explicitly requested, so add it to
-                                // `read_fields` so the parquet_reader will generate it, and add a
-                                // transform to drop it before returning logical data
+                previous_partition = Some(index);
+            }
+            (
+                table_configuration.physical_data_schema_without_partition_columns(),
+                transforms,
+            )
+        } else {
+            let mut read_fields = Vec::with_capacity(logical_read_schema.num_fields());
+            let mut transform_spec = Vec::with_capacity(logical_read_schema.num_fields());
+            let mut last_physical_field: Option<String> = None;
 
-                                // ensure we have a column name that isn't already in our schema
-                                let index_column_name = (0..)
-                                    .map(|i| format!("row_indexes_for_row_id_{i}"))
-                                    .find(|name| logical_read_schema.field(name).is_none())
-                                    .ok_or(KernelError::generic(
-                                        "Couldn't generate row index column name",
-                                    ))?;
-                                read_fields.push(StructField::create_metadata_column(
-                                    &index_column_name,
-                                    MetadataColumnSpec::RowIndex,
+            let metadata_info =
+                validate_metadata_columns(&logical_read_schema, table_configuration)?;
+
+            for (index, logical_field) in logical_read_schema.fields().enumerate() {
+                if let Some(spec) =
+                    classifier.classify_field(logical_field, index, &last_physical_field)
+                {
+                    // Classifier has handled this field via a transformation, just push it and move
+                    // on
+                    transform_spec.push(spec);
+                } else if partition_columns.contains(logical_field.name()) {
+                    // push the transform for this partition column
+                    transform_spec.push(FieldTransformSpec::MetadataDerivedColumn {
+                        field_index: index,
+                        insert_after: last_physical_field.clone(),
+                    });
+                } else {
+                    // Regular field field or a metadata column, figure out which and handle it
+                    match logical_field.get_metadata_column_spec() {
+                        Some(MetadataColumnSpec::RowId) => {
+                            let index_column_name = match metadata_info.selected_row_index_col_name
+                            {
+                                Some(index_column_name) => index_column_name.to_string(),
+                                None => {
+                                    // the index column isn't being explicitly requested, so add it
+                                    // to `read_fields` so the
+                                    // parquet_reader will generate it, and add a
+                                    // transform to drop it before returning logical data
+
+                                    // ensure we have a column name that isn't already in our schema
+                                    let index_column_name = (0..)
+                                        .map(|i| format!("row_indexes_for_row_id_{i}"))
+                                        .find(|name| logical_read_schema.field(name).is_none())
+                                        .ok_or(KernelError::generic(
+                                            "Couldn't generate row index column name",
+                                        ))?;
+                                    read_fields.push(StructField::create_metadata_column(
+                                        &index_column_name,
+                                        MetadataColumnSpec::RowIndex,
+                                    ));
+                                    transform_spec.push(FieldTransformSpec::StaticDrop {
+                                        field_name: index_column_name.clone(),
+                                    });
+                                    index_column_name
+                                }
+                            };
+                            let Some(row_id_col_name) =
+                                metadata_info.materialized_row_id_column_name
+                            else {
+                                return Err(KernelError::internal_error(
+                                    "Should always return a materialized_row_id_column_name if selecting row ids",
                                 ));
-                                transform_spec.push(FieldTransformSpec::StaticDrop {
-                                    field_name: index_column_name.clone(),
-                                });
-                                index_column_name
-                            }
-                        };
-                        let Some(row_id_col_name) = metadata_info.materialized_row_id_column_name
-                        else {
-                            return Err(KernelError::internal_error(
-                                "Should always return a materialized_row_id_column_name if selecting row ids",
-                            ));
-                        };
+                            };
 
-                        let row_id_col_name = row_id_col_name.to_string();
-                        read_fields.push(StructField::nullable(&row_id_col_name, DataType::LONG));
-                        transform_spec.push(FieldTransformSpec::GenerateRowId {
-                            field_name: row_id_col_name.clone(),
-                            row_index_field_name: index_column_name,
-                        });
-                        last_physical_field = Some(row_id_col_name);
-                    }
-                    Some(MetadataColumnSpec::RowCommitVersion) => {
-                        let Some(row_commit_version_col_name) =
-                            metadata_info.materialized_row_commit_version_column_name
-                        else {
-                            return Err(KernelError::internal_error(
-                                "missing materialized Row Commit Version column name when row \
+                            let row_id_col_name = row_id_col_name.to_string();
+                            read_fields
+                                .push(StructField::nullable(&row_id_col_name, DataType::LONG));
+                            transform_spec.push(FieldTransformSpec::GenerateRowId {
+                                field_name: row_id_col_name.clone(),
+                                row_index_field_name: index_column_name,
+                            });
+                            last_physical_field = Some(row_id_col_name);
+                        }
+                        Some(MetadataColumnSpec::RowCommitVersion) => {
+                            let Some(row_commit_version_col_name) =
+                                metadata_info.materialized_row_commit_version_column_name
+                            else {
+                                return Err(KernelError::internal_error(
+                                    "missing materialized Row Commit Version column name when row \
                                  tracking is enabled",
-                            ));
-                        };
+                                ));
+                            };
 
-                        let row_commit_version_col_name = row_commit_version_col_name.to_string();
-                        read_fields.push(StructField::nullable(
-                            &row_commit_version_col_name,
-                            DataType::LONG,
-                        ));
-                        transform_spec.push(FieldTransformSpec::GenerateRowCommitVersion {
-                            field_name: row_commit_version_col_name.clone(),
-                        });
-                        last_physical_field = Some(row_commit_version_col_name);
-                    }
-                    Some(MetadataColumnSpec::RowIndex)
-                    | Some(MetadataColumnSpec::FilePath)
-                    | None => {
-                        // note that RowIndex and FilePath are handled in the parquet reader so we
-                        // just add them as if they're normal physical
-                        // columns
-                        let physical_name = if reuse_physical_schema {
-                            logical_field.physical_name(column_mapping_mode).to_owned()
-                        } else {
+                            let row_commit_version_col_name =
+                                row_commit_version_col_name.to_string();
+                            read_fields.push(StructField::nullable(
+                                &row_commit_version_col_name,
+                                DataType::LONG,
+                            ));
+                            transform_spec.push(FieldTransformSpec::GenerateRowCommitVersion {
+                                field_name: row_commit_version_col_name.clone(),
+                            });
+                            last_physical_field = Some(row_commit_version_col_name);
+                        }
+                        Some(MetadataColumnSpec::RowIndex)
+                        | Some(MetadataColumnSpec::FilePath)
+                        | None => {
+                            // note that RowIndex and FilePath are handled in the parquet reader so
+                            // we just add them as if they're normal
+                            // physical columns
                             let field = logical_field.make_physical(column_mapping_mode)?;
                             trace!("\n\n{logical_field:#?}\nAfter mapping: {field:#?}\n\n");
-                            let name = field.name.clone();
+                            let physical_name = field.name.clone();
                             read_fields.push(field);
-                            name
-                        };
 
-                        if !logical_field.is_metadata_column()
-                            && metadata_info.metadata_field_names.contains(&physical_name)
-                        {
-                            return Err(KernelError::Schema(format!(
-                                "Metadata column names must not match physical columns, but logical column '{}' has physical name '{}'",
-                                logical_field.name(),
-                                physical_name,
-                            )));
+                            if !logical_field.is_metadata_column()
+                                && metadata_info.metadata_field_names.contains(&physical_name)
+                            {
+                                return Err(KernelError::Schema(format!(
+                                    "Metadata column names must not match physical columns, but logical column '{}' has physical name '{}'",
+                                    logical_field.name(),
+                                    physical_name,
+                                )));
+                            }
+                            last_physical_field = Some(physical_name);
                         }
-                        last_physical_field = Some(physical_name);
                     }
                 }
             }
-        }
 
-        let physical_schema = if reuse_physical_schema {
-            table_configuration.physical_data_schema_without_partition_columns()
-        } else {
-            Arc::new(StructType::try_new(read_fields)?)
+            (Arc::new(StructType::try_new(read_fields)?), transform_spec)
         };
 
         // Logical column names referenced by the predicate. Fed into the stats schema
@@ -628,9 +650,24 @@ impl StateInfo {
             requested_physical_stats_columns_ref,
             table_configuration,
         )?;
-        let physical_stats_output_schema =
-            super::build_stats_output_schemas(table_configuration, stats)?
-                .map(|schemas| schemas.physical);
+        // With an unmapped data schema and count-based indexing, both builders take
+        // the same leading data leaves plus the resolved extra-indexed columns.
+        let physical_stats_output_schema = match &stats.struct_stats {
+            StructStats::AllIndexed { .. }
+                if table_configuration
+                    .table_properties()
+                    .data_skipping_stats_columns
+                    .is_none()
+                    && Arc::ptr_eq(
+                        &table_configuration.logical_schema_without_partition_columns(),
+                        &table_configuration.physical_data_schema_without_partition_columns(),
+                    ) =>
+            {
+                physical_stats_read_schema.clone()
+            }
+            _ => super::build_stats_output_schemas(table_configuration, stats)?
+                .map(|schemas| schemas.physical),
+        };
         let physical_stats_schemas = ResolvedPhysicalStatsSchemas::try_new(
             physical_stats_read_schema,
             physical_stats_output_schema,
@@ -1917,6 +1954,42 @@ pub(crate) mod tests {
                 .field_at(&column_name!("minValues.phys_g"))
                 .is_err()
         );
+    }
+
+    #[rstest]
+    fn extra_indexed_read_and_output_schemas_preserve_selected_leaves(
+        #[values("-1", "0", "1", "32")] indexed: &str,
+        #[values("nested", "nested.b", "part", "missing")] extra: &str,
+    ) {
+        let schema = schema_ref! {
+            nullable "part": LONG,
+            nullable "a": LONG,
+            nullable "nested": {
+                nullable "b": STRING,
+                nullable "c": LONG,
+            },
+        };
+        let config = MockTableConfigurationBuilder::new()
+            .with_schema(schema.clone())
+            .with_partition_columns(["part"])
+            .with_properties([("delta.dataSkippingNumIndexedCols", indexed)])
+            .build();
+        let stats =
+            StatsOptions::all_struct_with_extra_indexed(vec![ColumnName::new(extra.split('.'))]);
+        let expected = crate::scan::build_stats_output_schemas(&config, &stats).unwrap();
+        let state = StateInfo::try_new(
+            schema.clone(),
+            schema,
+            &config,
+            None,
+            &stats,
+            &PartitionValuesOptions::default(),
+            (),
+        )
+        .unwrap();
+        let expected = expected.as_ref().map(|schemas| &schemas.physical);
+        assert_eq!(state.physical_stats_read_schema(), expected);
+        assert_eq!(state.physical_stats_output_schema(), expected);
     }
 
     // === eligible_physical_stats_columns trims the predicate-derived stats schema ===

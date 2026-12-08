@@ -156,7 +156,7 @@ impl<'a> MetadataPlanner<'a> {
     pub(crate) fn crc_adds(
         &mut self,
         version: Version,
-        files: Vec<Add>,
+        files: &[Add],
     ) -> KernelResult<PlanBuilder> {
         self.report.replay_base = Some(ReplayBase::Crc);
         self.report.base_version = Some(version);

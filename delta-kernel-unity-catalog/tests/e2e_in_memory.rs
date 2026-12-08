@@ -442,7 +442,7 @@ async fn test_published_snapshot_reads_after_staged_files_are_deleted(
     for file in &snapshot.log_segment().listed.ascending_commit_files {
         if file.file_type == LogPathFileType::StagedCommit && file.version <= published_through {
             std::fs::copy(
-                file.location.location.to_file_path().unwrap(),
+                file.location.url().to_file_path().unwrap(),
                 log_dir.join(format!("{:020}.json", file.version)),
             )?;
         }
@@ -487,7 +487,7 @@ async fn test_published_snapshot_reads_after_staged_files_are_deleted(
         assert_eq!(file.file_type, LogPathFileType::Commit);
         assert_eq!(
             file.location,
-            storage.head(&file.location.location)?,
+            storage.head(file.location.url())?,
             "commit {}",
             file.version
         );
@@ -578,7 +578,7 @@ async fn test_publish_retries_after_partial_copy_failure() -> Result<(), TestErr
         .as_ref()
         .unwrap()
         .location
-        .location
+        .url()
         .to_file_path()
         .unwrap();
     let saved_latest = tmp_dir.path().join("saved-latest.json");

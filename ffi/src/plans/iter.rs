@@ -41,6 +41,7 @@ use delta_kernel::arrow::array::{
     self as arrow_array, Array, BinaryArray, Int64Array, StringArray, StructArray, UInt64Array,
 };
 use delta_kernel::arrow::datatypes::{DataType as ArrowDataType, Field as ArrowField, Fields};
+use delta_kernel::path::{ListedFile, ListingDirectory};
 use delta_kernel::{EngineData, KernelError, KernelResult};
 use derive_more::Constructor;
 use url::Url;
@@ -243,27 +244,22 @@ impl Iterator for FfiBytesIter {
 // The engine must ensure that all raw pointers sent are Send-safe (see module level docs)
 unsafe impl Send for FfiBytesIter {}
 
-/// Provides the Rust `Iterator` trait for [`FileMeta`] entries on top of a
-/// [`CFileMetaIterator`].
+/// Preserves compact metadata batches returned by a [`CFileMetaIterator`].
 ///
-/// Buffers each engine-yielded batch and surfaces one row per `Iterator::next` call. Permanantly
-/// terminates if the engine returns None or a batch fails to decode. Errors surfaced from
-/// the engine `next` callback are considered transient and do NOT terminate iteration.
-pub(crate) struct FfiFileMetaIter {
+/// Decodes one batch per pull and terminates if the engine returns None or decoding fails.
+/// Engine callback errors are transient and do not terminate iteration.
+pub(crate) struct FfiFileMetaBatchIter {
     next: CIterNextFn<FFI_ArrowArray>,
     cleanup: IterCleanup,
-    // Decoded rows from the most recent engine batch
-    buffer: std::vec::IntoIter<delta_kernel::FileMeta>,
     terminated: bool,
 }
 
-impl FfiFileMetaIter {
+impl FfiFileMetaBatchIter {
     pub(crate) fn new(iter: CFileMetaIterator) -> Self {
         let CFileMetaIterator { state, next, free } = iter;
         Self {
             next,
             cleanup: IterCleanup::new(state, free),
-            buffer: Vec::new().into_iter(),
             terminated: false,
         }
     }
@@ -279,10 +275,8 @@ impl FfiFileMetaIter {
         Ok(FFI_ArrowSchema::try_from(&schema)?)
     }
 
-    /// Decodes a single engine batch into a `Vec<FileMeta>`.
-    fn arrow_array_to_file_metas(
-        array: FFI_ArrowArray,
-    ) -> KernelResult<Vec<delta_kernel::FileMeta>> {
+    /// Decodes a batch while retaining canonical shared directories.
+    fn arrow_array_to_file_metas(array: FFI_ArrowArray) -> KernelResult<Vec<ListedFile>> {
         let schema = Self::arrow_schema()?;
         let array_data = unsafe { arrow_ffi::from_ffi(array, &schema) }?;
         let array = arrow_array::make_array(array_data);
@@ -334,49 +328,52 @@ impl FfiFileMetaIter {
             ));
         }
 
+        let mut cached_prefix = "";
+        let mut directory = None;
         (0..struct_array.len())
             .map(|i| {
-                Ok(delta_kernel::FileMeta {
-                    location: Url::parse(location_col.value(i))?,
-                    last_modified: last_modified_col.value(i),
-                    size: size_col.value(i),
-                })
+                let location = location_col.value(i);
+                let last_modified = last_modified_col.value(i);
+                let size = size_col.value(i);
+                if let Some(index) = location.rfind('/') {
+                    let (prefix, filename) = location.split_at(index + 1);
+                    if prefix != cached_prefix {
+                        directory = ListingDirectory::new(prefix);
+                        cached_prefix = prefix;
+                    }
+                    if let Some(file) = directory
+                        .as_ref()
+                        .and_then(|directory| directory.file(filename, last_modified, size))
+                    {
+                        return Ok(file);
+                    }
+                }
+                Ok(delta_kernel::FileMeta::new(Url::parse(location)?, last_modified, size).into())
             })
             .collect()
     }
 }
 
-impl Iterator for FfiFileMetaIter {
-    type Item = KernelResult<delta_kernel::FileMeta>;
+impl Iterator for FfiFileMetaBatchIter {
+    type Item = KernelResult<Vec<ListedFile>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if self.terminated {
+        if self.terminated {
+            return None;
+        }
+        let array = match next_item(self.next, self.cleanup.state()) {
+            None => {
+                self.terminated = true;
                 return None;
             }
-
-            if let Some(meta) = self.buffer.next() {
-                return Some(Ok(meta));
-            }
-
-            // Buffer drained and iteration is still live; pull the next batch from the engine.
-            let array = match next_item(self.next, self.cleanup.state()) {
-                None => {
-                    self.terminated = true;
-                    return None;
-                }
-                // Engine-reported errors (and a missing result) are transient and do not terminate
-                // iteration.
-                Some(Err(err)) => return Some(Err(err)),
-                Some(Ok(array)) => array,
-            };
-            match Self::arrow_array_to_file_metas(array) {
-                Ok(batch) => self.buffer = batch.into_iter(),
-                Err(e) => {
-                    // Decoder errors (including empty batches) indicate corrupt data and are fatal.
-                    self.terminated = true;
-                    return Some(Err(e));
-                }
+            Some(Err(error)) => return Some(Err(error)),
+            Some(Ok(array)) => array,
+        };
+        match Self::arrow_array_to_file_metas(array) {
+            Ok(batch) => Some(Ok(batch)),
+            Err(error) => {
+                self.terminated = true;
+                Some(Err(error))
             }
         }
     }
@@ -384,7 +381,7 @@ impl Iterator for FfiFileMetaIter {
 
 // # Safety
 // The engine must ensure that all raw pointers sent are Send-safe (see module level docs)
-unsafe impl Send for FfiFileMetaIter {}
+unsafe impl Send for FfiFileMetaBatchIter {}
 
 #[cfg(test)]
 mod tests {
@@ -402,6 +399,7 @@ mod tests {
         DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
     };
     use delta_kernel::engine::arrow_data::ArrowEngineData;
+    use delta_kernel::plans::FileListing;
 
     use super::*;
     use crate::ExclusiveRustString;
@@ -586,7 +584,7 @@ mod tests {
         assert!(cleanup_called.load(Ordering::SeqCst));
     }
 
-    // === FfiFileMetaIter Test ===
+    // === FfiFileMetaBatchIter Test ===
 
     /// Helper for building a yielded FileMeta batch. `rows` may be empty to construct a malformed
     /// batch for negative tests.
@@ -630,6 +628,42 @@ mod tests {
         unsafe { out.write(item) };
     }
 
+    #[test]
+    fn file_meta_batch_preserves_urls_order_and_attributes_across_directory_groups() {
+        let rows = [
+            ("file:/tmp/log/00000000000000000000.json", -1, 0),
+            ("file:/tmp/log/00000000000000000000.json", 7, 8),
+            (
+                "s3://bucket/a%20b/_delta_log/00000000000000000001.json",
+                9,
+                10,
+            ),
+            ("s3://bucket/a%20b/_delta_log/a%2Fb.json", 11, 12),
+            ("file:///tmp/caf\u{e9}/file", 13, 14),
+            ("https://example.org/p?q=a/b#x/y", 15, 16),
+            ("urn:example:z", 17, 18),
+        ];
+        let files =
+            FfiFileMetaBatchIter::arrow_array_to_file_metas(make_file_meta_ffi_array(&rows))
+                .unwrap();
+        assert_eq!(files.len(), rows.len());
+        for (file, (url, modified, size)) in files.into_iter().zip(rows) {
+            assert_eq!(
+                delta_kernel::FileMeta::from(file),
+                delta_kernel::FileMeta::new(Url::parse(url).unwrap(), modified, size)
+            );
+        }
+    }
+
+    #[test]
+    fn file_meta_batch_rejects_invalid_urls_before_returning_any_rows() {
+        let array = make_file_meta_ffi_array(&[
+            ("file:///tmp/log/00000000000000000000.json", 1, 2),
+            ("not-an-absolute-url", 3, 4),
+        ]);
+        assert!(FfiFileMetaBatchIter::arrow_array_to_file_metas(array).is_err());
+    }
+
     /// Exercises batched yields with a multi-row batch, a transient engine error (which does not
     /// terminate iteration), and a single-row batch. Verifies the Rust-side adapter buffers each
     /// batch and surfaces one row per `Iterator::next` call.
@@ -652,20 +686,21 @@ mod tests {
         ]);
         let state = NonNull::new(Box::into_raw(mock_iter) as *mut c_void);
 
-        let mut iter = FfiFileMetaIter::new(CFileMetaIterator {
-            state,
-            next: file_meta_next,
-            free: free_mock_iter::<FFI_ArrowArray>,
-        });
+        let mut iter =
+            FileListing::from_batches(Box::new(FfiFileMetaBatchIter::new(CFileMetaIterator {
+                state,
+                next: file_meta_next,
+                free: free_mock_iter::<FFI_ArrowArray>,
+            })));
 
         // First batch contributes two rows.
         let first = iter.next().expect("first item").expect("first ok");
-        assert_eq!(first.location.as_str(), "file:///a.parquet");
+        assert_eq!(first.url().as_str(), "file:///a.parquet");
         assert_eq!(first.last_modified, 1);
         assert_eq!(first.size, 100);
 
         let second = iter.next().expect("second item").expect("second ok");
-        assert_eq!(second.location.as_str(), "file:///b.parquet");
+        assert_eq!(second.url().as_str(), "file:///b.parquet");
         assert_eq!(second.last_modified, 2);
         assert_eq!(second.size, 200);
 
@@ -680,7 +715,7 @@ mod tests {
 
         // Transient engine errors do not terminate iteration; the fourth batch is still returned.
         let fourth = iter.next().expect("fourth item").expect("fourth ok");
-        assert_eq!(fourth.location.as_str(), "file:///c.parquet");
+        assert_eq!(fourth.url().as_str(), "file:///c.parquet");
         assert_eq!(fourth.last_modified, 3);
         assert_eq!(fourth.size, 300);
 
@@ -711,11 +746,12 @@ mod tests {
             mock_iter.items.lock().unwrap().len()
         };
 
-        let mut iter = FfiFileMetaIter::new(CFileMetaIterator {
-            state,
-            next: file_meta_next,
-            free: free_mock_iter::<FFI_ArrowArray>,
-        });
+        let mut iter =
+            FileListing::from_batches(Box::new(FfiFileMetaBatchIter::new(CFileMetaIterator {
+                state,
+                next: file_meta_next,
+                free: free_mock_iter::<FFI_ArrowArray>,
+            })));
 
         let first = iter.next().expect("first item");
         assert!(first.is_err(), "empty batch must surface as Err");

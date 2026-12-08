@@ -1662,10 +1662,7 @@ pub(super) mod tests {
                 assert_eq!(selected, &expected_commit);
             } else {
                 assert_eq!(selected.version, expected_commit.version);
-                assert_eq!(
-                    selected.location.location,
-                    expected_commit.location.location
-                );
+                assert_eq!(selected.location.url(), expected_commit.location.url());
                 assert_eq!(selected.file_type, expected_commit.file_type);
             }
             assert_eq!(
@@ -1991,7 +1988,7 @@ pub(super) mod tests {
                     let mut parsed: ParsedLogPath = staged.into();
                     parsed.location.last_modified += 1;
                     parsed.location.size += 1;
-                    vec![LogPath::try_new(parsed.location)?]
+                    vec![LogPath::try_new(parsed.location.into())?]
                 }
                 Some(true) => vec![staged],
             };
