@@ -81,23 +81,17 @@ async fn basic_snapshot_with_log_tail_staged_commits() -> Result<(), Box<dyn std
     assert_eq!(log_segment.listed.ascending_commit_files.len(), 3);
     // version 0 is commit
     assert_eq!(
-        log_segment.listed.ascending_commit_files[0]
-            .location
-            .url(),
+        log_segment.listed.ascending_commit_files[0].location.url(),
         &table_url.join(delta_path_for_version(0, "json").as_ref())?
     );
     // version 1 is (the right) staged commit
     assert_eq!(
-        log_segment.listed.ascending_commit_files[1]
-            .location
-            .url(),
+        log_segment.listed.ascending_commit_files[1].location.url(),
         &table_url.join(path1.as_ref())?
     );
     // version 2 is staged commit
     assert_eq!(
-        log_segment.listed.ascending_commit_files[2]
-            .location
-            .url(),
+        log_segment.listed.ascending_commit_files[2].location.url(),
         &table_url.join(path2.as_ref())?
     );
 
@@ -112,16 +106,12 @@ async fn basic_snapshot_with_log_tail_staged_commits() -> Result<(), Box<dyn std
     assert_eq!(log_segment.listed.ascending_commit_files.len(), 2);
     // version 0 is commit
     assert_eq!(
-        log_segment.listed.ascending_commit_files[0]
-            .location
-            .url(),
+        log_segment.listed.ascending_commit_files[0].location.url(),
         &table_url.join(delta_path_for_version(0, "json").as_ref())?
     );
     // version 1 is (the right) staged commit
     assert_eq!(
-        log_segment.listed.ascending_commit_files[1]
-            .location
-            .url(),
+        log_segment.listed.ascending_commit_files[1].location.url(),
         &table_url.join(path1.as_ref())?
     );
 
@@ -136,16 +126,12 @@ async fn basic_snapshot_with_log_tail_staged_commits() -> Result<(), Box<dyn std
     assert_eq!(log_segment.listed.ascending_commit_files.len(), 2);
     // version 0 is commit
     assert_eq!(
-        log_segment.listed.ascending_commit_files[0]
-            .location
-            .url(),
+        log_segment.listed.ascending_commit_files[0].location.url(),
         &table_url.join(delta_path_for_version(0, "json").as_ref())?
     );
     // version 1 is (the right) staged commit
     assert_eq!(
-        log_segment.listed.ascending_commit_files[1]
-            .location
-            .url(),
+        log_segment.listed.ascending_commit_files[1].location.url(),
         &table_url.join(path1.as_ref())?
     );
 
@@ -158,9 +144,7 @@ async fn basic_snapshot_with_log_tail_staged_commits() -> Result<(), Box<dyn std
     assert_eq!(log_segment.listed.ascending_commit_files.len(), 1);
     // version 0 is commit
     assert_eq!(
-        log_segment.listed.ascending_commit_files[0]
-            .location
-            .url(),
+        log_segment.listed.ascending_commit_files[0].location.url(),
         &table_url.join(delta_path_for_version(0, "json").as_ref())?
     );
 
@@ -179,9 +163,7 @@ async fn basic_snapshot_with_log_tail_staged_commits() -> Result<(), Box<dyn std
     assert_eq!(log_segment.listed.ascending_commit_files.len(), 1);
     // version 0 is commit
     assert_eq!(
-        log_segment.listed.ascending_commit_files[0]
-            .location
-            .url(),
+        log_segment.listed.ascending_commit_files[0].location.url(),
         &table_url.join(delta_path_for_version(0, "json").as_ref())?
     );
 

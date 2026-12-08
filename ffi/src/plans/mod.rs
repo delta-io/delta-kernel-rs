@@ -151,7 +151,7 @@ mod tests {
     #[rstest]
     #[case::full(FfiPlanExecutorCapabilities::Full, PlanExecutorCapabilities::Full)]
     #[case::io_only(FfiPlanExecutorCapabilities::IoOnly, PlanExecutorCapabilities::IoOnly)]
-    fn plan_executor_capabilities_survive_engine_construction(
+    fn plan_executor_capabilities_match_the_selected_executor(
         #[case] capabilities: FfiPlanExecutorCapabilities,
         #[case] expected: PlanExecutorCapabilities,
     ) {
@@ -161,9 +161,14 @@ mod tests {
         let engine_handle =
             unsafe { get_plan_based_engine(executor, OptionalValue::None, &TEST_ERROR_ALLOCATORS) };
         let engine = unsafe { engine_handle.as_ref() }.engine();
+        let engine_capabilities = if cfg!(feature = "raw-file-executor") {
+            PlanExecutorCapabilities::IoOnly
+        } else {
+            expected
+        };
         assert_eq!(
             engine.require_plan_executor().unwrap().capabilities(),
-            expected
+            engine_capabilities
         );
         engine
             .storage_handler()
@@ -271,9 +276,9 @@ mod tests {
         let engine = unsafe { engine_handle.as_ref() }.engine();
         let location = Url::parse("memory:///table/_delta_log/00000000000000000001.json").unwrap();
         let err = engine
-            .json_handler()
-            .write_json_file(&location, Box::new(std::iter::empty()), false)
-            .expect_err("write_json_file has no plan-execution path and no fallback");
+            .parquet_handler()
+            .write_parquet_file(location, Box::new(std::iter::empty()))
+            .expect_err("write_parquet_file has no plan-execution path and no fallback");
         assert!(
             matches!(err, delta_kernel::KernelError::Unsupported(_)),
             "expected an unsupported error, got: {err:?}",

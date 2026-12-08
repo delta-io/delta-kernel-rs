@@ -493,7 +493,7 @@ fn json_ranges_are_lazy_and_can_split_a_utf8_value() {
             .unwrap()
     };
     let mut first = scan();
-    assert!(first.next().unwrap().unwrap().len() > 0);
+    assert!(!first.next().unwrap().unwrap().is_empty());
     drop(first);
     assert_eq!(*io.ranges.lock().unwrap(), vec![Some(0..super::READ_SIZE)]);
     io.ranges.lock().unwrap().clear();

@@ -94,14 +94,14 @@ mod tests {
     };
     use delta_kernel::arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
     use delta_kernel::engine::arrow_expression::evaluate_expression::evaluate_predicate;
+    use delta_kernel::engine::arrow_expression::opaque::{
+        ArrowOpaquePredicate as _, ArrowOpaquePredicateOp,
+    };
     use delta_kernel::expressions::{Expression, Predicate, col, expr, lit, null_lit};
 
     use super::*;
     use crate::KernelStringSlice;
     use crate::expressions::opaque_eval::EngineEvalRowsFn;
-    use delta_kernel::engine::arrow_expression::opaque::{
-        ArrowOpaquePredicate as _, ArrowOpaquePredicateOp,
-    };
 
     // === Engine-side test stubs ===================================================
     //

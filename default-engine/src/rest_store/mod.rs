@@ -14,7 +14,7 @@
 //!   AlreadyExists` are mapped in [`RestObjectStore`].
 //!
 //! Only the operations kernel needs are implemented (read, head, list, write, delete); the rest
-//! return [`ObjectStoreError::NotSupported`].
+//! return [`delta_kernel::object_store::Error::NotSupported`].
 
 pub(crate) use delta_kernel::engine::rest::generic_error;
 

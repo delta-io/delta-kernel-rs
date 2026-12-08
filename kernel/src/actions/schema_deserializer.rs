@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::fmt;
 
@@ -9,8 +10,8 @@ use crate::{KernelError, KernelResult, Result};
 
 /// Decodes a schema with a finite budget for visited JSON containers.
 pub(super) fn parse(json: &str, recursion_limit: usize) -> Result<StructType> {
-    if let Some(schema) = compact_schema(json, recursion_limit) {
-        return Ok(schema);
+    if let Some(result) = compact_schema(json, recursion_limit) {
+        return result;
     }
     let mut deserializer = serde_json::Deserializer::from_str(json);
     deserializer.disable_recursion_limit();
@@ -26,72 +27,98 @@ pub(super) fn parse(json: &str, recursion_limit: usize) -> Result<StructType> {
     .and_then(|schema| deserializer.end().map(|()| schema))
     .map_err(|error| {
         if exceeded.get() {
-            KernelError::schema(format!(
-                "Table schema is too deeply nested: decoding metaData.schemaString \
-                 reached the JSON recursion limit of {recursion_limit}"
-            ))
-            .with_backtrace()
-            .into()
+            depth_error(recursion_limit)
         } else {
             super::schema_decode_error(error)
         }
     })
 }
 
-/// Spark emits this compact layout for primitive and struct fields without metadata. All other
-/// layouts, escaped strings and validation errors use the general schema decoder.
-fn compact_schema(json: &str, recursion_limit: usize) -> Option<StructType> {
-    fn string(input: &str) -> Option<(&str, &str)> {
-        let end = input
+fn depth_error(recursion_limit: usize) -> crate::Error {
+    KernelError::schema(format!(
+        "Table schema is too deeply nested: decoding metaData.schemaString \
+                 reached the JSON recursion limit of {recursion_limit}"
+    ))
+    .with_backtrace()
+    .into()
+}
+
+/// Decodes Spark's compact primitive and struct fields using an explicit stack. Other layouts
+/// fall back to Serde. A recognized depth violation uses the same error as the general decoder.
+fn compact_schema(json: &str, recursion_limit: usize) -> Option<Result<StructType>> {
+    fn string(input: &str) -> Option<(Cow<'_, str>, &str)> {
+        let contents = input.strip_prefix('"')?;
+        let end = contents
             .bytes()
             .position(|b| b == b'"' || b == b'\\' || b < 0x20)?;
-        Some((&input[..end], input[end..].strip_prefix('"')?))
+        if let Some(rest) = contents[end..].strip_prefix('"') {
+            return Some((Cow::Borrowed(&contents[..end]), rest));
+        }
+        let mut stream = serde_json::Deserializer::from_str(input).into_iter::<String>();
+        let value = stream.next()?.ok()?;
+        Some((Cow::Owned(value), &input[stream.byte_offset()..]))
     }
 
-    fn structure(input: &str, budget: usize, levels: usize) -> Option<(StructType, &str)> {
-        // Bound this parser's own stack use; deeper schemas use the stack-growing general decoder.
-        if levels == 0 || budget < 3 {
-            return None;
+    let mut input = json.strip_prefix(r#"{"type":"struct","fields":["#)?;
+    let mut fields = Vec::new();
+    let mut parents = Vec::new();
+    let mut budget = recursion_limit;
+    loop {
+        if budget < 3 {
+            return Some(Err(depth_error(recursion_limit)));
         }
-        let mut input = input.strip_prefix(r#"{"type":"struct","fields":["#)?;
-        let mut fields = Vec::new();
         if let Some(rest) = input.strip_prefix("]}") {
-            return Some((StructType::try_new(fields).ok()?, rest));
-        }
-        loop {
-            // The field object and its empty metadata add containers below the struct and array.
+            let schema = StructType::try_new(fields).ok()?;
+            let Some((outer, name)) = parents.pop() else {
+                return rest.is_empty().then_some(Ok(schema));
+            };
+            fields = outer;
+            budget += 3;
+            input = finish_field(rest, &mut fields, name, schema.into())?;
+        } else {
+            let (name, rest) = string(input.strip_prefix(r#"{"name":"#)?)?;
+            let rest = rest.strip_prefix(r#","type":"#)?;
+            if let Some(nested) = rest.strip_prefix(r#"{"type":"struct","fields":["#) {
+                if budget < 5 {
+                    return Some(Err(depth_error(recursion_limit)));
+                }
+                parents.push((std::mem::take(&mut fields), name));
+                budget -= 3;
+                input = nested;
+                continue;
+            }
+            let (ty, rest) = string(rest)?;
+            let ty = DataType::from_type_name::<serde_json::Error>(&ty).ok()?;
+            input = finish_field(rest, &mut fields, name, ty)?;
+            // Only report depth here after recognizing the field including its metadata object.
             if budget < 5 {
+                return Some(Err(depth_error(recursion_limit)));
+            }
+        }
+        if !input.starts_with("]}") {
+            input = input.strip_prefix(',')?;
+            if !input.starts_with('{') {
                 return None;
             }
-            let (name, rest) = string(input.strip_prefix(r#"{"name":""#)?)?;
-            let rest = rest.strip_prefix(r#","type":"#)?;
-            let (data_type, rest) = if let Some(rest) = rest.strip_prefix('"') {
-                let (ty, rest) = string(rest)?;
-                (
-                    DataType::from_type_name::<serde_json::Error>(ty).ok()?,
-                    rest,
-                )
-            } else {
-                let (nested, rest) = structure(rest, budget - 3, levels - 1)?;
-                (nested.into(), rest)
-            };
-            let rest = rest.strip_prefix(r#","nullable":"#)?;
-            let (nullable, rest) = if let Some(rest) = rest.strip_prefix("true") {
-                (true, rest)
-            } else {
-                (false, rest.strip_prefix("false")?)
-            };
-            let rest = rest.strip_prefix(r#","metadata":{}}"#)?;
-            fields.push(StructField::new(name, data_type, nullable));
-            if let Some(rest) = rest.strip_prefix("]}") {
-                return Some((StructType::try_new(fields).ok()?, rest));
-            }
-            input = rest.strip_prefix(',')?;
         }
     }
+}
 
-    let (schema, rest) = structure(json, recursion_limit, 8)?;
-    rest.is_empty().then_some(schema)
+fn finish_field<'a>(
+    rest: &'a str,
+    fields: &mut Vec<StructField>,
+    name: Cow<'_, str>,
+    ty: DataType,
+) -> Option<&'a str> {
+    let rest = rest.strip_prefix(r#","nullable":"#)?;
+    let (nullable, rest) = if let Some(rest) = rest.strip_prefix("true") {
+        (true, rest)
+    } else {
+        (false, rest.strip_prefix("false")?)
+    };
+    let rest = rest.strip_prefix(r#","metadata":{}}"#)?;
+    fields.push(StructField::new(name.into_owned(), ty, nullable));
+    Some(rest)
 }
 
 // Copying keeps sibling values at the same depth without restoring a shared counter on exit.
@@ -479,11 +506,15 @@ mod tests {
             serde_json::to_string_pretty(&serde_json::from_str::<serde_json::Value>(json).unwrap())
                 .unwrap();
         assert_eq!(
-            compact_schema(json, 1000).unwrap(),
+            compact_schema(json, 1000).unwrap().unwrap(),
             parse(&pretty, 1000).unwrap()
         );
         assert!(parse(json, 4).is_err());
-        assert!(compact_schema(&json.replace("é", r#"a\"b"#), 1000).is_none());
+        let escaped = json.replace("é", r#"a\"b"#);
+        assert_eq!(
+            compact_schema(&escaped, 1000).unwrap().unwrap(),
+            parse(&format!(" {escaped}"), 1000).unwrap()
+        );
         assert!(compact_schema(&json.replace("long", "unknown"), 1000).is_none());
         assert!(compact_schema(&json.replace("é", "B"), 1000).is_none());
     }
@@ -541,15 +572,24 @@ mod tests {
             assert_matches_general(&json, limit);
         }
         assert_eq!(parse(&json, 1000).unwrap(), schema);
-        assert_eq!(compact_schema(&json, 1000).is_some(), depth < 8);
+        assert_eq!(compact_schema(&json, 1000).unwrap().unwrap(), schema);
+    }
+
+    #[rstest]
+    #[case(r#"{"name":"a\"b","type":"long","nullable":true,"metadata":{}}"#)]
+    #[case(r#"{"name":"x","type":"lo\u006eg","nullable":true,"metadata":{}}"#)]
+    fn escaped_fields_preserve_depth_budget(#[case] field: &str) {
+        let json = format!(r#"{{"type":"struct","fields":[{field}]}}"#);
+        assert!(compact_schema(&json, 1000).unwrap().is_ok());
+        for limit in 0..8 {
+            assert_matches_general(&json, limit);
+        }
     }
 
     #[rstest]
     #[case::metadata(
         r#"{"name":"x","type":"long","nullable":true,"metadata":{"delta.columnMapping.id":1}}"#
     )]
-    #[case::escaped_name(r#"{"name":"a\"b","type":"long","nullable":true,"metadata":{}}"#)]
-    #[case::escaped_type(r#"{"name":"x","type":"lo\u006eg","nullable":true,"metadata":{}}"#)]
     #[case::reordered(r#"{"type":"long","name":"x","nullable":true,"metadata":{}}"#)]
     #[case::omitted_defaults(r#"{"name":"x","type":"long"}"#)]
     #[case::array(r#"{"name":"x","type":{"type":"array","elementType":"long","containsNull":true},"nullable":true,"metadata":{}}"#)]
@@ -581,7 +621,7 @@ mod tests {
         )])
         .unwrap();
         let json = serde_json::to_string(&schema).unwrap();
-        assert_eq!(compact_schema(&json, 1000).unwrap(), schema);
+        assert_eq!(compact_schema(&json, 1000).unwrap().unwrap(), schema);
         for suffix in [" ", "{}", "x", ",", "\n"] {
             let json = format!("{json}{suffix}");
             assert!(compact_schema(&json, 1000).is_none());

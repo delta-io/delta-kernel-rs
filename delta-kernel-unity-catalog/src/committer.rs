@@ -14,12 +14,11 @@ use delta_kernel::{
     KernelResultIterator,
 };
 use tracing::{debug, info};
+#[cfg(not(target_family = "wasm"))]
+use unity_catalog_delta_client_api::UpdateTableClient;
 use unity_catalog_delta_client_api::{
     Commit, DeltaTableRequirement, DeltaTableUpdate, TableIdentifier, UpdateTableRequest,
 };
-
-#[cfg(not(target_family = "wasm"))]
-use unity_catalog_delta_client_api::UpdateTableClient;
 
 use crate::constants::{
     CATALOG_MANAGED_FEATURE, CLUSTERING_DOMAIN_NAME, ENABLE_IN_COMMIT_TIMESTAMPS,

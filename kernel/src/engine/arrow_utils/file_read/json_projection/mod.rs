@@ -94,11 +94,7 @@ fn likely_sparse(input: &str, fields: &Fields) -> bool {
         let Some((key, rest)) = rest.split_once('"') else {
             return true;
         };
-        if key.contains('\\')
-            || !rest
-                .trim_start_matches([' ', '\t', '\r'])
-                .starts_with(':')
-        {
+        if key.contains('\\') || !rest.trim_start_matches([' ', '\t', '\r']).starts_with(':') {
             return true;
         }
         total += line.len();

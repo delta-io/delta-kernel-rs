@@ -57,7 +57,6 @@ pub enum EvalMode {
 /// The StatsMode rewrite abstains (keeps all files) when a `Column` arg has
 /// no sibling literal to infer its type from, or an arg is some kind other than `Column`,
 /// `Literal`, or `Predicate`.
-///
 #[derive(Debug, Clone)]
 pub struct CallbackPredicateOp {
     name: String,

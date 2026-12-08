@@ -3,11 +3,12 @@
 use std::io::{self, BufRead, Read};
 use std::sync::Arc;
 
+use bytes::{Buf, Bytes};
+
 use crate::parquet::errors::{ParquetError, Result as ParquetResult};
 use crate::parquet::file::reader::{ChunkReader, Length};
 use crate::plans::PlanExecutor;
 use crate::{FileMeta, KernelError, KernelResult};
-use bytes::{Buf, Bytes};
 
 // Bound each connector response independently of file and Parquet column-chunk size.
 pub(super) const READ_SIZE: u64 = 1024 * 1024;

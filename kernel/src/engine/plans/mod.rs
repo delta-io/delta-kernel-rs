@@ -32,11 +32,10 @@ use crate::{Engine, EvaluationHandler, JsonHandler, ParquetHandler, StorageHandl
 /// Storage, JSON file reads, and Parquet file reads are converted into
 /// [`Operation`](crate::plans::Operation)s and delegated to the plan executor.
 ///
-/// Operations not yet implemented on the plan-execution path (e.g. `write_json_file`,
-/// `write_parquet_file`) are delegated to `fallback` when one is configured, and otherwise return
-/// an unsupported error. A fallback is optional because a connector may be unable to construct one:
-/// an FFI-backed engine resolves table paths itself, which fails for a path only the connector can
-/// resolve.
+/// Operations not yet implemented on the plan-execution path (e.g. `write_parquet_file`) are
+/// delegated to `fallback` when one is configured, and otherwise return an unsupported error. A
+/// fallback is optional because a connector may be unable to construct one: an FFI-backed engine
+/// resolves table paths itself, which fails for a path only the connector can resolve.
 pub struct PlanBasedEngine {
     executor: Arc<dyn PlanExecutor>,
     evaluation: Arc<dyn EvaluationHandler>,
@@ -247,15 +246,24 @@ mod tests {
     }
 
     #[test]
-    fn unimplemented_writes_are_unsupported_without_fallback() {
+    fn writes_without_fallback_respect_engine_features() {
         let engine = plan_engine(None);
         let location = Url::parse("memory:///table/out").unwrap();
 
-        let json_err = engine
-            .json_handler()
-            .write_json_file(&location, Box::new(std::iter::empty()), false)
-            .expect_err("no fallback is configured");
-        assert!(matches!(json_err, KernelError::Unsupported(_)));
+        let directory = tempdir().unwrap();
+        let file = directory.path().join("commit.json");
+        let json_path = Url::from_file_path(&file).unwrap();
+        let write =
+            engine
+                .json_handler()
+                .write_json_file(&json_path, Box::new(std::iter::empty()), false);
+        #[cfg(feature = "arrow-engine")]
+        {
+            assert_eq!(write.unwrap(), 0);
+            assert_eq!(std::fs::read(file).unwrap(), Vec::<u8>::new());
+        }
+        #[cfg(not(feature = "arrow-engine"))]
+        assert!(matches!(write, Err(KernelError::Unsupported(_))));
 
         let parquet_err = engine
             .parquet_handler()
