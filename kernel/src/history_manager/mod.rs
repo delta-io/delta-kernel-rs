@@ -428,18 +428,7 @@ pub(crate) fn timestamp_to_version(
             )
             .map_err(|e| match e {
                 Error::Kernel(DeltaError::LogHistory(inner)) => *inner,
-                Error::Kernel(error) => {
-                    LogHistoryError::internal("failed to get earliest commit", error)
-                }
-                Error::Delta(error)
-                    if error.condition() == crate::DeltaErrorCondition::DeltaPathDoesNotExist =>
-                {
-                    LogHistoryError::NoCommitsFound {
-                        log_root: snapshot.log_segment().log_root.clone(),
-                    }
-                }
-                // The earliest-commit query only produces the Delta condition above.
-                _ => LogHistoryError::internal_message("failed to get earliest commit"),
+                _ => LogHistoryError::internal("failed to get earliest commit", e),
             })?;
             let limit = snapshot
                 .version()
@@ -2167,38 +2156,6 @@ mod tests {
         } else {
             assert_eq!(result.unwrap(), 0);
         }
-    }
-
-    #[rstest::rstest]
-    #[tokio::test]
-    async fn timestamp_lookup_empty_log_preserves_no_commits_found(
-        #[values(Bound::GreatestLower, Bound::LeastUpper)] bound: Bound,
-    ) {
-        let table = mock_table_with_timestamps(&[(100, None), (200, None)], None).await;
-        let engine = SyncEngine::new();
-        let path = Url::from_directory_path(table.table_root()).unwrap();
-        let snapshot = Snapshot::builder_for(path).build(&engine).unwrap();
-        let log_root = &snapshot.log_segment().log_root;
-        for version in 0..=1 {
-            remove_file(
-                log_root
-                    .to_file_path()
-                    .unwrap()
-                    .join(format!("{version:020}.json")),
-            )
-            .unwrap();
-        }
-        let result = timestamp_to_version(
-            &snapshot,
-            &engine,
-            150,
-            bound,
-            HistoryCommitType::Recreatable,
-        );
-        assert!(matches!(
-            result,
-            Err(LogHistoryError::NoCommitsFound { log_root: root }) if root == *log_root
-        ));
     }
 
     #[rstest::rstest]
