@@ -1,6 +1,8 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use delta_kernel::commit_range::{CommitAction, CommitRange, DeltaAction as KernelDeltaAction};
+use delta_kernel::commit_range::{
+    CommitAction, CommitRange, CommitRangeBuilder, DeltaAction as KernelDeltaAction,
+};
 use delta_kernel::path::ParsedLogPath;
 use delta_kernel::snapshot::SnapshotRef;
 use delta_kernel::{KernelError, KernelResult, KernelResultIterator, LogPath, Version};
@@ -10,6 +12,7 @@ use url::Url;
 use crate::engine_funcs::{ExclusiveFileReadResultIterator, FileReadResultIterator};
 use crate::handle::Handle;
 use crate::log_path::{FfiLogPath, LogPathArray};
+use crate::panic::catch_panic;
 use crate::{
     ExternEngine, ExternResult, IntoExternResult, KernelStringSlice, NullableCvoid,
     SharedExternEngine, SharedSnapshot, unwrap_and_parse_path_as_url,
@@ -29,7 +32,8 @@ pub struct SharedCommitRange;
 /// Relax build-time validation with [`commit_range_builder_with_commit_range_validation`] and
 /// choose how [`commit_range_commit_files_next`] reports gaps with
 /// [`commit_range_builder_with_fail_on_data_loss`]. Finally, call [`commit_range_builder_build`] to
-/// consume the builder and obtain the range. To discard the builder without building, call
+/// consume the builder and obtain the range, or [`commit_range_builder_into_commit_files`] to
+/// open a single-pass listing. To discard the builder without building, call
 /// [`free_commit_range_builder`].
 pub struct FfiCommitRangeBuilder {
     engine: Arc<dyn ExternEngine>,
@@ -67,9 +71,9 @@ fn make_commit_range_builder(
 /// Get a builder for constructing a [`CommitRange`] from a table path, starting at
 /// `start_version`.
 ///
-/// The caller owns the returned handle and must eventually call either
-/// [`commit_range_builder_build`] to produce a [`CommitRange`], or [`free_commit_range_builder`]
-/// to drop it without building.
+/// The caller owns the returned handle and must eventually call
+/// [`commit_range_builder_build`] or [`commit_range_builder_into_commit_files`], or discard it
+/// with [`free_commit_range_builder`].
 ///
 /// # Safety
 ///
@@ -209,16 +213,40 @@ pub unsafe extern "C" fn commit_range_builder_with_fail_on_data_loss(
 pub unsafe extern "C" fn commit_range_builder_build(
     builder: Handle<ExclusiveCommitRangeBuilder>,
 ) -> ExternResult<Handle<SharedCommitRange>> {
-    let builder_box = unsafe { builder.into_inner() };
-    let engine = builder_box.engine.clone();
-    let result = commit_range_builder_build_impl(*builder_box);
+    let engine = unsafe { builder.as_ref() }.engine.clone();
+    let result = catch_panic(|| {
+        let builder = unsafe { builder.into_inner() };
+        let range = into_kernel_builder(*builder)?.build(engine.engine().as_ref())?;
+        Ok::<_, KernelError>(Arc::new(range).into())
+    });
     unsafe { result.into_extern_result(&engine.as_ref()) }
 }
 
-fn commit_range_builder_build_impl(
-    builder: FfiCommitRangeBuilder,
-) -> KernelResult<Handle<SharedCommitRange>> {
-    let engine = builder.engine.engine();
+/// Consume an ascending path-based builder with commit range validation disabled and open a
+/// single-pass commit-file listing. No materialized range is created. Listing errors and proven
+/// version gaps can surface when advancing with [`commit_range_commit_files_next`]. Release the
+/// returned iterator with [`free_commit_files_iter`], including when stopping early.
+///
+/// # Safety
+///
+/// Caller must pass a valid builder handle. This call consumes it on both success and error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn commit_range_builder_into_commit_files(
+    builder: Handle<ExclusiveCommitRangeBuilder>,
+) -> ExternResult<Handle<SharedCommitFilesIterator>> {
+    let engine = unsafe { builder.as_ref() }.engine.clone();
+    let result = catch_panic(|| {
+        let builder = unsafe { builder.into_inner() };
+        let files = into_kernel_builder(*builder)?.into_commit_files(engine.engine().as_ref())?;
+        Ok::<_, KernelError>(FfiCommitFilesIterator::into_handle(
+            Box::new(files),
+            engine.clone(),
+        ))
+    });
+    unsafe { result.into_extern_result(&engine.as_ref()) }
+}
+
+fn into_kernel_builder(builder: FfiCommitRangeBuilder) -> KernelResult<CommitRangeBuilder> {
     let mut kernel_builder = CommitRange::builder_for(builder.table_root, builder.start_version)
         .with_commit_range_validation(builder.commit_range_validation)
         .with_fail_on_data_loss(builder.fail_on_data_loss);
@@ -236,8 +264,7 @@ fn commit_range_builder_build_impl(
             "Max catalog version is required when providing a log tail.".to_string(),
         ));
     }
-    let range = kernel_builder.build(engine.as_ref())?;
-    Ok(Arc::new(range).into())
+    Ok(kernel_builder)
 }
 
 /// Free a commit range builder without building a range (e.g. on an error path).
@@ -557,7 +584,7 @@ pub struct FfiCommitFile {
 
 type CommitFileIter = Box<dyn KernelResultIterator<ParsedLogPath>>;
 
-/// Iterator handle returned by [`commit_range_commit_files`]. Holds the boxed kernel iterator
+/// Iterator over a materialized range or a single-pass listing. Holds the boxed kernel iterator
 /// behind a mutex (so it is safe to share across threads) plus an engine reference for error
 /// allocation.
 pub struct FfiCommitFilesIterator {
@@ -566,6 +593,17 @@ pub struct FfiCommitFilesIterator {
 }
 
 impl FfiCommitFilesIterator {
+    fn into_handle(
+        files: CommitFileIter,
+        engine: Arc<dyn ExternEngine>,
+    ) -> Handle<SharedCommitFilesIterator> {
+        Arc::new(Self {
+            data: Mutex::new(files),
+            engine,
+        })
+        .into()
+    }
+
     fn lock_iter(&self) -> KernelResult<MutexGuard<'_, CommitFileIter>> {
         self.data
             .lock()
@@ -573,7 +611,8 @@ impl FfiCommitFilesIterator {
     }
 }
 
-/// Commit-files iterator returned by [`commit_range_commit_files`]. Release it with
+/// Commit-files iterator returned by [`commit_range_commit_files`] or
+/// [`commit_range_builder_into_commit_files`]. Release it with
 /// [`free_commit_files_iter`].
 #[handle_descriptor(target=FfiCommitFilesIterator, mutable=false, sized=true)]
 pub struct SharedCommitFilesIterator;
@@ -605,12 +644,10 @@ fn commit_range_commit_files_impl(
     commit_range: &CommitRange,
     engine: Arc<dyn ExternEngine>,
 ) -> KernelResult<Handle<SharedCommitFilesIterator>> {
-    let boxed: CommitFileIter = Box::new(commit_range.commit_files()?);
-    let iter = FfiCommitFilesIterator {
-        data: Mutex::new(boxed),
+    Ok(FfiCommitFilesIterator::into_handle(
+        Box::new(commit_range.commit_files()?),
         engine,
-    };
-    Ok(Arc::new(iter).into())
+    ))
 }
 
 /// Call `engine_visitor` once with the next commit file, returning `true` if a file was yielded
@@ -631,7 +668,8 @@ pub unsafe extern "C" fn commit_range_commit_files_next(
     engine_visitor: extern "C" fn(engine_context: NullableCvoid, commit_file: *const FfiCommitFile),
 ) -> ExternResult<bool> {
     let data = unsafe { data.as_ref() };
-    let result = commit_range_commit_files_next_impl(data, engine_context, engine_visitor);
+    let result =
+        catch_panic(|| commit_range_commit_files_next_impl(data, engine_context, engine_visitor));
     unsafe { result.into_extern_result(&data.engine.as_ref()) }
 }
 
@@ -1250,6 +1288,7 @@ mod tests {
         #[case] fail_on_data_loss: bool,
         #[case] expected_versions: &[Version],
         #[case] expected_error: Option<&str>,
+        #[values(false, true)] single_pass: bool,
     ) -> KernelResult<()> {
         let (engine, table_root) = setup_engine_with_commit_versions(commit_versions).await;
         let mut builder = unsafe {
@@ -1265,15 +1304,21 @@ mod tests {
         let builder = unsafe { commit_range_builder_with_commit_range_validation(builder, false) };
         let builder =
             unsafe { commit_range_builder_with_fail_on_data_loss(builder, fail_on_data_loss) };
-        let range = unsafe { ok_or_panic(commit_range_builder_build(builder)) };
-        let iter = unsafe {
-            ok_or_panic(commit_range_commit_files(
-                range.shallow_copy(),
-                engine.shallow_copy(),
-            ))
+        let iter = if single_pass {
+            unsafe { ok_or_panic(commit_range_builder_into_commit_files(builder)) }
+        } else {
+            let range = unsafe { ok_or_panic(commit_range_builder_build(builder)) };
+            let iter = unsafe {
+                ok_or_panic(commit_range_commit_files(
+                    range.shallow_copy(),
+                    engine.shallow_copy(),
+                ))
+            };
+            unsafe { free_commit_range(range) }
+            iter
         };
-        // The iterator owns its files, so the range may be released first.
-        unsafe { free_commit_range(range) }
+        // Both iterators own the engine reference needed to keep listing and reporting errors.
+        unsafe { free_engine(engine) }
 
         let commit_size = actions_to_string(vec![TestAction::Metadata]).len() as u64;
         let mut files = Vec::<CollectedCommitFile>::new();
@@ -1318,7 +1363,6 @@ mod tests {
         assert_eq!(files.len(), expected_versions.len());
 
         unsafe { free_commit_files_iter(iter) }
-        unsafe { free_engine(engine) }
         Ok(())
     }
 }

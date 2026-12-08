@@ -7,6 +7,8 @@
 //! contiguous. With the `internal-api` feature, a path-based builder may disable that build-time
 //! validation to allow empty or reversed ranges; `CommitRange::commit_files` then detects proven
 //! version gaps lazily, and [`CommitRange::commits`] returns [`KernelError::CommitRange`].
+//! For a single ascending pass over file metadata, `CommitRangeBuilder::into_commit_files`
+//! reads from the listing directly without materializing a `CommitRange`.
 //!
 //! Two construction paths, differing only in how `_delta_log/` is listed at build time:
 //! - [`CommitRange::builder_for`]: lists `_delta_log/` for the requested range.
@@ -58,6 +60,7 @@ use std::sync::Arc;
 pub use actions::{CommitAction, DeltaAction};
 pub use builder::{CommitOrdering, CommitRangeBuilder};
 use delta_kernel_derive::internal_api;
+use itertools::Itertools;
 use url::Url;
 
 use crate::actions::{
@@ -155,14 +158,18 @@ impl CommitRange {
                 "Commit file iteration is not supported for this range".to_string()
             )
         );
-        Ok(CommitFileIterator {
-            files: self.commit_files.clone().into_iter(),
-            start_version: self.start_version,
-            first_version_after_end: self.first_version_after_end,
-            expected_version: Some(self.start_version),
-            fail_on_data_loss: self.fail_on_data_loss,
-            done: false,
-        })
+        let files = self
+            .commit_files
+            .clone()
+            .into_iter()
+            .map(ListedCommit::File)
+            .chain(self.first_version_after_end.map(ListedCommit::BeyondEnd))
+            .map(Ok);
+        Ok(check_commit_files(
+            files,
+            self.start_version,
+            self.fail_on_data_loss,
+        ))
     }
 
     /// Iterator over the commits in the range, yielding one [`CommitAction`] per commit.
@@ -249,60 +256,50 @@ impl CommitRange {
     }
 }
 
-/// Iterator yielded by [`CommitRange::commit_files`]. Tracks the next expected version to detect
-/// gaps lazily, and fuses after its first error.
+/// The first commit beyond a requested end can prove a gap, but must never be yielded.
+enum ListedCommit {
+    File(ParsedLogPath),
+    BeyondEnd(Version),
+}
+
+/// Check both files and gap evidence before discarding the latter. A prefix ending at storage
+/// exhaustion is valid: only an observed commit can prove a missing version.
 #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
-struct CommitFileIterator {
-    files: std::vec::IntoIter<ParsedLogPath>,
-    start_version: Version,
-    /// First commit version after the end, recorded only when the range stops short of its end.
-    /// It is potential gap evidence: it proves a gap only if it differs from the expected version,
-    /// so for a reversed range whose start exists it equals the start and proves nothing.
-    first_version_after_end: Option<Version>,
-    /// `None` once a file at `Version::MAX` was yielded, so no later version can be expected.
-    expected_version: Option<Version>,
+fn check_commit_files(
+    files: impl KernelResultIterator<ListedCommit>,
+    start: Version,
     fail_on_data_loss: bool,
-    done: bool,
-}
-
-impl Iterator for CommitFileIterator {
-    type Item = KernelResult<ParsedLogPath>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
-            return None;
-        }
-        let Some(file) = self.files.next() else {
-            self.done = true;
-            let later_version = self.first_version_after_end.take()?;
-            return self.gap_error(later_version).map(Err);
-        };
-        if let Some(err) = self.gap_error(file.version) {
-            self.done = true;
-            return Some(Err(err));
-        }
-        self.expected_version = file.version.checked_add(1);
-        Some(Ok(file))
-    }
-}
-
-#[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
-impl CommitFileIterator {
-    /// Returns the data-loss error for observing `observed` instead of the expected version, if
-    /// `fail_on_data_loss` is enabled and they differ.
-    fn gap_error(&self, observed: Version) -> Option<KernelError> {
-        let expected = self.expected_version?;
-        (self.fail_on_data_loss && expected != observed).then(|| {
-            if expected == self.start_version {
-                KernelError::StartVersionNotFound {
-                    requested: self.start_version,
-                    earliest: observed,
-                }
-            } else {
-                KernelError::MissingVersion(expected)
+) -> impl KernelResultIterator<ParsedLogPath> {
+    let mut expected = Some(start);
+    files
+        .map_while(move |entry| {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => return Some(Err(err)),
+            };
+            let version = match &entry {
+                ListedCommit::File(file) => file.version,
+                ListedCommit::BeyondEnd(version) => *version,
+            };
+            if fail_on_data_loss && let Some(missing) = expected.filter(|v| *v != version) {
+                let err = if missing == start {
+                    KernelError::StartVersionNotFound {
+                        requested: start,
+                        earliest: version,
+                    }
+                } else {
+                    KernelError::MissingVersion(missing)
+                };
+                return Some(Err(err));
+            }
+            expected = version.checked_add(1);
+            match entry {
+                ListedCommit::File(file) => Some(Ok(file)),
+                ListedCommit::BeyondEnd(_) => None,
             }
         })
-    }
+        .take_while_inclusive(|entry| entry.is_ok())
+        .fuse()
 }
 
 /// Iterator yielded by [`CommitRange::commits`]. Holds the iterator's accumulated

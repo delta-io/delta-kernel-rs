@@ -2,7 +2,7 @@ use delta_kernel_derive::internal_api;
 use itertools::Itertools;
 use url::Url;
 
-use crate::commit_range::CommitRange;
+use super::{CommitRange, ListedCommit, check_commit_files};
 use crate::log_segment::{
     validate_catalog_managed_log_tail, validate_commit_file_types,
     validate_commit_files_contiguous, validate_commit_files_sorted,
@@ -14,7 +14,7 @@ use crate::log_segment_files::{
 use crate::path::{LogPathFileType, ParsedLogPath};
 use crate::snapshot::SnapshotRef;
 use crate::utils::require;
-use crate::{Engine, KernelError, KernelResult, LogPath, Version};
+use crate::{Engine, KernelError, KernelResult, KernelResultIterator, LogPath, Version};
 
 /// Builder for a [`CommitRange`].
 ///
@@ -111,7 +111,7 @@ impl CommitRangeBuilder {
     }
 
     /// Set whether iterating the built range's commit files fails on missing versions. Defaults
-    /// to `true`. Only affects ranges built with commit range validation disabled.
+    /// to `true`. Applies to materialized and single-pass listings with validation disabled.
     ///
     /// When `true`, a missing start version or a gap through the end version surfaces as an error
     /// when `CommitRange::commit_files` reaches it, provided an observed later commit proves the
@@ -208,6 +208,44 @@ impl CommitRangeBuilder {
         })
     }
 
+    /// Open a single-pass listing of raw commit files. Requires an ascending path-based builder
+    /// with commit range validation disabled. Unlike [`Self::build`], this does not collect a range
+    /// or pin the latest observed version before returning. Use [`Self::with_end_version`] for
+    /// a fixed upper bound. Listing errors and proven gaps are reported as the iterator
+    /// advances; it ends after the first error. Dropping it early drops the underlying listing.
+    ///
+    /// Kernel does not buffer discovered files across calls. The storage handler may buffer or
+    /// sort the listing, and an explicitly supplied catalog tail is held by the iterator.
+    #[internal_api]
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    pub(crate) fn into_commit_files(
+        self,
+        engine: &dyn Engine,
+    ) -> KernelResult<impl KernelResultIterator<ParsedLogPath> + use<>> {
+        require!(
+            !self.commit_range_validation,
+            KernelError::CommitRange(
+                "Single-pass commit file listing requires disabled commit range validation".into()
+            )
+        );
+        self.validate_supported_modes()?;
+        self.validate_inputs()?;
+        let log_root = Self::parse_table_root(&self.table_root)?.join("_delta_log/")?;
+        let files = Self::relaxed_commit_listing(
+            engine,
+            &log_root,
+            self.log_tail,
+            self.start_version,
+            self.end_version.or(self.max_catalog_version),
+            self.max_catalog_version,
+        )?;
+        Ok(check_commit_files(
+            files,
+            self.start_version,
+            self.fail_on_data_loss,
+        ))
+    }
+
     fn validate_supported_modes(&self) -> KernelResult<()> {
         if self.snapshot.is_some() && !self.commit_range_validation {
             return Err(KernelError::CommitRange(
@@ -291,11 +329,44 @@ impl CommitRangeBuilder {
         configured_end_version: Option<Version>,
         max_catalog_version: Option<Version>,
     ) -> KernelResult<ResolvedCommitFiles> {
+        let files = Self::relaxed_commit_listing(
+            engine,
+            log_root,
+            log_tail,
+            start_version,
+            configured_end_version,
+            max_catalog_version,
+        )?;
+        let mut commit_files = Vec::new();
+        let mut first_version_after_end = None;
+        for entry in files {
+            match entry? {
+                ListedCommit::File(file) => commit_files.push(file),
+                ListedCommit::BeyondEnd(version) => first_version_after_end = Some(version),
+            }
+        }
+        let end_version = configured_end_version
+            .or_else(|| commit_files.last().map(|file| file.version))
+            .unwrap_or(start_version);
+        Ok(ResolvedCommitFiles {
+            commit_files,
+            end_version,
+            first_version_after_end,
+        })
+    }
+
+    fn relaxed_commit_listing(
+        engine: &dyn Engine,
+        log_root: &Url,
+        log_tail: Vec<ParsedLogPath>,
+        start_version: Version,
+        configured_end_version: Option<Version>,
+        max_catalog_version: Option<Version>,
+    ) -> KernelResult<impl KernelResultIterator<ListedCommit> + use<>> {
         let tail_start = log_tail
             .iter()
             .find(|file| file.version >= start_version)
             .map(|file| file.version);
-        let mut first_version_after_end = None;
         let storage = engine.storage_handler();
         let files = list_delta_log_from_storage(
             storage.as_ref(),
@@ -318,36 +389,25 @@ impl CommitRangeBuilder {
         .chain(
             log_tail
                 .into_iter()
-                .filter(|file| {
+                .filter(move |file| {
                     file.version >= start_version
                         && max_catalog_version.is_none_or(|max| file.version <= max)
                 })
                 .map(Ok),
         );
-        let commit_files = files
-            // A commit past the end stops the listing and is kept as gap evidence.
-            .take_while(|file| match file {
-                Ok(file) if configured_end_version.is_some_and(|end| file.version > end) => {
-                    first_version_after_end = Some(file.version);
-                    false
+        // Stop on the end itself, or keep just the version of the first later commit as evidence.
+        Ok(files
+            .take_while_inclusive(move |file| {
+                file.as_ref()
+                    .is_ok_and(|f| configured_end_version.is_none_or(|end| f.version < end))
+            })
+            .map_ok(move |file| {
+                if configured_end_version.is_some_and(|end| file.version > end) {
+                    ListedCommit::BeyondEnd(file.version)
+                } else {
+                    ListedCommit::File(file)
                 }
-                _ => true,
-            })
-            // A range that reaches its end needs no later commit as gap evidence.
-            .take_while_inclusive(|file| {
-                !file
-                    .as_ref()
-                    .is_ok_and(|file| configured_end_version == Some(file.version))
-            })
-            .collect::<KernelResult<Vec<_>>>()?;
-        let end_version = configured_end_version
-            .or_else(|| commit_files.last().map(|file| file.version))
-            .unwrap_or(start_version);
-        Ok(ResolvedCommitFiles {
-            commit_files,
-            end_version,
-            first_version_after_end,
-        })
+            }))
     }
 
     fn validate_complete_range(
@@ -427,6 +487,7 @@ fn validate_terminal_commit_available(end: Version, available_end: Version) -> K
 mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use test_utils::{
         assert_result_error_with_message, compacted_log_path_for_versions, delta_path_for_version,
@@ -443,6 +504,7 @@ mod tests {
     #[derive(Default)]
     struct TestStorageHandler {
         files: Option<Vec<FileMeta>>,
+        pulls: Arc<AtomicUsize>,
     }
 
     impl StorageHandler for TestStorageHandler {
@@ -462,7 +524,11 @@ mod tests {
                 end.as_ref()
                     .is_none_or(|end| file.location.as_str() < end.as_str())
             });
-            Ok(Box::new(in_range.map(Ok).chain(std::iter::once_with(
+            let pulls = self.pulls.clone();
+            let counted = in_range.inspect(move |_| {
+                pulls.fetch_add(1, Ordering::Relaxed);
+            });
+            Ok(Box::new(counted.map(Ok).chain(std::iter::once_with(
                 || panic!("listing must stop at the requested end or the first commit after it"),
             ))))
         }
@@ -604,6 +670,32 @@ mod tests {
         assert_result_error_with_message(result, message);
     }
 
+    #[test]
+    fn single_pass_can_stop_before_the_next_storage_entry() {
+        // GIVEN: storage returns the first commit and panics if the listing is advanced again.
+        let table_root = dv_small_table_root();
+        let path = delta_path_for_version(0, "json");
+        let file = FileMeta::new(table_root.join(path.as_ref()).unwrap(), 0, 1);
+        let storage = Arc::new(TestStorageHandler {
+            files: Some(vec![file]),
+            ..Default::default()
+        });
+        let engine = DelegatingEngine::new(Arc::new(SyncEngine::new()))
+            .with_storage_handler(storage.clone());
+
+        // WHEN: a caller opens a listing with no end version and only needs the first commit.
+        let mut files = CommitRange::builder_for(&table_root, 0)
+            .with_commit_range_validation(false)
+            .into_commit_files(&engine)
+            .unwrap();
+
+        // THEN: opening reads no entries, and stopping after one does not drain the suffix.
+        assert_eq!(storage.pulls.load(Ordering::Relaxed), 0);
+        assert_eq!(files.next().unwrap().unwrap().version, 0);
+        drop(files);
+        assert_eq!(storage.pulls.load(Ordering::Relaxed), 1);
+    }
+
     #[rstest::rstest]
     #[case::filesystem_reaches_end(&[5, 6, 7], 5, 7, &[], &[5, 6, 7], None)]
     #[case::filesystem_probe(&[5, 6, 8], 5, 7, &[], &[5, 6], Some(8))]
@@ -637,8 +729,12 @@ mod tests {
             .iter()
             .map(|path| FileMeta::new(table_root.join(path.as_ref()).unwrap(), 0, 1))
             .collect();
-        let engine = DelegatingEngine::new(Arc::new(SyncEngine::new()))
-            .with_storage_handler(Arc::new(TestStorageHandler { files: Some(files) }));
+        let engine = DelegatingEngine::new(Arc::new(SyncEngine::new())).with_storage_handler(
+            Arc::new(TestStorageHandler {
+                files: Some(files),
+                ..Default::default()
+            }),
+        );
         let tail: Vec<_> = tail_versions
             .iter()
             .map(|version| staged_commit(&table_root, *version))
