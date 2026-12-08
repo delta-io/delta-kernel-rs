@@ -446,7 +446,8 @@ pub struct VariadicExpression {
 /// result only on the rows it selects. It evaluates an empty branch list as `else_expr`. It applies
 /// no implicit casts and requires evaluated results to have identical Arrow types, including string
 /// representations and nested fields. Runtime type validation checks evaluated results; unused
-/// branches are not evaluated to check their types.
+/// branches are not evaluated to check their types. On an empty batch it still evaluates
+/// `else_expr` to determine the result type, so errors in `else_expr` surface there.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CaseWhenExpression {
     /// Ordered condition/result pairs.
