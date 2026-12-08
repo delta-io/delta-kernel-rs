@@ -24,6 +24,7 @@ use delta_kernel_default_engine::executor::TaskExecutor;
 use url::Url;
 
 use crate::read_actions_from_commit;
+use crate::table_builder::{TestTable, TestTableBuilder};
 
 /// Uses opaque EngineData batches and the engine's commit writer.
 pub fn imperative() -> CommitMode<delta_kernel::transaction::Imperative> {
@@ -46,6 +47,11 @@ impl<M: TransactionTestHelper> CommitMode<M> {
     /// Whether staging validates named relation schemas before commit.
     pub fn uses_relations(&self) -> bool {
         M::USES_RELATIONS
+    }
+
+    /// Builds a fixture whose create and data commits use this transaction mode.
+    pub fn build_table(&self, builder: TestTableBuilder) -> Result<TestTable> {
+        builder.build_in::<M>()
     }
 
     /// Creates a scope for local table URLs.

@@ -488,22 +488,24 @@ struct SnapshotLoadProtocolCase {
 }
 
 /// Losing the hinted checkpoint preserves the pinned version and scan rows when replay is complete.
-#[rstest]
+#[apply(commit_modes)]
 #[case::older_checkpoint(Some(1))]
 #[case::all_commits(None)]
 #[tokio::test(flavor = "multi_thread")]
 async fn recover_pinned_snapshot_after_hinted_checkpoint_disappears(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] older_checkpoint: Option<Version>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let table = TestTableBuilder::new()
-        .with_log_state(
-            LogState::with_latest_version(5)
-                .with_checkpoint_at([3])
-                .maybe_with_checkpoint_at(older_checkpoint),
-        )
-        .with_schema(schema_ref! { nullable "id": INTEGER })
-        .with_data(1, 2)
-        .build()?;
+    let table = txn_mode.build_table(
+        TestTableBuilder::new()
+            .with_log_state(
+                LogState::with_latest_version(5)
+                    .with_checkpoint_at([3])
+                    .maybe_with_checkpoint_at(older_checkpoint),
+            )
+            .with_schema(schema_ref! { nullable "id": INTEGER })
+            .with_data(1, 2),
+    )?;
     let engine = Arc::new(table.engine());
     let pinned = || Snapshot::builder_for(table.table_root()).at_version(4);
     let before = pinned().build(engine.as_ref())?;
@@ -535,18 +537,18 @@ async fn recover_pinned_snapshot_after_hinted_checkpoint_disappears(
 }
 
 /// Without a checkpoint, a fresh build needs every commit and a refresh needs every new commit.
-#[rstest]
+#[apply(commit_modes)]
 #[case::missing_origin(0)]
 #[case::missing_within_cached_history(2)]
 #[case::missing_first_new_commit(5)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkpoint_free_snapshot_requires_all_commits_after_its_base(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] missing: Version,
     #[values(false, true)] pinned: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let table = TestTableBuilder::new()
-        .with_log_state(LogState::with_latest_version(6))
-        .build()?;
+    let table = txn_mode
+        .build_table(TestTableBuilder::new().with_log_state(LogState::with_latest_version(6)))?;
     let engine = table.engine();
     let base = Snapshot::builder_for(table.table_root())
         .at_version(4)

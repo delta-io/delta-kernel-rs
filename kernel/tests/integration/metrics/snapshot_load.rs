@@ -34,15 +34,16 @@ use test_utils::rstest_reuse::apply;
 use test_utils::table_builder::{FeatureSet, LastCheckpointHintState};
 use test_utils::transaction::prelude::*;
 use test_utils::{
-    CapturingReporter, CountingReporter, SnapshotCompletionStatus, commit_modes, delta_path_for_version,
-    install_thread_local_metrics_reporter, test_table_setup, test_table_setup_mt,
+    CapturingReporter, CountingReporter, SnapshotCompletionStatus, commit_modes,
+    delta_path_for_version, install_thread_local_metrics_reporter, test_table_setup,
+    test_table_setup_mt,
 };
 use url::Url;
 
 use super::{LogState, TestTableBuilder, insert_rows, measuring_engine, simple_schema};
 
 /// A hint can parse successfully even when the build uses another checkpoint or recovery fails.
-#[rstest]
+#[apply(commit_modes)]
 #[case::matching(3, None, &[3], None, Some(4), CheckpointHintOutcome::UsedHint)]
 #[case::newer(1, None, &[1, 3], None, Some(4), CheckpointHintOutcome::UsedNewerCheckpoint)]
 #[case::different_instance(3, Some(2), &[3], None, Some(4), CheckpointHintOutcome::UsedDifferentCheckpoint)]
@@ -52,6 +53,7 @@ use super::{LogState, TestTableBuilder, insert_rows, measuring_engine, simple_sc
 #[case::target_before_hint(3, None, &[3], None, Some(2), CheckpointHintOutcome::NotEvaluated)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn snapshot_reports_how_it_used_a_readable_checkpoint_hint(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
     #[case] hinted_version: u64,
     #[case] hinted_parts: Option<u32>,
     #[case] checkpoints: &[u64],
@@ -60,11 +62,9 @@ async fn snapshot_reports_how_it_used_a_readable_checkpoint_hint(
     #[case] expected: CheckpointHintOutcome,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN: The hint parses even when its checkpoint differs from the files in storage.
-    let table = TestTableBuilder::new()
-        .with_log_state(
-            LogState::with_latest_version(5).with_checkpoint_at(checkpoints.iter().copied()),
-        )
-        .build()?;
+    let table = txn_mode.build_table(TestTableBuilder::new().with_log_state(
+        LogState::with_latest_version(5).with_checkpoint_at(checkpoints.iter().copied()),
+    ))?;
     let mut hint = json!({"version": hinted_version, "size": 1});
     if let Some(parts) = hinted_parts {
         hint["parts"] = parts.into();
@@ -120,12 +120,16 @@ async fn snapshot_reports_how_it_used_a_readable_checkpoint_hint(
 
 /// A reader without manifest support reports the hint as invalid and can still build the snapshot.
 #[cfg(not(feature = "adaptive-metadata-in-dev"))]
+#[apply(commit_modes)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn snapshot_ignores_unsupported_manifest_hint() -> Result<(), Box<dyn std::error::Error>> {
+async fn snapshot_ignores_unsupported_manifest_hint(
+    txn_mode: CommitMode<impl TransactionTestHelper>,
+) -> Result<(), Box<dyn std::error::Error>> {
     // GIVEN: The manifest and a classic checkpoint have the same version.
-    let table = TestTableBuilder::new()
-        .with_log_state(LogState::with_latest_version(4).with_checkpoint_at([3]))
-        .build()?;
+    let table = txn_mode.build_table(
+        TestTableBuilder::new()
+            .with_log_state(LogState::with_latest_version(4).with_checkpoint_at([3])),
+    )?;
     let hint = json!({"version": 3, "size": 1, "checkpointType": "AdaptiveMetadataTree",
                       "amtCheckpoint": {"manifestCommitVersion": 3}});
     table
