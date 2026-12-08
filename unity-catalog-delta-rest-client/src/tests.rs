@@ -209,7 +209,7 @@ async fn multiple_add_commits_are_rejected_before_http_request(
     // THEN: it rejects the request locally without sending it to UC.
     assert!(matches!(
         result,
-        Err(ApiError::Generic(message))
+        Err(ApiError::InvalidRequest(message))
             if message == "update_table request must not contain more than one AddCommit update"
     ));
 }

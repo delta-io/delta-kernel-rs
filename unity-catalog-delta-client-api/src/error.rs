@@ -39,6 +39,10 @@ pub enum Error {
     #[error("Service unavailable: {0}")]
     ServiceUnavailable(String),
 
+    /// The request is malformed and must be corrected before submission.
+    #[error("Invalid request: {0}")]
+    InvalidRequest(String),
+
     /// A generic error with a descriptive message.
     #[error("{0}")]
     Generic(String),

@@ -241,7 +241,7 @@ impl UpdateTableClient for UCDeltaTableClient {
                         body.get("error").is_some_and(serde_json::Value::is_object)
                     })
                     && serde_json::from_str::<DeltaErrorResponse>(message).is_ok_and(|body| {
-                        body.error.error_type == "CommitVersionConflictException"
+                        body.error.error_type == COMMIT_VERSION_CONFLICT_EXCEPTION
                     }) =>
             {
                 unity_catalog_delta_client_api::Error::CommitVersionAlreadyExists { version }
