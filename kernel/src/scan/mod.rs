@@ -337,8 +337,8 @@ impl StatsOptions {
     /// checkpoint's `stats_parsed` stores the statistic as its physical struct, which kernel reads
     /// directly. If `stats_parsed` omits it, as kernel-written checkpoints do, it reads as null.
     ///
-    /// With the default engine, a [`ParseJson`] failure on any file's statistic nulls the stats of
-    /// every file in that batch, so kernel cannot prune those files either.
+    /// With the default engine, a file whose statistics fail to parse with [`ParseJson`] loses its
+    /// stats, so kernel cannot prune it. Other files in the batch are unaffected.
     ///
     /// [`ParseJson`]: crate::expressions::ParseJsonExpression
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]

@@ -8,23 +8,23 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, LazyLock, OnceLock};
 
-use chrono::{DateTime, FixedOffset, Utc};
+use chrono::{DateTime, Datelike, FixedOffset, Utc};
 use delta_kernel_derive::internal_api;
 use derive_more::Constructor;
 use itertools::Itertools;
-use tracing::trace;
+use tracing::{trace, warn};
 
 use self::apply_schema::apply_schema_to_struct;
 use self::file_type_validation::validate_file_values_for_read;
 use crate::arrow::array::cast::AsArray;
 use crate::arrow::array::{
-    Array as ArrowArray, ArrayRef as ArrowArrayRef, BooleanArray, GenericListArray,
-    GenericListViewArray, MapArray, OffsetSizeTrait, PrimitiveArray, RecordBatch, StringArray,
-    StructArray, make_array, new_empty_array, new_null_array,
+    Array as ArrowArray, ArrayRef as ArrowArrayRef, GenericListArray, GenericListViewArray,
+    MapArray, OffsetSizeTrait, PrimitiveArray, RecordBatch, StringArray, StructArray, make_array,
+    new_empty_array, new_null_array,
 };
 use crate::arrow::buffer::NullBuffer;
 use crate::arrow::compute::kernels::cast_utils::string_to_datetime;
-use crate::arrow::compute::{CastOptions, cast_with_options, nullif};
+use crate::arrow::compute::{CastOptions, cast_with_options, concat};
 use crate::arrow::datatypes::{
     DataType as ArrowDataType, Field as ArrowField, FieldRef as ArrowFieldRef,
     Fields as ArrowFields, Int64Type, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
@@ -1343,7 +1343,9 @@ pub(crate) fn parse_json_impl(
     schema: SchemaRef,
 ) -> KernelResult<RecordBatch> {
     // A RecordBatch holds top-level columns and requires every row to have a present root.
-    parse_json_struct(json_strings, &schema, false).map(RecordBatch::from)
+    JsonStructDecoder::try_new(&schema, false)?
+        .decode(json_strings)
+        .map(RecordBatch::from)
 }
 
 /// Parses JSON objects into a nullable struct column. Unlike [`parse_json`], a row that fails to
@@ -1357,68 +1359,114 @@ pub(crate) fn parse_json_impl(
 ///
 /// # Errors
 ///
-/// Returns an error if the input is not a string array.
+/// Returns an error if the input is not a string array or `schema` has no Arrow equivalent. A row
+/// that fails to decode is not an error; it becomes a NULL struct.
 #[internal_api]
 pub(crate) fn parse_json_to_struct(
     json_strings: &dyn ArrowArray,
     schema: SchemaRef,
 ) -> KernelResult<StructArray> {
-    let err = match parse_json_struct(json_strings, &schema, true) {
+    let input_type = json_strings.data_type();
+    require!(
+        is_json_string_type(input_type),
+        non_string_json_input(input_type)
+    );
+    let decoder = JsonStructDecoder::try_new(&schema, true)?;
+    let err = match decoder.decode(json_strings) {
         Ok(parsed) => return Ok(parsed),
         Err(err) => err,
     };
-    // arrow-json fails the whole batch on one bad row. Null the rows that fail on their own and
-    // parse the rest again, so only the failing rows lose their values.
-    trace!("Retrying JSON parsing row by row after: {err}");
-    let failed: BooleanArray = (0..json_strings.len())
-        .map(|row| Some(parse_json_struct(&json_strings.slice(row, 1), &schema, true).is_err()))
+    // arrow-json fails the whole batch on one bad row, so decode row by row and null only the
+    // rows that fail on their own.
+    let null_row = new_null_array(&decoder.target_type, 1);
+    let mut num_failed = 0;
+    let rows: Vec<ArrowArrayRef> = (0..json_strings.len())
+        .map(|row| match decoder.decode(&json_strings.slice(row, 1)) {
+            Ok(parsed) => Arc::new(parsed) as ArrowArrayRef,
+            Err(_) => {
+                num_failed += 1;
+                null_row.clone()
+            }
+        })
         .collect();
-    let json_strings = nullif(json_strings, &failed)?;
-    parse_json_struct(json_strings.as_ref(), &schema, true)
-}
-
-/// Decodes one struct per string, validating required children only under present parents.
-fn parse_json_struct(
-    json_strings: &dyn ArrowArray,
-    schema: &StructType,
-    nullable_root: bool,
-) -> KernelResult<StructArray> {
-    let target_fields = ArrowSchema::try_from_kernel(schema)?.fields;
-    // Decode failure-prone leaves as strings so a bad timestamp, date, or decimal can be
-    // safe-cast to NULL without losing other values in the batch.
-    let decode_fields = match StringifyFailureProneLeaves.transform_struct(schema) {
-        Cow::Borrowed(_) => target_fields.clone(),
-        Cow::Owned(relaxed) => ArrowSchema::try_from_kernel(&relaxed)?.fields,
-    };
-    let root = ArrowField::new_struct("parsed", decode_fields, nullable_root);
-    let num_rows = json_strings.len();
-    let decoded = match json_strings.data_type() {
-        ArrowDataType::Utf8 => {
-            decode_with_arrow_json(json_strings.as_string::<i32>().iter(), num_rows, root)
-        }
-        ArrowDataType::LargeUtf8 => {
-            decode_with_arrow_json(json_strings.as_string::<i64>().iter(), num_rows, root)
-        }
-        ArrowDataType::Utf8View => {
-            decode_with_arrow_json(json_strings.as_string_view().iter(), num_rows, root)
-        }
-        dt => Err(KernelError::generic(format!(
-            "Expected string array for JSON parsing, got {dt}"
-        ))),
-    }?;
-    let decoded = normalize_second_offsets(decoded, &ArrowDataType::Struct(target_fields.clone()))?;
-    let parsed = cast_array_to_type(
-        decoded,
-        &ArrowDataType::Struct(target_fields),
-        &CastOptions {
-            safe: true,
-            ..Default::default()
-        },
-    )?;
-    parsed
+    warn!(
+        "Nulled {num_failed} of {} JSON rows that failed to parse: {err}",
+        json_strings.len()
+    );
+    let rows: Vec<&dyn ArrowArray> = rows.iter().map(AsRef::as_ref).collect();
+    concat(&rows)?
         .as_struct_opt()
         .cloned()
         .ok_or_else(|| KernelError::internal_error("JSON decoder returned a non-struct array"))
+}
+
+fn is_json_string_type(data_type: &ArrowDataType) -> bool {
+    matches!(
+        data_type,
+        ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View
+    )
+}
+
+fn non_string_json_input(data_type: &ArrowDataType) -> KernelError {
+    KernelError::generic(format!(
+        "Expected string array for JSON parsing, got {data_type}"
+    ))
+}
+
+/// The schema-derived state for decoding JSON strings into structs of one schema, built once so
+/// that decoding many slices of a batch does not redo the schema conversion.
+struct JsonStructDecoder {
+    /// The root field the JSON decoder reads, with failure-prone leaves as strings.
+    root: ArrowField,
+    /// The struct type the decoded values are cast to.
+    target_type: ArrowDataType,
+}
+
+impl JsonStructDecoder {
+    fn try_new(schema: &StructType, nullable_root: bool) -> KernelResult<Self> {
+        let target_fields = ArrowSchema::try_from_kernel(schema)?.fields;
+        // Decode failure-prone leaves as strings so a bad timestamp, date, or decimal can be
+        // safe-cast to NULL without losing other values in the batch.
+        let decode_fields = match StringifyFailureProneLeaves.transform_struct(schema) {
+            Cow::Borrowed(_) => target_fields.clone(),
+            Cow::Owned(relaxed) => ArrowSchema::try_from_kernel(&relaxed)?.fields,
+        };
+        Ok(Self {
+            root: ArrowField::new_struct("parsed", decode_fields, nullable_root),
+            target_type: ArrowDataType::Struct(target_fields),
+        })
+    }
+
+    /// Decodes one struct per string, validating required children only under present parents.
+    fn decode(&self, json_strings: &dyn ArrowArray) -> KernelResult<StructArray> {
+        let num_rows = json_strings.len();
+        let root = self.root.clone();
+        let decoded = match json_strings.data_type() {
+            ArrowDataType::Utf8 => {
+                decode_with_arrow_json(json_strings.as_string::<i32>().iter(), num_rows, root)
+            }
+            ArrowDataType::LargeUtf8 => {
+                decode_with_arrow_json(json_strings.as_string::<i64>().iter(), num_rows, root)
+            }
+            ArrowDataType::Utf8View => {
+                decode_with_arrow_json(json_strings.as_string_view().iter(), num_rows, root)
+            }
+            dt => Err(non_string_json_input(dt)),
+        }?;
+        let decoded = normalize_second_offsets(decoded, &self.target_type)?;
+        let parsed = cast_array_to_type(
+            decoded,
+            &self.target_type,
+            &CastOptions {
+                safe: true,
+                ..Default::default()
+            },
+        )?;
+        parsed
+            .as_struct_opt()
+            .cloned()
+            .ok_or_else(|| KernelError::internal_error("JSON decoder returned a non-struct array"))
+    }
 }
 
 /// Decodes a single root struct per input string. A missing input is a JSON null for a nullable
@@ -1505,11 +1553,7 @@ fn normalize_second_offsets(
         }
         (ArrowDataType::Timestamp(_, Some(_)), ArrowDataType::Utf8) => {
             let strings = decoded.as_string::<i32>();
-            if !strings
-                .iter()
-                .flatten()
-                .any(|raw| parse_second_offset_timestamp(raw).is_some())
-            {
+            if !strings.iter().flatten().any(has_second_offset_suffix) {
                 return Ok(decoded);
             }
             let normalized: StringArray = strings
@@ -1525,14 +1569,6 @@ fn normalize_second_offsets(
         }
         _ => Ok(decoded),
     }
-}
-
-/// Parses a timestamp whose offset is exactly `+HH:MM:SS` or `-HH:MM:SS`.
-fn parse_second_offset_timestamp(raw: &str) -> Option<DateTime<Utc>> {
-    let split = raw.len().checked_sub("+HH:MM:SS".len())?;
-    let offset = parse_normalized_fixed_offset(raw.get(split..)?)?;
-    let local = string_to_datetime(&offset, raw.get(..split)?).ok()?;
-    Some(local.with_timezone(&Utc))
 }
 
 /// Parses a normalized `+HH:MM[:SS]` or `-HH:MM[:SS]` offset within the conventional `-18:00`
@@ -1556,6 +1592,32 @@ pub(crate) fn parse_normalized_fixed_offset(value: &str) -> Option<FixedOffset> 
         return None;
     }
     FixedOffset::east_opt(sign * (hours * 3_600 + minutes * 60 + seconds))
+}
+
+/// Parses a timestamp whose offset is exactly `+HH:MM:SS` or `-HH:MM:SS`.
+fn parse_second_offset_timestamp(raw: &str) -> Option<DateTime<Utc>> {
+    let split = raw.len().checked_sub("+HH:MM:SS".len())?;
+    let offset = parse_normalized_fixed_offset(raw.get(split..)?)?;
+    let local = string_to_datetime(&offset, raw.get(..split)?).ok()?;
+    let utc = local.with_timezone(&Utc);
+    // Arrow only parses four-digit years, so leave an instant that moves out of that range as is
+    // for the cast to reject.
+    (0..=9999).contains(&utc.year()).then_some(utc)
+}
+
+/// Whether `raw` ends in the shape of a `+HH:MM:SS` or `-HH:MM:SS` offset, without validating the
+/// offset or the timestamp before it.
+fn has_second_offset_suffix(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let Some(suffix) = bytes.get(bytes.len().saturating_sub(9)..) else {
+        return false;
+    };
+    match suffix {
+        [b'+' | b'-', h1, h2, b':', m1, m2, b':', s1, s2] => {
+            [h1, h2, m1, m2, s1, s2].iter().all(|b| b.is_ascii_digit())
+        }
+        _ => false,
+    }
 }
 
 /// Parses exactly two ASCII decimal digits.
@@ -2156,6 +2218,46 @@ mod tests {
             .timestamp_micros();
         let ts = batch.column(0).as_primitive::<TimestampMicrosecondType>();
         assert_eq!(ts.value(0), expected);
+    }
+
+    /// Second-offset normalization recurses into nested structs and keeps rows aligned. Offsets
+    /// past `+18:00`, and instants whose UTC year leaves `0..=9999`, are not rewritten, so the cast
+    /// nulls those cells.
+    #[test]
+    fn test_parse_json_normalizes_second_offsets_in_nested_rows() {
+        let inner = StructType::new_unchecked([StructField::nullable("ts", DataType::TIMESTAMP)]);
+        let schema = Arc::new(StructType::new_unchecked([StructField::nullable(
+            "stats", inner,
+        )]));
+        let row = |raw: &str| Some(format!(r#"{{"stats": {{"ts": "{raw}"}}}}"#));
+        let input = StringArray::from(vec![
+            row("1883-11-18T12:00:00-07:52:58"),
+            row("2024-01-01T08:00:00Z"),
+            None,
+            row("2024-01-01T00:00:00-08:00"),
+            row("2024-01-01T00:00:00+18:00:01"),
+            row("9999-12-31T23:00:00-01:00:01"),
+        ]);
+        let parsed = parse_json_to_struct(&input, schema).unwrap();
+
+        let root_nulls = (0..parsed.len())
+            .map(|row| parsed.is_null(row))
+            .collect_vec();
+        assert_eq!(root_nulls, [false, false, true, false, false, false]);
+        let micros = |raw| Some(string_to_datetime(&Utc, raw).unwrap().timestamp_micros());
+        let ts = parsed.column(0).as_struct().column(0);
+        let ts = ts.as_primitive::<TimestampMicrosecondType>();
+        assert_eq!(
+            ts.iter().collect_vec(),
+            [
+                micros("1883-11-18T19:52:58Z"),
+                micros("2024-01-01T08:00:00Z"),
+                None,
+                micros("2024-01-01T08:00:00Z"),
+                None,
+                None,
+            ]
+        );
     }
 
     // === Per-cell NULL on failure-prone leaf parse failures ===

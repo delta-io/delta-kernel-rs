@@ -406,8 +406,9 @@ pub fn evaluate_expression(
         }
         (ParseJson(p), _) => {
             let json_arr = evaluate_expression(&p.json_expr, batch, Some(&DataType::STRING))?;
-            // `parse_json_to_struct` already nulls rows that fail to decode. Unparseable stats must
-            // never fail the query, so any remaining error still degrades to all-null stats.
+            // `parse_json_to_struct` already nulls rows that fail to decode, so an error here is
+            // not row-specific, such as a schema with no Arrow equivalent. Unparseable stats must
+            // never fail the query, so it still degrades to all-null stats.
             match parse_json_to_struct(json_arr.as_ref(), p.output_schema.clone()) {
                 Ok(parsed) => Ok(Arc::new(parsed) as ArrayRef),
                 Err(e) => {
@@ -1493,14 +1494,14 @@ mod tests {
     use super::*;
     use crate::arrow::array::{
         ArrayData as ArrowArrayData, ArrayRef, BinaryArray, BooleanArray, Date32Array,
-        DictionaryArray, Float32Array, Float64Array, Int32Array, Int64Array, LargeStringArray,
-        ListArray, MapBuilder, StringArray, StringBuilder, StringViewArray, StructArray,
-        TimestampMicrosecondArray, TimestampMillisecondArray,
+        Decimal128Array, DictionaryArray, Float32Array, Float64Array, Int32Array, Int64Array,
+        LargeStringArray, ListArray, MapBuilder, StringArray, StringBuilder, StringViewArray,
+        StructArray, TimestampMicrosecondArray, TimestampMillisecondArray,
     };
     use crate::arrow::buffer::{OffsetBuffer, ScalarBuffer};
     use crate::arrow::datatypes::{
-        DataType as ArrowDataType, Field as ArrowField, Fields, Schema as ArrowSchema,
-        TimestampMicrosecondType,
+        DataType as ArrowDataType, Field as ArrowField, Fields, Float32Type, Float64Type,
+        Int64Type, Schema as ArrowSchema, TimestampMicrosecondType,
     };
     use crate::engine::arrow_conversion::TryIntoKernel;
     use crate::expressions::{
@@ -3134,16 +3135,32 @@ mod tests {
     /// An empty string is not valid JSON, so it does not parse to an empty struct. A row that fails
     /// to parse becomes NULL without affecting the other rows.
     #[rstest]
-    #[case::empty_string(vec![Some("")], [true])]
-    #[case::malformed(vec![Some("{not json")], [true])]
-    #[case::one_bad_input_nulls_only_its_row(vec![Some(""), Some(r#"{"a":1}"#)], [true, false])]
+    #[case::empty_string(vec![Some("")], vec![true], vec![None])]
+    #[case::malformed(vec![Some("{not json")], vec![true], vec![None])]
+    #[case::one_bad_input_nulls_only_its_row(
+        vec![Some(""), Some(r#"{"a":1}"#)],
+        vec![true, false],
+        vec![None, Some(1)]
+    )]
     #[case::strict_leaf_mismatch(
         vec![Some(r#"{"a":1}"#), Some(r#"{"a":"not_a_number"}"#)],
-        [false, true]
+        vec![false, true],
+        vec![Some(1), None]
     )]
-    fn test_parse_json_permissively_nulls_unparseable_rows<const N: usize>(
+    #[case::alternating_bad_and_good(
+        vec![Some("{not json"), Some(r#"{"a":1}"#), Some(r#"{"a":"x"}"#), Some(r#"{"a":2}"#)],
+        vec![true, false, true, false],
+        vec![None, Some(1), None, Some(2)]
+    )]
+    #[case::sql_nulls_and_bad_rows(
+        vec![None, Some("{not json"), Some(r#"{"a":3}"#), None, Some(r#"{}"#)],
+        vec![true, true, false, true, false],
+        vec![None, None, Some(3), None, None]
+    )]
+    fn test_parse_json_permissively_nulls_unparseable_rows(
         #[case] input: Vec<Option<&str>>,
-        #[case] expected_nulls: [bool; N],
+        #[case] expected_nulls: Vec<bool>,
+        #[case] expected_a: Vec<Option<i64>>,
     ) {
         let output_schema = schema_ref! {
             nullable "a": LONG,
@@ -3161,6 +3178,131 @@ mod tests {
             .map(|row| result.is_null(row))
             .collect_vec();
         assert_eq!(nulls, expected_nulls);
+        let a = result.as_struct().column(0).as_primitive::<Int64Type>();
+        assert_eq!(a, &Int64Array::from(expected_a));
+    }
+
+    /// One case per bullet of the `ParseJsonExpression` conforming-values list.
+    #[rstest]
+    #[case::float_nan(DataType::FLOAT, r#""NaN""#, Arc::new(Float32Array::from(vec![f32::NAN])))]
+    #[case::float_infinity(
+        DataType::FLOAT,
+        r#""Infinity""#,
+        Arc::new(Float32Array::from(vec![f32::INFINITY]))
+    )]
+    #[case::float_max(DataType::FLOAT, "3.40282347E38", Arc::new(Float32Array::from(vec![f32::MAX])))]
+    #[case::float_min_positive(
+        DataType::FLOAT,
+        "1.17549435E-38",
+        Arc::new(Float32Array::from(vec![f32::MIN_POSITIVE]))
+    )]
+    #[case::float_after_one(
+        DataType::FLOAT,
+        "1.00000012",
+        Arc::new(Float32Array::from(vec![1.0 + f32::EPSILON]))
+    )]
+    #[case::double_nan(DataType::DOUBLE, r#""NaN""#, Arc::new(Float64Array::from(vec![f64::NAN])))]
+    #[case::double_negative_infinity(
+        DataType::DOUBLE,
+        r#""-Infinity""#,
+        Arc::new(Float64Array::from(vec![f64::NEG_INFINITY]))
+    )]
+    #[case::double_max(
+        DataType::DOUBLE,
+        "1.7976931348623157E308",
+        Arc::new(Float64Array::from(vec![f64::MAX]))
+    )]
+    #[case::double_rounding(
+        DataType::DOUBLE,
+        "0.30000000000000004",
+        Arc::new(Float64Array::from(vec![0.1 + 0.2]))
+    )]
+    #[case::decimal_plain(DataType::decimal(10, 2).unwrap(), "12.3", decimal_10_2(1230))]
+    #[case::decimal_exponent(DataType::decimal(10, 2).unwrap(), "1.23E1", decimal_10_2(1230))]
+    #[case::decimal_negative_exponent(
+        DataType::decimal(10, 2).unwrap(),
+        "-1.5e-1",
+        decimal_10_2(-15)
+    )]
+    #[case::decimal_string(DataType::decimal(10, 2).unwrap(), r#""12.3""#, decimal_10_2(1230))]
+    #[case::date(DataType::DATE, r#""2024-02-29""#, Arc::new(Date32Array::from(vec![19_782])))]
+    #[case::timestamp_seven_digits(
+        DataType::TIMESTAMP,
+        r#""2024-01-01T00:00:00.1234567Z""#,
+        utc_micros(1_704_067_200_123_456)
+    )]
+    #[case::timestamp_nine_digits_space(
+        DataType::TIMESTAMP,
+        r#""2024-01-01 00:00:00.123456789+01:00""#,
+        utc_micros(1_704_063_600_123_456)
+    )]
+    #[case::timestamp_pre_epoch_floors(
+        DataType::TIMESTAMP,
+        r#""1969-12-31T23:59:59.99999999Z""#,
+        utc_micros(-1)
+    )]
+    #[case::timestamp_second_offset(
+        DataType::TIMESTAMP,
+        r#""1883-11-18T12:00:00-07:52:58""#,
+        utc_micros(-2_717_640_422_000_000)
+    )]
+    #[case::timestamp_ntz_eight_digits(
+        DataType::TIMESTAMP_NTZ,
+        r#""2024-01-01T00:00:00.12345678""#,
+        Arc::new(TimestampMicrosecondArray::from(vec![1_704_067_200_123_456]))
+    )]
+    #[case::string_escapes(
+        DataType::STRING,
+        r#""tab\t \u00e9 \"q\" ""#,
+        Arc::new(StringArray::from(vec!["tab\t \u{e9} \"q\" "]))
+    )]
+    #[case::string_surrogate_pair(
+        DataType::STRING,
+        r#""\ud83d\ude00""#,
+        Arc::new(StringArray::from(vec!["\u{1f600}"]))
+    )]
+    fn test_parse_json_conforming_values(
+        #[case] data_type: DataType,
+        #[case] json_value: &str,
+        #[case] expected: ArrayRef,
+    ) {
+        let output_schema = Arc::new(StructType::new_unchecked([StructField::nullable(
+            "v", data_type,
+        )]));
+        let json = format!(r#"{{"v":{json_value}}}"#);
+        let schema = ArrowSchema::new(vec![ArrowField::new("s", ArrowDataType::Utf8, true)]);
+        let batch = RecordBatch::try_new(
+            Arc::new(schema),
+            vec![Arc::new(StringArray::from(vec![json.as_str()]))],
+        )
+        .unwrap();
+
+        let expr = Expr::parse_json(col!("s"), output_schema);
+        let result = evaluate_expression(&expr, &batch, None).unwrap();
+        let actual = result.as_struct().column(0);
+        match expected.data_type() {
+            ArrowDataType::Float32 => assert_eq!(
+                actual.as_primitive::<Float32Type>().value(0).to_bits(),
+                expected.as_primitive::<Float32Type>().value(0).to_bits()
+            ),
+            ArrowDataType::Float64 => assert_eq!(
+                actual.as_primitive::<Float64Type>().value(0).to_bits(),
+                expected.as_primitive::<Float64Type>().value(0).to_bits()
+            ),
+            _ => assert_eq!(actual.as_ref(), expected.as_ref()),
+        }
+    }
+
+    fn decimal_10_2(unscaled: i128) -> ArrayRef {
+        Arc::new(
+            Decimal128Array::from(vec![unscaled])
+                .with_precision_and_scale(10, 2)
+                .unwrap(),
+        )
+    }
+
+    fn utc_micros(micros: i64) -> ArrayRef {
+        Arc::new(TimestampMicrosecondArray::from(vec![micros]).with_timezone("UTC"))
     }
 
     #[test]

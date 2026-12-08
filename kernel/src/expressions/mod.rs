@@ -492,6 +492,9 @@ pub struct CaseWhenExpression {
 ///
 /// # Conforming values
 ///
+/// These rules apply to leaves reachable through struct fields. Values inside ARRAY, MAP and
+/// VARIANT are outside this contract because Delta statistics do not contain those leaves.
+///
 /// - `FLOAT` and `DOUBLE`: the strings `"NaN"`, `"Infinity"` and `"-Infinity"`, or a number token
 ///   of at most 9 or 17 significant digits respectively, which reads back as the value it was
 ///   printed from.
