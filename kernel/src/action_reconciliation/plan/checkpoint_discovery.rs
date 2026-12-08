@@ -9,7 +9,7 @@ use crate::actions::{
     SIDECAR_NAME, Sidecar,
 };
 use crate::expressions::{Expression as Expr, Predicate, col, column_name, lit, null_lit};
-use crate::last_checkpoint_hint::HintAction;
+use crate::last_checkpoint_hint::{HintAction, LAST_CHECKPOINT_SIDECARS_THRESHOLD};
 use crate::log_segment::LogSegment;
 use crate::metrics::CheckpointMetrics;
 use crate::path::LogPathFileType;
@@ -32,7 +32,28 @@ impl CheckpointDiscovery {
             return Ok(None);
         };
         let exec = engine.require_plan_executor()?;
-        let prefetched = segment.checkpoint_hint_sidecars();
+        let v2_hint = segment
+            .checkpoint_hint()
+            .and_then(|hint| hint.v2_checkpoint());
+        let prefetched = if let Some((sidecars, non_file_actions)) = v2_hint.and_then(|hint| {
+            hint.sidecar_files()
+                .filter(|sidecars| sidecars.len() <= LAST_CHECKPOINT_SIDECARS_THRESHOLD)
+                .zip(hint.non_file_actions())
+        }) {
+            let mut metadata = non_file_actions.iter().filter_map(|action| match action {
+                HintAction::CheckpointMetadata(metadata) => Some(metadata),
+                _ => None,
+            });
+            let first_metadata = metadata.next();
+            if metadata.next().is_some() {
+                return Err(KernelError::invalid_checkpoint(
+                    "Duplicate checkpointMetadata action",
+                ));
+            }
+            first_metadata.map(|metadata| (sidecars, metadata))
+        } else {
+            None
+        };
         // Classic paths can be replaced; a hint schema may describe different contents (#4048).
         let mut root_schema = (root.file_type != LogPathFileType::ClassicCheckpoint)
             .then(|| segment.checkpoint_hint_schema())
@@ -63,23 +84,7 @@ impl CheckpointDiscovery {
                 PlanBuilder::scan_parquet(files, &[], schema)
             }
         };
-        let (first, metadata, sidecars) = if let Some(sidecars) = prefetched {
-            let mut metadata = None;
-            for action in segment
-                .checkpoint_hint()
-                .and_then(|hint| hint.v2_checkpoint.as_ref())
-                .and_then(|hint| hint.non_file_actions.as_ref())
-                .into_iter()
-                .flatten()
-            {
-                if let HintAction::CheckpointMetadata(value) = action
-                    && metadata.replace(value.clone()).is_some()
-                {
-                    return Err(KernelError::invalid_checkpoint(
-                        "Duplicate checkpointMetadata action",
-                    ));
-                }
-            }
+        let (first, metadata, sidecars) = if let Some((sidecars, metadata)) = prefetched {
             for sidecar in sidecars {
                 sidecar.to_filemeta(&segment.log_root)?;
             }
@@ -94,7 +99,11 @@ impl CheckpointDiscovery {
                         .collect(),
                 )?)
             };
-            (sidecars.first().cloned(), metadata, descriptors)
+            (
+                sidecars.first().cloned(),
+                Some(metadata.clone()),
+                descriptors,
+            )
         } else {
             let root_actions = root_scan()?;
             let summary = root_actions

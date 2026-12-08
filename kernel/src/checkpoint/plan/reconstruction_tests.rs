@@ -19,10 +19,11 @@ use crate::last_checkpoint_hint::{HintAction, LastCheckpointHint, LastCheckpoint
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::path::Path;
 use crate::path::LogPathFileType;
+use crate::plans::ir::nodes::Operator;
 use crate::plans::{Operation, Plan, PlanExecutor, PlanResult};
 use crate::schema::schema_ref;
-use crate::unit_test_utils::load_test_table;
 use crate::unit_test_utils::plans::{execute_plan as execute, json_rows};
+use crate::unit_test_utils::{copy_test_table, load_test_table};
 use crate::{Engine, KernelResult, Snapshot, SnapshotRef};
 
 fn reconstruction_plan(
@@ -63,13 +64,28 @@ impl PlanExecutor for TrailingMetadataErrorExecutor {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DiscoveryExchange {
+    rows: usize,
+    values: usize,
+    footers: usize,
+    scans: usize,
+}
+
 struct DiscoveryObserver {
     inner: SyncPlanExecutor,
-    exchange: Arc<Mutex<(usize, usize, usize)>>,
+    exchange: Arc<Mutex<DiscoveryExchange>>,
 }
 
 impl PlanExecutor for DiscoveryObserver {
     fn execute_op(&self, operation: Operation) -> KernelResult<PlanResult> {
+        if let Operation::QueryPlan(plan) = &operation {
+            self.exchange.lock().unwrap().scans += plan
+                .nodes
+                .iter()
+                .filter(|node| matches!(node.op, Operator::ScanJson(_) | Operator::ScanParquet(_)))
+                .count();
+        }
         match self.inner.execute_op(operation)? {
             PlanResult::Data(batches) => {
                 let exchange = self.exchange.clone();
@@ -84,14 +100,14 @@ impl PlanExecutor for DiscoveryObserver {
                         }
                     }
                     let mut counts = exchange.lock().unwrap();
-                    counts.0 += batch.num_rows();
-                    counts.1 += rows.iter().map(payload_values).sum::<usize>();
+                    counts.rows += batch.num_rows();
+                    counts.values += rows.iter().map(payload_values).sum::<usize>();
                     Ok(Box::new(ArrowEngineData::new(batch)) as _)
                 }))))
             }
             result => {
                 if matches!(result, PlanResult::ParquetFooter(_)) {
-                    self.exchange.lock().unwrap().2 += 1;
+                    self.exchange.lock().unwrap().footers += 1;
                 }
                 Ok(result)
             }
@@ -158,11 +174,24 @@ async fn checkpoint_reconstruction_keeps_predecessor_descriptors_in_engine()
         .await?;
         let loaded = Snapshot::builder_for(table.table_root()).build(&setup)?;
         assert_eq!(loaded.log_segment().checkpoint_version, Some(0));
+        let mut segment = loaded.log_segment().clone();
+        if sidecar_count == 37 {
+            segment.last_checkpoint_metadata = Some(serde_json::from_value(json!({
+                "version": 0,
+                "size": root.len(),
+                "v2Checkpoint": {
+                    "path": root_path.filename().unwrap(),
+                    "sidecarFiles": root.iter().filter_map(|row| row.get("sidecar")).collect_vec(),
+                    "nonFileActions": &root[..3],
+                },
+            }))?);
+            assert!(segment.checkpoint_hint().is_some());
+        }
         let snapshot = Arc::new(Snapshot::new(
-            loaded.log_segment().clone(),
+            segment,
             loaded.table_configuration().clone(),
         )?);
-        let exchange = Arc::new(Mutex::new((0, 0, 0)));
+        let exchange = Arc::new(Mutex::new(DiscoveryExchange::default()));
         let engine = DelegatingEngine::new(Arc::new(CountingEngine::new_no_io(Arc::new(
             SyncEngine::new(),
         ))))
@@ -185,7 +214,7 @@ async fn checkpoint_reconstruction_keeps_predecessor_descriptors_in_engine()
         assert!(snapshot.cached_checkpoint_info().is_none());
         observations.push(*exchange.lock().unwrap());
         assert!(
-            observations.last().unwrap().0 <= 1,
+            observations.last().unwrap().rows <= 1,
             "discovery returned complete descriptor rows: {observations:?}"
         );
 
@@ -233,31 +262,131 @@ async fn checkpoint_reconstruction_keeps_predecessor_descriptors_in_engine()
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_reconstruction_requires_metadata_to_prefetch_sidecars()
+-> Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: a persisted UUID-named checkpoint with a complete hint and a one-commit tail.
+    let (table_root, _tempdir) = copy_test_table("v2-json-sidecars-struct-stats-only")?;
+    add_commit(
+        table_root.as_str(),
+        &crate::object_store::local::LocalFileSystem::new(),
+        6,
+        add("tail.parquet", None).to_string(),
+    )
+    .await?;
+    let loaded = Snapshot::builder_for(table_root).build(&SyncEngine::new())?;
+    assert_eq!(loaded.log_segment().checkpoint_version, Some(5));
+    assert_eq!(loaded.version(), 6);
+    let replay = |omit_metadata: bool| -> Result<(usize, Vec<Value>), Box<dyn std::error::Error>> {
+        let mut segment = loaded.log_segment().clone();
+        let hint = segment.last_checkpoint_metadata.as_mut().unwrap();
+        assert!(hint.applies_to(&segment.listed.checkpoint_parts));
+        if omit_metadata {
+            hint.v2_checkpoint
+                .as_mut()
+                .unwrap()
+                .non_file_actions
+                .as_mut()
+                .unwrap()
+                .retain(|action| !matches!(action, HintAction::CheckpointMetadata(_)));
+        }
+        let snapshot = Arc::new(Snapshot::new(
+            segment,
+            loaded.table_configuration().clone(),
+        )?);
+        let exchange = Arc::new(Mutex::new(DiscoveryExchange::default()));
+        let engine = DelegatingEngine::new(Arc::new(CountingEngine::new_no_io(Arc::new(
+            SyncEngine::new(),
+        ))))
+        .with_plan_executor(Arc::new(DiscoveryObserver {
+            inner: SyncPlanExecutor::default(),
+            exchange: exchange.clone(),
+        }));
+        let plan = reconstruction_plan(&snapshot, &engine, ActionSet::live_adds())?;
+        let scans = exchange.lock().unwrap().scans;
+        let mut rows = json_rows(&execute(&engine, plan)?, false)?;
+        rows.sort_by_cached_key(Value::to_string);
+        Ok((scans, rows))
+    };
+
+    // WHEN: planning uses the complete hint and then omits only checkpointMetadata.
+    let (complete_scans, complete_rows) = replay(false)?;
+    let (incomplete_scans, incomplete_rows) = replay(true)?;
+
+    // THEN: only the incomplete hint requests a discovery scan; both replay the same live adds.
+    assert_eq!([complete_scans, incomplete_scans], [0, 1]);
+    assert_eq!(complete_rows, incomplete_rows);
+    assert_eq!(complete_rows.len(), 6);
+    assert!(
+        complete_rows
+            .iter()
+            .any(|row| row["add"]["path"] == "tail.parquet")
+    );
+    Ok(())
+}
+
+enum HintState {
+    Complete,
+    MissingSidecarList,
+    SidecarSchema(Option<&'static str>),
+    StaleClassicSchema,
+    Absent,
+    StaleVersion,
+    MismatchedUuid,
+    MismatchedParts,
+}
+
 #[rstest]
-#[case::json_sidecars("v2-checkpoints-json-with-sidecars", false)]
-#[case::parquet_sidecars("v2-checkpoints-parquet-with-sidecars", false)]
-#[case::json_inline("v2-checkpoints-json-without-sidecars", false)]
-#[case::parquet_inline("v2-checkpoints-parquet-without-sidecars", false)]
-#[case::structured_sidecars("v2-parquet-sidecars-struct-stats-only", true)]
-#[case::classic_structured_inline("v2-classic-parquet-struct-stats-only", false)]
-#[case::multipart("v1-multi-part-struct-stats-only", false)]
-#[case::multipart_partitioned("v1-multi-part-partitioned-struct-stats-only", false)]
+#[case::complete_json_sidecars("v2-checkpoints-json-with-sidecars", HintState::Complete, 0, 0)]
+#[case::missing_sidecar_list(
+    "v2-checkpoints-parquet-with-sidecars",
+    HintState::MissingSidecarList,
+    1,
+    0
+)]
+#[case::absent_json_inline("v2-checkpoints-json-without-sidecars", HintState::Absent, 1, 0)]
+#[case::complete_empty_sidecars(
+    "v2-checkpoints-parquet-without-sidecars",
+    HintState::Complete,
+    0,
+    0
+)]
+#[case::discovered_schema_tag("v2-parquet-sidecars-struct-stats-only", HintState::Absent, 1, 0)]
+#[case::classic_inline("v2-classic-parquet-struct-stats-only", HintState::Complete, 0, 1)]
+#[case::stale_classic_schema("v2-classic-checkpoint-parquet", HintState::StaleClassicSchema, 1, 2)]
+#[case::complete_multipart("v1-multi-part-struct-stats-only", HintState::Complete, 0, 0)]
+#[case::mismatched_parts(
+    "v1-multi-part-partitioned-struct-stats-only",
+    HintState::MismatchedParts,
+    0,
+    1
+)]
+#[case::missing_sidecar_schema(
+    "v2-checkpoints-json-with-sidecars",
+    HintState::SidecarSchema(None),
+    0,
+    1
+)]
+#[case::invalid_sidecar_schema(
+    "v2-checkpoints-parquet-with-sidecars",
+    HintState::SidecarSchema(Some("not a schema")),
+    0,
+    1
+)]
+#[case::stale_version(
+    "v2-checkpoints-parquet-without-sidecars",
+    HintState::StaleVersion,
+    1,
+    1
+)]
+#[case::mismatched_uuid("v2-checkpoints-json-with-sidecars", HintState::MismatchedUuid, 1, 1)]
 fn checkpoint_reconstruction_handles_prefetch_and_schema_discovery(
     #[case] table: &str,
-    #[case] root_has_schema_tag: bool,
-    #[values(
-        "complete",
-        "omitted",
-        "missing_schema",
-        "invalid_schema",
-        "stale_classic_schema",
-        "absent",
-        "stale",
-        "mismatch"
-    )]
-    hint_state: &str,
+    #[case] hint_state: HintState,
+    #[case] expected_rows: usize,
+    #[case] expected_footers: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // GIVEN: persisted inline/manifest checkpoints and independent legacy reconstruction results.
+    // GIVEN: a persisted checkpoint, a per-case hint, and independent legacy reconstruction results.
     let (setup, loaded, _tempdir) = load_test_table(table)?;
     let expected_writer = loaded.clone().create_checkpoint_writer(setup.as_ref())?;
     let expected = expected_writer
@@ -276,19 +405,18 @@ fn checkpoint_reconstruction_handles_prefetch_and_schema_discovery(
                 .schema,
         )
     };
+    let sidecar_schema_tag = match hint_state {
+        HintState::SidecarSchema(tag) => tag.map(str::to_owned),
+        _ => Some(serde_json::to_string(info.leaf_schema())?),
+    };
     let metadata = crate::actions::CheckpointMetadata::new(
         root.version_as_i64()?,
-        Some(
-            [(
-                crate::actions::SIDECAR_FILE_SCHEMA_TAG.to_owned(),
-                serde_json::to_string(info.leaf_schema())?,
-            )]
-            .into(),
-        ),
+        sidecar_schema_tag
+            .map(|schema| [(crate::actions::SIDECAR_FILE_SCHEMA_TAG.to_owned(), schema)].into()),
     );
     let mut hint = LastCheckpointHint {
         version: root.version,
-        checkpoint_schema: root_schema.clone(),
+        checkpoint_schema: root_schema,
         parts: matches!(root.file_type, LogPathFileType::MultiPartCheckpoint { .. })
             .then_some(loaded.log_segment().listed.checkpoint_parts.len()),
         v2_checkpoint: (root.file_type == LogPathFileType::UuidCheckpoint).then(|| {
@@ -315,53 +443,27 @@ fn checkpoint_reconstruction_handles_prefetch_and_schema_discovery(
     };
     assert!(hint.applies_to(&loaded.log_segment().listed.checkpoint_parts));
     match hint_state {
-        "omitted" => {
-            if let Some(v2) = &mut hint.v2_checkpoint {
-                v2.sidecar_files = None;
-                v2.non_file_actions = None;
-            }
-            hint.checkpoint_schema = None;
-        }
-        "missing_schema" | "invalid_schema" => {
-            hint.checkpoint_schema = None;
-            if let Some(v2) = &mut hint.v2_checkpoint {
-                let Some(HintAction::CheckpointMetadata(metadata)) =
-                    v2.non_file_actions.as_mut().unwrap().first_mut()
-                else {
-                    unreachable!()
-                };
-                metadata.tags = (hint_state == "invalid_schema").then(|| {
-                    [(
-                        crate::actions::SIDECAR_FILE_SCHEMA_TAG.to_owned(),
-                        "not a schema".to_owned(),
-                    )]
-                    .into()
-                });
-            }
-        }
-        "stale_classic_schema" if root.file_type == LogPathFileType::ClassicCheckpoint => {
+        HintState::MissingSidecarList => hint.v2_checkpoint.as_mut().unwrap().sidecar_files = None,
+        HintState::StaleClassicSchema => {
             hint.checkpoint_schema = Some(crate::checkpoint::CHECKPOINT_ACTIONS_SCHEMA_V1.clone());
         }
-        "stale" => hint.version = hint.version.checked_sub(1).unwrap(),
-        "mismatch" => {
-            if let Some(v2) = &mut hint.v2_checkpoint {
-                v2.path = format!(
-                    "{:020}.checkpoint.00000000-0000-0000-0000-000000000099.json",
-                    root.version
-                );
-            } else {
-                hint.parts = Some(hint.parts.unwrap_or(1) + 1);
-            }
+        HintState::StaleVersion => hint.version = hint.version.checked_sub(1).unwrap(),
+        HintState::MismatchedUuid => {
+            hint.v2_checkpoint.as_mut().unwrap().path = format!(
+                "{:020}.checkpoint.00000000-0000-0000-0000-000000000099.json",
+                root.version
+            );
         }
-        _ => {}
+        HintState::MismatchedParts => hint.parts = Some(hint.parts.unwrap() + 1),
+        HintState::Complete | HintState::SidecarSchema(_) | HintState::Absent => {}
     }
     let mut segment = loaded.log_segment().clone();
-    segment.last_checkpoint_metadata = (hint_state != "absent").then_some(hint);
+    segment.last_checkpoint_metadata = (!matches!(hint_state, HintState::Absent)).then_some(hint);
     let snapshot = Arc::new(Snapshot::new(
         segment,
         loaded.table_configuration().clone(),
     )?);
-    let exchange = Arc::new(Mutex::new((0, 0, 0)));
+    let exchange = Arc::new(Mutex::new(DiscoveryExchange::default()));
     let engine = DelegatingEngine::new(Arc::new(CountingEngine::new_no_io(Arc::new(
         SyncEngine::new(),
     ))))
@@ -372,32 +474,12 @@ fn checkpoint_reconstruction_handles_prefetch_and_schema_discovery(
 
     // WHEN: reconstruction uses only the declarative executor, including footer probes.
     let combined = reconstruction_plan(&snapshot, &engine, ActionSet::ALL)?;
-    let (rows, _, footers) = *exchange.lock().unwrap();
+    let DiscoveryExchange { rows, footers, .. } = *exchange.lock().unwrap();
 
-    // THEN: V1 schemas and applicable sidecar prefetch skip the summary; footer reads are reused.
-    let segment = snapshot.log_segment();
-    let prefetched = segment.checkpoint_hint_sidecars().is_some();
-    let has_discovery_columns = root_schema.as_ref().is_none_or(|schema| {
-        schema.contains(crate::actions::SIDECAR_NAME)
-            || schema.contains(crate::actions::CHECKPOINT_METADATA_NAME)
-    });
-    assert_eq!(rows, usize::from(!prefetched && has_discovery_columns));
-    let root_footer = !root.is_json()
-        && root.file_type != LogPathFileType::UuidCheckpoint
-        && !prefetched
-        && (root.file_type == LogPathFileType::ClassicCheckpoint
-            || segment.checkpoint_hint_schema().is_none());
-    let schema_available = if info.sidecars.is_empty() {
-        root.is_json() || segment.checkpoint_hint_schema().is_some() || root_footer
-    } else if prefetched {
-        segment.checkpoint_hint_sidecar_file_schema().is_some()
-    } else {
-        root_has_schema_tag
-    };
-    assert_eq!(
-        footers,
-        usize::from(root_footer) + usize::from(!schema_available)
-    );
+    // THEN: planning uses the expected summary and footer reads, leaves the full checkpoint cache
+    // empty, and reconstructs the same actions as legacy replay.
+    assert_eq!(rows, expected_rows);
+    assert_eq!(footers, expected_footers);
     assert!(snapshot.cached_checkpoint_info().is_none());
     let combined = json_rows(&execute(&engine, combined)?, false)?;
     fn normalize(rows: Vec<Value>) -> Vec<Value> {
@@ -655,7 +737,7 @@ async fn checkpoint_reconstruction_without_predecessor_needs_no_discovery(
         loaded.log_segment().clone(),
         loaded.table_configuration().clone(),
     )?);
-    let exchange = Arc::new(Mutex::new((0, 0, 0)));
+    let exchange = Arc::new(Mutex::new(DiscoveryExchange::default()));
     let engine = DelegatingEngine::new(Arc::new(CountingEngine::new_no_io(Arc::new(
         SyncEngine::new(),
     ))))
@@ -668,7 +750,7 @@ async fn checkpoint_reconstruction_without_predecessor_needs_no_discovery(
     let combined = reconstruction_plan(&snapshot, &engine, ActionSet::ALL)?;
 
     // THEN: discovery does no I/O and replay reconstructs the commit-only table state.
-    assert_eq!(*exchange.lock().unwrap(), (0, 0, 0));
+    assert_eq!(*exchange.lock().unwrap(), DiscoveryExchange::default());
     assert!(snapshot.cached_checkpoint_info().is_none());
     assert_eq!(json_rows(&execute(&engine, combined)?, false)?.len(), 3);
     Ok(())

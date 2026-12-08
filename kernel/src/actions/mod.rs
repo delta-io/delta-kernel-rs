@@ -19,7 +19,6 @@ use crate::amt_path_util::amt_manifest_filemeta;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::expressions::ArrayData;
 use crate::expressions::{Scalar, StructData};
-use crate::schema::derive_macro_utils::StructDataFields;
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::schema::{ArrayType, DataType, schema};
 use crate::schema::{
@@ -2001,7 +2000,9 @@ impl CheckpointAction {
 /// file actions. This action is only allowed in checkpoints following the V2 spec.
 ///
 /// [More info]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#sidecar-file-information
-#[derive(ToSchema, IntoStructData, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    ToSchema, IntoStructData, Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TryFromStructData,
+)]
 #[serde(rename_all = "camelCase")]
 #[internal_api]
 pub(crate) struct Sidecar {
@@ -2023,32 +2024,6 @@ pub(crate) struct Sidecar {
     /// A map containing any additional metadata about the logical file. Values can be null.
     #[allow_null_container_values]
     pub tags: Option<HashMap<String, String>>,
-}
-
-impl TryFrom<StructData> for Sidecar {
-    type Error = KernelError;
-
-    fn try_from(data: StructData) -> KernelResult<Self> {
-        let mut fields = StructDataFields::try_new(data, Self::schema_ref())?;
-        let value = Self {
-            path: fields.take_field("path")?,
-            size_in_bytes: fields.take_field("sizeInBytes")?,
-            modification_time: fields.take_field("modificationTime")?,
-            tags: fields
-                .take_field::<Option<HashMap<String, Option<String>>>>("tags")?
-                .map(drop_null_values),
-        };
-        fields.finish()?;
-        Ok(value)
-    }
-}
-
-impl TryFrom<Scalar> for Sidecar {
-    type Error = KernelError;
-
-    fn try_from(value: Scalar) -> KernelResult<Self> {
-        Self::try_from(StructData::try_from(value)?)
-    }
 }
 
 impl Sidecar {
@@ -2089,7 +2064,7 @@ impl Sidecar {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[internal_api]
-#[derive(Constructor, IntoStructData, ToSchema)]
+#[derive(Constructor, IntoStructData, ToSchema, TryFromStructData)]
 pub(crate) struct CheckpointMetadata {
     /// The version of the V2 spec checkpoint.
     ///
@@ -2103,30 +2078,6 @@ pub(crate) struct CheckpointMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[allow_null_container_values]
     pub(crate) tags: Option<HashMap<String, String>>,
-}
-
-impl TryFrom<StructData> for CheckpointMetadata {
-    type Error = KernelError;
-
-    fn try_from(data: StructData) -> KernelResult<Self> {
-        let mut fields = StructDataFields::try_new(data, Self::schema_ref())?;
-        let value = Self {
-            version: fields.take_field("version")?,
-            tags: fields
-                .take_field::<Option<HashMap<String, Option<String>>>>("tags")?
-                .map(drop_null_values),
-        };
-        fields.finish()?;
-        Ok(value)
-    }
-}
-
-impl TryFrom<Scalar> for CheckpointMetadata {
-    type Error = KernelError;
-
-    fn try_from(value: Scalar) -> KernelResult<Self> {
-        Self::try_from(StructData::try_from(value)?)
-    }
 }
 
 impl CheckpointMetadata {
@@ -2253,13 +2204,6 @@ fn schema_decode_error(error: serde_json::Error) -> Error {
     } else {
         KernelError::from(error).into()
     }
-}
-
-fn drop_null_values(values: HashMap<String, Option<String>>) -> HashMap<String, String> {
-    values
-        .into_iter()
-        .filter_map(|(key, value)| value.map(|value| (key, value)))
-        .collect()
 }
 
 #[cfg(test)]
