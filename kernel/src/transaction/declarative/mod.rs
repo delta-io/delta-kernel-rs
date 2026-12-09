@@ -776,13 +776,9 @@ mod tests {
     }
 
     #[rstest]
-    #[case::null_provider(false, None, true)]
-    #[case::set_provider(false, Some("custom"), false)]
-    #[case::set_provider_on_clustered_table(true, Some("custom"), true)]
     fn clustering_provider_requires_table_feature(
-        #[case] clustered: bool,
-        #[case] provider: Option<&str>,
-        #[case] is_valid: bool,
+        #[values(false, true)] clustered: bool,
+        #[values(None, Some("custom"))] provider: Option<&str>,
     ) -> Result<()> {
         // GIVEN: a table with or without the clustering feature and a staged add carrying a
         // clusteringProvider value.
@@ -830,7 +826,7 @@ mod tests {
 
         // THEN: a set clusteringProvider passes only when the table supports the clustering
         // feature.
-        if is_valid {
+        if clustered || provider.is_none() {
             result?;
         } else {
             let error = result.unwrap_err();

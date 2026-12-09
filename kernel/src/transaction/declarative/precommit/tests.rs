@@ -230,7 +230,7 @@ fn partition_values_match_partition_columns(
 #[case::null_value(
     &[add(Some("part"), Some(1), Some(1)).with_clustering_provider(None)], None)]
 #[case::ignores_removes(&[remove(Some("part"), Some(1))], None)]
-#[case::ignores_invalid_add(&[add(None, None, None)], None)]
+#[case::ignores_invalid_add(&[add(None, None, None).with_clustering_provider(None)], None)]
 #[case::set_value(
     &[add(Some("part"), Some(1), Some(1)).with_clustering_provider(Some("custom"))],
     Some("'part'"))]
