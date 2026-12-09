@@ -755,6 +755,7 @@ pub(crate) mod tests {
         #[case] valid: bool,
         #[values(false, true)] staged: bool,
     ) {
+        // GIVEN: table-root and commit-root spellings and a published or staged commit.
         let log_root = LogRoot::new(Url::parse(table_root).unwrap()).unwrap();
         let filename = if staged {
             "00000000000000000001.00000000-0000-4000-8000-000000000001.json"
@@ -770,10 +771,10 @@ pub(crate) mod tests {
         )
         .unwrap()
         .into();
-        assert_eq!(
-            log_root.validate_commit_path(&commit_path, 1).is_ok(),
-            valid
-        );
+        // WHEN: membership is validated.
+        let result = log_root.validate_commit_path(&commit_path, 1);
+        // THEN: membership requires equal table directories after one decode and an exact filename.
+        assert_eq!(result.is_ok(), valid);
     }
 
     #[rstest::rstest]

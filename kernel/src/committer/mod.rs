@@ -31,7 +31,6 @@ mod commit_types;
 mod declarative;
 mod filesystem;
 mod publish_types;
-mod util;
 
 pub use commit_types::{CommitMetadata, CommitProtocolMetadata, CommitResponse, CommitType};
 #[cfg(feature = "declarative-plans")]
@@ -39,7 +38,6 @@ pub use declarative::write_commit_json_declarative;
 pub use filesystem::FileSystemCommitter;
 pub use publish_types::{CatalogCommit, PublishMetadata};
 use url::Url;
-pub use util::list_published_commits_and_merge_ratified_tail;
 
 #[cfg(feature = "declarative-plans")]
 use crate::plans::{RelationRef, ScopedPlanExecutor};
@@ -97,23 +95,23 @@ pub trait Committer: Send {
         ))
     }
 
-    /// Fetches accepted commits starting at a confirmed conflict's rejected version.
+    /// Fetches winning commits starting at a confirmed conflict's rejected version.
     ///
-    /// Return nonempty, ascending, contiguous individual commits through an observed latest
+    /// Returns nonempty, ascending, contiguous individual commits through an observed latest
     /// version. For a catalog-managed table, the connector's committer fetches the latest ratified
     /// version and ratified commit paths from the same catalog response or view, then combines
     /// those paths with published individual commit files. Catalog paths take precedence over
     /// published files for the same version. The returned range ends at the catalog's latest
     /// version, even when the catalog tail is empty or a subsequent listing finds newer files.
-    /// The committer can pass `Some(latest)` to
-    /// [`list_published_commits_and_merge_ratified_tail`]; callers of this method need not supply
-    /// that bound. Filesystem-only discovery may use an unbounded listing.
+    /// A filesystem-only implementation should end at the last published individual commit.
     ///
-    /// Exclude unratified proposals. Missing history is an error, including history covered only
-    /// by a checkpoint. This call does not submit or retry a commit.
+    /// Do not include staged commits that the catalog has not ratified. Missing history is an
+    /// error, including history covered only by a checkpoint. This call does not submit or retry a
+    /// commit.
     ///
-    /// The default implementation returns [`KernelError::Unsupported`].
-    fn get_commits(
+    /// The default implementation returns [`crate::Error::Kernel`] wrapping
+    /// [`KernelError::Unsupported`].
+    fn get_winning_commits(
         &self,
         _engine: &dyn Engine,
         _table_root: &Url,
@@ -166,46 +164,4 @@ pub trait Committer: Send {
     ///
     /// [`is_catalog_committer`]: Committer::is_catalog_committer
     fn publish(&self, engine: &dyn Engine, publish_metadata: PublishMetadata) -> KernelResult<()>;
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use super::*;
-    use crate::engine::CountingEngine;
-    use crate::engine::sync::SyncEngine;
-
-    struct CommitterWithoutHistory;
-
-    impl Committer for CommitterWithoutHistory {
-        fn commit(
-            &self,
-            _engine: &dyn Engine,
-            _actions: Box<dyn KernelResultIterator<FilteredEngineData> + '_>,
-            _commit_metadata: CommitMetadata,
-        ) -> KernelResult<CommitResponse> {
-            Err(KernelError::unsupported("Commits unavailable"))
-        }
-
-        fn is_catalog_committer(&self) -> bool {
-            false
-        }
-
-        fn publish(&self, _engine: &dyn Engine, _metadata: PublishMetadata) -> KernelResult<()> {
-            Err(KernelError::unsupported("Publishing unavailable"))
-        }
-    }
-
-    #[test]
-    fn committer_without_history_support_returns_unsupported() {
-        let table_root = Url::parse("memory:///table/").unwrap();
-        let engine = CountingEngine::new_no_io(Arc::new(SyncEngine::in_memory()));
-        let result = CommitterWithoutHistory.get_commits(&engine, &table_root, 1);
-        assert!(matches!(
-            result,
-            Err(crate::Error::Kernel(error))
-                if matches!(error.without_backtrace(), KernelError::Unsupported(_))
-        ));
-    }
 }

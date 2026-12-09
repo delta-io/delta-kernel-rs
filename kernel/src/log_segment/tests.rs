@@ -2760,54 +2760,6 @@ fn test_validate_listed_log_file_different_multipart_checkpoint_versions() {
 }
 
 #[rstest]
-#[case::duplicate_versions(&[0, 0, 1])]
-#[case::out_of_order(&[0, 2, 1])]
-fn test_validate_complete_range_rejects_unsorted_commits(#[case] versions: &[Version]) {
-    let commit_files = staged_commit_log_paths(versions);
-    assert!(matches!(
-        validate_complete_commit_range(0, 1, &commit_files),
-        Err(KernelError::InvalidLogSegment(_))
-    ));
-}
-
-#[rstest]
-#[case::complete(&[0, 1], 0, 1, true)]
-#[case::single_commit(&[1], 1, 1, true)]
-#[case::maximum_version(&[Version::MAX], Version::MAX, Version::MAX, true)]
-#[case::empty(&[], 0, 1, false)]
-#[case::missing_start(&[1], 0, 1, false)]
-#[case::before_start(&[0, 1], 1, 1, false)]
-#[case::missing_middle(&[0, 2], 0, 2, false)]
-#[case::missing_end(&[0], 0, 1, false)]
-#[case::after_end(&[0, 1, 2], 0, 1, false)]
-#[case::reversed_bounds(&[1], 1, 0, false)]
-fn test_validate_complete_range_requires_exact_coverage(
-    #[case] versions: &[Version],
-    #[case] start: Version,
-    #[case] end: Version,
-    #[case] expected_success: bool,
-) {
-    let commit_files = staged_commit_log_paths(versions);
-    let result = validate_complete_commit_range(start, end, &commit_files);
-    assert_eq!(result.is_ok(), expected_success, "{result:?}");
-}
-
-#[rstest]
-fn test_validate_complete_range_rejects_non_commit_files(
-    #[values(
-        "file:///_delta_log/00000000000000000000.checkpoint.parquet",
-        "file:///_delta_log/00000000000000000000.00000000000000000001.compacted.json"
-    )]
-    path: &str,
-) {
-    let commit_files = [create_log_path(path)];
-    assert!(matches!(
-        validate_complete_commit_range(0, 0, &commit_files),
-        Err(KernelError::InvalidLogSegment(_))
-    ));
-}
-
-#[rstest]
 #[case::out_of_order(&[3, 1], None)]
 #[case::duplicate_versions(&[1, 1], None)]
 #[case::gap_before_out_of_order(&[0, 2, 1], None)]

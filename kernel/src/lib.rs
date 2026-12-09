@@ -108,7 +108,6 @@ pub mod incremental_scan;
 mod log_compaction;
 mod log_path;
 mod log_reader;
-mod log_tail;
 pub mod metrics;
 pub(crate) mod mumbling;
 pub mod partition;
@@ -126,11 +125,12 @@ pub mod table_properties;
 pub mod transaction;
 pub mod transforms;
 pub(crate) mod uri_reference;
+mod winning_commits;
 
 pub use crc::{FileSizeHistogram, FileStats};
 pub use log_path::LogPath;
-pub use log_tail::{LogTailEntry, WinningCommits};
 pub use row_tracking::ROW_TRACKING_INITIAL_HIGH_WATER_MARK;
+pub use winning_commits::{WinningCommit, WinningCommits};
 
 // Public under test-utils so integration tests can call get_high_water_mark via snapshot.
 #[cfg(feature = "test-utils")]

@@ -1,18 +1,16 @@
 //! File system committer for non-catalog-managed tables.
 
 use tracing::{info, instrument};
-use url::Url;
 
+use super::Committer;
 use super::commit_types::{CommitMetadata, CommitResponse};
 use super::publish_types::PublishMetadata;
-use super::{Committer, list_published_commits_and_merge_ratified_tail};
 #[cfg(feature = "declarative-plans")]
 use crate::committer::write_commit_json_declarative;
 #[cfg(feature = "declarative-plans")]
 use crate::plans::{RelationRef, ScopedPlanExecutor};
 use crate::{
-    Engine, FileMeta, FilteredEngineData, KernelError, KernelResult, KernelResultIterator, Version,
-    WinningCommits,
+    Engine, FileMeta, FilteredEngineData, KernelError, KernelResult, KernelResultIterator,
 };
 
 /// The `FileSystemCommitter` is an internal implementation of the `Committer` trait which
@@ -31,7 +29,7 @@ impl FileSystemCommitter {
 
     fn commit_response(
         result: KernelResult<FileMeta>,
-        version: Version,
+        version: crate::Version,
     ) -> KernelResult<CommitResponse> {
         match result {
             Ok(file_meta) => {
@@ -101,21 +99,6 @@ impl Committer for FileSystemCommitter {
         Self::commit_response(result, version)
     }
 
-    fn get_commits(
-        &self,
-        engine: &dyn Engine,
-        table_root: &Url,
-        conflict_version: Version,
-    ) -> crate::Result<WinningCommits> {
-        Ok(list_published_commits_and_merge_ratified_tail(
-            engine,
-            table_root,
-            conflict_version,
-            vec![],
-            None, // max_catalog_version: no catalog bound for filesystem tables.
-        )?)
-    }
-
     fn is_catalog_committer(&self) -> bool {
         false
     }
@@ -138,6 +121,7 @@ mod tests {
     use std::sync::Arc;
 
     use rstest::rstest;
+    use url::Url;
 
     use super::*;
     use crate::actions::{LOG_METADATA_SCHEMA, Metadata, Protocol};
@@ -337,7 +321,7 @@ mod tests {
             vec![],
         );
         let second_metadata = CommitMetadata::new(
-            LogRoot::new(table_root.clone()).unwrap(),
+            LogRoot::new(table_root).unwrap(),
             1,
             CommitType::PathBasedWrite,
             12346,
@@ -366,80 +350,6 @@ mod tests {
             second_metadata,
         )
         .unwrap();
-        let CommitResponse::Conflict { version } = second else {
-            panic!("Expected a confirmed conflict");
-        };
-        assert_eq!(version, 1);
-        let winners = committer
-            .get_commits(&engine, &table_root, version)
-            .unwrap();
-        assert_eq!(winners.commits().len(), 1);
-        assert_eq!(winners.commits()[0].version, 1);
-    }
-
-    #[rstest]
-    #[case::complete(vec![10, 11, 12, 13], Ok(13))]
-    #[case::missing_first(vec![12, 13], Err(11))]
-    #[case::missing_middle(vec![11, 13], Err(12))]
-    #[case::unbounded_ends_at_last_commit(vec![11, 12], Ok(12))]
-    #[tokio::test]
-    async fn winning_history_validates_listed_commit_range_with_a_checkpoint(
-        #[case] versions: Vec<u64>,
-        #[case] expected: KernelResult<u64, u64>,
-        #[values(
-            "memory:///table/",
-            "memory:///t%61ble/",
-            "s3://bucket/table/",
-            "s3://bucket/t%61ble/"
-        )]
-        table_root: &str,
-    ) {
-        // GIVEN: published commits and a checkpoint that cannot replace missing commit files.
-        let storage = Arc::new(InMemory::new());
-        let engine = SyncEngine::new_with_store(storage.clone());
-        for version in versions {
-            // Discovery must not parse the file contents.
-            storage
-                .put(
-                    &Path::from(format!("table/_delta_log/{version:020}.json")),
-                    "not JSON".into(),
-                )
-                .await
-                .unwrap();
-        }
-        storage
-            .put(
-                &Path::from("table/_delta_log/00000000000000000013.checkpoint.parquet"),
-                "checkpoint".into(),
-            )
-            .await
-            .unwrap();
-        let root = Url::parse(table_root).unwrap();
-        let committer = FileSystemCommitter::new();
-        // WHEN: the filesystem committer discovers winning history from version 11.
-        let result = committer.get_commits(&engine, &root, 11);
-        // THEN: the range ends at the last JSON commit and any missing commit is reported.
-        match expected {
-            Ok(end_version) => {
-                let winners = result.unwrap();
-                let versions: Vec<_> = winners
-                    .commits()
-                    .iter()
-                    .map(|commit| commit.version)
-                    .collect();
-                assert_eq!(versions, (11..=end_version).collect::<Vec<_>>());
-            }
-            Err(11) => assert!(matches!(
-                result,
-                Err(crate::Error::Kernel(KernelError::StartVersionNotFound {
-                    requested: 11,
-                    earliest: 12
-                }))
-            )),
-            Err(version) => assert!(matches!(
-                result,
-                Err(crate::Error::Kernel(KernelError::MissingVersion(missing))) if missing == version
-            )),
-        }
+        assert!(matches!(second, CommitResponse::Conflict { version: 1 }));
     }
 }

@@ -2485,20 +2485,6 @@ pub(crate) fn validate_commit_file_types(commits: &[ParsedLogPath]) -> KernelRes
     Ok(())
 }
 
-/// Validates ordered individual commit files covering exactly the inclusive version range.
-pub(crate) fn validate_complete_commit_range(
-    start_version: Version,
-    end_version: Version,
-    commit_files: &[ParsedLogPath],
-) -> KernelResult<()> {
-    validate_commit_file_types(commit_files)?;
-    validate_start_version_available(start_version, commit_files.first())?;
-    validate_commit_files_sorted(commit_files)?;
-    validate_commit_files_contiguous(commit_files)?;
-    let last_version = commit_files.last().ok_or(KernelError::EmptyLog)?.version;
-    check_end_version(last_version, end_version)
-}
-
 /// Validates that commit versions are in strictly increasing order.
 pub(crate) fn validate_commit_files_sorted(commits: &[ParsedLogPath]) -> KernelResult<()> {
     if let Some([a, b]) = commits
