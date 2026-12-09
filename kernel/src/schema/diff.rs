@@ -32,9 +32,11 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    ColumnMetadataKey, ColumnName, DataType, MetadataKey, MetadataValue, StructField, StructType,
+    ColumnName, DataType, MakePhysical, MetadataKey, MetadataValue, StructField, StructType,
 };
+use crate::KernelError;
 use crate::expressions::joined_column_name;
+use crate::table_features::ColumnMappingMode;
 
 /// Represents the difference between two schemas
 #[derive(Debug, Clone, PartialEq)]
@@ -116,20 +118,13 @@ pub(crate) enum FieldChangeKind {
 /// Errors that can occur during schema diffing
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SchemaDiffError {
-    #[error("Schema diffing is not yet implemented")]
-    Unsupported,
-    #[error("Field at path '{path}' is missing column mapping ID")]
-    MissingFieldId { path: ColumnName },
-    #[error("Duplicate field ID {id} found at paths '{path1}' and '{path2}'")]
-    DuplicateFieldId {
-        id: i64,
-        path1: ColumnName,
-        path2: ColumnName,
+    /// A schema is not valid for column mapping. `source` is the error of the validator that
+    /// also checks the schema of every table version.
+    #[error("Invalid schema {side} the change: {source}")]
+    InvalidSchema {
+        side: SchemaSide,
+        source: KernelError,
     },
-    #[error(
-        "Field at path '{path}' is missing physical name (required when column mapping is enabled)"
-    )]
-    MissingPhysicalName { path: ColumnName },
     #[error(
         "Field with ID {field_id} at path '{path}' has inconsistent physical names: '{before}' -> '{after}'. Physical names must not change for the same field ID."
     )]
@@ -141,12 +136,42 @@ pub(crate) enum SchemaDiffError {
     },
 }
 
+impl From<SchemaDiffError> for KernelError {
+    /// An invalid schema yields the validator's error unchanged; every other error becomes a
+    /// schema error with its message.
+    fn from(error: SchemaDiffError) -> Self {
+        match error {
+            SchemaDiffError::InvalidSchema { source, .. } => source,
+            error => KernelError::schema(error.to_string()),
+        }
+    }
+}
+
+/// Which of the two schemas of a [`SchemaDiffError::InvalidSchema`] is invalid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
+#[strum(serialize_all = "lowercase")]
+pub(crate) enum SchemaSide {
+    Before,
+    After,
+}
+
 impl SchemaDiff {
-    /// Compute the difference between two schemas using field IDs
+    /// Computes the difference between two schemas of a table with column mapping, matching
+    /// fields by their column mapping field ID.
+    ///
+    /// Each schema is first checked with the same validation that the schema of every table
+    /// version passes: every field has a field ID and a physical name, no field ID occurs twice,
+    /// and the fields of a struct have distinct physical names. Errors come in this order: the
+    /// schema before is invalid, the schema after is invalid, then physical name changes.
     pub(crate) fn try_new(
         before: &StructType,
         after: &StructType,
     ) -> Result<Self, SchemaDiffError> {
+        for (side, schema) in [(SchemaSide::Before, before), (SchemaSide::After, after)] {
+            // `name` and `id` mode validate the column mapping annotations alike.
+            MakePhysical::validate_read_column_mapping(ColumnMappingMode::Name, schema)
+                .map_err(|source| SchemaDiffError::InvalidSchema { side, source })?;
+        }
         compute_schema_diff(before, after)
     }
 
@@ -257,8 +282,9 @@ impl FieldParent {
 
 /// Computes the difference between two schemas using field IDs for identification
 ///
-/// This function requires that both schemas have column mapping enabled and all fields
-/// have valid field IDs. Fields are matched by their field ID rather than name,
+/// Both schemas have passed validation for column mapping, so every field has a field ID and a
+/// physical name, and no field ID occurs twice. Fields are matched by their field ID rather than
+/// name,
 /// allowing detection of renames at any nesting level within structs, arrays, and maps.
 ///
 /// # Note
@@ -283,13 +309,13 @@ fn compute_schema_diff(
     let root = ColumnName::default();
     let root_parent = FieldParent::default();
     let mut before_fields = Vec::new();
-    collect_all_fields_with_paths(before, &root, &root_parent, &mut before_fields)?;
+    collect_all_fields_with_paths(before, &root, &root_parent, &mut before_fields);
     let mut after_fields = Vec::new();
-    collect_all_fields_with_paths(after, &root, &root_parent, &mut after_fields)?;
+    collect_all_fields_with_paths(after, &root, &root_parent, &mut after_fields);
 
     // Build maps by field ID
-    let before_by_id = build_field_map_by_id(&before_fields)?;
-    let after_by_id = build_field_map_by_id(&after_fields)?;
+    let before_by_id = build_field_map_by_id(&before_fields);
+    let after_by_id = build_field_map_by_id(&after_fields);
 
     let before_field_ids: HashSet<i64> = before_by_id.keys().cloned().collect();
     let after_field_ids: HashSet<i64> = after_by_id.keys().cloned().collect();
@@ -439,56 +465,22 @@ fn has_added_ancestor(path: &ColumnName, added_ancestor_paths: &HashSet<ColumnNa
     false
 }
 
-/// Gets the physical name of a field if present
-fn physical_name(field: &StructField) -> Option<&str> {
-    match field.get_config_value(&ColumnMetadataKey::ColumnMappingPhysicalName) {
-        Some(MetadataValue::String(s)) => Some(s.as_str()),
-        _ => None,
-    }
-}
-
-/// Validates that physical names are consistent between two versions of the same field.
-///
-/// Since schema diffing requires column mapping (field IDs), physical names must be present
-/// and must not change for the same field ID across schema versions.
-///
-/// # Errors
-/// - `PhysicalNameChanged`: Physical name differs between before and after
-/// - `MissingPhysicalName`: Physical name is missing in either version
+/// Checks that the two versions of the field with one field ID have the same physical name.
 fn validate_physical_name(
     before: &FieldWithPath,
     after: &FieldWithPath,
 ) -> Result<(), SchemaDiffError> {
-    let before_physical = physical_name(&before.field);
-    let after_physical = physical_name(&after.field);
-
-    match (before_physical, after_physical) {
-        (Some(b), Some(a)) if b == a => {
-            // Valid: physical name is present and unchanged
-            Ok(())
-        }
-        (Some(b), Some(a)) => {
-            // Invalid: physical name changed for the same field ID
-            Err(SchemaDiffError::PhysicalNameChanged {
-                field_id: before.field_id,
-                path: after.path.clone(),
-                before: b.to_string(),
-                after: a.to_string(),
-            })
-        }
-        (Some(_), None) | (None, Some(_)) => {
-            // Invalid: physical name was added or removed
-            Err(SchemaDiffError::MissingPhysicalName {
-                path: after.path.clone(),
-            })
-        }
-        (None, None) => {
-            // Invalid: physical name must be present when column mapping is enabled
-            Err(SchemaDiffError::MissingPhysicalName {
-                path: after.path.clone(),
-            })
-        }
+    let before_physical = before.field.physical_name(ColumnMappingMode::Name);
+    let after_physical = after.field.physical_name(ColumnMappingMode::Name);
+    if before_physical == after_physical {
+        return Ok(());
     }
+    Err(SchemaDiffError::PhysicalNameChanged {
+        field_id: before.field_id,
+        path: after.path.clone(),
+        before: before_physical.to_string(),
+        after: after_physical.to_string(),
+    })
 }
 
 /// Recursively collects all reachable struct fields from a data type with their paths
@@ -500,11 +492,11 @@ fn collect_fields_from_datatype(
     parent_path: &ColumnName,
     parent: &FieldParent,
     out: &mut Vec<FieldWithPath>,
-) -> Result<(), SchemaDiffError> {
+) {
     match data_type {
         DataType::Struct(struct_type) => {
             // Collect fields from this struct
-            collect_all_fields_with_paths(struct_type, parent_path, parent, out)?;
+            collect_all_fields_with_paths(struct_type, parent_path, parent, out);
         }
         DataType::Array(array_type) => {
             // TODO: Add IcebergCompatV2 support - check that array nested field IDs remain stable
@@ -519,7 +511,7 @@ fn collect_fields_from_datatype(
                 &element_path,
                 &parent.with_segment("element"),
                 out,
-            )?;
+            );
         }
         DataType::Map(map_type) => {
             // TODO: Add IcebergCompatV2 support - check that map nested field IDs remain stable
@@ -534,7 +526,7 @@ fn collect_fields_from_datatype(
                 &key_path,
                 &parent.with_segment("key"),
                 out,
-            )?;
+            );
 
             let value_path = joined_column_name!(parent_path, "value");
             collect_fields_from_datatype(
@@ -542,28 +534,28 @@ fn collect_fields_from_datatype(
                 &value_path,
                 &parent.with_segment("value"),
                 out,
-            )?;
+            );
         }
         _ => {
             // Primitive types don't have nested fields
         }
     }
-
-    Ok(())
 }
 
-/// Recursively collects all struct fields with their paths from a schema
+/// Recursively collects all struct fields with their paths from a schema. After validation,
+/// only metadata columns have no field ID; they are skipped.
 fn collect_all_fields_with_paths(
     schema: &StructType,
     parent_path: &ColumnName,
     parent: &FieldParent,
     out: &mut Vec<FieldWithPath>,
-) -> Result<(), SchemaDiffError> {
+) {
     for field in schema.fields() {
         let field_path = parent_path.join(&ColumnName::new([field.name()]));
 
-        // Only struct fields can have field IDs in column mapping
-        let field_id = get_field_id_for_path(field, &field_path)?;
+        let Some(field_id) = field.column_mapping_id() else {
+            continue;
+        };
 
         out.push(FieldWithPath {
             field: field.clone(),
@@ -577,39 +569,16 @@ fn collect_all_fields_with_paths(
             field_id: Some(field_id),
             container_segments: Vec::new(),
         };
-        collect_fields_from_datatype(field.data_type(), &field_path, &child_parent, out)?;
+        collect_fields_from_datatype(field.data_type(), &field_path, &child_parent, out);
     }
-
-    Ok(())
 }
 
-/// Builds a map from field ID to FieldWithPath
-fn build_field_map_by_id(
-    fields: &[FieldWithPath],
-) -> Result<HashMap<i64, FieldWithPath>, SchemaDiffError> {
-    let mut field_map = HashMap::new();
-
-    for field_with_path in fields {
-        let field_id = field_with_path.field_id;
-
-        if let Some(existing) = field_map.insert(field_id, field_with_path.clone()) {
-            return Err(SchemaDiffError::DuplicateFieldId {
-                id: field_id,
-                path1: existing.path,
-                path2: field_with_path.path.clone(),
-            });
-        }
-    }
-
-    Ok(field_map)
-}
-
-/// Extracts the field ID from a StructField's metadata with path for error reporting
-fn get_field_id_for_path(field: &StructField, path: &ColumnName) -> Result<i64, SchemaDiffError> {
-    match field.get_config_value(&ColumnMetadataKey::ColumnMappingId) {
-        Some(MetadataValue::Number(id)) => Ok(*id),
-        _ => Err(SchemaDiffError::MissingFieldId { path: path.clone() }),
-    }
+/// Builds a map from field ID to FieldWithPath. After validation, a field ID occurs at most once.
+fn build_field_map_by_id(fields: &[FieldWithPath]) -> HashMap<i64, FieldWithPath> {
+    fields
+        .iter()
+        .map(|field_with_path| (field_with_path.field_id, field_with_path.clone()))
+        .collect()
 }
 
 /// Computes the update for two fields with the same ID, if they differ
@@ -995,10 +964,11 @@ mod tests {
         };
 
         let result = SchemaDiff::try_new(&before, &after);
-        assert!(matches!(
+        assert_invalid_schema(
             result,
-            Err(SchemaDiffError::MissingPhysicalName { .. })
-        ));
+            SchemaSide::After,
+            "field 'name' lacks the delta.columnMapping.physicalName annotation",
+        );
     }
 
     #[test]
@@ -1083,15 +1053,11 @@ mod tests {
 
         let result = SchemaDiff::try_new(&schema_with_duplicates, &schema_with_duplicates);
 
-        assert!(result.is_err());
-        match result {
-            Err(SchemaDiffError::DuplicateFieldId { id, path1, path2 }) => {
-                assert_eq!(id, 1);
-                assert_eq!(path1, column_name!("field1"));
-                assert_eq!(path2, column_name!("field2"));
-            }
-            _ => panic!("Expected DuplicateFieldId error"),
-        }
+        assert_invalid_schema(
+            result,
+            SchemaSide::Before,
+            "Duplicate column mapping ID 1 assigned to both 'field1' and 'field2'",
+        );
     }
 
     #[test]
@@ -3197,6 +3163,27 @@ mod tests {
         SchemaDiff::try_new(before, after)
     }
 
+    /// Asserts that `result` is the validator's error for the schema on `side`, with a message
+    /// that contains `message`.
+    #[track_caller]
+    fn assert_invalid_schema(
+        result: Result<SchemaDiff, SchemaDiffError>,
+        side: SchemaSide,
+        message: &str,
+    ) {
+        match result {
+            Err(SchemaDiffError::InvalidSchema {
+                side: actual,
+                source,
+            }) => {
+                assert_eq!(actual, side);
+                let source = source.to_string();
+                assert!(source.contains(message), "{source}");
+            }
+            other => panic!("expected InvalidSchema on the {side} side, got {other:?}"),
+        }
+    }
+
     fn field(name: &str, data_type: impl Into<DataType>, id: i64) -> StructField {
         create_field_with_id(name, data_type, true, id)
     }
@@ -3371,5 +3358,158 @@ mod tests {
         // THEN: the diff holds exactly the expected changes. An added or removed struct is one
         // entry, and a struct whose fields change is not itself updated.
         assert_diff(&diff, &expected);
+    }
+
+    fn int_struct(name: &str, id: i64) -> StructType {
+        schema! { (create_field_with_id(name, DataType::INTEGER, true, id)) }
+    }
+
+    /// A field in `name` mode whose physical name is `physical`.
+    fn stored_as(name: &str, data_type: impl Into<DataType>, physical: &str) -> StructField {
+        StructField::nullable(name, data_type).add_metadata([(
+            "delta.columnMapping.physicalName",
+            MetadataValue::String(physical.to_string()),
+        )])
+    }
+
+    /// A nullable field with the column mapping ID `id` and the physical name `physical`.
+    fn mapped_as(
+        name: &str,
+        data_type: impl Into<DataType>,
+        id: i64,
+        physical: &str,
+    ) -> StructField {
+        stored_as(name, data_type, physical)
+            .add_metadata([("delta.columnMapping.id", MetadataValue::Number(id))])
+    }
+
+    /// A field with a column mapping ID and no physical name.
+    fn with_only_id(name: &str, id: i64) -> StructField {
+        StructField::nullable(name, DataType::INTEGER)
+            .add_metadata([("delta.columnMapping.id", MetadataValue::Number(id))])
+    }
+
+    /// A struct field `name` with ID `id` stored as `col-s`, whose fields are stored as `col-dup`
+    /// with the IDs `100`, `101`, ...
+    fn struct_with_duplicates(name: &str, id: i64, fields: &[&str]) -> StructField {
+        let fields = StructType::try_new(
+            fields
+                .iter()
+                .zip(100..)
+                .map(|(f, id)| mapped_as(f, DataType::INTEGER, id, "col-dup")),
+        )
+        .unwrap();
+        mapped_as(name, fields, id, "col-s")
+    }
+
+    #[rstest]
+    #[case::top_level_before(
+        schema! {
+            (mapped_as("a", DataType::INTEGER, 1, "col-a")),
+            (mapped_as("b", DataType::INTEGER, 2, "col-a")),
+        },
+        schema! { (mapped_as("a", DataType::INTEGER, 1, "col-a")) },
+        SchemaSide::Before,
+    )]
+    #[case::top_level_after(
+        schema! { (mapped_as("a", DataType::INTEGER, 1, "col-a")) },
+        schema! {
+            (mapped_as("a", DataType::INTEGER, 1, "col-a")),
+            (mapped_as("b", DataType::INTEGER, 2, "col-a")),
+        },
+        SchemaSide::After,
+    )]
+    #[case::before_under_a_renamed_parent(
+        schema! { (struct_with_duplicates("s", 1, &["y", "z"])) },
+        schema! { (struct_with_duplicates("s2", 1, &["y"])) },
+        SchemaSide::Before,
+    )]
+    #[case::after_under_a_renamed_parent(
+        schema! { (struct_with_duplicates("s", 1, &["y"])) },
+        schema! { (struct_with_duplicates("s2", 1, &["y", "z"])) },
+        SchemaSide::After,
+    )]
+    fn test_fields_of_a_struct_that_share_a_physical_name_are_an_error(
+        #[case] before: StructType,
+        #[case] after: StructType,
+        #[case] side: SchemaSide,
+    ) {
+        // GIVEN: a struct with two fields, with distinct IDs, stored under the same physical name
+        // WHEN: the schemas are compared
+        let result = SchemaDiff::try_new(&before, &after);
+
+        // THEN: the validator rejects the schema that holds them for the duplicate physical name
+        assert_invalid_schema(result, side, "Duplicate `delta.columnMapping.physicalName`");
+    }
+
+    #[rstest]
+    #[case::added_field_without_an_id(
+        schema! { (create_field_with_id("a", DataType::INTEGER, true, 1)) },
+        schema! {
+            (create_field_with_id("a", DataType::INTEGER, true, 1)),
+            (stored_as("b", DataType::INTEGER, "col_2")),
+        },
+        SchemaSide::After,
+        "field 'b' lacks the delta.columnMapping.id annotation",
+    )]
+    #[case::field_without_an_id_inside_a_removed_struct(
+        schema! {
+            (field("s", schema! { (stored_as("x", DataType::INTEGER, "col_3")) }, 2)),
+        },
+        schema! {},
+        SchemaSide::Before,
+        "lacks the delta.columnMapping.id annotation",
+    )]
+    #[case::added_field_without_a_physical_name(
+        schema! { (create_field_with_id("s", int_struct("x", 2), true, 1)) },
+        schema! {
+            (create_field_with_id("s", schema! {
+                (create_field_with_id("x", DataType::INTEGER, true, 2)),
+                (with_only_id("y", 3)),
+            }, true, 1)),
+        },
+        SchemaSide::After,
+        "lacks the delta.columnMapping.physicalName annotation",
+    )]
+    #[case::field_without_a_physical_name_inside_an_added_struct(
+        schema! {},
+        schema! { (create_field_with_id("s", schema! { (with_only_id("x", 2)) }, true, 1)) },
+        SchemaSide::After,
+        "lacks the delta.columnMapping.physicalName annotation",
+    )]
+    #[case::removed_field_without_a_physical_name(
+        schema! { (with_only_id("a", 1)) },
+        schema! {},
+        SchemaSide::Before,
+        "field 'a' lacks the delta.columnMapping.physicalName annotation",
+    )]
+    #[case::duplicate_id_after(
+        schema! { (create_field_with_id("a", DataType::INTEGER, true, 1)) },
+        schema! {
+            (create_field_with_id("a", DataType::INTEGER, true, 1)),
+            (mapped_as("b", DataType::INTEGER, 1, "col_b")),
+        },
+        SchemaSide::After,
+        "Duplicate column mapping ID 1",
+    )]
+    #[case::both_invalid_reports_the_schema_before(
+        schema! { (with_only_id("a", 1)) },
+        schema! { (with_only_id("b", 2)) },
+        SchemaSide::Before,
+        "field 'a' lacks the delta.columnMapping.physicalName annotation",
+    )]
+    fn test_a_schema_that_is_invalid_for_its_mode_is_an_error(
+        #[case] before: StructType,
+        #[case] after: StructType,
+        #[case] side: SchemaSide,
+        #[case] message: &str,
+    ) {
+        // GIVEN: a schema in which a field lacks its field ID or physical name, or a field ID
+        // occurs twice, even in a field that exists in that schema only
+        // WHEN: the schemas are compared
+        let result = SchemaDiff::try_new(&before, &after);
+
+        // THEN: the validator rejects that schema
+        assert_invalid_schema(result, side, message);
     }
 }
