@@ -8,11 +8,13 @@
 
 use std::collections::HashMap;
 
+use uuid::Uuid;
+
 use crate::actions::Protocol;
 use crate::schema::validation::validate_cdf_column_names;
 use crate::table_configuration::TableConfiguration;
 use crate::table_features::{
-    FeatureRequirement, FeatureType, SET_TABLE_FEATURE_SUPPORTED_VALUE,
+    ColumnMappingMode, FeatureRequirement, FeatureType, SET_TABLE_FEATURE_SUPPORTED_VALUE,
     TABLE_FEATURES_MIN_READER_VERSION, TABLE_FEATURES_MIN_WRITER_VERSION, TableFeature,
     add_feature_to_lists, auto_enable_property_driven_features, ensure_domain_metadata_dependency,
     extract_enabled_reader_features, extract_enabled_writer_features,
@@ -21,8 +23,9 @@ use crate::table_properties::{
     COLUMN_MAPPING_MODE, CheckpointPolicy, ENABLE_DELETION_VECTORS, ENABLE_ICEBERG_COMPAT_V1,
     ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3, ENABLE_ICEBERG_NATIVE_V4,
     ENABLE_IN_COMMIT_TIMESTAMPS, ENABLE_ROW_TRACKING, IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP,
-    IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION, ROW_TRACKING_SUSPENDED, TableProperties,
-    strip_table_feature_signal_prefix,
+    IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION, MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
+    MATERIALIZED_ROW_ID_COLUMN_NAME, ROW_TRACKING_SUSPENDED, TableProperties,
+    UNIVERSAL_FORMAT_ENABLED_FORMATS, strip_table_feature_signal_prefix,
 };
 use crate::{KernelError, KernelResult, Result};
 
@@ -88,6 +91,14 @@ const UPDATE_PROPERTY_DRIVEN_FEATURES: &[TableFeature] = &[
     TableFeature::ChangeDataFeed,
     TableFeature::DeletionVectors,
     TableFeature::InCommitTimestamp,
+    TableFeature::RowTracking,
+    // ColumnMapping is deliberately absent: a mode stored on a table whose protocol lacks the
+    // feature is dormant, and adding the feature would activate it on existing data.
+    TableFeature::IcebergCompatV2,
+    TableFeature::IcebergCompatV3,
+    TableFeature::IcebergNativeV4Preview,
+    // IcebergCompatV1 remains NotSupported for writes; enabling it fails ensure_write_supported.
+    TableFeature::IcebergCompatV1,
 ];
 
 /// Maps the `delta.feature.*` entries of one property batch (one `with_table_properties` or
@@ -165,11 +176,14 @@ pub(crate) fn prepare_protocol_for_update(
     before: &TableConfiguration,
     after: TableConfiguration,
 ) -> Result<ProtocolPrepResult> {
+    reject_existing_table_toggles(before, &after)?;
+
     let mut metadata = after.metadata().clone();
     let mut metadata_side_effects = false;
 
     metadata_side_effects |= apply_iceberg_compat_property_dependencies(&mut metadata)?;
     metadata_side_effects |= apply_ict_disablement_cleanup(before, &mut metadata)?;
+    metadata_side_effects |= apply_row_tracking_materialized_names(before, &mut metadata)?;
 
     let (mut reader_features, mut writer_features) = supported_feature_lists(after.protocol());
     let (original_reader, original_writer) = supported_feature_lists(before.protocol());
@@ -240,7 +254,10 @@ pub(crate) fn prepare_protocol_for_update(
     } else {
         after
     };
+    reject_column_mapping_mode_change(before, &table_config)?;
+    reject_newly_enabled_hudi_uniform(before, &table_config)?;
     reject_cdf_reserved_columns(before, &table_config)?;
+    validate_universal_format(&table_config)?;
     // Reject enablement that Kernel cannot write (for example IcebergCompatV1).
     table_config.ensure_write_supported()?;
 
@@ -277,6 +294,98 @@ pub(crate) fn with_ict_enablement_info(
         )
 }
 
+/// Rejects property transitions that Kernel cannot apply to an existing table: toggling row
+/// tracking, IcebergCompatV1/V2/V3, or Iceberg writer compatibility, and changing the column
+/// mapping mode. Compares properties, not feature state, because the protocol has not been
+/// upgraded yet.
+fn reject_existing_table_toggles(
+    before: &TableConfiguration,
+    after: &TableConfiguration,
+) -> KernelResult<()> {
+    let (before_props, after_props) = (before.table_properties(), after.table_properties());
+    let toggled = |before: Option<bool>, after: Option<bool>| {
+        before.unwrap_or(false) != after.unwrap_or(false)
+    };
+    if toggled(
+        before_props.enable_row_tracking,
+        after_props.enable_row_tracking,
+    ) {
+        return Err(KernelError::unsupported(
+            "Enabling or disabling row tracking on an existing table is not supported",
+        ));
+    }
+    let before_mode = before_props
+        .column_mapping_mode
+        .unwrap_or(ColumnMappingMode::None);
+    let after_mode = after_props
+        .column_mapping_mode
+        .unwrap_or(ColumnMappingMode::None);
+    if before_mode != after_mode {
+        return Err(KernelError::unsupported(
+            "Changing column mapping mode on an existing table is not supported",
+        ));
+    }
+    for (before_enabled, after_enabled, name) in [
+        (
+            before_props.enable_iceberg_compat_v1,
+            after_props.enable_iceberg_compat_v1,
+            "IcebergCompatV1",
+        ),
+        (
+            before_props.enable_iceberg_compat_v2,
+            after_props.enable_iceberg_compat_v2,
+            "IcebergCompatV2",
+        ),
+        (
+            before_props.enable_iceberg_compat_v3,
+            after_props.enable_iceberg_compat_v3,
+            "IcebergCompatV3",
+        ),
+    ] {
+        if toggled(before_enabled, after_enabled) {
+            return Err(KernelError::unsupported(format!(
+                "Enabling or disabling {name} on an existing table is not supported"
+            )));
+        }
+    }
+    if toggled(
+        before_props.enable_iceberg_writer_compat_v1,
+        after_props.enable_iceberg_writer_compat_v1,
+    ) || toggled(
+        before_props.enable_iceberg_writer_compat_v3,
+        after_props.enable_iceberg_writer_compat_v3,
+    ) {
+        return Err(KernelError::unsupported(
+            "Enabling or disabling Iceberg writer compatibility on an existing table is not supported",
+        ));
+    }
+    Ok(())
+}
+
+/// Rejects newly enabling the `hudi` UniForm format on an existing table.
+///
+/// Spark gates Hudi UniForm on checks Kernel does not implement yet (no deletion vectors; no
+/// NullType, Byte, Short, TimestampNTZ or geospatial columns), so Kernel could otherwise commit a
+/// state Spark considers invalid. Tables that already have `hudi` keep working.
+fn reject_newly_enabled_hudi_uniform(
+    before: &TableConfiguration,
+    after: &TableConfiguration,
+) -> KernelResult<()> {
+    let has_hudi = |config: &TableConfiguration| {
+        config
+            .metadata()
+            .configuration()
+            .get(UNIVERSAL_FORMAT_ENABLED_FORMATS)
+            .is_some_and(|formats| formats.split(',').any(|f| f == "hudi"))
+    };
+    if has_hudi(after) && !has_hudi(before) {
+        return Err(KernelError::unsupported(
+            "Enabling 'hudi' universal format on an existing table is not supported yet",
+        ));
+    }
+    Ok(())
+}
+
 /// Rejects CDF-reserved column names (`_change_type`, `_commit_version`, `_commit_timestamp`) in
 /// the final schema when this transaction newly enables Change Data Feed. Without this check a
 /// later `TableChanges` read fails on duplicate fields.
@@ -288,6 +397,35 @@ fn reject_cdf_reserved_columns(
         && !before.is_feature_enabled(&TableFeature::ChangeDataFeed);
     if newly_enabled {
         validate_cdf_column_names(after.logical_schema().as_ref(), after.column_mapping_mode())?;
+    }
+    Ok(())
+}
+
+/// Mirrors Java's UniForm validation: when `delta.universalFormat.enabledFormats` is present,
+/// at most one of IcebergCompatV2/V3 may be enabled, and the `iceberg` format needs one of them.
+fn validate_universal_format(table_config: &TableConfiguration) -> KernelResult<()> {
+    let Some(formats) = table_config
+        .metadata()
+        .configuration()
+        .get(UNIVERSAL_FORMAT_ENABLED_FORMATS)
+    else {
+        return Ok(());
+    };
+    let props = table_config.table_properties();
+    let compat_v2 = props.enable_iceberg_compat_v2 == Some(true);
+    let compat_v3 = props.enable_iceberg_compat_v3 == Some(true);
+    if compat_v2 && compat_v3 {
+        return Err(KernelError::generic(format!(
+            "'{}' and '{}' cannot be enabled at the same time.",
+            ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3,
+        )));
+    }
+    let iceberg_enabled = formats.split(',').any(|format| format == "iceberg");
+    if iceberg_enabled && !compat_v2 && !compat_v3 {
+        return Err(KernelError::generic(format!(
+            "One of {} or {} must be set to \"true\" to enable iceberg uniform format.",
+            ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3,
+        )));
     }
     Ok(())
 }
@@ -315,6 +453,37 @@ fn apply_ict_disablement_cleanup(
         IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION,
         IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP,
     ]);
+    Ok(true)
+}
+
+fn apply_row_tracking_materialized_names(
+    before: &TableConfiguration,
+    metadata: &mut crate::actions::Metadata,
+) -> KernelResult<bool> {
+    // Row-tracking toggle is rejected above; only fill missing names when already enabled.
+    if !before.is_feature_enabled(&TableFeature::RowTracking) {
+        return Ok(false);
+    }
+    let config = metadata.configuration();
+    let missing_id = !config.contains_key(MATERIALIZED_ROW_ID_COLUMN_NAME);
+    let missing_version = !config.contains_key(MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME);
+    if !missing_id && !missing_version {
+        return Ok(false);
+    }
+    let mut updated = metadata.clone();
+    if missing_id {
+        updated = updated.with_configuration_entry(
+            MATERIALIZED_ROW_ID_COLUMN_NAME,
+            format!("_row-id-col-{}", Uuid::new_v4()),
+        );
+    }
+    if missing_version {
+        updated = updated.with_configuration_entry(
+            MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
+            format!("_row-commit-version-col-{}", Uuid::new_v4()),
+        );
+    }
+    *metadata = updated;
     Ok(true)
 }
 
@@ -375,6 +544,21 @@ fn apply_iceberg_compat_property_dependencies(
         )?;
     }
     Ok(changed)
+}
+
+/// Rejects any change to the effective column mapping mode. A stored mode is ignored while the
+/// protocol does not support `columnMapping`, so the property checks alone would miss a protocol
+/// change that activates a dormant mode and reinterprets existing physical names.
+fn reject_column_mapping_mode_change(
+    before: &TableConfiguration,
+    after: &TableConfiguration,
+) -> KernelResult<()> {
+    if before.column_mapping_mode() == after.column_mapping_mode() {
+        return Ok(());
+    }
+    Err(KernelError::unsupported(
+        "Changing column mapping mode on an existing table is not supported",
+    ))
 }
 
 fn maybe_enable_v2_checkpoint_for_policy(
@@ -594,6 +778,7 @@ mod tests {
     use crate::table_properties::{APPEND_ONLY, CHECKPOINT_POLICY, ENABLE_CHANGE_DATA_FEED};
     use crate::unit_test_utils::{
         MockProtocolBuilder, MockTableConfigurationBuilder, assert_result_error_with_message,
+        test_schema_flat_with_column_mapping,
     };
 
     fn metadata_with(props: &[(&str, &str)]) -> Metadata {
@@ -755,6 +940,90 @@ mod tests {
             prepare_protocol_for_update(&before, after),
             "reserved for Change Data Feed",
         );
+    }
+
+    #[test]
+    fn validate_universal_format_rejects_both_iceberg_compat_versions() {
+        let config = MockTableConfigurationBuilder::new()
+            .with_schema(test_schema_flat_with_column_mapping())
+            .with_column_mapping(ColumnMappingMode::Name)
+            .with_properties([
+                (UNIVERSAL_FORMAT_ENABLED_FORMATS, "iceberg"),
+                (ENABLE_ICEBERG_COMPAT_V2, "true"),
+                (ENABLE_ICEBERG_COMPAT_V3, "true"),
+                (ENABLE_ROW_TRACKING, "true"),
+            ])
+            .with_protocol(
+                MockProtocolBuilder::new()
+                    .with_reader_features([TableFeature::ColumnMapping])
+                    .with_writer_features([
+                        TableFeature::IcebergCompatV2,
+                        TableFeature::IcebergCompatV3,
+                        TableFeature::ColumnMapping,
+                        TableFeature::RowTracking,
+                        TableFeature::DomainMetadata,
+                    ])
+                    .build(),
+            )
+            .build();
+        assert_result_error_with_message(
+            validate_universal_format(&config),
+            "cannot be enabled at the same time",
+        );
+    }
+
+    #[test]
+    fn reject_column_mapping_mode_change_detects_effective_mode_change() {
+        let before = MockTableConfigurationBuilder::new().build();
+        let after = MockTableConfigurationBuilder::new()
+            .with_schema(test_schema_flat_with_column_mapping())
+            .with_column_mapping(ColumnMappingMode::Name)
+            .with_protocol(
+                MockProtocolBuilder::new()
+                    .with_features([TableFeature::ColumnMapping])
+                    .build(),
+            )
+            .build();
+        assert_eq!(after.column_mapping_mode(), ColumnMappingMode::Name);
+        assert_result_error_with_message(
+            reject_column_mapping_mode_change(&before, &after),
+            "Changing column mapping mode on an existing table is not supported",
+        );
+    }
+
+    #[test]
+    fn reject_column_mapping_mode_change_allows_unchanged_mode() {
+        let before = MockTableConfigurationBuilder::new().build();
+        reject_column_mapping_mode_change(&before, &before).unwrap();
+    }
+
+    #[test]
+    fn prepare_protocol_for_update_keeps_dormant_column_mapping_mode_dormant() -> Result<()> {
+        // A stored mode is ignored while the protocol lacks `columnMapping`; an unrelated update
+        // must not add the feature and activate the mode.
+        let protocol = MockProtocolBuilder::new().with_versions(1, 2).build();
+        let before = MockTableConfigurationBuilder::new()
+            .with_properties([(COLUMN_MAPPING_MODE, "name")])
+            .with_protocol(protocol.clone())
+            .build();
+        assert_eq!(before.column_mapping_mode(), ColumnMappingMode::None);
+        let after = MockTableConfigurationBuilder::new()
+            .with_properties([(COLUMN_MAPPING_MODE, "name"), ("user.key", "value")])
+            .with_protocol(protocol)
+            .build();
+
+        let result = prepare_protocol_for_update(&before, after)?;
+        assert!(!result.should_emit_protocol);
+        assert_eq!(
+            result.table_config.column_mapping_mode(),
+            ColumnMappingMode::None
+        );
+        assert!(
+            !result
+                .table_config
+                .is_feature_supported(&TableFeature::ColumnMapping)
+        );
+        Ok(())
     }
 
     #[rstest]
@@ -992,6 +1261,84 @@ mod tests {
                 .is_feature_enabled(&TableFeature::AppendOnly)
         );
         Ok(())
+    }
+
+    #[test]
+    fn apply_row_tracking_materialized_names_fills_missing_entries() {
+        let before = MockTableConfigurationBuilder::new()
+            .with_properties([(ENABLE_ROW_TRACKING, "true")])
+            .with_protocol(
+                MockProtocolBuilder::new()
+                    .with_features([TableFeature::RowTracking, TableFeature::DomainMetadata])
+                    .build(),
+            )
+            .build();
+        assert!(before.is_feature_enabled(&TableFeature::RowTracking));
+
+        let mut metadata = before.metadata().clone();
+        assert!(
+            !metadata
+                .configuration()
+                .contains_key(MATERIALIZED_ROW_ID_COLUMN_NAME)
+        );
+        assert!(
+            !metadata
+                .configuration()
+                .contains_key(MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME)
+        );
+
+        assert!(apply_row_tracking_materialized_names(&before, &mut metadata).unwrap());
+        assert!(
+            metadata
+                .configuration()
+                .get(MATERIALIZED_ROW_ID_COLUMN_NAME)
+                .is_some_and(|v| v.starts_with("_row-id-col-"))
+        );
+        assert!(
+            metadata
+                .configuration()
+                .get(MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME)
+                .is_some_and(|v| v.starts_with("_row-commit-version-col-"))
+        );
+    }
+
+    #[test]
+    fn apply_row_tracking_materialized_names_fills_only_missing_id() {
+        let before = MockTableConfigurationBuilder::new()
+            .with_properties([
+                (ENABLE_ROW_TRACKING, "true"),
+                (
+                    MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
+                    "_existing-version",
+                ),
+            ])
+            .with_protocol(
+                MockProtocolBuilder::new()
+                    .with_features([TableFeature::RowTracking, TableFeature::DomainMetadata])
+                    .build(),
+            )
+            .build();
+        let mut metadata = before.metadata().clone();
+        assert!(apply_row_tracking_materialized_names(&before, &mut metadata).unwrap());
+        assert!(
+            metadata
+                .configuration()
+                .contains_key(MATERIALIZED_ROW_ID_COLUMN_NAME)
+        );
+        assert_eq!(
+            metadata
+                .configuration()
+                .get(MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME)
+                .map(String::as_str),
+            Some("_existing-version")
+        );
+    }
+
+    #[test]
+    fn apply_row_tracking_materialized_names_noop_when_row_tracking_disabled() {
+        let before = MockTableConfigurationBuilder::new().build();
+        let mut metadata = before.metadata().clone();
+        assert!(!apply_row_tracking_materialized_names(&before, &mut metadata).unwrap());
     }
 
     #[test]

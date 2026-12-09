@@ -2285,6 +2285,24 @@ async fn alter_table_disabling_ict_clears_enablement_info() -> delta_kernel::Res
 }
 
 #[tokio::test]
+async fn alter_table_rejects_enabling_column_mapping() -> delta_kernel::Result<()> {
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let snapshot =
+        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
+
+    let result = snapshot
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .with_table_properties_added([("delta.columnMapping.mode", "name")])
+        .build(engine.as_ref(), committer());
+
+    assert_result_error_with_message(
+        result,
+        "Changing column mapping mode on an existing table is not supported",
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn alter_table_enables_feature_property_and_upgrades_protocol() -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let snapshot =
