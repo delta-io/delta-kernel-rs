@@ -506,7 +506,7 @@ impl DuplicateFileActionCheck {
 /// deletion vectors by their raw descriptor fields and treats adds as having no deletion vector.
 pub(in crate::transaction::declarative) struct AddRemoveDeletionVectorCheck;
 
-/// The path whose add and remove share one deletion vector identity.
+/// The path of an add and a remove that share one deletion vector identity.
 #[derive(ToSchema, TryFromStructData)]
 pub(in crate::transaction::declarative) struct AddRemoveDeletionVectorError {
     path: Option<String>,

@@ -606,7 +606,7 @@ mod tests {
 
     #[test]
     fn staged_scan_removes_with_deletion_vectors_pass_validation() -> Result<()> {
-        // GIVEN: A scan of a table whose files carry deletion vectors.
+        // GIVEN: A scan of a table with deletion vectors on its files.
         let (engine, snapshot, _tempdir) = load_test_table("table-with-dv-small")?;
         let scan = snapshot.clone().scan_builder().build()?;
         let mut txn = snapshot
