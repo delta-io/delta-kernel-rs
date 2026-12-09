@@ -1,8 +1,8 @@
 //! Shared registry of known `delta.*` table properties for CREATE and UPDATE.
 //!
 //! Canonical names, create/update access, and value validators live here so both builders share
-//! case-insensitive key matching and value checks. Feature signals (`delta.feature.*`) are handled
-//! by create-table separately and are rejected on update.
+//! case-insensitive key matching and value checks. Feature signals (`delta.feature.*`) are not
+//! table properties: both builders split them out before canonicalizing a batch.
 
 use std::collections::HashMap;
 
@@ -294,14 +294,9 @@ fn canonicalize_property_key(key: String, operation: PropertySetOperation) -> Ke
     }
 
     if is_table_feature_signal_key(&key) {
-        return Err(operation.error(match operation {
-            PropertySetOperation::Create => {
-                format!("Feature signal '{key}' must be handled before property normalization")
-            }
-            PropertySetOperation::Update => {
-                format!("Protocol changes via '{key}' are not supported on existing tables")
-            }
-        }));
+        return Err(operation.error(format!(
+            "Feature signal '{key}' must be handled before property normalization"
+        )));
     }
 
     let Some(def) = find_property_def(&key) else {
@@ -630,12 +625,13 @@ mod tests {
     #[case::feature_signal(
         "delta.feature.deletionVectors",
         "supported",
-        "Protocol changes via 'delta.feature.deletionVectors' are not supported on existing tables"
+        "Feature signal 'delta.feature.deletionVectors' must be handled before property \
+         normalization"
     )]
     #[case::feature_signal_case_insensitive(
         "DELTA.feature.rowTracking",
         "supported",
-        "Protocol changes via 'DELTA.feature.rowTracking' are not supported on existing tables"
+        "Feature signal 'DELTA.feature.rowTracking' must be handled before property normalization"
     )]
     #[case::constraint(
         "delta.constraints.positive_id",

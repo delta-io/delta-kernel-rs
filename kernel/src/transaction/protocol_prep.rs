@@ -3,8 +3,8 @@
 //! When UPDATE TABLE sets feature-enablement properties (for example
 //! `delta.enableDeletionVectors=true`), Kernel upgrades the protocol to support the required
 //! features, matching Java Kernel's `autoUpgradeProtocolBasedOnMetadata` path for property-driven
-//! enablement. CREATE TABLE resolves explicit `delta.feature.<name>=supported` signals with
-//! [`resolve_feature_signal_batch`].
+//! enablement. Explicit `delta.feature.<name>=supported` signals are resolved by
+//! [`resolve_feature_signal_batch`] and enabled through the same path.
 
 use std::collections::HashMap;
 
@@ -175,8 +175,9 @@ pub(crate) struct ProtocolPrepResult {
 pub(crate) fn prepare_protocol_for_update(
     before: &TableConfiguration,
     after: TableConfiguration,
+    feature_signals: &[TableFeature],
 ) -> Result<ProtocolPrepResult> {
-    reject_existing_table_toggles(before, &after)?;
+    reject_existing_table_toggles(before, &after, feature_signals)?;
 
     let mut metadata = after.metadata().clone();
     let mut metadata_side_effects = false;
@@ -188,6 +189,9 @@ pub(crate) fn prepare_protocol_for_update(
     let (mut reader_features, mut writer_features) = supported_feature_lists(after.protocol());
     let (original_reader, original_writer) = supported_feature_lists(before.protocol());
     let (original_reader_len, original_writer_len) = (original_reader.len(), original_writer.len());
+    for feature in feature_signals {
+        add_feature_to_lists(feature.clone(), &mut reader_features, &mut writer_features);
+    }
     if reader_features.contains(&TableFeature::CatalogManaged)
         || writer_features.contains(&TableFeature::CatalogManaged)
     {
@@ -297,19 +301,26 @@ pub(crate) fn with_ict_enablement_info(
 /// Rejects property transitions that Kernel cannot apply to an existing table: toggling row
 /// tracking, IcebergCompatV1/V2/V3, or Iceberg writer compatibility, and changing the column
 /// mapping mode. Compares properties, not feature state, because the protocol has not been
-/// upgraded yet.
+/// upgraded yet. Feature signals that would newly add row tracking or IcebergCompat to the protocol
+/// are rejected too, so a signal cannot bypass the property checks.
 fn reject_existing_table_toggles(
     before: &TableConfiguration,
     after: &TableConfiguration,
+    feature_signals: &[TableFeature],
 ) -> KernelResult<()> {
     let (before_props, after_props) = (before.table_properties(), after.table_properties());
     let toggled = |before: Option<bool>, after: Option<bool>| {
         before.unwrap_or(false) != after.unwrap_or(false)
     };
+    let signal_newly_enables = |feature: &TableFeature| {
+        feature_signals.contains(feature) && !before.is_feature_supported(feature)
+    };
+    // A feature signal must not bypass the property check by enabling the feature directly.
     if toggled(
         before_props.enable_row_tracking,
         after_props.enable_row_tracking,
-    ) {
+    ) || signal_newly_enables(&TableFeature::RowTracking)
+    {
         return Err(KernelError::unsupported(
             "Enabling or disabling row tracking on an existing table is not supported",
         ));
@@ -325,24 +336,27 @@ fn reject_existing_table_toggles(
             "Changing column mapping mode on an existing table is not supported",
         ));
     }
-    for (before_enabled, after_enabled, name) in [
+    for (before_enabled, after_enabled, name, feature) in [
         (
             before_props.enable_iceberg_compat_v1,
             after_props.enable_iceberg_compat_v1,
             "IcebergCompatV1",
+            TableFeature::IcebergCompatV1,
         ),
         (
             before_props.enable_iceberg_compat_v2,
             after_props.enable_iceberg_compat_v2,
             "IcebergCompatV2",
+            TableFeature::IcebergCompatV2,
         ),
         (
             before_props.enable_iceberg_compat_v3,
             after_props.enable_iceberg_compat_v3,
             "IcebergCompatV3",
+            TableFeature::IcebergCompatV3,
         ),
     ] {
-        if toggled(before_enabled, after_enabled) {
+        if toggled(before_enabled, after_enabled) || signal_newly_enables(&feature) {
             return Err(KernelError::unsupported(format!(
                 "Enabling or disabling {name} on an existing table is not supported"
             )));
@@ -864,7 +878,7 @@ mod tests {
             .with_properties([("delta.enableTypeWidening", "true")])
             .with_protocol(MockProtocolBuilder::new().with_features(existing).build())
             .build();
-        let result = prepare_protocol_for_update(&before, before.clone())?;
+        let result = prepare_protocol_for_update(&before, before.clone(), &[])?;
         assert_eq!(result.should_emit_protocol, expect_protocol_change);
         assert_eq!(
             result
@@ -907,7 +921,7 @@ mod tests {
             .with_protocol(protocol)
             .build();
 
-        let result = prepare_protocol_for_update(&before, after)?;
+        let result = prepare_protocol_for_update(&before, after, &[])?;
         assert!(result.should_emit_protocol);
 
         let protocol = result.table_config.protocol();
@@ -937,7 +951,7 @@ mod tests {
             )
             .build();
         assert_result_error_with_message(
-            prepare_protocol_for_update(&before, after),
+            prepare_protocol_for_update(&before, after, &[]),
             "reserved for Change Data Feed",
         );
     }
@@ -998,6 +1012,24 @@ mod tests {
     }
 
     #[test]
+    fn prepare_protocol_for_update_rejects_column_mapping_signal_that_activates_dormant_mode() {
+        // The stored mode and leftover annotations are ignored while the protocol lacks
+        // `columnMapping`; a signal that adds the feature would reinterpret existing data.
+        let protocol = MockProtocolBuilder::new().with_versions(1, 2).build();
+        let before = MockTableConfigurationBuilder::new()
+            .with_schema(test_schema_flat_with_column_mapping())
+            .with_properties([(COLUMN_MAPPING_MODE, "name")])
+            .with_protocol(protocol)
+            .build();
+        assert_eq!(before.column_mapping_mode(), ColumnMappingMode::None);
+
+        assert_result_error_with_message(
+            prepare_protocol_for_update(&before, before.clone(), &[TableFeature::ColumnMapping]),
+            "Changing column mapping mode on an existing table is not supported",
+        );
+    }
+
+    #[test]
     fn prepare_protocol_for_update_keeps_dormant_column_mapping_mode_dormant() -> Result<()> {
         // A stored mode is ignored while the protocol lacks `columnMapping`; an unrelated update
         // must not add the feature and activate the mode.
@@ -1012,7 +1044,7 @@ mod tests {
             .with_protocol(protocol)
             .build();
 
-        let result = prepare_protocol_for_update(&before, after)?;
+        let result = prepare_protocol_for_update(&before, after, &[])?;
         assert!(!result.should_emit_protocol);
         assert_eq!(
             result.table_config.column_mapping_mode(),
@@ -1154,7 +1186,7 @@ mod tests {
             .with_protocol(protocol)
             .build();
 
-        let result = prepare_protocol_for_update(&before, after)?;
+        let result = prepare_protocol_for_update(&before, after, &[])?;
         assert!(result.should_emit_protocol);
 
         let protocol = result.table_config.protocol();
@@ -1253,7 +1285,7 @@ mod tests {
             .with_protocol(protocol)
             .build();
 
-        let result = prepare_protocol_for_update(&before, after)?;
+        let result = prepare_protocol_for_update(&before, after, &[])?;
         assert_eq!(result.should_emit_protocol, expect_protocol_change);
         assert!(
             result
@@ -1397,7 +1429,7 @@ mod tests {
             .with_protocol(protocol)
             .build();
 
-        let result = prepare_protocol_for_update(&before, after);
+        let result = prepare_protocol_for_update(&before, after, &[]);
         match expected {
             Ok(value) => {
                 let result = result.unwrap();

@@ -2303,6 +2303,42 @@ async fn alter_table_rejects_enabling_column_mapping() -> delta_kernel::Result<(
 }
 
 #[tokio::test]
+async fn alter_table_feature_signal_commits_protocol_without_table_property()
+-> delta_kernel::Result<()> {
+    // GIVEN: a table without deletion vectors.
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let snapshot =
+        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
+
+    // WHEN: ALTER TABLE passes only a feature signal.
+    snapshot
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .with_table_properties_added([("delta.feature.deletionVectors", "supported")])
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_committed();
+
+    // THEN: the reloaded table supports the feature, and the signal is not a table property.
+    let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    assert!(
+        reloaded
+            .table_configuration()
+            .is_feature_supported(&delta_kernel::table_features::TableFeature::DeletionVectors)
+    );
+    let props = reloaded.table_properties();
+    assert_eq!(props.enable_deletion_vectors, None);
+    assert!(
+        !props
+            .unknown_properties
+            .keys()
+            .any(|key| key.to_ascii_lowercase().starts_with("delta.feature.")),
+        "unknown_properties={:?}",
+        props.unknown_properties
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn alter_table_enables_feature_property_and_upgrades_protocol() -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let snapshot =
