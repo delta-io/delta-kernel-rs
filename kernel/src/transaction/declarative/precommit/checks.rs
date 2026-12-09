@@ -351,6 +351,41 @@ impl StagedDataCheck for ClusteringStatsCheck {
     }
 }
 
+/// Rejects staged adds that set `clusteringProvider` on a table without the clustering table
+/// feature. The materialized error contains the add `path`, which may be null.
+pub(in crate::transaction::declarative) struct ClusteringProviderCheck;
+
+/// The rejected add's path.
+#[derive(ToSchema, TryFromStructData)]
+pub(in crate::transaction::declarative) struct ClusteringProviderError {
+    path: Option<String>,
+}
+
+impl StagedDataCheck for ClusteringProviderCheck {
+    type ErrorInfo = ClusteringProviderError;
+
+    const NAME: &'static str = "clusteringProvider";
+
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
+        results.clustering_provider.as_ref()
+    }
+
+    fn project_error(&self) -> Expression {
+        let is_failed = Predicate::and(
+            Predicate::is_not_null(col!("add")),
+            Predicate::is_not_null(col!("add.clusteringProvider")),
+        );
+        Expression::struct_with_nullability_from([col!("add.path")], Expression::from(is_failed))
+    }
+
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+        Ok(KernelError::invalid_transaction_state(format!(
+            "AddFile {} sets clusteringProvider, which requires the 'clustering' writer feature",
+            file_context(sample.path.as_deref())
+        )))
+    }
+}
+
 /// Requires every staged add to have a non-null `partitionValues` map with the table's physical
 /// partition columns as keys. A key with a NULL value still counts as present. The materialized
 /// error contains the add `path` and the expected partition column names.
