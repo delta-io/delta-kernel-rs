@@ -23,7 +23,7 @@ use crate::{Engine, KernelError, KernelResult, LogPath, LogTailEntry, Version, W
 /// Supply only ratified commits in ascending, contiguous order. Staged tails require a catalog
 /// bound; when a bound and a nonempty tail are supplied, the tail must end at that bound.
 /// Catalog callers must supply the catalog's latest version even for an empty tail; see
-/// [`super::Committer::get_winning_commits`].
+/// [`super::Committer::get_commits`].
 /// Missing individual commits are errors; checkpoints and compacted logs cannot fill gaps.
 /// This function does not read commit JSON.
 pub fn list_published_commits_and_merge_ratified_tail(

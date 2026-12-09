@@ -113,7 +113,7 @@ pub trait Committer: Send {
     /// by a checkpoint. This call does not submit or retry a commit.
     ///
     /// The default implementation returns [`KernelError::Unsupported`].
-    fn get_winning_commits(
+    fn get_commits(
         &self,
         _engine: &dyn Engine,
         _table_root: &Url,
@@ -201,7 +201,7 @@ mod tests {
     fn committer_without_history_support_returns_unsupported() {
         let table_root = Url::parse("memory:///table/").unwrap();
         let engine = CountingEngine::new_no_io(Arc::new(SyncEngine::in_memory()));
-        let result = CommitterWithoutHistory.get_winning_commits(&engine, &table_root, 1);
+        let result = CommitterWithoutHistory.get_commits(&engine, &table_root, 1);
         assert!(matches!(
             result,
             Err(crate::Error::Kernel(error))

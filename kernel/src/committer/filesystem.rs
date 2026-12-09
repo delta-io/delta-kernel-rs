@@ -101,7 +101,7 @@ impl Committer for FileSystemCommitter {
         Self::commit_response(result, version)
     }
 
-    fn get_winning_commits(
+    fn get_commits(
         &self,
         engine: &dyn Engine,
         table_root: &Url,
@@ -371,7 +371,7 @@ mod tests {
         };
         assert_eq!(version, 1);
         let winners = committer
-            .get_winning_commits(&engine, &table_root, version)
+            .get_commits(&engine, &table_root, version)
             .unwrap();
         assert_eq!(winners.commits().len(), 1);
         assert_eq!(winners.commits()[0].version, 1);
@@ -417,7 +417,7 @@ mod tests {
         let root = Url::parse(table_root).unwrap();
         let committer = FileSystemCommitter::new();
         // WHEN: the filesystem committer discovers winning history from version 11.
-        let result = committer.get_winning_commits(&engine, &root, 11);
+        let result = committer.get_commits(&engine, &root, 11);
         // THEN: the range ends at the last JSON commit and any missing commit is reported.
         match expected {
             Ok(end_version) => {
