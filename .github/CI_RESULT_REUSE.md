@@ -1,7 +1,7 @@
 # Merge queue CI result reuse
 
-[build.yml](workflows/build.yml) can reuse successful PR results for build/Clippy, native tests,
-rustdoc, and Miri.
+[build.yml](workflows/build.yml) reuses matching successful PR results for build/Clippy, native
+tests, rustdoc, and Miri.
 
 ## How the merge queue reuses a PR job result
 
@@ -19,9 +19,8 @@ rustdoc, and Miri.
    run is a rerun, all jobs run normally.
 3. **Each queue job compares its own inputs.** The job looks up its name in the verified PR build
    and compares the two fingerprints. If they match, the verifier checks once more that the PR run
-   is still successful on its first attempt, then logs `would_reuse`. In observe mode, the workflow
-   runs the workload anyway. In enforce mode, it skips the matching workload. A job with missing
-   or different inputs runs normally in either mode.
+   is still successful on its first attempt, then logs `would_reuse`. The workflow skips the
+   matching workload. A job with missing evidence or different required inputs runs normally.
 
 The `build.rs` check covers additions, changes, removals, renames, and mode/type changes.
 Custom Cargo build-script paths, imported code, and other event-dependent workload code remain
@@ -49,30 +48,30 @@ Preflight requires `recorded X == queue base == current main`, along with the co
 and policy checks above. If the queue base or current `main` is `Y` instead of recorded `X`,
 preflight rejects reuse and the queue runs fresh validation.
 
-For example, if only the Windows runner image changes, enforce mode can reuse the passing Linux
+For example, if only the Windows runner image changes, the queue can reuse the passing Linux
 docs result and still run the Windows tests. GitHub reports both jobs under their usual check names.
 
-## Rollout
+## Enforcement and rollback
 
-- **Observe (default).** Leave the repository Actions variable `CI_REUSE_MODE` unset. A verified
-  match marks **Would reuse verified PR job** successful, then CI runs the full job.
-- **Enforce.** Set `CI_REUSE_MODE=enforce`. A verified match also marks **Reuse verified PR job**
-  successful and skips the job's compilation, tests, and cache steps. Unset it to resume observing.
-- **Remove the rollout switch.** Once enforcement is permanent, remove
-  `&& vars.CI_REUSE_MODE == 'enforce'` from the shared **Reuse verified PR job** step and
-  name the preflight step **Verified PR build: enforce** so the comment reports actual reuse.
-  In the same change, update the authorization-condition and preflight-name assertions in
-  [test_ci_reuse_workflow.py](scripts/tests/test_ci_reuse_workflow.py).
+Reuse is enabled in the workflow. A verified match marks **Would reuse verified PR job** and
+**Reuse verified PR job** successful, then skips the job's compilation, tests, and cache steps.
+PR builds run fresh and publish their fingerprints. Pushes to `main` run fresh and populate
+caches. A PR that changes the workflow or verifier runs fresh because the policy check rejects
+its `.github` changes.
 
-Observation starts once the verifier is on `main` and a PR build has recorded matching inputs.
-The introduction PR runs fresh. Pushes to `main` continue to populate caches in either mode.
+To pause reuse, set the shared **Reuse verified PR job** step's condition to `${{ false }}` and
+update its authorization assertion in
+[test_ci_reuse_workflow.py](scripts/tests/test_ci_reuse_workflow.py). Matching workers then run
+fresh and the reporter counts zero reused jobs. The `CI_REUSE_MODE` variable does not control
+the workflow.
 
 ## Check rollout results
 
 After merge, the PR gets a comment if the queue verified a source PR build and at least one job
-checked for a match. The comment links to the queue run and counts matches (observe) or reused
-results (enforce) out of the jobs that checked. For example, if every runner image changed, the
-comment reports zero.
+checked for a match. The comment links to the queue run and counts reused results out of the
+jobs that checked. A rocket marks comments with actual reuse; a verified build with no reused
+jobs reports zero. Historical observe-mode comments count predicted matches and say that the
+queue ran the jobs again.
 
 In **Find reusable PR build**, the preflight logs its decision once. In each supported job,
 **Check for a matching job result** logs a `CI result reuse: ` JSON record with the decision,
@@ -98,9 +97,9 @@ while read -r run attempt; do
 done
 ```
 
-For each job, divide successful would-reuse steps by first-attempt jobs that reached the verifier.
+For each job, divide successful reuse steps by first-attempt jobs that reached the verifier.
 Count queue candidates with any or all jobs matching. A successful enforcement step counts an
-actual hit. Keep cancellations, missing workers and reruns separate. In observe mode, investigate
-every match whose fresh validation failed and sample misses by reason and runner.
+actual hit. Keep cancellations, missing workers and reruns separate. Sample misses by reason
+and runner. For historical observe runs, investigate every match whose fresh validation failed.
 Compare total runner-minutes and elapsed time from queue arrival to the last required check,
 including preflight and checks that always run.
