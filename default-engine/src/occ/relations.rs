@@ -41,9 +41,26 @@ pub(super) fn kind_is(name: &str) -> Predicate {
     col!(KIND).eq(lit(name))
 }
 
+/// Holds for the rows whose `kind` is NULL or not one of `kinds`.
+pub(super) fn kind_not_in(kinds: &[&str]) -> Predicate {
+    Predicate::and_from(kinds.iter().map(|name| col!(KIND).distinct(lit(*name))))
+}
+
+/// Returns whether `relation` has at least one row. The rows are not projected, so a NULL in any
+/// column does not fail the run.
+pub(super) fn has_rows(executor: &dyn PlanExecutor, relation: PlanBuilder) -> KernelResult<bool> {
+    let plan = relation.build()?;
+    let result = executor.execute_op(Operation::QueryPlan(plan))?;
+    for batch in result.into_data()? {
+        if !batch?.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Runs `relation`, which holds a `version` column, and returns its distinct versions in ascending
 /// order.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn run_versions(
     executor: &dyn PlanExecutor,
     relation: PlanBuilder,
@@ -84,7 +101,9 @@ pub(super) fn path_values<'a>(
 
 /// Returns the `version` of each row of `winner` whose `path` is also a row of `txn_paths`.
 ///
-/// `winner` holds `version` and `path`. `txn_paths` holds `path`. NULL paths never match.
+/// `winner` holds `version` and `path`. `txn_paths` holds `path`. NULL paths never match. The
+/// winner rows reach this only after [`detect_conflicts`](super::detect_conflicts) has failed
+/// any NULL winner path.
 pub(super) fn path_matches(
     winner: PlanBuilder,
     txn_paths: PlanBuilder,

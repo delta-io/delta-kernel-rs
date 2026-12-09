@@ -135,6 +135,7 @@ fn some<'a>(paths: &[&'a str]) -> Vec<Option<&'a str>> {
 /// The winners must start at version 1.
 pub(crate) struct WinnerTable {
     _dir: TempDir,
+    url: Url,
     read: SnapshotRef,
     view: ConflictView,
 }
@@ -184,9 +185,15 @@ impl WinnerTable {
             .unwrap_conflicted();
         Self {
             _dir: dir,
+            url,
             read,
             view,
         }
+    }
+
+    /// The table root.
+    pub(crate) fn url(&self) -> &Url {
+        &self.url
     }
 
     /// The snapshot that T read, at version 0.

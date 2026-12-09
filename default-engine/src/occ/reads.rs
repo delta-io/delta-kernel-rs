@@ -195,8 +195,13 @@ impl ReadFiles {
         self
     }
 
-    /// The paths of the files that the scan returned.
-    pub(crate) fn read_files(&self) -> &[String] {
+    /// The options that the scan used to read offset-less `TIMESTAMP` partition values.
+    pub fn map_to_struct_options(&self) -> &MapToStructOptions {
+        &self.map_to_struct_options
+    }
+
+    /// The paths of the files that the scan returned, as the log writes them.
+    pub fn read_files(&self) -> &[String] {
         &self.read_files
     }
 
@@ -206,7 +211,7 @@ impl ReadFiles {
     }
 
     /// The conjuncts of the read predicate over partition columns. `None` matches every add.
-    pub(crate) fn partition_predicate(&self) -> Option<&PredicateRef> {
+    pub fn partition_predicate(&self) -> Option<&PredicateRef> {
         self.partition_predicate.as_ref()
     }
 

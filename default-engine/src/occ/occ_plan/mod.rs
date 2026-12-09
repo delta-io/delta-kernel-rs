@@ -60,7 +60,6 @@ pub enum FileCheck {
 ///
 /// `winner_files` holds the file rows of the winners, with the `partition` column when the table
 /// is partitioned. The partition predicate runs only when `partitioned` is true.
-#[allow(dead_code)]
 pub(super) fn file_check_violation(
     executor: &dyn PlanExecutor,
     winner_files: PlanBuilder,

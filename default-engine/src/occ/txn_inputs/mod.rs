@@ -10,7 +10,7 @@ use delta_kernel::committer::WinningCommits;
 use delta_kernel::engine_data::{
     FilteredEngineData, FilteredRowVisitor, GetData, RowIndexIterator, RowVisitor, TypedGetData,
 };
-use delta_kernel::expressions::ColumnName;
+use delta_kernel::expressions::{ColumnName, MapToStructOptions};
 use delta_kernel::schema::{ColumnNamesAndTypes, DataType, StructType};
 use delta_kernel::table_properties::IsolationLevel;
 use delta_kernel::transaction::{ConflictView, UpdateTableOperation};
@@ -192,6 +192,15 @@ impl TxnInputs {
         &self.reads
     }
 
+    /// The options that parse the partition values of the winner files: those of the `Files`
+    /// scope, or the defaults.
+    pub(super) fn partition_parse_options(&self) -> MapToStructOptions {
+        match self.reads.scope() {
+            ReadScope::Files(files) => files.map_to_struct_options().clone(),
+            ReadScope::WholeTable | ReadScope::Nothing => MapToStructOptions::default(),
+        }
+    }
+
     /// The isolation level of the snapshot that the transaction read.
     pub(super) fn isolation_level(&self) -> IsolationLevel {
         self.isolation_level
@@ -272,7 +281,6 @@ pub(super) fn selected_paths(files: &FilteredEngineData) -> KernelResult<Vec<Str
 /// The checks cover the snapshot that T read, a blind append, a transaction that rewrites files,
 /// and the read files of a `Files` scope: the snapshot they come from, their partition columns and
 /// predicate, and the removed and updated files.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn check_reads(
     view: &ConflictView,
     winners: &WinningCommits,
