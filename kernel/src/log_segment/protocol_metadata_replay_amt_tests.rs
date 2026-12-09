@@ -2049,7 +2049,10 @@ async fn check_hint_checkpoint_action<E: Engine>(
     false,
     vec![(2, commit_info(None))],
     commit_info(Some(pointer(1, 0))),
-    Err("AMT checkpoint at version 0 requires commits starting at or before version 1, but the first listed commit is Some(2)")
+    Err(concat!(
+        "AMT checkpoint at version 0 requires commit 1, which is missing; ",
+        "the first listed commit is 2, and the last is 3"
+    ))
 )]
 #[case::pointer_after_newest_commit(
     true,

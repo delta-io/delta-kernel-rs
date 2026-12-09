@@ -6493,7 +6493,21 @@ fn latest_checkpoint_action_is_stable_when_newer_checkpoint_written_later() -> R
     None,
     &[5, 6],
     None,
-    Err("requires commits starting at or before version 6, but the first listed commit is Some(7)")
+    Err(concat!(
+        "AMT checkpoint at version 5 requires commit 6, which is missing; ",
+        "the first listed commit is 7"
+    ))
+)]
+#[case::no_commits_listed_after_hint(
+    7,
+    None,
+    None,
+    &[5, 6, 7],
+    None,
+    Err(concat!(
+        "AMT checkpoint at version 5 requires commit 6, which is missing; ",
+        "no commits were listed"
+    ))
 )]
 #[case::manifest_commit_after_latest_commit(
     9,
@@ -6509,7 +6523,10 @@ fn latest_checkpoint_action_is_stable_when_newer_checkpoint_written_later() -> R
     None,
     &[0, 1, 2, 3, 4, 5],
     None,
-    Err("names manifest commit 5, which was not found in the log (listed commits Some(6)..=Some(7))")
+    Err(concat!(
+        "AMT checkpoint at version 5 names manifest commit 5, which was not found in the log; ",
+        "the first listed commit is 6, and the last is 7"
+    ))
 )]
 #[case::manifest_commit_before_hint(
     4,
