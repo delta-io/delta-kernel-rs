@@ -771,7 +771,9 @@ mod tests {
 
     use rstest::rstest;
 
-    use super::FieldChangeKind::{NullabilityLoosened, NullabilityTightened};
+    use super::FieldChangeKind::{
+        MetadataChanged, NullabilityLoosened, NullabilityTightened, Renamed,
+    };
     use super::*;
     use crate::expressions::column_name;
     use crate::schema::{ArrayType, DataType, MapType, MetadataValue, StructField, schema};
@@ -815,2422 +817,6 @@ mod tests {
         }
     }
 
-    fn updated_paths(diff: &SchemaDiff) -> HashSet<ColumnName> {
-        diff.updated_fields
-            .iter()
-            .map(|u| u.after_path.clone())
-            .collect()
-    }
-
-    #[test]
-    fn test_identical_schemas() {
-        let schema = schema! {
-            (create_field_with_id("id", DataType::LONG, false, 1)),
-            (create_field_with_id("name", DataType::STRING, false, 2)),
-        };
-
-        let diff = diff_in_id_mode(&schema, &schema).unwrap();
-        assert!(diff.is_empty());
-        assert!(!diff.has_breaking_changes());
-    }
-
-    #[test]
-    fn test_change_count() {
-        let before = schema! {
-            (create_field_with_id("id", DataType::LONG, false, 1)),
-            (create_field_with_id("name", DataType::STRING, false, 2)),
-        };
-
-        let after = schema! {
-            // Changed
-            (create_field_with_id("id", DataType::LONG, true, 1)),
-            // Added
-            (create_field_with_id("email", DataType::STRING, false, 3)),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        // 1 removed (name), 1 added (email), 1 updated (id)
-        assert_eq!(diff.change_count(), 3);
-        assert_eq!(diff.removed_fields.len(), 1);
-        assert_eq!(diff.added_fields.len(), 1);
-        assert_eq!(diff.updated_fields.len(), 1);
-    }
-
-    #[test]
-    fn test_top_level_added_field() {
-        let before = schema! {
-            (create_field_with_id("id", DataType::LONG, false, 1)),
-        };
-
-        let after = schema! {
-            (create_field_with_id("id", DataType::LONG, false, 1)),
-            (create_field_with_id("name", DataType::STRING, false, 2)),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-        assert_eq!(diff.added_fields.len(), 1);
-        assert_eq!(diff.removed_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 0);
-        assert_eq!(diff.added_fields[0].after_path, column_name!("name"));
-        assert_eq!(diff.added_fields[0].field.name(), "name");
-        assert!(diff.has_breaking_changes()); // Adding non-nullable field is breaking
-    }
-
-    #[test]
-    fn test_added_required_field_is_breaking() {
-        // Adding a non-nullable (required) field is breaking
-        let before = schema! {
-            (create_field_with_id("id", DataType::LONG, false, 1)),
-        };
-
-        let after = schema! {
-            (create_field_with_id("id", DataType::LONG, false, 1)),
-            (create_field_with_id("required_field", DataType::STRING, false, 2)),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-        assert_eq!(diff.added_fields.len(), 1);
-        assert_eq!(diff.removed_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 0);
-        assert!(diff.has_breaking_changes());
-    }
-
-    #[test]
-    fn test_added_nullable_field_is_not_breaking() {
-        // Adding a nullable (optional) field is NOT breaking
-        let before = schema! {
-            (create_field_with_id("id", DataType::LONG, false, 1)),
-        };
-
-        let after = schema! {
-            (create_field_with_id("id", DataType::LONG, false, 1)),
-            (create_field_with_id("optional_field", DataType::STRING, true, 2)),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-        assert_eq!(diff.added_fields.len(), 1);
-        assert_eq!(diff.removed_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 0);
-        assert!(!diff.has_breaking_changes()); // Not breaking
-    }
-
-    #[test]
-    fn test_physical_name_validation() {
-        // Test: Physical names present and unchanged - valid schema evolution (just a rename)
-        let before = schema! {
-            (StructField::not_null("name", DataType::STRING).add_metadata([
-                ("delta.columnMapping.id", MetadataValue::Number(1)),
-                (
-                    "delta.columnMapping.physicalName",
-                    MetadataValue::String("col_1".to_string()),
-                ),
-            ])),
-        };
-        let after = schema! {
-            (StructField::not_null("full_name", DataType::STRING).add_metadata([
-                ("delta.columnMapping.id", MetadataValue::Number(1)),
-                (
-                    "delta.columnMapping.physicalName",
-                    MetadataValue::String("col_1".to_string()),
-                ),
-            ])),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-        assert_eq!(diff.added_fields.len(), 0);
-        assert_eq!(diff.removed_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 1);
-        assert_eq!(
-            diff.updated_fields[0].changes,
-            vec![FieldChangeKind::Renamed]
-        );
-        assert!(!diff.has_breaking_changes()); // Rename is not breaking
-
-        // Test: Physical name changed - INVALID (returns error)
-        let before = schema! {
-            (StructField::not_null("name", DataType::STRING).add_metadata([
-                ("delta.columnMapping.id", MetadataValue::Number(1)),
-                (
-                    "delta.columnMapping.physicalName",
-                    MetadataValue::String("col_001".to_string()),
-                ),
-            ])),
-        };
-        let after = schema! {
-            (StructField::not_null("name", DataType::STRING).add_metadata([
-                ("delta.columnMapping.id", MetadataValue::Number(1)),
-                (
-                    "delta.columnMapping.physicalName",
-                    MetadataValue::String("col_002".to_string()),
-                ),
-            ])),
-        };
-
-        let result = diff_in_id_mode(&before, &after);
-        assert!(matches!(
-            result,
-            Err(SchemaDiffError::PhysicalNameChanged { .. })
-        ));
-
-        // Test: Missing physical name in one schema - INVALID (returns error)
-        let before = schema! {
-            (StructField::not_null("name", DataType::STRING).add_metadata([
-                ("delta.columnMapping.id", MetadataValue::Number(1)),
-                (
-                    "delta.columnMapping.physicalName",
-                    MetadataValue::String("col_1".to_string()),
-                ),
-            ])),
-        };
-        let after = schema! {
-            (StructField::not_null("name", DataType::STRING)
-                .add_metadata([("delta.columnMapping.id", MetadataValue::Number(1))])),
-        };
-
-        let result = diff_in_id_mode(&before, &after);
-        assert_invalid_schema(
-            result,
-            SchemaSide::After,
-            "field 'name' lacks the delta.columnMapping.physicalName annotation",
-        );
-    }
-
-    #[test]
-    fn test_multiple_changes() {
-        // Test that a field with multiple simultaneous changes reports each kind of change
-        let before = schema! {
-            (create_field_with_id("user_name", DataType::STRING, false, 1)
-                .add_metadata([("custom", MetadataValue::String("old_value".to_string()))])),
-        };
-
-        let after = schema! {
-            // Metadata changed
-            // Renamed + nullability loosened
-            (create_field_with_id("userName", DataType::STRING, true, 1)
-                .add_metadata([("custom", MetadataValue::String("new_value".to_string()))])),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        assert_eq!(diff.added_fields.len(), 0);
-        assert_eq!(diff.removed_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 1);
-        let update = &diff.updated_fields[0];
-
-        // Should have 3 changes
-        assert_eq!(update.changes.len(), 3);
-        assert!(update.changes.contains(&FieldChangeKind::Renamed));
-        assert!(
-            update
-                .changes
-                .contains(&FieldChangeKind::NullabilityLoosened)
-        );
-        assert!(update.changes.contains(&FieldChangeKind::MetadataChanged));
-
-        // Breaking because metadata changed (metadata changes can be unsafe, e.g., row tracking)
-        assert!(diff.has_breaking_changes());
-    }
-
-    #[test]
-    fn test_multiple_with_breaking_change() {
-        // Test that multiple changes are correctly identified as breaking when they contain
-        // breaking changes
-        let before = schema! {
-            (create_field_with_id("user_name", DataType::STRING, true, 1)
-                .add_metadata([("custom", MetadataValue::String("old_value".to_string()))])),
-        };
-
-        let after = schema! {
-            // Metadata changed
-            // Renamed + nullability tightened
-            (create_field_with_id("userName", DataType::STRING, false, 1)
-                .add_metadata([("custom", MetadataValue::String("new_value".to_string()))])),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        assert_eq!(diff.added_fields.len(), 0);
-        assert_eq!(diff.removed_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 1);
-        let update = &diff.updated_fields[0];
-
-        assert_eq!(update.changes.len(), 3);
-        assert!(update.changes.contains(&FieldChangeKind::Renamed));
-        assert!(
-            update
-                .changes
-                .contains(&FieldChangeKind::NullabilityTightened)
-        );
-        assert!(update.changes.contains(&FieldChangeKind::MetadataChanged));
-
-        // Breaking because nullability was tightened
-        assert!(diff.has_breaking_changes());
-    }
-
-    #[test]
-    fn test_duplicate_field_id_error() {
-        // Test that duplicate field IDs in the same schema produce an error
-        let schema_with_duplicates = schema! {
-            (create_field_with_id("field1", DataType::STRING, false, 1)),
-            (create_field_with_id("field2", DataType::STRING, false, 1)),
-        };
-
-        let result = diff_in_id_mode(&schema_with_duplicates, &schema_with_duplicates);
-
-        assert_invalid_schema(
-            result,
-            SchemaSide::Before,
-            "Duplicate column mapping ID 1 assigned to both 'field1' and 'field2'",
-        );
-    }
-
-    #[test]
-    fn test_top_level_and_nested_change_filters() {
-        // Test that top_level_changes and nested_changes correctly filter by path depth.
-        // This test manually constructs a SchemaDiff to exercise the filtering logic.
-
-        let top_level_field = create_field_with_id("name", DataType::STRING, false, 1);
-        let nested_field = create_field_with_id("street", DataType::STRING, false, 2);
-        let deeply_nested_field = create_field_with_id("city", DataType::STRING, false, 3);
-
-        // Create a diff with mixed top-level and nested changes
-        let diff = SchemaDiff {
-            added_fields: vec![
-                UnmatchedField {
-                    field: top_level_field.clone(),
-                    after_path: column_name!("name"), // Top-level (depth 1)
-                    before_path: column_name!("name"),
-                },
-                UnmatchedField {
-                    field: nested_field.clone(),
-                    after_path: column_name!("address.street"), // Nested (depth 2)
-                    before_path: column_name!("address.street"),
-                },
-            ],
-            removed_fields: vec![UnmatchedField {
-                field: deeply_nested_field.clone(),
-                after_path: column_name!("user.address.city"), // Deeply nested (depth 3)
-                before_path: column_name!("user.address.city"),
-            }],
-            updated_fields: vec![],
-            breaking_changes: false,
-        };
-
-        // Test top_level_changes - should only return depth 1 fields
-        let (top_added, top_removed, top_updated) = diff.top_level_changes();
-        assert_eq!(top_added.len(), 1);
-        assert_eq!(top_added[0].after_path, column_name!("name"));
-        assert_eq!(top_removed.len(), 0);
-        assert_eq!(top_updated.len(), 0);
-
-        // Test nested_changes - should only return depth > 1 fields
-        let (nested_added, nested_removed, nested_updated) = diff.nested_changes();
-        assert_eq!(nested_added.len(), 1);
-        assert_eq!(nested_added[0].after_path, column_name!("address.street"));
-        assert_eq!(nested_removed.len(), 1);
-        assert_eq!(
-            nested_removed[0].before_path,
-            column_name!("user.address.city")
-        );
-        assert_eq!(nested_updated.len(), 0);
-    }
-
-    #[test]
-    fn test_ancestor_filtering() {
-        // Test that when a parent struct is added/removed, its children aren't reported separately
-        let without_user = schema! {
-            (create_field_with_id("id", DataType::LONG, false, 1)),
-        };
-
-        let with_user = schema! {
-            (create_field_with_id("id", DataType::LONG, false, 1)),
-            (create_field_with_id(
-                "user",
-                schema! {
-                    (create_field_with_id("name", DataType::STRING, false, 3)),
-                    (create_field_with_id("email", DataType::STRING, true, 4)),
-                    (create_field_with_id(
-                        "address",
-                        schema! {
-                            (create_field_with_id("street", DataType::STRING, false, 6)),
-                            (create_field_with_id("city", DataType::STRING, false, 7)),
-                        },
-                        true,
-                        5,
-                    )),
-                },
-                false,
-                2,
-            )),
-        };
-
-        // CASE 1: Adding a parent struct - only parent should be reported, not nested fields
-        let diff = diff_in_id_mode(&without_user, &with_user).unwrap();
-
-        assert_eq!(diff.added_fields.len(), 1);
-        assert_eq!(diff.added_fields[0].after_path, column_name!("user"));
-        assert_eq!(diff.removed_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 0);
-        // The filtered paths would have been: user.name, user.email, user.address,
-        // user.address.street, user.address.city
-        assert!(diff.has_breaking_changes()); // Adding non-nullable struct field is breaking
-
-        // CASE 2: Removing a parent struct - only parent should be reported, not nested fields
-        let diff = diff_in_id_mode(&with_user, &without_user).unwrap();
-
-        assert_eq!(diff.removed_fields.len(), 1);
-        assert_eq!(diff.removed_fields[0].before_path, column_name!("user"));
-        assert_eq!(diff.added_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 0);
-        assert!(!diff.has_breaking_changes()); // Removing fields is safe
-    }
-
-    #[test]
-    fn test_array_of_struct_addition_reports_only_ancestor_field() {
-        // Before: no fields. After: items: array<struct<name: string>>
-        // Expected: added_fields == [items], not [items, items.element.name]
-        let before = schema! {};
-        let after = schema! {
-            (create_field_with_id(
-                "items",
-                ArrayType::new(
-                    schema! {
-                        (create_field_with_id("name", DataType::STRING, false, 2)),
-                    },
-                    false,
-                ),
-                true,
-                1,
-            )),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-        assert_eq!(diff.added_fields.len(), 1);
-        assert_eq!(diff.added_fields[0].after_path, column_name!("items"));
-
-        let (nested_added, nested_removed, nested_updated) = diff.nested_changes();
-        assert_eq!(nested_added.len(), 0);
-        assert_eq!(nested_removed.len(), 0);
-        assert_eq!(nested_updated.len(), 0);
-    }
-
-    #[test]
-    fn test_container_with_nested_changes_not_reported_as_type_change() {
-        // Test that when a struct's nested fields change, the struct itself isn't reported as
-        // TypeChanged
-        let before = schema! {
-            (create_field_with_id(
-                "user",
-                schema! {
-                    (create_field_with_id("name", DataType::STRING, false, 2)),
-                    (create_field_with_id("email", DataType::STRING, true, 3)),
-                },
-                false,
-                1,
-            )),
-        };
-
-        let after = schema! {
-            (create_field_with_id(
-                "user",
-                schema! {
-                    // Renamed
-                    (create_field_with_id("full_name", DataType::STRING, false, 2)),
-                    (create_field_with_id("email", DataType::STRING, true, 3)),
-                    // Added
-                    (create_field_with_id("age", DataType::INTEGER, true, 4)),
-                },
-                false,
-                1,
-            )),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        // Should see the nested field changes but NOT a type change on the parent struct
-        assert_eq!(diff.added_fields.len(), 1);
-        assert_eq!(diff.added_fields[0].after_path, column_name!("user.age"));
-        assert_eq!(diff.removed_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 1);
-        assert_eq!(
-            diff.updated_fields[0].after_path,
-            column_name!("user.full_name")
-        );
-        assert_eq!(
-            diff.updated_fields[0].changes,
-            vec![FieldChangeKind::Renamed]
-        );
-
-        // Crucially, there should be NO update reported for the "user" field itself
-        // even though its DataType::Struct contains different nested fields
-        let top_level_updates: Vec<_> = diff
-            .updated_fields
-            .iter()
-            .filter(|u| u.after_path.path().len() == 1)
-            .collect();
-        assert_eq!(top_level_updates.len(), 0);
-
-        // Not a breaking change since it's just a rename and an added nullable field
-        assert!(!diff.has_breaking_changes());
-    }
-
-    #[test]
-    fn test_actual_struct_type_change_still_reported() {
-        // Test that actual type changes (not just nested content changes) are still reported
-        let before = schema! {
-            (create_field_with_id("data", DataType::STRING, false, 1)),
-        };
-
-        let after = schema! {
-            // Changed from STRING to STRUCT
-            (create_field_with_id(
-                "data",
-                schema! {
-                    (create_field_with_id("nested", DataType::STRING, false, 2)),
-                },
-                false,
-                1,
-            )),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        // This IS a real type change from primitive to struct
-        assert_eq!(diff.added_fields.len(), 0);
-        assert_eq!(diff.removed_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 1);
-        assert_eq!(diff.updated_fields[0].after_path, column_name!("data"));
-        // The new struct is part of the type change, so its field is not reported as added
-        let new_type = after.field("data").unwrap().data_type().clone();
-        assert_eq!(
-            diff.updated_fields[0].changes,
-            vec![type_changed(&[], DataType::STRING, new_type)]
-        );
-        assert!(diff.has_breaking_changes());
-    }
-
-    #[test]
-    fn test_array_with_struct_element_changes() {
-        // Test that array containers aren't reported as changed when their struct elements change
-        let before = schema! {
-            (create_field_with_id(
-                "items",
-                ArrayType::new(
-                    schema! {
-                        (create_field_with_id("name", DataType::STRING, false, 2)),
-                    },
-                    true,
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let after = schema! {
-            (create_field_with_id(
-                "items",
-                ArrayType::new(
-                    schema! {
-                        // Renamed
-                        (create_field_with_id("title", DataType::STRING, false, 2)),
-                    },
-                    true,
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        // Should only see the nested field rename, not a change to the array container
-        assert_eq!(diff.added_fields.len(), 0);
-        assert_eq!(diff.removed_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 1);
-        assert_eq!(
-            diff.updated_fields[0].after_path,
-            column_name!("items.element.title")
-        );
-        assert_eq!(
-            diff.updated_fields[0].changes,
-            vec![FieldChangeKind::Renamed]
-        );
-
-        // No change should be reported for the "items" array itself
-        let array_updates: Vec<_> = diff
-            .updated_fields
-            .iter()
-            .filter(|u| u.after_path == column_name!("items"))
-            .collect();
-        assert_eq!(array_updates.len(), 0);
-        assert!(!diff.has_breaking_changes());
-    }
-
-    #[test]
-    fn test_ancestor_filtering_with_mixed_changes() {
-        let before = schema! {
-            (create_field_with_id("existing", DataType::STRING, false, 1)),
-            (create_field_with_id(
-                "existing_struct",
-                schema! {
-                    (create_field_with_id("old_name", DataType::STRING, false, 3)),
-                },
-                false,
-                2,
-            )),
-        };
-
-        let after = schema! {
-            // Changed nullability
-            (create_field_with_id("existing", DataType::STRING, true, 1)),
-            (create_field_with_id(
-                "existing_struct",
-                schema! {
-                    // Renamed
-                    (create_field_with_id("new_name", DataType::STRING, false, 3)),
-                },
-                true, // Changed nullability
-                2,
-            )),
-            (create_field_with_id(
-                "new_struct", // Completely new struct
-                schema! {
-                    (create_field_with_id("nested_field", DataType::INTEGER, false, 5)),
-                },
-                false,
-                4,
-            )),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        // Should see: existing changed, existing_struct changed, existing_struct.old_name->new_name
-        // renamed, new_struct added
-        assert_eq!(diff.added_fields.len(), 1);
-        assert_eq!(diff.added_fields[0].after_path, column_name!("new_struct"));
-
-        assert_eq!(diff.updated_fields.len(), 3);
-        let paths = updated_paths(&diff);
-        assert!(paths.contains(&column_name!("existing")));
-        assert!(paths.contains(&column_name!("existing_struct")));
-        assert!(paths.contains(&column_name!("existing_struct.new_name")));
-
-        // Added a non-nullable struct "new_struct"
-        assert!(diff.has_breaking_changes());
-
-        // nested_field should NOT appear as added since new_struct is its ancestor
-    }
-
-    #[test]
-    fn test_nested_field_rename() {
-        let before = schema! {
-            (create_field_with_id(
-                "user",
-                schema! {
-                    (create_field_with_id("name", DataType::STRING, false, 2)),
-                },
-                false,
-                1,
-            )),
-        };
-
-        let after = schema! {
-            (create_field_with_id(
-                "user",
-                schema! {
-                    // Renamed!
-                    (create_field_with_id("full_name", DataType::STRING, false, 2)),
-                },
-                false,
-                1,
-            )),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-        assert_eq!(diff.added_fields.len(), 0);
-        assert_eq!(diff.removed_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 1);
-
-        let update = &diff.updated_fields[0];
-        assert_eq!(update.after_path, column_name!("user.full_name"));
-        assert_eq!(update.changes, vec![FieldChangeKind::Renamed]);
-        assert!(!diff.has_breaking_changes()); // Rename is not breaking
-    }
-
-    #[test]
-    fn test_nested_field_added() {
-        let before = schema! {
-            (create_field_with_id(
-                "user",
-                schema! {
-                    (create_field_with_id("name", DataType::STRING, false, 2)),
-                },
-                false,
-                1,
-            )),
-        };
-
-        let after = schema! {
-            (create_field_with_id(
-                "user",
-                schema! {
-                    (create_field_with_id("name", DataType::STRING, false, 2)),
-                    // Added!
-                    (create_field_with_id("age", DataType::INTEGER, true, 3)),
-                },
-                false,
-                1,
-            )),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-        assert_eq!(diff.added_fields.len(), 1);
-        assert_eq!(diff.removed_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 0);
-
-        let added = &diff.added_fields[0];
-        assert_eq!(added.after_path, column_name!("user.age"));
-        assert_eq!(added.field.name(), "age");
-        assert!(!diff.has_breaking_changes()); // Adding nullable field is not breaking
-    }
-
-    #[test]
-    fn test_deeply_nested_changes() {
-        let before = schema! {
-            (create_field_with_id(
-                "level1",
-                schema! {
-                    (create_field_with_id(
-                        "level2",
-                        schema! {
-                            (create_field_with_id("deep_field", DataType::STRING, false, 3)),
-                        },
-                        false,
-                        2,
-                    )),
-                },
-                false,
-                1,
-            )),
-        };
-
-        let after = schema! {
-            (create_field_with_id(
-                "level1",
-                schema! {
-                    (create_field_with_id(
-                        "level2",
-                        schema! {
-                            // Renamed!
-                            (create_field_with_id(
-                                "very_deep_field",
-                                DataType::STRING,
-                                false,
-                                3,
-                            )),
-                        },
-                        false,
-                        2,
-                    )),
-                },
-                false,
-                1,
-            )),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-        assert_eq!(diff.added_fields.len(), 0);
-        assert_eq!(diff.removed_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 1);
-
-        let update = &diff.updated_fields[0];
-        assert_eq!(
-            update.after_path,
-            column_name!("level1.level2.very_deep_field")
-        );
-        assert_eq!(update.changes, vec![FieldChangeKind::Renamed]);
-    }
-
-    #[test]
-    fn test_top_level_vs_nested_filtering() {
-        let before = schema! {
-            (create_field_with_id("top_field", DataType::STRING, false, 1)),
-            (create_field_with_id(
-                "user",
-                schema! {
-                    (create_field_with_id("name", DataType::STRING, false, 3)),
-                },
-                false,
-                2,
-            )),
-        };
-
-        let after = schema! {
-            // Renamed top-level
-            (create_field_with_id("renamed_top", DataType::STRING, false, 1)),
-            (create_field_with_id(
-                "user",
-                schema! {
-                    // Renamed nested
-                    (create_field_with_id("full_name", DataType::STRING, false, 3)),
-                    // Added nested
-                    (create_field_with_id("age", DataType::INTEGER, true, 4)),
-                },
-                false,
-                2,
-            )),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        let (top_added, _, top_updated) = diff.top_level_changes();
-        let (nested_added, _, nested_updated) = diff.nested_changes();
-
-        assert_eq!(top_added.len(), 0);
-        assert_eq!(top_updated.len(), 1);
-        assert_eq!(top_updated[0].after_path, column_name!("renamed_top"));
-
-        assert_eq!(nested_added.len(), 1);
-        assert_eq!(nested_added[0].after_path, column_name!("user.age"));
-        assert_eq!(nested_updated.len(), 1);
-        assert_eq!(nested_updated[0].after_path, column_name!("user.full_name"));
-    }
-
-    #[test]
-    fn test_mixed_changes() {
-        let before = schema! {
-            (create_field_with_id("id", DataType::LONG, false, 1)),
-            (create_field_with_id(
-                "user",
-                schema! {
-                    (create_field_with_id("name", DataType::STRING, false, 3)),
-                    (create_field_with_id("email", DataType::STRING, true, 4)),
-                },
-                false,
-                2,
-            )),
-        };
-
-        let after = schema! {
-            // Renamed top-level
-            (create_field_with_id("identifier", DataType::LONG, false, 1)),
-            (create_field_with_id(
-                "user",
-                schema! {
-                    // Renamed nested
-                    (create_field_with_id("full_name", DataType::STRING, false, 3)),
-                    // Added nested
-                    (// email removed (id=4)
-                    create_field_with_id("age", DataType::INTEGER, true, 5)),
-                },
-                false,
-                2,
-            )),
-            // Added top-level
-            (create_field_with_id("created_at", DataType::TIMESTAMP, false, 6)),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        // Check totals
-        assert_eq!(diff.added_fields.len(), 2);
-        assert_eq!(diff.removed_fields.len(), 1);
-        assert_eq!(diff.updated_fields.len(), 2);
-
-        // Check specific changes
-        let added_paths: HashSet<ColumnName> = diff
-            .added_fields
-            .iter()
-            .map(|f| f.after_path.clone())
-            .collect();
-        assert!(added_paths.contains(&column_name!("user.age")));
-        assert!(added_paths.contains(&column_name!("created_at")));
-
-        let removed_paths: HashSet<ColumnName> = diff
-            .removed_fields
-            .iter()
-            .map(|f| f.before_path.clone())
-            .collect();
-        assert!(removed_paths.contains(&column_name!("user.email")));
-
-        let paths = updated_paths(&diff);
-        assert!(paths.contains(&column_name!("identifier")));
-        assert!(paths.contains(&column_name!("user.full_name")));
-    }
-
-    #[test]
-    fn test_array_element_struct_field_changes() {
-        let before = schema! {
-            (create_field_with_id(
-                "items",
-                ArrayType::new(
-                    schema! {
-                        (create_field_with_id("name", DataType::STRING, false, 2)),
-                        (create_field_with_id("removed_field", DataType::INTEGER, true, 3)),
-                    },
-                    true,
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let after = schema! {
-            (create_field_with_id(
-                "items",
-                ArrayType::new(
-                    schema! {
-                        // Renamed!
-                        (create_field_with_id("title", DataType::STRING, false, 2)),
-                        // Added!
-                        (create_field_with_id("added_field", DataType::STRING, true, 4)),
-                    },
-                    true,
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        assert_eq!(diff.added_fields.len(), 1);
-        assert_eq!(diff.removed_fields.len(), 1);
-        assert_eq!(diff.updated_fields.len(), 1);
-
-        // Check added field
-        assert_eq!(
-            diff.added_fields[0].after_path,
-            column_name!("items.element.added_field")
-        );
-
-        // Check removed field
-        assert_eq!(
-            diff.removed_fields[0].before_path,
-            column_name!("items.element.removed_field")
-        );
-
-        // Check updated field (rename)
-        let update = &diff.updated_fields[0];
-        assert_eq!(update.after_path, column_name!("items.element.title"));
-        assert_eq!(update.changes, vec![FieldChangeKind::Renamed]);
-
-        assert!(!diff.has_breaking_changes()); // Removal is safe, rename is safe
-    }
-
-    #[test]
-    fn test_doubly_nested_array_type_change() {
-        // Test that we can detect type changes in doubly nested arrays: array<array<int>> ->
-        // array<array<double>>
-        let before = schema! {
-            (create_field_with_id(
-                "matrix",
-                ArrayType::new(ArrayType::new(DataType::INTEGER, false), false),
-                false,
-                1,
-            )),
-        };
-
-        let after = schema! {
-            (create_field_with_id(
-                "matrix",
-                ArrayType::new(ArrayType::new(DataType::DOUBLE, false), false),
-                false,
-                1,
-            )),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        // The field has one type change, at the element of its inner array
-        assert_eq!(diff.added_fields.len(), 0);
-        assert_eq!(diff.removed_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 1);
-        assert_eq!(diff.updated_fields[0].after_path, column_name!("matrix"));
-        assert_eq!(
-            diff.updated_fields[0].changes,
-            vec![type_changed(
-                &["element", "element"],
-                DataType::INTEGER,
-                DataType::DOUBLE
-            )]
-        );
-
-        assert!(diff.has_breaking_changes()); // Type change is breaking
-    }
-
-    #[test]
-    fn test_array_primitive_element_type_change() {
-        // Test direct primitive element type change: array<string> -> array<int>
-        let before = schema! {
-            (create_field_with_id("items", ArrayType::new(DataType::STRING, false), false, 1)),
-        };
-
-        let after = schema! {
-            (create_field_with_id("items", ArrayType::new(DataType::INTEGER, false), false, 1)),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        assert_eq!(diff.added_fields.len(), 0);
-        assert_eq!(diff.removed_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 1);
-        assert_eq!(diff.updated_fields[0].after_path, column_name!("items"));
-        assert_eq!(
-            diff.updated_fields[0].changes,
-            vec![type_changed(
-                &["element"],
-                DataType::STRING,
-                DataType::INTEGER
-            )]
-        );
-        assert!(diff.has_breaking_changes()); // Type change is breaking
-    }
-
-    #[test]
-    fn test_nested_array_nullability_loosened() {
-        // Test: array<array<int> not null> -> array<array<int>>
-        // Outer array element nullability loosened (safe change)
-        let before = schema! {
-            (create_field_with_id(
-                "matrix",
-                ArrayType::new(
-                    ArrayType::new(DataType::INTEGER, false),
-                    false, // Outer array elements are non-nullable
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let after = schema! {
-            (create_field_with_id(
-                "matrix",
-                ArrayType::new(
-                    ArrayType::new(DataType::INTEGER, false),
-                    true, // Outer array elements now nullable
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        assert_eq!(diff.added_fields.len(), 0);
-        assert_eq!(diff.removed_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 1);
-        assert_eq!(diff.updated_fields[0].after_path, column_name!("matrix"));
-        assert_eq!(
-            diff.updated_fields[0].changes,
-            vec![container_loosened(&["element"])]
-        );
-        assert!(!diff.has_breaking_changes()); // Loosening is safe
-    }
-
-    #[test]
-    fn test_nested_array_nullability_tightened() {
-        // Test: array<array<int>> -> array<array<int> not null>
-        // Outer array element nullability tightened (breaking change)
-        let before = schema! {
-            (create_field_with_id(
-                "matrix",
-                ArrayType::new(
-                    ArrayType::new(DataType::INTEGER, false),
-                    true, // Outer array elements are nullable
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let after = schema! {
-            (create_field_with_id(
-                "matrix",
-                ArrayType::new(
-                    ArrayType::new(DataType::INTEGER, false),
-                    false, // Outer array elements now non-nullable
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        assert_eq!(diff.added_fields.len(), 0);
-        assert_eq!(diff.removed_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 1);
-        assert_eq!(diff.updated_fields[0].after_path, column_name!("matrix"));
-        assert_eq!(
-            diff.updated_fields[0].changes,
-            vec![container_tightened(&["element"])]
-        );
-        assert!(diff.has_breaking_changes()); // Tightening is breaking
-    }
-
-    #[test]
-    fn test_nested_array_inner_nullability_loosened() {
-        // Test: array<array<int not null>> -> array<array<int>>
-        // Inner array element nullability loosened (safe change)
-        let before = schema! {
-            (create_field_with_id(
-                "matrix",
-                ArrayType::new(
-                    ArrayType::new(DataType::INTEGER, false), /* Inner elements non-nullable */
-                    false,
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let after = schema! {
-            (create_field_with_id(
-                "matrix",
-                ArrayType::new(
-                    ArrayType::new(DataType::INTEGER, true), /* Inner elements now nullable */
-                    false,
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        assert_eq!(diff.added_fields.len(), 0);
-        assert_eq!(diff.removed_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 1);
-        assert_eq!(diff.updated_fields[0].after_path, column_name!("matrix"));
-        assert_eq!(
-            diff.updated_fields[0].changes,
-            vec![container_loosened(&["element", "element"])]
-        );
-        assert!(!diff.has_breaking_changes()); // Loosening is safe
-    }
-
-    #[test]
-    fn test_nested_array_inner_nullability_tightened() {
-        // Test: array<array<int>> -> array<array<int not null>>
-        // Inner array element nullability tightened (breaking change)
-        let before = schema! {
-            (create_field_with_id(
-                "matrix",
-                ArrayType::new(
-                    ArrayType::new(DataType::INTEGER, true), /* Inner elements nullable */
-                    false,
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let after = schema! {
-            (create_field_with_id(
-                "matrix",
-                ArrayType::new(
-                    ArrayType::new(DataType::INTEGER, false), /* Inner elements now non-nullable */
-                    false,
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        assert_eq!(diff.added_fields.len(), 0);
-        assert_eq!(diff.removed_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 1);
-        assert_eq!(diff.updated_fields[0].after_path, column_name!("matrix"));
-        assert_eq!(
-            diff.updated_fields[0].changes,
-            vec![container_tightened(&["element", "element"])]
-        );
-        assert!(diff.has_breaking_changes()); // Tightening is breaking
-    }
-
-    #[test]
-    fn test_array_nullability_loosened() {
-        let before = schema! {
-            (create_field_with_id(
-                "items",
-                ArrayType::new(DataType::STRING, false), /* Non-nullable
-                                                          * elements */
-                false,
-                1,
-            )),
-        };
-
-        let after = schema! {
-            (create_field_with_id(
-                "items",
-                ArrayType::new(DataType::STRING, true), /* Nullable elements now */
-                false,
-                1,
-            )),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        assert_eq!(diff.added_fields.len(), 0);
-        assert_eq!(diff.removed_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 1);
-        assert_eq!(diff.updated_fields[0].after_path, column_name!("items"));
-        assert_eq!(
-            diff.updated_fields[0].changes,
-            vec![container_loosened(&["element"])]
-        );
-        assert!(!diff.has_breaking_changes()); // Loosening is safe
-    }
-
-    #[test]
-    fn test_array_nullability_tightened() {
-        let before = schema! {
-            (create_field_with_id(
-                "items",
-                ArrayType::new(DataType::STRING, true), // Nullable elements
-                false,
-                1,
-            )),
-        };
-
-        let after = schema! {
-            (create_field_with_id(
-                "items",
-                ArrayType::new(DataType::STRING, false), // Non-nullable now
-                false,
-                1,
-            )),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        assert_eq!(diff.added_fields.len(), 0);
-        assert_eq!(diff.removed_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 1);
-        assert_eq!(diff.updated_fields[0].after_path, column_name!("items"));
-        assert_eq!(
-            diff.updated_fields[0].changes,
-            vec![container_tightened(&["element"])]
-        );
-        assert!(diff.has_breaking_changes()); // Tightening is breaking
-    }
-    #[test]
-    fn test_map_value_struct_field_changes() {
-        let before = schema! {
-            (create_field_with_id(
-                "lookup",
-                MapType::new(
-                    DataType::STRING,
-                    schema! {
-                        (create_field_with_id("value", DataType::INTEGER, false, 2)),
-                        (create_field_with_id("removed_field", DataType::STRING, true, 3)),
-                    },
-                    true,
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let after = schema! {
-            (create_field_with_id(
-                "lookup",
-                MapType::new(
-                    DataType::STRING,
-                    schema! {
-                        // Renamed!
-                        (create_field_with_id("count", DataType::INTEGER, false, 2)),
-                        // Added!
-                        (create_field_with_id("added_field", DataType::STRING, true, 4)),
-                    },
-                    true,
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        assert_eq!(diff.added_fields.len(), 1);
-        assert_eq!(diff.removed_fields.len(), 1);
-        assert_eq!(diff.updated_fields.len(), 1);
-
-        // Check added field
-        assert_eq!(
-            diff.added_fields[0].after_path,
-            column_name!("lookup.value.added_field")
-        );
-
-        // Check removed field
-        assert_eq!(
-            diff.removed_fields[0].before_path,
-            column_name!("lookup.value.removed_field")
-        );
-
-        // Check updated field (rename)
-        let update = &diff.updated_fields[0];
-        assert_eq!(update.after_path, column_name!("lookup.value.count"));
-        assert_eq!(update.changes, vec![FieldChangeKind::Renamed]);
-
-        assert!(!diff.has_breaking_changes()); // Removal is safe, rename is safe
-    }
-
-    #[test]
-    fn test_array_struct_element_nullability_loosened() {
-        // Test: array<struct<name: string> not null> -> array<struct<name: string>>
-        // Struct element nullability loosened (safe change)
-        let before = schema! {
-            (create_field_with_id(
-                "items",
-                ArrayType::new(
-                    schema! {
-                        (create_field_with_id("name", DataType::STRING, false, 2)),
-                    },
-                    false, // Struct elements non-nullable
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let after = schema! {
-            (create_field_with_id(
-                "items",
-                ArrayType::new(
-                    schema! {
-                        (create_field_with_id("name", DataType::STRING, false, 2)),
-                    },
-                    true, // Struct elements now nullable
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        assert_eq!(diff.added_fields.len(), 0);
-        assert_eq!(diff.removed_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 1);
-        assert_eq!(diff.updated_fields[0].after_path, column_name!("items"));
-        assert_eq!(
-            diff.updated_fields[0].changes,
-            vec![container_loosened(&["element"])]
-        );
-        assert!(!diff.has_breaking_changes()); // Loosening is safe
-    }
-
-    #[test]
-    fn test_map_nullability_loosened() {
-        let before = schema! {
-            (create_field_with_id(
-                "lookup",
-                MapType::new(
-                    DataType::STRING,
-                    DataType::INTEGER,
-                    false, // Non-nullable values
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let after = schema! {
-            (create_field_with_id(
-                "lookup",
-                MapType::new(
-                    DataType::STRING,
-                    DataType::INTEGER,
-                    true, // Nullable values now
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        assert_eq!(diff.added_fields.len(), 0);
-        assert_eq!(diff.removed_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 1);
-        assert_eq!(diff.updated_fields[0].after_path, column_name!("lookup"));
-        assert_eq!(
-            diff.updated_fields[0].changes,
-            vec![container_loosened(&["value"])]
-        );
-        assert!(!diff.has_breaking_changes());
-    }
-
-    #[test]
-    fn test_array_struct_element_nullability_tightened() {
-        // Test: array<struct<name: string>> -> array<struct<name: string> not null>
-        // Struct element nullability tightened (breaking change)
-        let before = schema! {
-            (create_field_with_id(
-                "items",
-                ArrayType::new(
-                    schema! {
-                        (create_field_with_id("name", DataType::STRING, false, 2)),
-                    },
-                    true, // Struct elements nullable
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let after = schema! {
-            (create_field_with_id(
-                "items",
-                ArrayType::new(
-                    schema! {
-                        (create_field_with_id("name", DataType::STRING, false, 2)),
-                    },
-                    false, // Struct elements now non-nullable
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        assert_eq!(diff.added_fields.len(), 0);
-        assert_eq!(diff.removed_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 1);
-        assert_eq!(diff.updated_fields[0].after_path, column_name!("items"));
-        assert_eq!(
-            diff.updated_fields[0].changes,
-            vec![container_tightened(&["element"])]
-        );
-        assert!(diff.has_breaking_changes()); // Tightening is breaking
-    }
-
-    #[test]
-    fn test_map_nullability_tightened() {
-        let before = schema! {
-            (create_field_with_id(
-                "lookup",
-                MapType::new(
-                    DataType::STRING,
-                    DataType::INTEGER,
-                    true, // Nullable values
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let after = schema! {
-            (create_field_with_id(
-                "lookup",
-                MapType::new(
-                    DataType::STRING,
-                    DataType::INTEGER,
-                    false, // Non-nullable now
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        assert_eq!(diff.added_fields.len(), 0);
-        assert_eq!(diff.removed_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 1);
-        assert_eq!(diff.updated_fields[0].after_path, column_name!("lookup"));
-        assert_eq!(
-            diff.updated_fields[0].changes,
-            vec![container_tightened(&["value"])]
-        );
-        assert!(diff.has_breaking_changes());
-    }
-
-    #[test]
-    fn test_array_combined_nullability_and_type_change() {
-        // Test that both nullability and type change can be exercised at once in a single diff.
-        // Before: items: array<string> not null (elements non-nullable)
-        // After: items: array<int> (elements nullable, type changed)
-        let before = schema! {
-            (create_field_with_id(
-                "items",
-                ArrayType::new(DataType::STRING, false), /* Non-nullable
-                                                          * elements */
-                false,
-                1,
-            )),
-        };
-
-        let after = schema! {
-            (create_field_with_id(
-                "items",
-                ArrayType::new(DataType::INTEGER, true), /* Nullable, type changed */
-                false,
-                1,
-            )),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        assert_eq!(diff.added_fields.len(), 0);
-        assert_eq!(diff.removed_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 1);
-        assert_eq!(diff.updated_fields[0].after_path, column_name!("items"));
-        // Should have both TypeChanged and ContainerNullabilityLoosened
-        let changes = &diff.updated_fields[0].changes;
-        assert!(changes.contains(&type_changed(
-            &["element"],
-            DataType::STRING,
-            DataType::INTEGER
-        )));
-        assert!(changes.contains(&container_loosened(&["element"])));
-        assert!(diff.has_breaking_changes()); // Type change is breaking
-    }
-
-    #[test]
-    fn test_map_with_struct_key() {
-        // Test that maps with struct keys can be diffed
-        let before = schema! {
-            (create_field_with_id(
-                "lookup",
-                MapType::new(
-                    schema! {
-                        (create_field_with_id("id", DataType::INTEGER, false, 2)),
-                    },
-                    DataType::STRING,
-                    true,
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let after = schema! {
-            (create_field_with_id(
-                "lookup",
-                MapType::new(
-                    schema! {
-                        (create_field_with_id(
-                            "identifier", // Renamed key field
-                            DataType::INTEGER,
-                            false,
-                            2,
-                        )),
-                    },
-                    DataType::STRING,
-                    true,
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        // Should see the nested key field renamed
-        assert_eq!(diff.added_fields.len(), 0);
-        assert_eq!(diff.removed_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 1);
-        assert_eq!(
-            diff.updated_fields[0].after_path,
-            column_name!("lookup.key.identifier")
-        );
-        assert_eq!(
-            diff.updated_fields[0].changes,
-            vec![FieldChangeKind::Renamed]
-        );
-    }
-
-    #[test]
-    fn test_nested_struct_in_array_in_struct_field_changes() {
-        // struct<items: array<struct<inner: struct<a int, b string>>>>
-        let before = schema! {
-            (create_field_with_id(
-                "data",
-                schema! {
-                    (create_field_with_id(
-                        "items",
-                        ArrayType::new(
-                            schema! {
-                                (create_field_with_id(
-                                    "inner",
-                                    schema! {
-                                        (create_field_with_id("a", DataType::INTEGER, false, 3)),
-                                        (create_field_with_id(
-                                            "removed",
-                                            DataType::STRING,
-                                            true,
-                                            4,
-                                        )),
-                                    },
-                                    false,
-                                    2,
-                                )),
-                            },
-                            false,
-                        ),
-                        false,
-                        5,
-                    )),
-                },
-                false,
-                1,
-            )),
-        };
-
-        let after = schema! {
-            (create_field_with_id(
-                "data",
-                schema! {
-                    (create_field_with_id(
-                        "items",
-                        ArrayType::new(
-                            schema! {
-                                (create_field_with_id(
-                                    "inner",
-                                    schema! {
-                                        // Renamed!
-                                        (create_field_with_id(
-                                            "renamed_a",
-                                            DataType::INTEGER,
-                                            false,
-                                            3,
-                                        )),
-                                        // Added!
-                                        (create_field_with_id(
-                                            "added",
-                                            DataType::LONG,
-                                            true,
-                                            6,
-                                        )),
-                                    },
-                                    false,
-                                    2,
-                                )),
-                            },
-                            false,
-                        ),
-                        false,
-                        5,
-                    )),
-                },
-                false,
-                1,
-            )),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        assert_eq!(diff.added_fields.len(), 1);
-        assert_eq!(diff.removed_fields.len(), 1);
-        assert_eq!(diff.updated_fields.len(), 1);
-        assert_eq!(
-            diff.added_fields[0].after_path,
-            column_name!("data.items.element.inner.added")
-        );
-        assert_eq!(
-            diff.removed_fields[0].before_path,
-            column_name!("data.items.element.inner.removed")
-        );
-        assert_eq!(
-            diff.updated_fields[0].after_path,
-            column_name!("data.items.element.inner.renamed_a")
-        );
-        assert_eq!(
-            diff.updated_fields[0].changes,
-            vec![FieldChangeKind::Renamed]
-        );
-        assert!(!diff.has_breaking_changes());
-    }
-
-    #[test]
-    fn test_nested_map_within_struct_within_map() {
-        // map<string, struct<nested: map<int, struct<x int>>>>
-        let before = schema! {
-            (create_field_with_id(
-                "lookup",
-                MapType::new(
-                    DataType::STRING,
-                    schema! {
-                        (create_field_with_id(
-                            "nested",
-                            MapType::new(
-                                DataType::INTEGER,
-                                schema! {
-                                    (create_field_with_id("x", DataType::INTEGER, false, 3)),
-                                },
-                                false,
-                            ),
-                            false,
-                            2,
-                        )),
-                    },
-                    false,
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let after = schema! {
-            (create_field_with_id(
-                "lookup",
-                MapType::new(
-                    DataType::STRING,
-                    schema! {
-                        (create_field_with_id(
-                            "nested",
-                            MapType::new(
-                                DataType::INTEGER,
-                                schema! {
-                                    // Renamed!
-                                    (create_field_with_id(
-                                        "renamed_x",
-                                        DataType::INTEGER,
-                                        false,
-                                        3,
-                                    )),
-                                },
-                                false,
-                            ),
-                            false,
-                            2,
-                        )),
-                    },
-                    false,
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        assert_eq!(diff.added_fields.len(), 0);
-        assert_eq!(diff.removed_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 1);
-        assert_eq!(
-            diff.updated_fields[0].after_path,
-            column_name!("lookup.value.nested.value.renamed_x")
-        );
-        assert_eq!(
-            diff.updated_fields[0].changes,
-            vec![FieldChangeKind::Renamed]
-        );
-        assert!(!diff.has_breaking_changes());
-    }
-
-    #[test]
-    fn test_doubly_nested_array_with_struct_elements() {
-        // array<array<struct<x int>>>
-        let before = schema! {
-            (create_field_with_id(
-                "matrix",
-                ArrayType::new(
-                    ArrayType::new(
-                        schema! {
-                            (create_field_with_id("x", DataType::INTEGER, false, 2)),
-                        },
-                        false,
-                    ),
-                    false,
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let after = schema! {
-            (create_field_with_id(
-                "matrix",
-                ArrayType::new(
-                    ArrayType::new(
-                        schema! {
-                            // Renamed!
-                            (create_field_with_id("renamed_x", DataType::INTEGER, false, 2)),
-                            // Added!
-                            (create_field_with_id("y", DataType::INTEGER, true, 3)),
-                        },
-                        false,
-                    ),
-                    false,
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        assert_eq!(diff.added_fields.len(), 1);
-        assert_eq!(diff.removed_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 1);
-        assert_eq!(
-            diff.added_fields[0].after_path,
-            column_name!("matrix.element.element.y")
-        );
-        assert_eq!(
-            diff.updated_fields[0].after_path,
-            column_name!("matrix.element.element.renamed_x")
-        );
-        assert_eq!(
-            diff.updated_fields[0].changes,
-            vec![FieldChangeKind::Renamed]
-        );
-        assert!(!diff.has_breaking_changes());
-    }
-
-    #[test]
-    fn test_map_with_array_of_struct_key_and_value() {
-        // map<array<struct<a int>>, array<struct<b int>>>
-        let before = schema! {
-            (create_field_with_id(
-                "complex_map",
-                MapType::new(
-                    ArrayType::new(
-                        schema! {
-                            (create_field_with_id("key_field", DataType::INTEGER, false, 2)),
-                        },
-                        false,
-                    ),
-                    ArrayType::new(
-                        schema! {
-                            (create_field_with_id("value_field", DataType::STRING, false, 3)),
-                        },
-                        false,
-                    ),
-                    false,
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let after = schema! {
-            (create_field_with_id(
-                "complex_map",
-                MapType::new(
-                    ArrayType::new(
-                        schema! {
-                            // Renamed!
-                            (create_field_with_id(
-                                "renamed_key_field",
-                                DataType::INTEGER,
-                                false,
-                                2,
-                            )),
-                        },
-                        false,
-                    ),
-                    ArrayType::new(
-                        schema! {
-                            // Renamed!
-                            (create_field_with_id(
-                                "renamed_value_field",
-                                DataType::STRING,
-                                false,
-                                3,
-                            )),
-                        },
-                        false,
-                    ),
-                    false,
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        assert_eq!(diff.added_fields.len(), 0);
-        assert_eq!(diff.removed_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 2);
-
-        let paths = updated_paths(&diff);
-        assert!(paths.contains(&column_name!("complex_map.key.element.renamed_key_field")));
-        assert!(paths.contains(&column_name!(
-            "complex_map.value.element.renamed_value_field"
-        )));
-        assert!(!diff.has_breaking_changes());
-    }
-
-    #[test]
-    fn test_map_struct_key_nested_map_value() {
-        // map<struct<id int>, map<struct<key int>, struct<data string>>>
-        let before = schema! {
-            (create_field_with_id(
-                "nested_maps",
-                MapType::new(
-                    schema! {
-                        (create_field_with_id("outer_key", DataType::INTEGER, false, 2)),
-                    },
-                    MapType::new(
-                        schema! {
-                            (create_field_with_id("inner_key", DataType::INTEGER, false, 3)),
-                        },
-                        schema! {
-                            (create_field_with_id("data", DataType::STRING, false, 4)),
-                            (create_field_with_id("removed", DataType::INTEGER, true, 5)),
-                        },
-                        false,
-                    ),
-                    false,
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let after = schema! {
-            (create_field_with_id(
-                "nested_maps",
-                MapType::new(
-                    schema! {
-                        (create_field_with_id(
-                            "renamed_outer_key", // Renamed!
-                            DataType::INTEGER,
-                            false,
-                            2,
-                        )),
-                    },
-                    MapType::new(
-                        schema! {
-                            (create_field_with_id(
-                                "renamed_inner_key", // Renamed!
-                                DataType::INTEGER,
-                                false,
-                                3,
-                            )),
-                        },
-                        schema! {
-                            // Renamed!
-                            (create_field_with_id("renamed_data", DataType::STRING, false, 4)),
-                            // Added!
-                            (create_field_with_id("added", DataType::LONG, true, 6)),
-                        },
-                        false,
-                    ),
-                    false,
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        assert_eq!(diff.added_fields.len(), 1);
-        assert_eq!(diff.removed_fields.len(), 1);
-        assert_eq!(diff.updated_fields.len(), 3);
-
-        assert_eq!(
-            diff.added_fields[0].after_path,
-            column_name!("nested_maps.value.value.added")
-        );
-        assert_eq!(
-            diff.removed_fields[0].before_path,
-            column_name!("nested_maps.value.value.removed")
-        );
-
-        let paths = updated_paths(&diff);
-        assert!(paths.contains(&column_name!("nested_maps.key.renamed_outer_key")));
-        assert!(paths.contains(&column_name!("nested_maps.value.key.renamed_inner_key")));
-        assert!(paths.contains(&column_name!("nested_maps.value.value.renamed_data")));
-
-        assert!(!diff.has_breaking_changes());
-    }
-
-    #[test]
-    fn test_deeply_nested_nullability_tightening_is_breaking() {
-        // array<struct<items: array<struct<value int nullable>>>> -> array<struct<items:
-        // array<struct<value int not null>>>>
-        let before = schema! {
-            (create_field_with_id(
-                "wrapper",
-                ArrayType::new(
-                    schema! {
-                        (create_field_with_id(
-                            "items",
-                            ArrayType::new(
-                                schema! {
-                                    // Nullable
-                                    (create_field_with_id("value", DataType::INTEGER, true, 3)),
-                                },
-                                false,
-                            ),
-                            false,
-                            2,
-                        )),
-                    },
-                    false,
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let after = schema! {
-            (create_field_with_id(
-                "wrapper",
-                ArrayType::new(
-                    schema! {
-                        (create_field_with_id(
-                            "items",
-                            ArrayType::new(
-                                schema! {
-                                    // Non-nullable now - BREAKING!
-                                    (create_field_with_id(
-                                        "value",
-                                        DataType::INTEGER,
-                                        false,
-                                        3,
-                                    )),
-                                },
-                                false,
-                            ),
-                            false,
-                            2,
-                        )),
-                    },
-                    false,
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        assert_eq!(diff.added_fields.len(), 0);
-        assert_eq!(diff.removed_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 1);
-        assert_eq!(
-            diff.updated_fields[0].after_path,
-            column_name!("wrapper.element.items.element.value")
-        );
-        assert_eq!(
-            diff.updated_fields[0].changes,
-            vec![FieldChangeKind::NullabilityTightened]
-        );
-        assert!(diff.has_breaking_changes());
-    }
-
-    #[test]
-    fn test_deeply_nested_container_nullability_tightening_is_breaking() {
-        // array<struct<items: array<struct<value int> nullable>>> -> array<struct<items:
-        // array<struct<value int> not null>>>
-        let before = schema! {
-            (create_field_with_id(
-                "wrapper",
-                ArrayType::new(
-                    schema! {
-                        (create_field_with_id(
-                            "items",
-                            ArrayType::new(
-                                schema! {
-                                    (create_field_with_id("value", DataType::INTEGER, false, 3)),
-                                },
-                                true, // Array elements are nullable
-                            ),
-                            false,
-                            2,
-                        )),
-                    },
-                    false,
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let after = schema! {
-            (create_field_with_id(
-                "wrapper",
-                ArrayType::new(
-                    schema! {
-                        (create_field_with_id(
-                            "items",
-                            ArrayType::new(
-                                schema! {
-                                    (create_field_with_id("value", DataType::INTEGER, false, 3)),
-                                },
-                                false, // Array elements now non-nullable - BREAKING!
-                            ),
-                            false,
-                            2,
-                        )),
-                    },
-                    false,
-                ),
-                false,
-                1,
-            )),
-        };
-
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        assert_eq!(diff.added_fields.len(), 0);
-        assert_eq!(diff.removed_fields.len(), 0);
-        assert_eq!(diff.updated_fields.len(), 1);
-        assert_eq!(
-            diff.updated_fields[0].after_path,
-            column_name!("wrapper.element.items")
-        );
-        assert_eq!(
-            diff.updated_fields[0].changes,
-            vec![container_tightened(&["element"])]
-        );
-        assert!(diff.has_breaking_changes());
-    }
-
-    #[test]
-    fn test_field_moved_between_parents_is_reported() {
-        // GIVEN: two fields swap parents
-        let before = schema! {
-            (create_field_with_id("s1", schema! {
-                (create_field_with_id("x", DataType::INTEGER, true, 3)),
-            }, true, 1)),
-            (create_field_with_id("s2", schema! {
-                (create_field_with_id("y", DataType::INTEGER, true, 4)),
-            }, true, 2)),
-        };
-        let after = schema! {
-            (create_field_with_id("s1", schema! {
-                (create_field_with_id("y", DataType::INTEGER, true, 4)),
-            }, true, 1)),
-            (create_field_with_id("s2", schema! {
-                (create_field_with_id("x", DataType::INTEGER, true, 3)),
-            }, true, 2)),
-        };
-
-        // WHEN: the schemas are compared
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        // THEN: a field keeps no identity across parents: it, or the struct that holds it, is
-        // removed and added
-        assert_eq!(
-            diff.removed_fields
-                .iter()
-                .map(|f| f.before_path.clone())
-                .collect::<Vec<_>>(),
-            [column_name!("s1.x"), column_name!("s2.y")]
-        );
-        assert_eq!(
-            diff.added_fields
-                .iter()
-                .map(|f| f.after_path.clone())
-                .collect::<Vec<_>>(),
-            [column_name!("s1.y"), column_name!("s2.x")]
-        );
-        assert!(diff.updated_fields.is_empty());
-        assert!(!diff.has_breaking_changes());
-    }
-
-    #[test]
-    fn test_field_moved_into_added_struct_is_reported() {
-        // GIVEN: a field that moves into a new struct
-        let before = schema! {
-            (create_field_with_id("x", DataType::INTEGER, true, 1)),
-        };
-        let after = schema! {
-            (create_field_with_id("s", schema! {
-                (create_field_with_id("x", DataType::INTEGER, true, 1)),
-            }, true, 2)),
-        };
-
-        // WHEN: the schemas are compared
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        // THEN: a field keeps no identity across parents: it, or the struct that holds it, is
-        // removed and added
-        assert_eq!(
-            diff.removed_fields
-                .iter()
-                .map(|f| f.before_path.clone())
-                .collect::<Vec<_>>(),
-            [column_name!("x")]
-        );
-        assert_eq!(
-            diff.added_fields
-                .iter()
-                .map(|f| f.after_path.clone())
-                .collect::<Vec<_>>(),
-            [column_name!("s")]
-        );
-        assert!(diff.updated_fields.is_empty());
-    }
-
-    fn updates_by_path(diff: &SchemaDiff) -> HashMap<ColumnName, Vec<FieldChangeKind>> {
-        diff.updated_fields
-            .iter()
-            .map(|u| (u.after_path.clone(), u.changes.clone()))
-            .collect()
-    }
-
-    #[test]
-    fn test_fields_swapped_between_map_key_and_value_are_reported() {
-        // GIVEN: two structs that swap places between a map key and a map value
-        let key_struct =
-            |name, id| schema! { (create_field_with_id(name, DataType::INTEGER, true, id)) };
-        let before = schema! {
-            (create_field_with_id(
-                "m",
-                MapType::new(key_struct("a", 2), key_struct("b", 3), true),
-                true,
-                1,
-            )),
-        };
-        let after = schema! {
-            (create_field_with_id(
-                "m",
-                MapType::new(key_struct("b", 3), key_struct("a", 2), true),
-                true,
-                1,
-            )),
-        };
-
-        // WHEN: the schemas are compared
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        // THEN: a field keeps no identity across parents: it, or the struct that holds it, is
-        // removed and added
-        assert_eq!(
-            diff.removed_fields
-                .iter()
-                .map(|f| f.before_path.clone())
-                .collect::<Vec<_>>(),
-            [column_name!("m.key.a"), column_name!("m.value.b")]
-        );
-        assert_eq!(
-            diff.added_fields
-                .iter()
-                .map(|f| f.after_path.clone())
-                .collect::<Vec<_>>(),
-            [column_name!("m.key.b"), column_name!("m.value.a")]
-        );
-        assert!(diff.updated_fields.is_empty());
-    }
-
-    #[test]
-    fn test_field_moved_out_of_removed_struct_is_reported() {
-        // GIVEN: a field that moves out of a struct that is removed
-        let before = schema! {
-            (create_field_with_id("s", schema! {
-                (create_field_with_id("x", DataType::INTEGER, true, 2)),
-            }, true, 1)),
-        };
-        let after = schema! {
-            (create_field_with_id("x", DataType::INTEGER, true, 2)),
-        };
-
-        // WHEN: the schemas are compared
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        // THEN: a field keeps no identity across parents: it, or the struct that holds it, is
-        // removed and added
-        assert_eq!(
-            diff.removed_fields
-                .iter()
-                .map(|f| f.before_path.clone())
-                .collect::<Vec<_>>(),
-            [column_name!("s")]
-        );
-        assert_eq!(
-            diff.added_fields
-                .iter()
-                .map(|f| f.after_path.clone())
-                .collect::<Vec<_>>(),
-            [column_name!("x")]
-        );
-        assert!(diff.updated_fields.is_empty());
-    }
-
-    #[test]
-    fn test_field_moved_into_array_element_is_reported() {
-        // GIVEN: a struct that becomes the element type of an array field
-        let inner = schema! { (create_field_with_id("x", DataType::INTEGER, true, 2)) };
-        let before = schema! { (create_field_with_id("c", inner.clone(), true, 1)) };
-        let after = schema! {
-            (create_field_with_id("c", ArrayType::new(inner.clone(), true), true, 1)),
-        };
-
-        // WHEN: the schemas are compared
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        // THEN: `c` changes its type, and the walk does not look into the two types
-        assert!(diff.added_fields.is_empty());
-        assert!(diff.removed_fields.is_empty());
-        assert_eq!(
-            updates_by_path(&diff),
-            HashMap::from([(
-                column_name!("c"),
-                vec![type_changed(
-                    &[],
-                    inner.clone(),
-                    ArrayType::new(inner, true)
-                )]
-            ),])
-        );
-    }
-
-    #[test]
-    fn test_only_the_moved_field_is_reported_in_an_added_struct() {
-        // GIVEN: `x` moves into the added struct `s`. `y` stays under `x`, and `z` is added under
-        // `x`.
-        let before = schema! {
-            (create_field_with_id("x", schema! {
-                (create_field_with_id("y", DataType::INTEGER, true, 5)),
-            }, true, 1)),
-        };
-        let after = schema! {
-            (create_field_with_id("s", schema! {
-                (create_field_with_id("x", schema! {
-                    (create_field_with_id("y", DataType::INTEGER, true, 5)),
-                    (create_field_with_id("z", DataType::INTEGER, true, 4)),
-                }, true, 1)),
-            }, true, 2)),
-        };
-
-        // WHEN: the schemas are compared
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        // THEN: a field keeps no identity across parents: it, or the struct that holds it, is
-        // removed and added
-        assert_eq!(
-            diff.removed_fields
-                .iter()
-                .map(|f| f.before_path.clone())
-                .collect::<Vec<_>>(),
-            [column_name!("x")]
-        );
-        assert_eq!(
-            diff.added_fields
-                .iter()
-                .map(|f| f.after_path.clone())
-                .collect::<Vec<_>>(),
-            [column_name!("s")]
-        );
-        assert!(diff.updated_fields.is_empty());
-    }
-
-    #[test]
-    fn test_only_the_reparented_field_is_reported_from_a_removed_struct() {
-        // `x` moves out of the removed struct `s`. `y` stays under `x`, and `z` is removed from
-        // `x`.
-        let before = schema! {
-            (create_field_with_id("s", schema! {
-                (create_field_with_id("x", schema! {
-                    (create_field_with_id("y", DataType::INTEGER, true, 5)),
-                    (create_field_with_id("z", DataType::INTEGER, true, 4)),
-                }, true, 2)),
-            }, true, 1)),
-        };
-        let after = schema! {
-            (create_field_with_id("x", schema! {
-                (create_field_with_id("y", DataType::INTEGER, true, 5)),
-            }, true, 2)),
-        };
-
-        // WHEN: the schemas are compared
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        // THEN: a field keeps no identity across parents: it, or the struct that holds it, is
-        // removed and added
-        assert_eq!(
-            diff.removed_fields
-                .iter()
-                .map(|f| f.before_path.clone())
-                .collect::<Vec<_>>(),
-            [column_name!("s")]
-        );
-        assert_eq!(
-            diff.added_fields
-                .iter()
-                .map(|f| f.after_path.clone())
-                .collect::<Vec<_>>(),
-            [column_name!("x")]
-        );
-        assert!(diff.updated_fields.is_empty());
-    }
-
-    fn xy_struct(first: (&str, i64), second: (&str, i64)) -> StructType {
-        schema! {
-            (create_field_with_id(first.0, DataType::INTEGER, true, first.1)),
-            (create_field_with_id(second.0, DataType::INTEGER, true, second.1)),
-        }
-    }
-
-    #[rstest]
-    #[case::top_level(xy_struct(("x", 1), ("y", 2)), xy_struct(("y", 2), ("x", 1)))]
-    #[case::nested_struct(
-        schema! { (create_field_with_id("s", xy_struct(("x", 2), ("y", 3)), true, 1)) },
-        schema! { (create_field_with_id("s", xy_struct(("y", 3), ("x", 2)), true, 1)) }
-    )]
-    #[case::array_element(
-        schema! {
-            (create_field_with_id("a", ArrayType::new(xy_struct(("x", 2), ("y", 3)), true), true, 1)),
-        },
-        schema! {
-            (create_field_with_id("a", ArrayType::new(xy_struct(("y", 3), ("x", 2)), true), true, 1)),
-        }
-    )]
-    #[case::map_value(
-        schema! {
-            (create_field_with_id(
-                "m",
-                MapType::new(DataType::STRING, xy_struct(("x", 2), ("y", 3)), true),
-                true,
-                1,
-            )),
-        },
-        schema! {
-            (create_field_with_id(
-                "m",
-                MapType::new(DataType::STRING, xy_struct(("y", 3), ("x", 2)), true),
-                true,
-                1,
-            )),
-        }
-    )]
-    fn test_reordering_fields_in_the_same_struct_is_not_a_move(
-        #[case] before: StructType,
-        #[case] after: StructType,
-    ) {
-        // GIVEN: two schemas with the same fields in a different order
-        // WHEN: the schemas are compared
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        // THEN: the diff is empty
-        assert!(diff.is_empty(), "unexpected changes: {diff:?}");
-    }
-
-    #[test]
-    fn test_renaming_a_parent_does_not_move_its_fields() {
-        // GIVEN: a parent that is renamed and has unchanged children
-        let before =
-            schema! { (create_field_with_id("s", xy_struct(("x", 2), ("y", 3)), true, 1)) };
-        let after =
-            schema! { (create_field_with_id("renamed", xy_struct(("x", 2), ("y", 3)), true, 1)) };
-
-        // WHEN: the schemas are compared
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        // THEN: only the expected changes are reported
-        assert!(diff.added_fields.is_empty());
-        assert!(diff.removed_fields.is_empty());
-        assert_eq!(
-            updates_by_path(&diff),
-            HashMap::from([(column_name!("renamed"), vec![FieldChangeKind::Renamed])])
-        );
-    }
-
     /// Diffs two schemas of a table in column mapping mode `id`.
     fn diff_in_id_mode(
         before: &StructType,
@@ -3260,8 +846,18 @@ mod tests {
         }
     }
 
+    // === Diffs in the documented order ===
+
     fn field(name: &str, data_type: impl Into<DataType>, id: i64) -> StructField {
         create_field_with_id(name, data_type, true, id)
+    }
+
+    fn required(name: &str, data_type: impl Into<DataType>, id: i64) -> StructField {
+        create_field_with_id(name, data_type, false, id)
+    }
+
+    fn with_custom(field: StructField, value: &str) -> StructField {
+        field.add_metadata([("custom", MetadataValue::String(value.to_string()))])
     }
 
     fn array(element: impl Into<DataType>, contains_null: bool) -> DataType {
@@ -3270,6 +866,22 @@ mod tests {
 
     fn map(key: impl Into<DataType>, value: impl Into<DataType>, contains_null: bool) -> DataType {
         MapType::new(key, value, contains_null).into()
+    }
+
+    /// A required struct `user` with ID 2 that holds a struct `address`.
+    fn user_with_address() -> StructField {
+        required(
+            "user",
+            schema! {
+                (required("name", DataType::STRING, 3)),
+                (field("email", DataType::STRING, 4)),
+                (field("address", schema! {
+                    (required("street", DataType::STRING, 6)),
+                    (required("city", DataType::STRING, 7)),
+                }, 5)),
+            },
+            2,
+        )
     }
 
     /// The content of a diff: the paths of the added fields (names after), of the removed fields
@@ -3333,6 +945,167 @@ mod tests {
     }
 
     #[rstest]
+    #[case::identical_schemas(
+        schema! { (required("id", DataType::LONG, 1)), (required("name", DataType::STRING, 2)) },
+        schema! { (required("id", DataType::LONG, 1)), (required("name", DataType::STRING, 2)) },
+        expect(&[], &[], vec![], false),
+    )]
+    #[case::change_count(
+        schema! { (required("id", DataType::LONG, 1)), (required("name", DataType::STRING, 2)) },
+        schema! { (field("id", DataType::LONG, 1)), (required("email", DataType::STRING, 3)) },
+        expect(&["email"], &["name"], vec![("id", vec![NullabilityLoosened])], true),
+    )]
+    #[case::top_level_added_field(
+        schema! { (required("id", DataType::LONG, 1)) },
+        schema! { (required("id", DataType::LONG, 1)), (required("name", DataType::STRING, 2)) },
+        expect(&["name"], &[], vec![], true),
+    )]
+    #[case::added_required_field_is_breaking(
+        schema! { (required("id", DataType::LONG, 1)) },
+        schema! {
+            (required("id", DataType::LONG, 1)),
+            (required("required_field", DataType::STRING, 2)),
+        },
+        expect(&["required_field"], &[], vec![], true),
+    )]
+    #[case::added_nullable_field_is_not_breaking(
+        schema! { (required("id", DataType::LONG, 1)) },
+        schema! {
+            (required("id", DataType::LONG, 1)),
+            (field("optional_field", DataType::STRING, 2)),
+        },
+        expect(&["optional_field"], &[], vec![], false),
+    )]
+    #[case::physical_name_validation_rename(
+        schema! { (required("name", DataType::STRING, 1)) },
+        schema! { (required("full_name", DataType::STRING, 1)) },
+        expect(&[], &[], vec![("full_name", vec![Renamed])], false),
+    )]
+    #[case::multiple_changes(
+        schema! { (with_custom(required("user_name", DataType::STRING, 1), "old_value")) },
+        schema! { (with_custom(field("userName", DataType::STRING, 1), "new_value")) },
+        expect(
+            &[],
+            &[],
+            vec![("userName", vec![Renamed, NullabilityLoosened, MetadataChanged])],
+            true,
+        ),
+    )]
+    #[case::multiple_with_breaking_change(
+        schema! { (with_custom(field("user_name", DataType::STRING, 1), "old_value")) },
+        schema! { (with_custom(required("userName", DataType::STRING, 1), "new_value")) },
+        expect(
+            &[],
+            &[],
+            vec![("userName", vec![Renamed, NullabilityTightened, MetadataChanged])],
+            true,
+        ),
+    )]
+    fn test_changes_to_top_level_fields(
+        #[case] before: StructType,
+        #[case] after: StructType,
+        #[case] expected: Expected,
+    ) {
+        // GIVEN: two schemas whose top-level fields differ
+        // WHEN: the schemas are compared
+        let diff = diff_in_id_mode(&before, &after).unwrap();
+
+        // THEN: the diff holds exactly the expected changes
+        assert_diff(&diff, &expected);
+    }
+
+    #[rstest]
+    #[case::doubly_nested_array_type_change(
+        required("matrix", array(array(DataType::INTEGER, false), false), 1),
+        required("matrix", array(array(DataType::DOUBLE, false), false), 1),
+        vec![type_changed(&["element", "element"], DataType::INTEGER, DataType::DOUBLE)],
+        true,
+    )]
+    #[case::array_primitive_element_type_change(
+        required("items", array(DataType::STRING, false), 1),
+        required("items", array(DataType::INTEGER, false), 1),
+        vec![type_changed(&["element"], DataType::STRING, DataType::INTEGER)],
+        true,
+    )]
+    #[case::nested_array_nullability_loosened(
+        required("matrix", array(array(DataType::INTEGER, false), false), 1),
+        required("matrix", array(array(DataType::INTEGER, false), true), 1),
+        vec![container_loosened(&["element"])],
+        false,
+    )]
+    #[case::nested_array_nullability_tightened(
+        required("matrix", array(array(DataType::INTEGER, false), true), 1),
+        required("matrix", array(array(DataType::INTEGER, false), false), 1),
+        vec![container_tightened(&["element"])],
+        true,
+    )]
+    #[case::nested_array_inner_nullability_loosened(
+        required("matrix", array(array(DataType::INTEGER, false), false), 1),
+        required("matrix", array(array(DataType::INTEGER, true), false), 1),
+        vec![container_loosened(&["element", "element"])],
+        false,
+    )]
+    #[case::nested_array_inner_nullability_tightened(
+        required("matrix", array(array(DataType::INTEGER, true), false), 1),
+        required("matrix", array(array(DataType::INTEGER, false), false), 1),
+        vec![container_tightened(&["element", "element"])],
+        true,
+    )]
+    #[case::array_nullability_loosened(
+        required("items", array(DataType::STRING, false), 1),
+        required("items", array(DataType::STRING, true), 1),
+        vec![container_loosened(&["element"])],
+        false,
+    )]
+    #[case::array_nullability_tightened(
+        required("items", array(DataType::STRING, true), 1),
+        required("items", array(DataType::STRING, false), 1),
+        vec![container_tightened(&["element"])],
+        true,
+    )]
+    #[case::array_struct_element_nullability_loosened(
+        required("items", array(schema! { (required("name", DataType::STRING, 2)) }, false), 1),
+        required("items", array(schema! { (required("name", DataType::STRING, 2)) }, true), 1),
+        vec![container_loosened(&["element"])],
+        false,
+    )]
+    #[case::array_struct_element_nullability_tightened(
+        required("items", array(schema! { (required("name", DataType::STRING, 2)) }, true), 1),
+        required("items", array(schema! { (required("name", DataType::STRING, 2)) }, false), 1),
+        vec![container_tightened(&["element"])],
+        true,
+    )]
+    #[case::map_nullability_loosened(
+        required("lookup", map(DataType::STRING, DataType::INTEGER, false), 1),
+        required("lookup", map(DataType::STRING, DataType::INTEGER, true), 1),
+        vec![container_loosened(&["value"])],
+        false,
+    )]
+    #[case::map_nullability_tightened(
+        required("lookup", map(DataType::STRING, DataType::INTEGER, true), 1),
+        required("lookup", map(DataType::STRING, DataType::INTEGER, false), 1),
+        vec![container_tightened(&["value"])],
+        true,
+    )]
+    #[case::array_combined_nullability_and_type_change(
+        required("items", array(DataType::STRING, false), 1),
+        required("items", array(DataType::INTEGER, true), 1),
+        vec![
+            type_changed(&["element"], DataType::STRING, DataType::INTEGER),
+            container_loosened(&["element"]),
+        ],
+        true,
+    )]
+    #[case::actual_struct_type_change_still_reported(
+        required("data", DataType::STRING, 1),
+        required("data", schema! { (required("nested", DataType::STRING, 2)) }, 1),
+        vec![type_changed(
+            &[],
+            DataType::STRING,
+            schema! { (required("nested", DataType::STRING, 2)) },
+        )],
+        true,
+    )]
     #[case::variant_field_is_one_type_change(
         field("v", int_struct("x", 2), 1),
         field("v", DataType::unshredded_variant(), 1),
@@ -3415,6 +1188,363 @@ mod tests {
     }
 
     #[rstest]
+    #[case::ancestor_filtering_added_struct(
+        schema! { (required("id", DataType::LONG, 1)) },
+        schema! { (required("id", DataType::LONG, 1)), (user_with_address()) },
+        expect(&["user"], &[], vec![], true),
+    )]
+    #[case::ancestor_filtering_removed_struct(
+        schema! { (required("id", DataType::LONG, 1)), (user_with_address()) },
+        schema! { (required("id", DataType::LONG, 1)) },
+        expect(&[], &["user"], vec![], false),
+    )]
+    #[case::array_of_struct_addition_reports_only_ancestor_field(
+        schema! {},
+        schema! {
+            (field("items", array(schema! { (required("name", DataType::STRING, 2)) }, false), 1)),
+        },
+        expect(&["items"], &[], vec![], false),
+    )]
+    #[case::container_with_nested_changes_not_reported_as_type_change(
+        schema! {
+            (required("user", schema! {
+                (required("name", DataType::STRING, 2)),
+                (field("email", DataType::STRING, 3)),
+            }, 1)),
+        },
+        schema! {
+            (required("user", schema! {
+                (required("full_name", DataType::STRING, 2)),
+                (field("email", DataType::STRING, 3)),
+                (field("age", DataType::INTEGER, 4)),
+            }, 1)),
+        },
+        expect(&["user.age"], &[], vec![("user.full_name", vec![Renamed])], false),
+    )]
+    #[case::array_with_struct_element_changes(
+        schema! {
+            (required("items", array(schema! {
+                (required("name", DataType::STRING, 2)),
+            }, true), 1)),
+        },
+        schema! {
+            (required("items", array(schema! {
+                (required("title", DataType::STRING, 2)),
+            }, true), 1)),
+        },
+        expect(&[], &[], vec![("items.element.title", vec![Renamed])], false),
+    )]
+    #[case::ancestor_filtering_with_mixed_changes(
+        schema! {
+            (required("existing", DataType::STRING, 1)),
+            (required("existing_struct", schema! {
+                (required("old_name", DataType::STRING, 3)),
+            }, 2)),
+        },
+        schema! {
+            (field("existing", DataType::STRING, 1)),
+            (field("existing_struct", schema! { (required("new_name", DataType::STRING, 3)) }, 2)),
+            (required("new_struct", schema! {
+                (required("nested_field", DataType::INTEGER, 5)),
+            }, 4)),
+        },
+        expect(
+            &["new_struct"],
+            &[],
+            vec![
+                ("existing", vec![NullabilityLoosened]),
+                ("existing_struct", vec![NullabilityLoosened]),
+                ("existing_struct.new_name", vec![Renamed]),
+            ],
+            true,
+        ),
+    )]
+    #[case::nested_field_rename(
+        schema! { (required("user", schema! { (required("name", DataType::STRING, 2)) }, 1)) },
+        schema! { (required("user", schema! { (required("full_name", DataType::STRING, 2)) }, 1)) },
+        expect(&[], &[], vec![("user.full_name", vec![Renamed])], false),
+    )]
+    #[case::nested_field_added(
+        schema! { (required("user", schema! { (required("name", DataType::STRING, 2)) }, 1)) },
+        schema! {
+            (required("user", schema! {
+                (required("name", DataType::STRING, 2)),
+                (field("age", DataType::INTEGER, 3)),
+            }, 1)),
+        },
+        expect(&["user.age"], &[], vec![], false),
+    )]
+    #[case::deeply_nested_changes(
+        schema! {
+            (required("level1", schema! {
+                (required("level2", schema! {
+                    (required("deep_field", DataType::STRING, 3)),
+                }, 2)),
+            }, 1)),
+        },
+        schema! {
+            (required("level1", schema! {
+                (required("level2", schema! {
+                    (required("very_deep_field", DataType::STRING, 3)),
+                }, 2)),
+            }, 1)),
+        },
+        expect(&[], &[], vec![("level1.level2.very_deep_field", vec![Renamed])], false),
+    )]
+    #[case::mixed_changes(
+        schema! {
+            (required("id", DataType::LONG, 1)),
+            (required("user", schema! {
+                (required("name", DataType::STRING, 3)),
+                (field("email", DataType::STRING, 4)),
+            }, 2)),
+        },
+        schema! {
+            (required("identifier", DataType::LONG, 1)),
+            (required("user", schema! {
+                (required("full_name", DataType::STRING, 3)),
+                (field("age", DataType::INTEGER, 5)),
+            }, 2)),
+            (required("created_at", DataType::TIMESTAMP, 6)),
+        },
+        expect(
+            &["user.age", "created_at"],
+            &["user.email"],
+            vec![("identifier", vec![Renamed]), ("user.full_name", vec![Renamed])],
+            true,
+        ),
+    )]
+    #[case::array_element_struct_field_changes(
+        schema! {
+            (required("items", array(schema! {
+                (required("name", DataType::STRING, 2)),
+                (field("removed_field", DataType::INTEGER, 3)),
+            }, true), 1)),
+        },
+        schema! {
+            (required("items", array(schema! {
+                (required("title", DataType::STRING, 2)),
+                (field("added_field", DataType::STRING, 4)),
+            }, true), 1)),
+        },
+        expect(
+            &["items.element.added_field"],
+            &["items.element.removed_field"],
+            vec![("items.element.title", vec![Renamed])],
+            false,
+        ),
+    )]
+    #[case::map_value_struct_field_changes(
+        schema! {
+            (required("lookup", map(DataType::STRING, schema! {
+                (required("value", DataType::INTEGER, 2)),
+                (field("removed_field", DataType::STRING, 3)),
+            }, true), 1)),
+        },
+        schema! {
+            (required("lookup", map(DataType::STRING, schema! {
+                (required("count", DataType::INTEGER, 2)),
+                (field("added_field", DataType::STRING, 4)),
+            }, true), 1)),
+        },
+        expect(
+            &["lookup.value.added_field"],
+            &["lookup.value.removed_field"],
+            vec![("lookup.value.count", vec![Renamed])],
+            false,
+        ),
+    )]
+    #[case::map_with_struct_key(
+        schema! {
+            (required("lookup", map(schema! {
+                (required("id", DataType::INTEGER, 2)),
+            }, DataType::STRING, true), 1)),
+        },
+        schema! {
+            (required("lookup", map(schema! {
+                (required("identifier", DataType::INTEGER, 2)),
+            }, DataType::STRING, true), 1)),
+        },
+        expect(&[], &[], vec![("lookup.key.identifier", vec![Renamed])], false),
+    )]
+    #[case::nested_struct_in_array_in_struct_field_changes(
+        schema! {
+            (required("data", schema! {
+                (required("items", array(schema! {
+                    (required("inner", schema! {
+                        (required("a", DataType::INTEGER, 3)),
+                        (field("removed", DataType::STRING, 4)),
+                    }, 2)),
+                }, false), 5)),
+            }, 1)),
+        },
+        schema! {
+            (required("data", schema! {
+                (required("items", array(schema! {
+                    (required("inner", schema! {
+                        (required("renamed_a", DataType::INTEGER, 3)),
+                        (field("added", DataType::LONG, 6)),
+                    }, 2)),
+                }, false), 5)),
+            }, 1)),
+        },
+        expect(
+            &["data.items.element.inner.added"],
+            &["data.items.element.inner.removed"],
+            vec![("data.items.element.inner.renamed_a", vec![Renamed])],
+            false,
+        ),
+    )]
+    #[case::nested_map_within_struct_within_map(
+        schema! {
+            (required("lookup", map(DataType::STRING, schema! {
+                (required("nested", map(DataType::INTEGER, schema! {
+                    (required("x", DataType::INTEGER, 3)),
+                }, false), 2)),
+            }, false), 1)),
+        },
+        schema! {
+            (required("lookup", map(DataType::STRING, schema! {
+                (required("nested", map(DataType::INTEGER, schema! {
+                    (required("renamed_x", DataType::INTEGER, 3)),
+                }, false), 2)),
+            }, false), 1)),
+        },
+        expect(&[], &[], vec![("lookup.value.nested.value.renamed_x", vec![Renamed])], false),
+    )]
+    #[case::doubly_nested_array_with_struct_elements(
+        schema! {
+            (required("matrix", array(array(schema! {
+                (required("x", DataType::INTEGER, 2)),
+            }, false), false), 1)),
+        },
+        schema! {
+            (required("matrix", array(array(schema! {
+                (required("renamed_x", DataType::INTEGER, 2)),
+                (field("y", DataType::INTEGER, 3)),
+            }, false), false), 1)),
+        },
+        expect(
+            &["matrix.element.element.y"],
+            &[],
+            vec![("matrix.element.element.renamed_x", vec![Renamed])],
+            false,
+        ),
+    )]
+    #[case::map_with_array_of_struct_key_and_value(
+        schema! {
+            (required("complex_map", map(
+                array(schema! { (required("key_field", DataType::INTEGER, 2)) }, false),
+                array(schema! { (required("value_field", DataType::STRING, 3)) }, false),
+                false,
+            ), 1)),
+        },
+        schema! {
+            (required("complex_map", map(
+                array(schema! { (required("renamed_key_field", DataType::INTEGER, 2)) }, false),
+                array(schema! { (required("renamed_value_field", DataType::STRING, 3)) }, false),
+                false,
+            ), 1)),
+        },
+        expect(
+            &[],
+            &[],
+            vec![
+                ("complex_map.key.element.renamed_key_field", vec![Renamed]),
+                ("complex_map.value.element.renamed_value_field", vec![Renamed]),
+            ],
+            false,
+        ),
+    )]
+    #[case::map_struct_key_nested_map_value(
+        schema! {
+            (required("nested_maps", map(
+                schema! { (required("outer_key", DataType::INTEGER, 2)) },
+                map(
+                    schema! { (required("inner_key", DataType::INTEGER, 3)) },
+                    schema! {
+                        (required("data", DataType::STRING, 4)),
+                        (field("removed", DataType::INTEGER, 5)),
+                    },
+                    false,
+                ),
+                false,
+            ), 1)),
+        },
+        schema! {
+            (required("nested_maps", map(
+                schema! { (required("renamed_outer_key", DataType::INTEGER, 2)) },
+                map(
+                    schema! { (required("renamed_inner_key", DataType::INTEGER, 3)) },
+                    schema! {
+                        (required("renamed_data", DataType::STRING, 4)),
+                        (field("added", DataType::LONG, 6)),
+                    },
+                    false,
+                ),
+                false,
+            ), 1)),
+        },
+        expect(
+            &["nested_maps.value.value.added"],
+            &["nested_maps.value.value.removed"],
+            vec![
+                ("nested_maps.key.renamed_outer_key", vec![Renamed]),
+                ("nested_maps.value.key.renamed_inner_key", vec![Renamed]),
+                ("nested_maps.value.value.renamed_data", vec![Renamed]),
+            ],
+            false,
+        ),
+    )]
+    #[case::deeply_nested_nullability_tightening_is_breaking(
+        schema! {
+            (required("wrapper", array(schema! {
+                (required("items", array(schema! {
+                    (field("value", DataType::INTEGER, 3)),
+                }, false), 2)),
+            }, false), 1)),
+        },
+        schema! {
+            (required("wrapper", array(schema! {
+                (required("items", array(schema! {
+                    (required("value", DataType::INTEGER, 3)),
+                }, false), 2)),
+            }, false), 1)),
+        },
+        expect(
+            &[],
+            &[],
+            vec![("wrapper.element.items.element.value", vec![NullabilityTightened])],
+            true,
+        ),
+    )]
+    #[case::deeply_nested_container_nullability_tightening_is_breaking(
+        schema! {
+            (required("wrapper", array(schema! {
+                (required("items", array(schema! {
+                    (required("value", DataType::INTEGER, 3)),
+                }, true), 2)),
+            }, false), 1)),
+        },
+        schema! {
+            (required("wrapper", array(schema! {
+                (required("items", array(schema! {
+                    (required("value", DataType::INTEGER, 3)),
+                }, false), 2)),
+            }, false), 1)),
+        },
+        expect(
+            &[],
+            &[],
+            vec![("wrapper.element.items", vec![container_tightened(&["element"])])],
+            true,
+        ),
+    )]
+    #[case::renaming_a_parent_does_not_move_its_fields(
+        schema! { (create_field_with_id("s", xy_struct(("x", 2), ("y", 3)), true, 1)) },
+        schema! { (create_field_with_id("renamed", xy_struct(("x", 2), ("y", 3)), true, 1)) },
+        expect(&[], &[], vec![("renamed", vec![Renamed])], false),
+    )]
     #[case::type_changes_of_nested_fields_belong_to_the_nested_field(
         schema! {
             (field("a", array(schema! {
@@ -3451,7 +1581,6 @@ mod tests {
             true,
         ),
     )]
-
     fn test_changes_to_nested_fields(
         #[case] before: StructType,
         #[case] after: StructType,
@@ -3466,9 +1595,401 @@ mod tests {
         assert_diff(&diff, &expected);
     }
 
+    #[rstest]
+    #[case::added_and_dropped_fields(
+        schema! { nullable "a": INTEGER, nullable "b": STRING },
+        schema! { nullable "a": INTEGER, not_null "c": STRING },
+        expect(&["c"], &["b"], vec![], true),
+    )]
+    #[case::a_rename_is_a_drop_and_an_add_other_name(
+        schema! { nullable "a": INTEGER },
+        schema! { nullable "renamed": INTEGER },
+        expect(&["renamed"], &["a"], vec![], false),
+    )]
+    #[case::a_rename_is_a_drop_and_an_add_other_case(
+        schema! { nullable "a": INTEGER },
+        schema! { nullable "A": INTEGER },
+        expect(&["A"], &["a"], vec![], false),
+    )]
+    #[case::type_and_nullability_changes(
+        schema! { not_null "a": INTEGER, nullable "b": INTEGER },
+        schema! { nullable "a": LONG, not_null "b": INTEGER },
+        expect(
+            &[],
+            &[],
+            vec![
+                (
+                    "a",
+                    vec![
+                        NullabilityLoosened,
+                        type_changed(&[], DataType::INTEGER, DataType::LONG),
+                    ],
+                ),
+                ("b", vec![NullabilityTightened]),
+            ],
+            true,
+        ),
+    )]
+    #[case::nested_struct_is_compared_field_by_field(
+        schema! { nullable "s": { nullable "x": INTEGER, nullable "y": INTEGER } },
+        schema! { nullable "s": { nullable "x": LONG, nullable "z": INTEGER } },
+        expect(
+            &["s.z"],
+            &["s.y"],
+            vec![("s.x", vec![type_changed(&[], DataType::INTEGER, DataType::LONG)])],
+            true,
+        ),
+    )]
+    #[case::array_and_map_positions(
+        StructType::try_new([
+            StructField::nullable("list", array(schema! { nullable "x": INTEGER }, true)),
+            StructField::nullable(
+                "map",
+                map(schema! { nullable "k": INTEGER }, schema! { nullable "v": INTEGER }, true),
+            ),
+        ])
+        .unwrap(),
+        StructType::try_new([
+            StructField::nullable(
+                "list",
+                array(schema! { nullable "x": INTEGER, nullable "y": INTEGER }, true),
+            ),
+            StructField::nullable(
+                "map",
+                map(schema! { nullable "k": LONG }, schema! { nullable "w": INTEGER }, true),
+            ),
+        ])
+        .unwrap(),
+        expect(
+            &["list.element.y", "map.value.w"],
+            &["map.value.v"],
+            vec![("map.key.k", vec![type_changed(&[], DataType::INTEGER, DataType::LONG)])],
+            true,
+        ),
+    )]
+    fn test_changes_without_column_mapping(
+        #[case] before: StructType,
+        #[case] after: StructType,
+        #[case] expected: Expected,
+    ) {
+        // GIVEN: two schemas without column mapping
+        // WHEN: the schemas are compared, matching fields by name
+        let diff = diff_without_column_mapping(&before, &after);
+
+        // THEN: a rename is a drop and an add, and the other changes are as with column mapping
+        assert_diff(&diff, &expected);
+    }
+
+    #[test]
+    fn test_top_level_and_nested_change_filters() {
+        // Test that top_level_changes and nested_changes correctly filter by path depth.
+        // This test manually constructs a SchemaDiff to exercise the filtering logic.
+
+        let top_level_field = create_field_with_id("name", DataType::STRING, false, 1);
+        let nested_field = create_field_with_id("street", DataType::STRING, false, 2);
+        let deeply_nested_field = create_field_with_id("city", DataType::STRING, false, 3);
+
+        // Create a diff with mixed top-level and nested changes
+        let diff = SchemaDiff {
+            added_fields: vec![
+                UnmatchedField {
+                    field: top_level_field.clone(),
+                    after_path: column_name!("name"), // Top-level (depth 1)
+                    before_path: column_name!("name"),
+                },
+                UnmatchedField {
+                    field: nested_field.clone(),
+                    after_path: column_name!("address.street"), // Nested (depth 2)
+                    before_path: column_name!("address.street"),
+                },
+            ],
+            removed_fields: vec![UnmatchedField {
+                field: deeply_nested_field.clone(),
+                after_path: column_name!("user.address.city"), // Deeply nested (depth 3)
+                before_path: column_name!("user.address.city"),
+            }],
+            updated_fields: vec![],
+            breaking_changes: false,
+        };
+
+        // Test top_level_changes - should only return depth 1 fields
+        let (top_added, top_removed, top_updated) = diff.top_level_changes();
+        assert_eq!(top_added.len(), 1);
+        assert_eq!(top_added[0].after_path, column_name!("name"));
+        assert_eq!(top_removed.len(), 0);
+        assert_eq!(top_updated.len(), 0);
+
+        // Test nested_changes - should only return depth > 1 fields
+        let (nested_added, nested_removed, nested_updated) = diff.nested_changes();
+        assert_eq!(nested_added.len(), 1);
+        assert_eq!(nested_added[0].after_path, column_name!("address.street"));
+        assert_eq!(nested_removed.len(), 1);
+        assert_eq!(
+            nested_removed[0].before_path,
+            column_name!("user.address.city")
+        );
+        assert_eq!(nested_updated.len(), 0);
+    }
+
+    #[test]
+    fn test_top_level_vs_nested_filtering() {
+        let before = schema! {
+            (create_field_with_id("top_field", DataType::STRING, false, 1)),
+            (create_field_with_id(
+                "user",
+                schema! {
+                    (create_field_with_id("name", DataType::STRING, false, 3)),
+                },
+                false,
+                2,
+            )),
+        };
+
+        let after = schema! {
+            // Renamed top-level
+            (create_field_with_id("renamed_top", DataType::STRING, false, 1)),
+            (create_field_with_id(
+                "user",
+                schema! {
+                    // Renamed nested
+                    (create_field_with_id("full_name", DataType::STRING, false, 3)),
+                    // Added nested
+                    (create_field_with_id("age", DataType::INTEGER, true, 4)),
+                },
+                false,
+                2,
+            )),
+        };
+
+        let diff = diff_in_id_mode(&before, &after).unwrap();
+
+        let (top_added, _, top_updated) = diff.top_level_changes();
+        let (nested_added, _, nested_updated) = diff.nested_changes();
+
+        assert_eq!(top_added.len(), 0);
+        assert_eq!(top_updated.len(), 1);
+        assert_eq!(top_updated[0].after_path, column_name!("renamed_top"));
+
+        assert_eq!(nested_added.len(), 1);
+        assert_eq!(nested_added[0].after_path, column_name!("user.age"));
+        assert_eq!(nested_updated.len(), 1);
+        assert_eq!(nested_updated[0].after_path, column_name!("user.full_name"));
+    }
+
+    fn paths(changes: &[UnmatchedField]) -> HashSet<ColumnName> {
+        changes
+            .iter()
+            .map(|change| change.after_path.clone())
+            .collect()
+    }
+
     fn int_struct(name: &str, id: i64) -> StructType {
         schema! { (create_field_with_id(name, DataType::INTEGER, true, id)) }
     }
+
+    #[rstest]
+    #[case::between_parents(
+        schema! {
+            (create_field_with_id("s1", int_struct("x", 3), true, 1)),
+            (create_field_with_id("s2", int_struct("y", 4), true, 2)),
+        },
+        schema! {
+            (create_field_with_id("s1", int_struct("y", 4), true, 1)),
+            (create_field_with_id("s2", int_struct("x", 3), true, 2)),
+        },
+        expect(&["s1.y", "s2.x"], &["s1.x", "s2.y"], vec![], false),
+    )]
+    #[case::into_added_struct(
+        schema! { (create_field_with_id("x", DataType::INTEGER, true, 1)) },
+        schema! { (create_field_with_id("s", int_struct("x", 1), true, 2)) },
+        expect(&["s"], &["x"], vec![], false),
+    )]
+    #[case::out_of_removed_struct(
+        schema! { (create_field_with_id("s", int_struct("x", 2), true, 1)) },
+        schema! { (create_field_with_id("x", DataType::INTEGER, true, 2)) },
+        expect(&["x"], &["s"], vec![], false),
+    )]
+    #[case::into_array_element(
+        schema! { (create_field_with_id("c", int_struct("x", 2), true, 1)) },
+        schema! {
+            (create_field_with_id("c", ArrayType::new(int_struct("x", 2), true), true, 1)),
+        },
+        expect(
+            &[],
+            &[],
+            vec![(
+                "c",
+                vec![type_changed(
+                    &[],
+                    int_struct("x", 2),
+                    ArrayType::new(int_struct("x", 2), true),
+                )],
+            )],
+            true,
+        ),
+    )]
+    #[case::swapped_between_map_key_and_value(
+        schema! {
+            (create_field_with_id(
+                "m",
+                MapType::new(int_struct("a", 2), int_struct("b", 3), true),
+                true,
+                1,
+            )),
+        },
+        schema! {
+            (create_field_with_id(
+                "m",
+                MapType::new(int_struct("b", 3), int_struct("a", 2), true),
+                true,
+                1,
+            )),
+        },
+        expect(&["m.key.b", "m.value.a"], &["m.key.a", "m.value.b"], vec![], false),
+    )]
+    #[case::with_its_subtree_into_added_struct(
+        // `y` stays under `x`, and `z` is added under `x`.
+        schema! {
+            (create_field_with_id("x", int_struct("y", 5), true, 1)),
+        },
+        schema! {
+            (create_field_with_id("s", schema! {
+                (create_field_with_id("x", schema! {
+                    (create_field_with_id("y", DataType::INTEGER, true, 5)),
+                    (create_field_with_id("z", DataType::INTEGER, true, 4)),
+                }, true, 1)),
+            }, true, 2)),
+        },
+        expect(&["s"], &["x"], vec![], false),
+    )]
+    #[case::with_its_subtree_out_of_removed_struct(
+        // `y` stays under `x`, and `z` is removed from `x`.
+        schema! {
+            (create_field_with_id("s", schema! {
+                (create_field_with_id("x", schema! {
+                    (create_field_with_id("y", DataType::INTEGER, true, 5)),
+                    (create_field_with_id("z", DataType::INTEGER, true, 4)),
+                }, true, 2)),
+            }, true, 1)),
+        },
+        schema! {
+            (create_field_with_id("x", int_struct("y", 5), true, 2)),
+        },
+        expect(&["x"], &["s"], vec![], false),
+    )]
+    #[case::struct_moved_into_another_struct(
+        // `s` and its child `x` keep their IDs; `s` moves into `t`, and `x` stays inside `s`.
+        schema! {
+            (create_field_with_id("s", int_struct("x", 2), true, 1)),
+            (create_field_with_id("t", schema! {}, true, 3)),
+        },
+        schema! {
+            (create_field_with_id("t", schema! {
+                (create_field_with_id("s", int_struct("x", 2), true, 1)),
+            }, true, 3)),
+        },
+        expect(&["t.s"], &["s"], vec![], false),
+    )]
+    fn test_a_field_under_another_parent_is_removed_and_added(
+        #[case] before: StructType,
+        #[case] after: StructType,
+        #[case] expected: Expected,
+        #[values(ColumnMappingMode::Name, ColumnMappingMode::Id)] mode: ColumnMappingMode,
+    ) {
+        // GIVEN: schemas in which a column mapping ID is under a different parent after the change
+        // WHEN: the schemas are compared
+        let diff = SchemaDiff::try_new(&before, mode, &after, mode).unwrap();
+
+        // THEN: the field keeps no identity across parents: it is removed and added with its
+        // subtree
+        assert_diff(&diff, &expected);
+    }
+
+    fn updates_by_path(diff: &SchemaDiff) -> HashMap<ColumnName, Vec<FieldChangeKind>> {
+        diff.updated_fields
+            .iter()
+            .map(|u| (u.after_path.clone(), u.changes.clone()))
+            .collect()
+    }
+
+    fn xy_struct(first: (&str, i64), second: (&str, i64)) -> StructType {
+        schema! {
+            (create_field_with_id(first.0, DataType::INTEGER, true, first.1)),
+            (create_field_with_id(second.0, DataType::INTEGER, true, second.1)),
+        }
+    }
+
+    #[rstest]
+    fn test_a_parent_with_a_new_id_is_replaced_while_its_child_keeps_its_own(
+        #[values(ColumnMappingMode::Name, ColumnMappingMode::Id)] mode: ColumnMappingMode,
+    ) {
+        // GIVEN: an overwrite, as Delta Spark writes it, that gives `s` a new ID and physical
+        // name because `s.y` changes its type, while `s.x` keeps its ID and physical name
+        let before = schema! {
+            (field("s", schema! {
+                (field("x", DataType::INTEGER, 2)),
+                (field("y", DataType::INTEGER, 3)),
+            }, 1)),
+        };
+        let after = schema! {
+            (field("s", schema! {
+                (field("x", DataType::INTEGER, 2)),
+                (field("y", DataType::STRING, 5)),
+            }, 4)),
+        };
+
+        // WHEN: the schemas are compared
+        let diff = SchemaDiff::try_new(&before, mode, &after, mode).unwrap();
+
+        // THEN: `s` is removed and added, with `s.x` inside both, and nothing else changes
+        assert_diff(&diff, &expect(&["s"], &["s"], vec![], false));
+    }
+
+    #[rstest]
+    #[case::top_level(xy_struct(("x", 1), ("y", 2)), xy_struct(("y", 2), ("x", 1)))]
+    #[case::nested_struct(
+        schema! { (create_field_with_id("s", xy_struct(("x", 2), ("y", 3)), true, 1)) },
+        schema! { (create_field_with_id("s", xy_struct(("y", 3), ("x", 2)), true, 1)) }
+    )]
+    #[case::array_element(
+        schema! {
+            (field("a", array(xy_struct(("x", 2), ("y", 3)), true), 1)),
+        },
+        schema! {
+            (field("a", array(xy_struct(("y", 3), ("x", 2)), true), 1)),
+        }
+    )]
+    #[case::map_value(
+        schema! {
+            (create_field_with_id(
+                "m",
+                MapType::new(DataType::STRING, xy_struct(("x", 2), ("y", 3)), true),
+                true,
+                1,
+            )),
+        },
+        schema! {
+            (create_field_with_id(
+                "m",
+                MapType::new(DataType::STRING, xy_struct(("y", 3), ("x", 2)), true),
+                true,
+                1,
+            )),
+        }
+    )]
+    fn test_reordering_fields_in_the_same_struct_is_not_a_move(
+        #[case] before: StructType,
+        #[case] after: StructType,
+    ) {
+        // GIVEN: two schemas with the same fields in a different order
+        // WHEN: the schemas are compared
+        let diff = diff_in_id_mode(&before, &after).unwrap();
+
+        // THEN: the diff is empty
+        assert!(diff.is_empty(), "unexpected changes: {diff:?}");
+    }
+
+    // === Matching by physical name in each column mapping mode ===
 
     /// A field in `name` mode whose physical name is `physical`.
     fn stored_as(name: &str, data_type: impl Into<DataType>, physical: &str) -> StructField {
@@ -3489,10 +2010,154 @@ mod tests {
             .add_metadata([("delta.columnMapping.id", MetadataValue::Number(id))])
     }
 
-    /// A field with a column mapping ID and no physical name.
-    fn with_only_id(name: &str, id: i64) -> StructField {
-        StructField::nullable(name, DataType::INTEGER)
+    /// A field with a column mapping ID whose physical name is its name.
+    fn stored_under_its_name(name: &str, data_type: impl Into<DataType>, id: i64) -> StructField {
+        stored_as(name, data_type, name)
             .add_metadata([("delta.columnMapping.id", MetadataValue::Number(id))])
+    }
+
+    fn columns(paths: &[&str]) -> Vec<ColumnName> {
+        paths.iter().map(|path| path.parse().unwrap()).collect()
+    }
+
+    fn ordered_paths(changes: &[UnmatchedField]) -> Vec<ColumnName> {
+        changes
+            .iter()
+            .map(|change| change.after_path.clone())
+            .collect()
+    }
+
+    fn diff_without_column_mapping(before: &StructType, after: &StructType) -> SchemaDiff {
+        SchemaDiff::try_new(
+            before,
+            ColumnMappingMode::None,
+            after,
+            ColumnMappingMode::None,
+        )
+        .unwrap()
+    }
+
+    #[rstest]
+    #[case::kept_name(mapped_as("a", DataType::INTEGER, 1, "a"), &[], &[], &[])]
+    #[case::renamed(mapped_as("b", DataType::INTEGER, 1, "a"), &[], &[], &["b"])]
+    #[case::replaced(mapped_as("a", DataType::INTEGER, 1, "col-1"), &["a"], &["a"], &[])]
+    fn test_turning_on_name_mode_keeps_fields_stored_under_their_names(
+        #[case] after_field: StructField,
+        #[case] removed: &[&str],
+        #[case] added: &[&str],
+        #[case] renamed: &[&str],
+    ) {
+        // GIVEN: a field without column mapping and its version after `name` mode is turned on
+        let before = schema! { nullable "a": INTEGER };
+        let after = StructType::try_new([after_field]).unwrap();
+
+        // WHEN: the schemas are compared
+        let diff = SchemaDiff::try_new(
+            &before,
+            ColumnMappingMode::None,
+            &after,
+            ColumnMappingMode::Name,
+        )
+        .unwrap();
+
+        // THEN: the name before is matched with the physical name after. The column mapping
+        // annotations are not a metadata change.
+        assert_eq!(ordered_paths(&diff.removed_fields), columns(removed));
+        assert_eq!(ordered_paths(&diff.added_fields), columns(added));
+        let expected_updates: HashMap<_, _> = renamed
+            .iter()
+            .map(|name| (ColumnName::new([*name]), vec![FieldChangeKind::Renamed]))
+            .collect();
+        assert_eq!(updates_by_path(&diff), expected_updates);
+    }
+
+    #[rstest]
+    #[case::none_to_none(ColumnMappingMode::None, ColumnMappingMode::None, true)]
+    #[case::name_to_name(ColumnMappingMode::Name, ColumnMappingMode::Name, true)]
+    #[case::id_to_id(ColumnMappingMode::Id, ColumnMappingMode::Id, true)]
+    #[case::none_to_name(ColumnMappingMode::None, ColumnMappingMode::Name, true)]
+    #[case::none_to_id(ColumnMappingMode::None, ColumnMappingMode::Id, false)]
+    #[case::name_to_none(ColumnMappingMode::Name, ColumnMappingMode::None, false)]
+    #[case::name_to_id(ColumnMappingMode::Name, ColumnMappingMode::Id, false)]
+    #[case::id_to_none(ColumnMappingMode::Id, ColumnMappingMode::None, false)]
+    #[case::id_to_name(ColumnMappingMode::Id, ColumnMappingMode::Name, false)]
+    fn test_mode_pairs_that_do_not_keep_field_identity_replace_every_top_level_field(
+        #[case] before_mode: ColumnMappingMode,
+        #[case] after_mode: ColumnMappingMode,
+        #[case] keeps_field_identity: bool,
+    ) {
+        // GIVEN: the same schema on both sides, with physical names equal to the names, so that
+        // the stored keys are the same in every mode
+        let schema = schema! {
+            (stored_under_its_name("a", DataType::INTEGER, 1)),
+            (stored_under_its_name("s", schema! {
+                (stored_under_its_name("x", DataType::INTEGER, 3)),
+            }, 2)),
+        };
+
+        // WHEN: the schemas are compared under a pair of modes
+        let diff = SchemaDiff::try_new(&schema, before_mode, &schema, after_mode).unwrap();
+
+        // THEN: the pairs that keep field identity see no change; every other pair removes and
+        // adds every top-level field, in schema order, and has no updates
+        if keeps_field_identity {
+            assert!(diff.is_empty(), "{diff:?}");
+        } else {
+            assert_eq!(ordered_paths(&diff.removed_fields), columns(&["a", "s"]));
+            assert_eq!(ordered_paths(&diff.added_fields), columns(&["a", "s"]));
+            assert!(diff.updated_fields.is_empty());
+        }
+    }
+
+    #[rstest]
+    #[case::name_to_id(ColumnMappingMode::Name, ColumnMappingMode::Id)]
+    #[case::id_to_none(ColumnMappingMode::Id, ColumnMappingMode::None)]
+    fn test_replacing_every_field_is_breaking_only_for_a_required_field_after(
+        #[case] before_mode: ColumnMappingMode,
+        #[case] after_mode: ColumnMappingMode,
+        #[values(true, false)] after_nullable: bool,
+    ) {
+        // GIVEN: a required field before, and the same field, required or not, after a mode
+        // change that replaces every field
+        let before = schema! { (create_field_with_id("a", DataType::INTEGER, false, 1)) };
+        let after = schema! { (create_field_with_id("a", DataType::INTEGER, after_nullable, 1)) };
+
+        // WHEN: the schemas are diffed
+        let diff = SchemaDiff::try_new(&before, before_mode, &after, after_mode).unwrap();
+
+        // THEN: only the added field decides whether the diff is breaking
+        assert_eq!(diff.has_breaking_changes(), !after_nullable);
+    }
+
+    #[rstest]
+    fn test_column_mapping_matches_by_physical_name(
+        #[values(ColumnMappingMode::Name, ColumnMappingMode::Id)] mode: ColumnMappingMode,
+    ) {
+        // GIVEN: `a` and `b` swap names, and `c` is dropped and added back under its name
+        let before = schema! {
+            (create_field_with_id("a", DataType::INTEGER, true, 1)),
+            (create_field_with_id("b", DataType::INTEGER, true, 2)),
+            (create_field_with_id("c", DataType::INTEGER, true, 3)),
+        };
+        let after = schema! {
+            (create_field_with_id("b", DataType::INTEGER, true, 1)),
+            (create_field_with_id("a", DataType::INTEGER, true, 2)),
+            (create_field_with_id("c", DataType::INTEGER, true, 4)),
+        };
+
+        // WHEN: the schemas are compared
+        let diff = SchemaDiff::try_new(&before, mode, &after, mode).unwrap();
+
+        // THEN: the swapped fields are renames, and `c` is removed and added
+        assert_eq!(
+            updates_by_path(&diff),
+            HashMap::from([
+                (column_name!("b"), vec![FieldChangeKind::Renamed]),
+                (column_name!("a"), vec![FieldChangeKind::Renamed]),
+            ])
+        );
+        assert_eq!(ordered_paths(&diff.removed_fields), columns(&["c"]));
+        assert_eq!(ordered_paths(&diff.added_fields), columns(&["c"]));
     }
 
     /// A struct field `name` with ID `id` stored as `col-s`, whose fields are stored as `col-dup`
@@ -3550,122 +2215,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::added_field_without_an_id(
-        schema! { (create_field_with_id("a", DataType::INTEGER, true, 1)) },
-        schema! {
-            (create_field_with_id("a", DataType::INTEGER, true, 1)),
-            (stored_as("b", DataType::INTEGER, "col_2")),
-        },
-        SchemaSide::After,
-        "field 'b' lacks the delta.columnMapping.id annotation",
-    )]
-    #[case::field_without_an_id_inside_a_removed_struct(
-        schema! {
-            (field("s", schema! { (stored_as("x", DataType::INTEGER, "col_3")) }, 2)),
-        },
-        schema! {},
-        SchemaSide::Before,
-        "lacks the delta.columnMapping.id annotation",
-    )]
-    #[case::added_field_without_a_physical_name(
-        schema! { (create_field_with_id("s", int_struct("x", 2), true, 1)) },
-        schema! {
-            (create_field_with_id("s", schema! {
-                (create_field_with_id("x", DataType::INTEGER, true, 2)),
-                (with_only_id("y", 3)),
-            }, true, 1)),
-        },
-        SchemaSide::After,
-        "lacks the delta.columnMapping.physicalName annotation",
-    )]
-    #[case::field_without_a_physical_name_inside_an_added_struct(
-        schema! {},
-        schema! { (create_field_with_id("s", schema! { (with_only_id("x", 2)) }, true, 1)) },
-        SchemaSide::After,
-        "lacks the delta.columnMapping.physicalName annotation",
-    )]
-    #[case::field_without_a_physical_name_inside_an_array_element(
-        schema! { (field("a", array(int_struct("x", 2), true), 1)) },
-        schema! { (field("a", array(schema! { (with_only_id("x", 2)) }, true), 1)) },
-        SchemaSide::After,
-        "lacks the delta.columnMapping.physicalName annotation",
-    )]
-    #[case::field_without_an_id_inside_a_map_value(
-        schema! {
-            (field("m", map(DataType::STRING, schema! {
-                (stored_as("v", DataType::INTEGER, "col_2")),
-            }, true), 1)),
-        },
-        schema! { (field("m", map(DataType::STRING, int_struct("v", 2), true), 1)) },
-        SchemaSide::Before,
-        "lacks the delta.columnMapping.id annotation",
-    )]
-    #[case::removed_field_without_a_physical_name(
-        schema! { (with_only_id("a", 1)) },
-        schema! {},
-        SchemaSide::Before,
-        "field 'a' lacks the delta.columnMapping.physicalName annotation",
-    )]
-    #[case::duplicate_id_after(
-        schema! { (create_field_with_id("a", DataType::INTEGER, true, 1)) },
-        schema! {
-            (create_field_with_id("a", DataType::INTEGER, true, 1)),
-            (mapped_as("b", DataType::INTEGER, 1, "col_b")),
-        },
-        SchemaSide::After,
-        "Duplicate column mapping ID 1",
-    )]
-    #[case::both_invalid_reports_the_schema_before(
-        schema! { (with_only_id("a", 1)) },
-        schema! { (with_only_id("b", 2)) },
-        SchemaSide::Before,
-        "field 'a' lacks the delta.columnMapping.physicalName annotation",
-    )]
-    fn test_a_schema_that_is_invalid_for_its_mode_is_an_error(
-        #[case] before: StructType,
-        #[case] after: StructType,
-        #[case] side: SchemaSide,
-        #[case] message: &str,
-        #[values(ColumnMappingMode::Name, ColumnMappingMode::Id)] mode: ColumnMappingMode,
-    ) {
-        // GIVEN: a schema in which a field lacks its field ID or physical name, or a field ID
-        // occurs twice, even in a field that exists in that schema only
-        // WHEN: the schemas are compared
-        let result = SchemaDiff::try_new(&before, mode, &after, mode);
-
-        // THEN: the validator rejects that schema
-        assert_invalid_schema(result, side, message);
-    }
-
-    #[test]
-    fn test_a_field_without_a_field_id_is_matched_by_its_name() {
-        // GIVEN: an added field with a malformed `delta.metadataSpec`, which exempts it from the
-        // column mapping validation, and without a field ID or physical name
-        let lost = StructField::nullable("lost", DataType::INTEGER)
-            .add_metadata([("delta.metadataSpec", MetadataValue::Boolean(false))]);
-        let before = schema! { (create_field_with_id("a", DataType::INTEGER, true, 1)) };
-        let after = schema! { (create_field_with_id("a", DataType::INTEGER, true, 1)), (lost) };
-
-        // WHEN: the schemas are diffed
-        let diff = diff_in_id_mode(&before, &after).unwrap();
-
-        // THEN: the field is stored under its name and is an added field instead of being left
-        // out of the diff
-        assert_diff(&diff, &expect(&["lost"], &[], vec![], false));
-    }
-
-    fn columns(paths: &[&str]) -> Vec<ColumnName> {
-        paths.iter().map(|path| path.parse().unwrap()).collect()
-    }
-
-    fn ordered_paths(changes: &[UnmatchedField]) -> Vec<ColumnName> {
-        changes
-            .iter()
-            .map(|change| change.after_path.clone())
-            .collect()
-    }
-
-    #[rstest]
     #[case::unknown_column_mapping_key("delta.columnMapping.someFutureKey", false)]
     #[case::parquet_field_id(ColumnMetadataKey::ParquetFieldId.as_ref(), false)]
     #[case::parquet_field_nested_ids(ColumnMetadataKey::ParquetFieldNestedIds.as_ref(), false)]
@@ -3693,6 +2242,8 @@ mod tests {
         };
         assert_eq!(updates_by_path(&diff), expected);
     }
+
+    // === Paths, order, and located changes ===
 
     #[test]
     fn test_paths_under_a_renamed_ancestor_use_the_names_from_before_and_after() {
@@ -3767,90 +2318,189 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_result_lists_follow_the_documented_order() {
+        // GIVEN: matched structs in a different order, with removed and added fields at two
+        // levels, and a renamed struct with a renamed field
+        let before = schema! {
+            nullable "gone1": INTEGER,
+            nullable "s": { nullable "x": INTEGER, nullable "s_gone": INTEGER },
+            nullable "t": { nullable "y": INTEGER },
+            nullable "gone2": INTEGER,
+        };
+        let after = schema! {
+            nullable "t": { nullable "y": INTEGER, nullable "t_new": INTEGER },
+            nullable "new": INTEGER,
+            nullable "s": { nullable "s_new": INTEGER, nullable "x": INTEGER },
+        };
+        let renamed_before = schema! {
+            (create_field_with_id("r", int_struct("x", 2), true, 1)),
+        };
+        let renamed_after = schema! {
+            (create_field_with_id("renamed", int_struct("y", 2), true, 1)),
+        };
+
+        // WHEN: the schemas are compared
+        let diff = diff_without_column_mapping(&before, &after);
+        let renamed = diff_in_id_mode(&renamed_before, &renamed_after).unwrap();
+
+        // THEN: removed fields are in the depth-first order of the original schema. Added fields
+        // of one struct are in the order of the new schema, and structs are visited in the order
+        // of the original schema, so `s_new` comes before `t_new` and both come before the
+        // top-level `new`. An update comes before the updates of its nested fields.
+        assert_eq!(
+            ordered_paths(&diff.removed_fields),
+            columns(&["gone1", "s.s_gone", "gone2"])
+        );
+        assert_eq!(
+            ordered_paths(&diff.added_fields),
+            columns(&["s.s_new", "t.t_new", "new"])
+        );
+        let updates: Vec<_> = renamed
+            .updated_fields
+            .iter()
+            .map(|u| u.after_path.clone())
+            .collect();
+        assert_eq!(updates, columns(&["renamed", "renamed.y"]));
+    }
+
+    // === Column mapping invariants ===
+
+    const MODES_WITH_IDS: [ColumnMappingMode; 2] = [ColumnMappingMode::Name, ColumnMappingMode::Id];
+
+    /// A field with a column mapping ID and no physical name.
+    fn with_only_id(name: &str, id: i64) -> StructField {
+        StructField::nullable(name, DataType::INTEGER)
+            .add_metadata([("delta.columnMapping.id", MetadataValue::Number(id))])
+    }
+
+    /// A non-nullable STRING field with a column mapping ID and no physical name.
+    fn with_only_id_required(name: &str, id: i64) -> StructField {
+        StructField::not_null(name, DataType::STRING)
+            .add_metadata([("delta.columnMapping.id", MetadataValue::Number(id))])
+    }
+
     #[rstest]
-    #[case::struct_moved_into_another_struct(
-        // `s` and its child `x` keep their IDs; `s` moves into `t`, and `x` stays inside `s`.
+    #[case::added_field_without_an_id(
+        schema! { (create_field_with_id("a", DataType::INTEGER, true, 1)) },
         schema! {
-            (create_field_with_id("s", int_struct("x", 2), true, 1)),
-            (create_field_with_id("t", schema! {}, true, 3)),
+            (create_field_with_id("a", DataType::INTEGER, true, 1)),
+            (stored_as("b", DataType::INTEGER, "col_2")),
         },
-        schema! {
-            (create_field_with_id("t", schema! {
-                (create_field_with_id("s", int_struct("x", 2), true, 1)),
-            }, true, 3)),
-        },
-        expect(&["t.s"], &["s"], vec![], false),
+        SchemaSide::After,
+        "field 'b' lacks the delta.columnMapping.id annotation",
     )]
-    fn test_a_field_under_another_parent_is_removed_and_added(
+    #[case::field_without_an_id_inside_a_removed_struct(
+        schema! {
+            (field("s", schema! { (stored_as("x", DataType::INTEGER, "col_3")) }, 2)),
+        },
+        schema! {},
+        SchemaSide::Before,
+        "lacks the delta.columnMapping.id annotation",
+    )]
+    #[case::added_field_without_a_physical_name(
+        schema! { (create_field_with_id("s", int_struct("x", 2), true, 1)) },
+        schema! {
+            (create_field_with_id("s", schema! {
+                (create_field_with_id("x", DataType::INTEGER, true, 2)),
+                (with_only_id("y", 3)),
+            }, true, 1)),
+        },
+        SchemaSide::After,
+        "lacks the delta.columnMapping.physicalName annotation",
+    )]
+    #[case::field_without_a_physical_name_inside_an_added_struct(
+        schema! {},
+        schema! { (create_field_with_id("s", schema! { (with_only_id("x", 2)) }, true, 1)) },
+        SchemaSide::After,
+        "lacks the delta.columnMapping.physicalName annotation",
+    )]
+    #[case::field_without_a_physical_name_inside_an_array_element(
+        schema! { (field("a", array(int_struct("x", 2), true), 1)) },
+        schema! { (field("a", array(schema! { (with_only_id("x", 2)) }, true), 1)) },
+        SchemaSide::After,
+        "lacks the delta.columnMapping.physicalName annotation",
+    )]
+    #[case::field_without_an_id_inside_a_map_value(
+        schema! {
+            (field("m", map(DataType::STRING, schema! {
+                (stored_as("v", DataType::INTEGER, "col_2")),
+            }, true), 1)),
+        },
+        schema! { (field("m", map(DataType::STRING, int_struct("v", 2), true), 1)) },
+        SchemaSide::Before,
+        "lacks the delta.columnMapping.id annotation",
+    )]
+    #[case::removed_field_without_a_physical_name(
+        schema! { (with_only_id("a", 1)) },
+        schema! {},
+        SchemaSide::Before,
+        "field 'a' lacks the delta.columnMapping.physicalName annotation",
+    )]
+    #[case::duplicate_id_after(
+        schema! { (create_field_with_id("a", DataType::INTEGER, true, 1)) },
+        schema! {
+            (create_field_with_id("a", DataType::INTEGER, true, 1)),
+            (mapped_as("b", DataType::INTEGER, 1, "col_b")),
+        },
+        SchemaSide::After,
+        "Duplicate column mapping ID 1",
+    )]
+    #[case::both_invalid_reports_the_schema_before(
+        schema! { (with_only_id("a", 1)) },
+        schema! { (with_only_id("b", 2)) },
+        SchemaSide::Before,
+        "field 'a' lacks the delta.columnMapping.physicalName annotation",
+    )]
+    #[case::physical_name_validation_missing_physical_name_after(
+        schema! { (required("name", DataType::STRING, 1)) },
+        schema! { (with_only_id_required("name", 1)) },
+        SchemaSide::After,
+        "field 'name' lacks the delta.columnMapping.physicalName annotation",
+    )]
+    #[case::duplicate_field_id_error(
+        schema! {
+            (required("field1", DataType::STRING, 1)),
+            (required("field2", DataType::STRING, 1)),
+        },
+        schema! {
+            (required("field1", DataType::STRING, 1)),
+            (required("field2", DataType::STRING, 1)),
+        },
+        SchemaSide::Before,
+        "Duplicate column mapping ID 1 assigned to both 'field1' and 'field2'",
+    )]
+    fn test_a_schema_that_is_invalid_for_its_mode_is_an_error(
         #[case] before: StructType,
         #[case] after: StructType,
-        #[case] expected: Expected,
+        #[case] side: SchemaSide,
+        #[case] message: &str,
         #[values(ColumnMappingMode::Name, ColumnMappingMode::Id)] mode: ColumnMappingMode,
     ) {
-        // GIVEN: schemas in which a column mapping ID is under a different parent after the change
+        // GIVEN: a schema in which a field lacks its field ID or physical name, or a field ID
+        // occurs twice, even in a field that exists in that schema only
         // WHEN: the schemas are compared
-        let diff = SchemaDiff::try_new(&before, mode, &after, mode).unwrap();
+        let result = SchemaDiff::try_new(&before, mode, &after, mode);
 
-        // THEN: the field keeps no identity across parents: it is removed and added with its
-        // subtree
-        assert_diff(&diff, &expected);
+        // THEN: the validator rejects that schema
+        assert_invalid_schema(result, side, message);
     }
 
-    #[rstest]
-    fn test_a_parent_with_a_new_id_is_replaced_while_its_child_keeps_its_own(
-        #[values(ColumnMappingMode::Name, ColumnMappingMode::Id)] mode: ColumnMappingMode,
-    ) {
-        // GIVEN: an overwrite, as Delta Spark writes it, that gives `s` a new ID and physical
-        // name because `s.y` changes its type, while `s.x` keeps its ID and physical name
-        let before = schema! {
-            (field("s", schema! {
-                (field("x", DataType::INTEGER, 2)),
-                (field("y", DataType::INTEGER, 3)),
-            }, 1)),
-        };
-        let after = schema! {
-            (field("s", schema! {
-                (field("x", DataType::INTEGER, 2)),
-                (field("y", DataType::STRING, 5)),
-            }, 4)),
-        };
+    #[test]
+    fn test_a_field_without_a_field_id_is_matched_by_its_name() {
+        // GIVEN: an added field with a malformed `delta.metadataSpec`, which exempts it from the
+        // column mapping validation, and without a field ID or physical name
+        let lost = StructField::nullable("lost", DataType::INTEGER)
+            .add_metadata([("delta.metadataSpec", MetadataValue::Boolean(false))]);
+        let before = schema! { (create_field_with_id("a", DataType::INTEGER, true, 1)) };
+        let after = schema! { (create_field_with_id("a", DataType::INTEGER, true, 1)), (lost) };
 
-        // WHEN: the schemas are compared
-        let diff = SchemaDiff::try_new(&before, mode, &after, mode).unwrap();
+        // WHEN: the schemas are diffed
+        let diff = diff_in_id_mode(&before, &after).unwrap();
 
-        // THEN: `s` is removed and added, with `s.x` inside both, and nothing else changes
-        assert_diff(&diff, &expect(&["s"], &["s"], vec![], false));
-    }
-
-    #[rstest]
-    fn test_column_mapping_matches_by_physical_name(
-        #[values(ColumnMappingMode::Name, ColumnMappingMode::Id)] mode: ColumnMappingMode,
-    ) {
-        // GIVEN: `a` and `b` swap names, and `c` is dropped and added back under its name
-        let before = schema! {
-            (create_field_with_id("a", DataType::INTEGER, true, 1)),
-            (create_field_with_id("b", DataType::INTEGER, true, 2)),
-            (create_field_with_id("c", DataType::INTEGER, true, 3)),
-        };
-        let after = schema! {
-            (create_field_with_id("b", DataType::INTEGER, true, 1)),
-            (create_field_with_id("a", DataType::INTEGER, true, 2)),
-            (create_field_with_id("c", DataType::INTEGER, true, 4)),
-        };
-
-        // WHEN: the schemas are compared
-        let diff = SchemaDiff::try_new(&before, mode, &after, mode).unwrap();
-
-        // THEN: the swapped fields are renames, and `c` is removed and added
-        assert_eq!(
-            updates_by_path(&diff),
-            HashMap::from([
-                (column_name!("b"), vec![FieldChangeKind::Renamed]),
-                (column_name!("a"), vec![FieldChangeKind::Renamed]),
-            ])
-        );
-        assert_eq!(ordered_paths(&diff.removed_fields), columns(&["c"]));
-        assert_eq!(ordered_paths(&diff.added_fields), columns(&["c"]));
+        // THEN: the field is stored under its name and is an added field instead of being left
+        // out of the diff
+        assert_diff(&diff, &expect(&["lost"], &[], vec![], false));
     }
 
     #[test]
@@ -3954,11 +2604,28 @@ mod tests {
         }
     }
 
+    /// A non-nullable STRING field with the column mapping ID `id` and the physical name
+    /// `physical`.
+    fn required_as(name: &str, id: i64, physical: &str) -> StructField {
+        StructField::not_null(name, DataType::STRING).add_metadata([
+            ("delta.columnMapping.id", MetadataValue::Number(id)),
+            (
+                "delta.columnMapping.physicalName",
+                MetadataValue::String(physical.to_string()),
+            ),
+        ])
+    }
+
     #[rstest]
     #[case::new_physical_name(
         create_field_with_id("a", DataType::INTEGER, true, 1),
         mapped_as("a", DataType::INTEGER, 1, "other"),
         ("col_1", "other"),
+    )]
+    #[case::physical_name_validation_changed_physical_name(
+        required_as("name", 1, "col_001"),
+        required_as("name", 1, "col_002"),
+        ("col_001", "col_002"),
     )]
     fn test_a_field_id_with_a_new_physical_name_is_an_error(
         #[case] before: StructField,
@@ -4034,247 +2701,6 @@ mod tests {
             ),
             "{result:?}"
         );
-    }
-
-    /// A field with a column mapping ID whose physical name is its name.
-    fn stored_under_its_name(name: &str, data_type: impl Into<DataType>, id: i64) -> StructField {
-        stored_as(name, data_type, name)
-            .add_metadata([("delta.columnMapping.id", MetadataValue::Number(id))])
-    }
-
-    fn diff_without_column_mapping(before: &StructType, after: &StructType) -> SchemaDiff {
-        SchemaDiff::try_new(
-            before,
-            ColumnMappingMode::None,
-            after,
-            ColumnMappingMode::None,
-        )
-        .unwrap()
-    }
-
-    const MODES_WITH_IDS: [ColumnMappingMode; 2] = [ColumnMappingMode::Name, ColumnMappingMode::Id];
-
-    #[rstest]
-    #[case::added_and_dropped_fields(
-        schema! { nullable "a": INTEGER, nullable "b": STRING },
-        schema! { nullable "a": INTEGER, not_null "c": STRING },
-        expect(&["c"], &["b"], vec![], true),
-    )]
-    #[case::a_rename_is_a_drop_and_an_add_other_name(
-        schema! { nullable "a": INTEGER },
-        schema! { nullable "renamed": INTEGER },
-        expect(&["renamed"], &["a"], vec![], false),
-    )]
-    #[case::a_rename_is_a_drop_and_an_add_other_case(
-        schema! { nullable "a": INTEGER },
-        schema! { nullable "A": INTEGER },
-        expect(&["A"], &["a"], vec![], false),
-    )]
-    #[case::type_and_nullability_changes(
-        schema! { not_null "a": INTEGER, nullable "b": INTEGER },
-        schema! { nullable "a": LONG, not_null "b": INTEGER },
-        expect(
-            &[],
-            &[],
-            vec![
-                (
-                    "a",
-                    vec![
-                        NullabilityLoosened,
-                        type_changed(&[], DataType::INTEGER, DataType::LONG),
-                    ],
-                ),
-                ("b", vec![NullabilityTightened]),
-            ],
-            true,
-        ),
-    )]
-    #[case::nested_struct_is_compared_field_by_field(
-        schema! { nullable "s": { nullable "x": INTEGER, nullable "y": INTEGER } },
-        schema! { nullable "s": { nullable "x": LONG, nullable "z": INTEGER } },
-        expect(
-            &["s.z"],
-            &["s.y"],
-            vec![("s.x", vec![type_changed(&[], DataType::INTEGER, DataType::LONG)])],
-            true,
-        ),
-    )]
-    #[case::array_and_map_positions(
-        StructType::try_new([
-            StructField::nullable("list", array(schema! { nullable "x": INTEGER }, true)),
-            StructField::nullable(
-                "map",
-                map(schema! { nullable "k": INTEGER }, schema! { nullable "v": INTEGER }, true),
-            ),
-        ])
-        .unwrap(),
-        StructType::try_new([
-            StructField::nullable(
-                "list",
-                array(schema! { nullable "x": INTEGER, nullable "y": INTEGER }, true),
-            ),
-            StructField::nullable(
-                "map",
-                map(schema! { nullable "k": LONG }, schema! { nullable "w": INTEGER }, true),
-            ),
-        ])
-        .unwrap(),
-        expect(
-            &["list.element.y", "map.value.w"],
-            &["map.value.v"],
-            vec![("map.key.k", vec![type_changed(&[], DataType::INTEGER, DataType::LONG)])],
-            true,
-        ),
-    )]
-    fn test_changes_without_column_mapping(
-        #[case] before: StructType,
-        #[case] after: StructType,
-        #[case] expected: Expected,
-    ) {
-        // GIVEN: two schemas without column mapping
-        // WHEN: the schemas are compared, matching fields by name
-        let diff = diff_without_column_mapping(&before, &after);
-
-        // THEN: a rename is a drop and an add, and the other changes are as with column mapping
-        assert_diff(&diff, &expected);
-    }
-
-    #[rstest]
-    #[case::kept_name(mapped_as("a", DataType::INTEGER, 1, "a"), &[], &[], &[])]
-    #[case::renamed(mapped_as("b", DataType::INTEGER, 1, "a"), &[], &[], &["b"])]
-    #[case::replaced(mapped_as("a", DataType::INTEGER, 1, "col-1"), &["a"], &["a"], &[])]
-    fn test_turning_on_name_mode_keeps_fields_stored_under_their_names(
-        #[case] after_field: StructField,
-        #[case] removed: &[&str],
-        #[case] added: &[&str],
-        #[case] renamed: &[&str],
-    ) {
-        // GIVEN: a field without column mapping and its version after `name` mode is turned on
-        let before = schema! { nullable "a": INTEGER };
-        let after = StructType::try_new([after_field]).unwrap();
-
-        // WHEN: the schemas are compared
-        let diff = SchemaDiff::try_new(
-            &before,
-            ColumnMappingMode::None,
-            &after,
-            ColumnMappingMode::Name,
-        )
-        .unwrap();
-
-        // THEN: the name before is matched with the physical name after. The column mapping
-        // annotations are not a metadata change.
-        assert_eq!(ordered_paths(&diff.removed_fields), columns(removed));
-        assert_eq!(ordered_paths(&diff.added_fields), columns(added));
-        let expected_updates: HashMap<_, _> = renamed
-            .iter()
-            .map(|name| (ColumnName::new([*name]), vec![FieldChangeKind::Renamed]))
-            .collect();
-        assert_eq!(updates_by_path(&diff), expected_updates);
-    }
-
-    #[rstest]
-    #[case::none_to_none(ColumnMappingMode::None, ColumnMappingMode::None, true)]
-    #[case::name_to_name(ColumnMappingMode::Name, ColumnMappingMode::Name, true)]
-    #[case::id_to_id(ColumnMappingMode::Id, ColumnMappingMode::Id, true)]
-    #[case::none_to_name(ColumnMappingMode::None, ColumnMappingMode::Name, true)]
-    #[case::none_to_id(ColumnMappingMode::None, ColumnMappingMode::Id, false)]
-    #[case::name_to_none(ColumnMappingMode::Name, ColumnMappingMode::None, false)]
-    #[case::name_to_id(ColumnMappingMode::Name, ColumnMappingMode::Id, false)]
-    #[case::id_to_none(ColumnMappingMode::Id, ColumnMappingMode::None, false)]
-    #[case::id_to_name(ColumnMappingMode::Id, ColumnMappingMode::Name, false)]
-    fn test_mode_pairs_that_do_not_keep_field_identity_replace_every_top_level_field(
-        #[case] before_mode: ColumnMappingMode,
-        #[case] after_mode: ColumnMappingMode,
-        #[case] keeps_field_identity: bool,
-    ) {
-        // GIVEN: the same schema on both sides, with physical names equal to the names, so that
-        // the stored keys are the same in every mode
-        let schema = schema! {
-            (stored_under_its_name("a", DataType::INTEGER, 1)),
-            (stored_under_its_name("s", schema! {
-                (stored_under_its_name("x", DataType::INTEGER, 3)),
-            }, 2)),
-        };
-
-        // WHEN: the schemas are compared under a pair of modes
-        let diff = SchemaDiff::try_new(&schema, before_mode, &schema, after_mode).unwrap();
-
-        // THEN: the pairs that keep field identity see no change; every other pair removes and
-        // adds every top-level field, in schema order, and has no updates
-        if keeps_field_identity {
-            assert!(diff.is_empty(), "{diff:?}");
-        } else {
-            assert_eq!(ordered_paths(&diff.removed_fields), columns(&["a", "s"]));
-            assert_eq!(ordered_paths(&diff.added_fields), columns(&["a", "s"]));
-            assert!(diff.updated_fields.is_empty());
-        }
-    }
-
-    #[rstest]
-    #[case::name_to_id(ColumnMappingMode::Name, ColumnMappingMode::Id)]
-    #[case::id_to_none(ColumnMappingMode::Id, ColumnMappingMode::None)]
-    fn test_replacing_every_field_is_breaking_only_for_a_required_field_after(
-        #[case] before_mode: ColumnMappingMode,
-        #[case] after_mode: ColumnMappingMode,
-        #[values(true, false)] after_nullable: bool,
-    ) {
-        // GIVEN: a required field before, and the same field, required or not, after a mode
-        // change that replaces every field
-        let before = schema! { (create_field_with_id("a", DataType::INTEGER, false, 1)) };
-        let after = schema! { (create_field_with_id("a", DataType::INTEGER, after_nullable, 1)) };
-
-        // WHEN: the schemas are diffed
-        let diff = SchemaDiff::try_new(&before, before_mode, &after, after_mode).unwrap();
-
-        // THEN: only the added field decides whether the diff is breaking
-        assert_eq!(diff.has_breaking_changes(), !after_nullable);
-    }
-
-    #[test]
-    fn test_result_lists_follow_the_documented_order() {
-        // GIVEN: matched structs in a different order, with removed and added fields at two
-        // levels, and a renamed struct with a renamed field
-        let before = schema! {
-            nullable "gone1": INTEGER,
-            nullable "s": { nullable "x": INTEGER, nullable "s_gone": INTEGER },
-            nullable "t": { nullable "y": INTEGER },
-            nullable "gone2": INTEGER,
-        };
-        let after = schema! {
-            nullable "t": { nullable "y": INTEGER, nullable "t_new": INTEGER },
-            nullable "new": INTEGER,
-            nullable "s": { nullable "s_new": INTEGER, nullable "x": INTEGER },
-        };
-        let renamed_before = schema! {
-            (create_field_with_id("r", int_struct("x", 2), true, 1)),
-        };
-        let renamed_after = schema! {
-            (create_field_with_id("renamed", int_struct("y", 2), true, 1)),
-        };
-
-        // WHEN: the schemas are compared
-        let diff = diff_without_column_mapping(&before, &after);
-        let renamed = diff_in_id_mode(&renamed_before, &renamed_after).unwrap();
-
-        // THEN: removed fields are in the depth-first order of the original schema. Added fields
-        // of one struct are in the order of the new schema, and structs are visited in the order
-        // of the original schema, so `s_new` comes before `t_new` and both come before the
-        // top-level `new`. An update comes before the updates of its nested fields.
-        assert_eq!(
-            ordered_paths(&diff.removed_fields),
-            columns(&["gone1", "s.s_gone", "gone2"])
-        );
-        assert_eq!(
-            ordered_paths(&diff.added_fields),
-            columns(&["s.s_new", "t.t_new", "new"])
-        );
-        let updates: Vec<_> = renamed
-            .updated_fields
-            .iter()
-            .map(|u| u.after_path.clone())
-            .collect();
-        assert_eq!(updates, columns(&["renamed", "renamed.y"]));
     }
 
     #[rstest]
