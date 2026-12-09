@@ -56,6 +56,7 @@ pub(crate) fn json_batches(
 #[cfg(any(test, feature = "declarative-plans"))]
 pub(crate) struct JsonReadContext {
     schema: ArrowSchemaRef,
+    empty_object: Option<crate::arrow::array::RecordBatch>,
     reorder_indices: Arc<Vec<ReorderIndex>>,
 }
 
@@ -65,20 +66,48 @@ impl JsonReadContext {
     pub(crate) fn try_new(schema: &StructType) -> KernelResult<Self> {
         Ok(Self {
             schema: Arc::new(json_arrow_schema(schema)?),
+            empty_object: None,
             reorder_indices: Arc::new(build_json_reorder_indices(schema)?),
         })
     }
 
     /// Reads one file while retaining its own bytes, file attribution, and decoder state.
     pub(crate) fn read_file(
-        &self,
+        &mut self,
         data: Bytes,
         file_location: String,
     ) -> KernelResult<impl KernelResultIterator<ArrowEngineData> + use<>> {
+        if json_projection::single_unprojected_row(&data, self.schema.fields()) {
+            // Decode the equivalent empty object once. File metadata columns are
+            // restored separately on each use, including the current file path.
+            let batch = match &self.empty_object {
+                Some(batch) => batch.clone(),
+                None => {
+                    let mut reader = ReaderBuilder::new(self.schema.clone())
+                        .with_coerce_primitive(true)
+                        .build(b"{}".as_slice())?;
+                    if let Some(Ok(batch)) = reader.next() {
+                        self.empty_object.insert(batch).clone()
+                    } else {
+                        return Ok(itertools::Either::Right(
+                            self.read_stream(BufReader::new(Cursor::new(data)), file_location)?,
+                        ));
+                    }
+                }
+            };
+            return Ok(itertools::Either::Left(std::iter::once(fixup_json_read(
+                batch,
+                &self.reorder_indices,
+                &file_location,
+            ))));
+        }
         let data = json_projection::project(&data, self.schema.fields())
             .map(Bytes::from)
             .unwrap_or(data);
-        self.read_stream(BufReader::new(Cursor::new(data)), file_location)
+        Ok(itertools::Either::Right(self.read_stream(
+            BufReader::new(Cursor::new(data)),
+            file_location,
+        )?))
     }
 
     pub(crate) fn read_stream<R: std::io::BufRead + Send + 'static>(

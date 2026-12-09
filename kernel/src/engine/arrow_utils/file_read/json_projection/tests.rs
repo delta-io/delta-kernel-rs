@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use itertools::Itertools as _;
 use rstest::rstest;
 
 use super::*;
@@ -197,4 +198,53 @@ fn required_field_nulls_and_dense_inputs_keep_original_behavior() {
         .is_none()
     );
     assert_same(dense.as_bytes(), schema());
+}
+
+#[rstest]
+#[case(br#"{"ignored":{"x":4}}"#, true)]
+#[case(br#"{"ignored":0,"value":1}"#, false)]
+#[case(br#"{"ignored":0,"\u0076alue":1}"#, false)]
+#[case(br#"{"ignored":"\uD800"}"#, false)]
+#[case(br#"{"ignored":1} {"ignored":2}"#, false)]
+#[case(br#"{"ignored":1} garbage"#, false)]
+#[case(br#"null"#, false)]
+fn single_object_projection(#[case] input: &[u8], #[case] expected: bool) {
+    let fields = json_arrow_schema(&schema()).unwrap();
+    assert_eq!(single_unprojected_row(input, fields.fields()), expected);
+    assert_same(input, schema());
+}
+
+#[test]
+fn cached_empty_object_restores_each_file_path() {
+    let schema = Arc::new(
+        StructType::try_new([
+            StructField::nullable("value", DataType::LONG),
+            StructField::create_metadata_column("_file", MetadataColumnSpec::FilePath),
+        ])
+        .unwrap(),
+    );
+    let mut context = JsonReadContext::try_new(&schema).unwrap();
+    for (file, input) in [
+        ("a", r#"{"ignored":1}"#),
+        ("b", r#"{"value":2}"#),
+        ("c", "{}"),
+    ] {
+        let bytes = Bytes::from_static(input.as_bytes());
+        let actual: RecordBatch = context
+            .read_file(bytes.clone(), file.into())
+            .unwrap()
+            .exactly_one()
+            .ok()
+            .unwrap()
+            .unwrap()
+            .into();
+        let expected: RecordBatch = json_batches(bytes, schema.clone(), None, file.into())
+            .unwrap()
+            .exactly_one()
+            .ok()
+            .unwrap()
+            .unwrap()
+            .into();
+        assert_eq!(actual, expected);
+    }
 }
