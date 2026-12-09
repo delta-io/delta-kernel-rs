@@ -18,7 +18,7 @@ use super::{
     ENABLE_EXPIRED_LOG_CLEANUP, ENABLE_ICEBERG_COMPAT_V1, ENABLE_ICEBERG_COMPAT_V2,
     ENABLE_ICEBERG_COMPAT_V3, ENABLE_ICEBERG_NATIVE_V4, ENABLE_ICEBERG_WRITER_COMPAT_V1,
     ENABLE_ICEBERG_WRITER_COMPAT_V3, ENABLE_IN_COMMIT_TIMESTAMPS, ENABLE_ROW_TRACKING,
-    ENABLE_TYPE_WIDENING, IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP,
+    ENABLE_TYPE_WIDENING, ENABLE_VARIANT_SHREDDING, IN_COMMIT_TIMESTAMP_ENABLEMENT_TIMESTAMP,
     IN_COMMIT_TIMESTAMP_ENABLEMENT_VERSION, ISOLATION_LEVEL, LOG_RETENTION_DURATION,
     MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME, MATERIALIZED_ROW_ID_COLUMN_NAME, OPTIMIZE_WRITE,
     PARQUET_COMPRESSION_CODEC, PARQUET_FORMAT_VERSION, ParquetCompressionCodec,
@@ -116,6 +116,7 @@ const FEATURE_ENABLEMENT_PROPERTIES: &[TablePropertyDef] = &[
     update_only(ENABLE_ICEBERG_NATIVE_V4, validate_bool),
     update_only(ENABLE_ICEBERG_WRITER_COMPAT_V1, validate_bool),
     update_only(ENABLE_ICEBERG_WRITER_COMPAT_V3, validate_bool),
+    update_only(ENABLE_VARIANT_SHREDDING, validate_bool),
     // UniForm requires IcebergCompat, which protocol preparation validates on UPDATE.
     update_only(UNIVERSAL_FORMAT_ENABLED_FORMATS, validate_universal_formats),
 ];
@@ -582,6 +583,11 @@ mod tests {
         "delta.enableIcebergWriterCompatV1",
         "false",
         "delta.enableIcebergWriterCompatV1"
+    )]
+    #[case::variant_shredding_property(
+        "delta.enableVariantShredding",
+        "true",
+        "delta.enableVariantShredding"
     )]
     #[case::universal_formats(
         "delta.universalFormat.enabledFormats",
