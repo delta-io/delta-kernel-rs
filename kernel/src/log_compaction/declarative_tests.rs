@@ -15,6 +15,7 @@ use crate::engine::DelegatingEngine;
 use crate::engine::sync::SyncEngine;
 use crate::expressions::{Expression as Expr, col};
 use crate::log_path::LogPath;
+use crate::metrics::{LogCompactionWriteOutcome, MetricEvent};
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::path::Path;
 use crate::path::ParsedLogPath;
@@ -24,7 +25,10 @@ use crate::table_configuration::TableConfiguration;
 use crate::table_features::TableFeature;
 use crate::transaction::UpdateTableOperation;
 use crate::unit_test_utils::plans::execute_plan;
-use crate::unit_test_utils::{MockProtocolBuilder, MockTableConfigurationBuilder};
+use crate::unit_test_utils::{
+    CapturingReporter, MockProtocolBuilder, MockTableConfigurationBuilder,
+    install_thread_local_metrics_reporter,
+};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::unit_test_utils::{
     adaptive_metadata_table_configuration, test_schema_flat_with_column_mapping,
@@ -153,6 +157,97 @@ fn compaction_requires_snapshot_built_as_latest(
 }
 
 #[rstest]
+fn compaction_write_reports_selected_inputs_output_and_existing_destination(
+    #[values(false, true)] reuse_compaction: bool,
+) -> Result<()> {
+    // GIVEN: commits 1 through 4 and an optional compaction of commits 2 and 3.
+    let table = TestTableBuilder::new()
+        .with_log_state(
+            LogState::with_latest_version(4)
+                .with_compaction_ranges(reuse_compaction.then_some((2, 3))),
+        )
+        .build()
+        .unwrap();
+    let engine = SyncEngine::new_with_store(table.store().clone());
+    let snapshot = build_snapshot!(VersionTarget::Latest, table.table_root(), &engine);
+    let mut inputs = vec![1, 4];
+    if !reuse_compaction {
+        inputs.extend([2, 3]);
+    }
+    let mut selected_bytes = 0;
+    for version in inputs {
+        let path = ParsedLogPath::new_commit(snapshot.table_root(), version)?.location;
+        selected_bytes += engine.storage_handler().head(&path)?.size;
+    }
+    if reuse_compaction {
+        let path = ParsedLogPath::new_log_compaction(snapshot.table_root(), 2, 3)?.location;
+        selected_bytes += engine.storage_handler().head(&path)?.size;
+    }
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
+
+    // WHEN: writing the same destination twice.
+    let output = snapshot.compact_log(&engine, 1, 4)?;
+    let error = snapshot.compact_log(&engine, 1, 4).unwrap_err();
+
+    // THEN: both reports retain selected inputs; only the first reports output metadata.
+    let Error::Kernel(error) = error else {
+        panic!("expected existing destination error: {error:?}");
+    };
+    assert!(matches!(
+        error.without_backtrace(),
+        KernelError::FileAlreadyExists(_)
+    ));
+    let events = compaction_write_events(&reporter);
+    let [
+        MetricEvent::LogCompactionWriteCompleted(success),
+        MetricEvent::LogCompactionWriteFailed(existing),
+    ] = events.as_slice()
+    else {
+        panic!("expected one completed and one failed report: {events:?}");
+    };
+    for report in [success, existing] {
+        assert_eq!((report.start_version, report.end_version), (1, 4));
+        assert_eq!(
+            (report.commit_start_version, report.commit_end_version),
+            (Some(1), Some(4))
+        );
+        assert_eq!(report.commit_total_size_bytes, selected_bytes);
+        assert_eq!(report.compaction_file_count, u64::from(reuse_compaction));
+        assert!(report.num_plan_nodes > 0);
+        assert!(report.duration_ns >= report.planning_duration_ns + report.execution_duration_ns);
+        assert_eq!(
+            report.ctx.table_id.as_deref(),
+            Some(snapshot.table_configuration().metadata().id())
+        );
+        assert_eq!(
+            report.ctx.table_path.as_deref(),
+            Some(snapshot.table_root().as_str())
+        );
+    }
+    assert_eq!(success.outcome, LogCompactionWriteOutcome::Success);
+    assert_eq!(success.size_in_bytes, output.size);
+    assert_eq!(engine.storage_handler().head(&output.location)?, output);
+    assert_eq!(existing.outcome, LogCompactionWriteOutcome::AlreadyExists);
+    assert_eq!(existing.size_in_bytes, 0);
+    Ok(())
+}
+
+fn compaction_write_events(reporter: &CapturingReporter) -> Vec<MetricEvent> {
+    reporter
+        .events()
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event,
+                MetricEvent::LogCompactionWriteCompleted(_)
+                    | MetricEvent::LogCompactionWriteFailed(_)
+            )
+        })
+        .collect()
+}
+
+#[rstest]
 #[case::inside(&[(2, 3)], &[2, 3])]
 #[case::crosses_left(&[(0, 2)], &[])]
 #[case::crosses_right(&[(3, 5)], &[])]
@@ -251,6 +346,8 @@ fn compaction_input_failure_does_not_publish(#[values(false, true)] corrupt: boo
         }
         Ok::<_, KernelError>(())
     })?;
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
     match snapshot.compact_log(&engine, 0, 3).unwrap_err() {
         Error::Kernel(error) if corrupt => assert!(matches!(
             error.without_backtrace(),
@@ -262,23 +359,46 @@ fn compaction_input_failure_does_not_publish(#[values(false, true)] corrupt: boo
         }
         error => panic!("{error:?}"),
     }
+    let events = compaction_write_events(&reporter);
+    let [MetricEvent::LogCompactionWriteFailed(report)] = events.as_slice() else {
+        panic!("expected one failed compaction report: {events:?}");
+    };
+    assert_eq!(report.outcome, LogCompactionWriteOutcome::ExecutionError);
+    assert_eq!(
+        (report.commit_start_version, report.commit_end_version),
+        (Some(0), Some(3))
+    );
+    assert!(report.commit_total_size_bytes > 0);
+    assert!(report.num_plan_nodes > 0);
+    assert_eq!(report.size_in_bytes, 0);
     assert!(engine.storage_handler().head(&path).is_err());
     Ok(())
 }
 
 #[rstest]
-fn compaction_maps_missing_file_errors(
-    #[values(false, true)] source_read: bool,
+#[case::missing_source(true, false)]
+#[case::missing_destination(false, false)]
+#[case::existing_destination(false, true)]
+fn compaction_classifies_backtraced_executor_errors(
+    #[case] source_read: bool,
+    #[case] already_exists: bool,
     #[values(false, true)] lazy: bool,
 ) -> Result<()> {
-    struct MissingFileExecutor {
+    // GIVEN: an executor that returns a backtraced error directly or from its result iterator.
+    struct FailingExecutor {
         path: String,
         lazy: bool,
+        already_exists: bool,
     }
-    impl PlanExecutor for MissingFileExecutor {
+    impl PlanExecutor for FailingExecutor {
         fn execute_op(&self, op: Operation) -> KernelResult<PlanResult> {
             assert!(matches!(op, Operation::QueryPlan(_)));
-            let error = KernelError::FileNotFound(self.path.clone()).with_backtrace();
+            let error = if self.already_exists {
+                KernelError::FileAlreadyExists(self.path.clone())
+            } else {
+                KernelError::FileNotFound(self.path.clone())
+            }
+            .with_backtrace();
             if self.lazy {
                 Ok(PlanResult::Data(Box::new(std::iter::once(Err(error)))))
             } else {
@@ -303,29 +423,59 @@ fn compaction_maps_missing_file_errors(
         destination.clone()
     }
     .to_string();
-    let executor = Arc::new(MissingFileExecutor {
+    let executor = Arc::new(FailingExecutor {
         path: path.clone(),
         lazy,
+        already_exists,
     });
     let engine = DelegatingEngine::new(engine).with_plan_executor(executor);
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
+
+    // WHEN: compaction executes the plan.
     let error = snapshot.compact_log(&engine, 0, 3).unwrap_err();
-    let Error::Delta(error) = error else {
-        panic!("{error:?}")
+
+    // THEN: the original error remains available and the metric classifies its underlying kind.
+    if already_exists {
+        let Error::Kernel(error) = error else {
+            panic!("{error:?}");
+        };
+        assert!(
+            matches!(error.without_backtrace(), KernelError::FileAlreadyExists(p) if p == &path)
+        );
+    } else {
+        let Error::Delta(error) = error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(error.name(), "DELTA_TRUNCATED_TRANSACTION_LOG");
+        assert_eq!(error.parameters()[0].value(), path);
+        assert_eq!(error.parameters()[1].value(), "3");
+        let original = error
+            .source()
+            .unwrap()
+            .downcast_ref::<KernelError>()
+            .unwrap();
+        assert!(matches!(original.without_backtrace(), KernelError::FileNotFound(p) if p == &path));
+        assert!(
+            original
+                .to_string()
+                .starts_with(&format!("File not found: {path}"))
+        );
+    }
+    let events = compaction_write_events(&reporter);
+    let [MetricEvent::LogCompactionWriteFailed(report)] = events.as_slice() else {
+        panic!("expected one failed compaction report: {events:?}");
     };
-    assert_eq!(error.name(), "DELTA_TRUNCATED_TRANSACTION_LOG");
-    assert_eq!(error.parameters()[0].value(), path);
-    assert_eq!(error.parameters()[1].value(), "3");
-    let original = error
-        .source()
-        .unwrap()
-        .downcast_ref::<KernelError>()
-        .unwrap();
-    assert!(matches!(original.without_backtrace(), KernelError::FileNotFound(p) if p == &path));
-    assert!(
-        original
-            .to_string()
-            .starts_with(&format!("File not found: {path}"))
+    assert_eq!(
+        report.outcome,
+        if already_exists {
+            LogCompactionWriteOutcome::AlreadyExists
+        } else {
+            LogCompactionWriteOutcome::ExecutionError
+        }
     );
+    assert!(report.num_plan_nodes > 0);
+    assert!(report.commit_total_size_bytes > 0);
     assert!(engine.storage_handler().head(&destination).is_err());
     Ok(())
 }
@@ -463,9 +613,33 @@ async fn compaction_validates_published_interval(
             .await
             .map_err(KernelError::from)?;
     }
+    let reporter = Arc::new(CapturingReporter::default());
+    let _guard = install_thread_local_metrics_reporter(reporter.clone());
     let result = snapshot.compact_log(&engine, start, end);
     let staged_interval =
         staged_tail && end == 4 && !(with_compaction_commit && missing.contains(&4));
+    let events = compaction_write_events(&reporter);
+    let [event] = events.as_slice() else {
+        panic!("expected one compaction report: {events:?}");
+    };
+    match event {
+        MetricEvent::LogCompactionWriteCompleted(report) => {
+            assert!(valid && !staged_interval);
+            assert_eq!(report.outcome, LogCompactionWriteOutcome::Success);
+        }
+        MetricEvent::LogCompactionWriteFailed(report) => {
+            let planning_error = staged_interval || missing.is_empty() || with_compaction_commit;
+            if planning_error {
+                assert_eq!(report.outcome, LogCompactionWriteOutcome::PlanningError);
+                assert_eq!(report.execution_duration_ns, 0);
+                assert_eq!(report.num_plan_nodes, 0);
+            } else {
+                assert_eq!(report.outcome, LogCompactionWriteOutcome::ExecutionError);
+            }
+            assert_eq!(report.size_in_bytes, 0);
+        }
+        _ => panic!("unexpected compaction event: {event:?}"),
+    }
     if valid && !staged_interval {
         let meta = result?;
         assert_eq!(engine.storage_handler().head(&meta.location)?, meta);

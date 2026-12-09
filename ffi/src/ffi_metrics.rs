@@ -911,6 +911,7 @@ impl MetricEvent {
     pub(crate) fn from_kernel(event: &kernel::MetricEvent) -> Option<Self> {
         use kernel::MetricEvent as K;
         Some(match event {
+            K::LogCompactionWriteCompleted(_) | K::LogCompactionWriteFailed(_) => return None,
             K::ScanPlanGenerationCompleted(_) | K::DeclarativeCheckpointWriteCompleted(_) => {
                 return None;
             }
@@ -1278,6 +1279,37 @@ mod tests {
 
     use super::*;
     use crate::TryFromStringSlice;
+
+    #[rstest]
+    fn log_compaction_events_are_not_forwarded(#[values(false, true)] failed: bool) {
+        let report = kernel::LogCompactionWriteReport {
+            ctx: kernel::MetricContext::new(kernel::MetricId::new()),
+            start_version: 1,
+            end_version: 2,
+            outcome: if failed {
+                kernel::LogCompactionWriteOutcome::PlanningError
+            } else {
+                kernel::LogCompactionWriteOutcome::Success
+            },
+            duration_ns: 0,
+            planning_duration_ns: 0,
+            execution_duration_ns: 0,
+            num_plan_nodes: 0,
+            commit_start_version: None,
+            commit_end_version: None,
+            commit_total_size_bytes: 0,
+            compaction_file_count: 0,
+            size_in_bytes: 0,
+        };
+        let event = if failed {
+            kernel::MetricEvent::LogCompactionWriteFailed(report)
+        } else {
+            kernel::MetricEvent::LogCompactionWriteCompleted(report)
+        };
+        let mut called = false;
+        with_ffi_event(&event, |_| called = true);
+        assert!(!called);
+    }
 
     #[rstest]
     #[case(kernel::CrcReadFailureReason::NotFound, CrcReadFailureReason::NotFound)]

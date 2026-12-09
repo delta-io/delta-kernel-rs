@@ -147,6 +147,8 @@ pub(crate) fn is_io_event(event: &MetricEvent) -> bool {
         | MetricEvent::ChecksumWriteFailure(_)
         | MetricEvent::ScanPlanGenerationCompleted(_)
         | MetricEvent::DeclarativeCheckpointWriteCompleted(_)
+        | MetricEvent::LogCompactionWriteCompleted(_)
+        | MetricEvent::LogCompactionWriteFailed(_)
         | MetricEvent::ScanMetadataCompleted(_) => false,
     }
 }

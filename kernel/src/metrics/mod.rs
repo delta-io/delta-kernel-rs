@@ -85,6 +85,10 @@ pub use declarative_checkpoint_write::{
     DeclarativeCheckpointWriteReport,
 };
 pub(crate) mod events;
+mod log_compaction_write;
+#[cfg(any(feature = "declarative-plans", test))]
+pub(crate) use log_compaction_write::emit_log_compaction_write_completed;
+pub use log_compaction_write::{LogCompactionWriteOutcome, LogCompactionWriteReport};
 mod scan_plan;
 #[cfg(any(feature = "declarative-plans", test))]
 pub(crate) use scan_plan::emit_scan_plan_completed;
