@@ -188,7 +188,7 @@ mod tests {
         let physical_schema = create_test_physical_schema();
         StateInfo {
             logical_schema,
-            physical_schema: physical_schema.into(),
+            physical_schema: Arc::new(physical_schema).into(),
             physical_predicate: PhysicalPredicate::None,
             transform_spec: Some(Arc::new(transform_spec)),
             column_mapping_mode: ColumnMappingMode::None,
@@ -416,7 +416,7 @@ mod tests {
 
         let state_info = StateInfo {
             logical_schema,
-            physical_schema: physical_schema.clone().into(),
+            physical_schema: Arc::new(physical_schema.clone()).into(),
             physical_predicate: PhysicalPredicate::None,
             transform_spec: Some(Arc::new(transform_spec)),
             column_mapping_mode: ColumnMappingMode::None,

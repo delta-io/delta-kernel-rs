@@ -1822,7 +1822,7 @@ impl Scan {
 
         debug!(
             "Executing scan with logical schema {:#?} and physical schema {:#?}",
-            self.state_info.logical_schema, self.state_info.physical_schema
+            self.state_info.logical_schema, *self.state_info.physical_schema
         );
 
         let table_root = self.snapshot.table_root().clone();

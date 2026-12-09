@@ -320,10 +320,7 @@ pub(crate) struct TableConfiguration {
     logical_schema: SchemaRef,
     /// Whether any field in the logical schema declares a column default.
     has_column_with_default: bool,
-    /// Physical schema, materialized only for operations that request it.
-    physical_schema: OnceLock<SchemaRef>,
-    /// Logical and physical schemas without partition columns, initialized together on first use.
-    data_schemas_without_partition_columns: OnceLock<FilteredDataSchemas>,
+    schemas: Arc<TableSchemas>,
     table_properties: TableProperties,
     column_mapping_mode: ColumnMappingMode,
     table_root: Url,
@@ -338,8 +335,7 @@ impl PartialEq for TableConfiguration {
             protocol,
             logical_schema,
             has_column_with_default,
-            physical_schema: _,
-            data_schemas_without_partition_columns: _,
+            schemas: _,
             table_properties,
             column_mapping_mode,
             table_root,
@@ -462,11 +458,17 @@ impl TableConfiguration {
         } else {
             OnceLock::new()
         };
+        let schemas = Arc::new(TableSchemas {
+            logical_schema: logical_schema.clone(),
+            column_mapping_mode,
+            partition_columns: metadata.partition_columns().to_vec(),
+            physical_schema,
+            data_schemas_without_partition_columns: OnceLock::new(),
+        });
         let mut table_config = Self {
             logical_schema,
             has_column_with_default: false,
-            physical_schema,
-            data_schemas_without_partition_columns: OnceLock::new(),
+            schemas,
             metadata,
             protocol,
             table_properties,
@@ -867,44 +869,12 @@ impl TableConfiguration {
             .clone()
     }
 
+    pub(crate) fn schemas(&self) -> &Arc<TableSchemas> {
+        &self.schemas
+    }
+
     fn data_schemas_without_partition_columns(&self) -> &FilteredDataSchemas {
-        self.data_schemas_without_partition_columns.get_or_init(|| {
-            let physical_schema = self.physical_schema();
-            let partition_columns: HashSet<&str> = self
-                .metadata
-                .partition_columns()
-                .iter()
-                .map(String::as_str)
-                .collect();
-            if partition_columns.is_empty() {
-                return FilteredDataSchemas {
-                    logical: self.logical_schema.clone(),
-                    physical: physical_schema,
-                };
-            }
-            let logical =
-                Arc::new(self.logical_schema.share_selected_fields(|field| {
-                    !partition_columns.contains(field.name().as_str())
-                }));
-            if Arc::ptr_eq(&self.logical_schema, &physical_schema) {
-                return FilteredDataSchemas {
-                    physical: logical.clone(),
-                    logical,
-                };
-            }
-            // Partition columns use logical names; translate them before filtering physical fields.
-            let physical_partition_columns: HashSet<_> = partition_columns
-                .iter()
-                .filter_map(|name| self.logical_schema.field(name))
-                .map(|field| field.physical_name(self.column_mapping_mode))
-                .collect();
-            FilteredDataSchemas {
-                logical,
-                physical: Arc::new(physical_schema.share_selected_fields(|field| {
-                    !physical_partition_columns.contains(field.name().as_str())
-                })),
-            }
-        })
+        self.schemas.data_schemas_without_partition_columns()
     }
 
     /// Translates `delta.dataSkippingStatsColumns` entries to physical column names.
@@ -1016,12 +986,7 @@ impl TableConfiguration {
     /// physical column names derived from column mapping metadata.
     #[internal_api]
     pub(crate) fn physical_schema(&self) -> SchemaRef {
-        self.physical_schema
-            .get_or_init(|| {
-                self.logical_schema
-                    .make_validated_physical(self.column_mapping_mode)
-            })
-            .clone()
+        self.schemas.physical_schema()
     }
 
     /// Whether partition column values must be materialized into data files.
@@ -1484,6 +1449,72 @@ impl TableConfiguration {
     }
 }
 
+/// Validated schema inputs and derived representations shared by a table and its scans.
+#[derive(Debug)]
+pub(crate) struct TableSchemas {
+    logical_schema: SchemaRef,
+    column_mapping_mode: ColumnMappingMode,
+    partition_columns: Vec<String>,
+    /// Physical schema, materialized only for operations that request it.
+    physical_schema: OnceLock<SchemaRef>,
+    /// Logical and physical schemas without partition columns, initialized together on first use.
+    data_schemas_without_partition_columns: OnceLock<FilteredDataSchemas>,
+}
+
+impl TableSchemas {
+    pub(crate) fn physical_data(&self) -> &SchemaRef {
+        &self.data_schemas_without_partition_columns().physical
+    }
+
+    fn physical_schema(&self) -> SchemaRef {
+        self.physical_schema
+            .get_or_init(|| {
+                self.logical_schema
+                    .make_validated_physical(self.column_mapping_mode)
+            })
+            .clone()
+    }
+
+    fn data_schemas_without_partition_columns(&self) -> &FilteredDataSchemas {
+        self.data_schemas_without_partition_columns.get_or_init(|| {
+            let physical_schema = self.physical_schema();
+            let partition_columns: HashSet<&str> = self.partition_columns
+                .iter()
+                .map(String::as_str)
+                .collect();
+            if partition_columns.is_empty() {
+                return FilteredDataSchemas {
+                    logical: self.logical_schema.clone(),
+                    physical: physical_schema,
+                };
+            }
+            let logical =
+                Arc::new(self.logical_schema.share_selected_fields(|field| {
+                    !partition_columns.contains(field.name().as_str())
+                }));
+            if Arc::ptr_eq(&self.logical_schema, &physical_schema) {
+                return FilteredDataSchemas {
+                    physical: logical.clone(),
+                    logical,
+                };
+            }
+            // Partition columns use logical names; translate them before filtering physical fields.
+            let physical_partition_columns: HashSet<_> = partition_columns
+                .iter()
+                .filter_map(|name| self.logical_schema.field(name))
+                .map(|field| field.physical_name(self.column_mapping_mode))
+                .collect();
+            FilteredDataSchemas {
+                logical,
+                physical: Arc::new(physical_schema.share_selected_fields(|field| {
+                    !physical_partition_columns.contains(field.name().as_str())
+                })),
+            }
+        })
+    }
+
+}
+
 /// Logical and physical schemas with partition columns excluded.
 #[derive(Debug, Clone)]
 struct FilteredDataSchemas {
@@ -1634,7 +1665,7 @@ mod test {
             .build();
         assert!(Arc::ptr_eq(
             &config.logical_schema(),
-            config.physical_schema.get().unwrap()
+            config.schemas.physical_schema.get().unwrap()
         ));
         assert_eq!(*config.physical_schema(), expected);
     }
@@ -1670,13 +1701,13 @@ mod test {
             .with_protocol(MockProtocolBuilder::new().with_features(features).build())
             .build();
         let untouched = config.clone();
-        assert!(config.physical_schema.get().is_none());
+        assert!(config.schemas.physical_schema.get().is_none());
         config.ensure_operation_supported(Operation::Scan).unwrap();
-        assert!(config.physical_schema.get().is_none());
+        assert!(config.schemas.physical_schema.get().is_none());
         let physical = config.physical_schema();
         assert_eq!(*physical, expected);
         assert!(Arc::ptr_eq(&physical, &config.physical_schema()));
-        assert!(untouched.physical_schema.get().is_none());
+        assert!(untouched.schemas.physical_schema.get().is_some());
         assert_eq!(config, untouched);
     }
 
@@ -1746,15 +1777,15 @@ mod test {
             (),
         )
         .unwrap();
-        assert!(config.physical_schema.get().is_none());
+        assert!(config.schemas.physical_schema.get().is_none());
         assert!(
-            config
+            config.schemas
                 .data_schemas_without_partition_columns
                 .get()
                 .is_none()
         );
         assert_eq!(
-            *projected.physical_schema,
+            **projected.physical_schema,
             projected_schema.make_physical(mode).unwrap()
         );
 
@@ -1768,7 +1799,7 @@ mod test {
             (),
         )
         .unwrap();
-        assert!(config.physical_schema.get().is_none());
+        assert!(config.schemas.physical_schema.get().is_none());
         let reused = StateInfo::try_new(
             table_schema.clone(),
             table_schema,
@@ -1779,7 +1810,7 @@ mod test {
             (),
         )
         .unwrap();
-        assert!(config.physical_schema.get().is_some());
+        assert!(config.schemas.physical_schema.get().is_none());
         assert_eq!(reused.logical_schema, fallback.logical_schema);
         assert_eq!(reused.physical_schema, fallback.physical_schema);
         assert_eq!(reused.transform_spec, fallback.transform_spec);

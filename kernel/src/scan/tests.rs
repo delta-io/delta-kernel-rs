@@ -1960,7 +1960,7 @@ impl ParquetHandler for RecordingParquetHandler {
     ) -> KernelResult<FileDataReadResultIterator> {
         self.reads.lock().unwrap().push(RecordedParquetRead {
             files: files.to_vec(),
-            physical_schema: physical_schema.clone(),
+            physical_schema: physical_schema.clone().into(),
             predicate: predicate.clone(),
         });
         self.inner

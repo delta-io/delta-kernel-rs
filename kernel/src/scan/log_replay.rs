@@ -439,7 +439,7 @@ impl ScanLogReplayProcessor {
         // Serialize internal state to JSON blob (schemas, transform spec, and column mapping mode)
         let internal_state = InternalScanState {
             logical_schema,
-            physical_schema,
+            physical_schema: Arc::clone(&physical_schema),
             transform_spec,
             predicate_schema,
             column_mapping_mode,
@@ -506,7 +506,7 @@ impl ScanLogReplayProcessor {
 
         let state_info = Arc::new(StateInfo {
             logical_schema: internal_state.logical_schema,
-            physical_schema: internal_state.physical_schema,
+            physical_schema: internal_state.physical_schema.into(),
             physical_predicate,
             transform_spec: internal_state.transform_spec,
             column_mapping_mode: internal_state.column_mapping_mode,
@@ -1603,7 +1603,7 @@ mod tests {
         let logical_schema = schema_ref! {};
         let state_info = Arc::new(StateInfo {
             logical_schema: logical_schema.clone(),
-            physical_schema: logical_schema.clone(),
+            physical_schema: logical_schema.clone().into(),
             physical_predicate: PhysicalPredicate::None,
             transform_spec: None,
             column_mapping_mode: ColumnMappingMode::None,
@@ -2099,7 +2099,7 @@ mod tests {
             let schema: SchemaRef = schema_ref! { nullable "id": INTEGER };
             let state_info = Arc::new(StateInfo {
                 logical_schema: schema.clone(),
-                physical_schema: schema,
+                physical_schema: schema.into(),
                 physical_predicate: PhysicalPredicate::None,
                 transform_spec: None,
                 column_mapping_mode: mode,
@@ -2137,7 +2137,7 @@ mod tests {
         let schema: SchemaRef = schema_ref! { nullable "id": INTEGER };
         let state_info = Arc::new(StateInfo {
             logical_schema: schema.clone(),
-            physical_schema: schema,
+            physical_schema: schema.into(),
             physical_predicate: PhysicalPredicate::None,
             transform_spec: None,
             column_mapping_mode: ColumnMappingMode::None,
@@ -2171,7 +2171,7 @@ mod tests {
         let schema: SchemaRef = schema_ref! { nullable "id": INTEGER };
         let state_info = Arc::new(StateInfo {
             logical_schema: schema.clone(),
-            physical_schema: schema,
+            physical_schema: schema.into(),
             physical_predicate: PhysicalPredicate::None,
             transform_spec: None,
             column_mapping_mode: ColumnMappingMode::None,
@@ -2205,7 +2205,7 @@ mod tests {
         };
         let state_info = Arc::new(StateInfo {
             logical_schema: schema.clone(),
-            physical_schema: schema.clone(),
+            physical_schema: schema.clone().into(),
             physical_predicate: PhysicalPredicate::None,
             transform_spec: None,
             column_mapping_mode: ColumnMappingMode::None,
@@ -2240,7 +2240,7 @@ mod tests {
         let schema: SchemaRef = schema_ref! { nullable "id": INTEGER };
         let state_info = Arc::new(StateInfo {
             logical_schema: schema.clone(),
-            physical_schema: schema,
+            physical_schema: schema.into(),
             physical_predicate: PhysicalPredicate::None,
             transform_spec: None,
             column_mapping_mode: ColumnMappingMode::None,
@@ -2319,7 +2319,7 @@ mod tests {
         let checkpoint_info = test_checkpoint_info();
         let invalid_internal_state = InternalScanState {
             logical_schema: schema.clone(),
-            physical_schema: schema,
+            physical_schema: schema.into(),
             predicate_schema: None, // Missing!
             transform_spec: None,
             column_mapping_mode: ColumnMappingMode::None,
@@ -2353,7 +2353,7 @@ mod tests {
         let schema: SchemaRef = schema_ref! { nullable "id": INTEGER };
         let invalid_internal_state = InternalScanState {
             logical_schema: schema.clone(),
-            physical_schema: schema,
+            physical_schema: schema.into(),
             predicate_schema: None,
             transform_spec: None,
             column_mapping_mode: ColumnMappingMode::None,
