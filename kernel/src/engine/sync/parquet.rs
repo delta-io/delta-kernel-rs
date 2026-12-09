@@ -135,9 +135,14 @@ mod tests {
 
     use super::*;
     use crate::EngineData;
-    use crate::arrow::array::{Array, Int64Array, RecordBatch, StringArray};
+    use crate::arrow::array::{
+        Array, DictionaryArray, Int32Array, Int64Array, RecordBatch, StringArray,
+    };
+    use crate::arrow::datatypes::Int32Type;
     use crate::engine::arrow_conversion::TryIntoKernel as _;
     use crate::parquet::arrow::arrow_writer::ArrowWriter;
+    use crate::parquet::basic::Encoding;
+    use crate::parquet::file::reader::{FileReader as _, SerializedFileReader};
 
     fn test_data_iter() -> Box<dyn KernelResultIterator<Box<dyn EngineData>>> {
         let engine_data: Box<dyn EngineData> = Box::new(ArrowEngineData::new(
@@ -158,11 +163,6 @@ mod tests {
 
     #[test]
     fn write_parquet_file_writes_dictionary_columns_as_dictionary_pages() {
-        use crate::arrow::array::{DictionaryArray, Int32Array};
-        use crate::arrow::datatypes::Int32Type;
-        use crate::parquet::basic::Encoding;
-        use crate::parquet::file::reader::{FileReader as _, SerializedFileReader};
-
         let values = Arc::new(StringArray::from(vec!["part=a", "part=b"]));
         let keys = Int32Array::from(vec![0, 0, 1, 0]);
         let column = DictionaryArray::<Int32Type>::try_new(keys, values).unwrap();
