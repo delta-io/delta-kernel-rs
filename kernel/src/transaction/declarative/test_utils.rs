@@ -11,10 +11,7 @@ use crate::engine::sync::plan::ScopedSyncPlanExecutor;
 use crate::expressions::{Expression, MapData, Scalar, col, lit};
 use crate::plans::{Operation, PlanBuilder, PlanExecutor, RelationRef, ScopedPlanExecutor};
 use crate::scan::log_replay::{CLUSTERING_PROVIDER_NAME, TAGS_NAME};
-use crate::schema::{
-    DataType, MapType, SchemaRef, SchemaStructPatchBuilder, StructField, lazy_schema_ref,
-    schema_ref,
-};
+use crate::schema::{DataType, MapType, SchemaRef, StructField, lazy_schema_ref, schema_ref};
 
 /// Table-specific statistics schema used by the staged-action fixtures.
 pub(super) static STATS_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
@@ -92,7 +89,7 @@ impl StagedAction {
                 stats_schema,
                 ..
             } => {
-                let schema = schema_ref! {
+                schema_ref! {
                     (StructField::new("path", DataType::STRING, path.is_none())),
                     (StructField::new(
                         "partitionValues",
@@ -102,29 +99,14 @@ impl StagedAction {
                     (StructField::new("size", DataType::LONG, size.is_none())),
                     (StructField::new("modificationTime", DataType::LONG, modified.is_none())),
                     nullable "stats": (stats_schema.as_ref().unwrap_or(&STATS_SCHEMA).clone()),
-                };
-                let patch = SchemaStructPatchBuilder::new();
-                let patch = if tags.is_some() {
-                    patch.append(StructField::nullable(
+                    ..(tags.is_some().then(|| StructField::nullable(
                         TAGS_NAME,
                         MapType::new(DataType::STRING, DataType::STRING, true),
-                    ))
-                } else {
-                    patch
-                };
-                let patch = if clustering_provider.is_some() {
-                    patch.append(StructField::nullable(
-                        CLUSTERING_PROVIDER_NAME,
-                        DataType::STRING,
-                    ))
-                } else {
-                    patch
-                };
-                Arc::new(
-                    patch
-                        .build(&schema)
-                        .expect("Failed to build staged add schema"),
-                )
+                    ))),
+                    ..(clustering_provider.is_some().then(|| {
+                        StructField::nullable(CLUSTERING_PROVIDER_NAME, DataType::STRING)
+                    })),
+                }
             }
             Self::Remove { .. } => schema_ref! { nullable "path": STRING, nullable "size": LONG },
         }

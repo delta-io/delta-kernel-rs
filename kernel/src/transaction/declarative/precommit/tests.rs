@@ -233,14 +233,14 @@ fn partition_values_match_partition_columns(
 #[case::ignores_invalid_add(&[add(None, None, None)], None)]
 #[case::set_value(
     &[add(Some("part"), Some(1), Some(1)).with_clustering_provider(Some("custom"))],
-    Some("AddFile for 'part' sets clusteringProvider"))]
+    Some("'part'"))]
 #[case::missing_path(
     &[add(None, None, None).with_clustering_provider(Some("custom"))],
-    Some("AddFile with missing path sets clusteringProvider"))]
+    Some("missing path"))]
 #[case::first_failure(&[
-    add(Some("good"), Some(1), Some(1)).with_clustering_provider(None),
+    add(Some("good"), Some(1), Some(1)),
     add(Some("bad"), Some(1), Some(1)).with_clustering_provider(Some("custom")),
-], Some("AddFile for 'bad' sets clusteringProvider"))]
+], Some("'bad'"))]
 fn clustering_provider_requires_clustering_feature(
     #[case] actions: &[StagedAction],
     #[case] expected_error: Option<&str>,

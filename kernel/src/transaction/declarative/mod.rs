@@ -134,8 +134,7 @@ impl<S> Transaction<S, Declarative> {
     /// relations unchanged. Field order is ignored, including within nested structs.
     /// All add relations staged in a transaction must have identical schemas, including optional
     /// columns and the structure of `stats`. The `partitionValues` keys of each row must match
-    /// the table's physical partition column names. A non-null `clusteringProvider` value
-    /// requires the table to support the clustering table feature.
+    /// the table's physical partition column names.
     ///
     /// The relation must remain available in the executor passed to `commit_declarative` until
     /// commit completes. Staging does not execute the relation or validate its rows.
@@ -212,7 +211,6 @@ impl<S> Transaction<S, Declarative> {
             )?),
         ];
 
-        // Writers may set clusteringProvider only on tables that support the clustering feature.
         if !self
             .effective_table_config
             .is_feature_supported(&TableFeature::ClusteredTable)
