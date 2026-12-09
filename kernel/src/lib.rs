@@ -202,8 +202,9 @@ pub use engine_data::{
     EngineData, FilteredEngineData, FilteredRowVisitor, GetData, RowIndexIterator, RowVisitor,
 };
 pub use error::{
-    BoxedError, DeltaError, DeltaErrorCondition, DeltaErrorParameter, Error, KernelError,
-    KernelResult, KernelResultIterator, Result, ResultIterator,
+    BoxedError, DeltaError, DeltaErrorCondition, DeltaErrorParameter, EngineError,
+    EngineErrorCondition, EngineResult, Error, KernelError, KernelResult, KernelResultIterator,
+    Result, ResultIterator,
 };
 use expressions::Scalar;
 pub use expressions::{Expression, ExpressionRef, Predicate, PredicateRef};

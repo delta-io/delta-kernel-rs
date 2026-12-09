@@ -17,18 +17,22 @@ use crate::table_properties::ParseIntervalError;
 
 mod delta_error;
 mod delta_error_condition;
+mod engine_error;
 
 pub use delta_error::{DeltaError, DeltaErrorParameter};
 pub use delta_error_condition::DeltaErrorCondition;
+pub use engine_error::{EngineError, EngineErrorCondition};
 
 /// An error returned by a Delta Kernel operation.
 #[derive(Debug, thiserror::Error)]
-// TODO(#2630): Remove non_exhaustive once the Engine variant is introduced.
-#[non_exhaustive]
 pub enum Error {
     /// A stable, user-facing Delta failure.
     #[error(transparent)]
     Delta(#[from] DeltaError),
+
+    /// A failure reported by an engine.
+    #[error(transparent)]
+    Engine(#[from] EngineError),
 
     /// A failure represented by a kernel implementation error.
     #[error(transparent)]
@@ -111,9 +115,14 @@ pub type BoxedError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 /// A result whose error is the top-level [`Error`].
 ///
-/// APIs that can fail with a [`DeltaError`] return this type. Other kernel APIs return
-/// [`KernelResult`]; `?` converts their errors into [`Error::Kernel`].
+/// APIs that can fail with a [`DeltaError`] or [`EngineError`] return this type. Other kernel APIs
+/// return [`KernelResult`]; `?` converts their errors into [`Error::Kernel`].
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// A result whose error is an engine-reported failure.
+///
+/// `?` converts this error into [`Error::Engine`] in functions returning [`Result`].
+pub type EngineResult<T> = std::result::Result<T, EngineError>;
 
 /// A `Send` iterator of [`Result<T>`] items.
 ///
