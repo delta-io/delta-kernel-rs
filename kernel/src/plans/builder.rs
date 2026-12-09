@@ -58,7 +58,7 @@ use crate::{KernelError, KernelResult};
 /// One node of a plan DAG: an operator, its inputs, and its output schema. Node identity is the
 /// `Arc`'s address ([`PlanBuilder::build`] dedups shared subgraphs by pointer). Inputs are always
 /// present nodes -- combinators drop or forward an absent input.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct BuilderNode {
     op: Operator,
     inputs: Vec<BuilderNodeRef>,
@@ -746,7 +746,7 @@ impl PlanBuilder {
     /// single empty [`Values`] node carrying its schema, so the result is always a runnable plan.
     pub fn build(&self) -> KernelResult<Plan> {
         Ok(match &self.0 {
-            PlanBuilderRoot::Present(root) => Self::build_plan(root),
+            PlanBuilderRoot::Present(root) => Self::build_plan(root.clone()),
             PlanBuilderRoot::Absent(schema) => Plan {
                 schema: Arc::clone(schema),
                 nodes: vec![PlanNode::new(
@@ -759,7 +759,12 @@ impl PlanBuilder {
 
     /// Like [`Self::build`], but yields `None` for an absent relation instead of an empty plan.
     pub fn build_opt(&self) -> KernelResult<Option<Plan>> {
-        Ok(match &self.0 {
+        self.clone().into_plan_opt()
+    }
+
+    /// Finish a consumed builder, moving exclusively owned operators into the plan.
+    pub(crate) fn into_plan_opt(self) -> KernelResult<Option<Plan>> {
+        Ok(match self.0 {
             PlanBuilderRoot::Present(root) => Some(Self::build_plan(root)),
             PlanBuilderRoot::Absent(_) => None,
         })
@@ -768,31 +773,30 @@ impl PlanBuilder {
     /// Linearize the DAG rooted at `root` into a topologically sorted [`Plan`] with `root` as the
     /// last (terminal) node. A node's inputs always precede it, referenced by their index in
     /// [`Plan::nodes`]. Shared subgraphs are emitted once; multiple nodes can reference them.
-    fn build_plan(root: &BuilderNodeRef) -> Plan {
+    fn build_plan(root: BuilderNodeRef) -> Plan {
         // Maps a node's Arc pointer to its index, deduping shared subgraphs. Pointers are stable
-        // because `root` pins all reachable nodes for the lifetime of `build_plan`.
+        // for the lifetime of each node. Traversal never allocates new builder nodes.
         fn emit(
-            node: &BuilderNodeRef,
+            node: BuilderNodeRef,
             nodes: &mut Vec<PlanNode>,
             emitted: &mut HashMap<*const BuilderNode, usize>,
         ) -> usize {
-            let key = Arc::as_ptr(node);
+            let key = Arc::as_ptr(&node);
             if let Some(&index) = emitted.get(&key) {
                 return index;
             }
             // Recurse before `entry` so the closure borrows only `nodes`, not `emitted`.
-            let inputs = Vec::from_iter(node.inputs.iter().map(|i| emit(i, nodes, emitted)));
+            let node = Arc::unwrap_or_clone(node);
+            let inputs = Vec::from_iter(node.inputs.into_iter().map(|i| emit(i, nodes, emitted)));
             *emitted.entry(key).or_insert_with(|| {
-                nodes.push(PlanNode::new(node.op.clone(), inputs));
+                nodes.push(PlanNode::new(node.op, inputs));
                 nodes.len() - 1
             })
         }
         let mut nodes = Vec::new();
+        let schema = root.schema.clone();
         emit(root, &mut nodes, &mut HashMap::new());
-        Plan {
-            schema: Arc::clone(&root.schema),
-            nodes,
-        }
+        Plan { schema, nodes }
     }
 }
 

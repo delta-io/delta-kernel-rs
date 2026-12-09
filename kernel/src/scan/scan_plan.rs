@@ -125,7 +125,7 @@ impl Scan {
         planner
             .replay_actions(commits, checkpoint)?
             .project_patch(|patch| patch.drop(VERSION))?
-            .build_opt()
+            .into_plan_opt()
     }
 
     #[cfg(test)]

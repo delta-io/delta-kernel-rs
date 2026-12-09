@@ -8,7 +8,7 @@ use crate::checkpoint::{CheckpointInfo, CheckpointKind};
 use crate::expressions::{column_name, lit};
 use crate::log_segment::LogSegment;
 use crate::metrics::MetadataPlanningReport;
-use crate::path::{LogPathFileType, ParsedLogPath};
+use crate::path::LogPathFileType;
 use crate::plans::ir::nodes::{FileType, ScanFile};
 use crate::schema::{DataType, SchemaRef, StructField};
 use crate::{KernelError, KernelResult, PlanBuilder, Version};
@@ -134,31 +134,19 @@ pub(crate) fn commit_arm(
     use_compactions: bool,
     report: &mut MetadataPlanningReport,
 ) -> KernelResult<PlanBuilder> {
-    let commit_files = match base_version {
-        Some(version) => log_segment
-            .segment_after_version(version)
-            .commit_cover_version_tagged_scan_files(use_compactions)?,
-        None => log_segment.commit_cover_version_tagged_scan_files(use_compactions)?,
-    };
-    // The selected commit cover is newest first.
-    for file in &commit_files {
-        report.total_json_bytes = report.total_json_bytes.saturating_add(file.meta.size);
-        let Some(path) = ParsedLogPath::parse(file.meta.location.clone()) else {
-            continue;
-        };
-        let end = match path.file_type {
-            LogPathFileType::CompactedCommit { hi } => {
-                report.compaction_file_count += 1;
-                hi
-            }
-            _ => path.version,
-        };
+    let paths = log_segment.scan_commit_paths(base_version, use_compactions);
+    let commit_files = LogSegment::version_tagged_scan_files(paths, |path| {
+        let version = path.version_as_i64()?;
+        let size = path.location.size;
+        report.total_json_bytes = report.total_json_bytes.saturating_add(size);
+        report.commit_total_size_bytes = report.commit_total_size_bytes.saturating_add(size);
+        if matches!(path.file_type, LogPathFileType::CompactedCommit { .. }) {
+            report.compaction_file_count += 1;
+        }
         report.commit_start_version = Some(path.version);
-        report.commit_end_version.get_or_insert(end);
-        report.commit_total_size_bytes = report
-            .commit_total_size_bytes
-            .saturating_add(file.meta.size);
-    }
+        report.commit_end_version.get_or_insert(path.last_version());
+        Ok(version)
+    })?;
     PlanBuilder::scan_json(commit_files, &[VERSION], schema)
 }
 
