@@ -6,5 +6,8 @@
 //! The connector declares what its transaction read with [`Reads`]. Kernel keeps no read set.
 
 mod reads;
+#[cfg(test)]
+mod test_support;
+mod txn_inputs;
 
 pub use self::reads::{ReadFiles, ReadScope, Reads};
