@@ -35,7 +35,9 @@ use crate::path::{LogPathFileType, ParsedLogPath};
 use crate::snapshot::Snapshot;
 use crate::table_configuration::InCommitTimestampEnablement;
 use crate::utils::require;
-use crate::{Engine, Error, KernelError as DeltaError, KernelResult, Version};
+use crate::{
+    Engine, Error, KernelError as DeltaError, KernelResult, KernelResultIterator, Version,
+};
 
 pub(crate) mod search;
 
@@ -730,18 +732,8 @@ fn get_earliest_published_commit_version(
     log_root: &Url,
     earliest_ratified_commit_version: Option<Version>,
 ) -> crate::Result<Version> {
-    // Listing inherits any token bound to the engine's storage handler.
-    // TODO(#3188): accept cancellation tokens on the history-manager entry points.
-    let mut listing =
-        list_delta_log_from_storage(engine.storage_handler().as_ref(), log_root, 0, Version::MAX)?
-            .peekable();
-    if listing.peek().is_none() && earliest_ratified_commit_version.is_none() {
-        return Err(crate::DeltaError::path_does_not_exist(
-            log_root.as_str(),
-            Some(Box::new(DeltaError::EmptyLog)),
-        )
-        .into());
-    }
+    let listing =
+        list_delta_log_for_earliest_commit(engine, log_root, earliest_ratified_commit_version)?;
     listing
         .filter_ok(|f| f.file_type == LogPathFileType::Commit)
         .next()
@@ -795,18 +787,8 @@ fn get_earliest_recreatable_commit(
     let mut multi_part_checkpoint_progress = HashMap::<(Version, u32), HashSet<u32>>::new();
     let mut earliest_commit_version: Option<Version> = None;
 
-    // Listing inherits any token bound to the engine's storage handler.
-    // TODO(#3188): accept cancellation tokens on the history-manager entry points.
-    let mut listing =
-        list_delta_log_from_storage(engine.storage_handler().as_ref(), log_root, 0, Version::MAX)?
-            .peekable();
-    if listing.peek().is_none() && earliest_ratified_commit_version.is_none() {
-        return Err(crate::DeltaError::path_does_not_exist(
-            log_root.as_str(),
-            Some(Box::new(DeltaError::EmptyLog)),
-        )
-        .into());
-    }
+    let listing =
+        list_delta_log_for_earliest_commit(engine, log_root, earliest_ratified_commit_version)?;
     for parsed_result in listing {
         let parsed_log_path = parsed_result?;
         if !should_process_log_file(&parsed_log_path) {
@@ -932,6 +914,26 @@ pub fn get_earliest_commit(
             get_earliest_recreatable_commit(engine, log_root, earliest_ratified_commit_version)
         }
     }
+}
+
+fn list_delta_log_for_earliest_commit(
+    engine: &dyn Engine,
+    log_root: &Url,
+    earliest_ratified_commit_version: Option<Version>,
+) -> crate::Result<impl KernelResultIterator<ParsedLogPath> + use<>> {
+    // Listing inherits any token bound to the engine's storage handler.
+    // TODO(#3188): accept cancellation tokens on the history-manager entry points.
+    let mut listing =
+        list_delta_log_from_storage(engine.storage_handler().as_ref(), log_root, 0, Version::MAX)?
+            .peekable();
+    if listing.peek().is_none() && earliest_ratified_commit_version.is_none() {
+        return Err(crate::DeltaError::path_does_not_exist(
+            log_root.as_str(),
+            Some(Box::new(DeltaError::EmptyLog)),
+        )
+        .into());
+    }
+    Ok(listing)
 }
 
 #[cfg(test)]
