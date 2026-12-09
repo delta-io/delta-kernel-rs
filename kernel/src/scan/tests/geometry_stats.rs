@@ -6,6 +6,7 @@ use crate::arrow::array::{ArrayRef, AsArray, BinaryArray};
 use crate::engine::arrow_expression::evaluate_expression::evaluate_expression;
 use crate::engine::arrow_expression::opaque::{ArrowOpaqueExpression, ArrowOpaqueExpressionOp};
 use crate::expressions::{ParseJsonExpression, ScalarExpressionEvaluator};
+use crate::object_store::path::Path;
 use crate::schema::{PrimitiveType, SchemaStructPatchBuilder};
 use crate::unit_test_utils::{geometry_type, string_array_to_engine_data};
 use crate::{EvaluationHandler, ExpressionEvaluator, PredicateEvaluator};
@@ -68,7 +69,8 @@ async fn geometry_bounds_reach_typed_scan_output_from_commits_and_checkpoints() 
     );
 }
 
-// Kernel writers reject geospatial tables, so build protocol-shaped read fixtures directly.
+// Kernel's checkpoint writer does not emit typed geometry bounds into `stats_parsed`, so the
+// checkpoint and its add files are built by hand; only the table itself comes from `create_table`.
 async fn setup_geometry_stats_table() -> (DelegatingEngine, String) {
     let table_root = String::from("memory:///");
     let store = Arc::new(InMemory::new());
@@ -80,19 +82,10 @@ async fn setup_geometry_stats_table() -> (DelegatingEngine, String) {
     let engine = DelegatingEngine::new(sync.clone())
         .with_evaluation_handler(handler.clone())
         .with_parquet_handler(handler);
-    let table_schema = schema! {
+    let table_schema = schema_ref! {
         nullable "id": LONG,
         nullable "g": (geometry_type("EPSG:4326")),
     };
-    let protocol = serde_json::json!({"protocol": {
-        "minReaderVersion": 3, "minWriterVersion": 7,
-        "readerFeatures": ["geospatial"], "writerFeatures": ["geospatial"],
-    }});
-    let metadata = serde_json::json!({"metaData": {
-        "id": "geometry-stats", "format": {"provider": "parquet", "options": {}},
-        "schemaString": serde_json::to_string(&table_schema).unwrap(),
-        "partitionColumns": [], "configuration": {}, "createdTime": 1,
-    }});
     let stats = |min: u8, max: u8, wkb: bool| {
         let corner = |n: u8| {
             if wkb {
@@ -113,14 +106,30 @@ async fn setup_geometry_stats_table() -> (DelegatingEngine, String) {
             "dataChange": true, "stats": stats(min, max, false).to_string(),
         }})
     };
-    add_commit(
-        &table_root,
-        store.as_ref(),
-        0,
-        format!("{protocol}\n{metadata}"),
-    )
-    .await
-    .unwrap();
+    create_table(&table_root, table_schema, "Test/1.0", true)
+        .build(&engine, Box::new(FileSystemCommitter::new()))
+        .unwrap()
+        .commit(&engine)
+        .unwrap()
+        .unwrap_committed();
+    // The hand-built checkpoint below reuses the real protocol and metaData actions from the
+    // create-table commit; only the `commitInfo` action is dropped.
+    let create_commit = store
+        .get(&Path::from("_delta_log/00000000000000000000.json"))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let table_actions: Vec<String> = String::from_utf8(create_commit.to_vec())
+        .unwrap()
+        .lines()
+        .filter(|line| {
+            let action: serde_json::Value = serde_json::from_str(line).unwrap();
+            action.get("protocol").is_some() || action.get("metaData").is_some()
+        })
+        .map(ToOwned::to_owned)
+        .collect();
     add_commit(
         &table_root,
         store.as_ref(),
@@ -155,13 +164,13 @@ async fn setup_geometry_stats_table() -> (DelegatingEngine, String) {
         .as_object_mut()
         .unwrap()
         .remove("stats");
+    let mut checkpoint_rows = table_actions;
+    checkpoint_rows.push(checkpoint_add.to_string());
     let checkpoint = sync
         .json_handler()
         .parse_json(
             string_array_to_engine_data(StringArray::from_iter_values(
-                [protocol, metadata, checkpoint_add]
-                    .iter()
-                    .map(ToString::to_string),
+                checkpoint_rows.iter().map(String::as_str),
             )),
             checkpoint_schema,
         )

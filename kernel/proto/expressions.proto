@@ -55,6 +55,16 @@ enum VariadicExpressionOp {
   VARIADIC_EXPRESSION_OP_ARRAY = 2;
 }
 
+// How to handle a value that cannot be represented in the cast's target type.
+enum CastMode {
+  // The value becomes NULL, like SQL TRY_CAST.
+  CAST_MODE_SAFE = 0;
+  // Evaluation fails, like ANSI SQL CAST.
+  // See delta_kernel::expressions::CastMode::Strict for unsupported type pairs and checks of
+  // nested and dictionary-encoded inputs.
+  CAST_MODE_STRICT = 1;
+}
+
 enum JunctionPredicateOp {
   JUNCTION_PREDICATE_OP_UNSPECIFIED = 0;
   JUNCTION_PREDICATE_OP_AND = 1;
@@ -143,6 +153,15 @@ message BinaryExpression {
 message VariadicExpression {
   VariadicExpressionOp op = 1;
   repeated Expression exprs = 2;
+}
+
+// Casts an expression to the target type using the requested failure mode.
+// Failure handling has a single scalar setting, so the mode is stored directly.
+message CastExpression {
+  Expression expr = 1;
+  delta.kernel.schema.DataType target = 2;
+  // An omitted mode means CAST_MODE_SAFE. Consumers MUST reject unrecognized mode numbers.
+  CastMode mode = 3;
 }
 
 message CaseWhenBranch {
@@ -260,5 +279,6 @@ message Expression {
     ParseJsonExpression parse_json = 11;
     MapToStructExpression map_to_struct = 12;
     string unknown = 13;
+    CastExpression cast = 14;
   }
 }
