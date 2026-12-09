@@ -1,8 +1,16 @@
 use std::fmt;
 
 use super::WinnerFacts;
+#[cfg(feature = "declarative-plans")]
+use super::file_changes;
 use super::winner_facts::read_winner_facts;
 use crate::committer::{Committer, WinningCommits};
+#[cfg(feature = "declarative-plans")]
+use crate::expressions::MapToStructOptions;
+#[cfg(feature = "declarative-plans")]
+use crate::plans::PlanBuilder;
+#[cfg(feature = "declarative-plans")]
+use crate::schema::StructType;
 use crate::snapshot::{Snapshot, SnapshotRef};
 use crate::transaction::UpdateTable;
 use crate::utils::PhantomType;
@@ -18,6 +26,9 @@ pub struct ConflictView<STATE = UpdateTable> {
     // The snapshot that the conflicted transaction read. Absent for a create-table transaction.
     read_snapshot: Option<SnapshotRef>,
     committer: Box<dyn Committer>,
+    // The physical partition fields of `read_snapshot`. Absent for a create-table transaction.
+    #[cfg(feature = "declarative-plans")]
+    partition_schema: Option<StructType>,
     _state: PhantomType<STATE>,
 }
 
@@ -27,14 +38,22 @@ impl<STATE> ConflictView<STATE> {
         winners: Option<WinningCommits>,
         read_snapshot: Option<SnapshotRef>,
         committer: Box<dyn Committer>,
-    ) -> Self {
-        Self {
+    ) -> KernelResult<Self> {
+        #[cfg(feature = "declarative-plans")]
+        let partition_schema = read_snapshot
+            .as_deref()
+            .map(|snapshot| file_changes::partition_schema(snapshot.table_configuration()))
+            .transpose()?
+            .flatten();
+        Ok(Self {
             conflict_version,
             winners,
             read_snapshot,
             committer,
+            #[cfg(feature = "declarative-plans")]
+            partition_schema,
             _state: PhantomType::default(),
-        }
+        })
     }
 
     /// The version that the transaction tried to commit and that another writer took.
@@ -61,6 +80,46 @@ impl ConflictView<UpdateTable> {
             "The committer cannot list the winning commits, so their facts are unavailable.",
         )?;
         read_winner_facts(engine, self.read_snapshot_or_internal_error()?, winners)
+    }
+
+    /// Returns the physical partition fields of the read snapshot, with their logical types.
+    /// Returns `None` for an unpartitioned table.
+    ///
+    /// The fields name the partition columns in [`Self::winner_file_changes`].
+    #[cfg(feature = "declarative-plans")]
+    pub fn partition_schema(&self) -> Option<&StructType> {
+        self.partition_schema.as_ref()
+    }
+
+    /// Returns one row for each `add` and `remove` action of each winning commit.
+    ///
+    /// Columns:
+    /// - `version`: `LONG`, the winner version. Declared non-nullable. Treat a NULL as an error.
+    /// - `kind`: `STRING`, `add` or `remove`. Not NULL. Treat any other value as a conflict or an
+    ///   error.
+    /// - `path`: `STRING`, the raw `path` string. Nullable. Treat a NULL path as a conflict or an
+    ///   error.
+    /// - `data_change`: `BOOLEAN`, the `dataChange` flag. Nullable.
+    /// - `partition`: `STRUCT`, the partition values, with the physical field names of
+    ///   [`Self::partition_schema`] and their logical types. Present only on a partitioned table.
+    ///
+    /// The partition of a file is NULL when its value is unknown. Treat a NULL partition as a
+    /// match. It is NULL when the `add` or `remove` has no `partitionValues`. It is also NULL for
+    /// every row of the winners when any winner has a `protocol` action, or a `metaData` action
+    /// that is not identity-only. A winner is identity-only when its `commitInfo.tags` set
+    /// `delta.identity.schemaUpdate` to exactly `"true"`.
+    ///
+    /// `options` parse the partition values, such as timestamps with a time zone. Pass the
+    /// options of the scan that read the table, or [`MapToStructOptions::default`].
+    ///
+    /// Returns [`KernelError::Unsupported`] when the committer cannot list winning commits.
+    #[cfg(feature = "declarative-plans")]
+    pub fn winner_file_changes(&self, options: &MapToStructOptions) -> KernelResult<PlanBuilder> {
+        let winners = self.winners_or_unsupported(
+            "The committer cannot list the winning commits, so their file changes are \
+             unavailable.",
+        )?;
+        file_changes::winner_file_changes(winners, self.partition_schema.as_ref(), options)
     }
 
     /// Returns the snapshot at the last winning commit, and the committer of the conflicted

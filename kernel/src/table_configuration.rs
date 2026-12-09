@@ -1049,7 +1049,9 @@ impl TableConfiguration {
 
     // TODO(#3020): Unify scan-state schema construction and write-context serialization to call
     // this.
-    fn physical_partition_fields(&self) -> impl Iterator<Item = (&StructField, &str)> + '_ {
+    pub(crate) fn physical_partition_fields(
+        &self,
+    ) -> impl Iterator<Item = (&StructField, &str)> + '_ {
         let column_mapping_mode = self.column_mapping_mode();
         self.logical_partition_columns()
             .iter()

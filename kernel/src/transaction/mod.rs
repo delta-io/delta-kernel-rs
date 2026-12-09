@@ -91,6 +91,8 @@ mod update_table;
 mod write_state;
 
 pub use bound_write_context::BoundWriteContext;
+#[cfg(feature = "declarative-plans")]
+pub use conflict::winner_file_columns;
 pub use conflict::{ConflictView, DomainChange, MetadataChange, ProtocolChange, WinnerFacts};
 #[cfg(feature = "declarative-plans")]
 pub use exec_mode::Declarative;
@@ -1453,7 +1455,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
                     winners,
                     self.read_snapshot_opt,
                     self.committer,
-                )))
+                )?))
             }
             Err(Error::Kernel(error)) if is_retryable_storage_error(&error) => {
                 Ok(self.retryable_result(error))

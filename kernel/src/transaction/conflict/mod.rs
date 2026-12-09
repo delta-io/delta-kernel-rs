@@ -15,12 +15,16 @@ use crate::schema::{ColumnName, ColumnNamesAndTypes, DataType, SchemaRef, lazy_s
 use crate::utils::require;
 use crate::{Engine, FileMeta, KernelError, KernelResult};
 
+#[cfg(feature = "declarative-plans")]
+mod file_changes;
 mod view;
 mod winner_facts;
 
 #[cfg(test)]
 mod tests;
 
+#[cfg(feature = "declarative-plans")]
+pub use file_changes::winner_file_columns;
 pub use view::ConflictView;
 pub use winner_facts::{DomainChange, MetadataChange, ProtocolChange, WinnerFacts};
 
