@@ -353,6 +353,10 @@ def runtime_inputs(env: dict, toolchain: str, components: list[str], nextest: bo
 
 
 def runtime_fingerprint(inputs: dict) -> str:
+    # Image revisions can change unrelated software without changing the job's platform or tools.
+    inputs = {**inputs, "image": {key: value for key, value in inputs["image"].items()
+                                 if key != "ImageVersion"}}
+
     def digest(value):
         return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
@@ -409,10 +413,10 @@ def job_result(event: dict, env: dict, args: argparse.Namespace, details: dict, 
             "checked-out HEAD differs from the event SHA", "checkout_mismatch")
     inputs = runtime_inputs(env, args.toolchain, args.component, args.nextest,
                             args.ffi_changed, probe)
+    details["inputs"] = inputs
     fingerprint = runtime_fingerprint(inputs)
     result["identity"] = ":".join(("v2", checkout, base, head, fingerprint))
     if source is None:
-        details["inputs"] = inputs
         return result
     expected = source["jobs"].get(args.job_name)
     require(isinstance(expected, str) and FINGERPRINT.fullmatch(expected) is not None,
@@ -421,7 +425,6 @@ def job_result(event: dict, env: dict, args: argparse.Namespace, details: dict, 
         changed = [key for key, old, new in zip(RUNTIME_FIELDS, expected.split(".")[1:],
                                                 fingerprint.split(".")[1:]) if old != new]
         details["changed"] = changed
-        details["inputs"] = inputs
         raise ReuseUnavailable("compare runtime inputs with the source job log", "runtime_changed")
     if api is None:
         api = GitHub(env.get("GITHUB_TOKEN", ""))

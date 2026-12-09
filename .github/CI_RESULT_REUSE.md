@@ -6,8 +6,10 @@ tests, rustdoc, and Miri.
 ## How the merge queue reuses a PR job result
 
 1. **Each participating PR job records what it tested.** Before running its workload, the job
-   records the base SHA, PR-head SHA, checked-out commit, and a fingerprint of its runner image,
-   architecture, tool versions, and test selection in an Actions step name.
+   records the base SHA, PR-head SHA, checked-out commit, and a fingerprint of its platform,
+   architecture, tool versions, and test selection in an Actions step name. The platform includes
+   `ImageOS`, `RUNNER_OS`, and `RUNNER_ARCH`. The diagnostic log also records `ImageVersion`,
+   which is excluded from fingerprint equality.
 2. **One queue job verifies the PR build.** For a single PR queued on current `main`,
    **Find reusable PR build** runs the [verifier](scripts/ci_reuse.py) from the base commit.
    It retrieves the PR build's recorded step names through GitHub's Jobs API.
@@ -48,8 +50,14 @@ Preflight requires `recorded X == queue base == current main`, along with the co
 and policy checks above. If the queue base or current `main` is `Y` instead of recorded `X`,
 preflight rejects reuse and the queue runs fresh validation.
 
-For example, if only the Windows runner image changes, the queue can reuse the passing Linux
-docs result and still run the Windows tests. GitHub reports both jobs under their usual check names.
+The identical-file-tree check includes `Cargo.lock`, manifests, and checked-in configuration.
+Those files do not lock system libraries, linkers, or SDKs supplied by the hosted image. Reuse
+across image revisions accepts that an image-specific compatibility failure may first surface
+after merge. Pushes to `main` run fresh validation on the images assigned to those jobs.
+
+For example, an image revision with the same platform and Rust tools can reuse a passing result.
+A different `ImageOS`, architecture, or Rust compiler requires fresh validation for that worker.
+GitHub reports the jobs under their usual check names.
 
 ## Enforcement and rollback
 

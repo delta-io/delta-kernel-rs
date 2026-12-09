@@ -432,17 +432,48 @@ class JobTest(FixtureTest):
         self.assertEqual(log["job"], "docs")
         self.assertEqual(log["source_run"], source_url)
 
+    def test_image_version_changes_reuse_results_and_keep_the_version_in_logs(self):
+        self.prepare_matching_source()
+        self.env["ImageVersion"] = "20261202.1"
+        outputs, log = self.job()
+        self.assertEqual(outputs["reuse"], "true")
+        self.assertEqual(log["decision"], "would_reuse")
+        self.assertEqual(log["inputs"]["image"]["ImageVersion"], "20261202.1")
+
+    def test_platform_changes_require_fresh_validation(self):
+        self.prepare_matching_source()
+        for field, value in [("ImageOS", "ubuntu26"), ("RUNNER_OS", "Windows"),
+                             ("RUNNER_ARCH", "ARM64")]:
+            with self.subTest(field=field), patch.dict(self.env, {field: value}):
+                log = self.assert_runs_fresh()
+                self.assertEqual(log["reason"], "runtime_changed")
+                self.assertEqual(log["changed"], ["image"])
+
     def test_reports_which_runtime_inputs_changed_and_runs_fresh(self):
         # GIVEN: The PR recorded its original runner image and Rust tools.
         self.prepare_matching_source()
-        # WHEN: The queue uses a new image and Rust compiler build.
-        self.env["ImageVersion"] = "20261202.1"
+        # WHEN: The queue uses another architecture and Rust compiler build.
+        self.env["RUNNER_ARCH"] = "ARM64"
         for tool in ("rustc", "rustdoc"):
             self.versions[tool, "-Vv"] = f"{tool} 1.94.0\ncommit-hash: 999"
         # THEN: The worker requests fresh validation and identifies the changed inputs.
         log = self.assert_runs_fresh()
         self.assertEqual(log["reason"], "runtime_changed")
         self.assertEqual(log["changed"], ["image", "rustc", "rustdoc"])
+
+    def test_tool_version_changes_require_fresh_validation(self):
+        options = ("--component", "clippy", "--component", "miri", "--nextest")
+        self.prepare_matching_source("docs", *options)
+        commands = [("cargo", ("cargo", "-Vv")),
+                    ("clippy", ("clippy-driver", "--version")),
+                    ("miri", ("cargo", "miri", "--version")),
+                    ("nextest", ("cargo", "nextest", "--version"))]
+        for field, command in commands:
+            with self.subTest(field=field), patch.dict(
+                    self.versions, {command: self.versions[command] + " changed"}):
+                log = self.assert_runs_fresh("docs", *options)
+                self.assertEqual(log["reason"], "runtime_changed")
+                self.assertEqual(log["changed"], [field])
 
     def test_diagnostic_tags_alone_cannot_authorize_a_match(self):
         source = self.prepare_matching_source()
