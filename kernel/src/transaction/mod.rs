@@ -66,6 +66,7 @@ mod domain_metadata;
 mod exec_mode;
 mod imperative;
 mod operation;
+mod protocol_prep;
 #[cfg(test)]
 mod test_utils;
 pub(crate) use operation::CommitOperation;
