@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use delta_kernel::committer::FileSystemCommitter;
 use delta_kernel::path::ParsedLogPath;
@@ -14,8 +13,8 @@ use delta_kernel::{Engine, FileMeta, KernelError, Result};
 use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use test_utils::delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
-use test_utils::delta_kernel_default_engine::{DefaultEngine, DefaultEngineBuilder};
+use test_utils::delta_kernel_default_engine::DefaultEngine;
+use test_utils::delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
 use test_utils::{
     assert_result_error_with_message, begin_transaction_with, create_table,
     create_table_with_column_mapping_mode, engine_store_setup, read_actions_from_commit,
@@ -41,13 +40,12 @@ const WRITER_FEATURES: &[&str] = &[
 
 /// Creates a file-backed table supporting `adaptiveMetadata-preview` (and its dependencies) at
 /// version 0, and loads a snapshot at that version. The returned [`TempDir`] must be kept alive
-/// for the table's lifetime. The engine runs on the caller's multi-thread runtime, so tests can
-/// checkpoint with it.
+/// for the table's lifetime.
 async fn setup_adaptive_metadata_table(
     table_name: &str,
 ) -> std::result::Result<
     (
-        DefaultEngine<TokioMultiThreadExecutor>,
+        DefaultEngine<TokioBackgroundExecutor>,
         TempDir,
         Url,
         SnapshotRef,
@@ -56,12 +54,7 @@ async fn setup_adaptive_metadata_table(
 > {
     let temp_dir = tempfile::tempdir()?;
     let dir_url = Url::from_directory_path(temp_dir.path()).expect("valid directory url");
-    let (store, _, table_url) = engine_store_setup(table_name, Some(&dir_url));
-    let engine = DefaultEngineBuilder::new(store.clone())
-        .with_task_executor(Arc::new(TokioMultiThreadExecutor::new(
-            tokio::runtime::Handle::current(),
-        )))
-        .build();
+    let (store, engine, table_url) = engine_store_setup(table_name, Some(&dir_url));
     let schema = schema_ref! { nullable "id": INTEGER };
 
     create_table_with_column_mapping_mode(

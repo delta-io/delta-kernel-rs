@@ -329,7 +329,7 @@ impl LogSegment {
             last_manifest_commit.ensure_at_or_before(newest.version)?;
             // A manifest commit may record its file changes only in its tree, so replay cannot
             // count them. The newest pointer names the newest manifest commit, and a pointer on a
-            // table without adaptiveMetadata means nothing.
+            // table without adaptiveMetadata is ignored.
             let base_version = base.map(|(version, _)| version);
             let has_adaptive_metadata = delta
                 .protocol

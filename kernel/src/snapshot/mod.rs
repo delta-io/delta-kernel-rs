@@ -214,8 +214,9 @@ fn unresolved_crc(reason: &str) -> KernelError {
 }
 
 /// Errors if the checkpoint at `checkpoint_version` may reference an adaptiveMetadata manifest
-/// tree, given the newest `lastManifestCommit` at or after it. Such a checkpoint lists only the
-/// files added after the tree, so counting its adds misses the tree's files.
+/// tree, given the newest `lastManifestCommit` carried by a commit at or after it, which may name
+/// an older manifest commit. Such a checkpoint lists only the files added after the tree, so
+/// counting its adds misses the tree's files.
 #[cfg(feature = "adaptive-metadata-in-dev")]
 fn require_no_manifest_tree_at_checkpoint(
     checkpoint_version: Version,

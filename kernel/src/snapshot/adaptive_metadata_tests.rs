@@ -28,7 +28,9 @@ use crate::{Snapshot, SnapshotRef, Version};
 const CHECKPOINT_VERSION: Version = 2;
 
 /// An AMT table that commits `before` at version 1, the action `checkpoint` builds at
-/// [`CHECKPOINT_VERSION`], then `after`, with a CRC at `crc_version`. Returns its latest snapshot.
+/// [`CHECKPOINT_VERSION`], then `after`, with a CRC at `crc_version`. A `crc_version` at or after
+/// [`CHECKPOINT_VERSION`] also gets a hand-written CRC at [`CHECKPOINT_VERSION`] to build on.
+/// Returns its latest snapshot.
 fn table_with_checkpoint_action(
     before: &str,
     checkpoint: impl FnOnce(&SyncEngine, &Url, &Snapshot) -> CheckpointAction,
@@ -90,10 +92,10 @@ fn table_with_checkpoint_action(
     (engine, snapshot)
 }
 
-/// Writes the CRC at manifest commit `version` by copying the CRC at `version - 1` and setting that
-/// commit's in-commit timestamp and `lastManifestCommit`. The file stats carry over unchanged only
-/// because the stand-in manifest commit adds or removes no files. Like kernel's CRC writer, it
-/// ignores the `txn` entries in the commit's checkpoint action (TODO(#2866)).
+/// Writes the CRC at manifest commit `version` by copying the CRC kernel resolves at `version - 1`
+/// and setting that commit's in-commit timestamp and `lastManifestCommit`. The file stats carry
+/// over unchanged only because the stand-in manifest commit adds or removes no files. Like kernel's
+/// CRC writer, it ignores the `txn` entries in the commit's checkpoint action (TODO(#2866)).
 fn write_manifest_commit_crc(engine: &SyncEngine, table_root: &Url, version: Version) {
     let snapshot_at = |version| {
         Snapshot::builder_for(table_root.clone())

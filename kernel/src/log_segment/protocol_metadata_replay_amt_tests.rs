@@ -1763,32 +1763,53 @@ async fn snapshot_with_crc_at_version_serves_last_manifest_commit_from_crc(
 // A checkpoint at or after a manifest commit lists only the files added after the manifest tree, so
 // a checksum counted from it would miss the tree's files. Kernel refuses to write such a
 // checkpoint, so it is written by hand, standing in for another writer's. Each case lists the
-// commits from version 0; the checkpoint is at version 0.
+// commits from version 0; the checkpoint is at `checkpoint_version`.
 #[rstest]
 #[case::checkpoint_at_manifest_commit(
     vec![checkpoint_commit(0, &[], one_column_schema())],
+    0,
     Some("checkpoint 0 may not list the files of adaptiveMetadata manifest commit 0")
 )]
 #[case::checkpoint_at_manifest_commit_with_tail(
     vec![checkpoint_commit(0, &[], one_column_schema()), commit_info(Some(pointer(0, 0)))],
+    0,
     Some("checkpoint 0 may not list the files of adaptiveMetadata manifest commit 0")
+)]
+#[case::checkpoint_after_older_manifest_commit(
+    vec![checkpoint_commit(0, &[], one_column_schema()), commit_info(Some(pointer(0, 0)))],
+    1,
+    Some("checkpoint 1 may not list the files of adaptiveMetadata manifest commit 0")
+)]
+#[case::checkpoint_after_older_manifest_commit_with_tail(
+    vec![
+        checkpoint_commit(0, &[], one_column_schema()),
+        commit_info(Some(pointer(0, 0))),
+        commit_info(Some(pointer(0, 0))),
+    ],
+    1,
+    Some("checkpoint 1 may not list the files of adaptiveMetadata manifest commit 0")
 )]
 #[case::manifest_commit_after_checkpoint(
     vec![pointerless_pm_commit(), checkpoint_commit(1, &[], one_column_schema())],
+    0,
     Some("commits after the checkpoint are not incremental-safe")
 )]
-#[case::no_manifest_commit(vec![pointerless_pm_commit()], None)]
-#[case::no_manifest_commit_with_tail(vec![pointerless_pm_commit(), commit_info(None)], None)]
+#[case::no_manifest_commit(vec![pointerless_pm_commit()], 0, None)]
+#[case::no_manifest_commit_with_tail(vec![pointerless_pm_commit(), commit_info(None)], 0, None)]
 #[tokio::test]
 async fn checksum_from_checkpoint_on_adaptive_metadata_table(
     #[case] commits: Vec<String>,
+    #[case] checkpoint_version: u64,
     #[case] expected_error: Option<&str>,
 ) {
     let (store, table_root) = commit_table(&commits).await;
-    put_pm_checkpoint(&store, 0).await;
+    put_pm_checkpoint(&store, checkpoint_version).await;
     let engine = SyncEngine::new_with_store(store);
     let snapshot = Snapshot::builder_for(table_root).build(&engine).unwrap();
-    assert_eq!(snapshot.log_segment().checkpoint_version, Some(0));
+    assert_eq!(
+        snapshot.log_segment().checkpoint_version,
+        Some(checkpoint_version)
+    );
     let result = snapshot.write_checksum(&engine);
     match expected_error {
         Some(message) => assert_result_error_with_message(result, message),

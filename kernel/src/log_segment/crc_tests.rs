@@ -1422,7 +1422,7 @@ async fn test_replay_rejects_last_manifest_commit_newer_than_newest_commit() {
 
 // A manifest commit may record its file changes only in its tree, so on an adaptiveMetadata table
 // replay cannot count file stats once a manifest commit follows the base. Without adaptiveMetadata
-// the pointer means nothing. Each case lists the commits after the base CRC at version 0.
+// the pointer is ignored. Each case lists the commits after the base CRC at version 0.
 #[cfg(feature = "adaptive-metadata-in-dev")]
 #[rstest]
 #[case::manifest_commit_at_base_counts_later_adds(
@@ -1483,7 +1483,7 @@ async fn test_manifest_commit_file_stats(
 }
 
 // A full replay from version 0 has no base, so on an adaptiveMetadata table any manifest commit
-// makes file stats unknown. Without adaptiveMetadata the pointer means nothing.
+// makes file stats unknown. Without adaptiveMetadata the pointer is ignored.
 #[cfg(feature = "adaptive-metadata-in-dev")]
 #[rstest]
 #[case::adaptive_metadata_is_indeterminate(amt_protocol(), None)]
@@ -1518,7 +1518,7 @@ async fn test_full_replay_from_version_zero_manifest_commit_file_stats(
     assert_eq!(crc.file_stats().map(|s| s.num_files()), expected_num_files);
 }
 
-// Without adaptiveMetadata, a `lastManifestCommit` after a checkpoint means nothing, so the
+// Without adaptiveMetadata, a `lastManifestCommit` after a checkpoint is ignored, so the
 // checksum built from the checkpoint still counts the tail's adds.
 #[cfg(feature = "adaptive-metadata-in-dev")]
 #[tokio::test]
@@ -1554,7 +1554,8 @@ fn amt_protocol() -> Protocol {
     .unwrap()
 }
 
-// A WRITE commitInfo carrying `lastManifestCommit`, so replay counts the commit's file actions.
+// A WRITE commitInfo carrying `lastManifestCommit`. WRITE is incremental-safe, so only the pointer
+// decides whether replay can count the commit's file actions.
 #[cfg(feature = "adaptive-metadata-in-dev")]
 fn write_with_last_manifest_commit(version: i64, content_root_version: i64) -> Value {
     let mut commit_info = last_manifest_commit_info(version, content_root_version);
