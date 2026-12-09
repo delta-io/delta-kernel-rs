@@ -22,7 +22,12 @@ use crate::{KernelError, Version};
 
 mod config;
 mod deserialize;
-pub(crate) use config::{is_delta_property_key, validate_and_normalize_property_for_update};
+pub(crate) use config::{
+    canonicalize_property_batch_for_create, canonicalize_property_batch_for_update,
+    is_delta_property_key, is_table_feature_signal_key, strip_table_feature_signal_prefix,
+    validate_log_and_deleted_file_retention, validate_property_values_for_create,
+    validate_property_values_for_update, validate_retention_for_property_adds,
+};
 pub use deserialize::ParseIntervalError;
 
 /// Prefix for delta table properties (e.g., `delta.enableChangeDataFeed`, `delta.appendOnly`).
@@ -354,8 +359,10 @@ impl TryFrom<&str> for DataSkippingNumIndexedCols {
 }
 
 /// The isolation level applied during transaction
+///
+/// Parsing ignores ASCII letter case.
 #[derive(Debug, EnumString, Default, Copy, Clone, PartialEq, Eq)]
-#[strum(serialize_all = "camelCase")]
+#[strum(serialize_all = "camelCase", ascii_case_insensitive)]
 pub enum IsolationLevel {
     /// The strongest isolation level. It ensures that committed write operations
     /// and all reads are Serializable. Operations are allowed as long as there
@@ -367,8 +374,7 @@ pub enum IsolationLevel {
 
     /// A weaker isolation level than Serializable. It ensures only that the write
     /// operations (that is, not reads) are serializable. However, this is still stronger
-    /// than Snapshot isolation. WriteSerializable is the default isolation level because
-    /// it provides great balance of data consistency and availability for most common operations.
+    /// than Snapshot isolation.
     WriteSerializable,
 
     /// SnapshotIsolation is a guarantee that all reads made in a transaction will see a consistent

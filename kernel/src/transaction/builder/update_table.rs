@@ -17,7 +17,8 @@ use crate::table_features::{
     validate_iceberg_compat_if_needed,
 };
 use crate::table_properties::{
-    DELTA_PROPERTY_PREFIX, is_delta_property_key, validate_and_normalize_property_for_update,
+    DELTA_PROPERTY_PREFIX, canonicalize_property_batch_for_update, is_delta_property_key,
+    validate_property_values_for_update, validate_retention_for_property_adds,
 };
 use crate::transaction::domain_metadata::validate_unique_domains;
 use crate::transaction::schema_evolution::{SchemaOperation, evolve_table_config};
@@ -154,7 +155,10 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
     /// two entries for the same `delta.*` key (including exact duplicates and case variants) are
     /// rejected at [`build`](Self::build). Non-`delta.*` application properties are accepted with
     /// their original key casing. Recognized config-only `delta.*` keys are rewritten to their
-    /// canonical form and value-validated during [`build`](Self::build).
+    /// canonical form and value-validated during [`build`](Self::build). When a call sets
+    /// `delta.logRetentionDuration` or `delta.deletedFileRetentionDuration`, `build` also rejects
+    /// the update if the resulting log retention is shorter than deleted-file retention (absent
+    /// keys use the protocol defaults) or if a stored retention value cannot be parsed.
     ///
     /// Feature-enabling `delta.*` properties (for example `delta.enableDeletionVectors`),
     /// `delta.feature.*` signals, CHECK constraints, and unknown `delta.*` keys are rejected.
@@ -311,13 +315,15 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
         engine: &dyn Engine,
         committer: Box<dyn Committer>,
     ) -> Result<Transaction<UpdateTable, MODE>> {
-        self.validate()?;
-        let transaction = try_new_update_table(self, committer, engine)?;
+        let properties_added = self.validate()?;
+        let transaction = try_new_update_table(self, committer, engine, properties_added)?;
         transaction.validate_domain_metadata_operations()?;
         Ok(transaction)
     }
 
-    fn validate(&self) -> KernelResult<()> {
+    /// Validates the builder and returns the canonicalized property additions that the retention
+    /// check ran against.
+    fn validate(&self) -> KernelResult<HashMap<String, String>> {
         let operation = &self.local_state.operation;
         operation
             .validate()
@@ -388,7 +394,17 @@ impl<MODE: ExecutionMode> TransactionBuilder<UpdateTable, MODE> {
         }
         // Duplicate additions are validated by the shared builder state.
         self.common_state.validate()?;
-        Ok(())
+        // Retention checks do not need the engine; reject before I/O. Retention is checked only
+        // when a retention key is being set (Spark parity).
+        validate_retention_for_property_adds(
+            self.local_state
+                .snapshot
+                .table_configuration()
+                .metadata()
+                .configuration(),
+            &properties_added,
+        )?;
+        Ok(properties_added)
     }
 }
 
@@ -396,6 +412,7 @@ fn try_new_update_table<MODE: ExecutionMode>(
     builder: UpdateTableTransactionBuilder<MODE>,
     committer: Box<dyn Committer>,
     engine: &dyn Engine,
+    validated_properties_added: HashMap<String, String>,
 ) -> Result<Transaction<UpdateTable, MODE>> {
     let TransactionBuilder {
         common_state,
@@ -406,7 +423,7 @@ fn try_new_update_table<MODE: ExecutionMode>(
         snapshot: read_snapshot,
         operation,
         schema_changes,
-        properties_added,
+        properties_added: _,
         properties_removed,
         domain_metadata_removals,
         is_blind_append,
@@ -458,21 +475,16 @@ fn try_new_update_table<MODE: ExecutionMode>(
         Some(changes) => apply_schema_changes(effective_table_config, changes)?,
         None => effective_table_config,
     };
-    let properties_added = if properties_added.is_empty() {
-        HashMap::new()
+    // ALTER TABLE always keeps requested adds (Spark always rewrites Metadata for SET
+    // TBLPROPERTIES). Data operations drop identical values so Metadata is emitted only when
+    // a value actually changes.
+    let properties_added = if is_alter {
+        validated_properties_added
     } else {
-        let validated = validate_and_canonicalize_properties_added(&properties_added)?;
-        // ALTER TABLE always keeps requested adds (Spark always rewrites Metadata for SET
-        // TBLPROPERTIES). Data operations drop identical values so Metadata is emitted only when
-        // a value actually changes.
-        if is_alter {
-            validated
-        } else {
-            filter_out_unchanged_properties(
-                effective_table_config.metadata().configuration(),
-                validated,
-            )
-        }
+        filter_out_unchanged_properties(
+            effective_table_config.metadata().configuration(),
+            validated_properties_added,
+        )
     };
     let has_property_adds = !properties_added.is_empty();
     // ALTER TABLE always keeps requested removals (Spark always rewrites Metadata for UNSET
@@ -594,20 +606,11 @@ fn validate_and_canonicalize_properties_added(
 ) -> KernelResult<HashMap<String, String>> {
     let mut validated = HashMap::new();
     for batch in properties_added {
-        let mut seen_delta_keys = HashSet::new();
-        for (key, _) in batch {
-            if is_delta_property_key(key) && !seen_delta_keys.insert(key.to_ascii_lowercase()) {
-                return Err(KernelError::invalid_transaction_state(format!(
-                    "Conflicting spellings of table property '{key}' in the same request"
-                )));
-            }
-        }
-        for (key, value) in batch {
-            let (canonical_key, value) =
-                validate_and_normalize_property_for_update(key.clone(), value.clone())?;
-            validated.insert(canonical_key, value);
-        }
+        validated.extend(canonicalize_property_batch_for_update(
+            batch.iter().cloned(),
+        )?);
     }
+    validate_property_values_for_update(&validated)?;
     Ok(validated)
 }
 
@@ -664,8 +667,12 @@ mod tests {
     use crate::schema::{DataType, StructField, schema_ref};
     use crate::snapshot::Snapshot;
     use crate::table_features::TableFeature;
-    use crate::table_properties::{ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3};
+    use crate::table_properties::{
+        DELETED_FILE_RETENTION_DURATION, ENABLE_ICEBERG_COMPAT_V2, ENABLE_ICEBERG_COMPAT_V3,
+        LOG_RETENTION_DURATION,
+    };
     use crate::transaction::create_table::create_table;
+    use crate::transaction::test_utils::{TransactionTestHelper, test_all_txn_modes};
     use crate::transaction::{SchemaOperation, UpdateTableOperation};
     use crate::unit_test_utils::{copy_test_table, load_test_table, test_schema_flat};
     use crate::{Engine, Error, KernelError, Result, SnapshotRef};
@@ -1289,6 +1296,54 @@ mod tests {
     }
 
     #[test]
+    fn with_table_properties_added_rejects_incompatible_retention_durations() -> Result<()> {
+        let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
+        let error = snapshot
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .with_table_properties_added([
+                ("delta.logRetentionDuration", "interval 1 days"),
+                ("delta.deletedFileRetentionDuration", "interval 7 days"),
+            ])
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("needs to be greater than or equal to"),
+            "error={error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn with_table_properties_added_checks_retention_against_existing_log_value() -> Result<()> {
+        let engine = Arc::new(SyncEngine::in_memory());
+        let snapshot = create_table("memory:///", test_schema_flat(), "test-engine", true)
+            .with_table_properties([
+                (LOG_RETENTION_DURATION, "interval 3 days"),
+                (DELETED_FILE_RETENTION_DURATION, "interval 1 days"),
+            ])
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
+            .commit(engine.as_ref())?
+            .unwrap_post_commit_snapshot();
+
+        let error = snapshot
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .with_table_properties_added([(DELETED_FILE_RETENTION_DURATION, "interval 7 days")])
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("needs to be greater than or equal to"),
+            "error={error}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn blind_append_rejects_property_changes() -> Result<()> {
         let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
         let error = snapshot
@@ -1651,6 +1706,7 @@ mod tests {
                 match action {
                     StagedFileAction::Remove => transaction.remove_files(data),
                     StagedFileAction::DeletionVectorUpdate => {
+                        let data = data.into();
                         transaction.staged_data_changes.dv_matched_files.push(data);
                         transaction.staged_data_changes.num_dv_updates = selection_vector
                             .iter()
@@ -1670,10 +1726,13 @@ mod tests {
         Ok(())
     }
 
-    #[rstest]
+    #[apply(test_all_txn_modes)]
     fn alter_table_build_requires_data_change_false(
+        helper: impl TransactionTestHelper,
         #[values(false, true)] data_change: bool,
     ) -> Result<()> {
+        // GIVEN: A schema-changing ALTER TABLE transaction.
+        let state = helper.new_state(None);
         let (url, _tempdir) = copy_test_table("table-without-dv-small")?;
         let engine = SyncEngine::new();
         let snapshot = Snapshot::builder_for(url).build(&engine)?;
@@ -1681,7 +1740,9 @@ mod tests {
         let builder = snapshot
             .update_table(UpdateTableOperation::AlterTable, "test-engine", data_change)
             .add_column(StructField::nullable("new_column", DataType::STRING));
-        let result = builder.build(&engine, Box::new(FileSystemCommitter::new()));
+        // WHEN: Build validates whether the ALTER changes table data.
+        let result = helper.build_txn(builder, &engine, Box::new(FileSystemCommitter::new()));
+        // THEN: Data-changing ALTERs fail, while metadata-only ALTERs persist the schema.
         if data_change {
             let error = result.unwrap_err();
             assert!(
@@ -1691,22 +1752,33 @@ mod tests {
         } else {
             let transaction = result?;
             assert!(!transaction.data_change);
-            let snapshot = transaction.commit(&engine)?.unwrap_post_commit_snapshot();
+            let snapshot = helper.commit_and_reload(transaction, &engine, &state)?;
             assert_eq!(snapshot.version(), version + 1);
             assert!(snapshot.schema().contains("new_column"));
         }
         Ok(())
     }
 
-    #[test]
-    fn alter_table_commit_rejects_invalid_internal_data_change() -> Result<()> {
+    #[apply(test_all_txn_modes)]
+    fn alter_table_commit_rejects_invalid_internal_data_change(
+        helper: impl TransactionTestHelper,
+    ) -> Result<()> {
+        // GIVEN: A schema-changing ALTER TABLE transaction.
+        let state = helper.new_state(None);
         let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
-        let mut transaction = snapshot
-            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
-            .add_column(StructField::nullable("new_column", DataType::STRING))
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?;
+        let mut transaction = helper.build_txn(
+            snapshot
+                .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+                .add_column(StructField::nullable("new_column", DataType::STRING)),
+            engine.as_ref(),
+            Box::new(FileSystemCommitter::new()),
+        )?;
+        // WHEN: Internal state is changed to claim that ALTER modifies table data.
         transaction.data_change = true;
-        let error = transaction.commit(engine.as_ref()).unwrap_err();
+        let error = helper
+            .commit(transaction, engine.as_ref(), &state)
+            .unwrap_err();
+        // THEN: Commit rejects the invalid transaction before submission.
         assert!(
             matches!(&error, Error::Kernel(KernelError::InvalidTransactionState(message))
             if message == "ALTER TABLE requires data_change to be false")
@@ -1734,7 +1806,7 @@ mod tests {
         transaction
             .staged_data_changes
             .add_files_metadata
-            .push(Box::new(ArrowEngineData::new(
+            .push(Arc::new(ArrowEngineData::new(
                 RecordBatch::try_from_iter([("value", values)]).map_err(KernelError::from)?,
             )));
         assert_eq!(transaction.data_change, data_change);
@@ -1845,5 +1917,15 @@ mod tests {
             );
         }
         (engine, snapshot, tempdir)
+    }
+
+    #[test]
+    fn later_properties_added_call_replaces_invalid_value_from_earlier_call() {
+        let validated = super::validate_and_canonicalize_properties_added(&[
+            vec![("delta.checkpointInterval".to_string(), "abc".to_string())],
+            vec![("DELTA.checkpointInterval".to_string(), "20".to_string())],
+        ])
+        .unwrap();
+        assert_eq!(validated["delta.checkpointInterval"], "20");
     }
 }

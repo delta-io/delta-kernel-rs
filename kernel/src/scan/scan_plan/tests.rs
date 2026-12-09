@@ -70,14 +70,15 @@ fn normalized_metadata_batch(
     Ok(RecordBatch::try_from_iter(columns)?)
 }
 
-fn imperative_metadata(scan: Scan, engine: &dyn Engine) -> KernelResult<Vec<RecordBatch>> {
+fn imperative_metadata(scan: Scan, engine: &dyn Engine) -> Result<Vec<RecordBatch>> {
     let mut batches = vec![];
     for metadata in scan.scan_metadata(engine)? {
         let (data, selection) = metadata?.scan_files.into_parts();
         let batch = filter_record_batch(
             &data.try_into_record_batch()?,
             &BooleanArray::from(selection),
-        )?;
+        )
+        .map_err(KernelError::from)?;
         if batch.num_rows() == 0 {
             continue;
         }
@@ -164,7 +165,12 @@ fn assert_metadata_eq(
         writer.finish()?;
         let mut rows: Vec<Value> = serde_json::from_slice(&writer.into_inner())?;
         // Map entry order is immaterial; retain nulls, values, and duplicate rows.
-        rows.iter_mut().for_each(Value::sort_all_objects);
+        for row in &mut rows {
+            if let Some(stats) = row[STATS].as_str() {
+                row[STATS] = serde_json::from_str(stats)?;
+            }
+            row.sort_all_objects();
+        }
         rows.sort_by_cached_key(Value::to_string);
         Ok(rows)
     }
@@ -975,14 +981,17 @@ fn assert_metadata_output_options(
         |event| {
             assert_eq!(event.outcome, ScanPlanOutcome::Plan);
             assert_eq!(
-                event.table_id,
-                scan.snapshot.table_configuration().metadata().id()
+                event.ctx.table_id.as_deref(),
+                Some(scan.snapshot.table_configuration().metadata().id())
             );
-            assert_eq!(event.table_path, scan.snapshot.table_root().as_str());
+            assert_eq!(
+                event.ctx.table_path.as_deref(),
+                Some(scan.snapshot.table_root().as_str())
+            );
             let report = &event.metadata_planning;
             assert_eq!(report.stats, scan.stats);
             assert_eq!(report.partition_values, scan.partition_values_options);
-            assert_eq!(event.correlation_id.as_deref(), Some("scan-plan-test"));
+            assert_eq!(event.ctx.correlation_id.as_deref(), Some("scan-plan-test"));
             let replay_base =
                 checkpoint_version.map_or(ReplayBase::Empty, |_| ReplayBase::Checkpoint);
             assert_eq!(report.replay_base, Some(replay_base));
@@ -1354,7 +1363,7 @@ async fn scan_compaction_selection_uses_snapshot_table_feature(
         );
         let mut parallel = scan.parallel_scan_metadata(engine.clone())?;
         assert_eq!(
-            parallel.by_ref().collect::<KernelResult<Vec<_>>>().is_err(),
+            parallel.by_ref().collect::<Result<Vec<_>>>().is_err(),
             !adaptive_metadata
         );
     }
@@ -1541,10 +1550,13 @@ fn test_declarative_metadata_scan_plan_no_executor_returns_unsupported() -> Resu
         |event| {
             assert_eq!(event.outcome, ScanPlanOutcome::Error);
             assert_eq!(
-                event.table_id,
-                scan.snapshot.table_configuration().metadata().id()
+                event.ctx.table_id.as_deref(),
+                Some(scan.snapshot.table_configuration().metadata().id())
             );
-            assert_eq!(event.table_path, scan.snapshot.table_root().as_str());
+            assert_eq!(
+                event.ctx.table_path.as_deref(),
+                Some(scan.snapshot.table_root().as_str())
+            );
             let report = &event.metadata_planning;
             assert_eq!(report.stats, scan.stats);
             assert_eq!(report.partition_values, scan.partition_values_options);
@@ -1571,10 +1583,13 @@ fn test_declarative_metadata_scan_plan_no_executor_returns_unsupported() -> Resu
             |event| {
                 assert_eq!(event.outcome, ScanPlanOutcome::Empty);
                 assert_eq!(
-                    event.table_id,
-                    scan.snapshot.table_configuration().metadata().id()
+                    event.ctx.table_id.as_deref(),
+                    Some(scan.snapshot.table_configuration().metadata().id())
                 );
-                assert_eq!(event.table_path, scan.snapshot.table_root().as_str());
+                assert_eq!(
+                    event.ctx.table_path.as_deref(),
+                    Some(scan.snapshot.table_root().as_str())
+                );
                 assert!(event.metadata_planning.replay_base.is_none());
                 assert!(event.checkpoint.is_none());
             },

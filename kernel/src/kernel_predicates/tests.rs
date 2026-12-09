@@ -6,6 +6,7 @@ use crate::expressions::{
     ScalarExpressionEvaluator, StructData, col, column_name, column_pred, expr, lit, null_lit,
 };
 use crate::kernel_predicates::parquet_stats_skipping::ParquetStatsProvider;
+use crate::mumbling::tests::encode_positions;
 use crate::scan::data_skipping::as_data_skipping_predicate;
 use crate::schema::{ArrayType, schema_ref};
 use crate::{DataType, KernelResult};
@@ -722,6 +723,58 @@ fn test_has_uri_scheme_is_never_evaluated_for_skipping(
     );
 }
 
+#[rstest::rstest]
+fn test_eval_binary_strict_cast_column_is_unknown(
+    #[values(true, false)] cast_on_left: bool,
+    #[values(
+        BinaryPredicateOp::LessThan,
+        BinaryPredicateOp::GreaterThan,
+        BinaryPredicateOp::Equal
+    )]
+    op: BinaryPredicateOp,
+) {
+    let filter = DefaultKernelPredicateEvaluator::from(Scalar::String("1".to_string()));
+    let strict = Expr::cast_strict(col!("x"), DataType::INTEGER);
+    let val = lit(10);
+    let (left, right) = if cast_on_left {
+        (&strict, &val)
+    } else {
+        (&val, &strict)
+    };
+    assert_eq!(filter.eval_pred_binary(op, left, right, false), None);
+}
+
+#[rstest::rstest]
+#[case::safe(Expr::cast(col!("x"), DataType::INTEGER), Some(Scalar::Integer(1)))]
+#[case::strict(Expr::cast_strict(col!("x"), DataType::INTEGER), None)]
+fn test_eval_expr_evaluates_only_safe_casts(#[case] expr: Expr, #[case] expected: Option<Scalar>) {
+    let filter = DefaultKernelPredicateEvaluator::from(Scalar::String("1".to_string()));
+    assert_eq!(filter.eval_expr(&expr), expected);
+}
+
+#[rstest::rstest]
+#[case::column_and_literal(col!("m"), lit("a"))]
+#[case::literal_and_column(lit("a"), col!("m"))]
+#[case::cast_and_literal(Expr::cast(col!("m"), DataType::STRING), lit("a"))]
+#[case::literal_and_cast(lit("a"), Expr::cast(col!("m"), DataType::STRING))]
+#[case::literals(lit("a"), lit("a"))]
+fn test_eval_map_has_key_operand_shapes(
+    #[case] left: Expr,
+    #[case] right: Expr,
+    #[values(false, true)] inverted: bool,
+) {
+    let filter = DefaultKernelPredicateEvaluator::from(Scalar::String("1".to_string()));
+    let result = filter.eval_pred_binary(BinaryPredicateOp::MapHasKey, &left, &right, inverted);
+    assert_eq!(result, None);
+}
+
+#[test]
+fn test_mumbling_bitmap_contains_is_never_evaluated_for_skipping() {
+    let filter = DefaultKernelPredicateEvaluator::from(Scalar::Long(1));
+    let pred = Pred::try_mumbling_bitmap_contains(encode_positions(&[1]), col!("pos")).unwrap();
+    assert_eq!(filter.eval(&pred), None);
+}
+
 #[derive(Debug, PartialEq)]
 struct OpaqueLessThanOp;
 impl OpaqueLessThanOp {
@@ -1151,6 +1204,25 @@ fn test_sql_where() {
     expect_eq!(null_filter.eval(pred), None, "{pred}");
     expect_eq!(null_filter.eval_sql_where(pred), Some(false), "{pred}");
     expect_eq!(empty_filter.eval_sql_where(pred), None, "{pred}");
+}
+
+#[rstest::rstest]
+fn test_eval_map_has_key(#[values(false, true)] inverted: bool) {
+    let null_filter = DefaultKernelPredicateEvaluator::from(NullColumnResolver);
+    let empty_filter = DefaultKernelPredicateEvaluator::from(EmptyColumnResolver);
+    let maybe_not = |pred: Pred| if inverted { Pred::not(pred) } else { pred };
+
+    let pred = maybe_not(Pred::map_has_key(col!("m"), lit("a")));
+    let null_eval = null_filter.eval(&pred);
+    assert_eq!(null_eval, None, "{pred}");
+    let null_sql_where = null_filter.eval_sql_where(&pred);
+    assert_eq!(null_sql_where, Some(false), "{pred}");
+    let empty_sql_where = empty_filter.eval_sql_where(&pred);
+    assert_eq!(empty_sql_where, None, "{pred}");
+
+    let pred = maybe_not(Pred::map_has_key(col!("m"), null_lit(DataType::STRING)));
+    let empty_sql_where = empty_filter.eval_sql_where(&pred);
+    assert_eq!(empty_sql_where, Some(false), "{pred}");
 }
 
 // A NULL or unresolved WHEN leaves the whole CASE unknown during pruning.

@@ -34,7 +34,7 @@ use crate::unit_test_utils::{
     assert_result_error_with_message, parse_json_batch, string_array_to_engine_data,
     test_schema_flat_with_column_mapping,
 };
-use crate::{Engine, EngineData, FileMeta, KernelResult, Snapshot, Version};
+use crate::{Engine, EngineData, FileMeta, KernelResult, Result, Snapshot, Version};
 
 const TABLE_ROOT: &str = "memory:///";
 
@@ -412,7 +412,7 @@ fn data_skipping_skips_leaf_manifests_by_root_content_stats(
         .with_predicate(predicate.map(Arc::new))
         .build()
         .unwrap();
-    let paths: KernelResult<Vec<String>> =
+    let paths: Result<Vec<String>> =
         get_files_for_scan(scan, &engine).map(|paths| paths.into_iter().sorted().collect());
     match expected {
         LeafScan::Paths(expected) => assert_eq!(paths.unwrap(), strings(expected)),

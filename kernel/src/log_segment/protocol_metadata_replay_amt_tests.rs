@@ -29,6 +29,8 @@ use crate::engine::sync::SyncEngine;
 use crate::engine::sync::plan::SyncPlanExecutor;
 #[cfg(feature = "declarative-plans")]
 use crate::expressions::Scalar;
+#[cfg(feature = "declarative-plans")]
+use crate::metrics::SnapshotLoadMetricContext;
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 #[cfg(feature = "declarative-plans")]
@@ -91,6 +93,37 @@ fn checkpoint_action_at_path(
         domain_metadata_sidecars: vec![],
     };
     checkpoint_line(&checkpoint)
+}
+
+/// A manifest checkpoint must cover every version before the first remaining commit.
+#[rstest]
+#[case::covers_through_first_commit(2500, true)]
+#[case::covers_through_previous_commit(2499, true)]
+#[case::leaves_a_missing_commit(2498, false)]
+#[tokio::test]
+async fn manifest_checkpoint_must_cover_the_missing_prefix(
+    #[case] checkpoint_version: i64,
+    #[case] covers_prefix: bool,
+) {
+    let store = Arc::new(InMemory::new());
+    let root = Url::parse("memory:///").unwrap();
+    let manifest = format!(
+        "{}\n{}",
+        commit_info(Some(pointer(2500, checkpoint_version))),
+        checkpoint_action(checkpoint_version, &[], one_column_schema())
+    );
+    add_commit(root.as_str(), store.as_ref(), 2500, manifest)
+        .await
+        .unwrap();
+    let engine = non_plan_engine(store);
+    let built = Snapshot::builder_for(root).at_version(2500).build(&engine);
+    if covers_prefix {
+        assert_eq!(built.unwrap().version(), 2500);
+    } else {
+        assert!(
+            matches!(built, Err(Error::Kernel(e)) if matches!(e.without_backtrace(), KernelError::MissingVersion(0)))
+        );
+    }
 }
 
 // Builds a top-level `metaData` commit line with the given schema (no protocol).
@@ -819,7 +852,9 @@ async fn plan_replay_bounded_by_crc_or_checkpoint_runs_one_plan(
     } else {
         latest_log_segment(&table_root, &engine)
     };
-    let crc = log_segment.read_latest_crc(&engine).unwrap();
+    let crc = log_segment
+        .read_latest_crc(&engine, &SnapshotLoadMetricContext::for_test())
+        .unwrap();
 
     let resolution = log_segment
         .read_protocol_metadata_opt(&engine, crc.as_ref())
@@ -1326,14 +1361,19 @@ async fn latest_checkpoint_action_follows_commit_info_pointer(
 async fn read_last_checkpoint_action_from_pointer_rejects_commit_outside_segment(
     #[case] pointer_version: i64,
 ) {
+    // Given a segment retaining only version 1.
     let (store, table_root) =
         manifest_commit_table(&[checkpoint_commit(1, &[], one_column_schema())]).await;
 
     let engine = non_plan_engine(store);
-    let log_segment = latest_log_segment(&table_root, &engine).segment_after_version(0);
+    let log_segment = latest_log_segment(&table_root, &engine)
+        .segment_after_version(0)
+        .unwrap();
 
+    // When a checkpoint pointer names a commit outside the segment.
     let pointer = pointer(pointer_version, pointer_version);
     let result = log_segment.read_last_checkpoint_action_from_pointer(&engine, &pointer);
+    // Then the pointer is rejected rather than resolved through another commit.
     assert_result_error_with_message(result, "this log segment does not list that commit");
 }
 
@@ -1787,26 +1827,14 @@ async fn put_crc_with_pointer(store: &InMemory, version: u64, pointer: LastManif
         .unwrap();
 }
 
-// A log with no checkpoint that starts above version 0 has no CRC to write. An adaptiveMetadata
-// log is rooted at a content tree, whose file stats kernel cannot read yet, so writing is
-// unsupported; any other such log is truncated.
+/// A manifest covers the missing prefix, but the checksum writer cannot read its file stats yet.
 #[rstest]
-#[case::adaptive_metadata(
-    checkpoint_commit(2, &[], one_column_schema()),
-    true,
-    "Compacted logs are not yet supported with AdaptiveMetadataPreview enabled. The log starts at \
-     version 2."
-)]
-#[case::classic(
-    format!("{}\n{}", protocol_commit(1, 2), classic_metadata_commit()),
-    false,
-    "Table version 0 is missing"
-)]
+#[case::adaptive_metadata(checkpoint_commit(2, &[], one_column_schema()), true)]
+#[case::classic(format!("{}\n{}", protocol_commit(1, 2), classic_metadata_commit()), false)]
 #[tokio::test]
-async fn write_checksum_on_log_starting_above_zero(
+async fn log_starting_above_zero_requires_a_covering_checkpoint(
     #[case] commit_2: String,
-    #[case] expect_unsupported: bool,
-    #[case] expected_error: &str,
+    #[case] has_manifest_checkpoint: bool,
 ) {
     let store = Arc::new(InMemory::new());
     let table_root = url::Url::parse("memory:///").unwrap();
@@ -1814,15 +1842,21 @@ async fn write_checksum_on_log_starting_above_zero(
         .await
         .unwrap();
     let engine = non_plan_engine(store);
-    let snapshot = Snapshot::builder_for(table_root).build(&engine).unwrap();
-    let result = snapshot.write_checksum(&engine);
-    let unsupported = matches!(
-        &result,
-        Err(Error::Kernel(error))
-            if matches!(error.without_backtrace(), KernelError::ChecksumWriteUnsupported(_))
-    );
-    assert_eq!(unsupported, expect_unsupported, "{result:?}");
-    assert_result_error_with_message(result, expected_error);
+    let built = Snapshot::builder_for(table_root).build(&engine);
+    if has_manifest_checkpoint {
+        let result = built.unwrap().write_checksum(&engine);
+        assert!(
+            matches!(&result, Err(Error::Kernel(e)) if matches!(e.without_backtrace(), KernelError::ChecksumWriteUnsupported(_)))
+        );
+        assert_result_error_with_message(
+            result,
+            "Compacted logs are not yet supported with AdaptiveMetadataPreview enabled. The log starts at version 2.",
+        );
+    } else {
+        assert!(
+            matches!(built, Err(Error::Kernel(e)) if matches!(e.without_backtrace(), KernelError::MissingVersion(0)))
+        );
+    }
 }
 
 // Builds a top-level `metaData` commit line for a table with no adaptiveMetadata feature.

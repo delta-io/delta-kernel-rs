@@ -9,7 +9,7 @@ use itertools::Itertools as _;
 use tracing::{info, instrument};
 use url::Url;
 
-use super::{LogSegment, checkpoint_action_projection_predicate};
+use super::{CheckpointReadOptions, LogSegment, checkpoint_action_projection_predicate};
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use super::{
     last_manifest_commit_inconsistency, missing_pointed_checkpoint_action,
@@ -77,6 +77,8 @@ impl LogSegment {
             ));
         }
 
+        self.require_original_commits()?;
+
         // We didn't return above, so we need to do log replay to find P&M.
         //
         // Case 2: CRC exists at an earlier version => Prune the log segment to only replay
@@ -92,7 +94,7 @@ impl LogSegment {
                 "Pruning log segment to commits after CRC version {}",
                 crc.version
             );
-            let pruned = self.segment_after_version(crc.version);
+            let pruned = self.segment_after_version(crc.version)?;
             // Ignore pruned P&M at or below the CRC version: a lagging AMT checkpoint action can
             // carry it, and the CRC's P&M is at least as new. A captured checkpoint action is still
             // the latest: any action at or below the CRC is older.
@@ -360,8 +362,12 @@ impl LogSegment {
         let commits = Self::read_commit_files(engine, &commit_files, commit_schema)?;
         // Let readers skip checkpoint data without a Protocol or Metadata.
         let checkpoint_predicate = checkpoint_action_projection_predicate(&checkpoint_schema);
+        let options = CheckpointReadOptions {
+            meta_predicate: checkpoint_predicate,
+            ..Default::default()
+        };
         let checkpoint = self
-            .create_checkpoint_stream(engine, checkpoint_schema, checkpoint_predicate, None, None)?
+            .create_checkpoint_stream(engine, checkpoint_schema, options)?
             .actions;
         let batches = commits
             .chain(checkpoint)

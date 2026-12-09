@@ -1,6 +1,7 @@
 //! Conversions from the kernel plan IR into the prost-generated proto wire types.
 
-use super::plan::agg as proto_agg;
+use super::plan::join_key_type::Kind as JoinKeyTypeKind;
+use super::plan::{JoinKeyPrimitiveType as JoinKeyPrimitive, agg as proto_agg};
 #[cfg(feature = "geo-type-in-dev")]
 use super::schema::EdgeInterpolationAlgorithm as EdgeAlgo;
 use super::schema::SimplePrimitiveType as Simple;
@@ -11,16 +12,17 @@ use super::{
     expressions as proto_expr, operation as proto_op, plan as proto_plan, schema as proto_schema,
 };
 use crate::expressions::{
-    ArrayData, BinaryExpression, BinaryExpressionOp, BinaryPredicate, BinaryPredicateOp,
+    ArrayData, BinaryExpression, BinaryExpressionOp, BinaryPredicate, BinaryPredicateOp, CastMode,
     ColumnName, DecimalData, Expression, ExpressionFieldPatch, ExpressionStructPatch,
-    JunctionPredicate, JunctionPredicateOp, MapData, MapToStructExpression, MapToStructOptions,
-    OpaqueExpression, OpaquePredicate, ParseJsonExpression, Predicate, Scalar, StructData,
-    UnaryExpression, UnaryExpressionOp, UnaryPredicate, UnaryPredicateOp, VariadicExpression,
-    VariadicExpressionOp,
+    JunctionPredicate, JunctionPredicateOp, MUMBLING_BITMAP_CONTAINS_NAME, MapData,
+    MapToStructExpression, MapToStructOptions, OpaqueExpression, OpaquePredicate,
+    ParseJsonExpression, Predicate, Scalar, StructData, UnaryExpression, UnaryExpressionOp,
+    UnaryPredicate, UnaryPredicateOp, VariadicExpression, VariadicExpressionOp,
 };
 use crate::plans::ir::nodes::{
-    Agg, Aggregate, DynamicScan, FileType, Filter, Operator, PrefixSum, Project, RelationRef,
-    ScanFile, ScanJson, ScanParquet, SemiJoin, Values, WriteJson, WriteParquet,
+    Agg, Aggregate, DynamicScan, FileType, Filter, JoinKey, JoinKeyField, JoinKeyType, Operator,
+    PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, Values, WriteJson,
+    WriteParquet,
 };
 use crate::plans::ir::plan::{Plan, PlanNode};
 use crate::plans::{IoOperation, Operation};
@@ -335,8 +337,44 @@ impl From<&SemiJoin> for proto_plan::SemiJoinNode {
     fn from(node: &SemiJoin) -> Self {
         proto_plan::SemiJoinNode {
             inverted: node.inverted,
-            probe_keys: convert_vec(&node.probe_keys),
-            build_keys: convert_vec(&node.build_keys),
+            keys: convert_vec(&node.keys),
+        }
+    }
+}
+
+impl From<&JoinKey> for proto_plan::JoinKey {
+    fn from(key: &JoinKey) -> Self {
+        proto_plan::JoinKey {
+            probe: Some(key.probe().into()),
+            build: Some(key.build().into()),
+            key_type: Some(key.key_type().into()),
+        }
+    }
+}
+
+impl From<&JoinKeyType> for proto_plan::JoinKeyType {
+    fn from(key_type: &JoinKeyType) -> Self {
+        let primitive = |primitive: JoinKeyPrimitive| JoinKeyTypeKind::Primitive(primitive as i32);
+        let kind = match key_type {
+            JoinKeyType::Boolean => primitive(JoinKeyPrimitive::Boolean),
+            JoinKeyType::Byte => primitive(JoinKeyPrimitive::Byte),
+            JoinKeyType::Short => primitive(JoinKeyPrimitive::Short),
+            JoinKeyType::Integer => primitive(JoinKeyPrimitive::Integer),
+            JoinKeyType::Long => primitive(JoinKeyPrimitive::Long),
+            JoinKeyType::String => primitive(JoinKeyPrimitive::String),
+            JoinKeyType::Struct(fields) => JoinKeyTypeKind::Struct(proto_plan::JoinKeyStructType {
+                fields: convert_vec(fields),
+            }),
+        };
+        proto_plan::JoinKeyType { kind: Some(kind) }
+    }
+}
+
+impl From<&JoinKeyField> for proto_plan::JoinKeyField {
+    fn from(field: &JoinKeyField) -> Self {
+        proto_plan::JoinKeyField {
+            name: field.name.clone(),
+            key_type: Some((&field.key_type).into()),
         }
     }
 }
@@ -347,6 +385,7 @@ impl From<&PrefixSum> for proto_plan::PrefixSumNode {
             input: Some((&node.input).into()),
             output: node.output.clone(),
             schema: Some(node.schema.as_ref().into()),
+            start: node.start,
         }
     }
 }
@@ -400,8 +439,11 @@ impl From<&Expression> for proto_expr::Expression {
                     else_expr: Some(Box::new(case_when.else_expr.as_ref().into())),
                 }))
             }
-            // No proto cast node yet; serialize as an opaque unknown.
-            Expression::Cast(cast) => Kind::Unknown(format!("cast_to_{}", cast.target)),
+            Expression::Cast(cast) => Kind::Cast(Box::new(proto_expr::CastExpression {
+                expr: Some(Box::new(cast.expr.as_ref().into())),
+                target: Some((&cast.target).into()),
+                mode: proto_expr::CastMode::from(cast.options.mode()) as i32,
+            })),
         };
         proto_expr::Expression { kind: Some(kind) }
     }
@@ -417,6 +459,10 @@ impl From<&Predicate> for proto_expr::Predicate {
             Predicate::Binary(binary) => Kind::Binary(Box::new(binary.into())),
             Predicate::Junction(junction) => Kind::Junction(junction.into()),
             Predicate::Opaque(opaque) => Kind::Opaque(opaque.into()),
+            // No proto node for Mumbling bitmap lookups; serialize as an opaque unknown.
+            Predicate::MumblingBitmapContains(_) => {
+                Kind::Unknown(MUMBLING_BITMAP_CONTAINS_NAME.to_string())
+            }
             Predicate::Unknown(name) => Kind::Unknown(name.clone()),
         };
         proto_expr::Predicate { kind: Some(kind) }
@@ -441,6 +487,7 @@ impl From<&UnaryExpression> for proto_expr::UnaryExpression {
                     full_precision_timestamps,
                 } => full_precision_timestamps,
                 UnaryExpressionOp::UriEncodeFileLocation => false,
+                UnaryExpressionOp::MapLen => false,
             },
         }
     }
@@ -565,6 +612,15 @@ impl From<&ExpressionFieldPatch> for proto_expr::FieldTransform {
     }
 }
 
+impl From<CastMode> for proto_expr::CastMode {
+    fn from(mode: CastMode) -> Self {
+        match mode {
+            CastMode::Safe => Self::Safe,
+            CastMode::Strict => Self::Strict,
+        }
+    }
+}
+
 impl From<UnaryExpressionOp> for proto_expr::UnaryExpressionOp {
     fn from(op: UnaryExpressionOp) -> Self {
         match op {
@@ -572,6 +628,7 @@ impl From<UnaryExpressionOp> for proto_expr::UnaryExpressionOp {
             UnaryExpressionOp::UriEncodeFileLocation => {
                 proto_expr::UnaryExpressionOp::UriEncodeFileLocation
             }
+            UnaryExpressionOp::MapLen => proto_expr::UnaryExpressionOp::MapLen,
         }
     }
 }
@@ -613,6 +670,7 @@ impl From<BinaryPredicateOp> for proto_expr::BinaryPredicateOp {
             BinaryPredicateOp::Equal => proto_expr::BinaryPredicateOp::Equal,
             BinaryPredicateOp::Distinct => proto_expr::BinaryPredicateOp::Distinct,
             BinaryPredicateOp::In => proto_expr::BinaryPredicateOp::In,
+            BinaryPredicateOp::MapHasKey => proto_expr::BinaryPredicateOp::MapHasKey,
         }
     }
 }
@@ -1118,6 +1176,7 @@ mod tests {
 
     #[cfg(feature = "geo-type-in-dev")]
     use super::EdgeAlgo;
+    use super::{JoinKeyPrimitive, JoinKeyTypeKind};
     use crate::actions::deletion_vector::DeletionVectorDescriptor;
     use crate::expressions::{
         ArrayData, BinaryExpressionOp, BinaryPredicateOp, ColumnName, DecimalData, Expression,
@@ -1130,12 +1189,15 @@ mod tests {
         DirectDataSkippingPredicateEvaluator, DirectPredicateEvaluator,
         IndirectDataSkippingPredicateEvaluator,
     };
+    use crate::mumbling::tests::encode_positions;
     use crate::plans::ir::nodes::{
-        Agg, Aggregate, DynamicScan, FILE_META_SCHEMA, FileType, Filter, Operator, PrefixSum,
-        Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, StatsAgg, UnionAll,
-        Values, WriteJson, WriteParquet,
+        Agg, Aggregate, DynamicScan, FILE_META_SCHEMA, FileType, Filter, JoinKey, JoinKeyField,
+        JoinKeyType, Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet,
+        SemiJoin, StatsAgg, UnionAll, Values, WriteJson, WriteParquet,
     };
     use crate::plans::ir::plan::{Plan, PlanNode};
+    use crate::plans::proto::expressions::expression::Kind as ExprKind;
+    use crate::plans::proto::expressions::predicate::Kind as PredKind;
     use crate::plans::proto::{
         expressions as proto_expr, operation as proto_op, plan as proto_plan,
         schema as proto_schema,
@@ -1479,13 +1541,14 @@ mod tests {
         "aggregate"
     )]
     #[case(
-        Operator::SemiJoin(SemiJoin { inverted: false, probe_keys: vec![], build_keys: vec![] }),
+        Operator::SemiJoin(SemiJoin { inverted: false, keys: vec![] }),
         "semi_join"
     )]
     #[case(
         Operator::PrefixSum(PrefixSum {
             input: ColumnName::new(["n"]),
             output: "offset".to_string(),
+            start: 0,
             schema: sample_schema(),
         }),
         "prefix_sum"
@@ -1777,11 +1840,13 @@ mod tests {
         let node = PrefixSum {
             input: ColumnName::new(["n"]),
             output: "offset".to_string(),
+            start: 42,
             schema: sample_schema(),
         };
         let proto = proto_plan::PrefixSumNode::from(&node);
         assert_eq!(proto.input.expect("input").path, ["n"]);
         assert_eq!(proto.output, "offset");
+        assert_eq!(proto.start, 42);
         assert!(proto.schema.is_some());
     }
 
@@ -1816,16 +1881,78 @@ mod tests {
     #[rstest]
     #[case(true)]
     #[case(false)]
-    fn from_semi_join(#[case] inverted: bool) {
+    fn from_semi_join(#[case] inverted: bool) -> KernelResult<()> {
+        let (probe, build) = (column_name!("p"), column_name!("b"));
+        let key = JoinKey::try_new(
+            probe.clone(),
+            build.clone(),
+            &schema! { nullable "p": LONG },
+            &schema! { nullable "b": LONG },
+        )?;
         let node = SemiJoin {
             inverted,
-            probe_keys: vec![column_name!("p")],
-            build_keys: vec![column_name!("b")],
+            keys: vec![key],
         };
         let proto = proto_plan::SemiJoinNode::from(&node);
         assert_eq!(proto.inverted, inverted);
-        assert_eq!(proto.probe_keys.len(), 1);
-        assert_eq!(proto.build_keys.len(), 1);
+        let expected = proto_plan::JoinKey {
+            probe: Some((&probe).into()),
+            build: Some((&build).into()),
+            key_type: Some(proto_join_key_primitive(JoinKeyPrimitive::Long)),
+        };
+        assert_eq!(proto.keys, [expected]);
+        Ok(())
+    }
+
+    fn proto_join_key_primitive(primitive: JoinKeyPrimitive) -> proto_plan::JoinKeyType {
+        proto_plan::JoinKeyType {
+            kind: Some(JoinKeyTypeKind::Primitive(primitive as i32)),
+        }
+    }
+
+    #[rstest]
+    #[case(JoinKeyType::Boolean, JoinKeyPrimitive::Boolean)]
+    #[case(JoinKeyType::Byte, JoinKeyPrimitive::Byte)]
+    #[case(JoinKeyType::Short, JoinKeyPrimitive::Short)]
+    #[case(JoinKeyType::Integer, JoinKeyPrimitive::Integer)]
+    #[case(JoinKeyType::Long, JoinKeyPrimitive::Long)]
+    #[case(JoinKeyType::String, JoinKeyPrimitive::String)]
+    fn from_join_key_primitive_type(
+        #[case] key_type: JoinKeyType,
+        #[case] expected: JoinKeyPrimitive,
+    ) {
+        let proto = proto_plan::JoinKeyType::from(&key_type);
+        assert_eq!(proto, proto_join_key_primitive(expected));
+    }
+
+    #[test]
+    fn from_join_key_struct_type_keeps_field_names_order_and_nesting() {
+        let field = |name: &str, key_type| JoinKeyField {
+            name: name.to_string(),
+            key_type,
+        };
+        let dv = JoinKeyType::Struct(vec![field("offset", JoinKeyType::Integer)]);
+        let key_type =
+            JoinKeyType::Struct(vec![field("path", JoinKeyType::String), field("dv", dv)]);
+
+        let proto_field = |name: &str, key_type| proto_plan::JoinKeyField {
+            name: name.to_string(),
+            key_type: Some(key_type),
+        };
+        let proto_struct = |fields| proto_plan::JoinKeyType {
+            kind: Some(JoinKeyTypeKind::Struct(proto_plan::JoinKeyStructType {
+                fields,
+            })),
+        };
+        let offset = proto_field(
+            "offset",
+            proto_join_key_primitive(JoinKeyPrimitive::Integer),
+        );
+        let expected = proto_struct(vec![
+            proto_field("path", proto_join_key_primitive(JoinKeyPrimitive::String)),
+            proto_field("dv", proto_struct(vec![offset])),
+        ]);
+        assert_eq!(proto_plan::JoinKeyType::from(&key_type), expected);
     }
 
     #[rstest]
@@ -1865,6 +1992,8 @@ mod tests {
         "map_to_struct"
     )]
     #[case(Expression::unknown("x"), "unknown")]
+    #[case(Expression::cast(col!("n"), DataType::INTEGER), "cast")]
+    #[case(Expression::cast_strict(col!("n"), DataType::INTEGER), "cast")]
     #[case(Expression::case_when([(Predicate::TRUE, lit(1))], lit(2)), "case_when")]
     fn from_expression(#[case] expr: Expression, #[case] expected: &str) {
         use proto_expr::expression::Kind;
@@ -1881,9 +2010,52 @@ mod tests {
             Kind::Opaque(_) => "opaque",
             Kind::ParseJson(_) => "parse_json",
             Kind::MapToStruct(_) => "map_to_struct",
+            Kind::Cast(_) => "cast",
             Kind::Unknown(_) => "unknown",
         };
         assert_eq!(kind, expected);
+    }
+
+    #[rstest]
+    #[case::integer(DataType::INTEGER)]
+    #[case::string(DataType::STRING)]
+    #[case::decimal(DataType::Primitive(PrimitiveType::decimal(12, 4).unwrap()))]
+    fn cast_round_trips_operand_target_and_mode(
+        #[case] target: DataType,
+        #[values(false, true)] strict: bool,
+    ) {
+        // GIVEN: a cast whose target includes its complete logical type and explicit failure mode.
+        let (expression, expected_mode) = if strict {
+            (
+                Expression::cast_strict(col!("n"), target.clone()),
+                proto_expr::CastMode::Strict,
+            )
+        } else {
+            (
+                Expression::cast(col!("n"), target.clone()),
+                proto_expr::CastMode::Safe,
+            )
+        };
+        // WHEN: the typed expression crosses the protobuf wire.
+        let proto = proto_expr::Expression::from(&expression);
+        let bytes = prost::Message::encode_to_vec(&proto);
+        let decoded: proto_expr::Expression = prost::Message::decode(bytes.as_slice()).unwrap();
+        // THEN: the operand, target and mode survive without an opaque fallback.
+        let Some(ExprKind::Cast(cast)) = decoded.kind else {
+            panic!("expected typed CAST");
+        };
+        assert_eq!(cast.mode, expected_mode as i32);
+        assert_eq!(
+            proto_expr::CastMode::try_from(cast.mode).unwrap(),
+            expected_mode
+        );
+        assert_eq!(DataType::try_from(cast.target.unwrap()).unwrap(), target);
+        assert_eq!(
+            cast.expr.unwrap().kind,
+            Some(ExprKind::Column(proto_expr::ColumnName {
+                path: vec!["n".to_string()],
+            })),
+        );
     }
 
     #[rstest]
@@ -1906,6 +2078,16 @@ mod tests {
             Kind::Unknown(_) => "unknown",
         };
         assert_eq!(kind, expected);
+    }
+
+    #[test]
+    fn from_mumbling_bitmap_contains_lowers_to_unknown() {
+        let pred =
+            Predicate::try_mumbling_bitmap_contains(encode_positions(&[1]), col!("value")).unwrap();
+        assert_eq!(
+            proto_expr::Predicate::from(&pred).kind,
+            Some(PredKind::Unknown("mumbling_bitmap_contains".to_string()))
+        );
     }
 
     #[test]
@@ -1934,19 +2116,35 @@ mod tests {
     }
 
     #[rstest]
-    fn from_unary_expression(#[values(false, true)] full_precision_timestamps: bool) {
-        let op = UnaryExpressionOp::ToJson {
-            full_precision_timestamps,
-        };
+    #[case::to_json_millis(
+        UnaryExpressionOp::TO_JSON,
+        proto_expr::UnaryExpressionOp::ToJson,
+        false
+    )]
+    #[case::to_json_micros(
+        UnaryExpressionOp::ToJson { full_precision_timestamps: true },
+        proto_expr::UnaryExpressionOp::ToJson,
+        true
+    )]
+    #[case::map_len(
+        UnaryExpressionOp::MapLen,
+        proto_expr::UnaryExpressionOp::MapLen,
+        false
+    )]
+    fn from_unary_expression(
+        #[case] op: UnaryExpressionOp,
+        #[case] expected_op: proto_expr::UnaryExpressionOp,
+        #[case] expected_full_precision_timestamps: bool,
+    ) {
         let proto_expr::expression::Kind::Unary(unary) =
             expr_kind_of(Expression::unary(op, lit(1)))
         else {
             panic!("expected a unary expression");
         };
-        assert_eq!(unary.op, proto_expr::UnaryExpressionOp::ToJson as i32);
+        assert_eq!(unary.op, expected_op as i32);
         assert_eq!(
             unary.to_json_full_precision_timestamps,
-            full_precision_timestamps
+            expected_full_precision_timestamps
         );
         assert!(unary.expr.is_some());
     }
@@ -2106,6 +2304,7 @@ mod tests {
         UnaryExpressionOp::UriEncodeFileLocation,
         proto_expr::UnaryExpressionOp::UriEncodeFileLocation
     )]
+    #[case(UnaryExpressionOp::MapLen, proto_expr::UnaryExpressionOp::MapLen)]
     fn from_unary_expression_op(
         #[case] op: UnaryExpressionOp,
         #[case] expected: proto_expr::UnaryExpressionOp,
@@ -2172,6 +2371,7 @@ mod tests {
     #[case(BinaryPredicateOp::Equal, proto_expr::BinaryPredicateOp::Equal)]
     #[case(BinaryPredicateOp::Distinct, proto_expr::BinaryPredicateOp::Distinct)]
     #[case(BinaryPredicateOp::In, proto_expr::BinaryPredicateOp::In)]
+    #[case(BinaryPredicateOp::MapHasKey, proto_expr::BinaryPredicateOp::MapHasKey)]
     fn from_binary_predicate_op(
         #[case] op: BinaryPredicateOp,
         #[case] expected: proto_expr::BinaryPredicateOp,
