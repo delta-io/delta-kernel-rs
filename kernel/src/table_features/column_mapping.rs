@@ -23,9 +23,10 @@ use crate::{KernelError, KernelResult};
 
 /// Modes of column mapping a table can be in
 ///
-/// Parsing from a string is ASCII case-insensitive, matching delta-spark, which lowercases the
-/// `delta.columnMapping.mode` value before matching it, so `Name` and `NAME` both parse as
-/// [`ColumnMappingMode::Name`]. Display always produces the lowercase protocol value.
+/// `FromStr` and `TryFrom<&str>` parsing is ASCII case-insensitive, matching delta-spark, which
+/// lowercases the `delta.columnMapping.mode` value before matching it, so `Name` and `NAME` both
+/// parse as [`ColumnMappingMode::Name`]. Serde deserialization still expects the lowercase
+/// protocol value. Display always produces the lowercase protocol value.
 #[derive(Debug, Display, EnumString, Serialize, Deserialize, Copy, Clone, PartialEq, Eq)]
 #[strum(serialize_all = "camelCase", ascii_case_insensitive)]
 #[serde(rename_all = "camelCase")]
@@ -1100,25 +1101,43 @@ mod tests {
         assert_eq!(mode_str.parse::<ColumnMappingMode>().unwrap(), expected);
         // Display keeps the lowercase protocol value regardless of the input case.
         assert_eq!(expected.to_string(), mode_str.to_ascii_lowercase());
+    }
 
+    #[rstest::rstest]
+    #[case::name_capitalized("Name", ColumnMappingMode::Name)]
+    #[case::name_upper("NAME", ColumnMappingMode::Name)]
+    #[case::id_capitalized("Id", ColumnMappingMode::Id)]
+    #[case::id_upper("ID", ColumnMappingMode::Id)]
+    #[case::none_capitalized("None", ColumnMappingMode::None)]
+    fn test_table_configuration_reads_mixed_case_column_mapping_mode(
+        #[case] mode_str: &str,
+        #[case] expected: ColumnMappingMode,
+        #[values(
+            Protocol::try_new_legacy(2, 5).unwrap(),
+            Protocol::try_new_modern([TableFeature::ColumnMapping], [TableFeature::ColumnMapping])
+                .unwrap()
+        )]
+        protocol: Protocol,
+    ) {
+        // GIVEN: a table whose metadata stores `delta.columnMapping.mode` in mixed case, with a
+        // schema annotated for column mapping unless the mode is `none`, under a legacy (2, 5) or
+        // a table-features protocol that supports ColumnMapping.
         let schema = match expected {
             ColumnMappingMode::None => create_schema(None, None, None, None),
             _ => create_schema("5", "\"col-a7f4159c\"", "4", "\"col-5f422f40\""),
         };
         let props = HashMap::from([(COLUMN_MAPPING_MODE.to_string(), mode_str.to_string())]);
-        for protocol in [
-            Protocol::try_new_legacy(2, 5).unwrap(),
-            Protocol::try_new_modern([TableFeature::ColumnMapping], [TableFeature::ColumnMapping])
-                .unwrap(),
-        ] {
-            let mode = MockTableConfigurationBuilder::new()
-                .with_schema(schema.clone())
-                .with_protocol(protocol)
-                .with_properties(props.clone())
-                .build()
-                .column_mapping_mode();
-            assert_eq!(mode, expected, "mode string {mode_str}");
-        }
+
+        // WHEN: the table configuration resolves its column mapping mode.
+        let mode = MockTableConfigurationBuilder::new()
+            .with_schema(schema)
+            .with_protocol(protocol)
+            .with_properties(props)
+            .build()
+            .column_mapping_mode();
+
+        // THEN: the stored value resolves to the same mode as its lowercase spelling.
+        assert_eq!(mode, expected, "mode string {mode_str}");
     }
 
     #[test]

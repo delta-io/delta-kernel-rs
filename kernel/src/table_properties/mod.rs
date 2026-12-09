@@ -277,7 +277,8 @@ pub struct TableProperties {
     /// [CHECK constraints]: https://github.com/delta-io/delta/blob/master/PROTOCOL.md#check-constraints
     pub check_constraints: Vec<CheckConstraint>,
 
-    /// any unrecognized properties are passed through and ignored by the parser
+    /// Properties with unrecognized keys, or recognized keys whose values fail to parse, are
+    /// passed through unparsed.
     pub unknown_properties: HashMap<String, String>,
 }
 

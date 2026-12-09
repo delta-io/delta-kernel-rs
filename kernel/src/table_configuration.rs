@@ -1082,14 +1082,12 @@ impl TableConfiguration {
                         && *dep == TableFeature::ColumnMapping
                         && self.is_feature_supported(dep)
                         && !self.is_feature_enabled(dep)
-                        && let Some(mode) = self
-                            .metadata
-                            .configuration()
-                            .get(COLUMN_MAPPING_MODE)
-                            .filter(|mode| !mode.eq_ignore_ascii_case("id"))
+                        && let Some(mode) = self.metadata.configuration().get(COLUMN_MAPPING_MODE)
                     {
-                        // The dependency check runs before the mode check. Read the stored value
-                        // here because property parsing leaves unrecognized mode strings unset.
+                        // The dependency check runs before the mode check. Only a disabled or
+                        // unrecognized mode reaches this point, because any casing of `id`
+                        // enables ColumnMapping. Read the stored value here because property
+                        // parsing leaves unrecognized mode strings unset.
                         return Err(DeltaError::adaptive_metadata_mapping_mode(
                             mode,
                             Some(Box::new(KernelError::invalid_protocol(format!(
@@ -4076,6 +4074,19 @@ mod test {
         all_adaptive_metadata_deps(),
         None
     )]
+    // Mixed-case modes are stored raw (no `cm_mode`) so the builder does not lowercase them.
+    #[case::mixed_case_id_mode(
+        all_adaptive_metadata_props().into_iter().chain([("delta.columnMapping.mode", "Id")]).collect(),
+        None,
+        all_adaptive_metadata_deps(),
+        None
+    )]
+    #[case::mixed_case_none_mode_rejected(
+        all_adaptive_metadata_props().into_iter().chain([("delta.columnMapping.mode", "None")]).collect(),
+        None,
+        all_adaptive_metadata_deps(),
+        None
+    )]
     fn test_adaptive_metadata_feature_requirements(
         #[case] props: Vec<(&str, &str)>,
         #[case] cm_mode: Option<ColumnMappingMode>,
@@ -4119,7 +4130,7 @@ mod test {
                     .iter()
                     .find_map(|(key, value)| (*key == "delta.columnMapping.mode").then_some(*value))
             });
-        if stored_mode.is_some_and(|mode| mode != "id")
+        if stored_mode.is_some_and(|mode| !mode.eq_ignore_ascii_case("id"))
             && deps.contains(&TableFeature::ColumnMapping)
         {
             let Error::Delta(error) = result.unwrap_err() else {

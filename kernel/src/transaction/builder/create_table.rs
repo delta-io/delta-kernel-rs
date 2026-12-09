@@ -720,7 +720,6 @@ fn maybe_apply_column_mapping_for_table_create(
     validated: &mut ValidatedTableProperties,
 ) -> KernelResult<(SchemaRef, ColumnMappingMode)> {
     let column_mapping_mode = get_column_mapping_mode_from_properties(&validated.properties)?;
-    // Mode parsing is case-insensitive; store the canonical lowercase protocol value.
     if let Some(stored) = validated.properties.get_mut(COLUMN_MAPPING_MODE) {
         *stored = column_mapping_mode.to_string();
     }
@@ -3130,6 +3129,18 @@ mod tests {
         if expected != ColumnMappingMode::None {
             assert!(config.is_feature_enabled(&TableFeature::ColumnMapping));
         }
+    }
+
+    /// IcebergCompat rejects a `none` column mapping mode in any casing.
+    #[rstest]
+    #[case::v2_none_upper(ENABLE_ICEBERG_COMPAT_V2, "NONE")]
+    #[case::v3_none_capitalized(ENABLE_ICEBERG_COMPAT_V3, "None")]
+    fn test_iceberg_compat_rejects_mixed_case_none_mode(#[case] key: &str, #[case] mode: &str) {
+        let result = build_create_table_txn(
+            build_iceberg_compat_test_schema(),
+            &[(key, "true"), (COLUMN_MAPPING_MODE, mode)],
+        );
+        assert_result_error_with_message(result, "to be 'name' or 'id'");
     }
 
     /// Builds `ValidatedTableProperties` directly because CREATE TABLE does not accept some of
