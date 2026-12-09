@@ -358,29 +358,39 @@ impl PartialEq for TableConfiguration {
 
 impl Eq for TableConfiguration {}
 
-/// Baseline scalar fields without annotations cannot carry a column mapping, a default, or
-/// a type requiring a protocol feature. Check this once before the recursive feature validators.
-fn is_unannotated_scalar_schema(schema: &StructType) -> bool {
-    schema.fields().all(|field| {
-        field.metadata.is_empty()
-            && matches!(
-                field.data_type(),
+/// Unannotated structs containing only baseline scalar types require no feature validation or
+/// physical rewrites. Walk nested structs iteratively so depth does not consume call stack.
+fn has_only_unannotated_baseline_fields(mut schema: &StructType) -> bool {
+    let mut nested = Vec::new();
+    loop {
+        for field in schema.fields() {
+            if !field.metadata.is_empty() {
+                return false;
+            }
+            match field.data_type() {
+                DataType::Struct(child) => nested.push(child.as_ref()),
                 DataType::Primitive(
                     PrimitiveType::String
-                        | PrimitiveType::Binary
-                        | PrimitiveType::Boolean
-                        | PrimitiveType::Byte
-                        | PrimitiveType::Short
-                        | PrimitiveType::Integer
-                        | PrimitiveType::Long
-                        | PrimitiveType::Float
-                        | PrimitiveType::Double
-                        | PrimitiveType::Date
-                        | PrimitiveType::Timestamp
-                        | PrimitiveType::Decimal(_)
-                )
-            )
-    })
+                    | PrimitiveType::Binary
+                    | PrimitiveType::Boolean
+                    | PrimitiveType::Byte
+                    | PrimitiveType::Short
+                    | PrimitiveType::Integer
+                    | PrimitiveType::Long
+                    | PrimitiveType::Float
+                    | PrimitiveType::Double
+                    | PrimitiveType::Date
+                    | PrimitiveType::Timestamp
+                    | PrimitiveType::Decimal(_),
+                ) => {}
+                _ => return false,
+            }
+        }
+        match nested.pop() {
+            Some(child) => schema = child,
+            None => return true,
+        }
+    }
 }
 
 impl TableConfiguration {
@@ -441,15 +451,21 @@ impl TableConfiguration {
         let column_mapping_mode = column_mapping_mode(&protocol, &table_properties);
 
         let baseline_schema = column_mapping_mode == ColumnMappingMode::None
-            && is_unannotated_scalar_schema(&logical_schema);
+            && has_only_unannotated_baseline_fields(&logical_schema);
         if !baseline_schema {
             MakePhysical::validate_read_column_mapping(column_mapping_mode, &logical_schema)?;
         }
 
+        // These fields retain their names, types and metadata in physical form.
+        let physical_schema = if baseline_schema {
+            OnceLock::from(logical_schema.clone())
+        } else {
+            OnceLock::new()
+        };
         let mut table_config = Self {
             logical_schema,
             has_column_with_default: false,
-            physical_schema: OnceLock::new(),
+            physical_schema,
             data_schemas_without_partition_columns: OnceLock::new(),
             metadata,
             protocol,
@@ -1488,7 +1504,7 @@ mod test {
     use crate::scan::state_info::StateInfo;
     use crate::scan::{PartitionValuesOptions, StatsOptions};
     use crate::schema::{
-        ColumnMetadataKey, ColumnName, DataType, MetadataValue, SchemaRef, StructField,
+        ColumnMetadataKey, ColumnName, DataType, MetadataValue, SchemaRef, StructField, StructType,
         column_name, schema, schema_ref,
     };
     use crate::table_features::{
@@ -1606,6 +1622,21 @@ mod test {
             &table_config.physical_schema(),
             &table_config.physical_data_schema_without_partition_columns()
         ));
+    }
+
+    #[test]
+    fn unannotated_table_shares_its_physical_schema() {
+        let schema =
+            schema_ref! { nullable "count": LONG, not_null "person": { nullable "name": STRING } };
+        let expected = schema.make_physical(ColumnMappingMode::None).unwrap();
+        let config = MockTableConfigurationBuilder::new()
+            .with_schema(schema)
+            .build();
+        assert!(Arc::ptr_eq(
+            &config.logical_schema(),
+            config.physical_schema.get().unwrap()
+        ));
+        assert_eq!(*config.physical_schema(), expected);
     }
 
     #[rstest]
@@ -2561,12 +2592,14 @@ mod test {
         assert_eq!(new_table_config.table_root(), table_config.table_root());
     }
 
-    #[test]
-    fn test_timestamp_ntz_validation_integration() {
+    #[rstest]
+    #[case(schema! { nullable "ts": TIMESTAMP_NTZ })]
+    #[case(schema! { nullable "nested": { nullable "ts": TIMESTAMP_NTZ } })]
+    fn test_timestamp_ntz_validation_integration(#[case] schema: StructType) {
         // Schema with TIMESTAMP_NTZ column
         let ntz_config = |features: &[TableFeature]| {
             MockTableConfigurationBuilder::new()
-                .with_schema(schema! { nullable "ts": TIMESTAMP_NTZ })
+                .with_schema(schema.clone())
                 .with_protocol(MockProtocolBuilder::new().with_features(features).build())
                 .try_build()
         };
