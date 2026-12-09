@@ -173,10 +173,18 @@ fn build_input(
     );
     let add_type = schema.field_at(&ColumnName::new(["add"]))?.data_type();
     let remove_type = schema.field_at(&ColumnName::new(["remove"]))?.data_type();
+    // The staged add schema makes clusteringProvider optional. A relation without the column
+    // projects NULL and is validated against the add type without that field.
+    let unclustered_add_type = StructPatchBuilder::<StructField>::new()
+        .drop_at(["add"], CLUSTERING_PROVIDER_NAME)
+        .build(&schema)?
+        .field_at(&ColumnName::new(["add"]))?
+        .data_type()
+        .clone();
     let mut inputs = Vec::new();
     for relation in adds {
-        // The optional clusteringProvider column projects as NULL when a relation omits it.
-        let provider = if relation.schema().contains(CLUSTERING_PROVIDER_NAME) {
+        let has_provider = relation.schema().contains(CLUSTERING_PROVIDER_NAME);
+        let provider = if has_provider {
             col!("clusteringProvider")
         } else {
             null_lit(DataType::STRING)
@@ -192,7 +200,12 @@ fn build_input(
             ]),
             null_lit(remove_type.clone()),
         ]);
-        inputs.push(relation_input(relation, row, add_type, &schema)?);
+        let required = if has_provider {
+            add_type
+        } else {
+            &unclustered_add_type
+        };
+        inputs.push(relation_input(relation, row, required, &schema)?);
     }
     let remove_row = Expression::struct_from([
         null_lit(add_type.clone()),
@@ -226,12 +239,6 @@ fn relation_input(
     let leaves = required.leaves(None);
     let (columns, types) = leaves.as_ref();
     for (column, expected) in columns.iter().zip(types) {
-        // A relation without the optional clusteringProvider column projects a NULL value.
-        if !relation.schema().contains(CLUSTERING_PROVIDER_NAME)
-            && column.first().map(String::as_str) == Some(CLUSTERING_PROVIDER_NAME)
-        {
-            continue;
-        }
         let actual = relation.schema().field_at(column)?.data_type();
         // Reading without widening accepts non-nullable map values where the input schema
         // expects nullable values.
