@@ -399,6 +399,8 @@ async fn test_no_checksum_after_manifest_commit(
     #[values(true, false)] checksum_before_manifest_commit: bool,
     #[values(true, false)] reload_snapshot: bool,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: an adaptiveMetadata table, with a checksum at the version before the manifest commit
+    // when checksum_before_manifest_commit is set.
     let (engine, _temp_dir, table_url, snapshot) =
         setup_adaptive_metadata_table("no_checksum_after_manifest_commit").await?;
     let snapshot = if checksum_before_manifest_commit {
@@ -413,6 +415,8 @@ async fn test_no_checksum_after_manifest_commit(
         last_modified: 0,
         size: 1024,
     };
+    // WHEN: a manifest commit lands, and the snapshot is optionally reloaded so file stats come
+    // from log replay.
     let snapshot = begin_with_data_change(snapshot, &engine, true)?
         .with_root_manifest_file(file)?
         .commit(&engine)?
@@ -422,6 +426,7 @@ async fn test_no_checksum_after_manifest_commit(
     } else {
         snapshot
     };
+    // THEN: file stats are unknown and write_checksum refuses.
     assert!(snapshot.get_file_stats_if_present().is_none());
     let error = snapshot.write_checksum(&engine).unwrap_err();
     assert!(
@@ -438,6 +443,8 @@ async fn test_no_checksum_after_manifest_commit(
 #[tokio::test(flavor = "multi_thread")]
 async fn test_last_manifest_commit_carried_through_crc()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
+    // GIVEN: v1 adds a file with a checksum, v2 is a manifest commit, and its CRC is written by
+    // hand.
     let (engine, _temp_dir, table_url, snapshot) =
         setup_adaptive_metadata_table("last_manifest_commit_through_crc").await?;
     // A file in v1 gives the CRCs nonzero totals, so the v3 CRC must build on them.
@@ -458,11 +465,14 @@ async fn test_last_manifest_commit_carried_through_crc()
 
     write_updated_crc_for_manifest_commit(&table_url, 2)?;
 
+    // WHEN: a log commit adds a file and writes its checksum.
     let snapshot = Snapshot::builder_for(table_url.clone()).build(&engine)?;
     let batch = simple_id_batch(&snapshot.schema(), vec![1, 2]);
     write_batch_to_table(&snapshot, &engine, batch, HashMap::new())
         .await?
         .write_checksum(&engine)?;
+    // THEN: v3's commit and CRC carry the pointer, and its totals add the new file to the v2
+    // totals.
     let expected_last_manifest_commit = json!({ "version": 2, "contentRootVersion": 2 });
     assert_eq!(
         commit_info_at(&table_url, 3)?["lastManifestCommit"],
@@ -483,7 +493,8 @@ async fn test_last_manifest_commit_carried_through_crc()
 
 /// Writes the CRC at manifest commit `version`: the CRC at `version - 1` with that commit's
 /// `lastManifestCommit` and in-commit timestamp. The file stats carry over unchanged only because
-/// the stand-in manifest tree has no files; a real writer must count the tree's files.
+/// the stand-in manifest commit adds or removes no files; a real writer must count the tree's
+/// files.
 fn write_updated_crc_for_manifest_commit(
     table_url: &Url,
     version: u64,

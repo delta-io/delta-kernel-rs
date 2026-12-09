@@ -248,9 +248,10 @@ impl LogSegment {
     }
 
     /// Build a `CrcDelta` covering commits `(base_version, self.end_version]` via reverse
-    /// log replay. `base_protocol` is the table protocol at `base_version`. `seed_histogram` is an
-    /// empty histogram with the same bin boundaries as the downstream base CRC, or `None` to skip
-    /// histogram tracking on the delta.
+    /// log replay. `base_protocol` is the table protocol to use when the replayed commits have no
+    /// protocol action: the protocol at `base_version`, or any later one that the commits do not
+    /// change. `seed_histogram` is an empty histogram with the same bin boundaries as the
+    /// downstream base CRC, or `None` to skip histogram tracking on the delta.
     ///
     /// Errors if `base_version >= self.end_version`. Returns
     /// [`KernelError::OriginalCommitsUnavailable`] if original commits are not retained
@@ -284,9 +285,10 @@ impl LogSegment {
 
     /// Replay the given commits into a [`CrcDelta`]. The shared core of
     /// [`Self::build_crc_delta_from_base`] and [`Self::build_crc_from_version_zero`].
-    /// `ascending_commits` are taken oldest-first. `base` is the version and table protocol that
-    /// the commits follow, or `None` when they start at version 0. `seed_histogram` is an empty
-    /// histogram with the downstream base's bin boundaries, or `None` to skip histogram tracking.
+    /// `ascending_commits` are taken oldest-first. `base` is the version the commits follow and the
+    /// table protocol to use when they have no protocol action, or `None` when they start at
+    /// version 0. `seed_histogram` is an empty histogram with the downstream base's bin
+    /// boundaries, or `None` to skip histogram tracking.
     #[cfg_attr(not(feature = "adaptive-metadata-in-dev"), allow(unused_variables))]
     fn replay_commits_into_crc_delta(
         &self,

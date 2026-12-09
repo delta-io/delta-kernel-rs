@@ -92,8 +92,8 @@ fn table_with_checkpoint_action(
 
 /// Writes the CRC at manifest commit `version` by copying the CRC at `version - 1` and setting that
 /// commit's in-commit timestamp and `lastManifestCommit`. The file stats carry over unchanged only
-/// because the stand-in manifest tree has no files. Like kernel's CRC writer, it ignores the `txn`
-/// entries in the commit's checkpoint action (TODO(#2866)).
+/// because the stand-in manifest commit adds or removes no files. Like kernel's CRC writer, it
+/// ignores the `txn` entries in the commit's checkpoint action (TODO(#2866)).
 fn write_manifest_commit_crc(engine: &SyncEngine, table_root: &Url, version: Version) {
     let snapshot_at = |version| {
         Snapshot::builder_for(table_root.clone())
