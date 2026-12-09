@@ -13,7 +13,6 @@ use precommit::{
 use prepare::CommitBatches;
 use tracing::instrument;
 
-use super::commit_info::validate_commit_info_tags_type;
 use super::{
     CommitResult, Declarative, NonfileCommitActions, PostCommitInputs, Transaction, UpdateTable,
     add_files_schema_with,
@@ -130,9 +129,8 @@ impl<S> Transaction<S, Declarative> {
     ///
     /// The relation must remain available in the executor passed to `commit_declarative` until
     /// commit completes. Commit reads it more than once, so it must return the same row on every
-    /// read. Commit requires exactly one row. Staging requires `tags`, when present, to be a map of
-    /// strings to nullable strings. Calling this method again returns an error and preserves the
-    /// staged relation. Declarative builds reject builder `with_commit_info`.
+    /// read. Commit requires exactly one row. Calling this method again returns an error and
+    /// preserves the staged relation. Declarative builds reject builder `with_commit_info`.
     ///
     /// Kernel overrides these fields with its own values:
     ///
@@ -147,14 +145,14 @@ impl<S> Transaction<S, Declarative> {
     /// - `txnId`
     /// - `dataChange` and `lastManifestCommit` (only with the `adaptive-metadata-in-dev` feature)
     ///
-    /// Kernel merges `tags` with its own tags. Kernel's value takes precedence for matching keys.
+    /// Kernel merges `tags`, a string map that may contain null values, with its own tags. Kernel's
+    /// value takes precedence for matching keys.
     pub fn commit_info_ref(&mut self, commit_info: RelationRef) -> KernelResult<()> {
         if self.staged_data_changes.commit_info.is_some() {
             return Err(KernelError::invalid_transaction_state(
                 "Commit info has already been staged",
             ));
         }
-        validate_commit_info_tags_type(commit_info.schema())?;
         self.staged_data_changes.commit_info = Some(commit_info);
         Ok(())
     }
@@ -906,7 +904,7 @@ mod tests {
     #[rstest]
     fn commit_info_preserves_engine_fields_and_kernel_values(
         #[values(false, true)] declarative: bool,
-        #[values("populated", "null", "missing")] tags_case: &str,
+        #[values("populated", "nonnullable_values", "null", "missing")] tags_case: &str,
     ) -> Result<()> {
         // GIVEN: A row-tracking table and connector fields that conflict with Kernel fields.
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
@@ -952,19 +950,33 @@ mod tests {
                 ))
                 .build(&schema)?,
         );
-        let schema = if tags_case == "missing" {
-            Arc::new(
+        let schema = match tags_case {
+            "missing" => Arc::new(
                 SchemaStructPatchBuilder::new()
                     .drop("tags")
                     .build(&schema)?,
-            )
-        } else {
-            schema
+            ),
+            "nonnullable_values" => Arc::new(
+                SchemaStructPatchBuilder::new()
+                    .replace(
+                        "tags",
+                        StructField::nullable(
+                            "tags",
+                            MapType::new(DataType::STRING, DataType::STRING, false),
+                        ),
+                    )
+                    .build(&schema)?,
+            ),
+            _ => schema,
         };
-        let tags = if tags_case == "populated" {
-            json!({"delta.rowTracking.preserved": "false", "custom": "value", "nullTag": null})
-        } else {
-            serde_json::Value::Null
+        let tags = match tags_case {
+            "populated" => {
+                json!({"delta.rowTracking.preserved": "false", "custom": "value", "nullTag": null})
+            }
+            "nonnullable_values" => {
+                json!({"delta.rowTracking.preserved": "false", "custom": "value"})
+            }
+            _ => serde_json::Value::Null,
         };
         let row = json!({
             "customApp": "connector",
@@ -983,6 +995,11 @@ mod tests {
             "lastManifestCommit": "stale",
         });
         let relation = stage_rows(&executor, schema.clone(), [row])?;
+        if tags_case == "nonnullable_values" {
+            let tags_type = relation.schema().field("tags").unwrap().data_type();
+            let expected = DataType::from(MapType::new(DataType::STRING, DataType::STRING, false));
+            assert_eq!(tags_type, &expected);
+        }
         let expected_version = snapshot.version() + 1;
         let expected_checkpoint_count = snapshot.log_segment().commits_since_checkpoint() + 1;
         let expected_compaction_count = snapshot
@@ -1067,8 +1084,14 @@ mod tests {
         let first: serde_json::Value =
             serde_json::from_str(contents.lines().next().unwrap()).map_err(KernelError::from)?;
         assert_eq!(first["commitInfo"], *info);
-        if tags_case == "populated" {
+        if tags_case == "populated" || tags_case == "nonnullable_values" {
             assert_eq!(info["tags"]["custom"], "value");
+        }
+        if tags_case == "nonnullable_values" {
+            let expected_tags = json!({"delta.rowTracking.preserved": "true", "custom": "value"});
+            assert_eq!(info["tags"], expected_tags);
+        }
+        if tags_case == "populated" {
             assert!(info["tags"].as_object().unwrap().contains_key("nullTag"));
             assert!(info["tags"]["nullTag"].is_null());
         }
@@ -1115,7 +1138,7 @@ mod tests {
         false,
         true,
         CommitInfoTags::Invalid,
-        ExpectedCommitInfoError::TagType
+        ExpectedCommitInfoError::RowCount
     )]
     #[case::two_imperative(
         2,
@@ -1143,7 +1166,7 @@ mod tests {
         false,
         true,
         CommitInfoTags::Invalid,
-        ExpectedCommitInfoError::TagType
+        ExpectedCommitInfoError::RowCount
     )]
     #[case::two_batches_declarative(
         2,
@@ -1157,7 +1180,7 @@ mod tests {
         true,
         true,
         CommitInfoTags::Invalid,
-        ExpectedCommitInfoError::TagType
+        ExpectedCommitInfoError::RowCount
     )]
     #[case::mistyped_tags_imperative(
         1,
@@ -1249,10 +1272,8 @@ mod tests {
             let mut txn = builder
                 .with_execution_mode::<Declarative>()
                 .build(&engine, Box::new(FileSystemCommitter::new()))?;
-            match txn.commit_info_ref(relation) {
-                Ok(()) => txn.commit_declarative(&engine, &executor).unwrap_err(),
-                Err(error) => error.into(),
-            }
+            txn.commit_info_ref(relation)?;
+            txn.commit_declarative(&engine, &executor).unwrap_err()
         } else {
             let data: Box<dyn crate::EngineData> = if row_count == 0 {
                 let arrow_schema = Arc::new(
@@ -1295,71 +1316,6 @@ mod tests {
                 .join("_delta_log/00000000000000000000.json")
                 .exists()
         );
-        Ok(())
-    }
-
-    #[rstest]
-    #[case::string(DataType::STRING)]
-    #[case::numeric_key(DataType::from(MapType::new(DataType::LONG, DataType::STRING, true)))]
-    #[case::numeric_value(DataType::from(MapType::new(DataType::STRING, DataType::LONG, true)))]
-    #[case::nonnullable_value(DataType::from(MapType::new(
-        DataType::STRING,
-        DataType::STRING,
-        false
-    )))]
-    fn commit_info_ref_rejects_invalid_tags_without_staging(
-        #[case] tags_type: DataType,
-        #[values(false, true)] nullable: bool,
-    ) -> Result<()> {
-        // GIVEN: A transaction and a relation with an invalid tags type.
-        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
-        let table_url = Url::from_directory_path(tempdir.path()).unwrap();
-        let engine = SyncEngine::new();
-        let executor = SyncPlanExecutor::default().get_scoped();
-        let mut txn = create_table(
-            tempdir.path().to_string_lossy(),
-            schema_ref! { nullable "id": LONG },
-            "test-engine",
-            true,
-        )
-        .with_execution_mode::<Declarative>()
-        .build(&engine, Box::new(FileSystemCommitter::new()))?;
-        let invalid = RelationRef::new(
-            "invalid",
-            schema_ref! { (StructField::new("tags", tags_type, nullable)) },
-        );
-
-        // WHEN: The invalid relation is submitted for staging.
-        let error = txn.commit_info_ref(invalid).unwrap_err();
-
-        // THEN: Staging rejects the schema and accepts a valid relation afterward.
-        assert!(matches!(
-            error.without_backtrace(),
-            KernelError::UnexpectedColumnType(_)
-        ));
-        assert!(
-            !tempdir
-                .path()
-                .join("_delta_log/00000000000000000000.json")
-                .exists()
-        );
-        let valid = stage_rows(
-            &executor,
-            schema_ref! {
-                not_null "tags": { STRING => nullable STRING },
-                nullable "custom": STRING,
-            },
-            [json!({"tags": {"key": "value"}, "custom": "valid"})],
-        )?;
-        txn.commit_info_ref(valid)?;
-        let committed = txn
-            .commit_declarative(&engine, &executor)?
-            .unwrap_committed();
-        let actions =
-            read_actions_from_commit(&table_url, committed.commit_version(), "commitInfo").unwrap();
-        assert_eq!(actions.len(), 1);
-        assert_eq!(actions[0]["custom"], "valid");
-        assert_eq!(actions[0]["tags"], json!({"key": "value"}));
         Ok(())
     }
 
