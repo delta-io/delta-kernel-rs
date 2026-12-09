@@ -1319,8 +1319,8 @@ fn coalesce_arrays(
 /// Parses one raw partition-value string into its target [`Scalar`], or `None` for a null value.
 ///
 /// An empty string casts via [`PrimitiveType::empty_string_partition_cast`].
-/// `timestamp_timezone` applies only to `TIMESTAMP` values without an embedded offset or named
-/// timezone; it does not affect `DATE` or `TIMESTAMP_NTZ`.
+/// `timestamp_timezone` applies only to `TIMESTAMP` and `TIMESTAMP_NANOS` values without an
+/// embedded offset or named timezone; it does not affect `DATE` or the NTZ timestamp types.
 fn parse_partition_scalar(
     prim: &PrimitiveType,
     raw: &str,
@@ -1329,26 +1329,41 @@ fn parse_partition_scalar(
     if raw.is_empty() {
         return Ok(prim.empty_string_partition_cast());
     }
+    let parse_error =
+        || KernelError::ParseError(raw.to_string(), DataType::Primitive(prim.clone()));
     match prim {
         PrimitiveType::Date => {
-            let days = Date32Type::parse(raw).ok_or_else(|| {
-                KernelError::ParseError(raw.to_string(), DataType::Primitive(prim.clone()))
-            })?;
+            let days = Date32Type::parse(raw).ok_or_else(parse_error)?;
             return Ok(Some(Scalar::Date(days)));
         }
         PrimitiveType::Timestamp => {
-            let micros = timestamp_timezone.parse_timestamp(raw).ok_or_else(|| {
-                KernelError::ParseError(raw.to_string(), DataType::Primitive(prim.clone()))
-            })?;
+            let micros = timestamp_timezone
+                .parse_timestamp(raw)
+                .ok_or_else(parse_error)?
+                .timestamp_micros();
             return Ok(Some(Scalar::Timestamp(micros)));
         }
         PrimitiveType::TimestampNtz => {
             let micros = string_to_datetime(&Utc, raw)
-                .map_err(|_| {
-                    KernelError::ParseError(raw.to_string(), DataType::Primitive(prim.clone()))
-                })?
+                .map_err(|_| parse_error())?
                 .timestamp_micros();
             return Ok(Some(Scalar::TimestampNtz(micros)));
+        }
+        #[cfg(feature = "nanosecond-timestamps")]
+        PrimitiveType::TimestampNanos => {
+            let nanos = timestamp_timezone
+                .parse_timestamp(raw)
+                .and_then(|timestamp| timestamp.timestamp_nanos_opt())
+                .ok_or_else(parse_error)?;
+            return Ok(Some(Scalar::TimestampNanos(nanos)));
+        }
+        #[cfg(feature = "nanosecond-timestamps")]
+        PrimitiveType::TimestampNanosNtz => {
+            let nanos = string_to_datetime(&Utc, raw)
+                .ok()
+                .and_then(|timestamp| timestamp.timestamp_nanos_opt())
+                .ok_or_else(parse_error)?;
+            return Ok(Some(Scalar::TimestampNanosNtz(nanos)));
         }
         _ => {}
     }
@@ -1359,7 +1374,8 @@ fn parse_partition_scalar(
 /// Evaluates `MAP_TO_STRUCT(map_col, output_schema)`: extracts keys from a `Map<String, String>`
 /// and parses each value into its target type, producing a `StructArray`. An empty-string value
 /// casts via [`PrimitiveType::empty_string_partition_cast`].
-/// `timestamp_timezone` controls `TIMESTAMP` values without an embedded offset or named timezone.
+/// `timestamp_timezone` controls `TIMESTAMP` and `TIMESTAMP_NANOS` values without an embedded
+/// offset or named timezone.
 ///
 /// - Missing keys produce null values
 /// - Parse errors are propagated (indicating a broken table)
@@ -1492,9 +1508,14 @@ mod tests {
     use std::sync::Arc;
 
     use rstest::rstest;
+    use rstest_reuse::{apply, template};
 
     use super::super::expected_timestamp_micros;
+    #[cfg(feature = "nanosecond-timestamps")]
+    use super::super::expected_timestamp_nanos;
     use super::*;
+    #[cfg(feature = "nanosecond-timestamps")]
+    use crate::arrow::array::TimestampNanosecondArray;
     use crate::arrow::array::{
         ArrayData as ArrowArrayData, ArrayRef, BinaryArray, BooleanArray, Date32Array,
         DictionaryArray, Float32Array, Float64Array, Int32Array, Int64Array, LargeStringArray,
@@ -1502,6 +1523,8 @@ mod tests {
         TimestampMicrosecondArray, TimestampMillisecondArray,
     };
     use crate::arrow::buffer::{OffsetBuffer, ScalarBuffer};
+    #[cfg(feature = "nanosecond-timestamps")]
+    use crate::arrow::datatypes::TimestampNanosecondType;
     use crate::arrow::datatypes::{
         DataType as ArrowDataType, Field as ArrowField, Fields, Schema as ArrowSchema,
         TimestampMicrosecondType,
@@ -3058,6 +3081,87 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "nanosecond-timestamps")]
+    #[rstest]
+    #[case::i64_min_underflows_to_null(i64::MIN, "1677-09-21T00:12:43.145", None)]
+    #[case::underflow_window_upper_bound_nulls(
+        -9_223_372_036_854_000_001,
+        "1677-09-21T00:12:43.145",
+        None
+    )]
+    #[case::first_representable_ms_round_trips(
+        -9_223_372_036_854_000_000,
+        "1677-09-21T00:12:43.146",
+        Some(-9_223_372_036_854_000_000)
+    )]
+    #[case::above_first_representable_ms_floors(
+        -9_223_372_036_853_999_999,
+        "1677-09-21T00:12:43.146",
+        Some(-9_223_372_036_854_000_000)
+    )]
+    #[case::i64_max_floors_and_round_trips(
+        i64::MAX,
+        "2262-04-11T23:47:16.854",
+        Some(9_223_372_036_854_000_000)
+    )]
+    fn test_to_json_and_parse_json_round_trip_timestamp_nanos_boundaries(
+        #[case] nanos: i64,
+        #[case] expected_json_ts: &str,
+        #[case] expected_parsed: Option<i64>,
+    ) {
+        // GIVEN: a stats-like struct containing both UTC and NTZ nanosecond timestamps at a
+        // representable i64 boundary value.
+        let ts =
+            Arc::new(TimestampNanosecondArray::from(vec![nanos]).with_timezone("UTC")) as ArrayRef;
+        let ntz = Arc::new(TimestampNanosecondArray::from(vec![nanos])) as ArrayRef;
+        let value = StructArray::from(vec![
+            (
+                Arc::new(ArrowField::new("ts", ts.data_type().clone(), true)),
+                ts,
+            ),
+            (
+                Arc::new(ArrowField::new("ntz", ntz.data_type().clone(), true)),
+                ntz,
+            ),
+        ]);
+        let schema = ArrowSchema::new(vec![ArrowField::new("s", value.data_type().clone(), true)]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(value)]).unwrap();
+
+        // WHEN: serializing to JSON stats with millisecond truncation (TO_JSON) and parsing back
+        // into nanosecond timestamp columns (ParseJson).
+        let to_json_expr = Expr::unary(UnaryExpressionOp::TO_JSON, col!("s"));
+        let json_arr = evaluate_expression(&to_json_expr, &batch, Some(&DataType::STRING)).unwrap();
+        let json_str = json_arr
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(0);
+
+        let output_schema = schema_ref! {
+            nullable "ts": TIMESTAMP_NANOS,
+            nullable "ntz": TIMESTAMP_NANOS_NTZ,
+        };
+        let round_trip_expr = Expr::parse_json(to_json_expr, output_schema);
+        let parsed_struct = evaluate_expression(&round_trip_expr, &batch, None).unwrap();
+        let parsed_struct = parsed_struct.as_struct();
+
+        // THEN: TO_JSON floors to millisecond strings (emitting an out-of-i64-range string for
+        // values below 1677-09-21T00:12:43.146Z), and ParseJson either recovers the floored value
+        // or safe-casts the underflowing string to NULL for both UTC and NTZ columns.
+        assert_eq!(
+            json_str,
+            format!(r#"{{"ts":"{expected_json_ts}Z","ntz":"{expected_json_ts}"}}"#)
+        );
+        for name in ["ts", "ntz"] {
+            let parsed = parsed_struct
+                .column_by_name(name)
+                .unwrap()
+                .as_primitive::<TimestampNanosecondType>();
+            let actual = parsed.is_valid(0).then(|| parsed.value(0));
+            assert_eq!(actual, expected_parsed, "{name}");
+        }
+    }
+
     #[rstest]
     #[case::non_string_output(Some(&DataType::INTEGER), "but caller expects integer")]
     #[case::non_struct_input(Some(&DataType::STRING), "TO_JSON can only be applied to struct")]
@@ -3986,6 +4090,7 @@ mod tests {
         Ok(timestamps.is_valid(0).then(|| timestamps.value(0)))
     }
 
+    #[template]
     #[rstest]
     #[case::default_compatibility(
         None,
@@ -4101,15 +4206,106 @@ mod tests {
         "1940-01-01 00:00:00 Pacific/Honolulu",
         "1940-01-01T10:30:00Z"
     )]
-    fn test_map_to_struct_timestamp_timezone(
+    fn timestamp_timezone_cases(
         #[case] timestamp_timezone: Option<&str>,
         #[case] raw: &str,
         #[case] expected: &str,
+    ) {
+    }
+
+    #[apply(timestamp_timezone_cases)]
+    fn test_map_to_struct_timestamp_timezone(
+        timestamp_timezone: Option<&str>,
+        raw: &str,
+        expected: &str,
     ) {
         assert_eq!(
             evaluate_map_timestamp_timezone(raw, DataType::TIMESTAMP, timestamp_timezone).unwrap(),
             Some(expected_timestamp_micros(expected))
         );
+    }
+
+    #[cfg(feature = "nanosecond-timestamps")]
+    fn evaluate_map_timestamp_nanos(
+        raw: &str,
+        target: DataType,
+        timestamp_timezone: Option<&str>,
+    ) -> KernelResult<Option<i64>> {
+        let field = evaluate_map_to_struct_field(raw, target, timestamp_timezone)?;
+        let timestamps = field
+            .as_any()
+            .downcast_ref::<TimestampNanosecondArray>()
+            .unwrap();
+        Ok(timestamps.is_valid(0).then(|| timestamps.value(0)))
+    }
+
+    #[cfg(feature = "nanosecond-timestamps")]
+    #[apply(timestamp_timezone_cases)]
+    fn test_map_to_struct_timestamp_nanos_timezone(
+        timestamp_timezone: Option<&str>,
+        raw: &str,
+        expected: &str,
+    ) {
+        assert_eq!(
+            evaluate_map_timestamp_nanos(raw, DataType::TIMESTAMP_NANOS, timestamp_timezone)
+                .unwrap(),
+            Some(expected_timestamp_nanos(expected))
+        );
+    }
+
+    #[cfg(feature = "nanosecond-timestamps")]
+    #[rstest]
+    #[case::iana_winter(
+        Some("America/Los_Angeles"),
+        "2024-01-15 12:30:45.123456789",
+        "2024-01-15T20:30:45.123456789Z"
+    )]
+    #[case::normalized_utc(
+        Some("America/Los_Angeles"),
+        "2024-01-15T12:30:45.123456789Z",
+        "2024-01-15T12:30:45.123456789Z"
+    )]
+    #[case::seven_fractional_digits(
+        None,
+        "1970-01-01T00:00:00.1234567Z",
+        "1970-01-01T00:00:00.123456700Z"
+    )]
+    fn test_map_to_struct_timestamp_nanos_timezone_keeps_nanosecond_precision(
+        #[case] timestamp_timezone: Option<&str>,
+        #[case] raw: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(
+            evaluate_map_timestamp_nanos(raw, DataType::TIMESTAMP_NANOS, timestamp_timezone)
+                .unwrap(),
+            Some(expected_timestamp_nanos(expected))
+        );
+    }
+
+    #[cfg(feature = "nanosecond-timestamps")]
+    #[rstest]
+    #[case::space_separator("2024-01-15 12:30:45.123456789")]
+    #[case::t_separator("2024-01-15T12:30:45.123456789")]
+    fn test_map_to_struct_timestamp_timezone_does_not_affect_timestamp_nanos_ntz(
+        #[case] raw: &str,
+        #[values("America/Los_Angeles", "EST", "MST", "HST")] timezone: &str,
+    ) {
+        assert_eq!(
+            evaluate_map_timestamp_nanos(raw, DataType::TIMESTAMP_NANOS_NTZ, Some(timezone))
+                .unwrap(),
+            Some(expected_timestamp_nanos("2024-01-15T12:30:45.123456789Z"))
+        );
+    }
+
+    #[cfg(feature = "nanosecond-timestamps")]
+    #[rstest]
+    fn test_map_to_struct_timestamp_nanos_out_of_range_is_parse_error(
+        #[values(DataType::TIMESTAMP_NANOS, DataType::TIMESTAMP_NANOS_NTZ)] target: DataType,
+    ) {
+        assert!(matches!(
+            evaluate_map_timestamp_nanos("2300-01-01 00:00:00", target, None),
+            Err(KernelError::ParseError(..))
+        ));
     }
 
     #[rstest]
