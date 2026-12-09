@@ -401,12 +401,30 @@ impl ParsedLogPath<FileMeta> {
         };
         let actions = self.read_commit_info_batch(engine, SCHEMA.clone())?;
         let in_commit_timestamp = in_commit_timestamp_from(actions.as_ref())?;
-        let mut visitor = LastManifestCommitVisitor::default();
-        visitor.visit_rows_of(actions.as_ref())?;
-        if let Some(last_manifest_commit) = &visitor.last_manifest_commit {
-            last_manifest_commit.ensure_at_or_before(self.version)?;
+        let last_manifest_commit = self.last_manifest_commit_from(actions.as_ref())?;
+        Ok((in_commit_timestamp, last_manifest_commit))
+    }
+
+    /// Reads the last manifest commit pointer, if present, from this commit file.
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    pub(crate) fn read_last_manifest_commit(
+        &self,
+        engine: &dyn Engine,
+    ) -> KernelResult<Option<LastManifestCommit>> {
+        let actions = self.read_commit_info_batch(engine, LastManifestCommitVisitor::schema())?;
+        self.last_manifest_commit_from(actions.as_ref())
+    }
+
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    fn last_manifest_commit_from(
+        &self,
+        actions: &dyn EngineData,
+    ) -> KernelResult<Option<LastManifestCommit>> {
+        let last_manifest_commit = LastManifestCommit::try_new_from_data(actions)?;
+        if let Some(pointer) = &last_manifest_commit {
+            pointer.ensure_at_or_before(self.version)?;
         }
-        Ok((in_commit_timestamp, visitor.last_manifest_commit))
+        Ok(last_manifest_commit)
     }
 
     /// Reads the first batch of this commit log file's actions with `schema`. When In-Commit
@@ -649,6 +667,8 @@ pub(crate) mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    use bytes::Bytes;
     use test_utils::add_commit;
 
     use super::LogPathFileType::*;
@@ -1106,6 +1126,47 @@ pub(crate) mod tests {
                     expected.map(|(v, c)| LastManifestCommit::new(v, c).unwrap())
                 )
             ),
+        }
+    }
+
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    #[rstest::rstest]
+    #[case::no_pointer(r#"{"commitInfo":{}}"#, Ok(None))]
+    #[case::pointer_without_ict(
+        r#"{"commitInfo":{"lastManifestCommit":{"version":3,"contentRootVersion":2}}}"#,
+        Ok(Some((3, 2)))
+    )]
+    #[case::future_pointer(
+        r#"{"commitInfo":{"lastManifestCommit":{"version":6,"contentRootVersion":2}}}"#,
+        Err("lastManifestCommit version 6 exceeds commit version 5")
+    )]
+    #[case::invalid_pointer(
+        r#"{"commitInfo":{"lastManifestCommit":{"version":1,"contentRootVersion":2}}}"#,
+        Err("lastManifestCommit contentRootVersion 2 exceeds version 1")
+    )]
+    fn read_last_manifest_commit_without_ict(
+        #[case] content: &'static str,
+        #[case] expected: Result<Option<(i64, i64)>, &str>,
+    ) {
+        let engine = SyncEngine::in_memory();
+        let location = Url::parse("memory:///_delta_log/00000000000000000005.json").unwrap();
+        engine
+            .storage_handler()
+            .put(&location, Bytes::from_static(content.as_bytes()), false)
+            .unwrap();
+        let path = ParsedLogPath::new(FileMeta {
+            location,
+            last_modified: 0,
+            size: content.len() as u64,
+        })
+        .unwrap();
+        let result = path.read_last_manifest_commit(&engine);
+        match expected {
+            Ok(expected) => assert_eq!(
+                result.unwrap(),
+                expected.map(|(v, c)| LastManifestCommit::new(v, c).unwrap())
+            ),
+            Err(message) => assert_result_error_with_message(result, message),
         }
     }
 

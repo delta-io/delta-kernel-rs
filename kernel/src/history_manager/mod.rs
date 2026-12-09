@@ -753,28 +753,17 @@ fn get_earliest_published_commit_version(
         .map_err(Into::into)
 }
 
-/// Returns the earliest table version that can be fully reconstructed, and from which we can replay
-/// forward in time to the current version `log_root`. This is either commit version 0 (if
-/// `00...00.json` exists), or the version of the earliest complete checkpoint. The returned version
-/// is not guaranteed to exist by the time the caller acts on it: a concurrent log-cleanup operation
-/// may delete the file. This method assumes that the commits are contiguous.
-///
-/// # Parameters
-/// - `engine`: kernel engine used to list `log_root`.
-/// - `log_root`: URL of the table's `_delta_log/` directory (must end with `/`).
-/// - `earliest_ratified_commit_version`: For catalog-managed tables, it is the earliest version the
-///   catalog has ratified commit. Pass `None` for filesystem-only tables.
+/// Returns the earliest recreatable version according to [`get_earliest_commit`].
 ///
 /// # Errors
-/// - Propagate any error from listing the log directory.
+/// - Propagates errors from listing the log directory or reading commits.
 /// - [`crate::DeltaErrorCondition::DeltaPathDoesNotExist`] when the parsed log listing is empty and
 ///   there is no ratified commit.
-/// - [`LogHistoryError::NoCommitsFound`] if the log contains no commit files otherwise,
-/// unless `earliest_ratified_commit_version`
-/// is `Some(0)`, in which case it returns a generic [`KernelError`](crate::KernelError) flagging
-/// the broken CCv2 invariant (ratified commit 0 with no published filesystem commit).
-/// - [`LogHistoryError::NoRecreatableCommit`] if commits exist but neither
-/// `00...00.json` nor a complete checkpoint that anchors the smallest commit is present.
+/// - [`LogHistoryError::NoCommitsFound`] if the log contains no commit files otherwise, unless
+///   `earliest_ratified_commit_version` is `Some(0)`, in which case it returns a generic
+///   [`KernelError`](crate::KernelError) flagging the broken CCv2 invariant (ratified commit 0 with
+///   no published filesystem commit).
+/// - [`LogHistoryError::NoRecreatableCommit`] if commits exist but no suitable anchor is present.
 #[tracing::instrument(skip(engine), err, ret)]
 fn get_earliest_recreatable_commit(
     engine: &dyn Engine,
@@ -786,6 +775,8 @@ fn get_earliest_recreatable_commit(
     // checkpoint completeness.
     let mut multi_part_checkpoint_progress = HashMap::<(Version, u32), HashSet<u32>>::new();
     let mut earliest_commit_version: Option<Version> = None;
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    let mut commits: Vec<ParsedLogPath> = Vec::new();
 
     let listing =
         list_delta_log_for_earliest_commit(engine, log_root, earliest_ratified_commit_version)?;
@@ -800,16 +791,29 @@ fn get_earliest_recreatable_commit(
                     return Ok(0);
                 }
 
-                let earliest_version =
-                    *earliest_commit_version.get_or_insert(parsed_log_path.version);
+                let version = parsed_log_path.version;
+                let earliest_version = *earliest_commit_version.get_or_insert(version);
+                #[cfg(feature = "adaptive-metadata-in-dev")]
+                {
+                    if commits
+                        .last()
+                        .is_some_and(|previous| previous.version.checked_add(1) != Some(version))
+                    {
+                        commits.clear();
+                    }
+                    commits.push(parsed_log_path);
+                }
 
                 if let Some(checkpoint_version) = last_complete_checkpoint
                     && checkpoint_version >= earliest_version
                 {
-                    // Given the contiguity assumption of delta_log commits,
-                    // when a full checkpoint has contiguous commits starting before or at
-                    // checkpoint_version that table can be
-                    // recreated at checkpoint_version.
+                    // Cleanup removes only a prefix, so later commits are assumed contiguous.
+                    #[cfg(feature = "adaptive-metadata-in-dev")]
+                    if let Some(manifest_version) =
+                        earliest_anchoring_manifest_commit(engine, &commits)?
+                    {
+                        return Ok(checkpoint_version.min(manifest_version));
+                    }
                     return Ok(checkpoint_version);
                 }
             }
@@ -835,12 +839,11 @@ fn get_earliest_recreatable_commit(
         }
     }
 
-    // Files are listed in ascending lexicography order, so any recreatable version, e.g commit 0,
-    // or a complete checkpoint immediately followed by its contiguous commit, is detected and
-    // returned inside the loop above. Reaching here therefore means no such version exists,
-    // which is always an error.
     if earliest_commit_version.is_some() {
-        // Commits exist, but none is anchored by commit 0 or a complete checkpoint.
+        #[cfg(feature = "adaptive-metadata-in-dev")]
+        if let Some(version) = earliest_anchoring_manifest_commit(engine, &commits)? {
+            return Ok(version);
+        }
         return Err(DeltaError::from(LogHistoryError::NoRecreatableCommit {
             log_root: log_root.clone(),
         })
@@ -860,6 +863,50 @@ fn get_earliest_recreatable_commit(
     .into())
 }
 
+/// Returns the earliest manifest commit in `commits` with all commits from its content root
+/// version + 1 through the newest listed commit present.
+///
+/// `commits` must be contiguous and sorted by version.
+#[cfg(feature = "adaptive-metadata-in-dev")]
+fn earliest_anchoring_manifest_commit(
+    engine: &dyn Engine,
+    commits: &[ParsedLogPath],
+) -> KernelResult<Option<Version>> {
+    let Some(earliest) = commits.first().map(|commit| commit.version) else {
+        return Ok(None);
+    };
+
+    // Pointers never decrease, each manifest points at itself, and None sorts first.
+    match binary_search_by_key_with_bounds(
+        commits,
+        Some(earliest),
+        |commit| {
+            commit
+                .read_last_manifest_commit(engine)
+                .map(|pointer| pointer.map(|pointer| pointer.first_required_commit()))
+                .map_err(|source| {
+                    DeltaError::generic_err(ManifestCommitReadError {
+                        version: commit.version,
+                        source,
+                    })
+                })
+        },
+        Bound::LeastUpper,
+    ) {
+        Ok(index) => Ok(Some(commits[index].version)),
+        Err(SearchError::OutOfRange) => Ok(None),
+        Err(SearchError::KeyFunctionError(error)) => Err(error),
+    }
+}
+
+#[cfg(feature = "adaptive-metadata-in-dev")]
+#[derive(Debug, thiserror::Error)]
+#[error("reading lastManifestCommit from commit {version}: {source}")]
+struct ManifestCommitReadError {
+    version: Version,
+    source: DeltaError,
+}
+
 /// Selects which commit the [`get_earliest_commit`] query returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistoryCommitType {
@@ -871,9 +918,14 @@ pub enum HistoryCommitType {
     Recreatable,
 }
 
-/// Returns the earliest table version available on the file system at `log_root`. The returned
-/// version is not guaranteed to exist by the time the caller acts on it: a concurrent log-cleanup
-/// operation may delete the underlying file.
+/// Returns the earliest table version available on the file system at `log_root`.
+///
+/// For [`HistoryCommitType::Recreatable`], this is the earliest of commit 0, a complete checkpoint,
+/// or, with the `adaptive-metadata-in-dev` feature, a manifest commit whose later commits from its
+/// content root version + 1 through the newest listed commit are all present. Log cleanup removes
+/// only the oldest files, so gaps after commit 0 or a checkpoint are not detected.
+/// Concurrent log cleanup can delete the returned anchor after this call or delete a commit that
+/// this call reads, in which case the read error is returned.
 ///
 /// # Parameters
 /// - `engine`: kernel engine used to list `log_root`.
@@ -881,21 +933,21 @@ pub enum HistoryCommitType {
 /// - `earliest_ratified_commit_version`: For catalog-managed tables, the earliest version the
 ///   catalog has ratified a commit at. Pass `None` for filesystem-only tables.
 /// - `commit_type`: selects the query. [`HistoryCommitType::Published`] returns the lowest-numbered
-///   published commit; [`HistoryCommitType::Recreatable`] returns the earliest version whose state
-///   can be fully reconstructed (commit 0 or the earliest complete checkpoint).
+///   published commit; [`HistoryCommitType::Recreatable`] returns the earliest recreatable version.
 ///
 /// # Errors
-/// - Propagates any error from listing the log directory.
+/// - Propagates errors from listing the log directory or reading commits.
 /// - [`crate::DeltaErrorCondition::DeltaPathDoesNotExist`] when the parsed log listing is empty and
 ///   there is no ratified commit.
 /// - [`LogHistoryError::NoCommitsFound`] when the log directory contains no commits otherwise and
 ///   `earliest_ratified_commit_version` is not `Some(0)`.
 /// - [`LogHistoryError::NoRecreatableCommit`] when `commit_type` is
-///   [`HistoryCommitType::Recreatable`], commits exist, but neither `00...00.json` nor a checkpoint
-///   anchoring the smallest commit is present.
-/// - [`DeltaError::Generic`] when the listing yields no commits and
+///   [`HistoryCommitType::Recreatable`], commits exist, but no suitable anchor is present.
+/// - [`crate::KernelError::Generic`] when the listing yields no commits and
 ///   `earliest_ratified_commit_version` is `Some(0)`, flagging a broken catalog-managed invariant
 ///   (ratified commit 0 with no published filesystem commit).
+///
+/// The log history and generic kernel errors are returned in [`Error::Kernel`].
 #[tracing::instrument(skip(engine), err, ret, fields(enable_call_frame))]
 pub fn get_earliest_commit(
     engine: &dyn Engine,
@@ -955,18 +1007,30 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    use crate::actions::LOG_DOMAIN_METADATA_SCHEMA;
     use crate::actions::{CommitInfo, Metadata, Protocol};
     use crate::engine::sync::SyncEngine;
     use crate::engine::{CancellableEngine, DelegatingEngine};
     use crate::schema::{SchemaRef, schema_ref};
     use crate::snapshot::{Snapshot, SnapshotBuilder};
     use crate::table_features::TableFeature;
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    use crate::unit_test_utils::adaptive_metadata_fixtures::{
+        adaptive_metadata_protocol_and_metadata, domain, last_manifest_commit_info,
+        minimal_checkpoint_action, pm_rows, setup_table,
+        write_commit_after_manifest_commit_with_timestamp, write_manifest_commit_with,
+    };
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    use crate::unit_test_utils::assert_result_error_with_message;
     use crate::unit_test_utils::{Action, LocalMockTable, TestCancellationToken};
     use crate::utils::FoldWithOption as _;
     use crate::{
         EngineData, FileDataReadResultIterator, FileMeta, FileSize, FilteredEngineData,
         JsonHandler, KernelError, KernelResultIterator, PredicateRef, Version,
     };
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    use crate::{Result as DeltaResult, create_row, path::LogRoot};
 
     fn get_test_schema() -> SchemaRef {
         schema_ref! {
@@ -2113,7 +2177,7 @@ mod tests {
             let bytes = if empty_paths.contains(path) {
                 Bytes::new()
             } else {
-                Bytes::from_static(b"x")
+                Bytes::from_static(br#"{"commitInfo":{}}"#)
             };
             let url = Url::parse(&format!("memory:///{path}")).unwrap();
             storage.put(&url, bytes, false).expect("put log file");
@@ -2297,6 +2361,297 @@ mod tests {
         let mut paths: Vec<String> = checkpoint_paths;
         paths.extend(commit_path(commit_range));
         paths
+    }
+
+    /// Commit 0 has no AMT; manifests are at 1, 4 (root `root_at_four`), and optionally 7.
+    /// Each commit N from version 1 has ICT N * 100.
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    fn adaptive_history(
+        root_at_four: Version,
+        later_manifest: bool,
+    ) -> DeltaResult<(SyncEngine, Url, Arc<Snapshot>)> {
+        let (engine, table_root) = setup_table()?;
+        let newest_version = if later_manifest { 7 } else { 6 };
+        for version in 1..=newest_version {
+            let timestamp = version as i64 * 100;
+            let (manifest_version, content_root_version) = match version {
+                1..=3 => (1, 1),
+                4..=6 => (4, root_at_four),
+                _ => (7, 7),
+            };
+            if version == manifest_version {
+                let checkpoint =
+                    minimal_checkpoint_action("metadata/root.parquet", content_root_version)?;
+                let actions = if version == 1 {
+                    pm_rows(&engine, &checkpoint)?
+                } else {
+                    vec![]
+                };
+                write_manifest_commit_with(
+                    &engine,
+                    &table_root,
+                    version,
+                    actions,
+                    checkpoint,
+                    timestamp,
+                )?;
+            } else {
+                let metadata = domain("test.domain", "{}");
+                write_commit_after_manifest_commit_with_timestamp(
+                    &engine,
+                    &table_root,
+                    version,
+                    manifest_version,
+                    content_root_version,
+                    create_row(&engine, LOG_DOMAIN_METADATA_SCHEMA.clone(), metadata)?,
+                    timestamp,
+                )?;
+            }
+        }
+        let snapshot = Snapshot::builder_for(&table_root).build(&engine)?;
+        Ok((engine, table_root, snapshot))
+    }
+
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    fn remove_commits(
+        engine: &SyncEngine,
+        table_root: &Url,
+        versions: &[Version],
+    ) -> KernelResult<()> {
+        let log_root = LogRoot::new(table_root.clone())?;
+        for &version in versions {
+            engine
+                .storage_handler()
+                .delete(&log_root.new_commit_path(version)?.location)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    fn assert_recreatable(
+        engine: &dyn Engine,
+        log_root: &Url,
+        expected: Result<Option<Version>, &str>,
+    ) {
+        let result = get_earliest_commit(engine, log_root, None, HistoryCommitType::Recreatable);
+        let no_recreatable_commit = matches!(&result, Err(Error::Kernel(error))
+            if matches!(error.without_backtrace(), KernelError::LogHistory(error)
+                if matches!(**error, LogHistoryError::NoRecreatableCommit { .. })));
+        match expected {
+            Ok(Some(version)) => assert_eq!(result.unwrap(), version),
+            Ok(None) => assert!(
+                no_recreatable_commit,
+                "expected NoRecreatableCommit, got {result:?}"
+            ),
+            Err(message) => {
+                let error = result.unwrap_err();
+                assert!(!no_recreatable_commit);
+                assert!(
+                    error.to_string().contains(message),
+                    "unexpected error: {error}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    #[rstest::rstest]
+    #[case::all_present(&[], 4, false, Some(0), 0)]
+    #[case::first_manifest(&[0], 4, false, Some(1), 1)]
+    #[case::first_manifest_removed(&[0, 1], 4, false, Some(4), 2)]
+    #[case::prefix_removed(&[0, 1, 2], 4, false, Some(4), 3)]
+    #[case::all_manifests_removed(&[0, 1, 2, 3, 4], 4, false, None, 5)]
+    #[case::gap_between_manifests(&[0, 2], 4, false, Some(4), 1)]
+    #[case::manifest_commit_removed(&[0, 4], 4, false, None, 1)]
+    #[case::gap_after_last_manifest(&[0, 5], 4, false, None, 1)]
+    #[case::gap_covered_by_later_manifest(&[0, 5], 4, true, Some(7), 1)]
+    #[case::earlier_of_two_manifests(&[0, 1], 4, true, Some(4), 2)]
+    #[case::lagging_root_with_commits(&[0, 1], 1, false, Some(4), 2)]
+    #[case::lagging_root_missing_commit(&[0, 1, 2], 1, false, None, 3)]
+    #[case::lagging_root_skipped_for_later_manifest(&[0, 1, 2], 1, true, Some(7), 3)]
+    fn earliest_commit_on_adaptive_metadata(
+        #[case] removed: &[Version],
+        #[case] root_at_four: Version,
+        #[case] later_manifest: bool,
+        #[case] recreatable: Option<Version>,
+        #[case] published: Version,
+    ) -> DeltaResult<()> {
+        let (engine, table_root, _snapshot) = adaptive_history(root_at_four, later_manifest)?;
+        remove_commits(&engine, &table_root, removed)?;
+        let log_root = LogRoot::new(table_root)?.log_root().clone();
+        assert_eq!(
+            get_earliest_commit(&engine, &log_root, None, HistoryCommitType::Published)?,
+            published
+        );
+        assert_recreatable(&engine, &log_root, Ok(recreatable));
+        Ok(())
+    }
+
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    #[rstest::rstest]
+    #[case::maximum_root(
+        &[(i64::MAX as Version, Some((i64::MAX, i64::MAX)))],
+        None,
+        Ok(Some(i64::MAX as Version))
+    )]
+    #[case::commit_above_maximum_root(
+        &[(i64::MAX as Version + 1, Some((i64::MAX, i64::MAX)))],
+        None,
+        Ok(None)
+    )]
+    #[case::pre_amt_prefix(
+        &[(2, None), (3, None), (4, Some((4, 4))), (5, Some((4, 4)))],
+        None,
+        Ok(Some(4))
+    )]
+    #[case::invalid_newest_pointer(
+        &[(2, Some((3, 3)))], None, Err("reading lastManifestCommit from commit 2")
+    )]
+    #[case::checkpoint_above_manifest(
+        &[
+            (2, Some((2, 2))), (3, Some((2, 2))), (4, Some((2, 2))),
+            (5, Some((2, 2))), (6, Some((2, 2))), (7, Some((2, 2)))
+        ],
+        Some(6),
+        Ok(Some(2))
+    )]
+    #[case::checkpoint_below_manifest(
+        &[(2, None), (3, None), (4, Some((4, 4))), (5, Some((4, 4)))],
+        Some(3),
+        Ok(Some(3))
+    )]
+    fn manifest_anchor_from_raw_commits(
+        #[case] commits: &[(Version, Option<(i64, i64)>)],
+        #[case] checkpoint: Option<Version>,
+        #[case] expected: Result<Option<Version>, &str>,
+    ) -> KernelResult<()> {
+        let engine = SyncEngine::in_memory();
+        let log_root = LogRoot::new(Url::parse("memory:///")?)?;
+        for &(version, pointer) in commits {
+            let commit = pointer.map_or_else(
+                || Bytes::from_static(br#"{"commitInfo":{}}"#),
+                |(manifest, root)| {
+                    Bytes::from(last_manifest_commit_info(manifest, root).to_string())
+                },
+            );
+            engine.storage_handler().put(
+                &log_root.new_commit_path(version)?.location,
+                commit,
+                false,
+            )?;
+        }
+        if let Some(version) = checkpoint {
+            let location = Url::parse(&format!(
+                "memory:///{}",
+                single_part_checkpoint_path(version)
+            ))?;
+            engine
+                .storage_handler()
+                .put(&location, Bytes::from_static(b"checkpoint"), false)?;
+        }
+        assert_recreatable(&engine, log_root.log_root(), expected);
+        Ok(())
+    }
+
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    #[test]
+    fn adaptive_metadata_without_manifest_has_no_recreatable_commit_after_cleanup()
+    -> DeltaResult<()> {
+        let (engine, table_root) = setup_table()?;
+        let (protocol, metadata) = adaptive_metadata_protocol_and_metadata();
+        let log_root = LogRoot::new(table_root.clone())?;
+        let commit = format!(
+            "{{\"commitInfo\":{{}}}}\n{}\n{}\n",
+            serde_json::json!({"protocol": protocol}),
+            serde_json::json!({"metaData": metadata})
+        );
+        engine.storage_handler().put(
+            &log_root.new_commit_path(1)?.location,
+            Bytes::from(commit),
+            false,
+        )?;
+        remove_commits(&engine, &table_root, &[0])?;
+        assert_recreatable(&engine, log_root.log_root(), Ok(None));
+        Ok(())
+    }
+
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    #[rstest::rstest]
+    #[case::published_before_anchor(
+        HistoryCommitType::Published,
+        Bound::GreatestLower,
+        350,
+        Some(CommitAt::new(3, 300))
+    )]
+    #[case::recreatable_before_anchor(
+        HistoryCommitType::Recreatable,
+        Bound::GreatestLower,
+        350,
+        None
+    )]
+    #[case::published_first_before_anchor(
+        HistoryCommitType::Published,
+        Bound::LeastUpper,
+        250,
+        Some(CommitAt::new(3, 300))
+    )]
+    #[case::recreatable_first_before_anchor(
+        HistoryCommitType::Recreatable,
+        Bound::LeastUpper,
+        250,
+        Some(CommitAt::new(4, 400))
+    )]
+    #[case::manifest_exact(
+        HistoryCommitType::Recreatable,
+        Bound::GreatestLower,
+        400,
+        Some(CommitAt::new(4, 400))
+    )]
+    #[case::manifest_first(
+        HistoryCommitType::Published,
+        Bound::LeastUpper,
+        350,
+        Some(CommitAt::new(4, 400))
+    )]
+    fn adaptive_metadata_timestamp_lookups(
+        #[case] commit_type: HistoryCommitType,
+        #[case] bound: Bound,
+        #[case] timestamp: Timestamp,
+        #[case] expected: Option<CommitAt>,
+        #[values(1, 4)] root_at_four: Version,
+    ) -> DeltaResult<()> {
+        let (engine, table_root, snapshot) = adaptive_history(root_at_four, false)?;
+        remove_commits(&engine, &table_root, &[0, 1])?;
+        let result = match bound {
+            Bound::GreatestLower => {
+                latest_version_as_of(&snapshot, &engine, timestamp, commit_type)
+            }
+            Bound::LeastUpper => first_version_after(&snapshot, &engine, timestamp, commit_type),
+        };
+        match expected {
+            Some(commit) => assert_eq!(result?, commit),
+            None => assert_result_error_with_message(result, "is out of range"),
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    #[rstest::rstest]
+    #[case(250, Some(450), (3, Some(4)))]
+    #[case(400, Some(500), (4, Some(5)))]
+    #[case(250, None, (3, None))]
+    fn adaptive_metadata_timestamp_ranges_use_published_commits(
+        #[case] start: Timestamp,
+        #[case] end: Option<Timestamp>,
+        #[case] expected: (Version, Option<Version>),
+    ) -> DeltaResult<()> {
+        let (engine, table_root, snapshot) = adaptive_history(4, false)?;
+        remove_commits(&engine, &table_root, &[0, 1])?;
+        assert_eq!(
+            timestamp_range_to_versions(&snapshot, &engine, start, end)?,
+            expected
+        );
+        Ok(())
     }
 
     #[rstest::rstest]

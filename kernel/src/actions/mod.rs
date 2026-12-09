@@ -1540,6 +1540,12 @@ impl LastManifestCommit {
         Ok(())
     }
 
+    /// Returns the first commit that must be listed to rebuild the table from this manifest commit.
+    pub(crate) fn first_required_commit(&self) -> Version {
+        // `validate` guarantees both versions are non-negative.
+        (self.version as Version).min(self.content_root_version as Version + 1)
+    }
+
     /// Whether some commit after `version`, up to this manifest commit, may record its file
     /// actions only in the metadata tree, leaving them out of its commit JSON.
     ///
