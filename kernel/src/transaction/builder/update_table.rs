@@ -1195,21 +1195,14 @@ mod tests {
     fn with_table_properties_added_rejects_duplicate_feature_signals_in_same_request() -> Result<()>
     {
         let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
-        let error = snapshot
+        let result = snapshot
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
             .with_table_properties_added([
                 ("delta.feature.deletionVectors", "invalid"),
                 ("DELTA.feature.deletionVectors", "supported"),
             ])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
-            .unwrap_err();
-
-        assert!(
-            error
-                .to_string()
-                .contains("Conflicting spellings of feature signal"),
-            "error={error}"
-        );
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+        assert_result_error_with_message(result, "Conflicting spellings of feature signal");
         Ok(())
     }
 
@@ -1687,15 +1680,11 @@ mod tests {
         #[case] expected: &str,
     ) -> Result<()> {
         let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
-        let error = snapshot
+        let result = snapshot
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
             .with_table_properties_added([(key, value)])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
-            .unwrap_err();
-        assert!(
-            error.to_string().contains(expected),
-            "error={error}, expected={expected}"
-        );
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+        assert_result_error_with_message(result, expected);
         Ok(())
     }
 
@@ -1707,17 +1696,11 @@ mod tests {
                 .table_configuration()
                 .is_feature_supported(&TableFeature::DeletionVectors)
         );
-        let error = snapshot
+        let result = snapshot
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
             .with_table_properties_added([("delta.feature.deletionVectors", "supported")])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("ALTER TABLE requires at least one table change"),
-            "error={error}"
-        );
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+        assert_result_error_with_message(result, "ALTER TABLE requires at least one table change");
         Ok(())
     }
 
@@ -1765,9 +1748,12 @@ mod tests {
             .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
             .unwrap_err();
 
+        let Error::Kernel(error) = &error else {
+            panic!("expected a kernel error, got {error:?}");
+        };
         assert!(matches!(
-            &error,
-            Error::Kernel(KernelError::InvalidTransactionState(message))
+            error.without_backtrace(),
+            KernelError::InvalidTransactionState(message)
             if message == "blind append cannot include property changes"
         ));
         Ok(())
@@ -1825,16 +1811,13 @@ mod tests {
     fn with_table_properties_added_rejects_catalog_managed_signal_on_existing_table() -> Result<()>
     {
         let (engine, snapshot, _tempdir) = load_test_table("table-without-dv-small")?;
-        let error = snapshot
+        let result = snapshot
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
             .with_table_properties_added([("delta.feature.catalogManaged", "supported")])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("Enabling catalogManaged on an existing table is not supported"),
-            "error={error}"
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+        assert_result_error_with_message(
+            result,
+            "Enabling catalogManaged on an existing table is not supported",
         );
         Ok(())
     }
@@ -1913,16 +1896,13 @@ mod tests {
             .commit(engine.as_ref())?
             .unwrap_post_commit_snapshot();
 
-        let error = snapshot
+        let result = snapshot
             .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
             .with_table_properties_added([("delta.enableIcebergNativeV4", "true")])
-            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
-            .unwrap_err();
-        assert!(
-            error.to_string().contains(
-                "IcebergNativeV4 requires 'delta.enableDeletionVectors' to be 'true', got 'false'"
-            ),
-            "error={error}"
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+        assert_result_error_with_message(
+            result,
+            "IcebergNativeV4 requires 'delta.enableDeletionVectors' to be 'true', got 'false'",
         );
         Ok(())
     }

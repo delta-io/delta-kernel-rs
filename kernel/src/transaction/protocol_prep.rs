@@ -95,14 +95,18 @@ const UPDATE_PROPERTY_DRIVEN_FEATURES: &[TableFeature] = &[
     TableFeature::ChangeDataFeed,
     TableFeature::DeletionVectors,
     TableFeature::InCommitTimestamp,
-    TableFeature::RowTracking,
-    // ColumnMapping is deliberately absent: a mode stored on a table whose protocol lacks the
-    // feature is dormant, and adding the feature would activate it on existing data.
-    TableFeature::IcebergCompatV2,
-    TableFeature::IcebergCompatV3,
     TableFeature::IcebergNativeV4Preview,
-    // IcebergCompatV1 remains NotSupported for writes; enabling it fails ensure_write_supported.
-    TableFeature::IcebergCompatV1,
+    // ColumnMapping, RowTracking, and IcebergCompatV1/V2/V3 are deliberately absent. They cannot
+    // be turned on for an existing table, and a property stored on a table whose protocol lacks
+    // the feature is dormant: adding the feature would activate it without a rewrite or backfill.
+];
+
+/// Features whose support must not change on an existing table, with the name used in errors.
+const SUPPORT_FROZEN_FEATURES: &[(TableFeature, &str)] = &[
+    (TableFeature::RowTracking, "row tracking"),
+    (TableFeature::IcebergCompatV1, "IcebergCompatV1"),
+    (TableFeature::IcebergCompatV2, "IcebergCompatV2"),
+    (TableFeature::IcebergCompatV3, "IcebergCompatV3"),
 ];
 
 /// Maps the `delta.feature.*` entries of one property batch (one `with_table_properties` or
@@ -303,6 +307,7 @@ pub(crate) fn prepare_protocol_for_update(
         after
     };
     reject_column_mapping_mode_change(before, &table_config)?;
+    reject_frozen_feature_support_change(before, &table_config)?;
     reject_newly_enabled_hudi_uniform(before, &table_config)?;
     reject_cdf_reserved_columns(before, &table_config)?;
     validate_universal_format(&table_config)?;
@@ -617,6 +622,24 @@ fn reject_column_mapping_mode_change(
     Err(KernelError::unsupported(
         "Changing column mapping mode on an existing table is not supported",
     ))
+}
+
+/// Rejects adding or removing support for a feature in [`SUPPORT_FROZEN_FEATURES`]. The property
+/// and signal checks catch requested toggles; this also catches a protocol change that would
+/// activate a dormant property, for example `delta.enableRowTracking=true` stored on a table whose
+/// protocol lacks `rowTracking`, whose existing files have no row IDs.
+fn reject_frozen_feature_support_change(
+    before: &TableConfiguration,
+    after: &TableConfiguration,
+) -> KernelResult<()> {
+    for (feature, name) in SUPPORT_FROZEN_FEATURES {
+        if before.is_feature_supported(feature) != after.is_feature_supported(feature) {
+            return Err(KernelError::unsupported(format!(
+                "Enabling or disabling {name} on an existing table is not supported"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn maybe_enable_v2_checkpoint_for_policy(
@@ -1132,6 +1155,53 @@ mod tests {
             prepare_protocol_for_update(&before, before.clone(), &[TableFeature::ColumnMapping]),
             "Changing column mapping mode on an existing table is not supported",
         );
+    }
+
+    #[test]
+    fn prepare_protocol_for_update_keeps_dormant_row_tracking_dormant() -> Result<()> {
+        // A stored `delta.enableRowTracking=true` is ignored while the protocol lacks
+        // `rowTracking`; an unrelated update must not add the feature, because existing files
+        // have no row IDs.
+        let protocol = MockProtocolBuilder::new().with_versions(1, 2).build();
+        let before = MockTableConfigurationBuilder::new()
+            .with_properties([(ENABLE_ROW_TRACKING, "true")])
+            .with_protocol(protocol.clone())
+            .build();
+        assert!(!before.is_feature_enabled(&TableFeature::RowTracking));
+        let after = MockTableConfigurationBuilder::new()
+            .with_properties([(ENABLE_ROW_TRACKING, "true"), ("user.key", "value")])
+            .with_protocol(protocol)
+            .build();
+
+        let result = prepare_protocol_for_update(&before, after, &[])?;
+        assert!(!result.should_emit_protocol);
+        assert!(
+            !result
+                .table_config
+                .is_feature_supported(&TableFeature::RowTracking)
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::row_tracking(
+        &[TableFeature::RowTracking, TableFeature::DomainMetadata],
+        "row tracking"
+    )]
+    #[case::iceberg_compat_v2(&[TableFeature::IcebergCompatV2], "IcebergCompatV2")]
+    fn reject_frozen_feature_support_change_rejects_newly_supported_feature(
+        #[case] features: &[TableFeature],
+        #[case] name: &str,
+    ) {
+        let before = MockTableConfigurationBuilder::new().build();
+        let after = MockTableConfigurationBuilder::new()
+            .with_protocol(MockProtocolBuilder::new().with_features(features).build())
+            .build();
+        assert_result_error_with_message(
+            reject_frozen_feature_support_change(&before, &after),
+            &format!("Enabling or disabling {name} on an existing table is not supported"),
+        );
+        reject_frozen_feature_support_change(&after, &after).unwrap();
     }
 
     #[test]
