@@ -150,7 +150,8 @@ udt-in-dev = []
 # also support `catalogManaged`), `Transaction::concurrent_identity_columns` reports the columns
 # the connector must fill, and data writes require `Transaction::ack_concurrent_identity_columns`.
 # With it, a `sequenceId` at any depth on a table without `concurrentIdentityColumns` blocks every
-# write, including checkpoints, log compaction and CRC files.
+# write, including checkpoints, log compaction and CRC files. ALTER TABLE rejects `set_nullable` on
+# an identity column.
 # TODO(#3586): remove once full CIC support ships.
 concurrent-identity-columns-in-dev = []
 # Enables shared Arrow-based engine support modules (arrow_data, arrow_expression,

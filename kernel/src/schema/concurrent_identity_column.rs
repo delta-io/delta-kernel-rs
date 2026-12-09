@@ -246,7 +246,7 @@ fn concurrent_sequence_id(field: &StructField) -> Option<&MetadataValue> {
 }
 
 /// Returns whether `field` carries any of the identity metadata keys (classic or concurrent).
-fn is_identity_column(field: &StructField) -> bool {
+pub(crate) fn is_identity_column(field: &StructField) -> bool {
     IDENTITY_KEYS
         .iter()
         .any(|key| field.get_config_value(key).is_some())

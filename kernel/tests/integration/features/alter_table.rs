@@ -1542,20 +1542,20 @@ enum ConcurrentIdentityColumnAlter {
 #[rstest]
 #[case::set_nullable_on_concurrent_identity_column(
     ConcurrentIdentityColumnAlter::SetNullable,
-    None
+    "identity columns cannot be made nullable"
 )]
 #[case::add_concurrent_identity_column(
     ConcurrentIdentityColumnAlter::AddConcurrent,
-    Some("metadata annotation 'delta.identity.")
+    "metadata annotation 'delta.identity."
 )]
 #[case::add_classic_identity_column(
     ConcurrentIdentityColumnAlter::AddClassic,
-    Some("metadata annotation 'delta.identity.")
+    "metadata annotation 'delta.identity."
 )]
 #[tokio::test]
 async fn alter_on_concurrent_identity_column_table(
     #[case] op: ConcurrentIdentityColumnAlter,
-    #[case] expected_error: Option<&str>,
+    #[case] expected_error: &str,
 ) -> delta_kernel::Result<()> {
     let (_temp_dir, table_path, engine) = test_table_setup()?;
     let engine = engine.as_ref();
@@ -1571,16 +1571,11 @@ async fn alter_on_concurrent_identity_column_table(
             alter.add_column(nullable_classic_identity_column("legacy_id"))
         }
     };
-    let result = alter.build(engine, Box::new(TestCatalogCommitter));
-    match expected_error {
-        None => {
-            result?;
-        }
-        Some(needle) => {
-            let err = result.unwrap_err().to_string();
-            assert!(err.contains(needle), "unexpected error: {err}");
-        }
-    }
+    let err = alter
+        .build(engine, Box::new(TestCatalogCommitter))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(expected_error), "unexpected error: {err}");
     Ok(())
 }
 
