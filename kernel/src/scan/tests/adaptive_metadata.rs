@@ -10,11 +10,13 @@ use serde_json::json;
 use url::Url;
 
 use super::get_files_for_scan;
+use crate::actions::{CheckpointAction, DomainMetadata, Sidecar};
 use crate::arrow::array::{AsArray as _, StringArray};
 use crate::arrow::datatypes::Int64Type;
 use crate::content_tree::test_utils::{
-    added_data_entry, data_manifest_entry, write_manifest, write_manifest_with_stats, x_full_stats,
-    x_stats,
+    CLUSTERING_FIELD_ID, added_data_entry, clustering_mapping_domain, clustering_only_stats,
+    clustering_only_stats_value, data_manifest_entry, write_manifest, write_manifest_with_stats,
+    x_full_stats, x_stats,
 };
 use crate::content_tree::{ContentTreeNodeEntry, TrackingInfo, TrackingStatus};
 use crate::engine::arrow_data::EngineDataArrowExt as _;
@@ -26,7 +28,7 @@ use crate::table_features::ColumnMappingMode;
 use crate::transaction::BASE_ADD_FILES_SCHEMA;
 use crate::unit_test_utils::adaptive_metadata_fixtures::{
     checkpoint_action_with_root, commit_file_changes, commit_files, commit_root_manifest,
-    commit_root_manifest_file, create_adaptive_metadata_table, protocol_and_metadata_lines,
+    commit_root_manifest_file, create_adaptive_metadata_table, domain, protocol_and_metadata_lines,
     setup_adaptive_metadata_table, write_commit_after_manifest_commit,
     write_manifest_commit_keeping_pm,
 };
@@ -536,4 +538,235 @@ fn scan_execute_reads_files_whose_locations_need_encoding() {
         rows,
         vec![(1, "first".to_string()), (2, "second".to_string())]
     );
+}
+
+/// The `clusteringProvider` value the tests record in tree entries.
+const LIQUID: &str = "liquid";
+
+/// A checkpoint action at `version` whose root manifest holds `entries`, recording each entry's
+/// `clusteringProvider` stats (none for `None`) and carrying `domains` inline.
+fn clustered_checkpoint(
+    engine: &SyncEngine,
+    root_path: &str,
+    entries: Vec<(ContentTreeNodeEntry, Option<&str>)>,
+    version: Version,
+    domains: Vec<DomainMetadata>,
+) -> CheckpointAction {
+    let stats = entries
+        .iter()
+        .map(|(_, clustering)| match clustering {
+            Some(value) => clustering_only_stats_value(Scalar::from(*value)),
+            None => Scalar::Null(clustering_only_stats().into()),
+        })
+        .collect();
+    let entries: Vec<_> = entries.into_iter().map(|(entry, _)| entry).collect();
+    let location = table_root().join(root_path).unwrap();
+    let root =
+        write_manifest_with_stats(engine, location, &entries, &clustering_only_stats(), stats);
+    let mut checkpoint = checkpoint_action_with_root(root_path, root.size as i64, version).unwrap();
+    checkpoint.domain_metadata = domains;
+    checkpoint
+}
+
+/// Commits a [`clustered_checkpoint`] at `version`.
+fn commit_clustered_checkpoint(
+    engine: &SyncEngine,
+    root_path: &str,
+    entries: Vec<(ContentTreeNodeEntry, Option<&str>)>,
+    version: Version,
+    domains: Vec<DomainMetadata>,
+) {
+    let checkpoint = clustered_checkpoint(engine, root_path, entries, version, domains);
+    write_manifest_commit_keeping_pm(engine, &table_root(), version, checkpoint).unwrap();
+}
+
+/// Commits at `version` a schema that keeps `id` and drops `name`.
+fn commit_schema_dropping_name(engine: &SyncEngine, version: Version) {
+    let id = test_schema_flat_with_column_mapping()
+        .field("id")
+        .unwrap()
+        .clone();
+    let lines = protocol_and_metadata_lines(Arc::new(StructType::new_unchecked([id])), &[]);
+    let data = parse_json_batch(lines.lines().collect::<Vec<_>>().into());
+    write_commit_after_manifest_commit(engine, &table_root(), version, version - 1, data).unwrap();
+}
+
+/// [`assert_snapshot_clustering`] for the snapshot at `version`.
+fn assert_scan_clustering(
+    engine: &SyncEngine,
+    version: Version,
+    expected: &[(&str, Option<&str>)],
+) {
+    assert_snapshot_clustering(engine, snapshot_at(engine, version), expected);
+}
+
+/// Asserts the `(path, clusteringProvider)` of each scanned file, sorted by path.
+fn assert_snapshot_clustering(
+    engine: &SyncEngine,
+    snapshot: Arc<Snapshot>,
+    expected: &[(&str, Option<&str>)],
+) {
+    let mut rows = vec![];
+    for scan_files in cached_scan_metadata(engine, snapshot) {
+        let batch = scan_files.try_into_record_batch().unwrap();
+        let paths = batch.column_by_name("path").unwrap().as_string::<i32>();
+        let fields = batch
+            .column_by_name("fileConstantValues")
+            .unwrap()
+            .as_struct();
+        let providers = fields
+            .column_by_name("clusteringProvider")
+            .unwrap()
+            .as_string::<i32>();
+        rows.extend(
+            paths
+                .iter()
+                .zip(providers.iter())
+                .map(|(path, provider)| (path.unwrap().to_string(), provider.map(str::to_string))),
+        );
+    }
+    rows.sort();
+    let expected: Vec<_> = expected
+        .iter()
+        .map(|(path, provider)| (path.to_string(), provider.map(str::to_string)))
+        .collect();
+    assert_eq!(rows, expected);
+}
+
+#[rstest]
+fn scan_restores_clustering_provider_only_when_domain_maps_it(
+    #[values(true, false)] mapped: bool,
+    #[values(true, false)] change_schema: bool,
+) {
+    // TODO(#4049): remove the unmapped cases. Writers assign the field ID before they write a
+    // clusteringProvider stat, so a stat without a mapping is not a valid table.
+    // GIVEN: a preview table with file metadata stats; when unmapped, it has no domain.
+    let (engine, _) = setup_adaptive_metadata_table();
+    let entries = vec![
+        (added_data_entry("a.parquet", 1, 1, 0, 0), Some(LIQUID)),
+        (added_data_entry("b.parquet", 1, 1, 1, 0), None),
+    ];
+    let domains = if mapped {
+        vec![clustering_mapping_domain(CLUSTERING_FIELD_ID)]
+    } else {
+        vec![]
+    };
+    commit_clustered_checkpoint(&engine, "metadata/root.parquet", entries, 1, domains);
+    // WHEN: optionally committing a schema change after the checkpoint action.
+    let version = if change_schema {
+        commit_schema_dropping_name(&engine, 2);
+        2
+    } else {
+        1
+    };
+
+    // THEN: the provider is restored only when the domain maps it.
+    let provider = mapped.then_some(LIQUID);
+    assert_scan_clustering(
+        &engine,
+        version,
+        &[("a.parquet", provider), ("b.parquet", None)],
+    );
+}
+
+#[test]
+fn scan_uses_the_mapping_added_after_the_first_checkpoint() {
+    // GIVEN: an unclustered root manifest at v1 and a clustered checkpoint with a mapping at v2.
+    let (engine, _) = setup_adaptive_metadata_table();
+    let unclustered = || added_data_entry("a.parquet", 1, 1, 0, 0);
+    let v1_version = commit_root_manifest(
+        &engine,
+        &table_root(),
+        "metadata/root-1.parquet",
+        &[unclustered()],
+    );
+    assert_eq!(v1_version, 1);
+    let entries = vec![
+        (unclustered(), None),
+        (added_data_entry("b.parquet", 1, 1, 1, 0), Some(LIQUID)),
+    ];
+    let domains = vec![clustering_mapping_domain(CLUSTERING_FIELD_ID)];
+    commit_clustered_checkpoint(&engine, "metadata/root-2.parquet", entries, 2, domains);
+    let expected_v2 = [("a.parquet", None), ("b.parquet", Some(LIQUID))];
+
+    // WHEN: loading the v1 and v2 snapshots.
+    let v1 = snapshot_at(&engine, 1);
+    // THEN: each snapshot reads its own files and mapping.
+    assert_snapshot_clustering(&engine, v1.clone(), &[("a.parquet", None)]);
+    assert_scan_clustering(&engine, 2, &expected_v2);
+
+    // WHEN: updating the v1 snapshot to v2.
+    let updated = Snapshot::builder_from(v1)
+        .at_version(2)
+        .build(&engine)
+        .unwrap();
+    // THEN: the scan uses the v2 mapping.
+    assert_snapshot_clustering(&engine, updated, &expected_v2);
+}
+
+#[test]
+fn scan_with_malformed_adaptive_metadata_domain_names_it() {
+    let (engine, _) = setup_adaptive_metadata_table();
+    let entry = (added_data_entry("a.parquet", 1, 1, 0, 0), Some(LIQUID));
+    let domains = vec![domain("delta.adaptiveMetadata", "not json")];
+    commit_clustered_checkpoint(&engine, "metadata/root.parquet", vec![entry], 1, domains);
+
+    let scan = snapshot_at(&engine, 1).scan_builder().build().unwrap();
+    assert_result_error_with_message(
+        get_files_for_scan(scan, &engine),
+        "Invalid Checkpoint: delta.adaptiveMetadata configuration is not valid",
+    );
+}
+
+#[test]
+fn scan_restores_clustering_provider_from_json_commit_after_checkpoint() {
+    // GIVEN: a mapped checkpoint and a later JSON add with a clustering provider.
+    let (engine, _) = setup_adaptive_metadata_table();
+    let entries = vec![
+        (added_data_entry("a.parquet", 1, 1, 0, 0), Some(LIQUID)),
+        (added_data_entry("b.parquet", 1, 1, 1, 0), None),
+    ];
+    let domains = vec![clustering_mapping_domain(CLUSTERING_FIELD_ID)];
+    commit_clustered_checkpoint(&engine, "metadata/root.parquet", entries, 1, domains);
+    let add = json!({
+        "add": {
+            "path": "c.parquet",
+            "partitionValues": {},
+            "size": 1,
+            "modificationTime": 1,
+            "dataChange": true,
+            "clusteringProvider": LIQUID,
+        }
+    });
+    let data = parse_json_batch(vec![add.to_string()].into());
+    write_commit_after_manifest_commit(&engine, &table_root(), 2, 1, data).unwrap();
+
+    // WHEN: scanning the version after the JSON commit.
+    // THEN: providers from the tree and the JSON add are restored.
+    assert_scan_clustering(
+        &engine,
+        2,
+        &[
+            ("a.parquet", Some(LIQUID)),
+            ("b.parquet", None),
+            ("c.parquet", Some(LIQUID)),
+        ],
+    );
+}
+
+#[test]
+fn scan_reads_file_metadata_mapping_without_opening_domain_sidecars() {
+    // GIVEN: an inline mapping and a missing domain metadata sidecar.
+    let (engine, _) = setup_adaptive_metadata_table();
+    let entries = vec![(added_data_entry("a.parquet", 1, 1, 0, 0), Some(LIQUID))];
+    let domains = vec![clustering_mapping_domain(CLUSTERING_FIELD_ID)];
+    let mut checkpoint =
+        clustered_checkpoint(&engine, "metadata/root.parquet", entries, 1, domains);
+    checkpoint.domain_metadata_sidecars =
+        vec![Sidecar::new("missing.parquet".to_string(), 1, 1, None)];
+    write_manifest_commit_keeping_pm(&engine, &table_root(), 1, checkpoint).unwrap();
+
+    // WHEN: scanning the checkpoint.
+    // THEN: the inline mapping is used without opening the missing sidecar.
+    assert_scan_clustering(&engine, 1, &[("a.parquet", Some(LIQUID))]);
 }
