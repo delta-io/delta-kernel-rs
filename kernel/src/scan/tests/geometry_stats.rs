@@ -6,7 +6,6 @@ use crate::arrow::array::{ArrayRef, AsArray, BinaryArray};
 use crate::engine::arrow_expression::evaluate_expression::evaluate_expression;
 use crate::engine::arrow_expression::opaque::{ArrowOpaqueExpression, ArrowOpaqueExpressionOp};
 use crate::expressions::{ParseJsonExpression, ScalarExpressionEvaluator};
-use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::path::Path;
 use crate::schema::{PrimitiveType, SchemaStructPatchBuilder};
 use crate::unit_test_utils::{geometry_type, string_array_to_engine_data};
