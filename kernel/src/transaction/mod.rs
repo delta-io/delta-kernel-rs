@@ -1477,17 +1477,11 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             .map(|txn| (txn.app_id.clone(), txn.clone()))
             .collect();
         // Although `remove.size` is optional per the Delta protocol, commit file statistics require
-        // every add and remove size to be known. Operation classification or a manifest write can
-        // mark the CRC delta as unsafe for incremental updates.
+        // every add and remove size to be known. Only operation classification can mark the CRC
+        // delta as unsafe for incremental updates.
         // TODO(#3714): Preserve incremental file stats for commits without add/remove actions,
         // matching replay's safety rule.
-        let operation_is_incremental_safe = self.operation.is_incremental_safe();
-        // A manifest write records its files in the manifest, not as add/remove actions. The
-        // operation itself is still supported, so it is not reported as the cause.
-        #[cfg(feature = "adaptive-metadata-in-dev")]
-        let is_incremental_safe = operation_is_incremental_safe && self.manifest_write.is_none();
-        #[cfg(not(feature = "adaptive-metadata-in-dev"))]
-        let is_incremental_safe = operation_is_incremental_safe;
+        let is_incremental_safe = self.operation.is_incremental_safe();
         Ok(CrcDelta {
             file_stats,
             protocol: self
@@ -1502,7 +1496,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             #[cfg(feature = "adaptive-metadata-in-dev")]
             last_manifest_commit: commit_info.last_manifest_commit,
             is_incremental_safe,
-            unsupported_operation: (!operation_is_incremental_safe)
+            unsupported_operation: (!is_incremental_safe)
                 .then(|| self.operation.as_str().to_string()),
         })
     }

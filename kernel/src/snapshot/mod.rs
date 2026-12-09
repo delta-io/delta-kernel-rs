@@ -1975,13 +1975,10 @@ impl Snapshot {
                 return Ok(Arc::new(crc));
             }
             // Replay the tail commits first: a non-incremental tail dooms file stats no matter
-            // what the checkpoint holds, so skip the larger checkpoint read in that case. The
-            // checkpoint's protocol is not read yet. This snapshot's protocol is the same after
-            // the tail's protocol changes are applied, which is the only use replay has for it.
+            // what the checkpoint holds, so skip the larger checkpoint read in that case.
             let delta = log_segment.build_crc_delta_from_base(
                 engine,
                 checkpoint_version,
-                self.table_configuration().protocol(),
                 Some(FileSizeHistogram::create_default()),
             )?;
             require!(

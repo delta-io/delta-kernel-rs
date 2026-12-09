@@ -1792,7 +1792,7 @@ async fn snapshot_with_crc_at_version_serves_last_manifest_commit_from_crc(
 #[case::manifest_commit_after_checkpoint(
     vec![pointerless_pm_commit(), checkpoint_commit(1, &[], one_column_schema())],
     0,
-    Some("commits after the checkpoint are not incremental-safe")
+    Some("checkpoint 0 may not list the files of adaptiveMetadata manifest commit 1")
 )]
 #[case::no_manifest_commit(vec![pointerless_pm_commit()], 0, None)]
 #[case::no_manifest_commit_with_tail(vec![pointerless_pm_commit(), commit_info(None)], 0, None)]
