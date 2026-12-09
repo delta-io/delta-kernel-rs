@@ -213,9 +213,10 @@ fn validate_amt_listing(
     // actions in 6 and 7.
     let latest_first_commit = checkpoint_version.saturating_add(1);
     if first.is_none_or(|first| first > latest_first_commit) {
+        let listed = describe_listed_commits(first, last);
         return Err(KernelError::invalid_checkpoint(format!(
-            "AMT checkpoint at version {checkpoint_version} requires commits starting at or \
-             before version {latest_first_commit}, but the first listed commit is {first:?}"
+            "AMT checkpoint at version {checkpoint_version} requires commit \
+             {latest_first_commit}, which is missing; {listed}"
         )));
     }
     // A snapshot can end before the manifest commit, including for time travel, a catalog version,
@@ -229,13 +230,24 @@ fn validate_amt_listing(
         return Ok(());
     }
     if !commits.iter().any(|c| c.version == manifest_commit_version) {
+        let listed = describe_listed_commits(first, last);
         return Err(KernelError::invalid_checkpoint(format!(
             "AMT checkpoint at version {checkpoint_version} names manifest commit \
-             {manifest_commit_version}, which was not found in the log (listed commits \
-             {first:?}..={last:?})"
+             {manifest_commit_version}, which was not found in the log; {listed}"
         )));
     }
     Ok(())
+}
+
+#[cfg(feature = "adaptive-metadata-in-dev")]
+fn describe_listed_commits(first: Option<Version>, last: Option<Version>) -> String {
+    match (first, last) {
+        (Some(first), Some(last)) if first != last => {
+            format!("the first listed commit is {first}, and the last is {last}")
+        }
+        (Some(first), _) => format!("the first listed commit is {first}"),
+        _ => "no commits were listed".to_string(),
+    }
 }
 
 /// Validates a log file's size. Returns `true` to keep the file, `false` to skip it
