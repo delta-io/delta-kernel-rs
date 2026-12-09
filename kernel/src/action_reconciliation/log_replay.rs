@@ -194,7 +194,10 @@ impl ActionReconciliationIterator {
                     }
                     Err(error) => {
                         // Log instead of replacing the original reconciliation error.
-                        warn!(%error, "Cannot invalidate action reconciliation CRC: lock poisoned");
+                        warn!(
+                            lock_error = %error,
+                            "Cannot invalidate action reconciliation CRC: lock poisoned"
+                        );
                     }
                 }
             }
@@ -251,7 +254,10 @@ impl ActionReconciliationProcessor {
         let mut crc = self.crc.as_ref().and_then(|crc| match crc.lock() {
             Ok(crc) => Some(crc),
             Err(error) => {
-                warn!(%error, "Cannot compute action reconciliation CRC: lock poisoned");
+                warn!(
+                    lock_error = %error,
+                    "Cannot compute action reconciliation CRC: lock poisoned"
+                );
                 None
             }
         });

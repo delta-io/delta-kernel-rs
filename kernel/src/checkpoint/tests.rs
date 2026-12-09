@@ -34,7 +34,7 @@ use crate::engine::DelegatingEngine;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::sync::SyncEngine;
 use crate::log_replay::HasSelectionVector;
-use crate::metrics::{MetricEvent, WithMetricsReporterLayer as _};
+use crate::metrics::{CheckpointWriteSuccess, MetricEvent, WithMetricsReporterLayer as _};
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 use crate::object_store::path::Path;
@@ -576,6 +576,11 @@ async fn poisoned_crc_mutex_does_not_block_checkpoint_write() -> Result<()> {
         .is_err()
     );
     assert!(crc.is_poisoned());
+    let checkpoint_span = tracing::info_span!(
+        CheckpointWriteSuccess::SPAN_NAME,
+        report = tracing::field::Empty
+    )
+    .entered();
     let data = data.map(|batch| batch?.apply_selection_vector());
     let size = engine
         .parquet_handler()
@@ -586,12 +591,18 @@ async fn poisoned_crc_mutex_does_not_block_checkpoint_write() -> Result<()> {
         0, /* num_sidecars */
     )?;
     writer.finalize(&engine, &stats)?;
+    drop(checkpoint_span);
     drop(guard);
 
     // === Then checkpoint writing succeeds and logs an error ===
+    let events = reporter.events();
     assert!(
-        !reporter
-            .events()
+        events
+            .iter()
+            .any(|event| matches!(event, MetricEvent::CheckpointWriteSuccess(_)))
+    );
+    assert!(
+        !events
             .iter()
             .any(|event| matches!(event, MetricEvent::CrcValidationFailure { .. }))
     );

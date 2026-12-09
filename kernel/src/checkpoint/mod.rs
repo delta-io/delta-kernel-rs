@@ -823,7 +823,7 @@ impl CheckpointWriter {
         let expected_crc = match replay_crc.lock() {
             Ok(crc) => crc,
             Err(error) => {
-                error!(%error, "Cannot validate checkpoint CRC: lock poisoned");
+                error!(lock_error = %error, "Cannot validate checkpoint CRC: lock poisoned");
                 return;
             }
         };
