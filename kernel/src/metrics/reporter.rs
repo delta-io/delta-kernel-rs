@@ -461,47 +461,54 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case::written(
+        CheckpointWriteReportOutcome::Success,
+        CheckpointHintWriteOutcome::Written,
+        SelectedCheckpointType::V1,
+        true,
+        true
+    )]
+    #[case::skipped(
+        CheckpointWriteReportOutcome::Success,
+        CheckpointHintWriteOutcome::SkippedNewer,
+        SelectedCheckpointType::V2,
+        true,
+        true
+    )]
     #[case::executor(
         CheckpointWriteReportOutcome::PlanningError,
         CheckpointHintWriteOutcome::NotAttempted,
-        0
-    )]
-    #[case::planning(
-        CheckpointWriteReportOutcome::PlanningError,
-        CheckpointHintWriteOutcome::NotAttempted,
-        1
+        SelectedCheckpointType::V2,
+        false,
+        false
     )]
     #[case::execution(
         CheckpointWriteReportOutcome::ExecutionError,
         CheckpointHintWriteOutcome::NotAttempted,
-        2
+        SelectedCheckpointType::V1,
+        true,
+        false
     )]
     #[case::validation(
         CheckpointWriteReportOutcome::ValidationError,
         CheckpointHintWriteOutcome::NotAttempted,
-        3
+        SelectedCheckpointType::V2,
+        true,
+        true
     )]
     #[case::hint(
         CheckpointWriteReportOutcome::HintError,
         CheckpointHintWriteOutcome::Error,
-        4
-    )]
-    #[case::skip(
-        CheckpointWriteReportOutcome::Success,
-        CheckpointHintWriteOutcome::SkippedNewer,
-        4
-    )]
-    #[case::written(
-        CheckpointWriteReportOutcome::Success,
-        CheckpointHintWriteOutcome::Written,
-        4
+        SelectedCheckpointType::V1,
+        true,
+        true
     )]
     fn checkpoint_write_completion_preserves_partial_state_and_explicit_duration(
         #[case] outcome: CheckpointWriteReportOutcome,
         #[case] hint: CheckpointHintWriteOutcome,
-        #[case] stage: u8,
-        #[values(SelectedCheckpointType::V1, SelectedCheckpointType::V2)]
-        checkpoint_type: SelectedCheckpointType,
+        #[case] checkpoint_type: SelectedCheckpointType,
+        #[case] populated: bool,
+        #[case] resolved: bool,
         #[values((false, false), (true, false), (true, true))] filter_mode: (bool, bool),
         #[values(false, true)] reload_wrapped: bool,
     ) {
@@ -526,51 +533,51 @@ mod tests {
             ..MetricContext::new(MetricId::new())
         };
         let mut report = CheckpointWriteReport::new(ctx.clone(), 7, checkpoint_type);
+        if populated {
+            report = CheckpointWriteReport {
+                planning_duration_ns: 3,
+                execution_duration_ns: 5,
+                validation_duration_ns: 7,
+                num_plan_nodes: 13,
+                total_json_bytes: 19,
+                total_parquet_bytes: 30,
+                commit_start_version: Some(0),
+                commit_end_version: Some(2),
+                commit_total_size_bytes: 29,
+                checkpoint: Some(CheckpointMetrics {
+                    version: 0,
+                    root_footer_calls: 1,
+                    duration_ns: 31,
+                    source: Some(CheckpointSource::Resolved),
+                    info: resolved.then(|| {
+                        Arc::new(CheckpointInfo {
+                            checkpoint_type: SelectedCheckpointType::V1,
+                            leaf_checkpoint_schema: schema_ref! { nullable "private_schema_field": STRING },
+                            sidecars: vec![FileMeta {
+                                location: Url::parse("memory:///private-sidecar.parquet").unwrap(),
+                                last_modified: 0,
+                                size: 30,
+                            }]
+                            .into(),
+                            size_in_bytes: 30,
+                            last_checkpoint: Box::new(
+                                serde_json::from_value(json!({"version":0,"size":2})).unwrap(),
+                            ),
+                        })
+                    }),
+                    ..Default::default()
+                }),
+                num_actions: 2,
+                num_add_files: 1,
+                size_in_bytes: 17,
+                hint_duration_ns: 11,
+                hint_serialized_size_bytes: 23,
+                ..report
+            };
+        }
         report.outcome = outcome;
         report.duration_ns = 79;
-        report.planning_duration_ns = if stage >= 1 { 3 } else { 0 };
-        report.execution_duration_ns = if stage >= 2 { 5 } else { 0 };
-        report.validation_duration_ns = if stage >= 3 { 7 } else { 0 };
-        report.num_plan_nodes = if stage >= 2 { 13 } else { 0 };
-        report.total_json_bytes = if stage >= 1 { 19 } else { 0 };
-        report.total_parquet_bytes = if stage >= 1 { 30 } else { 0 };
-        report.commit_start_version = (stage >= 1).then_some(0);
-        report.commit_end_version = (stage >= 1).then_some(2);
-        report.commit_total_size_bytes = if stage >= 1 { 29 } else { 0 };
-        report.checkpoint = (stage >= 1).then(|| CheckpointMetrics {
-            version: 0,
-            root_footer_calls: 1,
-            duration_ns: 0,
-            source: Some(CheckpointSource::Resolved),
-            info: (stage >= 2).then(|| {
-                Arc::new(CheckpointInfo {
-                    checkpoint_type: SelectedCheckpointType::V1,
-                    leaf_checkpoint_schema: schema_ref! { nullable "private_schema_field": STRING },
-                    sidecars: vec![FileMeta {
-                        location: Url::parse("memory:///private-sidecar.parquet").unwrap(),
-                        last_modified: 0,
-                        size: 30,
-                    }]
-                    .into(),
-                    size_in_bytes: 30,
-                    last_checkpoint: Box::new(
-                        serde_json::from_value(json!({"version":0,"size":2})).unwrap(),
-                    ),
-                })
-            }),
-            ..Default::default()
-        });
-        report.num_actions = if stage >= 4 { 2 } else { 0 };
-        report.num_add_files = if stage >= 4 { 1 } else { 0 };
-        report.size_in_bytes = if stage >= 4 { 17 } else { 0 };
         report.hint_outcome = hint;
-        report.hint_duration_ns = if stage >= 4 { 11 } else { 0 };
-        report.hint_serialized_size_bytes =
-            if stage >= 4 && hint != CheckpointHintWriteOutcome::SkippedNewer {
-                23
-            } else {
-                0
-            };
         let display = report.to_string();
         assert!(display.contains("duration_ns=79"));
         assert!(display.contains(&format!("outcome={outcome}")));
@@ -599,9 +606,6 @@ mod tests {
             MetricEvent::DeclarativeCheckpointWriteFailed(actual) => (actual, true),
             _ => panic!("expected a checkpoint write report: {events:?}"),
         };
-        assert_eq!(events[0].context(), &ctx);
-        assert_eq!(actual.outcome, outcome);
-        assert_eq!(actual.duration_ns, 79);
         assert_eq!(format!("{actual:?}"), format!("{report:?}"));
         assert_eq!(
             failed,

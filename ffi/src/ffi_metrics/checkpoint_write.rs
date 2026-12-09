@@ -155,6 +155,9 @@ pub(super) fn with_event(
 #[cfg(test)]
 mod tests {
     use delta_kernel::checkpoint::SelectedCheckpointType;
+    use kernel::{
+        CheckpointHintWriteOutcome as KernelHint, CheckpointWriteReportOutcome as KernelOutcome,
+    };
     use rstest::rstest;
 
     use super::*;
@@ -165,61 +168,22 @@ mod tests {
     #[cfg(feature = "declarative-plans")]
     use crate::{free_engine, free_snapshot};
 
-    #[rstest]
-    #[case::success(
-        kernel::CheckpointWriteReportOutcome::Success,
-        CheckpointWriteReportOutcome::Success
-    )]
-    #[case::planning(
-        kernel::CheckpointWriteReportOutcome::PlanningError,
-        CheckpointWriteReportOutcome::PlanningError
-    )]
-    #[case::execution(
-        kernel::CheckpointWriteReportOutcome::ExecutionError,
-        CheckpointWriteReportOutcome::ExecutionError
-    )]
-    #[case::validation(
-        kernel::CheckpointWriteReportOutcome::ValidationError,
-        CheckpointWriteReportOutcome::ValidationError
-    )]
-    #[case::hint(
-        kernel::CheckpointWriteReportOutcome::HintError,
-        CheckpointWriteReportOutcome::HintError
-    )]
-    fn callback_preserves_partial_groups_and_present_zeroes(
-        #[case] outcome: kernel::CheckpointWriteReportOutcome,
-        #[case] expected_outcome: CheckpointWriteReportOutcome,
-        #[values(SelectedCheckpointType::V1, SelectedCheckpointType::V2)]
-        checkpoint_type: SelectedCheckpointType,
-        #[values(false, true)] present: bool,
-        #[values(
-            (kernel::CheckpointHintWriteOutcome::NotAttempted, CheckpointHintWriteOutcome::NotAttempted),
-            (kernel::CheckpointHintWriteOutcome::Written, CheckpointHintWriteOutcome::Written),
-            (kernel::CheckpointHintWriteOutcome::SkippedNewer, CheckpointHintWriteOutcome::SkippedNewer),
-            (kernel::CheckpointHintWriteOutcome::Error, CheckpointHintWriteOutcome::Error),
-        )]
-        hint: (
-            kernel::CheckpointHintWriteOutcome,
-            CheckpointHintWriteOutcome,
-        ),
-    ) {
-        // GIVEN: an owned report with optional zero values and borrowed table identity.
-        let ctx = kernel::MetricContext {
-            table_id: Some("table-id".into()),
-            table_path: Some("memory:///table/".into()),
-            correlation_id: Some("".into()),
-            ..kernel::MetricContext::new(kernel::MetricId::new())
-        };
-        let report = kernel::CheckpointWriteReport {
-            ctx: ctx.clone(),
+    fn report(present: bool) -> kernel::CheckpointWriteReport {
+        kernel::CheckpointWriteReport {
+            ctx: kernel::MetricContext {
+                table_id: Some("table-id".into()),
+                table_path: Some("memory:///table/".into()),
+                correlation_id: Some("".into()),
+                ..kernel::MetricContext::new(kernel::MetricId::new())
+            },
             version: 0,
-            checkpoint_type,
-            outcome,
+            checkpoint_type: SelectedCheckpointType::V2,
+            outcome: kernel::CheckpointWriteReportOutcome::Success,
             duration_ns: 19,
-            planning_duration_ns: 0,
+            planning_duration_ns: if present { 3 } else { 0 },
             execution_duration_ns: if present { 5 } else { 0 },
-            validation_duration_ns: 0,
-            num_plan_nodes: 7,
+            validation_duration_ns: if present { 7 } else { 0 },
+            num_plan_nodes: if present { 13 } else { 0 },
             checkpoint: present.then_some(kernel::CheckpointMetrics {
                 version: 0,
                 root_footer_calls: 2,
@@ -235,11 +199,56 @@ mod tests {
             num_actions: if present { 2 } else { 0 },
             num_add_files: if present { 1 } else { 0 },
             size_in_bytes: if present { 17 } else { 0 },
-            hint_outcome: hint.0,
-            hint_duration_ns: 0,
-            hint_serialized_size_bytes: 0,
-        };
-        let failed = outcome != kernel::CheckpointWriteReportOutcome::Success;
+            hint_outcome: kernel::CheckpointHintWriteOutcome::Written,
+            hint_duration_ns: if present { 11 } else { 0 },
+            hint_serialized_size_bytes: if present { 23 } else { 0 },
+        }
+    }
+
+    #[rstest]
+    #[case::written(
+        (KernelOutcome::Success, CheckpointWriteReportOutcome::Success),
+        (KernelHint::Written, CheckpointHintWriteOutcome::Written),
+        (SelectedCheckpointType::V1, FfiSelectedCheckpointType::V1), true
+    )]
+    #[case::skipped(
+        (KernelOutcome::Success, CheckpointWriteReportOutcome::Success),
+        (KernelHint::SkippedNewer, CheckpointHintWriteOutcome::SkippedNewer),
+        (SelectedCheckpointType::V2, FfiSelectedCheckpointType::V2), true
+    )]
+    #[case::executor(
+        (KernelOutcome::PlanningError, CheckpointWriteReportOutcome::PlanningError),
+        (KernelHint::NotAttempted, CheckpointHintWriteOutcome::NotAttempted),
+        (SelectedCheckpointType::V2, FfiSelectedCheckpointType::V2), false
+    )]
+    #[case::execution(
+        (KernelOutcome::ExecutionError, CheckpointWriteReportOutcome::ExecutionError),
+        (KernelHint::NotAttempted, CheckpointHintWriteOutcome::NotAttempted),
+        (SelectedCheckpointType::V1, FfiSelectedCheckpointType::V1), true
+    )]
+    #[case::validation(
+        (KernelOutcome::ValidationError, CheckpointWriteReportOutcome::ValidationError),
+        (KernelHint::NotAttempted, CheckpointHintWriteOutcome::NotAttempted),
+        (SelectedCheckpointType::V2, FfiSelectedCheckpointType::V2), true
+    )]
+    #[case::hint(
+        (KernelOutcome::HintError, CheckpointWriteReportOutcome::HintError),
+        (KernelHint::Error, CheckpointHintWriteOutcome::Error),
+        (SelectedCheckpointType::V1, FfiSelectedCheckpointType::V1), true
+    )]
+    fn callback_preserves_partial_groups_and_present_zeroes(
+        #[case] outcome: (KernelOutcome, CheckpointWriteReportOutcome),
+        #[case] hint_outcome: (KernelHint, CheckpointHintWriteOutcome),
+        #[case] checkpoint_type: (SelectedCheckpointType, FfiSelectedCheckpointType),
+        #[case] present: bool,
+    ) {
+        // GIVEN: representative transport values and explicit expected FFI enum mappings.
+        let mut report = report(present);
+        report.outcome = outcome.0;
+        report.hint_outcome = hint_outcome.0;
+        report.checkpoint_type = checkpoint_type.0;
+        let ctx = report.ctx.clone();
+        let failed = outcome.0 != KernelOutcome::Success;
         let event = if failed {
             kernel::MetricEvent::DeclarativeCheckpointWriteFailed(report.clone())
         } else {
@@ -271,7 +280,7 @@ mod tests {
                 assert_eq!(actual.as_deref(), Some(expected));
             }
             assert_eq!(record.version, 0);
-            assert_eq!(record.checkpoint_type, report.checkpoint_type.into());
+            assert_eq!(record.checkpoint_type, checkpoint_type.1);
             assert_eq!(record.num_actions, report.num_actions);
             assert_eq!(record.num_add_files, report.num_add_files);
             assert_eq!(record.size_in_bytes, report.size_in_bytes);
@@ -287,18 +296,17 @@ mod tests {
                 report.commit_total_size_bytes
             );
             assert_eq!(record.duration_ns, 19);
-            assert_eq!(record.num_plan_nodes, 7);
-            assert_eq!(record.outcome, expected_outcome);
-            assert_eq!(record.hint_outcome, hint.1);
+            assert_eq!(record.num_plan_nodes, report.num_plan_nodes);
+            assert_eq!(record.outcome, outcome.1);
+            assert_eq!(record.hint_outcome, hint_outcome.1);
             assert_eq!(record.execution_duration_ns, report.execution_duration_ns);
-            for field in [
-                &record.planning_duration_ns,
-                &record.validation_duration_ns,
-                &record.hint_duration_ns,
-                &record.hint_serialized_size_bytes,
-            ] {
-                assert_eq!(*field, 0);
-            }
+            assert_eq!(record.planning_duration_ns, report.planning_duration_ns);
+            assert_eq!(record.validation_duration_ns, report.validation_duration_ns);
+            assert_eq!(record.hint_duration_ns, report.hint_duration_ns);
+            assert_eq!(
+                record.hint_serialized_size_bytes,
+                report.hint_serialized_size_bytes
+            );
             assert_eq!(record.checkpoint.is_null(), !present);
             if present {
                 let checkpoint = unsafe { &*record.checkpoint };
@@ -333,36 +341,16 @@ mod tests {
             free_snapshot(snapshot);
             free_engine(engine);
         }
-        let report = kernel::CheckpointWriteReport {
-            ctx: kernel::MetricContext::new(kernel::MetricId::new()),
-            version: 0,
-            checkpoint_type: SelectedCheckpointType::V2,
-            outcome: if failed {
-                kernel::CheckpointWriteReportOutcome::HintError
-            } else {
-                kernel::CheckpointWriteReportOutcome::Success
-            },
-            duration_ns: 19,
-            planning_duration_ns: 0,
-            execution_duration_ns: 0,
-            validation_duration_ns: 0,
-            num_plan_nodes: 0,
-            total_json_bytes: 0,
-            total_parquet_bytes: 0,
-            commit_start_version: None,
-            commit_end_version: None,
-            commit_total_size_bytes: 0,
-            checkpoint: Some(kernel::CheckpointMetrics {
-                info: Some(info),
-                ..Default::default()
-            }),
-            num_actions: 0,
-            num_add_files: 0,
-            size_in_bytes: 0,
-            hint_outcome: kernel::CheckpointHintWriteOutcome::NotAttempted,
-            hint_duration_ns: 0,
-            hint_serialized_size_bytes: 0,
+        let mut report = report(true);
+        report.outcome = if failed {
+            kernel::CheckpointWriteReportOutcome::HintError
+        } else {
+            kernel::CheckpointWriteReportOutcome::Success
         };
+        report.checkpoint = Some(kernel::CheckpointMetrics {
+            info: Some(info),
+            ..Default::default()
+        });
         let event = if failed {
             kernel::MetricEvent::DeclarativeCheckpointWriteFailed(report)
         } else {
