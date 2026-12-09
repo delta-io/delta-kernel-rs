@@ -1451,6 +1451,8 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
                 Ok(CommitResult::Conflicted(ConflictView::new(
                     attempted_version,
                     winners,
+                    self.read_snapshot_opt,
+                    self.committer,
                 )))
             }
             Err(Error::Kernel(error)) if is_retryable_storage_error(&error) => {

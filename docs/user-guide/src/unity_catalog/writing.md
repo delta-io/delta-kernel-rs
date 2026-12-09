@@ -136,14 +136,19 @@ match txn.commit(&engine)? {
         // Proceed to publish (next step)
     }
     CommitResult::Conflicted(conflicted) => {
-        // Another writer committed this version first. Rebase onto the new
-        // snapshot and retry. UCCommitter does not retry at this level.
+        // Another writer committed this version first. UCCommitter does not implement
+        // `get_winning_commits`, so `conflicted.into_next_attempt(&engine)` is not available.
+        // Start from a fresh snapshot instead.
     }
-    CommitResult::Retryable(_retryable) => {
+    CommitResult::Retryable(retryable) => {
         // Transient I/O or server error after the UC HTTP client's own retry
-        // budget was exhausted. Retry the commit from scratch.
+        // budget was exhausted. Retry `retryable.transaction` without staging more
+        // changes. UCCommitter can't list winning commits, so a retry that gets a
+        // conflict fails with `CommitOutcomeUnknown`. Check the table before you
+        // write again. A rebuilt transaction has a new txnId and cannot find its
+        // landed attempt.
     }
-    _ => return Err("unexpected commit result".into()),
+    _ => return Err(KernelError::generic("unknown commit result").into()),
 }
 ```
 
@@ -151,8 +156,8 @@ The REST client automatically retries transport-level failures (HTTP 5xx, connec
 according to the retry knobs on `ClientConfigBuilder`. See [Client configuration and
 retries](./overview.md#client-configuration-and-retries).  Once that budget is exhausted,
 `UCCommitter` surfaces the failure as `CommitResult::Retryable`. Transaction-level retries
-(including rebasing after a `CommitResult::Conflicted`) are the connector's responsibility;
-`UCCommitter` does not retry commits itself.
+(including starting from a fresh snapshot after a `CommitResult::Conflicted`) are the connector's
+responsibility; `UCCommitter` does not retry commits itself.
 
 Under the hood, `UCCommitter::commit` does two things for versions >= 1:
 
@@ -326,9 +331,9 @@ match txn.commit(&engine)? {
         // Checkpoint the published snapshot
         published_snapshot.checkpoint(&engine, None)?;
     }
-    CommitResult::Conflicted(_) => { /* rebase and retry */ }
+    CommitResult::Conflicted(_) => { /* start from a fresh snapshot */ }
     CommitResult::Retryable(_) => { /* retry the commit */ }
-    _ => panic!("unexpected commit result"),
+    _ => return Err(KernelError::generic("unknown commit result").into()),
 }
 ```
 

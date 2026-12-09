@@ -1,9 +1,10 @@
 use std::fmt;
 
-use crate::Version;
-use crate::committer::WinningCommits;
+use crate::committer::{Committer, WinningCommits};
+use crate::snapshot::{Snapshot, SnapshotRef};
 use crate::transaction::UpdateTable;
 use crate::utils::PhantomType;
+use crate::{Engine, KernelError, KernelResult, Result, Version};
 
 /// A commit that lost a version conflict, with the winning commits at that version.
 ///
@@ -12,14 +13,24 @@ use crate::utils::PhantomType;
 pub struct ConflictView<STATE = UpdateTable> {
     conflict_version: Version,
     winners: Option<WinningCommits>,
+    // The snapshot that the conflicted transaction read. Absent for a create-table transaction.
+    read_snapshot: Option<SnapshotRef>,
+    committer: Box<dyn Committer>,
     _state: PhantomType<STATE>,
 }
 
 impl<STATE> ConflictView<STATE> {
-    pub(crate) fn new(conflict_version: Version, winners: Option<WinningCommits>) -> Self {
+    pub(crate) fn new(
+        conflict_version: Version,
+        winners: Option<WinningCommits>,
+        read_snapshot: Option<SnapshotRef>,
+        committer: Box<dyn Committer>,
+    ) -> Self {
         Self {
             conflict_version,
             winners,
+            read_snapshot,
+            committer,
             _state: PhantomType::default(),
         }
     }
@@ -37,6 +48,51 @@ impl<STATE> ConflictView<STATE> {
     }
 }
 
+impl ConflictView<UpdateTable> {
+    /// Returns the snapshot at the last winning commit, and the committer of the conflicted
+    /// transaction.
+    ///
+    /// Build the next transaction from them: `snapshot.update_table(..).build(engine,
+    /// committer)`. Then stage the changes again and commit. The snapshot is at the last winning
+    /// commit, so the next commit targets the version after it.
+    ///
+    /// The call consumes the view. Any error drops the committer, and the connector then starts
+    /// over with a new committer. Check [`Self::winners`] before the call.
+    ///
+    /// Returns [`KernelError::Unsupported`] when the committer cannot list winning commits. The
+    /// connector must then start from a fresh snapshot.
+    pub fn into_next_attempt(
+        self,
+        engine: &dyn Engine,
+    ) -> Result<(SnapshotRef, Box<dyn Committer>)> {
+        let winners = self.winners_or_unsupported(
+            "The committer cannot list the winning commits, so the next attempt cannot start \
+             after them. Start from a fresh snapshot.",
+        )?;
+        let snapshot =
+            build_latest_snapshot(engine, self.read_snapshot_or_internal_error()?, winners)?;
+        Ok((snapshot, self.committer))
+    }
+
+    /// Returns the winners, or an unsupported error with `message` when the committer cannot
+    /// list them.
+    fn winners_or_unsupported(&self, message: &str) -> KernelResult<&WinningCommits> {
+        self.winners
+            .as_ref()
+            .ok_or_else(|| KernelError::unsupported(message))
+    }
+
+    /// Returns the read snapshot. An update-table conflict always has one, so its absence is an
+    /// internal error.
+    fn read_snapshot_or_internal_error(&self) -> KernelResult<&SnapshotRef> {
+        self.read_snapshot.as_ref().ok_or_else(|| {
+            KernelError::internal_error(
+                "A conflicted update-table transaction has no read snapshot",
+            )
+        })
+    }
+}
+
 impl<STATE> fmt::Debug for ConflictView<STATE> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let winner_versions = self.winners.as_ref().map(|winners| {
@@ -51,4 +107,26 @@ impl<STATE> fmt::Debug for ConflictView<STATE> {
             .field("winner_versions", &winner_versions)
             .finish_non_exhaustive()
     }
+}
+
+/// Builds the snapshot at the last winner from `read_snapshot` and the winners' commit files.
+fn build_latest_snapshot(
+    engine: &dyn Engine,
+    read_snapshot: &SnapshotRef,
+    winners: &WinningCommits,
+) -> Result<SnapshotRef> {
+    let log_tail = winners
+        .commits()
+        .iter()
+        .map(|winner| winner.log_path.clone())
+        .collect();
+    let mut builder = Snapshot::builder_from(read_snapshot.clone())
+        .at_version(winners.end_version())
+        .with_log_tail(log_tail);
+    // The log tail of a catalog-managed table can hold staged commits, so its bound is the last
+    // winner. The build rejects a target past it.
+    if read_snapshot.table_configuration().is_catalog_managed() {
+        builder = builder.with_max_catalog_version(winners.end_version());
+    }
+    builder.build(engine)
 }

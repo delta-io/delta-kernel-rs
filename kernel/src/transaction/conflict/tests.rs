@@ -1149,3 +1149,117 @@ fn failed_declarative_staging_after_a_landed_attempt_does_not_count_as_staging(
     assert_eq!(committed.commit_version(), 1);
     Ok(())
 }
+
+// === into_next_attempt ===
+
+#[test]
+fn next_attempt_snapshot_of_a_filesystem_table_is_not_catalog_managed() -> Result<()> {
+    // GIVEN: A filesystem table with one winner at version 1 after the transaction read version 0.
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let txn = write_txn(
+        engine,
+        &latest_snapshot(engine, &url)?,
+        Box::new(FileSystemCommitter::new()),
+    )?;
+    assert_eq!(commit_winner(engine, &url)?, 1);
+    let view = txn.commit(engine)?.unwrap_conflicted();
+
+    // WHEN: The engine starts the next attempt.
+    let (snapshot, _committer) = view.into_next_attempt(engine)?;
+
+    // THEN: The snapshot ends at the winner, and its table is not catalog-managed.
+    assert_eq!(snapshot.version(), 1);
+    assert!(!snapshot.table_configuration().is_catalog_managed());
+    Ok(())
+}
+
+#[test]
+fn next_attempt_commits_after_the_last_winner() -> Result<()> {
+    // GIVEN: Two winners land after the transaction read version 0.
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let txn = write_txn(
+        engine,
+        &latest_snapshot(engine, &url)?,
+        Box::new(FileSystemCommitter::new()),
+    )?;
+    let first_txn_id = txn.commit_attempts.txn_id().to_string();
+    assert_eq!(commit_winner(engine, &url)?, 1);
+    assert_eq!(commit_winner(engine, &url)?, 2);
+    let view = txn.commit(engine)?.unwrap_conflicted();
+
+    // WHEN: The engine starts the next attempt and commits it.
+    let (snapshot, committer) = view.into_next_attempt(engine)?;
+    assert_eq!(snapshot.version(), 2);
+    let next = snapshot
+        .update_table(UpdateTableOperation::Write, "test-engine", true)
+        .build(engine, committer)?;
+    let next_txn_id = next.commit_attempts.txn_id().to_string();
+    let committed = next.commit(engine)?.unwrap_committed();
+
+    // THEN: The commit lands after the winners and uses a new txnId.
+    assert_eq!(committed.commit_version(), 3);
+    assert_ne!(next_txn_id, first_txn_id);
+    Ok(())
+}
+
+#[test]
+fn next_attempt_without_winners_is_unsupported() -> Result<()> {
+    // GIVEN: A committer that cannot list the winners.
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let txn = write_txn(
+        engine,
+        &latest_snapshot(engine, &url)?,
+        Box::new(TestCommitter::new(CommitAnswer::Conflict, unlisted())),
+    )?;
+    let view = txn.commit(engine)?.unwrap_conflicted();
+
+    // WHEN: The engine asks for the next attempt.
+    let Err(error) = view.into_next_attempt(engine) else {
+        return Err(KernelError::internal_error("expected an error").into());
+    };
+
+    // THEN: Kernel refuses, because it cannot build the snapshot after the conflict.
+    let is_unsupported = matches!(
+        &error,
+        Error::Kernel(error) if matches!(error.without_backtrace(), KernelError::Unsupported(_))
+    );
+    assert!(is_unsupported, "unexpected error: {error}");
+    Ok(())
+}
+
+#[test]
+fn next_attempt_stops_at_the_last_listed_winner() -> Result<()> {
+    // GIVEN: Winners at versions 1 and 2 exist, but the committer lists only version 1.
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let listing: Listing = Box::new(|engine, table_root, version| {
+        let listed = FileSystemCommitter::new().get_winning_commits(engine, table_root, version)?;
+        let first = listed.into_commits().into_iter().take(1).collect();
+        Ok(WinningCommits::try_new(
+            table_root, version, version, first,
+        )?)
+    });
+    let txn = write_txn(
+        engine,
+        &latest_snapshot(engine, &url)?,
+        Box::new(TestCommitter::new(CommitAnswer::Conflict, listing)),
+    )?;
+    assert_eq!(commit_winner(engine, &url)?, 1);
+    assert_eq!(commit_winner(engine, &url)?, 2);
+    let view = txn.commit(engine)?.unwrap_conflicted();
+
+    // WHEN: The engine starts the next attempt and commits it.
+    let (snapshot, committer) = view.into_next_attempt(engine)?;
+
+    // THEN: The snapshot stops at version 1, so the next commit targets version 2, which exists.
+    assert_eq!(snapshot.version(), 1);
+    let next = snapshot
+        .update_table(UpdateTableOperation::Write, "test-engine", true)
+        .build(engine, committer)?;
+    let next_view = next.commit(engine)?.unwrap_conflicted();
+    assert_eq!(next_view.conflict_version(), 2);
+    Ok(())
+}
