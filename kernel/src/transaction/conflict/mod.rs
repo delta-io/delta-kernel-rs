@@ -16,11 +16,13 @@ use crate::utils::require;
 use crate::{Engine, FileMeta, KernelError, KernelResult};
 
 mod view;
+mod winner_facts;
 
 #[cfg(test)]
 mod tests;
 
 pub use view::ConflictView;
+pub use winner_facts::{DomainChange, MetadataChange, ProtocolChange, WinnerFacts};
 
 /// Returns the commit file of the first winner if its `commitInfo.txnId` is `txn_id`.
 ///

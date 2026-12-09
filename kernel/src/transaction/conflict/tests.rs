@@ -288,6 +288,54 @@ fn conflict_view_has_no_winners_when_committer_cannot_list() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn winner_facts_describes_the_winner_of_a_real_conflict() -> Result<()> {
+    // GIVEN: A transaction on version 0, and a WRITE winner at version 1 written before its commit.
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let txn = write_txn(
+        engine,
+        &latest_snapshot(engine, &url)?,
+        Box::new(FileSystemCommitter::new()),
+    )?;
+    assert_eq!(commit_winner(engine, &url)?, 1);
+
+    // WHEN: The transaction conflicts and reads the facts of the winners.
+    let conflicted = txn.commit(engine)?.unwrap_conflicted();
+    let facts = conflicted.winner_facts(engine)?;
+
+    // THEN: One fact describes the winner, with no protocol or metadata action.
+    assert_eq!(facts.len(), 1);
+    assert_eq!(facts[0].version, 1);
+    assert_eq!(facts[0].operation.as_deref(), Some("WRITE"));
+    assert!(facts[0].protocol.is_none());
+    assert!(facts[0].metadata.is_none());
+    Ok(())
+}
+
+#[test]
+fn winner_facts_without_winners_is_unsupported() -> Result<()> {
+    // GIVEN: A conflict from a committer that cannot list the winners.
+    let (engine, url, _tempdir) = setup_table()?;
+    let engine = engine.as_ref();
+    let txn = write_txn(
+        engine,
+        &latest_snapshot(engine, &url)?,
+        Box::new(TestCommitter::new(CommitAnswer::Conflict, unlisted())),
+    )?;
+    let conflicted = txn.commit(engine)?.unwrap_conflicted();
+
+    // WHEN: The engine reads the facts of the winners.
+    let error = conflicted.winner_facts(engine).unwrap_err();
+
+    // THEN: The read is unsupported, because there are no winners to read.
+    assert!(
+        matches!(error.without_backtrace(), KernelError::Unsupported(_)),
+        "unexpected error: {error}"
+    );
+    Ok(())
+}
+
 /// An IO error from the winner listing makes the commit retryable with the same kind. Other
 /// listing errors give `CommitOutcomeUnknown` with the original error as its source.
 #[rstest]

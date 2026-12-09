@@ -91,7 +91,7 @@ mod update_table;
 mod write_state;
 
 pub use bound_write_context::BoundWriteContext;
-pub use conflict::ConflictView;
+pub use conflict::{ConflictView, DomainChange, MetadataChange, ProtocolChange, WinnerFacts};
 #[cfg(feature = "declarative-plans")]
 pub use exec_mode::Declarative;
 pub use exec_mode::{ExecutionMode, Imperative};

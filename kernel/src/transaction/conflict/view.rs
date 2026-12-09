@@ -1,5 +1,7 @@
 use std::fmt;
 
+use super::WinnerFacts;
+use super::winner_facts::read_winner_facts;
 use crate::committer::{Committer, WinningCommits};
 use crate::snapshot::{Snapshot, SnapshotRef};
 use crate::transaction::UpdateTable;
@@ -49,6 +51,18 @@ impl<STATE> ConflictView<STATE> {
 }
 
 impl ConflictView<UpdateTable> {
+    /// Returns one [`WinnerFacts`] for each winning commit, in version order. Each entry compares
+    /// its winner with the state before that winner.
+    ///
+    /// Reads the winning commit files on each call. Returns [`KernelError::Unsupported`] when the
+    /// committer cannot list winning commits.
+    pub fn winner_facts(&self, engine: &dyn Engine) -> KernelResult<Vec<WinnerFacts>> {
+        let winners = self.winners_or_unsupported(
+            "The committer cannot list the winning commits, so their facts are unavailable.",
+        )?;
+        read_winner_facts(engine, self.read_snapshot_or_internal_error()?, winners)
+    }
+
     /// Returns the snapshot at the last winning commit, and the committer of the conflicted
     /// transaction.
     ///
