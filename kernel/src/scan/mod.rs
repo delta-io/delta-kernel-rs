@@ -925,8 +925,18 @@ impl<'a> SchemaTransform<'a> for GetReferencedFields<'a> {
 /// Prefixes all column references in a predicate with a fixed path. The checkpoint path prefixes
 /// stat expressions that already carry their `stats_parsed.*` root (e.g. `stats_parsed.minValues.x
 /// > 100`) with `add`, yielding `add.stats_parsed.minValues.x > 100`.
-struct PrefixColumns {
+#[internal_api]
+pub(crate) struct PrefixColumns {
     prefix: ColumnName,
+}
+
+impl PrefixColumns {
+    /// Prefixes each column reference with `prefix`, so `col` becomes `prefix.col`.
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    #[internal_api]
+    pub(crate) fn new(prefix: ColumnName) -> Self {
+        Self { prefix }
+    }
 }
 
 impl<'a> ExpressionTransform<'a> for PrefixColumns {
