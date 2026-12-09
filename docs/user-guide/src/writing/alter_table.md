@@ -146,9 +146,13 @@ original casing. Recognized config-only `delta.*` keys, such as `delta.checkpoin
 and value-validated. Repeated calls merge. Two entries for the same `delta.*` key in one call
 (including exact duplicates and case variants) are rejected.
 
-Feature-enabling properties (for example `delta.enableChangeDataFeed`), `delta.feature.*` signals,
-unknown `delta.*` keys, and CHECK constraints are rejected. Setting properties does not change the
-protocol. Re-setting a property to its current value still counts as an `ALTER TABLE` change.
+Feature-enabling properties (for example `delta.enableChangeDataFeed` or
+`delta.enableDeletionVectors`) are accepted and may upgrade the protocol when the property turns a
+feature on. `delta.feature.*` signals, unknown `delta.*` keys, and CHECK constraints are rejected.
+Re-setting a property to its current value still counts as an `ALTER TABLE` change.
+
+Properties that change in-commit timestamps, row tracking, column mapping, or IcebergCompat are
+rejected on existing tables.
 
 ```rust,ignore
 let result = snapshot
@@ -156,6 +160,7 @@ let result = snapshot
     .with_table_properties_added([
         ("app.owner", "analytics"),
         ("delta.checkpointInterval", "10"),
+        ("delta.enableChangeDataFeed", "true"),
     ])
     .build(&engine, Box::new(FileSystemCommitter::new()))?
     .commit(&engine)?;
