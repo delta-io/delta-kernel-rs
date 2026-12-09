@@ -1378,13 +1378,17 @@ impl LogSegment {
             .collect()
     }
 
-    /// Selects scan commits, using log compactions when `use_compactions` is true.
+    /// Selects scan commits newer than `after`, newest first, optionally using compactions.
     #[cfg(feature = "declarative-plans")]
-    fn scan_commit_paths(&self, use_compactions: bool) -> Vec<&ParsedLogPath> {
-        if !use_compactions {
-            self.original_commit_paths(None, self.end_version)
+    pub(crate) fn scan_commit_paths(
+        &self,
+        after: Option<Version>,
+        use_compactions: bool,
+    ) -> Vec<&ParsedLogPath> {
+        if use_compactions && !self.listed.ascending_compaction_files.is_empty() {
+            self.find_commit_cover_paths(after)
         } else {
-            self.find_commit_cover_paths(None)
+            self.original_commit_paths(after, self.end_version)
         }
     }
 
@@ -1403,9 +1407,9 @@ impl LogSegment {
 
     /// Scan files for `paths`, each tagged with file-constant `version` set to `version_of(path)`.
     #[cfg(feature = "declarative-plans")]
-    fn version_tagged_scan_files<'a>(
+    pub(crate) fn version_tagged_scan_files<'a>(
         paths: impl IntoIterator<Item = &'a ParsedLogPath>,
-        version_of: impl Fn(&ParsedLogPath) -> KernelResult<i64>,
+        mut version_of: impl FnMut(&ParsedLogPath) -> KernelResult<i64>,
     ) -> KernelResult<Vec<ScanFile>> {
         paths
             .into_iter()
@@ -1416,22 +1420,6 @@ impl LogSegment {
                 })
             })
             .collect()
-    }
-
-    /// Returns scan commit files tagged with file-constant `version`.
-    ///
-    /// Every action in a compaction is tagged with the range's start version, not its original
-    /// commit version. Callers that need original commit versions must set `use_compactions` to
-    /// false.
-    #[cfg(feature = "declarative-plans")]
-    pub(crate) fn commit_cover_version_tagged_scan_files(
-        &self,
-        use_compactions: bool,
-    ) -> KernelResult<Vec<ScanFile>> {
-        Self::version_tagged_scan_files(
-            self.scan_commit_paths(use_compactions),
-            ParsedLogPath::version_as_i64,
-        )
     }
 
     /// Returns the checkpoint parts tagged with file-constant `version`, paired with the single
