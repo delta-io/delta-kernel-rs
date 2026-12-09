@@ -7,7 +7,7 @@
 //! column mapping mode). Without column mapping, the physical name is the field's name. For the
 //! other pairs of modes, see [`SchemaDiff::try_new`].
 
-// Nothing outside this module uses it yet. Suppress unused-code warnings.
+// Only tests use some parts of the diff API.
 #![allow(dead_code)]
 
 use std::collections::HashMap;
