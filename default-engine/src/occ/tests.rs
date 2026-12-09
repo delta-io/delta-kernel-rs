@@ -6,13 +6,14 @@ use delta_kernel::committer::{
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::engine::sync::plan::SyncPlanExecutor;
 use delta_kernel::expressions::{Expression, PredicateRef, Scalar, lit};
+use delta_kernel::object_store::local::LocalFileSystem;
 use delta_kernel::plans::PlanBuilder;
 use delta_kernel::scan::state::ScanFile as ScanStateFile;
 use delta_kernel::schema::{DataType, StructField, StructType, schema_ref};
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
 use delta_kernel::transaction::winner_file_columns::column::KIND;
-use delta_kernel::transaction::{ConflictView, UpdateTableOperation};
+use delta_kernel::transaction::{ConflictView, Transaction, UpdateTableOperation};
 use delta_kernel::{
     Engine, FilteredEngineData, KernelResult, KernelResultIterator, Snapshot, SnapshotRef, Version,
 };
@@ -20,20 +21,22 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_utils::{
-    AddFilePartitionKeyModify, assert_result_error_with_message, create_add_files_metadata,
-    into_record_batch, modify_add_file_partition_keys,
+    AddFilePartitionKeyModify, add_commit, assert_result_error_with_message,
+    create_add_files_metadata, into_record_batch, modify_add_file_partition_keys,
+    read_actions_from_commit,
 };
 use url::Url;
 
 use super::winner_rules::ROW_TRACKING_DOMAIN;
 use super::*;
 use crate::occ::test_support::{
-    WinnerTable, add, commit_info, date, date_is, domain, files_scope, manifest_checkpoint,
-    metadata, protocol, read_files_of, remove, removed_domain, test_engine, txn, with_added,
-    with_removed,
+    WinnerTable, add, commit_info, copy_table, date, date_is, domain, files_scope,
+    manifest_checkpoint, metadata, protocol, read_files_of, remove, removed_domain, test_engine,
+    txn, with_added, with_removed,
 };
 
 mod end_to_end;
+mod real_table;
 
 const DELETED_DATE: &str = "2026-10-01";
 const OTHER_DATE: &str = "2026-10-02";
@@ -565,6 +568,61 @@ fn scan_paths(snapshot: &SnapshotRef, predicate: Option<PredicateRef>) -> Vec<St
             .unwrap();
     }
     paths
+}
+
+/// Sets `delta.isolationLevel` to `level` in a metadata commit after the latest version of the
+/// table at `url`. Kernel refuses to set the property, so the commit is written by hand.
+fn set_isolation_level(url: &Url, level: &str) {
+    let mut metadata = read_actions_from_commit(url, 0, "metaData")
+        .unwrap()
+        .remove(0);
+    metadata["configuration"]["delta.isolationLevel"] = level.into();
+    let latest = Snapshot::builder_for(url.as_str())
+        .build(&test_engine())
+        .unwrap()
+        .version();
+    // The table has in-commit timestamps, so the commit carries one.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let commit_info = json!({"commitInfo": {
+        "inCommitTimestamp": now_ms,
+        "timestamp": now_ms,
+        "operation": "SET TBLPROPERTIES",
+    }});
+    let body = [
+        commit_info.to_string(),
+        json!({ "metaData": metadata }).to_string(),
+    ]
+    .join("\n");
+    let store = LocalFileSystem::new();
+    futures::executor::block_on(add_commit(url.as_str(), &store, latest + 1, body)).unwrap();
+}
+
+/// The `rowIdHighWaterMark` of the row-tracking domain that commit `version` writes.
+fn row_id_high_water_mark(url: &Url, version: Version) -> i64 {
+    let domains = read_actions_from_commit(url, version, "domainMetadata").unwrap();
+    let domain = domains
+        .iter()
+        .find(|domain| domain["domain"] == "delta.rowTracking")
+        .unwrap();
+    let configuration: Value =
+        serde_json::from_str(domain["configuration"].as_str().unwrap()).unwrap();
+    configuration["rowIdHighWaterMark"].as_i64().unwrap()
+}
+
+/// The `baseRowId` of the add action of `path` in commit `version`.
+fn base_row_id(url: &Url, version: Version, path: &str) -> i64 {
+    let adds = read_actions_from_commit(url, version, "add").unwrap();
+    let add = adds.iter().find(|add| add["path"] == path).unwrap();
+    add["baseRowId"].as_i64().unwrap()
+}
+
+/// The `inCommitTimestamp` of commit `version`.
+fn in_commit_timestamp(url: &Url, version: Version) -> i64 {
+    let commit_info = read_actions_from_commit(url, version, "commitInfo").unwrap();
+    commit_info[0]["inCommitTimestamp"].as_i64().unwrap()
 }
 
 // === Winners that the committer cannot list ===
