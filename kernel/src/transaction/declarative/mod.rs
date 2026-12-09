@@ -840,7 +840,8 @@ mod tests {
             );
             assert!(is_invalid_state, "{error}");
             let message = error.to_string();
-            assert!(message.contains("for 'file' sets clusteringProvider"), "{message}");
+            let expected = "for 'file' sets clusteringProvider";
+            assert!(message.contains(expected), "{message}");
         }
         Ok(())
     }
