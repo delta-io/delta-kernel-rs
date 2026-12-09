@@ -374,6 +374,32 @@ pub enum KernelError {
         end_version: Version,
     },
 
+    /// An earlier attempt of this transaction landed at `version`, and changes were staged after
+    /// the first commit call. The landed attempt may or may not hold those changes, so check the
+    /// table before you write again.
+    #[error(
+        "An earlier attempt of this transaction landed at version {version}, but changes were \
+         staged after the first commit call. Check the table before you write the changes again."
+    )]
+    AmbiguousLandedAttempt {
+        /// The version that the earlier attempt landed at.
+        version: Version,
+    },
+
+    /// The outcome of a commit is unknown. An earlier attempt of this transaction may have landed
+    /// at `version`, and Kernel could not check the table for it.
+    #[error(
+        "The outcome of the commit at version {version} is unknown: an earlier attempt of this \
+         transaction may have landed. Check the table before you write the changes again. \
+         Cause: {source}"
+    )]
+    CommitOutcomeUnknown {
+        /// The version that the attempted commit targets.
+        version: Version,
+        /// The error that stopped the check for an earlier attempt.
+        source: Box<Error>,
+    },
+
     /// The requested start version is unavailable from the queried log segment, though later
     /// versions remain.
     #[error(
@@ -670,6 +696,22 @@ impl KernelError {
 
     pub fn invalid_transaction_state(msg: impl ToString) -> Self {
         Self::InvalidTransactionState(msg.to_string())
+    }
+
+    /// Creates a [`KernelError::AmbiguousLandedAttempt`] for the version of a landed attempt.
+    pub fn ambiguous_landed_attempt(version: impl Into<Version>) -> Self {
+        Self::AmbiguousLandedAttempt {
+            version: version.into(),
+        }
+    }
+
+    /// Creates a [`KernelError::CommitOutcomeUnknown`] for the commit at `version`, with the
+    /// error that stopped the check for an earlier attempt.
+    pub fn commit_outcome_unknown(version: impl Into<Version>, source: Error) -> Self {
+        Self::CommitOutcomeUnknown {
+            version: version.into(),
+            source: Box::new(source),
+        }
     }
 
     pub fn unsupported(msg: impl ToString) -> Self {

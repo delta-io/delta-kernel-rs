@@ -947,6 +947,7 @@ impl CommitInfo {
         operation: Option<String>,
         engine_info: Option<String>,
         is_blind_append: bool,
+        txn_id: Option<String>,
     ) -> Self {
         Self {
             timestamp: Some(timestamp),
@@ -957,7 +958,7 @@ impl CommitInfo {
             kernel_version: Some(format!("v{KERNEL_VERSION}")),
             is_blind_append: is_blind_append.then_some(true),
             engine_info,
-            txn_id: None,
+            txn_id,
             tags: None,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             data_change: None,

@@ -70,11 +70,12 @@ impl<S> Transaction<S, Declarative> {
         err
     )]
     pub(crate) fn commit_declarative(
-        self,
+        mut self,
         engine: &dyn Engine,
         executor: &dyn ScopedPlanExecutor,
     ) -> Result<CommitResult<S, Declarative>> {
         let commit_start = Instant::now();
+        let first_attempt = self.commit_attempts.start_attempt();
 
         // === Pre-commit validation ===
         self.validate_operation_compatibility()?;
@@ -114,15 +115,11 @@ impl<S> Transaction<S, Declarative> {
             num_dv_updates: 0,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             checkpoint_action: None,
-        };
-        self.translate_commit_result(
-            engine,
-            commit_response,
-            post_commit_inputs,
             prepare_duration,
             committer_duration,
-            |txn| txn.compute_file_stats(executor),
-        )
+            compute_file_stats: |txn: &Self| txn.compute_file_stats(executor),
+        };
+        self.translate_commit_result(engine, commit_response, first_attempt, post_commit_inputs)
     }
 
     /// Add files to include in this transaction. This API generally enables the engine to
@@ -150,6 +147,7 @@ impl<S> Transaction<S, Declarative> {
                 actual.contains(CLUSTERING_PROVIDER_NAME),
             ))?;
         validate_staged_schema(actual, &expected)?;
+        self.commit_attempts.record_staging();
         self.staged_data_changes.add_files.push(add_metadata);
         Ok(())
     }
@@ -265,6 +263,7 @@ impl Transaction<UpdateTable, Declarative> {
             parsed_column_schema(actual, PARTITION_VALUES_PARSED_NAME)?,
         )?;
         validate_staged_schema(actual, &expected)?;
+        self.commit_attempts.record_staging();
         self.staged_data_changes.remove_files.push(remove_metadata);
         Ok(())
     }
@@ -290,6 +289,7 @@ impl Transaction<UpdateTable, Declarative> {
         new_dv_descriptors: RelationRef,
         existing_data_files: RelationRef,
     ) {
+        self.commit_attempts.record_staging();
         self.staged_data_changes
             .dv_updates
             .push((new_dv_descriptors, existing_data_files));

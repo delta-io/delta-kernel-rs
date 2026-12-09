@@ -58,6 +58,7 @@ use builder::TransactionBuilderState;
 pub use builder::update_table::UpdateTableTransactionBuilder;
 pub use builder::{TransactionBuilder, TransactionType};
 use commit_info::collect_operation_metadata;
+use conflict::find_landed_winner;
 mod actions;
 mod bound_write_context;
 mod commit_info;
@@ -323,7 +324,8 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     // commit-wide timestamp (in milliseconds since epoch) - used in ICT, `txn` action, etc. to
     // keep all timestamps within the same commit consistent.
     commit_timestamp: i64,
-    // Identifies the commit attempts of this transaction.
+    // Identifies the commit attempts of this transaction and detects an earlier attempt that
+    // landed.
     commit_attempts: CommitAttempts,
     // User-provided domain metadata additions (via with_domain_metadata API).
     user_domain_metadata_additions: Vec<DomainMetadata>,
@@ -365,23 +367,59 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     _state: PhantomType<STATE>,
 }
 
-/// The commit attempts of one transaction. Every attempt writes the same `commitInfo.txnId`.
+/// The result of listing the winners of a conflict.
+enum ConflictListing {
+    /// No winner is an earlier attempt of this transaction. The winners are `None` when the
+    /// committer cannot list them.
+    Lost(Option<WinningCommits>),
+    /// The first winner is an earlier attempt of this transaction. Holds the winner's commit
+    /// file.
+    Landed(FileMeta),
+}
+
+/// Commit-attempt bookkeeping for one transaction.
+///
+/// Every attempt writes the same `commitInfo.txnId`. Every conflict reads the first winner's
+/// `txnId` and checks whether it is an attempt of this transaction. That check needs to know
+/// whether anything was staged after the first commit call.
+///
 /// Neither this type nor [`Transaction`] may be `Clone`. Two clones would share a `txnId`.
 #[derive(Debug)]
 struct CommitAttempts {
     // The `commitInfo.txnId` of every commit attempt.
     txn_id: String,
+    // Set by the first commit call.
+    attempted: bool,
+    // Set when a change is staged after the first commit call.
+    staged_after_first_attempt: bool,
 }
 
 impl CommitAttempts {
     fn new() -> Self {
         Self {
             txn_id: uuid::Uuid::new_v4().to_string(),
+            attempted: false,
+            staged_after_first_attempt: false,
         }
     }
 
     fn txn_id(&self) -> &str {
         &self.txn_id
+    }
+
+    fn record_staging(&mut self) {
+        self.staged_after_first_attempt |= self.attempted;
+    }
+
+    /// Records a commit call. Returns `true` for the first commit call of the transaction.
+    fn start_attempt(&mut self) -> bool {
+        let first = !self.attempted;
+        self.attempted = true;
+        first
+    }
+
+    fn staged_after_first_attempt(&self) -> bool {
+        self.staged_after_first_attempt
     }
 }
 
@@ -495,6 +533,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         K: Into<String>,
         V: Into<String>,
     {
+        self.commit_attempts.record_staging();
         self.operation_metrics = Some(collect_operation_metadata(metrics));
         self
     }
@@ -506,6 +545,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// occur only once per transaction, including ids added through the builder. Duplicates are not
     /// checked here; [`Self::commit`] rejects them.
     pub fn with_transaction_id(mut self, app_id: String, version: i64) -> Self {
+        self.commit_attempts.record_staging();
         let set_transaction = SetTransaction::new(app_id, version, Some(self.commit_timestamp));
         self.set_transactions.push(set_transaction);
         self
@@ -518,6 +558,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     /// fail (that is, we don't eagerly check domain validity here).
     /// Setting metadata for multiple distinct domains is allowed.
     pub fn with_domain_metadata(mut self, domain: String, configuration: String) -> Self {
+        self.commit_attempts.record_staging();
         self.user_domain_metadata_additions
             .push(DomainMetadata::new(domain, configuration));
         self
@@ -723,12 +764,17 @@ struct NonfileCommitActions {
 }
 
 /// Commit state used to compute success metrics and build the post-commit CRC and snapshot.
-struct PostCommitInputs {
+/// Holds the durations of the commit and the computation of the file statistics, which the
+/// result translation runs only when the commit landed.
+struct PostCommitInputs<F> {
     commit_info: CommitInfo,
     dm_changes: Vec<DomainMetadata>,
     num_dv_updates: u64,
     #[cfg(feature = "adaptive-metadata-in-dev")]
     checkpoint_action: Option<CheckpointAction>,
+    prepare_duration: Duration,
+    committer_duration: Duration,
+    compute_file_stats: F,
 }
 
 impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
@@ -1299,8 +1345,8 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             Some(self.operation.to_string()),
             Some(self.engine_info.clone()),
             self.is_blind_append,
+            Some(self.commit_attempts.txn_id().to_string()),
         );
-        kernel_commit_info.txn_id = Some(self.commit_attempts.txn_id().to_string());
         if let Some(operation_parameters) = self.operation_parameters.clone() {
             kernel_commit_info.set_operation_parameters(operation_parameters);
         }
@@ -1335,75 +1381,71 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
     }
 
     /// Translates a commit response, retaining the transaction on recoverable failures.
-    /// File statistics are computed only when the committer reports success. Without statistics,
-    /// the result contains maintenance counts but no post-commit snapshot.
+    /// `first_attempt` is `true` for the first commit call of the transaction.
     fn translate_commit_result(
         self,
         engine: &dyn Engine,
         commit_response: KernelResult<CommitResponse>,
-        post_commit_inputs: PostCommitInputs,
-        prepare_duration: Duration,
-        committer_duration: Duration,
-        compute_file_stats: impl FnOnce(&Self) -> KernelResult<Option<FileStatsDelta>>,
+        first_attempt: bool,
+        post_commit_inputs: PostCommitInputs<
+            impl FnOnce(&Self) -> KernelResult<Option<FileStatsDelta>>,
+        >,
     ) -> Result<CommitResult<STATE, MODE>> {
         match commit_response {
             Ok(CommitResponse::Committed { file_meta }) => {
-                let PostCommitInputs {
-                    commit_info,
-                    dm_changes,
-                    num_dv_updates,
-                    #[cfg(feature = "adaptive-metadata-in-dev")]
-                    checkpoint_action,
-                } = post_commit_inputs;
-                // TODO(#2717): the commit already succeeded atomically; the post-commit `?`
-                //              below must not fail the txn (and must not mislabel the metric).
-                let file_stats = compute_file_stats(&self)?;
-                self.record_commit_success_metrics(
-                    file_stats.as_ref(),
-                    num_dv_updates,
-                    prepare_duration,
-                    committer_duration,
-                );
-                let crc_delta = file_stats
-                    .map(|file_stats| self.build_crc_delta(file_stats, commit_info, dm_changes))
-                    .transpose()?;
-                Ok(CommitResult::Committed(self.into_committed(
-                    file_meta,
-                    crc_delta,
-                    #[cfg(feature = "adaptive-metadata-in-dev")]
-                    checkpoint_action,
-                )?))
+                self.committed_result(file_meta, post_commit_inputs)
             }
-            Ok(CommitResponse::Conflict { version }) => self.conflict_result(engine, version),
+            Ok(CommitResponse::Conflict { version }) => {
+                self.conflict_result(engine, version, first_attempt, post_commit_inputs)
+            }
             // TODO: we may want to be more or less selective about what is retryable (this is tied
             // to the idea of "what kind of Errors should write_json_file return?")
             Err(e) if matches!(e.without_backtrace(), KernelError::IOError(_)) => {
-                tracing::Span::current()
-                    .record("failure_reason", CommitFailureReason::RetryableIo.as_ref());
-                Ok(CommitResult::Retryable(self.into_retryable(e)))
+                Ok(self.retryable_result(e))
             }
             Err(e) => Err(e.into()),
         }
     }
 
-    /// Builds the result of a commit that conflicted at `version`, listing the winning commits.
-    /// An IO or object store listing error gives [`CommitResult::Retryable`]. Other listing errors
-    /// are returned unchanged.
+    /// Builds the result of a conflict at `version`, the version that the transaction attempted.
+    /// When the first winner is an earlier attempt of this transaction, the commit succeeded at
+    /// that version. Otherwise the result is a conflict that lists the winning commits.
+    ///
+    /// The committer may report a later version. The listing and the landed check use the
+    /// attempted version, and the reported version is only logged.
+    ///
+    /// A storage error gives [`CommitResult::Retryable`] with that error. Any other error from the
+    /// listing or the landed check gives [`KernelError::CommitOutcomeUnknown`].
     fn conflict_result(
         self,
         engine: &dyn Engine,
         version: Version,
+        first_attempt: bool,
+        post_commit_inputs: PostCommitInputs<
+            impl FnOnce(&Self) -> KernelResult<Option<FileStatsDelta>>,
+        >,
     ) -> Result<CommitResult<STATE, MODE>> {
-        // The listing and the view use the attempted version. A committer may report a later
-        // version, so the reported one is only logged.
         let attempted_version = self.get_commit_version();
         if version != attempted_version {
             tracing::warn!(
-                "Committer reported a conflict at {version}, the attempt targets {attempted_version}"
+                "Committer reported a conflict at {version}, the attempt targets \
+                 {attempted_version}"
             );
         }
-        match self.list_conflict_winners(engine, attempted_version) {
-            Ok(winners) => {
+        match self.list_conflict(engine, attempted_version, first_attempt) {
+            Ok(ConflictListing::Landed(file_meta)) => {
+                if self.commit_attempts.staged_after_first_attempt() {
+                    tracing::Span::current()
+                        .record("failure_reason", CommitFailureReason::Error.as_ref());
+                    return Err(KernelError::ambiguous_landed_attempt(attempted_version).into());
+                }
+                tracing::info!(
+                    "An earlier commit attempt landed at version {attempted_version}, returning \
+                     Committed"
+                );
+                self.committed_result(file_meta, post_commit_inputs)
+            }
+            Ok(ConflictListing::Lost(winners)) => {
                 tracing::Span::current()
                     .record("failure_reason", CommitFailureReason::Conflict.as_ref());
                 Ok(CommitResult::Conflicted(ConflictView::new(
@@ -1412,22 +1454,69 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
                 )))
             }
             Err(Error::Kernel(error)) if is_retryable_storage_error(&error) => {
-                tracing::Span::current()
-                    .record("failure_reason", CommitFailureReason::RetryableIo.as_ref());
-                Ok(CommitResult::Retryable(self.into_retryable(error)))
+                Ok(self.retryable_result(error))
             }
-            Err(error) => Err(error),
+            Err(error) => Err(KernelError::commit_outcome_unknown(attempted_version, error).into()),
         }
     }
 
-    /// Lists the winning commits of a conflict at `version`. Returns `None` when the committer
+    /// Records a retryable failure and returns the transaction in [`CommitResult::Retryable`].
+    fn retryable_result(self, error: KernelError) -> CommitResult<STATE, MODE> {
+        tracing::Span::current()
+            .record("failure_reason", CommitFailureReason::RetryableIo.as_ref());
+        CommitResult::Retryable(self.into_retryable(error))
+    }
+
+    /// Builds the result of a commit whose file landed at `file_meta`. File statistics are
+    /// computed only when the commit file is known to have landed. Without statistics, the result
+    /// contains maintenance counts but no post-commit snapshot.
+    fn committed_result(
+        self,
+        file_meta: FileMeta,
+        post_commit_inputs: PostCommitInputs<
+            impl FnOnce(&Self) -> KernelResult<Option<FileStatsDelta>>,
+        >,
+    ) -> Result<CommitResult<STATE, MODE>> {
+        let PostCommitInputs {
+            commit_info,
+            dm_changes,
+            num_dv_updates,
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            checkpoint_action,
+            prepare_duration,
+            committer_duration,
+            compute_file_stats,
+        } = post_commit_inputs;
+        // TODO(#2717): the commit already succeeded atomically; the post-commit `?`
+        //              below must not fail the txn (and must not mislabel the metric).
+        let file_stats = compute_file_stats(&self)?;
+        self.record_commit_success_metrics(
+            file_stats.as_ref(),
+            num_dv_updates,
+            prepare_duration,
+            committer_duration,
+        );
+        let crc_delta = file_stats
+            .map(|file_stats| self.build_crc_delta(file_stats, commit_info, dm_changes))
+            .transpose()?;
+        Ok(CommitResult::Committed(self.into_committed(
+            file_meta,
+            crc_delta,
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            checkpoint_action,
+        )?))
+    }
+
+    /// Lists the winning commits of a conflict at `version` and checks whether the first winner
+    /// is an earlier attempt of this transaction. The winners are `None` when the committer
     /// cannot list them. Winners that belong to another table or do not start at `version` are
     /// an error.
-    fn list_conflict_winners(
+    fn list_conflict(
         &self,
         engine: &dyn Engine,
         version: Version,
-    ) -> Result<Option<WinningCommits>> {
+        first_attempt: bool,
+    ) -> Result<ConflictListing> {
         let table_root = self.effective_table_config.table_root();
         let winners = match self
             .committer
@@ -1437,15 +1526,21 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             Err(Error::Kernel(error))
                 if matches!(error.without_backtrace(), KernelError::Unsupported(_)) =>
             {
-                tracing::debug!(
-                    "Kept the conflict at {version}: the committer can't list the winners: {error}"
-                );
-                return Ok(None);
+                tracing::debug!("Committer cannot list winning commits at {version}: {error}");
+                // Without the winners, a retry cannot tell whether an earlier attempt landed.
+                // The caller reports that as `CommitOutcomeUnknown`.
+                if first_attempt {
+                    return Ok(ConflictListing::Lost(None));
+                }
+                return Err(Error::Kernel(error));
             }
             Err(error) => return Err(error),
         };
         winners.validate_table_and_start_version(table_root, version)?;
-        Ok(Some(winners))
+        match find_landed_winner(engine, &winners, self.commit_attempts.txn_id())? {
+            Some(file_meta) => Ok(ConflictListing::Landed(file_meta)),
+            None => Ok(ConflictListing::Lost(Some(winners))),
+        }
     }
 
     fn record_commit_success_metrics(
@@ -1613,12 +1708,17 @@ pub struct PostCommitStats {
 /// error occurred, the result is Err(KernelError).
 ///
 /// The commit result can be one of the following:
-/// - [`CommitResult::Committed`]: the transaction was successfully committed. [PostCommitStats] and
-///   in the future a post-commit snapshot can be obtained from the committed transaction.
+/// - [`CommitResult::Committed`]: the transaction was successfully committed. This includes a retry
+///   whose earlier attempt landed. [PostCommitStats] and a post-commit snapshot can be obtained
+///   from the committed transaction.
 /// - [`CommitResult::Conflicted`]: another writer committed at the version this transaction tried
 ///   to commit. The [`ConflictView`] gives the conflict version and the winning commits.
-/// - [`CommitResult::Retryable`]: an IO (retryable) error occurred during the commit. This
-///   transaction can be retried without rebasing.
+/// - [`CommitResult::Retryable`]: an IO or storage error occurred during the commit, or during the
+///   check for an earlier attempt. This transaction can be retried without rebasing.
+///
+/// Any other failed check for an earlier attempt returns `Err` with
+/// [`KernelError::CommitOutcomeUnknown`]. The commit may have landed, so check the table before
+/// you write the changes again.
 #[derive(Debug)]
 #[must_use]
 #[non_exhaustive]
@@ -1713,9 +1813,12 @@ impl CommittedTransaction {
     }
 }
 
-/// A transaction that failed to commit due to a retryable error (e.g. IO error). The transaction
-/// can be recovered with `RetryableTransaction::transaction` and retried without rebasing. The
-/// associated error can be inspected via `RetryableTransaction::error`.
+/// A transaction that failed to commit due to a retryable IO or storage error. Retry this same
+/// transaction, from `RetryableTransaction::transaction`, so that Kernel can check whether an
+/// earlier attempt landed. Do not stage more changes before the retry. A change staged after the
+/// first commit call gives `KernelError::AmbiguousLandedAttempt` when that attempt landed. A retry
+/// whose check fails for another reason gives `KernelError::CommitOutcomeUnknown`. The associated
+/// error can be inspected via `RetryableTransaction::error`.
 #[derive(Debug)]
 pub struct RetryableTransaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     /// The transaction that failed to commit due to a retryable error.
@@ -1724,7 +1827,7 @@ pub struct RetryableTransaction<STATE = UpdateTable, MODE: ExecutionMode = Imper
     pub error: KernelError,
 }
 
-/// Whether a listing error is a storage failure that a retry can resolve.
+/// Whether a listing or landed-check error is a storage failure that a retry can resolve.
 fn is_retryable_storage_error(error: &KernelError) -> bool {
     match error.without_backtrace() {
         KernelError::IOError(_) => true,
@@ -3316,10 +3419,10 @@ mod tests {
 
     #[test]
     fn test_blind_append_sets_commit_info_flag() -> KernelResult<()> {
-        let commit_info = CommitInfo::new(1, None, None, None, true);
+        let commit_info = CommitInfo::new(1, None, None, None, true, None);
         assert_eq!(commit_info.is_blind_append, Some(true));
 
-        let commit_info_false = CommitInfo::new(1, None, None, None, false);
+        let commit_info_false = CommitInfo::new(1, None, None, None, false, None);
         assert_eq!(commit_info_false.is_blind_append, None);
         Ok(())
     }
@@ -3873,27 +3976,24 @@ mod tests {
         let (engine, txn, _tempdir) =
             create_existing_table_txn_in_mode(&helper, true, |builder| builder)?;
         let nonfile = txn.prepare_nonfile_actions(engine.as_ref())?;
+        let computed = Cell::new(false);
         let post_commit_inputs = PostCommitInputs {
             commit_info: nonfile.kernel_commit_info,
             dm_changes: vec![],
             num_dv_updates: 0,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             checkpoint_action: None,
-        };
-        let computed = Cell::new(false);
-
-        // WHEN: The response is translated with a file-statistics computation available.
-        let result = txn.translate_commit_result(
-            engine.as_ref(),
-            response,
-            post_commit_inputs,
-            Duration::ZERO,
-            Duration::ZERO,
-            |_| {
+            prepare_duration: Duration::ZERO,
+            committer_duration: Duration::ZERO,
+            compute_file_stats: |_: &Transaction<_, _>| {
                 computed.set(true);
                 Ok(Some(FileStatsDelta::default()))
             },
-        );
+        };
+
+        // WHEN: The response is translated with a file-statistics computation available.
+        let result =
+            txn.translate_commit_result(engine.as_ref(), response, true, post_commit_inputs);
 
         // THEN: Recoverable and terminal failures perform no post-commit statistics work.
         assert!(!matches!(result, Ok(CommitResult::Committed(_))));

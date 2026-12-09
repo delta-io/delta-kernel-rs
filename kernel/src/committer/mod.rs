@@ -99,11 +99,18 @@ pub trait Committer: Send {
     /// Fetches accepted commits starting at a confirmed conflict's rejected version.
     ///
     /// Return nonempty, ascending, contiguous individual commits through an observed latest
-    /// version. Catalog implementations must combine published files with ratified catalog
-    /// commits, excluding unratified proposals. Missing history is an error, including history
-    /// covered only by a checkpoint. This call does not submit or retry a commit.
+    /// version. Return only ratified commits. Kernel checks the first winning commit for a landed
+    /// attempt of the retried transaction. An unratified file of that transaction would then
+    /// give `Committed` for a commit that the catalog did not accept.
+    /// Missing history is an error, including history covered only by a checkpoint. This call
+    /// does not submit or retry a commit.
     ///
-    /// The default implementation returns [`KernelError::Unsupported`].
+    /// A committer that can report a conflict for its own write, for example after a retried
+    /// conditional put, must implement this method. Without it, a retry that gets a conflict
+    /// fails with [`KernelError::CommitOutcomeUnknown`], because Kernel cannot check for a landed
+    /// attempt. The `into_next_attempt` method of [`crate::transaction::ConflictView`] returns
+    /// [`KernelError::Unsupported`] when the winners are unknown. The default implementation
+    /// returns [`KernelError::Unsupported`].
     fn get_winning_commits(
         &self,
         _engine: &dyn Engine,

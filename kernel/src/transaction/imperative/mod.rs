@@ -60,9 +60,11 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
     /// Consume the transaction and commit it to the table. The result is a result of
     /// [CommitResult] with the following semantics:
     /// - Ok(CommitResult) for success, a conflict, or a retryable IO error. A conflict gives a
-    ///   [ConflictView] with the winning commits when the committer can list them. A retryable
-    ///   error gives the transaction.
-    /// - Err(KernelError) indicates a non-retryable error (e.g. logic/validation error).
+    ///   [`ConflictView`](crate::transaction::ConflictView) with the winning commits when the
+    ///   committer can list them. A retryable error gives the transaction. A retry whose earlier
+    ///   attempt landed returns `Committed`.
+    /// - Err(KernelError) indicates a non-retryable error (e.g. logic/validation error). Staging a
+    ///   change after the first commit call gives an error when an earlier attempt landed.
     ///
     /// `ALTER TABLE` returns a validation error if any data-file batches or manifest writes are
     /// staged. Empty or fully unselected data-file batches are also rejected.
@@ -90,8 +92,9 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
         ),
         err
     )]
-    pub fn commit(self, engine: &dyn Engine) -> Result<CommitResult<STATE>> {
+    pub fn commit(mut self, engine: &dyn Engine) -> Result<CommitResult<STATE>> {
         let commit_start = Instant::now();
+        let first_attempt = self.commit_attempts.start_attempt();
 
         // === Pre-commit validation ===
         self.validate_operation_compatibility()?;
@@ -139,15 +142,11 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
             num_dv_updates: self.staged_data_changes.num_dv_updates as u64,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             checkpoint_action,
-        };
-        self.translate_commit_result(
-            engine,
-            commit_response,
-            post_commit_inputs,
             prepare_duration,
             committer_duration,
-            Self::compute_file_stats,
-        )
+            compute_file_stats: Self::compute_file_stats,
+        };
+        self.translate_commit_result(engine, commit_response, first_attempt, post_commit_inputs)
     }
 
     /// Set the content of the commitInfo action for this transaction. Note that kernel will
@@ -175,6 +174,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
         engine_commit_info: Box<dyn EngineData>,
         commit_info_schema: SchemaRef,
     ) -> Self {
+        self.commit_attempts.record_staging();
         self.engine_commit_info = Some((engine_commit_info.into(), commit_info_schema));
         self
     }
@@ -186,6 +186,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
     /// The base schema and supported optional columns for `add_metadata` are described by
     /// [`Transaction::add_files_schema`].
     pub fn add_files(&mut self, add_metadata: Box<dyn EngineData>) {
+        self.commit_attempts.record_staging();
         self.staged_data_changes
             .add_files_metadata
             .push(add_metadata.into());

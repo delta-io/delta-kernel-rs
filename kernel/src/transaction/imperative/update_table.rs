@@ -85,6 +85,7 @@ impl Transaction<UpdateTable, Imperative> {
     /// # }
     /// ```
     pub fn remove_files(&mut self, remove_metadata: FilteredEngineData) {
+        self.commit_attempts.record_staging();
         self.staged_data_changes
             .remove_files_metadata
             .push(remove_metadata.into());
@@ -240,6 +241,7 @@ impl Transaction<UpdateTable, Imperative> {
             ))));
         }
 
+        self.commit_attempts.record_staging();
         self.staged_data_changes
             .dv_matched_files
             .extend(matched_files.into_iter().map(Arc::new));
