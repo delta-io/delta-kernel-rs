@@ -124,6 +124,7 @@ async fn try_main() -> delta_kernel::Result<()> {
                 println!("✗ Failed to commit, retrying... retryable error: {error}");
                 transaction
             }
+            _ => return Err(KernelError::generic("unknown commit result").into()),
         };
         retries += 1;
     };

@@ -304,6 +304,7 @@ match txn.commit(&engine)? {
         // Transient I/O error. Safe to retry.
         println!("Retryable error: {}", retry.error);
     }
+    _ => return Err(KernelError::generic("unknown commit result").into()),
 }
 ```
 

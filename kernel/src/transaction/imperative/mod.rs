@@ -59,8 +59,9 @@ struct CommitBatches {
 impl<STATE: 'static> Transaction<STATE, Imperative> {
     /// Consume the transaction and commit it to the table. The result is a result of
     /// [CommitResult] with the following semantics:
-    /// - Ok(CommitResult) for either success or a recoverable error (includes the failed
-    ///   transaction in case of a conflict so the user can retry, etc.)
+    /// - Ok(CommitResult) for success, a conflict, or a retryable IO error. A conflict gives a
+    ///   [ConflictView] with the winning commits when the committer can list them. A retryable
+    ///   error gives the transaction.
     /// - Err(KernelError) indicates a non-retryable error (e.g. logic/validation error).
     ///
     /// `ALTER TABLE` returns a validation error if any data-file batches or manifest writes are
@@ -140,6 +141,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
             checkpoint_action,
         };
         self.translate_commit_result(
+            engine,
             commit_response,
             post_commit_inputs,
             prepare_duration,

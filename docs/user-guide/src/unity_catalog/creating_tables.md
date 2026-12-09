@@ -106,6 +106,7 @@ let post_commit_snapshot = match create_txn.commit(&engine)? {
     CommitResult::Retryable(_) => {
         return Err("version 0 commit failed with a transient error; retry".into());
     }
+    _ => return Err(KernelError::generic("unknown commit result").into()),
 };
 ```
 

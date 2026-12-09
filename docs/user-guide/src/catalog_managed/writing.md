@@ -146,6 +146,7 @@ match commit_result {
         // variants; return other error kinds as-is rather than disguising
         // them as IOError to force retry.
     }
+    _ => return Err(KernelError::generic("unknown commit result").into()),
 }
 ```
 

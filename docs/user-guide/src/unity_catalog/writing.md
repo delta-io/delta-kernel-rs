@@ -143,6 +143,7 @@ match txn.commit(&engine)? {
         // Transient I/O or server error after the UC HTTP client's own retry
         // budget was exhausted. Retry the commit from scratch.
     }
+    _ => return Err("unexpected commit result".into()),
 }
 ```
 
@@ -327,6 +328,7 @@ match txn.commit(&engine)? {
     }
     CommitResult::Conflicted(_) => { /* rebase and retry */ }
     CommitResult::Retryable(_) => { /* retry the commit */ }
+    _ => panic!("unexpected commit result"),
 }
 ```
 
