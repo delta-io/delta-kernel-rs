@@ -2,7 +2,7 @@ use delta_kernel_derive::internal_api;
 use itertools::Itertools;
 use url::Url;
 
-use super::{CommitRange, ListedCommit, check_commit_files};
+use super::CommitRange;
 use crate::log_segment::{
     validate_catalog_managed_log_tail, validate_commit_file_types,
     validate_commit_files_contiguous, validate_commit_files_sorted,
@@ -99,9 +99,11 @@ impl CommitRangeBuilder {
     /// Enable or disable build-time commit range validation. Defaults to `true`.
     ///
     /// When `true`, [`Self::build`] requires the requested start version to be present and the
-    /// listed commits to be contiguous. When `false`, [`Self::build`] materializes whatever
-    /// commits are listed in the range without validating the start version, contiguity, or
-    /// end version. Disabling validation is only supported for path-based builders
+    /// listed commits to be contiguous. When `false`, [`Self::build`] resolves range bounds
+    /// without validating the start version, contiguity, or end version. The resulting range
+    /// exposes its bounds and table root but does not support commit action reads. Use
+    /// `into_commit_files` to iterate raw files; it requires validation to be disabled explicitly.
+    /// Disabling validation is only supported for path-based builders
     /// ([`CommitRange::builder_for`]) with ascending ordering.
     #[internal_api]
     #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
@@ -138,8 +140,11 @@ impl CommitRangeBuilder {
     /// - [`KernelError::EmptyLog`] if no commit is available in the requested range.
     /// - [`KernelError::CommitRange`] if the resolved version range is invalid (start > end).
     ///
-    /// Disabling validation allows empty and reversed ranges; the resulting range cannot read
-    /// commit actions.
+    /// With validation disabled, the range can be used to inspect its bounds and table root, but
+    /// cannot read commit actions. The end is the explicit end version, or the maximum catalog
+    /// version if supplied; otherwise it is the last listed commit version, or the start version
+    /// if no commits are listed. Empty and reversed ranges are allowed. Use
+    /// `into_commit_files` to enumerate raw files instead.
     pub fn build(self, engine: &dyn Engine) -> KernelResult<CommitRange> {
         self.validate_supported_modes()?;
 
@@ -208,7 +213,10 @@ impl CommitRangeBuilder {
     /// with commit range validation disabled. Unlike [`Self::build`], this does not collect a range
     /// or pin the latest observed version before returning. Use [`Self::with_end_version`] for
     /// a fixed upper bound. Listing errors and proven gaps are reported as the iterator
-    /// advances; it ends after the first error. Dropping it early drops the underlying listing.
+    /// advances; it ends after the first error. Unlike a validated build, listing exhaustion does
+    /// not prove a missing start or end version, and empty or reversed ranges are accepted.
+    /// Explicitly disabling validation makes this difference a caller choice. Dropping the
+    /// iterator early drops the underlying listing.
     ///
     /// Kernel does not buffer discovered files across calls. The storage handler may buffer or
     /// sort the listing, and an explicitly supplied catalog tail is held by the iterator.
@@ -457,6 +465,45 @@ pub enum CommitOrdering {
     DescendingOrder,
 }
 
+/// The first commit beyond a requested end can prove a gap, but must never be yielded.
+enum ListedCommit {
+    File(ParsedLogPath),
+    BeyondEnd(Version),
+}
+
+/// Check both files and gap evidence before discarding the latter. A prefix ending at storage
+/// exhaustion is valid: only an observed commit can prove a missing version.
+#[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+fn check_commit_files(
+    files: impl KernelResultIterator<ListedCommit>,
+    start: Version,
+    fail_on_data_loss: bool,
+) -> impl KernelResultIterator<ParsedLogPath> {
+    let mut expected = Some(start);
+    let mut check_entry = move |entry| -> KernelResult<Option<ParsedLogPath>> {
+        let (version, file) = match entry {
+            ListedCommit::File(file) => (file.version, Some(file)),
+            ListedCommit::BeyondEnd(version) => (version, None),
+        };
+        if fail_on_data_loss && let Some(missing) = expected.filter(|v| *v != version) {
+            return Err(if missing == start {
+                KernelError::StartVersionNotFound {
+                    requested: start,
+                    earliest: version,
+                }
+            } else {
+                KernelError::MissingVersion(missing)
+            });
+        }
+        expected = version.checked_add(1);
+        Ok(file)
+    };
+    files
+        .map_while(move |entry| entry.and_then(&mut check_entry).transpose())
+        .take_while_inclusive(KernelResult::is_ok)
+        .fuse()
+}
+
 struct ResolvedCommitFiles {
     commit_files: Vec<ParsedLogPath>,
     end_version: Version,
@@ -678,6 +725,35 @@ mod tests {
 
         assert!(range.commit_files.is_empty());
         assert_eq!(range.end_version(), range.start_version());
+    }
+
+    #[rstest::rstest]
+    #[case::probe_excluded(Some(7), &[5, 6], 7)]
+    #[case::unbounded_uses_last(None, &[5, 6, 8], 8)]
+    #[tokio::test]
+    async fn relaxed_build_resolves_files_and_end(
+        #[case] end: Option<Version>,
+        #[case] expected_versions: &[Version],
+        #[case] expected_end: Version,
+    ) {
+        // GIVEN: a log with a gap at v7 and a later commit at v8.
+        let (engine, table_root) =
+            crate::commit_range::tests::engine_with_commits(&[(5, ""), (6, ""), (8, "")]).await;
+
+        // WHEN: build a range without validating its completeness.
+        let range = CommitRange::builder_for(table_root, 5)
+            .with_commit_range_validation(false)
+            .fold_with(end, CommitRangeBuilder::with_end_version)
+            .build(engine.as_ref())
+            .unwrap();
+
+        // THEN: commits beyond the bound are excluded and the end follows the configured bound
+        // or the last listed commit.
+        let versions: Vec<_> = range.commit_files.iter().map(|file| file.version).collect();
+        assert_eq!(versions, expected_versions);
+        assert_eq!(range.start_version(), 5);
+        assert_eq!(range.end_version(), expected_end);
+        assert_eq!(range.table_root().as_str(), table_root);
     }
 
     #[rstest::rstest]
@@ -926,6 +1002,7 @@ mod tests {
         #[case] max_catalog: Option<Version>,
         #[case] expected_bound: Version,
     ) {
+        // GIVEN: storage holds v8 past start v7 and the handler checks the listing bound.
         let table_root = dv_small_table_root();
         let path = delta_path_for_version(8, "json");
         let engine = DelegatingEngine::new(Arc::new(SyncEngine::new())).with_storage_handler(
@@ -939,12 +1016,15 @@ mod tests {
                 ..Default::default()
             }),
         );
+        // WHEN: open a relaxed listing with a reversed or absent end.
         let builder = CommitRange::builder_for(&table_root, 7)
             .with_commit_range_validation(false)
             .with_fail_on_data_loss(false)
             .fold_with(end, CommitRangeBuilder::with_end_version)
             .fold_with(max_catalog, CommitRangeBuilder::with_max_catalog_version);
         let mut files = builder.into_commit_files(&engine).unwrap();
+
+        // THEN: a reversed range yields nothing; an unbounded range yields v8.
         if end.is_some() {
             assert!(files.next().is_none());
         } else {

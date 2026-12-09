@@ -80,7 +80,6 @@ use std::sync::Arc;
 
 pub use actions::{CommitAction, DeltaAction};
 pub use builder::{CommitOrdering, CommitRangeBuilder};
-use itertools::Itertools;
 #[cfg(feature = "declarative-cdf-in-dev")]
 pub use schema_changes::SchemaChange;
 #[cfg(feature = "declarative-cdf-in-dev")]
@@ -99,7 +98,7 @@ use crate::table_configuration::TableConfiguration;
 use crate::table_features::Operation;
 use crate::transforms::{SchemaTransform, transform_output_type};
 use crate::utils::require;
-use crate::{Engine, Error, KernelError, KernelResult, KernelResultIterator, Result, Version};
+use crate::{Engine, Error, KernelError, KernelResult, Result, Version};
 
 /// A range of Delta commits, holding resolved `[start_version, end_version]` bounds plus the
 /// materialized commit-file pointers in `commit_files`.
@@ -256,45 +255,6 @@ impl CommitRange {
         }
         table_config.ensure_operation_supported(Operation::Scan)
     }
-}
-
-/// The first commit beyond a requested end can prove a gap, but must never be yielded.
-enum ListedCommit {
-    File(ParsedLogPath),
-    BeyondEnd(Version),
-}
-
-/// Check both files and gap evidence before discarding the latter. A prefix ending at storage
-/// exhaustion is valid: only an observed commit can prove a missing version.
-#[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
-fn check_commit_files(
-    files: impl KernelResultIterator<ListedCommit>,
-    start: Version,
-    fail_on_data_loss: bool,
-) -> impl KernelResultIterator<ParsedLogPath> {
-    let mut expected = Some(start);
-    let mut check_entry = move |entry| -> KernelResult<Option<ParsedLogPath>> {
-        let (version, file) = match entry {
-            ListedCommit::File(file) => (file.version, Some(file)),
-            ListedCommit::BeyondEnd(version) => (version, None),
-        };
-        if fail_on_data_loss && let Some(missing) = expected.filter(|v| *v != version) {
-            return Err(if missing == start {
-                KernelError::StartVersionNotFound {
-                    requested: start,
-                    earliest: version,
-                }
-            } else {
-                KernelError::MissingVersion(missing)
-            });
-        }
-        expected = version.checked_add(1);
-        Ok(file)
-    };
-    files
-        .map_while(move |entry| entry.and_then(&mut check_entry).transpose())
-        .take_while_inclusive(KernelResult::is_ok)
-        .fuse()
 }
 
 /// Iterator yielded by [`CommitRange::commits`]. Holds the iterator's accumulated
@@ -1437,6 +1397,7 @@ mod tests {
         #[case] validation: bool,
         #[case] ordering: CommitOrdering,
     ) {
+        // GIVEN: a two-commit range with the requested ordering and validation mode.
         let (engine, table_root) =
             engine_with_commits(&[(0, VALID_PROTOCOL_LINE), (1, VALID_PROTOCOL_LINE)]).await;
         let range = CommitRange::builder_for(table_root, 0)
@@ -1444,7 +1405,10 @@ mod tests {
             .with_commit_range_validation(validation)
             .build(engine.as_ref())
             .unwrap();
+        // WHEN: request commit actions from the range.
         let commits = range.commits(engine, None, &[DeltaAction::Protocol]);
+
+        // THEN: validated ranges return actions in order; relaxed ranges reject action reads.
         if validation {
             let versions: Vec<_> = commits.unwrap().map(|c| c.unwrap().version()).collect();
             let expected = if ordering == CommitOrdering::AscendingOrder {

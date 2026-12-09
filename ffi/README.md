@@ -22,11 +22,10 @@ connectors against the regenerated headers and update their calls together with 
 
 ## Listing commit files
 
-The C ABI no longer exposes `commit_range_commit_files` on a built range. To list files,
-create a path-based builder, disable validation with
-`commit_range_builder_with_commit_range_validation(builder, false)`, and consume it with
-`commit_range_builder_into_commit_files`. Advance and free the returned iterator with
-`commit_range_commit_files_next` and `free_commit_files_iter`. Update connector calls and rebuild against the regenerated headers.
+To list commit files in ascending order, create a path-based builder, disable validation with
+`commit_range_builder_with_commit_range_validation(builder, false)`, and pass the builder to
+`commit_range_builder_into_commit_files`. Advance the iterator with `commit_range_commit_files_next`.
+Release it with `free_commit_files_iter`, including when you stop early.
 
 ## Building an update transaction
 
