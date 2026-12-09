@@ -13,6 +13,8 @@ Before reading this page, make sure you understand
 Use **ALTER TABLE** for a standalone, metadata-only change. For example, you can add a nullable
 column or set table properties without writing or removing data files.
 `UpdateTableOperation::AlterTable` records `ALTER TABLE` as the operation.
+When every edit adds a column, choose `UpdateTableOperation::AddColumns` to record `ADD COLUMNS`
+in table history. Pass `false` for `data_change`.
 
 Use **SCHEMA EVOLUTION** to change the schema while writing or rewriting data files in the same
 transaction. For example, you can add a nullable column and append rows containing values for that
@@ -23,7 +25,7 @@ Pass it explicitly when you construct the builder. The table shows typical workf
 
 | Transaction Component | ALTER TABLE | SCHEMA EVOLUTION |
 |--------|------------------------|---------------------------------|
-| Operation | `UpdateTableOperation::AlterTable` | The data operation, such as `UpdateTableOperation::Write` |
+| Operation | `AddColumns` for column additions, or `AlterTable` for general edits | The data operation, such as `UpdateTableOperation::Write` |
 | Schema or property changes | At least one required | Optional, queued alongside the data operation |
 | Data-file changes | None staged | Staged on the built transaction |
 | `data_change` constructor argument | `false` | `true` if records change; `false` otherwise |
@@ -53,7 +55,7 @@ STRING` with rows for Alice, Bob, and Carol, and you want to add a `country`
 column. The flow is:
 
 1. Load a `Snapshot` of the table.
-2. Call `snapshot.update_table(UpdateTableOperation::AlterTable, "my-app/1.0", false)` to get an
+2. Call `snapshot.update_table(UpdateTableOperation::AddColumns, "my-app/1.0", false)` to get an
    `UpdateTableTransactionBuilder`.
 3. Call `add_column()` with the new field.
 4. Call `build()` to produce a `Transaction`.
@@ -76,7 +78,7 @@ let snapshot = Snapshot::builder_for(url).build(&engine)?;
 
 // 2. Build and commit an alter-table transaction that adds a new column.
 let result = snapshot
-    .update_table(UpdateTableOperation::AlterTable, "my-app/1.0", /* data_change */ false)
+    .update_table(UpdateTableOperation::AddColumns, "my-app/1.0", /* data_change */ false)
     .add_column(StructField::nullable("country", DataType::STRING))
     .build(&engine, Box::new(FileSystemCommitter::new()))?
     .commit(&engine)?;
@@ -125,16 +127,15 @@ validated as a whole before the commit is constructed:
 
 ```rust,ignore
 let result = snapshot
-    .update_table(UpdateTableOperation::AlterTable, "my-app/1.0", /* data_change */ false)
+    .update_table(UpdateTableOperation::AddColumns, "my-app/1.0", /* data_change */ false)
     .add_column(StructField::nullable("country", DataType::STRING))
     .add_column(StructField::nullable("postal_code", DataType::STRING))
     .build(&engine, Box::new(FileSystemCommitter::new()))?
     .commit(&engine)?;
 ```
 
-Building an `UpdateTableOperation::AlterTable` transaction without a schema operation or property
-update returns an error. The unified builder performs this check at runtime because other
-operations may combine schema evolution with data-file actions.
+`AddColumns` requires at least one call to `add_column()` or `add_column_at()`. To include a
+different schema edit or a table property in the same commit, choose `AlterTable`.
 
 ## Setting table properties
 

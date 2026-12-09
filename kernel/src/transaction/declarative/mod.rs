@@ -109,6 +109,7 @@ impl<S> Transaction<S, Declarative> {
 
         // === Result translation ===
         let post_commit_inputs = PostCommitInputs {
+            commit_version,
             commit_info: kernel_commit_info,
             dm_changes,
             num_dv_updates: 0,

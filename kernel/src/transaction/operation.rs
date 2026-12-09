@@ -25,10 +25,14 @@ pub enum UpdateTableOperation {
     /// batches or manifest writes, including empty or fully unselected data-file batches. See the
     /// builder's [schema-change workflows](super::UpdateTableTransactionBuilder#schema-changes).
     ///
-    /// Writes `commitInfo.operation = "ALTER TABLE"` for every kind of change. Delta Spark records
-    /// finer-grained names (`ADD COLUMNS`, `SET TBLPROPERTIES`, and so on) that Kernel does not
-    /// emit.
+    /// Records `ALTER TABLE` in history. Use [`Self::AddColumns`] for a standalone column add.
     AlterTable,
+    /// Adds one or more nullable columns and records `ADD COLUMNS` in history.
+    ///
+    /// Use `data_change = false`. Each schema edit must add a column. The transaction rejects
+    /// other table changes and staged files. Supply column details with the builder's
+    /// [`with_operation_parameters`](super::UpdateTableTransactionBuilder::with_operation_parameters).
+    AddColumns,
     /// A row deletion.
     Delete,
     /// A row update.
@@ -66,6 +70,7 @@ impl UpdateTableOperation {
             Self::Write => "WRITE",
             Self::StreamingUpdate => "STREAMING UPDATE",
             Self::AlterTable => "ALTER TABLE",
+            Self::AddColumns => "ADD COLUMNS",
             Self::Delete => "DELETE",
             Self::Update => "UPDATE",
             Self::Merge => "MERGE",
@@ -73,6 +78,10 @@ impl UpdateTableOperation {
             Self::Reorg => "REORG",
             Self::Custom(operation) => operation,
         }
+    }
+
+    pub(crate) fn is_schema_only(&self) -> bool {
+        matches!(self, Self::AlterTable | Self::AddColumns)
     }
 
     pub(crate) fn is_incremental_safe(&self) -> bool {
@@ -174,6 +183,7 @@ mod tests {
                 true,
             ),
             ("ALTER TABLE", UpdateTableOperation::AlterTable, false),
+            ("ADD COLUMNS", UpdateTableOperation::AddColumns, true),
             ("DELETE", UpdateTableOperation::Delete, true),
             ("UPDATE", UpdateTableOperation::Update, true),
             ("MERGE", UpdateTableOperation::Merge, true),
