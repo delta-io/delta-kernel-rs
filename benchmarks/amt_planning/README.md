@@ -29,8 +29,9 @@ and the generator's knobs (`AMT_BENCH_GRID`, `AMT_BENCH_ONLY`, `AMT_BENCH_ROOT`)
    ```
 
    Every run starts with a correctness gate that loads both tables of each fixture and checks
-   each query's selected file set against `fixture.json` and across formats; queries that fail
-   are skipped for both formats and listed at the end of the run.
+   each query's selected file set against `fixture.json` and across formats. A fixture whose
+   tables fail to load or disagree on the version is dropped, queries that fail are skipped for
+   both formats, and every failure is listed at the end of the run.
 
 3. Diagnostics (`AMT_BENCH_DIAG=1`): an untimed pass that writes
    `<root>/report/diagnostics.csv` and prints a summary table.
@@ -38,10 +39,11 @@ and the generator's knobs (`AMT_BENCH_GRID`, `AMT_BENCH_ONLY`, `AMT_BENCH_ROOT`)
 4. Profile one case (samply; line tables give file:line without full debug info):
 
    ```bash
-   CARGO_PROFILE_BENCH_DEBUG=line-tables-only cargo bench -p delta_kernel \
-     --features adaptive-metadata-in-dev --bench amt_planning --no-run
+   BENCH=$(CARGO_PROFILE_BENCH_DEBUG=line-tables-only cargo bench -p delta_kernel \
+     --features adaptive-metadata-in-dev --bench amt_planning --no-run --message-format=json \
+     | jq -r 'select(.executable and .target.name=="amt_planning") | .executable')
    samply record --save-only -o profile.json.gz -- \
-     target/release/build/delta_kernel/*/out/amt_planning-* --bench --profile-time 20 \
+     "$BENCH" --bench --profile-time 20 \
      'tpcds/store_sales/100000/w23/leaf256/tail0/clustered/amt/scan_warm/date_range'
    ```
 
@@ -55,7 +57,7 @@ and the generator's knobs (`AMT_BENCH_GRID`, `AMT_BENCH_ONLY`, `AMT_BENCH_ROOT`)
    ```
 
    `profile_stats.py` post-symbolicates the profiled binary with `atos` (caching address ->
-   symbol across runs) and weights samples by `threadCPUDelta`, so idle threads contribute
+   symbol per binary build across runs) and weights samples by `threadCPUDelta`, so idle threads contribute
    nothing. System-library frames print as `lib+0xoffset`. The `--collapsed` output feeds
    `inferno-flamegraph`.
 
@@ -64,7 +66,8 @@ and the generator's knobs (`AMT_BENCH_GRID`, `AMT_BENCH_ONLY`, `AMT_BENCH_ROOT`)
 `report.py` (PEP 723: `uv run benchmarks/amt_planning/report.py`) builds
 `target/amt-planning/report/` from criterion results and `diagnostics.csv`: AMT/classic
 median-ratio heatmaps per grid (files x stat-cols and files x files-per-leaf, clustered,
-tail0), per-shape bar charts with 95% CI, phase breakdowns, and `summary.md`. Optional
+tail0), per-shape bar charts with 95% CI, phase breakdowns, and `summary.md`. It reports one
+criterion group, `--group tpcds` (default) or `--group tpcds-predicate-stats`. Optional
 `--run-a <dir> --run-b <dir>` add a run-to-run variance section; save criterion copies between
 runs (`cp -r target/criterion target/amt-planning/report/criterion_run<N>`) to use it.
 

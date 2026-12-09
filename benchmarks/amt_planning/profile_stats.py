@@ -15,6 +15,7 @@ profile in the Firefox Profiler (https://profiler.firefox.com) for a ready-made 
 import argparse
 import gzip
 import json
+import os
 import re
 import subprocess
 import sys
@@ -143,6 +144,33 @@ def _atos_batch(binary, load_addr, addrs):
     return out
 
 
+def binary_identity(lib, path):
+    """A cache key that changes when the binary is rebuilt: the profile's code or breakpad id,
+    else the path plus its modification time."""
+    for field in ("codeId", "breakpadId"):
+        if lib.get(field):
+            return f"{field}:{lib[field]}"
+    try:
+        return f"{path}:{os.stat(path).st_mtime_ns}"
+    except OSError:
+        return f"{path}:unknown"
+
+
+def load_symbol_cache(cache_path):
+    """{binary identity: {address: symbol}}; anything else (e.g. an older flat cache) is
+    dropped."""
+    if not cache_path or not cache_path.exists():
+        return {}
+    try:
+        cache = json.loads(cache_path.read_text())
+    except ValueError:
+        return {}
+    if not isinstance(cache, dict):
+        return {}
+    return {ident: {int(a): sym for a, sym in entries.items()}
+            for ident, entries in cache.items() if isinstance(entries, dict)}
+
+
 def symbolicate(profile, cache_path=None):
     """Rewrites frame names in place using atos for the profiled binary.
 
@@ -177,28 +205,26 @@ def symbolicate(profile, cache_path=None):
                 per_lib_addrs.setdefault(entry[0], set()).add(entry[1])
         thread_frames.append((thread, frame_lib))
 
-    # One atos pass per unique address of the profiled binary, with a cross-run cache.
-    cache = {}
+    # One atos pass per unique address of the profiled binary, with a cross-run cache keyed by
+    # binary identity so a rebuild never reuses stale symbols.
     cache_path = Path(cache_path) if cache_path else None
-    if cache_path and cache_path.exists():
-        try:
-            cache = {int(k): v for k, v in json.loads(cache_path.read_text()).items()}
-        except ValueError:
-            cache = {}
-    resolved = dict(cache)
+    cache = load_symbol_cache(cache_path)
+    resolved = {}  # profiled lib name -> {vmaddr: symbol}
     for lib_name, addrs in per_lib_addrs.items():
         lib = by_name.get(lib_name)
         path = lib and (lib.get("debugPath") or lib.get("path"))
         if not path or not lib_name.startswith("amt_planning"):
             continue  # only the profiled binary; system libs keep raw names
-        missing = sorted(a + TEXT_VMADDR for a in addrs if (a + TEXT_VMADDR) not in resolved)
+        known = cache.setdefault(binary_identity(lib, path), {})
+        missing = sorted(a + TEXT_VMADDR for a in addrs if (a + TEXT_VMADDR) not in known)
         if missing:
-            found = _atos_batch(path, TEXT_VMADDR, missing)
-            resolved.update(found)
+            known.update(_atos_batch(path, TEXT_VMADDR, missing))
             if cache_path:
-                cache.update({str(k): v for k, v in found.items()})
                 cache_path.parent.mkdir(parents=True, exist_ok=True)
-                cache_path.write_text(json.dumps(cache))
+                cache_path.write_text(json.dumps(
+                    {ident: {str(a): sym for a, sym in entries.items()}
+                     for ident, entries in cache.items()}))
+        resolved[lib_name] = known
 
     for thread, frame_lib in thread_frames:
         strings = thread_strings(thread)
@@ -216,7 +242,7 @@ def symbolicate(profile, cache_path=None):
             lib_name, addr = entry
             if slot in new_strings:
                 continue
-            sym = resolved.get(addr + TEXT_VMADDR)
+            sym = resolved.get(lib_name, {}).get(addr + TEXT_VMADDR)
             if sym is None:
                 sym = f"{lib_name}+0x{addr:x}"
             new_strings[slot] = sym
@@ -271,7 +297,8 @@ def aggregate_thread(thread, interval_ms, want_collapsed=False):
 
     stack_frame = stack_table["frame"]
     stack_prefix = stack_table["prefix"]
-    stack_key = [key(f) for f in stack_frame]
+    frame_func = frame_table["func"]
+    stack_key = [key(frame_func[f]) for f in stack_frame]
 
     # 1) Aggregate sample weights per stack index.
     weight_by_stack = {}
@@ -347,10 +374,8 @@ def main():
     ap.add_argument("--no-symbolicate", action="store_true",
                     help="skip atos post-symbolication of the profiled binary's frames")
     ap.add_argument("--symbol-cache", default=None,
-                    help="json file caching address -> symbol across runs")
+                    help="json file caching binary identity -> address -> symbol across runs")
     args = ap.parse_args()
-
-    import time
 
     t0 = time.time()
     profile = load(args.profile)

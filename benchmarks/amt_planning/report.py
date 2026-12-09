@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["pandas", "matplotlib"]
+# dependencies = ["pandas", "matplotlib", "tabulate"]
 # ///
 """Builds the AMT-vs-classic planning report from criterion results and diagnostics.
 
 Reads:
-  <criterion>/tpcds/*/new/{benchmark.json,estimates.json}   (default: target/criterion)
+  <criterion>/<group>/*/new/{benchmark.json,estimates.json} (default: target/criterion, group tpcds)
   <diag>/diagnostics.csv                                    (default: target/amt-planning/report/diagnostics.csv)
 
 Writes into <out> (default: target/amt-planning/report/):
@@ -17,7 +17,8 @@ Writes into <out> (default: target/amt-planning/report/):
   summary.md                           tables, headline numbers, metadata
 
 Run:  uv run benchmarks/amt_planning/report.py
-      (optional: --criterion <dir> --run-a <dir> --run-b <dir> for a variance section)
+      (optional: --criterion <dir>, --group tpcds-predicate-stats for the predicate-stats mode,
+       --run-a <dir> --run-b <dir> for a variance section)
 """
 
 import argparse
@@ -52,6 +53,8 @@ PHASE_QUERY_COMBOS = [
 ]
 STAT_COLS = [4, 8, 16, 23]
 LEAVES = [64, 256, 1024]
+# Each shape's column count: grid 3 fixtures collect stats on every column.
+SHAPE_STAT_COLS = {"store_sales": 23, "catalog_sales": 34, "inventory": 4, "item": 22}
 
 
 def metadata_section() -> str:
@@ -101,8 +104,8 @@ def parse_full_id(full_id: str) -> dict | None:
         return None
 
 
-def load_criterion(root: Path) -> pd.DataFrame:
-    """Loads every benchmark under groups named `tpcds*` (all + predicate-stats modes)."""
+def load_criterion(root: Path, group: str) -> pd.DataFrame:
+    """Loads every benchmark of criterion group `group` (`tpcds` or `tpcds-predicate-stats`)."""
     rows = []
     pattern = list(root.glob("tpcds*/*/new/benchmark.json"))
     for bench_json in sorted(pattern):
@@ -123,7 +126,10 @@ def load_criterion(root: Path) -> pd.DataFrame:
         row["ci_hi_ms"] = med["confidence_interval"]["upper_bound"] / 1e6
         row["dir"] = bench_json.parent.parent.name
         rows.append(row)
-    return pd.DataFrame(rows)
+    df = pd.DataFrame(rows)
+    if df.empty:
+        return df
+    return df[df["group"] == group]
 
 
 # === Heatmaps (diverging, log scale, centered at 1x) ===
@@ -259,9 +265,23 @@ def draw_grouped_bars(ax, labels, series, unit="ms"):
     ax.spines["bottom"].set_linewidth(1)
 
 
+def single_row(cell: pd.DataFrame, what: str) -> pd.DataFrame:
+    """Returns `cell` unchanged, raising if more than one benchmark matches `what`."""
+    if len(cell) > 1:
+        raise ValueError(f"{len(cell)} benchmarks match {what}, expected at most one")
+    return cell
+
+
+def grid3_rows(df: pd.DataFrame) -> pd.DataFrame:
+    """The grid 3 scan_warm rows: 10k files, leaf256, and stats on every column of the shape."""
+    widths = df["shape"].map(SHAPE_STAT_COLS)
+    return df[(df["phase"] == "scan_warm") & (df["files"] == 10000) & (df["leaf"] == 256)
+              & (df["stat_cols"] == widths)]
+
+
 def make_grid3_charts(df: pd.DataFrame, out: Path, summary_lines: list):
-    grid3 = df[(df["phase"] == "scan_warm") & (df["files"] == 10000)
-               & (df["tail"] == 0) & (df["layout"] == "clustered")]
+    grid3 = grid3_rows(df)
+    grid3 = grid3[(grid3["tail"] == 0) & (grid3["layout"] == "clustered")]
     shapes = ["store_sales", "catalog_sales", "inventory", "item"]
     queries = [q for q in ["full", "date_range", "selective_skip", "point", "nonselective"]
                if q in set(grid3["query"])]
@@ -274,8 +294,8 @@ def make_grid3_charts(df: pd.DataFrame, out: Path, summary_lines: list):
         labels, classic_v, classic_lo, classic_hi, amt_v, amt_lo, amt_hi = [], [], [], [], [], [], []
         for q in queries:
             cell = sub[sub["query"] == q]
-            c = cell[cell["format"] == "classic"]
-            a = cell[cell["format"] == "amt"]
+            c = single_row(cell[cell["format"] == "classic"], f"{shape} classic {q}")
+            a = single_row(cell[cell["format"] == "amt"], f"{shape} amt {q}")
             if len(c) and len(a):
                 labels.append(q)
                 classic_v.append(c["median_ms"].iloc[0]); classic_lo.append(c["ci_lo_ms"].iloc[0])
@@ -297,7 +317,8 @@ def make_grid3_charts(df: pd.DataFrame, out: Path, summary_lines: list):
         summary_lines.append(f"![grid3 {shape}]({fname})\n")
 
     # Variant sensitivity: full query across tail/layout variants, one subplot per shape.
-    full = df[(df["phase"] == "scan_warm") & (df["files"] == 10000) & (df["query"] == "full")]
+    full = grid3_rows(df)
+    full = full[full["query"] == "full"]
     variants = [("tail0 clustered", 0, "clustered"), ("tail5 clustered", 5, "clustered"),
                 ("tail0 random", 0, "random"), ("tail5 random", 5, "random")]
     fig, axes = plt.subplots(2, 2, figsize=(11, 7), dpi=150)
@@ -312,7 +333,7 @@ def make_grid3_charts(df: pd.DataFrame, out: Path, summary_lines: list):
                 continue
             labels.append(label)
             for fmt in ("classic", "amt"):
-                c = cell[cell["format"] == fmt]
+                c = single_row(cell[cell["format"] == fmt], f"{shape} {fmt} {label}")
                 if len(c):
                     data[fmt][0].append(c["median_ms"].iloc[0])
                     data[fmt][1].append(c["ci_lo_ms"].iloc[0])
@@ -338,8 +359,9 @@ PHASE_SEGMENTS = [
     ("scan builder", "wall.scan_builder_ms"),
     ("scan_metadata() call", "wall.scan_metadata_call_ms"),
     ("iterator consumption", "wall.scan_iter_ms"),
+    ("iterator and scan drop", "wall.scan_drop_ms"),
 ]
-SEGMENT_COLORS = ["#9dc8f7", BLUE, "#0f4a96"]  # one-hue light->dark steps
+SEGMENT_COLORS = ["#9dc8f7", BLUE, "#0f4a96", "#082a57"]  # one-hue light->dark steps
 
 
 def make_phase_breakdown(diag: pd.DataFrame, out: Path, summary_lines: list):
@@ -404,10 +426,13 @@ def make_phase_breakdown(diag: pd.DataFrame, out: Path, summary_lines: list):
 
 # === Variance (two criterion snapshots of the same ids) ===
 
-def variance_section(run_a: Path, run_b: Path, summary_lines: list):
-    a = load_criterion(run_a)
-    b = load_criterion(run_b)
-    merged = a.merge(b, on=["shape", "files", "stat_cols", "leaf", "tail", "layout",
+def variance_section(run_a: Path, run_b: Path, group: str, summary_lines: list):
+    a = load_criterion(run_a, group)
+    b = load_criterion(run_b, group)
+    if a.empty or b.empty:
+        summary_lines.append(f"No {group} benchmarks in one of the two runs.\n")
+        return
+    merged = a.merge(b, on=["group", "shape", "files", "stat_cols", "leaf", "tail", "layout",
                             "format", "phase", "query"],
                      suffixes=("_a", "_b"))
     if merged.empty:
@@ -439,6 +464,8 @@ def variance_section(run_a: Path, run_b: Path, summary_lines: list):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--criterion", type=Path, default=Path("target/criterion"))
+    ap.add_argument("--group", default="tpcds",
+                    help="criterion group to report: tpcds (all stats) or tpcds-predicate-stats")
     ap.add_argument("--diag", type=Path,
                     default=Path("target/amt-planning/report/diagnostics.csv"))
     ap.add_argument("--out", type=Path, default=Path("target/amt-planning/report"))
@@ -450,10 +477,13 @@ def main():
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
 
-    df = load_criterion(args.criterion)
+    df = load_criterion(args.criterion, args.group)
+    if df.empty:
+        raise SystemExit(f"no {args.group} benchmarks under {args.criterion}")
     summary_lines = [
         "# AMT query-planning benchmark report",
         "",
+        f"Criterion group `{args.group}`. "
         "Median times from criterion; ratios are AMT median / classic median. "
         "Absolute companion tables quote `classic ms / amt ms`.",
         "",
@@ -481,7 +511,7 @@ def main():
         summary_lines.append(f"diagnostics.csv not found at {args.diag}\n")
 
     if args.run_a and args.run_b:
-        variance_section(args.run_a, args.run_b, summary_lines)
+        variance_section(args.run_a, args.run_b, args.group, summary_lines)
 
     (out / "summary.md").write_text("\n".join(summary_lines) + "\n")
     print(f"wrote report to {out}/summary.md")

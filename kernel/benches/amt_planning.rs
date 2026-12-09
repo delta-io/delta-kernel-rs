@@ -6,17 +6,19 @@
 //! plus `classic/` and `amt/` table roots. Fixtures are discovered recursively under the bench
 //! root, so nested ids such as `store_sales/10000/w23/leaf256/tail0` work.
 //!
-//! Before timing, every query is checked: selected files must match `expected_paths` and agree
-//! between the two formats. A query that fails is skipped for both formats and listed in a summary
-//! at the end of the run.
+//! Before timing, every fixture is checked: both formats must load at the version `fixture.json`
+//! names, or the fixture is dropped. Then every query is checked: selected files must match
+//! `expected_paths` and agree between the two formats. A query that fails is skipped for both
+//! formats. Every failure is listed in a summary at the end of the run.
 //!
 //! Benchmark ids: `tpcds/<fixture id>/<classic|amt>/snapshot` and
 //! `tpcds/<fixture id>/<classic|amt>/<scan_warm|scan_fresh>/<query>`.
 //!
 //! Environment knobs:
 //! - `AMT_BENCH_ROOT`: fixture root (default `<workspace>/target/amt-planning`).
-//! - `AMT_BENCH_ONLY`: substring filter on fixture directory names, so a filtered or profiled run
-//!   only pays setup (gate) cost for the fixtures it actually benchmarks.
+//! - `AMT_BENCH_ONLY`: substring filter on fixture directory paths relative to the bench root (the
+//!   generator's directory names), so a filtered or profiled run only pays setup (gate) cost for
+//!   the fixtures it actually benchmarks.
 //! - `AMT_BENCH_PHASES`: comma list of `snapshot`, `scan_warm`, `scan_fresh` (default: all).
 //! - `AMT_BENCH_SAMPLES`: Criterion sample size, at least 10 (default 20).
 //! - `AMT_BENCH_MEASUREMENT_SECS`: Criterion measurement time per benchmark (default 5).
@@ -156,8 +158,9 @@ struct PreparedQuery {
 }
 
 impl Fixture {
-    /// Loads one `fixture.json`, opens both tables, and runs the correctness gate. Failed queries
-    /// are disabled and described in `failures`.
+    /// Loads one `fixture.json`, opens both tables, and runs the correctness gate. Fails when the
+    /// snapshots fail to load or disagree on the version; failed queries are disabled and
+    /// described in `failures`.
     fn load(
         json_path: &Path,
         executor: &Arc<TokioMultiThreadExecutor>,
@@ -196,24 +199,25 @@ impl Fixture {
             tables,
             queries,
         };
-        fixture.gate(spec.version, failures);
+        fixture.gate(spec.version, failures)?;
         Ok(fixture)
     }
 
-    /// Checks loaded versions across formats and against `fixture.json`, then checks every
-    /// enabled query against `expected_paths` and across formats. Any mismatch disables the
-    /// affected queries for both formats.
-    fn gate(&mut self, expected_version: Option<u64>, failures: &mut Vec<String>) {
-        let snapshots: Result<Vec<SnapshotRef>, Box<dyn Error>> =
-            self.tables.iter().map(Table::snapshot).collect();
-        let snapshots = match snapshots {
-            Ok(snapshots) => snapshots,
-            Err(e) => {
-                failures.push(format!("{}: snapshot load failed: {e}", self.id));
-                self.queries.iter_mut().for_each(|q| q.enabled = false);
-                return;
-            }
-        };
+    /// Checks loaded versions across formats and against `fixture.json`, failing on a snapshot
+    /// load failure or version mismatch, then checks every enabled query against
+    /// `expected_paths` and across formats. A query mismatch disables that query for both
+    /// formats.
+    fn gate(
+        &mut self,
+        expected_version: Option<u64>,
+        failures: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let snapshots = self
+            .tables
+            .iter()
+            .map(Table::snapshot)
+            .collect::<Result<Vec<SnapshotRef>, _>>()
+            .map_err(|e| format!("{}: snapshot load failed: {e}", self.id))?;
         let versions = (snapshots[0].version(), snapshots[1].version());
         let version_problem = if versions.0 != versions.1 {
             Some(format!(
@@ -230,9 +234,7 @@ impl Fixture {
             None
         };
         if let Some(problem) = version_problem {
-            failures.push(format!("{}: {problem}", self.id));
-            self.queries.iter_mut().for_each(|q| q.enabled = false);
-            return;
+            return Err(format!("{}: {problem}", self.id));
         }
         for query in self.queries.iter_mut().filter(|q| q.enabled) {
             if let Err(problem) = check_query(&self.tables, &snapshots, query) {
@@ -240,6 +242,7 @@ impl Fixture {
                 failures.push(format!("{}/{}: {problem}", self.id, query.name));
             }
         }
+        Ok(())
     }
 }
 
@@ -745,25 +748,32 @@ fn diag_scan_run(
     let mut iter = scan.scan_metadata(table.engine.as_ref())?;
     let call_wall = start.elapsed();
 
+    // Batches drop inside the timed loop, like `consume_scan`.
     let mut iter_wall = Duration::ZERO;
     loop {
         let start = Instant::now();
-        let next = iter.next();
+        let Some(metadata) = iter.next() else {
+            iter_wall += start.elapsed();
+            break;
+        };
+        drop(black_box(metadata?));
         iter_wall += start.elapsed();
-        let Some(metadata) = next else { break };
-        black_box(metadata?);
     }
+
+    let start = Instant::now();
     drop(iter);
     drop(scan);
+    let drop_wall = start.elapsed();
 
     let mut sample = Sample::new();
     add(&mut sample, "wall.scan_builder_ms", ms(builder_wall));
     add(&mut sample, "wall.scan_metadata_call_ms", ms(call_wall));
     add(&mut sample, "wall.scan_iter_ms", ms(iter_wall));
+    add(&mut sample, "wall.scan_drop_ms", ms(drop_wall));
     add(
         &mut sample,
         "wall.scan_total_ms",
-        ms(builder_wall + call_wall + iter_wall),
+        ms(builder_wall + call_wall + iter_wall + drop_wall),
     );
     aggregate(reporter.take(), "", &mut sample);
     Ok(sample)
@@ -1043,7 +1053,11 @@ fn main() {
             let before = fixture_files.len();
             let filtered: Vec<PathBuf> = fixture_files
                 .into_iter()
-                .filter(|path| path.to_string_lossy().contains(&only))
+                .filter(|path| {
+                    path.parent()
+                        .and_then(|dir| dir.strip_prefix(&root).ok())
+                        .is_some_and(|dir| dir.to_string_lossy().contains(&only))
+                })
                 .collect();
             println!(
                 "amt_planning: AMT_BENCH_ONLY={only:?} kept {} of {before} fixtures",

@@ -27,6 +27,7 @@
 //! - [`fixture_formats_agree_with_the_model`]: small-scale end-to-end check that both formats load
 //!   at the same version and that data skipping selects exactly the model's files.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::Write as _;
@@ -43,7 +44,9 @@ use serde_json::json;
 use url::Url;
 
 use super::cm_field;
-use crate::actions::{CheckpointAction, ContentRoot, Metadata, Protocol};
+use crate::actions::{CheckpointAction, ContentRoot, DomainMetadata, Metadata, Protocol};
+#[cfg(feature = "declarative-cdf-in-dev")]
+use crate::commit_range::CommitRange;
 use crate::content_tree::stats::stats_schema;
 use crate::content_tree::test_utils::{
     ColumnStatsValues, added_data_entry, content_stats_value, multi_file_data_manifest_entry,
@@ -52,6 +55,7 @@ use crate::content_tree::test_utils::{
 use crate::content_tree::{ContentTreeNodeEntry, TrackingStatus};
 use crate::engine::sync::SyncEngine;
 use crate::expressions::{Expression, Predicate as Pred, Scalar};
+use crate::row_tracking::RowTrackingDomainMetadata;
 use crate::scan::{Scan, StatsOptions};
 use crate::schema::{DataType as KernelDataType, SchemaRef, StructType};
 use crate::table_configuration::TableConfiguration;
@@ -59,14 +63,15 @@ use crate::table_features::{ColumnMappingMode, TableFeature};
 use crate::table_properties::{
     CHECKPOINT_WRITE_STATS_AS_STRUCT, COLUMN_MAPPING_MAX_COLUMN_ID, COLUMN_MAPPING_MODE,
     DATA_SKIPPING_NUM_INDEXED_COLS, ENABLE_DELETION_VECTORS, ENABLE_IN_COMMIT_TIMESTAMPS,
-    ENABLE_ROW_TRACKING,
+    ENABLE_ROW_TRACKING, MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME,
+    MATERIALIZED_ROW_ID_COLUMN_NAME,
 };
 use crate::unit_test_utils::MockProtocolBuilder;
 use crate::{Engine, KernelError, KernelResult, Snapshot, Version};
 
 /// Bumps when the generated layout or `fixture.json` contract changes, so stale fixtures
 /// regenerate.
-const GENERATOR_VERSION: u32 = 3;
+const GENERATOR_VERSION: u32 = 4;
 
 /// Version the initial commit (and the classic checkpoint, and the AMT manifest commit) lands at.
 const INITIAL_COMMIT_VERSION: u64 = 1;
@@ -376,7 +381,7 @@ impl StatValue {
         }
     }
 
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+    fn cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
             (StatValue::Double(a), StatValue::Double(b)) => a.total_cmp(b),
             (a, b) => a.as_f64().total_cmp(&b.as_f64()),
@@ -397,13 +402,14 @@ impl ColStat {
     /// data-skipping semantics of [`crate::kernel_predicates`]: `lt`/`le` consult the minimum,
     /// `gt`/`ge` the maximum, and `eq` requires the bounds to bracket the value.
     fn cmp_bound(&self, value: &StatValue, op: &str) -> bool {
-        use std::cmp::Ordering::{Greater, Less};
         match op {
-            "eq" => self.min.cmp(value) != Greater && self.max.cmp(value) != Less,
-            "lt" => self.min.cmp(value) == Less,
-            "le" => self.min.cmp(value) != Greater,
-            "gt" => self.max.cmp(value) == Greater,
-            "ge" => self.max.cmp(value) != Less,
+            "eq" => {
+                self.min.cmp(value) != Ordering::Greater && self.max.cmp(value) != Ordering::Less
+            }
+            "lt" => self.min.cmp(value) == Ordering::Less,
+            "le" => self.min.cmp(value) != Ordering::Greater,
+            "gt" => self.max.cmp(value) == Ordering::Greater,
+            "ge" => self.max.cmp(value) != Ordering::Less,
             other => panic!("unknown op {other}"),
         }
     }
@@ -461,7 +467,6 @@ impl Term {
     /// carries statistics for exactly the first `stat_cols` columns, so an index past them finds
     /// none.
     fn keeps(&self, file: &FileModel) -> bool {
-        use std::cmp::Ordering::{Greater, Less};
         let column_index = match self {
             Term::Compare { col, .. } | Term::Between { col, .. } => *col,
         };
@@ -474,7 +479,7 @@ impl Term {
             Term::Compare { op, value, .. } => stat.cmp_bound(value, op),
             Term::Between { lo, hi, .. } => {
                 // Inclusive window: keep when the file's range intersects [lo, hi].
-                stat.min.cmp(hi) != Greater && stat.max.cmp(lo) != Less
+                stat.min.cmp(hi) != Ordering::Greater && stat.max.cmp(lo) != Ordering::Less
             }
         }
     }
@@ -879,6 +884,7 @@ fn table_spec(
     rng.fill(&mut bytes[..]);
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let table_id = uuid::Uuid::from_bytes(bytes).to_string();
     let properties = HashMap::from([
         (COLUMN_MAPPING_MODE.to_string(), "id".to_string()),
         (
@@ -886,6 +892,14 @@ fn table_spec(
             shape.columns.len().to_string(),
         ),
         (ENABLE_ROW_TRACKING.to_string(), "true".to_string()),
+        (
+            MATERIALIZED_ROW_ID_COLUMN_NAME.to_string(),
+            format!("_row-id-col-{table_id}"),
+        ),
+        (
+            MATERIALIZED_ROW_COMMIT_VERSION_COLUMN_NAME.to_string(),
+            format!("_row-commit-version-col-{table_id}"),
+        ),
         (ENABLE_DELETION_VECTORS.to_string(), "true".to_string()),
         (ENABLE_IN_COMMIT_TIMESTAMPS.to_string(), "true".to_string()),
         (
@@ -898,7 +912,7 @@ fn table_spec(
         ),
     ]);
     let metadata = Metadata::from_parts(
-        uuid::Uuid::from_bytes(bytes).to_string(),
+        table_id,
         None,
         None,
         "parquet".into(),
@@ -928,8 +942,9 @@ fn column_type(ty: ColType) -> KernelDataType {
 }
 
 /// The `commitInfo` line every commit carries: a fixed-base In-Commit Timestamp, a blind-append
-/// `WRITE` operation (which checksum replay classifies as incremental-safe), and, for AMT tables
-/// from the manifest commit on, the `lastManifestCommit` pointer naming the manifest commit.
+/// `WRITE` operation (which checksum replay classifies as incremental-safe), the commit-level
+/// `dataChange` the AMT RFC requires, and, for AMT tables from the manifest commit on, the
+/// `lastManifestCommit` pointer naming the manifest commit.
 fn commit_info_line(version: u64, with_pointer: bool) -> String {
     let timestamp = COMMIT_TIMESTAMP_BASE + version as i64;
     let mut info = json!({
@@ -937,6 +952,7 @@ fn commit_info_line(version: u64, with_pointer: bool) -> String {
         "inCommitTimestamp": timestamp,
         "operation": "WRITE",
         "isBlindAppend": true,
+        "dataChange": true,
     });
     if with_pointer {
         info["lastManifestCommit"] = json!({
@@ -948,7 +964,8 @@ fn commit_info_line(version: u64, with_pointer: bool) -> String {
 }
 
 /// The `add` action line for `file`: path, size, row-tracking numbers, and the JSON statistics of
-/// the first `stat_cols` columns keyed by physical name.
+/// the first `stat_cols` columns keyed by physical name, flagged both `tightBounds` and the
+/// `tightStats` the AMT RFC requires.
 fn add_action_line(file: &FileModel) -> String {
     let mut min_values = serde_json::Map::new();
     let mut max_values = serde_json::Map::new();
@@ -965,6 +982,7 @@ fn add_action_line(file: &FileModel) -> String {
         "maxValues": max_values,
         "nullCount": null_counts,
         "tightBounds": true,
+        "tightStats": true,
     })
     .to_string();
     json!({ "add": {
@@ -990,15 +1008,24 @@ fn write_commit_file(dir: &Path, version: u64, lines: &[String]) -> KernelResult
 }
 
 /// Streams `files` as `add` actions into the commit at `version`, one JSON line per file, so
-/// fixtures with many files do not build the whole commit in memory. The commitInfo line comes
-/// first.
-fn write_add_commit_file(dir: &Path, version: u64, files: &[FileModel]) -> KernelResult<()> {
+/// fixtures with many files do not build the whole commit in memory. The commitInfo line
+/// (`with_pointer` as in [`commit_info_line`]) and the row-tracking high-water mark after `files`
+/// come first.
+fn write_add_commit_file(
+    dir: &Path,
+    version: u64,
+    files: &[FileModel],
+    with_pointer: bool,
+) -> KernelResult<()> {
     let path = dir.join("_delta_log").join(format!("{version:020}.json"));
     let file = fs::File::create(&path)
         .map_err(|e| KernelError::generic(format!("failed to create {}: {e}", path.display())))?;
     let mut writer = std::io::BufWriter::with_capacity(1 << 20, file);
-    writeln!(writer, "{}", commit_info_line(version, false))
+    writeln!(writer, "{}", commit_info_line(version, with_pointer))
         .map_err(|e| KernelError::generic(format!("failed to write commitInfo: {e}")))?;
+    let domain = json!({ "domainMetadata": row_tracking_domain(files)? });
+    writeln!(writer, "{domain}")
+        .map_err(|e| KernelError::generic(format!("failed to write domainMetadata: {e}")))?;
     for file in files {
         writeln!(writer, "{}", add_action_line(file))
             .map_err(|e| KernelError::generic(format!("failed to write add action: {e}")))?;
@@ -1006,6 +1033,17 @@ fn write_add_commit_file(dir: &Path, version: u64, files: &[FileModel]) -> Kerne
     writer
         .flush()
         .map_err(|e| KernelError::generic(format!("failed to flush commit: {e}")))
+}
+
+/// The `delta.rowTracking` domain metadata after a commit adding `files`: the high-water mark is
+/// the last row ID they assign, since row IDs are assigned sequentially in commit order.
+fn row_tracking_domain(files: &[FileModel]) -> KernelResult<DomainMetadata> {
+    let last = files
+        .last()
+        .ok_or_else(|| KernelError::generic("a commit adding no files assigns no row IDs"))?;
+    DomainMetadata::try_from(RowTrackingDomainMetadata::new(
+        last.first_row_id + last.num_records - 1,
+    ))
 }
 
 /// The `protocol` and `metaData` action lines of `spec`, shared by every table of a fixture.
@@ -1042,6 +1080,7 @@ fn write_classic_table(
         dir,
         INITIAL_COMMIT_VERSION,
         &model.files[..model.params.num_files],
+        false,
     )?;
 
     // The fully synchronous engine blocks on its own I/O, so the checkpoint runs on this thread;
@@ -1056,6 +1095,7 @@ fn write_classic_table(
             dir,
             version,
             &model.files[start..start + FILES_PER_TAIL_COMMIT],
+            false,
         )?;
     }
 
@@ -1161,6 +1201,10 @@ fn write_amt_table(
         root_stats,
     );
 
+    // The AMT RFC requires system domains inside the checkpoint action, and a top-level action in
+    // the commit that changes them.
+    let row_tracking = row_tracking_domain(&model.files[..params.num_files])?;
+    let row_tracking_line = json!({ "domainMetadata": &row_tracking }).to_string();
     let checkpoint = CheckpointAction::new(
         INITIAL_COMMIT_VERSION as i64,
         ContentRoot::new(
@@ -1171,7 +1215,7 @@ fn write_amt_table(
         spec.protocol.clone(),
         spec.metadata.clone(),
         vec![],
-        vec![],
+        vec![row_tracking],
     );
     write_commit_file(
         dir,
@@ -1180,6 +1224,7 @@ fn write_amt_table(
             commit_info_line(INITIAL_COMMIT_VERSION, true),
             protocol_line,
             metadata_line,
+            row_tracking_line,
             json!({ "checkpoint": &checkpoint }).to_string(),
         ],
     )?;
@@ -1187,13 +1232,12 @@ fn write_amt_table(
     for tail in 0..params.tail_commits {
         let version = INITIAL_COMMIT_VERSION + 1 + tail as u64;
         let start = params.num_files + tail * FILES_PER_TAIL_COMMIT;
-        let mut lines = vec![commit_info_line(version, true)];
-        lines.extend(
-            model.files[start..start + FILES_PER_TAIL_COMMIT]
-                .iter()
-                .map(add_action_line),
-        );
-        write_commit_file(dir, version, &lines)?;
+        write_add_commit_file(
+            dir,
+            version,
+            &model.files[start..start + FILES_PER_TAIL_COMMIT],
+            true,
+        )?;
     }
 
     let snapshot = Snapshot::builder_for(table_root.as_str()).build(&engine)?;
@@ -1229,10 +1273,10 @@ fn aggregate_column_stats(files: &[FileModel]) -> Vec<ColumnStatsValues> {
             let mut null_value_count = 0i64;
             for file in files {
                 let stat = &file.stats[column_index];
-                if stat.min.cmp(&min) == std::cmp::Ordering::Less {
+                if stat.min.cmp(&min) == Ordering::Less {
                     min = stat.min.clone();
                 }
-                if stat.max.cmp(&max) == std::cmp::Ordering::Greater {
+                if stat.max.cmp(&max) == Ordering::Greater {
                     max = stat.max.clone();
                 }
                 value_count += file.num_records;
@@ -1361,6 +1405,14 @@ fn write_fixture_json(
                 .to_string(),
             "Tail-commit files, paths, sizes, and statistics are identical across both tables; \
              only the AMT commitInfo carries lastManifestCommit, which its readers require."
+                .to_string(),
+            "Every commit adding files carries the delta.rowTracking high-water mark as a \
+             top-level domainMetadata action; the AMT manifest commit also carries it inside its \
+             checkpoint action. Both tables set the materialized row ID and row commit version \
+             column names."
+                .to_string(),
+            "Every commitInfo carries dataChange and every add carries tightStats, as the AMT \
+             RFC requires."
                 .to_string(),
             "AMT leaf manifests hold files_per_leaf ADDED data entries with per-file \
              content_stats and row-tracking fields inherited from their root DataManifest \
@@ -1650,12 +1702,17 @@ fn selected_paths(scan: &Scan, engine: &dyn Engine) -> crate::Result<Vec<String>
 }
 
 /// Generates a small fixture into a tempdir and checks, for both formats, that the tables load at
-/// the same version, that an unfiltered scan returns exactly the model file set, and that every
-/// query's data-skipped file set equals `expected_paths`. The random-layout case broadens
-/// coverage to the scattered band layout and a second double-measure shape.
+/// the same version with the model's row-tracking high-water mark, that every commit after
+/// version 0 reports a data change (with `declarative-cdf-in-dev`, which commit summaries
+/// require), and that every query's data-skipped file set equals
+/// `expected_paths`. The random-layout cases broaden coverage to the random band layout and a
+/// second double-measure shape; the narrow-stats case covers columns without statistics.
 #[rstest]
 #[case::store_sales_clustered("store_sales", 50, 23, 8, 2, "clustered")]
+#[case::store_sales_narrow_stats("store_sales", 50, 4, 8, 2, "clustered")]
 #[case::catalog_sales_random("catalog_sales", 50, 34, 8, 2, "random")]
+#[case::inventory_random_tail0("inventory", 50, 4, 8, 0, "random")]
+#[case::item_clustered("item", 50, 22, 8, 1, "clustered")]
 fn fixture_formats_agree_with_the_model(
     #[case] shape_id: &'static str,
     #[case] num_files: usize,
@@ -1680,6 +1737,11 @@ fn fixture_formats_agree_with_the_model(
         serde_json::from_slice(&fs::read(dir.join("fixture.json")).expect("read fixture.json"))
             .expect("parse fixture.json");
     let version: Version = fixture["version"].as_u64().expect("version");
+    let total_rows: i64 = build_model(params.clone())
+        .files
+        .iter()
+        .map(|file| file.num_records)
+        .sum();
     // The logical schema the bench rebuilds from the fixture's column list.
     let shape = params.shape();
     let schema: SchemaRef = Arc::new(
@@ -1697,10 +1759,11 @@ fn fixture_formats_agree_with_the_model(
     for (format, subdir) in [("classic", "classic/"), ("amt", "amt/")] {
         let table_root = Url::from_directory_path(dir.join(subdir)).expect("table URL");
         // GIVEN: the generated table of this format.
-        // WHEN: loading a snapshot at the fixture version and scanning it, unfiltered and with
-        // each fixture query, with data skipping enabled.
-        // THEN: the version matches the fixture, the unfiltered scan returns exactly the model
-        //    file set, and every query selects exactly its expected paths.
+        // WHEN: loading a snapshot at the fixture version, summarizing its commits, and scanning
+        // it with each fixture query, with data skipping enabled.
+        // THEN: the version matches the fixture, the high-water mark is the last assigned row ID,
+        //    every commit after version 0 changes data, and every query selects exactly its
+        //    expected paths.
         let engine = SyncEngine::new();
         let snapshot = Snapshot::builder_for(table_root.as_str())
             .at_version(version)
@@ -1711,6 +1774,16 @@ fn fixture_formats_agree_with_the_model(
             version,
             "{format} table is not at the fixture version"
         );
+        assert_eq!(
+            snapshot
+                .reader()
+                .get_row_tracking_high_water_mark(&engine)
+                .unwrap_or_else(|e| panic!("{format} high-water mark: {e}")),
+            Some(total_rows - 1),
+            "{format}: the row-tracking high-water mark must be the last assigned row ID"
+        );
+        #[cfg(feature = "declarative-cdf-in-dev")]
+        assert_commits_change_data(format, &table_root, version, &engine);
 
         for query in fixture["queries"].as_array().unwrap() {
             let name = query["name"].as_str().unwrap();
@@ -1747,90 +1820,105 @@ fn fixture_formats_agree_with_the_model(
     }
 }
 
+/// Asserts that every commit of the table at `table_root` after version 0, up to `version`,
+/// reports a data change in its commit summary.
+#[cfg(feature = "declarative-cdf-in-dev")]
+fn assert_commits_change_data(
+    format: &str,
+    table_root: &Url,
+    version: Version,
+    engine: &SyncEngine,
+) {
+    let state_before = Snapshot::builder_for(table_root.as_str())
+        .at_version(0)
+        .build(engine)
+        .unwrap_or_else(|e| panic!("{format} snapshot at version 0: {e}"))
+        .table_state();
+    let summaries = CommitRange::builder_for(table_root.as_str(), INITIAL_COMMIT_VERSION)
+        .with_end_version(version)
+        .build(engine)
+        .unwrap_or_else(|e| panic!("{format} commit range: {e}"))
+        .commit_summaries(engine, Some(&state_before))
+        .unwrap_or_else(|e| panic!("{format} commit summaries: {e}"));
+    assert_eq!(summaries.len() as u64, version);
+    for summary in &summaries {
+        assert_eq!(
+            summary.has_data_change(),
+            Some(true),
+            "{format}: commit {} must report a data change",
+            summary.version()
+        );
+    }
+}
+
 // === Model invariants ===
 
 /// Kernel compares the exactly stored file maxima against the fixture's predicate literal, which
 /// serde_json parses within 1 ulp, while the model records the exact threshold. A 1-ulp parse
-/// error of the `selective_skip` threshold must therefore not change which files it selects.
-#[test]
-fn selective_skip_threshold_survives_json_float_parsing() {
-    let cases = [
-        // Double measure, clustered bands.
-        FixtureParams {
-            shape: "store_sales",
-            num_files: 50,
-            stat_cols: 23,
-            files_per_leaf: 8,
-            tail_commits: 2,
-            layout: "clustered",
-            seed: 42,
-        },
-        // Double measure, random bands.
-        FixtureParams {
-            shape: "catalog_sales",
-            num_files: 200,
-            stat_cols: 34,
-            files_per_leaf: 8,
-            tail_commits: 0,
-            layout: "random",
-            seed: 42,
-        },
-        // Integer measure, whose JSON literals parse exactly.
-        FixtureParams {
-            shape: "inventory",
-            num_files: 200,
-            stat_cols: 4,
-            files_per_leaf: 8,
-            tail_commits: 0,
-            layout: "random",
-            seed: 42,
-        },
-    ];
-    for params in cases {
-        let shape_id = params.shape;
-        let model = build_model(params);
-        let shape = model.shape;
-        // GIVEN: the model's selective_skip predicate.
-        // WHEN: selecting files at the exact threshold and, for a double measure, at threshold
-        //    perturbations of one ulp either way (the JSON parse error bound).
-        // THEN: every perturbation selects the same non-empty file set.
-        let key_value = point_value(shape, &model.files);
-        let threshold = measure_threshold(shape, &model.files, &key_value);
-        let key_term = Term::Compare {
-            col: shape.key_col,
-            op: "eq",
-            value: key_value,
+/// error of the `selective_skip` threshold must therefore not change which files it selects. The
+/// integer case checks a measure whose JSON literals parse exactly.
+#[rstest]
+#[case::store_sales_clustered_double("store_sales", 50, 23, 2, "clustered")]
+#[case::catalog_sales_random_double("catalog_sales", 200, 34, 0, "random")]
+#[case::inventory_random_integer("inventory", 200, 4, 0, "random")]
+fn selective_skip_threshold_survives_json_float_parsing(
+    #[case] shape_id: &'static str,
+    #[case] num_files: usize,
+    #[case] stat_cols: usize,
+    #[case] tail_commits: usize,
+    #[case] layout: &'static str,
+) {
+    let params = FixtureParams {
+        shape: shape_id,
+        num_files,
+        stat_cols,
+        files_per_leaf: 8,
+        tail_commits,
+        layout,
+        seed: 42,
+    };
+    let model = build_model(params);
+    let shape = model.shape;
+    // GIVEN: the model's selective_skip predicate.
+    // WHEN: selecting files at the exact threshold and, for a double measure, at threshold
+    //    perturbations of one ulp either way (the JSON parse error bound).
+    // THEN: every perturbation selects the same non-empty file set.
+    let key_value = point_value(shape, &model.files);
+    let threshold = measure_threshold(shape, &model.files, &key_value);
+    let key_term = Term::Compare {
+        col: shape.key_col,
+        op: "eq",
+        value: key_value,
+    };
+    let measure_term = |value: StatValue| Term::Compare {
+        col: shape.measure_col,
+        op: "gt",
+        value,
+    };
+    let selected = |terms: &[Term]| {
+        selected_files(&model.files, terms)
+            .map(|index| model.files[index].path.clone())
+            .collect::<BTreeSet<_>>()
+    };
+    let exact = selected(&[key_term.clone(), measure_term(threshold.clone())]);
+    assert!(
+        !exact.is_empty(),
+        "{shape_id}: selective_skip must keep at least one file"
+    );
+    if shape.columns[shape.measure_col].ty == ColType::Double {
+        let StatValue::Double(thr) = threshold else {
+            panic!("{shape_id}: double measure must carry a double threshold")
         };
-        let measure_term = |value: StatValue| Term::Compare {
-            col: shape.measure_col,
-            op: "gt",
-            value,
-        };
-        let selected = |terms: &[Term]| {
-            selected_files(&model.files, terms)
-                .map(|index| model.files[index].path.clone())
-                .collect::<BTreeSet<_>>()
-        };
-        let exact = selected(&[key_term.clone(), measure_term(threshold.clone())]);
-        assert!(
-            !exact.is_empty(),
-            "{shape_id}: selective_skip must keep at least one file"
-        );
-        if shape.columns[shape.measure_col].ty == ColType::Double {
-            let StatValue::Double(thr) = threshold else {
-                panic!("{shape_id}: double measure must carry a double threshold")
-            };
-            let ulp = thr.abs().next_up() - thr.abs();
-            for delta in [-ulp, ulp] {
-                let perturbed = selected(&[
-                    key_term.clone(),
-                    measure_term(StatValue::Double(thr + delta)),
-                ]);
-                assert_eq!(
-                    perturbed, exact,
-                    "{shape_id}: a 1-ulp parse error of the threshold changes the selected set"
-                );
-            }
+        let ulp = thr.abs().next_up() - thr.abs();
+        for delta in [-ulp, ulp] {
+            let perturbed = selected(&[
+                key_term.clone(),
+                measure_term(StatValue::Double(thr + delta)),
+            ]);
+            assert_eq!(
+                perturbed, exact,
+                "{shape_id}: a 1-ulp parse error of the threshold changes the selected set"
+            );
         }
     }
 }
