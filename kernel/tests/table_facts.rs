@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use delta_kernel::actions::{Metadata, Protocol, ReaderProtocol};
 use delta_kernel::engine::sync::SyncEngine;
-use delta_kernel::schema::StructType;
+use delta_kernel::schema::{DataType, StructField, StructType};
 use delta_kernel::table_configuration::TableConfiguration;
 use delta_kernel::table_features::{
     ColumnMappingMode, Operation, TableFeature, parse_clustering_columns,
@@ -99,11 +99,7 @@ fn table_configuration_validates_supplied_actions_as_a_snapshot_load_does() {
 
 #[test]
 fn table_configuration_refuses_inconsistent_partition_columns() {
-    let schema = StructType::try_new([delta_kernel::schema::StructField::nullable(
-        "a",
-        delta_kernel::schema::DataType::INTEGER,
-    )])
-    .unwrap();
+    let schema = StructType::try_new([StructField::nullable("a", DataType::INTEGER)]).unwrap();
     let metadata: Metadata = serde_json::from_value(json!({
         "id": "t",
         "format": {"provider": "parquet", "options": {}},
