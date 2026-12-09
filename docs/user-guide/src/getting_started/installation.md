@@ -20,31 +20,25 @@ For the common case (use the default engine), add both crates:
 ```toml
 [dependencies]
 delta_kernel = "0.31.0"
-delta_kernel_default_engine = { version = "0.31.0", features = ["rustls"] }
+delta_kernel_default_engine = "0.31.0"
 ```
 
-That gives you Kernel plus a default engine that handles I/O and expression evaluation for you,
-backed by Arrow with `rustls` for TLS.
+The default engine reads and writes files, evaluates expressions on Arrow data, and uses rustls
+for HTTPS connections.
 
-If you're building a custom engine and don't need the default, depend on just `delta_kernel`
-and enable whatever Arrow interop flags you want:
+For a custom engine that uses Kernel's Arrow conversions and expression evaluation, add
+`delta_kernel` with the following features. The `arrow` feature selects the latest Arrow version
+supported by your Kernel release.
 
 ```toml
 [dependencies]
-delta_kernel = { version = "0.31.0", features = ["arrow-conversion", "arrow-expression"] }
+delta_kernel = { version = "0.31.0", features = ["arrow", "arrow-conversion", "arrow-expression"] }
 ```
 
 ## Choosing features
 
-The default engine needs a TLS backend for HTTPS object stores. Use `rustls` for a portable default
-or `native-tls` when the connector must use its platform TLS stack.
-
-If your connector already exposes Arrow types, select the matching `arrow-N` feature to avoid two
-incompatible Arrow versions at the boundary. Otherwise, let the default `arrow` feature track the
-newest version supported by your Kernel release.
-
-[Feature flags](../concepts/feature_flags.md) explains these choices and links to the exhaustive
-feature inventories generated from the published crate manifests.
+If your connector uses a specific Arrow version or needs its platform TLS library, see
+[Feature flags](../concepts/feature_flags.md) for the default engine settings.
 
 ## What's next
 

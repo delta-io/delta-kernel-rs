@@ -1,14 +1,17 @@
 //! # Delta Kernel
 //!
-//! Delta-kernel-rs is an experimental [Delta](https://github.com/delta-io/delta/) implementation
-//! focused on interoperability with a wide range of query engines. It supports table reads, table
-//! creation, appends, file removals, deletion-vector updates, and limited schema evolution. This
-//! library defines the traits that connectors implement to provide I/O and expression evaluation.
+//! Delta Kernel is a Rust library for building [Delta Lake](https://github.com/delta-io/delta/)
+//! connectors. It supports table reads, table creation, appends, file removals, deletion-vector
+//! updates, and limited schema evolution. Connectors implement the [`Engine`] trait to provide I/O
+//! and expression evaluation.
 //! The [`delta_kernel_default_engine`](https://docs.rs/delta_kernel_default_engine) crate provides
 //! a ready-to-use implementation based on Arrow, `object_store`, and Tokio.
 //!
-//! The [Delta Kernel user guide](https://docs.delta.io/kernel/rust/) explains end-to-end connector
-//! workflows. This crate's rustdoc is the source of truth for exact API contracts.
+//! The [Delta Kernel user guide] explains connector workflows. APIs exposed by the `internal-api`
+//! feature can change even in patch releases.
+//!
+//! [Delta Kernel user guide]:
+//! https://github.com/delta-io/delta-kernel-rs/blob/main/docs/user-guide/src/SUMMARY.md
 //!
 //! A full `rust` example for reading table data using the default engine can be found in the
 //! [read-table-single-threaded] example (and for a more complex multi-threaded reader see the

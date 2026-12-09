@@ -1,9 +1,8 @@
 # Architecture overview
 
-Delta Kernel is a Rust library that encapsulates the Delta Lake protocol so you can build
-connectors without understanding protocol internals. This matters because the Delta protocol
-is complex and evolving. Kernel absorbs that complexity and exposes a small, stable API
-surface for reading and writing Delta tables.
+Delta Kernel implements the Delta Lake protocol for connectors. Your connector uses Kernel to
+read table versions and commit changes. You choose how to read files and process data through
+the `Engine` trait.
 
 ## Terminology
 
@@ -15,24 +14,21 @@ Before diving in, here are the key terms used throughout this guide:
 
 - **Connector** is the integration layer between a compute engine and Delta tables. It
   implements the compute engine's DataSource API (Table, Scan, Writer, etc.) and uses Delta
-  Kernel to fulfill those interfaces. For example, the Delta Spark connector implements
-  Spark's `Table`, `ScanBuilder`, `Scan`, and `PartitionReader` interfaces, delegating the
-  actual Delta protocol work to Kernel.
+  Kernel to fulfill those interfaces. For example, a Spark connector can use Kernel when
+  implementing Spark's `ScanBuilder` and `PartitionReader` interfaces.
 
 - **Delta Kernel** is the library (this project). It implements the Delta protocol and
   exposes APIs (`Snapshot`, `Scan`, `Transaction`) that connectors use. It never does I/O
   directly.
 
-- **Engine trait** is the I/O and compute abstraction that Kernel calls into. It has four
-  required handlers (`StorageHandler`, `ParquetHandler`, `JsonHandler`,
-  `EvaluationHandler`) and one optional handler (`MetricsReporter`).
-  A `DefaultEngine` is provided. Connectors can implement their own for better performance
-  with their native data formats and I/O.
+- **Engine trait** defines how Kernel requests I/O and computation. Your connector can use
+  `DefaultEngine` or supply an implementation that uses your storage and data formats.
 
 ## Layered design
 
-Delta Kernel is organized into layers. Each layer has a clear responsibility and a well-defined
-interface to the layer above and below it.
+The diagram shows how Kernel uses handlers to read files and evaluate expressions. With the
+experimental `declarative-plans` feature, your connector can also supply a `PlanExecutor` to run
+plans built by Kernel. See [The Engine trait](./engine_trait.md#capability-boundaries).
 
 ```text
  ┌────────────────────────────────────────────┐
@@ -60,7 +56,6 @@ interface to the layer above and below it.
  │                                             │
  │  EvaluationHandler · StorageHandler         │
  │  JsonHandler · ParquetHandler               │
- │  MetricsReporter (optional)                 │
  └──────────────────┬─────────────────────────┘
                     │  implemented by
  ┌──────────────────▼──────────────────────────┐
@@ -77,10 +72,6 @@ interface to the layer above and below it.
 
 **Kernel** contains all Delta protocol logic: log replay, data skipping,
 schema enforcement, table features, and transaction coordination. It never does I/O directly.
-
-**Engine** is a trait that the kernel calls whenever it needs I/O or expression evaluation.
-You can use the built-in `DefaultEngine` (Arrow + `object_store`) or implement your own.
-See [The Engine Trait](./engine_trait.md).
 
 **Your connector** implements your compute engine's DataSource API and calls kernel APIs
 (`Snapshot`, `Scan`, `Transaction`) to do the Delta work. The kernel handles the protocol;
@@ -124,7 +115,7 @@ let scan = snapshot
     .build()?;
 ```
 
-There are two ways to execute a scan:
+For a scan that uses the Engine's handlers, choose how much work to do in your connector.
 
 **Simple path.** `execute()` does everything for you:
 
@@ -146,7 +137,7 @@ for metadata in scan.scan_metadata(engine)? {
 }
 ```
 
-The advanced path is how you build a distributed connector. See
+Use `scan_metadata()` to distribute file reads across workers in your connector. See
 [Building a Connector](../connector/overview.md) for details.
 
 ### Transaction
@@ -215,8 +206,8 @@ When you call `scan.execute(engine)`, here is what happens internally:
    data that your connector consumes.
 ```
 
-The kernel handles steps 1, 2, and 4. The engine handles step 3. This separation means
-the kernel never touches raw bytes. It works purely with metadata and delegates all I/O.
+Kernel selects the files to read and determines how to transform their rows. The Engine reads
+the files and evaluates the expressions Kernel supplies.
 
 ## How a write works
 
@@ -272,7 +263,8 @@ The project is organized into several crates:
 
 | Crate | Description |
 |-------|-------------|
-| `delta_kernel` | Core library: protocol logic, table operations, trait definitions, default engine |
+| `delta_kernel` | Delta protocol logic, table operations, and the `Engine` trait |
+| `delta_kernel_default_engine` | `DefaultEngine`, built on Arrow, Tokio, and `object_store` |
 | `delta_kernel_ffi` | C/C++ Foreign Function Interface for cross-language integration |
 | `delta_kernel_derive` | Procedural macros for internal code generation |
 | `delta_kernel_unity_catalog` | Unity Catalog integration for catalog-managed tables (see [Unity Catalog Integration](../unity_catalog/overview.md)) |

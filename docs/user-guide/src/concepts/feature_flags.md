@@ -23,8 +23,8 @@ automatically.
 If your connector implements every Engine capability in its own data format, depend on Kernel
 without Arrow features.
 
-For a custom Engine that still uses Kernel's Arrow conversion and expression modules, enable
-the `arrow-conversion` and `arrow-expression` features.
+If your custom Engine uses Kernel's Arrow conversion or expression modules, enable
+`arrow-conversion` or `arrow-expression` as needed. Both require an Arrow version feature.
 
 ## Choose a TLS backend
 
@@ -40,9 +40,13 @@ without giving the connector a useful second transport path.
 The `arrow` feature tracks the newest Arrow version supported by that Kernel release. Use it when
 your connector does not expose Arrow types in its own public API.
 
-If your connector already depends on Arrow, select the matching `arrow-N` feature on the default
-engine. It activates the same version in Kernel. This prevents duplicate Arrow types from crossing
-the connector boundary.
+To use an older supported Arrow version, set `default-features = false` on
+`delta_kernel_default_engine`. Enable the matching `arrow-N` feature and a TLS backend for HTTPS
+object stores. For example, `features = ["arrow-59", "rustls"]` selects Arrow 59 and rustls.
+
+The default engine enables the same Arrow version in `delta_kernel`. If another dependency enables
+a newer Arrow version in Kernel, Cargo combines the features and Kernel uses the newest enabled
+version.
 
 Check the generated crate feature lists for the Arrow versions supported by the release you use.
 Do not infer the current versions from examples written for another release.

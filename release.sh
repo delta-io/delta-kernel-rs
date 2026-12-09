@@ -288,16 +288,14 @@ confirm() {
     [[ "$response" =~ ^[Yy] ]]
 }
 
-# handle release branch workflow (CHANGELOG updates, README updates, PR to main)
 handle_release_branch() {
     local version="$1"
 
     log_info "Starting release preparation for version $version..."
 
-    # Update CHANGELOG and README
-    log_info "Updating CHANGELOG.md and README.md..."
+    log_info "Updating the changelog and dependency examples..."
     if ! run_cargo_release "$version"; then
-        log_error "Failed to update CHANGELOG and README"
+        log_error "Failed to update the changelog and dependency examples"
     fi
 
     if ! verify_release_changelog "$version"; then
