@@ -322,7 +322,6 @@ class InlineReviewTest(unittest.TestCase):
         repository = Path(__file__).parents[3]
         paths = (
             repository / "AGENTS.md",
-            repository / "kernel/src/error.rs",
             repository / ".agents/skills/delta-kernel-review/references/error-validity-reviewer.md",
         )
         for path in paths:

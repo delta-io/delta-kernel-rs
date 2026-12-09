@@ -111,22 +111,16 @@ pub type BoxedError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 /// A result whose error is the top-level [`Error`].
 ///
-/// Use this type for new public fallible Kernel APIs, even when they return only
-/// [`KernelError`]. It allows an API to report a [`DeltaError`] without changing its return type.
-/// Concrete API contract or caller requirements, or a disproportionate migration of otherwise
-/// unaffected public APIs and callers, can justify retaining [`KernelResult`]. A narrow change may
-/// retain a specific [`KernelError`] and defer Delta error adoption rather than require that
-/// broader migration.
-///
-/// Existing public APIs returning [`KernelResult`] remain supported. When modifying one,
-/// consider migrating it to this type, but migration should avoid excessive out of scope migration.
-/// The aliases have different error types, so such a change can break callers. Check affected
-/// conversions and callers before changing the signature.
+/// Prefer this type for public fallible Kernel APIs, including those that return only
+/// [`KernelError`]. It supports both Kernel and Delta errors without requiring callers to
+/// handle different result types. Use [`KernelResult`] when the API contract requires
+/// [`KernelError`] rather than the top-level [`Error`].
 ///
 /// Functions that produce or propagate a [`DeltaError`] return this type. `?` converts
 /// [`KernelError`] into [`Error::Kernel`]. Preserve the top-level error rather than converting
-/// it back into a [`KernelError`]. Foreign errors with a conversion to [`KernelError`] need
-/// `.map_err(KernelError::from)?` because `?` applies only one conversion.
+/// it back into a [`KernelError`]. Foreign errors that convert to [`KernelError`] but not
+/// directly to [`Error`] need `.map_err(KernelError::from)?` because `?` applies only one
+/// conversion.
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// A `Send` iterator of [`Result<T>`] items.
