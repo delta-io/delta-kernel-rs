@@ -142,7 +142,7 @@ impl StringArrayAccessor for StringViewArray {
 /// A dictionary-encoded string array resolves each row through its dictionary, so a value
 /// repeated across rows is held, and returned borrowed, once.
 ///
-/// Only arrays accepted by [`as_string_accessor`] reach this impl, so the dictionary's values are
+/// Only arrays accepted by `as_string_accessor` reach this impl, so the dictionary's values are
 /// known to be strings.
 impl<K: ArrowDictionaryKeyType> StringArrayAccessor for DictionaryArray<K> {
     fn len(&self) -> usize {
