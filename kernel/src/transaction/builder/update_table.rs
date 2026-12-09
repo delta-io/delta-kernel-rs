@@ -1504,6 +1504,40 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
+    #[case::row_tracking(
+        &[("delta.enableRowTracking", "true")],
+        "delta.enableRowTracking",
+        "row tracking"
+    )]
+    #[case::iceberg_compat_v2(
+        &[("delta.enableIcebergCompatV2", "true"), ("delta.columnMapping.mode", "name")],
+        "delta.enableIcebergCompatV2",
+        "IcebergCompatV2"
+    )]
+    fn with_table_properties_added_rejects_disabling_feature_on_existing_table(
+        #[case] create_properties: &[(&str, &str)],
+        #[case] key: &str,
+        #[case] expected: &str,
+    ) -> Result<()> {
+        let engine = Arc::new(SyncEngine::in_memory());
+        let snapshot = create_table("memory:///", test_schema_flat(), "test-engine", true)
+            .with_table_properties(create_properties.iter().copied())
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))?
+            .commit(engine.as_ref())?
+            .unwrap_post_commit_snapshot();
+
+        let result = snapshot
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .with_table_properties_added([(key, "false")])
+            .build(engine.as_ref(), Box::new(FileSystemCommitter::new()));
+        assert_result_error_with_message(
+            result,
+            &format!("Enabling or disabling {expected} on an existing table is not supported"),
+        );
+        Ok(())
+    }
+
     #[test]
     fn with_table_properties_added_rejects_deletion_vectors_on_iceberg_compat_v2_table()
     -> Result<()> {

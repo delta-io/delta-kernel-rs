@@ -2192,6 +2192,58 @@ async fn write_with_property_add_emits_metadata() -> delta_kernel::Result<()> {
     Ok(())
 }
 
+#[rstest]
+#[case::change_data_feed("delta.enableChangeDataFeed")]
+#[case::in_commit_timestamps("delta.enableInCommitTimestamps")]
+#[tokio::test]
+async fn write_enabling_feature_commits_protocol_metadata_and_adds_together(
+    #[case] property: &str,
+) -> delta_kernel::Result<()> {
+    // GIVEN: a table without the feature.
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let snapshot =
+        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
+
+    // WHEN: a data write sets the feature property and adds a file in the same commit.
+    let mut transaction = snapshot
+        .update_table(UpdateTableOperation::Write, "test-engine", true)
+        .with_table_properties_added([(property, "true")])
+        .build(engine.as_ref(), committer())?;
+    let write_context = transaction.write_state()?.write_context_builder().build()?;
+    let batch = RecordBatch::try_new(
+        Arc::new(
+            write_context
+                .logical_data_schema()
+                .as_ref()
+                .try_into_arrow()
+                .map_err(KernelError::from)?,
+        ),
+        vec![
+            Arc::new(Int32Array::from(vec![1])),
+            Arc::new(StringArray::from(vec!["a"])),
+        ],
+    )
+    .map_err(KernelError::from)?;
+    let add_metadata = engine
+        .write_parquet(&ArrowEngineData::new(batch), &write_context)
+        .await?;
+    transaction.add_files(add_metadata);
+    transaction.commit(engine.as_ref())?.unwrap_committed();
+
+    // THEN: the commit carries exactly one protocol, one metaData, and one add action.
+    let table_root = Snapshot::builder_for(&table_path)
+        .build(engine.as_ref())?
+        .table_root()
+        .clone();
+    for action in ["protocol", "metaData", "add"] {
+        let actions = read_actions_from_commit(&table_root, 1, action)?;
+        assert_eq!(actions.len(), 1, "{action} actions: {actions:?}");
+    }
+    let metadata = read_actions_from_commit(&table_root, 1, "metaData")?;
+    assert_eq!(metadata[0]["configuration"][property], "true");
+    Ok(())
+}
+
 #[tokio::test]
 async fn alter_table_enabling_ict_stamps_enablement_version_and_timestamp()
 -> delta_kernel::Result<()> {
@@ -2302,6 +2354,51 @@ async fn alter_table_disabling_ict_clears_enablement_info() -> delta_kernel::Res
     assert_eq!(props.enable_in_commit_timestamps, Some(false));
     assert_eq!(props.in_commit_timestamp_enablement_version, None);
     assert_eq!(props.in_commit_timestamp_enablement_timestamp, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn alter_table_re_enabling_ict_stamps_the_new_enablement_commit() -> delta_kernel::Result<()>
+{
+    // GIVEN: a table whose ICT was enabled at version 1 and disabled at version 2.
+    let (_temp_dir, table_path, engine) = test_table_setup()?;
+    let mut snapshot =
+        create_table_and_load_snapshot(&table_path, simple_schema(), engine.as_ref(), &[])?;
+    for value in ["true", "false"] {
+        snapshot = snapshot
+            .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+            .with_table_properties_added([("delta.enableInCommitTimestamps", value)])
+            .build(engine.as_ref(), committer())?
+            .commit(engine.as_ref())?
+            .unwrap_post_commit_snapshot();
+    }
+    assert_eq!(
+        snapshot
+            .table_properties()
+            .in_commit_timestamp_enablement_version,
+        None
+    );
+
+    // WHEN: ALTER TABLE enables ICT again at version 3.
+    snapshot
+        .update_table(UpdateTableOperation::AlterTable, "test-engine", false)
+        .with_table_properties_added([("delta.enableInCommitTimestamps", "true")])
+        .build(engine.as_ref(), committer())?
+        .commit(engine.as_ref())?
+        .unwrap_committed();
+
+    // THEN: the enablement info points at version 3 and its inCommitTimestamp.
+    let reloaded = Snapshot::builder_for(&table_path).build(engine.as_ref())?;
+    let props = reloaded.table_properties();
+    assert_eq!(props.in_commit_timestamp_enablement_version, Some(3));
+    let commit_info = read_actions_from_commit(reloaded.table_root(), 3, "commitInfo")?;
+    let commit_ict = commit_info[0]["inCommitTimestamp"]
+        .as_i64()
+        .expect("commitInfo.inCommitTimestamp should be set");
+    assert_eq!(
+        props.in_commit_timestamp_enablement_timestamp,
+        Some(commit_ict)
+    );
     Ok(())
 }
 

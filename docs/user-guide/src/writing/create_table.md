@@ -427,16 +427,14 @@ properties.
 > Kernel enforces that the protocol and metadata stay consistent with the schema and data
 > layout, so some features are controllable only through their driving condition:
 >
-> - `variantType` and `timestampNtz` are enabled only when the schema uses those types.
->   Explicit feature signals for them are rejected.
 > - `clusteredTable` is enabled only by passing clustering columns to `with_data_layout()`.
 >   `delta.feature.clustering=supported` is rejected.
 > - For `catalogManaged` tables, `delta.enableInCommitTimestamps=false` is rejected because
 >   ICT is required.
 >
-> Other auto-enabled features (such as `columnMapping`, `inCommitTimestamp`) can still
-> be enabled explicitly via `delta.feature.X=supported` if you want to pre-enable them
-> before the schema or property trigger applies.
+> Other auto-enabled features (such as `columnMapping`, `inCommitTimestamp`, `variantType`, or
+> `timestampNtz`) can still be enabled explicitly via `delta.feature.X=supported` if you want
+> to pre-enable them before the schema or property trigger applies.
 
 ## What's next
 
