@@ -1,5 +1,9 @@
 //! The file-level checks of the default OCC, over the file rows of the winners.
 //!
+//! The read-delete check fails T when a winner removes a file that T read. The delete-delete check
+//! fails T when a winner removes a file that T also removes, updates the deletion vector of, or
+//! adds.
+//!
 //! The read-append check fails T when a winner adds a file that T should have read. T read a file
 //! when its scope is `WholeTable`, or when its `Files` scope has a partition predicate that the
 //! file's partition values satisfy. A file with a NULL `partition` matches.
@@ -10,6 +14,11 @@
 //!
 //! The predicate filters only a partitioned table with a `Files` scope that has a partition
 //! predicate. The check reads no `dataChange` flag from the winner rows.
+//!
+//! The three checks run as one plan. A `UnionAll` holds one branch per check, each keyed by
+//! `version * 3 + check`. An `Aggregate` takes the smallest key, which gives the first
+//! `(version, check)`. Each branch reads the winner file rows, so an executor that doesn't share a
+//! plan input reads them once per branch.
 
 #[cfg(test)]
 mod tests;
@@ -26,7 +35,10 @@ use delta_kernel::transaction::winner_file_columns::kind;
 use delta_kernel::transforms::ExpressionTransform as _;
 use delta_kernel::{KernelError, KernelResult, Version};
 
-use super::relations::{keys_of, kind_is, min_key_of, run_min_key, version_values, versions_of};
+use super::relations::{
+    keys_of, kind_is, min_key_of, path_matches, path_values, removes_of, run_min_key,
+    version_values, versions_of,
+};
 use super::winner_rules::{ROW_TRACKING_DOMAIN, is_backfill};
 use super::{ReadScope, TxnInputs};
 
@@ -36,6 +48,10 @@ use super::{ReadScope, TxnInputs};
 pub enum FileCheck {
     /// The winner adds a file that T should have read.
     ReadAppend,
+    /// The winner removes a file that T read.
+    ReadDelete,
+    /// The winner removes a file that T also removes, updates the deletion vector of, or adds.
+    DeleteDelete,
 }
 
 /// Returns the first file-check violation of the winners, as `(version, check)`. The version is
@@ -52,10 +68,20 @@ pub(super) fn file_check_violation(
     txn: &TxnInputs,
     partitioned: bool,
 ) -> KernelResult<Option<(Version, FileCheck)>> {
-    let branches = [(
-        FileCheck::ReadAppend,
-        read_append_versions(winner_files, winners, txn, partitioned)?,
-    )];
+    let branches = [
+        (
+            FileCheck::ReadAppend,
+            read_append_versions(winner_files.clone(), winners, txn, partitioned)?,
+        ),
+        (
+            FileCheck::ReadDelete,
+            read_delete_versions(winner_files.clone(), txn)?,
+        ),
+        (
+            FileCheck::DeleteDelete,
+            Some(delete_delete_versions(winner_files, txn)?),
+        ),
+    ];
     let keys = branches
         .into_iter()
         .flat_map(|(check, versions)| versions.map(|versions| check_keys_of(versions, check)))
@@ -96,6 +122,33 @@ fn read_append_versions(
         _ => adds,
     };
     Ok(Some(versions_of(matched)?))
+}
+
+/// Returns the `version` of each winner that removes a file that T read, or `None` when T checks
+/// no remove.
+///
+/// A `WholeTable` read checks every winner remove. A `Files` read checks the removes of the files
+/// in its list. A `Nothing` read checks no remove.
+fn read_delete_versions(
+    winner_files: PlanBuilder,
+    txn: &TxnInputs,
+) -> KernelResult<Option<PlanBuilder>> {
+    let removes = removes_of(winner_files)?;
+    let matched = match txn.reads().scope() {
+        ReadScope::WholeTable => versions_of(removes)?,
+        ReadScope::Files(files) => path_matches(
+            removes,
+            path_values(files.read_files().iter().map(String::as_str))?,
+        )?,
+        ReadScope::Nothing => return Ok(None),
+    };
+    Ok(Some(matched))
+}
+
+/// Returns the `version` of each winner that removes a file that T also removes, updates the
+/// deletion vector of, or adds.
+fn delete_delete_versions(winner_files: PlanBuilder, txn: &TxnInputs) -> KernelResult<PlanBuilder> {
+    path_matches(removes_of(winner_files)?, path_values(txn.staged_paths())?)
 }
 
 /// Returns the winner versions that the read-append check selects.
@@ -179,6 +232,8 @@ fn decode_key(key: i64) -> KernelResult<(Version, FileCheck)> {
 fn check_value(check: FileCheck) -> i64 {
     match check {
         FileCheck::ReadAppend => 0,
+        FileCheck::ReadDelete => 1,
+        FileCheck::DeleteDelete => 2,
     }
 }
 
@@ -186,6 +241,8 @@ fn check_value(check: FileCheck) -> i64 {
 fn check_of_value(value: i64) -> KernelResult<FileCheck> {
     match value {
         0 => Ok(FileCheck::ReadAppend),
+        1 => Ok(FileCheck::ReadDelete),
+        2 => Ok(FileCheck::DeleteDelete),
         _ => Err(KernelError::internal_error(format!(
             "Unknown file check value {value}"
         ))),

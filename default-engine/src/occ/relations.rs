@@ -116,6 +116,11 @@ pub(super) fn adds_of(files: PlanBuilder) -> KernelResult<PlanBuilder> {
     version_paths_of(files.filter(kind_is(kind::ADD))?)
 }
 
+/// Returns the `version` and `path` of each `remove` row of `files`.
+pub(super) fn removes_of(files: PlanBuilder) -> KernelResult<PlanBuilder> {
+    version_paths_of(files.filter(kind_is(kind::REMOVE))?)
+}
+
 /// Keeps the `key` of each row of `relation`, which holds `version`, as `key` computes it.
 pub(super) fn keys_of(relation: PlanBuilder, key: Expression) -> KernelResult<PlanBuilder> {
     relation.project(Expression::struct_from([key]), KEY_SCHEMA.clone())
