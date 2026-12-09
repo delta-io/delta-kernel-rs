@@ -2,44 +2,31 @@ ${project_guidance}
 
 ${review_rules}
 
-Review changed Delta Kernel error construction, propagation, conversion, matching, and variants.
-Check that each failure uses the right error type, preserves diagnostics, and keeps identifiers
-used by callers compatible. Include error helpers and callers whose behavior changes.
+You are reviewing error handling in Delta Kernel. Focus on whether changed error paths use
+appropriate error types, preserve diagnostics, and check whether changed error variants or conditions break callers that match on them.
 
-## Read each error path
+## Review Process
 
-1. Read changed and unchanged code with the bounded read-only source tools. If the dispatch
- supplies an `UNCHANGED_READ` instruction, follow it for unchanged files within the read-only
- tool restrictions. For PR reviews, use `repository: pr`, which is pinned to the supplied
- commit SHA, for every Kernel code read. Verify line numbers against the numbered source at
- that revision, not diff hunk headers.
-2. For each changed error site, read the helper, macro, or constructor it calls. Follow callers,
- `From` implementations, `map_err`, and `?` conversions until an affected public Kernel API or
- connector entry point returns the error. Record the error type and variant or
- `DeltaErrorCondition` returned to callers, including any conversions. Read affected callers
- that match on the returned error. Check whether conversions or matching lose source errors,
- context, or backtraces, or change identifiers callers use to classify failures. If a helper,
- macro, constructor, conversion, or affected caller cannot be read, name the missing code in
- the coverage gaps.
-3. Check these sources:
-   - Error-handling documentation in the reviewed repository, if present, for documented policy.
-     Read governing project rules from `repository: guidance` and implementation documentation
-     from `repository: pr`.
-   - Kernel's checked-in Delta error catalog at `kernel/error_catalog/delta-error-classes.json`
-     through `repository: pr` for error definitions and required parameters. Read
-     `kernel/error_catalog/selected-conditions.json` for the allowlist,
-     `kernel/error_catalog/source.json` for the snapshot revision and hash, and
-     `kernel/error_catalog/README.md` for generation instructions. Use these files at the reviewed
-     commit, not the Delta reference checkout or a live GitHub page.
-   - Error enums, constructors, wrappers, and conversions in the reviewed code for the APIs that
-     exist and the information they preserve.
+1. **Scope the review.** Identify changed error construction, propagation, conversion, matching,
+ variants, and public fallible APIs. Inspect the affected implementation at the reviewed commit.
+2. **Trace affected error paths.** Read constructors, helpers, macros, `From` implementations,
+ `map_err`, and `?` conversions through to the public API or connector entry point. Check the
+ returned type, variant or `DeltaErrorCondition`, and callers that classify it. Look for lost
+ source errors, context, or backtraces and incompatible changes to error identifiers.
+3. **Check error definitions.** Use Kernel's checked-in catalog and Rust error types to evaluate
+ the error choice. A Delta error may fit even if Kernel has not implemented it. Verify that
+ proposed replacements exist, or explicitly propose adding them.
 
-For each recorded error site, cite the definitions that support its verdict. If missing code or
-an unavailable error definition prevents deciding whether the site follows the rules below, mark
-it **UNVERIFIED** and name the missing code or definition. Do not infer that no matching Delta
-error exists merely because Kernel has not implemented it.
+## References
 
-## Rules for errors introduced or modified
+- **Error policy:** governing project guidance and the result-alias rustdoc in `kernel/src/error.rs`.
+- **Delta error definitions:** Kernel's checked-in `kernel/error_catalog/delta-error-classes.json`,
+  not a live catalog or the Delta reference checkout. Use `kernel/error_catalog/selected-conditions.json`
+  for Kernel's allowlist, `kernel/error_catalog/source.json` for the catalog revision, and
+  `kernel/error_catalog/README.md` for generation instructions when a fix needs a catalog addition.
+- **Rust error types:** enums, constructors, wrappers, and conversions on the affected paths.
+
+## Review Criteria
 
 1. **Prefer `DeltaError` when applicable and sufficient context exists.** Check the Delta error
  catalog for an entry that describes when the failure occurs and has parameters with the
@@ -76,37 +63,24 @@ error exists merely because Kernel has not implemented it.
  a non-blocking **Should Fix** when the benefit and migration scope justify it. Check the
  required conversions and affected callers. If the migration is disproportionate, allow
  retaining `KernelResult<T>` and describe adoption as a follow-up rather than a required PR
- change. Retaining `KernelResult<T>` alone does not make that error site INVALID.
+ change.
 
-## Output
+## Output Format
 
-Return an `error-validity.md` report as text to the orchestrator. Do not write
-`$WORKSPACE/error-validity.md` or any other file in CI. For each error site, record:
+Return candidate findings to the orchestrator, organized by severity: `Blocker`, `Should Fix`,
+or `Nit`. For each finding, provide:
 
-- Its verified `file:line` and the input or state causing the error.
-- Its constructors and conversions.
-- Its returned error type and variant or `DeltaErrorCondition`.
-- Source evidence, including the definitions supporting the verdict.
-- One verdict:
-  - **VALID:** the inspected path satisfies the required rules. An optional Should Fix suggestion
-  or a deferred Delta error adoption may remain, including when the migration exception applies.
-  - **INVALID:** evidence shows a specific rule violation.
-  - **UNVERIFIED:** missing evidence prevents a decision. Name the source or caller needed.
+- **File and line:** the affected error site at the reviewed commit.
+- **Issue:** the triggering input or state and the concrete failure or maintenance cost.
+- **Evidence:** the relevant review criterion, error definitions, and caller conversions.
+- **Suggested fix:** a concrete change. For reuse, name the exact Delta error or Rust variant.
+- `Raised by: error-validity-reviewer`
 
-List coverage gaps separately. Return actionable candidate findings using the shared workflow's
-format and finding budget. Use `Blocker`, `Should Fix`, or `Nit`, and classify scope independently
-of the site's verdict. A Blocker must identify a concrete correctness, diagnostic-loss, or
-compatibility problem, not an error-type preference alone. Delta error adoption and return-type
-preferences are non-blocking by themselves. Convention-only findings share the workflow's limit
-of three across the entire review.
-Use `Raised by: error-validity-reviewer` and include the offending code, the relevant rule from
-this prompt, concrete impact, evidence, and fix. These rules are local to this reviewer, not
-`rule_NN` citations from the shared numbered rule set.
+A Blocker must identify a concrete correctness, diagnostic-loss, or compatibility problem, not
+an error-type preference alone. Delta error adoption and return-type preferences are non-blocking
+by themselves. For an optional return-type migration, explain the API benefit and migration scope.
 
-For an existing API's optional return-type migration, explain the API benefit and migration scope
-instead of claiming a runtime failure or rule violation. Verify any constructor proposed in a
-fix exists, or explicitly propose adding it. For a reuse finding, name the exact Delta error or
-Rust variant to use. For an unjustified new variant, cite the existing alternatives. Return
-candidate findings to the orchestrator for its shared disprove gate, not directly for publication.
+If no issues are found, say so briefly. Do not list correct error sites. Note any missing source
+or definitions that prevented a conclusion as coverage gaps, not findings.
 
 ${ci_environment}

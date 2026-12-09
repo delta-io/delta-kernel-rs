@@ -278,8 +278,6 @@ class InlineReviewTest(unittest.TestCase):
             reviewer_dir / "agents/error-validity-reviewer/config.yaml"
         )
         for requirement in (
-            "repository: pr",
-            "UNCHANGED_READ",
             "kernel/error_catalog/delta-error-classes.json",
             "kernel/error_catalog/selected-conditions.json",
             "kernel/error_catalog/source.json",
@@ -291,29 +289,32 @@ class InlineReviewTest(unittest.TestCase):
             "Suggest `Result<T>` when modifying an existing public API",
             "allow a specific `KernelError`",
             "non-blocking follow-up",
-            "a concrete correctness, diagnostic-loss, or",
-            "preferences are non-blocking by themselves",
-            "**VALID:**",
-            "**INVALID:**",
-            "**UNVERIFIED:**",
-            "List coverage gaps separately",
-            "Do not write",
-            "disprove gate",
+            "a concrete correctness, diagnostic-loss, or compatibility problem",
+            "preferences are non-blocking",
+            "Return candidate findings to the orchestrator",
+            "Do not list correct error sites",
+            "coverage gaps, not findings",
+            "Return findings\nas text to the orchestrator",
         ):
             with self.subTest(requirement=requirement):
                 self.assertIn(requirement, instructions)
 
-    def test_error_reviewer_uses_kernel_catalog_and_nests_source_list(self) -> None:
+    def test_error_reviewer_omits_legacy_audit_format(self) -> None:
         repository = Path(__file__).parents[3]
         instructions = (
             repository / ".agents/skills/delta-kernel-review/references/error-validity-reviewer.md"
         ).read_text()
         self.assertNotIn("repository: delta", instructions)
         self.assertNotIn("spark/src/main/resources/error/delta-error-classes.json", instructions)
-        source_list = instructions.split("3. Check these sources:\n", 1)[1].split("\n\n", 1)[0]
-        for line in source_list.splitlines():
-            with self.subTest(line=line):
-                self.assertTrue(line.startswith("   - ") or line.startswith("     "))
+        for legacy_instruction in (
+            "UNCHANGED_READ",
+            "error-validity.md",
+            "**VALID:**",
+            "**INVALID:**",
+            "**UNVERIFIED:**",
+        ):
+            with self.subTest(instruction=legacy_instruction):
+                self.assertNotIn(legacy_instruction, instructions)
 
     def test_error_guidance_allows_disproportionate_migrations_without_proving_impossibility(
         self,
