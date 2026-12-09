@@ -2,7 +2,7 @@
 //!
 //! Read planning runs once for every parquet file read, so its per-field cost multiplies across
 //! all files in a scan. This benchmark plans reads for a wide, all-plain-column schema (the
-//! common case for data reads) to catch per-field regressions in that path.
+//! common case for data reads) to measure per-field planning cost.
 //!
 //! You can run this benchmark with `cargo bench --bench read_plan_bench`.
 //!
@@ -28,7 +28,8 @@ use delta_kernel::arrow::datatypes::{
 };
 use delta_kernel::arrow::record_batch::RecordBatch;
 use delta_kernel::engine::arrow_utils::parquet_read_plan;
-use delta_kernel::parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+use delta_kernel::engine::reader_options;
+use delta_kernel::parquet::arrow::arrow_reader::ArrowReaderMetadata;
 use delta_kernel::parquet::arrow::arrow_writer::ArrowWriter;
 use delta_kernel::schema::{DataType, SchemaRef, StructField, StructType};
 
@@ -60,17 +61,13 @@ static FILE_METADATA: LazyLock<ArrowReaderMetadata> = LazyLock::new(|| {
     writer.write(&batch).unwrap();
     writer.close().unwrap();
 
-    // Mirror the engine's reader options so the file schema is resolved the same way
-    let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
-    ArrowReaderMetadata::load(&Bytes::from(buffer), options).unwrap()
+    ArrowReaderMetadata::load(&Bytes::from(buffer), reader_options()).unwrap()
 });
 
 fn read_plan_benchmark(c: &mut Criterion) {
     c.bench_function("parquet_read_plan_150_cols", |b| {
         b.iter(|| {
-            let (reorder, mask) =
-                parquet_read_plan(black_box(&REQUESTED_SCHEMA), black_box(&FILE_METADATA)).unwrap();
-            black_box((reorder, mask))
+            parquet_read_plan(black_box(&REQUESTED_SCHEMA), black_box(&FILE_METADATA)).unwrap()
         })
     });
 }
