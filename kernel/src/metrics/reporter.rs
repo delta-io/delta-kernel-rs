@@ -506,6 +506,13 @@ mod tests {
         true,
         true
     )]
+    #[case::file_already_exists(
+        DeclarativeCheckpointWriteOutcome::FileAlreadyExists,
+        DeclarativeCheckpointHintWriteOutcome::NotAttempted,
+        SelectedCheckpointType::V1,
+        true,
+        false
+    )]
     fn checkpoint_write_completion_preserves_partial_state_and_explicit_duration(
         #[case] outcome: DeclarativeCheckpointWriteOutcome,
         #[case] hint: DeclarativeCheckpointHintWriteOutcome,
@@ -550,6 +557,8 @@ mod tests {
                 checkpoint: Some(CheckpointMetrics {
                     version: 0,
                     root_footer_calls: 1,
+                    sidecar_footer_calls: 2,
+                    metadata_query_calls: 3,
                     duration_ns: 31,
                     source: Some(CheckpointSource::Resolved),
                     info: resolved.then(|| {
@@ -568,7 +577,6 @@ mod tests {
                             ),
                         })
                     }),
-                    ..Default::default()
                 }),
                 num_actions: 2,
                 num_add_files: 1,
@@ -582,6 +590,30 @@ mod tests {
         report.duration_ns = 79;
         report.hint_outcome = hint;
         let display = report.to_string();
+        assert!(display.starts_with(&format!(
+            "DeclarativeCheckpointWriteReport(operation_id={}, table_id={:?}, table_path={:?}, \
+             correlation_id={:?}, ",
+            ctx.operation_id, ctx.table_id, ctx.table_path, ctx.correlation_id
+        )));
+        assert!(display.contains(&format!(
+            "commit_start_version={:?}, commit_end_version={:?}, commit_total_size_bytes={}",
+            report.commit_start_version, report.commit_end_version, report.commit_total_size_bytes
+        )));
+        if let Some(checkpoint) = &report.checkpoint {
+            assert!(display.contains(&format!(
+                "checkpoint_version={}, source={:?}, root_footer_calls={}, \
+                 sidecar_footer_calls={}, metadata_query_calls={}, checkpoint_duration_ns={}",
+                checkpoint.version,
+                checkpoint.source,
+                checkpoint.root_footer_calls,
+                checkpoint.sidecar_footer_calls,
+                checkpoint.metadata_query_calls,
+                checkpoint.duration_ns
+            )));
+        } else {
+            assert!(!display.contains("checkpoint_version="));
+        }
+        assert!(display.ends_with(')'));
         assert!(display.contains("duration_ns=79"));
         assert!(display.contains(&format!("outcome={outcome}")));
         assert!(!display.contains("private_schema_field"));

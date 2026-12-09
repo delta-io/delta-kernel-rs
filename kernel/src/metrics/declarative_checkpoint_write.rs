@@ -17,7 +17,7 @@ use super::{CheckpointMetrics, MetricContext, MetricId};
 use crate::Version;
 use crate::checkpoint::SelectedCheckpointType;
 
-/// Terminal result of a declarative checkpoint attempt, identifying the failed stage.
+/// Terminal result of a declarative checkpoint attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, AsRefStr, StrumDisplay, EnumString, IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
 pub enum DeclarativeCheckpointWriteOutcome {
@@ -31,6 +31,8 @@ pub enum DeclarativeCheckpointWriteOutcome {
     ValidationError,
     /// Constructing, serializing, or publishing the hint failed.
     HintError,
+    /// The checkpoint file already exists.
+    FileAlreadyExists,
 }
 
 /// What the declarative writer did with the last-checkpoint hint.
@@ -63,7 +65,7 @@ pub struct DeclarativeCheckpointWriteReport {
     pub version: Version,
     /// Requested checkpoint specification, retained when the attempt fails.
     pub checkpoint_type: SelectedCheckpointType,
-    /// Final API result, with the first failed stage on error.
+    /// Final API result, identifying an existing checkpoint file or the first failed stage.
     pub outcome: DeclarativeCheckpointWriteOutcome,
     /// Wall time from API entry through hint handling or an earlier error, excluding reporting.
     pub duration_ns: u64,
@@ -275,11 +277,17 @@ impl fmt::Display for DeclarativeCheckpointWriteReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "DeclarativeCheckpointWriteReport(version={}, checkpoint_type={:?}, outcome={}, duration_ns={}, \
+            "DeclarativeCheckpointWriteReport(operation_id={}, table_id={:?}, table_path={:?}, \
+             correlation_id={:?}, version={}, checkpoint_type={:?}, outcome={}, duration_ns={}, \
              planning_duration_ns={}, execution_duration_ns={}, validation_duration_ns={}, \
              num_plan_nodes={}, total_json_bytes={}, total_parquet_bytes={}, \
+             commit_start_version={:?}, commit_end_version={:?}, commit_total_size_bytes={}, \
              num_actions={}, num_add_files={}, size_in_bytes={}, \
-             hint_outcome={}, hint_duration_ns={}, hint_serialized_size_bytes={})",
+             hint_outcome={}, hint_duration_ns={}, hint_serialized_size_bytes={}",
+            self.ctx.operation_id,
+            self.ctx.table_id,
+            self.ctx.table_path,
+            self.ctx.correlation_id,
             self.version,
             self.checkpoint_type,
             self.outcome,
@@ -290,12 +298,29 @@ impl fmt::Display for DeclarativeCheckpointWriteReport {
             self.num_plan_nodes,
             self.total_json_bytes,
             self.total_parquet_bytes,
+            self.commit_start_version,
+            self.commit_end_version,
+            self.commit_total_size_bytes,
             self.num_actions,
             self.num_add_files,
             self.size_in_bytes,
             self.hint_outcome,
             self.hint_duration_ns,
             self.hint_serialized_size_bytes,
-        )
+        )?;
+        if let Some(checkpoint) = &self.checkpoint {
+            write!(
+                f,
+                ", checkpoint_version={}, source={:?}, root_footer_calls={}, \
+                 sidecar_footer_calls={}, metadata_query_calls={}, checkpoint_duration_ns={}",
+                checkpoint.version,
+                checkpoint.source,
+                checkpoint.root_footer_calls,
+                checkpoint.sidecar_footer_calls,
+                checkpoint.metadata_query_calls,
+                checkpoint.duration_ns
+            )?;
+        }
+        f.write_str(")")
     }
 }

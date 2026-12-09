@@ -45,9 +45,10 @@ use span-close timing.
 
 `DeclarativeCheckpointWriteReport` reports one `write_declarative_checkpoint` attempt through
 `DeclarativeCheckpointWriteCompleted` on success or `DeclarativeCheckpointWriteFailed` on error.
-The report outcome selects the event variant, which the error channel preserves. The report
-retains the failed stage and any partial state without changing the returned error. Planning copies
-selected input sizes and the commit
+The report outcome selects the event variant, which the error channel preserves. It distinguishes
+an existing checkpoint file from other failures by stage, retaining partial state without changing
+the returned error. An existing file reported during hint handling remains a hint error.
+Planning copies selected input sizes and the commit
 range from `MetadataPlanningReport` and retains checkpoint lookup metrics. Those input sizes
 describe
 the plan, not measured reads. Numeric measurements default to zero, which may also be an observed

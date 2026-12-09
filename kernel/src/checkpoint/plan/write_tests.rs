@@ -280,7 +280,7 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     assert_ne!(retry.ctx.operation_id, report.ctx.operation_id);
     assert_eq!(
         retry.outcome,
-        DeclarativeCheckpointWriteOutcome::ExecutionError
+        DeclarativeCheckpointWriteOutcome::FileAlreadyExists
     );
     assert!(retry.duration_ns >= retry.execution_duration_ns);
     assert_eq!(retry.validation_duration_ns, 0);
@@ -331,13 +331,17 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
         no_executor.ctx.operation_id,
         known_checkpoint.ctx.operation_id
     );
+    assert_eq!(
+        no_executor.outcome,
+        DeclarativeCheckpointWriteOutcome::PlanningError
+    );
+    assert_eq!(
+        known_checkpoint.outcome,
+        DeclarativeCheckpointWriteOutcome::FileAlreadyExists
+    );
     for report in [no_executor, known_checkpoint] {
         assert_eq!(report.version, snapshot.version());
         assert_eq!(report.checkpoint_type, SelectedCheckpointType::V1);
-        assert_eq!(
-            report.outcome,
-            DeclarativeCheckpointWriteOutcome::PlanningError
-        );
         assert_eq!(report.num_plan_nodes, 0);
         assert!(report.checkpoint.is_none());
         assert_eq!(

@@ -388,7 +388,7 @@ async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
     assert!(report.hint_serialized_size_bytes > 0);
     assert_eq!(
         retry.outcome,
-        DeclarativeCheckpointWriteOutcome::ExecutionError
+        DeclarativeCheckpointWriteOutcome::FileAlreadyExists
     );
     assert_no_validated_output(retry);
     // THEN: the old hint is unchanged, or no hint was created.

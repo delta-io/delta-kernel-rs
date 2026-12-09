@@ -6,7 +6,7 @@ use super::{MetricContext, MetricEvent};
 use crate::OptionalValue;
 use crate::checkpoint::{FfiCheckpointMetrics, FfiSelectedCheckpointType, visit};
 
-/// Terminal declarative checkpoint result, identifying the first failed stage.
+/// Terminal result of a declarative checkpoint attempt.
 ///
 /// cbindgen:prefix-with-name=true
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +22,8 @@ pub enum DeclarativeCheckpointWriteOutcome {
     ValidationError,
     /// Hint handling failed.
     HintError,
+    /// The checkpoint file already exists.
+    FileAlreadyExists,
 }
 
 impl From<kernel::DeclarativeCheckpointWriteOutcome> for DeclarativeCheckpointWriteOutcome {
@@ -32,6 +34,7 @@ impl From<kernel::DeclarativeCheckpointWriteOutcome> for DeclarativeCheckpointWr
             kernel::DeclarativeCheckpointWriteOutcome::ExecutionError => Self::ExecutionError,
             kernel::DeclarativeCheckpointWriteOutcome::ValidationError => Self::ValidationError,
             kernel::DeclarativeCheckpointWriteOutcome::HintError => Self::HintError,
+            kernel::DeclarativeCheckpointWriteOutcome::FileAlreadyExists => Self::FileAlreadyExists,
         }
     }
 }
@@ -74,6 +77,7 @@ pub struct DeclarativeCheckpointWriteReport {
     pub version: u64,
     /// Requested checkpoint specification, including on failure.
     pub checkpoint_type: FfiSelectedCheckpointType,
+    /// Final API result, identifying an existing checkpoint file or the first failed stage.
     pub outcome: DeclarativeCheckpointWriteOutcome,
     /// Total elapsed time, including hint handling and excluding report delivery.
     pub duration_ns: u64,
@@ -235,6 +239,11 @@ mod tests {
     #[case::hint(
         (KernelOutcome::HintError, DeclarativeCheckpointWriteOutcome::HintError),
         (KernelHint::Error, DeclarativeCheckpointHintWriteOutcome::Error),
+        (SelectedCheckpointType::V1, FfiSelectedCheckpointType::V1), true
+    )]
+    #[case::file_already_exists(
+        (KernelOutcome::FileAlreadyExists, DeclarativeCheckpointWriteOutcome::FileAlreadyExists),
+        (KernelHint::NotAttempted, DeclarativeCheckpointHintWriteOutcome::NotAttempted),
         (SelectedCheckpointType::V1, FfiSelectedCheckpointType::V1), true
     )]
     fn callback_preserves_partial_groups_and_present_zeroes(

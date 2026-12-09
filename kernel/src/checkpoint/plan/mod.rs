@@ -58,6 +58,7 @@ impl CheckpointWriter {
                     self.snapshot.log_segment().listed.checkpoint_parts.first()
                 && checkpoint.version == self.snapshot.version()
             {
+                report.outcome = DeclarativeCheckpointWriteOutcome::FileAlreadyExists;
                 return Err(KernelError::FileAlreadyExists(
                     checkpoint.location.location.to_string(),
                 )
@@ -164,6 +165,11 @@ impl CheckpointWriter {
         let stage = Instant::now();
         let result = executor.execute_plan_into(plan);
         report.execution_duration_ns = elapsed_ns(stage);
+        if let Err(error) = &result
+            && matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_))
+        {
+            report.outcome = DeclarativeCheckpointWriteOutcome::FileAlreadyExists;
+        }
         result
     }
 
