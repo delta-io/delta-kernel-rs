@@ -29,7 +29,7 @@ use crate::schema::validation::validate_schema;
 use crate::schema::variant_utils::schema_contains_variant_type;
 use crate::schema::{
     DataType, SchemaRef, StructType, normalize_column_names_to_schema_casing,
-    schema_contains_non_null_fields, schema_has_concurrent_sequence_id,
+    schema_contains_non_null_fields,
 };
 use crate::table_configuration::TableConfiguration;
 #[cfg(feature = "geo-type-in-dev")]
@@ -55,7 +55,7 @@ use crate::table_properties::{
 use crate::transaction::create_table::CreateTableTransaction;
 use crate::transaction::data_layout::DataLayout;
 use crate::transaction::{CommitOperation, CreateTable, ExecutionMode, Imperative, Transaction};
-use crate::utils::{current_time_ms, require, try_parse_uri};
+use crate::utils::{current_time_ms, try_parse_uri};
 use crate::{Engine, KernelError, KernelResult, Result, StorageHandler};
 
 /// Table features allowed to be enabled via `delta.feature.*=supported` during CREATE TABLE.
@@ -1142,8 +1142,9 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
         maybe_enable_invariants(&effective_schema, &mut validated);
         // TODO(#3586): enable `concurrentIdentityColumns` instead once kernel can create CIC
         // tables.
-        require!(
-            !schema_has_concurrent_sequence_id(&effective_schema),
+        #[cfg(feature = "concurrent-identity-columns-in-dev")]
+        crate::utils::require!(
+            crate::schema::find_concurrent_sequence_id(&effective_schema).is_none(),
             KernelError::unsupported(
                 "Creating a table with Concurrent Identity Columns is not yet supported"
             )
@@ -1197,8 +1198,6 @@ impl<MODE: ExecutionMode> TransactionBuilder<CreateTable, MODE> {
             )
             .into());
         }
-        // Defensive check: It prevents the creation of a table it cannot write once #3586 lands.
-        table_configuration.validate_concurrent_identity_columns()?;
 
         // Create Transaction<CreateTable> with the effective table configuration
         let transaction = try_new_create_table(

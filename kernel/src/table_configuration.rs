@@ -26,14 +26,15 @@ use crate::scan::data_skipping::stats_schema::{
 use crate::schema::collation_utils::validate_collations_feature_support;
 pub(crate) use crate::schema::file_utils::validate_file_type_feature_support;
 use crate::schema::generated_column::collect_generated_columns;
-#[cfg(feature = "concurrent-identity-columns-in-dev")]
-use crate::schema::has_concurrent_sequence_id;
 pub(crate) use crate::schema::variant_utils::validate_variant_type_feature_support;
 use crate::schema::void_utils::strip_void_from_schema;
 use crate::schema::{
     ColumnMetadataKey, DataType, GeneratedColumn, MakePhysical, SchemaRef, StructField, StructType,
-    concurrent_identity_column, is_null_count_only_file_sub_field, schema_has_invariants,
-    validate_column_defaults_metadata,
+    is_null_count_only_file_sub_field, schema_has_invariants, validate_column_defaults_metadata,
+};
+#[cfg(feature = "concurrent-identity-columns-in-dev")]
+use crate::schema::{
+    concurrent_identity_column, find_concurrent_sequence_id, has_concurrent_sequence_id,
 };
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::table_features::V4_VALIDATOR;
@@ -323,8 +324,9 @@ pub(crate) struct TableConfiguration {
     logical_schema: SchemaRef,
     /// Whether any field in the logical schema declares a column default.
     has_column_with_default: bool,
-    /// Whether the logical schema has a top-level field that carries a `sequenceId`. Also set when
-    /// the table does not support `concurrentIdentityColumns`. Kernel then rejects data writes.
+    /// Whether the logical schema has a top-level field that carries a `sequenceId`, computed from
+    /// the columns alone. Kernel then rejects data writes. On a table without
+    /// `concurrentIdentityColumns`, a `sequenceId` already fails the write support check.
     #[cfg(feature = "concurrent-identity-columns-in-dev")]
     has_concurrent_identity_column: bool,
     /// Physical schema, materialized only for operations that request it.
@@ -1288,31 +1290,50 @@ impl TableConfiguration {
             )));
         }
 
+        #[cfg(feature = "concurrent-identity-columns-in-dev")]
         self.validate_concurrent_identity_columns()?;
 
         Ok(())
     }
 
-    /// Validates the Concurrent Identity Column invariants on a table that supports
-    /// `concurrentIdentityColumns`: the feature's requirements hold and every identity column is a
-    /// valid Concurrent Identity Column. Tables without the feature are not checked.
+    /// Validates the Concurrent Identity Column invariants. On a table that supports
+    /// `concurrentIdentityColumns`, the feature's requirements must hold, every identity column
+    /// must be a valid Concurrent Identity Column, and no partition column may be one. On a table
+    /// without the feature, no field at any depth may carry a `sequenceId`.
     ///
     /// Must hold for any configuration kernel commits, so kernel never commits a table that would
     /// fail [`Self::ensure_operation_supported`] for writes.
     ///
     /// # Errors
     ///
-    /// Returns an `InvalidProtocol` error if the feature's requirements are not met, or a schema
-    /// error describing the first CIC rule violation.
+    /// Returns an `InvalidProtocol` error if a field carries a `sequenceId` on a table without the
+    /// feature or the feature's requirements are not met, or a schema error describing the first
+    /// CIC rule violation.
+    #[cfg(feature = "concurrent-identity-columns-in-dev")]
     pub(crate) fn validate_concurrent_identity_columns(&self) -> Result<()> {
         if !self.is_feature_supported(&TableFeature::ConcurrentIdentityColumns) {
-            return Ok(());
+            return match find_concurrent_sequence_id(&self.logical_schema) {
+                Some(column) => Err(Error::Kernel(KernelError::invalid_protocol(format!(
+                    "Column '{column}' carries '{}' but the table does not support the \
+                     'concurrentIdentityColumns' writer feature",
+                    ColumnMetadataKey::IdentityConcurrentSequenceId.as_ref(),
+                )))),
+                None => Ok(()),
+            };
         }
         self.validate_feature_requirements(&TableFeature::ConcurrentIdentityColumns)?;
-        concurrent_identity_column::validate_concurrent_identity_columns(
-            &self.logical_schema,
-            self.metadata.partition_columns(),
-        )?;
+        concurrent_identity_column::validate_concurrent_identity_columns(&self.logical_schema)?;
+        // Mirrors Delta Spark, which rejects a partition column whose schema field is an identity
+        // column.
+        if let Some((field, _)) = self
+            .physical_partition_fields()
+            .find(|(field, _)| has_concurrent_sequence_id(field))
+        {
+            return Err(Error::Kernel(KernelError::schema(format!(
+                "Concurrent Identity Column '{}' cannot also be a partition column",
+                field.name()
+            ))));
+        }
         Ok(())
     }
 
@@ -1494,9 +1515,11 @@ mod test {
     use crate::actions::{MIN_VALUES, Metadata, Protocol};
     use crate::scan::state_info::StateInfo;
     use crate::scan::{PartitionValuesOptions, StatsOptions};
+    #[cfg(feature = "concurrent-identity-columns-in-dev")]
+    use crate::schema::{ArrayType, classic_identity_column, concurrent_identity_column};
     use crate::schema::{
         ColumnMetadataKey, ColumnName, DataType, MetadataValue, SchemaRef, StructField, StructType,
-        classic_identity_column, column_name, concurrent_identity_column, schema, schema_ref,
+        column_name, schema, schema_ref,
     };
     use crate::table_features::{
         ColumnMappingMode, FeatureType, Operation, TABLE_FEATURES_MIN_READER_VERSION,
@@ -3119,9 +3142,7 @@ mod test {
     #[cfg(not(feature = "concurrent-identity-columns-in-dev"))]
     #[test]
     fn concurrent_identity_columns_write_rejected_without_cargo_feature_scan_allowed() {
-        let schema =
-            StructType::try_new([concurrent_identity_column("id", "seq-abc", 1, 1, false)])
-                .unwrap();
+        let schema = StructType::try_new([StructField::not_null("id", DataType::LONG)]).unwrap();
         let config = concurrent_identity_config(schema);
         // Which unsupported feature is reported first depends on the writer-feature order.
         assert!(matches!(
@@ -3205,24 +3226,98 @@ mod test {
         assert!(config.ensure_operation_supported(Operation::Scan).is_ok());
     }
 
+    #[cfg(feature = "concurrent-identity-columns-in-dev")]
     #[rstest]
-    #[case::sequence_id(concurrent_identity_column("id", "seq-abc", 1, 1, false))]
-    #[case::nested_sequence_id(StructField::nullable(
-        "wrapper",
-        StructType::try_new(vec![concurrent_identity_column("id", "seq-abc", 1, 1, false)])
-            .unwrap(),
-    ))]
-    #[case::classic(classic_identity_column("id", Some(42)))]
-    fn identity_metadata_without_cic_feature_not_validated(#[case] field: StructField) {
+    #[case::sequence_id(concurrent_identity_column("id", "seq-abc", 1, 1, false), Some("'id'"))]
+    #[case::orphan_sequence_id(
+        StructField::nullable("id", DataType::LONG).with_metadata([(
+            ColumnMetadataKey::IdentityConcurrentSequenceId.as_ref(),
+            MetadataValue::from("seq-abc"),
+        )]),
+        Some("'id'")
+    )]
+    #[case::nested_sequence_id(
+        StructField::nullable(
+            "wrapper",
+            StructType::try_new(vec![concurrent_identity_column("id", "seq-abc", 1, 1, false)])
+                .unwrap(),
+        ),
+        Some("'wrapper.id'")
+    )]
+    #[case::array_nested_sequence_id(
+        StructField::nullable(
+            "v",
+            ArrayType::new(
+                StructType::try_new(vec![concurrent_identity_column("id", "seq-abc", 1, 1, false)])
+                    .unwrap(),
+                true,
+            ),
+        ),
+        Some("'v.id'")
+    )]
+    #[case::classic(classic_identity_column("id", Some(42)), None)]
+    fn identity_metadata_without_cic_feature_rejects_only_sequence_ids_on_write(
+        #[case] field: StructField,
+        #[case] write_error: Option<&str>,
+    ) {
         let config = MockTableConfigurationBuilder::new()
             .with_schema(StructType::try_new(vec![field]).unwrap())
             .build();
-        config.ensure_operation_supported(Operation::Write).unwrap();
+        let write = config.ensure_operation_supported(Operation::Write);
+        match write_error {
+            Some(column) => assert_result_error_with_message(
+                write,
+                &format!("Column {column} carries 'delta.identity.concurrent.sequenceId'"),
+            ),
+            None => write.unwrap(),
+        }
+        config.ensure_operation_supported(Operation::Scan).unwrap();
+    }
+
+    #[cfg(feature = "concurrent-identity-columns-in-dev")]
+    #[rstest]
+    #[case::cic(&["id"], Err("Concurrent Identity Column 'id' cannot also be a partition column"))]
+    #[case::cic_special_char(
+        &["a.b"],
+        Err("Concurrent Identity Column 'a.b' cannot also be a partition column")
+    )]
+    #[case::non_cic(&["part"], Ok(()))]
+    fn concurrent_identity_column_cannot_be_partition_column(
+        #[case] partition_columns: &[&str],
+        #[case] expected: std::result::Result<(), &str>,
+    ) {
+        let schema = StructType::try_new(vec![
+            concurrent_identity_column("id", "seq-1", 1, 1, false),
+            concurrent_identity_column("a.b", "seq-2", 1, 1, false),
+            StructField::nullable("part", DataType::STRING),
+        ])
+        .unwrap();
+        let config = MockTableConfigurationBuilder::new()
+            .with_schema(schema)
+            .with_partition_columns(partition_columns)
+            .with_properties([(ENABLE_IN_COMMIT_TIMESTAMPS, "true")])
+            .with_protocol(
+                MockProtocolBuilder::new()
+                    .with_features([
+                        TableFeature::IdentityColumns,
+                        TableFeature::ConcurrentIdentityColumns,
+                        TableFeature::CatalogManaged,
+                        TableFeature::InCommitTimestamp,
+                    ])
+                    .build(),
+            )
+            .build();
+        let write = config.ensure_operation_supported(Operation::Write);
+        match expected {
+            Ok(()) => write.unwrap(),
+            Err(needle) => assert_result_error_with_message(write, needle),
+        }
         config.ensure_operation_supported(Operation::Scan).unwrap();
     }
 
     // `identityColumns` without `concurrentIdentityColumns` is classic high-water mark identity,
     // which kernel does not implement: writes are rejected at the support layer.
+    #[cfg(feature = "concurrent-identity-columns-in-dev")]
     #[test]
     fn classic_identity_columns_write_rejected_scan_allowed() {
         let config = MockTableConfigurationBuilder::new()

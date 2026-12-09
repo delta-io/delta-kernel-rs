@@ -1718,9 +1718,9 @@ mod tests {
     use crate::object_store::memory::InMemory;
     use crate::object_store::path::Path;
     use crate::scan::state_info::tests::RowTrackingState;
-    use crate::schema::{
-        ArrayType, MapType, StructType, column_name, concurrent_identity_column, schema, schema_ref,
-    };
+    #[cfg(feature = "concurrent-identity-columns-in-dev")]
+    use crate::schema::concurrent_identity_column;
+    use crate::schema::{ArrayType, MapType, StructType, column_name, schema, schema_ref};
     use crate::table_features::{ColumnMappingMode, TableFeature};
     use crate::table_properties::{ENABLE_CHANGE_DATA_FEED, ENABLE_ROW_TRACKING};
     use crate::transaction::create_table::create_table;
@@ -2418,6 +2418,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "concurrent-identity-columns-in-dev")]
     #[rstest]
     #[case::top_level(concurrent_identity_column("id", "seq-abc", 1, 1, false))]
     #[case::nested(StructField::nullable(

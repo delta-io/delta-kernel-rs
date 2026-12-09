@@ -10,13 +10,15 @@
 
 use std::collections::HashSet;
 
+use crate::expressions::ColumnName;
 use crate::schema::{ColumnMetadataKey, DataType, MetadataValue, StructField, StructType};
 use crate::{KernelError, KernelResult};
 
 /// The maximum length, in characters, of a Concurrent Identity Column's `sequenceId`.
 const MAX_SEQUENCE_ID_LENGTH: usize = 64;
 
-/// The metadata keys whose presence marks a field as an identity column (classic or concurrent).
+/// The identity metadata keys; their presence marks a field as an identity column
+/// (classic/concurrent).
 const IDENTITY_KEYS: [ColumnMetadataKey; 5] = [
     ColumnMetadataKey::IdentityStart,
     ColumnMetadataKey::IdentityStep,
@@ -72,30 +74,26 @@ impl<'a> ConcurrentIdentityColumn<'a> {
 /// Validates the identity columns of `schema` for a table that supports the
 /// `concurrentIdentityColumns` feature, returning whether it has any Concurrent Identity Column.
 ///
-/// Each CIC must be a `LONG` with well-formed metadata and a non-zero step, must not be a
-/// partition column, must carry a sequence id of at most [`MAX_SEQUENCE_ID_LENGTH`] characters
-/// that is unique within the schema, and must not also carry `delta.identity.highWaterMark`, a
-/// column default, or a generation expression. A nested identity column, classic or concurrent, is
-/// always rejected.
+/// Each CIC must be a `LONG` with well-formed metadata and a non-zero step, must carry a
+/// non-empty sequence id of at most [`MAX_SEQUENCE_ID_LENGTH`] characters that is unique within
+/// the schema, and must not also carry `delta.identity.highWaterMark`, a column default, or a
+/// generation expression. A nested identity column, classic or concurrent, is always rejected.
 ///
 /// Every identity column must be concurrent: a classic identity column (one carrying
 /// `delta.identity.*` keys but no `sequenceId`) is rejected.
 ///
-/// `partition_columns` must be the raw, unescaped leaf names (as returned by
-/// [`StructField::name`]) so they compare in the same vocabulary as the schema's field names.
+/// Partitioning is table metadata, so the partition-column rule is checked by
+/// [`crate::table_configuration::TableConfiguration::validate_concurrent_identity_columns`].
 ///
 /// # Errors
 ///
 /// Returns an error describing the first violation.
-pub(crate) fn validate_concurrent_identity_columns(
-    schema: &StructType,
-    partition_columns: &[String],
-) -> KernelResult<bool> {
+pub(crate) fn validate_concurrent_identity_columns(schema: &StructType) -> KernelResult<bool> {
     let mut seen_sequence_ids: HashSet<&str> = HashSet::new();
     for field in schema.fields() {
         match ConcurrentIdentityColumn::try_from_field(field)? {
             Some(cic) => {
-                validate_concurrent_identity_column(&cic, partition_columns)?;
+                validate_concurrent_identity_column(&cic)?;
                 if !seen_sequence_ids.insert(cic.sequence_id) {
                     return Err(KernelError::schema(format!(
                         "Sequence id '{}' is used by more than one Concurrent Identity Column; \
@@ -125,20 +123,25 @@ pub(crate) fn has_concurrent_sequence_id(field: &StructField) -> bool {
     concurrent_sequence_id(field).is_some()
 }
 
-/// Returns whether any field of `schema`, at any depth, carries the
-/// `delta.identity.concurrent.sequenceId` metadata key.
-pub(crate) fn schema_has_concurrent_sequence_id(schema: &StructType) -> bool {
-    fn data_type_has(data_type: &DataType) -> bool {
+/// Returns the path of the first field of `schema`, at any depth, that carries the
+/// `delta.identity.concurrent.sequenceId` metadata key, or `None` if no field does. Array elements
+/// and map keys/values add no path component.
+pub(crate) fn find_concurrent_sequence_id(schema: &StructType) -> Option<ColumnName> {
+    fn find_in(data_type: &DataType) -> Option<ColumnName> {
         match data_type {
-            DataType::Struct(s) => schema_has_concurrent_sequence_id(s),
-            DataType::Array(a) => data_type_has(&a.element_type),
-            DataType::Map(m) => data_type_has(&m.key_type) || data_type_has(&m.value_type),
-            _ => false,
+            DataType::Struct(s) => find_concurrent_sequence_id(s),
+            DataType::Array(a) => find_in(&a.element_type),
+            DataType::Map(m) => find_in(&m.key_type).or_else(|| find_in(&m.value_type)),
+            _ => None,
         }
     }
-    schema
-        .fields()
-        .any(|field| has_concurrent_sequence_id(field) || data_type_has(field.data_type()))
+    schema.fields().find_map(|field| {
+        if has_concurrent_sequence_id(field) {
+            return Some(ColumnName::new([field.name()]));
+        }
+        let nested = find_in(field.data_type())?;
+        Some(ColumnName::new([field.name()]).join(&nested))
+    })
 }
 
 fn concurrent_sequence_id(field: &StructField) -> Option<&MetadataValue> {
@@ -153,12 +156,14 @@ fn is_identity_column(field: &StructField) -> bool {
 }
 
 /// Checks one CIC against the per-column rules of [`validate_concurrent_identity_columns`].
-fn validate_concurrent_identity_column(
-    cic: &ConcurrentIdentityColumn<'_>,
-    partition_columns: &[String],
-) -> KernelResult<()> {
+fn validate_concurrent_identity_column(cic: &ConcurrentIdentityColumn<'_>) -> KernelResult<()> {
     let field = cic.field;
     let name = field.name();
+    if cic.sequence_id.is_empty() {
+        return Err(KernelError::schema(format!(
+            "Concurrent Identity Column '{name}' has an empty sequence id."
+        )));
+    }
     if cic.sequence_id.chars().count() > MAX_SEQUENCE_ID_LENGTH {
         return Err(KernelError::schema(format!(
             "Concurrent Identity Column '{name}' has a sequence id longer than \
@@ -189,12 +194,6 @@ fn validate_concurrent_identity_column(
                 key.as_ref(),
             )));
         }
-    }
-    // A Concurrent Identity Column cannot also be a partition column.
-    if partition_columns.iter().any(|p| p == name) {
-        return Err(KernelError::schema(format!(
-            "Concurrent Identity Column '{name}' cannot also be a partition column"
-        )));
     }
     Ok(())
 }
@@ -411,25 +410,22 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::valid(vec![cic("id")], &[], Ok(true))]
-    #[case::no_cic(vec![StructField::new("id", DataType::LONG, false)], &[], Ok(false))]
+    #[case::valid(vec![cic("id")], Ok(true))]
+    #[case::no_cic(vec![StructField::new("id", DataType::LONG, false)], Ok(false))]
     #[case::non_long(
         vec![StructField::not_null("id", DataType::INTEGER).with_metadata(cic_metadata("seq", 1, 1, false))],
-        &[],
         Err("must be of type LONG"),
     )]
     #[case::nullable(
         vec![StructField::nullable("id", DataType::LONG).with_metadata(cic_metadata("seq", 1, 1, false))],
-        &[],
         Ok(true),
     )]
-    #[case::step_zero(vec![concurrent_identity_column("id", "seq", 1, 0, false)], &[], Err("step 0"))]
+    #[case::step_zero(vec![concurrent_identity_column("id", "seq", 1, 0, false)], Err("step 0"))]
     #[case::high_water_mark(
         vec![cic("id").add_metadata([(
             ColumnMetadataKey::IdentityHighWaterMark.as_ref(),
             MetadataValue::Number(1),
         )])],
-        &[],
         Err("must not carry 'delta.identity.highWaterMark'"),
     )]
     #[case::column_default(
@@ -437,7 +433,6 @@ mod tests {
             ColumnMetadataKey::CurrentDefault.as_ref(),
             MetadataValue::from("0"),
         )])],
-        &[],
         Err("must not carry 'CURRENT_DEFAULT'"),
     )]
     #[case::generation_expression(
@@ -445,37 +440,30 @@ mod tests {
             ColumnMetadataKey::GenerationExpression.as_ref(),
             MetadataValue::from("1"),
         )])],
-        &[],
         Err("must not carry 'delta.generationExpression'"),
     )]
-    #[case::partition_column(vec![cic("id")], &["id"], Err("cannot also be a partition column"))]
-    #[case::partition_column_special_char(vec![cic("a.b")], &["a.b"], Err("cannot also be a partition column"))]
-    #[case::partition_column_case_sensitive(vec![cic("id")], &["ID"], Ok(true))]
-    #[case::sequence_id_max_length(vec![concurrent_identity_column("id", "x".repeat(64), 1, 1, false)], &[], Ok(true))]
-    #[case::sequence_id_too_long(vec![concurrent_identity_column("id", "x".repeat(65), 1, 1, false)], &[], Err("longer than 64"))]
-    #[case::duplicate_sequence_id(vec![cic("a"), cic("b")], &[], Err("must be unique"))]
+    #[case::sequence_id_empty(vec![concurrent_identity_column("id", "", 1, 1, false)], Err("empty sequence id"))]
+    #[case::sequence_id_max_length(vec![concurrent_identity_column("id", "x".repeat(64), 1, 1, false)], Ok(true))]
+    #[case::sequence_id_too_long(vec![concurrent_identity_column("id", "x".repeat(65), 1, 1, false)], Err("longer than 64"))]
+    #[case::duplicate_sequence_id(vec![cic("a"), cic("b")], Err("must be unique"))]
     #[case::distinct_sequence_ids(
         vec![
             concurrent_identity_column("a", "seq-1", 1, 1, false),
             concurrent_identity_column("b", "seq-2", 1, 1, false),
         ],
-        &[],
         Ok(true),
     )]
     #[case::nested_classic_next_to_cic(
         vec![cic("id"), nested(classic_identity_column("classic", None))],
-        &[],
         Err("nested"),
     )]
-    #[case::classic_on_cic_supported_table(vec![classic_identity_column("classic", None)], &[], Err("must be concurrent"))]
+    #[case::classic_on_cic_supported_table(vec![classic_identity_column("classic", None)], Err("must be concurrent"))]
     fn validate_enforces_each_rule(
         #[case] fields: Vec<StructField>,
-        #[case] partition_columns: &[&str],
         #[case] expected: Result<bool, &str>,
     ) {
         let schema = StructType::try_new(fields).unwrap();
-        let partition: Vec<String> = partition_columns.iter().map(|s| s.to_string()).collect();
-        let result = validate_concurrent_identity_columns(&schema, &partition);
+        let result = validate_concurrent_identity_columns(&schema);
         match expected {
             Ok(has_cic) => assert_eq!(result.unwrap(), has_cic),
             Err(needle) => assert_result_error_with_message(result, needle),
@@ -493,22 +481,33 @@ mod tests {
         field: StructField,
     ) {
         let schema = StructType::try_new(vec![field]).unwrap();
-        assert!(schema_has_concurrent_sequence_id(&schema));
-        assert_result_error_with_message(
-            validate_concurrent_identity_columns(&schema, &[]),
-            "nested",
-        );
+        assert!(find_concurrent_sequence_id(&schema).is_some());
+        assert_result_error_with_message(validate_concurrent_identity_columns(&schema), "nested");
     }
 
     #[rstest::rstest]
-    #[case::plain(StructField::nullable("v", DataType::STRING), false)]
-    #[case::top_level(cic("id"), true)]
-    fn sequence_id_detected_on_top_level_field(
+    #[case::plain(StructField::nullable("v", DataType::STRING), None)]
+    #[case::top_level(cic("id"), Some(ColumnName::new(["id"])))]
+    #[case::nested_struct(nested(cic("id")), Some(ColumnName::new(["wrapper", "id"])))]
+    #[case::array_element(
+        StructField::nullable("v", ArrayType::new(cic_struct(), true)),
+        Some(ColumnName::new(["v", "id"])),
+    )]
+    #[case::map_key(
+        StructField::nullable("v", MapType::new(cic_struct(), DataType::STRING, true)),
+        Some(ColumnName::new(["v", "id"])),
+    )]
+    #[case::map_value(
+        StructField::nullable("v", MapType::new(DataType::STRING, cic_struct(), true)),
+        Some(ColumnName::new(["v", "id"])),
+    )]
+    #[case::special_char(cic("a.b"), Some(ColumnName::new(["a.b"])))]
+    fn sequence_id_column_path_found(
         #[case] field: StructField,
-        #[case] has_sequence_id: bool,
+        #[case] expected: Option<ColumnName>,
     ) {
         let schema = StructType::try_new(vec![field]).unwrap();
-        assert_eq!(schema_has_concurrent_sequence_id(&schema), has_sequence_id);
+        assert_eq!(find_concurrent_sequence_id(&schema), expected);
     }
 
     fn cic_struct() -> DataType {
