@@ -151,8 +151,8 @@ Feature-enabling properties (for example `delta.enableChangeDataFeed` or
 feature on. `delta.feature.*` signals, unknown `delta.*` keys, and CHECK constraints are rejected.
 Re-setting a property to its current value still counts as an `ALTER TABLE` change.
 
-Properties that change in-commit timestamps, row tracking, column mapping, or IcebergCompat are
-rejected on existing tables.
+Properties that change row tracking, column mapping, or IcebergCompat are rejected on existing
+tables. Kernel also rejects disabling ICT on a `catalogManaged` table.
 
 ```rust,ignore
 let result = snapshot

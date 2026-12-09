@@ -124,7 +124,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
             commit_version,
             kernel_commit_info.in_commit_timestamp,
             protocol,
-            metadata,
+            metadata.clone(),
             dm_changes.clone(),
         )?;
         let prepare_duration = commit_start.elapsed();
@@ -134,6 +134,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
         // === Result translation ===
         let post_commit_inputs = PostCommitInputs {
             commit_info: kernel_commit_info,
+            metadata,
             dm_changes,
             num_dv_updates: self.staged_data_changes.num_dv_updates as u64,
             #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -349,7 +350,7 @@ impl<STATE: 'static> Transaction<STATE, Imperative> {
 
         #[cfg(feature = "adaptive-metadata-in-dev")]
         let checkpoint_action =
-            self.generate_checkpoint_action(engine, commit_version, &dm_changes)?;
+            self.generate_checkpoint_action(engine, commit_version, metadata, &dm_changes)?;
         #[cfg(feature = "adaptive-metadata-in-dev")]
         let checkpoint_action_data = checkpoint_action
             .clone()
