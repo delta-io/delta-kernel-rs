@@ -10,14 +10,15 @@ use crate::arrow::array::{AsArray as _, RecordBatch};
 use crate::content_tree::stats::{field_with_id, projected_stats_schema, stats_schema};
 use crate::content_tree::{
     AMT_FORMAT_VERSION, CONTENT_STATS_FIELD_NAME, ContentTreeNodeEntry, DataContentType,
-    DataFileFormat, DeletionVectorInfo, ManifestInfo, TAGS, TrackingInfo, TrackingStatus,
+    DataFileFormat, DeletionVectorInfo, LOWER_BOUND, ManifestInfo, NAN_VALUE_COUNT,
+    NULL_VALUE_COUNT, TAGS, TrackingInfo, TrackingStatus, UPPER_BOUND, VALUE_COUNT,
 };
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
 use crate::expressions::{ArrayData, Scalar, StructData};
 /// Encodes manifest deletion vector positions as a Mumbling bitmap.
 pub(crate) use crate::mumbling::tests::encode_positions as mumbling_bitmap;
 use crate::schema::{ArrayType, DataType, StructField, StructType, ToSchema as _, schema_ref};
-use crate::{Engine, EngineData, FileMeta};
+use crate::{Engine, EngineData, FileMeta, KernelError, KernelResult};
 
 /// A valid relative AMT deletion vector, convertible to a `DeletionVectorDescriptor`.
 pub(crate) fn test_dv_info() -> DeletionVectorInfo {
@@ -76,16 +77,101 @@ pub(crate) fn data_manifest_entry(
     size: i64,
     status: TrackingStatus,
 ) -> ContentTreeNodeEntry {
-    let mut entry = added_data_entry(location, size, 0, 0, 1);
+    multi_file_data_manifest_entry(location, size, status, 1, 10, 0, 1)
+}
+
+/// [`data_manifest_entry`] for a leaf manifest holding `added_files_count` ADDED files with
+/// `added_rows_count` rows in total, whose first file starts at `first_row_id` and whose entries
+/// carry `sequence_number`.
+pub(crate) fn multi_file_data_manifest_entry(
+    location: &str,
+    size: i64,
+    status: TrackingStatus,
+    added_files_count: i32,
+    added_rows_count: i64,
+    first_row_id: i64,
+    sequence_number: i64,
+) -> ContentTreeNodeEntry {
+    let mut entry = added_data_entry(location, size, 0, first_row_id, sequence_number);
     entry.content_type = DataContentType::DataManifest;
     entry.tracking.status = status;
     entry.manifest_info = Some(ManifestInfo {
         format_version: AMT_FORMAT_VERSION,
-        added_files_count: 1,
-        added_rows_count: 10,
+        added_files_count,
+        added_rows_count,
+        min_sequence_number: sequence_number,
         ..Default::default()
     });
     entry
+}
+
+/// The per-column stat values of one entry's `content_stats`, in the stats schema's leaf-field
+/// order.
+pub(crate) struct ColumnStatsValues {
+    /// The column's smallest value, typed as the column, or `None` for a null bound.
+    pub(crate) lower_bound: Option<Scalar>,
+    /// The column's largest value, typed as the column, or `None` for a null bound.
+    pub(crate) upper_bound: Option<Scalar>,
+    /// The number of values in the column, including nulls.
+    pub(crate) value_count: i64,
+    /// The number of the column's values that are null.
+    pub(crate) null_value_count: i64,
+    /// The number of the column's non-null values that are NaN, for float and double columns.
+    pub(crate) nan_value_count: i64,
+}
+
+/// A `content_stats` value of type `stats` whose leaf field `i` holds `columns[i]`.
+///
+/// # Errors
+/// Returns an error if `columns` does not cover every leaf field of `stats`, or if a bound scalar
+/// does not match its stat sub-field's type.
+pub(crate) fn content_stats_value(
+    stats: &StructType,
+    columns: &[ColumnStatsValues],
+) -> KernelResult<Scalar> {
+    if columns.len() != stats.num_fields() {
+        return Err(KernelError::generic(format!(
+            "content_stats values cover {} columns but the stats schema has {} leaf fields",
+            columns.len(),
+            stats.num_fields()
+        )));
+    }
+    let leaves = stats
+        .fields()
+        .zip(columns)
+        .map(|(field, column)| {
+            let DataType::Struct(leaf) = field.data_type() else {
+                return Err(KernelError::generic(format!(
+                    "content_stats leaf '{}' is not a struct",
+                    field.name()
+                )));
+            };
+            let sub_value = |name: &str| -> Option<Scalar> {
+                match name {
+                    LOWER_BOUND => column.lower_bound.clone(),
+                    UPPER_BOUND => column.upper_bound.clone(),
+                    VALUE_COUNT => Some(Scalar::Long(column.value_count)),
+                    NULL_VALUE_COUNT => Some(Scalar::Long(column.null_value_count)),
+                    NAN_VALUE_COUNT => Some(Scalar::Long(column.nan_value_count)),
+                    // `total_bytes` (like any other sub-field name) exists only for leaf types the
+                    // caller does not model; leave it null.
+                    _ => None,
+                }
+            };
+            let values = leaf
+                .fields()
+                .map(|sub_field| {
+                    sub_value(sub_field.name())
+                        .unwrap_or_else(|| Scalar::Null(sub_field.data_type().clone()))
+                })
+                .collect();
+            StructData::try_new(schema_ref! { ..(leaf.fields()) }, values).map(Scalar::Struct)
+        })
+        .collect::<KernelResult<Vec<_>>>()?;
+    Ok(Scalar::Struct(StructData::try_new(
+        schema_ref! { ..(stats.fields()) },
+        leaves,
+    )?))
 }
 
 /// Builds a content-tree entry batch from explicit entries, with the [`ContentTreeNodeEntry`]
