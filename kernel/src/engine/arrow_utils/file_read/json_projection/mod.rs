@@ -74,6 +74,29 @@ pub(super) fn project(input: &[u8], fields: &Fields) -> Option<Vec<u8>> {
     Some(output)
 }
 
+/// Checks whether this small file contains exactly one object with no requested fields.
+pub(super) fn single_unprojected_row(input: &[u8], fields: &Fields) -> bool {
+    if input.len() >= MIN_INPUT_BYTES || fields.is_empty() {
+        return false;
+    }
+    let Ok(input) = std::str::from_utf8(input) else {
+        return false;
+    };
+    let mut decoder = serde_json::Deserializer::from_str(input);
+    // The opening and closing braces use the entire budget. Any selected member
+    // aborts the probe, leaving its value and type validation to the Arrow reader.
+    let mut budget = Budget {
+        remaining: 3,
+        members: 0,
+    };
+    let row = ProjectRow {
+        fields,
+        budget: &mut budget,
+    }
+    .deserialize(&mut decoder);
+    matches!(row, Ok(Row::Object(_))) && decoder.end().is_ok()
+}
+
 fn likely_sparse(input: &str, fields: &Fields) -> bool {
     // First keys cheaply estimate selectivity for record-oriented files. This only gates the
     // optimization; the complete projection below validates records and enforces the byte budget.
