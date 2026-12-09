@@ -1785,7 +1785,11 @@ impl Scan {
             .map(move |scan_file| -> Result<_> {
                 let scan_file = scan_file?;
                 let file_path = table_root.join(&scan_file.path).map_err(KernelError::from)?;
-                engine.storage_handler().check_reference(ReferenceKind::DataFile, &scan_file.path, &file_path)?;
+                engine.storage_handler().check_reference(
+                    ReferenceKind::DataFile,
+                    &scan_file.path,
+                    &file_path,
+                )?;
                 let mut selection_vector = scan_file
                     .dv_info
                     .get_selection_vector(engine.as_ref(), &table_root)?;
