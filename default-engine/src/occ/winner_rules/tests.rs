@@ -1,30 +1,51 @@
 use delta_kernel::Version;
+use delta_kernel::engine::sync::plan::SyncPlanExecutor;
+use delta_kernel::expressions::MapToStructOptions;
 use delta_kernel::transaction::UpdateTableOperation;
 use rstest::rstest;
 use serde_json::{Value, json};
+use strum::IntoEnumIterator;
 use test_utils::assert_result_error_with_message;
 
 use super::*;
+use crate::occ::checks::{
+    ensure_no_manifest_commit, ensure_no_row_tracking_removal, ensure_supported_txn,
+};
 use crate::occ::test_support::{
-    WinnerTable, commit_info, domain, metadata, protocol, removed_domain, test_engine, txn,
+    WinnerTable, commit_info, domain, manifest_checkpoint, metadata, protocol, removed_domain,
+    test_engine, txn, with_removed,
 };
 use crate::occ::{ReadScope, Reads};
 
-/// The rule that the first winner of `commits` breaks for a T that writes `written_domains` and
-/// reads and writes `app_ids`, as `(version, rule)`.
+/// The first winner rule that the winners of `commits` break for a T that `configure` builds on
+/// the read snapshot, as `(version, rule)`.
+fn first_rule_for(
+    commits: &[(Version, Vec<Value>)],
+    configure: impl FnOnce(TxnInputs) -> TxnInputs,
+) -> Option<(Version, WinnerRule)> {
+    let table = WinnerTable::new(commits);
+    let facts = table.facts();
+    let txn = configure(TxnInputs::new(table.read(), UpdateTableOperation::Write).unwrap());
+    let winner_files = table
+        .view()
+        .winner_file_changes(&MapToStructOptions::default())
+        .unwrap();
+    let overlaps =
+        add_overlap_versions(&SyncPlanExecutor::default(), winner_files, &facts, &txn).unwrap();
+    first_winner_rule(&facts, &txn, &overlaps).map(|(winner, rule)| (winner.version, rule))
+}
+
+/// The first winner rule for a T that writes `written_domains` and reads and writes `app_ids`.
 fn first_rule(
     commits: &[(Version, Vec<Value>)],
     written_domains: &[&str],
     app_ids: &[&str],
 ) -> Option<(Version, WinnerRule)> {
-    let table = WinnerTable::new(commits);
-    let facts = table.facts();
-    let txn = TxnInputs::new(table.read(), UpdateTableOperation::Write)
-        .unwrap()
-        .with_written_domains(written_domains.iter().copied())
-        .with_reads(Reads::new(ReadScope::WholeTable).with_app_ids(app_ids.iter().copied()))
-        .with_written_app_ids(app_ids.iter().copied());
-    first_winner_rule(&facts, &txn).map(|(winner, rule)| (winner.version, rule))
+    first_rule_for(commits, |txn| {
+        txn.with_written_domains(written_domains.iter().copied())
+            .with_reads(Reads::new(ReadScope::WholeTable).with_app_ids(app_ids.iter().copied()))
+            .with_written_app_ids(app_ids.iter().copied())
+    })
 }
 
 #[rstest]
@@ -130,7 +151,7 @@ fn identity_only_metadata_winner(
     // THEN the winner breaks `MetadataChanged` unless its tag is the canonical identity value and
     // T changes no metadata
     let expected = fails.then_some((1, WinnerRule::MetadataChanged));
-    let actual = first_winner_rule(&facts, &txn).map(|(w, rule)| (w.version, rule));
+    let actual = first_winner_rule(&facts, &txn, &[]).map(|(w, rule)| (w.version, rule));
     assert_eq!(actual, expected);
 }
 
@@ -151,7 +172,7 @@ fn identity_only_winner_that_changes_partition_columns_fails() {
         .unwrap()
         .with_changed_metadata(false);
     // THEN the winner conflicts on its metadata
-    let actual = first_winner_rule(&facts, &txn).map(|(w, rule)| (w.version, rule));
+    let actual = first_winner_rule(&facts, &txn, &[]).map(|(w, rule)| (w.version, rule));
     assert_eq!(actual, Some((1, WinnerRule::MetadataChanged)));
 }
 
@@ -169,4 +190,108 @@ fn malformed_metadata_fails_in_winner_facts_not_as_a_rule() {
         table.view().winner_facts(&test_engine()),
         "The winning commit at version 1 is malformed",
     );
+}
+
+const BACKFILL_CONFLICT: Option<(Version, WinnerRule)> = Some((1, WinnerRule::BackfillConflict));
+
+#[rstest]
+#[case::backfill_fails_a_rewrite("ROW TRACKING BACKFILL", true, BACKFILL_CONFLICT)]
+#[case::backfill_passes_without_a_rewrite("ROW TRACKING BACKFILL", false, None)]
+#[case::unbackfill_fails_a_rewrite("ROW TRACKING UNBACKFILL", true, BACKFILL_CONFLICT)]
+fn row_tracking_backfill_winner(
+    #[case] operation: &str,
+    #[case] rewrites_files: bool,
+    #[case] expected: Option<(Version, WinnerRule)>,
+) {
+    let actual = first_rule_for(&[(1, vec![commit_info(operation)])], |txn| {
+        if rewrites_files {
+            with_removed(txn, &["x.parquet"])
+        } else {
+            txn
+        }
+    });
+    assert_eq!(actual, expected);
+}
+
+#[rstest]
+#[case::manifest_commit(
+    vec![(1, vec![commit_info("WRITE"), manifest_checkpoint(1)])],
+    "Unsupported: Conflict detection does not support the manifest commit at version 1",
+)]
+#[case::manifest_commit_after_clean_winner(
+    vec![
+        (1, vec![commit_info("WRITE")]),
+        (2, vec![commit_info("WRITE"), manifest_checkpoint(2)]),
+    ],
+    "Unsupported: Conflict detection does not support the manifest commit at version 2",
+)]
+fn manifest_commit_check(#[case] commits: Vec<(Version, Vec<Value>)>, #[case] message: &str) {
+    let table = WinnerTable::new(&commits);
+    assert_result_error_with_message(ensure_no_manifest_commit(&table.facts()), message);
+}
+
+#[test]
+fn removed_row_tracking_domain_fails_removal_check() {
+    let table = WinnerTable::new(&[(
+        1,
+        vec![commit_info("WRITE"), removed_domain(ROW_TRACKING_DOMAIN)],
+    )]);
+    assert_result_error_with_message(
+        ensure_no_row_tracking_removal(&table.facts()),
+        "Unsupported: The winning commit at version 1 removes the `delta.rowTracking` domain",
+    );
+}
+
+#[test]
+fn live_row_tracking_domain_and_removed_other_domain_pass_removal_check() {
+    // GIVEN a winner at version 1 that writes the live row-tracking domain, and a winner at version
+    // 2 that removes another domain
+    let table = WinnerTable::new(&[
+        (
+            1,
+            vec![commit_info("WRITE"), domain(ROW_TRACKING_DOMAIN, "{}")],
+        ),
+        (2, vec![commit_info("WRITE"), removed_domain("app.x")]),
+    ]);
+    // THEN the removal check passes, because no winner removes the row-tracking domain
+    ensure_no_row_tracking_removal(&table.facts()).unwrap();
+}
+
+#[test]
+fn snapshot_isolation_table_fails_the_txn_check() {
+    let table =
+        WinnerTable::with_isolation_level("SnapshotIsolation", &[(1, vec![commit_info("WRITE")])]);
+    let txn = TxnInputs::new(table.read(), UpdateTableOperation::Write).unwrap();
+    assert_result_error_with_message(
+        ensure_supported_txn(&txn),
+        "Unsupported: Conflict detection does not support the table isolation level \
+         SnapshotIsolation",
+    );
+}
+
+#[test]
+fn txn_writing_a_manifest_commit_fails_the_txn_check() {
+    let table = WinnerTable::new(&[(1, vec![commit_info("WRITE")])]);
+    let txn = TxnInputs::new(table.read(), UpdateTableOperation::Write)
+        .unwrap()
+        .with_manifest_commit(true);
+    assert_result_error_with_message(
+        ensure_supported_txn(&txn),
+        "Unsupported: Conflict detection does not support a transaction that writes a manifest \
+         commit",
+    );
+}
+
+#[test]
+fn serializable_txn_passes_the_txn_check() {
+    let table = WinnerTable::new(&[(1, vec![commit_info("WRITE")])]);
+    let txn = TxnInputs::new(table.read(), UpdateTableOperation::Write).unwrap();
+    ensure_supported_txn(&txn).unwrap();
+}
+
+/// `ALL` lists every variant, in declaration order, so a new variant must be added to it.
+#[test]
+fn winner_rule_all_lists_every_rule_once_in_order() {
+    let every_rule: Vec<WinnerRule> = WinnerRule::iter().collect();
+    assert_eq!(WinnerRule::ALL.to_vec(), every_rule);
 }

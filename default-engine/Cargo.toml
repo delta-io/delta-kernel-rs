@@ -52,6 +52,7 @@ occ = ["delta_kernel/declarative-plans"]
 delta_kernel_default_engine_test_utils = { path = "./test-utils" }
 rstest = "0.23"
 serde = { version = "1", features = ["derive"] }
+strum = { version = "0.28", features = ["derive"] }
 tempfile = "3"
 test_utils = { path = "../test-utils", default-features = false }
 tokio = { version = "1.47", features = ["rt-multi-thread", "macros"] }
