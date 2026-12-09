@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
-use super::builder_commit_info_unsupported;
 use crate::actions::{
     ADD_NAME, ADD_SCHEMA, COMMIT_INFO_NAME, CommitInfo, DOMAIN_METADATA_NAME, DomainMetadata,
     METADATA_NAME, NUM_RECORDS, PROTOCOL_NAME, REMOVE_NAME, SET_TRANSACTION_NAME,
@@ -48,10 +47,6 @@ impl<S> Transaction<S, Declarative> {
                 "Declarative adaptive metadata actions",
             ));
         }
-        if self.engine_commit_info.is_some() {
-            return Err(builder_commit_info_unsupported());
-        }
-
         // Committer::commit_declarative requires all action relations to share one schema.
         let (commit_info, action_schema) = self.prepare_commit_info(executor, nonfile)?;
 

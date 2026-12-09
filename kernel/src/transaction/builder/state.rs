@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use crate::actions::DomainMetadata;
 use crate::schema::SchemaRef;
+use crate::transaction::ExecutionMode;
 use crate::transaction::commit_info::require_single_commit_info_row;
 use crate::transaction::domain_metadata::validate_unique_domains;
 use crate::{EngineData, KernelError, KernelResult};
@@ -48,7 +49,8 @@ impl TransactionBuilderState {
         }
     }
 
-    pub(super) fn validate(&self) -> KernelResult<()> {
+    pub(super) fn validate<MODE: ExecutionMode>(&self) -> KernelResult<()> {
+        MODE::validate_engine_commit_info(self.engine_commit_info.is_some())?;
         if let Some((commit_info, _)) = &self.engine_commit_info {
             require_single_commit_info_row(commit_info.len())?;
         }

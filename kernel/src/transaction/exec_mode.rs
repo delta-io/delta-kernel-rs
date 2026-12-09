@@ -109,9 +109,30 @@ impl std::fmt::Debug for Imperative {
 
 mod sealed {
     use super::Imperative;
-
-    pub trait Sealed {}
-    impl Sealed for Imperative {}
     #[cfg(feature = "declarative-plans")]
-    impl Sealed for super::Declarative {}
+    use crate::KernelError;
+    use crate::KernelResult;
+
+    pub trait Sealed {
+        fn validate_engine_commit_info(present: bool) -> KernelResult<()>;
+    }
+
+    impl Sealed for Imperative {
+        fn validate_engine_commit_info(_present: bool) -> KernelResult<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "declarative-plans")]
+    impl Sealed for super::Declarative {
+        fn validate_engine_commit_info(present: bool) -> KernelResult<()> {
+            if present {
+                return Err(KernelError::unsupported(
+                    "EngineData commit info in declarative transaction builders. \
+                     Stage a relation with commit_info_ref",
+                ));
+            }
+            Ok(())
+        }
+    }
 }

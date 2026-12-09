@@ -134,6 +134,20 @@ pub(super) fn require_single_commit_info_row(row_count: usize) -> KernelResult<(
     Ok(())
 }
 
+#[cfg(feature = "declarative-plans")]
+pub(super) fn validate_commit_info_tags_type(schema: &SchemaRef) -> KernelResult<()> {
+    if let Some(tags) = schema.field("tags") {
+        let expected = commit_info_tags_type();
+        if tags.data_type() != &expected {
+            return Err(KernelError::unexpected_column_type(format!(
+                "Commit info tags must be {expected}, got {}",
+                tags.data_type()
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn merge_engine_tags(
     commit_info: &mut CommitInfo,
     data: &dyn EngineData,
@@ -168,6 +182,10 @@ pub(super) fn commit_info_patch(
     patch.build()
 }
 
+fn commit_info_tags_type() -> DataType {
+    DataType::from(MapType::new(DataType::STRING, DataType::STRING, true))
+}
+
 #[derive(Default)]
 struct CommitInfoTagsVisitor {
     tags: Option<HashMap<String, Option<String>>>,
@@ -176,13 +194,7 @@ struct CommitInfoTagsVisitor {
 impl RowVisitor for CommitInfoTagsVisitor {
     fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
         static NAMES: LazyLock<[ColumnName; 1]> = LazyLock::new(|| [column_name!("tags")]);
-        static TYPES: LazyLock<[DataType; 1]> = LazyLock::new(|| {
-            [DataType::from(MapType::new(
-                DataType::STRING,
-                DataType::STRING,
-                true,
-            ))]
-        });
+        static TYPES: LazyLock<[DataType; 1]> = LazyLock::new(|| [commit_info_tags_type()]);
         (NAMES.as_slice(), TYPES.as_slice())
     }
 
