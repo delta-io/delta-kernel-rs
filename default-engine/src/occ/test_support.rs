@@ -12,6 +12,7 @@ use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::engine_data::FilteredEngineData;
 use delta_kernel::expressions::{Predicate, PredicateRef, Scalar, col, lit};
 use delta_kernel::object_store::local::LocalFileSystem;
+use delta_kernel::scan::Scan;
 use delta_kernel::schema::{PrimitiveType, SchemaRef, schema_ref};
 use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::data_layout::DataLayout;
@@ -310,6 +311,15 @@ pub(crate) fn read_files_of_scan(
         .with_predicate(predicate)
         .build()?;
     Ok(ReadFiles::from_scan(&scan)?)
+}
+
+/// Declares the reads of `scan` with the files of each of its scan metadata batches.
+pub(crate) fn read_files_of(scan: &Scan, engine: &dyn Engine) -> delta_kernel::Result<ReadFiles> {
+    let mut files = ReadFiles::from_scan(scan)?;
+    for metadata in scan.scan_metadata(engine)? {
+        files = files.with_scan_metadata(&metadata?)?;
+    }
+    Ok(files)
 }
 
 /// A `Files` read scope of the table at `table_root`, which is partitioned by the `DATE` column
