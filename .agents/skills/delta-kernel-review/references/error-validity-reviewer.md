@@ -20,8 +20,8 @@ appropriate error types, preserve diagnostics, and check whether changed error v
 ## References
 
 - **Error policy:** governing project guidance and the result-alias rustdoc in `kernel/src/error.rs`.
-- **Delta error definitions:** Kernel's checked-in `kernel/error_catalog/delta-error-classes.json`,
-  not a live catalog or the Delta reference checkout. Use `kernel/error_catalog/selected-conditions.json`
+- **Delta error definitions:** Kernel's checked-in `kernel/error_catalog/delta-error-classes.json`.
+  Use `kernel/error_catalog/selected-conditions.json`
   for Kernel's allowlist, `kernel/error_catalog/source.json` for the catalog revision, and
   `kernel/error_catalog/README.md` for generation instructions when a fix needs a catalog addition.
 - **Rust error types:** enums, constructors, wrappers, and conversions on the affected paths.
