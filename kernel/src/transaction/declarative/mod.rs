@@ -837,7 +837,8 @@ mod tests {
                 KernelError::InvalidTransactionState(_)
             );
             assert!(is_invalid_state, "{error}");
-            assert!(error.to_string().contains("for 'file'"), "{error}");
+            let message = error.to_string();
+            assert!(message.contains("for 'file' sets clusteringProvider"), "{message}");
         }
         Ok(())
     }
