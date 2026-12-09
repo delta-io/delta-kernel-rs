@@ -312,7 +312,7 @@ def prepare(event: dict, env: dict, api: GitHub, workflow_file: str, details: di
 
 def read_command(command: list[str], directory: str) -> str:
     return subprocess.run(command, cwd=directory, check=True, capture_output=True,
-                          text=True, timeout=TIMEOUT_SECONDS).stdout.strip()
+                          encoding="utf-8", timeout=TIMEOUT_SECONDS).stdout.strip()
 
 
 def runtime_inputs(env: dict, toolchain: str, components: list[str], nextest: bool,

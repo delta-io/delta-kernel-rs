@@ -20,6 +20,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -378,6 +379,29 @@ class PaginationTest(unittest.TestCase):
             handler.redirect_request(None, None, 302, "redirect", {}, "https://example.com/")
 
 
+class CommandTest(unittest.TestCase):
+    def test_utf8_output_decodes_with_a_windows_default_encoding(self):
+        # GIVEN: UTF-8 command output contains a byte rejected by the Windows code page.
+        text = "tool version \u2190"
+        for stream in ("stdout", "stderr"):
+            with self.subTest(stream=stream), tempfile.TemporaryDirectory() as directory:
+                command = [sys.executable, "-c",
+                           f"import sys; sys.{stream}.buffer.write({text.encode('utf-8')!r})"]
+                # WHEN: The real subprocess runs while default text decoding would use cp1252.
+                with patch.object(ci.subprocess, "_text_encoding", return_value="cp1252"):
+                    actual = ci.read_command(command, directory)
+                # THEN: Both captured streams decode, and only stdout is returned.
+                self.assertEqual(actual, text if stream == "stdout" else "")
+
+    def test_invalid_utf8_command_output_is_rejected(self):
+        for stream in ("stdout", "stderr"):
+            with self.subTest(stream=stream), tempfile.TemporaryDirectory() as directory:
+                command = [sys.executable, "-c",
+                           f"import sys; sys.{stream}.buffer.write(bytes([255]))"]
+                with self.assertRaises(UnicodeDecodeError):
+                    ci.read_command(command, directory)
+
+
 class JobTest(FixtureTest):
     def job(self, name="docs", *options, **env):
         return self.invoke(["job", "--toolchain", "stable", "--job-name", name, *options], **env)
@@ -474,6 +498,11 @@ class JobTest(FixtureTest):
                 log = self.assert_runs_fresh("docs", *options)
                 self.assertEqual(log["reason"], "runtime_changed")
                 self.assertEqual(log["changed"], [field])
+
+    def test_undecodable_command_output_omits_identity_and_runs_fresh(self):
+        self.probe = Mock(side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid byte"))
+        log = self.assert_runs_fresh(event="pull_request")
+        self.assertEqual(log["reason"], "evidence_unavailable")
 
     def test_diagnostic_tags_alone_cannot_authorize_a_match(self):
         source = self.prepare_matching_source()
