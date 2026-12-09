@@ -584,16 +584,24 @@ fn evaluate_case_when(
             break;
         }
         let condition = evaluate_predicate(condition, &remaining_batch, false)?;
-        if condition.true_count() == 0 {
+        let true_count = condition.true_count();
+        if true_count == 0 {
             continue;
         }
-        // Literal-only IN predicates return one value for the whole batch. A singleton reaching
-        // this point is TRUE, so broadcast it to all remaining rows.
-        let selected = if condition.len() == 1 {
-            BooleanArray::from_iter(std::iter::repeat_n(Some(true), remaining_rows.len()))
-        } else {
-            BooleanArray::from_iter(condition.iter().map(|value| Some(value == Some(true))))
-        };
+        // Literal-only IN predicates return a scalar that applies to the whole batch.
+        if condition.len() == 1
+            || (condition.len() == remaining_rows.len() && true_count == remaining_rows.len())
+        {
+            append_result(
+                result,
+                &remaining_batch,
+                &mut remaining_rows.iter().copied(),
+            )?;
+            remaining_rows.clear();
+            break;
+        }
+        let selected =
+            BooleanArray::from_iter(condition.iter().map(|value| Some(value == Some(true))));
         let selected_batch = filter_record_batch(&remaining_batch, &selected)?;
         let mut selected_rows = remaining_rows
             .iter()
@@ -1501,7 +1509,7 @@ mod tests {
         ListArray, MapBuilder, StringArray, StringBuilder, StringViewArray, StructArray,
         TimestampMicrosecondArray, TimestampMillisecondArray,
     };
-    use crate::arrow::buffer::{OffsetBuffer, ScalarBuffer};
+    use crate::arrow::buffer::{BooleanBuffer, OffsetBuffer, ScalarBuffer};
     use crate::arrow::datatypes::{
         DataType as ArrowDataType, Field as ArrowField, Fields, Schema as ArrowSchema,
         TimestampMicrosecondType,
@@ -5243,6 +5251,13 @@ mod tests {
                 "flag",
                 Arc::new(BooleanArray::from(vec![Some(true), None, Some(false)])),
             ),
+            (
+                "flag_null_with_true_bit",
+                Arc::new(BooleanArray::new(
+                    BooleanBuffer::from(vec![true; 3]),
+                    Some(NullBuffer::from(vec![true, false, true])),
+                )),
+            ),
             ("s", Arc::new(strings.clone())),
             (
                 "large_s",
@@ -5263,6 +5278,24 @@ mod tests {
     }
 
     #[rstest]
+    #[case::all_true_later_branch_uses_only_remaining_rows(
+        [Expr::case_when(
+            [
+                (col!("a").eq(lit(2)), lit(99)),
+                (col!("a").gt(lit(0)), lit(10) / (col!("a") - lit(2))),
+                (Predicate::unknown("unselected"), lit(1) / lit(0)),
+            ],
+            lit(1) / lit(0),
+        )],
+        Ok(Int32Array::from(vec![Some(-10), Some(99), Some(10)]).to_data()),
+    )]
+    #[case::all_true_struct_branch(
+        [Expr::case_when(
+            [(col!("a").gt(lit(0)), Expr::struct_from([col!("b")]))],
+            Expr::struct_from([lit(1) / lit(0)]),
+        )],
+        Ok(case_when_struct_data(vec![Some(10), None, Some(30)], vec![true, true, true])),
+    )]
     #[case::first_true_wins(
         [Expr::case_when(
             [
@@ -5286,6 +5319,10 @@ mod tests {
     #[case::null_condition_uses_else(
         [Expr::case_when([(column_pred!("flag"), lit(1))], lit(2))],
         Ok(Int32Array::from(vec![Some(1), Some(2), Some(2)]).to_data()),
+    )]
+    #[case::null_condition_with_true_value_bit(
+        [Expr::case_when([(column_pred!("flag_null_with_true_bit"), lit(1))], lit(2))],
+        Ok(Int32Array::from(vec![1, 2, 1]).to_data()),
     )]
     #[case::null_expressions_use_else(
         [
