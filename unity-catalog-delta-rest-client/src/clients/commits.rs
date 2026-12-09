@@ -40,34 +40,42 @@ impl UpdateTableClient for UCUpdateTableRestClient {
         target: &TableIdentifier,
         request: UpdateTableRequest,
     ) -> unity_catalog_delta_client_api::Result<()> {
-        let result: crate::error::Result<()> = async {
-            let path = format!(
-                "delta/v1/catalogs/{}/schemas/{}/tables/{}",
-                target.catalog, target.schema, target.table
-            );
-            let url = self.base_url.join(&path)?;
-
-            // Single attempt. UC rejects a resubmit of an already-ratified version with a version
-            // conflict. Retries belong in the transaction layer.
-            let response = self.http_client.post(url).json(&request).send().await?;
-            handle_empty_response(response).await
-        }
-        .await;
-        result.map_err(|error| match &error {
-            // The update-table API uses HTTP 429 ResourceExhaustedException for a full
-            // unpublished-commit queue; ordinary throttling uses TooManyRequestsException.
-            // https://github.com/unitycatalog/unitycatalog/blob/main/api/delta.yaml
-            Error::HttpStatusError { status, message }
-                if *status == StatusCode::TOO_MANY_REQUESTS.as_u16()
-                    && serde_json::from_str::<DeltaErrorResponse>(message).is_ok_and(|body| {
-                        body.error.error_type == "ResourceExhaustedException"
-                    }) =>
-            {
-                unity_catalog_delta_client_api::Error::MaxUnpublishedCommitsExceeded(None)
-            }
-            _ => error.into(),
-        })
+        update_table(&self.http_client, &self.base_url, target, request).await
     }
+}
+
+pub(super) async fn update_table(
+    http_client: &reqwest::Client,
+    base_url: &Url,
+    target: &TableIdentifier,
+    request: UpdateTableRequest,
+) -> unity_catalog_delta_client_api::Result<()> {
+    let result: crate::error::Result<()> = async {
+        let path = format!(
+            "delta/v1/catalogs/{}/schemas/{}/tables/{}",
+            target.catalog, target.schema, target.table
+        );
+        let url = base_url.join(&path)?;
+
+        // Single attempt. UC rejects a resubmit of an already-ratified version with a version
+        // conflict. Retries belong in the transaction layer.
+        let response = http_client.post(url).json(&request).send().await?;
+        handle_empty_response(response).await
+    }
+    .await;
+    result.map_err(|error| match &error {
+        // The update-table API uses HTTP 429 ResourceExhaustedException for a full
+        // unpublished-commit queue; ordinary throttling uses TooManyRequestsException.
+        // https://github.com/unitycatalog/unitycatalog/blob/main/api/delta.yaml
+        Error::HttpStatusError { status, message }
+            if *status == StatusCode::TOO_MANY_REQUESTS.as_u16()
+                && serde_json::from_str::<DeltaErrorResponse>(message)
+                    .is_ok_and(|body| body.error.error_type == "ResourceExhaustedException") =>
+        {
+            unity_catalog_delta_client_api::Error::MaxUnpublishedCommitsExceeded(None)
+        }
+        _ => error.into(),
+    })
 }
 
 #[derive(Deserialize)]
@@ -89,12 +97,15 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+    use crate::UCDeltaTableClient;
 
+    #[rstest]
     #[tokio::test]
-    async fn update_table_reports_full_commit_queue() {
+    async fn update_table_reports_full_commit_queue(#[values(false, true)] table_client: bool) {
         let error = update_table_error(
             429,
             r#"{"error":{"type":"ResourceExhaustedException","code":429,"message":"Full"}}"#,
+            table_client,
         )
         .await;
 
@@ -112,9 +123,14 @@ mod tests {
     #[case::non_json(429, "Too many requests")]
     #[case::malformed_json(429, "{\"error\":")]
     #[case::wrong_status(400, r#"{"error":{"type":"ResourceExhaustedException"}}"#)]
+    #[case::server_error(503, "Unavailable")]
     #[tokio::test]
-    async fn update_table_preserves_unrecognized_error(#[case] status: u16, #[case] body: &str) {
-        let error = update_table_error(status, body).await;
+    async fn update_table_preserves_unrecognized_error(
+        #[case] status: u16,
+        #[case] body: &str,
+        #[values(false, true)] table_client: bool,
+    ) {
+        let error = update_table_error(status, body, table_client).await;
 
         assert!(matches!(
             error,
@@ -122,7 +138,7 @@ mod tests {
         ));
     }
 
-    async fn update_table_error(status: u16, body: &str) -> Error {
+    async fn update_table_error(status: u16, body: &str, table_client: bool) -> Error {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path(
@@ -136,7 +152,6 @@ mod tests {
         let config = ClientConfig::build(server.uri(), "test-token")
             .build()
             .unwrap();
-        let client = UCUpdateTableRestClient::new(config).unwrap();
         let request = UpdateTableRequest::new(
             vec![],
             vec![DeltaTableUpdate::AddCommit {
@@ -145,9 +160,19 @@ mod tests {
         )
         .unwrap();
 
-        client
-            .update_table(&TableIdentifier::new("main", "default", "table"), request)
-            .await
-            .unwrap_err()
+        let target = TableIdentifier::new("main", "default", "table");
+        if table_client {
+            UCDeltaTableClient::new(config)
+                .unwrap()
+                .update_table(&target, request)
+                .await
+                .unwrap_err()
+        } else {
+            UCUpdateTableRestClient::new(config)
+                .unwrap()
+                .update_table(&target, request)
+                .await
+                .unwrap_err()
+        }
     }
 }

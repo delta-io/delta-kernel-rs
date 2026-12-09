@@ -3,11 +3,12 @@ use reqwest::StatusCode;
 use tracing::instrument;
 use unity_catalog_delta_client_api::{
     CatalogConfig, CommitReport, CreateStagingTableRequest, CreateStagingTableResponse,
-    CreateTableRequest, CredentialsResponse, LoadTableResponse, MetricsReport, Operation,
-    ReportMetricsRequest,
+    CreateTableRequest, CredentialsResponse, LoadTableClient, LoadTableResponse, MetricsReport,
+    Operation, ReportMetricsRequest, TableIdentifier, UpdateTableClient, UpdateTableRequest,
 };
 use url::Url;
 
+use super::commits::update_table;
 use crate::config::ClientConfig;
 use crate::error::Result;
 use crate::http::{
@@ -34,12 +35,12 @@ fn table_path(catalog: &str, schema: &str, table: &str) -> String {
 
 /// Connector-facing HTTP client for the Unity Catalog Delta-Tables API.
 ///
-/// A connector calls this directly for the read and setup path: loading a table, vending storage
+/// A connector calls this directly for loading a table, vending storage
 /// credentials, the config handshake, table and staging-table creation, and metrics reporting.
 /// Cheap to clone.
 ///
-/// Committing a new version is a separate path: it goes through the `UpdateTableClient` trait
-/// (implemented by `UCUpdateTableRestClient`), which the kernel committer drives.
+/// Implements [`LoadTableClient`] and [`UpdateTableClient`] so one client can load tables and send
+/// ratification requests. Table loads use configured retries; ratification requests are sent once.
 #[derive(Debug, Clone)]
 pub struct UCDeltaTableClient {
     http_client: reqwest::Client,
@@ -203,5 +204,28 @@ impl UCDeltaTableClient {
             execute_without_retry(|| self.http_client.post(url.clone()).json(&request).send())
                 .await?;
         handle_response(response).await
+    }
+}
+
+impl LoadTableClient for UCDeltaTableClient {
+    async fn load_table(
+        &self,
+        target: &TableIdentifier,
+        _expected_table_uuid: &str,
+    ) -> unity_catalog_delta_client_api::Result<LoadTableResponse> {
+        self.load_table(&target.catalog, &target.schema, &target.table)
+            .await
+            .map_err(Into::into)
+    }
+}
+
+impl UpdateTableClient for UCDeltaTableClient {
+    #[instrument(skip(self))]
+    async fn update_table(
+        &self,
+        target: &TableIdentifier,
+        request: UpdateTableRequest,
+    ) -> unity_catalog_delta_client_api::Result<()> {
+        update_table(&self.http_client, &self.base_url, target, request).await
     }
 }
