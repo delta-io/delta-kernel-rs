@@ -321,34 +321,27 @@ fn check_commit_files(
     fail_on_data_loss: bool,
 ) -> impl KernelResultIterator<ParsedLogPath> {
     let mut expected = Some(start);
+    let mut check_entry = move |entry| -> KernelResult<Option<ParsedLogPath>> {
+        let (version, file) = match entry {
+            ListedCommit::File(file) => (file.version, Some(file)),
+            ListedCommit::BeyondEnd(version) => (version, None),
+        };
+        if fail_on_data_loss && let Some(missing) = expected.filter(|v| *v != version) {
+            return Err(if missing == start {
+                KernelError::StartVersionNotFound {
+                    requested: start,
+                    earliest: version,
+                }
+            } else {
+                KernelError::MissingVersion(missing)
+            });
+        }
+        expected = version.checked_add(1);
+        Ok(file)
+    };
     files
-        .map_while(move |entry| {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(err) => return Some(Err(err)),
-            };
-            let version = match &entry {
-                ListedCommit::File(file) => file.version,
-                ListedCommit::BeyondEnd(version) => *version,
-            };
-            if fail_on_data_loss && let Some(missing) = expected.filter(|v| *v != version) {
-                let err = if missing == start {
-                    KernelError::StartVersionNotFound {
-                        requested: start,
-                        earliest: version,
-                    }
-                } else {
-                    KernelError::MissingVersion(missing)
-                };
-                return Some(Err(err));
-            }
-            expected = version.checked_add(1);
-            match entry {
-                ListedCommit::File(file) => Some(Ok(file)),
-                ListedCommit::BeyondEnd(_) => None,
-            }
-        })
-        .take_while_inclusive(|entry| entry.is_ok())
+        .map_while(move |entry| entry.and_then(&mut check_entry).transpose())
+        .take_while_inclusive(KernelResult::is_ok)
         .fuse()
 }
 

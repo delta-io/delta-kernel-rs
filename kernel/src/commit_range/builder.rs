@@ -232,13 +232,22 @@ impl CommitRangeBuilder {
         self.validate_supported_modes()?;
         self.validate_inputs()?;
         let log_root = Self::parse_table_root(&self.table_root)?.join("_delta_log/")?;
+        let configured_end = self.end_version.or(self.max_catalog_version);
+        let listing_cap = if !self.fail_on_data_loss {
+            configured_end
+                .filter(|end| self.start_version <= *end)
+                .or(self.max_catalog_version)
+        } else {
+            self.max_catalog_version
+        };
         let files = Self::relaxed_commit_listing(
             engine,
             &log_root,
             self.log_tail,
             self.start_version,
-            self.end_version.or(self.max_catalog_version),
+            configured_end,
             self.max_catalog_version,
+            listing_cap,
         )?;
         Ok(check_commit_files(
             files,
@@ -337,6 +346,7 @@ impl CommitRangeBuilder {
             start_version,
             configured_end_version,
             max_catalog_version,
+            max_catalog_version,
         )?;
         let mut commit_files = Vec::new();
         let mut first_version_after_end = None;
@@ -363,6 +373,7 @@ impl CommitRangeBuilder {
         start_version: Version,
         configured_end_version: Option<Version>,
         max_catalog_version: Option<Version>,
+        listing_cap: Option<Version>,
     ) -> KernelResult<impl KernelResultIterator<ListedCommit> + use<>> {
         let tail_start = log_tail
             .iter()
@@ -373,7 +384,7 @@ impl CommitRangeBuilder {
             storage.as_ref(),
             log_root,
             start_version,
-            max_catalog_version.unwrap_or(Version::MAX),
+            listing_cap.unwrap_or(Version::MAX),
         )?
         .take_while(move |file| match file {
             Ok(file) => tail_start.is_none_or(|start| file.version < start),
@@ -507,6 +518,7 @@ mod tests {
         files: Option<Vec<FileMeta>>,
         pulls: Arc<AtomicUsize>,
         listing_error: Option<&'static str>,
+        expected_end: Option<Version>,
     }
 
     impl StorageHandler for TestStorageHandler {
@@ -521,7 +533,22 @@ mod tests {
                     .iter()
                     .all(|file| file.location.as_str() >= path.as_str())
             );
+            if let Some(expected) = self.expected_end {
+                let suffix = if expected == Version::MAX {
+                    ":".to_string()
+                } else {
+                    format!("{:020}", expected + 1)
+                };
+                assert_eq!(
+                    end.unwrap().path().rsplit('/').next(),
+                    Some(suffix.as_str())
+                );
+            }
             let end = end.map(|end| end.as_str().to_string());
+            let excluded = files.iter().any(|file| {
+                end.as_ref()
+                    .is_some_and(|end| file.location.as_str() >= end.as_str())
+            });
             let in_range = files.into_iter().filter(move |file| {
                 end.as_ref()
                     .is_none_or(|end| file.location.as_str() < end.as_str())
@@ -531,11 +558,16 @@ mod tests {
                 pulls.fetch_add(1, Ordering::Relaxed);
             });
             let error = self.listing_error.map(|msg| Err(KernelError::generic(msg)));
-            Ok(Box::new(counted.map(Ok).chain(error).chain(
-                std::iter::once_with(|| {
-                    panic!("listing must stop at the requested end or the first commit after it")
-                }),
-            )))
+            Ok(Box::new(
+                counted.map(Ok).chain(error).chain(
+                    std::iter::once_with(|| {
+                        panic!(
+                            "listing must stop at the requested end or the first commit after it"
+                        )
+                    })
+                    .take(usize::from(!excluded)),
+                ),
+            ))
         }
 
         fn read_files(
@@ -805,6 +837,100 @@ mod tests {
         assert_eq!(files.next().unwrap().unwrap().version, 0);
         drop(files);
         assert_eq!(storage.pulls.load(Ordering::Relaxed), 1);
+    }
+
+    #[rstest::rstest]
+    #[case::relaxed_streaming(true, false, None, 7)]
+    #[case::strict_streaming(true, true, None, Version::MAX)]
+    #[case::relaxed_materialized(false, false, None, Version::MAX)]
+    #[case::strict_materialized(false, true, None, Version::MAX)]
+    #[case::relaxed_streaming_catalog(true, false, Some(10), 7)]
+    #[case::strict_streaming_catalog(true, true, Some(10), 10)]
+    #[case::relaxed_materialized_catalog(false, false, Some(10), 10)]
+    fn listing_bound_preserves_gap_evidence_when_needed(
+        #[case] single_pass: bool,
+        #[case] fail_on_data_loss: bool,
+        #[case] max_catalog: Option<Version>,
+        #[case] expected_bound: Version,
+    ) {
+        // GIVEN: v7 is missing and v8 can prove the gap if the listing reaches it.
+        let table_root = dv_small_table_root();
+        let files = [5, 6, 8]
+            .into_iter()
+            .map(|version| {
+                let path = delta_path_for_version(version, "json");
+                FileMeta::new(table_root.join(path.as_ref()).unwrap(), 0, 1)
+            })
+            .collect();
+        let engine = DelegatingEngine::new(Arc::new(SyncEngine::new())).with_storage_handler(
+            Arc::new(TestStorageHandler {
+                files: Some(files),
+                expected_end: Some(expected_bound),
+                ..Default::default()
+            }),
+        );
+        let builder = CommitRange::builder_for(&table_root, 5)
+            .with_end_version(7)
+            .with_commit_range_validation(false)
+            .with_fail_on_data_loss(fail_on_data_loss)
+            .fold_with(max_catalog, CommitRangeBuilder::with_max_catalog_version);
+
+        // WHEN: open the direct iterator or materialize the same range.
+        let mut files: Box<dyn KernelResultIterator<ParsedLogPath> + '_> = if single_pass {
+            Box::new(builder.into_commit_files(&engine).unwrap())
+        } else {
+            let range = builder.build(&engine).unwrap();
+            assert_eq!(range.first_version_after_end, Some(8));
+            Box::new(range.commit_files().unwrap())
+        };
+
+        // THEN: strict iteration reports the proven gap; relaxed iteration yields the prefix.
+        assert_eq!(files.next().unwrap().unwrap().version, 5);
+        assert_eq!(files.next().unwrap().unwrap().version, 6);
+        if fail_on_data_loss {
+            assert!(matches!(
+                files.next().unwrap().unwrap_err().without_backtrace(),
+                KernelError::MissingVersion(7)
+            ));
+        }
+        assert!(files.next().is_none());
+        assert!(files.next().is_none());
+    }
+
+    #[rstest::rstest]
+    #[case::reversed_without_catalog(Some(5), None, Version::MAX)]
+    #[case::reversed_with_catalog(Some(5), Some(10), 10)]
+    #[case::unbounded_without_catalog(None, None, Version::MAX)]
+    #[case::unbounded_with_catalog(None, Some(10), 10)]
+    fn relaxed_streaming_uses_catalog_cap_when_end_is_reversed_or_absent(
+        #[case] end: Option<Version>,
+        #[case] max_catalog: Option<Version>,
+        #[case] expected_bound: Version,
+    ) {
+        let table_root = dv_small_table_root();
+        let path = delta_path_for_version(8, "json");
+        let engine = DelegatingEngine::new(Arc::new(SyncEngine::new())).with_storage_handler(
+            Arc::new(TestStorageHandler {
+                files: Some(vec![FileMeta::new(
+                    table_root.join(path.as_ref()).unwrap(),
+                    0,
+                    1,
+                )]),
+                expected_end: Some(expected_bound),
+                ..Default::default()
+            }),
+        );
+        let builder = CommitRange::builder_for(&table_root, 7)
+            .with_commit_range_validation(false)
+            .with_fail_on_data_loss(false)
+            .fold_with(end, CommitRangeBuilder::with_end_version)
+            .fold_with(max_catalog, CommitRangeBuilder::with_max_catalog_version);
+        let mut files = builder.into_commit_files(&engine).unwrap();
+        if end.is_some() {
+            assert!(files.next().is_none());
+        } else {
+            assert_eq!(files.next().unwrap().unwrap().version, 8);
+        }
     }
 
     #[rstest::rstest]

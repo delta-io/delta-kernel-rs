@@ -706,9 +706,11 @@ pub unsafe extern "C" fn free_commit_files_iter(iter: Handle<SharedCommitFilesIt
 mod tests {
     use std::ptr::NonNull;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use delta_kernel::KernelResult;
+    use delta_kernel::engine::DelegatingEngine;
     use delta_kernel::object_store::memory::InMemory;
+    use delta_kernel::{FileMeta, FileSlice, KernelResult, KernelResultIterator, StorageHandler};
     use delta_kernel_default_engine::DefaultEngineBuilder;
     use rstest::rstest;
     use test_utils::{TestAction, actions_to_string, add_commit};
@@ -1265,6 +1267,119 @@ mod tests {
             commit_file.file.last_modified(),
             commit_file.file.size(),
         ));
+    }
+
+    struct ListingDropMarker(Arc<AtomicBool>);
+
+    impl Drop for ListingDropMarker {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct InstrumentedListing {
+        pulls: Arc<AtomicUsize>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl StorageHandler for InstrumentedListing {
+        fn list_from(
+            &self,
+            _path: &Url,
+            _end: Option<&Url>,
+        ) -> KernelResult<Box<dyn KernelResultIterator<FileMeta>>> {
+            let pulls = self.pulls.clone();
+            let marker = ListingDropMarker(self.dropped.clone());
+            let mut version = 0;
+            Ok(Box::new(std::iter::from_fn(move || {
+                let _keep_alive = &marker;
+                pulls.fetch_add(1, Ordering::SeqCst);
+                if version == 2 {
+                    return None;
+                }
+                let path = format!("memory:///test_table/_delta_log/{version:020}.json");
+                version += 1;
+                Some(Ok(FileMeta::new(Url::parse(&path).unwrap(), 123, 456)))
+            })))
+        }
+
+        fn read_files(
+            &self,
+            _: Vec<FileSlice>,
+        ) -> KernelResult<Box<dyn KernelResultIterator<bytes::Bytes>>> {
+            panic!("unexpected read")
+        }
+        fn copy_atomic(&self, _: &Url, _: &Url) -> KernelResult<()> {
+            panic!("unexpected copy")
+        }
+        fn put(&self, _: &Url, _: bytes::Bytes, _: bool) -> KernelResult<()> {
+            panic!("unexpected put")
+        }
+        fn head(&self, _: &Url) -> KernelResult<FileMeta> {
+            panic!("unexpected head")
+        }
+        fn delete(&self, _: &Url) -> KernelResult<()> {
+            panic!("unexpected delete")
+        }
+    }
+
+    #[test]
+    fn single_pass_ffi_listing_pulls_on_visit_and_drops_on_early_free() {
+        // GIVEN: an instrumented storage listing with more commits than the caller needs.
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let storage = Arc::new(InstrumentedListing {
+            pulls: pulls.clone(),
+            dropped: dropped.clone(),
+        });
+        let base = Arc::new(DefaultEngineBuilder::new(Arc::new(InMemory::new())).build());
+        let engine = engine_to_handle(
+            Arc::new(DelegatingEngine::new(base).with_storage_handler(storage)),
+            TEST_ERROR_ALLOCATORS,
+        );
+        let table_root = "memory:///test_table/";
+        let builder = unsafe {
+            ok_or_panic(commit_range_builder_for(
+                kernel_string_slice!(table_root),
+                0,
+                engine.shallow_copy(),
+            ))
+        };
+        let builder = unsafe { commit_range_builder_with_commit_range_validation(builder, false) };
+
+        // WHEN: the C export opens the listing and the caller releases its engine handle.
+        let iter = unsafe { ok_or_panic(commit_range_builder_into_commit_files(builder)) };
+        unsafe { free_engine(engine) }
+        assert_eq!(pulls.load(Ordering::SeqCst), 0);
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        // THEN: one visit pulls one entry and returns its complete metadata.
+        let mut files = Vec::<CollectedCommitFile>::new();
+        let ctx = Some(NonNull::from(&mut files).cast());
+        assert!(unsafe {
+            ok_or_panic(commit_range_commit_files_next(
+                iter.shallow_copy(),
+                ctx,
+                commit_file_visitor,
+            ))
+        });
+        assert_eq!(pulls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            files,
+            vec![(
+                0,
+                "memory:///test_table/_delta_log/00000000000000000000.json".to_string(),
+                123,
+                456
+            )]
+        );
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        // WHEN: the caller stops without exhausting the listing.
+        unsafe { free_commit_files_iter(iter) }
+        // THEN: the listing is dropped without pulling the remaining entries.
+        assert!(dropped.load(Ordering::SeqCst));
+        assert_eq!(pulls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
