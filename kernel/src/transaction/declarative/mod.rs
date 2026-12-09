@@ -780,8 +780,8 @@ mod tests {
         #[values(false, true)] clustered: bool,
         #[values(None, Some("custom"))] provider: Option<&str>,
     ) -> Result<()> {
-        // GIVEN: a table with or without the clustering feature and a staged add carrying a
-        // clusteringProvider value.
+        // GIVEN: a table with or without the clustering feature and a staged add with a set or
+        // NULL clusteringProvider.
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let layout = if clustered {
             DataLayout::clustered(["id"])
