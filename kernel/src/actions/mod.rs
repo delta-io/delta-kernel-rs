@@ -923,7 +923,7 @@ pub(crate) struct CommitInfo {
     pub(crate) is_blind_append: Option<bool>,
     /// A place for the engine to store additional metadata associated with this commit
     pub(crate) engine_info: Option<String>,
-    /// A unique transaction identifier for this commit.
+    /// The transaction identifier. Every commit attempt of one transaction writes the same value.
     pub(crate) txn_id: Option<String>,
     /// Map of tags associated with this commit.
     pub(crate) tags: Option<HashMap<String, Option<String>>>,
@@ -957,7 +957,7 @@ impl CommitInfo {
             kernel_version: Some(format!("v{KERNEL_VERSION}")),
             is_blind_append: is_blind_append.then_some(true),
             engine_info,
-            txn_id: Some(uuid::Uuid::new_v4().to_string()),
+            txn_id: None,
             tags: None,
             #[cfg(feature = "adaptive-metadata-in-dev")]
             data_change: None,

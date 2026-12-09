@@ -323,6 +323,8 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     // commit-wide timestamp (in milliseconds since epoch) - used in ICT, `txn` action, etc. to
     // keep all timestamps within the same commit consistent.
     commit_timestamp: i64,
+    // Identifies the commit attempts of this transaction.
+    commit_attempts: CommitAttempts,
     // User-provided domain metadata additions (via with_domain_metadata API).
     user_domain_metadata_additions: Vec<DomainMetadata>,
     // System-generated domain metadata produced by create-table transforms, e.g. clustering.
@@ -361,6 +363,26 @@ pub struct Transaction<STATE = UpdateTable, MODE: ExecutionMode = Imperative> {
     // PhantomType marker for transaction state (UpdateTable or CreateTable).
     // Zero-sized; only affects the type system.
     _state: PhantomType<STATE>,
+}
+
+/// The commit attempts of one transaction. Every attempt writes the same `commitInfo.txnId`.
+/// Neither this type nor [`Transaction`] may be `Clone`. Two clones would share a `txnId`.
+#[derive(Debug)]
+struct CommitAttempts {
+    // The `commitInfo.txnId` of every commit attempt.
+    txn_id: String,
+}
+
+impl CommitAttempts {
+    fn new() -> Self {
+        Self {
+            txn_id: uuid::Uuid::new_v4().to_string(),
+        }
+    }
+
+    fn txn_id(&self) -> &str {
+        &self.txn_id
+    }
 }
 
 /// The manifest a transaction will write. Root-file and content-tree commits are mutually
@@ -745,6 +767,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             skip_dedup_validation: common_state.skip_dedup_validation,
             set_transactions,
             commit_timestamp,
+            commit_attempts: CommitAttempts::new(),
             user_domain_metadata_additions: common_state.domain_metadata_additions,
             system_domain_metadata_additions: vec![],
             provided_row_tracking_high_water_mark: None,
@@ -1277,6 +1300,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
             Some(self.engine_info.clone()),
             self.is_blind_append,
         );
+        kernel_commit_info.txn_id = Some(self.commit_attempts.txn_id().to_string());
         if let Some(operation_parameters) = self.operation_parameters.clone() {
             kernel_commit_info.set_operation_parameters(operation_parameters);
         }
@@ -1725,7 +1749,7 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::Ordering;
 
-    use ::test_utils::get_column;
+    use ::test_utils::{get_column, read_actions_from_commit};
     use rstest::rstest;
     use rstest_reuse::apply;
     use url::Url;
@@ -1826,6 +1850,7 @@ mod tests {
             skip_dedup_validation,
             set_transactions,
             commit_timestamp,
+            commit_attempts: _,
             user_domain_metadata_additions,
             system_domain_metadata_additions,
             provided_row_tracking_high_water_mark,
@@ -3957,6 +3982,46 @@ mod tests {
             snapshot.reader().get_app_id_version("loser", &engine)?,
             None
         );
+        Ok(())
+    }
+
+    /// Returns the `txnId` of the commit at `version`.
+    fn commit_txn_id(table_root: &Url, version: Version) -> Result<String> {
+        let commit_info = read_actions_from_commit(table_root, version, "commitInfo")
+            .map_err(|e| KernelError::generic(e.to_string()))?;
+        commit_info
+            .first()
+            .and_then(|info| info["txnId"].as_str())
+            .map(str::to_string)
+            .ok_or_else(|| KernelError::generic("commit has no commitInfo txnId").into())
+    }
+
+    #[test]
+    fn retried_commit_attempt_writes_the_transaction_txn_id() -> Result<()> {
+        // GIVEN: A transaction whose first commit attempt fails with an IO error, and another
+        // transaction on the same snapshot.
+        let (url, _tempdir) = copy_test_table("table-without-dv-small")?;
+        let engine = SyncEngine::new();
+        let snapshot = Snapshot::builder_for(url.clone()).build(&engine)?;
+        let committer = FailingCommitter::io(false).succeed_on_retry();
+        let txn = snapshot
+            .clone()
+            .update_table(UpdateTableOperation::Write, "test-engine", true)
+            .build(&engine, Box::new(committer))?;
+        let other = snapshot
+            .update_table(UpdateTableOperation::Write, "test-engine", true)
+            .build(&engine, Box::new(FileSystemCommitter::new()))?;
+        let txn_id = txn.commit_attempts.txn_id().to_string();
+        assert_ne!(other.commit_attempts.txn_id(), txn_id);
+        let CommitResult::Retryable(retryable) = txn.commit(&engine)? else {
+            panic!("expected a retryable commit")
+        };
+
+        // WHEN: The retry commits the same transaction.
+        let committed = retryable.transaction.commit(&engine)?.unwrap_committed();
+
+        // THEN: The commit writes the transaction's txnId.
+        assert_eq!(commit_txn_id(&url, committed.commit_version())?, txn_id);
         Ok(())
     }
 

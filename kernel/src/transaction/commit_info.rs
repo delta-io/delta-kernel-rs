@@ -232,15 +232,19 @@ mod tests {
 
     // ── build_commit_info tests ────────────────────────────────────────────────
 
+    const TEST_TXN_ID: &str = "test-txn-id";
+
     /// Helper: create a kernel `CommitInfo` that mirrors what `Transaction::commit` produces.
     fn make_kernel_commit_info() -> CommitInfo {
-        CommitInfo::new(
+        let mut commit_info = CommitInfo::new(
             1_700_000_000_000i64,
             Some(134_000_000i64),
             Some("WRITE".to_string()),
             Some("test_engine/1.0".to_string()),
             false,
-        )
+        );
+        commit_info.txn_id = Some(TEST_TXN_ID.to_string());
+        commit_info
     }
 
     /// Helper: build an Arrow RecordBatch + kernel SchemaRef for use as engine_commit_info.
@@ -361,7 +365,7 @@ mod tests {
         assert_eq!(ci.num_columns(), kernel_schema.fields().count());
         assert_eq!(get_str(ci, "operation"), "WRITE");
         assert!(!get_str(ci, "kernelVersion").is_empty());
-        assert!(!get_str(ci, "txnId").is_empty());
+        assert_eq!(get_str(ci, "txnId"), TEST_TXN_ID);
         Ok(())
     }
 
@@ -402,7 +406,7 @@ mod tests {
         assert!(!get_str(commit_info, "kernelVersion").is_empty());
         assert!(get_map(commit_info, "operationParameters").len() == 0);
         assert!(get_map(commit_info, "operationMetrics").is_empty());
-        assert!(uuid::Uuid::parse_str(get_str(commit_info, "txnId")).is_ok());
+        assert_eq!(get_str(commit_info, "txnId"), TEST_TXN_ID);
         assert!(get_i64(commit_info, "timestamp") > 0);
         assert_eq!(get_i64(commit_info, "inCommitTimestamp"), 134_000_000);
         assert_eq!(get_str(commit_info, "engineInfo"), "test_engine/1.0");
@@ -499,7 +503,7 @@ mod tests {
         assert_eq!(metrics.len(), 1);
         assert_eq!(get_str(&metrics, "key"), "current_metric");
         assert_eq!(get_str(&metrics, "value"), "1");
-        assert!(uuid::Uuid::parse_str(get_str(commit_info, "txnId")).is_ok());
+        assert_eq!(get_str(commit_info, "txnId"), TEST_TXN_ID);
         assert!(get_i64(commit_info, "timestamp") > 0);
         assert_eq!(get_i64(commit_info, "inCommitTimestamp"), 134_000_000);
         assert_eq!(get_str(commit_info, "engineInfo"), "test_engine/1.0");
