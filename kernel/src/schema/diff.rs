@@ -3,8 +3,30 @@
 //! This module provides functionality to compute differences between two schemas
 //! using field IDs as the primary mechanism for identifying fields across schema versions.
 //! Supports nested field comparison within structs, arrays, and maps.
+//!
+//! # Examples
+//!
+//! Each field is matched by its column mapping ID, so the diff reports what happened to the
+//! field, not what happened to its name:
+//!
+//! - **Rename:** `a` (ID 1) becomes `b` (ID 1). The diff has one update, `Renamed`.
+//! - **Nullability:** `a` (ID 1) goes from non-nullable to nullable. The diff has one update,
+//!   `NullabilityLoosened`. The other direction is `NullabilityTightened`.
+//! - **Add or drop:** a field with a new ID is in `added_fields`. An ID that is missing from the
+//!   new schema is in `removed_fields`.
+//! - **Parent change:** `s1.x` (ID 3) becomes `s2.x` (ID 3). The diff has one update,
+//!   `ParentChanged`. Changing the order of fields in the same parent is not a change.
+//!
+//! The diff only reports changes. It does not decide if a change is allowed. The one exception
+//! is [`SchemaDiff::has_breaking_changes`], which uses `is_breaking_change_type`.
+//!
+//! # Segments
+//!
+//! A segment is one part of a column path, such as `s`, `x`, `element`, `key` or `value` in
+//! `s.x`, `a.element` and `m.value`. This is the same meaning as in [`ColumnName`]. It is not
+//! related to a log segment.
 
-// This module is not used outside the diff subsystem; suppress unused-code warnings.
+// Nothing outside this module uses it yet. Suppress unused-code warnings.
 #![allow(dead_code)]
 
 use std::collections::{HashMap, HashSet};
@@ -190,8 +212,7 @@ struct FieldWithPath {
 }
 
 /// The location of a field: the ID of its nearest enclosing field (`None` at the root)
-/// and the container segments (`element`, `key`, `value`) between that struct field and the
-/// field.
+/// and the container segments (`element`, `key`, `value`) between that field and the field.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct FieldParent {
     field_id: Option<i64>,
