@@ -12,8 +12,9 @@ use crate::actions::{Metadata, Protocol};
 use crate::expressions::{Expression as Expr, Predicate, col, column_name, lit};
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::metrics::{
-    CheckpointHintWriteOutcome, CheckpointWriteReport, CheckpointWriteReportOutcome, MetricContext,
-    MetricId, emit_checkpoint_write_completed,
+    DeclarativeCheckpointHintWriteOutcome, DeclarativeCheckpointWriteOutcome,
+    DeclarativeCheckpointWriteReport, MetricContext, MetricId,
+    emit_declarative_checkpoint_write_completed,
 };
 use crate::plans::ir::nodes::{Agg, StatsAgg, WriteParquet};
 use crate::plans::{IoOperation, Operation, Plan, PlanBuilder, PlanExecutor, PlanExecutorExt};
@@ -50,7 +51,7 @@ impl CheckpointWriter {
         err
     )]
     pub fn write_declarative_checkpoint(&self, engine: &dyn Engine) -> Result<()> {
-        self.with_checkpoint_write_report(|report| {
+        self.with_declarative_checkpoint_write_report(|report| {
             let executor = engine.require_plan_executor()?;
             if !self.schema_context.is_v2
                 && let Some(checkpoint) =
@@ -78,7 +79,7 @@ impl CheckpointWriter {
         &self,
         engine: &dyn Engine,
     ) -> KernelResult<Plan> {
-        let mut report = CheckpointWriteReport::new(
+        let mut report = DeclarativeCheckpointWriteReport::new(
             MetricContext::new(MetricId::new()),
             self.snapshot.version(),
             SelectedCheckpointType::V1,
@@ -86,9 +87,9 @@ impl CheckpointWriter {
         self.checkpoint_actions(engine, &mut report)?.build()
     }
 
-    fn with_checkpoint_write_report(
+    fn with_declarative_checkpoint_write_report(
         &self,
-        write: impl FnOnce(&mut CheckpointWriteReport) -> Result<()>,
+        write: impl FnOnce(&mut DeclarativeCheckpointWriteReport) -> Result<()>,
     ) -> Result<()> {
         let start = Instant::now();
         let metric_context = MetricContext {
@@ -97,7 +98,7 @@ impl CheckpointWriter {
             ..MetricContext::new(MetricId::new())
         };
         tracing::Span::current().record("metric_context", tracing::field::debug(&metric_context));
-        let mut report = CheckpointWriteReport::new(
+        let mut report = DeclarativeCheckpointWriteReport::new(
             metric_context,
             self.snapshot.version(),
             if self.schema_context.is_v2 {
@@ -108,17 +109,17 @@ impl CheckpointWriter {
         );
         let result = write(&mut report);
         if result.is_ok() {
-            report.outcome = CheckpointWriteReportOutcome::Success;
+            report.outcome = DeclarativeCheckpointWriteOutcome::Success;
         }
         report.duration_ns = elapsed_ns(start);
-        emit_checkpoint_write_completed(&report);
+        emit_declarative_checkpoint_write_completed(&report);
         result
     }
 
     fn checkpoint_plan(
         &self,
         engine: &dyn Engine,
-        report: &mut CheckpointWriteReport,
+        report: &mut DeclarativeCheckpointWriteReport,
     ) -> KernelResult<(Plan, SchemaRef)> {
         let stage = Instant::now();
         let result = (|| {
@@ -157,9 +158,9 @@ impl CheckpointWriter {
     fn execute_checkpoint_plan(
         executor: &dyn PlanExecutor,
         plan: Plan,
-        report: &mut CheckpointWriteReport,
+        report: &mut DeclarativeCheckpointWriteReport,
     ) -> KernelResult<CheckpointResult> {
-        report.outcome = CheckpointWriteReportOutcome::ExecutionError;
+        report.outcome = DeclarativeCheckpointWriteOutcome::ExecutionError;
         let stage = Instant::now();
         let result = executor.execute_plan_into(plan);
         report.execution_duration_ns = elapsed_ns(stage);
@@ -169,9 +170,9 @@ impl CheckpointWriter {
     fn validate_checkpoint_result(
         &self,
         result: CheckpointResult,
-        report: &mut CheckpointWriteReport,
+        report: &mut DeclarativeCheckpointWriteReport,
     ) -> Result<CheckpointStatistics> {
-        report.outcome = CheckpointWriteReportOutcome::ValidationError;
+        report.outcome = DeclarativeCheckpointWriteOutcome::ValidationError;
         let stage = Instant::now();
         let validated = (|| {
             let statistics = result.validate(self.snapshot.version(), &self.checkpoint_path()?)?;
@@ -190,16 +191,16 @@ impl CheckpointWriter {
         executor: &dyn PlanExecutor,
         statistics: CheckpointStatistics,
         checkpoint_schema: SchemaRef,
-        report: &mut CheckpointWriteReport,
+        report: &mut DeclarativeCheckpointWriteReport,
     ) -> Result<()> {
-        report.outcome = CheckpointWriteReportOutcome::HintError;
-        report.hint_outcome = CheckpointHintWriteOutcome::Error;
+        report.outcome = DeclarativeCheckpointWriteOutcome::HintError;
+        report.hint_outcome = DeclarativeCheckpointHintWriteOutcome::Error;
         let stage = Instant::now();
         let published = (|| {
             if let Some(hint_version) = self.snapshot.log_segment().last_checkpoint_version()
                 && hint_version > self.snapshot.version()
             {
-                report.hint_outcome = CheckpointHintWriteOutcome::SkippedNewer;
+                report.hint_outcome = DeclarativeCheckpointHintWriteOutcome::SkippedNewer;
                 return Ok(());
             }
             let hint =
@@ -213,7 +214,7 @@ impl CheckpointWriter {
                     /* overwrite */ true,
                 )))
                 .and_then(|result| result.into_unit())?;
-            report.hint_outcome = CheckpointHintWriteOutcome::Written;
+            report.hint_outcome = DeclarativeCheckpointHintWriteOutcome::Written;
             // TODO(#4354): Update Snapshot's cached last-checkpoint hint after successful
             // publication.
             Ok(())
@@ -225,7 +226,7 @@ impl CheckpointWriter {
     fn checkpoint_actions(
         &self,
         engine: &dyn Engine,
-        report: &mut CheckpointWriteReport,
+        report: &mut DeclarativeCheckpointWriteReport,
     ) -> KernelResult<PlanBuilder> {
         if self.schema_context.is_v2 {
             return Err(KernelError::unsupported(

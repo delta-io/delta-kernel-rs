@@ -20,7 +20,7 @@ use crate::checkpoint::SelectedCheckpointType;
 /// Terminal result of a declarative checkpoint attempt, identifying the failed stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, AsRefStr, StrumDisplay, EnumString, IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
-pub enum CheckpointWriteReportOutcome {
+pub enum DeclarativeCheckpointWriteOutcome {
     /// Checkpoint validation succeeded and the hint was published or deliberately skipped.
     Success,
     /// Acquiring an executor or building the checkpoint plan failed.
@@ -36,7 +36,7 @@ pub enum CheckpointWriteReportOutcome {
 /// What the declarative writer did with the last-checkpoint hint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, AsRefStr, StrumDisplay, EnumString, IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
-pub enum CheckpointHintWriteOutcome {
+pub enum DeclarativeCheckpointHintWriteOutcome {
     /// Checkpoint preparation, execution, or validation failed before hint handling.
     NotAttempted,
     /// The atomic hint write and its result conversion succeeded.
@@ -56,7 +56,7 @@ pub enum CheckpointHintWriteOutcome {
 /// an observed value. Use `outcome` and `hint_outcome` to interpret them. Output counts and bytes
 /// are valid after successful validation (on success or hint failure).
 #[derive(Debug, Clone)]
-pub struct CheckpointWriteReport {
+pub struct DeclarativeCheckpointWriteReport {
     /// Identity of this attempt and its known table; no caller correlation is inferred.
     pub ctx: MetricContext,
     /// Snapshot version being checkpointed.
@@ -64,7 +64,7 @@ pub struct CheckpointWriteReport {
     /// Requested checkpoint specification, retained when the attempt fails.
     pub checkpoint_type: SelectedCheckpointType,
     /// Final API result, with the first failed stage on error.
-    pub outcome: CheckpointWriteReportOutcome,
+    pub outcome: DeclarativeCheckpointWriteOutcome,
     /// Wall time from API entry through hint handling or an earlier error, excluding reporting.
     pub duration_ns: u64,
     /// Plan construction, including checkpoint discovery.
@@ -95,7 +95,7 @@ pub struct CheckpointWriteReport {
     /// Validated checkpoint file size; retained with counts on hint failure or skip.
     pub size_in_bytes: u64,
     /// Hint handling outcome, independent of validated checkpoint output.
-    pub hint_outcome: CheckpointHintWriteOutcome,
+    pub hint_outcome: DeclarativeCheckpointHintWriteOutcome,
     /// Hint handling through skip, error, or publication, including construction and
     /// serialization.
     pub hint_duration_ns: u64,
@@ -104,7 +104,7 @@ pub struct CheckpointWriteReport {
     pub hint_serialized_size_bytes: u64,
 }
 
-impl CheckpointWriteReport {
+impl DeclarativeCheckpointWriteReport {
     pub(crate) const SPAN_NAME: &str = "checkpoint.declarative_write_completed";
 
     pub(crate) fn new(
@@ -116,7 +116,7 @@ impl CheckpointWriteReport {
             ctx,
             version,
             checkpoint_type,
-            outcome: CheckpointWriteReportOutcome::PlanningError,
+            outcome: DeclarativeCheckpointWriteOutcome::PlanningError,
             duration_ns: 0,
             planning_duration_ns: 0,
             execution_duration_ns: 0,
@@ -131,7 +131,7 @@ impl CheckpointWriteReport {
             num_actions: 0,
             num_add_files: 0,
             size_in_bytes: 0,
-            hint_outcome: CheckpointHintWriteOutcome::NotAttempted,
+            hint_outcome: DeclarativeCheckpointHintWriteOutcome::NotAttempted,
             hint_duration_ns: 0,
             hint_serialized_size_bytes: 0,
         }
@@ -149,10 +149,12 @@ impl CheckpointWriteReport {
 }
 
 #[cfg(any(feature = "declarative-plans", test))]
-pub(crate) fn emit_checkpoint_write_completed(report: &CheckpointWriteReport) {
+pub(crate) fn emit_declarative_checkpoint_write_completed(
+    report: &DeclarativeCheckpointWriteReport,
+) {
     let checkpoint = report.checkpoint.as_ref();
     let _span = info_span!(
-        CheckpointWriteReport::SPAN_NAME,
+        DeclarativeCheckpointWriteReport::SPAN_NAME,
         report = Empty,
         operation_id = %report.ctx.operation_id,
         table_id = report.ctx.table_id.as_deref(),
@@ -189,12 +191,12 @@ pub(crate) fn emit_checkpoint_write_completed(report: &CheckpointWriteReport) {
         hint_serialized_size_bytes = report.hint_serialized_size_bytes,
     )
     .entered();
-    if report.outcome != CheckpointWriteReportOutcome::Success {
+    if report.outcome != DeclarativeCheckpointWriteOutcome::Success {
         tracing::info!(error = tracing::field::debug(report.outcome));
     }
 }
 
-impl Visit for CheckpointWriteReport {
+impl Visit for DeclarativeCheckpointWriteReport {
     fn record_u64(&mut self, field: &Field, value: u64) {
         match field.name() {
             "version" => self.version = value,
@@ -240,7 +242,7 @@ impl Visit for CheckpointWriteReport {
     fn record_debug(&mut self, _: &Field, _: &dyn fmt::Debug) {}
 }
 
-impl CheckpointWriteReport {
+impl DeclarativeCheckpointWriteReport {
     fn record_text(&mut self, name: &str, value: &str) -> Result<(), ()> {
         match name {
             "table_id" => self.ctx.table_id = Some(value.into()),
@@ -269,11 +271,11 @@ impl CheckpointWriteReport {
     }
 }
 
-impl fmt::Display for CheckpointWriteReport {
+impl fmt::Display for DeclarativeCheckpointWriteReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "CheckpointWriteReport(version={}, checkpoint_type={:?}, outcome={}, duration_ns={}, \
+            "DeclarativeCheckpointWriteReport(version={}, checkpoint_type={:?}, outcome={}, duration_ns={}, \
              planning_duration_ns={}, execution_duration_ns={}, validation_duration_ns={}, \
              num_plan_nodes={}, total_json_bytes={}, total_parquet_bytes={}, \
              num_actions={}, num_add_files={}, size_in_bytes={}, \

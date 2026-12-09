@@ -16,8 +16,8 @@ use super::events::{
     SetTransactionLoadSuccess, SnapshotBuildSuccess, TransactionCommitSuccess,
     storage_metric_from_attrs,
 };
-use super::{CheckpointWriteReport, ScanPlanReport};
-use crate::metrics::CheckpointWriteReportOutcome;
+use super::{DeclarativeCheckpointWriteReport, ScanPlanReport};
+use crate::metrics::DeclarativeCheckpointWriteOutcome;
 
 // ====================================================================
 // MetricsReporter trait + LoggingMetricsReporter
@@ -123,14 +123,16 @@ where
             return;
         };
         let event = match metadata.name() {
-            CheckpointWriteReport::SPAN_NAME => {
+            DeclarativeCheckpointWriteReport::SPAN_NAME => {
                 // A per-layer filter can retain this span while dropping its error event.
-                let report = CheckpointWriteReport::from_attrs(attrs);
-                Some(if report.outcome == CheckpointWriteReportOutcome::Success {
-                    MetricEvent::DeclarativeCheckpointWriteCompleted(report)
-                } else {
-                    MetricEvent::DeclarativeCheckpointWriteFailed(report)
-                })
+                let report = DeclarativeCheckpointWriteReport::from_attrs(attrs);
+                Some(
+                    if report.outcome == DeclarativeCheckpointWriteOutcome::Success {
+                        MetricEvent::DeclarativeCheckpointWriteCompleted(report)
+                    } else {
+                        MetricEvent::DeclarativeCheckpointWriteFailed(report)
+                    },
+                )
             }
             ScanPlanReport::SPAN_NAME => Some(MetricEvent::ScanPlanGenerationCompleted(
                 ScanPlanReport::from_attrs(attrs),
@@ -370,12 +372,13 @@ mod tests {
         emit_protocol_metadata_load_failure,
     };
     use crate::metrics::{
-        CheckpointHintWriteOutcome, CheckpointMetrics, CheckpointOutputStats,
-        CheckpointProcessingStats, CheckpointSource, CheckpointWriteMode, CheckpointWriteOutcome,
-        CheckpointWriteReport, CheckpointWriteReportOutcome, CheckpointWriteStats,
-        CrcReadFailureReason, LastCheckpointReadOutcome, MetadataPlanningReport, MetricContext,
-        MetricEvent, MetricId, ReplayBase, ScanPlanOutcome, ScanPlanReport,
-        WithMetricsReporterLayer as _, emit_checkpoint_write_completed, emit_scan_plan_completed,
+        CheckpointMetrics, CheckpointOutputStats, CheckpointProcessingStats, CheckpointSource,
+        CheckpointWriteMode, CheckpointWriteOutcome, CheckpointWriteStats, CrcReadFailureReason,
+        DeclarativeCheckpointHintWriteOutcome, DeclarativeCheckpointWriteOutcome,
+        DeclarativeCheckpointWriteReport, LastCheckpointReadOutcome, MetadataPlanningReport,
+        MetricContext, MetricEvent, MetricId, ReplayBase, ScanPlanOutcome, ScanPlanReport,
+        WithMetricsReporterLayer as _, emit_declarative_checkpoint_write_completed,
+        emit_scan_plan_completed,
     };
     use crate::scan::{PartitionValuesOptions, StatsOptions};
     use crate::schema::schema_ref;
@@ -462,50 +465,50 @@ mod tests {
 
     #[rstest::rstest]
     #[case::written(
-        CheckpointWriteReportOutcome::Success,
-        CheckpointHintWriteOutcome::Written,
+        DeclarativeCheckpointWriteOutcome::Success,
+        DeclarativeCheckpointHintWriteOutcome::Written,
         SelectedCheckpointType::V1,
         true,
         true
     )]
     #[case::skipped(
-        CheckpointWriteReportOutcome::Success,
-        CheckpointHintWriteOutcome::SkippedNewer,
+        DeclarativeCheckpointWriteOutcome::Success,
+        DeclarativeCheckpointHintWriteOutcome::SkippedNewer,
         SelectedCheckpointType::V2,
         true,
         true
     )]
     #[case::executor(
-        CheckpointWriteReportOutcome::PlanningError,
-        CheckpointHintWriteOutcome::NotAttempted,
+        DeclarativeCheckpointWriteOutcome::PlanningError,
+        DeclarativeCheckpointHintWriteOutcome::NotAttempted,
         SelectedCheckpointType::V2,
         false,
         false
     )]
     #[case::execution(
-        CheckpointWriteReportOutcome::ExecutionError,
-        CheckpointHintWriteOutcome::NotAttempted,
+        DeclarativeCheckpointWriteOutcome::ExecutionError,
+        DeclarativeCheckpointHintWriteOutcome::NotAttempted,
         SelectedCheckpointType::V1,
         true,
         false
     )]
     #[case::validation(
-        CheckpointWriteReportOutcome::ValidationError,
-        CheckpointHintWriteOutcome::NotAttempted,
+        DeclarativeCheckpointWriteOutcome::ValidationError,
+        DeclarativeCheckpointHintWriteOutcome::NotAttempted,
         SelectedCheckpointType::V2,
         true,
         true
     )]
     #[case::hint(
-        CheckpointWriteReportOutcome::HintError,
-        CheckpointHintWriteOutcome::Error,
+        DeclarativeCheckpointWriteOutcome::HintError,
+        DeclarativeCheckpointHintWriteOutcome::Error,
         SelectedCheckpointType::V1,
         true,
         true
     )]
     fn checkpoint_write_completion_preserves_partial_state_and_explicit_duration(
-        #[case] outcome: CheckpointWriteReportOutcome,
-        #[case] hint: CheckpointHintWriteOutcome,
+        #[case] outcome: DeclarativeCheckpointWriteOutcome,
+        #[case] hint: DeclarativeCheckpointHintWriteOutcome,
         #[case] checkpoint_type: SelectedCheckpointType,
         #[case] populated: bool,
         #[case] resolved: bool,
@@ -532,9 +535,9 @@ mod tests {
             correlation_id: Some("".into()),
             ..MetricContext::new(MetricId::new())
         };
-        let mut report = CheckpointWriteReport::new(ctx.clone(), 7, checkpoint_type);
+        let mut report = DeclarativeCheckpointWriteReport::new(ctx.clone(), 7, checkpoint_type);
         if populated {
-            report = CheckpointWriteReport {
+            report = DeclarativeCheckpointWriteReport {
                 planning_duration_ns: 3,
                 execution_duration_ns: 5,
                 validation_duration_ns: 7,
@@ -586,7 +589,7 @@ mod tests {
         assert!(!display.contains("MetricContext"));
         // WHEN: this thread synchronously emits through the Registry and per-layer filter.
         with_default(subscriber, || {
-            emit_checkpoint_write_completed(&report);
+            emit_declarative_checkpoint_write_completed(&report);
         });
         // THEN: one event for this attempt retains its outcome and duration, or is filtered out.
         let events: Vec<_> = reporter
@@ -609,7 +612,7 @@ mod tests {
         assert_eq!(format!("{actual:?}"), format!("{report:?}"));
         assert_eq!(
             failed,
-            outcome != CheckpointWriteReportOutcome::Success,
+            outcome != DeclarativeCheckpointWriteOutcome::Success,
             "wrong callback kind for {outcome}: {event:?}"
         );
         let mut event = events[0].clone().into_failure();

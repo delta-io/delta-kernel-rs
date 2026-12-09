@@ -30,7 +30,9 @@ use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::sync::SyncEngine;
 use crate::log_replay::HasSelectionVector;
 #[cfg(feature = "declarative-plans")]
-use crate::metrics::{CheckpointHintWriteOutcome, CheckpointWriteReportOutcome, MetricEvent};
+use crate::metrics::{
+    DeclarativeCheckpointHintWriteOutcome, DeclarativeCheckpointWriteOutcome, MetricEvent,
+};
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::memory::InMemory;
 use crate::object_store::path::Path;
@@ -41,7 +43,7 @@ use crate::transaction::create_table::create_table;
 use crate::unit_test_utils::Action;
 #[cfg(feature = "declarative-plans")]
 use crate::unit_test_utils::{
-    CapturingReporter, checkpoint_write_events, install_thread_local_metrics_reporter,
+    CapturingReporter, declarative_checkpoint_write_events, install_thread_local_metrics_reporter,
 };
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::unit_test_utils::{
@@ -1135,14 +1137,14 @@ async fn test_checkpoint_skips_last_checkpoint_write_when_hint_version_is_newer(
     // THEN: the checkpoint exists and every byte of the newer hint is unchanged.
     #[cfg(feature = "declarative-plans")]
     if let Some(reporter) = reporter {
-        let events = checkpoint_write_events(&reporter);
+        let events = declarative_checkpoint_write_events(&reporter);
         let [MetricEvent::DeclarativeCheckpointWriteCompleted(report)] = events.as_slice() else {
             panic!("expected one successful write report: {events:?}")
         };
-        assert_eq!(report.outcome, CheckpointWriteReportOutcome::Success);
+        assert_eq!(report.outcome, DeclarativeCheckpointWriteOutcome::Success);
         assert_eq!(
             report.hint_outcome,
-            CheckpointHintWriteOutcome::SkippedNewer
+            DeclarativeCheckpointHintWriteOutcome::SkippedNewer
         );
         assert_eq!((report.num_actions, report.num_add_files), (3, 1));
         assert!(report.size_in_bytes > 0);

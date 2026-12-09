@@ -13,14 +13,15 @@ use crate::engine::sync::SyncEngine;
 use crate::engine::{CountingEngine, DelegatingEngine};
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::metrics::{
-    CheckpointHintWriteOutcome, CheckpointSource, CheckpointWriteReportOutcome, MetricEvent,
+    CheckpointSource, DeclarativeCheckpointHintWriteOutcome, DeclarativeCheckpointWriteOutcome,
+    MetricEvent,
 };
 use crate::path::ParsedLogPath;
 use crate::schema::DataType;
 use crate::transaction::UpdateTableOperation;
 use crate::unit_test_utils::plans::{execute_plan as execute, json_rows};
 use crate::unit_test_utils::{
-    CapturingReporter, assert_no_validated_output, checkpoint_write_events,
+    CapturingReporter, assert_no_validated_output, declarative_checkpoint_write_events,
     install_thread_local_metrics_reporter,
 };
 use crate::{Engine, Error, KernelError, KernelResult, Snapshot, SnapshotRef};
@@ -219,7 +220,7 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
         if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_))));
     assert_eq!(file_bytes(&engine, &stored.location)?, checkpoint_bytes);
     assert_eq!(file_bytes(&engine, &hint_path)?, bytes);
-    let events = checkpoint_write_events(&reporter);
+    let events = declarative_checkpoint_write_events(&reporter);
     let [
         MetricEvent::DeclarativeCheckpointWriteCompleted(report),
         MetricEvent::DeclarativeCheckpointWriteFailed(retry),
@@ -229,11 +230,14 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     };
     assert_eq!(report.version, snapshot.version());
     assert_eq!(report.checkpoint_type, SelectedCheckpointType::V1);
-    assert_eq!(report.outcome, CheckpointWriteReportOutcome::Success);
+    assert_eq!(report.outcome, DeclarativeCheckpointWriteOutcome::Success);
     assert_eq!(report.num_actions, u64::try_from(expected.len()).unwrap());
     assert_eq!(report.num_add_files, u64::try_from(expected_adds).unwrap());
     assert_eq!(report.size_in_bytes, stored.size);
-    assert_eq!(report.hint_outcome, CheckpointHintWriteOutcome::Written);
+    assert_eq!(
+        report.hint_outcome,
+        DeclarativeCheckpointHintWriteOutcome::Written
+    );
     assert_eq!(
         report.hint_serialized_size_bytes,
         u64::try_from(bytes.len()).unwrap()
@@ -274,7 +278,10 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
         );
     }
     assert_ne!(retry.ctx.operation_id, report.ctx.operation_id);
-    assert_eq!(retry.outcome, CheckpointWriteReportOutcome::ExecutionError);
+    assert_eq!(
+        retry.outcome,
+        DeclarativeCheckpointWriteOutcome::ExecutionError
+    );
     assert!(retry.duration_ns >= retry.execution_duration_ns);
     assert_eq!(retry.validation_duration_ns, 0);
     assert_no_validated_output(retry);
@@ -310,7 +317,7 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     assert!(matches!(error, Error::Kernel(error)
         if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_))));
     counted.assert_no_io();
-    let events = checkpoint_write_events(&reporter);
+    let events = declarative_checkpoint_write_events(&reporter);
     let [
         MetricEvent::DeclarativeCheckpointWriteCompleted(_),
         MetricEvent::DeclarativeCheckpointWriteFailed(_),
@@ -327,7 +334,10 @@ async fn checkpoint_plan_writes_actions_and_reloads_without_hint(
     for report in [no_executor, known_checkpoint] {
         assert_eq!(report.version, snapshot.version());
         assert_eq!(report.checkpoint_type, SelectedCheckpointType::V1);
-        assert_eq!(report.outcome, CheckpointWriteReportOutcome::PlanningError);
+        assert_eq!(
+            report.outcome,
+            DeclarativeCheckpointWriteOutcome::PlanningError
+        );
         assert_eq!(report.num_plan_nodes, 0);
         assert!(report.checkpoint.is_none());
         assert_eq!(
@@ -439,7 +449,7 @@ fn checkpoint_rejects_v2_output_without_io(
         writer.write_declarative_checkpoint(&plan_only),
         "This plan requires a V1 checkpoint writer",
     );
-    let events = checkpoint_write_events(&reporter);
+    let events = declarative_checkpoint_write_events(&reporter);
     let [
         MetricEvent::DeclarativeCheckpointWriteFailed(executor),
         MetricEvent::DeclarativeCheckpointWriteFailed(planning),
@@ -449,12 +459,12 @@ fn checkpoint_rejects_v2_output_without_io(
     };
     assert_eq!(
         executor.outcome,
-        CheckpointWriteReportOutcome::PlanningError
+        DeclarativeCheckpointWriteOutcome::PlanningError
     );
     assert_eq!(executor.planning_duration_ns, 0);
     assert_eq!(
         planning.outcome,
-        CheckpointWriteReportOutcome::PlanningError
+        DeclarativeCheckpointWriteOutcome::PlanningError
     );
     assert!(planning.duration_ns >= planning.planning_duration_ns);
     for report in [executor, planning] {
@@ -506,11 +516,14 @@ async fn checkpoint_report_retains_failed_input_checkpoint_lookup()
         "expected missing input checkpoint {expected_path}, got {error}"
     );
     // THEN: lookup metrics survive without constructing a planner or attempting execution.
-    let events = checkpoint_write_events(&reporter);
+    let events = declarative_checkpoint_write_events(&reporter);
     let [MetricEvent::DeclarativeCheckpointWriteFailed(report)] = events.as_slice() else {
         panic!("expected one failed write report: {events:?}")
     };
-    assert_eq!(report.outcome, CheckpointWriteReportOutcome::PlanningError);
+    assert_eq!(
+        report.outcome,
+        DeclarativeCheckpointWriteOutcome::PlanningError
+    );
     assert!(report.duration_ns >= report.planning_duration_ns);
     assert_eq!(report.execution_duration_ns, 0);
     assert_eq!(report.total_json_bytes, 0);

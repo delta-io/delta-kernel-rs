@@ -11,7 +11,7 @@ use crate::checkpoint::{FfiCheckpointMetrics, FfiSelectedCheckpointType, visit};
 /// cbindgen:prefix-with-name=true
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
-pub enum CheckpointWriteReportOutcome {
+pub enum DeclarativeCheckpointWriteOutcome {
     /// The checkpoint was validated and the hint published or skipped.
     Success,
     /// Acquiring an executor or constructing the plan failed.
@@ -24,14 +24,14 @@ pub enum CheckpointWriteReportOutcome {
     HintError,
 }
 
-impl From<kernel::CheckpointWriteReportOutcome> for CheckpointWriteReportOutcome {
-    fn from(value: kernel::CheckpointWriteReportOutcome) -> Self {
+impl From<kernel::DeclarativeCheckpointWriteOutcome> for DeclarativeCheckpointWriteOutcome {
+    fn from(value: kernel::DeclarativeCheckpointWriteOutcome) -> Self {
         match value {
-            kernel::CheckpointWriteReportOutcome::Success => Self::Success,
-            kernel::CheckpointWriteReportOutcome::PlanningError => Self::PlanningError,
-            kernel::CheckpointWriteReportOutcome::ExecutionError => Self::ExecutionError,
-            kernel::CheckpointWriteReportOutcome::ValidationError => Self::ValidationError,
-            kernel::CheckpointWriteReportOutcome::HintError => Self::HintError,
+            kernel::DeclarativeCheckpointWriteOutcome::Success => Self::Success,
+            kernel::DeclarativeCheckpointWriteOutcome::PlanningError => Self::PlanningError,
+            kernel::DeclarativeCheckpointWriteOutcome::ExecutionError => Self::ExecutionError,
+            kernel::DeclarativeCheckpointWriteOutcome::ValidationError => Self::ValidationError,
+            kernel::DeclarativeCheckpointWriteOutcome::HintError => Self::HintError,
         }
     }
 }
@@ -41,7 +41,7 @@ impl From<kernel::CheckpointWriteReportOutcome> for CheckpointWriteReportOutcome
 /// cbindgen:prefix-with-name=true
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
-pub enum CheckpointHintWriteOutcome {
+pub enum DeclarativeCheckpointHintWriteOutcome {
     /// Hint handling was not reached.
     NotAttempted,
     /// Atomic publication and its result conversion succeeded.
@@ -52,13 +52,13 @@ pub enum CheckpointHintWriteOutcome {
     Error,
 }
 
-impl From<kernel::CheckpointHintWriteOutcome> for CheckpointHintWriteOutcome {
-    fn from(value: kernel::CheckpointHintWriteOutcome) -> Self {
+impl From<kernel::DeclarativeCheckpointHintWriteOutcome> for DeclarativeCheckpointHintWriteOutcome {
+    fn from(value: kernel::DeclarativeCheckpointHintWriteOutcome) -> Self {
         match value {
-            kernel::CheckpointHintWriteOutcome::NotAttempted => Self::NotAttempted,
-            kernel::CheckpointHintWriteOutcome::Written => Self::Written,
-            kernel::CheckpointHintWriteOutcome::SkippedNewer => Self::SkippedNewer,
-            kernel::CheckpointHintWriteOutcome::Error => Self::Error,
+            kernel::DeclarativeCheckpointHintWriteOutcome::NotAttempted => Self::NotAttempted,
+            kernel::DeclarativeCheckpointHintWriteOutcome::Written => Self::Written,
+            kernel::DeclarativeCheckpointHintWriteOutcome::SkippedNewer => Self::SkippedNewer,
+            kernel::DeclarativeCheckpointHintWriteOutcome::Error => Self::Error,
         }
     }
 }
@@ -69,12 +69,12 @@ impl From<kernel::CheckpointHintWriteOutcome> for CheckpointHintWriteOutcome {
 /// which can also be an observed value; use `outcome` and `hint_outcome` to interpret them.
 /// Validated output is meaningful on success or hint failure. Commit versions remain optional.
 #[repr(C)]
-pub struct CheckpointWriteReport {
+pub struct DeclarativeCheckpointWriteReport {
     pub ctx: MetricContext,
     pub version: u64,
     /// Requested checkpoint specification, including on failure.
     pub checkpoint_type: FfiSelectedCheckpointType,
-    pub outcome: CheckpointWriteReportOutcome,
+    pub outcome: DeclarativeCheckpointWriteOutcome,
     /// Total elapsed time, including hint handling and excluding report delivery.
     pub duration_ns: u64,
     pub planning_duration_ns: u64,
@@ -93,15 +93,15 @@ pub struct CheckpointWriteReport {
     pub num_actions: u64,
     pub num_add_files: u64,
     pub size_in_bytes: u64,
-    pub hint_outcome: CheckpointHintWriteOutcome,
+    pub hint_outcome: DeclarativeCheckpointHintWriteOutcome,
     pub hint_duration_ns: u64,
     /// Prepared JSON bytes, not confirmed bytes written. Zero on skip or serialization failure.
     pub hint_serialized_size_bytes: u64,
 }
 
 pub(super) fn with_event(
-    event: &kernel::CheckpointWriteReport,
-    event_kind: fn(CheckpointWriteReport) -> MetricEvent,
+    event: &kernel::DeclarativeCheckpointWriteReport,
+    event_kind: fn(DeclarativeCheckpointWriteReport) -> MetricEvent,
     f: impl FnOnce(MetricEvent),
 ) {
     let info = event
@@ -121,7 +121,7 @@ pub(super) fn with_event(
                 metadata_query_calls: metrics.metadata_query_calls,
                 duration_ns: metrics.duration_ns,
             });
-        let record = CheckpointWriteReport {
+        let record = DeclarativeCheckpointWriteReport {
             ctx: (&event.ctx).into(),
             version: event.version,
             checkpoint_type: event.checkpoint_type.into(),
@@ -156,7 +156,8 @@ pub(super) fn with_event(
 mod tests {
     use delta_kernel::checkpoint::SelectedCheckpointType;
     use kernel::{
-        CheckpointHintWriteOutcome as KernelHint, CheckpointWriteReportOutcome as KernelOutcome,
+        DeclarativeCheckpointHintWriteOutcome as KernelHint,
+        DeclarativeCheckpointWriteOutcome as KernelOutcome,
     };
     use rstest::rstest;
 
@@ -168,8 +169,8 @@ mod tests {
     #[cfg(feature = "declarative-plans")]
     use crate::{free_engine, free_snapshot};
 
-    fn report(present: bool) -> kernel::CheckpointWriteReport {
-        kernel::CheckpointWriteReport {
+    fn report(present: bool) -> kernel::DeclarativeCheckpointWriteReport {
+        kernel::DeclarativeCheckpointWriteReport {
             ctx: kernel::MetricContext {
                 table_id: Some("table-id".into()),
                 table_path: Some("memory:///table/".into()),
@@ -178,7 +179,7 @@ mod tests {
             },
             version: 0,
             checkpoint_type: SelectedCheckpointType::V2,
-            outcome: kernel::CheckpointWriteReportOutcome::Success,
+            outcome: kernel::DeclarativeCheckpointWriteOutcome::Success,
             duration_ns: 19,
             planning_duration_ns: if present { 3 } else { 0 },
             execution_duration_ns: if present { 5 } else { 0 },
@@ -199,7 +200,7 @@ mod tests {
             num_actions: if present { 2 } else { 0 },
             num_add_files: if present { 1 } else { 0 },
             size_in_bytes: if present { 17 } else { 0 },
-            hint_outcome: kernel::CheckpointHintWriteOutcome::Written,
+            hint_outcome: kernel::DeclarativeCheckpointHintWriteOutcome::Written,
             hint_duration_ns: if present { 11 } else { 0 },
             hint_serialized_size_bytes: if present { 23 } else { 0 },
         }
@@ -207,38 +208,38 @@ mod tests {
 
     #[rstest]
     #[case::written(
-        (KernelOutcome::Success, CheckpointWriteReportOutcome::Success),
-        (KernelHint::Written, CheckpointHintWriteOutcome::Written),
+        (KernelOutcome::Success, DeclarativeCheckpointWriteOutcome::Success),
+        (KernelHint::Written, DeclarativeCheckpointHintWriteOutcome::Written),
         (SelectedCheckpointType::V1, FfiSelectedCheckpointType::V1), true
     )]
     #[case::skipped(
-        (KernelOutcome::Success, CheckpointWriteReportOutcome::Success),
-        (KernelHint::SkippedNewer, CheckpointHintWriteOutcome::SkippedNewer),
+        (KernelOutcome::Success, DeclarativeCheckpointWriteOutcome::Success),
+        (KernelHint::SkippedNewer, DeclarativeCheckpointHintWriteOutcome::SkippedNewer),
         (SelectedCheckpointType::V2, FfiSelectedCheckpointType::V2), true
     )]
     #[case::executor(
-        (KernelOutcome::PlanningError, CheckpointWriteReportOutcome::PlanningError),
-        (KernelHint::NotAttempted, CheckpointHintWriteOutcome::NotAttempted),
+        (KernelOutcome::PlanningError, DeclarativeCheckpointWriteOutcome::PlanningError),
+        (KernelHint::NotAttempted, DeclarativeCheckpointHintWriteOutcome::NotAttempted),
         (SelectedCheckpointType::V2, FfiSelectedCheckpointType::V2), false
     )]
     #[case::execution(
-        (KernelOutcome::ExecutionError, CheckpointWriteReportOutcome::ExecutionError),
-        (KernelHint::NotAttempted, CheckpointHintWriteOutcome::NotAttempted),
+        (KernelOutcome::ExecutionError, DeclarativeCheckpointWriteOutcome::ExecutionError),
+        (KernelHint::NotAttempted, DeclarativeCheckpointHintWriteOutcome::NotAttempted),
         (SelectedCheckpointType::V1, FfiSelectedCheckpointType::V1), true
     )]
     #[case::validation(
-        (KernelOutcome::ValidationError, CheckpointWriteReportOutcome::ValidationError),
-        (KernelHint::NotAttempted, CheckpointHintWriteOutcome::NotAttempted),
+        (KernelOutcome::ValidationError, DeclarativeCheckpointWriteOutcome::ValidationError),
+        (KernelHint::NotAttempted, DeclarativeCheckpointHintWriteOutcome::NotAttempted),
         (SelectedCheckpointType::V2, FfiSelectedCheckpointType::V2), true
     )]
     #[case::hint(
-        (KernelOutcome::HintError, CheckpointWriteReportOutcome::HintError),
-        (KernelHint::Error, CheckpointHintWriteOutcome::Error),
+        (KernelOutcome::HintError, DeclarativeCheckpointWriteOutcome::HintError),
+        (KernelHint::Error, DeclarativeCheckpointHintWriteOutcome::Error),
         (SelectedCheckpointType::V1, FfiSelectedCheckpointType::V1), true
     )]
     fn callback_preserves_partial_groups_and_present_zeroes(
-        #[case] outcome: (KernelOutcome, CheckpointWriteReportOutcome),
-        #[case] hint_outcome: (KernelHint, CheckpointHintWriteOutcome),
+        #[case] outcome: (KernelOutcome, DeclarativeCheckpointWriteOutcome),
+        #[case] hint_outcome: (KernelHint, DeclarativeCheckpointHintWriteOutcome),
         #[case] checkpoint_type: (SelectedCheckpointType, FfiSelectedCheckpointType),
         #[case] present: bool,
     ) {
@@ -343,9 +344,9 @@ mod tests {
         }
         let mut report = report(true);
         report.outcome = if failed {
-            kernel::CheckpointWriteReportOutcome::HintError
+            kernel::DeclarativeCheckpointWriteOutcome::HintError
         } else {
-            kernel::CheckpointWriteReportOutcome::Success
+            kernel::DeclarativeCheckpointWriteOutcome::Success
         };
         report.checkpoint = Some(kernel::CheckpointMetrics {
             info: Some(info),

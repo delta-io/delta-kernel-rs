@@ -35,7 +35,7 @@ use crate::engine::arrow_conversion::{TryIntoArrow as _, parquet_field_id_metada
 use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::sync::SyncEngine;
 #[cfg(feature = "declarative-plans")]
-use crate::metrics::{CheckpointHintWriteOutcome, CheckpointWriteReport};
+use crate::metrics::{DeclarativeCheckpointHintWriteOutcome, DeclarativeCheckpointWriteReport};
 use crate::metrics::{MetricEvent, MetricsReporter, WithMetricsReporterLayer as _};
 use crate::object_store::ObjectStoreExt as _;
 use crate::object_store::local::LocalFileSystem;
@@ -96,7 +96,7 @@ impl CapturingReporter {
 
 /// Checks that no validated output or hint publication was recorded.
 #[cfg(feature = "declarative-plans")]
-pub(crate) fn assert_no_validated_output(report: &CheckpointWriteReport) {
+pub(crate) fn assert_no_validated_output(report: &DeclarativeCheckpointWriteReport) {
     assert_eq!(
         (
             report.num_actions,
@@ -107,7 +107,7 @@ pub(crate) fn assert_no_validated_output(report: &CheckpointWriteReport) {
     );
     assert_eq!(
         report.hint_outcome,
-        CheckpointHintWriteOutcome::NotAttempted
+        DeclarativeCheckpointHintWriteOutcome::NotAttempted
     );
     assert_eq!(report.hint_duration_ns, 0);
     assert_eq!(report.hint_serialized_size_bytes, 0);
@@ -115,7 +115,9 @@ pub(crate) fn assert_no_validated_output(report: &CheckpointWriteReport) {
 
 /// Returns the completed and failed declarative checkpoint events captured by a reporter.
 #[cfg(feature = "declarative-plans")]
-pub(crate) fn checkpoint_write_events(reporter: &CapturingReporter) -> Vec<MetricEvent> {
+pub(crate) fn declarative_checkpoint_write_events(
+    reporter: &CapturingReporter,
+) -> Vec<MetricEvent> {
     reporter
         .events()
         .into_iter()

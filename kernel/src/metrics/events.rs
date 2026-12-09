@@ -25,7 +25,7 @@ use tracing::span::Attributes;
 use tracing::warn;
 use uuid::Uuid;
 
-use super::{CheckpointWriteReport, ScanPlanReport};
+use super::{DeclarativeCheckpointWriteReport, ScanPlanReport};
 use crate::log_segment::LogSegment;
 
 // ====================================================================
@@ -162,9 +162,9 @@ pub enum MetricEvent {
     StorageReadCompleted(StorageReadCompleted),
     StorageCopyCompleted(StorageCopyCompleted),
     /// A declarative checkpoint succeeded, including deliberately skipped hints.
-    DeclarativeCheckpointWriteCompleted(CheckpointWriteReport),
+    DeclarativeCheckpointWriteCompleted(DeclarativeCheckpointWriteReport),
     /// A declarative checkpoint failed, retaining its stage and partial state.
-    DeclarativeCheckpointWriteFailed(CheckpointWriteReport),
+    DeclarativeCheckpointWriteFailed(DeclarativeCheckpointWriteReport),
 }
 
 impl MetricEvent {
@@ -260,7 +260,9 @@ impl MetricEvent {
             Self::LastCheckpointReadCompleted(_) => Err(LastCheckpointReadCompleted::SPAN_NAME),
             Self::ScanPlanGenerationCompleted(_) => Err(ScanPlanReport::SPAN_NAME),
             Self::DeclarativeCheckpointWriteCompleted(_)
-            | Self::DeclarativeCheckpointWriteFailed(_) => Err(CheckpointWriteReport::SPAN_NAME),
+            | Self::DeclarativeCheckpointWriteFailed(_) => {
+                Err(DeclarativeCheckpointWriteReport::SPAN_NAME)
+            }
             Self::ScanMetadataCompleted(_) => Err(ScanMetadataCompleted::SPAN_NAME),
             Self::JsonReadCompleted(_) => Err(JsonReadCompleted::SPAN_NAME),
             Self::ParquetReadCompleted(_) => Err(ParquetReadCompleted::SPAN_NAME),
@@ -298,7 +300,9 @@ impl MetricEvent {
             Self::ChecksumWriteSuccess(_) => Err(ChecksumWriteSuccess::SPAN_NAME),
             Self::ScanPlanGenerationCompleted(_) => Err(ScanPlanReport::SPAN_NAME),
             Self::DeclarativeCheckpointWriteCompleted(_)
-            | Self::DeclarativeCheckpointWriteFailed(_) => Err(CheckpointWriteReport::SPAN_NAME),
+            | Self::DeclarativeCheckpointWriteFailed(_) => {
+                Err(DeclarativeCheckpointWriteReport::SPAN_NAME)
+            }
             Self::ScanMetadataCompleted(_) => Err(ScanMetadataCompleted::SPAN_NAME),
             Self::JsonReadCompleted(_) => Err(JsonReadCompleted::SPAN_NAME),
             Self::ParquetReadCompleted(_) => Err(ParquetReadCompleted::SPAN_NAME),

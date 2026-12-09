@@ -76,11 +76,12 @@
 //!
 //! [`Engine`]: crate::Engine
 
-mod checkpoint_write;
+mod declarative_checkpoint_write;
 #[cfg(any(feature = "declarative-plans", test))]
-pub(crate) use checkpoint_write::emit_checkpoint_write_completed;
-pub use checkpoint_write::{
-    CheckpointHintWriteOutcome, CheckpointWriteReport, CheckpointWriteReportOutcome,
+pub(crate) use declarative_checkpoint_write::emit_declarative_checkpoint_write_completed;
+pub use declarative_checkpoint_write::{
+    DeclarativeCheckpointHintWriteOutcome, DeclarativeCheckpointWriteOutcome,
+    DeclarativeCheckpointWriteReport,
 };
 pub(crate) mod events;
 mod scan_plan;

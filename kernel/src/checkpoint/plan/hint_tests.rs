@@ -13,11 +13,13 @@ use crate::engine::arrow_data::ArrowEngineData;
 use crate::engine::arrow_utils::parse_json_impl;
 use crate::expressions::TryFromStructRows;
 use crate::last_checkpoint_hint::LastCheckpointHint;
-use crate::metrics::{CheckpointHintWriteOutcome, CheckpointWriteReportOutcome, MetricEvent};
+use crate::metrics::{
+    DeclarativeCheckpointHintWriteOutcome, DeclarativeCheckpointWriteOutcome, MetricEvent,
+};
 use crate::plans::{IoOperation, Operation, PlanExecutor, PlanResult};
 use crate::schema::{DataType, StructField, StructType, ToSchema, schema_ref};
 use crate::unit_test_utils::{
-    CapturingReporter, assert_no_validated_output, checkpoint_write_events,
+    CapturingReporter, assert_no_validated_output, declarative_checkpoint_write_events,
     install_thread_local_metrics_reporter,
 };
 use crate::{Engine, EngineData, Error, KernelError, KernelResult, Version};
@@ -267,16 +269,16 @@ async fn checkpoint_invalid_result_leaves_hint_unchanged(
     assert_eq!(executor.hint_writes.load(Ordering::SeqCst), 0);
     assert_eq!(file_bytes(&engine, &hint_path)?, previous);
     assert!(!file_bytes(&engine, &writer.checkpoint_path()?)?.is_empty());
-    let events = checkpoint_write_events(&reporter);
+    let events = declarative_checkpoint_write_events(&reporter);
     let [MetricEvent::DeclarativeCheckpointWriteFailed(report)] = events.as_slice() else {
         panic!("expected one failed write report: {events:?}")
     };
     assert_eq!(
         report.outcome,
         if late_stream_error {
-            CheckpointWriteReportOutcome::ExecutionError
+            DeclarativeCheckpointWriteOutcome::ExecutionError
         } else {
-            CheckpointWriteReportOutcome::ValidationError
+            DeclarativeCheckpointWriteOutcome::ValidationError
         }
     );
     assert!(report.duration_ns >= report.execution_duration_ns + report.validation_duration_ns);
@@ -366,7 +368,7 @@ async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
         if matches!(error.without_backtrace(), KernelError::FileAlreadyExists(_))));
     assert_eq!(file_bytes(&engine, &path)?, data);
     // THEN: the reports retain validated output for hint failure and no output for retry failure.
-    let events = checkpoint_write_events(&reporter);
+    let events = declarative_checkpoint_write_events(&reporter);
     let [
         MetricEvent::DeclarativeCheckpointWriteFailed(report),
         MetricEvent::DeclarativeCheckpointWriteFailed(retry),
@@ -375,13 +377,19 @@ async fn checkpoint_hint_publication_failure_leaves_hint_unchanged(
         panic!("expected hint failure followed by an existing-file failure: {events:?}")
     };
     assert_eq!(report.checkpoint_type, SelectedCheckpointType::V1);
-    assert_eq!(report.outcome, CheckpointWriteReportOutcome::HintError);
+    assert_eq!(report.outcome, DeclarativeCheckpointWriteOutcome::HintError);
     assert_eq!((report.num_actions, report.num_add_files), (6, 1));
     assert_eq!(report.size_in_bytes, u64::try_from(data.len()).unwrap());
-    assert_eq!(report.hint_outcome, CheckpointHintWriteOutcome::Error);
+    assert_eq!(
+        report.hint_outcome,
+        DeclarativeCheckpointHintWriteOutcome::Error
+    );
     assert!(report.duration_ns >= report.hint_duration_ns);
     assert!(report.hint_serialized_size_bytes > 0);
-    assert_eq!(retry.outcome, CheckpointWriteReportOutcome::ExecutionError);
+    assert_eq!(
+        retry.outcome,
+        DeclarativeCheckpointWriteOutcome::ExecutionError
+    );
     assert_no_validated_output(retry);
     // THEN: the old hint is unchanged, or no hint was created.
     if let Some(previous) = previous {
