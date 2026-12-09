@@ -40,12 +40,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use delta_kernel_derive::internal_api;
-use url::Url;
 
 use super::ir::nodes::{
     Aggregate, AggregateBuilder, DynamicScan, FILE_META_SCHEMA, FileType, Filter, JoinKey,
-    Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, UnionAll,
-    Values, WriteJson, WriteParquet,
+    Operator, PrefixSum, Project, RelationRef, ScanFile, ScanJson, ScanParquet, SemiJoin, StatsAgg,
+    UnionAll, Values, WriteJson, WriteParquet,
 };
 use super::ir::plan::{Plan, PlanNode};
 use crate::expressions::{
@@ -280,56 +279,34 @@ impl PlanBuilder {
         Self::present(schema, relation_ref, vec![])
     }
 
-    /// Writes `inputs` to the fully qualified `file_path` as newline-delimited JSON.
-    /// All inputs must share the first input's schema. Absent inputs are dropped.
-    /// `overwrite` controls whether an existing file may be replaced. When `ordered` is true,
-    /// all rows from each input precede all rows from the next input; row order within an input
-    /// is unspecified. See [`WriteJson`].
+    /// Writes `inputs` to one newline-delimited JSON file with the supplied configuration.
     ///
-    /// Returns a relation with one row of [`FILE_META_SCHEMA`]. Returns [`KernelError::Schema`]
-    /// if input schemas differ, or [`KernelError::Generic`] if no inputs remain after dropping
-    /// absent relations.
+    /// Every input schema must equal the declared schema, including field metadata. Absent inputs
+    /// are dropped; no remaining inputs is an error. Returns one row of [`FILE_META_SCHEMA`]
+    /// followed by the named statistics. Missing operands and duplicate output names are errors.
+    /// See [`WriteJson`] for the execution contract.
     pub fn write_json(
         inputs: impl IntoIterator<Item = PlanBuilder>,
-        file_path: Url,
-        overwrite: bool,
-        ordered: bool,
+        mut write: WriteJson,
     ) -> KernelResult<Self> {
-        let inputs = Vec::from_iter(inputs);
-        let Some(schema) = inputs.first().map(|input| input.schema().clone()) else {
-            return Err(KernelError::generic(
-                "WriteJson requires at least one input",
-            ));
-        };
-        for (i, input) in inputs.iter().enumerate() {
-            if !input.schema().fields().eq(schema.fields()) {
+        let mut present = Vec::new();
+        for (i, input) in inputs.into_iter().enumerate() {
+            if !input.schema().fields().eq(write.schema.fields()) {
                 return Err(KernelError::schema(format!(
-                    "WriteJson input {i} has a schema differing from input 0"
+                    "WriteJson input {i} has a schema differing from the declared schema"
                 )));
             }
+            if let PlanBuilderRoot::Present(node) = input.0 {
+                present.push(node);
+            }
         }
-        let inputs: Vec<_> = inputs
-            .into_iter()
-            .filter_map(|input| match input.0 {
-                PlanBuilderRoot::Present(node) => Some(node),
-                PlanBuilderRoot::Absent(_) => None,
-            })
-            .collect();
-        if inputs.is_empty() {
+        if present.is_empty() {
             return Err(KernelError::generic(
                 "WriteJson requires at least one input row",
             ));
         }
-        Ok(Self::present(
-            FILE_META_SCHEMA.clone(),
-            WriteJson {
-                schema,
-                file_path,
-                overwrite,
-                ordered,
-            },
-            inputs,
-        ))
+        write.output_schema = write_output_schema(&present, &write.stats_agg)?;
+        Ok(Self::present(write.output_schema.clone(), write, present))
     }
 
     /// Writes `inputs` to one Parquet file with the supplied configuration.
@@ -372,29 +349,7 @@ impl PlanBuilder {
                 "WriteParquet requires at least one input row",
             ));
         }
-        let stats_schema = write
-            .stats_agg
-            .iter()
-            .fold(
-                Aggregate::ungrouped(present[0].schema.clone()),
-                |builder, stats| builder.aggregate_as(stats.agg.clone(), &stats.name),
-            )
-            .build()?
-            .schema;
-        // Input field metadata may differ, but statistics must have identical output metadata.
-        for input in &present[1..] {
-            for (stats, output) in write.stats_agg.iter().zip(stats_schema.fields()) {
-                let field = stats
-                    .agg
-                    .output_field(&input.schema, Some(stats.name.clone()))?;
-                if &field != output {
-                    return Err(KernelError::schema(
-                        "WriteParquet statistics must match every input",
-                    ));
-                }
-            }
-        }
-        write.output_schema = Arc::new(FILE_META_SCHEMA.add(stats_schema.fields().cloned())?);
+        write.output_schema = write_output_schema(&present, &write.stats_agg)?;
         Ok(Self::present(write.output_schema.clone(), write, present))
     }
 
@@ -845,6 +800,44 @@ fn check_columns_resolve<'a>(
     Ok(())
 }
 
+/// Resolves a file write's output schema: [`FILE_META_SCHEMA`] followed by `stats_agg` bound
+/// against the nonempty `present` inputs. Errors on missing operands, duplicate output names, or
+/// statistics whose output fields differ between inputs.
+fn write_output_schema(
+    present: &[BuilderNodeRef],
+    stats_agg: &[StatsAgg],
+) -> KernelResult<SchemaRef> {
+    let Some((first, rest)) = present.split_first() else {
+        return Err(KernelError::internal_error(
+            "Write statistics require an input",
+        ));
+    };
+    let stats_schema = stats_agg
+        .iter()
+        .fold(
+            Aggregate::ungrouped(first.schema.clone()),
+            |builder, stats| builder.aggregate_as(stats.agg.clone(), &stats.name),
+        )
+        .build()?
+        .schema;
+    // Input field metadata may differ, but statistics must have identical output metadata.
+    for input in rest {
+        for (stats, output) in stats_agg.iter().zip(stats_schema.fields()) {
+            let field = stats
+                .agg
+                .output_field(&input.schema, Some(stats.name.clone()))?;
+            if &field != output {
+                return Err(KernelError::schema(
+                    "Write statistics must match every input",
+                ));
+            }
+        }
+    }
+    Ok(Arc::new(
+        FILE_META_SCHEMA.add(stats_schema.fields().cloned())?,
+    ))
+}
+
 /// Error unless each of `names` is a top-level, non-metadata field of `schema`. A file-constant is
 /// one scalar broadcast into a top-level field, so nested paths and engine-generated metadata
 /// columns are rejected.
@@ -874,6 +867,7 @@ mod tests {
     use std::sync::LazyLock;
 
     use test_utils::assert_result_error_with_message;
+    use url::Url;
 
     use super::*;
     use crate::FileMeta;
@@ -1145,9 +1139,9 @@ mod tests {
         let path = Url::parse("memory:///output")?;
         let builder = PlanBuilder::write_json(
             [first.clone(), absent_src(), second, first],
-            path.clone(),
-            overwrite,
-            ordered,
+            WriteJson::new(id_schema(), path.clone())
+                .with_overwrite(overwrite)
+                .with_ordered(ordered),
         )?;
         assert_eq!(builder.schema(), &*FILE_META_SCHEMA);
         let plan = assert_plan(
@@ -1158,9 +1152,52 @@ mod tests {
             panic!("expected WriteJson");
         };
         assert_eq!(node.schema, id_schema());
+        assert_eq!(node.output_schema.as_ref(), FILE_META_SCHEMA.as_ref());
+        assert!(node.stats_agg.is_empty());
         assert_eq!(node.file_path, path);
         assert_eq!(node.overwrite, overwrite);
         assert_eq!(node.ordered, ordered);
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn write_resolves_statistics_after_file_metadata(
+        #[values(FileType::Json, FileType::Parquet)] file_type: FileType,
+    ) -> KernelResult<()> {
+        let schema = schema_ref! { nullable "id": STRING, nullable "n": LONG };
+        let path = Url::parse("memory:///output")?;
+        let stats = [
+            StatsAgg::new("rows", Agg::CountStar),
+            StatsAgg::new("ids", Agg::count(column_name!("id"))),
+            StatsAgg::new("peak", Agg::max(column_name!("n"))),
+        ];
+        let inputs = [
+            vals(schema.clone()),
+            absent_over(schema.clone()),
+            vals(schema.clone()),
+        ];
+        let builder = match file_type {
+            FileType::Json => {
+                PlanBuilder::write_json(inputs, WriteJson::new(schema, path).with_stats_agg(stats))
+            }
+            FileType::Parquet => PlanBuilder::write_parquet(
+                inputs,
+                WriteParquet::new(schema, path).with_stats_agg(stats),
+            ),
+        }?;
+        let expected = FILE_META_SCHEMA.add([
+            StructField::not_null("rows", DataType::LONG),
+            StructField::not_null("ids", DataType::LONG),
+            StructField::nullable("peak", DataType::LONG),
+        ])?;
+        assert_eq!(builder.schema().as_ref(), &expected);
+        let plan = builder.build()?;
+        let output_schema = match &plan.nodes.last().unwrap().op {
+            Operator::WriteJson(write) => &write.output_schema,
+            Operator::WriteParquet(write) => &write.output_schema,
+            _ => panic!("expected a write"),
+        };
+        assert_eq!(output_schema, &plan.schema);
         Ok(())
     }
 
@@ -1173,7 +1210,7 @@ mod tests {
     ) -> KernelResult<()> {
         let path = Url::parse("memory:///output")?;
         let result = match file_type {
-            FileType::Json => PlanBuilder::write_json(inputs, path, false, false),
+            FileType::Json => PlanBuilder::write_json(inputs, WriteJson::new(id_schema(), path)),
             FileType::Parquet => {
                 PlanBuilder::write_parquet(inputs, WriteParquet::new(id_schema(), path))
             }
@@ -1199,7 +1236,7 @@ mod tests {
         let path = Url::parse("memory:///output")?;
         let inputs = [vals(id_schema()), other];
         let result = match file_type {
-            FileType::Json => PlanBuilder::write_json(inputs, path, false, false),
+            FileType::Json => PlanBuilder::write_json(inputs, WriteJson::new(id_schema(), path)),
             FileType::Parquet => {
                 PlanBuilder::write_parquet(inputs, WriteParquet::new(id_schema(), path))
             }
@@ -1215,18 +1252,24 @@ mod tests {
     #[case::file_column_collision(id_schema(), vec![StatsAgg::new("SIZE", Agg::CountStar)])]
     #[case::unwritten_operand(schema_ref! { nullable "id": STRING, nullable "n": LONG },
         vec![StatsAgg::new("min", Agg::min(column_name!("n")))])]
-    fn write_parquet_rejects_invalid_statistics(
+    fn write_rejects_invalid_statistics(
         #[case] input_schema: SchemaRef,
         #[case] stats: Vec<StatsAgg>,
+        #[values(FileType::Json, FileType::Parquet)] file_type: FileType,
     ) -> KernelResult<()> {
-        assert!(
-            PlanBuilder::write_parquet(
-                [vals(input_schema)],
-                WriteParquet::new(id_schema(), Url::parse("memory:///output")?)
-                    .with_stats_agg(stats),
-            )
-            .is_err()
-        );
+        let path = Url::parse("memory:///output")?;
+        let inputs = [vals(input_schema)];
+        let result = match file_type {
+            FileType::Json => PlanBuilder::write_json(
+                inputs,
+                WriteJson::new(id_schema(), path).with_stats_agg(stats),
+            ),
+            FileType::Parquet => PlanBuilder::write_parquet(
+                inputs,
+                WriteParquet::new(id_schema(), path).with_stats_agg(stats),
+            ),
+        };
+        assert!(result.is_err());
         Ok(())
     }
 

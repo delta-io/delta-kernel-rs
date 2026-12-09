@@ -27,7 +27,7 @@ use crate::{FileMeta, KernelError, KernelResult};
 ///
 /// An operator that reshapes its rows (a source, projection, aggregation, or file scan) carries a
 /// caller-declared `schema` field holding its output schema. File writes emit [`FILE_META_SCHEMA`]
-/// followed by any configured statistics; see [`WriteParquet`].
+/// followed by any configured statistics; see [`StatsAgg`].
 /// The remaining operators inherit an input's schema; each payload's docs name which input.
 #[derive(Debug, Clone, Display, From)]
 #[strum(serialize_all = "snake_case")]
@@ -67,7 +67,10 @@ pub static FILE_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 
 /// Writes all rows from one or more input relations to a single newline-delimited JSON file at
 /// `file_path`.
-/// Outputs exactly one row matching [`FILE_META_SCHEMA`] after the write succeeds.
+/// Outputs exactly one row after the write succeeds: [`FILE_META_SCHEMA`] followed by the named
+/// `stats_agg` results in list order (see [`StatsAgg`]).
+/// [`PlanBuilder::write_json`](crate::PlanBuilder::write_json) validates input schemas and resolves
+/// the output schema.
 ///
 /// # Implementation Contract
 ///
@@ -109,7 +112,13 @@ pub static FILE_META_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
 /// - [`KernelError::FileAlreadyExists`] if the destination exists and `overwrite` is false.
 #[derive(Debug, Clone)]
 pub struct WriteJson {
-    /// Declared schema for the output rows.
+    /// Output schema of the relation containing file descriptors (`location`, `size`,
+    /// `last_modified`) and configured aggregate statistics, resolved by
+    /// [`PlanBuilder::write_json`](crate::PlanBuilder::write_json).
+    pub output_schema: SchemaRef,
+    /// Named aggregate statistics over all input rows, in output-column order.
+    pub stats_agg: Vec<StatsAgg>,
+    /// Declared schema for the written rows.
     pub schema: SchemaRef,
     /// Fully qualified URL of the destination file.
     pub file_path: Url,
@@ -121,14 +130,51 @@ pub struct WriteJson {
     pub ordered: bool,
 }
 
+impl WriteJson {
+    /// Configures a single-file write of rows matching `schema`, with no statistics, overwrite, or
+    /// input ordering.
+    pub fn new(schema: SchemaRef, file_path: Url) -> Self {
+        Self {
+            output_schema: FILE_META_SCHEMA.clone(),
+            stats_agg: Vec::new(),
+            schema,
+            file_path,
+            overwrite: false,
+            ordered: false,
+        }
+    }
+
+    /// Sets the aggregate statistics returned after the file metadata.
+    pub fn with_stats_agg(mut self, stats_agg: impl CollectInto<Vec<StatsAgg>>) -> Self {
+        self.stats_agg = stats_agg.collect_into();
+        self
+    }
+
+    /// Sets whether an existing destination may be replaced.
+    pub fn with_overwrite(mut self, overwrite: bool) -> Self {
+        self.overwrite = overwrite;
+        self
+    }
+
+    /// Sets whether inputs must be written in their declared order.
+    pub fn with_ordered(mut self, ordered: bool) -> Self {
+        self.ordered = ordered;
+        self
+    }
+
+    /// Builds an ungrouped aggregate from the statistics and resolved output schema.
+    pub fn to_aggregate(&self) -> KernelResult<Aggregate> {
+        stats_aggregate(&self.stats_agg, &self.output_schema)
+    }
+}
+
 /// Writes all input rows to one Parquet file and returns file metadata and aggregate statistics.
 ///
 /// `write_schema` covers every input column and supplies file metadata, including Parquet field
 /// IDs. Field order, names, types (including nested fields), and nullability must match. The
 /// engine chooses compression and row-group sizing.
-/// The output is [`FILE_META_SCHEMA`] followed by the named `stats_agg` results in list order.
-/// Statistics cover all input rows using the usual [`Agg`] null semantics. Inputs must bind
-/// identical statistics schemas, including metadata.
+/// The output is [`FILE_META_SCHEMA`] followed by the named `stats_agg` results in list order
+/// (see [`StatsAgg`]). Inputs must bind identical statistics schemas, including metadata.
 ///
 /// The atomic-create, overwrite, input ordering, nonempty input, and duplicate-destination
 /// contracts of [`WriteJson`] also apply.
@@ -186,20 +232,14 @@ impl WriteParquet {
 
     /// Builds an ungrouped aggregate from the statistics and resolved output schema.
     pub fn to_aggregate(&self) -> KernelResult<Aggregate> {
-        let (names, aggs): (Vec<_>, Vec<_>) = self
-            .stats_agg
-            .iter()
-            .map(|stats| (stats.name.as_str(), stats.agg.clone()))
-            .unzip();
-        Ok(Aggregate {
-            group_by: vec![],
-            aggs,
-            schema: self.output_schema.project(&names)?,
-        })
+        stats_aggregate(&self.stats_agg, &self.output_schema)
     }
 }
 
-/// A named aggregate statistic produced by [`WriteParquet`].
+/// A named aggregate statistic produced by [`WriteJson`] or [`WriteParquet`].
+///
+/// A write returns its statistics after the file metadata, one column per statistic in list order.
+/// Each statistic covers all rows of every write input, using the usual [`Agg`] null semantics.
 #[derive(Debug, Clone)]
 pub struct StatsAgg {
     /// Output column name.
@@ -1540,6 +1580,20 @@ impl JoinKeyType {
 /// ```
 #[derive(Debug, Clone)]
 pub struct UnionAll;
+
+/// Builds the ungrouped aggregate computing a write's `stats_agg`, whose output fields are the
+/// statistics columns of the write's resolved `output_schema`.
+fn stats_aggregate(stats_agg: &[StatsAgg], output_schema: &SchemaRef) -> KernelResult<Aggregate> {
+    let (names, aggs): (Vec<_>, Vec<_>) = stats_agg
+        .iter()
+        .map(|stats| (stats.name.as_str(), stats.agg.clone()))
+        .unzip();
+    Ok(Aggregate {
+        group_by: vec![],
+        aggs,
+        schema: output_schema.project(&names)?,
+    })
+}
 
 #[cfg(test)]
 mod tests {

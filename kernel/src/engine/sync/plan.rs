@@ -285,6 +285,8 @@ impl SyncPlanExecutor {
         input: impl Iterator<Item = &'a RecordBatch> + Clone + Send,
     ) -> KernelResult<Vec<RecordBatch>> {
         let WriteJson {
+            output_schema,
+            stats_agg,
             schema,
             file_path,
             overwrite,
@@ -307,16 +309,22 @@ impl SyncPlanExecutor {
                 "Write requires at least one input row",
             ));
         }
+        let stats = if stats_agg.is_empty() {
+            vec![]
+        } else {
+            eval_aggregate(
+                &write.to_aggregate()?,
+                &input.clone().cloned().collect_vec(),
+            )?
+        };
+        let output_schema = Arc::new(output_schema.as_ref().try_into_arrow()?);
         let bytes = to_json_bytes(input.map(|batch| {
             Ok(FilteredEngineData::with_all_rows_selected(Box::new(
                 ArrowEngineData::new(batch.clone()),
             )))
         }))?;
-        Ok(vec![self.write_file_result(
-            file_path,
-            bytes.into(),
-            *overwrite,
-        )?])
+        let meta = self.write_file_result(file_path, bytes.into(), *overwrite)?;
+        Ok(vec![append_stats(output_schema, meta, &stats)?])
     }
 
     fn eval_write_parquet<'a>(
@@ -345,13 +353,7 @@ impl SyncPlanExecutor {
         });
         let bytes = to_parquet_bytes(schema, options, batches)?;
         let meta = self.write_file_result(&write.file_path, bytes.into(), write.overwrite)?;
-        let columns = meta
-            .columns()
-            .iter()
-            .chain(stats.iter().flat_map(|batch| batch.columns()))
-            .cloned()
-            .collect_vec();
-        Ok(vec![RecordBatch::try_new(output_schema, columns)?])
+        Ok(vec![append_stats(output_schema, meta, &stats)?])
     }
 
     fn write_file_result(
@@ -608,6 +610,21 @@ fn dynamic_scan_files(
     Ok(files)
 }
 
+/// Appends a write's single-row statistics batch, if any, to its file metadata row.
+fn append_stats(
+    output_schema: Arc<ArrowSchema>,
+    meta: RecordBatch,
+    stats: &[RecordBatch],
+) -> KernelResult<RecordBatch> {
+    let columns = meta
+        .columns()
+        .iter()
+        .chain(stats.iter().flat_map(|batch| batch.columns()))
+        .cloned()
+        .collect_vec();
+    Ok(RecordBatch::try_new(output_schema, columns)?)
+}
+
 fn eval_project(project: Project, input: &[RecordBatch]) -> KernelResult<Vec<RecordBatch>> {
     let Some(first_batch) = input.first() else {
         return Ok(vec![]);
@@ -799,17 +816,20 @@ mod tests {
         file_type: FileType,
     ) -> KernelResult<Plan> {
         let inputs = Vec::from_iter(inputs);
+        let schema = inputs[0].schema().clone();
         match file_type {
-            FileType::Json => PlanBuilder::write_json(inputs, path.clone(), overwrite, ordered),
-            FileType::Parquet => {
-                let schema = inputs[0].schema().clone();
-                PlanBuilder::write_parquet(
-                    inputs,
-                    WriteParquet::new(schema, path.clone())
-                        .with_overwrite(overwrite)
-                        .with_ordered(ordered),
-                )
-            }
+            FileType::Json => PlanBuilder::write_json(
+                inputs,
+                WriteJson::new(schema, path.clone())
+                    .with_overwrite(overwrite)
+                    .with_ordered(ordered),
+            ),
+            FileType::Parquet => PlanBuilder::write_parquet(
+                inputs,
+                WriteParquet::new(schema, path.clone())
+                    .with_overwrite(overwrite)
+                    .with_ordered(ordered),
+            ),
         }?
         .build()
     }
@@ -990,6 +1010,69 @@ mod tests {
             Err(KernelError::Generic(message)) if message.contains("at least one input row")
         ));
         assert_eq!(get_bytes(executor.storage.store(), &path)?, original);
+        Ok(())
+    }
+
+    #[rstest]
+    fn write_returns_statistics_over_all_inputs(
+        #[values(FileType::Json, FileType::Parquet)] file_type: FileType,
+    ) -> KernelResult<()> {
+        let executor = SyncPlanExecutor::new(Some(Arc::new(InMemory::new())));
+        let path = Url::parse("memory:///output")?;
+        let file = schema! { not_null "path": STRING, nullable "size": LONG };
+        let schema = schema_ref! { nullable "add": (file.clone()), nullable "remove": (file) };
+        let batch = parse_json_impl(
+            &StringArray::from(vec![
+                r#"{"add":{"path":"a","size":10}}"#,
+                r#"{"add":{"path":"b"}}"#,
+                r#"{"remove":{"path":"c","size":5}}"#,
+            ]),
+            schema.clone(),
+        )?;
+        let scoped = executor.get_scoped();
+        let rows =
+            PlanBuilder::relation_source(scoped.create_ref("rows", schema.clone(), batch)?);
+        let inputs = [rows.clone().filter(Predicate::FALSE)?, rows.clone(), rows];
+        let stats_agg = [
+            StatsAgg::new("num_actions", Agg::CountStar),
+            StatsAgg::new("num_adds", Agg::count(column_name!("add"))),
+            StatsAgg::new("add_bytes", Agg::sum(column_name!("add.size"))),
+            StatsAgg::new("num_removes", Agg::count(column_name!("remove"))),
+            StatsAgg::new("remove_bytes", Agg::sum(column_name!("remove.size"))),
+        ];
+        let plan = match file_type {
+            FileType::Json => PlanBuilder::write_json(
+                inputs,
+                WriteJson::new(schema, path).with_stats_agg(stats_agg),
+            ),
+            FileType::Parquet => PlanBuilder::write_parquet(
+                inputs,
+                WriteParquet::new(schema, path).with_stats_agg(stats_agg),
+            ),
+        }?
+        .build()?;
+        #[rustfmt::skip]
+        let expected_rows = &[
+            "+---------------------+--------------------+",
+            "| add                 | remove             |",
+            "+---------------------+--------------------+",
+            "|                     | {path: c, size: 5} |",
+            "|                     | {path: c, size: 5} |",
+            "| {path: a, size: 10} |                    |",
+            "| {path: a, size: 10} |                    |",
+            "| {path: b, size: }   |                    |",
+            "| {path: b, size: }   |                    |",
+            "+---------------------+--------------------+",
+        ];
+        #[rustfmt::skip]
+        let expected_stats = &[
+            "+-------------+----------+-----------+-------------+--------------+",
+            "| num_actions | num_adds | add_bytes | num_removes | remove_bytes |",
+            "+-------------+----------+-----------+-------------+--------------+",
+            "| 6           | 4        | 20        | 2           | 10           |",
+            "+-------------+----------+-----------+-------------+--------------+",
+        ];
+        write_and_check_output(&scoped, plan, expected_rows, expected_stats)?;
         Ok(())
     }
 
