@@ -9,7 +9,7 @@ use crate::engine::arrow_conversion::TryIntoArrow;
 use crate::engine::arrow_data::{EngineDataArrowExt, fix_nested_null_masks};
 use crate::engine::sync::plan::ScopedSyncPlanExecutor;
 use crate::expressions::{Expression, MapData, Scalar, col, lit};
-use crate::plans::{Operation, PlanBuilder, PlanExecutor, RelationRef, ScopedPlanExecutor};
+use crate::plans::{Operation, PlanBuilder, PlanExecutor, RelationRef};
 use crate::scan::log_replay::TAGS_NAME;
 use crate::schema::{DataType, MapType, SchemaRef, StructField, lazy_schema_ref, schema_ref};
 

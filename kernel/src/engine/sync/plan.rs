@@ -42,7 +42,7 @@ use crate::plans::ir::nodes::{
     ScanJson, ScanParquet, SemiJoin, Values, WriteJson, WriteParquet,
 };
 use crate::plans::ir::plan::{Plan, PlanNode};
-use crate::plans::{IoOperation, Operation, PlanExecutor, PlanResult, ScopedPlanExecutor};
+use crate::plans::{IoOperation, Operation, PlanExecutor, PlanResult};
 use crate::schema::{ArrayType, DataType, SchemaRef, StructType};
 use crate::{
     EvaluationHandler as _, FileMeta, FilteredEngineData, KernelError, KernelResult,
@@ -56,6 +56,9 @@ use crate::{
 ///
 /// All I/O is performed synchronously via [`futures::executor::block_on`]; cloud-backed stores are
 /// not supported (see [`super`] module docs).
+///
+/// Use [`Self::get_scoped`] to get an executor that can create and read [`RelationRef`]s.
+/// Dropping the scoped executor releases all relations it retained.
 ///
 /// [`JsonHandler`]: crate::JsonHandler
 /// [`ParquetHandler`]: crate::ParquetHandler
@@ -132,9 +135,7 @@ impl PlanExecutor for ScopedSyncPlanExecutor {
         self.executor
             .execute_op_with_relation_store(op, Some(&self.relation_store))
     }
-}
 
-impl ScopedPlanExecutor for ScopedSyncPlanExecutor {
     fn execute_and_retain(&self, name: &str, plan: Plan) -> KernelResult<RelationRef> {
         let schema = Arc::clone(&plan.schema);
         let batches = self.executor.eval_plan(plan, Some(&self.relation_store))?;
@@ -1645,6 +1646,20 @@ mod tests {
                 .contains("record batch schema does not match")
         );
         assert!(scoped.relation_store.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn unscoped_executor_rejects_retention() -> KernelResult<()> {
+        let schema = schema_ref! { nullable "id": LONG };
+        let plan = PlanBuilder::values(schema, vec![])?.build()?;
+        let error = SyncPlanExecutor::default()
+            .execute_and_retain("rows", plan)
+            .unwrap_err();
+        assert!(matches!(
+            error.without_backtrace(),
+            KernelError::Unsupported(_)
+        ));
         Ok(())
     }
 

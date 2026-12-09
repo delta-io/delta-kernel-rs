@@ -10,7 +10,9 @@ use url::Url;
 use crate::engine::RelaxedCounter;
 use crate::expressions::{ExpressionRef, PredicateRef, Scalar};
 #[cfg(feature = "declarative-plans")]
-use crate::plans::{Operation, Plan, PlanExecutor, PlanExecutorCapabilities, PlanResult};
+use crate::plans::{
+    Operation, Plan, PlanExecutor, PlanExecutorCapabilities, PlanResult, RelationRef,
+};
 use crate::schema::{DataType, SchemaRef};
 use crate::{
     CancellationTokenRef, Engine, EngineData, EvaluationHandler, ExpressionEvaluator,
@@ -299,6 +301,7 @@ impl<T: ?Sized + PlanExecutor> PlanExecutor for CountingHandler<T> {
     forward_counted! {
         fn execute_op(op: Operation) -> KernelResult<PlanResult>;
         fn execute_plan(plan: Plan) -> KernelResult<PlanResult>;
+        fn execute_and_retain(name: &str, plan: Plan) -> KernelResult<RelationRef>;
         fn read_parquet_footer(file: FileMeta) -> KernelResult<ParquetFooter>;
     }
 

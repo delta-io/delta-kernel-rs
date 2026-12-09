@@ -6,7 +6,7 @@ use crate::arrow::compute::concat_batches;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::expressions::{MapData, Scalar, col, lit};
-use crate::plans::{Operation, PlanExecutor, PlanExecutorExt as _, PlanResult, ScopedPlanExecutor};
+use crate::plans::{Operation, PlanExecutor, PlanExecutorExt as _, PlanResult};
 use crate::schema::{MapType, SchemaStructPatchBuilder, schema_ref};
 use crate::transaction::declarative::test_utils::{
     STATS_SCHEMA, StagedAction, Stats, add, add_input, add_with_partition_values, add_with_stats,

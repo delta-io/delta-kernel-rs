@@ -379,7 +379,7 @@ impl Committer for FailingCommitter {
     #[cfg(feature = "declarative-plans")]
     fn commit_declarative(
         &self,
-        executor: &dyn crate::plans::ScopedPlanExecutor,
+        executor: &dyn crate::plans::PlanExecutor,
         actions: Box<dyn Iterator<Item = RelationRef> + '_>,
         metadata: CommitMetadata,
     ) -> KernelResult<CommitResponse> {

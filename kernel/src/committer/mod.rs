@@ -41,7 +41,7 @@ pub use publish_types::{CatalogCommit, PublishMetadata};
 #[cfg(feature = "declarative-plans")]
 use crate::KernelError;
 #[cfg(feature = "declarative-plans")]
-use crate::plans::{RelationRef, ScopedPlanExecutor};
+use crate::plans::{PlanExecutor, RelationRef};
 use crate::{Engine, FilteredEngineData, KernelResult, KernelResultIterator};
 
 /// A Committer is the system by which transactions are committed to a table. Transactions are
@@ -77,14 +77,13 @@ pub trait Committer: Send {
 
     /// Commits `actions`, at the version in `commit_metadata`, using a declarative plan `executor`.
     ///
-    /// `actions` provides an *ordered* collection of RelationRefs that should be committed.
-    /// Each relation must have the same schema and remain valid within the provided `executor`
-    /// until this method returns.
+    /// `actions` provides the relations to commit, in order. They must share a schema, and the
+    /// caller must ensure they are readable through `executor` throughout the commit.
     /// Implementations must also provide the same atomicity and conflict behavior as `commit`.
     #[cfg(feature = "declarative-plans")]
     fn commit_declarative(
         &self,
-        _executor: &dyn ScopedPlanExecutor,
+        _executor: &dyn PlanExecutor,
         _actions: Box<dyn Iterator<Item = RelationRef> + '_>,
         _commit_metadata: CommitMetadata,
     ) -> KernelResult<CommitResponse> {

@@ -8,7 +8,7 @@ use super::publish_types::PublishMetadata;
 #[cfg(feature = "declarative-plans")]
 use crate::committer::write_commit_json_declarative;
 #[cfg(feature = "declarative-plans")]
-use crate::plans::{RelationRef, ScopedPlanExecutor};
+use crate::plans::{PlanExecutor, RelationRef};
 use crate::{
     Engine, FileMeta, FilteredEngineData, KernelError, KernelResult, KernelResultIterator,
 };
@@ -89,7 +89,7 @@ impl Committer for FileSystemCommitter {
     )]
     fn commit_declarative(
         &self,
-        executor: &dyn ScopedPlanExecutor,
+        executor: &dyn PlanExecutor,
         actions: Box<dyn Iterator<Item = RelationRef> + '_>,
         commit_metadata: CommitMetadata,
     ) -> KernelResult<CommitResponse> {
