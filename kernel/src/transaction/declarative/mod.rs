@@ -594,9 +594,11 @@ mod tests {
             batch_count += 1;
         }
 
-        // THEN: Every batch is accepted with the parsed schemas selected by the scan.
+        // THEN: Every batch is accepted with the parsed schemas selected by the scan, and
+        // production-shaped removes pass validation.
         assert!(batch_count > 0);
         assert_eq!(txn.staged_data_changes.remove_files.len(), batch_count);
+        txn.validate_file_actions(&executor)?;
         Ok(())
     }
 
@@ -806,7 +808,7 @@ mod tests {
         // THEN: The duplicate check rejects the path staged by both relations.
         let is_duplicate_error = matches!(
             error.without_backtrace(),
-            KernelError::DuplicateFileAction(_)
+            KernelError::InvalidTransactionState(_)
         );
         assert!(is_duplicate_error, "{error}");
         assert!(error.to_string().contains("a.parquet"), "{error}");

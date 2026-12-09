@@ -1,14 +1,11 @@
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
-use super::{
-    CheckResults, DynStagedDataCheck, GroupedStagedDataCheck, StagedDataCheck, invalid_summary,
-    project_results,
-};
+use super::{CheckPlan, CheckResults, StagedDataCheck, invalid_summary};
 use crate::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT};
 use crate::expressions::{ColumnName, Expression, Predicate, col, column_name, lit};
 use crate::plans::PlanBuilder;
 use crate::plans::ir::nodes::Agg;
-use crate::schema::{DataType, schema_ref};
+use crate::schema::{DataType, ToSchema as _, schema_ref};
 use crate::transaction::stats_verifier::{self, column_types_for};
 use crate::utils::require;
 use crate::{KernelError, KernelResult};
@@ -38,7 +35,7 @@ impl StagedDataCheck for AddFileFieldsCheck {
         results.add_fields.as_ref()
     }
 
-    fn project_error(&self) -> Expression {
+    fn check_plan(&self, _: &PlanBuilder) -> KernelResult<CheckPlan> {
         let is_failed = Predicate::and(
             Predicate::is_not_null(col!("add")),
             Predicate::or_from([
@@ -49,14 +46,14 @@ impl StagedDataCheck for AddFileFieldsCheck {
                 Predicate::is_null(col!("add.modificationTime")),
             ]),
         );
-        Expression::struct_with_nullability_from(
+        Ok(CheckPlan::PerRow(Expression::struct_with_nullability_from(
             [
                 col!("add.path"),
                 col!("add.size"),
                 col!("add.modificationTime"),
             ],
             Expression::from(is_failed),
-        )
+        )))
     }
 
     fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
@@ -111,7 +108,7 @@ impl StagedDataCheck for RemoveFileFieldsCheck {
         results.remove_fields.as_ref()
     }
 
-    fn project_error(&self) -> Expression {
+    fn check_plan(&self, _: &PlanBuilder) -> KernelResult<CheckPlan> {
         let is_failed = Predicate::and(
             Predicate::is_not_null(col!("remove")),
             Predicate::or_from([
@@ -121,10 +118,10 @@ impl StagedDataCheck for RemoveFileFieldsCheck {
                 Predicate::lt(col!("remove.size"), lit(0i64)),
             ]),
         );
-        Expression::struct_with_nullability_from(
+        Ok(CheckPlan::PerRow(Expression::struct_with_nullability_from(
             [col!("remove.path"), col!("remove.size")],
             Expression::from(is_failed),
-        )
+        )))
     }
 
     fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
@@ -172,11 +169,11 @@ impl StagedDataCheck for AppendOnlyCheck {
         results.append_only.as_ref()
     }
 
-    fn project_error(&self) -> Expression {
-        Expression::struct_with_nullability_from(
+    fn check_plan(&self, _: &PlanBuilder) -> KernelResult<CheckPlan> {
+        Ok(CheckPlan::PerRow(Expression::struct_with_nullability_from(
             [col!("remove.path")],
             Expression::from(Predicate::is_not_null(col!("remove"))),
-        )
+        )))
     }
 
     fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
@@ -207,7 +204,7 @@ impl StagedDataCheck for NumRecordsCheck {
         results.num_records.as_ref()
     }
 
-    fn project_error(&self) -> Expression {
+    fn check_plan(&self, _: &PlanBuilder) -> KernelResult<CheckPlan> {
         let is_failed = Predicate::and(
             Predicate::is_not_null(col!("add")),
             Predicate::or(
@@ -215,10 +212,10 @@ impl StagedDataCheck for NumRecordsCheck {
                 Predicate::lt(col!("add.stats.numRecords"), lit(0i64)),
             ),
         );
-        Expression::struct_with_nullability_from(
+        Ok(CheckPlan::PerRow(Expression::struct_with_nullability_from(
             [col!("add.path"), col!("add.stats.numRecords")],
             Expression::from(is_failed),
-        )
+        )))
     }
 
     fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
@@ -322,9 +319,11 @@ impl StagedDataCheck for ClusteringStatsCheck {
         results.clustering_stats.as_ref()
     }
 
-    fn project_error(&self) -> Expression {
+    fn check_plan(&self, _: &PlanBuilder) -> KernelResult<CheckPlan> {
         // All columns share one fixed error shape, with the failing column carried as data.
-        Expression::coalesce(self.columns.iter().map(Self::project_column_error))
+        Ok(CheckPlan::PerRow(Expression::coalesce(
+            self.columns.iter().map(Self::project_column_error),
+        )))
     }
 
     fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
@@ -407,7 +406,7 @@ impl StagedDataCheck for PartitionValuesCheck {
     ///
     /// A map with exactly N entries that contains all N columns has no other keys, so this also
     /// rejects extra and duplicate keys.
-    fn project_error(&self) -> Expression {
+    fn check_plan(&self, _: &PlanBuilder) -> KernelResult<CheckPlan> {
         let partition_values = || col!("add.partitionValues");
         // `new` checks that the column count fits in an i32.
         let num_columns = self.columns.len() as i32;
@@ -426,10 +425,10 @@ impl StagedDataCheck for PartitionValuesCheck {
             Predicate::is_not_null(col!("add")),
             Predicate::or_from(mismatches),
         );
-        Expression::struct_with_nullability_from(
+        Ok(CheckPlan::PerRow(Expression::struct_with_nullability_from(
             [col!("add.path"), lit(self.columns.join(", "))],
             Expression::from(is_failed),
-        )
+        )))
     }
 
     fn build_error(sample: &PartitionValuesError) -> KernelResult<KernelError> {
@@ -444,27 +443,29 @@ impl StagedDataCheck for PartitionValuesCheck {
 
 /// Rejects duplicate file actions staged for one commit: two adds with one path, two removes with
 /// one path, or an add and a remove sharing one path and deletion vector identity. This matches
-/// the duplicate action check of the Delta Spark connector. The materialized error contains the
-/// duplicate `path` and the `kind` of the duplicated actions.
+/// the duplicate action check of the Delta Spark connector.
 pub(in crate::transaction::declarative) struct DuplicateFileActionCheck;
 
-/// The duplicated path and the staged action kind that repeats it.
+/// The duplicated path and the kinds of the conflicting actions.
 #[derive(ToSchema, TryFromStructData)]
 pub(in crate::transaction::declarative) struct DuplicateFileActionError {
     path: Option<String>,
     kind: String,
 }
 
-impl GroupedStagedDataCheck for DuplicateFileActionCheck {
+impl StagedDataCheck for DuplicateFileActionCheck {
     type ErrorInfo = DuplicateFileActionError;
 
     const NAME: &'static str = "duplicateFileActions";
 
-    fn grouped_results(&self, input: &PlanBuilder) -> KernelResult<Vec<PlanBuilder>> {
-        Ok(vec![
-            self.duplicate_actions(input)?,
-            self.duplicate_deletion_vectors(input)?,
-        ])
+    fn check_plan(&self, input: &PlanBuilder) -> KernelResult<CheckPlan> {
+        let path = action_path();
+        let duplicate_actions = self.duplicate_actions(input, path.clone())?;
+        let duplicate_deletion_vectors = self.duplicate_deletion_vectors(input, path)?;
+        Ok(CheckPlan::Grouped(PlanBuilder::union_all([
+            duplicate_actions,
+            duplicate_deletion_vectors,
+        ])?))
     }
 
     fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
@@ -481,7 +482,7 @@ impl GroupedStagedDataCheck for DuplicateFileActionCheck {
                 )));
             }
         };
-        Ok(KernelError::duplicate_file_action(message))
+        Ok(KernelError::invalid_transaction_state(message))
     }
 
     fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
@@ -489,36 +490,19 @@ impl GroupedStagedDataCheck for DuplicateFileActionCheck {
     }
 }
 
-// Grouped checks never fail a single row, so the dyn interface dispatches on the grouped trait
-// instead of the row-level blanket impl.
-impl DynStagedDataCheck for DuplicateFileActionCheck {
-    fn name(&self) -> &'static str {
-        Self::NAME
-    }
-
-    fn project_error(&self) -> Option<Expression> {
-        None
-    }
-
-    fn grouped_results(&self, input: &PlanBuilder) -> KernelResult<Vec<PlanBuilder>> {
-        GroupedStagedDataCheck::grouped_results(self, input)
-    }
-
-    fn error(&self, results: &CheckResults) -> KernelResult<Option<KernelError>> {
-        Self::slot(results).map(Self::build_error).transpose()
-    }
-}
-
 impl DuplicateFileActionCheck {
     /// Streams one result per path staged by two adds or by two removes.
-    fn duplicate_actions(&self, input: &PlanBuilder) -> KernelResult<PlanBuilder> {
+    fn duplicate_actions(
+        &self,
+        input: &PlanBuilder,
+        path: Expression,
+    ) -> KernelResult<PlanBuilder> {
         // Every staged row holds either an add or a remove, so the non-null side names the kind.
         let kind = Expression::case_when(
             [(Predicate::is_not_null(col!("add")), lit("add"))],
             lit("remove"),
         );
-        let path = Expression::coalesce([col!("add.path"), col!("remove.path")]);
-        let actions = input
+        input
             .clone()
             .project(
                 Expression::struct_from([path, kind]),
@@ -530,25 +514,28 @@ impl DuplicateFileActionCheck {
             .aggregate_by([column_name!("path"), column_name!("kind")], |aggs| {
                 aggs.aggregate_as(Agg::count_star(), "numActions")
             })?
-            .filter(Predicate::gt(col!("numActions"), lit(1i64)))?;
-        project_results(
-            actions,
-            Self::NAME,
-            Expression::struct_from([col!("path"), col!("kind")]),
-        )
+            .filter(Predicate::gt(col!("numActions"), lit(1i64)))?
+            .project(
+                Expression::struct_from([col!("path"), col!("kind")]),
+                DuplicateFileActionError::to_schema(),
+            )
     }
 
     /// Streams one result per path and deletion vector identity staged by both an add and a remove.
-    fn duplicate_deletion_vectors(&self, input: &PlanBuilder) -> KernelResult<PlanBuilder> {
-        // Adds never carry a deletion vector, so their identity is all-null and matches only
-        // removes without one, which lets a normal deletion vector update pass. The per-side
-        // path columns are non-null on their own rows, so their per-group counts detect both
-        // kinds sharing one identity.
-        let identities = input
+    fn duplicate_deletion_vectors(
+        &self,
+        input: &PlanBuilder,
+        path: Expression,
+    ) -> KernelResult<PlanBuilder> {
+        // Adds carry no deletion vector, so their identity is the no-DV identity and matches only
+        // removes without one. Counting each side's path gives the adds and removes per identity
+        // group.
+        // TODO: Group on the add side deletion vector fields too when adds can carry them.
+        input
             .clone()
             .project(
                 Expression::struct_from([
-                    Expression::coalesce([col!("add.path"), col!("remove.path")]),
+                    path,
                     col!("add.path"),
                     col!("remove.path"),
                     col!("remove.deletionVector.storageType"),
@@ -579,13 +566,17 @@ impl DuplicateFileActionCheck {
             .filter(Predicate::and(
                 Predicate::gt(col!("numAdds"), lit(0i64)),
                 Predicate::gt(col!("numRemoves"), lit(0i64)),
-            ))?;
-        project_results(
-            identities,
-            Self::NAME,
-            Expression::struct_from([col!("path"), lit("add/remove")]),
-        )
+            ))?
+            .project(
+                Expression::struct_from([col!("path"), lit("add/remove")]),
+                DuplicateFileActionError::to_schema(),
+            )
     }
+}
+
+/// The path of a staged row: the add's path, or the remove's path when the row stages a remove.
+fn action_path() -> Expression {
+    Expression::coalesce([col!("add.path"), col!("remove.path")])
 }
 
 fn file_context(path: Option<&str>) -> String {

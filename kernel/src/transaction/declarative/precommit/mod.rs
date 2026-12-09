@@ -64,45 +64,34 @@ pub(super) struct CheckResults {
     clustering_stats: Option<ClusteringStatsError>,
 }
 
-/// Defines a row-level pre-commit rule over the shared input schema.
-///
-/// Each check projects a null error struct if the check passed, or a present error struct if the
-/// check failed, even when all error fields are null.
-///
-/// A check's inputs must be present in [`INPUT_SCHEMA`]. Its [`NAME`](Self::NAME) must match its
-/// camelCase schema field in [`CheckResults`].
-pub(super) trait StagedDataCheck {
-    /// Typed details from a failing row, with conversion and schema derived from its fields.
-    type ErrorInfo: TryFrom<StructData, Error = KernelError> + ToSchema;
-
-    /// The camelCase schema field name in [`CheckResults`].
-    const NAME: &'static str;
-    /// Returns a null error struct for a passing row or a present error struct for a failing row.
-    fn project_error(&self) -> Expression;
-    /// Constructs an error from this check's typed failure payload.
-    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError>;
-    /// Selects this check's typed failure payload.
-    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo>;
+/// How a check contributes to the pre-commit summary over the shared input schema.
+pub(super) enum CheckPlan {
+    /// One error expression evaluated per input row.
+    PerRow(Expression),
+    /// One grouped result stream over the shared input, holding one row per offending group with
+    /// the check's error struct fields at the top level. [`build_plan`] wraps the stream into the
+    /// [`CheckResults`] layout.
+    Grouped(PlanBuilder),
 }
 
-/// Defines a pre-commit rule that fails on row patterns spanning multiple staged rows.
+/// Defines a pre-commit rule over the shared input schema.
 ///
-/// The check contributes grouped result streams ([`GroupedStagedDataCheck::grouped_results`])
-/// instead of a per-row error projection. Each stream holds one [`CheckResults`] row per offending
-/// group, with the check's error struct in its own slot and a null error struct in every other
-/// slot. The summary's FIRST_NON_NULL aggregate materializes one failing sample per check, exactly
-/// as it does for row-level checks.
+/// Every check fills one slot in [`CheckResults`], named by its [`NAME`](Self::NAME). A row-level
+/// check projects a null error struct for a passing row and a present error struct for a failing
+/// row, even when all error fields are null. A grouped check emits one present error struct per
+/// offending group. The summary's FIRST_NON_NULL aggregate materializes one failing sample per
+/// check either way.
 ///
-/// A check's inputs must be present in [`INPUT_SCHEMA`]. Its [`NAME`](Self::NAME) must match its
-/// camelCase schema field in [`CheckResults`].
-pub(super) trait GroupedStagedDataCheck {
-    /// Typed details from a failing group, with conversion and schema derived from its fields.
+/// A check's inputs must be present in [`INPUT_SCHEMA`].
+pub(super) trait StagedDataCheck {
+    /// Typed details from a failing row or group, with conversion and schema derived from its
+    /// fields.
     type ErrorInfo: TryFrom<StructData, Error = KernelError> + ToSchema;
 
     /// The camelCase schema field name in [`CheckResults`].
     const NAME: &'static str;
-    /// Builds this check's grouped result streams over the shared input schema.
-    fn grouped_results(&self, input: &PlanBuilder) -> KernelResult<Vec<PlanBuilder>>;
+    /// Builds this check's contribution to the summary over the shared input schema.
+    fn check_plan(&self, input: &PlanBuilder) -> KernelResult<CheckPlan>;
     /// Constructs an error from this check's typed failure payload.
     fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError>;
     /// Selects this check's typed failure payload.
@@ -113,13 +102,8 @@ pub(super) trait GroupedStagedDataCheck {
 pub(super) trait DynStagedDataCheck {
     /// Returns this check's camelCase schema field name in [`CheckResults`].
     fn name(&self) -> &'static str;
-    /// Returns this check's per-row error expression, or `None` when the check reports failures
-    /// through [`GroupedStagedDataCheck::grouped_results`] instead.
-    fn project_error(&self) -> Option<Expression>;
-    /// Returns grouped result streams over the shared input schema, empty for row-level checks.
-    fn grouped_results(&self, _input: &PlanBuilder) -> KernelResult<Vec<PlanBuilder>> {
-        Ok(Vec::new())
-    }
+    /// Builds this check's contribution to the summary over the shared input schema.
+    fn check_plan(&self, input: &PlanBuilder) -> KernelResult<CheckPlan>;
     /// Builds an error from this check's selected payload.
     fn error(&self, results: &CheckResults) -> KernelResult<Option<KernelError>>;
 }
@@ -129,8 +113,8 @@ impl<C: StagedDataCheck> DynStagedDataCheck for C {
         C::NAME
     }
 
-    fn project_error(&self) -> Option<Expression> {
-        Some(StagedDataCheck::project_error(self))
+    fn check_plan(&self, input: &PlanBuilder) -> KernelResult<CheckPlan> {
+        C::check_plan(self, input)
     }
 
     fn error(&self, results: &CheckResults) -> KernelResult<Option<KernelError>> {
@@ -159,19 +143,23 @@ pub(super) fn build_plan(
             .field_at(&ColumnName::new([check.name()]))
             .map_err(|_| invalid_summary(format!("Unknown check: {:?}", check.name())))?;
     }
-    let expressions = schema.fields().map(|field| {
-        checks
-            .iter()
-            .find(|check| check.name() == field.name())
-            .and_then(|check| check.project_error())
-            .unwrap_or_else(|| null_lit(field.data_type().clone()))
-    });
-    let grouped = checks
+    let plans = checks
         .iter()
-        .map(|check| check.grouped_results(&input))
+        .map(|check| Ok((check.name(), check.check_plan(&input)?)))
         .collect::<KernelResult<Vec<_>>>()?;
+    let expressions =
+        schema.fields().map(
+            |field| match plans.iter().find(|(name, _)| *name == field.name()) {
+                Some((_, CheckPlan::PerRow(expression))) => expression.clone(),
+                Some((_, CheckPlan::Grouped(_))) | None => null_lit(field.data_type().clone()),
+            },
+        );
     let mut streams = vec![input.project(Expression::struct_from(expressions), schema.clone())?];
-    streams.extend(grouped.into_iter().flatten());
+    for (name, plan) in plans {
+        if let CheckPlan::Grouped(stream) = plan {
+            streams.push(project_results(stream, name, schema)?);
+        }
+    }
     let input = PlanBuilder::union_all(streams)?;
 
     let mut aggregate = Aggregate::ungrouped(schema.clone());
@@ -267,22 +255,32 @@ fn build_input(
     }
 }
 
-/// Projects a [`CheckResults`] row that fills `error` into the named check's slot and leaves a
-/// null error struct in every other slot. Grouped checks use this for their result streams.
+/// Projects a grouped result stream into the [`CheckResults`] layout, filling `name`'s slot with
+/// the stream's error struct columns and leaving a null error struct in every other slot.
 fn project_results(
-    input: PlanBuilder,
+    stream: PlanBuilder,
     name: &'static str,
-    error: Expression,
+    schema: &SchemaRef,
 ) -> KernelResult<PlanBuilder> {
-    let schema = CheckResults::schema_ref();
-    let expressions = schema.fields().map(|field| {
-        if field.name() == name {
+    let Some(field) = schema.field(name) else {
+        return Err(invalid_summary(format!("Unknown check: {name:?}")));
+    };
+    let DataType::Struct(error_type) = field.data_type() else {
+        return Err(KernelError::internal_error("Expected an error struct slot"));
+    };
+    let error = Expression::struct_from(
+        error_type
+            .fields()
+            .map(|child| Expression::column(ColumnName::new([child.name()]))),
+    );
+    let expressions = schema.fields().map(|slot| {
+        if slot.name() == name {
             error.clone()
         } else {
-            null_lit(field.data_type().clone())
+            null_lit(slot.data_type().clone())
         }
     });
-    input.project(Expression::struct_from(expressions), schema.clone())
+    stream.project(Expression::struct_from(expressions), schema.clone())
 }
 
 fn invalid_summary(message: impl AsRef<str>) -> KernelError {
