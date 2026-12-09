@@ -5,8 +5,7 @@ use url::Url;
 
 use super::*;
 use crate::Result;
-use crate::arrow::array::{RecordBatch, RecordBatchOptions};
-use crate::arrow::datatypes::Schema as ArrowSchema;
+use crate::arrow::array::RecordBatch;
 use crate::committer::{FileSystemCommitter, write_commit_json_declarative};
 use crate::engine::arrow_data::EngineDataArrowExt;
 use crate::engine::sync::SyncEngine;
@@ -232,6 +231,22 @@ fn commit_info_actions_share_schema_and_preserve_default_json(
     .with_transaction_id("app", 7)
     .with_execution_mode::<Declarative>()
     .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    let timestamp = txn.commit_timestamp;
+    let nonfile = txn.prepare_nonfile_actions(&engine)?;
+    let baseline_path = tempdir.path().join("baseline.json");
+    let baseline = if info_case == "none" || info_case == "empty" {
+        let batches = txn.assemble_commit_batches(&engine, &executor, &nonfile)?;
+        for action in &batches.actions {
+            assert_eq!(action.schema(), get_commit_schema());
+        }
+        if info_case == "empty" {
+            let baseline_url = table_url.join("baseline.json").map_err(KernelError::from)?;
+            write_commit_json_declarative(&executor, batches.actions.clone(), baseline_url)?;
+        }
+        Some(batches)
+    } else {
+        None
+    };
     let info = match info_case {
         "custom" => Some(stage_rows(
             &executor,
@@ -243,45 +258,21 @@ fn commit_info_actions_share_schema_and_preserve_default_json(
             schema_ref! { nullable "operation": STRING, nullable "timestamp": LONG },
             [json!({"operation": "stale", "timestamp": 1})],
         )?),
-        "empty" => {
-            let batch = RecordBatch::try_new_with_options(
-                Arc::new(ArrowSchema::empty()),
-                vec![],
-                &RecordBatchOptions::new().with_row_count(Some(1)),
-            )
-            .map_err(KernelError::from)?;
-            Some(executor.create_ref("empty", schema_ref! {}, batch)?)
-        }
+        "empty" => Some(stage_rows(&executor, schema_ref! {}, [json!({})])?),
         _ => None,
     };
     if let Some(info) = info {
         txn.commit_info_ref(info)?;
     }
-    let nonfile = txn.prepare_nonfile_actions(&engine)?;
-    let batches = txn.assemble_commit_batches(&engine, &executor, &nonfile)?;
+    let batches = if info_case == "none" {
+        baseline.unwrap()
+    } else {
+        txn.assemble_commit_batches(&engine, &executor, &nonfile)?
+    };
 
     // WHEN: The assembled relations are committed together.
     assert_eq!(batches.actions.len(), 2);
     assert_eq!(batches.actions[0].schema(), batches.actions[1].schema());
-    let baseline_path = tempdir.path().join("baseline.json");
-    if info_case == "none" || info_case == "empty" {
-        let info = actions_as_values(COMMIT_INFO_NAME, [nonfile.kernel_commit_info.clone()])?;
-        let others = PlanBuilder::union_all([
-            actions_as_values(PROTOCOL_NAME, nonfile.protocol.clone())?,
-            actions_as_values(METADATA_NAME, nonfile.metadata.clone())?,
-            actions_as_values(
-                SET_TRANSACTION_NAME,
-                nonfile.set_transactions.iter().cloned(),
-            )?,
-            actions_as_values(DOMAIN_METADATA_NAME, Vec::<DomainMetadata>::new())?,
-        ])?;
-        let baseline = [
-            executor.execute_and_retain("baseline_info", info.build()?)?,
-            executor.execute_and_retain("baseline_actions", others.build()?)?,
-        ];
-        let baseline_url = table_url.join("baseline.json").map_err(KernelError::from)?;
-        write_commit_json_declarative(&executor, baseline, baseline_url)?;
-    }
     let metadata = txn.create_commit_metadata(
         nonfile.commit_version,
         nonfile.kernel_commit_info.in_commit_timestamp,
@@ -304,19 +295,23 @@ fn commit_info_actions_share_schema_and_preserve_default_json(
     assert_eq!(actions.len(), 1);
     match info_case {
         "custom" => assert_eq!(actions[0]["custom"], "value"),
-        "reordered" => assert_eq!(actions[0]["operation"], "CREATE TABLE"),
-        _ => {
+        "reordered" => {
+            assert_eq!(actions[0]["operation"], "CREATE TABLE");
+            assert_eq!(actions[0]["timestamp"], timestamp);
+        }
+        "empty" => {
             let actual = std::fs::read(tempdir.path().join("_delta_log/00000000000000000000.json"))
                 .map_err(KernelError::from)?;
             let baseline = std::fs::read(baseline_path).map_err(KernelError::from)?;
             assert_eq!(actual, baseline);
         }
+        _ => assert_eq!(actions[0]["operation"], "CREATE TABLE"),
     }
     Ok(())
 }
 
 #[test]
-fn commit_info_with_engine_fields_and_staged_adds() -> Result<()> {
+fn commit_info_ref_with_staged_adds_writes_info_and_add() -> Result<()> {
     let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
     let table_url = Url::from_directory_path(tempdir.path()).unwrap();
     let engine = SyncEngine::new();

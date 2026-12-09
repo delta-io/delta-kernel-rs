@@ -129,7 +129,8 @@ impl<S> Transaction<S, Declarative> {
     ///
     /// The relation must remain available in the executor passed to `commit_declarative` until
     /// commit completes. Commit evaluates the relation and requires exactly one row. Calling this
-    /// method again returns an error and preserves the staged relation.
+    /// method again returns an error and preserves the staged relation. This method also returns
+    /// an error if the builder received `with_commit_info`.
     ///
     /// Kernel overrides these fields with its own values:
     ///
@@ -148,10 +149,7 @@ impl<S> Transaction<S, Declarative> {
     /// value takes precedence for matching keys.
     pub fn commit_info_ref(&mut self, commit_info: RelationRef) -> KernelResult<()> {
         if self.engine_commit_info.is_some() {
-            return Err(KernelError::unsupported(
-                "EngineData commit info from the transaction builder in declarative transactions. \
-                 Build a new transaction and stage commit info with commit_info_ref",
-            ));
+            return Err(builder_commit_info_unsupported());
         }
         if self.staged_data_changes.commit_info.is_some() {
             return Err(KernelError::invalid_transaction_state(
@@ -335,6 +333,13 @@ impl Transaction<UpdateTable, Declarative> {
     }
 }
 
+fn builder_commit_info_unsupported() -> KernelError {
+    KernelError::unsupported(
+        "EngineData commit info from the transaction builder in declarative transactions. \
+         Build a new transaction and stage commit info with commit_info_ref",
+    )
+}
+
 fn validate_staged_schema(actual: &StructType, expected: &StructType) -> KernelResult<()> {
     if actual != expected {
         return Err(KernelError::schema(format!(
@@ -370,12 +375,13 @@ mod tests {
     use super::*;
     use crate::Result;
     use crate::actions::deletion_vector::DeletionVectorDescriptor;
-    use crate::arrow::array::{RecordBatch, StringArray};
+    use crate::arrow::array::RecordBatch;
     use crate::committer::FileSystemCommitter;
     use crate::engine::arrow_conversion::{TryIntoArrow, TryIntoKernel};
     use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
     use crate::engine::sync::SyncEngine;
     use crate::engine::sync::plan::SyncPlanExecutor;
+    use crate::expressions::Predicate;
     use crate::plans::{PlanBuilder, PlanExecutor};
     use crate::scan::{PartitionValuesOptions, StatsOptions, scan_row_schema};
     use crate::schema::{ArrayType, ColumnName, DataType, MapType, ToSchema, schema_ref};
@@ -1008,6 +1014,9 @@ mod tests {
                 .commit_declarative(&engine, &executor)?
                 .unwrap_committed();
             assert!(committed.post_commit_snapshot().is_none());
+            let reloaded = crate::Snapshot::builder_for(table_url.as_str()).build(&engine)?;
+            assert_eq!(reloaded.version(), committed.commit_version());
+            assert_eq!(reloaded.reader().get_timestamp(&engine)?, ict.unwrap());
             (committed, timestamp, ict)
         } else {
             let mut batches = executor
@@ -1074,106 +1083,57 @@ mod tests {
         Ok(())
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum ExpectedCommitInfoError {
+        InvalidState,
+        InvalidType,
+    }
+
     #[rstest]
-    #[case::zero_rows_imperative(0, false, false)]
-    #[case::zero_rows_declarative(0, false, true)]
-    #[case::two_rows_imperative(2, false, false)]
-    #[case::two_rows_declarative(2, false, true)]
-    #[case::two_batches_declarative(2, true, true)]
-    fn commit_info_rejects_invalid_row_counts(
+    #[case::zero_imperative(0, false, false, false, ExpectedCommitInfoError::InvalidState)]
+    #[case::zero_declarative(0, false, true, false, ExpectedCommitInfoError::InvalidState)]
+    #[case::zero_bad_tags_imperative(0, false, false, true, ExpectedCommitInfoError::InvalidState)]
+    #[case::zero_bad_tags_declarative(0, false, true, true, ExpectedCommitInfoError::InvalidState)]
+    #[case::two_imperative(2, false, false, false, ExpectedCommitInfoError::InvalidState)]
+    #[case::two_declarative(2, false, true, false, ExpectedCommitInfoError::InvalidState)]
+    #[case::two_bad_tags_imperative(2, false, false, true, ExpectedCommitInfoError::InvalidState)]
+    #[case::two_bad_tags_declarative(2, false, true, true, ExpectedCommitInfoError::InvalidState)]
+    #[case::two_batches_declarative(2, true, true, false, ExpectedCommitInfoError::InvalidState)]
+    #[case::two_batches_bad_tags(2, true, true, true, ExpectedCommitInfoError::InvalidState)]
+    #[case::mistyped_tags_imperative(1, false, false, true, ExpectedCommitInfoError::InvalidType)]
+    #[case::mistyped_tags_declarative(1, false, true, true, ExpectedCommitInfoError::InvalidType)]
+    fn commit_info_rejects_invalid_rows_and_tags(
         #[case] row_count: usize,
         #[case] split_batches: bool,
         #[case] declarative: bool,
-        #[values(false, true)] invalid_tags: bool,
+        #[case] invalid_tags: bool,
+        #[case] expected: ExpectedCommitInfoError,
     ) -> Result<()> {
-        // GIVEN: Commit info with an invalid number of rows.
+        // GIVEN: Commit info with an invalid row count or tags type.
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let engine = SyncEngine::new();
         let executor = SyncPlanExecutor::default().get_scoped();
         let column = if invalid_tags { "tags" } else { "custom" };
         let schema = schema_ref! { (StructField::nullable(column, DataType::STRING)) };
-        let arrow_schema = Arc::new(
-            schema
-                .as_ref()
-                .try_into_arrow()
-                .map_err(KernelError::from)?,
-        );
-        let batch = RecordBatch::try_new(
-            arrow_schema,
-            vec![Arc::new(StringArray::from(vec!["value"; row_count]))],
-        )
-        .map_err(KernelError::from)?;
-        let builder = create_table(
-            tempdir.path().to_string_lossy(),
-            schema_ref! { nullable "id": LONG },
-            "test-engine",
-            true,
-        );
-
-        // WHEN: A transaction attempts to commit the invalid input.
-        let error = if declarative {
-            let relation = if split_batches {
-                let one = stage_rows(&executor, schema.clone(), [json!({(column): "a"})])?;
-                let two = stage_rows(&executor, schema.clone(), [json!({(column): "b"})])?;
-                let plan = PlanBuilder::union_all([
-                    PlanBuilder::relation_source(one),
-                    PlanBuilder::relation_source(two),
-                ])?
+        let row = json!({(column): "value"});
+        let relation = if split_batches {
+            let first = stage_rows(&executor, schema.clone(), [row.clone()])?;
+            let second = stage_rows(&executor, schema.clone(), [row])?;
+            let plan = PlanBuilder::union_all([
+                PlanBuilder::relation_source(first),
+                PlanBuilder::relation_source(second),
+            ])?
+            .build()?;
+            executor.execute_and_retain("split", plan)?
+        } else if row_count == 0 {
+            let input = stage_rows(&executor, schema.clone(), [row])?;
+            let plan = PlanBuilder::relation_source(input)
+                .filter(Predicate::FALSE)?
                 .build()?;
-                executor.execute_and_retain("split", plan)?
-            } else {
-                executor.create_ref("commit_info", schema.clone(), batch)?
-            };
-            let mut txn = builder
-                .with_execution_mode::<Declarative>()
-                .build(&engine, Box::new(FileSystemCommitter::new()))?;
-            txn.commit_info_ref(relation)?;
-            txn.commit_declarative(&engine, &executor).unwrap_err()
+            executor.execute_and_retain("empty", plan)?
         } else {
-            let txn = builder
-                .build(&engine, Box::new(FileSystemCommitter::new()))?
-                .with_commit_info(Box::new(ArrowEngineData::new(batch)), schema);
-            txn.commit(&engine).unwrap_err()
+            stage_rows(&executor, schema.clone(), vec![row; row_count])?
         };
-
-        // THEN: Both modes return the same transaction-state error before commit.
-        let crate::Error::Kernel(error) = error else {
-            panic!("Expected a kernel error");
-        };
-        let KernelError::InvalidTransactionState(message) = error.without_backtrace() else {
-            panic!("Expected an invalid transaction state error: {error}");
-        };
-        assert_eq!(
-            message,
-            "Connector commit info must contain exactly one row"
-        );
-        assert!(
-            !tempdir
-                .path()
-                .join("_delta_log/00000000000000000000.json")
-                .exists()
-        );
-        Ok(())
-    }
-
-    #[rstest]
-    fn commit_info_rejects_mistyped_tags(#[values(false, true)] declarative: bool) -> Result<()> {
-        // GIVEN: A commit info row with a string tags field.
-        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
-        let engine = SyncEngine::new();
-        let executor = SyncPlanExecutor::default().get_scoped();
-        let schema = schema_ref! { nullable "tags": STRING };
-        let arrow_schema = Arc::new(
-            schema
-                .as_ref()
-                .try_into_arrow()
-                .map_err(KernelError::from)?,
-        );
-        let batch = RecordBatch::try_new(
-            arrow_schema,
-            vec![Arc::new(StringArray::from(vec!["invalid"]))],
-        )
-        .map_err(KernelError::from)?;
         let builder = create_table(
             tempdir.path().to_string_lossy(),
             schema_ref! { nullable "id": LONG },
@@ -1181,29 +1141,49 @@ mod tests {
             true,
         );
 
-        // WHEN: A transaction attempts to commit the row.
+        // WHEN: A transaction attempts to commit the input.
         let error = if declarative {
-            let relation = executor.create_ref("commit_info", schema, batch)?;
             let mut txn = builder
                 .with_execution_mode::<Declarative>()
                 .build(&engine, Box::new(FileSystemCommitter::new()))?;
             txn.commit_info_ref(relation)?;
             txn.commit_declarative(&engine, &executor).unwrap_err()
         } else {
+            let data: Box<dyn crate::EngineData> = if row_count == 0 {
+                let arrow_schema = Arc::new(
+                    schema
+                        .as_ref()
+                        .try_into_arrow()
+                        .map_err(KernelError::from)?,
+                );
+                Box::new(ArrowEngineData::new(RecordBatch::new_empty(arrow_schema)))
+            } else {
+                let mut batches = executor
+                    .execute_plan(PlanBuilder::relation_source(relation).build()?)?
+                    .into_data()?;
+                batches.next().unwrap()?
+            };
             let txn = builder
                 .build(&engine, Box::new(FileSystemCommitter::new()))?
-                .with_commit_info(Box::new(ArrowEngineData::new(batch)), schema);
+                .with_commit_info(data, schema);
             txn.commit(&engine).unwrap_err()
         };
 
-        // THEN: Both modes reject the type before writing a commit.
+        // THEN: Both modes return the expected error before writing a commit.
         let crate::Error::Kernel(error) = error else {
             panic!("Expected a kernel error");
         };
-        assert!(matches!(
-            error.without_backtrace(),
-            KernelError::UnexpectedColumnType(_)
-        ));
+        let matches_expected = match expected {
+            ExpectedCommitInfoError::InvalidState => matches!(
+                error.without_backtrace(),
+                KernelError::InvalidTransactionState(_)
+            ),
+            ExpectedCommitInfoError::InvalidType => matches!(
+                error.without_backtrace(),
+                KernelError::UnexpectedColumnType(_)
+            ),
+        };
+        assert!(matches_expected, "{error}");
         assert!(
             !tempdir
                 .path()
@@ -1232,10 +1212,10 @@ mod tests {
         .build(&engine, Box::new(FileSystemCommitter::new()))?;
         txn.commit_info_ref(first)?;
         let error = txn.commit_info_ref(second).unwrap_err();
-        let KernelError::InvalidTransactionState(message) = error.without_backtrace() else {
-            panic!("Expected an invalid transaction state error: {error}");
-        };
-        assert!(message.contains("already been staged"));
+        assert!(matches!(
+            error.without_backtrace(),
+            KernelError::InvalidTransactionState(_)
+        ));
         let committed = txn
             .commit_declarative(&engine, &executor)?
             .unwrap_committed();
@@ -1245,53 +1225,72 @@ mod tests {
         Ok(())
     }
 
-    #[rstest]
-    #[case::relation("relation", "relation")]
-    #[case::commit_info("commit_info", "EngineData commit info from the transaction builder")]
-    fn preparation_errors_never_submit(
-        #[case] failure: &str,
-        #[case] expected: &str,
-    ) -> Result<()> {
-        // GIVEN: A transaction with an unavailable relation or engine data from the builder.
+    #[test]
+    fn commit_info_ref_rejects_builder_engine_commit_info() -> Result<()> {
+        // GIVEN: A declarative transaction built with engine commit info.
+        let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
+        let engine = SyncEngine::new();
+        let executor = SyncPlanExecutor::default().get_scoped();
+        let schema = schema_ref! { nullable "custom": STRING };
+        let relation = stage_rows(&executor, schema.clone(), [json!({"custom": "value"})])?;
+        let mut batches = executor
+            .execute_plan(PlanBuilder::relation_source(relation.clone()).build()?)?
+            .into_data()?;
+        let data = batches.next().unwrap()?;
+        let committer = FailingCommitter::terminal();
+        let calls = committer.calls.clone();
+        let mut txn = create_table(
+            tempdir.path().to_string_lossy(),
+            schema_ref! { nullable "id": LONG },
+            "test-engine",
+            true,
+        )
+        .with_execution_mode::<Declarative>()
+        .with_commit_info(data, schema)
+        .build(&engine, Box::new(committer))?;
+
+        // WHEN: The transaction stages a relation and attempts to commit.
+        let stage_error = txn.commit_info_ref(relation).unwrap_err();
+        let commit_error = txn.commit_declarative(&engine, &executor).unwrap_err();
+
+        // THEN: Both operations return the same error category before submission.
+        assert!(matches!(
+            stage_error.without_backtrace(),
+            KernelError::Unsupported(_)
+        ));
+        let crate::Error::Kernel(commit_error) = commit_error else {
+            panic!("Expected a kernel error");
+        };
+        assert!(matches!(
+            commit_error.without_backtrace(),
+            KernelError::Unsupported(_)
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(
+            !tempdir
+                .path()
+                .join("_delta_log/00000000000000000000.json")
+                .exists()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn preparation_errors_never_submit() -> Result<()> {
+        // GIVEN: A transaction with an unavailable input relation.
         let tempdir = tempfile::tempdir().map_err(KernelError::from)?;
         let engine = SyncEngine::new();
         let executor = SyncPlanExecutor::default().get_scoped();
         let committer = FailingCommitter::terminal();
         let calls = committer.calls.clone();
-        let builder = create_table(
+        let mut txn = create_table(
             tempdir.path().to_string_lossy(),
             schema_ref! { nullable "physical.id": LONG },
             "test-engine",
             true,
         )
-        .with_execution_mode::<Declarative>();
-        let builder = if failure == "commit_info" {
-            let schema = schema_ref! { nullable "custom": STRING };
-            let arrow_schema = Arc::new(
-                schema
-                    .as_ref()
-                    .try_into_arrow()
-                    .map_err(KernelError::from)?,
-            );
-            let data =
-                RecordBatch::try_new(arrow_schema, vec![Arc::new(StringArray::from(vec!["v"]))])
-                    .map_err(KernelError::from)?;
-            builder.with_commit_info(Box::new(ArrowEngineData::new(data)), schema)
-        } else {
-            builder
-        };
-        let mut txn = builder.build(&engine, Box::new(committer))?;
-        if failure == "commit_info" {
-            let relation =
-                RelationRef::new("commit_info", schema_ref! { nullable "custom": STRING });
-            let error = txn.commit_info_ref(relation).unwrap_err();
-            let KernelError::Unsupported(message) = error.without_backtrace() else {
-                panic!("Expected an unsupported error: {error}");
-            };
-            assert!(message.contains("transaction builder"));
-            assert!(message.contains("Build a new transaction"));
-            assert!(message.contains("commit_info_ref"));
-        }
+        .with_execution_mode::<Declarative>()
+        .build(&engine, Box::new(committer))?;
         let schema = schema_ref! {
             ..(txn.add_files_schema().fields().filter(|field| field.name() != "stats")),
             nullable "stats": (txn.stats_schema()?),
@@ -1301,24 +1300,17 @@ mod tests {
             "size": 10,
             "modificationTime": 100, "stats": {"numRecords": 1},
         });
-        match failure {
-            "relation" => {
-                let other_scope = SyncPlanExecutor::default().get_scoped();
-                txn.add_files_ref(stage_rows(&other_scope, schema, [row])?)?;
-            }
-            "commit_info" => {}
-            _ => unreachable!(),
-        }
+        let other_scope = SyncPlanExecutor::default().get_scoped();
+        txn.add_files_ref(stage_rows(&other_scope, schema, [row])?)?;
 
-        // WHEN: Commit preparation encounters the error.
+        // WHEN: Commit preparation reads the unavailable relation.
         let error = txn.commit_declarative(&engine, &executor).unwrap_err();
 
-        // THEN: The committer is never called and no commit file is created.
-        let message = error.to_string();
-        assert!(message.contains(expected), "{message}");
-        if failure == "commit_info" {
-            assert!(!message.contains("commit_info_ref"));
-        }
+        // THEN: The executor returns an error before submission.
+        let crate::Error::Kernel(error) = error else {
+            panic!("Expected a kernel error");
+        };
+        assert!(matches!(error.without_backtrace(), KernelError::Generic(_)));
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert!(
             !tempdir

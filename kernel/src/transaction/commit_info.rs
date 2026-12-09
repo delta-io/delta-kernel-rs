@@ -72,7 +72,7 @@ fn commit_info_literal_exprs(
     if literal_exprs.len() != expected_expr_len {
         return Err(KernelError::Generic(format!(
             "expect the commit_info_literal_exprs return {expected_expr_len} expressions, but only get {} expressions. \
-            If CommitInfo field was added/removed, please update Expression::Literal in this function and the commit info API documentation",
+            If CommitInfo field was added/removed, please update Expression::Literal in this function and the with_commit_info and commit_info_ref docs",
             literal_exprs.len()
         )));
     }
@@ -104,13 +104,12 @@ impl<STATE> Transaction<STATE, Imperative> {
             Some((engine_commit_info, engine_commit_info_schema)) => {
                 require_single_commit_info_row(engine_commit_info.len())?;
                 let mut commit_info = kernel_commit_info;
-                merge_engine_tags(
-                    &mut commit_info,
-                    engine_commit_info.as_ref(),
-                    engine_commit_info_schema,
-                )?;
+                if engine_commit_info_schema.contains("tags") {
+                    merge_engine_tags(&mut commit_info, engine_commit_info.as_ref())?;
+                }
                 let (output_schema, patch) =
                     commit_info_patch(engine_commit_info_schema, commit_info)?;
+                // Match the `{ "commitInfo": {...} }` shape of LOG_COMMIT_INFO_SCHEMA.
                 let wrapped_expr = Expression::struct_from([patch]);
                 let wrapped_schema = schema_ref! { nullable COMMIT_INFO_NAME: (output_schema) };
                 let evaluator = engine.evaluation_handler().new_expression_evaluator(
@@ -138,16 +137,15 @@ pub(super) fn require_single_commit_info_row(row_count: usize) -> KernelResult<(
 pub(super) fn merge_engine_tags(
     commit_info: &mut CommitInfo,
     data: &dyn EngineData,
-    schema: &SchemaRef,
 ) -> KernelResult<()> {
-    if schema.contains("tags") {
-        let mut visitor = CommitInfoTagsVisitor::default();
-        visitor.visit_rows_of(data)?;
-        commit_info.merge_tags(visitor.tags);
-    }
+    let mut visitor = CommitInfoTagsVisitor::default();
+    visitor.visit_rows_of(data)?;
+    commit_info.merge_tags(visitor.tags);
     Ok(())
 }
 
+/// Preserves engine field order, replaces matching fields with Kernel values, and appends the
+/// remaining Kernel fields after the engine fields.
 pub(super) fn commit_info_patch(
     engine_schema: &SchemaRef,
     commit_info: CommitInfo,
@@ -163,15 +161,7 @@ pub(super) fn commit_info_patch(
         })?;
         if engine_schema.contains(*field_name) {
             patch = patch.replace(*field_name, field.clone(), expr_ref.clone());
-        }
-    }
-    for (field_name, expr_ref) in &literal_exprs {
-        let field = kernel_schema.field(*field_name).ok_or_else(|| {
-            KernelError::internal_error(format!(
-                "CommitInfo schema is missing field '{field_name}'"
-            ))
-        })?;
-        if !engine_schema.contains(*field_name) {
+        } else {
             patch = patch.append(field.clone(), expr_ref.clone());
         }
     }

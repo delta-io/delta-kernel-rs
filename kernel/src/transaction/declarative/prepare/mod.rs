@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
+use super::builder_commit_info_unsupported;
 use crate::actions::{
     ADD_NAME, ADD_SCHEMA, COMMIT_INFO_NAME, CommitInfo, DOMAIN_METADATA_NAME, DomainMetadata,
     METADATA_NAME, NUM_RECORDS, PROTOCOL_NAME, REMOVE_NAME, SET_TRANSACTION_NAME,
@@ -48,10 +49,11 @@ impl<S> Transaction<S, Declarative> {
             ));
         }
         if self.engine_commit_info.is_some() {
-            return Err(KernelError::unsupported(
-                "EngineData commit info from the transaction builder in declarative transactions",
-            ));
+            return Err(builder_commit_info_unsupported());
         }
+
+        // Committer::commit_declarative requires all action relations to share one schema.
+        let (commit_info, action_schema) = self.prepare_commit_info(executor, nonfile)?;
 
         // Prepare row tracking metadata
         let row_tracking_info =
@@ -63,6 +65,7 @@ impl<S> Transaction<S, Declarative> {
         if !staged_adds.is_empty() {
             action_plans.push(prepare_add_files(
                 staged_adds,
+                &action_schema,
                 self.data_change,
                 row_tracking_info.as_ref(),
             )?);
@@ -72,13 +75,15 @@ impl<S> Transaction<S, Declarative> {
             row_tracking_info.map(|info| info.watermark),
         )?;
         action_plans.extend([
-            actions_as_values(PROTOCOL_NAME, nonfile.protocol.clone())?,
-            actions_as_values(METADATA_NAME, nonfile.metadata.clone())?,
+            actions_as_values(&action_schema, PROTOCOL_NAME, nonfile.protocol.clone())?,
+            actions_as_values(&action_schema, METADATA_NAME, nonfile.metadata.clone())?,
             actions_as_values(
+                &action_schema,
                 SET_TRANSACTION_NAME,
                 nonfile.set_transactions.iter().cloned(),
             )?,
             actions_as_values(
+                &action_schema,
                 DOMAIN_METADATA_NAME,
                 domain_metadata_changes.iter().cloned(),
             )?,
@@ -92,6 +97,7 @@ impl<S> Transaction<S, Declarative> {
             );
             let remove_plan = project_to_actions(
                 PlanBuilder::relation_source(relation.clone()),
+                &action_schema,
                 REMOVE_NAME,
                 remove,
             )?;
@@ -99,19 +105,7 @@ impl<S> Transaction<S, Declarative> {
         }
 
         // UnionAll can reorder rows, so keep CommitInfo in its own relation to be written first.
-        let mut other_actions = PlanBuilder::union_all(action_plans)?;
-        let (commit_info, action_schema) = self.prepare_commit_info(executor, nonfile)?;
-        if self.staged_data_changes.commit_info.is_some() {
-            let columns = action_schema.fields().map(|field| {
-                if field.name() == COMMIT_INFO_NAME {
-                    null_lit(field.data_type().clone())
-                } else {
-                    Expression::column([field.name().as_str()])
-                }
-            });
-            other_actions =
-                other_actions.project(Expression::struct_from(columns), action_schema)?;
-        }
+        let other_actions = PlanBuilder::union_all(action_plans)?;
         let mut actions =
             vec![executor.execute_and_retain(COMMIT_INFO_NAME, commit_info.build()?)?];
         if let Some(plan) = other_actions.build_opt()? {
@@ -129,7 +123,11 @@ impl<S> Transaction<S, Declarative> {
         nonfile: &NonfileCommitActions,
     ) -> KernelResult<(PlanBuilder, SchemaRef)> {
         let Some(relation) = &self.staged_data_changes.commit_info else {
-            let plan = actions_as_values(COMMIT_INFO_NAME, [nonfile.kernel_commit_info.clone()])?;
+            let plan = actions_as_values(
+                get_commit_schema(),
+                COMMIT_INFO_NAME,
+                [nonfile.kernel_commit_info.clone()],
+            )?;
             return Ok((plan, get_commit_schema().clone()));
         };
         let mut commit_info = nonfile.kernel_commit_info.clone();
@@ -195,6 +193,7 @@ impl<S> Transaction<S, Declarative> {
     }
 }
 
+/// Checks for exactly one row and merges its tags into the Kernel commit info.
 fn read_commit_info_tags(
     executor: &dyn ScopedPlanExecutor,
     relation: &RelationRef,
@@ -224,17 +223,17 @@ fn read_commit_info_tags(
     }
     require_single_commit_info_row(row_count)?;
     if let Some(batch) = single_row {
-        merge_engine_tags(commit_info, batch.as_ref(), relation.schema())?;
+        merge_engine_tags(commit_info, batch.as_ref())?;
     }
     Ok(())
 }
 
 // Converts scalar actions (with the given field name) into a Values plan
 fn actions_as_values(
+    schema: &SchemaRef,
     name: &str,
     actions: impl IntoIterator<Item = impl Into<Scalar>>,
 ) -> KernelResult<PlanBuilder> {
-    let schema = get_commit_schema();
     let index = schema.index_of(name).ok_or_else(|| {
         KernelError::internal_error(format!("Missing commit action field {name}"))
     })?;
@@ -256,10 +255,10 @@ fn actions_as_values(
 // Projects the input actions (with the given name) into the actions schema
 fn project_to_actions(
     input: PlanBuilder,
+    schema: &SchemaRef,
     name: &str,
     action: Expression,
 ) -> KernelResult<PlanBuilder> {
-    let schema = get_commit_schema();
     let columns = schema.fields().map(|field| {
         if field.name() == name {
             action.clone()
@@ -280,6 +279,7 @@ const ROW_OFFSET: &str = "rowIdOffset";
 
 fn prepare_add_files(
     staged_adds: &[RelationRef],
+    action_schema: &SchemaRef,
     data_change: bool,
     row_tracking_info: Option<&RowTrackingInfo>,
 ) -> KernelResult<PlanBuilder> {
@@ -313,7 +313,7 @@ fn prepare_add_files(
             _ => null_lit(field.data_type().clone()),
         },
     ));
-    project_to_actions(adds, ADD_NAME, add)
+    project_to_actions(adds, action_schema, ADD_NAME, add)
 }
 
 /// Returns the total physical rows across all staged adds, or None when there are no adds.

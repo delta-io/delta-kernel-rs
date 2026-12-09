@@ -42,7 +42,8 @@ pub struct Imperative {
     pub(super) num_dv_updates: usize,
 }
 
-/// Declarative execution mode which stages data-file changes as relation handles.
+/// Declarative execution mode that stages data-file changes and connector commit info as relation
+/// handles.
 #[cfg(feature = "declarative-plans")]
 #[derive(Debug, Default)]
 pub struct Declarative {
