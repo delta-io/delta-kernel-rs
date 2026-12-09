@@ -156,8 +156,9 @@ pub unsafe extern "C" fn commit_range_builder_with_max_catalog_version(
 /// construct a builder.
 ///
 /// When `false`, [`commit_range_builder_build`] lists the available commits without validating the
-/// start version or contiguity; [`commit_range_commit_files_next`] then reports gaps lazily
-/// according to [`commit_range_builder_with_fail_on_data_loss`]. Such a relaxed range cannot be
+/// start version or contiguity. This setting is required by
+/// [`commit_range_builder_into_commit_files`], whose iterator reports gaps lazily according to
+/// [`commit_range_builder_with_fail_on_data_loss`]. Such a relaxed range cannot be
 /// read with [`commit_range_commits`], which returns a `CommitRangeError`. Empty and reversed
 /// ranges are allowed when validation is disabled.
 ///
@@ -203,8 +204,7 @@ pub unsafe extern "C" fn commit_range_builder_with_fail_on_data_loss(
 ///
 /// With commit range validation enabled, returns an error if the resolved version range is invalid
 /// (start > end), no commits are available, the listed commits are non-contiguous, or the requested
-/// start version is unavailable. Disabling validation allows empty and reversed ranges and defers
-/// gap checks to [`commit_range_commit_files_next`].
+/// start version is unavailable. Disabling validation allows empty and reversed ranges.
 ///
 /// # Safety
 ///
@@ -584,7 +584,7 @@ pub struct FfiCommitFile {
 
 type CommitFileIter = Box<dyn KernelResultIterator<ParsedLogPath>>;
 
-/// Iterator over a materialized range or a single-pass listing. Holds the boxed kernel iterator
+/// Iterator over a single-pass listing. Holds the boxed kernel iterator
 /// behind a mutex (so it is safe to share across threads) plus an engine reference for error
 /// allocation.
 pub struct FfiCommitFilesIterator {
@@ -613,50 +613,16 @@ impl FfiCommitFilesIterator {
     }
 }
 
-/// Commit-files iterator returned by [`commit_range_commit_files`] or
-/// [`commit_range_builder_into_commit_files`]. Release it with
+/// Commit-files iterator returned by [`commit_range_builder_into_commit_files`]. Release it with
 /// [`free_commit_files_iter`].
 #[handle_descriptor(target=FfiCommitFilesIterator, mutable=false, sized=true)]
 pub struct SharedCommitFilesIterator;
 
-/// Get a lazy iterator over the commit files in `commit_range`, in ascending version order. No
-/// commit JSON is read.
-///
-/// Version gaps are detected as the iterator advances, according to
-/// [`commit_range_builder_with_fail_on_data_loss`].
-///
-/// The caller owns the returned iterator and must release it with [`free_commit_files_iter`].
-///
-/// # Safety
-///
-/// Caller is responsible for passing valid handles.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn commit_range_commit_files(
-    commit_range: Handle<SharedCommitRange>,
-    engine: Handle<SharedExternEngine>,
-) -> ExternResult<Handle<SharedCommitFilesIterator>> {
-    let engine_ref = unsafe { engine.as_ref() };
-    let commit_range = unsafe { commit_range.as_ref() };
-    let engine_arc = unsafe { engine.clone_as_arc() };
-    let result = commit_range_commit_files_impl(commit_range, engine_arc);
-    unsafe { result.into_extern_result(&engine_ref) }
-}
-
-fn commit_range_commit_files_impl(
-    commit_range: &CommitRange,
-    engine: Arc<dyn ExternEngine>,
-) -> KernelResult<Handle<SharedCommitFilesIterator>> {
-    Ok(FfiCommitFilesIterator::into_handle(
-        Box::new(commit_range.commit_files()?),
-        engine,
-    ))
-}
-
 /// Call `engine_visitor` once with the next commit file, returning `true` if a file was yielded
-/// and `false` once the iterator is exhausted. When the range was built with `fail_on_data_loss`
-/// enabled, a missing start version or a gap through the range's end version surfaces as an error
-/// from this call. After the first error, including a caught panic while advancing the iterator,
-/// later calls return `false` without visiting another file.
+/// and `false` once the iterator is exhausted. When the iterator was opened with
+/// `fail_on_data_loss` enabled, a missing start version or a gap through the range's end version
+/// surfaces as an error from this call. After the first error, including a caught panic while
+/// advancing the iterator, later calls return `false` without visiting another file.
 ///
 /// The [`FfiCommitFile`] pointer and the location string it references are valid only until the
 /// visitor returns. The visitor must not retain them.
@@ -1383,6 +1349,40 @@ mod tests {
     }
 
     #[test]
+    fn single_pass_ffi_listing_rejects_default_validation_and_consumes_builder() {
+        // GIVEN: a builder with its default validation enabled.
+        let engine = engine_to_handle(
+            Arc::new(DefaultEngineBuilder::new(Arc::new(InMemory::new())).build()),
+            TEST_ERROR_ALLOCATORS,
+        );
+        let engine_ref = unsafe { engine.clone_as_arc() };
+        let initial_refs = Arc::strong_count(&engine_ref);
+        let table_root = "memory:///test_table/";
+        let builder = unsafe {
+            ok_or_panic(commit_range_builder_for(
+                kernel_string_slice!(table_root),
+                0,
+                engine.shallow_copy(),
+            ))
+        };
+        assert_eq!(Arc::strong_count(&engine_ref), initial_refs + 1);
+
+        // WHEN: the C export consumes the builder to open a listing.
+        let result = unsafe { commit_range_builder_into_commit_files(builder) };
+
+        // THEN: it reports the mapped validation error and releases the builder's engine reference.
+        assert_extern_result_error_with_message(
+            result,
+            FFIKernelError::CommitRangeError,
+            Some(
+                "Commit range error: Single-pass commit file listing requires disabled commit range validation",
+            ),
+        );
+        assert_eq!(Arc::strong_count(&engine_ref), initial_refs);
+        unsafe { free_engine(engine) }
+    }
+
+    #[test]
     fn commit_files_next_reports_a_panic_once() {
         // GIVEN: advancing the listing panics before it can yield a file.
         let listing = std::iter::from_fn(|| panic!("storage listing panicked"));
@@ -1432,7 +1432,6 @@ mod tests {
         #[case] fail_on_data_loss: bool,
         #[case] expected_versions: &[Version],
         #[case] expected_error: Option<&str>,
-        #[values(false, true)] single_pass: bool,
     ) -> KernelResult<()> {
         // GIVEN: a log with the requested versions and gap policy.
         let (engine, table_root) = setup_engine_with_commit_versions(commit_versions).await;
@@ -1450,20 +1449,8 @@ mod tests {
         let builder =
             unsafe { commit_range_builder_with_fail_on_data_loss(builder, fail_on_data_loss) };
 
-        // WHEN: open the iterator directly or from a materialized range, then release its inputs.
-        let iter = if single_pass {
-            unsafe { ok_or_panic(commit_range_builder_into_commit_files(builder)) }
-        } else {
-            let range = unsafe { ok_or_panic(commit_range_builder_build(builder)) };
-            let iter = unsafe {
-                ok_or_panic(commit_range_commit_files(
-                    range.shallow_copy(),
-                    engine.shallow_copy(),
-                ))
-            };
-            unsafe { free_commit_range(range) }
-            iter
-        };
+        // WHEN: open the iterator and release the engine handle.
+        let iter = unsafe { ok_or_panic(commit_range_builder_into_commit_files(builder)) };
         unsafe { free_engine(engine) }
 
         // THEN: the iterator still delivers the expected metadata and reports a proven gap only

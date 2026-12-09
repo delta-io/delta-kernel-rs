@@ -334,7 +334,6 @@ Read a range of raw commits. Mirrors the Rust `CommitRange` API.
 | `commit_range_builder_build` | Consume the builder and produce a `SharedCommitRange` |
 | `commit_range_builder_into_commit_files` | Consume a path-based builder with validation disabled to list commit files once in ascending order. Advance with `commit_range_commit_files_next` and release with `free_commit_files_iter`. |
 | `commit_range_commits` / `commit_range_commits_with_snapshot` / `commit_range_commits_next` | Iterate commits as `SharedCommitAction` handles; requires a range built with commit range validation |
-| `commit_range_commit_files` / `commit_range_commit_files_next` | Return an iterator of commit files |
 | `free_commit_range_builder` / `free_commit_range` / `free_commit_action` / `free_commit_actions_iter` / `free_commit_files_iter` | Release commit-range handles |
 
 **Change data feed (table changes)**

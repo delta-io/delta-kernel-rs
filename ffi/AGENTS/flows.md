@@ -128,8 +128,10 @@ commit_range_builder_for(path, start_version, engine)
        //                  commit_action_get_actions(action, engine) -> ExclusiveFileReadResultIterator
        //                    -> read_result_next(...) -> free_read_result_iter(...)
 
-  // Alternative to build: list commit files once, in ascending order, from the table path.
-  -> builder = commit_range_builder_with_commit_range_validation(builder, false)
+// Alternative: create a separate builder and list files once without materializing a range.
+commit_range_builder_for(path, start_version, engine)
+  -> builder = commit_range_builder_with_end_version(builder, end_version) // optional
+  -> builder = commit_range_builder_with_commit_range_validation(builder, false) // required
   -> commit_range_builder_into_commit_files(builder)             // consumes builder on success or error
   -> commit_range_commit_files_next(iter, ctx, visitor)          // repeat until false or error
   -> free_commit_files_iter(iter)
@@ -137,8 +139,8 @@ commit_range_builder_for(path, start_version, engine)
 
 Each `commit_range_builder_with_*` call consumes its input handle and returns the updated handle on
 success; on error, it drops the builder. The caller must pass the final returned handle to
-`commit_range_builder_build`, `commit_range_builder_into_commit_files`, or `free_commit_range_builder`. Release the range with
-`free_commit_range` and the commits iterator with `free_commit_actions_iter`. Each
+`commit_range_builder_build`, `commit_range_builder_into_commit_files`, or
+`free_commit_range_builder`. Release the range with `free_commit_range` and the commits iterator with `free_commit_actions_iter`. Each
 `SharedCommitAction` handed to the visitor must be released with `free_commit_action`.
 
 ## Incremental Scan Flow

@@ -30,7 +30,6 @@ static bool print_commit_files(const char* table_path)
 {
   bool success = false;
   SharedExternEngine* engine = NULL;
-  SharedCommitRange* commit_range = NULL;
   SharedCommitFilesIterator* iter = NULL;
   KernelStringSlice path = { table_path, strlen(table_path) };
 
@@ -47,18 +46,13 @@ static bool print_commit_files(const char* table_path)
     print_and_free_error("Could not get commit range builder", range_builder.err);
     goto cleanup;
   }
-  // Both calls consume the builder, so it is never freed here.
+  // Each call consumes its input builder, including on error.
   HandleExclusiveCommitRangeBuilder pinned =
     commit_range_builder_with_end_version(range_builder.ok, 1);
-  ExternResultHandleSharedCommitRange range_result = commit_range_builder_build(pinned);
-  if (range_result.tag != OkHandleSharedCommitRange) {
-    print_and_free_error("Could not build commit range", range_result.err);
-    goto cleanup;
-  }
-  commit_range = range_result.ok;
-
+  HandleExclusiveCommitRangeBuilder relaxed =
+    commit_range_builder_with_commit_range_validation(pinned, false);
   ExternResultHandleSharedCommitFilesIterator iter_result =
-    commit_range_commit_files(commit_range, engine);
+    commit_range_builder_into_commit_files(relaxed);
   if (iter_result.tag != OkHandleSharedCommitFilesIterator) {
     print_and_free_error("Could not get commit files iterator", iter_result.err);
     goto cleanup;
@@ -79,7 +73,6 @@ static bool print_commit_files(const char* table_path)
 
 cleanup:
   if (iter) free_commit_files_iter(iter);
-  if (commit_range) free_commit_range(commit_range);
   if (engine) free_engine(engine);
   return success;
 }
