@@ -1017,6 +1017,8 @@ mod tests {
     fn write_returns_statistics_over_all_inputs(
         #[values(FileType::Json, FileType::Parquet)] file_type: FileType,
     ) -> KernelResult<()> {
+        // GIVEN: commit-shaped add/remove rows, where add "b" has no size. The write inputs are an
+        // empty filtered copy of the rows and then the same three rows twice.
         let executor = SyncPlanExecutor::new(Some(Arc::new(InMemory::new())));
         let path = Url::parse("memory:///output")?;
         let file = schema! { not_null "path": STRING, nullable "size": LONG };
@@ -1040,6 +1042,8 @@ mod tests {
             StatsAgg::new("num_removes", Agg::count(column_name!("remove"))),
             StatsAgg::new("remove_bytes", Agg::sum(column_name!("remove.size"))),
         ];
+
+        // WHEN: one write with action counts and byte sums consumes all three inputs
         let plan = match file_type {
             FileType::Json => PlanBuilder::write_json(
                 inputs,
@@ -1051,6 +1055,9 @@ mod tests {
             ),
         }?
         .build()?;
+
+        // THEN: the file holds both copies of each row, and the statistics cover both copies. The
+        // counts skip null structs and the sums skip the missing size.
         #[rustfmt::skip]
         let expected_rows = &[
             "+---------------------+--------------------+",

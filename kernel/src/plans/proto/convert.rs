@@ -1202,6 +1202,7 @@ mod tests {
     use crate::plans::ir::plan::{Plan, PlanNode};
     use crate::plans::proto::expressions::expression::Kind as ExprKind;
     use crate::plans::proto::expressions::predicate::Kind as PredKind;
+    use crate::plans::proto::plan::operator::Op as PlanOp;
     use crate::plans::proto::{
         expressions as proto_expr, operation as proto_op, plan as proto_plan,
         schema as proto_schema,
@@ -1591,7 +1592,7 @@ mod tests {
         #[values(false, true)] overwrite: bool,
         #[values(false, true)] ordered: bool,
     ) -> KernelResult<()> {
-        use proto_plan::operator::Op;
+        // GIVEN: a JSON or Parquet write plan over one scan, optionally with a row count statistic
         let file_path = Url::parse("memory:///output%20file")?;
         let stats_agg = if with_stats {
             vec![StatsAgg::new("row_count", Agg::CountStar)]
@@ -1616,18 +1617,14 @@ mod tests {
             ),
         }?
         .build()?;
-        let expected = if with_stats {
-            FILE_META_SCHEMA.add([StructField::not_null("row_count", DataType::LONG)])?
-        } else {
-            FILE_META_SCHEMA.as_ref().clone()
-        };
-        assert_eq!(plan.schema.as_ref(), &expected);
+
+        // WHEN: the terminal write node converts to its proto operator
         let (path, actual_overwrite, actual_ordered, schema, actual_stats, output_schema) =
             match proto_plan::Operator::from(&plan.nodes.last().unwrap().op)
                 .op
                 .unwrap()
             {
-                Op::WriteJson(n) => (
+                PlanOp::WriteJson(n) => (
                     n.file_path,
                     n.overwrite,
                     n.ordered,
@@ -1635,7 +1632,7 @@ mod tests {
                     n.stats_agg,
                     n.output_schema,
                 ),
-                Op::WriteParquet(n) => (
+                PlanOp::WriteParquet(n) => (
                     n.file_path,
                     n.overwrite,
                     n.ordered,
@@ -1645,6 +1642,15 @@ mod tests {
                 ),
                 _ => panic!("expected a write"),
             };
+
+        // THEN: the proto keeps the write options and schema, and carries the statistics and the
+        // output schema the builder resolved
+        let expected = if with_stats {
+            FILE_META_SCHEMA.add([StructField::not_null("row_count", DataType::LONG)])?
+        } else {
+            FILE_META_SCHEMA.as_ref().clone()
+        };
+        assert_eq!(plan.schema.as_ref(), &expected);
         let expected_stats = if with_stats {
             vec![proto_plan::StatsAgg {
                 name: "row_count".into(),
