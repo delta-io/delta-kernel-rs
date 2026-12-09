@@ -167,6 +167,7 @@ impl<T: TransactionType, MODE: ExecutionMode> TransactionBuilder<T, MODE> {
     /// Returns the updated builder. Consecutive calls replace the previous row. Kernel-owned
     /// fields and dedicated parameter or metric maps take precedence over same-named fields in
     /// this row. Build rejects `commit_info` if it does not contain exactly one row.
+    /// Declarative transactions accept commit info through `commit_info_ref` instead.
     pub fn with_commit_info(
         mut self,
         commit_info: Box<dyn EngineData>,

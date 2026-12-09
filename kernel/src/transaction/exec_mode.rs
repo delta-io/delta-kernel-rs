@@ -48,6 +48,7 @@ pub struct Imperative {
 pub struct Declarative {
     pub(super) add_files: Vec<RelationRef>,
     pub(super) remove_files: Vec<RelationRef>,
+    pub(super) commit_info: Option<RelationRef>,
     // Each pair holds the new DV descriptors and the existing scan files to match against.
     pub(super) dv_updates: Vec<(RelationRef, RelationRef)>,
 }

@@ -5,7 +5,7 @@ use super::{Imperative, Transaction};
 use crate::actions::{COMMIT_INFO_NAME, CommitInfo, LOG_COMMIT_INFO_SCHEMA};
 use crate::engine_data::{GetData, MapItem, RowVisitor, TypedGetData as _};
 use crate::expressions::{MapData, Scalar, lit, null_lit};
-use crate::schema::{ColumnName, MapType, ToSchema, column_name, schema_ref};
+use crate::schema::{ColumnName, MapType, SchemaRef, ToSchema, column_name, schema_ref};
 use crate::struct_patch::ProjectionStructPatchBuilder;
 use crate::utils::require;
 use crate::{
@@ -72,7 +72,7 @@ fn commit_info_literal_exprs(
     if literal_exprs.len() != expected_expr_len {
         return Err(KernelError::Generic(format!(
             "expect the commit_info_literal_exprs return {expected_expr_len} expressions, but only get {} expressions. \
-            If CommitInfo field was added/removed, please update Expression::Literal in this function and update the with_commit_info doc comment",
+            If CommitInfo field was added/removed, please update Expression::Literal in this function and the commit info API documentation",
             literal_exprs.len()
         )));
     }
@@ -102,52 +102,15 @@ impl<STATE> Transaction<STATE, Imperative> {
     ) -> KernelResult<Box<dyn EngineData>> {
         match &self.engine_commit_info {
             Some((engine_commit_info, engine_commit_info_schema)) => {
-                require!(
-                    engine_commit_info.len() == 1,
-                    KernelError::invalid_transaction_state(
-                        "Connector commit info must contain exactly one row",
-                    )
-                );
-                let kernel_schema = CommitInfo::to_schema();
+                require_single_commit_info_row(engine_commit_info.len())?;
                 let mut commit_info = kernel_commit_info;
-                if engine_commit_info_schema.contains("tags") {
-                    let mut visitor = CommitInfoTagsVisitor::default();
-                    visitor.visit_rows_of(engine_commit_info.as_ref())?;
-                    commit_info.merge_tags(visitor.tags);
-                }
-
-                // Step 1: Build literal expressions for each CommitInfo field.
-                let literal_exprs = commit_info_literal_exprs(commit_info)?;
-
-                // Step 2: Build the output schema and expression patch together. Engine fields
-                // pass through first, overlapping kernel fields are replaced in place, and
-                // kernel-only fields are appended after the last engine field.
-                let mut patch = ProjectionStructPatchBuilder::new(engine_commit_info_schema);
-                for (field_name, expr_ref) in &literal_exprs {
-                    let field = kernel_schema.field(*field_name).ok_or_else(|| {
-                        KernelError::internal_error(format!(
-                            "CommitInfo schema is missing field '{field_name}'"
-                        ))
-                    })?;
-                    if engine_commit_info_schema.contains(*field_name) {
-                        patch = patch.replace(*field_name, field.clone(), expr_ref.clone());
-                    }
-                }
-                for (field_name, expr_ref) in &literal_exprs {
-                    let field = kernel_schema.field(*field_name).ok_or_else(|| {
-                        KernelError::internal_error(format!(
-                            "CommitInfo schema is missing field '{field_name}'"
-                        ))
-                    })?;
-                    if !engine_commit_info_schema.contains(*field_name) {
-                        patch = patch.append(field.clone(), expr_ref.clone());
-                    }
-                }
-                let (output_schema, patch) = patch.build()?;
-
-                // Step 3: Wrap the patch in a struct expression so the output matches the
-                // Delta log action format `{ "commitInfo": { merged fields... } }`, consistent
-                // with the None branch which uses `LOG_COMMIT_INFO_SCHEMA`.
+                merge_engine_tags(
+                    &mut commit_info,
+                    engine_commit_info.as_ref(),
+                    engine_commit_info_schema,
+                )?;
+                let (output_schema, patch) =
+                    commit_info_patch(engine_commit_info_schema, commit_info)?;
                 let wrapped_expr = Expression::struct_from([patch]);
                 let wrapped_schema = schema_ref! { nullable COMMIT_INFO_NAME: (output_schema) };
                 let evaluator = engine.evaluation_handler().new_expression_evaluator(
@@ -160,6 +123,59 @@ impl<STATE> Transaction<STATE, Imperative> {
             None => create_row(engine, LOG_COMMIT_INFO_SCHEMA.clone(), kernel_commit_info),
         }
     }
+}
+
+pub(super) fn require_single_commit_info_row(row_count: usize) -> KernelResult<()> {
+    require!(
+        row_count == 1,
+        KernelError::invalid_transaction_state(
+            "Connector commit info must contain exactly one row"
+        )
+    );
+    Ok(())
+}
+
+pub(super) fn merge_engine_tags(
+    commit_info: &mut CommitInfo,
+    data: &dyn EngineData,
+    schema: &SchemaRef,
+) -> KernelResult<()> {
+    if schema.contains("tags") {
+        let mut visitor = CommitInfoTagsVisitor::default();
+        visitor.visit_rows_of(data)?;
+        commit_info.merge_tags(visitor.tags);
+    }
+    Ok(())
+}
+
+pub(super) fn commit_info_patch(
+    engine_schema: &SchemaRef,
+    commit_info: CommitInfo,
+) -> KernelResult<(SchemaRef, ExpressionRef)> {
+    let kernel_schema = CommitInfo::to_schema();
+    let literal_exprs = commit_info_literal_exprs(commit_info)?;
+    let mut patch = ProjectionStructPatchBuilder::new(engine_schema);
+    for (field_name, expr_ref) in &literal_exprs {
+        let field = kernel_schema.field(*field_name).ok_or_else(|| {
+            KernelError::internal_error(format!(
+                "CommitInfo schema is missing field '{field_name}'"
+            ))
+        })?;
+        if engine_schema.contains(*field_name) {
+            patch = patch.replace(*field_name, field.clone(), expr_ref.clone());
+        }
+    }
+    for (field_name, expr_ref) in &literal_exprs {
+        let field = kernel_schema.field(*field_name).ok_or_else(|| {
+            KernelError::internal_error(format!(
+                "CommitInfo schema is missing field '{field_name}'"
+            ))
+        })?;
+        if !engine_schema.contains(*field_name) {
+            patch = patch.append(field.clone(), expr_ref.clone());
+        }
+    }
+    patch.build()
 }
 
 #[derive(Default)]

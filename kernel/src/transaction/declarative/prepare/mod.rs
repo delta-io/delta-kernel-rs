@@ -8,16 +8,20 @@ use std::sync::Arc;
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
 use crate::actions::{
-    ADD_NAME, ADD_SCHEMA, COMMIT_INFO_NAME, DOMAIN_METADATA_NAME, DomainMetadata, METADATA_NAME,
-    NUM_RECORDS, PROTOCOL_NAME, REMOVE_NAME, SET_TRANSACTION_NAME, get_commit_schema,
+    ADD_NAME, ADD_SCHEMA, COMMIT_INFO_NAME, CommitInfo, DOMAIN_METADATA_NAME, DomainMetadata,
+    METADATA_NAME, NUM_RECORDS, PROTOCOL_NAME, REMOVE_NAME, SET_TRANSACTION_NAME,
+    get_commit_schema,
 };
 use crate::expressions::{Expression, Scalar, UnaryExpressionOp, col, column_name, lit, null_lit};
 use crate::plans::ir::nodes::Agg;
 use crate::plans::{PlanBuilder, PlanExecutorExt, RelationRef, ScopedPlanExecutor};
 use crate::row_tracking::{ROW_TRACKING_INITIAL_HIGH_WATER_MARK, RowTrackingDomainMetadata};
 use crate::scan::log_replay::STATS_PARSED_NAME;
-use crate::schema::{DataType, schema_ref};
+use crate::schema::{DataType, SchemaRef, SchemaStructPatchBuilder, StructField, schema_ref};
 use crate::transaction::actions::build_remove_action_projection;
+use crate::transaction::commit_info::{
+    commit_info_patch, merge_engine_tags, require_single_commit_info_row,
+};
 use crate::transaction::{Declarative, NonfileCommitActions, Transaction};
 use crate::{Engine, KernelError, KernelResult, Version, version_as_i64};
 
@@ -45,7 +49,7 @@ impl<S> Transaction<S, Declarative> {
         }
         if self.engine_commit_info.is_some() {
             return Err(KernelError::unsupported(
-                "EngineData commit info in declarative transactions",
+                "EngineData commit info from the transaction builder in declarative transactions",
             ));
         }
 
@@ -95,17 +99,60 @@ impl<S> Transaction<S, Declarative> {
         }
 
         // UnionAll can reorder rows, so keep CommitInfo in its own relation to be written first.
-        let other_actions = PlanBuilder::union_all(action_plans)?.build_opt()?;
-        let commit_info =
-            actions_as_values(COMMIT_INFO_NAME, [nonfile.kernel_commit_info.clone()])?.build()?;
-        let mut actions = vec![executor.execute_and_retain(COMMIT_INFO_NAME, commit_info)?];
-        if let Some(plan) = other_actions {
+        let mut other_actions = PlanBuilder::union_all(action_plans)?;
+        let (commit_info, action_schema) = self.prepare_commit_info(executor, nonfile)?;
+        if self.staged_data_changes.commit_info.is_some() {
+            let columns = action_schema.fields().map(|field| {
+                if field.name() == COMMIT_INFO_NAME {
+                    null_lit(field.data_type().clone())
+                } else {
+                    Expression::column([field.name().as_str()])
+                }
+            });
+            other_actions =
+                other_actions.project(Expression::struct_from(columns), action_schema)?;
+        }
+        let mut actions =
+            vec![executor.execute_and_retain(COMMIT_INFO_NAME, commit_info.build()?)?];
+        if let Some(plan) = other_actions.build_opt()? {
             actions.push(executor.execute_and_retain("commit_actions", plan)?);
         }
         Ok(CommitBatches {
             actions,
             domain_metadata_changes,
         })
+    }
+
+    fn prepare_commit_info(
+        &self,
+        executor: &dyn ScopedPlanExecutor,
+        nonfile: &NonfileCommitActions,
+    ) -> KernelResult<(PlanBuilder, SchemaRef)> {
+        let Some(relation) = &self.staged_data_changes.commit_info else {
+            let plan = actions_as_values(COMMIT_INFO_NAME, [nonfile.kernel_commit_info.clone()])?;
+            return Ok((plan, get_commit_schema().clone()));
+        };
+        let mut commit_info = nonfile.kernel_commit_info.clone();
+        read_commit_info_tags(executor, relation, &mut commit_info)?;
+        let (info_schema, patch) = commit_info_patch(relation.schema(), commit_info)?;
+        let action_schema = Arc::new(
+            SchemaStructPatchBuilder::new()
+                .replace(
+                    COMMIT_INFO_NAME,
+                    StructField::nullable(COMMIT_INFO_NAME, info_schema),
+                )
+                .build(get_commit_schema())?,
+        );
+        let columns = action_schema.fields().map(|field| {
+            if field.name() == COMMIT_INFO_NAME {
+                patch.clone()
+            } else {
+                Arc::new(null_lit(field.data_type().clone()))
+            }
+        });
+        let plan = PlanBuilder::relation_source(relation.clone())
+            .project(Expression::struct_from(columns), action_schema.clone())?;
+        Ok((plan, action_schema))
     }
 
     fn prepare_row_tracking(
@@ -146,6 +193,40 @@ impl<S> Transaction<S, Declarative> {
             watermark: RowTrackingDomainMetadata::new(new_watermark),
         }))
     }
+}
+
+fn read_commit_info_tags(
+    executor: &dyn ScopedPlanExecutor,
+    relation: &RelationRef,
+    commit_info: &mut CommitInfo,
+) -> KernelResult<()> {
+    let source = PlanBuilder::relation_source(relation.clone());
+    let has_tags = relation.schema().contains("tags");
+    let plan = if has_tags {
+        let schema = schema_ref! {
+            ..(relation.schema().fields().filter(|field| field.name() == "tags")),
+        };
+        source.project(Expression::struct_from([col!("tags")]), schema)?
+    } else {
+        source.project(
+            Expression::struct_from([lit(1_i64)]),
+            schema_ref! { not_null "row": LONG },
+        )?
+    };
+    let mut row_count = 0usize;
+    let mut single_row = None;
+    for batch in executor.execute_plan(plan.build()?)?.into_data()? {
+        let batch = batch?;
+        row_count = row_count.saturating_add(batch.len());
+        if has_tags && batch.len() == 1 && row_count == 1 {
+            single_row = Some(batch);
+        }
+    }
+    require_single_commit_info_row(row_count)?;
+    if let Some(batch) = single_row {
+        merge_engine_tags(commit_info, batch.as_ref(), relation.schema())?;
+    }
+    Ok(())
 }
 
 // Converts scalar actions (with the given field name) into a Values plan
