@@ -1,15 +1,16 @@
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::StatusCode;
+use serde::Deserialize;
 use tracing::instrument;
 use unity_catalog_delta_client_api::{
     CatalogConfig, CommitReport, CreateStagingTableRequest, CreateStagingTableResponse,
-    CreateTableRequest, CredentialsResponse, LoadTableClient, LoadTableResponse, MetricsReport,
-    Operation, ReportMetricsRequest, TableIdentifier,
+    CreateTableRequest, CredentialsResponse, LoadTableResponse, MetricsReport, Operation,
+    ReportMetricsRequest, TableIdentifier, UpdateTableClient, UpdateTableRequest,
 };
 use url::Url;
 
 use crate::config::ClientConfig;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::http::{
     build_http_client, execute_with_retry, execute_without_retry, handle_empty_response,
     handle_response,
@@ -34,12 +35,8 @@ fn table_path(catalog: &str, schema: &str, table: &str) -> String {
 
 /// Connector-facing HTTP client for the Unity Catalog Delta-Tables API.
 ///
-/// A connector calls this directly for the read and setup path: loading a table, vending storage
-/// credentials, the config handshake, table and staging-table creation, and metrics reporting.
-/// Cheap to clone.
-///
-/// Committing a new version is a separate path: it goes through the `UpdateTableClient` trait
-/// (implemented by `UCUpdateTableRestClient`), which the kernel committer drives.
+/// Loads and creates tables, vends storage credentials, and implements [`UpdateTableClient`] for
+/// ratification requests. Clones share the underlying HTTP connection pool.
 #[derive(Debug, Clone)]
 pub struct UCDeltaTableClient {
     http_client: reqwest::Client,
@@ -206,14 +203,50 @@ impl UCDeltaTableClient {
     }
 }
 
-impl LoadTableClient for UCDeltaTableClient {
-    async fn load_table(
+impl UpdateTableClient for UCDeltaTableClient {
+    #[instrument(skip(self))]
+    async fn update_table(
         &self,
         target: &TableIdentifier,
-        _expected_table_uuid: &str,
-    ) -> unity_catalog_delta_client_api::Result<LoadTableResponse> {
-        self.load_table(&target.catalog, &target.schema, &target.table)
-            .await
-            .map_err(Into::into)
+        request: UpdateTableRequest,
+    ) -> unity_catalog_delta_client_api::Result<()> {
+        let result: crate::error::Result<()> = async {
+            let path = format!(
+                "delta/v1/catalogs/{}/schemas/{}/tables/{}",
+                target.catalog, target.schema, target.table
+            );
+            let url = self.base_url.join(&path)?;
+
+            // Single attempt. UC rejects a resubmit of an already-ratified version with a version
+            // conflict. Retries belong in the transaction layer.
+            let response = self.http_client.post(url).json(&request).send().await?;
+            handle_empty_response(response).await
+        }
+        .await;
+        result.map_err(|error| match &error {
+            // The update-table API uses HTTP 429 ResourceExhaustedException for a full
+            // unpublished-commit queue; ordinary throttling uses TooManyRequestsException.
+            // https://github.com/unitycatalog/unitycatalog/blob/main/api/delta.yaml
+            Error::HttpStatusError { status, message }
+                if *status == StatusCode::TOO_MANY_REQUESTS.as_u16()
+                    && serde_json::from_str::<DeltaErrorResponse>(message).is_ok_and(|body| {
+                        body.error.error_type == "ResourceExhaustedException"
+                    }) =>
+            {
+                unity_catalog_delta_client_api::Error::MaxUnpublishedCommitsExceeded(None)
+            }
+            _ => error.into(),
+        })
     }
+}
+
+#[derive(Deserialize)]
+struct DeltaErrorResponse {
+    error: DeltaError,
+}
+
+#[derive(Deserialize)]
+struct DeltaError {
+    #[serde(rename = "type")]
+    error_type: String,
 }

@@ -16,32 +16,27 @@ Before reading this page, make sure you understand the generic
 > `unity-catalog-delta-rest-client` crates. All code examples use
 > `rust,ignore` because they require these external crates.
 
-## Set up clients and resolve the table
+## Set up the client and resolve the table
 
-Use `UCDeltaTableClient` to load the table and fetch read-write credentials. Combine it with
-`UCUpdateTableRestClient` in a `UCClientAdapter` for the committer. The example configures both
-clients from the same `ClientConfig`.
+Use `UCDeltaTableClient` to load the table, fetch read-write credentials, and send ratification
+requests. Pass the same client to `UCCommitter`.
 
 ```rust,ignore
 use std::sync::Arc;
 use unity_catalog_delta_client_api::Operation;
-use unity_catalog_delta_rest_client::{ClientConfig, UCDeltaTableClient, UCClientAdapter, UCUpdateTableRestClient};
+use unity_catalog_delta_rest_client::{ClientConfig, UCDeltaTableClient};
 
 let config = ClientConfig::build("my-workspace.cloud.databricks.com", token).with_additional_user_agent([("MyConnector", "1.0")]).build()?;
-let uc_client = UCDeltaTableClient::new(config.clone())?;
-let uc_table_client = Arc::new(UCClientAdapter::with_clients(
-    uc_client.clone(),
-    UCUpdateTableRestClient::new(config)?,
-));
+let uc_table_client = Arc::new(UCDeltaTableClient::new(config)?);
 
 // Load the table: metadata + inline log tail
-let resp = uc_client
+let resp = uc_table_client
     .load_table("my_catalog", "my_schema", "my_table")
     .await?;
 let table_uri = url::Url::parse(&resp.metadata.location)?;
 
 // Fetch read-write credentials for the table's cloud storage
-let creds = uc_client
+let creds = uc_table_client
     .get_table_credentials("my_catalog", "my_schema", "my_table", Operation::ReadWrite)
     .await?;
 ```
@@ -237,7 +232,7 @@ let report = CommitReport {
 };
 
 // table_id comes from the load_table response (metadata.table_uuid).
-if let Err(e) = uc_client
+if let Err(e) = uc_table_client
     .report_metrics("my_catalog", "my_schema", "my_table", &table_id, report)
     .await
 {
@@ -263,23 +258,19 @@ use std::sync::Arc;
 use delta_kernel::transaction::{CommitResult, UpdateTableOperation};
 use delta_kernel_unity_catalog::{snapshot_builder_from_load_table, UCCommitter};
 use unity_catalog_delta_client_api::{Operation, TableIdentifier};
-use unity_catalog_delta_rest_client::{ClientConfig, UCDeltaTableClient, UCClientAdapter, UCUpdateTableRestClient};
+use unity_catalog_delta_rest_client::{ClientConfig, UCDeltaTableClient};
 
 // 1. Set up clients
 let config = ClientConfig::build("my-workspace.cloud.databricks.com", token).with_additional_user_agent([("MyConnector", "1.0")]).build()?;
-let uc_client = UCDeltaTableClient::new(config.clone())?;
-let uc_table_client = Arc::new(UCClientAdapter::with_clients(
-    uc_client.clone(),
-    UCUpdateTableRestClient::new(config)?,
-));
+let uc_table_client = Arc::new(UCDeltaTableClient::new(config)?);
 
 // 2. Load the table and fetch read-write credentials
-let resp = uc_client
+let resp = uc_table_client
     .load_table("my_catalog", "my_schema", "my_table")
     .await?;
 let table_uri = url::Url::parse(&resp.metadata.location)?;
 let table_id = resp.metadata.table_uuid.clone();
-let creds = uc_client
+let creds = uc_table_client
     .get_table_credentials("my_catalog", "my_schema", "my_table", Operation::ReadWrite)
     .await?;
 

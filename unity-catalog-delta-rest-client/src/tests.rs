@@ -1,4 +1,10 @@
-use unity_catalog_delta_client_api::{CreateStagingTableRequest, Operation};
+use std::time::Duration;
+
+use rstest::rstest;
+use unity_catalog_delta_client_api::{
+    Commit, CreateStagingTableRequest, DeltaTableUpdate, Error as ApiError, Operation,
+    TableIdentifier, UpdateTableClient, UpdateTableRequest,
+};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -42,4 +48,125 @@ async fn create_staging_table_preserves_resource_exhaustion_error() {
         error,
         Error::HttpStatusError { status: 429, message } if message == body
     ));
+}
+
+#[tokio::test]
+async fn update_table_reports_full_commit_queue() {
+    let error = update_table_error(
+        429,
+        r#"{"error":{"type":"ResourceExhaustedException","code":429,"message":"Full"}}"#,
+    )
+    .await;
+
+    assert!(matches!(
+        error,
+        ApiError::MaxUnpublishedCommitsExceeded(None)
+    ));
+}
+
+#[rstest]
+#[case::rate_limit(
+    429,
+    r#"{"error":{"type":"TooManyRequestsException","code":429,"message":"Slow down"}}"#
+)]
+#[case::unknown_type(429, r#"{"error":{"type":"UnknownException"}}"#)]
+#[case::missing_type(429, r#"{"error":{"message":"ResourceExhaustedException"}}"#)]
+#[case::invalid_type(429, r#"{"error":{"type":429}}"#)]
+#[case::non_json(429, "Too many requests")]
+#[case::malformed_json(429, "{\"error\":")]
+#[case::wrong_status(400, r#"{"error":{"type":"ResourceExhaustedException"}}"#)]
+#[tokio::test]
+async fn update_table_preserves_unrecognized_error(#[case] status: u16, #[case] body: &str) {
+    let error = update_table_error(status, body).await;
+
+    assert!(matches!(
+        error,
+        ApiError::Generic(message) if message == format!("HTTP error (status {status}): {body}")
+    ));
+}
+
+#[rstest]
+#[tokio::test]
+async fn table_loads_retry_but_ratification_requests_do_not(
+    #[values(false, true)] use_existing_http_client: bool,
+) {
+    let server = MockServer::start().await;
+    let table_path = "/api/2.1/unity-catalog/delta/v1/catalogs/main/schemas/default/tables/table";
+    Mock::given(method("GET"))
+        .and(path(table_path))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(table_path))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let config = ClientConfig::build(server.uri(), "test-token")
+        .with_max_retries(1)
+        .with_retry_delays(Duration::ZERO, Duration::ZERO)
+        .build()
+        .unwrap();
+    let client = if use_existing_http_client {
+        UCDeltaTableClient::with_http_client(reqwest::Client::new(), config)
+    } else {
+        UCDeltaTableClient::new(config).unwrap()
+    };
+
+    let load_error = client
+        .load_table("main", "default", "table")
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        load_error,
+        Error::HttpStatusError { status: 503, .. }
+    ));
+
+    let request = UpdateTableRequest::new(
+        vec![],
+        vec![DeltaTableUpdate::AddCommit {
+            commit: Commit::new(1, 100, "commit.json", 10, 100),
+        }],
+    )
+    .unwrap();
+    let update_error = client
+        .update_table(&TableIdentifier::new("main", "default", "table"), request)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        update_error,
+        ApiError::Generic(message) if message == "HTTP error (status 503): "
+    ));
+}
+
+async fn update_table_error(status: u16, body: &str) -> ApiError {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(
+            "/api/2.1/unity-catalog/delta/v1/catalogs/main/schemas/default/tables/table",
+        ))
+        .respond_with(ResponseTemplate::new(status).set_body_string(body))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let config = ClientConfig::build(server.uri(), "test-token")
+        .build()
+        .unwrap();
+    let client = UCDeltaTableClient::new(config).unwrap();
+    let request = UpdateTableRequest::new(
+        vec![],
+        vec![DeltaTableUpdate::AddCommit {
+            commit: Commit::new(1, 100, "commit.json", 10, 100),
+        }],
+    )
+    .unwrap();
+
+    client
+        .update_table(&TableIdentifier::new("main", "default", "table"), request)
+        .await
+        .unwrap_err()
 }

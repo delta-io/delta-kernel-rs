@@ -14,8 +14,8 @@ use delta_kernel::{
 };
 use tracing::{debug, info};
 use unity_catalog_delta_client_api::{
-    Commit, DeltaTableRequirement, DeltaTableUpdate, LoadTableClient, TableIdentifier,
-    UpdateTableClient, UpdateTableRequest,
+    Commit, DeltaTableRequirement, DeltaTableUpdate, TableIdentifier, UpdateTableClient,
+    UpdateTableRequest,
 };
 
 use crate::constants::{
@@ -36,9 +36,6 @@ macro_rules! require {
 /// A [UCCommitter] is a Unity Catalog [`Committer`] implementation for committing to a specific
 /// delta table in UC.
 ///
-/// The client implements both [`LoadTableClient`] and [`UpdateTableClient`] for table loads and
-/// ratification requests.
-///
 /// Version 0 (table creation) writes the published commit directly to the delta log.
 ///
 /// For version >= 1, the committer writes a staged commit and calls the UC `update_table` API
@@ -50,18 +47,22 @@ macro_rules! require {
 /// but must ensure that the multi-threaded runtime is used. This applies to both `commit` and
 /// `commit_declarative`.
 #[derive(Debug, Clone)]
-pub struct UCCommitter<C: LoadTableClient + UpdateTableClient> {
-    table_client: Arc<C>,
+pub struct UCCommitter<C: UpdateTableClient> {
+    update_table_client: Arc<C>,
     table_id: String,
     table: TableIdentifier,
 }
 
-impl<C: LoadTableClient + UpdateTableClient> UCCommitter<C> {
+impl<C: UpdateTableClient> UCCommitter<C> {
     /// Build a committer that issues commits for the UC-managed table `table` via
-    /// `table_client`.
-    pub fn new(table_client: Arc<C>, table_id: impl Into<String>, table: TableIdentifier) -> Self {
+    /// `update_table_client`.
+    pub fn new(
+        update_table_client: Arc<C>,
+        table_id: impl Into<String>,
+        table: TableIdentifier,
+    ) -> Self {
         UCCommitter {
-            table_client,
+            update_table_client,
             table_id: table_id.into(),
             table,
         }
@@ -219,9 +220,11 @@ impl<C: LoadTableClient + UpdateTableClient> UCCommitter<C> {
         // fine). So we let it run and catch the panic.
         let result = catch_unwind(AssertUnwindSafe(|| {
             tokio::task::block_in_place(|| {
-                handle.block_on(
-                    async move { self.table_client.update_table(&target, update_req).await },
-                )
+                handle.block_on(async move {
+                    self.update_table_client
+                        .update_table(&target, update_req)
+                        .await
+                })
             })
         }))
         .map_err(|panic| {
@@ -245,7 +248,7 @@ impl<C: LoadTableClient + UpdateTableClient> UCCommitter<C> {
     }
 }
 
-impl<C: LoadTableClient + UpdateTableClient + 'static> Committer for UCCommitter<C> {
+impl<C: UpdateTableClient + 'static> Committer for UCCommitter<C> {
     /// Commit the given `actions` to the delta table in UC.
     ///
     /// For version 0 (table creation), the committer writes `000.json` directly to the published
@@ -362,18 +365,6 @@ mod tests {
         requests: Mutex<Vec<UpdateTableRequest>>,
     }
 
-    impl LoadTableClient for MockUpdateTableClient {
-        async fn load_table(
-            &self,
-            _: &TableIdentifier,
-            _: &str,
-        ) -> Result<unity_catalog_delta_client_api::LoadTableResponse> {
-            Err(unity_catalog_delta_client_api::Error::UnsupportedOperation(
-                "Table loads unavailable".into(),
-            ))
-        }
-    }
-
     impl UpdateTableClient for MockUpdateTableClient {
         async fn update_table(
             &self,
@@ -421,7 +412,7 @@ mod tests {
         Declarative,
     }
 
-    fn commit_with_style<C: LoadTableClient + UpdateTableClient + 'static>(
+    fn commit_with_style<C: UpdateTableClient + 'static>(
         committer: &UCCommitter<C>,
         engine: &dyn Engine,
         style: CommitStyle,
@@ -430,7 +421,7 @@ mod tests {
         commit_with_values(committer, engine, style, commit_metadata, &["value"])
     }
 
-    fn commit_with_values<C: LoadTableClient + UpdateTableClient + 'static>(
+    fn commit_with_values<C: UpdateTableClient + 'static>(
         committer: &UCCommitter<C>,
         engine: &dyn Engine,
         style: CommitStyle,
@@ -515,7 +506,14 @@ mod tests {
                 panic!("expected Committed for version 0, got Conflict")
             }
         }
-        assert!(committer.table_client.requests.lock().unwrap().is_empty());
+        assert!(
+            committer
+                .update_table_client
+                .requests
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[rstest]
@@ -554,7 +552,7 @@ mod tests {
                 .len()
         );
 
-        let requests = committer.table_client.requests.lock().unwrap();
+        let requests = committer.update_table_client.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
         let request = &requests[0];
         assert_eq!(request.table_uuid(), Some("test-table-id"));

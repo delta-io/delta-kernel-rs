@@ -70,10 +70,10 @@ use delta_kernel::transaction::create_table::create_table;
 use delta_kernel::transaction::CommitResult;
 use delta_kernel_unity_catalog::UCCommitter;
 use unity_catalog_delta_client_api::{Operation, TableIdentifier};
-use unity_catalog_delta_rest_client::{ClientConfig, UCClientAdapter};
+use unity_catalog_delta_rest_client::{ClientConfig, UCDeltaTableClient};
 
 let config = ClientConfig::build(&endpoint, &token).with_additional_user_agent([("MyConnector", "1.0")]).build()?;
-let uc_table_client = Arc::new(UCClientAdapter::new(config)?);
+let uc_table_client = Arc::new(UCDeltaTableClient::new(config)?);
 
 // Build the engine over the staging storage location using the staging credentials
 // (`staging_info.storage_credentials`). `build_engine_with_credentials` is a connector-owned
