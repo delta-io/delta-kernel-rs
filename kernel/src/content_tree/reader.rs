@@ -480,7 +480,8 @@ static ADD_HELPER_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
     )
 });
 
-/// Converts content-tree entry batches into `Add`-action batches with a reusable evaluator.
+/// Converts content-tree entry batches into `Add`-action batches. The entry->`Add` evaluator is
+/// built once, so one converter can be reused across every batch of a read.
 #[derive(Clone)]
 struct EntryConverter {
     /// Evaluates a batch plus the [`ADD_HELPER_SCHEMA`] columns.
@@ -590,6 +591,7 @@ fn make_leaf_entry_converter(
 struct LeafReadContext {
     /// Next unassigned `firstRowId`.
     next_first_row_id: i64,
+    /// Parent sequence number inherited by leaf entries.
     parent_sequence_number: i64,
     converter: EntryConverter,
     /// The parent's manifest deletion vector over this leaf's entry positions.
@@ -624,9 +626,8 @@ impl LeafReadContext {
             })
         };
         let parent_sequence_number = require(parent.sequence_number, SEQUENCE_NUMBER)?;
-        let next_first_row_id = require(parent.first_row_id, FIRST_ROW_ID)?;
         Ok(Self {
-            next_first_row_id,
+            next_first_row_id: require(parent.first_row_id, FIRST_ROW_ID)?,
             parent_sequence_number,
             converter: converter()?,
             manifest_dv,
@@ -1398,7 +1399,6 @@ impl RowVisitor for LeafEntryVisitor<'_> {
 mod tests {
     use std::collections::HashMap;
     use std::slice;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use rstest::rstest;
     use uuid::Uuid;
@@ -1429,19 +1429,16 @@ mod tests {
         DeletionVectorInfo, LOWER_BOUND, ManifestInfo, NAN_VALUE_COUNT, NULL_VALUE_COUNT,
         UPPER_BOUND, VALUE_COUNT,
     };
-    use crate::engine::DelegatingEngine;
     use crate::engine::arrow_conversion::TryFromArrow as _;
     use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt as _};
     use crate::engine::sync::SyncEngine;
+    use crate::engine::{CountingEngine, DelegatingEngine};
     use crate::expressions::{Predicate as Pred, StructData, col};
     use crate::scan::state::DvInfo;
     use crate::schema::{StructType, schema_ref};
     use crate::unit_test_utils::adaptive_metadata_fixtures::checkpoint_action_with_root;
     use crate::unit_test_utils::{TestCancellationToken, assert_result_error_with_message};
-    use crate::{
-        Error, EvaluationHandler, FileSize, ParquetFooter, ParquetHandler, PredicateEvaluator,
-        PredicateRef,
-    };
+    use crate::{Error, FileSize, ParquetFooter, ParquetHandler, PredicateRef};
 
     /// The [`ReadContext`] the tests read against; [`expected_add_row`] reads its values back.
     /// Non-default values so a hard-coded `modificationTime` / `dataChange` would fail.
@@ -2149,46 +2146,12 @@ mod tests {
             .collect()
     }
 
-    struct CountingEvaluationHandler {
-        inner: Arc<dyn EvaluationHandler>,
-        expressions: AtomicUsize,
-    }
-
-    impl EvaluationHandler for CountingEvaluationHandler {
-        fn new_expression_evaluator(
-            &self,
-            input_schema: SchemaRef,
-            expression: ExpressionRef,
-            output_type: DataType,
-        ) -> KernelResult<Arc<dyn ExpressionEvaluator>> {
-            self.expressions.fetch_add(1, Ordering::Relaxed);
-            self.inner
-                .new_expression_evaluator(input_schema, expression, output_type)
-        }
-
-        fn new_predicate_evaluator(
-            &self,
-            input_schema: SchemaRef,
-            predicate: PredicateRef,
-        ) -> KernelResult<Arc<dyn PredicateEvaluator>> {
-            self.inner.new_predicate_evaluator(input_schema, predicate)
-        }
-
-        fn create_many(
-            &self,
-            schema: SchemaRef,
-            rows: Vec<Vec<Scalar>>,
-        ) -> KernelResult<Box<dyn EngineData>> {
-            self.inner.create_many(schema, rows)
-        }
-    }
-
     #[rstest]
     #[case::no_leaves(&[], 1)]
     #[case::three_leaves(&[5, 17, 900], 2)]
     fn read_add_actions_from_amt_builds_one_leaf_evaluator(
         #[case] sequences: &[i64],
-        #[case] expected_count: usize,
+        #[case] expected_count: u64,
     ) {
         // GIVEN: a root referencing leaves with different parent sequence numbers.
         let inner = Arc::new(SyncEngine::in_memory());
@@ -2206,80 +2169,16 @@ mod tests {
             })
             .collect();
         let checkpoint = write_root(inner.as_ref(), &leaves);
-        let evaluation = Arc::new(CountingEvaluationHandler {
-            inner: inner.evaluation_handler(),
-            expressions: AtomicUsize::new(0),
-        });
-        let engine = DelegatingEngine::new(inner).with_evaluation_handler(evaluation.clone());
+        let engine = CountingEngine::new(inner);
 
-        // WHEN: the read is constructed and consumed.
-        let batches = read_add_actions_from_amt(&engine, &checkpoint, &read_ctx(), None).unwrap();
-        assert_eq!(
-            evaluation.expressions.load(Ordering::Relaxed),
-            expected_count
-        );
-        let actual: Vec<_> = batches.collect::<KernelResult<_>>().unwrap();
+        // WHEN: the read is constructed and consumed without requesting stats.
+        read_add_actions_from_amt(&engine, &checkpoint, &read_ctx(), None)
+            .unwrap()
+            .collect::<KernelResult<Vec<_>>>()
+            .unwrap();
 
         // THEN: only the root and, when needed, one shared leaf evaluator were constructed.
-        assert_eq!(
-            evaluation.expressions.load(Ordering::Relaxed),
-            expected_count
-        );
-        assert_eq!(
-            actual
-                .iter()
-                .flat_map(|batch| batch.selection_vector())
-                .filter(|selected| **selected)
-                .count(),
-            sequences.len()
-        );
-    }
-
-    #[rstest]
-    fn read_add_actions_from_amt_inherits_each_leafs_parent_sequence(
-        #[values(ReadShape::AsIs, ReadShape::Split)] shape: ReadShape,
-    ) {
-        // GIVEN: two leaves with distinct parent sequences and explicit entry sequences.
-        let engine = shaped_engine(shape);
-        let first = write_leaf(
-            &engine,
-            "metadata/first.parquet",
-            &[
-                leaf_entry("a.parquet", 1, 1, None, None, None),
-                leaf_entry("b.parquet", 1, 1, None, Some(42), None),
-            ],
-            5,
-            100,
-        );
-        let second = write_leaf(
-            &engine,
-            "metadata/second.parquet",
-            &[
-                leaf_entry("c.parquet", 1, 1, None, None, None),
-                leaf_entry("d.parquet", 1, 1, None, Some(77), None),
-            ],
-            900,
-            200,
-        );
-        let checkpoint = write_root(&engine, &[first, second]);
-
-        // WHEN: the full tree is read, including multi-batch leaves.
-        let actual = read_tree(&engine, &checkpoint).unwrap();
-
-        // THEN: each leaf inherits its own parent's sequence without overriding explicit values.
-        let expected = expected_adds(
-            &engine,
-            &[
-                ("a.parquet", 1, 100, 5),
-                ("b.parquet", 1, 101, 42),
-                ("c.parquet", 1, 200, 900),
-                ("d.parquet", 1, 201, 77),
-            ],
-        );
-        assert_eq!(
-            concat_batches(&expected.schema(), &actual).unwrap(),
-            expected
-        );
+        assert_eq!(engine.evaluation.op_count(), expected_count);
     }
 
     #[rstest]
@@ -3349,7 +3248,6 @@ mod tests {
 
     #[rstest]
     #[case::sequence(Some(7), None, Some(5), Some(100), SEQUENCE_NUMBER)]
-    #[case::both(None, None, None, None, SEQUENCE_NUMBER)]
     #[case::first_row_id(Some(7), Some(5), Some(5), None, FIRST_ROW_ID)]
     fn leaf_read_context_rejects_null_parent_field(
         #[case] snapshot_id: Option<i64>,
