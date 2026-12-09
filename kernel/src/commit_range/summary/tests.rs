@@ -626,6 +626,35 @@ async fn column_mapping_reports_a_column_dropped_and_added_back_under_the_same_n
     assert_eq!(summaries[2].schema_changes(), [renamed]);
 }
 
+#[rstest]
+#[case::from_the_first_commit(0)]
+#[case::from_the_violating_commit(1)]
+#[tokio::test]
+async fn commit_that_breaks_a_column_mapping_invariant_fails_and_names_its_version(
+    #[case] start_version: Version,
+) {
+    // GIVEN: a column-mapped table whose version 1 keeps the physical name of `value` but gives
+    // it a new column mapping ID
+    let before = StructType::try_new([mapped_int("id", 1), mapped_int("value", 2)]).unwrap();
+    let after = StructType::try_new([mapped_int("id", 1), stored_as("value", 3, "col-2")]).unwrap();
+    let create = [
+        COLUMN_MAPPING_PROTOCOL_LINE,
+        &column_mapping_metadata_line(&before),
+    ]
+    .join("\n");
+    let commits: &[(Version, &str)] = &[(0, &create), (1, &column_mapping_metadata_line(&after))];
+
+    // WHEN: a range that contains version 1 is summarized
+    let result = summarize_commits(commits, start_version, 1).await;
+
+    // THEN: the summary fails with an error that names version 1
+    assert_result_error_with_message(
+        result,
+        "commit v=1: Field at path 'value' keeps its physical name but changes its column mapping \
+         ID from 2 to 3",
+    );
+}
+
 #[tokio::test]
 async fn in_commit_timestamps_apply_once_the_table_enables_them() {
     // GIVEN: a table that enables in-commit timestamps in version 1
