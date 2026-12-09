@@ -1691,12 +1691,11 @@ async fn missing_checkpoint_recovery_stops_at_the_nearest_complete_checkpoint() 
     files.extend((checkpoint + 1..=tip).map(|i| (i, Commit, CommitSource::Filesystem)));
     let (storage, root) = create_storage(files).await;
     let counted = CountingStorageHandler::new(storage);
-    #[allow(irrefutable_let_patterns)]
-    let HintListing::Listed(LastCheckpointHintListing {
+    let LastCheckpointHintListing {
         files,
         target_version,
         retained_hint,
-    }) = LogSegmentFiles::list_with_checkpoint_hint(
+    } = LogSegmentFiles::list_with_checkpoint_hint(
         LastCheckpointHint {
             version: v,
             ..Default::default()
@@ -1707,10 +1706,7 @@ async fn missing_checkpoint_recovery_stops_at_the_nearest_complete_checkpoint() 
         None,
         &SnapshotLoadMetricContext::for_test(),
     )
-    .unwrap()
-    else {
-        panic!("a conventional hint recovery returns a listed segment");
-    };
+    .unwrap();
     assert!(retained_hint.is_none());
     assert_eq!(target_version, tip);
     assert_eq!(files.checkpoint_parts[0].version, checkpoint);
@@ -1747,12 +1743,11 @@ async fn missing_checkpoint_recovery_stops_at_the_nearest_complete_checkpoint() 
 async fn missing_checkpoint_at_zero_recovers_without_a_backward_window() {
     let (storage, root) = create_storage(vec![(0, Commit, CommitSource::Filesystem)]).await;
     let counted = CountingStorageHandler::new(storage);
-    #[allow(irrefutable_let_patterns)]
-    let HintListing::Listed(LastCheckpointHintListing {
+    let LastCheckpointHintListing {
         files,
         target_version,
         retained_hint,
-    }) = LogSegmentFiles::list_with_checkpoint_hint(
+    } = LogSegmentFiles::list_with_checkpoint_hint(
         LastCheckpointHint {
             version: 0,
             ..Default::default()
@@ -1763,10 +1758,7 @@ async fn missing_checkpoint_at_zero_recovers_without_a_backward_window() {
         None,
         &SnapshotLoadMetricContext::for_test(),
     )
-    .unwrap()
-    else {
-        panic!("a conventional hint recovery returns a listed segment");
-    };
+    .unwrap();
     assert!(retained_hint.is_none());
     assert_eq!(counted.call_count(), 2);
     assert_eq!(target_version, 0);
@@ -1929,9 +1921,7 @@ async fn last_checkpoint_hint_applies_iff_it_names_the_selected_checkpoint(
     )
     .await;
 
-    // Without `adaptive-metadata-in-dev`, `Listed` is the only variant.
-    #[allow(irrefutable_let_patterns)]
-    let HintListing::Listed(listing) = LogSegmentFiles::list_with_checkpoint_hint(
+    let listing = LogSegmentFiles::list_with_checkpoint_hint(
         hint,
         storage.as_ref(),
         &log_root,
@@ -1939,9 +1929,7 @@ async fn last_checkpoint_hint_applies_iff_it_names_the_selected_checkpoint(
         end_version,
         &SnapshotLoadMetricContext::for_test(),
     )
-    .unwrap() else {
-        panic!("a classic hint always bounds the listing");
-    };
+    .unwrap();
     let target_version = listing.target_version;
     let listed = listing.files;
     let hint = listing
@@ -2223,6 +2211,34 @@ fn listing_without_token_is_unchanged() {
     assert_eq!(listed.len(), 5);
 }
 
+#[cfg(feature = "adaptive-metadata-in-dev")]
+#[rstest]
+#[case::negative_root(3, -1, "Delta log version -1 is negative")]
+#[case::negative_manifest(-1, 0, "Delta log version -1 is negative")]
+#[case::future_manifest(6, 2, "commit 5 has a lastManifestCommit that names later commit 6")]
+#[tokio::test]
+async fn invalid_pointer_fails_before_relisting(
+    #[case] version: i64,
+    #[case] content_root_version: i64,
+    #[case] message: &str,
+) {
+    let (storage, root) = create_storage(vec![]).await;
+    let counted = CountingStorageHandler::new(storage);
+    let pointer = LastManifestCommit {
+        version,
+        content_root_version,
+    };
+    let error =
+        LogSegmentFiles::list_from_last_manifest_commit(&counted, &root, vec![], &pointer, 5)
+            .unwrap_err();
+    assert!(matches!(
+        error.without_backtrace(),
+        KernelError::InvalidLogSegment(_)
+    ));
+    assert!(error.to_string().contains(message));
+    assert_eq!(counted.call_count(), 0);
+}
+
 // The commits and compactions an AMT checkpoint action at version 5 covers are dropped, keeping
 // the hinted commit only when it is the manifest commit or the newest listed commit.
 #[cfg(feature = "adaptive-metadata-in-dev")]
@@ -2230,7 +2246,7 @@ fn listing_without_token_is_unchanged() {
 #[case::manifest_commit_after_checkpoint(6, 7, vec![6, 7], vec![6])]
 #[case::manifest_commit_at_checkpoint(5, 7, vec![5, 6, 7], vec![5, 6])]
 #[case::checkpoint_commit_is_newest(6, 5, vec![5], vec![])]
-fn trim_to_latest_checkpoint_drops_covered_files(
+fn drop_commits_covered_by_amt_checkpoint_keeps_required_files(
     #[case] manifest_commit_version: Version,
     #[case] newest_commit: Version,
     #[case] expected_commits: Vec<Version>,
@@ -2251,7 +2267,7 @@ fn trim_to_latest_checkpoint_drops_covered_files(
         ..Default::default()
     };
 
-    files.trim_to_latest_checkpoint(5, manifest_commit_version);
+    files.drop_commits_covered_by_amt_checkpoint(5, manifest_commit_version);
 
     let versions = |paths: &[ParsedLogPath]| paths.iter().map(|p| p.version).collect_vec();
     assert_eq!(versions(&files.ascending_commit_files), expected_commits);

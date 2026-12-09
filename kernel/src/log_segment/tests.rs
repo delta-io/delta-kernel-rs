@@ -49,7 +49,7 @@ use crate::schema::{
 };
 #[cfg(feature = "adaptive-metadata-in-dev")]
 use crate::unit_test_utils::adaptive_metadata_fixtures::{
-    adaptive_metadata_protocol_and_metadata, commit_info_line, minimal_checkpoint_action,
+    adaptive_metadata_protocol_and_metadata, commit_info_line, minimal_checkpoint_action, pointer,
     setup_table, write_manifest_commit, write_manifest_commit_keeping_pm,
 };
 use crate::unit_test_utils::{
@@ -66,15 +66,17 @@ use crate::{
 
 impl LogSegment {
     /// Lets tests supply the hint directly so they can exercise discovery without hint-file I/O.
-    pub(crate) fn for_snapshot_impl(
-        storage: &dyn StorageHandler,
+    pub(super) fn for_snapshot_impl(
+        storage: Arc<dyn StorageHandler>,
         log_root: Url,
         log_tail: Vec<ParsedLogPath>,
         checkpoint_hint: Option<LastCheckpointHint>,
         time_travel_version: Option<Version>,
     ) -> Result<Self> {
+        let engine =
+            DelegatingEngine::new(Arc::new(SyncEngine::new())).with_storage_handler(storage);
         Self::discover_for_snapshot(
-            storage,
+            &engine,
             log_root,
             log_tail,
             checkpoint_hint,
@@ -125,15 +127,6 @@ fn delta_path_for_multipart_checkpoint(version: u64, part_num: u32, num_parts: u
     Path::from(format!("_delta_log/{name}").as_str())
 }
 
-// Builds a log and returns the underlying engine so callers can wrap it in an engine decorator.
-async fn build_log_with_paths_and_checkpoint_impl(
-    paths: &[Path],
-    checkpoint_metadata: Option<&LastCheckpointHint>,
-) -> (Arc<SyncEngine>, Url) {
-    let (store, log_root) = build_store_with_paths_and_checkpoint(paths, checkpoint_metadata).await;
-    (Arc::new(SyncEngine::new_with_store(store)), log_root)
-}
-
 // Utility method to build a log using a list of log paths and an optional checkpoint hint. The
 // LastCheckpointHint is written to `_delta_log/_last_checkpoint`.
 async fn build_log_with_paths_and_checkpoint(
@@ -141,23 +134,15 @@ async fn build_log_with_paths_and_checkpoint(
     checkpoint_metadata: Option<&LastCheckpointHint>,
 ) -> (Arc<dyn StorageHandler>, Url) {
     let (engine, log_root) =
-        build_log_with_paths_and_checkpoint_impl(paths, checkpoint_metadata).await;
+        build_engine_with_paths_and_checkpoint(paths, checkpoint_metadata).await;
     (engine.storage_handler(), log_root)
 }
 
-// Returns the engine over the log for tests that need to wrap it in an engine decorator.
+// Builds a log and returns an engine over it.
 async fn build_engine_with_paths_and_checkpoint(
     paths: &[Path],
     checkpoint_metadata: Option<&LastCheckpointHint>,
 ) -> (SyncEngine, Url) {
-    let (store, log_root) = build_store_with_paths_and_checkpoint(paths, checkpoint_metadata).await;
-    (SyncEngine::new_with_store(store), log_root)
-}
-
-async fn build_store_with_paths_and_checkpoint(
-    paths: &[Path],
-    checkpoint_metadata: Option<&LastCheckpointHint>,
-) -> (Arc<InMemory>, Url) {
     let store = Arc::new(InMemory::new());
     let data = bytes::Bytes::from("kernel-data");
 
@@ -181,7 +166,7 @@ async fn build_store_with_paths_and_checkpoint(
 
     let table_root = Url::parse("memory:///").expect("valid url");
     let log_root = table_root.join("_delta_log/").unwrap();
-    (store, log_root)
+    (SyncEngine::new_with_store(store), log_root)
 }
 
 // Create an in-memory store and return the store and the URL for the store's _delta_log directory.
@@ -209,7 +194,7 @@ async fn write_parquet_to_store(
 pub(crate) fn latest_log_segment(table_root: &Url, engine: &dyn Engine) -> LogSegment {
     let log_root = table_root.join("_delta_log/").unwrap();
     let storage = engine.storage_handler();
-    LogSegment::for_snapshot_impl(storage.as_ref(), log_root, vec![], None, None).unwrap()
+    LogSegment::for_snapshot_impl(storage, log_root, vec![], None, None).unwrap()
 }
 
 /// Writes all actions to a _delta_log parquet checkpoint file in the store.
@@ -568,7 +553,7 @@ async fn build_snapshot_with_uuid_checkpoint_parquet() {
     .await;
 
     let log_segment = LogSegment::for_snapshot_impl(
-        storage.as_ref(),
+        storage.clone(),
         log_root,
         vec![], // log_tail
         None,
@@ -605,7 +590,7 @@ async fn build_snapshot_with_uuid_checkpoint_json() {
     .await;
 
     let log_segment = LogSegment::for_snapshot_impl(
-        storage.as_ref(),
+        storage.clone(),
         log_root,
         vec![], // log_tail
         None,
@@ -651,7 +636,7 @@ async fn build_snapshot_with_correct_last_uuid_checkpoint() {
     .await;
 
     let log_segment = LogSegment::for_snapshot_impl(
-        storage.as_ref(),
+        storage.clone(),
         log_root,
         vec![], // log_tail
         Some(checkpoint_metadata),
@@ -696,7 +681,7 @@ async fn build_snapshot_with_multiple_incomplete_multipart_checkpoints() {
     .await;
 
     let log_segment = LogSegment::for_snapshot_impl(
-        storage.as_ref(),
+        storage.clone(),
         log_root,
         vec![], // log_tail
         None,
@@ -738,7 +723,7 @@ async fn build_snapshot_with_out_of_date_last_checkpoint() {
     .await;
 
     let log_segment = LogSegment::for_snapshot_impl(
-        storage.as_ref(),
+        storage.clone(),
         log_root,
         vec![], // log_tail
         Some(checkpoint_metadata),
@@ -785,7 +770,7 @@ async fn build_snapshot_with_correct_last_multipart_checkpoint() {
     .await;
 
     let log_segment = LogSegment::for_snapshot_impl(
-        storage.as_ref(),
+        storage.clone(),
         log_root,
         vec![], // log_tail
         Some(checkpoint_metadata),
@@ -836,13 +821,12 @@ async fn build_snapshot_with_missing_checkpoint_part_from_hint(#[case] target: O
     .await;
 
     // At target 5 the incomplete multipart checkpoint is still the final filesystem group.
-    let log_segment = LogSegment::discover_for_snapshot(
-        storage.as_ref(),
+    let log_segment = LogSegment::for_snapshot_impl(
+        storage,
         log_root,
         vec![], // log_tail
         Some(checkpoint_metadata),
         target,
-        &SnapshotLoadMetricContext::for_test(),
     );
     let segment = log_segment.unwrap();
     assert_eq!(segment.checkpoint_version, Some(3));
@@ -873,8 +857,8 @@ async fn missing_checkpoint_recovery_rejects_incomplete_history(
         .chain(checkpoint.map(|v| delta_path_for_version(v, "checkpoint.parquet")))
         .collect_vec();
     let (storage, root) = build_log_with_paths_and_checkpoint(&paths, None).await;
-    let result = LogSegment::discover_for_snapshot(
-        storage.as_ref(),
+    let result = LogSegment::for_snapshot_impl(
+        storage,
         root,
         vec![],
         Some(LastCheckpointHint {
@@ -882,7 +866,6 @@ async fn missing_checkpoint_recovery_rejects_incomplete_history(
             ..Default::default()
         }),
         Some(4),
-        &SnapshotLoadMetricContext::for_test(),
     );
     match (result.unwrap_err(), condition) {
         (Error::Delta(error), Some(condition)) => {
@@ -920,8 +903,8 @@ async fn missing_checkpoint_recovery_pins_latest_to_catalog_tail(
     let staged = tail_versions
         .map(|v| create_log_path(&format!("memory:///{}", staged_commit_path_for_version(v))))
         .collect_vec();
-    let segment = LogSegment::discover_for_snapshot(
-        storage.as_ref(),
+    let segment = LogSegment::for_snapshot_impl(
+        storage,
         root,
         staged.clone(),
         Some(LastCheckpointHint {
@@ -929,7 +912,6 @@ async fn missing_checkpoint_recovery_pins_latest_to_catalog_tail(
             ..Default::default()
         }),
         None,
-        &SnapshotLoadMetricContext::for_test(),
     )
     .unwrap();
     assert_eq!(segment.end_version, target);
@@ -980,7 +962,7 @@ async fn build_snapshot_applies_checkpoint_hint_iff_it_names_the_selected_checkp
     .await;
 
     let log_segment = LogSegment::for_snapshot_impl(
-        storage.as_ref(),
+        storage.clone(),
         log_root,
         vec![], // log_tail
         Some(checkpoint_metadata),
@@ -1044,7 +1026,7 @@ async fn build_snapshot_with_missing_checkpoint_part_no_hint() {
     .await;
 
     let log_segment = LogSegment::for_snapshot_impl(
-        storage.as_ref(),
+        storage.clone(),
         log_root,
         vec![], // log_tail
         None,
@@ -1093,7 +1075,7 @@ async fn build_snapshot_with_out_of_date_last_checkpoint_and_incomplete_recent_c
     .await;
 
     let log_segment = LogSegment::for_snapshot_impl(
-        storage.as_ref(),
+        storage.clone(),
         log_root,
         vec![], // log_tail
         Some(checkpoint_metadata),
@@ -1133,7 +1115,7 @@ async fn build_snapshot_without_checkpoints() {
 
     ///////// Specify no checkpoint or end version /////////
     let log_segment = LogSegment::for_snapshot_impl(
-        storage.as_ref(),
+        storage.clone(),
         log_root.clone(),
         vec![], // log_tail
         None,
@@ -1153,7 +1135,7 @@ async fn build_snapshot_without_checkpoints() {
 
     ///////// Specify  only end version /////////
     let log_segment = LogSegment::for_snapshot_impl(
-        storage.as_ref(),
+        storage.clone(),
         log_root,
         vec![], // log_tail
         None,
@@ -1198,7 +1180,7 @@ async fn build_snapshot_with_checkpoint_greater_than_time_travel_version() {
     .await;
 
     let log_segment = LogSegment::for_snapshot_impl(
-        storage.as_ref(),
+        storage.clone(),
         log_root,
         vec![], // log_tail
         Some(checkpoint_metadata),
@@ -1239,7 +1221,7 @@ async fn build_snapshot_with_start_checkpoint_and_time_travel_version() {
     .await;
 
     let log_segment = LogSegment::for_snapshot_impl(
-        storage.as_ref(),
+        storage.clone(),
         log_root,
         vec![], // log_tail
         Some(checkpoint_metadata),
@@ -1267,7 +1249,7 @@ async fn build_snapshot_time_travel_no_checkpoint_falls_back_to_v0(
     let (storage, log_root) = build_log_with_paths_and_checkpoint(&paths, None).await;
 
     let log_segment =
-        LogSegment::for_snapshot_impl(storage.as_ref(), log_root, vec![], hint, Some(5)).unwrap();
+        LogSegment::for_snapshot_impl(storage.clone(), log_root, vec![], hint, Some(5)).unwrap();
 
     let commit_files = log_segment.listed.ascending_commit_files;
     let checkpoint_parts = log_segment.listed.checkpoint_parts;
@@ -1294,7 +1276,7 @@ async fn build_snapshot_time_travel_no_hint_checkpoint_at_end_version_included()
     .await;
 
     let log_segment =
-        LogSegment::for_snapshot_impl(storage.as_ref(), log_root, vec![], None, Some(5)).unwrap();
+        LogSegment::for_snapshot_impl(storage.clone(), log_root, vec![], None, Some(5)).unwrap();
 
     let commit_files = log_segment.listed.ascending_commit_files;
     let checkpoint_parts = log_segment.listed.checkpoint_parts;
@@ -2211,7 +2193,7 @@ async fn create_segment_for(segment: LogSegmentConfig<'_>) -> LogSegment {
     let (storage, log_root) = build_log_with_paths_and_checkpoint(&paths, None).await;
     let staged_commits_log_tail = staged_commit_log_paths(segment.staged_commit_versions);
     LogSegment::for_snapshot_impl(
-        storage.as_ref(),
+        storage.clone(),
         log_root.clone(),
         staged_commits_log_tail,
         None,
@@ -2795,7 +2777,7 @@ async fn test_commit_cover_zero_byte_compaction_uses_commits() {
     let log_root = table_root.join("_delta_log/").unwrap();
 
     let log_segment = LogSegment::for_snapshot_impl(
-        engine.storage_handler().as_ref(),
+        engine.storage_handler(),
         log_root.clone(),
         vec![],
         None,
@@ -5518,7 +5500,8 @@ async fn test_new_as_published_uses_published_file_metadata(
         .filter(|version| published_through.is_some_and(|through| **version <= through))
         .map(|version| delta_path_for_version(*version, "json"))
         .collect();
-    let (engine, _) = build_log_with_paths_and_checkpoint_impl(&paths, None).await;
+    let (engine, _) = build_engine_with_paths_and_checkpoint(&paths, None).await;
+    let engine = Arc::new(engine);
     let storage = engine.storage_handler();
     let engine = if expect_updated {
         CountingEngine::new_only_storage_io(engine)
@@ -5641,7 +5624,8 @@ async fn test_new_as_published_with_checkpoint_at_snapshot_version(
     }
 
     let (engine, _) =
-        build_log_with_paths_and_checkpoint_impl(&[delta_path_for_version(2, "json")], None).await;
+        build_engine_with_paths_and_checkpoint(&[delta_path_for_version(2, "json")], None).await;
+    let engine = Arc::new(engine);
     let storage = engine.storage_handler();
     let engine = if retain_latest && published_through == Some(2) {
         CountingEngine::new_only_storage_io(engine)
@@ -5705,13 +5689,13 @@ async fn test_new_as_published_missing_destination_preserves_original(
     })
     .await;
     let source = original.clone();
-    let (engine, _) = build_log_with_paths_and_checkpoint_impl(
+    let (engine, _) = build_engine_with_paths_and_checkpoint(
         &[delta_path_for_version(present_version, "json")],
         None,
     )
     .await;
 
-    let engine = CountingEngine::new_only_storage_io(engine);
+    let engine = CountingEngine::new_only_storage_io(Arc::new(engine));
     let mut num_metadata_lookups = 0;
     let result = original.new_as_published(&engine, Some(2), &mut num_metadata_lookups);
     assert!(matches!(result, Err(KernelError::FileNotFound(_))));
@@ -5772,7 +5756,7 @@ async fn test_new_as_published_preserves_checkpoints_and_log_compactions() {
     assert!(!original.listed.ascending_compaction_files.is_empty());
     assert!(!original.listed.checkpoint_parts.is_empty());
 
-    let (engine, _) = build_log_with_paths_and_checkpoint_impl(
+    let (engine, _) = build_engine_with_paths_and_checkpoint(
         &[
             delta_path_for_version(2, "json"),
             delta_path_for_version(3, "json"),
@@ -5780,7 +5764,7 @@ async fn test_new_as_published_preserves_checkpoints_and_log_compactions() {
         None,
     )
     .await;
-    let engine = CountingEngine::new_only_storage_io(engine);
+    let engine = CountingEngine::new_only_storage_io(Arc::new(engine));
     let published = original
         .new_as_published(&engine, Some(3), &mut 0)
         .unwrap()
@@ -6497,10 +6481,12 @@ fn latest_checkpoint_action_is_stable_when_newer_checkpoint_written_later() -> R
     None,
     &[],
     Some(5),
-    Err("embeds a checkpoint action at version 4")
+    Ok((None, vec![0, 1, 2, 3, 4, 5]))
 )]
 #[case::time_travel_before_hint(5, None, None, &[], Some(3), Ok((None, vec![0, 1, 2, 3])))]
+#[case::time_travel_before_hint_with_action(5, Some(5), None, &[], Some(3), Ok((None, vec![0, 1, 2, 3])))]
 #[case::newer_checkpoint_file_wins(5, None, Some(6), &[], None, Ok((Some(6), vec![7])))]
+#[case::newer_checkpoint_file_wins_over_action(5, Some(5), Some(6), &[], None, Ok((Some(6), vec![7])))]
 #[case::commits_after_hint_missing(
     7,
     None,
@@ -6542,6 +6528,7 @@ async fn amt_last_checkpoint_hint_bounds_listing(
     #[case] end_version: Option<Version>,
     #[case] expected: KernelResult<(Option<Version>, Vec<Version>), &str>,
 ) -> KernelResult<()> {
+    // GIVEN: the case's hint, optional checkpoint, and retained commit history.
     let checkpoint = embedded_action
         .map(|version| minimal_checkpoint_action("metadata/root.parquet", version))
         .transpose()?;
@@ -6551,8 +6538,13 @@ async fn amt_last_checkpoint_hint_bounds_listing(
         .map(|v| delta_path_for_version(v, "json"))
         .chain(checkpoint_file.map(|v| delta_path_for_version(v, "checkpoint.parquet")))
         .collect_vec();
-    let (engine, log_root) = build_engine_with_paths_and_checkpoint(&paths, None).await;
+    let (engine, log_root) = build_engine_with_paths_and_checkpoint(&paths, Some(&hint)).await;
     let storage = engine.storage_handler();
+    let hint = LastCheckpointHint::try_read(
+        storage.as_ref(),
+        &log_root,
+        &SnapshotLoadMetricContext::for_test(),
+    )?;
     // A snapshot before the manifest commit reads its newest commit's `lastManifestCommit`.
     let newest_commit = end_version.unwrap_or(7);
     if !missing_commits.contains(&newest_commit) {
@@ -6563,23 +6555,58 @@ async fn amt_last_checkpoint_hint_bounds_listing(
         )?;
     }
 
-    let log_segment = LogSegment::for_snapshot_with_engine(
-        storage.as_ref(),
-        Some(&engine),
+    // WHEN: discovery selects a replay base for the target version.
+    let log_segment = LogSegment::discover_for_snapshot(
+        &engine,
         log_root,
         vec![], // log_tail
-        Some(hint),
+        hint,
         end_version,
         &SnapshotLoadMetricContext::for_test(),
     );
+    // THEN: the files and AMT base match the case, or discovery reports the expected error.
     match expected {
         Ok((checkpoint_version, commits)) => {
             let log_segment = log_segment.unwrap();
             assert_eq!(log_segment.checkpoint_version, checkpoint_version);
             assert_eq!(extract_commit_versions(&log_segment), commits);
+            if checkpoint_file.is_some() || end_version == Some(3) {
+                assert!(log_segment.amt_base().is_none());
+            }
         }
         Err(message) => assert_result_error_with_message(log_segment, message),
     }
+    Ok(())
+}
+
+#[cfg(feature = "adaptive-metadata-in-dev")]
+#[tokio::test]
+async fn pointer_relist_prefers_checkpoint_file() -> KernelResult<()> {
+    // GIVEN: the pointer's range contains a checkpoint older than the hint.
+    let paths = (0..=7)
+        .map(|v| delta_path_for_version(v, "json"))
+        .chain([delta_path_for_version(3, "checkpoint.parquet")])
+        .collect_vec();
+    let (engine, log_root) = build_engine_with_paths_and_checkpoint(&paths, None).await;
+    engine.storage_handler().put(
+        &log_root.join("00000000000000000007.json")?,
+        commit_info_line(1, Some(&pointer(4, 2))).into(),
+        true,
+    )?;
+    // WHEN: the hint cannot supply an action, so the pointer sets the relisting range.
+    let segment = LogSegment::discover_for_snapshot(
+        &engine,
+        log_root,
+        vec![],
+        Some(amt_hint_at_version_5(9, None)),
+        None,
+        &SnapshotLoadMetricContext::for_test(),
+    )
+    .unwrap();
+    // THEN: the checkpoint file replaces the pointer's content root as the replay base.
+    assert_eq!(segment.checkpoint_version, Some(3));
+    assert_eq!(extract_commit_versions(&segment), vec![4, 5, 6, 7]);
+    assert!(segment.last_checkpoint_metadata.is_none());
     Ok(())
 }
 
@@ -6669,7 +6696,7 @@ async fn snapshot_checkpoint_gap_preserves_replay_context(
     }
     let (storage, log_root) = build_log_with_paths_and_checkpoint(&paths, None).await;
     let error =
-        LogSegment::for_snapshot_impl(storage.as_ref(), log_root.clone(), vec![], None, target)
+        LogSegment::for_snapshot_impl(storage.clone(), log_root.clone(), vec![], None, target)
             .unwrap_err();
     let Error::Delta(error) = error else {
         panic!("expected Delta error")
@@ -6777,7 +6804,7 @@ async fn snapshot_commit_gap_reports_full_replay_sequence(
     }
     let (storage, root) = build_log_with_paths_and_checkpoint(&files, None).await;
     let error =
-        LogSegment::for_snapshot_impl(storage.as_ref(), root, vec![], None, None).unwrap_err();
+        LogSegment::for_snapshot_impl(storage.clone(), root, vec![], None, None).unwrap_err();
     let Error::Delta(error) = error else {
         panic!("expected Delta gap")
     };

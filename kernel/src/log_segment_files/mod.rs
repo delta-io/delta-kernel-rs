@@ -19,13 +19,13 @@ use tracing::{debug, info, instrument, warn};
 use url::Url;
 
 #[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::actions::{CheckpointAction, LastManifestCommit};
+use crate::actions::LastManifestCommit;
+#[cfg(feature = "adaptive-metadata-in-dev")]
+use crate::as_version;
 use crate::last_checkpoint_hint::LastCheckpointHint;
 use crate::metrics::{CheckpointHintOutcome, SnapshotLoadMetricContext};
 use crate::path::LogPathFileType::*;
 use crate::path::{CheckpointInstance, LogPathFileType, ParsedLogPath};
-#[cfg(feature = "adaptive-metadata-in-dev")]
-use crate::version_as_i64;
 use crate::{KernelError, KernelResult, KernelResultIterator, StorageHandler, Version};
 
 #[cfg(test)]
@@ -56,18 +56,6 @@ pub(crate) struct LogSegmentFiles {
     pub latest_crc_file: Option<ParsedLogPath>,
     pub latest_commit_file: Option<ParsedLogPath>,
     pub max_published_version: Option<Version>,
-}
-
-/// The outcome of [`LogSegmentFiles::list_with_checkpoint_hint`].
-#[derive(Debug)]
-pub(crate) enum HintListing {
-    /// The listing, starting from the hint.
-    Listed(LastCheckpointHintListing),
-    /// The hint is an AMT hint whose manifest commit is after the snapshot, so the snapshot's
-    /// `lastManifestCommit` decides where listing starts. Holds the listing from the hinted
-    /// version, whose newest commit is the snapshot's.
-    #[cfg(feature = "adaptive-metadata-in-dev")]
-    ManifestCommitAfterSnapshot(LastCheckpointHintListing),
 }
 
 /// Returns a lazy iterator of [`ParsedLogPath`]s from the filesystem over versions
@@ -198,33 +186,19 @@ fn find_complete_checkpoint_version(ascending_files: &[ParsedLogPath]) -> Option
 
 /// Checks that a listing from an AMT checkpoint's version can stand in for a checkpoint file: the
 /// checkpoint version must be less than or equal to the version of the manifest commit it was
-/// added in, the commits must start no later than the version after the checkpoint, and an
-/// `embedded_action` must be at the checkpoint version. The manifest commit must also be listed,
-/// unless it is after the snapshot's last version.
-///
-/// Returns whether the manifest commit is listed: `false` when it is after the snapshot's last
-/// version.
+/// added in, the commits must start no later than the version after the checkpoint, and the
+/// manifest commit must also be listed unless it is after the snapshot's last version.
 #[cfg(feature = "adaptive-metadata-in-dev")]
 fn validate_amt_listing(
     listed_files: &LogSegmentFiles,
     checkpoint_version: Version,
     manifest_commit_version: Version,
-    embedded_action: Option<&CheckpointAction>,
     end_version: Option<Version>,
-) -> KernelResult<bool> {
+) -> KernelResult<()> {
     if manifest_commit_version < checkpoint_version {
         return Err(KernelError::invalid_checkpoint(format!(
             "AMT checkpoint version {checkpoint_version} must be less than or equal to the \
              version of the manifest commit it was added in ({manifest_commit_version})"
-        )));
-    }
-    if let Some(action) = embedded_action
-        && action.version() != version_as_i64(checkpoint_version)?
-    {
-        return Err(KernelError::invalid_checkpoint(format!(
-            "_last_checkpoint AMT hint at version {checkpoint_version} embeds a checkpoint action \
-             at version {}",
-            action.version()
         )));
     }
     let commits = &listed_files.ascending_commit_files;
@@ -244,16 +218,12 @@ fn validate_amt_listing(
              before version {latest_first_commit}, but the first listed commit is {first:?}"
         )));
     }
-    // A manifest commit after the snapshot's last version is not part of the snapshot. This
-    // happens when time traveling before the manifest commit (say checkpoint 5, manifest commit 8,
-    // snapshot at 6), or when loading the latest snapshot before the manifest commit is visible in
-    // the log (say checkpoint 5, manifest commit 8, newest listed commit 7, as with a not yet
-    // backfilled catalog commit).
+    // A time-travel snapshot or an unbackfilled catalog commit can end before the manifest commit.
     if end_version
         .or(last)
         .is_some_and(|end| manifest_commit_version > end)
     {
-        return Ok(false);
+        return Ok(());
     }
     if !commits.iter().any(|c| c.version == manifest_commit_version) {
         return Err(KernelError::invalid_checkpoint(format!(
@@ -262,7 +232,7 @@ fn validate_amt_listing(
              {first:?}..={last:?})"
         )));
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Validates a log file's size. Returns `true` to keep the file, `false` to skip it
@@ -714,10 +684,8 @@ impl LogSegmentFiles {
     /// fields. An AMT hint can supply a replay base through its manifest commit. If a conventional
     /// hint yields no complete checkpoint, Kernel searches older history when it has a target.
     ///
-    /// An AMT hint has no checkpoint file, so its listing is accepted without one when the hint's
-    /// manifest commit is listed. Commits the checkpoint action already covers are then dropped
-    /// (see [`Self::trim_to_latest_checkpoint`]). A snapshot that ends before the manifest commit
-    /// yields [`HintListing::ManifestCommitAfterSnapshot`].
+    /// An AMT hint has no checkpoint file. Its listing is validated and trimmed to the content root
+    /// unless a checkpoint file is selected.
     #[instrument(name = "log.list", skip_all, fields(enable_call_frame, start = ?Some(checkpoint_metadata.version), end = ?end_version), err)]
     pub(crate) fn list_with_checkpoint_hint(
         checkpoint_metadata: LastCheckpointHint,
@@ -726,10 +694,10 @@ impl LogSegmentFiles {
         log_tail: Vec<ParsedLogPath>,
         end_version: Option<Version>,
         metric_context: &SnapshotLoadMetricContext,
-    ) -> KernelResult<HintListing> {
+    ) -> KernelResult<LastCheckpointHintListing> {
         let start = checkpoint_metadata.version;
         // Recovery may need catalog commits on either side of the hint.
-        #[allow(unused_mut)]
+        #[cfg_attr(not(feature = "adaptive-metadata-in-dev"), allow(unused_mut))]
         let mut listed_files = Self::list_with_checkpoint_handling(
             storage,
             log_root,
@@ -740,32 +708,16 @@ impl LogSegmentFiles {
         )?;
         #[cfg(feature = "adaptive-metadata-in-dev")]
         if let Some(manifest_commit_version) = checkpoint_metadata.amt_manifest_commit_version() {
-            if listed_files.checkpoint_parts.is_empty() {
-                let manifest_commit_listed = validate_amt_listing(
-                    &listed_files,
-                    checkpoint_metadata.version,
-                    manifest_commit_version,
-                    checkpoint_metadata.amt_checkpoint_action(),
-                    end_version,
-                )?;
-                listed_files.trim_to_latest_checkpoint(
-                    checkpoint_metadata.version,
-                    manifest_commit_version,
-                );
-                let listing = LastCheckpointHintListing::listed(
-                    listed_files,
-                    end_version,
-                    checkpoint_metadata,
-                )?;
-                return Ok(if manifest_commit_listed {
-                    HintListing::Listed(listing)
-                } else {
-                    HintListing::ManifestCommitAfterSnapshot(listing)
-                });
-            }
-            let listing =
-                LastCheckpointHintListing::listed(listed_files, end_version, checkpoint_metadata)?;
-            return Ok(HintListing::Listed(listing));
+            listed_files.validate_and_trim_amt_listing(
+                checkpoint_metadata.version,
+                manifest_commit_version,
+                end_version,
+            )?;
+            return LastCheckpointHintListing::listed(
+                listed_files,
+                end_version,
+                checkpoint_metadata,
+            );
         }
 
         let Some(latest_checkpoint) = listed_files.checkpoint_parts.last() else {
@@ -793,7 +745,7 @@ impl LogSegmentFiles {
             } else {
                 CheckpointHintOutcome::RecoveryFailed
             });
-            return recovered.map(HintListing::Listed);
+            return recovered;
         };
         let outcome = if latest_checkpoint.version != checkpoint_metadata.version {
             info!(
@@ -819,17 +771,34 @@ impl LogSegmentFiles {
         };
         metric_context.record_checkpoint_hint_outcome(outcome);
         LastCheckpointHintListing::listed(listed_files, end_version, checkpoint_metadata)
-            .map(HintListing::Listed)
     }
 
-    /// Drops the commits and compactions that the latest checkpoint action already covers, for a
-    /// listing from an AMT hint at `checkpoint_version` whose action was added in manifest commit
-    /// `manifest_commit_version`. The action holds the table state through `checkpoint_version`,
-    /// so only later commits need replay. The hinted commit stays when it is the manifest commit,
-    /// whose checkpoint action replay reads, or when no later commit is listed, so the segment
-    /// keeps a commit at its end version.
     #[cfg(feature = "adaptive-metadata-in-dev")]
-    fn trim_to_latest_checkpoint(
+    fn validate_and_trim_amt_listing(
+        &mut self,
+        checkpoint_version: Version,
+        manifest_commit_version: Version,
+        end_version: Option<Version>,
+    ) -> KernelResult<()> {
+        if self.checkpoint_parts.is_empty() {
+            validate_amt_listing(
+                self,
+                checkpoint_version,
+                manifest_commit_version,
+                end_version,
+            )?;
+            self.drop_commits_covered_by_amt_checkpoint(
+                checkpoint_version,
+                manifest_commit_version,
+            );
+        }
+        Ok(())
+    }
+
+    /// Drops commits through the content root and compactions starting at or before it when the
+    /// root commit is neither the manifest commit nor the newest commit.
+    #[cfg(feature = "adaptive-metadata-in-dev")]
+    fn drop_commits_covered_by_amt_checkpoint(
         &mut self,
         checkpoint_version: Version,
         manifest_commit_version: Version,
@@ -847,13 +816,9 @@ impl LogSegmentFiles {
     }
 
     /// Lists a snapshot ending at `end_version` from the content root that `last_manifest_commit`,
-    /// read from the snapshot's newest commit, points at. The manifest commit it names is at or
-    /// before `end_version`, so its checkpoint action is listed and supplies the base. A complete
-    /// checkpoint file at or after the content root takes precedence, as with any listing.
-    ///
-    /// # Errors
-    /// Returns an error if the listing is not a valid AMT listing from that content root (see
-    /// [`validate_amt_listing`]) or cannot be read.
+    /// read from the snapshot's newest commit, points at. A complete checkpoint file at or after
+    /// the content root takes precedence. Returns an error for a negative pointer version, a
+    /// manifest commit after `end_version`, or an invalid AMT listing.
     #[cfg(feature = "adaptive-metadata-in-dev")]
     pub(crate) fn list_from_last_manifest_commit(
         storage: &dyn StorageHandler,
@@ -862,13 +827,13 @@ impl LogSegmentFiles {
         last_manifest_commit: &LastManifestCommit,
         end_version: Version,
     ) -> KernelResult<Self> {
-        let to_version = |v: i64| {
-            Version::try_from(v).map_err(|_| {
-                KernelError::internal_error(format!("negative lastManifestCommit version {v}"))
-            })
-        };
-        let checkpoint_version = to_version(last_manifest_commit.content_root_version)?;
-        let manifest_commit_version = to_version(last_manifest_commit.version)?;
+        let checkpoint_version = as_version(last_manifest_commit.content_root_version)?;
+        let manifest_commit_version = as_version(last_manifest_commit.version)?;
+        if manifest_commit_version > end_version {
+            return Err(KernelError::invalid_log_segment(format!(
+                "commit {end_version} has a lastManifestCommit that names later commit {manifest_commit_version}"
+            )));
+        }
         let mut listed_files = Self::list(
             storage,
             log_root,
@@ -876,21 +841,11 @@ impl LogSegmentFiles {
             Some(checkpoint_version),
             Some(end_version),
         )?;
-        if listed_files.checkpoint_parts.is_empty() {
-            if !validate_amt_listing(
-                &listed_files,
-                checkpoint_version,
-                manifest_commit_version,
-                None,
-                Some(end_version),
-            )? {
-                return Err(KernelError::invalid_checkpoint(format!(
-                    "AMT manifest commit {manifest_commit_version} is after snapshot version \
-                     {end_version} and has no embedded checkpoint action"
-                )));
-            }
-            listed_files.trim_to_latest_checkpoint(checkpoint_version, manifest_commit_version);
-        }
+        listed_files.validate_and_trim_amt_listing(
+            checkpoint_version,
+            manifest_commit_version,
+            Some(end_version),
+        )?;
         Ok(listed_files)
     }
 

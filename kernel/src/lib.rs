@@ -243,6 +243,14 @@ pub(crate) fn version_as_i64(version: Version) -> KernelResult<i64> {
         .map_err(|_| KernelError::generic(format!("Delta log version {version} exceeds i64::MAX")))
 }
 
+/// Converts a signed log version to a [`Version`].
+#[cfg(feature = "adaptive-metadata-in-dev")]
+pub(crate) fn as_version(version: i64) -> KernelResult<Version> {
+    Version::try_from(version).map_err(|_| {
+        KernelError::invalid_log_segment(format!("Delta log version {version} is negative"))
+    })
+}
+
 pub type FileSize = u64;
 pub type FileIndex = u64;
 
